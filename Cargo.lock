@@ -1098,6 +1098,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
+name = "dse-bench"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "chrono",
+ "clap",
+ "dse-core",
+ "dse-sink-doris",
+ "dse-source-oracle",
+ "oracle",
+ "tokio",
+]
+
+[[package]]
 name = "dse-cli"
 version = "0.1.0"
 dependencies = [
@@ -1271,6 +1286,7 @@ dependencies = [
  "chrono-tz",
  "dse-core",
  "oracle",
+ "proptest",
  "serde",
  "serde_json",
  "thiserror",

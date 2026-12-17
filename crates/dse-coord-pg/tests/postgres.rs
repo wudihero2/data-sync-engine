@@ -153,3 +153,65 @@ async fn contention() {
     support::cleanup(admin, pool, schema).await;
     result.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn meta_column_revisions_append_only_in_pg() {
+    let Some((admin, pool, schema)) = support::setup().await else {
+        return;
+    };
+    let s = PgCoord::new(pool.clone()).await.unwrap();
+    let rev1 = dse_core::meta_columns::MetaColumnNamesRevision {
+        table: "lot_hist".into(),
+        version: 1,
+        names: dse_core::meta_columns::MetaColumnNames::with_overrides([(
+            dse_core::meta_columns::MetaColumn::Seq,
+            "dse_seq",
+        )])
+        .unwrap(),
+        changed_by: "admin1".into(),
+        changed_at_ms: 1_700_000_000_000,
+        reason: Some("initial creation".into()),
+    };
+    s.append_meta_revision(&rev1).await.unwrap();
+    // Duplicate version rejected with Conflict
+    assert!(matches!(
+        s.append_meta_revision(&rev1).await,
+        Err(dse_core::Error::Conflict)
+    ));
+    let rev2 = dse_core::meta_columns::MetaColumnNamesRevision {
+        table: "lot_hist".into(),
+        version: 2,
+        names: dse_core::meta_columns::MetaColumnNames::with_overrides([
+            (dse_core::meta_columns::MetaColumn::Seq, "dse_seq"),
+            (dse_core::meta_columns::MetaColumn::Op, "dse_op"),
+        ])
+        .unwrap(),
+        changed_by: "appr1".into(),
+        changed_at_ms: 1_700_000_060_000,
+        reason: Some("approved rename".into()),
+    };
+    s.append_meta_revision(&rev2).await.unwrap();
+    let all = s.list_meta_revisions("lot_hist").await.unwrap();
+    assert_eq!(all, vec![rev1, rev2.clone()]);
+    assert_eq!(
+        s.latest_meta_revision("lot_hist").await.unwrap(),
+        Some(rev2)
+    );
+
+    // Append-only trigger blocks UPDATE and DELETE at the database level
+    let upd_err = sqlx::query(
+        "UPDATE dse_meta_column_revision SET reason = 'tampered' WHERE table_name = 'lot_hist'",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("UPDATE on dse_meta_column_revision must fail");
+    assert!(upd_err.to_string().contains("append-only"));
+
+    let del_err = sqlx::query("DELETE FROM dse_meta_column_revision WHERE table_name = 'lot_hist'")
+        .execute(&pool)
+        .await
+        .expect_err("DELETE on dse_meta_column_revision must fail");
+    assert!(del_err.to_string().contains("append-only"));
+
+    support::cleanup(admin, pool, schema).await;
+}

@@ -2,17 +2,24 @@
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
+use dse_core::meta_columns::MetaColumnNames;
 use dse_core::schedule::next_fire;
 use dse_core::traits::{Checkpoint, ConfigStore};
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
 const SOURCES_INDEX: &str = "index:sources";
 const TABLES_INDEX: &str = "index:sync_tables";
 const SCHEDULES_INDEX: &str = "index:schedules";
+const META_GLOBAL_PROFILE_KEY: &str = "meta_columns:global_profile";
+
+fn default_meta_columns_version() -> u64 {
+    1
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceConfig {
@@ -94,9 +101,39 @@ pub struct SyncTableConfig {
     /// Forbidden when `group_commit == "sync"` (Stage 0 Spike 2).
     pub two_phase_commit: bool,
     pub paused: bool,
+    /// Optional list of known source table columns used for collision validation against metadata
+    /// column names (combined with `uk_cols` and `seq_column`).
+    #[serde(default)]
+    pub source_columns: Vec<String>,
+    /// Frozen effective physical metadata column names for this table binding (overrides only;
+    /// resolved from global profile overlaid with per-table overrides at creation time).
+    #[serde(default)]
+    pub meta_columns: MetaColumnNames,
+    /// Monotonic revision version of `meta_columns` (starts at 1 on creation, +1 per rename).
+    #[serde(default = "default_meta_columns_version")]
+    pub meta_columns_version: u64,
 }
 
 impl SyncTableConfig {
+    /// Deduplicated list of all known source columns (`uk_cols`, `seq_column`, and
+    /// `source_columns`) used to validate metadata column name collisions.
+    pub fn all_source_columns(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for c in self
+            .uk_cols
+            .iter()
+            .chain(self.seq_column.iter())
+            .chain(self.source_columns.iter())
+        {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_lowercase()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
     pub fn validate(&self) -> Result<()> {
         validate_slug("sync table name", &self.name)?;
         if self.source.trim().is_empty() {
@@ -159,6 +196,14 @@ impl SyncTableConfig {
                 )));
             }
         }
+        if self.meta_columns_version == 0 {
+            return Err(Error::InvalidInput(
+                "meta_columns_version must be >= 1".into(),
+            ));
+        }
+        let src_cols = self.all_source_columns();
+        let src_refs: Vec<&str> = src_cols.iter().map(String::as_str).collect();
+        self.meta_columns.validate(&src_refs)?;
         Ok(())
     }
 }
@@ -423,6 +468,42 @@ impl ConfigRepo {
     pub async fn config_version(&self) -> Result<u64> {
         self.store.config_version().await
     }
+
+    // --- Global Metadata Column Naming Profile ---
+    pub async fn get_global_meta_profile(&self) -> Result<Versioned<MetaColumnNames>> {
+        match self.store.get(META_GLOBAL_PROFILE_KEY).await? {
+            Some(entry) => {
+                let item: MetaColumnNames = serde_json::from_value(entry.value)
+                    .map_err(|e| Error::Backend(e.to_string()))?;
+                Ok(Versioned {
+                    item,
+                    version: entry.version,
+                })
+            }
+            None => Ok(Versioned {
+                item: MetaColumnNames::defaults(),
+                version: 0,
+            }),
+        }
+    }
+
+    pub async fn put_global_meta_profile(
+        &self,
+        item: MetaColumnNames,
+        expected: Option<u64>,
+    ) -> Result<Versioned<MetaColumnNames>> {
+        item.validate(&[])?;
+        let expected_opt = expected.filter(|&v| v > 0);
+        let val = serde_json::to_value(&item).map_err(|e| Error::Backend(e.to_string()))?;
+        let entry = self
+            .store
+            .put(META_GLOBAL_PROFILE_KEY, expected_opt, val)
+            .await?;
+        Ok(Versioned {
+            item,
+            version: entry.version,
+        })
+    }
 }
 
 /// Default suspect-hole threshold (1 hour, matching `docs/schema.md` `hole_suspect_after`).
@@ -569,6 +650,9 @@ mod tests {
             group_commit: "off".into(),
             two_phase_commit: false,
             paused: false,
+            source_columns: vec![],
+            meta_columns: MetaColumnNames::defaults(),
+            meta_columns_version: 1,
         };
         assert!(base.validate().is_err());
 

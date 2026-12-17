@@ -2,6 +2,7 @@
 //! loses all state and fencing history. Never use independent instances as a cluster.
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use dse_core::meta_columns::MetaColumnNamesRevision;
 use dse_core::{Error, Result, Split, traits::*};
 use serde_json::Value;
 use std::{
@@ -46,6 +47,7 @@ struct Data {
     limits: BTreeMap<String, usize>,
     checkpoints: BTreeMap<String, Checkpoint>,
     configs: BTreeMap<String, ConfigEntry>,
+    meta_revisions: BTreeMap<String, Vec<MetaColumnNamesRevision>>,
     workers: BTreeMap<String, HeldWorker>,
     version: u64,
 }
@@ -427,5 +429,39 @@ impl RuntimeInspector for Local {
     }
     async fn list_checkpoint_tables(&self) -> Result<Vec<String>> {
         Ok(self.data.lock().await.checkpoints.keys().cloned().collect())
+    }
+}
+
+impl Local {
+    /// Append one immutable [`MetaColumnNamesRevision`] row for a target table.
+    /// Rejects duplicate or out-of-order versions with [`Error::Conflict`].
+    pub async fn append_meta_revision(&self, rev: &MetaColumnNamesRevision) -> Result<()> {
+        if rev.table.trim().is_empty() || rev.version == 0 {
+            return Err(Error::InvalidInput(
+                "meta column revision requires non-empty table and version >= 1".into(),
+            ));
+        }
+        let mut d = self.data.lock().await;
+        let entry = d.meta_revisions.entry(rev.table.clone()).or_default();
+        if entry.iter().any(|existing| existing.version >= rev.version) {
+            return Err(Error::Conflict);
+        }
+        entry.push(rev.clone());
+        Ok(())
+    }
+
+    /// List all [`MetaColumnNamesRevision`] rows for `table` ordered ascending by version.
+    pub async fn list_meta_revisions(&self, table: &str) -> Result<Vec<MetaColumnNamesRevision>> {
+        let d = self.data.lock().await;
+        Ok(d.meta_revisions.get(table).cloned().unwrap_or_default())
+    }
+
+    /// Return the latest [`MetaColumnNamesRevision`] for `table`, if any.
+    pub async fn latest_meta_revision(
+        &self,
+        table: &str,
+    ) -> Result<Option<MetaColumnNamesRevision>> {
+        let d = self.data.lock().await;
+        Ok(d.meta_revisions.get(table).and_then(|v| v.last().cloned()))
     }
 }

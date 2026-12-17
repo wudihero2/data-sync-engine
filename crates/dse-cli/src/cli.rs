@@ -87,6 +87,11 @@ pub enum Command {
         #[command(subcommand)]
         action: TokensAction,
     },
+    /// Inspect and manage metadata column naming profiles and per-table renames.
+    Meta {
+        #[command(subcommand)]
+        action: MetaAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -189,4 +194,41 @@ pub enum TokensAction {
     },
     /// Revoke an API token by ID.
     Revoke { id: u64 },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MetaAction {
+    /// Show the global metadata naming profile, or a specific table's frozen mapping.
+    Show {
+        /// Optional sync table name; omit to show the global profile.
+        table: Option<String>,
+    },
+    /// Show the append-only metadata naming revision history for a table.
+    History {
+        /// Sync table name.
+        table: String,
+    },
+    /// Update the global metadata naming profile used as defaults for newly created tables.
+    SetProfile {
+        /// Override in the form KEY=PHYSICAL_NAME (repeatable; use KEY= to reset to default).
+        #[arg(long = "set", value_name = "KEY=NAME")]
+        overrides: Vec<String>,
+        /// Replace the entire global profile instead of merging into existing overrides.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Preview or submit a two-person approval request to rename metadata columns on an existing table.
+    Rename {
+        /// Sync table name.
+        table: String,
+        /// Override in the form KEY=PHYSICAL_NAME (repeatable, required).
+        #[arg(long = "set", value_name = "KEY=NAME", required = true)]
+        overrides: Vec<String>,
+        /// Mandatory operational reason.
+        #[arg(long)]
+        reason: String,
+        /// Preview the validated diff without submitting an approval request.
+        #[arg(long)]
+        preview: bool,
+    },
 }

@@ -324,9 +324,9 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 
 ## 12. 軟刪除與 raw_v
 
-- raw 固定有 `__is_deleted`、`__deleted_at`，不用 Doris 的 `__DORIS_DELETE_SIGN__`（那是真的刪掉）。
-- **metadata 欄位盡量多記：** Oracle 的 `SERIAL_ID`、`OP_TYPE`、`CDC_CREATED_AT` 從 CDC 表一路帶到 log、再帶到 raw；log 和 raw 各有自己的雪花 ID（`__log_id`、`__write_id`）；另外記錄來源、世代、`__seq`、批次、模式、工作、split、pod、讀取時間、寫入時間。完整清單見 [schema.md](schema.md)。
-- `raw_v`：拿掉所有 metadata 欄位，只顯示 `__is_deleted = 0` 的列（Q18）。
+- raw 固定記錄軟刪除旗標與刪除時間（預設 `__is_deleted`、`__deleted_at`），不用 Doris 的 `__DORIS_DELETE_SIGN__`（那是真的刪掉）。
+- **metadata 欄位盡量多記，且實體名稱可自訂：** Oracle 的 `SERIAL_ID`、`OP_TYPE`、`CDC_CREATED_AT` 從 CDC 表一路帶到 log、再帶到 raw；log 和 raw 各有自己的雪花 ID（預設 `__log_id`、`__write_id`）；另外記錄來源、世代、`seq`、批次、模式、工作、split、pod、讀取時間、寫入時間。實際實體欄位名可透過全域組態與單表覆寫自訂，建表時凍結並寫入版本歷史（`dse_meta_column_revision`），每個中繼資料欄位在 Doris `COMMENT` 中皆標註 `dse:meta=<logical_key>`。其中 `cdc_date`（`log` 分區鍵）為建表後不可更名（creation-only），其餘 20 個欄位可經預覽與雙人覆核（`RenameMetaColumns`）更名。完整清單與驗證規則見 [schema.md](schema.md)。
+- `raw_v`：依該表凍結的 `MetaColumnNames` 映射排除所有中繼資料欄位，只顯示對應 `is_deleted` 欄位為 `0` 的列（不依賴 `__` 字首）（Q18）。
 
 ## 13. DQ 與指標
 
@@ -334,9 +334,11 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 
 | 檢查 | 怎麼比 |
 |---|---|
-| 來源 vs raw | 筆數（raw 只算 `__is_deleted = 0`）；需要時依 UK 逐段比指紋（參考 oradq），找出缺少、多出、值不同的列 |
+| 來源 vs raw | 筆數（raw 只算對應 `is_deleted` 欄位 `= 0`）；需要時依 UK 逐段比指紋（參考 oradq），找出缺少、多出、值不同的列 |
 | CDC vs log | 同一段號碼依 `OP_TYPE` 比 `COUNT(DISTINCT …)` 或欄位加總（log 允許重複） |
 | 健康 | 缺號太多、延遲太久、點位很久沒動 |
+
+- 所有 DQ 對 Doris 發出的 SQL 皆透過該表綁定的 `MetaColumnNames` 解析中繼資料實體欄位名，不寫死 `__` 前綴。
 
 - 比對時記下當下的 CDC 點位；差異落在「還沒套用」的範圍，標成「延遲」而不是「錯誤」。
 - 結果存進 StateStore 的 `dq_result`，有異常就透過 Notifier 告警。
@@ -360,14 +362,15 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 
 - **技術：** Rust（axum + askama），跟引擎同一個 workspace；畫面沿用 pitr-console 的 `app.css`（Bootstrap 5.3、深藍 + 金色），中英雙語。
 - **登入：** 第一版用帳號密碼；之後接 Keycloak SSO（Q24）。
-- **雙人覆核：** DataInit、SwitchSource、Replay、Purge 這類影響大的操作需要另一人核准，另外保留緊急單人執行（會特別記錄稽核）（Q23）。
+- **雙人覆核：** DataInit、SwitchSource、Replay、Purge、RenameMetaColumns 這類影響大的操作需要另一人核准，另外保留緊急單人執行（會特別記錄稽核）（Q23）。
 - **頁面規則：** 沿用 cdc-console 的規則並寫成自動測試：字要少、每個動作都是看得見的按鈕、非切換頁面的按鈕一律開對話框、不用瀏覽器的 `confirm()` / `alert()`、說明放在「導覽」裡。
 - **頁面：**
 
 | 頁面 | 內容與按鈕 |
 |---|---|
 | 總覽 | 各來源連線、各表延遲、最近失敗、DQ 紅燈 |
-| 同步表 | 綁定（來源、模式）、延遲、最後成功；新增 / 編輯 / 暫停 / 恢復 / 立即執行 / DataInit / SwitchSource / Replay |
+| 同步表 | 綁定（來源、模式）、延遲、最後成功；新增 / 編輯 / 暫停 / 恢復 / 中繼資料命名 / 立即執行 / DataInit / SwitchSource / Replay |
+| 中繼資料命名 | 全域預設命名組態（`/meta`）與單表有效映射、覆寫標記、更名原則（可更名 vs 僅限建表）、修訂歷史與更名預覽送審（`/tables/{name}/meta`） |
 | 排程 | cron + 時區、misfire 和 overlap 規則；立即執行 / 暫停 |
 | 工作 | 執行中與歷史工作、split 進度、批次大小與退避；取消 |
 | 資料品質 | 最近結果、差異明細；立即檢查 |

@@ -7,6 +7,7 @@
 use crate::normalize::{DqColumn, DqColumnType, NormOptions, StringTrimRule};
 use crate::types::TableDqSpec;
 use dse_core::chunking::{Chunk, from_samples};
+use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::{Error, Result};
 use dse_source_oracle::config::quote_ident as quote_oracle_ident;
 
@@ -434,12 +435,18 @@ pub fn oracle_count_sql(spec: &TableDqSpec) -> Result<String> {
     Ok(format!("SELECT COUNT(*) FROM {fqn}"))
 }
 
-/// Doris `source_vs_raw_count` query (live rows only: `__is_deleted = 0`).
+/// Doris `source_vs_raw_count` query (live rows only: `is_deleted = 0`).
 pub fn doris_raw_count_sql(spec: &TableDqSpec) -> Result<String> {
     let fqn = doris_fqn(&spec.doris_raw_db, &spec.doris_raw_table)?;
-    Ok(format!(
-        "SELECT COUNT(*) FROM {fqn} WHERE `__is_deleted` = 0"
-    ))
+    let is_del = quote_doris_ident(spec.meta_columns.name(MetaColumn::IsDeleted))?;
+    Ok(format!("SELECT COUNT(*) FROM {fqn} WHERE {is_del} = 0"))
+}
+
+/// Doris `MAX(serial_id)` query using [`MetaColumnNames`].
+pub fn doris_max_serial_sql(db: &str, table: &str, meta: &MetaColumnNames) -> Result<String> {
+    let fqn = doris_fqn(db, table)?;
+    let sid = quote_doris_ident(meta.name(MetaColumn::SerialId))?;
+    Ok(format!("SELECT MAX({sid}) FROM {fqn}"))
 }
 
 /// Oracle per-segment `(seg_id, row_count, hash_sum_text)` fingerprint query.
@@ -457,16 +464,17 @@ pub fn oracle_segment_fingerprints_sql(spec: &TableDqSpec, plan: &SegmentPlan) -
     ))
 }
 
-/// Doris per-segment `(seg_id, row_count, hash_sum_text)` fingerprint query (`__is_deleted = 0`).
+/// Doris per-segment `(seg_id, row_count, hash_sum_text)` fingerprint query (`is_deleted = 0`).
 pub fn doris_segment_fingerprints_sql(spec: &TableDqSpec, plan: &SegmentPlan) -> Result<String> {
     let fqn = doris_fqn(&spec.doris_raw_db, &spec.doris_raw_table)?;
     let all_cols = spec.all_columns();
     let payload = doris_payload_sql(&all_cols, &spec.norm_opts)?;
     let row_hash = doris_md5_u64_sql(&payload);
     let seg_expr = plan.doris_segment_id_sql(spec)?;
+    let is_del = quote_doris_ident(spec.meta_columns.name(MetaColumn::IsDeleted))?;
     Ok(format!(
         "SELECT seg_id, COUNT(*) AS row_cnt, CAST(COALESCE(SUM(row_hash), 0) AS STRING) AS hash_sum \
-         FROM (SELECT ({seg_expr}) AS seg_id, ({row_hash}) AS row_hash FROM {fqn} WHERE `__is_deleted` = 0) t \
+         FROM (SELECT ({seg_expr}) AS seg_id, ({row_hash}) AS row_hash FROM {fqn} WHERE {is_del} = 0) t \
          GROUP BY seg_id ORDER BY seg_id"
     ))
 }
@@ -490,7 +498,7 @@ pub fn oracle_fetch_segment_sql(
     ))
 }
 
-/// Doris segment drill-down query selecting canonical field strings (`__is_deleted = 0`).
+/// Doris segment drill-down query selecting canonical field strings (`is_deleted = 0`).
 pub fn doris_fetch_segment_sql(
     spec: &TableDqSpec,
     plan: &SegmentPlan,
@@ -503,8 +511,9 @@ pub fn doris_fetch_segment_sql(
         .map(|c| doris_col_field_sql(c, &spec.norm_opts))
         .collect();
     let where_pred = plan.doris_segment_where_sql(spec, segment_id)?;
+    let is_del = quote_doris_ident(spec.meta_columns.name(MetaColumn::IsDeleted))?;
     Ok(format!(
-        "SELECT {} FROM {fqn} WHERE `__is_deleted` = 0 AND ({where_pred})",
+        "SELECT {} FROM {fqn} WHERE {is_del} = 0 AND ({where_pred})",
         select_list?.join(", ")
     ))
 }
@@ -530,7 +539,7 @@ pub fn oracle_cdc_buckets_sql(
     ))
 }
 
-/// Doris `cdc_vs_log` bucketed `COUNT(DISTINCT CONCAT(__serial_id, '|', __op))` query.
+/// Doris `cdc_vs_log` bucketed `COUNT(DISTINCT CONCAT(serial_id, '|', op))` query.
 /// Uses `COUNT(DISTINCT ...)` because the `log` layer is at-least-once and allows duplicates.
 pub fn doris_log_buckets_sql(
     log_db: &str,
@@ -538,16 +547,19 @@ pub fn doris_log_buckets_sql(
     bucket_size: i64,
     from_serial: i64,
     to_serial: i64,
+    meta: &MetaColumnNames,
 ) -> Result<String> {
     let fqn = doris_fqn(log_db, log_table)?;
     let bsize = bucket_size.max(1);
+    let sid = quote_doris_ident(meta.name(MetaColumn::SerialId))?;
+    let op = quote_doris_ident(meta.name(MetaColumn::Op))?;
     Ok(format!(
-        "SELECT CAST(FLOOR(`__serial_id` / {bsize}) AS BIGINT) AS bucket_id, \
-         `__op` AS op_type, \
-         COUNT(DISTINCT CONCAT(CAST(`__serial_id` AS STRING), '|', `__op`)) AS distinct_cnt \
+        "SELECT CAST(FLOOR({sid} / {bsize}) AS BIGINT) AS bucket_id, \
+         {op} AS op_type, \
+         COUNT(DISTINCT CONCAT(CAST({sid} AS STRING), '|', {op})) AS distinct_cnt \
          FROM {fqn} \
-         WHERE `__serial_id` BETWEEN {from_serial} AND {to_serial} \
-         GROUP BY CAST(FLOOR(`__serial_id` / {bsize}) AS BIGINT), `__op` \
+         WHERE {sid} BETWEEN {from_serial} AND {to_serial} \
+         GROUP BY CAST(FLOOR({sid} / {bsize}) AS BIGINT), {op} \
          ORDER BY bucket_id, op_type"
     ))
 }
@@ -658,6 +670,7 @@ mod tests {
                 source_timezone: "Asia/Taipei".into(),
                 ..NormOptions::default()
             },
+            meta_columns: MetaColumnNames::defaults(),
         }
     }
 
@@ -705,8 +718,52 @@ mod tests {
         assert!(ora.contains("COUNT(DISTINCT TO_CHAR(\"SERIAL_ID\") || '|' || \"OP_TYPE\")"));
         assert!(ora.contains("FLOOR(\"SERIAL_ID\" / 10000)"));
 
-        let dor = doris_log_buckets_sql("log", "mfg__lot_hist", 10_000, 1, 50_000).unwrap();
+        let dor = doris_log_buckets_sql(
+            "log",
+            "mfg__lot_hist",
+            10_000,
+            1,
+            50_000,
+            &MetaColumnNames::defaults(),
+        )
+        .unwrap();
         assert!(dor.contains("COUNT(DISTINCT CONCAT(CAST(`__serial_id` AS STRING), '|', `__op`))"));
         assert!(dor.contains("FLOOR(`__serial_id` / 10000)"));
+    }
+
+    #[test]
+    fn doris_queries_use_non_default_meta_column_names() {
+        let custom = MetaColumnNames::with_overrides([
+            (MetaColumn::IsDeleted, "dse_deleted"),
+            (MetaColumn::SerialId, "dse_sid"),
+            (MetaColumn::Op, "dse_op"),
+        ])
+        .unwrap();
+        let mut spec = sample_spec();
+        spec.meta_columns = custom.clone();
+        let plan = SegmentPlan::hash_buckets(4).unwrap();
+
+        let cnt = doris_raw_count_sql(&spec).unwrap();
+        assert!(cnt.contains("WHERE `dse_deleted` = 0"));
+        assert!(!cnt.contains("__is_deleted"));
+
+        let fp = doris_segment_fingerprints_sql(&spec, &plan).unwrap();
+        assert!(fp.contains("WHERE `dse_deleted` = 0"));
+        assert!(!fp.contains("__is_deleted"));
+
+        let fetch = doris_fetch_segment_sql(&spec, &plan, 0).unwrap();
+        assert!(fetch.contains("WHERE `dse_deleted` = 0 AND"));
+        assert!(!fetch.contains("__is_deleted"));
+
+        let max_s = doris_max_serial_sql("raw", "mfg__lot_hist", &custom).unwrap();
+        assert_eq!(max_s, "SELECT MAX(`dse_sid`) FROM `raw`.`mfg__lot_hist`");
+        assert!(!max_s.contains("__serial_id"));
+
+        let log = doris_log_buckets_sql("log", "mfg__lot_hist", 5_000, 1, 10_000, &custom).unwrap();
+        assert!(log.contains("FLOOR(`dse_sid` / 5000)"));
+        assert!(log.contains("`dse_op` AS op_type"));
+        assert!(log.contains("COUNT(DISTINCT CONCAT(CAST(`dse_sid` AS STRING), '|', `dse_op`))"));
+        assert!(!log.contains("__serial_id"));
+        assert!(!log.contains("__op"));
     }
 }

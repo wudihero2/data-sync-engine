@@ -19,6 +19,7 @@
 #![cfg(feature = "it")]
 
 use async_trait::async_trait;
+use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::traits::{DqCheck, SecretProvider};
 use dse_core::{Error, Result};
 use dse_dq::{
@@ -180,15 +181,15 @@ async fn setup_doris_db(pool: &Pool, db: &str) {
         "CREATE TABLE `{db}`.`raw_work_order` ( \
             `ORDER_ID` BIGINT NOT NULL, \
             `AMOUNT` DECIMAL(18, 2) NULL, \
-            `__serial_id` BIGINT NULL, \
-            `__seq` LARGEINT NOT NULL, \
-            `__is_deleted` TINYINT NOT NULL DEFAULT 0 \
+            `dse_sid` BIGINT NULL COMMENT 'dse:meta=serial_id', \
+            `dse_seq` LARGEINT NOT NULL COMMENT 'dse:meta=seq', \
+            `dse_deleted` TINYINT NOT NULL DEFAULT 0 COMMENT 'dse:meta=is_deleted' \
          ) UNIQUE KEY (`ORDER_ID`) \
          DISTRIBUTED BY HASH (`ORDER_ID`) BUCKETS 4 \
          PROPERTIES ( \
             \"replication_num\" = \"1\", \
             \"enable_unique_key_merge_on_write\" = \"true\", \
-            \"function_column.sequence_col\" = \"__seq\" \
+            \"function_column.sequence_col\" = \"dse_seq\" \
          )"
     ))
     .await
@@ -324,7 +325,7 @@ async fn seed_doris_matching(pool: &Pool, db: &str) {
         wo_vals.push(format!("({id}, {}.50, {id}, {id}, 0)", id * 10));
     }
     conn.query_drop(format!(
-        "INSERT INTO `{db}`.`raw_work_order` (`ORDER_ID`, `AMOUNT`, `__serial_id`, `__seq`, `__is_deleted`) VALUES {}",
+        "INSERT INTO `{db}`.`raw_work_order` (`ORDER_ID`, `AMOUNT`, `dse_sid`, `dse_seq`, `dse_deleted`) VALUES {}",
         wo_vals.join(", ")
     ))
     .await
@@ -369,7 +370,18 @@ fn lot_hist_spec(owner: &str, doris_db: &str, max_diff_keys: usize) -> TableDqSp
             float_scale: 6,
             source_timezone: "Asia/Taipei".to_string(),
         },
+        meta_columns: MetaColumnNames::defaults(),
     }
+}
+
+fn work_order_meta() -> MetaColumnNames {
+    MetaColumnNames::with_overrides([
+        (MetaColumn::SerialId, "dse_sid"),
+        (MetaColumn::Seq, "dse_seq"),
+        (MetaColumn::IsDeleted, "dse_deleted"),
+        (MetaColumn::Op, "dse_op"),
+    ])
+    .unwrap()
 }
 
 fn work_order_spec(owner: &str, doris_db: &str) -> TableDqSpec {
@@ -397,6 +409,7 @@ fn work_order_spec(owner: &str, doris_db: &str) -> TableDqSpec {
         cdc_bucket_size: 100,
         cdc_window: None,
         norm_opts: NormOptions::default(),
+        meta_columns: work_order_meta(),
     }
 }
 
@@ -725,5 +738,148 @@ async fn pg_dq_result_sink_roundtrip_when_pg_url_is_configured() {
         .execute(&admin)
         .await;
     admin.close().await;
+    run.unwrap();
+}
+
+#[tokio::test]
+async fn doris_dq_queries_succeed_with_non_default_meta_column_names() {
+    let required = std::env::var("DSE_IT_REQUIRED").as_deref() == Ok("1");
+    let host = std::env::var("DSE_DORIS_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let port: u16 = std::env::var("DSE_DORIS_MYSQL_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9030);
+    let user = std::env::var("DSE_DORIS_USER").unwrap_or_else(|_| "root".into());
+    let pass = std::env::var("DSE_DORIS_PASSWORD").unwrap_or_default();
+
+    let pool = Pool::new(doris_pool_opts(&host, port, &user, Some(pass)));
+    if pool.get_conn().await.is_err() {
+        if required {
+            panic!("Doris unreachable at {host}:{port} while DSE_IT_REQUIRED=1");
+        }
+        eprintln!("skipping doris non-default meta DQ test: Doris unreachable");
+        return;
+    }
+
+    let db = unique_doris_db();
+    let meta = MetaColumnNames::with_overrides([
+        (MetaColumn::SerialId, "custom_sid"),
+        (MetaColumn::Op, "custom_op"),
+        (MetaColumn::Seq, "custom_seq"),
+        (MetaColumn::IsDeleted, "custom_deleted"),
+        (MetaColumn::CdcCreatedAt, "custom_cdc_ts"),
+    ])
+    .unwrap();
+
+    let run = tokio::spawn({
+        let pool = pool.clone();
+        let db = db.clone();
+        let meta = meta.clone();
+        async move {
+            let mut conn = pool.get_conn().await.unwrap();
+            conn.query_drop(format!("CREATE DATABASE `{db}`"))
+                .await
+                .unwrap();
+            conn.query_drop("SET time_zone = '+00:00'").await.unwrap();
+            conn.query_drop(format!(
+                "CREATE TABLE `{db}`.`raw_custom` ( \
+                    `ID` BIGINT NOT NULL, \
+                    `VAL` VARCHAR(32) NULL, \
+                    `custom_sid` BIGINT NULL COMMENT 'dse:meta=serial_id', \
+                    `custom_seq` LARGEINT NOT NULL COMMENT 'dse:meta=seq', \
+                    `custom_deleted` TINYINT NOT NULL DEFAULT 0 COMMENT 'dse:meta=is_deleted' \
+                 ) UNIQUE KEY (`ID`) \
+                 DISTRIBUTED BY HASH (`ID`) BUCKETS 2 \
+                 PROPERTIES ( \
+                    \"replication_num\" = \"1\", \
+                    \"enable_unique_key_merge_on_write\" = \"true\", \
+                    \"function_column.sequence_col\" = \"custom_seq\" \
+                 )"
+            ))
+            .await
+            .unwrap();
+            conn.query_drop(format!(
+                "CREATE TABLE `{db}`.`log_custom` ( \
+                    `custom_sid` BIGINT NOT NULL COMMENT 'dse:meta=serial_id', \
+                    `custom_op` CHAR(1) NOT NULL COMMENT 'dse:meta=op', \
+                    `custom_cdc_ts` DATETIME(6) NOT NULL COMMENT 'dse:meta=cdc_created_at' \
+                 ) DUPLICATE KEY (`custom_sid`, `custom_op`) \
+                 DISTRIBUTED BY HASH (`custom_sid`) BUCKETS 2 \
+                 PROPERTIES (\"replication_num\" = \"1\")"
+            ))
+            .await
+            .unwrap();
+
+            conn.query_drop(format!(
+                "INSERT INTO `{db}`.`raw_custom` (`ID`, `VAL`, `custom_sid`, `custom_seq`, `custom_deleted`) VALUES \
+                 (1, 'alpha', 10, 10, 0), \
+                 (2, 'beta', 20, 20, 0), \
+                 (3, 'gone', 30, 30, 1)"
+            ))
+            .await
+            .unwrap();
+            conn.query_drop(format!(
+                "INSERT INTO `{db}`.`log_custom` (`custom_sid`, `custom_op`, `custom_cdc_ts`) VALUES \
+                 (10, 'I', '2026-12-18 01:00:00'), \
+                 (10, 'I', '2026-12-18 01:00:00'), \
+                 (20, 'U', '2026-12-18 01:01:00'), \
+                 (30, 'D', '2026-12-18 01:02:00')"
+            ))
+            .await
+            .unwrap();
+
+            let spec = TableDqSpec {
+                sync_table_id: Some(501),
+                table_name: "mfg__custom".into(),
+                oracle_owner: "MFGA".into(),
+                oracle_table: "CUSTOM".into(),
+                oracle_cdc_table: Some("CUSTOM_CDC".into()),
+                doris_raw_db: db.clone(),
+                doris_raw_table: "raw_custom".into(),
+                doris_log_db: Some(db.clone()),
+                doris_log_table: Some("log_custom".into()),
+                uk_columns: vec![DqColumn::new("ID", DqColumnType::Integer, false)],
+                value_columns: vec![DqColumn::new(
+                    "VAL",
+                    DqColumnType::String { fixed_char: false },
+                    true,
+                )],
+                segment_count: 2,
+                max_diff_keys: 50,
+                cdc_bucket_size: 100,
+                cdc_window: None,
+                norm_opts: NormOptions::default(),
+                meta_columns: meta,
+            };
+
+            let doris = DorisDqClient::new(pool.clone());
+            assert_eq!(doris.raw_count(&spec).await.unwrap(), 2);
+            assert_eq!(doris.raw_max_serial(&spec).await.unwrap(), Some(30));
+            assert_eq!(doris.log_max_serial(&spec).await.unwrap(), Some(30));
+
+            let plan = dse_dq::sqlgen::SegmentPlan::hash_buckets(2).unwrap();
+            let fps = doris.segment_fingerprints(&spec, &plan).await.unwrap();
+            let total_rows: u64 = fps.iter().map(|f| f.row_count).sum();
+            assert_eq!(total_rows, 2);
+
+            let mut fetched = 0usize;
+            for fp in &fps {
+                fetched += doris
+                    .fetch_segment_rows(&spec, &plan, fp.segment_id)
+                    .await
+                    .unwrap()
+                    .len();
+            }
+            assert_eq!(fetched, 2);
+
+            let buckets = doris.log_cdc_buckets(&spec, 1, 100).await.unwrap();
+            assert_eq!(buckets.len(), 3);
+            assert!(buckets.iter().all(|b| b.distinct_count == 1));
+        }
+    })
+    .await;
+
+    drop_doris_db(&pool, &db).await;
+    let _ = pool.disconnect().await;
     run.unwrap();
 }

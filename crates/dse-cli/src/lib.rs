@@ -10,13 +10,14 @@ pub mod yaml;
 
 use crate::cli::{
     ApprovalsAction, AuditAction, Cli, Command, ConfigAction, EXIT_BAD_INPUT, EXIT_OK, JobsAction,
-    ReplayAction, SchedulesAction, SourcesAction, TablesAction, TokensAction,
+    MetaAction, ReplayAction, SchedulesAction, SourcesAction, TablesAction, TokensAction,
 };
 use crate::client::{ApiClient, CliError, resolve_token};
 use crate::output::{summarize_json_diff, write_json, write_table};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 
@@ -188,6 +189,8 @@ struct AuditItem {
 struct ConfigBundle {
     #[serde(default)]
     config_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    meta_profile: Option<Value>,
     #[serde(default)]
     sources: Vec<Value>,
     #[serde(default)]
@@ -232,6 +235,125 @@ struct ApiTokenItem {
 struct CreatedApiTokenItem {
     token: ApiTokenItem,
     plaintext: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetaColumnEntry {
+    logical_key: String,
+    default_name: String,
+    physical_name: String,
+    is_overridden: bool,
+    layers: Vec<String>,
+    comment_tag: String,
+    renamable: bool,
+    #[serde(default)]
+    policy_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetaProfileResponse {
+    version: u64,
+    names: Value,
+    columns: Vec<MetaColumnEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetaTableResponse {
+    table: String,
+    version: u64,
+    source_columns: Vec<String>,
+    names: Value,
+    columns: Vec<MetaColumnEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetaRevisionItem {
+    table: String,
+    version: u64,
+    names: Value,
+    changed_by: String,
+    changed_at_ms: i64,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetaRenameChangeItem {
+    logical_key: String,
+    old_name: String,
+    new_name: String,
+    layers: Vec<String>,
+    comment_tag: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MetaRenamePreviewItem {
+    table: String,
+    from_version: u64,
+    to_version: u64,
+    reason: String,
+    changes: Vec<MetaRenameChangeItem>,
+    next_names: Value,
+}
+
+fn parse_key_value_overrides(raw: &[String]) -> Result<BTreeMap<String, String>, CliError> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(CliError::bad_input(format!(
+                "invalid --set value '{item}': expected KEY=PHYSICAL_NAME"
+            )));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(CliError::bad_input(format!(
+                "invalid --set value '{item}': empty logical key"
+            )));
+        }
+        map.insert(key.to_string(), v.trim().to_string());
+    }
+    Ok(map)
+}
+
+fn write_meta_columns_table(
+    out: &mut dyn Write,
+    columns: &[MetaColumnEntry],
+) -> std::io::Result<()> {
+    let rows: Vec<Vec<String>> = columns
+        .iter()
+        .map(|c| {
+            vec![
+                c.logical_key.clone(),
+                c.physical_name.clone(),
+                if c.is_overridden {
+                    "override"
+                } else {
+                    "default"
+                }
+                .into(),
+                c.layers.join(","),
+                c.comment_tag.clone(),
+                if c.renamable {
+                    "renamable"
+                } else {
+                    "creation-only"
+                }
+                .into(),
+            ]
+        })
+        .collect();
+    write_table(
+        out,
+        &[
+            "LOGICAL_KEY",
+            "PHYSICAL_NAME",
+            "STATUS",
+            "LAYERS",
+            "COMMENT_TAG",
+            "POLICY",
+        ],
+        &rows,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -862,6 +984,7 @@ async fn execute(
 
                 // Always compute dry-run diff first so the operator sees exact planned changes
                 let dry_payload = json!({
+                    "meta_profile": bundle.meta_profile,
                     "sources": bundle.sources,
                     "tables": bundle.tables,
                     "schedules": bundle.schedules,
@@ -890,6 +1013,7 @@ async fn execute(
                 }
 
                 let apply_payload = json!({
+                    "meta_profile": bundle.meta_profile,
                     "sources": bundle.sources,
                     "tables": bundle.tables,
                     "schedules": bundle.schedules,
@@ -979,6 +1103,171 @@ async fn execute(
                         revoked.id, revoked.name, revoked.status
                     )
                     .map_err(io_err)?;
+                }
+            }
+        },
+
+        Command::Meta { action } => match action {
+            MetaAction::Show { table } => match table {
+                None => {
+                    let resp: MetaProfileResponse = api.get_json("/api/v1/meta/profile").await?;
+                    if cli.json {
+                        write_json(out, &resp).map_err(io_err)?;
+                    } else {
+                        writeln!(out, "scope=global  version=v{}", resp.version).map_err(io_err)?;
+                        write_meta_columns_table(out, &resp.columns).map_err(io_err)?;
+                    }
+                }
+                Some(name) => {
+                    let seg = validate_path_segment("table name", &name)?;
+                    let resp: MetaTableResponse =
+                        api.get_json(&format!("/api/v1/meta/tables/{seg}")).await?;
+                    if cli.json {
+                        write_json(out, &resp).map_err(io_err)?;
+                    } else {
+                        writeln!(
+                            out,
+                            "table={}  meta_version=v{}  source_columns={}",
+                            resp.table,
+                            resp.version,
+                            if resp.source_columns.is_empty() {
+                                "-".to_string()
+                            } else {
+                                resp.source_columns.join(",")
+                            }
+                        )
+                        .map_err(io_err)?;
+                        write_meta_columns_table(out, &resp.columns).map_err(io_err)?;
+                    }
+                }
+            },
+            MetaAction::History { table } => {
+                let seg = validate_path_segment("table name", &table)?;
+                let revs: Vec<MetaRevisionItem> = api
+                    .get_json(&format!("/api/v1/meta/tables/{seg}/history"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &revs).map_err(io_err)?;
+                } else {
+                    let rows: Vec<Vec<String>> = revs
+                        .into_iter()
+                        .map(|r| {
+                            vec![
+                                format!("v{}", r.version),
+                                r.changed_by,
+                                r.changed_at_ms.to_string(),
+                                r.reason.unwrap_or_else(|| "-".into()),
+                                serde_json::to_string(&r.names).unwrap_or_else(|_| "{}".into()),
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "VERSION",
+                            "CHANGED_BY",
+                            "CHANGED_AT_MS",
+                            "REASON",
+                            "OVERRIDES",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            MetaAction::SetProfile { overrides, replace } => {
+                if overrides.is_empty() && !replace {
+                    return Err(CliError::bad_input(
+                        "provide at least one --set KEY=NAME or pass --replace to reset to defaults",
+                    ));
+                }
+                let parsed = parse_key_value_overrides(&overrides)?;
+                let payload = json!({
+                    "overrides": parsed,
+                    "replace": replace,
+                });
+                let resp: MetaProfileResponse =
+                    api.post_json("/api/v1/meta/profile", &payload).await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "updated global meta profile (version=v{})",
+                        resp.version
+                    )
+                    .map_err(io_err)?;
+                    write_meta_columns_table(out, &resp.columns).map_err(io_err)?;
+                }
+            }
+            MetaAction::Rename {
+                table,
+                overrides,
+                reason,
+                preview,
+            } => {
+                let seg = validate_path_segment("table name", &table)?;
+                let parsed = parse_key_value_overrides(&overrides)?;
+                let payload = json!({
+                    "overrides": parsed,
+                    "reason": reason,
+                });
+                if preview {
+                    let pv: MetaRenamePreviewItem = api
+                        .post_json(
+                            &format!("/api/v1/meta/tables/{seg}/rename/preview"),
+                            &payload,
+                        )
+                        .await?;
+                    if cli.json {
+                        write_json(out, &pv).map_err(io_err)?;
+                    } else {
+                        writeln!(
+                            out,
+                            "preview rename table={}  v{} -> v{}  reason={}",
+                            pv.table, pv.from_version, pv.to_version, pv.reason
+                        )
+                        .map_err(io_err)?;
+                        let rows: Vec<Vec<String>> = pv
+                            .changes
+                            .into_iter()
+                            .map(|c| {
+                                vec![
+                                    c.logical_key,
+                                    c.old_name,
+                                    c.new_name,
+                                    c.layers.join(","),
+                                    c.comment_tag,
+                                ]
+                            })
+                            .collect();
+                        write_table(
+                            out,
+                            &[
+                                "LOGICAL_KEY",
+                                "OLD_NAME",
+                                "NEW_NAME",
+                                "LAYERS",
+                                "COMMENT_TAG",
+                            ],
+                            &rows,
+                        )
+                        .map_err(io_err)?;
+                    }
+                } else {
+                    let req: ApprovalItem = api
+                        .post_json(&format!("/api/v1/meta/tables/{seg}/rename"), &payload)
+                        .await?;
+                    if cli.json {
+                        write_json(out, &req).map_err(io_err)?;
+                    } else {
+                        writeln!(
+                            out,
+                            "submitted approval #{} ({} on {}, status={})",
+                            req.id, req.action, req.target_table, req.status
+                        )
+                        .map_err(io_err)?;
+                    }
                 }
             }
         },
@@ -1109,6 +1398,25 @@ mod tests {
             c6.command,
             Command::Tokens {
                 action: TokensAction::Revoke { id: 7 }
+            }
+        ));
+
+        let c7 = Cli::try_parse_from([
+            "dse",
+            "meta",
+            "rename",
+            "lot_hist",
+            "--set",
+            "op=dse_op",
+            "--reason",
+            "naming std",
+            "--preview",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c7.command,
+            Command::Meta {
+                action: MetaAction::Rename { preview: true, .. }
             }
         ));
     }

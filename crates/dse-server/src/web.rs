@@ -8,6 +8,10 @@ use crate::auth::{
     SessionManager, UserService, constant_time_eq, get_cookie, random_hex,
 };
 use crate::i18n::{Lang, Strings};
+use crate::meta::{
+    MetaRevisionStore, build_column_views, format_overrides_lines, parse_overrides_text,
+    validate_table_rename,
+};
 use crate::metrics::{Metrics, RuntimeMetricsSnapshot, TableMetricRow};
 use crate::models::{
     CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig,
@@ -23,6 +27,7 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
+use dse_core::meta_columns::MetaColumnNamesRevision;
 use dse_core::traits::{
     LeaderElection, LeaseInfo, LeaseStore, RuntimeInspector, StateStore, WorkItemInfo, WorkQueue,
     WorkerRecord, WorkerRegistry,
@@ -55,6 +60,7 @@ pub struct AppState {
     pub work_queue: Arc<dyn WorkQueue>,
     pub worker_registry: Arc<dyn WorkerRegistry>,
     pub inspector: Arc<dyn RuntimeInspector>,
+    pub meta_revisions: Arc<dyn MetaRevisionStore>,
     pub users: UserService,
     pub approvals: ApprovalService,
     pub audit: Arc<dyn AuditStore>,
@@ -127,6 +133,7 @@ impl AppState {
             work_queue: bundle.work_queue,
             worker_registry: bundle.worker_registry,
             inspector: bundle.inspector,
+            meta_revisions: bundle.meta_revision_store,
             users,
             approvals,
             audit: bundle.audit_store,
@@ -161,6 +168,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tables/{name}/edit", post(tables_edit))
         .route("/tables/{name}/pause", post(tables_pause))
         .route("/tables/{name}/resume", post(tables_resume))
+        .route("/tables/{name}/meta", get(table_meta_page))
+        .route("/tables/{name}/meta/preview", post(table_meta_preview))
+        .route("/tables/{name}/meta/rename", post(table_meta_rename_submit))
+        .route("/meta", get(meta_profile_page))
+        .route("/meta/profile", post(meta_profile_update))
         .route("/sources", get(sources_page).post(sources_create))
         .route("/sources/{name}/edit", post(sources_edit))
         .route("/schedules", get(schedules_page).post(schedules_create))
@@ -918,6 +930,10 @@ struct TableCreateForm {
     group_commit: String,
     #[serde(default)]
     two_phase_commit: Option<String>,
+    #[serde(default)]
+    source_columns: Option<String>,
+    #[serde(default)]
+    meta_overrides: Option<String>,
 }
 
 fn default_off() -> String {
@@ -948,6 +964,49 @@ async fn tables_create(
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
         return resp;
     }
+    let global_profile = match state.config_repo.get_global_meta_profile().await {
+        Ok(v) => v.item,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let per_table_overrides =
+        match parse_overrides_text(form.meta_overrides.as_deref().unwrap_or(""), None) {
+            Ok(v) => v,
+            Err(e) => {
+                return render_tables_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(e.to_string()),
+                    None,
+                )
+                .await;
+            }
+        };
+    let effective_meta = match global_profile.overlay(&per_table_overrides) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
     let cfg = SyncTableConfig {
         name: form.name.trim().to_string(),
         source: form.source.trim().to_string(),
@@ -959,9 +1018,21 @@ async fn tables_create(
         group_commit: form.group_commit.trim().to_string(),
         two_phase_commit: parse_checkbox(&form.two_phase_commit),
         paused: false,
+        source_columns: parse_uk_cols(form.source_columns.as_deref().unwrap_or("")),
+        meta_columns: effective_meta,
+        meta_columns_version: 1,
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
+            let rev = MetaColumnNamesRevision {
+                table: saved.item.name.clone(),
+                version: saved.item.meta_columns_version,
+                names: saved.item.meta_columns.clone(),
+                changed_by: auth.session.username.clone(),
+                changed_at_ms: Utc::now().timestamp_millis(),
+                reason: Some("initial table binding".to_string()),
+            };
+            let _ = state.meta_revisions.append(&rev).await;
             record_audit(
                 &state,
                 AuditParams {
@@ -1053,6 +1124,9 @@ async fn tables_edit(
         group_commit: form.group_commit.trim().to_string(),
         two_phase_commit: parse_checkbox(&form.two_phase_commit),
         paused: existing.item.paused,
+        source_columns: existing.item.source_columns,
+        meta_columns: existing.item.meta_columns,
+        meta_columns_version: existing.item.meta_columns_version,
     };
     match state
         .config_repo
@@ -3216,6 +3290,500 @@ async fn tokens_revoke(
                 StatusCode::BAD_REQUEST,
                 Some(e.to_string()),
                 None,
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Metadata Column Naming (中繼資料欄位命名)
+// ---------------------------------------------------------------------------
+
+struct MetaColumnRowView {
+    logical_key: String,
+    physical_name: String,
+    is_overridden: bool,
+    layers: String,
+    comment_tag: String,
+    renamable: bool,
+}
+
+struct MetaProfileTableRow {
+    name: String,
+    meta_version: u64,
+    override_count: usize,
+}
+
+#[derive(Template)]
+#[template(path = "meta_profile.html")]
+struct MetaProfileTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    can_operate: bool,
+    csrf: String,
+    profile_version: u64,
+    overrides_text: String,
+    columns: Vec<MetaColumnRowView>,
+    tables: Vec<MetaProfileTableRow>,
+}
+
+fn to_meta_column_rows(names: &dse_core::meta_columns::MetaColumnNames) -> Vec<MetaColumnRowView> {
+    build_column_views(names)
+        .into_iter()
+        .map(|v| MetaColumnRowView {
+            logical_key: v.logical_key,
+            physical_name: v.physical_name,
+            is_overridden: v.is_overridden,
+            layers: v.layers.join(", "),
+            comment_tag: v.comment_tag,
+            renamable: v.renamable,
+        })
+        .collect()
+}
+
+async fn render_meta_profile_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
+    let profile = state
+        .config_repo
+        .get_global_meta_profile()
+        .await
+        .unwrap_or_else(|_| crate::models::Versioned {
+            version: 0,
+            item: dse_core::meta_columns::MetaColumnNames::defaults(),
+        });
+    let tables = state
+        .config_repo
+        .list_tables()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| MetaProfileTableRow {
+            name: v.item.name,
+            meta_version: v.item.meta_columns_version.max(1),
+            override_count: v.item.meta_columns.overrides().len(),
+        })
+        .collect();
+    let tmpl = MetaProfileTemplate {
+        t,
+        nav: Some(nav),
+        active: "meta",
+        flash_error,
+        flash_ok,
+        can_operate: auth.role.can_operate(),
+        csrf: auth.session.csrf_token.clone(),
+        profile_version: profile.version,
+        overrides_text: format_overrides_lines(&profile.item),
+        columns: to_meta_column_rows(&profile.item),
+        tables,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn meta_profile_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    render_meta_profile_page(&state, &auth, t, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct MetaProfileForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    expected_version: u64,
+    #[serde(default)]
+    overrides: String,
+}
+
+async fn meta_profile_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<MetaProfileForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let next = match parse_overrides_text(&form.overrides, None) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_meta_profile_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let before = state
+        .config_repo
+        .get_global_meta_profile()
+        .await
+        .ok()
+        .map(|v| serde_json::to_value(&v.item).unwrap_or(Value::Null));
+    let expected = if form.expected_version == 0 {
+        None
+    } else {
+        Some(form.expected_version)
+    };
+    match state
+        .config_repo
+        .put_global_meta_profile(next, expected)
+        .await
+    {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "meta.profile.update",
+                    target: "global",
+                    before,
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/meta").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_meta_profile_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_meta_profile_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+struct MetaRenameChangeView {
+    logical_key: String,
+    old_name: String,
+    new_name: String,
+    layers: String,
+    comment_tag: String,
+}
+
+struct MetaRenamePreviewView {
+    from_version: u64,
+    to_version: u64,
+    reason: String,
+    overrides_text: String,
+    changes: Vec<MetaRenameChangeView>,
+}
+
+struct MetaRevisionRowView {
+    version: u64,
+    changed_by: String,
+    changed_at: String,
+    reason: String,
+    overrides_json: String,
+}
+
+#[derive(Template)]
+#[template(path = "table_meta.html")]
+struct TableMetaTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    can_operate: bool,
+    csrf: String,
+    table_name: String,
+    bound_source: String,
+    sync_mode: String,
+    meta_version: u64,
+    source_cols_display: String,
+    overrides_text: String,
+    columns: Vec<MetaColumnRowView>,
+    revisions: Vec<MetaRevisionRowView>,
+    preview: Option<MetaRenamePreviewView>,
+}
+
+async fn render_table_meta_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    table: &SyncTableConfig,
+    status: StatusCode,
+    flash_error: Option<String>,
+    preview: Option<MetaRenamePreviewView>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
+    let raw_revs = state
+        .meta_revisions
+        .list(&table.name)
+        .await
+        .unwrap_or_default();
+    let revisions = raw_revs
+        .into_iter()
+        .map(|r| {
+            let ts = DateTime::from_timestamp_millis(r.changed_at_ms)
+                .map(fmt_utc)
+                .unwrap_or_else(|| r.changed_at_ms.to_string());
+            let overrides_json =
+                serde_json::to_string(&r.names).unwrap_or_else(|_| "{}".to_string());
+            MetaRevisionRowView {
+                version: r.version,
+                changed_by: r.changed_by,
+                changed_at: ts,
+                reason: r.reason.unwrap_or_else(|| "-".to_string()),
+                overrides_json,
+            }
+        })
+        .collect();
+    let src_cols = table.all_source_columns();
+    let source_cols_display = if src_cols.is_empty() {
+        "-".to_string()
+    } else {
+        src_cols.join(", ")
+    };
+    let tmpl = TableMetaTemplate {
+        t,
+        nav: Some(nav),
+        active: "tables",
+        flash_error,
+        flash_ok: None,
+        can_operate: auth.role.can_operate(),
+        csrf: auth.session.csrf_token.clone(),
+        table_name: table.name.clone(),
+        bound_source: table.source.clone(),
+        sync_mode: table.mode.clone(),
+        meta_version: table.meta_columns_version.max(1),
+        source_cols_display,
+        overrides_text: format_overrides_lines(&table.meta_columns),
+        columns: to_meta_column_rows(&table.meta_columns),
+        revisions,
+        preview,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn table_meta_page(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let Some(table) = state.config_repo.get_table(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "table not found").into_response();
+    };
+    render_table_meta_page(&state, &auth, t, &table.item, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct TableMetaRenameForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    overrides: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn table_meta_preview(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<TableMetaRenameForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(table) = state.config_repo.get_table(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "table not found").into_response();
+    };
+    let next = match parse_overrides_text(&form.overrides, Some(&table.item.meta_columns)) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_table_meta_page(
+                &state,
+                &auth,
+                t,
+                &table.item,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    match validate_table_rename(&table.item, &next, &form.reason) {
+        Ok(pv) => {
+            let view = MetaRenamePreviewView {
+                from_version: pv.from_version,
+                to_version: pv.to_version,
+                reason: pv.reason,
+                overrides_text: form.overrides,
+                changes: pv
+                    .changes
+                    .into_iter()
+                    .map(|c| MetaRenameChangeView {
+                        logical_key: c.logical_key,
+                        old_name: c.old_name,
+                        new_name: c.new_name,
+                        layers: c.layers.join(", "),
+                        comment_tag: c.comment_tag,
+                    })
+                    .collect(),
+            };
+            render_table_meta_page(
+                &state,
+                &auth,
+                t,
+                &table.item,
+                StatusCode::OK,
+                None,
+                Some(view),
+            )
+            .await
+        }
+        Err(e) => {
+            render_table_meta_page(
+                &state,
+                &auth,
+                t,
+                &table.item,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn table_meta_rename_submit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<TableMetaRenameForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(table) = state.config_repo.get_table(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "table not found").into_response();
+    };
+    let next = match parse_overrides_text(&form.overrides, Some(&table.item.meta_columns)) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_table_meta_page(
+                &state,
+                &auth,
+                t,
+                &table.item,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let pv = match validate_table_rename(&table.item, &next, &form.reason) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_table_meta_page(
+                &state,
+                &auth,
+                t,
+                &table.item,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let params = json!({
+        "from_version": pv.from_version,
+        "to_version": pv.to_version,
+        "changes": pv.changes,
+        "next_names": pv.next_names,
+    });
+    match state
+        .approvals
+        .request(
+            &auth.session.username,
+            auth.role,
+            DangerousAction::RenameMetaColumns,
+            &table.item.name,
+            params,
+            &pv.reason,
+        )
+        .await
+    {
+        Ok(_) => Redirect::to("/approvals").into_response(),
+        Err(e) => {
+            render_table_meta_page(
+                &state,
+                &auth,
+                t,
+                &table.item,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
                 None,
             )
             .await

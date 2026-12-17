@@ -14,6 +14,7 @@ use crate::approval::{
 };
 use crate::audit::{AuditEntry, AuditStore, InMemoryAuditStore};
 use crate::auth::{InMemorySessionStore, Role, SessionRecord, SessionStore};
+use crate::meta::{LocalMetaRevisionStore, MetaRevisionStore, PgMetaRevisionStore};
 use crate::tokens::{ApiTokenRecord, ApiTokenStore, InMemoryApiTokenStore};
 use async_trait::async_trait;
 use dse_coord_local::Local;
@@ -596,6 +597,7 @@ pub struct StoreBundle {
     pub approval_store: Arc<dyn ApprovalStore>,
     pub session_store: Arc<dyn SessionStore>,
     pub api_token_store: Arc<dyn ApiTokenStore>,
+    pub meta_revision_store: Arc<dyn MetaRevisionStore>,
 }
 
 impl StoreBundle {
@@ -606,6 +608,7 @@ impl StoreBundle {
 
     /// Build a `local` bundle sharing an existing [`dse_coord_local::Local`] instance.
     pub fn from_local(local: Arc<Local>) -> Self {
+        let meta_revs = Arc::new(LocalMetaRevisionStore(Arc::clone(&local)));
         Self {
             mode: StoreMode::Local,
             config_store: Arc::clone(&local) as Arc<dyn ConfigStore>,
@@ -619,6 +622,7 @@ impl StoreBundle {
             approval_store: Arc::new(InMemoryApprovalStore::new()),
             session_store: Arc::new(InMemorySessionStore::new()),
             api_token_store: Arc::new(InMemoryApiTokenStore::new()),
+            meta_revision_store: meta_revs as Arc<dyn MetaRevisionStore>,
         }
     }
 
@@ -633,6 +637,7 @@ impl StoreBundle {
         let approval = Arc::new(PgApprovalStore::from_pool(pool.clone()));
         let session = Arc::new(PgSessionStore::from_pool(pool.clone()));
         let api_token = Arc::new(PgApiTokenStore::from_pool(pool));
+        let meta_revs = Arc::new(PgMetaRevisionStore((*coord).clone()));
         Ok(Self {
             mode: StoreMode::Pg,
             config_store: Arc::clone(&coord) as Arc<dyn ConfigStore>,
@@ -646,6 +651,7 @@ impl StoreBundle {
             approval_store: approval as Arc<dyn ApprovalStore>,
             session_store: session as Arc<dyn SessionStore>,
             api_token_store: api_token as Arc<dyn ApiTokenStore>,
+            meta_revision_store: meta_revs as Arc<dyn MetaRevisionStore>,
         })
     }
 

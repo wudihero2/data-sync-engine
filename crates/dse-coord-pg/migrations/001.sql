@@ -17,3 +17,21 @@ CREATE TABLE IF NOT EXISTS dse_worker(
     expires_at timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS dse_worker_expires ON dse_worker(expires_at);
+CREATE TABLE IF NOT EXISTS dse_meta_column_revision(
+    table_name text NOT NULL,
+    version bigint NOT NULL,
+    names jsonb NOT NULL,
+    changed_by text NOT NULL,
+    changed_at_ms bigint NOT NULL,
+    reason text,
+    PRIMARY KEY(table_name, version)
+);
+CREATE OR REPLACE FUNCTION dse_meta_rev_forbid_mutation() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'dse_meta_column_revision is append-only; % is not permitted', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS dse_meta_rev_append_only ON dse_meta_column_revision;
+CREATE TRIGGER dse_meta_rev_append_only
+    BEFORE UPDATE OR DELETE ON dse_meta_column_revision
+    FOR EACH ROW EXECUTE FUNCTION dse_meta_rev_forbid_mutation();

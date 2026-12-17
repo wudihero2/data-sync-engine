@@ -3,6 +3,7 @@
 
 use crate::normalize::{DqColumn, NormOptions};
 use chrono::{DateTime, Utc};
+use dse_core::meta_columns::MetaColumnNames;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -219,6 +220,8 @@ pub struct TableDqSpec {
     /// Optional explicit `[from_serial, to_serial]` window for `cdc_vs_log`.
     pub cdc_window: Option<(i64, i64)>,
     pub norm_opts: NormOptions,
+    /// Effective Doris metadata column physical names (never hard-coded in SQL).
+    pub meta_columns: MetaColumnNames,
 }
 
 impl TableDqSpec {

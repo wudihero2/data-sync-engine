@@ -8,6 +8,10 @@
 use crate::approval::{ApprovalPreview, ApprovalRequest, ApprovalService, DangerousAction};
 use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::Role;
+use crate::meta::{
+    MetaColumnEntryView, MetaRenamePreview, apply_override_pairs, build_column_views,
+    validate_table_rename,
+};
 use crate::models::{
     CheckpointSummary, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig, SyncTableConfig,
 };
@@ -20,11 +24,12 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
+use dse_core::meta_columns::{MetaColumnNames, MetaColumnNamesRevision};
 use dse_core::traits::{LeaseInfo, WorkItemInfo, WorkerRecord};
 use dse_core::{Error, Split, SplitPayload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Build the `/api/v1/*` sub-router mounted by [`crate::web::build_router`].
 pub fn api_router() -> Router<AppState> {
@@ -61,6 +66,23 @@ pub fn api_router() -> Router<AppState> {
             get(api_tokens_list).post(api_tokens_create),
         )
         .route("/api/v1/tokens/{id}/revoke", post(api_tokens_revoke))
+        .route(
+            "/api/v1/meta/profile",
+            get(api_meta_profile_show).post(api_meta_profile_update),
+        )
+        .route("/api/v1/meta/tables/{name}", get(api_meta_table_show))
+        .route(
+            "/api/v1/meta/tables/{name}/history",
+            get(api_meta_table_history),
+        )
+        .route(
+            "/api/v1/meta/tables/{name}/rename/preview",
+            post(api_meta_table_rename_preview),
+        )
+        .route(
+            "/api/v1/meta/tables/{name}/rename",
+            post(api_meta_table_rename_submit),
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -401,6 +423,8 @@ pub struct ApiConfigBundle {
     #[serde(default)]
     pub config_version: u64,
     #[serde(default)]
+    pub meta_profile: MetaColumnNames,
+    #[serde(default)]
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub tables: Vec<SyncTableConfig>,
@@ -410,6 +434,8 @@ pub struct ApiConfigBundle {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiConfigImportRequest {
+    #[serde(default)]
+    pub meta_profile: Option<MetaColumnNames>,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
@@ -447,6 +473,39 @@ pub struct ApiCreateTokenRequest {
     pub owner_user: Option<String>,
     #[serde(default)]
     pub expires_in_days: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiMetaProfileResponse {
+    pub version: u64,
+    pub names: MetaColumnNames,
+    pub columns: Vec<MetaColumnEntryView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiMetaUpdateProfileRequest {
+    #[serde(default)]
+    pub overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiMetaTableResponse {
+    pub table: String,
+    pub version: u64,
+    pub source_columns: Vec<String>,
+    pub names: MetaColumnNames,
+    pub columns: Vec<MetaColumnEntryView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiMetaRenameRequest {
+    #[serde(default)]
+    pub overrides: BTreeMap<String, String>,
+    pub reason: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +1016,10 @@ async fn api_config_export(State(state): State<AppState>, headers: HeaderMap) ->
         Ok(v) => v,
         Err(e) => return map_core_error(e),
     };
+    let meta_profile = match state.config_repo.get_global_meta_profile().await {
+        Ok(v) => v.item,
+        Err(e) => return map_core_error(e),
+    };
     let sources = match state.config_repo.list_sources().await {
         Ok(v) => v.into_iter().map(|e| e.item).collect(),
         Err(e) => return map_core_error(e),
@@ -973,6 +1036,7 @@ async fn api_config_export(State(state): State<AppState>, headers: HeaderMap) ->
         StatusCode::OK,
         Json(ApiConfigBundle {
             config_version,
+            meta_profile,
             sources,
             tables,
             schedules,
@@ -994,8 +1058,23 @@ async fn api_config_import(
         return resp;
     }
 
-    // Validate EVERY entry up front (including duplicate names within the import payload)
-    // before writing anything to ConfigStore.
+    // Validate EVERY entry up front (including duplicate names within the import payload,
+    // global meta_profile, and immutability of existing table meta_columns) before writing
+    // anything to ConfigStore.
+    if let Some(ref mp) = body.meta_profile
+        && let Err(e) = mp.validate(&[])
+    {
+        return map_core_error(e);
+    }
+    let current_global_profile = match state.config_repo.get_global_meta_profile().await {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    let effective_global_profile = body
+        .meta_profile
+        .clone()
+        .unwrap_or_else(|| current_global_profile.item.clone());
+
     let mut seen_src = BTreeSet::new();
     for s in &body.sources {
         if !seen_src.insert(&s.name) {
@@ -1010,17 +1089,43 @@ async fn api_config_import(
         }
     }
     let mut seen_tbl = BTreeSet::new();
-    for t in &body.tables {
-        if !seen_tbl.insert(&t.name) {
+    let mut prepared_tables = Vec::with_capacity(body.tables.len());
+    for mut t in body.tables {
+        if !seen_tbl.insert(t.name.clone()) {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "duplicate_name",
                 format!("duplicate table '{}' in import payload", t.name),
             );
         }
+        let existing = match state.config_repo.get_table(&t.name).await {
+            Ok(v) => v,
+            Err(e) => return map_core_error(e),
+        };
+        if let Some(ref ex) = existing {
+            if ex.item.meta_columns != t.meta_columns {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "meta_rename_requires_approval",
+                    format!(
+                        "cannot change metadata column names of existing table '{}' via config import; use 'dse meta rename' approval workflow",
+                        t.name
+                    ),
+                );
+            }
+            t.meta_columns_version = ex.item.meta_columns_version.max(1);
+        } else {
+            // New table inherits global meta_profile overlaid with its own overrides and freezes them.
+            t.meta_columns = match effective_global_profile.overlay(&t.meta_columns) {
+                Ok(m) => m,
+                Err(e) => return map_core_error(e),
+            };
+            t.meta_columns_version = t.meta_columns_version.max(1);
+        }
         if let Err(e) = t.validate() {
             return map_core_error(e);
         }
+        prepared_tables.push((t, existing));
     }
     let mut seen_sch = BTreeSet::new();
     for sc in &body.schedules {
@@ -1038,6 +1143,54 @@ async fn api_config_import(
 
     let mut changes = Vec::new();
     let mut applied_count = 0usize;
+
+    // 0. Global metadata naming profile (if included in import payload)
+    if let Some(mp) = body.meta_profile {
+        let after_val = serde_json::to_value(&mp).unwrap_or(Value::Null);
+        let before_val =
+            Some(serde_json::to_value(&current_global_profile.item).unwrap_or(Value::Null));
+        let action = if current_global_profile.item == mp {
+            "unchanged"
+        } else if current_global_profile.version == 0 {
+            "create"
+        } else {
+            "update"
+        };
+        let expected = if current_global_profile.version == 0 {
+            None
+        } else {
+            Some(current_global_profile.version)
+        };
+        if !body.dry_run && action != "unchanged" {
+            match state
+                .config_repo
+                .put_global_meta_profile(mp.clone(), expected)
+                .await
+            {
+                Ok(_) => {
+                    applied_count += 1;
+                    write_audit(
+                        state.audit.as_ref(),
+                        &auth,
+                        &format!("config.import.meta_profile.{action}"),
+                        "global",
+                        before_val.clone(),
+                        Some(after_val.clone()),
+                        "ok",
+                    )
+                    .await;
+                }
+                Err(e) => return map_core_error(e),
+            }
+        }
+        changes.push(ApiConfigDiffItem {
+            kind: "meta_profile".into(),
+            name: "global".into(),
+            action: action.into(),
+            before: before_val,
+            after: after_val,
+        });
+    }
 
     // 1. Sources
     for src in body.sources {
@@ -1087,11 +1240,7 @@ async fn api_config_import(
     }
 
     // 2. Sync tables
-    for tbl in body.tables {
-        let existing = match state.config_repo.get_table(&tbl.name).await {
-            Ok(v) => v,
-            Err(e) => return map_core_error(e),
-        };
+    for (tbl, existing) in prepared_tables {
         let after_val = serde_json::to_value(&tbl).unwrap_or(Value::Null);
         let (action, before_val, expected) = match existing {
             None => ("create", None, None),
@@ -1108,8 +1257,19 @@ async fn api_config_import(
         };
         if !body.dry_run && action != "unchanged" {
             match state.config_repo.put_table(tbl.clone(), expected).await {
-                Ok(_) => {
+                Ok(saved) => {
                     applied_count += 1;
+                    if action == "create" {
+                        let rev = MetaColumnNamesRevision {
+                            table: saved.item.name.clone(),
+                            version: saved.item.meta_columns_version,
+                            names: saved.item.meta_columns.clone(),
+                            changed_by: auth.username.clone(),
+                            changed_at_ms: Utc::now().timestamp_millis(),
+                            reason: Some("initial table binding (config import)".to_string()),
+                        };
+                        let _ = state.meta_revisions.append(&rev).await;
+                    }
                     write_audit(
                         state.audit.as_ref(),
                         &auth,
@@ -1276,6 +1436,268 @@ async fn api_tokens_revoke(
     }
     match state.tokens.revoke(&auth.username, auth.role, id).await {
         Ok(view) => (StatusCode::OK, Json::<ApiTokenView>(view)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Metadata column naming endpoints (`/api/v1/meta/*`)
+// ---------------------------------------------------------------------------
+
+async fn api_meta_profile_show(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/meta/profile").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.get_global_meta_profile().await {
+        Ok(v) => {
+            let columns = build_column_views(&v.item);
+            (
+                StatusCode::OK,
+                Json(ApiMetaProfileResponse {
+                    version: v.version,
+                    names: v.item,
+                    columns,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_meta_profile_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiMetaUpdateProfileRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/meta/profile").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let current = match state.config_repo.get_global_meta_profile().await {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    let pairs: Vec<(String, String)> = body.overrides.into_iter().collect();
+    let base = if body.replace {
+        None
+    } else {
+        Some(&current.item)
+    };
+    let next = match apply_override_pairs(&pairs, base) {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    let expected = body.expected_version.or(if current.version == 0 {
+        None
+    } else {
+        Some(current.version)
+    });
+    let before = serde_json::to_value(&current.item).unwrap_or(Value::Null);
+    match state
+        .config_repo
+        .put_global_meta_profile(next, expected)
+        .await
+    {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "meta.profile.update",
+                "global",
+                Some(before),
+                Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                "ok",
+            )
+            .await;
+            let columns = build_column_views(&saved.item);
+            (
+                StatusCode::OK,
+                Json(ApiMetaProfileResponse {
+                    version: saved.version,
+                    names: saved.item,
+                    columns,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_meta_table_show(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/meta/tables/{name}").await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => {
+            let columns = build_column_views(&v.item.meta_columns);
+            let source_columns = v.item.all_source_columns();
+            (
+                StatusCode::OK,
+                Json(ApiMetaTableResponse {
+                    table: v.item.name,
+                    version: v.item.meta_columns_version.max(1),
+                    source_columns,
+                    names: v.item.meta_columns,
+                    columns,
+                }),
+            )
+                .into_response()
+        }
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("table '{name}' not found"),
+        ),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_meta_table_history(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _auth = match require_api_auth(
+        &state,
+        &headers,
+        "GET",
+        "/api/v1/meta/tables/{name}/history",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.get_table(&name).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    }
+    match state.meta_revisions.list(&name).await {
+        Ok(revs) => (StatusCode::OK, Json::<Vec<MetaColumnNamesRevision>>(revs)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_meta_table_rename_preview(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ApiMetaRenameRequest>,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/meta/tables/{name}/rename/preview",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let table = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v.item,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let pairs: Vec<(String, String)> = body.overrides.into_iter().collect();
+    let next = match apply_override_pairs(&pairs, Some(&table.meta_columns)) {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    match validate_table_rename(&table, &next, &body.reason) {
+        Ok(pv) => (StatusCode::OK, Json::<MetaRenamePreview>(pv)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_meta_table_rename_submit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ApiMetaRenameRequest>,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/meta/tables/{name}/rename",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let table = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v.item,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let pairs: Vec<(String, String)> = body.overrides.into_iter().collect();
+    let next = match apply_override_pairs(&pairs, Some(&table.meta_columns)) {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    let pv = match validate_table_rename(&table, &next, &body.reason) {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    let params = json!({
+        "from_version": pv.from_version,
+        "to_version": pv.to_version,
+        "changes": pv.changes,
+        "next_names": pv.next_names,
+    });
+    match state
+        .approvals
+        .request(
+            &auth.username,
+            auth.role,
+            DangerousAction::RenameMetaColumns,
+            &table.name,
+            params,
+            &pv.reason,
+        )
+        .await
+    {
+        Ok(req) => (StatusCode::CREATED, Json::<ApprovalRequest>(req)).into_response(),
         Err(e) => map_core_error(e),
     }
 }

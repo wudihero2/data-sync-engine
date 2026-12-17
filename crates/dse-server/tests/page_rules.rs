@@ -15,6 +15,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{TestEnv, body_text, form_encode};
+use dse_core::meta_columns::{MetaColumn, MetaColumnNames, MetaColumnNamesRevision};
 use dse_core::traits::{Checkpoint, WorkerInfo};
 use dse_core::{Split, SplitPayload};
 use dse_server::{DangerousAction, Role, ScheduleConfig, SourceConfig, SyncTableConfig};
@@ -163,9 +164,25 @@ async fn seed_all_pages(env: &TestEnv) {
                 group_commit: "off".into(),
                 two_phase_commit: false,
                 paused: false,
+                source_columns: vec!["QTY".into(), "STATUS".into()],
+                meta_columns: MetaColumnNames::with_overrides([(MetaColumn::Seq, "dse_seq")])
+                    .unwrap(),
+                meta_columns_version: 1,
             },
             None,
         )
+        .await
+        .unwrap();
+    env.state
+        .meta_revisions
+        .append(&MetaColumnNamesRevision {
+            table: "lot_hist".into(),
+            version: 1,
+            names: MetaColumnNames::with_overrides([(MetaColumn::Seq, "dse_seq")]).unwrap(),
+            changed_by: "admin1".into(),
+            changed_at_ms: 1_700_000_000_000,
+            reason: Some("initial table binding".into()),
+        })
         .await
         .unwrap();
     env.state
@@ -378,6 +395,8 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
     let console_routes = [
         "/",
         "/tables",
+        "/tables/lot_hist/meta",
+        "/meta",
         "/sources",
         "/schedules",
         "/jobs",

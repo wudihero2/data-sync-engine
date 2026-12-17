@@ -975,3 +975,117 @@ async fn pg_api_token_store_hashes_tracks_last_used_audits_different_role_revoke
         assert!(!audit_dump.contains(&oper_tok.plaintext));
     });
 }
+
+#[tokio::test]
+async fn pg_meta_column_profile_binding_history_and_rename_approval_persisted() {
+    with_pg_schema!(pool, {
+        let bundle = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        let env = TestEnv::from_bundle(
+            bundle,
+            LoginRateLimiter::new(5, Duration::from_secs(600), Duration::from_secs(600)),
+        )
+        .await;
+
+        let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+        let (appr_c, appr_csrf) = env.login_as("appr1", "Pass1234!").await;
+
+        // 1. Set global profile in PG ConfigStore
+        assert_eq!(
+            env.post_form(
+                "/meta/profile",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("expected_version", "0"),
+                    ("overrides", "seq=dse_seq\nop=dse_op"),
+                ]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+
+        // 2. Create table -> freezes effective names + appends v1 revision in dse_meta_column_revision
+        assert_eq!(
+            env.post_form(
+                "/tables",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("name", "lot_hist"),
+                    ("source", "ora_mfga"),
+                    ("mode", "cdc"),
+                    ("src_table", "MFGA.LOT_HIST"),
+                    ("cdc_table", "MFGA.LOT_HIST_CDC"),
+                    ("uk_cols", "LOT_ID,SEQ_NO"),
+                    ("source_columns", "QTY"),
+                    ("meta_overrides", "is_deleted=dse_del"),
+                    ("group_commit", "off"),
+                ]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+
+        // 3. Submit RenameMetaColumns approval and approve with a second user
+        assert_eq!(
+            env.post_form(
+                "/tables/lot_hist/meta/rename",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("overrides", "serial_id=dse_sid"),
+                    ("reason", "pg rename approval"),
+                ]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        let req = &env.state.approvals.list().await.unwrap()[0];
+        assert_eq!(req.action, DangerousAction::RenameMetaColumns);
+        assert_eq!(
+            env.post_form(
+                &format!("/approvals/{}/approve", req.id),
+                &form_encode(&[("_csrf", &appr_csrf), ("note", "pg approved")]),
+                Some(&appr_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+
+        // 4. Reload a brand new StoreBundle from the same PG schema and verify persistence
+        let reloaded = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        let reloaded_state =
+            AppState::from_bundle(reloaded, b"reload-key-32-bytes-00000000000!".to_vec());
+        let tbl = reloaded_state
+            .config_repo
+            .get_table("lot_hist")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tbl.item.meta_columns_version, 1);
+        assert_eq!(
+            tbl.item
+                .meta_columns
+                .name(dse_core::meta_columns::MetaColumn::Seq),
+            "dse_seq"
+        );
+        assert_eq!(
+            tbl.item
+                .meta_columns
+                .name(dse_core::meta_columns::MetaColumn::IsDeleted),
+            "dse_del"
+        );
+        let revs = reloaded_state
+            .meta_revisions
+            .list("lot_hist")
+            .await
+            .unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].version, 1);
+        assert_eq!(revs[0].changed_by, "oper1");
+    });
+}

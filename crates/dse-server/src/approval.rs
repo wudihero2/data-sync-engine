@@ -22,6 +22,7 @@ pub enum DangerousAction {
     SwitchSource,
     Replay,
     Purge,
+    RenameMetaColumns,
 }
 
 impl DangerousAction {
@@ -31,6 +32,7 @@ impl DangerousAction {
             "SwitchSource" | "switch_source" => Ok(Self::SwitchSource),
             "Replay" | "replay" => Ok(Self::Replay),
             "Purge" | "purge" => Ok(Self::Purge),
+            "RenameMetaColumns" | "rename_meta_columns" => Ok(Self::RenameMetaColumns),
             other => Err(Error::InvalidInput(format!(
                 "unsupported dangerous action '{other}'"
             ))),
@@ -43,6 +45,7 @@ impl DangerousAction {
             Self::SwitchSource => "SwitchSource",
             Self::Replay => "Replay",
             Self::Purge => "Purge",
+            Self::RenameMetaColumns => "RenameMetaColumns",
         }
     }
 }
@@ -275,6 +278,10 @@ impl ApprovalService {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "-".into()),
                 params
+            ),
+            DangerousAction::RenameMetaColumns => format!(
+                "Rename metadata columns on {} under exclusive write gate (ALTER TABLE RENAME COLUMN + recreate raw_v + append revision); params={}",
+                target, params
             ),
         };
 

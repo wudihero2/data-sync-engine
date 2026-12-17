@@ -40,6 +40,9 @@ async fn seed_fixtures(env: &TestEnv) {
                 group_commit: "off".into(),
                 two_phase_commit: false,
                 paused: false,
+                source_columns: vec!["QTY".into(), "STATUS".into()],
+                meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
+                meta_columns_version: 1,
             },
             None,
         )
@@ -68,6 +71,7 @@ async fn seed_fixtures(env: &TestEnv) {
 #[tokio::test]
 async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
     let env = TestEnv::new().await;
+    seed_fixtures(&env).await;
     let (viewer_c, _) = env.login_as("viewer1", "Pass1234!").await;
     let (oper_c, _) = env.login_as("oper1", "Pass1234!").await;
     let (appr_c, _) = env.login_as("appr1", "Pass1234!").await;
@@ -84,6 +88,20 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
         ),
         (
             "/tables",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/tables/lot_hist/meta",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/meta",
             StatusCode::OK,
             StatusCode::OK,
             StatusCode::OK,
@@ -274,6 +292,15 @@ async fn rbac_matrix_post_config_routes() {
                 ("params", "{}"),
                 ("reason", "preview check"),
             ],
+        ),
+        ("/meta/profile", vec![("overrides", "seq=dse_seq")]),
+        (
+            "/tables/lot_hist/meta/preview",
+            vec![("overrides", "op=dse_op"), ("reason", "preview check")],
+        ),
+        (
+            "/tables/lot_hist/meta/rename",
+            vec![("overrides", "op=dse_op"), ("reason", "rename check")],
         ),
     ];
 

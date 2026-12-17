@@ -1,6 +1,7 @@
 //! PostgreSQL coordination with server-clock leases and transactional updates.
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use dse_core::meta_columns::{MetaColumnNames, MetaColumnNamesRevision};
 use dse_core::{Error, Result, Split, traits::*};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -476,5 +477,71 @@ impl RuntimeInspector for PgCoord {
             .fetch_all(&self.pool)
             .await
             .map_err(err)
+    }
+}
+
+impl PgCoord {
+    /// Append one immutable [`MetaColumnNamesRevision`] row for a target table.
+    /// Returns [`Error::Conflict`] if `(table, version)` already exists or `version == 0`.
+    pub async fn append_meta_revision(&self, rev: &MetaColumnNamesRevision) -> Result<()> {
+        if rev.table.trim().is_empty() || rev.version == 0 {
+            return Err(Error::InvalidInput(
+                "meta column revision requires non-empty table and version >= 1".into(),
+            ));
+        }
+        let ver = i64::try_from(rev.version).map_err(|_| Error::Overflow)?;
+        let names = serde_json::to_value(&rev.names).map_err(|e| Error::Backend(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO dse_meta_column_revision \
+             (table_name, version, names, changed_by, changed_at_ms, reason) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&rev.table)
+        .bind(ver)
+        .bind(names)
+        .bind(&rev.changed_by)
+        .bind(rev.changed_at_ms)
+        .bind(&rev.reason)
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
+    /// List all [`MetaColumnNamesRevision`] rows for `table` ordered ascending by version.
+    pub async fn list_meta_revisions(&self, table: &str) -> Result<Vec<MetaColumnNamesRevision>> {
+        let rows = sqlx::query(
+            "SELECT table_name, version, names, changed_by, changed_at_ms, reason \
+             FROM dse_meta_column_revision \
+             WHERE table_name = $1 \
+             ORDER BY version ASC",
+        )
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let version = u64::try_from(r.get::<i64, _>("version")).map_err(|_| Error::Overflow)?;
+            let names: MetaColumnNames = serde_json::from_value(r.get("names"))
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            out.push(MetaColumnNamesRevision {
+                table: r.get("table_name"),
+                version,
+                names,
+                changed_by: r.get("changed_by"),
+                changed_at_ms: r.get("changed_at_ms"),
+                reason: r.get("reason"),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Return the latest [`MetaColumnNamesRevision`] for `table`, if any.
+    pub async fn latest_meta_revision(
+        &self,
+        table: &str,
+    ) -> Result<Option<MetaColumnNamesRevision>> {
+        Ok(self.list_meta_revisions(table).await?.pop())
     }
 }

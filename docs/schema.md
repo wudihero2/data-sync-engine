@@ -11,10 +11,35 @@
 | raw_v（給使用者） | `raw_v` | 同上 | `raw_v.mfg__mfg_lot_hist` |
 | shadow / 交換後的備份 | `raw` | `{正式表名}__shadow` | `raw.mfg__mfg_lot_hist__shadow` |
 
-- 用**來源群組**（`mfg` = MFGA/MFGB、`mes` = MES）當前綴：MFGA 和 MFGB 資料相同、可以切換，切換後表名不變；實際從哪台讀的記在 `__src`。
-- metadata 欄位一律兩個底線開頭，避免和 Oracle 欄位撞名。
+- 用**來源群組**（`mfg` = MFGA/MFGB、`mes` = MES）當前綴：MFGA 和 MFGB 資料相同、可以切換，切換後表名不變；實際從哪台讀的記在 `src`（預設 `__src`）。
+- 中繼資料欄位預設使用雙底線開頭（例如 `__serial_id`、`__seq`、`__is_deleted`；`json_payload` 預設無前綴），避免和 Oracle 欄位撞名；實際實體名稱可依企業命名規範自訂（見第 1.1 節）。
+
+### 1.1 中繼資料欄位命名規則、標記與更名原則
+
+引擎內部所有邏輯統一以邏輯鍵（`MetaColumn`，共 21 個欄位）引用中繼資料欄位，執行期再透過該表綁定的 `MetaColumnNames` 對應到實際的 Doris 實體欄位名，不在 SQL、DDL、DQ 或主控台程式中寫死 `__` 名稱：
+
+1. **全域組態與單表凍結綁定**：
+   - `ConfigStore` 儲存一份全域命名組態（global profile），建立新表時以「全域組態疊加單表覆寫」解析出 21 個欄位的有效實體名稱，直接凍結寫入該表設定並標註 `meta_columns_version = 1`，同時在修訂歷史表 `dse_meta_column_revision` 寫入第 1 版紀錄。
+   - 後續修改全域組態只影響**未來新建的表**，不會動到既有表的凍結綁定。
+2. **命名驗證規則**：
+   - 每個實體名稱必須符合 Doris 識別字規則（1–64 字元，僅限英文字母、數字、底線，首字為字母或底線）。
+   - 禁止 `__doris_` 保留前綴（不分大小寫）。
+   - 21 個中繼資料欄位的實體名稱彼此不可重複（不分大小寫）。
+   - 不可與該表的來源欄位撞名（包含 `uk_cols`、`seq_column` 與所有來源業務欄位，不分大小寫）。
+3. **Doris 欄位註解標記（`dse:meta`）**：
+   - 建表與更名時，每個中繼資料欄位的 Doris `COMMENT` 必須帶上標準標記 `dse:meta=<logical_key>`（例如 `COMMENT 'dse:meta=seq | sequence column'`、`COMMENT 'dse:meta=is_deleted | soft delete flag'`），確保任何表即使改成自訂欄位名，仍能由 schema 直接辨識各中繼資料欄位的邏輯角色。
+4. **`raw_v` 過濾機制**：
+   - 建置與重建 `raw_v` 時，依該表凍結的 `MetaColumnNames` 映射排除所有中繼資料欄位，並以 `is_deleted` 對應的實體欄位名撰寫 `WHERE <is_deleted_col> = 0`，不再依賴欄位名稱是否以 `__` 開頭判斷。
+5. **既有表更名原則（Doris 4.1.5 實測驗證）**：
+
+| 政策 | 涵蓋的邏輯欄位 | 說明 |
+|---|---|---|
+| 僅限建表時設定（creation-only） | `cdc_date` | `log` 表的 `PARTITION BY RANGE` 分區鍵；Doris 4.1.5 禁止以 `ALTER TABLE ... RENAME COLUMN` 更名分區欄位，因此建表後不可更名 |
+| 建表後可更名（renamable） | 其餘 20 個中繼資料欄位（含 `seq`、`serial_id`、`op`、`is_deleted`、`json_payload` 等） | Doris 4.1.5 支援 `ALTER TABLE ... RENAME COLUMN`（含 `seq`，更名時會自動更新 `function_column.sequence_col` 屬性並維持順序比較語意）；變更須經過預覽差異與雙人覆核（`RenameMetaColumns`），在表的獨佔寫入閘門下執行 DDL、重建 `raw_v`，並將 `meta_columns_version` 遞增且寫入只新增的修訂歷史 |
 
 ## 2. log（bronze）
+
+> 下方 DDL 以預設實體欄位名為例；實際建表時會依該表綁定的 `MetaColumnNames` 替換各中繼資料欄位名，並在 `COMMENT` 加上 `dse:meta=<logical_key>` 標記。
 
 ```sql
 CREATE TABLE log.mfg__mfg_lot_hist (
@@ -55,6 +80,8 @@ PROPERTIES (
 - 寫入的連線先 `SET time_zone = '+00:00'`，時間一律 UTC。
 
 ## 3. raw（silver）
+
+> 下方 DDL 與 `raw_v` 以預設實體欄位名為例；實際建表時依該表凍結的 `MetaColumnNames` 替換各中繼資料欄位名、`function_column.sequence_col` 與 `raw_v` 的過濾欄位，並在 `COMMENT` 加上 `dse:meta=<logical_key>` 標記。
 
 ```sql
 CREATE TABLE raw.mfg__mfg_lot_hist (
@@ -100,7 +127,7 @@ FROM raw.mfg__mfg_lot_hist
 WHERE __is_deleted = 0;
 ```
 
-- **metadata 欄位盡量多記**（2026-12-18 決定）：Oracle 的 `SERIAL_ID`、`OP_TYPE`、`CDC_CREATED_AT` 一路從 CDC 表帶到 log、再帶到 raw，加上 log 和 raw 各自的雪花 ID，以及工作、split、pod、讀取和寫入時間，方便追查任何一列「從哪來、誰寫的、什麼時候」。使用者看的是 `raw_v`，所有 `__` 開頭的欄位都會被過濾掉。
+- **metadata 欄位盡量多記**（2026-12-18 決定）：Oracle 的 `SERIAL_ID`、`OP_TYPE`、`CDC_CREATED_AT` 一路從 CDC 表帶到 log、再帶到 raw，加上 log 和 raw 各自的雪花 ID，以及工作、split、pod、讀取和寫入時間，方便追查任何一列「從哪來、誰寫的、什麼時候」。使用者看的是 `raw_v`，依該表綁定的 `MetaColumnNames` 映射排除所有中繼資料欄位，並以對應的 `is_deleted` 欄位過濾 `= 0`（不依賴 `__` 字首）。
 - **已驗證：** `LARGEINT` 可以當 sequence column（stage 0 第 1 項）。
 - 欄位名不能用 `__doris_` 開頭（Doris 保留字首），所以寫入時間叫 `__written_at`。
 - 要用分區方式 purge 的 raw 表，分區欄位必須放進 UNIQUE KEY，建表時就要決定。
@@ -188,9 +215,22 @@ CREATE TABLE sync_table (
     cdc_table       text,                          -- MFG.LOT_HIST_CDC
     uk_cols         text[] NOT NULL,
     cfg             jsonb NOT NULL DEFAULT '{}',   -- 批次條件、輪詢間隔、切塊方法、水位欄位、seq_column、
-                                                   -- 重疊時間、log 保留天數、purge 方式、transform 清單……
+                                                   -- 重疊時間、log 保留天數、purge 方式、transform 清單、
+                                                   -- 凍結的中繼資料欄位映射（meta_columns）與版次（meta_columns_version）……
     paused          boolean NOT NULL DEFAULT false,
     updated_at      timestamptz NOT NULL DEFAULT now()
+);
+
+-- 全域中繼資料命名組態存於 ConfigStore key `meta_columns:global_profile`（樂觀鎖版次控管）。
+-- 單表中繼資料欄位映射修訂歷史（只新增不修改，由 DB trigger 禁止 UPDATE / DELETE）：
+CREATE TABLE dse_meta_column_revision (
+    table_name      text NOT NULL,
+    version         bigint NOT NULL,
+    names           jsonb NOT NULL,                -- 該版次凍結的 MetaColumnNames 覆寫對照
+    changed_by      text NOT NULL,
+    changed_at_ms   bigint NOT NULL,
+    reason          text NOT NULL,
+    PRIMARY KEY (table_name, version)
 );
 
 CREATE TABLE schedule (

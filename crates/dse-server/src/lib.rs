@@ -22,6 +22,7 @@ pub mod approval;
 pub mod audit;
 pub mod auth;
 pub mod i18n;
+pub mod meta;
 pub mod metrics;
 pub mod models;
 pub mod stores;
@@ -31,8 +32,9 @@ pub mod web;
 pub use api::{
     ApiApprovalDecision, ApiCheckpointStatus, ApiClusterResponse, ApiConfigBundle,
     ApiConfigDiffItem, ApiConfigImportRequest, ApiConfigImportResponse, ApiCreateTokenRequest,
-    ApiErrorBody, ApiJobsResponse, ApiLease, ApiReplayRequest, ApiSchedule, ApiScheduleRunResponse,
-    ApiSource, ApiTable, ApiWorkItem, ApiWorker,
+    ApiErrorBody, ApiJobsResponse, ApiLease, ApiMetaProfileResponse, ApiMetaRenameRequest,
+    ApiMetaTableResponse, ApiMetaUpdateProfileRequest, ApiReplayRequest, ApiSchedule,
+    ApiScheduleRunResponse, ApiSource, ApiTable, ApiWorkItem, ApiWorker,
 };
 pub use approval::{
     ApprovalPreview, ApprovalRequest, ApprovalService, ApprovalStatus, ApprovalStore,
@@ -46,6 +48,12 @@ pub use auth::{
     hash_session_token, verify_password,
 };
 pub use i18n::{Lang, Strings};
+pub use meta::{
+    LocalMetaRevisionStore, MetaColumnEntryView, MetaRenameChange, MetaRenamePreview,
+    MetaRevisionStore, PgMetaRevisionStore, apply_override_pairs, build_column_views,
+    creation_only_reason, format_overrides_lines, is_renamable_after_creation,
+    parse_overrides_text, validate_table_rename,
+};
 pub use metrics::Metrics;
 pub use models::{
     CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig,

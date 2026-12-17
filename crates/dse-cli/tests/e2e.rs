@@ -122,6 +122,9 @@ impl RunningServer {
                     group_commit: "off".into(),
                     two_phase_commit: false,
                     paused: false,
+                    source_columns: vec!["QTY".into(), "STATUS".into()],
+                    meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
+                    meta_columns_version: 1,
                 },
                 None,
             )
@@ -986,5 +989,273 @@ async fn e2e_api_tokens_create_list_use_different_role_audit_and_revoke() {
     assert!(audit_out.contains("token.revoke"));
     assert!(!audit_out.contains(&ci_plaintext));
 
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_meta_profile_show_history_rename_approval_and_yaml_export_import() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper_token = srv.issue_token("oper1").await;
+    let appr_token = srv.issue_token("appr1").await;
+    let viewer_token = srv.issue_token("viewer1").await;
+
+    // 1. Viewer cannot update global meta profile (exit 3)
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "meta",
+            "set-profile",
+            "--set",
+            "seq=dse_seq",
+        ],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // 2. Operator updates global meta profile, then reads it back with `dse meta show`
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "meta",
+            "set-profile",
+            "--set",
+            "seq=dse_seq",
+            "--set",
+            "is_deleted=dse_del",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("dse_seq"));
+    assert!(out.contains("dse_del"));
+
+    let (code, show_json, err) = run_cli(
+        &["dse", "--server", &srv.base_url, "--json", "meta", "show"],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let prof: Value = serde_json::from_str(&show_json).unwrap();
+    assert_eq!(prof["names"]["seq"], "dse_seq");
+    assert_eq!(prof["names"]["is_deleted"], "dse_del");
+
+    // 3. Export YAML includes `meta_profile`, and importing a brand new table inherits it
+    //    and records v1 revision in `dse meta history`
+    let (code, yaml_out, err) = run_cli(
+        &["dse", "--server", &srv.base_url, "config", "export"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(yaml_out.contains("meta_profile:"));
+    assert!(yaml_out.contains("dse_seq"));
+
+    let import_yaml = r#"
+meta_profile:
+  seq: dse_seq
+  is_deleted: dse_del
+tables:
+  - name: new_orders
+    source: ora_mfga
+    mode: cdc
+    src_table: MFGA.NEW_ORDERS
+    cdc_table: MFGA.NEW_ORDERS_CDC
+    uk_cols:
+      - ORDER_ID
+    source_columns:
+      - AMOUNT
+      - STATUS
+    group_commit: off
+    two_phase_commit: false
+    paused: false
+    meta_columns:
+      op: dse_op
+"#;
+    let yaml_path = temp_file_path("meta_import", "yaml");
+    std::fs::write(&yaml_path, import_yaml).unwrap();
+    let yaml_path_str = yaml_path.to_str().unwrap();
+
+    let (code, imp_out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "config",
+            "import",
+            yaml_path_str,
+            "--yes",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(imp_out.contains("new_orders"));
+
+    // Verify new_orders inherited global profile + overlaid its own op=dse_op
+    let (code, tbl_meta_json, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "meta",
+            "show",
+            "new_orders",
+        ],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let tbl_meta: Value = serde_json::from_str(&tbl_meta_json).unwrap();
+    assert_eq!(tbl_meta["version"], 1);
+    assert_eq!(tbl_meta["names"]["seq"], "dse_seq");
+    assert_eq!(tbl_meta["names"]["op"], "dse_op");
+
+    // Verify `dse meta history new_orders` returns v1 revision
+    let (code, hist_out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "meta",
+            "history",
+            "new_orders",
+        ],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(hist_out.contains("v1"));
+    assert!(hist_out.contains("oper1"));
+
+    // 4. Attempting to rename creation-only `cdc_date` or collide with source column fails (exit 2)
+    let (code, _, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "meta",
+            "rename",
+            "new_orders",
+            "--set",
+            "cdc_date=dse_cdc_date",
+            "--reason",
+            "bad partition rename",
+            "--preview",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+    assert!(err.contains("creation-only"));
+
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "meta",
+            "rename",
+            "new_orders",
+            "--set",
+            "serial_id=status",
+            "--reason",
+            "collide source col",
+            "--preview",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+
+    // 5. Valid rename preview, then submit approval, then approve by a second user
+    let (code, pv_out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "meta",
+            "rename",
+            "new_orders",
+            "--set",
+            "serial_id=dse_sid",
+            "--reason",
+            "rename sid",
+            "--preview",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(pv_out.contains("v1 -> v2"));
+    assert!(pv_out.contains("dse_sid"));
+
+    let (code, sub_json, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "meta",
+            "rename",
+            "new_orders",
+            "--set",
+            "serial_id=dse_sid",
+            "--reason",
+            "rename sid",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let req: Value = serde_json::from_str(&sub_json).unwrap();
+    let req_id = req["id"].as_u64().unwrap().to_string();
+    assert_eq!(req["action"], "RenameMetaColumns");
+    assert_eq!(req["status"], "Pending");
+
+    let (code, appr_out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "approvals",
+            "approve",
+            &req_id,
+            "--note",
+            "lgtm",
+        ],
+        Some(&appr_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(appr_out.contains("approved"));
+
+    // 6. Direct mutation of existing table's meta_columns via config import is rejected (exit 2)
+    let bad_import = import_yaml.replace("op: dse_op", "op: hijacked_op");
+    std::fs::write(&yaml_path, bad_import).unwrap();
+    let (code, _, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "config",
+            "import",
+            yaml_path_str,
+            "--yes",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+    assert!(err.contains("dse meta rename"));
+
+    let _ = std::fs::remove_file(&yaml_path);
     srv.stop().await;
 }

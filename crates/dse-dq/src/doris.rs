@@ -5,8 +5,8 @@
 
 use crate::diff::CanonicalRow;
 use crate::sqlgen::{
-    SegmentPlan, doris_fetch_segment_sql, doris_fqn, doris_log_buckets_sql, doris_raw_count_sql,
-    doris_segment_fingerprints_sql,
+    SegmentPlan, doris_fetch_segment_sql, doris_log_buckets_sql, doris_max_serial_sql,
+    doris_raw_count_sql, doris_segment_fingerprints_sql,
 };
 use crate::types::{CdcBucketCount, SegmentFingerprint, TableDqSpec};
 use dse_core::{Error, Result};
@@ -92,16 +92,19 @@ impl DorisDqClient {
         Ok(cnt.unwrap_or(0))
     }
 
-    /// Query `MAX(__serial_id)` from Doris raw (returns `None` if empty or all NULL).
+    /// Query `MAX(serial_id)` from Doris raw using [`TableDqSpec::meta_columns`].
     pub async fn raw_max_serial(&self, spec: &TableDqSpec) -> Result<Option<i64>> {
-        let fqn = doris_fqn(&spec.doris_raw_db, &spec.doris_raw_table)?;
-        let sql = format!("SELECT MAX(`__serial_id`) FROM {fqn}");
+        let sql = doris_max_serial_sql(
+            &spec.doris_raw_db,
+            &spec.doris_raw_table,
+            &spec.meta_columns,
+        )?;
         let mut conn = self.utc_conn().await?;
         let row: Option<(Option<i64>,)> = conn.query_first(sql).await.map_err(backend_err)?;
         Ok(row.and_then(|(v,)| v))
     }
 
-    /// Query `MAX(__serial_id)` from Doris log (returns `None` if empty or not configured).
+    /// Query `MAX(serial_id)` from Doris log using [`TableDqSpec::meta_columns`].
     pub async fn log_max_serial(&self, spec: &TableDqSpec) -> Result<Option<i64>> {
         let (Some(db), Some(tbl)) = (
             spec.doris_log_db.as_deref(),
@@ -109,8 +112,7 @@ impl DorisDqClient {
         ) else {
             return Ok(None);
         };
-        let fqn = doris_fqn(db, tbl)?;
-        let sql = format!("SELECT MAX(`__serial_id`) FROM {fqn}");
+        let sql = doris_max_serial_sql(db, tbl, &spec.meta_columns)?;
         let mut conn = self.utc_conn().await?;
         let row: Option<(Option<i64>,)> = conn.query_first(sql).await.map_err(backend_err)?;
         Ok(row.and_then(|(v,)| v))
@@ -186,7 +188,14 @@ impl DorisDqClient {
                 spec.table_name
             )));
         };
-        let sql = doris_log_buckets_sql(db, tbl, spec.cdc_bucket_size, from_serial, to_serial)?;
+        let sql = doris_log_buckets_sql(
+            db,
+            tbl,
+            spec.cdc_bucket_size,
+            from_serial,
+            to_serial,
+            &spec.meta_columns,
+        )?;
         let mut conn = self.utc_conn().await?;
         let rows: Vec<(i64, String, u64)> = conn.query(sql).await.map_err(backend_err)?;
         Ok(rows

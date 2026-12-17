@@ -872,3 +872,206 @@ async fn approved_action_is_recorded_exactly_once() {
         "approved action must be audited/recorded exactly once"
     );
 }
+
+#[tokio::test]
+async fn meta_column_naming_profile_table_binding_preview_and_two_person_approval() {
+    let env = TestEnv::new().await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+    let (appr_c, appr_csrf) = env.login_as("appr1", "Pass1234!").await;
+
+    // 1. Update global metadata naming profile via console form
+    let prof_resp = env
+        .post_form(
+            "/meta/profile",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("expected_version", "0"),
+                ("overrides", "seq=dse_seq\nis_deleted=dse_deleted"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(prof_resp.status(), StatusCode::SEE_OTHER);
+
+    // Verify global profile rendered on /meta
+    let meta_html = body_text(env.get("/meta", Some(&oper_c)).await).await;
+    assert!(meta_html.contains("dse_seq"));
+    assert!(meta_html.contains("dse_deleted"));
+
+    // 2. Reject creating a table whose metadata name collides with a source column
+    let collide_resp = env
+        .post_form(
+            "/tables",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("name", "bad_tbl"),
+                ("source", "ora_mfga"),
+                ("mode", "cdc"),
+                ("src_table", "MFGA.BAD_TBL"),
+                ("cdc_table", "MFGA.BAD_TBL_CDC"),
+                ("uk_cols", "ID"),
+                ("source_columns", "DSE_SEQ,QTY"),
+                ("group_commit", "off"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(collide_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Create table inheriting global profile + per-table override -> frozen at v1 + revision recorded
+    let create_resp = env
+        .post_form(
+            "/tables",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("name", "lot_hist"),
+                ("source", "ora_mfga"),
+                ("mode", "cdc"),
+                ("src_table", "MFGA.LOT_HIST"),
+                ("cdc_table", "MFGA.LOT_HIST_CDC"),
+                ("uk_cols", "LOT_ID,SEQ_NO"),
+                ("source_columns", "QTY,STATUS"),
+                ("meta_overrides", "op=dse_op"),
+                ("group_commit", "off"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(create_resp.status(), StatusCode::SEE_OTHER);
+
+    let saved = env
+        .state
+        .config_repo
+        .get_table("lot_hist")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.item.meta_columns_version, 1);
+    assert_eq!(
+        saved
+            .item
+            .meta_columns
+            .name(dse_core::meta_columns::MetaColumn::Seq),
+        "dse_seq"
+    );
+    assert_eq!(
+        saved
+            .item
+            .meta_columns
+            .name(dse_core::meta_columns::MetaColumn::Op),
+        "dse_op"
+    );
+    let revs = env.state.meta_revisions.list("lot_hist").await.unwrap();
+    assert_eq!(revs.len(), 1);
+    assert_eq!(revs[0].version, 1);
+    assert_eq!(revs[0].changed_by, "oper1");
+
+    // 4. Subsequent global profile change does NOT mutate existing table's frozen binding
+    let prof2 = env
+        .post_form(
+            "/meta/profile",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("expected_version", "1"),
+                ("overrides", "seq=other_seq"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(prof2.status(), StatusCode::SEE_OTHER);
+    let still_frozen = env
+        .state
+        .config_repo
+        .get_table("lot_hist")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_frozen
+            .item
+            .meta_columns
+            .name(dse_core::meta_columns::MetaColumn::Seq),
+        "dse_seq"
+    );
+
+    // 5. Creation-only column (`cdc_date`) rename preview is rejected with 400
+    let bad_pv = env
+        .post_form(
+            "/tables/lot_hist/meta/preview",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("overrides", "cdc_date=dse_cdc_date"),
+                ("reason", "try partition rename"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(bad_pv.status(), StatusCode::BAD_REQUEST);
+    let bad_html = body_text(bad_pv).await;
+    assert!(bad_html.contains("creation-only"));
+
+    // 6. Valid rename preview renders diff, then submit creates two-person RenameMetaColumns approval
+    let pv_resp = env
+        .post_form(
+            "/tables/lot_hist/meta/preview",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("overrides", "serial_id=dse_sid"),
+                ("reason", "align naming standard"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(pv_resp.status(), StatusCode::OK);
+    let pv_html = body_text(pv_resp).await;
+    assert!(pv_html.contains("dse_sid"));
+    assert!(pv_html.contains("v1 -&gt; v2") || pv_html.contains("v1 -> v2"));
+
+    let sub_resp = env
+        .post_form(
+            "/tables/lot_hist/meta/rename",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("overrides", "serial_id=dse_sid"),
+                ("reason", "align naming standard"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(sub_resp.status(), StatusCode::SEE_OTHER);
+
+    let pending = env.state.approvals.list().await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].action, DangerousAction::RenameMetaColumns);
+    assert_eq!(pending[0].status, ApprovalStatus::Pending);
+
+    // 7. Approver approves -> recorded once & audited
+    let appr_resp = env
+        .post_form(
+            &format!("/approvals/{}/approve", pending[0].id),
+            &form_encode(&[("_csrf", &appr_csrf), ("note", "naming approved")]),
+            Some(&appr_c),
+        )
+        .await;
+    assert_eq!(appr_resp.status(), StatusCode::SEE_OTHER);
+    let done = &env.state.approvals.list().await.unwrap()[0];
+    assert_eq!(done.status, ApprovalStatus::ApprovedExecuted);
+    assert!(
+        done.execution_stub
+            .as_deref()
+            .is_some_and(|s| s.contains("RenameMetaColumns"))
+    );
+
+    let audits = env.state.audit.list(50).await.unwrap();
+    assert!(audits.iter().any(|e| e.action == "meta.profile.update"));
+    assert!(
+        audits
+            .iter()
+            .any(|e| e.action == "approval.request.RenameMetaColumns")
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|e| e.action == "approval.approve.RenameMetaColumns")
+    );
+}

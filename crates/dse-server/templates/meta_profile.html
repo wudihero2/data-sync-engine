@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block title %}{{ t.meta_title_profile }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_meta }}</li>
+    </ol>
+  </nav>
+  {% if can_operate %}
+  <div class="cc-pagebar-actions">
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-edit-meta-profile" data-tour="2" data-tour-title="{{ t.meta_edit_profile }}" data-tour-text="{{ t.tour_meta_edit }}">{{ t.meta_edit_profile }}</button>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel mb-3" data-tour="1" data-tour-title="{{ t.meta_title_profile }}" data-tour-text="{{ t.tour_meta_profile }}">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <h6 class="mb-0">{{ t.meta_title_profile }}</h6>
+    <span class="cc-tag cc-tag-info">{{ t.version }} v{{ profile_version }}</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.meta_logical }}</th>
+          <th>{{ t.meta_physical }}</th>
+          <th>{{ t.status }}</th>
+          <th>{{ t.meta_layers }}</th>
+          <th>{{ t.meta_comment_tag }}</th>
+          <th>{{ t.meta_policy }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for col in columns %}
+        <tr>
+          <td class="cc-mono">{{ col.logical_key }}</td>
+          <td class="cc-mono fw-semibold">{{ col.physical_name }}</td>
+          <td>
+            {% if col.is_overridden %}
+            <span class="cc-tag cc-tag-warn">{{ t.meta_override }}</span>
+            {% else %}
+            <span class="cc-tag cc-tag-info">{{ t.meta_default }}</span>
+            {% endif %}
+          </td>
+          <td class="cc-mono">{{ col.layers }}</td>
+          <td class="cc-mono">{{ col.comment_tag }}</td>
+          <td>
+            {% if col.renamable %}
+            <span class="cc-status cc-status-on">{{ t.meta_renamable }}</span>
+            {% else %}
+            <span class="cc-status cc-status-off">{{ t.meta_creation_only }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="cc-panel">
+  <h6 class="mb-2">{{ t.nav_tables }}</h6>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.tbl_name }}</th>
+          <th>{{ t.version }}</th>
+          <th>{{ t.meta_override }}</th>
+          <th class="cc-w-act">{{ t.actions }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if tables.is_empty() %}
+        <tr><td colspan="4" class="text-center cc-muted py-3">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for tbl in tables %}
+        <tr>
+          <td class="cc-name">{{ tbl.name }}</td>
+          <td class="cc-num">v{{ tbl.meta_version }}</td>
+          <td class="cc-num">{{ tbl.override_count }}</td>
+          <td><a class="btn btn-sm btn-outline-primary" href="/tables/{{ tbl.name }}/meta">{{ t.meta_btn_short }}</a></td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if can_operate %}
+<div class="modal fade" id="modal-edit-meta-profile" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.meta_edit_profile }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/meta/profile">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ profile_version }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row">
+            <div class="cc-row-label"><label>{{ t.meta_overrides_input }}</label></div>
+            <div class="cc-row-ctl"><textarea class="form-control cc-mono" name="overrides" rows="8" placeholder="seq=dse_seq">{{ overrides_text }}</textarea></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.save }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

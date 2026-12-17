@@ -1,0 +1,172 @@
+{% extends "base.html" %}
+{% block title %}{{ table_name }} · {{ t.meta_title_table }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item">{{ t.nav_tables }}</li>
+      <li class="breadcrumb-item active" aria-current="page">{{ table_name }} · {{ t.nav_meta }}</li>
+    </ol>
+  </nav>
+  <div class="cc-pagebar-actions d-flex gap-2">
+    <a class="btn btn-outline-secondary btn-sm" href="/tables">{{ t.nav_tables }}</a>
+    {% if can_operate %}
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-rename-meta">{{ t.meta_rename_preview }}</button>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+{% block content %}
+{% if let Some(pv) = preview %}
+<div class="cc-panel mb-3 border border-warning">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <h6 class="mb-0">{{ t.meta_preview_heading }} ({{ table_name }} v{{ pv.from_version }} -> v{{ pv.to_version }})</h6>
+    <span class="cc-tag cc-tag-warn">{{ pv.reason }}</span>
+  </div>
+  <div class="table-responsive mb-3">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.meta_logical }}</th>
+          <th>{{ t.meta_old_name }}</th>
+          <th>{{ t.meta_new_name }}</th>
+          <th>{{ t.meta_layers }}</th>
+          <th>{{ t.meta_comment_tag }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ch in pv.changes %}
+        <tr>
+          <td class="cc-mono">{{ ch.logical_key }}</td>
+          <td class="cc-mono">{{ ch.old_name }}</td>
+          <td class="cc-mono fw-semibold">{{ ch.new_name }}</td>
+          <td class="cc-mono">{{ ch.layers }}</td>
+          <td class="cc-mono">{{ ch.comment_tag }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if can_operate %}
+  <form method="post" action="/tables/{{ table_name }}/meta/rename" class="d-flex gap-2">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <input type="hidden" name="overrides" value="{{ pv.overrides_text }}">
+    <input type="hidden" name="reason" value="{{ pv.reason }}">
+    <button type="submit" class="btn btn-warning btn-sm">{{ t.meta_rename_submit }}</button>
+    <a class="btn btn-outline-secondary btn-sm" href="/tables/{{ table_name }}/meta">{{ t.cancel }}</a>
+  </form>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="cc-panel mb-3" data-tour="1" data-tour-title="{{ t.meta_title_table }}" data-tour-text="{{ t.tour_table_meta_cols }}">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <h6 class="mb-0">{{ table_name }} ({{ bound_source }} · {{ sync_mode }})</h6>
+    <div class="d-flex gap-2 align-items-center">
+      <span class="cc-tag cc-tag-info">{{ t.version }} v{{ meta_version }}</span>
+      <span class="cc-mono cc-muted">{{ t.meta_source_cols }}: {{ source_cols_display }}</span>
+    </div>
+  </div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.meta_logical }}</th>
+          <th>{{ t.meta_physical }}</th>
+          <th>{{ t.status }}</th>
+          <th>{{ t.meta_layers }}</th>
+          <th>{{ t.meta_comment_tag }}</th>
+          <th>{{ t.meta_policy }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for col in columns %}
+        <tr>
+          <td class="cc-mono">{{ col.logical_key }}</td>
+          <td class="cc-mono fw-semibold">{{ col.physical_name }}</td>
+          <td>
+            {% if col.is_overridden %}
+            <span class="cc-tag cc-tag-warn">{{ t.meta_override }}</span>
+            {% else %}
+            <span class="cc-tag cc-tag-info">{{ t.meta_default }}</span>
+            {% endif %}
+          </td>
+          <td class="cc-mono">{{ col.layers }}</td>
+          <td class="cc-mono">{{ col.comment_tag }}</td>
+          <td>
+            {% if col.renamable %}
+            <span class="cc-status cc-status-on">{{ t.meta_renamable }}</span>
+            {% else %}
+            <span class="cc-status cc-status-off">{{ t.meta_creation_only }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="cc-panel" data-tour="2" data-tour-title="{{ t.meta_history }}" data-tour-text="{{ t.tour_table_meta_history }}">
+  <h6 class="mb-2">{{ t.meta_history }}</h6>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.version }}</th>
+          <th>{{ t.meta_changed_by }}</th>
+          <th>{{ t.meta_changed_at }}</th>
+          <th>{{ t.reason }}</th>
+          <th>{{ t.meta_override }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if revisions.is_empty() %}
+        <tr><td colspan="5" class="text-center cc-muted py-3">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for rev in revisions %}
+        <tr>
+          <td class="cc-num">v{{ rev.version }}</td>
+          <td>{{ rev.changed_by }}</td>
+          <td class="cc-mono">{{ rev.changed_at }}</td>
+          <td>{{ rev.reason }}</td>
+          <td class="cc-mono">{{ rev.overrides_json }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if can_operate %}
+<div class="modal fade" id="modal-rename-meta" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.meta_rename_preview }} · {{ table_name }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/tables/{{ table_name }}/meta/preview">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row">
+            <div class="cc-row-label"><label class="cc-req">{{ t.meta_overrides_input }}</label></div>
+            <div class="cc-row-ctl"><textarea class="form-control cc-mono" name="overrides" rows="6" required placeholder="op=dse_op">{{ overrides_text }}</textarea></div>
+          </div>
+          <div class="cc-row">
+            <div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div>
+            <div class="cc-row-ctl"><input class="form-control" name="reason" required></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.meta_rename_preview }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
