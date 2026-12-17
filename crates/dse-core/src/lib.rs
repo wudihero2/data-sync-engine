@@ -1,0 +1,23 @@
+//! Shared contracts and deterministic primitives for the sync engine.
+pub mod types;
+pub use arrow::record_batch::RecordBatch;
+pub use types::*;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("stale fencing token")]
+    StaleToken,
+    #[error("resource is already held")]
+    Busy,
+    #[error("resource was not found")]
+    NotFound,
+    #[error("optimistic version conflict")]
+    Conflict,
+    #[error("numeric capacity exhausted")]
+    Overflow,
+    #[error("backend error: {0}")]
+    Backend(String),
+}
+pub type Result<T> = std::result::Result<T, Error>;
