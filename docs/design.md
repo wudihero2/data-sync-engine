@@ -93,7 +93,9 @@ DB2 ──CDC 雙寫──▶ MFGA ⇄ MFGB（active-active，資料相同，各
 - log 是 bronze，**at-least-once，允許重複**（第六、七次討論）。
 - label 每次嘗試都不一樣（`{表}_{批次}_{uuid}`），只用來追查問題，**不用來擋重複**。重試就直接重送。
 - 2PC 保留，目的是「一批要嘛全部寫入、要嘛完全沒寫入」。
-- group commit：每張表設定 `off`（預設）或 `sync`；**不允許 `async`**（Q52）。`sync` 會多等一個合併週期（`group_commit_interval_ms`，建議 1～2 秒）。
+- group commit：每張表設定 `off`（預設）或 `sync`；**不允許 `async`**（Q52）。`sync` 會多等一個合併週期（`group_commit_interval_ms`，實測 1000 ms 時 p50 約 1.05 秒，版本數成長減少約 8.7 倍）。
+  - `sync` 模式下 **Doris 不接受自訂 label**（實測錯誤：`label and group_commit can't be set at the same time`），所以不送 label header，追查用的 id 只寫進 `__label` 欄位。
+  - **2PC 和 group commit 不能同時用**：Doris 不會報錯，而是默默關掉 group commit。所以由設定檢查直接禁止這個組合；開 `sync` 的表不用 2PC。
 
 ### 2.5 批次大小與退避（Q54）
 
@@ -146,7 +148,7 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 - 世代只增不減。
 - **容量：** 世代約 21 億次；`SERIAL_ID` 到 9.2×10^18；微秒時間可以用到西元 29 萬年，實務上不會用完。
 - **`seq_column` 的限制：** 負數加偏移量；小數乘固定倍數取整；超過 18 位數的 `NUMBER` 在設定時拒絕；字串不能當 `seq_column`。
-- **待驗證（roadmap 第 0 階段）：** Doris 4.1 的 sequence column 能不能用 `LARGEINT`。不行就退回 `BIGINT`（世代 15 位元 + 順序值 47 位元 + 子順序 1 位元，時間改用毫秒；世代上限 32768 次）。
+- **已驗證（stage 0 第 1 項）：** Doris 4.1.5 的 sequence column 可以用 `LARGEINT`，2^64 以上、接近 2^126 的值都能正確比較；`__seq` 相同時，後寫入的勝出。正式採用 `LARGEINT`；`BIGINT` 版本只保留在程式裡備用。
 
 ### 4.2 為什麼 B 和 U 要分子順序
 
@@ -205,6 +207,7 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 - index 切塊另外多一塊 `k IS NULL`。
 - 分區表每個分區各自切。
 - 執行時用 GSS 動態細切（大塊先發，尾端切小），吸收切點不準造成的大小差異。
+- **要過度切分**：實測 `sample_block` 切 32 塊時，各塊大小差異很大（CV 0.94，最大塊是平均的 2.9 倍），所以切點數要是 reader 數的 4～8 倍，再配合 GSS。有 `DBA_EXTENTS` 時改用 `extents`。
 
 ### 7.3 怎麼算切點（第七次討論）
 
@@ -235,7 +238,7 @@ SELECT MIN(k) FROM (
 2. CdcStream 從頭到尾不中斷：持續寫 log，也持續套用到現在的 raw
 3. 整表寫進 shadow（__seq 順序值 = 0）
 4. 追趕：log 裡 SERIAL_ID > P 的變更套用到 shadow；之後每一批新的 log 同時套用到 raw 和 shadow
-5. 交換：引擎暫停自己的套用迴圈（約 1 秒）→ 原子交換（swap = true）→ 恢復套用（只套用到新的 raw）
+5. 交換：**寫入閘門**（見 8.4）擋下並等完所有寫入 raw.X 的動作 → 原子交換（swap = true）→ 打開閘門，之後只套用到新的 raw
 6. 倒退重播：把交換前 N 分鐘（預設 30 分鐘，可設定，Q48）的 log 批次再套用一次到新的 raw
 7. 舊表（交換後的 X__shadow）保留 N 小時，可一鍵換回
 ```
@@ -245,7 +248,7 @@ SELECT MIN(k) FROM (
 - `SERIAL_ID <= P` 的變更都在抓快照之前就已經 commit，一定在快照裡，或已經被之後的變更蓋過。
 - 可能不在快照裡的變更（快照開始後才 commit 的、晚 commit 的長交易），號碼都一定 > P，而且 CDC 從未中斷，所以都在 log 裡。
 - 所有 > P 的變更照 `__seq` 套用，同一個 key 最後留下的一定是號碼最大的那次變更；`D` 會變成軟刪除；B / U 改 UK 也照 `__seq` 處理。
-- 交換瞬間如果有某一批寫進了舊表，第 6 步的倒退重播會補回來（套用是冪等的）。
+- 寫入閘門保證交換當下沒有任何寫入在進行；第 6 步的倒退重播是第二道保險（套用是冪等的）。
 - **這些由測試保證，不在執行時做對帳**（見 [roadmap.md](roadmap.md) 的情境測試與隨機測試）。
 
 DataInit（CDC）期間 Doris 的套用量會變成兩倍，同時進行 DataInit 的表數量由並行上限控制（預設 2 張，Q45）。
@@ -257,12 +260,28 @@ DataInit（CDC）期間 Doris 的套用量會變成兩倍，同時進行 DataIni
 2. 舊的 raw 照常跑增量（不中斷）
 3. 整表寫進 shadow
 4. 用 W − 重疊時間 對 shadow 跑一次增量（追趕）
-5. 原子交換；之後從 W 繼續跑增量；舊表保留 N 小時
+5. 寫入閘門擋下並等完所有寫入 → 原子交換 → 打開閘門；之後從 `W − 重疊時間` 繼續跑增量（重疊區間等於倒退重播）；舊表保留 N 小時
 ```
 
 ### 8.3 目標是批次整表
 
-就是跑一次第 7 節的批次整表。
+就是跑一次第 7 節的批次整表（交換同樣要經過寫入閘門）。
+
+### 8.4 寫入閘門（2026-12-18，依 stage 0 實測新增）
+
+實測 Doris 4.1.5（[spikes/stage0.md](spikes/stage0.md) 第 3 項）：
+
+- 原子交換本身沒問題：耗時 53～121 ms，讀取端沒有報錯，`raw_v` 這類 view 會**跟著表名**指到新表，sequence column 也保留。
+- 但交換當下**正在進行的寫入會出事**：
+  - 進行中的 `INSERT … SELECT` 會寫進交換後的**舊表**。
+  - 進行中的 Stream Load 會回傳成功（`VISIBLE`），**但資料在新舊兩張表都找不到**，也就是默默遺失。
+
+所以每張 raw 表都有一個寫入閘門（`ConcurrencyLimiter` 的一個 scope，`table:{name}:write`）：
+
+- 所有寫入 raw.X 的動作（log → raw 套用、BatchIncr、Replay、Full 的收尾）都要先拿共享名額，寫完才放。
+- 交換時要拿獨佔：先關閘門不再發新名額 → 等所有共享名額歸還（drain）→ 交換 → 打開閘門。
+- 等待逾時就放棄這次交換並告警，不硬換。
+- 倒退重播（CDC）或重疊區間（增量）保留，當作第二道保險。
 
 ## 9. SwitchSource（例如 MFGA → MFGB）
 
@@ -296,9 +315,10 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 | 對象 | 方式 |
 |---|---|
 | Oracle CDC 表 | `DELETE` 分批刪 ／ `TRUNCATE PARTITION`（CDC 表要依日期或號碼分區） |
-| Doris log | 1. 動態分區自動過期（預設）；2. `DROP PARTITION` 或 `TRUNCATE PARTITION`（不是 auto partition 的表）；3. `DELETE FROM … WHERE <時間欄位> < x`（輕量刪除，最後才用） |
+| Doris log | 1. 動態分區自動過期（預設）；2. `ALTER TABLE … DROP PARTITION` 或 `TRUNCATE TABLE t PARTITION (p)`（不是 auto partition 的表）；3. `DELETE FROM … WHERE <時間欄位> < x`（輕量刪除，最後才用） |
 | Doris raw | 同 log 的三種方式，**預設不清**；時間欄位由使用者指定；UNIQUE KEY 表的分區欄位必須在 key 裡，所以要用分區清除的表，建表時就要規劃 |
 
+- **raw 用哪種方式清，會影響之後的重播**（實測）：輕量 `DELETE` 會留下帶 `__seq` 的刪除標記，比它舊的重播寫不回來；`TRUNCATE` / `DROP PARTITION` 會連 `__seq` 一起清掉，之後如果重播到更舊的變更，那些列會「復活」。所以 raw 用分區清除時，重播的起點不能早於被清掉的範圍，主控台送出 Replay 前要檢查。
 - Oracle CDC 表只清「低於所有消費者的安全低水位」而且超過保留天數的資料；需要 CDC 表的 `DELETE` 權限，DBA 建議用 `TRUNCATE PARTITION`（Q34）。
 - 引擎做不到的話，可以改由 Airflow 清（Q11）。
 

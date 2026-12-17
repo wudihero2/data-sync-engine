@@ -85,7 +85,7 @@ CREATE TABLE raw.mfg__mfg_lot_hist (
     __is_deleted        TINYINT        NOT NULL DEFAULT 0,
     __deleted_at        DATETIME(6)    NULL,
     __write_id          BIGINT         NOT NULL COMMENT '每次寫入 raw 產生的雪花 ID（Q44）',
-    __doris_updated_at  DATETIME(6)    NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '每次寫入時押上'
+    __written_at        DATETIME(6)    NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '每次寫入時押上（Doris 不允許 __doris_ 開頭的欄位名）'
 )
 UNIQUE KEY (LOT_ID, SEQ_NO)
 DISTRIBUTED BY HASH (LOT_ID) BUCKETS AUTO
@@ -101,7 +101,8 @@ WHERE __is_deleted = 0;
 ```
 
 - **metadata 欄位盡量多記**（2026-12-18 決定）：Oracle 的 `SERIAL_ID`、`OP_TYPE`、`CDC_CREATED_AT` 一路從 CDC 表帶到 log、再帶到 raw，加上 log 和 raw 各自的雪花 ID，以及工作、split、pod、讀取和寫入時間，方便追查任何一列「從哪來、誰寫的、什麼時候」。使用者看的是 `raw_v`，所有 `__` 開頭的欄位都會被過濾掉。
-- **待驗證：** `LARGEINT` 能不能當 sequence column。不行就改成 `BIGINT`（design 4.1 的退回方案）。
+- **已驗證：** `LARGEINT` 可以當 sequence column（stage 0 第 1 項）。
+- 欄位名不能用 `__doris_` 開頭（Doris 保留字首），所以寫入時間叫 `__written_at`。
 - 要用分區方式 purge 的 raw 表，分區欄位必須放進 UNIQUE KEY，建表時就要決定。
 - **型別對照：** 參考 ora2doris（NUMBER → DECIMAL 或 BIGINT、DATE → DATETIME、TIMESTAMP → DATETIME(6)、VARCHAR2 → VARCHAR 位元組數 × 3）；LOB 第一版不處理。
 
@@ -150,7 +151,9 @@ WHERE b.__op = 'B' AND b.__batch_id BETWEEN {a} AND {b}
     OR b.json_payload['SEQ_NO'] <> u.json_payload['SEQ_NO']);
 ```
 
-- log 有重複時，同一個 `__seq` 的多筆內容相同，取哪一筆都一樣。
+- log 有重複時，同一個 `__seq` 的多筆內容相同，取哪一筆都一樣。B 和 U 的 join 也要先用 `ROW_NUMBER()` 各自去重，否則重複的列會造成多筆配對。
+- `json_payload` 的欄位用在 `PARTITION BY`、`<>` 比較時，要明確 `CAST` 成原本的型別。
+- 實測（stage 0 第 5 項）：100 萬筆（含 10 萬組 B/U、2.5 萬次改 UK、200 筆重複）套用 0.70 秒；10 萬筆一批 0.30 秒；結果和 Python 參考實作完全一致。
 - 跨批次的先後由 sequence column 判斷，所以批次範圍可以平行套用、可以重套。
 
 ## 4. 中繼資料：PG 實作

@@ -972,3 +972,13 @@ WHERE i.table_owner = :owner AND i.table_name = :tab;
 - 不使用第三方重新打包的 MinIO image（例如 `pgsty/minio`），因為來源不可信。
 - 程式只依賴 S3 API（OpenDAL 的 s3 後端），compose 的服務名稱和環境變數用中性的 `s3` / `DSE_S3_*`。
 - 上線前要在公司的 MinIO 上再跑一次 S3 整合測試。
+
+### 2026-12-18 stage 0 實測結果（詳見 docs/spikes/stage0.md）
+- `LARGEINT` 可以當 sequence column → 正式採用。
+- group commit `sync`：不能自訂 label；和 2PC 同時開時，Doris 不會報錯，而是默默關掉 group commit → 設定直接禁止這個組合。
+- **原子交換時正在進行的 Stream Load 會回報成功，但資料默默遺失** → 新增「寫入閘門」：交換前先擋下並等完所有寫入（design 8.4）。view 會跟著表名換到新表。
+- raw 用 `TRUNCATE` / `DROP PARTITION` 清除會連 `__seq` 一起清掉，之後重播更舊的變更會讓列「復活」→ Replay 的起點不能早於被清掉的範圍。
+- `__doris_updated_at` 不能用（Doris 保留字首）→ 改名為 `__written_at`。
+- `SAMPLE BLOCK` 切點不均（CV 0.94）→ 切點數設為 reader 數的 4～8 倍，搭配 GSS 動態細切。
+- 100 萬筆 log → raw 套用 0.70 秒，結果和參考實作完全一致。
+- S3 整合測試在 SeaweedFS 上 6/6 通過。
