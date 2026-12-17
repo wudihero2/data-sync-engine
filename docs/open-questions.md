@@ -988,3 +988,12 @@ WHERE i.table_owner = :owner AND i.table_name = :tab;
 - 目前暫時借用 test_doris_pipeline 的 `ora2doris-dev` image（已經內含 Instant Client）。之後在 `dev/` 做 dse 自己的測試 image，並由 `scripts/it.sh` 統一呼叫。
 - 正式環境本來就是 Linux 容器（K8s），跟這個做法一致。
 - NUMBER 對照：`NUMBER(p,0)` 且 p ≤ 18 → Int64；其他有精度的 → Decimal128；沒有指定精度的 `NUMBER` 暫時對到 `DECIMAL(38,10)`，之後要能逐欄覆寫。
+
+### 2026-12-18 決策：metadata 欄位可以讓使用者改名，並記錄設定
+- 每個 metadata 欄位（`__seq`、`__serial_id`、`__op`、`__is_deleted`、`json_payload` 等）有固定的邏輯代號（例如 `seq`），實際欄位名稱可以改。程式一律用邏輯代號查實際名稱，不寫死 `__` 開頭的名字。
+- 兩層設定：全域命名規則，加上單表覆寫。建表時算出實際名稱，連同版本號凍結在該表的設定（ConfigStore）裡；之後每次改名都留一筆歷史（誰、何時、原因）和稽核紀錄。
+- 每個 metadata 欄位的 Doris COMMENT 寫上 `dse:meta=<邏輯代號>`，光看表也能對回去。
+- `raw_v` 依照這份對應隱藏 metadata 欄位，不再靠 `__` 字首判斷。
+- 名稱規則：英數字和底線、字母或底線開頭、最長 64 字、不能用 `__doris_` 開頭、彼此不重複，也不能和來源欄位撞名（不分大小寫）。
+- 已建好的表要改名：走雙人核可，在寫入閘門保護下對 log / raw / shadow 執行 `ALTER TABLE ... RENAME COLUMN`，再重建 `raw_v`。Doris 不允許改名的欄位（sequence 欄、key 欄、分區欄，待實測確認）只能在建表時決定。
+- 基礎型別：`crates/dse-core/src/meta_columns.rs`。
