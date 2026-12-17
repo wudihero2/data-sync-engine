@@ -73,11 +73,13 @@ impl CheckpointTableLister for InspectorTableLister {
     }
 }
 
-/// Error returned when a pod's local leader state is no longer active (stepped down or past
-/// `renew_deadline` / `lease_duration`), telling RPC callers to rediscover the current leader.
+/// Error returned when a pod's local leader state is no longer active or an internal RPC fails
+/// authentication or term fencing.
 #[derive(Debug)]
 pub enum LeaderOpError {
     NotLeader,
+    Unauthorized,
+    StaleTerm { observed: u64, expected: u64 },
     Core(Error),
 }
 
@@ -153,6 +155,11 @@ impl LeaderMemoryState {
 
     pub fn leader_lease(&self) -> &Lease {
         &self.leader_lease
+    }
+
+    /// Kubernetes `Lease` transition number (`leaseTransitions`) for this leadership term.
+    pub fn leader_term(&self) -> u64 {
+        self.leader_lease.token >> 32
     }
 
     pub fn token_offset(&self) -> FencingToken {

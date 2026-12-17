@@ -29,7 +29,15 @@ async fn suite(which: u8) {
             6 => conformance::worker_registry(|| s.clone(), advance).await,
             _ => {
                 let st = st.unwrap();
-                conformance::runtime_inspector(|| s.clone(), || st.clone(), advance).await;
+                conformance::runtime_inspector(
+                    || s.clone(),
+                    || st.clone(),
+                    |coord, ttl| async move {
+                        coord.campaign("leader-1", ttl).await.unwrap().unwrap()
+                    },
+                    advance,
+                )
+                .await;
             }
         }
     })

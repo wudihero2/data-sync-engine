@@ -1,7 +1,7 @@
 //! [`K8sCoordNode`] — Pod-level leader-memory coordinator combining:
 //! - Kubernetes `Lease` leader election ([`K8sLeaseElection`])
 //! - Leader-side in-memory coordination ([`LeaderMemoryState`] reusing `dse-coord-local`)
-//! - Internal pod-network HTTP server & follower RPC client ([`crate::rpc`])
+//! - Authenticated, term-fenced internal HTTP server & follower RPC client ([`crate::rpc`])
 //! - Automatic state rebuild & fencing-token bump from [`StateStore`] on leader failover.
 
 use crate::clock::{SystemWallClock, WallClock};
@@ -13,18 +13,20 @@ use crate::rpc::{
     WireWorkerRecord, WorkEnqueueReq, WorkFailReq, WorkLeaseReq, WorkerDeregisterReq,
     WorkerHeartbeatReq, WorkerRegisterReq, build_internal_router,
 };
+use crate::secret::SharedSecret;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_core::traits::{
     Checkpoint, ConcurrencyLimiter, LeaderElection, Lease, LeaseInfo, LeaseStore, LeasedSplit,
-    RuntimeInspector, StateStore, TriggerDedup, WorkItemInfo, WorkQueue, WorkerInfo, WorkerRecord,
-    WorkerRegistry,
+    RuntimeInspector, SecretProvider, StateStore, TriggerDedup, WorkItemInfo, WorkQueue,
+    WorkerInfo, WorkerRecord, WorkerRegistry,
 };
 use dse_core::{Error, FencingToken, Result, Split};
 use kube::Client;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, oneshot};
@@ -35,21 +37,34 @@ use tracing::{debug, warn};
 pub struct K8sCoordConfig {
     /// Unique pod identity (e.g. `POD_NAME` from the Kubernetes Downward API).
     pub pod_id: String,
-    /// Socket address to bind the internal pod-to-pod HTTP RPC server (use `127.0.0.1:0` in tests).
+    /// Socket address to bind the internal pod-to-pod HTTP RPC server.
+    ///
+    /// Configure explicitly to the pod's IP (e.g. `$(POD_IP):18081` via the Kubernetes Downward
+    /// API) or `127.0.0.1:0` in local tests, and enforce a Kubernetes `NetworkPolicy` limiting
+    /// this port to `dse` pods only.
     pub bind_addr: String,
     /// Optional externally reachable URL to advertise in the K8s Lease annotation
     /// `dse.io/leader-addr`. Defaults to `http://<actual_bound_addr>`.
     pub advertise_addr: Option<String>,
+    /// Secret reference passed to [`SecretProvider::resolve`] to obtain the shared Bearer secret
+    /// authenticating internal leader RPC traffic (e.g. `k8s:dse/dse-rpc-secret/token`).
+    pub rpc_secret_ref: String,
     /// Kubernetes `Lease` election settings (`lease_duration`, `renew_deadline`, `retry_period`).
     pub lease: K8sLeaseConfig,
 }
 
 impl K8sCoordConfig {
-    pub fn for_local_test(pod_id: impl Into<String>, lease_name: impl Into<String>) -> Self {
+    /// Convenience constructor for local/in-process tests binding to loopback `127.0.0.1:0`.
+    pub fn for_local_test(
+        pod_id: impl Into<String>,
+        lease_name: impl Into<String>,
+        rpc_secret_ref: impl Into<String>,
+    ) -> Self {
         Self {
             pod_id: pod_id.into(),
             bind_addr: "127.0.0.1:0".into(),
             advertise_addr: None,
+            rpc_secret_ref: rpc_secret_ref.into(),
             lease: K8sLeaseConfig {
                 namespace: "default".into(),
                 lease_name: lease_name.into(),
@@ -80,6 +95,12 @@ pub enum ElectionStep {
     NoLeader,
 }
 
+#[derive(Debug, Clone)]
+struct CachedLeader {
+    addr: String,
+    term: u64,
+}
+
 struct NodeInner {
     pod_id: String,
     listen_addr: String,
@@ -88,7 +109,8 @@ struct NodeInner {
     table_lister: Arc<dyn CheckpointTableLister>,
     clock: Arc<dyn WallClock>,
     leader_state: Arc<RwLock<Option<Arc<LeaderMemoryState>>>>,
-    cached_leader_addr: RwLock<Option<String>>,
+    cached_leader: RwLock<Option<CachedLeader>>,
+    min_observed_term: AtomicU64,
     rpc: RpcClient,
 }
 
@@ -96,8 +118,8 @@ struct NodeInner {
 ///
 /// Implements [`LeaderElection`], [`LeaseStore`], [`WorkQueue`], [`TriggerDedup`],
 /// [`ConcurrencyLimiter`], [`WorkerRegistry`], and [`RuntimeInspector`]. Calls executed on the
-/// leader run directly in memory; calls on followers transparently forward over the internal HTTP
-/// API to the current leader's advertised pod URL.
+/// leader run directly in memory; calls on followers transparently forward over the authenticated,
+/// term-fenced internal HTTP API to the current leader's advertised pod URL.
 #[derive(Clone)]
 pub struct K8sCoordNode {
     inner: Arc<NodeInner>,
@@ -180,34 +202,53 @@ impl NodeHandle {
 }
 
 impl K8sCoordNode {
-    /// Start a pod node using the real system wall clock.
+    /// Start a pod node using the real system wall clock, resolving the internal RPC shared
+    /// secret from `secrets`.
     pub async fn start(
         cfg: K8sCoordConfig,
         client: Client,
         state_store: Arc<dyn StateStore>,
         table_lister: Arc<dyn CheckpointTableLister>,
+        secrets: Arc<dyn SecretProvider>,
     ) -> Result<(Self, NodeHandle)> {
         Self::start_with_clock(
             cfg,
             client,
             state_store,
             table_lister,
+            secrets,
             Arc::new(SystemWallClock::new()),
         )
         .await
     }
 
-    /// Start a pod node with an injectable [`WallClock`] for deterministic tests.
+    /// Start a pod node with an injectable [`WallClock`] for deterministic tests, resolving the
+    /// internal RPC shared secret from `secrets`.
     pub async fn start_with_clock(
         mut cfg: K8sCoordConfig,
         client: Client,
         state_store: Arc<dyn StateStore>,
         table_lister: Arc<dyn CheckpointTableLister>,
+        secrets: Arc<dyn SecretProvider>,
         clock: Arc<dyn WallClock>,
     ) -> Result<(Self, NodeHandle)> {
         if cfg.pod_id.trim().is_empty() {
             return Err(Error::InvalidInput("pod_id must not be empty".into()));
         }
+        if cfg.bind_addr.trim().is_empty() {
+            return Err(Error::InvalidInput("bind_addr must not be empty".into()));
+        }
+        if cfg.rpc_secret_ref.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "rpc_secret_ref must not be empty".into(),
+            ));
+        }
+
+        // Resolve shared secret from SecretProvider before binding or accepting traffic;
+        // never log the returned value.
+        let raw_secret = secrets.resolve(&cfg.rpc_secret_ref).await?;
+        let shared_secret = SharedSecret::new(raw_secret)?;
+
         let listener = TcpListener::bind(&cfg.bind_addr)
             .await
             .map_err(|e| Error::Backend(format!("bind internal RPC {}: {e}", cfg.bind_addr)))?;
@@ -225,6 +266,7 @@ impl K8sCoordNode {
 
         let rpc_router = build_internal_router(RpcServerState {
             pod_id: cfg.pod_id.clone(),
+            shared_secret: shared_secret.clone(),
             leader_state: Arc::clone(&leader_state),
         });
         let (http_tx, http_rx) = oneshot::channel::<()>();
@@ -245,8 +287,9 @@ impl K8sCoordNode {
                 table_lister,
                 clock,
                 leader_state,
-                cached_leader_addr: RwLock::new(None),
-                rpc: RpcClient::new(),
+                cached_leader: RwLock::new(None),
+                min_observed_term: AtomicU64::new(0),
+                rpc: RpcClient::new(shared_secret),
             }),
         };
 
@@ -271,6 +314,17 @@ impl K8sCoordNode {
 
     pub fn election(&self) -> &K8sLeaseElection {
         &self.inner.election
+    }
+
+    /// Highest Kubernetes `Lease` transition number observed by this node.
+    pub fn observed_term(&self) -> u64 {
+        self.inner.min_observed_term.load(Ordering::Acquire)
+    }
+
+    fn record_term(&self, term: u64) {
+        self.inner
+            .min_observed_term
+            .fetch_max(term, Ordering::AcqRel);
     }
 
     /// True if this pod currently considers itself the active leader.
@@ -308,13 +362,6 @@ impl K8sCoordNode {
     }
 
     /// Execute one leadership campaign/renewal step.
-    ///
-    /// - If currently leader: attempts to renew the Kubernetes `Lease`. On `StaleToken`, or if a
-    ///   network/API error persists past `renew_deadline`, immediately steps down so this pod
-    ///   stops serving leader RPCs before `lease_duration` expires.
-    /// - If follower: campaigns for the Kubernetes `Lease`. If won, rebuilds
-    ///   [`LeaderMemoryState`] from [`StateStore`] checkpoints and bumps fencing tokens above
-    ///   both the K8s Lease token and every persisted checkpoint token.
     pub async fn step_election(&self) -> Result<ElectionStep> {
         let cfg = self.inner.election.config().clone();
 
@@ -370,9 +417,14 @@ impl K8sCoordNode {
                 cfg.lease_duration,
             )
             .await?;
+            let term = rebuilt.leader_term();
             let token_offset = rebuilt.token_offset();
+            self.record_term(term);
             *self.inner.leader_state.write().await = Some(Arc::new(rebuilt));
-            *self.inner.cached_leader_addr.write().await = Some(self.inner.listen_addr.clone());
+            *self.inner.cached_leader.write().await = Some(CachedLeader {
+                addr: self.inner.listen_addr.clone(),
+                term,
+            });
             return Ok(ElectionStep::Leader {
                 token: lease.token,
                 token_offset,
@@ -388,20 +440,25 @@ impl K8sCoordNode {
             return Ok(());
         };
         current.mark_stepped_down();
-        *self.inner.cached_leader_addr.write().await = None;
+        *self.inner.cached_leader.write().await = None;
         self.inner.election.resign(current.leader_lease()).await
     }
 
     async fn inspect_as_follower(&self) -> Result<ElectionStep> {
         let Some(rec) = self.inner.election.inspect_leader().await? else {
-            *self.inner.cached_leader_addr.write().await = None;
+            *self.inner.cached_leader.write().await = None;
             return Ok(ElectionStep::NoLeader);
         };
         if !rec.active {
-            *self.inner.cached_leader_addr.write().await = None;
+            *self.inner.cached_leader.write().await = None;
             return Ok(ElectionStep::NoLeader);
         }
-        *self.inner.cached_leader_addr.write().await = rec.leader_addr.clone();
+        self.record_term(rec.lease_transitions);
+        *self.inner.cached_leader.write().await =
+            rec.leader_addr.as_ref().map(|addr| CachedLeader {
+                addr: addr.clone(),
+                term: rec.lease_transitions,
+            });
         Ok(ElectionStep::Follower {
             leader_id: rec.holder_identity,
             leader_addr: rec.leader_addr,
@@ -409,7 +466,7 @@ impl K8sCoordNode {
         })
     }
 
-    async fn refresh_leader_addr(&self) -> Result<String> {
+    async fn refresh_leader(&self) -> Result<CachedLeader> {
         let rec = self
             .inner
             .election
@@ -418,30 +475,42 @@ impl K8sCoordNode {
             .filter(|r| r.active);
         let Some(LeaderRecord {
             leader_addr: Some(addr),
+            lease_transitions,
             ..
         }) = rec
         else {
-            *self.inner.cached_leader_addr.write().await = None;
+            *self.inner.cached_leader.write().await = None;
             return Err(Error::Backend(
                 "no active leader with advertised address".into(),
             ));
         };
-        *self.inner.cached_leader_addr.write().await = Some(addr.clone());
-        Ok(addr)
+        let min_term = self.observed_term();
+        if lease_transitions < min_term {
+            *self.inner.cached_leader.write().await = None;
+            return Err(Error::StaleToken);
+        }
+        self.record_term(lease_transitions);
+        let target = CachedLeader {
+            addr,
+            term: lease_transitions,
+        };
+        *self.inner.cached_leader.write().await = Some(target.clone());
+        Ok(target)
     }
 
-    async fn resolve_leader_addr(&self) -> Result<String> {
-        if let Some(addr) = self.inner.cached_leader_addr.read().await.clone()
-            && addr != self.inner.listen_addr
+    async fn resolve_leader(&self) -> Result<CachedLeader> {
+        if let Some(cached) = self.inner.cached_leader.read().await.clone()
+            && cached.addr != self.inner.listen_addr
+            && cached.term >= self.observed_term()
         {
-            return Ok(addr);
+            return Ok(cached);
         }
-        self.refresh_leader_addr().await
+        self.refresh_leader().await
     }
 
     /// Execute a coordination operation locally if this pod is the active leader, or forward over
-    /// internal HTTP to the current leader pod (with one automatic leader-rediscovery retry on
-    /// `503 NotLeader` or transport failure).
+    /// the authenticated, term-fenced internal HTTP API (with one automatic leader-rediscovery
+    /// retry on `503 NotLeader` or `StaleTerm`).
     async fn route_op<T, LocalF, LocalFut, RemoteF, RemoteFut>(
         &self,
         local_op: LocalF,
@@ -450,54 +519,82 @@ impl K8sCoordNode {
     where
         LocalF: Fn(Arc<LeaderMemoryState>) -> LocalFut,
         LocalFut: std::future::Future<Output = std::result::Result<T, LeaderOpError>>,
-        RemoteF: Fn(RpcClient, String) -> RemoteFut,
-        RemoteFut: std::future::Future<Output = std::result::Result<T, LeaderOpError>>,
+        RemoteF: Fn(RpcClient, String, u64) -> RemoteFut,
+        RemoteFut: std::future::Future<Output = std::result::Result<(T, u64), LeaderOpError>>,
     {
         if let Some(st) = self.active_local_leader().await {
             match local_op(st).await {
                 Ok(v) => return Ok(v),
                 Err(LeaderOpError::Core(e)) => return Err(e),
+                Err(LeaderOpError::Unauthorized) => {
+                    return Err(Error::Backend("internal RPC authentication failed".into()));
+                }
+                Err(LeaderOpError::StaleTerm { .. }) => return Err(Error::StaleToken),
                 Err(LeaderOpError::NotLeader) => {
                     self.step_down_local().await;
                 }
             }
         }
 
+        let mut last_stale_term = false;
         for attempt in 0..2 {
-            let addr = if attempt == 0 {
-                self.resolve_leader_addr().await?
+            let target = if attempt == 0 {
+                self.resolve_leader().await?
             } else {
-                self.refresh_leader_addr().await?
+                self.refresh_leader().await?
             };
 
-            // If rediscovery says WE are the leader, check local state directly.
-            if addr == self.inner.listen_addr {
+            if target.addr == self.inner.listen_addr {
                 if let Some(st) = self.active_local_leader().await {
                     match local_op(st).await {
                         Ok(v) => return Ok(v),
                         Err(LeaderOpError::Core(e)) => return Err(e),
+                        Err(LeaderOpError::Unauthorized) => {
+                            return Err(Error::Backend(
+                                "internal RPC authentication failed".into(),
+                            ));
+                        }
+                        Err(LeaderOpError::StaleTerm { .. }) => return Err(Error::StaleToken),
                         Err(LeaderOpError::NotLeader) => {
                             self.step_down_local().await;
                             continue;
                         }
                     }
                 }
-                *self.inner.cached_leader_addr.write().await = None;
+                *self.inner.cached_leader.write().await = None;
                 continue;
             }
 
-            match remote_op(self.inner.rpc.clone(), addr).await {
-                Ok(v) => return Ok(v),
+            let expected_term = target.term.max(self.observed_term());
+            match remote_op(self.inner.rpc.clone(), target.addr, expected_term).await {
+                Ok((v, resp_term)) => {
+                    self.record_term(resp_term);
+                    return Ok(v);
+                }
                 Err(LeaderOpError::Core(e)) => return Err(e),
+                Err(LeaderOpError::Unauthorized) => {
+                    return Err(Error::Backend("internal RPC authentication failed".into()));
+                }
+                Err(LeaderOpError::StaleTerm { observed, .. }) => {
+                    if observed > expected_term {
+                        self.record_term(observed);
+                    }
+                    last_stale_term = true;
+                    *self.inner.cached_leader.write().await = None;
+                }
                 Err(LeaderOpError::NotLeader) => {
-                    *self.inner.cached_leader_addr.write().await = None;
+                    *self.inner.cached_leader.write().await = None;
                 }
             }
         }
 
-        Err(Error::Backend(
-            "no active leader available for coordination RPC".into(),
-        ))
+        if last_stale_term {
+            Err(Error::StaleToken)
+        } else {
+            Err(Error::Backend(
+                "no active leader available for coordination RPC".into(),
+            ))
+        }
     }
 }
 
@@ -535,14 +632,15 @@ impl LeaseStore for K8sCoordNode {
                 let o = owner_s.clone();
                 async move { st.lease_acquire(&k, &o, ttl).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let k = key_s.clone();
                 let o = owner_s.clone();
                 async move {
-                    let res: Option<WireLease> = rpc
+                    let (res, resp_term): (Option<WireLease>, u64) = rpc
                         .post_json(
                             &addr,
                             "/internal/v1/lease/acquire",
+                            term,
                             &LeaseAcquireReq {
                                 key: k,
                                 owner: o,
@@ -550,7 +648,7 @@ impl LeaseStore for K8sCoordNode {
                             },
                         )
                         .await?;
-                    Ok(res.map(Lease::from))
+                    Ok((res.map(Lease::from), resp_term))
                 }
             },
         )
@@ -565,18 +663,21 @@ impl LeaseStore for K8sCoordNode {
                 let l = l.clone();
                 async move { st.lease_renew(&l, ttl).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let l = l.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/lease/renew",
-                        &LeaseRenewReq {
-                            lease: l.into(),
-                            ttl_ms: ms,
-                        },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/lease/renew",
+                            term,
+                            &LeaseRenewReq {
+                                lease: l.into(),
+                                ttl_ms: ms,
+                            },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -590,15 +691,18 @@ impl LeaseStore for K8sCoordNode {
                 let l = l.clone();
                 async move { st.lease_release(&l).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let l = l.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/lease/release",
-                        &LeaseOnlyReq { lease: l.into() },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/lease/release",
+                            term,
+                            &LeaseOnlyReq { lease: l.into() },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -614,15 +718,18 @@ impl WorkQueue for K8sCoordNode {
                 let s = split.clone();
                 async move { st.work_enqueue(s).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let s = split.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/work/enqueue",
-                        &WorkEnqueueReq { split: s },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/work/enqueue",
+                            term,
+                            &WorkEnqueueReq { split: s },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -637,13 +744,14 @@ impl WorkQueue for K8sCoordNode {
                 let w = w.clone();
                 async move { st.work_lease(&w, n, ttl).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let w = w.clone();
                 async move {
-                    let res: Vec<WireLeasedSplit> = rpc
+                    let (res, resp_term): (Vec<WireLeasedSplit>, u64) = rpc
                         .post_json(
                             &addr,
                             "/internal/v1/work/lease",
+                            term,
                             &WorkLeaseReq {
                                 worker: w,
                                 n,
@@ -651,7 +759,7 @@ impl WorkQueue for K8sCoordNode {
                             },
                         )
                         .await?;
-                    Ok(res.into_iter().map(LeasedSplit::from).collect())
+                    Ok((res.into_iter().map(LeasedSplit::from).collect(), resp_term))
                 }
             },
         )
@@ -666,18 +774,21 @@ impl WorkQueue for K8sCoordNode {
                 let l = l.clone();
                 async move { st.work_renew(&l, ttl).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let l = l.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/work/renew",
-                        &LeaseRenewReq {
-                            lease: l.into(),
-                            ttl_ms: ms,
-                        },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/work/renew",
+                            term,
+                            &LeaseRenewReq {
+                                lease: l.into(),
+                                ttl_ms: ms,
+                            },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -691,15 +802,18 @@ impl WorkQueue for K8sCoordNode {
                 let l = l.clone();
                 async move { st.work_complete(&l).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let l = l.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/work/complete",
-                        &LeaseOnlyReq { lease: l.into() },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/work/complete",
+                            term,
+                            &LeaseOnlyReq { lease: l.into() },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -713,18 +827,21 @@ impl WorkQueue for K8sCoordNode {
                 let l = l.clone();
                 async move { st.work_fail(&l, retryable).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let l = l.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/work/fail",
-                        &WorkFailReq {
-                            lease: l.into(),
-                            retryable,
-                        },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/work/fail",
+                            term,
+                            &WorkFailReq {
+                                lease: l.into(),
+                                retryable,
+                            },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -741,20 +858,21 @@ impl TriggerDedup for K8sCoordNode {
                 let s = sched.clone();
                 async move { st.trigger_claim(&s, fire_at).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let s = sched.clone();
                 async move {
-                    let resp: TriggerClaimResp = rpc
+                    let (resp, resp_term): (TriggerClaimResp, u64) = rpc
                         .post_json(
                             &addr,
                             "/internal/v1/trigger/claim",
+                            term,
                             &TriggerClaimReq {
                                 schedule: s,
                                 fire_at,
                             },
                         )
                         .await?;
-                    Ok(resp.claimed)
+                    Ok((resp.claimed, resp_term))
                 }
             },
         )
@@ -780,14 +898,15 @@ impl ConcurrencyLimiter for K8sCoordNode {
                 let ow = ow.clone();
                 async move { st.limit_acquire(&sc, &ow, limit, ttl).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let sc = sc.clone();
                 let ow = ow.clone();
                 async move {
-                    let res: Option<WireLease> = rpc
+                    let (res, resp_term): (Option<WireLease>, u64) = rpc
                         .post_json(
                             &addr,
                             "/internal/v1/limit/acquire",
+                            term,
                             &LimitAcquireReq {
                                 scope: sc,
                                 owner: ow,
@@ -796,7 +915,7 @@ impl ConcurrencyLimiter for K8sCoordNode {
                             },
                         )
                         .await?;
-                    Ok(res.map(Lease::from))
+                    Ok((res.map(Lease::from), resp_term))
                 }
             },
         )
@@ -811,18 +930,21 @@ impl ConcurrencyLimiter for K8sCoordNode {
                 let l = l.clone();
                 async move { st.limit_renew(&l, ttl).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let l = l.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/limit/renew",
-                        &LeaseRenewReq {
-                            lease: l.into(),
-                            ttl_ms: ms,
-                        },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/limit/renew",
+                            term,
+                            &LeaseRenewReq {
+                                lease: l.into(),
+                                ttl_ms: ms,
+                            },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -836,15 +958,18 @@ impl ConcurrencyLimiter for K8sCoordNode {
                 let l = l.clone();
                 async move { st.limit_release(&l).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let l = l.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/limit/release",
-                        &LeaseOnlyReq { lease: l.into() },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/limit/release",
+                            term,
+                            &LeaseOnlyReq { lease: l.into() },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -862,18 +987,21 @@ impl WorkerRegistry for K8sCoordNode {
                 let inf = inf.clone();
                 async move { st.worker_register(&inf, ttl).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let inf = inf.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/workers/register",
-                        &WorkerRegisterReq {
-                            info: inf,
-                            ttl_ms: ms,
-                        },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/workers/register",
+                            term,
+                            &WorkerRegisterReq {
+                                info: inf,
+                                ttl_ms: ms,
+                            },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -888,18 +1016,21 @@ impl WorkerRegistry for K8sCoordNode {
                 let wid = wid.clone();
                 async move { st.worker_heartbeat(&wid, ttl).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let wid = wid.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/workers/heartbeat",
-                        &WorkerHeartbeatReq {
-                            worker_id: wid,
-                            ttl_ms: ms,
-                        },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/workers/heartbeat",
+                            term,
+                            &WorkerHeartbeatReq {
+                                worker_id: wid,
+                                ttl_ms: ms,
+                            },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -913,15 +1044,18 @@ impl WorkerRegistry for K8sCoordNode {
                 let wid = wid.clone();
                 async move { st.worker_deregister(&wid).await }
             },
-            |rpc, addr| {
+            |rpc, addr, term| {
                 let wid = wid.clone();
                 async move {
-                    rpc.post_void(
-                        &addr,
-                        "/internal/v1/workers/deregister",
-                        &WorkerDeregisterReq { worker_id: wid },
-                    )
-                    .await
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/workers/deregister",
+                            term,
+                            &WorkerDeregisterReq { worker_id: wid },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
                 }
             },
         )
@@ -931,10 +1065,10 @@ impl WorkerRegistry for K8sCoordNode {
     async fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
         self.route_op(
             |st| async move { st.worker_list().await },
-            |rpc, addr| async move {
-                let res: Vec<WireWorkerRecord> =
-                    rpc.get_json(&addr, "/internal/v1/workers").await?;
-                Ok(res.into_iter().map(WorkerRecord::from).collect())
+            |rpc, addr, term| async move {
+                let (res, resp_term): (Vec<WireWorkerRecord>, u64) =
+                    rpc.get_json(&addr, "/internal/v1/workers", term).await?;
+                Ok((res.into_iter().map(WorkerRecord::from).collect(), resp_term))
             },
         )
         .await
@@ -946,11 +1080,15 @@ impl RuntimeInspector for K8sCoordNode {
     async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
         self.route_op(
             |st| async move { st.inspect_work_items(limit).await },
-            |rpc, addr| async move {
-                let res: Vec<WireWorkItemInfo> = rpc
-                    .get_json(&addr, &format!("/internal/v1/inspect/work?limit={limit}"))
+            |rpc, addr, term| async move {
+                let (res, resp_term): (Vec<WireWorkItemInfo>, u64) = rpc
+                    .get_json(
+                        &addr,
+                        &format!("/internal/v1/inspect/work?limit={limit}"),
+                        term,
+                    )
                     .await?;
-                Ok(res.into_iter().map(WorkItemInfo::from).collect())
+                Ok((res.into_iter().map(WorkItemInfo::from).collect(), resp_term))
             },
         )
         .await
@@ -959,11 +1097,15 @@ impl RuntimeInspector for K8sCoordNode {
     async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>> {
         self.route_op(
             |st| async move { st.inspect_leases(limit).await },
-            |rpc, addr| async move {
-                let res: Vec<WireLeaseInfo> = rpc
-                    .get_json(&addr, &format!("/internal/v1/inspect/leases?limit={limit}"))
+            |rpc, addr, term| async move {
+                let (res, resp_term): (Vec<WireLeaseInfo>, u64) = rpc
+                    .get_json(
+                        &addr,
+                        &format!("/internal/v1/inspect/leases?limit={limit}"),
+                        term,
+                    )
                     .await?;
-                Ok(res.into_iter().map(LeaseInfo::from).collect())
+                Ok((res.into_iter().map(LeaseInfo::from).collect(), resp_term))
             },
         )
         .await
@@ -981,8 +1123,8 @@ impl RuntimeInspector for K8sCoordNode {
     async fn list_checkpoint_tables(&self) -> Result<Vec<String>> {
         self.route_op(
             |st| async move { st.inspect_checkpoint_tables().await },
-            |rpc, addr| async move {
-                rpc.get_json(&addr, "/internal/v1/inspect/checkpoints")
+            |rpc, addr, term| async move {
+                rpc.get_json(&addr, "/internal/v1/inspect/checkpoints", term)
                     .await
             },
         )

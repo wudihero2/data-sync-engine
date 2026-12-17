@@ -6,10 +6,22 @@
 //!   strictly monotonic fencing tokens derived from `(leaseTransitions, holderIdentity)`.
 //! - [`K8sCoordNode`] runs the active leader's in-memory `LeaseStore`, `WorkQueue`,
 //!   `TriggerDedup`, `ConcurrencyLimiter`, `WorkerRegistry`, and `RuntimeInspector` (reusing
-//!   [`dse_coord_local::Local`]) and serves follower pods over an internal pod-network HTTP API.
+//!   [`dse_coord_local::Local`]) and serves follower pods over an authenticated, term-fenced
+//!   internal HTTP API.
 //! - On leader failover, the new leader rebuilds its state from [`dse_core::traits::StateStore`]
 //!   checkpoints and the new K8s `Lease`, bumping every fencing token strictly above both the
 //!   previous leader's tokens and every persisted checkpoint token so stale writes are rejected.
+//!
+//! ## Security Requirements
+//! - Every internal RPC carries `Authorization: Bearer <secret>` resolved from a Kubernetes
+//!   `Secret` via [`dse_core::traits::SecretProvider`] (for example [`K8sSecretProvider`]), never
+//!   logged, and compared in constant time ([`SharedSecret`]).
+//! - Every internal RPC request and response carries the K8s `Lease` transition number in
+//!   [`HEADER_LEADER_TERM`] (`x-dse-leader-term`); leaders reject requests from lower terms and
+//!   followers drop replies from lower terms.
+//! - Bind the internal RPC listener to the pod's specific IP (from the Kubernetes Downward API,
+//!   e.g. `<POD_IP>:18081`, or `127.0.0.1:0` in local tests) and enforce a Kubernetes
+//!   `NetworkPolicy` restricting ingress on that port exclusively to `dse` pods (see `README.md`).
 
 pub mod clock;
 pub mod leader_state;
@@ -18,6 +30,7 @@ pub mod lease;
 pub mod mock_k8s;
 pub mod node;
 pub mod rpc;
+pub mod secret;
 
 pub use clock::{ManualClock, SystemWallClock, WallClock};
 pub use leader_state::{
@@ -28,3 +41,5 @@ pub use lease::{
     K8sLeaseElection, LeaderRecord, holder_identity_tag, leader_fencing_token,
 };
 pub use node::{ElectionStep, K8sCoordConfig, K8sCoordNode, NodeHandle};
+pub use rpc::HEADER_LEADER_TERM;
+pub use secret::{K8sSecretProvider, SharedSecret};

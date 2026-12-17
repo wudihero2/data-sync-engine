@@ -16,7 +16,10 @@ use axum::http::{Request, Response, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use http_body_util::BodyExt;
+use k8s_openapi::ByteString;
 use k8s_openapi::api::coordination::v1::Lease as K8sLease;
+use k8s_openapi::api::core::v1::Secret as K8sSecret;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Client;
 use kube::client::Body as KubeBody;
 use serde_json::{Value, json};
@@ -31,6 +34,7 @@ use tower::{ServiceExt, service_fn};
 #[derive(Default)]
 struct LeaseStoreInner {
     leases: RwLock<BTreeMap<(String, String), K8sLease>>,
+    secrets: RwLock<BTreeMap<(String, String), K8sSecret>>,
     rv_seq: AtomicU64,
     partitioned_pods: RwLock<BTreeSet<String>>,
 }
@@ -80,6 +84,27 @@ impl FakeK8sLeaseServer {
     /// Restore Kubernetes API connectivity for `pod_id`.
     pub async fn heal_pod(&self, pod_id: &str) {
         self.inner.partitioned_pods.write().await.remove(pod_id);
+    }
+
+    /// Seed or update a Kubernetes `core/v1 Secret` key in the fake API server so pods can
+    /// resolve it through [`crate::K8sSecretProvider`].
+    pub async fn put_secret(&self, ns: &str, name: &str, key: &str, value: &str) {
+        let mut guard = self.inner.secrets.write().await;
+        let entry = guard
+            .entry((ns.to_string(), name.to_string()))
+            .or_insert_with(|| K8sSecret {
+                metadata: ObjectMeta {
+                    name: Some(name.to_string()),
+                    namespace: Some(ns.to_string()),
+                    ..Default::default()
+                },
+                data: Some(BTreeMap::new()),
+                ..Default::default()
+            });
+        entry
+            .data
+            .get_or_insert_with(BTreeMap::new)
+            .insert(key.to_string(), ByteString(value.as_bytes().to_vec()));
     }
 
     /// Build a real [`kube::Client`] backed by this fake API server via `tower::service_fn`,
@@ -150,6 +175,10 @@ impl FakeK8sLeaseServer {
             .route(
                 "/apis/coordination.k8s.io/v1/namespaces/{ns}/leases/{name}",
                 get(handle_get_lease).put(handle_replace_lease),
+            )
+            .route(
+                "/api/v1/namespaces/{ns}/secrets/{name}",
+                get(handle_get_secret),
             )
             .with_state(Arc::clone(&self.inner))
     }
@@ -250,4 +279,26 @@ async fn handle_replace_lease(
     lease.metadata.resource_version = Some(rv.to_string());
     guard.insert((ns, name), lease.clone());
     lease_response(StatusCode::OK, &lease)
+}
+
+async fn handle_get_secret(
+    State(inner): State<Arc<LeaseStoreInner>>,
+    Path((ns, name)): Path<(String, String)>,
+) -> Response<AxumBody> {
+    let guard = inner.secrets.read().await;
+    match guard.get(&(ns.clone(), name.clone())) {
+        Some(secret) => {
+            let mut val: Value = serde_json::to_value(secret).unwrap_or(Value::Null);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("apiVersion".into(), json!("v1"));
+                obj.insert("kind".into(), json!("Secret"));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
+        None => k8s_status(
+            StatusCode::NOT_FOUND,
+            "NotFound",
+            format!("secrets \"{name}\" not found in namespace \"{ns}\""),
+        ),
+    }
 }

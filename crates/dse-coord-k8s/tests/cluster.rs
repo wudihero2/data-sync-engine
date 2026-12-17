@@ -1,26 +1,47 @@
 //! Cluster-free tests for `dse-coord-k8s`:
 //! - `kube-rs` `LeaderElection` conformance (both `tower::service_fn` and real loopback TCP HTTP)
-//! - 3-node in-process `dse-core` conformance suites (`LeaseStore`, `WorkQueue`, `TriggerDedup`,
-//!   `ConcurrencyLimiter`, `WorkerRegistry`) + `RuntimeInspector` consistency across leader/followers
-//! - Leader failover with `StateStore` checkpoint rebuild and fencing-token bump
-//! - Network partition where the old leader keeps writing (self-fenced + hard `StateStore`/leader fenced)
-//! - Lease expiry with concurrent takeover race (`resourceVersion` CAS) and stale-token rejection.
+//! - ALL `dse-core` coordination conformance suites (`LeaseStore`, `WorkQueue`, `TriggerDedup`,
+//!   `ConcurrencyLimiter`, `WorkerRegistry`, AND `RuntimeInspector` with `ensure_leader` hook)
+//!   running against a 3-node in-process cluster authenticated via `K8sSecretProvider`
+//! - Internal RPC security: missing secret, wrong secret, and bidirectional stale-term rejection
+//! - Leader failover, abrupt crash without resign, network partition fencing, and lease expiry.
 
+use axum::Json;
+use axum::Router;
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
 use chrono::Utc;
 use dse_coord_k8s::mock_k8s::FakeK8sLeaseServer;
+use dse_coord_k8s::rpc::{LeaseAcquireReq, RpcClient};
 use dse_coord_k8s::{
-    ElectionStep, InspectorTableLister, K8sCoordConfig, K8sCoordNode, K8sLeaseConfig,
-    K8sLeaseElection, ManualClock, NodeHandle, TrackedTables, leader_fencing_token,
+    ElectionStep, HEADER_LEADER_TERM, InspectorTableLister, K8sCoordConfig, K8sCoordNode,
+    K8sLeaseConfig, K8sLeaseElection, K8sSecretProvider, LeaderOpError, ManualClock, NodeHandle,
+    SharedSecret, TrackedTables, leader_fencing_token,
 };
 use dse_coord_local::Local;
 use dse_core::traits::{
-    Checkpoint, ConcurrencyLimiter, LeaderElection, LeaseStore, RuntimeInspector, StateStore,
-    WorkItemState, WorkQueue, WorkerInfo, WorkerRegistry,
+    Checkpoint, ConcurrencyLimiter, LeaderElection, Lease, LeaseStore, RuntimeInspector,
+    SecretProvider, StateStore, WorkItemState, WorkQueue, WorkerInfo, WorkerRegistry,
 };
 use dse_core::{Error, Split, SplitPayload, conformance};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+const TEST_RPC_SECRET_REF: &str = "k8s:default/dse-rpc-secret/token";
+const TEST_RPC_SECRET_VAL: &str = "dse-cluster-shared-rpc-secret-9f8e7d6c";
+
+struct StaticSecret(String);
+
+#[async_trait::async_trait]
+impl SecretProvider for StaticSecret {
+    async fn resolve(&self, _reference: &str) -> dse_core::Result<String> {
+        Ok(self.0.clone())
+    }
+}
 
 struct ThreeNodeCluster {
     k8s: FakeK8sLeaseServer,
@@ -31,8 +52,14 @@ struct ThreeNodeCluster {
 }
 
 impl ThreeNodeCluster {
-    async fn start(lease_name: &str, lease_duration: Duration, renew_deadline: Duration) -> Self {
+    async fn start_unelected(
+        lease_name: &str,
+        lease_duration: Duration,
+        renew_deadline: Duration,
+    ) -> Self {
         let k8s = FakeK8sLeaseServer::new();
+        k8s.put_secret("default", "dse-rpc-secret", "token", TEST_RPC_SECRET_VAL)
+            .await;
         let clock = Arc::new(ManualClock::new(Utc::now()));
         let state_store = Arc::new(Local::new(clock.clone()));
         let table_lister = Arc::new(InspectorTableLister(Arc::clone(&state_store) as _));
@@ -42,17 +69,20 @@ impl ThreeNodeCluster {
 
         for i in 1..=3 {
             let pod_id = format!("pod-{i}");
-            let mut cfg = K8sCoordConfig::for_local_test(&pod_id, lease_name);
+            let mut cfg = K8sCoordConfig::for_local_test(&pod_id, lease_name, TEST_RPC_SECRET_REF);
             cfg.lease.lease_duration = lease_duration;
             cfg.lease.renew_deadline = renew_deadline;
             cfg.lease.retry_period = Duration::from_millis(50);
 
             let client = k8s.client_for_pod(&pod_id, &cfg.lease.namespace);
+            let secrets: Arc<dyn SecretProvider> =
+                Arc::new(K8sSecretProvider::new(client.clone(), "default"));
             let (node, handle) = K8sCoordNode::start_with_clock(
                 cfg,
                 client,
                 Arc::clone(&state_store) as _,
                 Arc::clone(&table_lister) as _,
+                secrets,
                 clock.clone(),
             )
             .await
@@ -61,26 +91,38 @@ impl ThreeNodeCluster {
             handles.push(handle);
         }
 
-        // Elect pod-1 as initial leader and let pod-2 / pod-3 discover it as followers
-        assert!(matches!(
-            nodes[0].step_election().await.unwrap(),
-            ElectionStep::Leader { .. }
-        ));
-        assert!(matches!(
-            nodes[1].step_election().await.unwrap(),
-            ElectionStep::Follower { ref leader_id, .. } if leader_id == "pod-1"
-        ));
-        assert!(matches!(
-            nodes[2].step_election().await.unwrap(),
-            ElectionStep::Follower { ref leader_id, .. } if leader_id == "pod-1"
-        ));
-
         Self {
             k8s,
             clock,
             state_store,
             nodes,
             handles,
+        }
+    }
+
+    async fn start(lease_name: &str, lease_duration: Duration, renew_deadline: Duration) -> Self {
+        let cluster = Self::start_unelected(lease_name, lease_duration, renew_deadline).await;
+        cluster.elect_pod1().await;
+        cluster
+    }
+
+    async fn elect_pod1(&self) -> Lease {
+        let tok = match self.nodes[0].step_election().await.unwrap() {
+            ElectionStep::Leader { token, .. } => token,
+            other => panic!("expected pod-1 to become leader, got {other:?}"),
+        };
+        assert!(matches!(
+            self.nodes[1].step_election().await.unwrap(),
+            ElectionStep::Follower { ref leader_id, .. } if leader_id == "pod-1"
+        ));
+        assert!(matches!(
+            self.nodes[2].step_election().await.unwrap(),
+            ElectionStep::Follower { ref leader_id, .. } if leader_id == "pod-1"
+        ));
+        Lease {
+            key: "leader".into(),
+            owner: "pod-1".into(),
+            token: tok,
         }
     }
 
@@ -93,7 +135,6 @@ impl ThreeNodeCluster {
 
 #[tokio::test]
 async fn k8s_lease_election_passes_conformance_via_tower_service_and_real_loopback_http() {
-    // 1. Via tower::service_fn client
     let clock = Arc::new(ManualClock::new(Utc::now()));
     let k8s = FakeK8sLeaseServer::new();
     let seq = std::sync::atomic::AtomicU64::new(0);
@@ -115,7 +156,6 @@ async fn k8s_lease_election_passes_conformance_via_tower_service_and_real_loopba
     )
     .await;
 
-    // 2. Via real loopback TCP HTTP + kube::Client::try_from(kube::Config::new(uri))
     let bound = k8s.bind_loopback().await;
     let uri: http::Uri = bound.uri().parse().unwrap();
     let http_client = kube::Client::try_from(kube::Config::new(uri)).unwrap();
@@ -139,7 +179,6 @@ async fn k8s_lease_election_passes_conformance_via_tower_service_and_real_loopba
     .await;
     bound.shutdown().await;
 
-    // Verify fencing token monotonicity and holder_identity differentiation
     let t1_a = leader_fencing_token(1, "pod-a").unwrap();
     let t1_b = leader_fencing_token(1, "pod-b").unwrap();
     let t2_a = leader_fencing_token(2, "pod-a").unwrap();
@@ -148,13 +187,11 @@ async fn k8s_lease_election_passes_conformance_via_tower_service_and_real_loopba
 }
 
 #[tokio::test]
-async fn three_node_cluster_passes_all_dse_core_coordination_conformance_suites() {
-    // Give the cluster leader a long lease_duration so sub-lease TTL advances (10s..20s)
-    // inside conformance tests expire sub-leases without expiring the cluster leader itself.
+async fn three_node_cluster_passes_all_dse_core_conformance_suites_including_runtime_inspector() {
     let long_lease = Duration::from_secs(600);
     let long_renew = Duration::from_secs(500);
 
-    // 1. LeaseStore conformance executed from follower pod-2 (routed over HTTP to leader pod-1)
+    // 1. LeaseStore conformance via follower pod-2
     {
         let cluster = ThreeNodeCluster::start("conf-lease", long_lease, long_renew).await;
         let follower = cluster.nodes[1].clone();
@@ -163,7 +200,7 @@ async fn three_node_cluster_passes_all_dse_core_coordination_conformance_suites(
         cluster.shutdown().await;
     }
 
-    // 2. WorkQueue conformance executed from follower pod-3
+    // 2. WorkQueue conformance via follower pod-3
     {
         let cluster = ThreeNodeCluster::start("conf-work", long_lease, long_renew).await;
         let follower = cluster.nodes[2].clone();
@@ -172,7 +209,7 @@ async fn three_node_cluster_passes_all_dse_core_coordination_conformance_suites(
         cluster.shutdown().await;
     }
 
-    // 3. TriggerDedup conformance (50 concurrent tasks from follower pod-2)
+    // 3. TriggerDedup conformance (50 concurrent tasks via follower pod-2)
     {
         let cluster = ThreeNodeCluster::start("conf-dedup", long_lease, long_renew).await;
         let follower = cluster.nodes[1].clone();
@@ -180,7 +217,7 @@ async fn three_node_cluster_passes_all_dse_core_coordination_conformance_suites(
         cluster.shutdown().await;
     }
 
-    // 4. ConcurrencyLimiter conformance (100 concurrent tasks from follower pod-3)
+    // 4. ConcurrencyLimiter conformance (100 concurrent tasks via follower pod-3)
     {
         let cluster = ThreeNodeCluster::start("conf-limit", long_lease, long_renew).await;
         let follower = cluster.nodes[2].clone();
@@ -189,7 +226,7 @@ async fn three_node_cluster_passes_all_dse_core_coordination_conformance_suites(
         cluster.shutdown().await;
     }
 
-    // 5. WorkerRegistry conformance executed from follower pod-2
+    // 5. WorkerRegistry conformance via follower pod-2
     {
         let cluster = ThreeNodeCluster::start("conf-workers", long_lease, long_renew).await;
         let follower = cluster.nodes[1].clone();
@@ -197,6 +234,269 @@ async fn three_node_cluster_passes_all_dse_core_coordination_conformance_suites(
         conformance::worker_registry(move || follower.clone(), move |d| clock.advance(d)).await;
         cluster.shutdown().await;
     }
+
+    // 6. RuntimeInspector conformance (the exact shared dse-core suite!) on a 3-node setup,
+    //    exercising the `ensure_leader` setup hook and calling through follower pod-2!
+    {
+        let cluster = ThreeNodeCluster::start_unelected(
+            "conf-inspector",
+            Duration::from_secs(10),
+            Duration::from_secs(8),
+        )
+        .await;
+        let pod1 = cluster.nodes[0].clone();
+        let follower = cluster.nodes[1].clone();
+        let pod3 = cluster.nodes[2].clone();
+        let state_store = Arc::clone(&cluster.state_store);
+        let clock = Arc::clone(&cluster.clock);
+
+        conformance::runtime_inspector(
+            move || follower.clone(),
+            move || (*state_store).clone(),
+            move |follower_node, _ttl| async move {
+                let tok = match pod1.step_election().await.unwrap() {
+                    ElectionStep::Leader { token, .. } => token,
+                    other => panic!("expected pod-1 leader, got {other:?}"),
+                };
+                assert!(matches!(
+                    follower_node.step_election().await.unwrap(),
+                    ElectionStep::Follower { ref leader_id, .. } if leader_id == "pod-1"
+                ));
+                assert!(matches!(
+                    pod3.step_election().await.unwrap(),
+                    ElectionStep::Follower { ref leader_id, .. } if leader_id == "pod-1"
+                ));
+                Lease {
+                    key: "leader".into(),
+                    owner: "pod-1".into(),
+                    token: tok,
+                }
+            },
+            move |d| clock.advance(d),
+        )
+        .await;
+        cluster.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn internal_rpc_rejects_missing_secret_wrong_secret_and_stale_terms() {
+    let mut cluster = ThreeNodeCluster::start(
+        "rpc-security",
+        Duration::from_secs(15),
+        Duration::from_secs(10),
+    )
+    .await;
+
+    let pod1 = cluster.nodes[0].clone();
+    let pod2 = cluster.nodes[1].clone();
+    let pod3 = cluster.nodes[2].clone();
+
+    // 1. Missing secret in SecretProvider prevents node startup
+    {
+        let missing_cfg = K8sCoordConfig::for_local_test(
+            "pod-missing",
+            "rpc-security",
+            "default/no-such-secret/token",
+        );
+        let client = cluster.k8s.client_for_pod("pod-missing", "default");
+        let secrets: Arc<dyn SecretProvider> =
+            Arc::new(K8sSecretProvider::new(client.clone(), "default"));
+        let res = K8sCoordNode::start_with_clock(
+            missing_cfg,
+            client,
+            Arc::clone(&cluster.state_store) as _,
+            Arc::new(TrackedTables::default()),
+            secrets,
+            cluster.clock.clone(),
+        )
+        .await;
+        assert!(matches!(res, Err(Error::NotFound)));
+    }
+
+    let raw_http = reqwest::Client::new();
+    let acquire_url = format!("{}/internal/v1/lease/acquire", pod1.listen_addr());
+    let health_url = format!("{}/internal/v1/health", pod1.listen_addr());
+    let req_body = LeaseAcquireReq {
+        key: "enum:secret_test".into(),
+        owner: "attacker".into(),
+        ttl_ms: 10_000,
+    };
+
+    // 2. Missing Authorization header -> 401 Unauthorized on both coordination & health endpoints
+    let resp_no_auth = raw_http
+        .post(&acquire_url)
+        .header(HEADER_LEADER_TERM, "1")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    let resp_health_no_auth = raw_http.get(&health_url).send().await.unwrap();
+    assert_eq!(resp_health_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Wrong Bearer secret -> 401 Unauthorized, and secret is never leaked in response body
+    let resp_wrong = raw_http
+        .post(&acquire_url)
+        .bearer_auth("wrong-secret-value")
+        .header(HEADER_LEADER_TERM, "1")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_wrong.status(), StatusCode::UNAUTHORIZED);
+    let wrong_body = resp_wrong.text().await.unwrap();
+    assert!(!wrong_body.contains(TEST_RPC_SECRET_VAL));
+    assert!(!wrong_body.contains("wrong-secret-value"));
+
+    // A follower configured with a mismatched secret cannot take leases on the cluster
+    {
+        let bad_cfg = K8sCoordConfig::for_local_test("pod-rogue", "rpc-security", "ignored");
+        let client = cluster.k8s.client_for_pod("pod-rogue", "default");
+        let bad_secrets: Arc<dyn SecretProvider> =
+            Arc::new(StaticSecret("completely-wrong-secret".into()));
+        let (rogue_node, rogue_handle) = K8sCoordNode::start_with_clock(
+            bad_cfg,
+            client,
+            Arc::clone(&cluster.state_store) as _,
+            Arc::new(TrackedTables::default()),
+            bad_secrets,
+            cluster.clock.clone(),
+        )
+        .await
+        .unwrap();
+        let err = LeaseStore::acquire(&rogue_node, "enum:hijack", "rogue", Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Backend(_)));
+        assert!(!err.to_string().contains("completely-wrong-secret"));
+        rogue_handle.shutdown().await;
+    }
+
+    // 4. Advance cluster to Term 2 (pod-1 resigns, pod-2 becomes Term 2 leader)
+    let h1 = cluster.handles.remove(0);
+    h1.shutdown().await;
+    assert!(matches!(
+        pod2.step_election().await.unwrap(),
+        ElectionStep::Leader { .. }
+    ));
+    assert_eq!(pod2.observed_term(), 2);
+
+    // 4a. Request carrying stale Term 1 sent to Term 2 leader -> 409 stale_term + x-dse-leader-term: 2
+    let term2_acquire_url = format!("{}/internal/v1/lease/acquire", pod2.listen_addr());
+    let stale_req_resp = raw_http
+        .post(&term2_acquire_url)
+        .bearer_auth(TEST_RPC_SECRET_VAL)
+        .header(HEADER_LEADER_TERM, "1")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_req_resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        stale_req_resp
+            .headers()
+            .get(HEADER_LEADER_TERM)
+            .and_then(|v| v.to_str().ok()),
+        Some("2")
+    );
+    let stale_body = stale_req_resp.text().await.unwrap();
+    assert!(stale_body.contains("stale_term"));
+
+    // 4b. Follower RpcClient expecting Term 2 MUST drop any reply carrying a lower term (Term 1)
+    //     or missing x-dse-leader-term altogether, even if the server replies 200 OK!
+    let fake_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = fake_listener.local_addr().unwrap();
+    let fake_router = Router::new()
+        .route(
+            "/stale-term-reply",
+            post(|| async {
+                let mut resp = (
+                    StatusCode::OK,
+                    Json(json!({"key": "lease:x", "owner": "old", "token": 1})),
+                )
+                    .into_response();
+                resp.headers_mut()
+                    .insert(HEADER_LEADER_TERM, HeaderValue::from_static("1"));
+                resp
+            }),
+        )
+        .route(
+            "/missing-term-reply",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({"key": "lease:x", "owner": "old", "token": 1})),
+                )
+                    .into_response()
+            }),
+        );
+    let (fake_tx, fake_rx) = oneshot::channel::<()>();
+    let fake_task = tokio::spawn(async move {
+        let _ = axum::serve(fake_listener, fake_router)
+            .with_graceful_shutdown(async {
+                let _ = fake_rx.await;
+            })
+            .await;
+    });
+
+    let rpc_client = RpcClient::new(SharedSecret::new(TEST_RPC_SECRET_VAL.into()).unwrap());
+    let dbg = format!("{rpc_client:?}");
+    assert!(!dbg.contains(TEST_RPC_SECRET_VAL));
+    assert!(dbg.contains("<redacted>"));
+
+    let dropped_lower = rpc_client
+        .post_json::<_, serde_json::Value>(
+            &format!("http://{fake_addr}"),
+            "/stale-term-reply",
+            2,
+            &req_body,
+        )
+        .await;
+    assert!(matches!(
+        dropped_lower,
+        Err(LeaderOpError::StaleTerm {
+            observed: 1,
+            expected: 2
+        })
+    ));
+
+    let dropped_missing = rpc_client
+        .post_json::<_, serde_json::Value>(
+            &format!("http://{fake_addr}"),
+            "/missing-term-reply",
+            2,
+            &req_body,
+        )
+        .await;
+    assert!(matches!(
+        dropped_missing,
+        Err(LeaderOpError::StaleTerm {
+            observed: 0,
+            expected: 2
+        })
+    ));
+
+    let _ = fake_tx.send(());
+    let _ = fake_task.await;
+
+    // 4c. Higher term request (Term 3) arriving at Term 2 leader causes it to step down (503 not_leader)
+    let higher_term_resp = raw_http
+        .post(&term2_acquire_url)
+        .bearer_auth(TEST_RPC_SECRET_VAL)
+        .header(HEADER_LEADER_TERM, "3")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(higher_term_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!pod2.is_leader().await);
+
+    // Legitimate follower pod-3 can still verify observed term is monotonically non-decreasing
+    assert!(pod3.observed_term() >= 1);
+
+    cluster.shutdown().await;
 }
 
 #[tokio::test]
@@ -282,7 +582,6 @@ async fn three_node_runtime_inspector_is_consistent_across_leader_and_followers(
         .await
         .unwrap();
 
-    // Leader and both followers see identical RuntimeInspector output
     for node in [leader, follower_a, follower_b] {
         let cur_leader = RuntimeInspector::current_leader(node)
             .await
@@ -330,7 +629,6 @@ async fn leader_failover_rebuilds_from_statestore_bumps_fencing_tokens_and_rerou
     let pod2 = cluster.nodes[1].clone();
     let pod3 = cluster.nodes[2].clone();
 
-    // 1. Term 1 (pod-1 is leader): follower pod-3 acquires table lease & writes StateStore checkpoint
     let l1 = LeaseStore::acquire(&pod3, "enum:lot_hist", "worker-3", Duration::from_secs(30))
         .await
         .unwrap()
@@ -357,12 +655,10 @@ async fn leader_failover_rebuilds_from_statestore_bumps_fencing_tokens_and_rerou
         .await
         .unwrap();
 
-    // 2. Failover: pod-1 gracefully resigns and shuts down
     let h1 = cluster.handles.remove(0);
     h1.shutdown().await;
     assert!(!pod1.is_leader().await);
 
-    // 3. pod-2 takes over leadership -> rebuilds checkpoints from StateStore and bumps fencing tokens
     let step2 = pod2.step_election().await.unwrap();
     let (leader2_tok, offset2) = match step2 {
         ElectionStep::Leader {
@@ -380,18 +676,13 @@ async fn leader_failover_rebuilds_from_statestore_bumps_fencing_tokens_and_rerou
     assert_eq!(recovered["lot_hist"].state["hw"], 5000);
     assert_eq!(recovered["orders"].state["hw"], 900);
 
-    // 4. Follower pod-3 (which still cached pod-1's now-dead address!) automatically rediscovers
-    //    pod-2 on its very next RPC!
     let l2 = LeaseStore::acquire(&pod3, "enum:lot_hist", "worker-3", Duration::from_secs(30))
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        l2.token > l1.token && l2.token > offset2,
-        "new leader must issue strictly higher fencing tokens"
-    );
+    assert!(l2.token > l1.token && l2.token > offset2);
+    assert_eq!(pod3.observed_term(), 2);
 
-    // 5. Old tokens from term 1 are rejected with StaleToken by the new leader
     assert!(matches!(
         LeaseStore::renew(&pod3, &l1, Duration::from_secs(30)).await,
         Err(Error::StaleToken)
@@ -405,7 +696,6 @@ async fn leader_failover_rebuilds_from_statestore_bumps_fencing_tokens_and_rerou
         Err(Error::StaleToken)
     ));
 
-    // 6. New leader writes checkpoint with l2.token; old l1.token is fenced in StateStore too
     cluster
         .state_store
         .save_batch(&[Checkpoint {
@@ -443,7 +733,6 @@ async fn network_partition_fences_old_leader_that_keeps_writing() {
     let pod2 = &cluster.nodes[1];
     let pod3 = &cluster.nodes[2];
 
-    // 1. Term 1: pod-1 is leader, acquires table lease L1 and writes checkpoint hw=100
     let l1 = LeaseStore::acquire(pod1, "enum:lot_hist", "pod-1", Duration::from_secs(30))
         .await
         .unwrap()
@@ -458,10 +747,8 @@ async fn network_partition_fences_old_leader_that_keeps_writing() {
         .await
         .unwrap();
 
-    // 2. Partition pod-1 away from Kubernetes API server
     cluster.k8s.partition_pod("pod-1").await;
 
-    // At t = 5s (< renew_deadline=10s): renew fails with Backend error, lease still active on K8s
     cluster.clock.advance(Duration::from_secs(5));
     assert!(matches!(pod1.step_election().await, Err(Error::Backend(_))));
     assert!(matches!(
@@ -469,14 +756,13 @@ async fn network_partition_fences_old_leader_that_keeps_writing() {
         ElectionStep::Follower { ref leader_id, .. } if leader_id == "pod-1"
     ));
 
-    // 3. At t = 11s (>= renew_deadline=10s, < lease_duration=15s):
-    //    pod-1 MUST self-fence and step down before lease_duration expires!
     cluster.clock.advance(Duration::from_secs(6));
     assert!(!pod1.is_leader().await);
-    // pod-1's internal HTTP server immediately rejects RPCs (returns 503 NotLeader)
+
     let client = reqwest::Client::new();
     let health: serde_json::Value = client
         .get(format!("{}/internal/v1/health", pod1.listen_addr()))
+        .bearer_auth(TEST_RPC_SECRET_VAL)
         .send()
         .await
         .unwrap()
@@ -485,7 +771,6 @@ async fn network_partition_fences_old_leader_that_keeps_writing() {
         .unwrap();
     assert_eq!(health["is_leader"], false);
 
-    // 4. At t = 16s (>= lease_duration=15s): K8s Lease expires and pod-2 wins term 2
     cluster.clock.advance(Duration::from_secs(5));
     let step2 = pod2.step_election().await.unwrap();
     assert!(matches!(step2, ElectionStep::Leader { .. }));
@@ -495,7 +780,6 @@ async fn network_partition_fences_old_leader_that_keeps_writing() {
         .unwrap();
     assert!(l2.token > l1.token);
 
-    // pod-2 advances checkpoint to hw=200 under new fencing token l2.token
     cluster
         .state_store
         .save_batch(&[Checkpoint {
@@ -506,7 +790,6 @@ async fn network_partition_fences_old_leader_that_keeps_writing() {
         .await
         .unwrap();
 
-    // 5. Zombie old leader (pod-1) keeps trying to write with its old token l1.token -> FENCED!
     let stale_write = cluster
         .state_store
         .save_batch(&[Checkpoint {
@@ -524,17 +807,14 @@ async fn network_partition_fences_old_leader_that_keeps_writing() {
             .unwrap()
             .unwrap()
             .state["hw"],
-        200,
-        "stale partitioned leader write must never overwrite new leader checkpoint"
+        200
     );
 
-    // Stale lease operations routed through follower pod-3 to new leader pod-2 -> StaleToken!
     assert!(matches!(
         LeaseStore::renew(pod3, &l1, Duration::from_secs(30)).await,
         Err(Error::StaleToken)
     ));
 
-    // 6. Heal partition: pod-1 rejoins as follower and transparently routes RPCs to pod-2
     cluster.k8s.heal_pod("pod-1").await;
     assert!(matches!(
         pod1.step_election().await.unwrap(),
@@ -552,11 +832,12 @@ async fn network_partition_fences_old_leader_that_keeps_writing() {
 #[tokio::test]
 async fn lease_expiry_concurrent_takeover_and_background_election_loop() {
     let k8s = FakeK8sLeaseServer::new();
+    k8s.put_secret("default", "dse-rpc-secret", "token", TEST_RPC_SECRET_VAL)
+        .await;
     let clock = Arc::new(ManualClock::new(Utc::now()));
     let state_store = Arc::new(Local::new(clock.clone()));
     let tracked = Arc::new(TrackedTables::new(["lot_hist"]));
 
-    // Seed a checkpoint with a high pre-existing token to verify token_offset >= max(cp.token, lease.token)
     let pre_existing_token = leader_fencing_token(1, "pod-1").unwrap() + 999;
     state_store
         .save_batch(&[Checkpoint {
@@ -571,16 +852,20 @@ async fn lease_expiry_concurrent_takeover_and_background_election_loop() {
     let mut handles = Vec::new();
     for i in 1..=3 {
         let pod_id = format!("pod-{i}");
-        let mut cfg = K8sCoordConfig::for_local_test(&pod_id, "expiry-race-lease");
+        let mut cfg =
+            K8sCoordConfig::for_local_test(&pod_id, "expiry-race-lease", TEST_RPC_SECRET_REF);
         cfg.lease.lease_duration = Duration::from_secs(15);
         cfg.lease.renew_deadline = Duration::from_secs(10);
         cfg.lease.retry_period = Duration::from_millis(20);
         let client = k8s.client_for_pod(&pod_id, "default");
+        let secrets: Arc<dyn SecretProvider> =
+            Arc::new(K8sSecretProvider::new(client.clone(), "default"));
         let (node, handle) = K8sCoordNode::start_with_clock(
             cfg,
             client,
             Arc::clone(&state_store) as _,
             Arc::clone(&tracked) as _,
+            secrets,
             clock.clone(),
         )
         .await
@@ -589,7 +874,6 @@ async fn lease_expiry_concurrent_takeover_and_background_election_loop() {
         handles.push(handle);
     }
 
-    // pod-1 becomes leader; its token_offset must be >= pre_existing_token!
     let (tok1, offset1) = match nodes[0].step_election().await.unwrap() {
         ElectionStep::Leader {
             token,
@@ -605,22 +889,18 @@ async fn lease_expiry_concurrent_takeover_and_background_election_loop() {
             .unwrap();
     assert!(lease_after_seed.token > pre_existing_token);
 
-    // Save raw K8s leader lease so we can verify renew/resign fail after expiry
-    let raw_leader_lease = dse_core::traits::Lease {
+    let raw_leader_lease = Lease {
         key: "leader".into(),
         owner: "pod-1".into(),
         token: tok1,
     };
 
-    // Advance 14s (< 15s): neither pod-2 nor pod-3 can take over
     clock.advance(Duration::from_secs(14));
     assert!(matches!(
         nodes[1].step_election().await.unwrap(),
         ElectionStep::Follower { ref leader_id, .. } if leader_id == "pod-1"
     ));
 
-    // Advance 2s (total 16s > 15s): lease expires!
-    // pod-2 and pod-3 race concurrently -> resourceVersion CAS ensures EXACTLY ONE wins!
     clock.advance(Duration::from_secs(2));
     let (r2, r3) = tokio::join!(nodes[1].step_election(), nodes[2].step_election());
     let s2 = r2.unwrap();
@@ -629,18 +909,13 @@ async fn lease_expiry_concurrent_takeover_and_background_election_loop() {
         .into_iter()
         .filter(|s| matches!(s, ElectionStep::Leader { .. }))
         .collect();
-    assert_eq!(
-        winners.len(),
-        1,
-        "CAS must elect exactly one new leader: s2={s2:?}, s3={s3:?}"
-    );
+    assert_eq!(winners.len(), 1, "CAS must elect exactly one new leader");
     let new_tok = match winners[0] {
         ElectionStep::Leader { token, .. } => *token,
         _ => unreachable!(),
     };
     assert!(new_tok > tok1);
 
-    // Old leader's renew and resign both return StaleToken
     assert!(matches!(
         nodes[0]
             .election()
@@ -653,7 +928,6 @@ async fn lease_expiry_concurrent_takeover_and_background_election_loop() {
         Err(Error::StaleToken)
     ));
 
-    // Start background election loop on the winner and verify it keeps renewing cleanly
     let winner_idx = if matches!(s2, ElectionStep::Leader { .. }) {
         1
     } else {
@@ -680,7 +954,6 @@ async fn abrupt_leader_crash_without_resign_recovers_after_lease_expiry() {
     let pod2 = cluster.nodes[1].clone();
     let pod3 = cluster.nodes[2].clone();
 
-    // Term 1: follower pod-3 acquires a lease and saves a checkpoint via pod-1
     let l1 = LeaseStore::acquire(&pod3, "enum:orders", "worker-3", Duration::from_secs(30))
         .await
         .unwrap()
@@ -695,11 +968,9 @@ async fn abrupt_leader_crash_without_resign_recovers_after_lease_expiry() {
         .await
         .unwrap();
 
-    // Leader pod-1 crashes abruptly WITHOUT resigning the K8s Lease
     let h1 = cluster.handles.remove(0);
     h1.crash_without_resign().await;
 
-    // Before lease_duration expires, pod-2 cannot steal the lease and RPCs fail cleanly
     cluster.clock.advance(Duration::from_secs(5));
     assert!(matches!(
         pod2.step_election().await.unwrap(),
@@ -711,7 +982,6 @@ async fn abrupt_leader_crash_without_resign_recovers_after_lease_expiry() {
             .is_err()
     );
 
-    // After lease_duration expires, pod-2 takes over, rebuilds checkpoints, and bumps tokens
     cluster.clock.advance(Duration::from_secs(11));
     assert!(matches!(
         pod2.step_election().await.unwrap(),
@@ -720,7 +990,6 @@ async fn abrupt_leader_crash_without_resign_recovers_after_lease_expiry() {
     let recovered = pod2.recovered_checkpoints().await.unwrap();
     assert_eq!(recovered["orders"].state["hw"], 42);
 
-    // Follower pod-3 automatically switches to pod-2 and receives a strictly higher fencing token
     let l2 = LeaseStore::acquire(&pod3, "enum:orders", "worker-3", Duration::from_secs(30))
         .await
         .unwrap()

@@ -1,5 +1,6 @@
 use dse_coord_local::{Clock, Local};
 use dse_core::conformance;
+use dse_core::traits::LeaderElection;
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -57,5 +58,11 @@ async fn workers() {
 async fn inspector() {
     let c = Arc::new(Manual::default());
     let local = Local::new(c.clone());
-    conformance::runtime_inspector(|| local.clone(), || local.clone(), |d| c.advance(d)).await;
+    conformance::runtime_inspector(
+        || local.clone(),
+        || local.clone(),
+        |coord, ttl| async move { coord.campaign("leader-1", ttl).await.unwrap().unwrap() },
+        |d| c.advance(d),
+    )
+    .await;
 }

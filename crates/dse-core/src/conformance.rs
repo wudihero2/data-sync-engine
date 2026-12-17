@@ -257,29 +257,44 @@ pub async fn worker_registry<T: WorkerRegistry>(
 }
 
 /// Conformance suite for [`RuntimeInspector`] paired with a [`StateStore`] on the same backend.
-pub async fn runtime_inspector<T, S>(
+///
+/// `ensure_leader` is called first with a handle to the coordinator and the leader `TTL` so
+/// backends that require an active leader before serving queue/lease operations (such as
+/// Kubernetes leader-memory mode) can elect or await a leader before the suite inspects and
+/// mutates runtime state. Backends whose queues work without a leader (local, PG) can pass
+/// `|c, ttl| async move { c.campaign("leader-1", ttl).await.unwrap().unwrap() }`.
+pub async fn runtime_inspector<T, S, F, Fut>(
     coord_factory: impl Fn() -> T,
     state_factory: impl Fn() -> S,
+    ensure_leader: F,
     advance: impl Fn(Duration),
 ) where
-    T: LeaseStore + LeaderElection + WorkQueue + WorkerRegistry + RuntimeInspector,
+    T: Clone + LeaseStore + LeaderElection + WorkQueue + WorkerRegistry + RuntimeInspector,
     S: StateStore,
+    F: FnOnce(T, Duration) -> Fut,
+    Fut: std::future::Future<Output = Lease>,
 {
+    const WORKER_TTL: Duration = Duration::from_secs(2);
+
     let coord = coord_factory();
     let state = state_factory();
 
-    // Initially empty
+    // 0. Elect / wait for an active leader before touching WorkQueue or LeaseStore
+    let leader_l = ensure_leader(coord.clone(), TTL).await;
+    let cur_leader = RuntimeInspector::current_leader(&coord)
+        .await
+        .unwrap()
+        .expect("active leader must be visible");
+    assert_eq!(cur_leader.owner, leader_l.owner);
+    assert_eq!(cur_leader.token, leader_l.token);
+    assert!(cur_leader.active);
+
+    // Initially empty runtime collections
     assert!(
         RuntimeInspector::list_work_items(&coord, 100)
             .await
             .unwrap()
             .is_empty()
-    );
-    assert!(
-        RuntimeInspector::current_leader(&coord)
-            .await
-            .unwrap()
-            .is_none()
     );
     assert!(
         RuntimeInspector::list_workers(&coord)
@@ -326,16 +341,7 @@ pub async fn runtime_inspector<T, S>(
     assert_eq!(w20_done.state, WorkItemState::Done);
     assert!(w20_done.owner.is_none());
 
-    // 2. Leases & LeaderElection
-    let leader_l = coord.campaign("leader-1", TTL).await.unwrap().unwrap();
-    let cur_leader = RuntimeInspector::current_leader(&coord)
-        .await
-        .unwrap()
-        .expect("active leader must be visible");
-    assert_eq!(cur_leader.owner, "leader-1");
-    assert_eq!(cur_leader.token, leader_l.token);
-    assert!(cur_leader.active);
-
+    // 2. Leases via LeaseStore + RuntimeInspector::list_leases
     let enum_l = LeaseStore::acquire(&coord, "enum:t1", "worker-x", TTL)
         .await
         .unwrap()
@@ -349,14 +355,14 @@ pub async fn runtime_inspector<T, S>(
     assert_eq!(found_enum.token, enum_l.token);
     assert!(found_enum.active);
 
-    // 3. Workers via RuntimeInspector::list_workers
+    // 3. Workers via WorkerRegistry + RuntimeInspector::list_workers
     let worker = WorkerInfo {
         id: "worker-x".into(),
         host: "host-x".into(),
         version: "0.2.0".into(),
         capabilities: vec!["cdc".into()],
     };
-    coord.register(&worker, TTL).await.unwrap();
+    coord.register(&worker, WORKER_TTL).await.unwrap();
     let workers = RuntimeInspector::list_workers(&coord).await.unwrap();
     assert_eq!(workers.len(), 1);
     assert_eq!(workers[0].info, worker);
@@ -366,12 +372,12 @@ pub async fn runtime_inspector<T, S>(
         .save_batch(&[
             Checkpoint {
                 table: "tbl_b".into(),
-                token: 1,
+                token: enum_l.token,
                 state: json!({"hw": 10}),
             },
             Checkpoint {
                 table: "tbl_a".into(),
-                token: 1,
+                token: enum_l.token,
                 state: json!({"hw": 20}),
             },
         ])
@@ -382,18 +388,27 @@ pub async fn runtime_inspector<T, S>(
         .unwrap();
     assert_eq!(cp_tables, vec!["tbl_a".to_string(), "tbl_b".to_string()]);
 
-    // 5. After TTL expiry, leader and worker expire
+    // 5. Worker expires after WORKER_TTL while leader is still active
+    advance(WORKER_TTL);
+    assert!(
+        RuntimeInspector::list_workers(&coord)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        RuntimeInspector::current_leader(&coord)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 6. Leader expires after remaining TTL
     advance(TTL);
     assert!(
         RuntimeInspector::current_leader(&coord)
             .await
             .unwrap()
             .is_none()
-    );
-    assert!(
-        RuntimeInspector::list_workers(&coord)
-            .await
-            .unwrap()
-            .is_empty()
     );
 }

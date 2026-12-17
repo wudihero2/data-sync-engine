@@ -1,16 +1,24 @@
-//! Internal pod-to-pod HTTP JSON RPC server and client for leader-memory coordination.
+//! Authenticated, term-fenced internal pod-to-pod HTTP JSON RPC server and client.
 //!
-//! Follower pods forward `LeaseStore`, `WorkQueue`, `TriggerDedup`, `ConcurrencyLimiter`,
-//! `WorkerRegistry`, and `RuntimeInspector` calls to the active leader's advertised pod-network
-//! URL (`dse.io/leader-addr`). If a pod has stepped down or its lease expired, it responds with
-//! `503 Service Unavailable` (`code: "not_leader"`), prompting callers to rediscover the leader
-//! from the Kubernetes `Lease`.
+//! Security model:
+//! - Every `/internal/v1/*` request requires `Authorization: Bearer <secret>` resolved via
+//!   [`dse_core::traits::SecretProvider`] (for example [`crate::K8sSecretProvider`]), never logged,
+//!   and verified in constant time via [`SharedSecret::constant_time_eq`].
+//! - Every coordination request and every leader response carries the Kubernetes `Lease`
+//!   transition number (`leaseTransitions`) in [`HEADER_LEADER_TERM`] (`x-dse-leader-term`):
+//!   - Leaders reject requests carrying a lower term (`409 stale_term`) and step down if a caller
+//!     presents a higher term (`503 not_leader`).
+//!   - Followers drop any reply whose `x-dse-leader-term` header is missing or lower than the
+//!     expected term.
+//! - Operators should bind the listener to the pod's specific IP (not a wildcard address) and
+//!   apply a Kubernetes `NetworkPolicy` limiting ingress on this port to `dse` pods only.
 
 use crate::leader_state::{LeaderMemoryState, LeaderOpError};
+use crate::secret::SharedSecret;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
@@ -20,9 +28,14 @@ use dse_core::traits::{
 use dse_core::{Error, FencingToken, Split};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
+
+/// HTTP header carrying the Kubernetes `Lease` transition number (`leaseTransitions`) on every
+/// internal RPC request and leader response.
+pub const HEADER_LEADER_TERM: &str = "x-dse-leader-term";
 
 // ---------------------------------------------------------------------------
 // Wire DTOs
@@ -185,6 +198,7 @@ struct RpcErrorBody {
 pub struct HealthResponse {
     pub pod_id: String,
     pub is_leader: bool,
+    pub term: Option<u64>,
     pub leader_token: Option<FencingToken>,
     pub token_offset: Option<FencingToken>,
 }
@@ -274,10 +288,27 @@ struct LimitQuery {
 #[derive(Clone)]
 pub struct RpcServerState {
     pub pod_id: String,
+    pub shared_secret: SharedSecret,
     pub leader_state: Arc<RwLock<Option<Arc<LeaderMemoryState>>>>,
 }
 
 impl RpcServerState {
+    fn verify_bearer(&self, headers: &HeaderMap) -> std::result::Result<(), Response> {
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let token = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        match token {
+            Some(tok) if self.shared_secret.constant_time_eq(tok) => Ok(()),
+            _ => Err(unauthorized_response()),
+        }
+    }
+
     async fn active_leader(&self) -> std::result::Result<Arc<LeaderMemoryState>, LeaderOpError> {
         let guard = self.leader_state.read().await;
         let Some(st) = guard.as_ref().cloned() else {
@@ -290,15 +321,101 @@ impl RpcServerState {
         }
         Ok(st)
     }
+
+    /// Authenticate the Bearer secret, validate `x-dse-leader-term`, and return the active
+    /// leader state + current Lease transition number.
+    async fn authorize_leader_call(
+        &self,
+        headers: &HeaderMap,
+    ) -> std::result::Result<(Arc<LeaderMemoryState>, u64), Response> {
+        self.verify_bearer(headers)?;
+
+        let req_term = parse_term_header(headers).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(RpcErrorBody {
+                    code: "invalid_term".into(),
+                    message: format!("missing or invalid {HEADER_LEADER_TERM} header"),
+                }),
+            )
+                .into_response()
+        })?;
+
+        let st = match self.active_leader().await {
+            Ok(s) => s,
+            Err(e) => return Err(err_response(None, e)),
+        };
+        let current_term = st.leader_term();
+
+        if req_term < current_term {
+            return Err(with_term_header(
+                (
+                    StatusCode::CONFLICT,
+                    Json(RpcErrorBody {
+                        code: "stale_term".into(),
+                        message: format!(
+                            "request term {req_term} is older than active leader term {current_term}"
+                        ),
+                    }),
+                )
+                    .into_response(),
+                current_term,
+            ));
+        }
+
+        if req_term > current_term {
+            // Caller already observed a newer Lease transition; step down immediately.
+            st.mark_stepped_down();
+            return Err(err_response(Some(current_term), LeaderOpError::NotLeader));
+        }
+
+        Ok((st, current_term))
+    }
 }
 
-fn err_response(err: LeaderOpError) -> Response {
-    match err {
+fn parse_term_header(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(HEADER_LEADER_TERM)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&t| t > 0)
+}
+
+fn with_term_header(mut resp: Response, term: u64) -> Response {
+    if let Ok(val) = HeaderValue::from_str(&term.to_string()) {
+        resp.headers_mut()
+            .insert(HeaderName::from_static(HEADER_LEADER_TERM), val);
+    }
+    resp
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(RpcErrorBody {
+            code: "unauthorized".into(),
+            message: "missing or invalid internal RPC bearer token".into(),
+        }),
+    )
+        .into_response()
+}
+
+fn err_response(term: Option<u64>, err: LeaderOpError) -> Response {
+    let resp = match err {
+        LeaderOpError::Unauthorized => unauthorized_response(),
         LeaderOpError::NotLeader => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(RpcErrorBody {
                 code: "not_leader".into(),
                 message: "this pod is not the active leader".into(),
+            }),
+        )
+            .into_response(),
+        LeaderOpError::StaleTerm { observed, expected } => (
+            StatusCode::CONFLICT,
+            Json(RpcErrorBody {
+                code: "stale_term".into(),
+                message: format!("stale leader term: observed {observed}, expected >= {expected}"),
             }),
         )
             .into_response(),
@@ -329,18 +446,25 @@ fn err_response(err: LeaderOpError) -> Response {
             )
                 .into_response()
         }
+    };
+    match term {
+        Some(t) => with_term_header(resp, t),
+        None => resp,
     }
 }
 
-fn ok_json<T: Serialize>(v: T) -> Response {
-    (StatusCode::OK, Json(v)).into_response()
+fn ok_json_term<T: Serialize>(term: u64, v: T) -> Response {
+    with_term_header((StatusCode::OK, Json(v)).into_response(), term)
 }
 
-fn ok_empty() -> Response {
-    (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+fn ok_empty_term(term: u64) -> Response {
+    with_term_header(
+        (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response(),
+        term,
+    )
 }
 
-/// Build the internal HTTP JSON router mounted by every pod on its internal network port.
+/// Build the internal HTTP JSON router mounted by every pod on its configured internal address.
 pub fn build_internal_router(state: RpcServerState) -> Router {
     Router::new()
         .route("/internal/v1/health", get(handle_health))
@@ -378,178 +502,204 @@ pub fn build_internal_router(state: RpcServerState) -> Router {
         .with_state(state)
 }
 
-async fn handle_health(State(state): State<RpcServerState>) -> Response {
+async fn handle_health(State(state): State<RpcServerState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = state.verify_bearer(&headers) {
+        return resp;
+    }
     match state.active_leader().await {
-        Ok(st) => ok_json(HealthResponse {
-            pod_id: state.pod_id,
-            is_leader: true,
-            leader_token: Some(st.leader_lease().token),
-            token_offset: Some(st.token_offset()),
-        }),
-        Err(_) => ok_json(HealthResponse {
-            pod_id: state.pod_id,
-            is_leader: false,
-            leader_token: None,
-            token_offset: None,
-        }),
+        Ok(st) => {
+            let term = st.leader_term();
+            ok_json_term(
+                term,
+                HealthResponse {
+                    pod_id: state.pod_id,
+                    is_leader: true,
+                    term: Some(term),
+                    leader_token: Some(st.leader_lease().token),
+                    token_offset: Some(st.token_offset()),
+                },
+            )
+        }
+        Err(_) => (
+            StatusCode::OK,
+            Json(HealthResponse {
+                pod_id: state.pod_id,
+                is_leader: false,
+                term: None,
+                leader_token: None,
+                token_offset: None,
+            }),
+        )
+            .into_response(),
     }
 }
 
 async fn handle_lease_acquire(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<LeaseAcquireReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st
         .lease_acquire(&req.key, &req.owner, Duration::from_millis(req.ttl_ms))
         .await
     {
-        Ok(v) => ok_json(v.map(WireLease::from)),
-        Err(e) => err_response(e),
+        Ok(v) => ok_json_term(term, v.map(WireLease::from)),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_lease_renew(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<LeaseRenewReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let lease: Lease = req.lease.into();
     match st
         .lease_renew(&lease, Duration::from_millis(req.ttl_ms))
         .await
     {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_lease_release(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<LeaseOnlyReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let lease: Lease = req.lease.into();
     match st.lease_release(&lease).await {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_work_enqueue(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<WorkEnqueueReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st.work_enqueue(req.split).await {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_work_lease(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<WorkLeaseReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st
         .work_lease(&req.worker, req.n, Duration::from_millis(req.ttl_ms))
         .await
     {
-        Ok(items) => ok_json(
+        Ok(items) => ok_json_term(
+            term,
             items
                 .into_iter()
                 .map(WireLeasedSplit::from)
                 .collect::<Vec<_>>(),
         ),
-        Err(e) => err_response(e),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_work_renew(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<LeaseRenewReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let lease: Lease = req.lease.into();
     match st
         .work_renew(&lease, Duration::from_millis(req.ttl_ms))
         .await
     {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_work_complete(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<LeaseOnlyReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let lease: Lease = req.lease.into();
     match st.work_complete(&lease).await {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_work_fail(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<WorkFailReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let lease: Lease = req.lease.into();
     match st.work_fail(&lease, req.retryable).await {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_trigger_claim(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<TriggerClaimReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st.trigger_claim(&req.schedule, req.fire_at).await {
-        Ok(claimed) => ok_json(TriggerClaimResp { claimed }),
-        Err(e) => err_response(e),
+        Ok(claimed) => ok_json_term(term, TriggerClaimResp { claimed }),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_limit_acquire(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<LimitAcquireReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st
         .limit_acquire(
@@ -560,147 +710,162 @@ async fn handle_limit_acquire(
         )
         .await
     {
-        Ok(v) => ok_json(v.map(WireLease::from)),
-        Err(e) => err_response(e),
+        Ok(v) => ok_json_term(term, v.map(WireLease::from)),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_limit_renew(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<LeaseRenewReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let lease: Lease = req.lease.into();
     match st
         .limit_renew(&lease, Duration::from_millis(req.ttl_ms))
         .await
     {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_limit_release(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<LeaseOnlyReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     let lease: Lease = req.lease.into();
     match st.limit_release(&lease).await {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_worker_register(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<WorkerRegisterReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st
         .worker_register(&req.info, Duration::from_millis(req.ttl_ms))
         .await
     {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_worker_heartbeat(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<WorkerHeartbeatReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st
         .worker_heartbeat(&req.worker_id, Duration::from_millis(req.ttl_ms))
         .await
     {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_worker_deregister(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Json(req): Json<WorkerDeregisterReq>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st.worker_deregister(&req.worker_id).await {
-        Ok(()) => ok_empty(),
-        Err(e) => err_response(e),
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
-async fn handle_worker_list(State(state): State<RpcServerState>) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+async fn handle_worker_list(State(state): State<RpcServerState>, headers: HeaderMap) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st.worker_list().await {
-        Ok(v) => ok_json(
+        Ok(v) => ok_json_term(
+            term,
             v.into_iter()
                 .map(WireWorkerRecord::from)
                 .collect::<Vec<_>>(),
         ),
-        Err(e) => err_response(e),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_inspect_work(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st.inspect_work_items(q.limit).await {
-        Ok(v) => ok_json(
+        Ok(v) => ok_json_term(
+            term,
             v.into_iter()
                 .map(WireWorkItemInfo::from)
                 .collect::<Vec<_>>(),
         ),
-        Err(e) => err_response(e),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
 async fn handle_inspect_leases(
     State(state): State<RpcServerState>,
+    headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st.inspect_leases(q.limit).await {
-        Ok(v) => ok_json(v.into_iter().map(WireLeaseInfo::from).collect::<Vec<_>>()),
-        Err(e) => err_response(e),
+        Ok(v) => ok_json_term(
+            term,
+            v.into_iter().map(WireLeaseInfo::from).collect::<Vec<_>>(),
+        ),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
-async fn handle_inspect_checkpoints(State(state): State<RpcServerState>) -> Response {
-    let st = match state.active_leader().await {
-        Ok(s) => s,
-        Err(e) => return err_response(e),
+async fn handle_inspect_checkpoints(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
     match st.inspect_checkpoint_tables().await {
-        Ok(v) => ok_json(v),
-        Err(e) => err_response(e),
+        Ok(v) => ok_json_term(term, v),
+        Err(e) => err_response(Some(term), e),
     }
 }
 
@@ -711,82 +876,146 @@ async fn handle_inspect_checkpoints(State(state): State<RpcServerState>) -> Resp
 #[derive(Clone)]
 pub struct RpcClient {
     http: reqwest::Client,
+    shared_secret: SharedSecret,
 }
 
-impl Default for RpcClient {
-    fn default() -> Self {
-        Self::new()
+impl fmt::Debug for RpcClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RpcClient")
+            .field("shared_secret", &self.shared_secret)
+            .finish()
     }
 }
 
 impl RpcClient {
-    pub fn new() -> Self {
+    pub fn new(shared_secret: SharedSecret) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
             .expect("build internal RPC HTTP client");
-        Self { http }
+        Self {
+            http,
+            shared_secret,
+        }
     }
 
     pub async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
         &self,
         base_url: &str,
         path: &str,
+        expected_term: u64,
         body: &Req,
-    ) -> std::result::Result<Resp, LeaderOpError> {
+    ) -> std::result::Result<(Resp, u64), LeaderOpError> {
         let url = format!("{}{}", base_url.trim_end_matches('/'), path);
         let resp = self
             .http
             .post(&url)
+            .bearer_auth(self.shared_secret.as_bearer_token())
+            .header(HEADER_LEADER_TERM, expected_term.to_string())
             .json(body)
             .send()
             .await
             .map_err(|_| LeaderOpError::NotLeader)?;
-        decode_response(resp).await
+        decode_response(resp, expected_term).await
     }
 
     pub async fn post_void<Req: Serialize>(
         &self,
         base_url: &str,
         path: &str,
+        expected_term: u64,
         body: &Req,
-    ) -> std::result::Result<(), LeaderOpError> {
-        let _: serde_json::Value = self.post_json(base_url, path, body).await?;
-        Ok(())
+    ) -> std::result::Result<u64, LeaderOpError> {
+        let (_, term): (serde_json::Value, u64) =
+            self.post_json(base_url, path, expected_term, body).await?;
+        Ok(term)
     }
 
     pub async fn get_json<Resp: DeserializeOwned>(
         &self,
         base_url: &str,
         path: &str,
-    ) -> std::result::Result<Resp, LeaderOpError> {
+        expected_term: u64,
+    ) -> std::result::Result<(Resp, u64), LeaderOpError> {
         let url = format!("{}{}", base_url.trim_end_matches('/'), path);
         let resp = self
             .http
             .get(&url)
+            .bearer_auth(self.shared_secret.as_bearer_token())
+            .header(HEADER_LEADER_TERM, expected_term.to_string())
             .send()
             .await
             .map_err(|_| LeaderOpError::NotLeader)?;
-        decode_response(resp).await
+        decode_response(resp, expected_term).await
     }
 }
 
 async fn decode_response<Resp: DeserializeOwned>(
     resp: reqwest::Response,
-) -> std::result::Result<Resp, LeaderOpError> {
+    expected_term: u64,
+) -> std::result::Result<(Resp, u64), LeaderOpError> {
     let status = resp.status();
+    let resp_term = resp
+        .headers()
+        .get(HEADER_LEADER_TERM)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&t| t > 0);
+
+    if status == StatusCode::UNAUTHORIZED {
+        return Err(LeaderOpError::Unauthorized);
+    }
+
     let text = resp
         .text()
         .await
         .map_err(|e| LeaderOpError::Core(Error::Backend(format!("read RPC body: {e}"))))?;
+
     if status.is_success() {
-        return serde_json::from_str(&text)
-            .map_err(|e| LeaderOpError::Core(Error::Backend(format!("decode RPC body: {e}"))));
+        // Followers MUST drop any reply lacking a term header or carrying a lower term.
+        let Some(observed) = resp_term else {
+            return Err(LeaderOpError::StaleTerm {
+                observed: 0,
+                expected: expected_term,
+            });
+        };
+        if observed < expected_term {
+            return Err(LeaderOpError::StaleTerm {
+                observed,
+                expected: expected_term,
+            });
+        }
+        let body = serde_json::from_str(&text)
+            .map_err(|e| LeaderOpError::Core(Error::Backend(format!("decode RPC body: {e}"))))?;
+        return Ok((body, observed));
     }
+
     if let Ok(err) = serde_json::from_str::<RpcErrorBody>(&text) {
+        if err.code == "unauthorized" {
+            return Err(LeaderOpError::Unauthorized);
+        }
+        if err.code == "stale_term" {
+            return Err(LeaderOpError::StaleTerm {
+                observed: resp_term.unwrap_or(0),
+                expected: expected_term,
+            });
+        }
+        if err.code == "not_leader" {
+            return Err(LeaderOpError::NotLeader);
+        }
+        // Drop error replies from a lower term as stale rather than trusting an old leader.
+        if let Some(observed) = resp_term
+            && observed < expected_term
+        {
+            return Err(LeaderOpError::StaleTerm {
+                observed,
+                expected: expected_term,
+            });
+        }
         return Err(match err.code.as_str() {
-            "not_leader" => LeaderOpError::NotLeader,
-            "invalid_input" => LeaderOpError::Core(Error::InvalidInput(err.message)),
+            "invalid_input" | "invalid_term" => {
+                LeaderOpError::Core(Error::InvalidInput(err.message))
+            }
             "not_found" => LeaderOpError::Core(Error::NotFound),
             "conflict" => LeaderOpError::Core(Error::Conflict),
             "stale_token" => LeaderOpError::Core(Error::StaleToken),
@@ -795,6 +1024,7 @@ async fn decode_response<Resp: DeserializeOwned>(
             _ => LeaderOpError::Core(Error::Backend(err.message)),
         });
     }
+
     if status == StatusCode::SERVICE_UNAVAILABLE {
         return Err(LeaderOpError::NotLeader);
     }
