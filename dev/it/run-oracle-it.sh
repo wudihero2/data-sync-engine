@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Run Oracle Rust integration tests (`cargo test --features it`) inside a throwaway
+# Linux container (`ora2doris-dev`) that provides Oracle Instant Client (ODPI-C).
+#
+# Usage:
+#   DSE_ORACLE_DSN=oracle:1521/FREEPDB1 \
+#   DSE_ORACLE_USER=DSE_IT_READER \
+#   DSE_ORACLE_PASSWORD=... \
+#   DSE_ORACLE_DBA_USER=DSE_IT_READER_DBA \
+#   DSE_ORACLE_DBA_PASSWORD=... \
+#   ./dev/it/run-oracle-it.sh [crate ...] [-- <extra cargo test args>]
+#
+# Environment variables:
+#   DSE_ORACLE_DSN             (required) Oracle connect string reachable from the Docker network
+#   DSE_ORACLE_USER            (required) ALL_-only Oracle reader username
+#   DSE_ORACLE_PASSWORD        (required) ALL_-only Oracle reader password
+#   DSE_ORACLE_DBA_USER        (required) DBA-view Oracle reader username
+#   DSE_ORACLE_DBA_PASSWORD    (required) DBA-view Oracle reader password
+#   DSE_ORACLE_OWNER           (optional) Schema owner for DML setup (default: DSE_IT_MFG)
+#   DSE_ORACLE_OWNER_PASSWORD  (optional) Schema owner password
+#   DSE_ORACLE_IT_IMAGE        (optional) Local Docker image name (default: ora2doris-dev)
+#   DSE_ORACLE_IT_NETWORK      (optional) Docker network (auto-detects test_doris_pipeline_pipeline or dse_dse-net)
+#   IC                         (optional) Instant Client major version inside image: 23 (default) or 19
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+IMAGE="${DSE_ORACLE_IT_IMAGE:-ora2doris-dev}"
+IC_VER="${IC:-23}"
+
+usage() {
+    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+CRATES=()
+EXTRA_ARGS=()
+PARSING_EXTRA=false
+
+while [[ $# -gt 0 ]]; do
+    if [[ "${PARSING_EXTRA}" == "true" ]]; then
+        EXTRA_ARGS+=("$1")
+        shift
+        continue
+    fi
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            PARSING_EXTRA=true
+            shift
+            ;;
+        *)
+            CRATES+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ ${#CRATES[@]} -eq 0 ]]; then
+    CRATES=(dse-source-oracle)
+fi
+
+# Verify local image exists; never pull or build implicitly.
+if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+    echo "ERROR: Local Docker image '${IMAGE}' not found." >&2
+    echo "This script does not pull or build images. Build or tag '${IMAGE}' locally (e.g. from test_doris_pipeline/ora2doris/docker/Dockerfile.dev) or set DSE_ORACLE_IT_IMAGE." >&2
+    exit 1
+fi
+
+# Choose Docker network so the container can reach Oracle.
+NETWORK="${DSE_ORACLE_IT_NETWORK:-}"
+if [[ -z "${NETWORK}" ]]; then
+    if docker network inspect test_doris_pipeline_pipeline >/dev/null 2>&1; then
+        NETWORK="test_doris_pipeline_pipeline"
+    elif docker network inspect dse_dse-net >/dev/null 2>&1; then
+        NETWORK="dse_dse-net"
+    else
+        echo "ERROR: Neither 'test_doris_pipeline_pipeline' nor 'dse_dse-net' Docker network exists. Set DSE_ORACLE_IT_NETWORK." >&2
+        exit 1
+    fi
+fi
+
+# Build cargo test package flags.
+PKG_FLAGS=()
+for c in "${CRATES[@]}"; do
+    PKG_FLAGS+=(-p "${c}")
+done
+
+CARGO_CMD=(cargo test ${PKG_FLAGS[@]+"${PKG_FLAGS[@]}"} --features it)
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+    CARGO_CMD+=("${EXTRA_ARGS[@]}")
+else
+    CARGO_CMD+=(-- --test-threads=1)
+fi
+
+# Pass Oracle env vars without writing any secrets to disk.
+ENV_ARGS=(
+    -e "CARGO_TARGET_DIR=/tmp/dse-it-target"
+    -e "LD_LIBRARY_PATH=/opt/oracle/ic${IC_VER}"
+    -e "RUST_BACKTRACE=1"
+    -e "DSE_IT_REQUIRED=1"
+)
+
+for var in \
+    DSE_ORACLE_DSN \
+    DSE_ORACLE_USER \
+    DSE_ORACLE_PASSWORD \
+    DSE_ORACLE_DBA_USER \
+    DSE_ORACLE_DBA_PASSWORD \
+    DSE_ORACLE_OWNER \
+    DSE_ORACLE_OWNER_PASSWORD; do
+    if [[ -n "${!var:-}" ]]; then
+        ENV_ARGS+=(-e "${var}=${!var}")
+    fi
+done
+
+echo "[oracle-it] Image=${IMAGE} IC=${IC_VER} Network=${NETWORK} Crates=${CRATES[*]}"
+echo "[oracle-it] Volumes: dse-it-target -> /tmp/dse-it-target, dse-cargo-registry -> /usr/local/cargo/registry"
+
+exec docker run --rm -i \
+    -v "${REPO_DIR}:/src" \
+    -v "dse-it-target:/tmp/dse-it-target" \
+    -v "dse-cargo-registry:/usr/local/cargo/registry" \
+    --network "${NETWORK}" \
+    ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} \
+    -w /src \
+    "${IMAGE}" \
+    "${CARGO_CMD[@]}"

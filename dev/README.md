@@ -163,3 +163,27 @@ See [`dev/.env.example`](.env.example) for the complete list of dev-only default
   - `DSE_S3_BUCKET=dse-state`
   - `DSE_S3_ACCESS_KEY=dseadmin`
   - `DSE_S3_SECRET_KEY=dse_s3_secret_key`
+
+---
+
+## 7. Running Oracle Integration Tests in a Linux Container (`dev/it/run-oracle-it.sh`)
+
+macOS arm64 does not ship a native Oracle Instant Client 19/23 `libclntsh.dylib` for ODPI-C (`oracle` crate). Use [`dev/it/run-oracle-it.sh`](it/run-oracle-it.sh) to run `cargo test --features it` inside a throwaway Linux container (`ora2doris-dev`) that already includes Rust and Oracle Instant Client (`/opt/oracle/ic23` / `/opt/oracle/ic19`):
+
+```sh
+DSE_ORACLE_DSN=oracle:1521/FREEPDB1 \
+DSE_ORACLE_USER=DSE_IT_READER \
+DSE_ORACLE_PASSWORD=<reader_pw> \
+DSE_ORACLE_DBA_USER=DSE_IT_READER_DBA \
+DSE_ORACLE_DBA_PASSWORD=<dba_pw> \
+DSE_ORACLE_OWNER=DSE_IT_MFG \
+DSE_ORACLE_OWNER_PASSWORD=<owner_pw> \
+./dev/it/run-oracle-it.sh dse-source-oracle
+```
+
+Notes:
+- **Local image only**: requires the local `ora2doris-dev` image (override with `DSE_ORACLE_IT_IMAGE`) and fails cleanly if it is missing — it never pulls or builds images.
+- **Isolated volumes**: mounts named Docker volumes `dse-it-target` (`CARGO_TARGET_DIR=/tmp/dse-it-target`) and `dse-cargo-registry` (`/usr/local/cargo/registry`), so the container never writes into the host `target/` directory or `~/.cargo/registry`.
+- **Mandatory execution**: always sets `DSE_IT_REQUIRED=1`, so missing `DSE_ORACLE_*` variables fail loudly rather than skipping tests.
+- **Extra arguments**: pass additional flags after `--`, e.g. `./dev/it/run-oracle-it.sh dse-source-oracle -- --test oracle_it -- --test-threads=1`.
+- **Network**: auto-detects `test_doris_pipeline_pipeline` or `dse_dse-net` (override with `DSE_ORACLE_IT_NETWORK`; use `DSE_ORACLE_DSN=dse-oracle:1521/MFGA` when targeting the `dse` stack).
