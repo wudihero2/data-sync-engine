@@ -25,6 +25,7 @@ pub mod i18n;
 pub mod meta;
 pub mod metrics;
 pub mod models;
+pub mod notify;
 pub mod stores;
 pub mod tokens;
 pub mod web;
@@ -33,8 +34,8 @@ pub use api::{
     ApiApprovalDecision, ApiCheckpointStatus, ApiClusterResponse, ApiConfigBundle,
     ApiConfigDiffItem, ApiConfigImportRequest, ApiConfigImportResponse, ApiCreateTokenRequest,
     ApiErrorBody, ApiJobsResponse, ApiLease, ApiMetaProfileResponse, ApiMetaRenameRequest,
-    ApiMetaTableResponse, ApiMetaUpdateProfileRequest, ApiReplayRequest, ApiSchedule,
-    ApiScheduleRunResponse, ApiSource, ApiTable, ApiWorkItem, ApiWorker,
+    ApiMetaTableResponse, ApiMetaUpdateProfileRequest, ApiNotificationChannel, ApiReplayRequest,
+    ApiSchedule, ApiScheduleRunResponse, ApiSource, ApiTable, ApiWorkItem, ApiWorker,
 };
 pub use approval::{
     ApprovalPreview, ApprovalRequest, ApprovalService, ApprovalStatus, ApprovalStore,
@@ -56,9 +57,10 @@ pub use meta::{
 };
 pub use metrics::Metrics;
 pub use models::{
-    CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig,
-    SyncTableConfig, Versioned,
+    CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, NotificationChannelConfig,
+    ScheduleConfig, SourceConfig, SyncTableConfig, Versioned,
 };
+pub use notify::NotificationDispatcher;
 pub use stores::{
     PgApiTokenStore, PgApprovalStore, PgAuditStore, PgSessionStore, StoreBundle, StoreConfig,
     StoreMode, run_console_migrations,

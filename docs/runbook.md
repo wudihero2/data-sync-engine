@@ -1,0 +1,218 @@
+# Doris Sync Engine 維運手冊（Operations Runbook）
+
+本手冊供維運與 DBA 團隊在日常監控、高風險變更、告警排查與故障復原時使用。所有操作皆以主控台（`dse-server`）與 CLI（`dse`）為標準入口，確保 RBAC 權限控管、雙人覆核（two-person approval）與只新增不修改的稽核紀錄（`dse_audit`）完整生效。
+
+---
+
+## 1. 日常監控與頁面判讀
+
+### 1.1 總覽頁（Overview `/`）
+
+總覽頁即時呈現系統設定摘要與每一張同步表從 `StateStore` 讀取的檢查點狀態：
+
+| 欄位 | 含義 | 正常標準 | 異常訊號與下一步 |
+|---|---|---|---|
+| `Config Version` | `ConfigStore` 全域設定版次 | 所有 pod 於數秒內同步 | 若各 pod 行為不一致，檢查 `Cluster` 頁與 PG / Leader 連線 |
+| `High Watermark (HW)` | 目前已掃描並推進的最高 `SERIAL_ID` | 有寫入的表應持續上升 | 長時間停滯且來源有新變更時，查 `Jobs` 頁租約與 Oracle 連線 |
+| `Holes` / `Suspect Holes` | 目前未補齊缺號數 / 超過 `hole_suspect_after`（預設 1 小時）的可疑缺號數 | `Suspect Holes = 0` | `Suspect Holes > 0` 會觸發 `DSE-002`，見第 4.4 節 |
+| `Last Batch` | 最後寫入 `log` 與已套用到 `raw` 的批次編號 | `applied_batch` 緊跟 `last_batch` | 落差持續擴大時，檢查 Doris BE 寫入退避或 `DSE-005` |
+| `Lag` | 現在時間減最後套用列的 `CDC_CREATED_AT` | 依表 SLA（通常 30 秒內） | 超過門檻觸發 `DSE-003`，依第 3 節排查 |
+
+### 1.2 工作頁（Jobs `/jobs`）
+
+工作頁以唯讀方式顯示 `WorkQueue` 與 `LeaseStore` 的即時狀態：
+
+- **Work Queue（切塊工作佇列）**：
+  - `pending`：等待空閒 Reader 領取的 split（`RowId` / `Index` / `Serial` / `Holes` / `Watermark`）。若 `pending` 持續堆積，代表 Reader 吞吐不足或被 `ConcurrencyLimiter` / AIMD 退避限流，可評估 HPA / KEDA 擴展副本數。
+  - `leased`：已被某個 worker pod 領取執行中，顯示 `owner`、`token`（fencing token）與 `expires_at`。若某 split 長期停在 `leased` 直到過期重試，檢查該 pod 日誌與 Oracle / Doris 查詢耗時。
+  - `done`：已完成的近期切塊。
+- **Leases（協調租約）**：
+  - 常見鍵值：`leader`（Leader / Rebalancer 租約）、`enum:{table}`（單表 CDC Enumerator 黏著租約）、`write_gate:{table}`（獨佔寫入閘門租約）。
+  - 每次接手租約，`token`（fencing token）必嚴格遞增；舊 pod 即使殘留也無法覆寫較高 `token` 的檢查點。
+
+### 1.3 叢集頁（Cluster `/cluster`）
+
+叢集頁呈現 `RuntimeInspector` 與 `WorkerRegistry` 的即時拓樸：
+
+- **Store Mode**：`pg`（PG 協調與設定）或 `local` / `k8s`（K8s Lease + Leader 記憶體）。
+- **Leader / Rebalancer**：顯示目前持有 `leader` 租約的 pod 名稱、fencing token 與到期時間。PG 模式下 leader 僅負責負載重平衡，短暫無 leader 不影響同步；K8s 模式下無 leader 會於 10–15 秒內重新選出。
+- **Active Workers**：列出所有心跳未逾時的 worker pod（`WORKER_ID`、`HOST`、`VERSION`、`CAPABILITIES`、`HEARTBEAT`、`EXPIRES`）。若某 pod 異常終止，心跳到期後會自動從清單移除。
+
+### 1.4 Prometheus 指標（`/metrics`）
+
+日常建議於 Grafana 監控以下核心指標：
+
+- `dse_cdc_lag_seconds{table}`、`dse_cdc_lag_rows{table}`
+- `dse_cdc_holes{table}`、`dse_cdc_holes_suspect{table}`
+- `dse_work_queue_pending`、`dse_work_queue_leased`
+- `dse_batch_size_current{table}`、`dse_backoff_total{table}`
+- `dse_dq_status{table,check}`（`0` pass、`1` lag、`2` diff、`3` error）
+- `dse_approvals_emergency_total`（緊急單人覆寫次數，應保持為 0，增加時須事後複核）
+
+---
+
+## 2. 高風險作業標準程序（SOP）
+
+以下五類作業（`DataInit`、`SwitchSource`、`Replay`、`Purge`、`RenameMetaColumns`）均受**雙人覆核（two-person approval）**保護：由 `operator`（或 `admin`）預覽影響並送出申請後，系統會自動透過 `DSE-010` 通知通道發送待審告警，必須由**另一位**具備 `approver` 或 `admin` 權限的人員核准才會執行。
+
+> 僅在生產緊急故障且無第二位覆核人在場時，`admin` 可使用「緊急單人執行（Emergency Execute）」，必須填寫事故編號與原因，系統會永久標記於只新增的 `dse_audit` 並遞增 `dse_approvals_emergency_total`。
+
+### 2.1 DataInit（全量重建與原子換表）
+
+**適用情境**：新表初次上線、表結構大幅變更、或嚴重資料不一致需要從來源表整表重建。
+
+1. **前置檢查**：
+   - 確認同步表已於 `/tables` 建立，且來源連線（`/sources`）可正常讀取來源表與 CDC 表。
+   - 確認 Doris 磁碟空間足以同時容納正式表 `raw.{table}` 與暫存表 `raw.{table}__shadow`。
+   - 若採自訂中繼資料欄位命名，先於 `/tables/{name}/meta` 確認凍結映射與 `dse:meta` 標記無誤。
+2. **預覽與送審**：
+   - 進入 `/approvals`，選擇動作 `DataInit`、目標表 `{table}`、參數（例如 `{"parallelism": 8, "keep_old_hours": 24}`）與原因，點擊「預覽影響（Preview）」。
+   - 確認預覽中的綁定來源、同步模式與目前高水位無誤後送出申請（觸發 `DSE-010`）。
+3. **覆核與執行流程**：
+   - 另一位 `approver` / `admin` 檢視參數後核准。
+   - 引擎自動執行：記錄切點 `P`（當前 `MAX(SERIAL_ID)`）→ 建立 `raw.{table}__shadow` → 平行掃描 Oracle 寫入 shadow（快照 `__seq` 順序值為 0）→ 追平 `> P` 的 CDC 變更 → 取得獨佔寫入閘門 → `ALTER TABLE raw.{table} REPLACE WITH TABLE {table}__shadow PROPERTIES ('swap' = 'true')` 原子交換。
+4. **驗證與回滾**：
+   - 驗證 `raw_v.{table}` 筆數與 DQ 檢查（`source_vs_raw_count` / `source_vs_raw_fingerprint`）皆為 `pass`。
+   - 舊表會保留為 `raw.{table}__shadow` 達設定保留時數；若發現異常，可於保留期間內立即執行反向 `REPLACE WITH TABLE` 換回。
+
+### 2.2 SwitchSource（來源切換：MFGA 與 MFGB 互換）
+
+**適用情境**：Oracle MFGA 維護或故障，需將同來源群組（`mfg`）的同步表切換至 MFGB。
+
+1. **前置檢查**：
+   - 確認目標來源（如 `ora_mfgb`）與原來源屬同一 `source_group`，且網路、帳號與 `secret_ref` 皆已就緒。
+   - 評估要採用「輕量切換（`epoch + 1` + 時間回捲重讀）」或「完整切換（搭配 `DataInit`）」。
+2. **預覽與送審**：
+   - 進入 `/approvals`，選擇動作 `SwitchSource`、目標表 `{table}`、參數（例如 `{"target_source": "ora_mfgb", "rewind_minutes": 10}`）與原因，先執行「預覽影響」再送出申請。
+3. **覆核與執行**：
+   - 另一位覆核人核准後，引擎依序：排空舊來源讀寫（write gate）→ 將 `epoch` 遞增 1 → 依回捲時間二分搜尋新來源的起始 `SERIAL_ID` → 切換表綁定並恢復 CDC（同 key 新世代 `__seq` 恆大於舊世代，確保順序不倒退）。
+4. **驗證**：
+   - 收到 `DSE-008`（SwitchSource 完成）通知後，於 `/overview` 確認新來源的 `HW` 持續前進、`Lag` 回落，並排程跑一次 DQ 驗證。
+
+### 2.3 Replay（重播 log 至 raw）
+
+**適用情境**：修正資料轉換規則、補套先前遺漏區間、或驗證某時間點後的 CDC 套用結果。
+
+1. **前置檢查（極重要）**：
+   - 確認目標重播起點仍在 Doris `log.{table}` 動態分區保留範圍內。
+   - **檢查 `raw` 是否曾以 `TRUNCATE` / `DROP PARTITION` 清理過資料**：若 `raw` 曾分區清除，重播起點**不可早於被清除區間**，否則缺少 `__seq` 刪除標記會導致已刪除列「復活」。
+2. **預覽與送審（主控台或 CLI）**：
+   - CLI 預覽：`dse replay preview --table {table} --reason "{原因}" --params '{"from_batch": 1200}'`
+   - 確認預覽摘要（高水位、缺號數、最後批次）無誤後送出：`dse replay submit --table {table} --reason "{原因}" --params '{"from_batch": 1200}'`
+3. **覆核與驗證**：
+   - 另一位覆核人透過主控台或 `dse approvals approve {id} --note "verified"` 核准。
+   - 透過 `Jobs` 頁觀察套用進度，完成後跑一次 DQ 確認 `raw` 與來源一致。
+
+### 2.4 Purge（資料保留清理）
+
+**適用情境**：清理已超過保留天數且安全落盤的 Oracle CDC 歷史資料、或調整 Doris `log` / `raw` 保留窗口。
+
+1. **前置檢查**：
+   - 確認該來源下所有同步表的 `HW` 與 `Holes` 安全低水位皆已高於欲清理區間，且無未決的可疑缺號（`Suspect Holes = 0`）。
+   - 若清理 Oracle CDC 表，確認 DBA 已授予 `TRUNCATE PARTITION`（建議）或 `DELETE` 權限。
+2. **預覽與送審**：
+   - 於 `/approvals` 選擇 `Purge`，帶入目標表／來源與清理條件（例如 `{"layer": "oracle_cdc", "before_date": "2026-11-01", "method": "truncate_partition"}`），預覽後送出雙人覆核。
+3. **覆核與驗證**：
+   - 覆核執行完成後會收到 `DSE-009`（Purge 完成）告警，確認空間釋放且同步 `HW` 正常推進。
+
+### 2.5 RenameMetaColumns（中繼資料欄位更名）
+
+**適用情境**：既有同步表需依企業命名規範調整中繼資料實體欄位名（如將 `__serial_id` 更名為 `dse_sid`）。
+
+1. **規則確認（Doris 4.1.5 實測限制）**：
+   - `cdc_date`（`log` 層分區鍵）為 **creation-only**，建表後不可更名，系統會於預覽階段直接拒絕。
+   - 其餘 20 個中繼資料欄位（包含 `seq`，Doris 4.1.5 會自動同步更新 `function_column.sequence_col`）皆可更名。
+   - 新名稱必須符合 Doris 識別字規則、不可使用 `__doris_` 前綴、不可與其他中繼欄位或來源欄位（`uk_cols`、`seq_column`、`source_columns`）撞名。
+   - 若僅需調整**未來新建表**的預設命名，請改至 `/meta` 或執行 `dse meta set-profile`，不需更名既有表。
+2. **預覽與送審（主控台或 CLI）**：
+   - 主控台：前往 `/tables/{name}/meta` → 點擊「預覽更名（Preview Rename）」輸入覆寫（每行 `key=new_name`）與原因 → 檢視 `vN -> vN+1` 差異表 → 點擊「送出雙人覆核」。
+   - CLI：
+     - 預覽：`dse meta rename {table} --set serial_id=dse_sid --reason "{原因}" --preview`
+     - 送審：`dse meta rename {table} --set serial_id=dse_sid --reason "{原因}"`
+3. **覆核與驗證**：
+   - 另一位覆核人核准後，系統於獨佔寫入閘門下執行 `ALTER TABLE ... RENAME COLUMN`、帶上 `COMMENT 'dse:meta=<key>'`、重建 `raw_v`、遞增 `meta_columns_version`，並將新版本寫入不可變的 `dse_meta_column_revision`。
+   - 執行 `dse meta show {table}` 與 `dse meta history {table}` 確認版次與實體欄位名已生效，並確認 `raw_v` 查詢不含中繼資料欄位。
+
+---
+
+## 3. 告警代碼對照表（`DSE-001` ~ `DSE-010`）
+
+所有系統告警皆定義於 `dse-ops` 的統一目錄，可於主控台 `/notifications` 或 `GET /api/v1/alerts/catalogue` 查閱，並透過 Webhook（帶 `X-Dse-Signature` HMAC-SHA256 簽章與 `X-Dse-Alert-Code` / `X-Dse-Severity` 標頭）或 SMTP（STARTTLS）送出。設定新通道後請務必點擊「發送測試告警（Send Test Alert）」（免覆核、會寫入 `notification.test` 稽核）驗證端對端連通。
+
+| 代碼 | 預設等級 | 名稱 | 觸發條件 | 常見原因 | 建議處置步驟 |
+|---|---|---|---|---|---|
+| `DSE-001` | `critical` | 資料品質比對異常（DQ Diff） | DQ 排程檢查 `source_vs_raw_count`、`source_vs_raw_fingerprint` 或 `cdc_vs_log` 回報 `diff` | 遺漏補抓、異常中斷後未重套、來源表直接被繞過 trigger 修改 | 依第 4.3 節排查；確認非延遲後決定 Reconcile、Replay 或 DataInit |
+| `DSE-002` | `warning` | CDC 可疑缺號逾時（Suspect Hole） | 某 `SERIAL_ID` 缺號停留超過 `hole_suspect_after`（預設 1 小時） | Oracle 長交易未 commit、交易 rollback 留下永久空號、或 trigger 異常 | 依第 4.4 節查 Oracle `V$TRANSACTION` 並確認是否為 rollback 空號 |
+| `DSE-003` | `warning` | 同步延遲超過門檻（Lag Over Threshold） | 表的 `dse_cdc_lag_seconds` 超過設定門檻 | 來源大批量寫入、Doris compaction 壓力、Reader 副本不足或卡住 | 檢查 `/overview`、`Jobs` 佇列深度與 Doris BE 負載；必要時擴容或檢查 AIMD 退避 |
+| `DSE-004` | `critical` | 寫入閘門排空逾時（Write Gate Drain Timeout） | `DataInit` / `SwitchSource` / `RenameMetaColumns` 申請獨佔寫入閘門時無法於期限內排空既有寫入 | 長時間執行的 Doris Stream Load / Apply SQL、殭屍 pod 持有未過期租約 | 依第 4.2 節排查卡住的 reader 或 lease，排除阻塞後再重試 |
+| `DSE-005` | `warning` | AIMD 退避達下限暫停（AIMD Floor Pause） | Doris 連續回報寫入過載（如 `-235` version limit），AIMD 批次大小降至下限並自動暫停保護 | Doris BE compaction 落後、tablet 數過少、或同時寫入過多表 | 檢查 Doris BE compaction score 與磁碟 I/O；待 Doris 壓力緩解後恢復表同步 |
+| `DSE-006` | `warning` | 工作租約遺失（Lease Lost） | Enumerator 或 Leader 續約失敗、或遭更高 fencing token 接手 | Pod 遭遇 OOM / GC 停頓 / 網路瞬斷、PG 或 K8s API 短暫逾時 | 檢查 `/cluster` 確認新 pod 已接手；若頻繁發生，檢查 pod 資源上限與網路延遲 |
+| `DSE-007` | `critical` | DataInit 初始化失敗（DataInit Failure） | `DataInit` 建表、平行抽數、追平或換表任一步驟失敗 | Oracle 連線中斷、Doris 磁碟滿、型別轉換錯誤或權限不足 | 確認正式 `raw` 表未受影響；檢視錯誤日誌與 `dse_audit`，修復後清理殘留 `__shadow` 再重新送審 |
+| `DSE-008` | `info` | SwitchSource 來源切換完成 | 來源切換成功並開始由新來源推進 | 計畫性或故障切換完成 | 確認 `/overview` 新來源 `HW` 正常推進並執行一次 DQ 驗證 |
+| `DSE-009` | `info` | Purge 資料清理完成 | 排程或手動 Purge 作業完成 | 定期保留窗口清理 | 留存紀錄，必要時檢視清理筆數與磁碟水位 |
+| `DSE-010` | `warning` | 高風險作業待雙人覆核（Approval Pending） | 有新的 `DataInit` / `SwitchSource` / `Replay` / `Purge` / `RenameMetaColumns` 申請單進入 `Pending` | 操作員於主控台或 CLI 送出高風險變更 | 另一位 `approver` / `admin` 登入 `/approvals` 檢視影響預覽並核准或駁回 |
+
+---
+
+## 4. 故障復原手冊（Incident Recovery）
+
+### 4.1 Pod 當機或異常重啟
+
+系統設計為無狀態 pod + fencing token 保護，大多數單一 pod 故障會自動復原：
+
+1. **確認故障影響面**：
+   - 開啟 `/cluster` 確認存活的 worker 清單與目前 leader。
+   - 開啟 `/jobs` 檢查故障 pod 原持有的 `enum:{table}` 與 `split` 租約到期時間（通常 15–60 秒內過期）。
+2. **驗證自動接手**：
+   - **Reader 當機**：split 租約到期後由其他 pod 領走重做；`log` 允許重複（at-least-once），`raw` 依 UNIQUE KEY + `__seq` 冪等套用，無資料損毀風險。
+   - **Enumerator 當機**：表租約到期後由其他 pod 接手，從 `StateStore` 讀取最新檢查點繼續，原殭屍 pod 若恢復也會因 fencing token 較低而被拒絕寫入。
+   - **Leader 當機**：PG 模式下不影響資料同步；K8s 模式下約 10–15 秒內選出新 leader 並重建狀態。
+3. **事後檢查**：
+   - 檢視 K8s `kubectl describe pod` / 上一輪容器日誌（OOMKill、Instant Client 錯誤、panic）。
+   - 於 `/overview` 確認所有受影響表的 `HW` 恢復推進且 `Lag` 回落。
+
+### 4.2 Write Gate 卡住（`DSE-004`）
+
+`DataInit` 換表、`SwitchSource` 與 `RenameMetaColumns` 均需取得該表的獨佔寫入閘門並等待既有 in-flight 寫入排空。若發生排空逾時：
+
+1. **定位阻塞來源**：
+   - 於 `/jobs` 檢視該表的 `write_gate:{table}`、`enum:{table}` 與所有狀態為 `leased` 的 split，記下 `owner`（pod 名稱）與 `expires_at`。
+   - 檢查該 `owner` pod 是否仍在 `/cluster` 中持續回報心跳；若 pod 已失聯，等待租約 TTL 自然到期即可。
+2. **檢查 Doris 端長查詢**：
+   - 若 `owner` pod 仍存活但卡住，檢查 Doris FE 是否有長時間未結束的 `INSERT INTO raw.{table} ... SELECT FROM log.{table}` 或未提交的 Stream Load 交易（`SHOW PROC '/current_queries'`、`SHOW TRANSACTION`）。
+   - 若單一異常查詢阻塞超過預期且無進展，先確認無資料損毀風險後於 Doris 端 `KILL QUERY` 或重啟卡死的單一 worker pod（優雅停機或強制驅逐讓租約釋放）。
+3. **恢復與重試**：
+   - 確認 `/jobs` 中該表已無卡死的 `leased` split 與過期 `write_gate` 租約。
+   - 檢查表狀態是否仍為 `paused`（若是，確認原因後恢復），必要時重新預覽並提交高風險操作。
+
+### 4.3 DQ 差異排查（`DSE-001`）
+
+DQ 檢查採**只告警、不自動修復**原則，避免在原因未明前覆蓋正確資料。收到 `DSE-001` 時依序判斷：
+
+1. **第一步：排除單純延遲（Lag vs Diff）**：
+   - 檢視 DQ 報告中的 `at_position` 與當時 `/overview` 的 `HW` / `Lag` / `applied_batch`。
+   - 若差異列皆屬於最近數秒內剛寫入、尚未套用至 `raw` 的批次，屬暫時延遲而非真差異；待 `Lag` 歸零後重跑一次 DQ 確認。
+2. **第二步：定位差異類型與範圍**：
+   - 檢視 `source_vs_raw_fingerprint` 回報的不一致 UK 區段（缺少列、多出列、欄位值不同）。
+   - 檢視 `cdc_vs_log` 判斷問題發生在「Oracle → log」或「log → raw」：
+     - 若 `cdc_vs_log` 正常但 `source_vs_raw` 異常：通常是 `raw` 漏套用某些批次、或來源表被繞過 CDC trigger 修改（例如 `ALTER TABLE` / 直接批次載入）。
+     - 若 `cdc_vs_log` 本身異常：檢查是否存有未補齊的 CDC 缺號（`DSE-002`）或 `log` 過早被 purge。
+3. **第三步：選擇正確修復手段**：
+   - **僅 `log → raw` 漏套用**：透過 `Replay`（第 2.3 節）重播受影響批次範圍。
+   - **少量特定 UK 缺失或來源曾繞過 trigger 少量異動**：安排 Reconcile 或針對受影響表規劃 `DataInit`。
+   - **大範圍不一致或 schema / 歷史資料受影響**：執行 `DataInit`（第 2.1 節）透過 shadow 原子換表完整重建。
+4. **收尾**：修復完成後重新執行 DQ 檢查確認轉為 `pass`，並於異常單記錄根因。
+
+### 4.4 Oracle CDC 缺號處理（`DSE-002`）
+
+Oracle Sequence 分配的 `SERIAL_ID` 在並發交易下本來就會亂序可見，短時間缺號屬於正常現象，引擎會自動在後續輪詢補抓。但當某個缺號超過 `hole_suspect_after`（預設 1 小時）仍未出現，系統會將其標為 `Suspect Hole` 並發送 `DSE-002`：
+
+1. **區分「長交易尚未 commit」與「交易已 rollback 的永久空號」**：
+   - 請 DBA 於來源 Oracle 查詢目前仍開啟的長交易（`SELECT sid, serial#, start_time, status FROM v$transaction`）及相關鎖表資訊。
+   - **情境 A（長交易仍在執行中）**：確認該交易正常後持續觀察；一旦 commit，引擎下一次缺號補抓會自動將該 `SERIAL_ID` 寫入 `log` 並依 `__seq` 正確套用至 `raw`，`Suspect Hole` 自動消失。
+   - **情境 B（無對應活躍交易，屬 rollback 永久空號）**：Oracle 交易 rollback 後該 `SERIAL_ID` 永遠不會出現在 CDC 表中。
+2. **確認資料完整性**：
+   - 若判定為 rollback 永久空號，先於該表執行一次 `source_vs_raw_count` / `source_vs_raw_fingerprint` DQ 比對，確認 `raw` 與 Oracle 來源表完全一致，沒有遺漏任何已提交變更。
+3. **注意事項**：
+   - 未確認缺號原因前，**切勿對 Oracle CDC 表執行 Purge 超過該缺號位置**，以免真正晚到的交易在補抓前就被清掉。
+   - 確認無遺漏且來源端已無對應長交易後，依團隊流程紀錄該永久空號並觀察後續安全低水位推進。

@@ -9,6 +9,7 @@ it = []
 
 [dependencies]
 dse-core = { path = "../dse-core" }
+dse-ops = { path = "../dse-ops" }
 dse-coord-local = { path = "../dse-coord-local" }
 dse-coord-pg = { path = "../dse-coord-pg" }
 dse-state-pg = { path = "../dse-state-pg" }

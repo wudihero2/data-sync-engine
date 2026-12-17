@@ -1,0 +1,202 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_notifications }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_notifications }}</li>
+    </ol>
+  </nav>
+  {% if can_operate %}
+  <div class="cc-pagebar-actions">
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-create-channel" data-tour="2" data-tour-title="{{ t.notif_add }}" data-tour-text="{{ t.tour_notifications_add }}">{{ t.notif_add }}</button>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel mb-3" data-tour="1" data-tour-title="{{ t.nav_notifications }}" data-tour-text="{{ t.tour_notifications_list }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.notif_name }}</th>
+          <th>{{ t.notif_kind }}</th>
+          <th>{{ t.notif_target }}</th>
+          <th>{{ t.notif_secret_ref }}</th>
+          <th>{{ t.notif_min_severity }}</th>
+          <th>{{ t.status }}</th>
+          <th>{{ t.version }}</th>
+          <th class="cc-w-act">{{ t.actions }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if items.is_empty() %}
+        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in items %}
+        <tr{% if !row.enabled %} class="cc-off"{% endif %}>
+          <td class="cc-name">{{ row.name }}</td>
+          <td><span class="cc-tag cc-tag-info">{{ row.kind }}</span></td>
+          <td class="cc-mono">{{ row.target_summary }}</td>
+          <td class="cc-mono">{{ row.secret_ref }}</td>
+          <td><span class="cc-tag cc-tag-warn">{{ row.min_severity }}</span></td>
+          <td>
+            {% if row.enabled %}
+            <span class="cc-status cc-status-on">{{ t.enabled }}</span>
+            {% else %}
+            <span class="cc-status cc-status-off">{{ t.disabled }}</span>
+            {% endif %}
+          </td>
+          <td class="cc-num">v{{ row.version }}</td>
+          <td>
+            {% if can_operate %}
+            <div class="d-flex gap-1">
+              <button type="button" class="btn btn-sm btn-outline-success" data-bs-toggle="modal" data-bs-target="#modal-test-channel-{{ row.idx }}">{{ t.notif_send_test }}</button>
+              <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-edit-channel-{{ row.idx }}">{{ t.edit }}</button>
+              <button type="button" class="btn btn-sm btn-outline-warning" data-bs-toggle="modal" data-bs-target="#modal-toggle-channel-{{ row.idx }}">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
+            </div>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="cc-panel">
+  <h6 class="mb-2">{{ t.notif_catalogue_title }}</h6>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.notif_alert_code }}</th>
+          <th>{{ t.notif_alert_severity }}</th>
+          <th>{{ t.notif_alert_title }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for entry in catalogue %}
+        <tr>
+          <td class="cc-mono fw-semibold">{{ entry.code }}</td>
+          <td><span class="cc-tag cc-tag-warn">{{ entry.severity }}</span></td>
+          <td>{{ entry.title }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if can_operate %}
+<div class="modal fade" id="modal-create-channel" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.notif_add }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/notifications">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.notif_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.notif_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" name="kind"><option value="webhook">webhook</option><option value="smtp">smtp</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_min_severity }}</label></div><div class="cc-row-ctl"><select class="form-select" name="min_severity"><option value="info">info</option><option value="warning">warning</option><option value="critical">critical</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_webhook_url }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="webhook_url" placeholder="webhook.intranet.local/dse"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_secret_ref }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="secret_ref" placeholder="env:DSE_WEBHOOK_SECRET"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_host }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_host" placeholder="smtp.intranet.local"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_port }}</label></div><div class="cc-row-ctl"><input class="form-control" name="smtp_port" value="587"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_user }}</label></div><div class="cc-row-ctl"><input class="form-control" name="smtp_username"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_from }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_from" placeholder="dse@intranet.local"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_to }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_to" placeholder="dba@intranet.local"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_tls }}</label></div><div class="cc-row-ctl"><select class="form-select" name="smtp_tls"><option value="starttls">starttls</option><option value="none">none</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_rate_limit }}</label></div><div class="cc-row-ctl"><input class="form-control" name="rate_limit_per_min" value="30"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_dedup_secs }}</label></div><div class="cc-row-ctl"><input class="form-control" name="dedup_window_secs" value="300"></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.create }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% for row in items %}
+<div class="modal fade" id="modal-test-channel-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.notif_send_test }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/notifications/{{ row.name }}/test">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-mono">{{ row.name }} ({{ row.kind }})</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-success">{{ t.notif_send_test }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="modal-edit-channel-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.edit }} {{ row.name }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/notifications/{{ row.name }}/edit">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ row.version }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.notif_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" name="kind"><option value="webhook"{% if row.kind == "webhook" %} selected{% endif %}>webhook</option><option value="smtp"{% if row.kind == "smtp" %} selected{% endif %}>smtp</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_min_severity }}</label></div><div class="cc-row-ctl"><select class="form-select" name="min_severity"><option value="info"{% if row.min_severity == "info" %} selected{% endif %}>info</option><option value="warning"{% if row.min_severity == "warning" %} selected{% endif %}>warning</option><option value="critical"{% if row.min_severity == "critical" %} selected{% endif %}>critical</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_webhook_url }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="webhook_url" value="{{ row.webhook_url }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_secret_ref }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="secret_ref" value="{{ row.secret_ref_edit }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_host }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_host" value="{{ row.smtp_host }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_port }}</label></div><div class="cc-row-ctl"><input class="form-control" name="smtp_port" value="{{ row.smtp_port }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_user }}</label></div><div class="cc-row-ctl"><input class="form-control" name="smtp_username" value="{{ row.smtp_username }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_from }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_from" value="{{ row.smtp_from }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_to }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_to" value="{{ row.smtp_to }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_tls }}</label></div><div class="cc-row-ctl"><select class="form-select" name="smtp_tls"><option value="starttls"{% if row.smtp_tls == "starttls" %} selected{% endif %}>starttls</option><option value="none"{% if row.smtp_tls == "none" %} selected{% endif %}>none</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_rate_limit }}</label></div><div class="cc-row-ctl"><input class="form-control" name="rate_limit_per_min" value="{{ row.rate_limit_per_min }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_dedup_secs }}</label></div><div class="cc-row-ctl"><input class="form-control" name="dedup_window_secs" value="{{ row.dedup_window_secs }}"></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.save }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="modal-toggle-channel-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/notifications/{{ row.name }}/toggle">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ row.version }}">
+        <div class="modal-body cc-mono">{{ row.name }}</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endfor %}
+{% endif %}
+{% endblock %}

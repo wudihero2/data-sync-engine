@@ -1075,3 +1075,197 @@ async fn meta_column_naming_profile_table_binding_preview_and_two_person_approva
             .any(|e| e.action == "approval.approve.RenameMetaColumns")
     );
 }
+
+#[tokio::test]
+async fn notification_channels_test_alert_audit_and_approval_pending_webhook() {
+    use axum::body::Bytes;
+    use axum::extract::State;
+    use axum::http::{HeaderMap, Request, header};
+    use axum::routing::post;
+    use axum::{Router, body::Body};
+    use dse_ops::{
+        EnvSecretProvider, WEBHOOK_CODE_HEADER, WEBHOOK_SIG_HEADER, WEBHOOK_TS_HEADER,
+        verify_webhook_signature,
+    };
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
+    use tower::ServiceExt;
+
+    struct CapturedReq {
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+    #[derive(Clone, Default)]
+    struct HookSink {
+        received: Arc<Mutex<Vec<CapturedReq>>>,
+    }
+    async fn capture(State(sink): State<HookSink>, headers: HeaderMap, body: Bytes) -> StatusCode {
+        let hdrs = headers
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|s| (k.as_str().to_ascii_lowercase(), s.to_string()))
+            })
+            .collect();
+        sink.received.lock().await.push(CapturedReq {
+            headers: hdrs,
+            body: body.to_vec(),
+        });
+        StatusCode::OK
+    }
+
+    let sink = HookSink::default();
+    let hook_app = Router::new()
+        .route("/hook", post(capture))
+        .with_state(sink.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hook_url = format!("http://{addr}/hook");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, hook_app).await;
+    });
+
+    let secrets = Arc::new(EnvSecretProvider::with_lookup(|k| {
+        (k == "DSE_WF_HOOK_SECRET").then(|| "wf-signing-secret-xyz".into())
+    }));
+    let env = TestEnv::new().await.with_secret_provider(secrets);
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+
+    // 1. Plaintext password in secret_ref is rejected with 400
+    let bad_resp = env
+        .post_form(
+            "/notifications",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("name", "bad_hook"),
+                ("kind", "webhook"),
+                ("min_severity", "info"),
+                ("webhook_url", &hook_url),
+                ("secret_ref", "password=plaintext"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Register signed webhook channel via console form (secret reference only)
+    let ok_resp = env
+        .post_form(
+            "/notifications",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("name", "ops_hook"),
+                ("kind", "webhook"),
+                ("min_severity", "info"),
+                ("webhook_url", &hook_url),
+                ("secret_ref", "env:DSE_WF_HOOK_SECRET"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(ok_resp.status(), StatusCode::SEE_OTHER);
+
+    // 3. Click "send test alert" -> approval-free 200 OK, signed HMAC webhook delivered, audited
+    let test_resp = env
+        .post_form(
+            "/notifications/ops_hook/test",
+            &form_encode(&[("_csrf", &oper_csrf)]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(test_resp.status(), StatusCode::OK);
+    let test_html = body_text(test_resp).await;
+    assert!(test_html.contains("ops_hook"));
+    assert!(!test_html.contains("wf-signing-secret-xyz"));
+
+    // 4. Submit an approval request -> ApprovalPending (DSE-010) alert dispatched automatically
+    let req_resp = env
+        .post_form(
+            "/approvals/request",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("action", "DataInit"),
+                ("target_table", "lot_hist"),
+                ("params", "{}"),
+                ("reason", "initial bootstrap"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(req_resp.status(), StatusCode::SEE_OTHER);
+
+    let deliveries = sink.received.lock().await;
+    assert_eq!(deliveries.len(), 2, "expected test alert + DSE-010 alert");
+
+    // Verify first delivery (DSE-TEST) signature & headers
+    let r0 = &deliveries[0];
+    let get_h = |hdrs: &[(String, String)], k: &str| {
+        hdrs.iter()
+            .find(|(hk, _)| hk == k)
+            .map(|(_, v)| v.clone())
+            .unwrap()
+    };
+    assert_eq!(get_h(&r0.headers, WEBHOOK_CODE_HEADER), "DSE-TEST");
+    let ts0: i64 = get_h(&r0.headers, WEBHOOK_TS_HEADER).parse().unwrap();
+    assert!(verify_webhook_signature(
+        "wf-signing-secret-xyz",
+        ts0,
+        &r0.body,
+        &get_h(&r0.headers, WEBHOOK_SIG_HEADER)
+    ));
+
+    // Verify second delivery (DSE-010 ApprovalPending) from alert catalogue
+    let r1 = &deliveries[1];
+    assert_eq!(get_h(&r1.headers, WEBHOOK_CODE_HEADER), "DSE-010");
+    let ts1: i64 = get_h(&r1.headers, WEBHOOK_TS_HEADER).parse().unwrap();
+    assert!(verify_webhook_signature(
+        "wf-signing-secret-xyz",
+        ts1,
+        &r1.body,
+        &get_h(&r1.headers, WEBHOOK_SIG_HEADER)
+    ));
+    let payload1: serde_json::Value = serde_json::from_slice(&r1.body).unwrap();
+    assert_eq!(payload1["code"], "DSE-010");
+    assert_eq!(payload1["severity"], "warning");
+    assert_eq!(payload1["table"], "lot_hist");
+
+    // 5. Audit log contains approval-free notification.test and never leaks secret
+    let audits = env.state.audit.list(50).await.unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|e| e.action == "notification.test" && e.target == "ops_hook" && e.result == "ok")
+    );
+    let audit_dump = serde_json::to_string(&audits).unwrap();
+    assert!(!audit_dump.contains("wf-signing-secret-xyz"));
+
+    // 6. Verify JSON API endpoints (/api/v1/notifications, /api/v1/alerts/catalogue)
+    let tok = env
+        .state
+        .tokens
+        .create(
+            "admin1",
+            Role::Admin,
+            "oper1",
+            "ops-api",
+            Role::Operator,
+            Some(30),
+        )
+        .await
+        .unwrap()
+        .plaintext;
+    let cat_req = Request::builder()
+        .method("GET")
+        .uri("/api/v1/alerts/catalogue")
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let cat_resp = env.app.clone().oneshot(cat_req).await.unwrap();
+    assert_eq!(cat_resp.status(), StatusCode::OK);
+    let cat_json: Vec<serde_json::Value> =
+        serde_json::from_str(&body_text(cat_resp).await).unwrap();
+    assert_eq!(cat_json.len(), 10);
+    assert!(cat_json.iter().any(|e| e["code"] == "DSE-010"));
+}

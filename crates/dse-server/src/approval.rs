@@ -8,9 +8,11 @@ use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::Role;
 use crate::metrics::Metrics;
 use crate::models::{CheckpointSummary, SyncTableConfig};
+use crate::notify::NotificationDispatcher;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_core::{Error, Result};
+use dse_ops::{AlertContext, AlertKind, AlertLang};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -191,6 +193,7 @@ pub struct ApprovalService {
     store: Arc<dyn ApprovalStore>,
     audit: Arc<dyn AuditStore>,
     metrics: Arc<Metrics>,
+    notifier: Option<NotificationDispatcher>,
 }
 
 impl ApprovalService {
@@ -203,7 +206,26 @@ impl ApprovalService {
             store,
             audit,
             metrics,
+            notifier: None,
         }
+    }
+
+    pub fn with_notifier(
+        store: Arc<dyn ApprovalStore>,
+        audit: Arc<dyn AuditStore>,
+        metrics: Arc<Metrics>,
+        notifier: NotificationDispatcher,
+    ) -> Self {
+        Self {
+            store,
+            audit,
+            metrics,
+            notifier: Some(notifier),
+        }
+    }
+
+    pub fn replace_notifier(&mut self, notifier: NotificationDispatcher) {
+        self.notifier = Some(notifier);
     }
 
     pub async fn list(&self) -> Result<Vec<ApprovalRequest>> {
@@ -356,6 +378,31 @@ impl ApprovalService {
                 reason: Some(reason_clean.to_string()),
             })
             .await?;
+
+        if let Some(ref notifier) = self.notifier {
+            let event = AlertKind::ApprovalPending.render(
+                AlertLang::ZhTw,
+                &AlertContext {
+                    table: Some(saved.target_table.clone()),
+                    actor: Some(saved.requested_by.clone()),
+                    action: Some(saved.action.as_str().to_string()),
+                    approval_id: Some(saved.id),
+                    detail: Some(saved.reason.clone()),
+                    ..Default::default()
+                },
+            );
+            let reports = notifier.dispatch_alert(&event).await;
+            for rep in reports {
+                if !rep.ok {
+                    tracing::warn!(
+                        channel = %rep.channel,
+                        approval_id = saved.id,
+                        error = rep.error.as_deref().unwrap_or("unknown"),
+                        "approval pending alert delivery failed"
+                    );
+                }
+            }
+        }
         Ok(saved)
     }
 

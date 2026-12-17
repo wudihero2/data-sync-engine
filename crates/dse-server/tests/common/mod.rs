@@ -61,6 +61,15 @@ impl TestEnv {
         Self { state, app }
     }
 
+    pub fn with_secret_provider(
+        self,
+        secrets: std::sync::Arc<dyn dse_core::traits::SecretProvider>,
+    ) -> Self {
+        let state = self.state.with_secret_provider(secrets);
+        let app = build_router(state.clone());
+        Self { state, app }
+    }
+
     pub async fn login_as(&self, username: &str, password: &str) -> (String, String) {
         let (login_cookie, login_csrf) = self.fetch_login_csrf().await;
         let body = form_encode(&[

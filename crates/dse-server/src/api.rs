@@ -13,7 +13,8 @@ use crate::meta::{
     validate_table_rename,
 };
 use crate::models::{
-    CheckpointSummary, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig, SyncTableConfig,
+    CheckpointSummary, DEFAULT_HOLE_SUSPECT_AFTER_MS, NotificationChannelConfig, ScheduleConfig,
+    SourceConfig, SyncTableConfig,
 };
 use crate::tokens::{ApiTokenView, CreatedApiToken};
 use crate::web::AppState;
@@ -27,6 +28,7 @@ use chrono::{DateTime, Utc};
 use dse_core::meta_columns::{MetaColumnNames, MetaColumnNamesRevision};
 use dse_core::traits::{LeaseInfo, WorkItemInfo, WorkerRecord};
 use dse_core::{Error, Split, SplitPayload};
+use dse_ops::{AlertCatalogueEntry, AlertLang, ChannelDeliveryReport, catalogue_entries};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +85,15 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/meta/tables/{name}/rename",
             post(api_meta_table_rename_submit),
         )
+        .route(
+            "/api/v1/notifications",
+            get(api_notifications_list).post(api_notifications_upsert),
+        )
+        .route(
+            "/api/v1/notifications/{name}/test",
+            post(api_notifications_test),
+        )
+        .route("/api/v1/alerts/catalogue", get(api_alerts_catalogue))
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +519,13 @@ pub struct ApiMetaRenameRequest {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiNotificationChannel {
+    pub version: u64,
+    #[serde(flatten)]
+    pub channel: NotificationChannelConfig,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -925,7 +943,6 @@ async fn api_replay_submit(
         Err(e) => map_core_error(e),
     }
 }
-
 async fn api_approvals_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/approvals").await {
         Ok(u) => u,
@@ -1700,4 +1717,138 @@ async fn api_meta_table_rename_submit(
         Ok(req) => (StatusCode::CREATED, Json::<ApprovalRequest>(req)).into_response(),
         Err(e) => map_core_error(e),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Notification channels & alert catalogue (`/api/v1/notifications`, `/api/v1/alerts/catalogue`)
+// ---------------------------------------------------------------------------
+
+async fn api_notifications_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/notifications").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.list_notification_channels().await {
+        Ok(rows) => {
+            let out: Vec<ApiNotificationChannel> = rows
+                .into_iter()
+                .map(|v| ApiNotificationChannel {
+                    version: v.version,
+                    channel: v.item,
+                })
+                .collect();
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_notifications_upsert(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<NotificationChannelConfig>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/notifications").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let existing = match state.config_repo.get_notification_channel(&body.name).await {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    let (expected, before, action, status) = match existing {
+        Some(ex) => (
+            Some(ex.version),
+            Some(serde_json::to_value(&ex.item).unwrap_or(Value::Null)),
+            "notification.edit",
+            StatusCode::OK,
+        ),
+        None => (None, None, "notification.create", StatusCode::CREATED),
+    };
+    match state
+        .config_repo
+        .put_notification_channel(body, expected)
+        .await
+    {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                action,
+                &saved.item.name,
+                before,
+                Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                "ok",
+            )
+            .await;
+            (
+                status,
+                Json(ApiNotificationChannel {
+                    version: saved.version,
+                    channel: saved.item,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_notifications_test(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/notifications/{name}/test",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    match state
+        .notifications
+        .send_test_alert(&name, &auth.username, AlertLang::En)
+        .await
+    {
+        Ok(rep) => {
+            let result = if rep.ok { "ok" } else { "error" };
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "notification.test",
+                &name,
+                None,
+                Some(serde_json::to_value(&rep).unwrap_or(Value::Null)),
+                result,
+            )
+            .await;
+            let status = if rep.ok {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status, Json::<ChannelDeliveryReport>(rep)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_alerts_catalogue(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/alerts/catalogue").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let entries: Vec<AlertCatalogueEntry> = catalogue_entries();
+    (StatusCode::OK, Json(entries)).into_response()
 }

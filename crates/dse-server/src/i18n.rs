@@ -70,6 +70,7 @@ pub struct Strings {
     pub nav_audit: &'static str,
     pub nav_users: &'static str,
     pub nav_tokens: &'static str,
+    pub nav_notifications: &'static str,
 
     // Login
     pub login_page: &'static str,
@@ -221,6 +222,29 @@ pub struct Strings {
     pub meta_new_name: &'static str,
     pub meta_preview_heading: &'static str,
 
+    // Notifications & Alert Catalogue
+    pub notif_add: &'static str,
+    pub notif_name: &'static str,
+    pub notif_kind: &'static str,
+    pub notif_target: &'static str,
+    pub notif_secret_ref: &'static str,
+    pub notif_min_severity: &'static str,
+    pub notif_rate_limit: &'static str,
+    pub notif_dedup_secs: &'static str,
+    pub notif_webhook_url: &'static str,
+    pub notif_smtp_host: &'static str,
+    pub notif_smtp_port: &'static str,
+    pub notif_smtp_user: &'static str,
+    pub notif_smtp_from: &'static str,
+    pub notif_smtp_to: &'static str,
+    pub notif_smtp_tls: &'static str,
+    pub notif_send_test: &'static str,
+    pub notif_test_ok: &'static str,
+    pub notif_catalogue_title: &'static str,
+    pub notif_alert_code: &'static str,
+    pub notif_alert_severity: &'static str,
+    pub notif_alert_title: &'static str,
+
     // Guided tour (all help text lives ONLY here!)
     pub tour_button: &'static str,
     pub tour_prev: &'static str,
@@ -250,6 +274,8 @@ pub struct Strings {
     pub tour_meta_edit: &'static str,
     pub tour_table_meta_cols: &'static str,
     pub tour_table_meta_history: &'static str,
+    pub tour_notifications_list: &'static str,
+    pub tour_notifications_add: &'static str,
 }
 
 pub static ZH_TW: Strings = Strings {
@@ -292,6 +318,7 @@ pub static ZH_TW: Strings = Strings {
     nav_audit: "稽核",
     nav_users: "帳號",
     nav_tokens: "API 權杖",
+    nav_notifications: "告警通知",
 
     login_page: "登入",
     login_title: "帳號登入",
@@ -433,6 +460,28 @@ pub static ZH_TW: Strings = Strings {
     meta_new_name: "新欄位名",
     meta_preview_heading: "更名影響預覽",
 
+    notif_add: "新增通知通道",
+    notif_name: "通道名稱",
+    notif_kind: "類型",
+    notif_target: "目標",
+    notif_secret_ref: "密鑰參照",
+    notif_min_severity: "最低等級",
+    notif_rate_limit: "每分鐘上限",
+    notif_dedup_secs: "去重秒數",
+    notif_webhook_url: "Webhook URL",
+    notif_smtp_host: "SMTP 主機",
+    notif_smtp_port: "SMTP 埠號",
+    notif_smtp_user: "SMTP 帳號",
+    notif_smtp_from: "寄件者",
+    notif_smtp_to: "收件者清單",
+    notif_smtp_tls: "SMTP TLS",
+    notif_send_test: "發送測試告警",
+    notif_test_ok: "測試告警已送出",
+    notif_catalogue_title: "系統告警代碼目錄",
+    notif_alert_code: "代碼",
+    notif_alert_severity: "預設等級",
+    notif_alert_title: "告警項目",
+
     tour_button: "導覽",
     tour_prev: "上一步",
     tour_next: "下一步",
@@ -461,6 +510,8 @@ pub static ZH_TW: Strings = Strings {
     tour_meta_edit: "修改全域中繼欄位命名僅影響之後新建的表，不會改動既有表的凍結對應。",
     tour_table_meta_cols: "顯示此表凍結的中繼欄位對應（邏輯鍵、實體名稱、覆寫狀態、註解標籤與可否建表後更名）。",
     tour_table_meta_history: "記錄此表中繼欄位命名的完整不可變修訂歷史；既有表更名必須先預覽並經雙人覆核。",
+    tour_notifications_list: "管理 Webhook 與 SMTP 告警通道（只保存密鑰參照），可免覆核直接發送測試告警並留下稽核紀錄。",
+    tour_notifications_add: "新增 Webhook 或 SMTP 通道；請使用 env:NAME 或 file:/path 密鑰參照，不可填寫明文密碼。",
 };
 
 pub static EN: Strings = Strings {
@@ -503,6 +554,7 @@ pub static EN: Strings = Strings {
     nav_audit: "Audit",
     nav_users: "Users",
     nav_tokens: "API Tokens",
+    nav_notifications: "Notifications",
 
     login_page: "Sign In",
     login_title: "Sign In",
@@ -644,6 +696,28 @@ pub static EN: Strings = Strings {
     meta_new_name: "New Name",
     meta_preview_heading: "Rename Impact Preview",
 
+    notif_add: "Add Channel",
+    notif_name: "Channel Name",
+    notif_kind: "Kind",
+    notif_target: "Target",
+    notif_secret_ref: "Secret Ref",
+    notif_min_severity: "Min Severity",
+    notif_rate_limit: "Rate Limit / min",
+    notif_dedup_secs: "Dedup Window (s)",
+    notif_webhook_url: "Webhook URL",
+    notif_smtp_host: "SMTP Host",
+    notif_smtp_port: "SMTP Port",
+    notif_smtp_user: "SMTP Username",
+    notif_smtp_from: "From Address",
+    notif_smtp_to: "Recipients (comma-sep)",
+    notif_smtp_tls: "SMTP TLS",
+    notif_send_test: "Send Test Alert",
+    notif_test_ok: "Test alert sent",
+    notif_catalogue_title: "System Alert Catalogue",
+    notif_alert_code: "Code",
+    notif_alert_severity: "Default Severity",
+    notif_alert_title: "Alert",
+
     tour_button: "Guide",
     tour_prev: "Back",
     tour_next: "Next",
@@ -672,4 +746,6 @@ pub static EN: Strings = Strings {
     tour_meta_edit: "Updating the global profile applies to newly created tables without mutating existing frozen table bindings.",
     tour_table_meta_cols: "Shows effective frozen metadata column names, default/override status, Doris comment tags, and creation-only vs renamable policy.",
     tour_table_meta_history: "Append-only MetaColumnNamesRevision history; renaming an existing table requires preview plus two-person approval.",
+    tour_notifications_list: "Configure Webhook and SMTP alert channels (secret references only) and send approval-free audited test alerts.",
+    tour_notifications_add: "Register a Webhook or SMTP channel using SecretProvider references (env:NAME or file:/path); plaintext secrets are rejected.",
 };

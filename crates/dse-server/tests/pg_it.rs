@@ -1089,3 +1089,74 @@ async fn pg_meta_column_profile_binding_history_and_rename_approval_persisted() 
         assert_eq!(revs[0].changed_by, "oper1");
     });
 }
+
+#[tokio::test]
+async fn pg_notification_channels_and_test_alert_audit_persisted() {
+    use axum::routing::post;
+    use tokio::net::TcpListener;
+
+    with_pg_schema!(pool, {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hook_url = format!("http://{addr}/hook");
+        let hook_app = axum::Router::new().route("/hook", post(|| async { StatusCode::OK }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, hook_app).await;
+        });
+
+        let bundle = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        let env = TestEnv::from_bundle(
+            bundle,
+            LoginRateLimiter::new(5, Duration::from_secs(600), Duration::from_secs(600)),
+        )
+        .await;
+        let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+
+        assert_eq!(
+            env.post_form(
+                "/notifications",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("name", "pg_hook"),
+                    ("kind", "webhook"),
+                    ("min_severity", "warning"),
+                    ("webhook_url", &hook_url),
+                ]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+
+        assert_eq!(
+            env.post_form(
+                "/notifications/pg_hook/test",
+                &form_encode(&[("_csrf", &oper_csrf)]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        // Reload fresh StoreBundle from PG and verify channel + audit persisted
+        let reloaded = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        let reloaded_state =
+            AppState::from_bundle(reloaded, b"reload-key-32-bytes-00000000000!".to_vec());
+        let ch = reloaded_state
+            .config_repo
+            .get_notification_channel("pg_hook")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ch.item.kind, "webhook");
+        assert_eq!(ch.item.min_severity, "warning");
+        let audits = reloaded_state.audit.list(50).await.unwrap();
+        assert!(
+            audits.iter().any(|e| e.action == "notification.test"
+                && e.target == "pg_hook"
+                && e.result == "ok")
+        );
+    });
+}

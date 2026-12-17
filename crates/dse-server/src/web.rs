@@ -14,9 +14,10 @@ use crate::meta::{
 };
 use crate::metrics::{Metrics, RuntimeMetricsSnapshot, TableMetricRow};
 use crate::models::{
-    CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig,
-    SyncTableConfig,
+    CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, NotificationChannelConfig,
+    ScheduleConfig, SourceConfig, SyncTableConfig,
 };
+use crate::notify::NotificationDispatcher;
 use crate::stores::{StoreBundle, StoreMode};
 use crate::tokens::{ApiTokenConfig, ApiTokenService};
 use askama::Template;
@@ -29,10 +30,11 @@ use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use dse_core::meta_columns::MetaColumnNamesRevision;
 use dse_core::traits::{
-    LeaderElection, LeaseInfo, LeaseStore, RuntimeInspector, StateStore, WorkItemInfo, WorkQueue,
-    WorkerRecord, WorkerRegistry,
+    LeaderElection, LeaseInfo, LeaseStore, RuntimeInspector, SecretProvider, StateStore,
+    WorkItemInfo, WorkQueue, WorkerRecord, WorkerRegistry,
 };
 use dse_core::{Error, Split, SplitPayload};
+use dse_ops::{AlertKind, AlertLang, ChainSecretProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -63,6 +65,7 @@ pub struct AppState {
     pub meta_revisions: Arc<dyn MetaRevisionStore>,
     pub users: UserService,
     pub approvals: ApprovalService,
+    pub notifications: NotificationDispatcher,
     pub audit: Arc<dyn AuditStore>,
     pub sessions: SessionManager,
     pub tokens: ApiTokenService,
@@ -112,10 +115,13 @@ impl AppState {
         let metrics = Arc::new(Metrics::new());
         let config_repo = ConfigRepo::new(Arc::clone(&bundle.config_store));
         let users = UserService::new(Arc::clone(&bundle.config_store));
-        let approvals = ApprovalService::new(
+        let secrets: Arc<dyn SecretProvider> = Arc::new(ChainSecretProvider::default_standard());
+        let notifications = NotificationDispatcher::new(config_repo.clone(), secrets);
+        let approvals = ApprovalService::with_notifier(
             Arc::clone(&bundle.approval_store),
             Arc::clone(&bundle.audit_store),
             Arc::clone(&metrics),
+            notifications.clone(),
         );
         let sessions = SessionManager::with_store(signing_key, session_ttl, bundle.session_store);
         let tokens = ApiTokenService::new(
@@ -136,6 +142,7 @@ impl AppState {
             meta_revisions: bundle.meta_revision_store,
             users,
             approvals,
+            notifications,
             audit: bundle.audit_store,
             sessions,
             tokens,
@@ -147,6 +154,15 @@ impl AppState {
 
     pub(crate) fn next_manual_run_id(&self) -> u64 {
         self.manual_run_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Replace the [`SecretProvider`] used by notification dispatchers and approval alerts
+    /// (useful for injecting custom K8s secret dirs or deterministic test providers).
+    pub fn with_secret_provider(mut self, secrets: Arc<dyn SecretProvider>) -> Self {
+        let disp = self.notifications.with_secrets(secrets);
+        self.approvals.replace_notifier(disp.clone());
+        self.notifications = disp;
+        self
     }
 }
 
@@ -193,6 +209,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/users/{username}/toggle", post(users_toggle))
         .route("/tokens", get(tokens_page).post(tokens_create))
         .route("/tokens/{id}/revoke", post(tokens_revoke))
+        .route(
+            "/notifications",
+            get(notifications_page).post(notifications_create),
+        )
+        .route("/notifications/{name}/edit", post(notifications_edit))
+        .route("/notifications/{name}/toggle", post(notifications_toggle))
+        .route("/notifications/{name}/test", post(notifications_test))
         // JSON API for dse-cli
         .merge(crate::api::api_router())
         .layer(middleware::from_fn_with_state(
@@ -3706,7 +3729,6 @@ async fn table_meta_preview(
         }
     }
 }
-
 async fn table_meta_rename_submit(
     State(state): State<AppState>,
     Path(name): Path<String>,
@@ -3782,6 +3804,565 @@ async fn table_meta_rename_submit(
                 &auth,
                 t,
                 &table.item,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Notifications & Alert Catalogue (告警通知)
+// ---------------------------------------------------------------------------
+
+struct NotificationChannelRowView {
+    idx: usize,
+    name: String,
+    kind: String,
+    target_summary: String,
+    secret_ref: String,
+    secret_ref_edit: String,
+    min_severity: String,
+    enabled: bool,
+    version: u64,
+    webhook_url: String,
+    smtp_host: String,
+    smtp_port: String,
+    smtp_username: String,
+    smtp_from: String,
+    smtp_to: String,
+    smtp_tls: String,
+    rate_limit_per_min: u32,
+    dedup_window_secs: u64,
+}
+
+struct AlertCatalogueRowView {
+    code: &'static str,
+    severity: &'static str,
+    title: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "notifications.html")]
+struct NotificationsTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    can_operate: bool,
+    csrf: String,
+    items: Vec<NotificationChannelRowView>,
+    catalogue: Vec<AlertCatalogueRowView>,
+}
+
+fn to_alert_lang(lang: Lang) -> AlertLang {
+    match lang {
+        Lang::ZhTw => AlertLang::ZhTw,
+        Lang::En => AlertLang::En,
+    }
+}
+
+async fn render_notifications_page(
+    state: &AppState,
+    auth: &AuthUser,
+    lang: Lang,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+) -> Response {
+    let t = lang.strings();
+    let alert_lang = to_alert_lang(lang);
+    let nav = build_nav(state, auth).await;
+    let rows = state
+        .config_repo
+        .list_notification_channels()
+        .await
+        .unwrap_or_default();
+    let items = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, v)| {
+            let target_summary = v.item.target_summary();
+            let secret_ref = v.item.secret_ref_display();
+            let secret_ref_edit = if v.item.kind == "smtp" {
+                v.item.smtp_password_secret_ref.clone().unwrap_or_default()
+            } else {
+                v.item.webhook_secret_ref.clone().unwrap_or_default()
+            };
+            NotificationChannelRowView {
+                idx,
+                name: v.item.name,
+                kind: v.item.kind,
+                target_summary,
+                secret_ref,
+                secret_ref_edit,
+                min_severity: v.item.min_severity,
+                enabled: v.item.enabled,
+                version: v.version,
+                webhook_url: v.item.webhook_url.unwrap_or_default(),
+                smtp_host: v.item.smtp_host.unwrap_or_default(),
+                smtp_port: v.item.smtp_port.unwrap_or(587).to_string(),
+                smtp_username: v.item.smtp_username.unwrap_or_default(),
+                smtp_from: v.item.smtp_from.unwrap_or_default(),
+                smtp_to: v.item.smtp_to.join(", "),
+                smtp_tls: v.item.smtp_tls,
+                rate_limit_per_min: v.item.rate_limit_per_min,
+                dedup_window_secs: v.item.dedup_window_secs,
+            }
+        })
+        .collect();
+    let catalogue = AlertKind::ALL
+        .into_iter()
+        .map(|k| AlertCatalogueRowView {
+            code: k.code(),
+            severity: k.default_severity().as_str(),
+            title: k.title(alert_lang),
+        })
+        .collect();
+    let tmpl = NotificationsTemplate {
+        t,
+        nav: Some(nav),
+        active: "notifications",
+        flash_error,
+        flash_ok,
+        can_operate: auth.role.can_operate(),
+        csrf: auth.session.csrf_token.clone(),
+        items,
+        catalogue,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn notifications_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let lang = detect_lang(&headers);
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    render_notifications_page(&state, &auth, lang, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct NotificationChannelForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    expected_version: Option<u64>,
+    #[serde(default)]
+    name: String,
+    kind: String,
+    #[serde(default = "default_info_sev")]
+    min_severity: String,
+    #[serde(default)]
+    webhook_url: Option<String>,
+    #[serde(default)]
+    secret_ref: Option<String>,
+    #[serde(default)]
+    smtp_host: Option<String>,
+    #[serde(default)]
+    smtp_port: Option<String>,
+    #[serde(default)]
+    smtp_username: Option<String>,
+    #[serde(default)]
+    smtp_from: Option<String>,
+    #[serde(default)]
+    smtp_to: Option<String>,
+    #[serde(default = "default_starttls")]
+    smtp_tls: String,
+    #[serde(default)]
+    rate_limit_per_min: Option<String>,
+    #[serde(default)]
+    dedup_window_secs: Option<String>,
+}
+
+fn default_info_sev() -> String {
+    "info".into()
+}
+
+fn default_starttls() -> String {
+    "starttls".into()
+}
+
+fn build_channel_from_form(
+    name: String,
+    enabled: bool,
+    form: &NotificationChannelForm,
+) -> Result<NotificationChannelConfig, String> {
+    let kind = form.kind.trim().to_ascii_lowercase();
+    let sref = opt_non_empty(form.secret_ref.clone());
+    let smtp_port = match opt_non_empty(form.smtp_port.clone()) {
+        Some(raw) => Some(
+            raw.parse::<u16>()
+                .map_err(|_| format!("invalid smtp_port '{raw}'"))?,
+        ),
+        None => None,
+    };
+    let rate_limit_per_min = match opt_non_empty(form.rate_limit_per_min.clone()) {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| format!("invalid rate_limit_per_min '{raw}'"))?,
+        None => 30,
+    };
+    let dedup_window_secs = match opt_non_empty(form.dedup_window_secs.clone()) {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid dedup_window_secs '{raw}'"))?,
+        None => 300,
+    };
+    let smtp_to = parse_uk_cols(form.smtp_to.as_deref().unwrap_or(""));
+    let (webhook_secret_ref, smtp_password_secret_ref) = if kind == "smtp" {
+        (None, sref)
+    } else {
+        (sref, None)
+    };
+    Ok(NotificationChannelConfig {
+        name,
+        kind,
+        enabled,
+        min_severity: form.min_severity.trim().to_ascii_lowercase(),
+        webhook_url: opt_non_empty(form.webhook_url.clone()),
+        webhook_secret_ref,
+        smtp_host: opt_non_empty(form.smtp_host.clone()),
+        smtp_port,
+        smtp_username: opt_non_empty(form.smtp_username.clone()),
+        smtp_password_secret_ref,
+        smtp_from: opt_non_empty(form.smtp_from.clone()),
+        smtp_to,
+        smtp_tls: form.smtp_tls.trim().to_ascii_lowercase(),
+        rate_limit_per_min,
+        dedup_window_secs,
+    })
+}
+
+async fn notifications_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<NotificationChannelForm>,
+) -> Response {
+    let lang = detect_lang(&headers);
+    let t = lang.strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let cfg = match build_channel_from_form(form.name.trim().to_string(), true, &form) {
+        Ok(c) => c,
+        Err(msg) => {
+            return render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::BAD_REQUEST,
+                Some(msg),
+                None,
+            )
+            .await;
+        }
+    };
+    match state.config_repo.put_notification_channel(cfg, None).await {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "notification.create",
+                    target: &saved.item.name,
+                    before: None,
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/notifications").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn notifications_edit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<NotificationChannelForm>,
+) -> Response {
+    let lang = detect_lang(&headers);
+    let t = lang.strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(existing) = state
+        .config_repo
+        .get_notification_channel(&name)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return (StatusCode::NOT_FOUND, "notification channel not found").into_response();
+    };
+    let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let cfg = match build_channel_from_form(existing.item.name, existing.item.enabled, &form) {
+        Ok(c) => c,
+        Err(msg) => {
+            return render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::BAD_REQUEST,
+                Some(msg),
+                None,
+            )
+            .await;
+        }
+    };
+    let expected = form.expected_version.unwrap_or(existing.version);
+    match state
+        .config_repo
+        .put_notification_channel(cfg, Some(expected))
+        .await
+    {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "notification.edit",
+                    target: &saved.item.name,
+                    before: Some(before),
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/notifications").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn notifications_toggle(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<VersionedActionForm>,
+) -> Response {
+    let lang = detect_lang(&headers);
+    let t = lang.strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(existing) = state
+        .config_repo
+        .get_notification_channel(&name)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return (StatusCode::NOT_FOUND, "notification channel not found").into_response();
+    };
+    let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let mut updated = existing.item;
+    updated.enabled = !updated.enabled;
+    let action = if updated.enabled {
+        "notification.enable"
+    } else {
+        "notification.disable"
+    };
+    match state
+        .config_repo
+        .put_notification_channel(updated, Some(form.expected_version))
+        .await
+    {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action,
+                    target: &saved.item.name,
+                    before: Some(before),
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/notifications").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn notifications_test(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let lang = detect_lang(&headers);
+    let t = lang.strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    match state
+        .notifications
+        .send_test_alert(&name, &auth.session.username, to_alert_lang(lang))
+        .await
+    {
+        Ok(rep) if rep.ok => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "notification.test",
+                    target: &name,
+                    before: None,
+                    after: Some(serde_json::to_value(&rep).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::OK,
+                None,
+                Some(format!("{}: {name}", t.notif_test_ok)),
+            )
+            .await
+        }
+        Ok(rep) => {
+            let err_msg = rep
+                .error
+                .clone()
+                .unwrap_or_else(|| "test alert failed".into());
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "notification.test",
+                    target: &name,
+                    before: None,
+                    after: Some(serde_json::to_value(&rep).unwrap_or(Value::Null)),
+                    result: "error",
+                },
+            )
+            .await;
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
+                StatusCode::BAD_GATEWAY,
+                Some(err_msg),
+                None,
+            )
+            .await
+        }
+        Err(Error::NotFound) => {
+            (StatusCode::NOT_FOUND, "notification channel not found").into_response()
+        }
+        Err(e) => {
+            render_notifications_page(
+                &state,
+                &auth,
+                lang,
                 StatusCode::BAD_REQUEST,
                 Some(e.to_string()),
                 None,

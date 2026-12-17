@@ -47,6 +47,7 @@
             <span>{{ t.nav_approvals }}</span>
             {% if nav.pending_approvals > 0 %}<span class="cc-nav-badge">{{ nav.pending_approvals }}</span>{% endif %}
           </a>
+          <a class="cc-nav-link{% if active == "notifications" %} active{% endif %}" href="/notifications">{{ t.nav_notifications }}</a>
           {% if nav.can_view_audit %}
           <a class="cc-nav-link{% if active == "audit" %} active{% endif %}" href="/audit">{{ t.nav_audit }}</a>
           {% endif %}

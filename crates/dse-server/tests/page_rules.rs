@@ -18,7 +18,9 @@ use common::{TestEnv, body_text, form_encode};
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames, MetaColumnNamesRevision};
 use dse_core::traits::{Checkpoint, WorkerInfo};
 use dse_core::{Split, SplitPayload};
-use dse_server::{DangerousAction, Role, ScheduleConfig, SourceConfig, SyncTableConfig};
+use dse_server::{
+    DangerousAction, NotificationChannelConfig, Role, ScheduleConfig, SourceConfig, SyncTableConfig,
+};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -279,6 +281,30 @@ async fn seed_all_pages(env: &TestEnv) {
         )
         .await
         .unwrap();
+    env.state
+        .config_repo
+        .put_notification_channel(
+            NotificationChannelConfig {
+                name: "ops_hook".into(),
+                kind: "webhook".into(),
+                enabled: true,
+                min_severity: "warning".into(),
+                webhook_url: Some("http://127.0.0.1:19999/hook".into()),
+                webhook_secret_ref: Some("env:DSE_WEBHOOK_SECRET".into()),
+                smtp_host: None,
+                smtp_port: None,
+                smtp_username: None,
+                smtp_password_secret_ref: None,
+                smtp_from: None,
+                smtp_to: vec![],
+                smtp_tls: "starttls".into(),
+                rate_limit_per_min: 30,
+                dedup_window_secs: 300,
+            },
+            None,
+        )
+        .await
+        .unwrap();
 }
 
 fn assert_rendered_page_rules(route: &str, lang: &str, html: &str, is_console_page: bool) {
@@ -402,6 +428,7 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
         "/jobs",
         "/cluster",
         "/approvals",
+        "/notifications",
         "/audit",
         "/users",
         "/tokens",

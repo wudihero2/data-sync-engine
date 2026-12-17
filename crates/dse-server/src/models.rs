@@ -15,6 +15,7 @@ use std::sync::Arc;
 const SOURCES_INDEX: &str = "index:sources";
 const TABLES_INDEX: &str = "index:sync_tables";
 const SCHEDULES_INDEX: &str = "index:schedules";
+const NOTIFY_CHANNELS_INDEX: &str = "index:notification_channels";
 const META_GLOBAL_PROFILE_KEY: &str = "meta_columns:global_profile";
 
 fn default_meta_columns_version() -> u64 {
@@ -503,6 +504,214 @@ impl ConfigRepo {
             item,
             version: entry.version,
         })
+    }
+
+    // --- Notification Channels (webhook / smtp; secret references only) ---
+    pub async fn list_notification_channels(
+        &self,
+    ) -> Result<Vec<Versioned<NotificationChannelConfig>>> {
+        let names = self.list_index(NOTIFY_CHANNELS_INDEX).await?;
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(v) = self.get_notification_channel(&name).await? {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn get_notification_channel(
+        &self,
+        name: &str,
+    ) -> Result<Option<Versioned<NotificationChannelConfig>>> {
+        let Some(entry) = self.store.get(&format!("notify_channel:{name}")).await? else {
+            return Ok(None);
+        };
+        let item: NotificationChannelConfig =
+            serde_json::from_value(entry.value).map_err(|e| Error::Backend(e.to_string()))?;
+        Ok(Some(Versioned {
+            item,
+            version: entry.version,
+        }))
+    }
+
+    pub async fn put_notification_channel(
+        &self,
+        item: NotificationChannelConfig,
+        expected: Option<u64>,
+    ) -> Result<Versioned<NotificationChannelConfig>> {
+        item.validate()?;
+        let val = serde_json::to_value(&item).map_err(|e| Error::Backend(e.to_string()))?;
+        let entry = self
+            .store
+            .put(&format!("notify_channel:{}", item.name), expected, val)
+            .await?;
+        self.add_index(NOTIFY_CHANNELS_INDEX, &item.name).await?;
+        Ok(Versioned {
+            item,
+            version: entry.version,
+        })
+    }
+}
+
+fn default_min_severity() -> String {
+    "info".into()
+}
+
+fn default_smtp_tls() -> String {
+    "starttls".into()
+}
+
+fn default_rate_limit_per_min() -> u32 {
+    30
+}
+
+fn default_dedup_window_secs() -> u64 {
+    300
+}
+
+/// Persisted notification channel configuration (`webhook` or `smtp`).
+///
+/// Stores secret references (`webhook_secret_ref` / `smtp_password_secret_ref`) only; plaintext
+/// credentials are rejected by [`NotificationChannelConfig::validate`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationChannelConfig {
+    pub name: String,
+    /// `webhook` or `smtp`
+    pub kind: String,
+    pub enabled: bool,
+    /// `info`, `warning`, or `critical`
+    #[serde(default = "default_min_severity")]
+    pub min_severity: String,
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret_ref: Option<String>,
+    #[serde(default)]
+    pub smtp_host: Option<String>,
+    #[serde(default)]
+    pub smtp_port: Option<u16>,
+    #[serde(default)]
+    pub smtp_username: Option<String>,
+    #[serde(default)]
+    pub smtp_password_secret_ref: Option<String>,
+    #[serde(default)]
+    pub smtp_from: Option<String>,
+    #[serde(default)]
+    pub smtp_to: Vec<String>,
+    #[serde(default = "default_smtp_tls")]
+    pub smtp_tls: String,
+    #[serde(default = "default_rate_limit_per_min")]
+    pub rate_limit_per_min: u32,
+    #[serde(default = "default_dedup_window_secs")]
+    pub dedup_window_secs: u64,
+}
+
+impl NotificationChannelConfig {
+    pub fn target_summary(&self) -> String {
+        match self.kind.as_str() {
+            "webhook" => self.webhook_url.clone().unwrap_or_else(|| "-".into()),
+            "smtp" => {
+                let host = self.smtp_host.as_deref().unwrap_or("-");
+                let port = self.smtp_port.unwrap_or(587);
+                format!("{host}:{port} -> {}", self.smtp_to.join(", "))
+            }
+            _ => "-".into(),
+        }
+    }
+
+    pub fn secret_ref_display(&self) -> String {
+        match self.kind.as_str() {
+            "webhook" => self
+                .webhook_secret_ref
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "-".into()),
+            "smtp" => self
+                .smtp_password_secret_ref
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "-".into()),
+            _ => "-".into(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_slug("notification channel name", &self.name)?;
+        dse_ops::AlertSeverity::parse(&self.min_severity)?;
+        match self.kind.as_str() {
+            "webhook" => {
+                let url = self
+                    .webhook_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::InvalidInput("webhook_url is required for webhook channel".into())
+                    })?;
+                let cfg = dse_ops::WebhookConfig {
+                    name: self.name.clone(),
+                    url: url.to_string(),
+                    secret_ref: self
+                        .webhook_secret_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    timeout_ms: 10_000,
+                    extra_headers: Default::default(),
+                };
+                cfg.validate()?;
+            }
+            "smtp" => {
+                let host = self
+                    .smtp_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::InvalidInput("smtp_host is required for smtp channel".into())
+                    })?;
+                let port = self.smtp_port.unwrap_or(587);
+                let from = self
+                    .smtp_from
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::InvalidInput("smtp_from is required for smtp channel".into())
+                    })?;
+                let tls = dse_ops::SmtpTlsMode::parse(&self.smtp_tls)?;
+                let cfg = dse_ops::SmtpConfig {
+                    name: self.name.clone(),
+                    host: host.to_string(),
+                    port,
+                    username: self
+                        .smtp_username
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    password_secret_ref: self
+                        .smtp_password_secret_ref
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    from: from.to_string(),
+                    to: self.smtp_to.clone(),
+                    tls,
+                    timeout_ms: 15_000,
+                };
+                cfg.validate()?;
+            }
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "notification channel kind must be 'webhook' or 'smtp' (got '{other}')"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 

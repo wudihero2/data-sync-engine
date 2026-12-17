@@ -2,7 +2,9 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{TestEnv, form_encode};
-use dse_server::{DangerousAction, Role, ScheduleConfig, SourceConfig, SyncTableConfig};
+use dse_server::{
+    DangerousAction, NotificationChannelConfig, Role, ScheduleConfig, SourceConfig, SyncTableConfig,
+};
 use serde_json::json;
 
 /// Seed one fixture of each config resource so edit/pause/toggle/approve routes target real entities.
@@ -61,6 +63,31 @@ async fn seed_fixtures(env: &TestEnv) {
                 misfire_policy: "run_once".into(),
                 overlap_policy: "skip".into(),
                 paused: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    env.state
+        .config_repo
+        .put_notification_channel(
+            NotificationChannelConfig {
+                name: "ops_hook".into(),
+                kind: "webhook".into(),
+                enabled: true,
+                min_severity: "info".into(),
+                webhook_url: Some("http://127.0.0.1:19999/hook".into()),
+                webhook_secret_ref: Some("env:DSE_WEBHOOK_SECRET".into()),
+                smtp_host: None,
+                smtp_port: None,
+                smtp_username: None,
+                smtp_password_secret_ref: None,
+                smtp_from: None,
+                smtp_to: vec![],
+                smtp_tls: "starttls".into(),
+                rate_limit_per_min: 30,
+                dedup_window_secs: 300,
             },
             None,
         )
@@ -137,6 +164,13 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
         ),
         (
             "/approvals",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/notifications",
             StatusCode::OK,
             StatusCode::OK,
             StatusCode::OK,
@@ -302,6 +336,31 @@ async fn rbac_matrix_post_config_routes() {
             "/tables/lot_hist/meta/rename",
             vec![("overrides", "op=dse_op"), ("reason", "rename check")],
         ),
+        (
+            "/notifications",
+            vec![
+                ("name", "chan_new"),
+                ("kind", "webhook"),
+                ("min_severity", "info"),
+                ("webhook_url", "http://127.0.0.1:19999/new"),
+                ("secret_ref", "env:DSE_HOOK"),
+            ],
+        ),
+        (
+            "/notifications/ops_hook/edit",
+            vec![
+                ("expected_version", "1"),
+                ("kind", "webhook"),
+                ("min_severity", "warning"),
+                ("webhook_url", "http://127.0.0.1:19999/hook"),
+                ("secret_ref", "env:DSE_WEBHOOK_SECRET"),
+            ],
+        ),
+        (
+            "/notifications/ops_hook/toggle",
+            vec![("expected_version", "1")],
+        ),
+        ("/notifications/ops_hook/test", vec![]),
     ];
 
     for (path, fields) in &routes {
