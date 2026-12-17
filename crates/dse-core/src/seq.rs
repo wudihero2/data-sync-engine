@@ -1,6 +1,32 @@
 //! Nonnegative sequence values; invalid widths are rejected rather than truncated.
 use crate::{Error, Result};
 
+/// UTC microseconds since Unix epoch. Pre-epoch values require a configured
+/// offset; the same offset must be used for every value of a column.
+pub fn map_timestamp(value: chrono::DateTime<chrono::Utc>, offset: i128) -> Result<u64> {
+    u64::try_from(
+        i128::from(value.timestamp_micros())
+            .checked_add(offset)
+            .ok_or(Error::Overflow)?,
+    )
+    .map_err(|_| Error::Overflow)
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::*;
+    #[test]
+    fn epoch_and_microseconds() {
+        for micros in [0, 1, 1_234_567, i64::MAX / 1000] {
+            let time = chrono::DateTime::from_timestamp_micros(micros).unwrap();
+            assert_eq!(map_timestamp(time, 0).unwrap(), micros as u64);
+        }
+        let before = chrono::DateTime::from_timestamp_micros(-1).unwrap();
+        assert!(map_timestamp(before, 0).is_err());
+        assert_eq!(map_timestamp(before, 10).unwrap(), 9);
+    }
+}
+
 pub fn encode(epoch: u32, order: u64, sub: u32) -> Result<i128> {
     if epoch >= 1 << 31 {
         return Err(Error::Overflow);
