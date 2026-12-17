@@ -143,6 +143,7 @@ server:
 worker:
   replicas: 2
   terminationGracePeriodSeconds: 120
+  shutdownDeadlineSeconds: 90
   command:
     - /usr/local/bin/dse-worker
   args: []

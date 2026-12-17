@@ -1,0 +1,697 @@
+//! Worker process runtime shell:
+//! - [`JobExecutor`] trait object + [`StubJobExecutor`] (logs & acknowledges work until engine wiring)
+//! - [`WorkerAlertRouter`] routing `DSE-006` (LeaseLost) and `DSE-004` (shutdown drain timeout)
+//!   through `dse-ops` notifiers
+//! - [`WorkerRunner`] coordinating `WorkerRegistry` heartbeats, sticky `dse_engine::EnumeratorLease`
+//!   management, `dse_engine::ReaderRuntime` split execution, HTTP `/healthz`/`/readyz`/`/metrics`,
+//!   and bounded-deadline graceful shutdown.
+
+use crate::config::WorkerConfig;
+use crate::http::{WorkerHttpHandle, start_http_server};
+use crate::metrics::WorkerMetrics;
+use crate::stores::WorkerStores;
+use async_trait::async_trait;
+use dse_core::traits::{SecretProvider, WorkerInfo};
+use dse_core::{Error, Result, Split};
+use dse_engine::{
+    EnumeratorLease, ReaderConcurrency, ReaderRuntime, ReaderStepOutcome, ShutdownSignal,
+};
+use dse_ops::{
+    AlertContext, AlertEvent, AlertKind, AlertLang, AlertSeverity, DeliveryPolicy, FanOutNotifier,
+    GuardedNotifier, RichNotifier, SmtpConfig, SmtpNotifier, SmtpTlsMode, WebhookConfig,
+    WebhookNotifier,
+};
+use dse_server::{ConfigRepo, NotificationChannelConfig, NotificationDispatcher};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tracing::{error, info, warn};
+
+/// Pluggable job execution contract invoked by the worker process shell.
+///
+/// The worker shell handles coordination, leases, heartbeats, concurrency slots, HTTP probes,
+/// metrics, and graceful shutdown; concrete engine pipelines implement this trait.
+#[async_trait]
+pub trait JobExecutor: Send + Sync {
+    /// Process a single [`Split`] leased from `WorkQueue`; returns rows processed.
+    async fn execute_split(&self, split: &Split) -> Result<u64>;
+
+    /// Run one Enumerator tick for `table` while holding sticky lease `fencing_token`.
+    /// Returns an optional current AIMD batch size to publish on `/metrics`.
+    async fn enumerate_tick(&self, table: &str, fencing_token: u64) -> Result<Option<u64>> {
+        let _ = (table, fencing_token);
+        Ok(None)
+    }
+}
+
+/// Default placeholder [`JobExecutor`] that logs received splits and enumerator ticks and
+/// acknowledges them cleanly until full engine execution is wired.
+#[derive(Debug, Default, Clone)]
+pub struct StubJobExecutor;
+
+#[async_trait]
+impl JobExecutor for StubJobExecutor {
+    async fn execute_split(&self, split: &Split) -> Result<u64> {
+        info!(
+            split_id = split.id,
+            job_id = split.job_id,
+            table = %split.table,
+            "stub executor acknowledged split"
+        );
+        Ok(0)
+    }
+
+    async fn enumerate_tick(&self, table: &str, fencing_token: u64) -> Result<Option<u64>> {
+        tracing::debug!(
+            table = %table,
+            fencing_token,
+            "stub enumerator tick"
+        );
+        Ok(None)
+    }
+}
+
+/// Routes worker lifecycle alerts (`DSE-006` lease lost, `DSE-004` shutdown drain timeout)
+/// through `dse-ops` notifiers (configured in `ConfigStore`, static YAML channels, and any
+/// directly attached `RichNotifier`).
+#[derive(Clone)]
+pub struct WorkerAlertRouter {
+    dispatcher: NotificationDispatcher,
+    static_channels: Vec<NotificationChannelConfig>,
+    secrets: Arc<dyn SecretProvider>,
+    extra_notifiers: Vec<Arc<dyn RichNotifier>>,
+    lang: AlertLang,
+}
+
+impl WorkerAlertRouter {
+    pub fn new(
+        config_repo: ConfigRepo,
+        static_channels: Vec<NotificationChannelConfig>,
+        secrets: Arc<dyn SecretProvider>,
+    ) -> Self {
+        let dispatcher = NotificationDispatcher::new(config_repo, Arc::clone(&secrets));
+        Self {
+            dispatcher,
+            static_channels,
+            secrets,
+            extra_notifiers: Vec::new(),
+            lang: AlertLang::ZhTw,
+        }
+    }
+
+    pub fn with_extra_notifier(mut self, notifier: Arc<dyn RichNotifier>) -> Self {
+        self.extra_notifiers.push(notifier);
+        self
+    }
+
+    pub async fn emit(&self, event: &AlertEvent) {
+        let _ = self.dispatcher.dispatch_alert(event).await;
+
+        let mut fanout = FanOutNotifier::default();
+        for n in &self.extra_notifiers {
+            fanout.push(Arc::clone(n));
+        }
+        for cfg in &self.static_channels {
+            if !cfg.enabled {
+                continue;
+            }
+            if let Ok(ch) = build_static_notifier(cfg, Arc::clone(&self.secrets)) {
+                fanout.push(ch);
+            }
+        }
+        if !fanout.is_empty() {
+            let reports = fanout.fan_out(event).await;
+            for rep in reports {
+                if !rep.ok {
+                    warn!(
+                        channel = %rep.channel,
+                        code = %event.code,
+                        error = rep.error.as_deref().unwrap_or("unknown"),
+                        "worker alert delivery failed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Emit `DSE-006` (`AlertKind::LeaseLost`) when a sticky Enumerator lease is lost or fenced.
+    pub async fn notify_lease_lost(&self, worker_id: &str, table: &str, detail: &str) {
+        let event = AlertKind::LeaseLost.render(
+            self.lang,
+            &AlertContext {
+                table: Some(table.to_string()),
+                actor: Some(worker_id.to_string()),
+                detail: Some(detail.to_string()),
+                ..Default::default()
+            },
+        );
+        self.emit(&event).await;
+    }
+
+    /// Emit `DSE-004` (`AlertKind::WriteGateDrainTimeout`) when graceful shutdown exceeds deadline.
+    pub async fn notify_shutdown_timeout(&self, worker_id: &str, deadline_secs: u64, detail: &str) {
+        let event = AlertKind::WriteGateDrainTimeout.render(
+            self.lang,
+            &AlertContext {
+                table: Some(format!("worker:{worker_id}")),
+                actor: Some(worker_id.to_string()),
+                action: Some("worker_shutdown".to_string()),
+                threshold: Some(format!("{deadline_secs}s")),
+                detail: Some(detail.to_string()),
+                ..Default::default()
+            },
+        );
+        self.emit(&event).await;
+    }
+}
+
+fn build_static_notifier(
+    cfg: &NotificationChannelConfig,
+    secrets: Arc<dyn SecretProvider>,
+) -> Result<Arc<dyn RichNotifier>> {
+    let inner: Arc<dyn RichNotifier> = match cfg.kind.as_str() {
+        "webhook" => {
+            let url = cfg
+                .webhook_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::InvalidInput("missing webhook_url".into()))?;
+            Arc::new(WebhookNotifier::new(
+                WebhookConfig {
+                    name: cfg.name.clone(),
+                    url: url.to_string(),
+                    secret_ref: cfg.webhook_secret_ref.clone(),
+                    timeout_ms: 10_000,
+                    extra_headers: BTreeMap::new(),
+                },
+                secrets,
+            )?)
+        }
+        "smtp" => {
+            let host = cfg
+                .smtp_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::InvalidInput("missing smtp_host".into()))?;
+            let from = cfg
+                .smtp_from
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::InvalidInput("missing smtp_from".into()))?;
+            let tls = SmtpTlsMode::parse(&cfg.smtp_tls)?;
+            Arc::new(SmtpNotifier::new(
+                SmtpConfig {
+                    name: cfg.name.clone(),
+                    host: host.to_string(),
+                    port: cfg.smtp_port.unwrap_or(587),
+                    username: cfg.smtp_username.clone(),
+                    password_secret_ref: cfg.smtp_password_secret_ref.clone(),
+                    from: from.to_string(),
+                    to: cfg.smtp_to.clone(),
+                    tls,
+                    timeout_ms: 15_000,
+                },
+                secrets,
+            )?)
+        }
+        other => {
+            return Err(Error::InvalidInput(format!(
+                "unsupported static notification channel kind '{other}'"
+            )));
+        }
+    };
+    let min_severity = AlertSeverity::parse(&cfg.min_severity).unwrap_or(AlertSeverity::Info);
+    Ok(Arc::new(GuardedNotifier::new(
+        inner,
+        DeliveryPolicy {
+            min_severity,
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(100),
+            max_backoff: Duration::from_secs(2),
+            dedup_window: Duration::from_secs(cfg.dedup_window_secs),
+            rate_limit_max: cfg.rate_limit_per_min as usize,
+            rate_limit_window: Duration::from_secs(60),
+        },
+    )))
+}
+
+/// Running worker instance owning background heartbeat, Enumerator, Reader, and HTTP tasks.
+pub struct RunningWorker {
+    cfg: WorkerConfig,
+    stores: Arc<WorkerStores>,
+    metrics: Arc<WorkerMetrics>,
+    alerts: WorkerAlertRouter,
+    shutdown: ShutdownSignal,
+    held_leases: Arc<Mutex<BTreeMap<String, EnumeratorLease>>>,
+    http_handle: Option<WorkerHttpHandle>,
+    heartbeat_task: Option<JoinHandle<()>>,
+    enumerator_task: Option<JoinHandle<()>>,
+    reader_task: Option<JoinHandle<()>>,
+}
+
+impl RunningWorker {
+    /// Start a worker pod process shell with the given config, stores, executor, and alert router.
+    pub async fn start(
+        cfg: WorkerConfig,
+        stores: WorkerStores,
+        executor: Arc<dyn JobExecutor>,
+        alerts: WorkerAlertRouter,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let stores = Arc::new(stores);
+        let metrics = Arc::new(WorkerMetrics::new(&cfg.worker_id));
+        let shutdown = ShutdownSignal::new();
+
+        // 1. Register in WorkerRegistry before advertising readiness
+        let info = WorkerInfo {
+            id: cfg.worker_id.clone(),
+            host: cfg.host.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            capabilities: cfg.capabilities.clone(),
+        };
+        stores
+            .worker_registry
+            .register(&info, cfg.heartbeat_ttl())
+            .await?;
+        metrics.record_heartbeat();
+        metrics.set_ready(true);
+
+        // 2. Start HTTP server (/healthz, /readyz, /metrics)
+        let http_handle = start_http_server(
+            &cfg.health_bind,
+            Arc::clone(&stores),
+            Arc::clone(&metrics),
+            shutdown.clone(),
+        )
+        .await?;
+
+        let held_leases: Arc<Mutex<BTreeMap<String, EnumeratorLease>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+
+        // 3. Background heartbeat task
+        let hb_task = {
+            let stores = Arc::clone(&stores);
+            let metrics = Arc::clone(&metrics);
+            let shutdown = shutdown.clone();
+            let worker_info = info.clone();
+            let interval = cfg.heartbeat_interval();
+            let ttl = cfg.heartbeat_ttl();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await; // first immediate tick already satisfied by register()
+                while !shutdown.is_shutdown() {
+                    ticker.tick().await;
+                    if shutdown.is_shutdown() {
+                        break;
+                    }
+                    match stores.worker_registry.heartbeat(&worker_info.id, ttl).await {
+                        Ok(()) => metrics.record_heartbeat(),
+                        Err(Error::NotFound) => {
+                            if stores
+                                .worker_registry
+                                .register(&worker_info, ttl)
+                                .await
+                                .is_ok()
+                            {
+                                metrics.record_heartbeat();
+                            }
+                        }
+                        Err(e) => {
+                            warn!(worker_id = %worker_info.id, error = %e, "worker heartbeat failed");
+                        }
+                    }
+                }
+            })
+        };
+
+        // 4. Background Enumerator loop (acquires sticky leases, renews, detects loss -> DSE-006)
+        let enum_task = {
+            let stores = Arc::clone(&stores);
+            let metrics = Arc::clone(&metrics);
+            let alerts = alerts.clone();
+            let shutdown = shutdown.clone();
+            let held = Arc::clone(&held_leases);
+            let executor = Arc::clone(&executor);
+            let worker_id = cfg.worker_id.clone();
+            let static_tables = cfg.tables.clone();
+            let lease_ttl = cfg.lease_ttl();
+            let renew_interval = cfg.lease_renew_interval();
+            let poll_interval = cfg.poll_interval();
+            let config_repo = ConfigRepo::new(Arc::clone(&stores.config_store));
+            tokio::spawn(async move {
+                while !shutdown.is_shutdown() {
+                    // Discover tables from ConfigStore + static config
+                    let mut target_tables: BTreeSet<String> =
+                        static_tables.iter().cloned().collect();
+                    if let Ok(rows) = config_repo.list_tables().await {
+                        for row in rows {
+                            if !row.item.paused {
+                                target_tables.insert(row.item.name);
+                            }
+                        }
+                    }
+
+                    // 4a. Check held leases for loss and run enumerator ticks
+                    let mut lost_tables = Vec::new();
+                    let mut active_tokens = Vec::new();
+                    {
+                        let mut guard = held.lock().await;
+                        for (tbl, lease) in guard.iter() {
+                            if lease.is_lost() {
+                                lost_tables.push(tbl.clone());
+                            } else {
+                                active_tokens.push((tbl.clone(), lease.fencing_token()));
+                            }
+                        }
+                        for tbl in &lost_tables {
+                            guard.remove(tbl);
+                            metrics.remove_aimd_batch_size(tbl);
+                        }
+                        metrics.set_leases_held(guard.len() as u64);
+                    }
+                    for tbl in lost_tables {
+                        metrics.inc_lease_lost();
+                        warn!(worker_id = %worker_id, table = %tbl, "enumerator lease lost");
+                        alerts
+                            .notify_lease_lost(
+                                &worker_id,
+                                &tbl,
+                                "sticky enumerator lease renewal failed or fenced",
+                            )
+                            .await;
+                    }
+
+                    // 4b. Try acquiring leases for unowned target tables
+                    for tbl in &target_tables {
+                        if shutdown.is_shutdown() {
+                            break;
+                        }
+                        let already_held = { held.lock().await.contains_key(tbl) };
+                        if already_held {
+                            continue;
+                        }
+                        match EnumeratorLease::acquire(
+                            Arc::clone(&stores.lease_store),
+                            tbl,
+                            &worker_id,
+                            lease_ttl,
+                        )
+                        .await
+                        {
+                            Ok(Some(mut lease)) => {
+                                lease.start_background_renewal(renew_interval);
+                                let token = lease.fencing_token();
+                                let mut guard = held.lock().await;
+                                guard.insert(tbl.clone(), lease);
+                                metrics.set_leases_held(guard.len() as u64);
+                                info!(
+                                    worker_id = %worker_id,
+                                    table = %tbl,
+                                    fencing_token = token,
+                                    "acquired sticky enumerator lease"
+                                );
+                                active_tokens.push((tbl.clone(), token));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                warn!(worker_id = %worker_id, table = %tbl, error = %e, "enumerator lease acquire failed");
+                            }
+                        }
+                    }
+
+                    // 4c. Execute one enumerator tick per held table
+                    for (tbl, token) in active_tokens {
+                        if shutdown.is_shutdown() {
+                            break;
+                        }
+                        metrics.inc_jobs_running();
+                        let tick_res = executor.enumerate_tick(&tbl, token).await;
+                        metrics.dec_jobs_running();
+
+                        match tick_res {
+                            Ok(Some(batch_size)) => {
+                                metrics.set_aimd_batch_size(&tbl, batch_size);
+                            }
+                            Ok(None) => {
+                                // Also reflect checkpoint `batch_size_now` if persisted in StateStore
+                                if let Ok(Some(cp)) = stores.state_store.load(&tbl).await
+                                    && let Some(bs) =
+                                        cp.state.get("batch_size_now").and_then(|v| v.as_u64())
+                                {
+                                    metrics.set_aimd_batch_size(&tbl, bs);
+                                }
+                            }
+                            Err(Error::StaleToken) => {
+                                let removed = {
+                                    let mut guard = held.lock().await;
+                                    if let Some(l) = guard.remove(&tbl) {
+                                        l.mark_lost();
+                                        metrics.set_leases_held(guard.len() as u64);
+                                        metrics.remove_aimd_batch_size(&tbl);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if removed {
+                                    metrics.inc_lease_lost();
+                                    alerts
+                                        .notify_lease_lost(
+                                            &worker_id,
+                                            &tbl,
+                                            "enumerator tick rejected with StaleToken",
+                                        )
+                                        .await;
+                                }
+                            }
+                            Err(e) => {
+                                warn!(worker_id = %worker_id, table = %tbl, error = %e, "enumerator tick failed");
+                            }
+                        }
+                    }
+
+                    if !shutdown.is_shutdown() {
+                        tokio::time::sleep(poll_interval).await;
+                    }
+                }
+            })
+        };
+
+        // 5. Background Reader loop using `dse_engine::ReaderRuntime`
+        let reader_task = {
+            let reader = ReaderRuntime::new(
+                cfg.worker_id.clone(),
+                Arc::clone(&stores.work_queue),
+                Arc::clone(&stores.concurrency_limiter),
+                ReaderConcurrency::for_endpoints(
+                    "default",
+                    cfg.oracle_concurrency_limit,
+                    "default",
+                    cfg.doris_concurrency_limit,
+                    cfg.lease_ttl(),
+                ),
+                cfg.lease_ttl(),
+                shutdown.clone(),
+            );
+            let metrics = Arc::clone(&metrics);
+            let executor = Arc::clone(&executor);
+            let shutdown = shutdown.clone();
+            let poll_interval = cfg.poll_interval();
+            let worker_id = cfg.worker_id.clone();
+            tokio::spawn(async move {
+                while !shutdown.is_shutdown() {
+                    let exec = Arc::clone(&executor);
+                    let m = Arc::clone(&metrics);
+                    let step = reader
+                        .poll_once(
+                            move |split| async move {
+                                m.inc_jobs_running();
+                                let res = exec.execute_split(&split).await;
+                                m.dec_jobs_running();
+                                res
+                            },
+                            false,
+                        )
+                        .await;
+                    match step {
+                        Ok(ReaderStepOutcome::Shutdown) => break,
+                        Ok(ReaderStepOutcome::Completed { .. }) => {
+                            metrics.inc_splits_completed();
+                        }
+                        Ok(ReaderStepOutcome::Failed { .. }) => {
+                            metrics.inc_splits_failed();
+                        }
+                        Ok(ReaderStepOutcome::Idle | ReaderStepOutcome::ConcurrencySaturated) => {
+                            tokio::time::sleep(poll_interval).await;
+                        }
+                        Err(e) => {
+                            warn!(worker_id = %worker_id, error = %e, "reader poll_once error");
+                            tokio::time::sleep(poll_interval).await;
+                        }
+                    }
+                }
+            })
+        };
+
+        info!(
+            worker_id = %cfg.worker_id,
+            http_addr = %http_handle.bound_addr(),
+            coord_mode = cfg.coordination.mode.as_str(),
+            state_mode = cfg.state_store.mode.as_str(),
+            "dse-worker started"
+        );
+
+        Ok(Self {
+            cfg,
+            stores,
+            metrics,
+            alerts,
+            shutdown,
+            held_leases,
+            http_handle: Some(http_handle),
+            heartbeat_task: Some(hb_task),
+            enumerator_task: Some(enum_task),
+            reader_task: Some(reader_task),
+        })
+    }
+
+    pub fn worker_id(&self) -> &str {
+        &self.cfg.worker_id
+    }
+
+    pub fn http_addr(&self) -> SocketAddr {
+        self.http_handle
+            .as_ref()
+            .expect("http_handle present while running")
+            .bound_addr()
+    }
+
+    pub fn metrics(&self) -> Arc<WorkerMetrics> {
+        Arc::clone(&self.metrics)
+    }
+
+    pub fn stores(&self) -> Arc<WorkerStores> {
+        Arc::clone(&self.stores)
+    }
+
+    pub fn shutdown_signal(&self) -> ShutdownSignal {
+        self.shutdown.clone()
+    }
+
+    /// Snapshot names of tables whose sticky Enumerator lease is currently held by this worker.
+    pub async fn held_lease_tables(&self) -> Vec<String> {
+        self.held_leases.lock().await.keys().cloned().collect()
+    }
+
+    /// Gracefully shut down the worker:
+    /// 1. Mark shutdown requested (`/readyz` -> 503, stop claiming new splits/leases).
+    /// 2. Wait up to `shutdown_deadline` for in-flight Reader & Enumerator tasks to finish.
+    ///    If the deadline expires, alert via `dse-ops` (`DSE-004`) and abort stuck tasks.
+    /// 3. Release all held Enumerator leases immediately so peer pods can take over.
+    /// 4. Deregister from `WorkerRegistry` and stop the HTTP server.
+    ///
+    /// Returns `Ok(true)` if graceful drain completed within the deadline, or `Ok(false)` if
+    /// the shutdown deadline expired and forced abort occurred.
+    pub async fn shutdown(mut self) -> Result<bool> {
+        info!(
+            worker_id = %self.cfg.worker_id,
+            deadline_secs = self.cfg.shutdown_deadline_secs,
+            "starting graceful worker shutdown"
+        );
+        self.metrics.set_ready(false);
+        self.shutdown.request_shutdown();
+
+        if let Some(hb) = self.heartbeat_task.take() {
+            hb.abort();
+            let _ = hb.await;
+        }
+
+        let deadline = self.cfg.shutdown_deadline();
+        let mut enum_task = self.enumerator_task.take();
+        let mut reader_task = self.reader_task.take();
+
+        let drained_cleanly = tokio::time::timeout(deadline, async {
+            if let Some(t) = enum_task.as_mut() {
+                let _ = t.await;
+                enum_task = None;
+            }
+            if let Some(t) = reader_task.as_mut() {
+                let _ = t.await;
+                reader_task = None;
+            }
+        })
+        .await
+        .is_ok();
+        if !drained_cleanly {
+            self.metrics.inc_shutdown_timeout();
+            error!(
+                worker_id = %self.cfg.worker_id,
+                deadline_secs = self.cfg.shutdown_deadline_secs,
+                "worker graceful shutdown exceeded deadline; aborting in-flight tasks"
+            );
+            self.alerts
+                .notify_shutdown_timeout(
+                    &self.cfg.worker_id,
+                    self.cfg.shutdown_deadline_secs,
+                    "in-flight tasks did not drain before shutdown_deadline_secs",
+                )
+                .await;
+            if let Some(t) = enum_task.take() {
+                t.abort();
+                let _ = t.await;
+            }
+            if let Some(t) = reader_task.take() {
+                t.abort();
+                let _ = t.await;
+            }
+        }
+
+        // Release every held Enumerator lease so peer workers can take over immediately
+        let leases_to_release: Vec<(String, EnumeratorLease)> = {
+            let mut guard = self.held_leases.lock().await;
+            std::mem::take(&mut *guard).into_iter().collect()
+        };
+        for (tbl, lease) in leases_to_release {
+            if let Err(e) = lease.release().await {
+                warn!(worker_id = %self.cfg.worker_id, table = %tbl, error = %e, "failed to release enumerator lease on shutdown");
+            }
+            self.metrics.remove_aimd_batch_size(&tbl);
+        }
+        self.metrics.set_leases_held(0);
+
+        // Deregister from WorkerRegistry
+        if let Err(e) = self
+            .stores
+            .worker_registry
+            .deregister(&self.cfg.worker_id)
+            .await
+        {
+            warn!(worker_id = %self.cfg.worker_id, error = %e, "failed to deregister worker");
+        }
+
+        if let Some(http) = self.http_handle.take() {
+            http.shutdown().await;
+        }
+
+        // Shut down K8sCoordNode if this worker owned the unique Arc<WorkerStores>
+        if let Ok(mut owned_stores) = Arc::try_unwrap(self.stores)
+            && let Some(k8s) = owned_stores.k8s_handle.take()
+        {
+            k8s.shutdown().await;
+        }
+
+        info!(
+            worker_id = %self.cfg.worker_id,
+            drained_cleanly,
+            "dse-worker shutdown complete"
+        );
+        Ok(drained_cleanly)
+    }
+}

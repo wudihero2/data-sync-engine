@@ -76,6 +76,8 @@ spec:
             {{- include "dse.commonEnv" . | nindent 12 }}
             - name: DSE_WORKER_HEALTH_BIND
               value: "$(POD_IP):{{ .Values.worker.healthPort }}"
+            - name: DSE_WORKER_SHUTDOWN_DEADLINE_SECS
+              value: {{ .Values.worker.shutdownDeadlineSeconds | quote }}
           {{- if or .Values.secrets.oracle.enabled .Values.secrets.doris.enabled }}
           envFrom:
             {{- if .Values.secrets.oracle.enabled }}
@@ -97,7 +99,7 @@ spec:
             failureThreshold: {{ .Values.worker.probes.liveness.failureThreshold }}
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: health
             initialDelaySeconds: {{ .Values.worker.probes.readiness.initialDelaySeconds }}
             periodSeconds: {{ .Values.worker.probes.readiness.periodSeconds }}

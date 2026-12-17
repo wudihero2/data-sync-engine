@@ -42,21 +42,15 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-# Build dse-server, dse (CLI), and the worker binary (once present in workspace).
+# Build dse-server, dse (CLI), and dse-worker.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     set -eu; \
     mkdir -p /out; \
-    cargo build --release --locked ${CARGO_OFFLINE} --bin dse-server --bin dse; \
+    cargo build --release --locked ${CARGO_OFFLINE} --bin dse-server --bin dse --bin "${WORKER_BIN}"; \
     install -m 0555 target/release/dse-server /out/dse-server; \
     install -m 0555 target/release/dse /out/dse; \
-    if cargo metadata --no-deps --format-version 1 \
-        | grep -q "\"name\":\"${WORKER_BIN}\""; then \
-        cargo build --release --locked ${CARGO_OFFLINE} --bin "${WORKER_BIN}"; \
-        install -m 0555 "target/release/${WORKER_BIN}" "/out/${WORKER_BIN}"; \
-    else \
-        echo "NOTE: binary target '${WORKER_BIN}' not yet present in workspace; skipping." >&2; \
-    fi
+    install -m 0555 "target/release/${WORKER_BIN}" "/out/${WORKER_BIN}"
 
 # -----------------------------------------------------------------------------
 # Stage 2: Official Oracle Instant Client fetcher & checksum verifier
