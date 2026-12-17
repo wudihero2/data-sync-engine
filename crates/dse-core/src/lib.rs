@@ -5,6 +5,7 @@ pub mod chunking;
 pub mod schedule;
 pub mod seq;
 pub mod snowflake;
+pub mod traits;
 pub mod types;
 pub use arrow::record_batch::RecordBatch;
 pub use types::*;

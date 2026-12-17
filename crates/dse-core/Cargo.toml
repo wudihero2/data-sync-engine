@@ -8,6 +8,8 @@ rust-version.workspace = true
 conformance = []
 
 [dependencies]
+async-trait.workspace = true
+tokio.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 croner.workspace = true

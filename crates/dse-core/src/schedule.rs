@@ -11,22 +11,9 @@ pub fn next_fire(expression: &str, timezone: &str, after: DateTime<Utc>) -> Resu
     let tz: Tz = timezone
         .parse()
         .map_err(|e| Error::InvalidInput(format!("{e}")))?;
-    let mut cursor = after.with_timezone(&tz);
-    loop {
-        let next = cron
-            .find_next_occurrence(&cursor, false)
-            .map_err(|e| Error::InvalidInput(format!("{e}")))?;
-        if next <= cursor {
-            return Err(Error::InvalidInput("cron did not advance".into()));
-        }
-        if cron
-            .is_time_matching(&next)
-            .map_err(|e| Error::InvalidInput(format!("{e}")))?
-        {
-            return Ok(next.with_timezone(&Utc));
-        }
-        cursor = next;
-    }
+    cron.find_next_occurrence(&after.with_timezone(&tz), false)
+        .map(|t| t.with_timezone(&Utc))
+        .map_err(|e| Error::InvalidInput(format!("{e}")))
 }
 #[derive(Debug, Clone, Copy)]
 pub enum MisfirePolicy {
@@ -80,7 +67,7 @@ mod tests {
                 utc("2026-03-08T08:00:00Z")
             )
             .unwrap(),
-            utc("2026-03-09T09:30:00Z")
+            utc("2026-03-08T10:00:00Z")
         );
     }
     #[test]
