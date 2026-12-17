@@ -1,0 +1,232 @@
+//! Shared domain types for `dse-dq`: statuses, check kinds, reports, segment fingerprints,
+//! drill-down diffs, CDC position snapshots, and table DQ specifications.
+
+use crate::normalize::{DqColumn, NormOptions};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Outcome status of a data-quality check (design 13.1 & 13.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DqStatus {
+    Pass,
+    Lag,
+    Diff,
+    Error,
+}
+
+impl DqStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Lag => "lag",
+            Self::Diff => "diff",
+            Self::Error => "error",
+        }
+    }
+
+    /// Numeric Prometheus gauge value (`dse_dq_status{check}`, design 13.2):
+    /// `0` = pass, `1` = lag, `2` = diff, `3` = error.
+    pub const fn metric_code(self) -> u8 {
+        match self {
+            Self::Pass => 0,
+            Self::Lag => 1,
+            Self::Diff => 2,
+            Self::Error => 3,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "pass" => Some(Self::Pass),
+            "lag" => Some(Self::Lag),
+            "diff" => Some(Self::Diff),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Kind of DQ check recorded in `dq_result.check_kind` (docs/schema.md 4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    SourceVsRawCount,
+    SourceVsRawFingerprint,
+    CdcVsLog,
+}
+
+impl CheckKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceVsRawCount => "source_vs_raw_count",
+            Self::SourceVsRawFingerprint => "source_vs_raw_fingerprint",
+            Self::CdcVsLog => "cdc_vs_log",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "source_vs_raw_count" => Some(Self::SourceVsRawCount),
+            "source_vs_raw_fingerprint" => Some(Self::SourceVsRawFingerprint),
+            "cdc_vs_log" => Some(Self::CdcVsLog),
+            _ => None,
+        }
+    }
+}
+
+/// Recorded result of a single DQ check run, persisted via [`crate::sink::DqResultSink`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DqReport {
+    pub id: Option<i64>,
+    pub sync_table_id: Option<i64>,
+    pub table: String,
+    pub check_kind: CheckKind,
+    pub ran_at: DateTime<Utc>,
+    pub status: DqStatus,
+    pub at_position: Option<String>,
+    pub summary: Value,
+    pub detail_ref: Option<String>,
+}
+
+/// Order-independent aggregate fingerprint for one UK segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SegmentFingerprint {
+    pub segment_id: usize,
+    pub row_count: u64,
+    /// Exact sum of 64-bit MD5 row hash prefixes (128-bit prevents overflow across millions of rows).
+    pub hash_sum: u128,
+}
+
+/// Kind of key-level discrepancy discovered when drilling down into a mismatched segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffKind {
+    MissingInRaw,
+    ExtraInRaw,
+    ValueDiff,
+}
+
+/// Per-column canonical difference for a [`DiffKind::ValueDiff`] row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnDiff {
+    pub column: String,
+    pub oracle: String,
+    pub doris: String,
+}
+
+/// Single key-level discrepancy returned by segment drill-down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowDiff {
+    pub kind: DiffKind,
+    /// Canonical UK values in UK column order.
+    pub key: Vec<String>,
+    /// Populated for [`DiffKind::ValueDiff`] with each differing non-UK column.
+    pub columns: Vec<ColumnDiff>,
+}
+
+/// Per `(bucket_id, op_type)` distinct event count used by `cdc_vs_log`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CdcBucketCount {
+    pub bucket_id: i64,
+    pub op_type: String,
+    pub distinct_count: u64,
+}
+
+/// CDC watermark & hole snapshot captured at DQ check time for lag classification.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcPosition {
+    /// Oracle CDC `MAX(SERIAL_ID)` observed at check time.
+    pub oracle_max_serial: Option<i64>,
+    /// Highest `SERIAL_ID` ingested into Doris `log`.
+    pub log_hw_serial: Option<i64>,
+    /// Highest `SERIAL_ID` applied into Doris `raw`.
+    pub applied_hw_serial: Option<i64>,
+    /// Active uncommitted / in-flight CDC hole `SERIAL_ID`s at check time.
+    pub open_holes: Vec<i64>,
+}
+
+impl CdcPosition {
+    /// Compact human-readable position string persisted in `dq_result.at_position`.
+    pub fn to_position_string(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(m) = self.oracle_max_serial {
+            parts.push(format!("oracle_max={m}"));
+        }
+        if let Some(l) = self.log_hw_serial {
+            parts.push(format!("log_hw={l}"));
+        }
+        if let Some(a) = self.applied_hw_serial {
+            parts.push(format!("applied_hw={a}"));
+        }
+        if !self.open_holes.is_empty() {
+            parts.push(format!("holes={}", self.open_holes.len()));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(",")
+        }
+    }
+
+    /// True if the source CDC table has events beyond `applied_hw_serial` or open holes.
+    pub fn has_unapplied_range(&self) -> bool {
+        if !self.open_holes.is_empty() {
+            return true;
+        }
+        matches!(
+            (self.oracle_max_serial, self.applied_hw_serial),
+            (Some(ora), Some(app)) if ora > app
+        )
+    }
+
+    /// True if the source CDC table has events beyond `log_hw_serial` or open holes.
+    pub fn has_uningested_range(&self) -> bool {
+        if !self.open_holes.is_empty() {
+            return true;
+        }
+        matches!(
+            (self.oracle_max_serial, self.log_hw_serial),
+            (Some(ora), Some(log_hw)) if ora > log_hw
+        )
+    }
+}
+
+/// Configuration describing one synced table for DQ verification.
+#[derive(Debug, Clone)]
+pub struct TableDqSpec {
+    pub sync_table_id: Option<i64>,
+    /// Logical table identifier (e.g. `mfg__mfg_lot_hist`).
+    pub table_name: String,
+    pub oracle_owner: String,
+    pub oracle_table: String,
+    pub oracle_cdc_table: Option<String>,
+    pub doris_raw_db: String,
+    pub doris_raw_table: String,
+    pub doris_log_db: Option<String>,
+    pub doris_log_table: Option<String>,
+    /// Unique key columns (ordered; present in both Oracle source and Doris raw).
+    pub uk_columns: Vec<DqColumn>,
+    /// Non-UK value columns to include in row fingerprints and drill-down.
+    pub value_columns: Vec<DqColumn>,
+    /// Target number of UK segments for `source_vs_raw_fingerprint` (default 16).
+    pub segment_count: usize,
+    /// Maximum number of differing keys collected during segment drill-down (default 1000).
+    pub max_diff_keys: usize,
+    /// `SERIAL_ID` bucket width for `cdc_vs_log` (default 10_000).
+    pub cdc_bucket_size: i64,
+    /// Optional explicit `[from_serial, to_serial]` window for `cdc_vs_log`.
+    pub cdc_window: Option<(i64, i64)>,
+    pub norm_opts: NormOptions,
+}
+
+impl TableDqSpec {
+    /// All compared columns in canonical order: UK columns first, then value columns.
+    pub fn all_columns(&self) -> Vec<DqColumn> {
+        let mut cols = Vec::with_capacity(self.uk_columns.len() + self.value_columns.len());
+        cols.extend(self.uk_columns.iter().cloned());
+        cols.extend(self.value_columns.iter().cloned());
+        cols
+    }
+}

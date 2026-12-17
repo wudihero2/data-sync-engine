@@ -184,6 +184,8 @@ DSE_ORACLE_OWNER_PASSWORD=<owner_pw> \
 Notes:
 - **Local image only**: requires the local `ora2doris-dev` image (override with `DSE_ORACLE_IT_IMAGE`) and fails cleanly if it is missing — it never pulls or builds images.
 - **Isolated volumes**: mounts named Docker volumes `dse-it-target` (`CARGO_TARGET_DIR=/tmp/dse-it-target`) and `dse-cargo-registry` (`/usr/local/cargo/registry`), so the container never writes into the host `target/` directory or `~/.cargo/registry`.
-- **Mandatory execution**: always sets `DSE_IT_REQUIRED=1`, so missing `DSE_ORACLE_*` variables fail loudly rather than skipping tests.
+- **Mandatory execution**: always sets `DSE_IT_REQUIRED=1`, so missing required variables fail loudly rather than skipping tests.
+- **Env var passthrough**: automatically forwards every set variable matching `DSE_ORACLE_*`, `DSE_DORIS_*`, `DSE_S3_*`, `DSE_IT_*`, and `DSE_PG_URL` (printing only variable names, never secret values).
+- **In-container network addresses**: inside the throwaway container, services are reached over the Docker network rather than `127.0.0.1`. When running cross-engine tests (such as `dse-dq`), pass container hostnames — for example on `test_doris_pipeline_pipeline`: `DSE_ORACLE_DSN=oracle:1521/FREEPDB1`, `DSE_DORIS_MYSQL_HOST=doris-fe`, `DSE_DORIS_MYSQL_PORT=9030`, `DSE_DORIS_FE_HTTP=http://doris-fe:8030` (or `dse-oracle`, `dse-doris-fe`, `dse-postgres` on `dse_dse-net`).
 - **Extra arguments**: pass additional flags after `--`, e.g. `./dev/it/run-oracle-it.sh dse-source-oracle -- --test oracle_it -- --test-threads=1`.
-- **Network**: auto-detects `test_doris_pipeline_pipeline` or `dse_dse-net` (override with `DSE_ORACLE_IT_NETWORK`; use `DSE_ORACLE_DSN=dse-oracle:1521/MFGA` when targeting the `dse` stack).
+- **Network**: auto-detects `test_doris_pipeline_pipeline` or `dse_dse-net` (override with `DSE_ORACLE_IT_NETWORK`).

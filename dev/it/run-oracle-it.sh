@@ -95,29 +95,34 @@ else
     CARGO_CMD+=(-- --test-threads=1)
 fi
 
-# Pass Oracle env vars without writing any secrets to disk.
+# Pass integration-test env vars by prefix without writing or printing any secret values.
+# Forwarded: DSE_ORACLE_* (except script-only DSE_ORACLE_IT_*), DSE_DORIS_*, DSE_S3_*,
+# DSE_IT_*, and DSE_PG_URL. Always enforces DSE_IT_REQUIRED=1.
 ENV_ARGS=(
     -e "CARGO_TARGET_DIR=/tmp/dse-it-target"
     -e "LD_LIBRARY_PATH=/opt/oracle/ic${IC_VER}"
     -e "RUST_BACKTRACE=1"
     -e "DSE_IT_REQUIRED=1"
 )
+FORWARDED_NAMES=()
 
-for var in \
-    DSE_ORACLE_DSN \
-    DSE_ORACLE_USER \
-    DSE_ORACLE_PASSWORD \
-    DSE_ORACLE_DBA_USER \
-    DSE_ORACLE_DBA_PASSWORD \
-    DSE_ORACLE_OWNER \
-    DSE_ORACLE_OWNER_PASSWORD; do
-    if [[ -n "${!var:-}" ]]; then
-        ENV_ARGS+=(-e "${var}=${!var}")
-    fi
-done
+while IFS= read -r var; do
+    case "${var}" in
+        DSE_ORACLE_IT_IMAGE|DSE_ORACLE_IT_NETWORK|DSE_IT_REQUIRED)
+            continue
+            ;;
+        DSE_ORACLE_*|DSE_DORIS_*|DSE_S3_*|DSE_IT_*|DSE_PG_URL)
+            if [[ -n "${!var+x}" ]]; then
+                ENV_ARGS+=(-e "${var}")
+                FORWARDED_NAMES+=("${var}")
+            fi
+            ;;
+    esac
+done < <(compgen -e | sort)
 
 echo "[oracle-it] Image=${IMAGE} IC=${IC_VER} Network=${NETWORK} Crates=${CRATES[*]}"
 echo "[oracle-it] Volumes: dse-it-target -> /tmp/dse-it-target, dse-cargo-registry -> /usr/local/cargo/registry"
+echo "[oracle-it] Forwarded env vars: DSE_IT_REQUIRED ${FORWARDED_NAMES[*]:-(none)}"
 
 exec docker run --rm -i \
     -v "${REPO_DIR}:/src" \

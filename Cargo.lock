@@ -967,6 +967,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dse-dq"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "dse-core",
+ "dse-source-oracle",
+ "md-5 0.10.6",
+ "mysql_async",
+ "oracle",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "dse-server"
 version = "0.1.0"
 dependencies = [
