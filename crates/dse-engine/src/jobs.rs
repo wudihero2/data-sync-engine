@@ -453,6 +453,7 @@ pub struct DataInitCdcSession {
     cfg: DataInitCdcConfig,
     phase: DataInitPhase,
     captured_p: u64,
+    snapshot_max_serial: u64,
     epoch: u32,
     pending_splits: Vec<Split>,
     dual_apply: Arc<Mutex<DualApplyState>>,
@@ -480,6 +481,7 @@ impl DataInitCdcSession {
             cfg,
             phase: DataInitPhase::Snapshotting,
             captured_p,
+            snapshot_max_serial: 0,
             epoch,
             pending_splits,
             dual_apply: cdc.dual_apply_handle(),
@@ -560,10 +562,27 @@ impl DataInitCdcSession {
                     }
                 }
                 if self.pending_splits.is_empty() {
+                    self.snapshot_max_serial =
+                        source.max_serial_id(&self.cfg.table).await?.unwrap_or(0);
                     self.phase = DataInitPhase::CatchUp;
                 }
             }
             DataInitPhase::CatchUp => {
+                // Wait until any in-progress SwitchSource rewind has completed AND `log`/CDC has
+                // reached at least `snapshot_max_serial` (the source's MAX(SERIAL_ID) when the
+                // snapshot finished). Without this barrier, swapping while CDC lags behind the
+                // snapshot allows an older pre-snapshot serial (`P < s < snapshot_max_serial`)
+                // with `__seq = encode(epoch, s, sub) > encode(epoch, 0, 0)` to overwrite a newer
+                // snapshot row and cause user-visible regression!
+                let log_max_serial = log_sink
+                    .max_serial_for_epoch(&self.cfg.table, self.epoch)
+                    .await?;
+                let caught_up_serial = cdc.high_watermark().max(log_max_serial);
+                if cdc.rewind_apply_barrier().is_some()
+                    || caught_up_serial < self.snapshot_max_serial
+                {
+                    return Ok(self.phase);
+                }
                 // Apply all log batches up to max(cdc.last_batch_id, log.max_batch_id) with
                 // epoch == self.epoch & SERIAL_ID > P (covers batches from a crashed prior pod too).
                 let log_max = log_sink.max_batch_id(&self.cfg.table).await?;

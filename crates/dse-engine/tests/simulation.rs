@@ -61,6 +61,7 @@ struct SimStats {
     crashes: usize,
     zombies_fenced: usize,
     datainits_completed: usize,
+    post_switch_datainits: usize,
     switches_completed: usize,
     ooms_injected: usize,
 }
@@ -70,8 +71,16 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     let table = "sim_tbl";
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let coord = Arc::new(Local::new(Arc::clone(&clock) as _));
-    let mfga = FakeOracle::new("MFGA", Arc::clone(&clock) as _);
-    let mfgb = mfga.spawn_standby("MFGB", 100_000 + (seed % 5000) * 10);
+    // Alternate overlapping / inverted serial spaces between MFGA and MFGB across seeds:
+    // - even seeds: MFGA starts high (500_000+), MFGB starts low (10+) -> exposes epoch_filter bugs!
+    // - odd seeds:  MFGA starts at 1, MFGB starts at 50 + small offset -> overlapping serials!
+    let (mfga_start, mfgb_start) = if seed.is_multiple_of(2) {
+        (500_000 + (seed % 1000) * 10, 10 + (seed % 50))
+    } else {
+        (1, 20 + (seed % 40))
+    };
+    let mfga = FakeOracle::with_start_serial("MFGA", Arc::clone(&clock) as _, mfga_start);
+    let mfgb = mfga.spawn_standby("MFGB", mfgb_start);
     let doris = FakeDoris::new();
     let notifier = Arc::new(MemoryNotifier::new());
     let pause = PauseController::new();
@@ -97,10 +106,13 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
         c.worker_no = (w % 500) as u16;
         c.lease_ttl = Duration::from_secs(15);
         c.checkpoint_interval = Duration::from_secs(2);
-        c.trigger_max_wait = Duration::ZERO;
-        c.aimd_initial = 4;
+        c.trigger.max_wait = Duration::ZERO;
+        c.parallel_split_threshold = 1_000_000;
+        // Small per-poll cap so SwitchSource rewinds span multiple poll+apply batches!
+        c.max_poll_serials = Some(3);
+        c.aimd_initial = 3;
         c.aimd_floor = 1;
-        c.aimd_ceiling = 32;
+        c.aimd_ceiling = 8;
         c.aimd_successes_to_grow = 2;
         c
     };
@@ -125,11 +137,14 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     .unwrap();
 
     let mut active_di: Option<(DataInitCdcSession, BTreeMap<String, u64>)> = None;
+    // Track highest observed live source_version per key across the ENTIRE run (including SwitchSource & DataInit!)
+    let mut high_water_live_ver: BTreeMap<String, u64> = BTreeMap::new();
     let mut stats = SimStats {
         ops_applied: 0,
         crashes: 0,
         zombies_fenced: 0,
         datainits_completed: 0,
+        post_switch_datainits: 0,
         switches_completed: 0,
         ooms_injected: 0,
     };
@@ -141,7 +156,9 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
         let v = (rng.next_u64() % 1000) as i64;
         active_oracle.insert(table, k, v).unwrap();
     }
-    cdc.step_once(false).await.unwrap();
+    for _ in 0..4 {
+        cdc.step_once(false).await.unwrap();
+    }
 
     for step in 0..steps {
         // Advance clock 0.5s..2.5s
@@ -254,8 +271,8 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
                 .unwrap();
                 stats.crashes += 1;
             }
-            // 82..86: Lease loss + Zombie enumerator fencing check
-            82..86 if active_di.is_none() => {
+            // 82..85: Lease loss + Zombie enumerator fencing check
+            82..85 if active_di.is_none() => {
                 clock.advance(Duration::from_secs(16));
                 worker_seq += 1;
                 let mut replacement = CdcStreamJob::start(
@@ -289,8 +306,8 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
                 cdc = replacement;
                 stats.zombies_fenced += 1;
             }
-            // 86..91: Start DataInit (CDC)
-            86..91 if active_di.is_none() => {
+            // 85..92: Start DataInit (CDC) — biased to also run AFTER SwitchSource!
+            85..92 if active_di.is_none() => {
                 let pre_versions: BTreeMap<String, u64> = doris
                     .raw_v(table)
                     .into_iter()
@@ -315,8 +332,8 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
                 .unwrap();
                 active_di = Some((di, pre_versions));
             }
-            // 91..95: SwitchSource (light, MFGA -> MFGB) once mid-run when no DataInit is active
-            91..95 if !switched && active_di.is_none() && step > 25 => {
+            // 92..97: SwitchSource (light, MFGA -> MFGB) mid-run when no DataInit is active
+            92..97 if !switched && active_di.is_none() && step > 18 => {
                 // Model failover: uncommitted txs on failed MFGA roll back on crash
                 for tx in active_oracle.open_tx_ids() {
                     active_oracle.rollback_tx(tx).unwrap();
@@ -348,8 +365,8 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
                 switched = true;
                 stats.switches_completed += 1;
             }
-            // 95..98: Transient OOM injection (exercising AIMD backoff)
-            95..98 => {
+            // 97..99: Transient OOM injection (exercising AIMD backoff)
+            97..99 => {
                 doris.inject_oom_failures(1);
                 stats.ooms_injected += 1;
             }
@@ -357,12 +374,23 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
             _ => {}
         }
 
-        // Advance CDC engine step regularly
+        // Advance CDC engine step regularly and check global monotonic non-regression on raw_v!
         if step % 2 == 0 || active_di.is_some() {
             if pause.is_paused(table) {
                 pause.resume(table);
             }
             cdc.step_once(false).await.unwrap();
+        }
+        for (k, r) in &doris.raw_v(table) {
+            if let Some(&prev_max) = high_water_live_ver.get(k) {
+                assert!(
+                    r.source_version >= prev_max,
+                    "seed {seed} step {step}: raw_v regressed on key {k}: now ver={} < prior ver={prev_max} (switched={switched}, epoch={})",
+                    r.source_version,
+                    cdc.epoch()
+                );
+            }
+            high_water_live_ver.insert(k.clone(), r.source_version);
         }
 
         // Advance active DataInit by 1 fine-grained step and verify NO user-visible regression!
@@ -407,6 +435,9 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
             if di.is_done() {
                 active_di = None;
                 stats.datainits_completed += 1;
+                if switched {
+                    stats.post_switch_datainits += 1;
+                }
             }
         }
     }
@@ -452,18 +483,27 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
             }
         }
         stats.datainits_completed += 1;
+        if switched {
+            stats.post_switch_datainits += 1;
+        }
     }
 
-    for _ in 0..8 {
+    for _ in 0..80 {
         clock.advance(Duration::from_secs(1));
-        cdc.step_once(false).await.unwrap();
+        if matches!(
+            cdc.step_once(false).await.unwrap(),
+            dse_engine::CdcStepOutcome::Idle
+        ) {
+            break;
+        }
     }
     cdc.save_checkpoint_now().await.unwrap();
 
-    // Verify WriteGate prevented every Stage 0 Spike 3 swap hazard
+    // Verify WriteGate prevented every Stage 0 Spike 3 swap hazard & Snowflake prevented batch_id collisions
     assert_eq!(doris.unsynchronized_swaps(), 0, "seed {seed}: unsynchronized swap");
     assert_eq!(doris.lost_writes_during_swap(), 0, "seed {seed}: lost writes");
     assert_eq!(doris.misrouted_applies_during_swap(), 0, "seed {seed}: misrouted applies");
+    assert_eq!(doris.batch_id_collisions(table), 0, "seed {seed}: __batch_id collision");
 
     // FINAL INVARIANT: raw_v == Oracle source table 100% identically!
     let expected: BTreeMap<String, (i64, u64)> = active_oracle
@@ -493,6 +533,7 @@ async fn scenario_q_deterministic_simulation_200_seeds() {
         let mut total_crashes = 0usize;
         let mut total_zombies = 0usize;
         let mut total_datainits = 0usize;
+        let mut total_post_switch_datainits = 0usize;
         let mut total_switches = 0usize;
         let mut total_ooms = 0usize;
 
@@ -504,6 +545,7 @@ async fn scenario_q_deterministic_simulation_200_seeds() {
             total_crashes += st.crashes;
             total_zombies += st.zombies_fenced;
             total_datainits += st.datainits_completed;
+            total_post_switch_datainits += st.post_switch_datainits;
             total_switches += st.switches_completed;
             total_ooms += st.ooms_injected;
         }
@@ -513,6 +555,7 @@ async fn scenario_q_deterministic_simulation_200_seeds() {
         assert!(total_crashes > 100);
         assert!(total_zombies > 100);
         assert!(total_datainits > 100);
+        assert!(total_post_switch_datainits > 50);
         assert!(total_switches > 100);
         assert!(total_ooms > 100);
     })

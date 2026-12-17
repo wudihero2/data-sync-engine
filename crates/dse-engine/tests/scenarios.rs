@@ -125,7 +125,7 @@ async fn scenario_a_long_transaction_hole_becomes_suspect_then_fills_on_commit()
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
         cfg.lease_ttl = Duration::from_secs(7200);
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         let mut cdc = h
             .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
             .await
@@ -163,7 +163,7 @@ async fn scenario_b_rollback_creates_permanent_suspect_hole_without_blocking() {
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
         cfg.lease_ttl = Duration::from_secs(7200);
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         let mut cdc = h
             .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
             .await
@@ -198,7 +198,7 @@ async fn scenario_c_crash_before_checkpoint_replays_safely_with_idempotent_raw()
     with_timeout(async {
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
         let mut cdc = h
             .start_cdc_with_cfg(cfg.clone(), Arc::clone(&h.oracle))
@@ -230,6 +230,7 @@ async fn scenario_c_crash_before_checkpoint_replays_safely_with_idempotent_raw()
         cdc2.step_once(false).await.unwrap();
         assert_eq!(cdc2.high_watermark(), 2);
         assert_eq!(h.doris.log_len("lot_hist"), 4);
+        assert_eq!(h.doris.batch_id_collisions("lot_hist"), 0);
         h.assert_raw_v_matches("lot_hist", &h.oracle);
     })
     .await;
@@ -242,7 +243,7 @@ async fn scenario_d_rac_sequence_jumps_no_data_loss_and_reconcile_clean() {
     with_timeout(async {
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         let mut cdc = h
             .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
             .await
@@ -276,7 +277,7 @@ async fn scenario_e_uk_changing_update_soft_deletes_old_uk_and_upserts_new_uk() 
     with_timeout(async {
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         let mut cdc = h
             .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
             .await
@@ -303,7 +304,7 @@ async fn scenario_f_rapid_same_key_mutations_in_single_batch() {
     with_timeout(async {
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         let mut cdc = h
             .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
             .await
@@ -332,7 +333,7 @@ async fn scenario_g_zombie_enumerator_fenced_and_stopped_on_lease_loss() {
         let h = Harness::new("MFGA");
         let mut cfg1 = CdcStreamConfig::default_for("lot_hist", "pod-zombie");
         cfg1.lease_ttl = Duration::from_secs(10);
-        cfg1.trigger_max_wait = Duration::ZERO;
+        cfg1.trigger.max_wait = Duration::ZERO;
         cfg1.checkpoint_interval = Duration::ZERO;
         let mut zombie = h
             .start_cdc_with_cfg(cfg1, Arc::clone(&h.oracle))
@@ -345,7 +346,7 @@ async fn scenario_g_zombie_enumerator_fenced_and_stopped_on_lease_loss() {
         h.clock.advance(Duration::from_secs(15));
         let mut cfg2 = CdcStreamConfig::default_for("lot_hist", "pod-new");
         cfg2.lease_ttl = Duration::from_secs(10);
-        cfg2.trigger_max_wait = Duration::ZERO;
+        cfg2.trigger.max_wait = Duration::ZERO;
         cfg2.checkpoint_interval = Duration::ZERO;
         let mut fresh = h
             .start_cdc_with_cfg(cfg2, Arc::clone(&h.oracle))
@@ -553,6 +554,29 @@ async fn scenario_k_batch_incr_overlap_and_sequence_column_monotonicity() {
         .unwrap();
         assert_eq!(r1.rows_written, 3);
         assert_eq!(r1.splits_executed, 1);
+        assert!(r1.from_ms.is_none());
+
+        // Verify max_splits cap prevents runaway splits on a wide bounded window (1h / 30s = 120 > 8)
+        let mut cfg_big = base_cfg.clone();
+        cfg_big.job_id = 90;
+        cfg_big.max_splits = 8;
+        let big_to = h.oracle.current_time_ms();
+        let big_from = big_to - 3_600 * 1000;
+        let r_big = BatchIncrJob::run_round(
+            &cfg_big,
+            Arc::clone(&h.coord) as _,
+            Arc::clone(&h.oracle) as _,
+            Arc::clone(&h.doris) as _,
+            Arc::clone(&h.coord) as _,
+            Arc::clone(&h.coord) as _,
+            &reader,
+            &h.gate,
+            RawTarget::Live,
+            Some((big_from, big_to)),
+        )
+        .await
+        .unwrap();
+        assert!(r_big.splits_executed <= 8);
 
         // Update O2 to newer value 200 at t0 + 10s, and insert O4
         h.oracle.update("orders_incr", "O2", "O2", 200).unwrap();
@@ -615,7 +639,7 @@ async fn scenario_l_datainit_cdc_continuous_writes_no_regression_and_exact_conve
     with_timeout(async {
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
         let mut cdc = h
             .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
@@ -730,7 +754,7 @@ async fn scenario_m_switch_source_light_increments_epoch_and_replays_from_standb
 
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
         cfg.lease_ttl = Duration::from_secs(120);
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
         let mut cdc = h
             .start_cdc_with_cfg(cfg.clone(), Arc::clone(&h.oracle))
@@ -793,7 +817,7 @@ async fn scenario_n_oom_aimd_halving_recovery_and_floor_pause() {
     with_timeout(async {
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         cfg.aimd_initial = 16;
         cfg.aimd_floor = 2;
         cfg.aimd_ceiling = 32;
@@ -921,7 +945,7 @@ async fn runtime_pause_resume_graceful_shutdown_parallel_backlog_and_datainit_in
     with_timeout(async {
         let h = Harness::new("MFGA");
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         cfg.parallel_split_threshold = 5;
         cfg.parallel_split_size = 3;
         let mut cdc = h
@@ -1011,49 +1035,63 @@ async fn runtime_pause_resume_graceful_shutdown_parallel_backlog_and_datainit_in
     .await;
 }
 
-/// Regression test for Design Findings 1 & 2:
-/// 1. Multi-batch SwitchSource rewind uses `rewind_apply_barrier` so `epoch + 1` never causes
-///    transient user-visible time-travel regression on `raw_v`.
-/// 2. DataInit run after SwitchSource uses `encode(current_epoch, 0, 0)` and `epoch_filter`
-///    so older `epoch 0` rows in `log` (from MFGA's higher serial space) never corrupt `shadow`.
+/// Regression tests for ALL 3 CDC/SwitchSource/DataInit design findings:
+/// 1. `rewind_apply_barrier` (`cdc.rs`): SwitchSource rewind spans multiple poll+apply batches
+///    (`max_poll_serials = Some(1)`) on a key updated in epoch 0 after the rewind start;
+///    without the barrier, early rewind batches regress `raw_v` backwards in time!
+/// 2. `epoch_filter` in `DataInit` (`jobs.rs` CatchUp/ReadyToSwap): MFGA (epoch 0, serial 500_000+)
+///    inserts `K_DEL`; SwitchSource to MFGB (epoch 1, serial 10+); MFGB deletes `K_DEL` at serial 11;
+///    DataInit runs with `P = 11`. Without `epoch_filter`, MFGA's old epoch-0 INSERT (`500_000 > 11`)
+///    RESURRECTS `K_DEL` in `Shadow` -> `raw_v`!
+/// 3. `epoch_filter` in `CdcStream` dual-apply (`cdc.rs`): an unapplied epoch-0 batch containing
+///    `K_DUAL_DEL` (`serial 500_000`) remains in `log` across SwitchSource; after `K_DUAL_DEL` is
+///    deleted in epoch 1 and DataInit enables dual-apply, `apply_pending_batches` covers the old
+///    batch. Without `epoch_filter: Some(dual.epoch)`, dual-apply RESURRECTS `K_DUAL_DEL` in `Shadow`!
 #[tokio::test]
 async fn switch_source_multi_batch_rewind_and_post_switch_datainit_have_zero_regression() {
     with_timeout(async {
         let h = Harness::new("MFGA");
-        // Give MFGA serials starting at 500_000 and MFGB serials starting at 10 (lower than MFGA!)
+        // MFGA serials start at 500_000; MFGB serials start at 10 (strictly lower than MFGA!)
         let mfga = FakeOracle::with_start_serial("MFGA", Arc::clone(&h.clock) as _, 500_000);
         let mfgb = mfga.spawn_standby("MFGB", 10);
 
         let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
         cfg.lease_ttl = Duration::from_secs(120);
-        cfg.trigger_max_wait = Duration::ZERO;
+        cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
-        cfg.aimd_initial = 2; // Force multi-batch rewind (2 rows per batch)!
+        cfg.aimd_initial = 2;
         cfg.aimd_floor = 1;
         cfg.aimd_ceiling = 2;
         cfg.parallel_split_threshold = 1_000_000;
+        // Poll 1 serial per step_once so SwitchSource rewind spans multiple poll+apply cycles!
+        cfg.max_poll_serials = Some(1);
 
         let mut cdc = h
             .start_cdc_with_cfg(cfg.clone(), Arc::clone(&mfga))
             .await
             .unwrap();
 
-        // K1 mutates 4 times within 5 minutes (ver 1 -> 2 -> 3 -> 4)
+        // K_DEL inserted at serial 500_000; K1 mutates 4 times (10 -> 20 -> 30 -> 40) at 500_001..500_004
+        mfga.insert("lot_hist", "K_DEL", 999).unwrap();
         mfga.insert("lot_hist", "K1", 10).unwrap();
         mfga.update("lot_hist", "K1", "K1", 20).unwrap();
         mfga.update("lot_hist", "K1", "K1", 30).unwrap();
         mfga.update("lot_hist", "K1", "K1", 40).unwrap();
-        cdc.step_once(false).await.unwrap();
+        for _ in 0..8 {
+            cdc.step_once(false).await.unwrap();
+        }
         assert_eq!(h.doris.raw_v("lot_hist")["K1"].value, 40);
+        assert_eq!(h.doris.raw_v("lot_hist")["K_DEL"].value, 999);
         let ver_before_switch = h.doris.raw_v("lot_hist")["K1"].source_version;
 
-        // Fail over to MFGB (serials 10..13, LOWER than MFGA's 500_000..500_003!)
+        // Fail over to MFGB (serials 10..14); update K1 -> 50 and DELETE K_DEL on MFGB!
         mfga.detach_mirrors();
         mfgb.update("lot_hist", "K1", "K1", 50).unwrap();
+        mfgb.delete("lot_hist", "K_DEL").unwrap();
 
         let (mut cdc_b, sw) = switch_source_light(
             cdc,
-            cfg,
+            cfg.clone(),
             Duration::from_secs(1800),
             Arc::clone(&h.coord) as _,
             Arc::clone(&mfgb) as _,
@@ -1072,19 +1110,23 @@ async fn switch_source_multi_batch_rewind_and_post_switch_datainit_have_zero_reg
         .unwrap();
         assert_eq!(sw.new_epoch, 1);
 
-        // Step CDC through the multi-batch rewind; K1 must NEVER regress below ver_before_switch!
-        for _ in 0..5 {
+        // Step CDC one serial at a time through the multi-poll rewind;
+        // K1 MUST NEVER regress below ver_before_switch (would fail without rewind_apply_barrier)!
+        for _ in 0..10 {
             cdc_b.step_once(false).await.unwrap();
             let cur = &h.doris.raw_v("lot_hist")["K1"];
             assert!(
                 cur.source_version >= ver_before_switch,
-                "SwitchSource multi-batch rewind regressed K1 from ver {ver_before_switch} to {}",
-                cur.source_version
+                "SwitchSource multi-batch rewind regressed K1 from ver {ver_before_switch} to {} (val={})",
+                cur.source_version,
+                cur.value
             );
         }
         assert_eq!(h.doris.raw_v("lot_hist")["K1"].value, 50);
+        assert!(!h.doris.raw_v("lot_hist").contains_key("K_DEL"));
 
-        // Now run DataInit on epoch 1 (while log STILL contains epoch 0 rows with SERIAL_ID 500_000+!)
+        // Now run DataInit on epoch 1 (`P = 16`): log STILL holds epoch-0 `INSERT K_DEL` at serial 500_000 (> P)!
+        // Without `epoch_filter` in jobs.rs, `K_DEL` resurrects in Shadow -> raw_v!
         let mut di = DataInitCdcSession::begin(
             DataInitCdcConfig {
                 table: "lot_hist".into(),
@@ -1115,10 +1157,353 @@ async fn switch_source_multi_batch_rewind_and_post_switch_datainit_have_zero_reg
             )
             .await
             .unwrap();
-            // Old epoch 0 value (40) must NEVER overwrite epoch 1 value (50)!
             assert_eq!(h.doris.raw_v("lot_hist")["K1"].value, 50);
+            assert!(
+                !h.doris.raw_v("lot_hist").contains_key("K_DEL"),
+                "epoch-0 row K_DEL resurrected during post-SwitchSource DataInit!"
+            );
         }
         h.assert_raw_v_matches("lot_hist", &mfgb);
+    })
+    .await;
+}
+
+/// Targeted mutation test for `cdc.rs` dual-apply `epoch_filter: Some(dual.epoch)`:
+/// Leaves an unapplied epoch-0 batch (`K_DUAL_DEL`, serial 500_000) in `log` across SwitchSource
+/// (WriteGate was held during epoch-0 apply), deletes `K_DUAL_DEL` in epoch 1, enables
+/// DataInit dual-apply (`P = 12`), and lets `apply_pending_batches` run across that batch range.
+/// Without `epoch_filter: Some(dual.epoch)` in `cdc.rs`, `K_DUAL_DEL` resurrects in Shadow!
+#[tokio::test]
+async fn dual_apply_epoch_filter_prevents_unapplied_old_epoch_batch_from_resurrecting_deleted_row() {
+    with_timeout(async {
+        let h = Harness::new("MFGA");
+        let mfga = FakeOracle::with_start_serial("MFGA", Arc::clone(&h.clock) as _, 500_000);
+        let mfgb = mfga.spawn_standby("MFGB", 10);
+
+        let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
+        cfg.lease_ttl = Duration::from_secs(120);
+        cfg.trigger.max_wait = Duration::ZERO;
+        cfg.checkpoint_interval = Duration::ZERO;
+        cfg.parallel_split_threshold = 1_000_000;
+
+        let mut cdc = h
+            .start_cdc_with_cfg(cfg.clone(), Arc::clone(&mfga))
+            .await
+            .unwrap();
+
+        // Hold exclusive WriteGate so epoch-0 batch is logged (`last_batch_id > applied_batch_id`)
+        // without being applied to Live yet!
+        let held_gate = h
+            .gate
+            .acquire_exclusive("lot_hist", "blocker", Duration::from_secs(5), Duration::ZERO)
+            .await
+            .unwrap();
+        mfga.insert("lot_hist", "K_DUAL_DEL", 123).unwrap();
+        mfga.insert("lot_hist", "K_KEEP", 1).unwrap();
+        cdc.step_once(false).await.unwrap();
+        assert!(cdc.applied_batch_id() < cdc.last_batch_id());
+
+        // SwitchSource while epoch-0 batch is still unapplied; delete K_DUAL_DEL on MFGB!
+        mfga.detach_mirrors();
+        mfgb.delete("lot_hist", "K_DUAL_DEL").unwrap();
+        mfgb.insert("lot_hist", "K_NEW_E1", 2).unwrap();
+
+        let (mut cdc_b, _) = switch_source_light(
+            cdc,
+            cfg,
+            Duration::from_secs(1800),
+            Arc::clone(&h.coord) as _,
+            Arc::clone(&mfgb) as _,
+            Arc::clone(&h.doris) as _,
+            Arc::clone(&h.doris) as _,
+            Arc::clone(&h.coord) as _,
+            Arc::clone(&h.coord) as _,
+            h.gate.clone(),
+            Arc::clone(&h.notifier) as _,
+            h.pause.clone(),
+            h.shutdown.clone(),
+            Arc::clone(&h.clock) as _,
+            Arc::clone(&h.dual_apply),
+        )
+        .await
+        .unwrap();
+
+        // Log MFGB's changes (including DELETE K_DUAL_DEL at serial 12) while WriteGate is still held,
+        // so `applied_batch_id` STILL lags behind the epoch-0 batch!
+        cdc_b.step_once(false).await.unwrap();
+        assert!(cdc_b.high_watermark() >= 12);
+        assert_eq!(cdc_b.applied_batch_id(), 0);
+
+        // Start DataInit (`P = 12`): snapshot of MFGB has NO K_DUAL_DEL; CatchUp enables dual-apply!
+        let mut di = DataInitCdcSession::begin(
+            DataInitCdcConfig {
+                table: "lot_hist".into(),
+                worker_id: "di-dual".into(),
+                job_id: 88,
+                target_splits: 1,
+                drain_timeout: Duration::from_secs(5),
+                rewind_window: Duration::from_secs(1800),
+                backup_retention: Duration::from_secs(3600),
+            },
+            &cdc_b,
+            mfgb.as_ref(),
+            h.doris.as_ref(),
+        )
+        .await
+        .unwrap();
+        // Snapshotting -> CatchUp -> ReadyToSwap (dual_apply is now ACTIVE!)
+        di.advance_step(
+            &cdc_b,
+            mfgb.as_ref(),
+            h.doris.as_ref(),
+            h.doris.as_ref(),
+            h.doris.as_ref(),
+            h.doris.as_ref(),
+            &h.gate,
+            h.clock.as_ref(),
+        )
+        .await
+        .unwrap();
+        di.advance_step(
+            &cdc_b,
+            mfgb.as_ref(),
+            h.doris.as_ref(),
+            h.doris.as_ref(),
+            h.doris.as_ref(),
+            h.doris.as_ref(),
+            &h.gate,
+            h.clock.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(di.phase(), DataInitPhase::ReadyToSwap);
+
+        // Release WriteGate: `cdc_b.step_once` now runs `apply_pending_batches()` with dual_apply=true
+        // over `1..=last_batch_id` (which INCLUDES the unapplied epoch-0 batch with K_DUAL_DEL serial 500_000)!
+        held_gate.release().await.unwrap();
+        cdc_b.step_once(false).await.unwrap();
+
+        // Finish DataInit swap & rewind
+        while !di.is_done() {
+            di.advance_step(
+                &cdc_b,
+                mfgb.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                &h.gate,
+                h.clock.as_ref(),
+            )
+            .await
+            .unwrap();
+        }
+
+        // K_DUAL_DEL must NOT be resurrected in raw_v!
+        assert!(
+            !h.doris.raw_v("lot_hist").contains_key("K_DUAL_DEL"),
+            "dual-apply resurrected epoch-0 K_DUAL_DEL in Shadow!"
+        );
+        h.assert_raw_v_matches("lot_hist", &mfgb);
+    })
+    .await;
+}
+
+/// Targeted mutation test for `DataInit` catch-up using `log_sink.max_batch_id(table)`:
+/// With an open rollback hole at serial 1 (`P = 0`), Pod-1 saves checkpoint after `K1 = 15 (serial 2)`,
+/// then writes & applies `K1 = 20 (serial 3)` to Live and crashes BEFORE saving checkpoint.
+/// Pod-2 restarts at `last_batch_id = b1`; DataInit runs immediately before Pod-2 re-polls serial 3.
+/// Without `log_sink.max_batch_id`, CatchUp stops at `b1` (`K1 = 15, seq=2`), overwriting Shadow's
+/// snapshot (`K1 = 20, seq=0`) and regressing Live from 20 -> 15 on swap!
+#[tokio::test]
+async fn datainit_after_pre_checkpoint_crash_catches_up_orphan_log_batches_without_regression() {
+    with_timeout(async {
+        let h = Harness::new("MFGA");
+        let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
+        cfg.trigger.max_wait = Duration::ZERO;
+        cfg.checkpoint_interval = Duration::ZERO;
+        let mut pod1 = h
+            .start_cdc_with_cfg(cfg.clone(), Arc::clone(&h.oracle))
+            .await
+            .unwrap();
+
+        // Rollback hole at serial 1 so low_watermark stays 0
+        let tx_rb = h.oracle.begin_tx("lot_hist");
+        h.oracle.tx_insert(tx_rb, "GHOST", 0).unwrap();
+        h.oracle.rollback_tx(tx_rb).unwrap();
+
+        // Serial 2: K1 = 15 -> logged, applied, AND checkpoint saved (hw=2, holes=[1], last_batch_id=b1)
+        h.oracle.insert("lot_hist", "K1", 15).unwrap();
+        pod1.step_once(false).await.unwrap();
+        assert_eq!(h.doris.raw_v("lot_hist")["K1"].value, 15);
+
+        // Serial 3: K1 = 20 -> logged & applied to Live, then Pod-1 CRASHES BEFORE saving checkpoint!
+        h.oracle.update("lot_hist", "K1", "K1", 20).unwrap();
+        pod1.step_once(true).await.unwrap();
+        assert_eq!(h.doris.raw_v("lot_hist")["K1"].value, 20);
+        let ver_before_di = h.doris.raw_v("lot_hist")["K1"].source_version;
+        drop(pod1);
+
+        // Pod-2 takes over from stale checkpoint (hw=2, last_batch_id=b1, applied_batch_id=b1)
+        h.clock.advance(Duration::from_secs(20));
+        let mut cfg2 = cfg;
+        cfg2.worker_id = "pod-2".into();
+        let pod2 = h
+            .start_cdc_with_cfg(cfg2, Arc::clone(&h.oracle))
+            .await
+            .unwrap();
+        assert_eq!(pod2.high_watermark(), 2);
+        assert_eq!(pod2.low_watermark(), 0);
+
+        // DataInit runs BEFORE pod2 polls serial 3!
+        let mut di = DataInitCdcSession::begin(
+            DataInitCdcConfig {
+                table: "lot_hist".into(),
+                worker_id: "di-crash".into(),
+                job_id: 91,
+                target_splits: 1,
+                drain_timeout: Duration::from_secs(5),
+                rewind_window: Duration::from_secs(1800),
+                backup_retention: Duration::from_secs(3600),
+            },
+            &pod2,
+            h.oracle.as_ref(),
+            h.doris.as_ref(),
+        )
+        .await
+        .unwrap();
+        while !di.is_done() {
+            di.advance_step(
+                &pod2,
+                h.oracle.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                &h.gate,
+                h.clock.as_ref(),
+            )
+            .await
+            .unwrap();
+            let cur = &h.doris.raw_v("lot_hist")["K1"];
+            assert!(
+                cur.source_version >= ver_before_di && cur.value == 20,
+                "DataInit regressed K1 after pre-checkpoint crash: got val={} ver={} (expected 20, ver>={ver_before_di})",
+                cur.value,
+                cur.source_version
+            );
+        }
+    })
+    .await;
+}
+
+/// Targeted scenario for Design 8.1 Bug 5 (discovered by strengthened simulation):
+/// When CDC lags behind Oracle at snapshot time (e.g., `cdc.hw = 1`, while Oracle already has
+/// `K1 = 20` at serial 2 and `K1 = 30` at serial 3), Snapshot writes `K1 = 30` with
+/// `__seq = encode(epoch, 0, 0)`. If DataInit swapped before CDC/log caught up to
+/// `snapshot_max_serial = 3`, the next CDC poll of serial 2 (`K1 = 20, __seq = (epoch, 2, U)`)
+/// would overwrite the snapshot row (`__seq = 0`) and regress `raw_v` from `30` back to `20`!
+#[tokio::test]
+async fn datainit_waits_for_cdc_to_reach_snapshot_max_serial_preventing_regression() {
+    with_timeout(async {
+        let h = Harness::new("MFGA");
+        let mut cfg = CdcStreamConfig::default_for("lot_hist", "pod-1");
+        cfg.trigger.max_wait = Duration::ZERO;
+        cfg.checkpoint_interval = Duration::ZERO;
+        cfg.max_poll_serials = Some(1);
+        let mut cdc = h.start_cdc_with_cfg(cfg, Arc::clone(&h.oracle)).await.unwrap();
+
+        // Serial 1: K1 = 10 -> synced to Live
+        h.oracle.insert("lot_hist", "K1", 10).unwrap();
+        cdc.step_once(false).await.unwrap();
+        assert_eq!(cdc.high_watermark(), 1);
+        assert_eq!(h.doris.raw_v("lot_hist")["K1"].value, 10);
+
+        // Serial 2 (K1 = 20) and Serial 3 (K1 = 30) happen in Oracle while CDC lags at hw = 1!
+        h.oracle.update("lot_hist", "K1", "K1", 20).unwrap();
+        h.oracle.update("lot_hist", "K1", "K1", 30).unwrap();
+
+        let mut di = DataInitCdcSession::begin(
+            DataInitCdcConfig {
+                table: "lot_hist".into(),
+                worker_id: "di-lag".into(),
+                job_id: 92,
+                target_splits: 1,
+                drain_timeout: Duration::from_secs(5),
+                rewind_window: Duration::from_secs(1800),
+                backup_retention: Duration::from_secs(3600),
+            },
+            &cdc,
+            h.oracle.as_ref(),
+            h.doris.as_ref(),
+        )
+        .await
+        .unwrap();
+
+        // Step 1 finishes snapshot (K1 = 30 with seq = 0, snapshot_max_serial = 3)
+        let phase = di
+            .advance_step(
+                &cdc,
+                h.oracle.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                &h.gate,
+                h.clock.as_ref(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(phase, DataInitPhase::CatchUp);
+
+        // Poll ONLY serial 2 (hw = 2 < snapshot_max_serial = 3): CatchUp MUST wait!
+        cdc.step_once(false).await.unwrap();
+        assert_eq!(cdc.high_watermark(), 2);
+        let phase_while_lagging = di
+            .advance_step(
+                &cdc,
+                h.oracle.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                &h.gate,
+                h.clock.as_ref(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            phase_while_lagging,
+            DataInitPhase::CatchUp,
+            "DataInit must wait in CatchUp until CDC/log reaches snapshot_max_serial"
+        );
+
+        // Now interleave remaining CDC & DataInit steps and verify K1 NEVER regresses!
+        let mut max_seen_ver = h.doris.raw_v("lot_hist")["K1"].source_version;
+        while !di.is_done() {
+            cdc.step_once(false).await.unwrap();
+            di.advance_step(
+                &cdc,
+                h.oracle.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                h.doris.as_ref(),
+                &h.gate,
+                h.clock.as_ref(),
+            )
+            .await
+            .unwrap();
+            let cur = &h.doris.raw_v("lot_hist")["K1"];
+            assert!(
+                cur.source_version >= max_seen_ver,
+                "raw_v regressed on K1: ver {} < max_seen {max_seen_ver} (val={})",
+                cur.source_version,
+                cur.value
+            );
+            max_seen_ver = cur.source_version;
+        }
+        assert_eq!(h.doris.raw_v("lot_hist")["K1"].value, 30);
     })
     .await;
 }

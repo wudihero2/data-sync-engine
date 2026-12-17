@@ -2,6 +2,7 @@
 use crate::{Error, Result};
 use std::time::Duration;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TriggerPolicy {
     pub max_rows: u64,
     pub max_bytes: u64,
@@ -78,6 +79,9 @@ mod tests {
         assert!(p.ready(10, 1, Duration::ZERO));
         assert!(p.ready(1, 100, Duration::ZERO));
         assert!(p.ready(1, 1, Duration::from_secs(5)));
+        let cloned = p.clone();
+        assert_eq!(cloned, p);
+        assert!(format!("{cloned:?}").contains("TriggerPolicy"));
     }
     #[test]
     fn backoff_recovery_and_pause() {

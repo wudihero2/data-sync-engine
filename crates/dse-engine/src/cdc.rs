@@ -52,9 +52,9 @@ pub struct CdcStreamConfig {
     /// When `max_serial - hw > parallel_split_threshold`, emit serial-range splits to `WorkQueue`.
     pub parallel_split_threshold: u64,
     pub parallel_split_size: u64,
-    pub trigger_max_rows: u64,
-    pub trigger_max_bytes: u64,
-    pub trigger_max_wait: Duration,
+    /// Optional per-poll cap on serial IDs read from the tail (mirrors Oracle `FETCH FIRST N ROWS`).
+    pub max_poll_serials: Option<u64>,
+    pub trigger: TriggerPolicy,
     pub aimd_initial: u64,
     pub aimd_floor: u64,
     pub aimd_ceiling: u64,
@@ -75,9 +75,12 @@ impl CdcStreamConfig {
             hole_range_limit: 8,
             parallel_split_threshold: 50_000,
             parallel_split_size: 10_000,
-            trigger_max_rows: 10_000,
-            trigger_max_bytes: 64 * 1024 * 1024,
-            trigger_max_wait: Duration::from_secs(1),
+            max_poll_serials: None,
+            trigger: TriggerPolicy {
+                max_rows: 10_000,
+                max_bytes: 64 * 1024 * 1024,
+                max_wait: Duration::from_secs(1),
+            },
             aimd_initial: 10_000,
             aimd_floor: 1,
             aimd_ceiling: 50_000,
@@ -166,7 +169,7 @@ impl CdcStreamJob {
             },
         };
 
-        let tracker = saved.restore_tracker();
+        let tracker = saved.restore_tracker()?;
         let aimd = Aimd::new(
             cfg.aimd_initial,
             cfg.aimd_floor,
@@ -211,6 +214,11 @@ impl CdcStreamJob {
     pub fn set_rewind_apply_barrier(&mut self, target_serial: u64) {
         self.rewind_apply_barrier = Some(target_serial);
         self.checkpoint_dirty = true;
+    }
+
+    /// Return the currently active `SwitchSource` rewind apply barrier, if any.
+    pub fn rewind_apply_barrier(&self) -> Option<u64> {
+        self.rewind_apply_barrier
     }
 
     pub fn table(&self) -> &str {
@@ -382,13 +390,8 @@ impl CdcStreamJob {
         let buf_rows = self.pending_buffer.len() as u64;
         let buf_bytes = buf_rows * 128;
         let elapsed = now.saturating_sub(self.last_flush_at);
-        let trigger = TriggerPolicy {
-            max_rows: self.cfg.trigger_max_rows,
-            max_bytes: self.cfg.trigger_max_bytes,
-            max_wait: self.cfg.trigger_max_wait,
-        };
         let ready = self.pending_buffer.is_empty()
-            || trigger.ready(buf_rows, buf_bytes, elapsed)
+            || self.cfg.trigger.ready(buf_rows, buf_bytes, elapsed)
             || buf_rows >= self.aimd.size();
         if !ready {
             return Ok(CdcStepOutcome::Idle);
@@ -708,7 +711,9 @@ impl CdcStreamJob {
             }
         }
 
-        // 2. Poll tail: SERIAL_ID > hw
+        // 2. Poll tail: SERIAL_ID > hw (optionally capped to `max_poll_serials` distinct
+        //    serial_ids per poll, mirroring `ORDER BY SERIAL_ID FETCH FIRST N ROWS ONLY` without
+        //    ever splitting a B/U pair on the same serial_id or stalling across sequence jumps).
         let hw = self.tracker.high_watermark();
         if let Some(max_id) = max_serial
             && max_id > hw
@@ -724,13 +729,34 @@ impl CdcStreamJob {
                 },
                 estimated_rows: Some(max_id - hw),
             };
+            let mut tail = Vec::new();
             for b in self.source.read_split_all(&split).await? {
                 for r in decode_cdc_batch(&b)? {
                     if seen_pairs.insert((r.serial_id, r.op.seq_sub_order())) {
-                        out.push(r);
+                        tail.push(r);
                     }
                 }
             }
+            if let Some(limit) = self.cfg.max_poll_serials
+                && limit > 0
+            {
+                tail.sort_by_key(|r| (r.serial_id, r.op.seq_sub_order()));
+                let mut distinct_seen = 0u64;
+                let mut prev_serial: Option<u64> = None;
+                let mut cut = tail.len();
+                for (idx, r) in tail.iter().enumerate() {
+                    if prev_serial != Some(r.serial_id) {
+                        distinct_seen += 1;
+                        if distinct_seen > limit {
+                            cut = idx;
+                            break;
+                        }
+                        prev_serial = Some(r.serial_id);
+                    }
+                }
+                tail.truncate(cut);
+            }
+            out.extend(tail);
         }
 
         Ok(out)

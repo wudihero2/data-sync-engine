@@ -1,9 +1,10 @@
 //! Serializable per-table checkpoint state persisted via [`dse_core::traits::StateStore`].
 
-use dse_core::cdc_holes::Tracker;
+use dse_core::cdc_holes::{Hole, Tracker};
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Serializable CDC hole span preserving its `first_seen` timestamp across restarts.
@@ -54,29 +55,20 @@ impl TableCheckpointState {
             .collect();
     }
 
-    /// Reconstruct a [`dse_core::cdc_holes::Tracker`] preserving `hw`, all open hole ranges,
-    /// and each hole's `first_seen` timestamp using `Tracker`'s public API.
-    pub fn restore_tracker(&self) -> Tracker {
-        if self.holes.is_empty() {
-            return Tracker::new(self.hw);
+    /// Reconstruct a [`dse_core::cdc_holes::Tracker`] in O(#holes) time via `Tracker::from_parts`,
+    /// preserving `hw`, all open hole ranges, and each hole's `first_seen` timestamp.
+    pub fn restore_tracker(&self) -> Result<Tracker> {
+        let mut holes = BTreeMap::new();
+        for h in &self.holes {
+            holes.insert(
+                h.start,
+                Hole {
+                    first_seen: Duration::from_millis(h.first_seen_ms),
+                    end: h.end,
+                },
+            );
         }
-        let mut sorted = self.holes.clone();
-        sorted.sort_by_key(|h| h.start);
-        let prefix_done = sorted[0].start.saturating_sub(1);
-        let mut tracker = Tracker::new(prefix_done);
-
-        for (i, hole) in sorted.iter().enumerate() {
-            let next_start = sorted
-                .get(i + 1)
-                .map_or(self.hw.saturating_add(1), |n| n.start);
-            let filled_start = hole.end.saturating_add(1);
-            let filled_end = next_start.saturating_sub(1).min(self.hw);
-            if filled_start <= filled_end {
-                let ids: Vec<u64> = (filled_start..=filled_end).collect();
-                tracker.observe(&ids, Duration::from_millis(hole.first_seen_ms));
-            }
-        }
-        tracker
+        Tracker::from_parts(self.hw, holes)
     }
 }
 
@@ -92,10 +84,21 @@ mod tests {
 
         let mut state = TableCheckpointState::default();
         state.capture_tracker(&orig);
-        let restored = state.restore_tracker();
+        let restored = state.restore_tracker().unwrap();
 
         assert_eq!(restored.high_watermark(), orig.high_watermark());
         assert_eq!(restored.low_watermark(), orig.low_watermark());
+        assert_eq!(restored.holes(), orig.holes());
+    }
+
+    #[test]
+    fn tracker_round_trip_handles_huge_u64_max_gap_in_constant_time() {
+        let mut orig = Tracker::new(0);
+        orig.observe(&[u64::MAX], Duration::from_millis(4200));
+        let mut state = TableCheckpointState::default();
+        state.capture_tracker(&orig);
+        let restored = state.restore_tracker().unwrap();
+        assert_eq!(restored.high_watermark(), u64::MAX);
         assert_eq!(restored.holes(), orig.holes());
     }
 }

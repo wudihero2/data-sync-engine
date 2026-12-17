@@ -43,6 +43,28 @@ impl Tracker {
         }
         Ok(QueryPlan::Between(ranges))
     }
+    /// Reconstruct a tracker directly from persisted `(hw, holes)` in O(#holes) time.
+    /// Validates that every hole satisfies `1 <= start <= end <= hw` and holes do not overlap.
+    pub fn from_parts(hw: u64, holes: BTreeMap<u64, Hole>) -> Result<Self> {
+        let mut prev_end: Option<u64> = None;
+        for (&start, hole) in &holes {
+            if start == 0 || start > hole.end || hole.end > hw {
+                return Err(Error::InvalidInput(format!(
+                    "invalid hole span ({start}..={}) for hw={hw}",
+                    hole.end
+                )));
+            }
+            if let Some(pe) = prev_end
+                && start <= pe
+            {
+                return Err(Error::InvalidInput(format!(
+                    "overlapping holes at start={start} after prev_end={pe}"
+                )));
+            }
+            prev_end = Some(hole.end);
+        }
+        Ok(Self { hw, holes })
+    }
     /// The initial watermark is a known completed prefix; serial zero is reserved.
     pub fn new(hw: u64) -> Self {
         Self {
@@ -143,6 +165,46 @@ mod tests {
         small.observe(&[3], Duration::ZERO);
         assert_eq!(small.query_plan(2, 1).unwrap(), QueryPlan::In(vec![1, 2]));
         assert!(small.query_plan(2, 0).is_err());
+    }
+    #[test]
+    fn from_parts_restores_huge_gaps_and_rejects_invalid_spans() {
+        let mut holes = BTreeMap::new();
+        holes.insert(
+            1,
+            Hole {
+                first_seen: Duration::from_secs(5),
+                end: 100_000_000,
+            },
+        );
+        holes.insert(
+            100_000_002,
+            Hole {
+                first_seen: Duration::from_secs(9),
+                end: u64::MAX - 1,
+            },
+        );
+        let restored = Tracker::from_parts(u64::MAX, holes.clone()).unwrap();
+        assert_eq!(restored.high_watermark(), u64::MAX);
+        assert_eq!(restored.low_watermark(), 0);
+        assert_eq!(restored.holes(), &holes);
+
+        // Reject start == 0, start > end, end > hw, and overlapping holes
+        let mut bad_zero = BTreeMap::new();
+        bad_zero.insert(0, Hole { first_seen: Duration::ZERO, end: 1 });
+        assert!(Tracker::from_parts(10, bad_zero).is_err());
+
+        let mut bad_rev = BTreeMap::new();
+        bad_rev.insert(5, Hole { first_seen: Duration::ZERO, end: 4 });
+        assert!(Tracker::from_parts(10, bad_rev).is_err());
+
+        let mut bad_hw = BTreeMap::new();
+        bad_hw.insert(5, Hole { first_seen: Duration::ZERO, end: 11 });
+        assert!(Tracker::from_parts(10, bad_hw).is_err());
+
+        let mut bad_overlap = BTreeMap::new();
+        bad_overlap.insert(2, Hole { first_seen: Duration::ZERO, end: 5 });
+        bad_overlap.insert(5, Hole { first_seen: Duration::ZERO, end: 7 });
+        assert!(Tracker::from_parts(10, bad_overlap).is_err());
     }
     #[test]
     fn late_and_permanent_gaps() {

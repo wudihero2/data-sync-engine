@@ -842,6 +842,8 @@ pub struct FakeRawRow {
 #[derive(Debug, Default)]
 struct DorisTableState {
     log: Vec<LogRow>,
+    seen_batch_ids: BTreeSet<u64>,
+    batch_id_collisions: usize,
     live: BTreeMap<String, FakeRawRow>,
     shadow: Option<BTreeMap<String, FakeRawRow>>,
 }
@@ -954,6 +956,15 @@ impl FakeDoris {
             .map_or(0, |t| t.log.len())
     }
 
+    /// Number of times a `write_log` call reused a `__batch_id` already seen for `table`.
+    pub fn batch_id_collisions(&self, table: &str) -> usize {
+        self.tables
+            .lock()
+            .unwrap()
+            .get(table)
+            .map_or(0, |t| t.batch_id_collisions)
+    }
+
     /// Distinct `(SERIAL_ID, OP_TYPE)` count in `log` over `[from_serial, to_serial]` (Reconcile).
     pub fn log_distinct_count(&self, table: &str, from_serial: u64, to_serial: u64) -> u64 {
         let g = self.tables.lock().unwrap();
@@ -1017,6 +1028,9 @@ impl LogSink for FakeDoris {
 
         let mut g = self.tables.lock().unwrap();
         let tbl = g.entry(batch.table.clone()).or_default();
+        if !tbl.seen_batch_ids.insert(batch.batch_id) {
+            tbl.batch_id_collisions += 1;
+        }
         let written = batch.rows.len() as u64;
         tbl.log.extend(batch.rows.iter().cloned());
         Ok(LogWriteReceipt {
@@ -1029,6 +1043,20 @@ impl LogSink for FakeDoris {
         let g = self.tables.lock().unwrap();
         Ok(g.get(table)
             .and_then(|t| t.log.iter().map(|r| r.batch_id).max())
+            .unwrap_or(0))
+    }
+
+    async fn max_serial_for_epoch(&self, table: &str, epoch: u32) -> Result<u64> {
+        let g = self.tables.lock().unwrap();
+        let Some(tbl) = g.get(table) else {
+            return Ok(0);
+        };
+        Ok(tbl
+            .log
+            .iter()
+            .filter(|r| r.epoch == epoch)
+            .map(|r| r.serial_id)
+            .max()
             .unwrap_or(0))
     }
 

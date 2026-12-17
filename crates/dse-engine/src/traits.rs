@@ -109,6 +109,12 @@ pub trait LogSink: Send + Sync {
     /// checkpoint was not yet persisted) are never missed before shadow swap.
     async fn max_batch_id(&self, table: &str) -> Result<u64>;
 
+    /// Return the highest `SERIAL_ID` currently present in `log` for `table` in `epoch` (0 if none).
+    /// Used by `DataInit` catch-up to confirm `log` has caught up to the snapshot's `MAX(SERIAL_ID)`
+    /// before swapping `Shadow -> Live`, preventing pre-snapshot serials (`> P`) from regressing
+    /// newer snapshot rows (`__seq = encode(epoch, 0, 0)`).
+    async fn max_serial_for_epoch(&self, table: &str, epoch: u32) -> Result<u64>;
+
     /// Return all batch IDs written for `table` whose `cdc_created_at_ms >= since_ms`
     /// (used for DataInit post-swap N-minute rewind replay).
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>>;
