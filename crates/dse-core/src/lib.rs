@@ -1,4 +1,6 @@
 //! Shared contracts and deterministic primitives for the sync engine.
+pub mod seq;
+pub mod snowflake;
 pub mod types;
 pub use arrow::record_batch::RecordBatch;
 pub use types::*;
