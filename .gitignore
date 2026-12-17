@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+.env
+dev/.env
+dev/data/
+*.log
+.DS_Store
+/tmp/

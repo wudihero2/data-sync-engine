@@ -1,0 +1,364 @@
+# doris-sync-engine 設計
+
+> 2026-12-18 依 [open-questions.md](open-questions.md) 的十次討論整理。括號裡的「Q 數字」是對應的問題編號。
+
+## 0. 名詞
+
+| 名詞 | 意思 |
+|---|---|
+| 來源（instance） | 一台 Oracle：`MFGA`、`MFGB`、`MES` |
+| 來源群組 | 資料相同、可以互相切換的來源：`mfg` = {MFGA, MFGB}、`mes` = {MES}。Doris 表名用群組名 |
+| 來源表 | Oracle 上的業務表，例如 `MFG.LOT_HIST` |
+| CDC 表 | trigger 寫入的變更表，例如 `MFG.LOT_HIST_CDC` |
+| log（bronze） | Doris 第一層：只新增、允許重複 |
+| raw（silver） | Doris 第二層：UNIQUE KEY、去重、軟刪除 |
+| raw_v | 給使用者的 view：拿掉 metadata 欄位、過濾已刪除的列 |
+| 綁定（binding） | 一張目標表目前「從哪個來源、用哪種模式」同步 |
+| split | 一個可以獨立執行的工作單位（一段 ROWID、一段號碼、一段水位） |
+| shadow | DataInit / 整表時先寫的新表，寫完再原子交換 |
+
+## 1. 來源與綁定
+
+```
+DB2 ──CDC 雙寫──▶ MFGA ⇄ MFGB（active-active，資料相同，各自有 trigger 和自己的 sequence）
+                  MES（獨立，也有 trigger）
+```
+
+- **每張目標表在同一時間只綁定一個來源、一種模式**（Q1、Q2、Q26）：來源是 MFGA、MFGB、MES 其中之一；模式是 CDC、批次增量、批次整表其中之一。
+- 換來源或換模式都可以在執行中進行（Q35）：換模式一律走 DataInit；換來源可以用 SwitchSource 的輕量做法，或走 DataInit（第 9 節）。
+- 來源掛掉時由人決定是否切換（Q3）。
+
+### 1.1 Oracle 環境（Q4～Q8、Q12～Q14、Q27、Q28、Q42、Q43）
+
+| 項目 | 實際情況 | 設計上的影響 |
+|---|---|---|
+| RAC、sequence | RAC，`ORDER`，`CACHE` 約 20 | 號碼依拿號順序遞增，但 commit 順序不同，仍然會有缺號 |
+| 最長交易 | 可能到 1 小時；**不能掉資料** | 缺號永不放棄（2.2） |
+| `SERIAL_ID` 索引 | 有 | 範圍讀取、`MAX()` 都走索引 |
+| B / U | row-level trigger，每一列一個號碼，**B 和 U 共用同一個號碼**，B 先處理 | CDC 表的唯一識別是 (`SERIAL_ID`, `OP_TYPE`) |
+| UK 更新 | 會發生；每張表都有 PK 或 UK | B 的 UK 和 U 不同時，舊 UK 要軟刪除 |
+| `GV$TRANSACTION` | 不能讀 | 無法得知最老的未提交交易，靠缺號追蹤 + Reconcile |
+| `DBA_EXTENTS`、`FLASHBACK` | 先假設都不行；`DBMS_PARALLEL_EXECUTE` 也不行 | 切塊預設用抽樣；沒有一致性快照 |
+| 統計資料 | 有，但不常更新 | 切塊預設用 block 抽樣，不依賴直方圖 |
+| LOB | 先當作沒有 | 第一版不處理 LOB |
+| 時區 | 每台可能不同，由使用者填 | 第 1.3 節 |
+
+### 1.2 字典視圖解析（第六次討論）
+
+每個來源第一次連線時，依序試 `DBA_xxx` → `ALL_xxx` → `USER_xxx`，把能用的那一層記下來（快取），主控台的來源頁會顯示目前用的是哪一層。適用於 `EXTENTS`、`TABLES`、`INDEXES`、`IND_COLUMNS`、`TAB_COL_STATISTICS`、`TAB_HISTOGRAMS`、`TAB_PARTITIONS` 等所有字典查詢。
+
+### 1.3 時區（Q14、Q32）
+
+- 每個來源由使用者填 **IANA 時區名稱**（例如 `Asia/Taipei`、`America/Los_Angeles`），不填固定偏移量。
+- Oracle 的 `DATE` / `TIMESTAMP` 依來源時區轉成 UTC，Doris 一律存 UTC。
+- 夏令時間：秋天撥回的那一小時會出現兩次，無法分辨時取較早的那個並告警；春天跳過的那一小時不會出現。
+- CDC 的先後只看 `SERIAL_ID`，不受時區影響；只有批次增量的時間水位會受影響，所以有夏令時間的來源，重疊時間要至少 1 小時。
+
+## 2. CDC：Oracle CDC 表 → log
+
+### 2.1 為什麼不能只讀 `SERIAL_ID > 上次最大值`
+
+交易 A 先拿到 100，交易 B 拿到 101。B 先 commit，A 一小時後才 commit。如果讀到 101 就把點位推到 101，100 就永遠漏掉。另外，rollback 和 RAC 節點重啟時丟掉的 sequence cache 也會造成**永遠補不回來**的缺號，所以「等多久就放棄」無法保證不掉資料。
+
+### 2.2 高水位 + 缺號追蹤（缺號永不放棄）
+
+每張表的 enumerator（架構見 [architecture.md](architecture.md)）記：
+
+- `hw`：讀過的最大 `SERIAL_ID`。
+- `holes`：`hw` 以下還沒看到的號碼，以及第一次發現的時間。
+
+每一輪：
+
+```
+1. 讀 SERIAL_ID > hw 的列（一次最多 N 筆）
+2. 讀 SERIAL_ID IN (holes) 的列           ← 晚 commit 的交易會在這裡出現
+3. 寫進 log（見 2.4）
+4. 成功後更新狀態：hw = 本批最大號碼；holes 加上本批跳過的號碼、減掉本批補到的號碼
+```
+
+- **缺號永不直接放棄**（Q5、Q29）：超過 1 小時（每個來源可以設定）只標成「可疑」，補撈頻率降低（例如每分鐘一次），一直到 CDC 表清掉那段為止。
+- 晚 commit 的資料在 commit 後的下一輪（約 5～10 秒內）就會被補到，**不是延遲 1 小時**。
+- 缺號很多時，改讀 `SERIAL_ID BETWEEN min(holes) AND hw` 再過濾，用的是同一個索引。
+
+### 2.3 Reconcile（缺號的安全網）
+
+- 每 1～5 分鐘，只針對「還沒確定」的範圍（最老的缺號到目前最新號碼），依號碼區間比對：
+  - Oracle：`SELECT FLOOR(SERIAL_ID / 區間大小), COUNT(DISTINCT SERIAL_ID || OP_TYPE) … GROUP BY 1`（走索引）。
+  - Doris log：同樣的統計，用 `COUNT(DISTINCT …)`，因為 log 允許重複。
+- 對不上的區間整段重抓（重抓會造成 log 重複，這是允許的）。
+- 每天另外對一次全天。
+
+### 2.4 寫進 log
+
+- log 是 bronze，**at-least-once，允許重複**（第六、七次討論）。
+- label 每次嘗試都不一樣（`{表}_{批次}_{uuid}`），只用來追查問題，**不用來擋重複**。重試就直接重送。
+- 2PC 保留，目的是「一批要嘛全部寫入、要嘛完全沒寫入」。
+- group commit：每張表設定 `off`（預設）或 `sync`；**不允許 `async`**（Q52）。`sync` 會多等一個合併週期（`group_commit_interval_ms`，建議 1～2 秒）。
+
+### 2.5 批次大小與退避（Q54）
+
+適用於寫進 log、套用到 raw、批次模式寫進 raw：
+
+- **觸發（先到先做）：** 累積到 `max_rows`（預設 50 萬筆）或 `max_bytes`（預設 256 MB），或距離上次寫入超過 `max_wait`（預設 15 秒）。
+- **合併：** 多個小批次合併成一次寫入；套用到 raw 時一次處理一段 `__batch_id` 範圍。
+- **記憶體不足時退避（AIMD）：** Doris 回報 `MEM_LIMIT_EXCEEDED` 或引擎自己記憶體超過門檻 → 批次大小減半重試；連續成功後每次加回 10%，最多到上限；減到下限仍失敗 → 告警並暫停那張表。
+
+### 2.6 輪詢間隔與變更偵測（Q51、Q55）
+
+- **預設：** 每張表照自己的輪詢間隔拉，間隔依活躍度自動調整（有資料就縮短到最短間隔，連續沒資料就逐步拉長到最長間隔）；最短 / 最長間隔可以在主控台動態修改，不用重啟。
+- **變更偵測（change probe，預設關閉，每個來源可以開啟）：** 每 2～5 秒對整個來源只跑一條查詢：
+  ```sql
+  SELECT 'T1', MAX(SERIAL_ID) FROM CDC_T1
+  UNION ALL SELECT 'T2', MAX(SERIAL_ID) FROM CDC_T2 …
+  ```
+  每一段走 `INDEX FULL SCAN (MIN/MAX)`，只讀 1～2 個 block。只有最大號碼變了的表才真正去拉資料。表很多時拆成幾段查詢。
+
+### 2.7 CDC 也能平行
+
+- 每一輪，enumerator 算出新的號碼區間 `(hw, MAX(SERIAL_ID)]`。量小（例如少於 5 萬筆）就自己讀；量大（例如停機後積壓）就切成多段 split，交給多個 reader 平行讀。
+- 平行不會出錯：log 只會新增；套用到 raw 時靠 `__seq` 決定新舊，跟寫入順序無關。
+
+## 3. log 層（bronze）
+
+- 一張來源表對一張 log 表，例如 `log.mfg__mfg_lot_hist`。
+- 欄位：固定的 metadata 欄位 + `json_payload VARIANT`（整列來源欄位）；可以設定另外展開成一般欄位，或排除某些欄位。
+- DUPLICATE KEY 表，依 `CDC_CREATED_AT`（UTC）的日期分區。
+- **保留天數在建表時選**（Q15），清除方式見第 11 節。
+- DDL 見 [schema.md](schema.md)。
+
+## 4. `__seq`：決定新舊的順序值
+
+### 4.1 格式（第二、三、五次討論）
+
+`__seq` 用 `LARGEINT`（128 位元有號），由三段組成：
+
+```
+__seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子順序 (32 位元)
+```
+
+| 寫入來源 | 順序值 | 子順序 |
+|---|---|---|
+| CDC | `SERIAL_ID` | `B` = 0、`U` = 1；`I`、`D` = 0 |
+| 批次增量 | `seq_column` 換成整數（時間 → 微秒；數字 → 原值） | 0 |
+| 整表 / DataInit 的快照 | 0 | 0 |
+
+- **世代只在 SwitchSource 的輕量做法時加 1**（第 9 節）：新來源的號碼和舊的無法比較，加 1 之後，新來源的所有變更一定比舊的新。DataInit 會建新表，舊的 `__seq` 隨舊表換掉，所以不需要加 1。
+- 世代只增不減。
+- **容量：** 世代約 21 億次；`SERIAL_ID` 到 9.2×10^18；微秒時間可以用到西元 29 萬年，實務上不會用完。
+- **`seq_column` 的限制：** 負數加偏移量；小數乘固定倍數取整；超過 18 位數的 `NUMBER` 在設定時拒絕；字串不能當 `seq_column`。
+- **待驗證（roadmap 第 0 階段）：** Doris 4.1 的 sequence column 能不能用 `LARGEINT`。不行就退回 `BIGINT`（世代 15 位元 + 順序值 47 位元 + 子順序 1 位元，時間改用毫秒；世代上限 32768 次）。
+
+### 4.2 為什麼 B 和 U 要分子順序
+
+同一列被更新、但 UK 沒變時，B 和 U 落在同一個 key，而且 `SERIAL_ID` 一樣。沒有子順序的話，兩筆的 `__seq` 相同，結果不確定。加上子順序後，U 一定比 B 新。
+
+## 5. 套用：log → raw（在 Doris 內部）
+
+- 用 `INSERT INTO raw … SELECT … FROM log WHERE __batch_id BETWEEN a AND b` 在 Doris 內部完成，不經過引擎。這是 Doris Sink 提供的能力（`apply_log_to_raw`）。
+- 用 `__batch_id` 範圍決定套用到哪，而不是 `SERIAL_ID`：晚到的缺號資料會寫在後面的批次，所以不會被跳過。
+- 規則：
+
+| `OP_TYPE` | 寫到 raw |
+|---|---|
+| `I`、`U` | upsert 整列，`__is_deleted = 0` |
+| `D` | upsert 整列（`:old` 的值），`__is_deleted = 1` |
+| `B` | UK 和同號碼的 `U` 一樣 → 忽略（會被 U 蓋過）；**UK 不同 → 舊 UK 那一列軟刪除** |
+
+- 同一段批次裡同一個 key 有多筆時，只取 `__seq` 最大的那筆；跨批次則交給 Doris 的 sequence column 判斷。
+- raw 的 `__write_id`（Q44）：每次寫入產生一個新的雪花 ID（時間 + worker 編號 + 序號），由引擎產生，不需要回查舊值。
+- 型別轉換：`json_payload` 依 raw 欄位型別 `CAST`，規則在建表時依 Oracle 型別產生。
+
+## 6. 批次增量（Q17、Q41）
+
+- 設定：水位欄位、`seq_column`（**必填**，預設等於水位欄位）、重疊時間、安全緩衝。
+- 每一輪：
+  1. 讀水位 W。
+  2. 拉 `欄位 > W − 重疊時間` 且 `<= Oracle 目前時間 − 安全緩衝`；量大時切成多個 split 平行讀。
+  3. **直接寫進 raw**（不寫 log），`__seq` 由 `seq_column` 算出。重疊區間重抓到的舊資料不會蓋掉新的。
+  4. 更新 W。
+- 限制：看不到刪除。刪除靠定期的批次整表或 DataInit 修正。
+
+## 7. 批次整表與切塊
+
+### 7.1 流程
+
+```
+1. 規劃：選切塊方法、算切點，產生 N 個 split
+2. 各 split 平行讀 → 寫進 raw 的 shadow 表（快照的 __seq 順序值 = 0）
+3. 收尾：各 split 筆數加總和 shadow 表比對（只檢查有沒有寫完整，不是資料對帳）
+4. 原子交換：ALTER TABLE raw.X REPLACE WITH TABLE X__shadow PROPERTIES ('swap' = 'true')
+5. 交換後舊表變成 X__shadow，當備份保留 N 小時（可設定），期間可一鍵換回，之後自動刪除
+```
+
+- Oracle 已經刪掉的列，整表後直接消失，不保留成軟刪除（Q16）。
+- 沒有 `FLASHBACK`，所以快照不是同一個時間點（Q31）：每一列都是抓的過程中某個時間點的真實值；抓的過程中 ROWID 或 UK 被改掉的少數列，可能漏掉或抓兩次（重複會去重）。下一次整表會修正。
+
+### 7.2 切塊方式
+
+**預設用 ROWID 切塊**：`WHERE ROWID >= :lo AND ROWID < :hi`，執行計畫是 `TABLE ACCESS BY ROWID RANGE`，只連續讀這段 block，不經過 index，每個 block 只讀一次。
+
+以下情況改用 **index 切塊**（`WHERE k >= :lo AND k < :hi`）：IOT、view，或使用者指定。選 index 時看 PK / UK 的第一個欄位（數字或日期優先）、值的分佈，以及 `CLUSTERING_FACTOR` 是否接近表的 `BLOCKS`（越接近，用 index 切越好）。
+
+兩種切法的共同規則：
+
+- 區間「左閉右開」，第一塊和最後一塊不設邊界，保證不重疊、不遺漏。
+- index 切塊另外多一塊 `k IS NULL`。
+- 分區表每個分區各自切。
+- 執行時用 GSS 動態細切（大塊先發，尾端切小），吸收切點不準造成的大小差異。
+
+### 7.3 怎麼算切點（第七次討論）
+
+| 選項 | 怎麼做 | 優點 | 缺點 |
+|---|---|---|---|
+| `sample_block`（**預設**） | `SAMPLE BLOCK (p)`，抽到約 500 萬筆（p = 500 萬 / `NUM_ROWS` × 100，最多 100），再用 `NTILE` 取切點 | 秒到分鐘級，不需要特別權限 | 近似值；同一 block 裡的資料相似，分佈可能偏 |
+| `extents` | 讀 `DBA_EXTENTS`，依 extent 精準算 ROWID 範圍（ora2doris 的做法） | 最精準、最快，不讀表 | 需要權限；只適用 ROWID 切塊 |
+| `histogram` | 用 `DBA_TAB_HISTOGRAMS` 的端點值當切點 | 不讀表 | 要有直方圖、統計要新；只適用 index 切塊 |
+| `index_ffs` | `/*+ INDEX_FFS */` 掃整個 index 算 `NTILE` | 精準，不讀表 | 要讀完整個 index |
+
+```sql
+-- sample_block，切 100 塊（k 可以是 ROWID 或 index 欄位）
+SELECT MIN(k) FROM (
+  SELECT k, NTILE(100) OVER (ORDER BY k) nt FROM t SAMPLE BLOCK (:p) SEED (7)
+) GROUP BY nt ORDER BY 1;
+```
+
+> 注意：不要用 `SAMPLE (p)`（列抽樣）。它還是會把整張表讀過一遍，只是少回傳，跟整表掃描差不多慢。
+
+## 8. DataInit（建新表、原子交換，使用者查詢不中斷）
+
+三種模式共用。**不改世代**（建新表，舊的 `__seq` 隨舊表換掉）。
+
+### 8.1 目標是 CDC
+
+```
+1. 開始抓快照「之前」記下 P = 低水位（最小缺號 − 1；沒有缺號就是 hw）
+2. CdcStream 從頭到尾不中斷：持續寫 log，也持續套用到現在的 raw
+3. 整表寫進 shadow（__seq 順序值 = 0）
+4. 追趕：log 裡 SERIAL_ID > P 的變更套用到 shadow；之後每一批新的 log 同時套用到 raw 和 shadow
+5. 交換：引擎暫停自己的套用迴圈（約 1 秒）→ 原子交換（swap = true）→ 恢復套用（只套用到新的 raw）
+6. 倒退重播：把交換前 N 分鐘（預設 30 分鐘，可設定，Q48）的 log 批次再套用一次到新的 raw
+7. 舊表（交換後的 X__shadow）保留 N 小時，可一鍵換回
+```
+
+**為什麼不會掉資料：**
+
+- `SERIAL_ID <= P` 的變更都在抓快照之前就已經 commit，一定在快照裡，或已經被之後的變更蓋過。
+- 可能不在快照裡的變更（快照開始後才 commit 的、晚 commit 的長交易），號碼都一定 > P，而且 CDC 從未中斷，所以都在 log 裡。
+- 所有 > P 的變更照 `__seq` 套用，同一個 key 最後留下的一定是號碼最大的那次變更；`D` 會變成軟刪除；B / U 改 UK 也照 `__seq` 處理。
+- 交換瞬間如果有某一批寫進了舊表，第 6 步的倒退重播會補回來（套用是冪等的）。
+- **這些由測試保證，不在執行時做對帳**（見 [roadmap.md](roadmap.md) 的情境測試與隨機測試）。
+
+DataInit（CDC）期間 Doris 的套用量會變成兩倍，同時進行 DataInit 的表數量由並行上限控制（預設 2 張，Q45）。
+
+### 8.2 目標是批次增量
+
+```
+1. 抓整表「之前」從 Oracle 讀 MAX(水位欄位) 存成 W
+2. 舊的 raw 照常跑增量（不中斷）
+3. 整表寫進 shadow
+4. 用 W − 重疊時間 對 shadow 跑一次增量（追趕）
+5. 原子交換；之後從 W 繼續跑增量；舊表保留 N 小時
+```
+
+### 8.3 目標是批次整表
+
+就是跑一次第 7 節的批次整表。
+
+## 9. SwitchSource（例如 MFGA → MFGB）
+
+MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence，不能互相比較（Q37）。
+
+| 做法 | 步驟 | 什麼時候用 |
+|---|---|---|
+| **輕量** | 1. 停止從舊來源拉；2. **世代 + 1**；3. 在新來源用 `SERIAL_ID` 索引做二分搜尋，找出 `CDC_CREATED_AT >= 切換時間 − 30 分鐘` 的第一個號碼（往前多抓多少可設定）；4. 從那裡開始 CdcStream | 一般切換 |
+| **完整** | 對新來源做 DataInit | 懷疑兩台資料不一致時 |
+
+- 輕量做法重播這 30 分鐘時，因為世代比較大，新來源的變更一定蓋過舊的，最後等於新來源的最新狀態。
+- 切換後不會自動跑 DQ；DQ 是固定排程的工作，主控台有「立刻跑一次」的按鈕（Q39）。
+
+## 10. Replay
+
+主控台的重播頁可以選：
+
+| 項目 | 選項 |
+|---|---|
+| 來源 | 從 Doris log 重新套用 ／ 從 Oracle CDC 表重抓（重新寫進 log，允許重複，再套用）／ 從 Oracle 來源表重抓某個範圍（ROWID 或 key 範圍，局部修復） |
+| 起點 | 某一批（`__batch_id`）、某個號碼、某個時間（用 log 的 `CDC_CREATED_AT` 換算） |
+| 終點 | 某個點，或到目前為止 |
+| 目標 | 只寫 log，或寫 log 再套用到 raw |
+
+送出前先預覽會影響多少筆，並且要雙人覆核（第 14 節）。因為套用是冪等的，重播不會讓資料出錯。
+
+## 11. Purge（保留期限）
+
+由 Source 和 Sink 各自實作 `Retention` 能力，每張表各自設定保留天數和方式。
+
+| 對象 | 方式 |
+|---|---|
+| Oracle CDC 表 | `DELETE` 分批刪 ／ `TRUNCATE PARTITION`（CDC 表要依日期或號碼分區） |
+| Doris log | 1. 動態分區自動過期（預設）；2. `DROP PARTITION` 或 `TRUNCATE PARTITION`（不是 auto partition 的表）；3. `DELETE FROM … WHERE <時間欄位> < x`（輕量刪除，最後才用） |
+| Doris raw | 同 log 的三種方式，**預設不清**；時間欄位由使用者指定；UNIQUE KEY 表的分區欄位必須在 key 裡，所以要用分區清除的表，建表時就要規劃 |
+
+- Oracle CDC 表只清「低於所有消費者的安全低水位」而且超過保留天數的資料；需要 CDC 表的 `DELETE` 權限，DBA 建議用 `TRUNCATE PARTITION`（Q34）。
+- 引擎做不到的話，可以改由 Airflow 清（Q11）。
+
+## 12. 軟刪除與 raw_v
+
+- raw 固定有 `__is_deleted`、`__deleted_at`，不用 Doris 的 `__DORIS_DELETE_SIGN__`（那是真的刪掉）。
+- **metadata 欄位盡量多記：** Oracle 的 `SERIAL_ID`、`OP_TYPE`、`CDC_CREATED_AT` 從 CDC 表一路帶到 log、再帶到 raw；log 和 raw 各有自己的雪花 ID（`__log_id`、`__write_id`）；另外記錄來源、世代、`__seq`、批次、模式、工作、split、pod、讀取時間、寫入時間。完整清單見 [schema.md](schema.md)。
+- `raw_v`：拿掉所有 metadata 欄位，只顯示 `__is_deleted = 0` 的列（Q18）。
+
+## 13. DQ 與指標
+
+### 13.1 DQ（排程執行，只告警，不自動修，Q39）
+
+| 檢查 | 怎麼比 |
+|---|---|
+| 來源 vs raw | 筆數（raw 只算 `__is_deleted = 0`）；需要時依 UK 逐段比指紋（參考 oradq），找出缺少、多出、值不同的列 |
+| CDC vs log | 同一段號碼依 `OP_TYPE` 比 `COUNT(DISTINCT …)` 或欄位加總（log 允許重複） |
+| 健康 | 缺號太多、延遲太久、點位很久沒動 |
+
+- 比對時記下當下的 CDC 點位；差異落在「還沒套用」的範圍，標成「延遲」而不是「錯誤」。
+- 結果存進 StateStore 的 `dq_result`，有異常就透過 Notifier 告警。
+
+### 13.2 指標（`/metrics`，Prometheus 格式）
+
+| 指標 | 意思 |
+|---|---|
+| `dse_cdc_lag_seconds` | 現在 − 最後套用到 raw 的 `CDC_CREATED_AT` |
+| `dse_cdc_lag_rows` | Oracle CDC 表最大號碼 − hw |
+| `dse_cdc_holes` / `dse_cdc_holes_suspect` | 目前缺號數 / 可疑缺號數 |
+| `dse_rows_total{op,layer}` | 寫進 log、套用到 raw 的筆數 |
+| `dse_batch_size_current` / `dse_backoff_total` | 目前批次大小 / 退避次數 |
+| `dse_job_duration_seconds{job}` | 每種工作的耗時 |
+| `dse_job_failures_total{job}` | 失敗次數 |
+| `dse_job_last_success_timestamp{job}` | 最後成功時間 |
+| `dse_dq_status{check}` | 0 通過、1 延遲、2 有差異、3 失敗 |
+| `dse_source_up` | 來源連得上嗎 |
+
+## 14. 主控台
+
+- **技術：** Rust（axum + askama），跟引擎同一個 workspace；畫面沿用 pitr-console 的 `app.css`（Bootstrap 5.3、深藍 + 金色），中英雙語。
+- **登入：** 第一版用帳號密碼；之後接 Keycloak SSO（Q24）。
+- **雙人覆核：** DataInit、SwitchSource、Replay、Purge 這類影響大的操作需要另一人核准，另外保留緊急單人執行（會特別記錄稽核）（Q23）。
+- **頁面規則：** 沿用 cdc-console 的規則並寫成自動測試：字要少、每個動作都是看得見的按鈕、非切換頁面的按鈕一律開對話框、不用瀏覽器的 `confirm()` / `alert()`、說明放在「導覽」裡。
+- **頁面：**
+
+| 頁面 | 內容與按鈕 |
+|---|---|
+| 總覽 | 各來源連線、各表延遲、最近失敗、DQ 紅燈 |
+| 同步表 | 綁定（來源、模式）、延遲、最後成功；新增 / 編輯 / 暫停 / 恢復 / 立即執行 / DataInit / SwitchSource / Replay |
+| 排程 | cron + 時區、misfire 和 overlap 規則；立即執行 / 暫停 |
+| 工作 | 執行中與歷史工作、split 進度、批次大小與退避；取消 |
+| 資料品質 | 最近結果、差異明細；立即檢查 |
+| 來源 | Oracle / Doris 連線、時區、字典視圖層級、統計資料最後更新時間（`LAST_ANALYZED`）；測試連線 |
+| 叢集 | 各 pod、誰是 leader、各 pod 手上的工作 |
+| 稽核 / 帳號 | 誰在什麼時候做了什麼；角色與權限 |
+
+## 15. 安全與部署
+
+- **Oracle 帳號：** 來源表和 CDC 表的 SELECT；啟用 purge 時才需要 CDC 表的 DELETE / TRUNCATE PARTITION 權限。
+- **Doris 帳號：** log、raw、raw_v 的讀寫、建表、換表。
+- **密碼：** 透過 `SecretProvider`（環境變數、K8s Secret），不存在中繼資料裡。
+- **部署：** K8s；image 推到內部 registry、Helm chart；公司內網不能 `git clone`，原始碼用 shell 打包檔帶進去（同 `test_patroni/dist/patroni-backup-restore-bundle.sh` 的做法）（Q25）。
+- Oracle Instant Client 在執行時載入（同 ora2doris）。

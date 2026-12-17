@@ -1,0 +1,326 @@
+# 表結構草稿
+
+> 2026-12-18 依 [open-questions.md](open-questions.md) 的討論整理。欄位名稱和型別在實作時會再調整。
+
+## 1. 命名
+
+| 層 | database | 表名 | 例子 |
+|---|---|---|---|
+| log | `log` | `{來源群組}__{schema}_{表}`，全小寫 | `log.mfg__mfg_lot_hist` |
+| raw | `raw` | 同上 | `raw.mfg__mfg_lot_hist` |
+| raw_v（給使用者） | `raw_v` | 同上 | `raw_v.mfg__mfg_lot_hist` |
+| shadow / 交換後的備份 | `raw` | `{正式表名}__shadow` | `raw.mfg__mfg_lot_hist__shadow` |
+
+- 用**來源群組**（`mfg` = MFGA/MFGB、`mes` = MES）當前綴：MFGA 和 MFGB 資料相同、可以切換，切換後表名不變；實際從哪台讀的記在 `__src`。
+- metadata 欄位一律兩個底線開頭，避免和 Oracle 欄位撞名。
+
+## 2. log（bronze）
+
+```sql
+CREATE TABLE log.mfg__mfg_lot_hist (
+    __cdc_date        DATE         NOT NULL COMMENT '分區用：CDC_CREATED_AT（UTC）的日期',
+    __serial_id       BIGINT       NOT NULL COMMENT 'Oracle CDC 表的 SERIAL_ID',
+    __op              CHAR(1)      NOT NULL COMMENT 'Oracle CDC 表的 OP_TYPE：I / B / U / D',
+    __cdc_created_at  DATETIME(6)  NOT NULL COMMENT 'Oracle CDC 表的 CDC_CREATED_AT（轉成 UTC）',
+    __src             VARCHAR(16)  NOT NULL COMMENT '實際來源：MFGA / MFGB / MES',
+    __epoch           INT          NOT NULL COMMENT '世代（SwitchSource 輕量做法時 +1）',
+    __seq             LARGEINT     NOT NULL COMMENT '引擎寫入時算好：世代 | SERIAL_ID | 子順序（design 第 4 節）',
+    __batch_id        BIGINT       NOT NULL COMMENT '寫入批次，套用時依範圍處理',
+    __split_id        BIGINT       NULL     COMMENT '哪個 split 讀的（平行讀取時）',
+    __job_id          BIGINT       NOT NULL COMMENT '哪個工作寫的（CdcStream / Replay / Reconcile…）',
+    __worker          VARCHAR(64)  NOT NULL COMMENT '哪個 pod 寫的',
+    __label           VARCHAR(128) NOT NULL COMMENT 'Stream Load label',
+    __log_id          BIGINT       NOT NULL COMMENT '每一列的雪花 ID（log 層自己的）',
+    __extracted_at    DATETIME(6)  NOT NULL COMMENT '引擎從 Oracle 讀到這列的時間（UTC）',
+    __ingested_at     DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '寫進 Doris 的時間',
+    -- 可選：設定裡指定要展開的欄位，例如
+    -- LOT_ID         VARCHAR(64)  NULL,
+    json_payload      VARIANT      NOT NULL COMMENT '來源表整列（排除設定裡指定不要的欄位）'
+)
+DUPLICATE KEY (__cdc_date, __serial_id)
+PARTITION BY RANGE (__cdc_date) ()
+DISTRIBUTED BY HASH (__serial_id) BUCKETS AUTO
+PROPERTIES (
+    "dynamic_partition.enable"    = "true",
+    "dynamic_partition.time_unit" = "DAY",
+    "dynamic_partition.start"     = "-30",   -- 保留天數，建表時選（Q15）
+    "dynamic_partition.end"       = "3",
+    "dynamic_partition.prefix"    = "p"
+    -- 需要時："group_commit_interval_ms" = "2000"（group commit 只允許 off / sync）
+);
+```
+
+- log 允許重複（at-least-once），所以沒有 UNIQUE KEY。
+- 一個 `SERIAL_ID` 的 B 和 U 一定在同一批：引擎切批次時以號碼為單位，不會把同一個號碼拆到兩批。
+- 寫入的連線先 `SET time_zone = '+00:00'`，時間一律 UTC。
+
+## 3. raw（silver）
+
+```sql
+CREATE TABLE raw.mfg__mfg_lot_hist (
+    -- UK 欄位（依 Oracle 的 PK / UK），放在最前面
+    LOT_ID              VARCHAR(64)    NOT NULL,
+    SEQ_NO              INT            NOT NULL,
+    -- 其餘來源欄位，型別依 Oracle 對應
+    QTY                 DECIMAL(18,4)  NULL,
+    STATUS              VARCHAR(16)    NULL,
+    UPDATED_AT          DATETIME(6)    NULL,
+    -- metadata：從 Oracle 一路帶過來的
+    __serial_id         BIGINT         NULL     COMMENT 'CDC：最後一次變更的 SERIAL_ID；批次模式為 NULL',
+    __op                CHAR(1)        NULL     COMMENT 'CDC：最後一次變更的 OP_TYPE；批次模式為 NULL',
+    __cdc_created_at    DATETIME(6)    NULL     COMMENT 'CDC：最後一次變更的 CDC_CREATED_AT（UTC）',
+    __src               VARCHAR(16)    NOT NULL COMMENT '實際來源：MFGA / MFGB / MES',
+    __epoch             INT            NOT NULL,
+    -- metadata：從 log 帶過來的（CDC 模式）
+    __log_id            BIGINT         NULL     COMMENT '來自 log 的哪一列（log 的雪花 ID）',
+    __batch_id          BIGINT         NULL     COMMENT '來自 log 的哪一批',
+    __ingested_at       DATETIME(6)    NULL     COMMENT '那一列寫進 log 的時間',
+    -- metadata：raw 這一層自己的
+    __seq               LARGEINT       NOT NULL COMMENT 'sequence column（design 第 4 節）',
+    __mode              VARCHAR(16)    NOT NULL COMMENT 'cdc / batch_incr / batch_full / datainit / replay',
+    __job_id            BIGINT         NOT NULL COMMENT '哪個工作寫的',
+    __split_id          BIGINT         NULL     COMMENT '批次模式：哪個 split 讀的',
+    __worker            VARCHAR(64)    NOT NULL COMMENT '哪個 pod 寫的',
+    __extracted_at      DATETIME(6)    NOT NULL COMMENT '從 Oracle 讀到這列的時間（UTC）',
+    __is_deleted        TINYINT        NOT NULL DEFAULT 0,
+    __deleted_at        DATETIME(6)    NULL,
+    __write_id          BIGINT         NOT NULL COMMENT '每次寫入 raw 產生的雪花 ID（Q44）',
+    __doris_updated_at  DATETIME(6)    NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '每次寫入時押上'
+)
+UNIQUE KEY (LOT_ID, SEQ_NO)
+DISTRIBUTED BY HASH (LOT_ID) BUCKETS AUTO
+PROPERTIES (
+    "enable_unique_key_merge_on_write" = "true",
+    "function_column.sequence_col"     = "__seq"
+);
+
+CREATE VIEW raw_v.mfg__mfg_lot_hist AS
+SELECT LOT_ID, SEQ_NO, QTY, STATUS, UPDATED_AT
+FROM raw.mfg__mfg_lot_hist
+WHERE __is_deleted = 0;
+```
+
+- **metadata 欄位盡量多記**（2026-12-18 決定）：Oracle 的 `SERIAL_ID`、`OP_TYPE`、`CDC_CREATED_AT` 一路從 CDC 表帶到 log、再帶到 raw，加上 log 和 raw 各自的雪花 ID，以及工作、split、pod、讀取和寫入時間，方便追查任何一列「從哪來、誰寫的、什麼時候」。使用者看的是 `raw_v`，所有 `__` 開頭的欄位都會被過濾掉。
+- **待驗證：** `LARGEINT` 能不能當 sequence column。不行就改成 `BIGINT`（design 4.1 的退回方案）。
+- 要用分區方式 purge 的 raw 表，分區欄位必須放進 UNIQUE KEY，建表時就要決定。
+- **型別對照：** 參考 ora2doris（NUMBER → DECIMAL 或 BIGINT、DATE → DATETIME、TIMESTAMP → DATETIME(6)、VARCHAR2 → VARCHAR 位元組數 × 3）；LOB 第一版不處理。
+
+### 3.1 套用 log → raw（示意）
+
+```sql
+-- 1) I / U / D：每個 key 取 __seq 最大的那筆
+INSERT INTO raw.mfg__mfg_lot_hist
+    (LOT_ID, SEQ_NO, QTY, STATUS, UPDATED_AT,
+     __serial_id, __op, __cdc_created_at, __src, __epoch,
+     __log_id, __batch_id, __ingested_at,
+     __seq, __mode, __job_id, __worker, __extracted_at,
+     __is_deleted, __deleted_at, __write_id)
+SELECT
+    CAST(json_payload['LOT_ID'] AS VARCHAR(64)),
+    CAST(json_payload['SEQ_NO'] AS INT),
+    CAST(json_payload['QTY'] AS DECIMAL(18,4)),
+    CAST(json_payload['STATUS'] AS VARCHAR(16)),
+    CAST(json_payload['UPDATED_AT'] AS DATETIME(6)),
+    __serial_id, __op, __cdc_created_at, __src, __epoch,
+    __log_id, __batch_id, __ingested_at,
+    __seq, 'cdc', {job_id}, {worker}, __extracted_at,
+    IF(__op = 'D', 1, 0),
+    IF(__op = 'D', __cdc_created_at, NULL),
+    {write_id 起點} + rn2                         -- 雪花 ID 由引擎給一段範圍
+FROM (
+    SELECT *,
+        ROW_NUMBER() OVER (PARTITION BY json_payload['LOT_ID'], json_payload['SEQ_NO']
+                           ORDER BY __seq DESC) AS rn,
+        ROW_NUMBER() OVER () AS rn2
+    FROM log.mfg__mfg_lot_hist
+    WHERE __batch_id BETWEEN {a} AND {b}
+      AND __cdc_date >= {這段批次最早的日期}          -- 分區裁剪
+      AND __op IN ('I', 'U', 'D')
+) t
+WHERE rn = 1;
+
+-- 2) B 的 UK 和同號碼的 U 不同（更新改到 UK）→ 舊 UK 軟刪除
+INSERT INTO raw.mfg__mfg_lot_hist (…同上…)
+SELECT {B 的 UK 與欄位}, b.__seq, 'B', b.__src, b.__batch_id, 1, b.__cdc_created_at, …
+FROM log.mfg__mfg_lot_hist b
+JOIN log.mfg__mfg_lot_hist u
+  ON u.__serial_id = b.__serial_id AND u.__op = 'U' AND u.__batch_id BETWEEN {a} AND {b}
+WHERE b.__op = 'B' AND b.__batch_id BETWEEN {a} AND {b}
+  AND (b.json_payload['LOT_ID'] <> u.json_payload['LOT_ID']
+    OR b.json_payload['SEQ_NO'] <> u.json_payload['SEQ_NO']);
+```
+
+- log 有重複時，同一個 `__seq` 的多筆內容相同，取哪一筆都一樣。
+- 跨批次的先後由 sequence column 判斷，所以批次範圍可以平行套用、可以重套。
+
+## 4. 中繼資料：PG 實作
+
+> 這是 `LeaseStore`、`WorkQueue`、`TriggerDedup`、`ConcurrencyLimiter`、`StateStore` 的 **PG 實作**所用的表。Doris / MinIO 實作的 StateStore 存的是同樣的內容（第 4.3 節的 `checkpoint`），格式依各自實作。
+
+### 4.1 設定
+
+```sql
+CREATE TABLE source (
+    name            text PRIMARY KEY,              -- MFGA / MFGB / MES / DORIS_MAIN
+    kind            text NOT NULL,                 -- oracle / doris
+    source_group    text,                          -- mfg / mes（Oracle 才有）
+    dsn             text NOT NULL,
+    username        text NOT NULL,
+    secret_ref      text NOT NULL,                 -- 交給 SecretProvider
+    timezone        text,                          -- IANA，例如 Asia/Taipei（Oracle 才有）
+    dict_level      text,                          -- 偵測到的字典視圖層級：DBA / ALL / USER
+    max_sessions    int  NOT NULL DEFAULT 8,       -- 全域並行上限
+    hole_suspect_after interval NOT NULL DEFAULT '1 hour',
+    change_probe    boolean NOT NULL DEFAULT false, -- 變更偵測，預設關閉
+    enabled         boolean NOT NULL DEFAULT true
+);
+
+CREATE TABLE sync_table (
+    id              bigserial PRIMARY KEY,
+    name            text UNIQUE NOT NULL,          -- mfg__mfg_lot_hist
+    source          text NOT NULL REFERENCES source,   -- 目前綁定的來源
+    mode            text NOT NULL,                 -- cdc / batch_incr / batch_full
+    epoch           int  NOT NULL DEFAULT 0,       -- 世代
+    src_table       text NOT NULL,                 -- MFG.LOT_HIST
+    cdc_table       text,                          -- MFG.LOT_HIST_CDC
+    uk_cols         text[] NOT NULL,
+    cfg             jsonb NOT NULL DEFAULT '{}',   -- 批次條件、輪詢間隔、切塊方法、水位欄位、seq_column、
+                                                   -- 重疊時間、log 保留天數、purge 方式、transform 清單……
+    paused          boolean NOT NULL DEFAULT false,
+    updated_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE schedule (
+    id              bigserial PRIMARY KEY,
+    sync_table_id   bigint REFERENCES sync_table,  -- NULL = 來源層級（例如 Purge）
+    job_kind        text NOT NULL,                 -- batch_incr / full / reconcile / dq / purge
+    cron            text NOT NULL,
+    tz              text NOT NULL,                 -- IANA
+    misfire_policy  text NOT NULL DEFAULT 'run_once',  -- run_once / skip
+    overlap_policy  text NOT NULL DEFAULT 'skip',      -- skip / queue / cancel_old
+    next_fire_at    timestamptz NOT NULL,
+    last_fire_at    timestamptz,
+    paused          boolean NOT NULL DEFAULT false
+);
+CREATE INDEX schedule_due ON schedule (next_fire_at) WHERE NOT paused;
+
+-- TriggerDedup：同一個排程的同一個觸發時間只會有一筆
+CREATE TABLE schedule_fire (
+    schedule_id     bigint REFERENCES schedule,
+    fire_at         timestamptz,
+    job_id          bigint,
+    PRIMARY KEY (schedule_id, fire_at)
+);
+```
+
+### 4.2 協調
+
+```sql
+-- LeaseStore：以 key 為單位的租約（例如 'enum:mfg__mfg_lot_hist'、'leader'）
+CREATE TABLE lease (
+    key             text PRIMARY KEY,
+    owner           text,                          -- pod 名稱
+    lease_until     timestamptz,
+    token           bigint NOT NULL DEFAULT 0      -- fencing token，每次被取得 +1
+);
+
+-- 工作（一次 DataInit、一次 Full、一次 Replay……）
+CREATE TABLE job (
+    id              bigserial PRIMARY KEY,
+    kind            text NOT NULL,
+    sync_table_id   bigint REFERENCES sync_table,
+    state           text NOT NULL DEFAULT 'pending',  -- pending / running / paused / done / failed / cancelled
+    params          jsonb NOT NULL DEFAULT '{}',
+    requested_by    text,
+    approved_by     text,                          -- 雙人覆核
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    finished_at     timestamptz
+);
+
+-- WorkQueue：split
+CREATE TABLE split (
+    id              bigserial PRIMARY KEY,
+    job_id          bigint NOT NULL REFERENCES job,
+    payload         jsonb NOT NULL,                -- ROWID / index / 號碼 / 水位區間
+    est_rows        bigint,
+    state           text NOT NULL DEFAULT 'pending',  -- pending / leased / done / failed
+    owner           text,
+    lease_until     timestamptz,
+    token           bigint NOT NULL DEFAULT 0,
+    attempts        int  NOT NULL DEFAULT 0,
+    rows_written    bigint
+);
+CREATE INDEX split_pick ON split (job_id, est_rows DESC) WHERE state = 'pending';  -- 大塊先發（GSS）
+
+-- ConcurrencyLimiter：全域上限
+CREATE TABLE concurrency_slot (
+    scope           text,                          -- 'oracle:MFGA' / 'doris:DORIS_MAIN' / 'datainit'
+    slot            int,
+    owner           text,
+    lease_until     timestamptz,
+    PRIMARY KEY (scope, slot)
+);
+
+CREATE TABLE worker (
+    name            text PRIMARY KEY,
+    started_at      timestamptz NOT NULL,
+    heartbeat_at    timestamptz NOT NULL,
+    worker_no       int UNIQUE,                    -- 雪花 ID 的 worker 編號
+    version         text
+);
+```
+
+### 4.3 狀態與紀錄
+
+```sql
+-- StateStore（PG 實作）：一張表一列，state 是 JSON
+CREATE TABLE checkpoint (
+    sync_table_id   bigint PRIMARY KEY REFERENCES sync_table,
+    token           bigint NOT NULL,               -- 寫入時 WHERE token <= :token
+    state           jsonb NOT NULL,                -- {hw, holes:[{id, first_seen}], log_batch, applied_batch,
+                                                   --  incr_watermark, datainit:{phase, P, W}, batch_size_now…}
+    updated_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE job_run (                             -- 每一次執行（主控台的工作頁、趨勢圖）
+    id              bigserial PRIMARY KEY,
+    job_id          bigint,
+    sync_table_id   bigint,
+    kind            text NOT NULL,
+    worker          text NOT NULL,
+    started_at      timestamptz NOT NULL,
+    finished_at     timestamptz,
+    status          text NOT NULL,                 -- running / ok / failed / cancelled
+    rows_read       bigint,
+    rows_written    bigint,
+    rows_by_op      jsonb,
+    from_pos        text,
+    to_pos          text,
+    stats           jsonb,
+    error           text
+);
+CREATE INDEX ON job_run (sync_table_id, started_at DESC);
+
+CREATE TABLE dq_result (
+    id              bigserial PRIMARY KEY,
+    sync_table_id   bigint,
+    check_kind      text NOT NULL,                 -- source_vs_raw_count / source_vs_raw_fingerprint / cdc_vs_log
+    ran_at          timestamptz NOT NULL DEFAULT now(),
+    status          text NOT NULL,                 -- pass / lag / diff / error
+    at_position     text,
+    summary         jsonb,
+    detail_ref      text
+);
+```
+
+帳號、角色、稽核、雙人覆核紀錄參考 cdc-console 和 pitr-console 的設計（稽核表只能新增，不能修改）。
+
+## 5. Oracle 端需要的東西
+
+| 需要 | 為什麼 | 必要嗎 |
+|---|---|---|
+| CDC 表 `SERIAL_ID` 上的索引 | 範圍讀取、`MAX()`、二分搜尋 | **必要**（已有） |
+| 來源表、CDC 表的 SELECT | 讀資料 | 必要 |
+| 字典視圖（`DBA_` 或 `ALL_`） | 統計、index、分區資訊 | 必要（至少 `ALL_`） |
+| `DBA_EXTENTS` | 切塊方法 `extents` | 選配（目前假設沒有） |
+| CDC 表的 DELETE / TRUNCATE PARTITION | Purge | 選配（DBA 會給，建議用 TRUNCATE PARTITION） |
