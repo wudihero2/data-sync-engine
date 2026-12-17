@@ -1,0 +1,27 @@
+[package]
+name = "dse-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Throughput bench: Oracle source readers and Doris Stream Load"
+
+[[bin]]
+name = "dse-bench"
+path = "src/main.rs"
+
+[features]
+it = []
+
+[dependencies]
+dse-core = { path = "../dse-core" }
+dse-source-oracle = { path = "../dse-source-oracle" }
+dse-sink-doris = { path = "../dse-sink-doris" }
+arrow = { workspace = true }
+async-trait.workspace = true
+chrono.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+oracle = { version = "0.6", features = ["chrono"] }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

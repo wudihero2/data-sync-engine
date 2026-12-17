@@ -178,4 +178,149 @@ mod tests {
             .unwrap();
         assert!(oracle_naive_to_utc(local, tz).is_err());
     }
+
+    mod prop {
+        use super::super::*;
+        use chrono::{Duration, NaiveDate};
+        use proptest::prelude::*;
+
+        const ZONES: [&str; 8] = [
+            "Asia/Taipei",
+            "America/Los_Angeles",
+            "America/New_York",
+            "Europe/London",
+            "Europe/Berlin",
+            "Australia/Sydney",    // southern hemisphere DST
+            "Australia/Lord_Howe", // 30-minute DST shift
+            "America/Santiago",
+        ];
+
+        fn naive(secs: i64, micros: u32) -> NaiveDateTime {
+            NaiveDate::from_ymd_opt(1970, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                + Duration::seconds(secs)
+                + Duration::microseconds(i64::from(micros))
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(4000))]
+
+            /// For any wall-clock time: Single maps back exactly; Ambiguous picks the
+            /// earlier instant, warns, and both instants show the same wall clock;
+            /// a gap time is refused and no instant shows that wall clock.
+            #[test]
+            fn wall_clock_to_utc_is_consistent(
+                zone in 0usize..ZONES.len(),
+                // 1900-01-01 .. 2100-01-01
+                secs in -2_208_988_800i64..4_102_444_800,
+                micros in 0u32..1_000_000,
+            ) {
+                let tz = parse_iana_tz(ZONES[zone]).unwrap();
+                let local = naive(secs, micros);
+                match oracle_naive_to_utc(local, tz) {
+                    Ok((utc, None)) => {
+                        prop_assert_eq!(utc_to_source_naive(utc, tz), local);
+                        prop_assert!(tz.from_local_datetime(&local).single().is_some());
+                    }
+                    Ok((utc, Some(w))) => {
+                        prop_assert_eq!(w.chosen_utc, utc);
+                        prop_assert!(w.chosen_utc < w.later_utc);
+                        prop_assert_eq!(utc_to_source_naive(w.chosen_utc, tz), local);
+                        prop_assert_eq!(utc_to_source_naive(w.later_utc, tz), local);
+                        prop_assert_eq!(w.local_time, local);
+                    }
+                    Err(_) => {
+                        // Spring-forward gap: the wall clock never happens. Check the
+                        // instants around it (gaps are at most 2 hours).
+                        let approx = local.and_utc();
+                        for h in -26..=26 {
+                            let cand = approx + Duration::minutes(h * 60);
+                            prop_assert_ne!(utc_to_source_naive(cand, tz), local);
+                        }
+                    }
+                }
+            }
+
+            /// UTC -> source wall clock -> UTC is the identity except inside a
+            /// fall-back overlap, where the later instant collapses onto the earlier.
+            #[test]
+            fn utc_round_trip(
+                zone in 0usize..ZONES.len(),
+                secs in -2_208_988_800i64..4_102_444_800,
+                micros in 0u32..1_000_000,
+            ) {
+                let tz = parse_iana_tz(ZONES[zone]).unwrap();
+                let utc = naive(secs, micros).and_utc();
+                let local = utc_to_source_naive(utc, tz);
+                let (back, warn) = oracle_naive_to_utc(local, tz).unwrap();
+                match warn {
+                    None => prop_assert_eq!(back, utc),
+                    Some(w) => {
+                        prop_assert!(back <= utc);
+                        prop_assert!(utc == w.chosen_utc || utc == w.later_utc);
+                    }
+                }
+                prop_assert_eq!(back.timestamp_subsec_micros(), utc.timestamp_subsec_micros());
+            }
+        }
+
+        #[test]
+        fn known_gaps_and_overlaps() {
+            // Europe/London 2026: gap 01:00-02:00 on 03-29, overlap 01:00-02:00 on 10-25.
+            let tz = parse_iana_tz("Europe/London").unwrap();
+            let at = |m, d, h, mi| {
+                NaiveDate::from_ymd_opt(2026, m, d)
+                    .unwrap()
+                    .and_hms_opt(h, mi, 0)
+                    .unwrap()
+            };
+            assert!(oracle_naive_to_utc(at(3, 29, 1, 0), tz).is_err());
+            assert!(oracle_naive_to_utc(at(3, 29, 1, 59), tz).is_err());
+            assert_eq!(
+                oracle_naive_to_utc(at(3, 29, 2, 0), tz)
+                    .unwrap()
+                    .0
+                    .to_rfc3339(),
+                "2026-03-29T01:00:00+00:00"
+            );
+            assert_eq!(
+                oracle_naive_to_utc(at(3, 29, 0, 59), tz)
+                    .unwrap()
+                    .0
+                    .to_rfc3339(),
+                "2026-03-29T00:59:00+00:00"
+            );
+            let (utc, w) = oracle_naive_to_utc(at(10, 25, 1, 0), tz).unwrap();
+            assert_eq!(utc.to_rfc3339(), "2026-10-25T00:00:00+00:00");
+            assert_eq!(
+                w.unwrap().later_utc.to_rfc3339(),
+                "2026-10-25T01:00:00+00:00"
+            );
+            assert!(
+                oracle_naive_to_utc(at(10, 25, 2, 0), tz)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+            // Lord Howe shifts by 30 minutes: 02:00-02:30 is a gap on 2026-10-04.
+            let lh = parse_iana_tz("Australia/Lord_Howe").unwrap();
+            assert!(oracle_naive_to_utc(at(10, 4, 2, 15), lh).is_err());
+            assert!(
+                oracle_naive_to_utc(at(10, 4, 2, 30), lh)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+            // Taipei has no DST since 1979.
+            let tp = parse_iana_tz("Asia/Taipei").unwrap();
+            assert!(
+                oracle_naive_to_utc(at(3, 8, 2, 30), tp)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+        }
+    }
 }

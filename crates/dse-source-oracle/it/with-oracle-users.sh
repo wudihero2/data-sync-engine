@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Create throwaway random DSE_IT_<R>_{MFG,RD,DBA} users with the dev fixture schema
+# (dev/init/oracle/sql/source_schema.sql) in an already running Oracle container,
+# run a command with DSE_ORACLE_* pointing at them, then drop the users.
+#
+# Users are created through `docker exec <container> sqlplus / as sysdba` (OS
+# authentication inside the container), so no admin password is read. Generated
+# passwords only live in this process's environment.
+#
+# Usage:
+#   crates/dse-source-oracle/it/with-oracle-users.sh dev/it/run-oracle-it.sh dse-source-oracle
+#   crates/dse-source-oracle/it/with-oracle-users.sh dev/it/run-oracle-it.sh dse-bench -- --test bench_it -- --nocapture
+#
+# Environment:
+#   DSE_IT_ORACLE_CONTAINER  container name (default: oracle, from test_doris_pipeline)
+#   DSE_IT_ORACLE_PDB        pluggable database (default: FREEPDB1)
+#   DSE_IT_ORACLE_HOST       host name of the container on the Docker network (default: oracle)
+#   DSE_IT_KEEP_USERS=1      keep the users for debugging (prints their names)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+CONTAINER="${DSE_IT_ORACLE_CONTAINER:-oracle}"
+PDB="${DSE_IT_ORACLE_PDB:-FREEPDB1}"
+HOST="${DSE_IT_ORACLE_HOST:-oracle}"
+SCHEMA_SQL="${REPO_DIR}/dev/init/oracle/sql/source_schema.sql"
+
+if [[ $# -eq 0 ]]; then
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+fi
+[[ "${PDB}" =~ ^[A-Za-z0-9_]+$ ]] || { echo "bad PDB name" >&2; exit 2; }
+docker container inspect "${CONTAINER}" >/dev/null 2>&1 || {
+    echo "ERROR: container '${CONTAINER}' is not running; this script never starts containers." >&2
+    exit 1
+}
+
+rand() { LC_ALL=C tr -dc "$1" </dev/urandom | head -c "$2" || true; }
+SUFFIX="$(rand 'A-Z0-9' 6)"
+OWNER="DSE_IT_${SUFFIX}_MFG"
+READER="DSE_IT_${SUFFIX}_RD"
+READER_DBA="DSE_IT_${SUFFIX}_DBA"
+OWNER_PW="P$(rand 'A-Za-z0-9' 23)"
+READER_PW="P$(rand 'A-Za-z0-9' 23)"
+READER_DBA_PW="P$(rand 'A-Za-z0-9' 23)"
+
+sysdba() {
+    docker exec -i "${CONTAINER}" sqlplus -s -L / as sysdba
+}
+
+cleanup() {
+    local rc=$?
+    if [[ "${DSE_IT_KEEP_USERS:-0}" == "1" ]]; then
+        echo "[oracle-users] keeping ${OWNER} ${READER} ${READER_DBA}" >&2
+        return "${rc}"
+    fi
+    echo "[oracle-users] dropping ${OWNER} ${READER} ${READER_DBA}" >&2
+    sysdba >/dev/null <<SQL || echo "[oracle-users] WARNING: drop failed; drop ${OWNER} ${READER} ${READER_DBA} manually" >&2
+WHENEVER SQLERROR CONTINUE
+ALTER SESSION SET CONTAINER = ${PDB};
+BEGIN
+  FOR s IN (SELECT sid, serial# AS ser FROM v\$session
+            WHERE username IN ('${OWNER}', '${READER}', '${READER_DBA}')) LOOP
+    EXECUTE IMMEDIATE 'ALTER SYSTEM KILL SESSION ''' || s.sid || ',' || s.ser || ''' IMMEDIATE';
+  END LOOP;
+END;
+/
+DROP USER ${READER} CASCADE;
+DROP USER ${READER_DBA} CASCADE;
+DROP USER ${OWNER} CASCADE;
+EXIT
+SQL
+    return "${rc}"
+}
+trap cleanup EXIT
+
+echo "[oracle-users] creating ${OWNER} ${READER} ${READER_DBA} in ${CONTAINER}/${PDB}" >&2
+{
+    echo "WHENEVER SQLERROR EXIT SQL.SQLCODE"
+    echo "ALTER SESSION SET CONTAINER = ${PDB};"
+    # Replace the positional DEFINEs with literal values; keep the rest of the script.
+    sed -e "s/^DEFINE p_owner *= '&1'/DEFINE p_owner = '${OWNER}'/" \
+        -e "s/^DEFINE p_owner_pw *= '&2'/DEFINE p_owner_pw = '${OWNER_PW}'/" \
+        -e "s/^DEFINE p_reader *= '&3'/DEFINE p_reader = '${READER}'/" \
+        -e "s/^DEFINE p_reader_pw *= '&4'/DEFINE p_reader_pw = '${READER_PW}'/" \
+        -e "s/^DEFINE p_reader_dba *= '&5'/DEFINE p_reader_dba = '${READER_DBA}'/" \
+        -e "s/^DEFINE p_reader_dba_pw *= '&6'/DEFINE p_reader_dba_pw = '${READER_DBA_PW}'/" \
+        "${SCHEMA_SQL}"
+    echo "EXIT"
+} | sysdba >/dev/null
+
+export DSE_ORACLE_DSN="${HOST}:1521/${PDB}"
+export DSE_ORACLE_USER="${READER}" DSE_ORACLE_PASSWORD="${READER_PW}"
+export DSE_ORACLE_DBA_USER="${READER_DBA}" DSE_ORACLE_DBA_PASSWORD="${READER_DBA_PW}"
+export DSE_ORACLE_OWNER="${OWNER}" DSE_ORACLE_OWNER_PASSWORD="${OWNER_PW}"
+
+"$@"

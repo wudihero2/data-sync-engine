@@ -2,6 +2,8 @@
 //! and change-probe queries (unit-testable without an Oracle instance).
 
 use crate::config::{quote_ident, validate_ident};
+use crate::schema::{CdcColumnNames, ReadColumn};
+use crate::types::OracleColumnType;
 use chrono::NaiveDateTime;
 use dse_core::cdc_holes::QueryPlan;
 use dse_core::{Error, Result, SplitPayload};
@@ -72,17 +74,46 @@ pub fn format_column_list(columns: &[String]) -> Result<String> {
     Ok(quoted.join(", "))
 }
 
+/// One SELECT item for a column.
+///
+/// `TIMESTAMP WITH [LOCAL] TIME ZONE` values are converted to UTC on the server
+/// (`SYS_EXTRACT_UTC`) and arrive as plain UTC `TIMESTAMP`s:
+/// - ODPI-C returns LTZ as a session wall clock with a zero offset, which is
+///   wrong by the session offset and ambiguous in a DST overlap;
+/// - region-named TSTZ values (`America/Los_Angeles`) fail with ORA-01805 when
+///   the Instant Client and database time zone files differ.
+pub fn select_item(col: &ReadColumn) -> Result<String> {
+    let q = quote_ident(&col.name)?;
+    Ok(match col.oracle_type {
+        OracleColumnType::TimestampTz { .. } => format!("SYS_EXTRACT_UTC({q}) AS {q}"),
+        OracleColumnType::TimestampLtz { scale } => format!(
+            "SYS_EXTRACT_UTC(CAST({q} AS TIMESTAMP({}) WITH TIME ZONE)) AS {q}",
+            scale.min(9)
+        ),
+        _ => q,
+    })
+}
+
+/// Comma-separated SELECT list for a read plan.
+pub fn format_select_list(columns: &[ReadColumn]) -> Result<String> {
+    if columns.is_empty() {
+        return Err(Error::InvalidInput("column list must not be empty".into()));
+    }
+    let items: Vec<String> = columns.iter().map(select_item).collect::<Result<_>>()?;
+    Ok(items.join(", "))
+}
+
 /// Build a snapshot query for a `SplitPayload::RowId`, `Index`, or `Null`.
 ///
 /// Half-open bounds (`>= lower AND < upper`), omitting unbounded ends (`None`).
 pub fn build_snapshot_query(
     owner: &str,
     table: &str,
-    columns: &[String],
+    columns: &[ReadColumn],
     partition: Option<&str>,
     payload: &SplitPayload,
 ) -> Result<(String, Vec<BindValue>)> {
-    let select_cols = format_column_list(columns)?;
+    let select_cols = format_select_list(columns)?;
     let from_ref = format_table_ref(owner, table, partition)?;
     let mut binds = Vec::new();
     let mut preds = Vec::new();
@@ -135,14 +166,25 @@ pub fn build_snapshot_query(
     Ok((sql, binds))
 }
 
-/// Build `SELECT ... FROM owner.cdc_table WHERE SERIAL_ID > :1 ORDER BY SERIAL_ID FETCH FIRST :2 ROWS ONLY`.
-pub fn build_cdc_tail_query(owner: &str, cdc_table: &str, columns: &[String]) -> Result<String> {
-    let select_cols = format_column_list(columns)?;
+/// Quoted `(serial, op)` Oracle CDC column names.
+fn cdc_idents(cdc: &CdcColumnNames) -> Result<(String, String)> {
+    Ok((quote_ident(&cdc.serial_id)?, quote_ident(&cdc.op_type)?))
+}
+
+/// Build `SELECT ... FROM owner.cdc_table WHERE SERIAL_ID > :1 ORDER BY SERIAL_ID, OP_TYPE FETCH FIRST :2 ROWS ONLY`.
+pub fn build_cdc_tail_query(
+    owner: &str,
+    cdc_table: &str,
+    columns: &[ReadColumn],
+    cdc: &CdcColumnNames,
+) -> Result<String> {
+    let select_cols = format_select_list(columns)?;
     let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let (serial, op) = cdc_idents(cdc)?;
     Ok(format!(
         "SELECT {select_cols} FROM {from_ref} \
-         WHERE \"SERIAL_ID\" > :1 \
-         ORDER BY \"SERIAL_ID\", \"OP_TYPE\" \
+         WHERE {serial} > :1 \
+         ORDER BY {serial}, {op} \
          FETCH FIRST :2 ROWS ONLY"
     ))
 }
@@ -151,21 +193,23 @@ pub fn build_cdc_tail_query(owner: &str, cdc_table: &str, columns: &[String]) ->
 pub fn build_cdc_serial_range_query(
     owner: &str,
     cdc_table: &str,
-    columns: &[String],
+    columns: &[ReadColumn],
+    cdc: &CdcColumnNames,
     lower: Option<u64>,
     upper: Option<u64>,
 ) -> Result<(String, Vec<BindValue>)> {
-    let select_cols = format_column_list(columns)?;
+    let select_cols = format_select_list(columns)?;
     let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let (serial, op) = cdc_idents(cdc)?;
     let mut binds = Vec::new();
     let mut preds = Vec::new();
     if let Some(lo) = lower {
         binds.push(BindValue::Uint(lo));
-        preds.push(format!("\"SERIAL_ID\" >= :{}", binds.len()));
+        preds.push(format!("{serial} >= :{}", binds.len()));
     }
     if let Some(hi) = upper {
         binds.push(BindValue::Uint(hi));
-        preds.push(format!("\"SERIAL_ID\" < :{}", binds.len()));
+        preds.push(format!("{serial} < :{}", binds.len()));
     }
     let where_clause = if preds.is_empty() {
         String::new()
@@ -173,9 +217,7 @@ pub fn build_cdc_serial_range_query(
         format!(" WHERE {}", preds.join(" AND "))
     };
     Ok((
-        format!(
-            "SELECT {select_cols} FROM {from_ref}{where_clause} ORDER BY \"SERIAL_ID\", \"OP_TYPE\""
-        ),
+        format!("SELECT {select_cols} FROM {from_ref}{where_clause} ORDER BY {serial}, {op}"),
         binds,
     ))
 }
@@ -185,14 +227,16 @@ pub fn build_cdc_serial_range_query(
 pub fn build_cdc_exact_serial_query(
     owner: &str,
     cdc_table: &str,
-    columns: &[String],
+    columns: &[ReadColumn],
+    cdc: &CdcColumnNames,
 ) -> Result<String> {
-    let select_cols = format_column_list(columns)?;
+    let select_cols = format_select_list(columns)?;
     let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let (serial, op) = cdc_idents(cdc)?;
     Ok(format!(
         "SELECT {select_cols} FROM {from_ref} \
-         WHERE \"SERIAL_ID\" = :1 \
-         ORDER BY \"SERIAL_ID\", \"OP_TYPE\""
+         WHERE {serial} = :1 \
+         ORDER BY {serial}, {op}"
     ))
 }
 
@@ -202,11 +246,13 @@ pub fn build_cdc_exact_serial_query(
 pub fn build_cdc_holes_queries(
     owner: &str,
     cdc_table: &str,
-    columns: &[String],
+    columns: &[ReadColumn],
+    cdc: &CdcColumnNames,
     plan: &QueryPlan,
 ) -> Result<Vec<(String, Vec<u64>)>> {
-    let select_cols = format_column_list(columns)?;
+    let select_cols = format_select_list(columns)?;
     let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let (serial, op) = cdc_idents(cdc)?;
     let mut out = Vec::new();
 
     match plan {
@@ -219,8 +265,8 @@ pub fn build_cdc_holes_queries(
                     (1..=chunk.len()).map(|i| format!(":{i}")).collect();
                 let sql = format!(
                     "SELECT {select_cols} FROM {from_ref} \
-                     WHERE \"SERIAL_ID\" IN ({}) \
-                     ORDER BY \"SERIAL_ID\", \"OP_TYPE\"",
+                     WHERE {serial} IN ({}) \
+                     ORDER BY {serial}, {op}",
                     placeholders.join(", ")
                 );
                 out.push((sql, chunk.to_vec()));
@@ -237,12 +283,12 @@ pub fn build_cdc_holes_queries(
                 let p_lo = binds.len();
                 binds.push(hi);
                 let p_hi = binds.len();
-                preds.push(format!("(\"SERIAL_ID\" BETWEEN :{p_lo} AND :{p_hi})"));
+                preds.push(format!("({serial} BETWEEN :{p_lo} AND :{p_hi})"));
             }
             let sql = format!(
                 "SELECT {select_cols} FROM {from_ref} \
                  WHERE {} \
-                 ORDER BY \"SERIAL_ID\", \"OP_TYPE\"",
+                 ORDER BY {serial}, {op}",
                 preds.join(" OR ")
             );
             out.push((sql, binds));
@@ -256,10 +302,10 @@ pub fn build_cdc_holes_queries(
 pub fn build_incremental_query(
     owner: &str,
     table: &str,
-    columns: &[String],
+    columns: &[ReadColumn],
     watermark_col: &str,
 ) -> Result<String> {
-    let select_cols = format_column_list(columns)?;
+    let select_cols = format_select_list(columns)?;
     let from_ref = format_table_ref(owner, table, None)?;
     let wm = quote_ident(watermark_col)?;
     Ok(format!(
@@ -332,6 +378,39 @@ pub fn build_index_ffs_ntile_sql(
     ))
 }
 
+/// `SELECT MIN(serial), MAX(serial)` for the serial-id binary search (index-only).
+pub fn build_serial_minmax_query(
+    owner: &str,
+    cdc_table: &str,
+    cdc: &CdcColumnNames,
+) -> Result<String> {
+    let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let serial = quote_ident(&cdc.serial_id)?;
+    Ok(format!(
+        "SELECT MIN({serial}), MAX({serial}) FROM {from_ref}"
+    ))
+}
+
+/// First `(serial, created_at)` with `serial >= :1` (one index range probe).
+pub fn build_serial_probe_query(
+    owner: &str,
+    cdc_table: &str,
+    cdc: &CdcColumnNames,
+    created_at_type: &OracleColumnType,
+) -> Result<String> {
+    let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let serial = quote_ident(&cdc.serial_id)?;
+    let created = select_item(&ReadColumn {
+        name: cdc.created_at.clone(),
+        oracle_type: created_at_type.clone(),
+        arrow_type: arrow::datatypes::DataType::Null,
+    })?;
+    Ok(format!(
+        "SELECT {serial}, {created} FROM {from_ref} \
+         WHERE {serial} >= :1 ORDER BY {serial} FETCH FIRST 1 ROWS ONLY"
+    ))
+}
+
 /// Target CDC table descriptor for change-probe queries (design 2.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangeProbeTarget {
@@ -339,6 +418,23 @@ pub struct ChangeProbeTarget {
     pub tag: String,
     pub owner: String,
     pub cdc_table: String,
+    /// Oracle serial column of the CDC table (default `SERIAL_ID`).
+    pub serial_column: String,
+}
+
+impl ChangeProbeTarget {
+    pub fn new(
+        tag: impl Into<String>,
+        owner: impl Into<String>,
+        cdc_table: impl Into<String>,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            owner: owner.into(),
+            cdc_table: cdc_table.into(),
+            serial_column: CdcColumnNames::default().serial_id,
+        }
+    }
 }
 
 /// Build grouped `UNION ALL` change-probe queries (`SELECT '<tag>', MAX(SERIAL_ID) FROM ...`).
@@ -362,8 +458,9 @@ pub fn build_change_probe_queries(
                 )));
             }
             let table_ref = format_table_ref(&t.owner, &t.cdc_table, None)?;
+            let serial = quote_ident(&t.serial_column)?;
             branches.push(format!(
-                "SELECT '{}' AS tbl_tag, MAX(\"SERIAL_ID\") AS max_serial FROM {table_ref}",
+                "SELECT '{}' AS tbl_tag, MAX({serial}) AS max_serial FROM {table_ref}",
                 t.tag
             ));
         }
@@ -375,11 +472,47 @@ pub fn build_change_probe_queries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::datatypes::DataType;
     use serde_json::json;
+
+    fn rc(names: &[&str]) -> Vec<ReadColumn> {
+        names
+            .iter()
+            .map(|n| ReadColumn {
+                name: (*n).into(),
+                oracle_type: OracleColumnType::Varchar2 { byte_len: 10 },
+                arrow_type: DataType::Utf8,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn zoned_timestamps_are_extracted_as_utc_on_the_server() {
+        let mut cols = rc(&["ID"]);
+        cols.push(ReadColumn {
+            name: "seen_at".into(),
+            oracle_type: OracleColumnType::TimestampLtz { scale: 3 },
+            arrow_type: DataType::Timestamp(
+                arrow::datatypes::TimeUnit::Microsecond,
+                Some("UTC".into()),
+            ),
+        });
+        assert_eq!(
+            format_select_list(&cols).unwrap(),
+            "\"ID\", SYS_EXTRACT_UTC(CAST(\"SEEN_AT\" AS TIMESTAMP(3) WITH TIME ZONE)) AS \"SEEN_AT\""
+        );
+        cols[1].oracle_type = OracleColumnType::TimestampTz { scale: 6 };
+        assert_eq!(
+            select_item(&cols[1]).unwrap(),
+            "SYS_EXTRACT_UTC(\"SEEN_AT\") AS \"SEEN_AT\""
+        );
+        assert!(format_select_list(&[]).is_err());
+        assert!(format_select_list(&rc(&["X\" FROM DUAL --"])).is_err());
+    }
 
     #[test]
     fn snapshot_queries_handle_open_ended_and_null_splits() {
-        let cols = vec!["LOT_ID".into(), "SEQ_NO".into()];
+        let cols = rc(&["LOT_ID", "SEQ_NO"]);
 
         let (sql, binds) = build_snapshot_query(
             "mfg",
@@ -435,10 +568,12 @@ mod tests {
 
     #[test]
     fn cdc_holes_queries_chunk_large_in_lists_and_build_between() {
-        let cols = vec!["SERIAL_ID".into(), "OP_TYPE".into()];
+        let cols = rc(&["SERIAL_ID", "OP_TYPE"]);
         let big_ids: Vec<u64> = (1..=1005).collect();
+        let cdc = CdcColumnNames::default();
         let in_qs =
-            build_cdc_holes_queries("mfg", "lot_hist_cdc", &cols, &QueryPlan::In(big_ids)).unwrap();
+            build_cdc_holes_queries("mfg", "lot_hist_cdc", &cols, &cdc, &QueryPlan::In(big_ids))
+                .unwrap();
         assert_eq!(in_qs.len(), 2);
         assert_eq!(in_qs[0].1.len(), 1000);
         assert_eq!(in_qs[1].1.len(), 5);
@@ -448,6 +583,7 @@ mod tests {
             "mfg",
             "lot_hist_cdc",
             &cols,
+            &cdc,
             &QueryPlan::Between(vec![(10, 20), (50, 100)]),
         )
         .unwrap();
@@ -462,28 +598,160 @@ mod tests {
 
     #[test]
     fn change_probe_groups_union_all_queries() {
+        let mut t3 = ChangeProbeTarget::new("t3", "mfg", "prod_txn_cdc");
+        t3.serial_column = "chg_no".into();
         let targets = vec![
-            ChangeProbeTarget {
-                tag: "t1".into(),
-                owner: "mfg".into(),
-                cdc_table: "lot_hist_cdc".into(),
-            },
-            ChangeProbeTarget {
-                tag: "t2".into(),
-                owner: "mfg".into(),
-                cdc_table: "work_order_cdc".into(),
-            },
-            ChangeProbeTarget {
-                tag: "t3".into(),
-                owner: "mfg".into(),
-                cdc_table: "prod_txn_cdc".into(),
-            },
+            ChangeProbeTarget::new("t1", "mfg", "lot_hist_cdc"),
+            ChangeProbeTarget::new("t2", "mfg", "work_order_cdc"),
+            t3,
         ];
         let qs = build_change_probe_queries(&targets, 2).unwrap();
         assert_eq!(qs.len(), 2);
         assert!(qs[0].contains("UNION ALL"));
         assert!(!qs[1].contains("UNION ALL"));
-        assert!(qs[1].contains("\"MFG\".\"PROD_TXN_CDC\""));
+        assert_eq!(
+            qs[1],
+            "SELECT 't3' AS tbl_tag, MAX(\"CHG_NO\") AS max_serial FROM \"MFG\".\"PROD_TXN_CDC\""
+        );
+        let mut bad = ChangeProbeTarget::new("x'; DROP", "mfg", "t");
+        assert!(build_change_probe_queries(std::slice::from_ref(&bad), 1).is_err());
+        bad.tag = "ok".into();
+        bad.serial_column = "A\"B".into();
+        assert!(build_change_probe_queries(&[bad], 1).is_err());
+        assert!(build_change_probe_queries(&[], 0).is_err());
+    }
+
+    fn custom_cdc() -> CdcColumnNames {
+        CdcColumnNames {
+            serial_id: "chg_no".into(),
+            op_type: "chg_op".into(),
+            created_at: "chg_at".into(),
+        }
+    }
+
+    #[test]
+    fn cdc_queries_order_by_serial_then_op() {
+        let cols = rc(&["LOT_ID", "SERIAL_ID", "OP_TYPE"]);
+        let cdc = CdcColumnNames::default();
+        assert_eq!(
+            build_cdc_tail_query("mfg", "lot_hist_cdc", &cols, &cdc).unwrap(),
+            "SELECT \"LOT_ID\", \"SERIAL_ID\", \"OP_TYPE\" FROM \"MFG\".\"LOT_HIST_CDC\" \
+             WHERE \"SERIAL_ID\" > :1 ORDER BY \"SERIAL_ID\", \"OP_TYPE\" FETCH FIRST :2 ROWS ONLY"
+        );
+        assert_eq!(
+            build_cdc_exact_serial_query("mfg", "lot_hist_cdc", &cols, &cdc).unwrap(),
+            "SELECT \"LOT_ID\", \"SERIAL_ID\", \"OP_TYPE\" FROM \"MFG\".\"LOT_HIST_CDC\" \
+             WHERE \"SERIAL_ID\" = :1 ORDER BY \"SERIAL_ID\", \"OP_TYPE\""
+        );
+        let (sql, binds) =
+            build_cdc_serial_range_query("mfg", "c", &cols, &cdc, Some(10), Some(20)).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT \"LOT_ID\", \"SERIAL_ID\", \"OP_TYPE\" FROM \"MFG\".\"C\" \
+             WHERE \"SERIAL_ID\" >= :1 AND \"SERIAL_ID\" < :2 ORDER BY \"SERIAL_ID\", \"OP_TYPE\""
+        );
+        assert_eq!(binds, vec![BindValue::Uint(10), BindValue::Uint(20)]);
+        let (open, none) =
+            build_cdc_serial_range_query("mfg", "c", &cols, &cdc, None, None).unwrap();
+        assert!(!open.contains("WHERE"));
+        assert!(none.is_empty());
+        let (upper_only, b) =
+            build_cdc_serial_range_query("mfg", "c", &cols, &cdc, None, Some(5)).unwrap();
+        assert!(upper_only.contains("WHERE \"SERIAL_ID\" < :1 ORDER"));
+        assert_eq!(b, vec![BindValue::Uint(5)]);
+    }
+
+    #[test]
+    fn cdc_queries_use_configured_oracle_cdc_columns() {
+        let cols = rc(&["LOT_ID", "CHG_NO"]);
+        let cdc = custom_cdc();
+        let tail = build_cdc_tail_query("mfg", "lot_hist_cdc", &cols, &cdc).unwrap();
+        assert!(tail.contains("WHERE \"CHG_NO\" > :1 ORDER BY \"CHG_NO\", \"CHG_OP\""));
+        assert!(!tail.contains("SERIAL_ID"));
+        let holes =
+            build_cdc_holes_queries("mfg", "x", &cols, &cdc, &QueryPlan::In(vec![1, 2])).unwrap();
+        assert!(holes[0].0.contains("\"CHG_NO\" IN (:1, :2)"));
+        assert_eq!(
+            build_serial_minmax_query("mfg", "x", &cdc).unwrap(),
+            "SELECT MIN(\"CHG_NO\"), MAX(\"CHG_NO\") FROM \"MFG\".\"X\""
+        );
+        assert_eq!(
+            build_serial_probe_query("mfg", "x", &cdc, &OracleColumnType::Timestamp { scale: 6 })
+                .unwrap(),
+            "SELECT \"CHG_NO\", \"CHG_AT\" FROM \"MFG\".\"X\" \
+             WHERE \"CHG_NO\" >= :1 ORDER BY \"CHG_NO\" FETCH FIRST 1 ROWS ONLY"
+        );
+        let bad = CdcColumnNames {
+            serial_id: "x; drop".into(),
+            ..CdcColumnNames::default()
+        };
+        assert!(build_cdc_tail_query("mfg", "t", &cols, &bad).is_err());
+        assert!(
+            build_cdc_holes_queries("mfg", "t", &cols, &cdc, &QueryPlan::In(vec![]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn incremental_query_and_identifier_safety() {
+        let cols = rc(&["ID", "LAST_UPDATE_TIME"]);
+        assert_eq!(
+            build_incremental_query("mfg", "eqp_param", &cols, "last_update_time").unwrap(),
+            "SELECT \"ID\", \"LAST_UPDATE_TIME\" FROM \"MFG\".\"EQP_PARAM\" \
+             WHERE \"LAST_UPDATE_TIME\" > :1 AND \"LAST_UPDATE_TIME\" <= :2 \
+             ORDER BY \"LAST_UPDATE_TIME\""
+        );
+        assert!(build_incremental_query("mfg", "t", &cols, "a b").is_err());
+        assert!(build_incremental_query("mfg", "t", &[], "a").is_err());
+        assert!(
+            build_snapshot_query(
+                "mfg",
+                "t",
+                &cols,
+                None,
+                &SplitPayload::Serial {
+                    lower: None,
+                    upper: None
+                }
+            )
+            .is_err()
+        );
+        assert!(format_column_list(&["OK".into(), "BAD\"".into()]).is_err());
+        assert!(format_table_ref("mfg", "t", Some("p 1")).is_err());
+    }
+
+    #[test]
+    fn index_split_binds_dates_strings_and_numbers() {
+        let cols = rc(&["A"]);
+        let (sql, binds) = build_snapshot_query(
+            "mfg",
+            "t",
+            &cols,
+            None,
+            &SplitPayload::Index {
+                column: "UPDATED_AT".into(),
+                lower: Some(json!("2026-03-08T02:30:00")),
+                upper: Some(json!("LOT-9")),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT \"A\" FROM \"MFG\".\"T\" WHERE \"UPDATED_AT\" >= :1 AND \"UPDATED_AT\" < :2"
+        );
+        assert!(matches!(binds[0], BindValue::Timestamp(_)));
+        assert_eq!(binds[1], BindValue::String("LOT-9".into()));
+        assert_eq!(
+            BindValue::from_json(&json!(1.5)).unwrap(),
+            BindValue::Float(1.5)
+        );
+        assert_eq!(
+            BindValue::from_json(&json!(u64::MAX)).unwrap(),
+            BindValue::Uint(u64::MAX)
+        );
+        assert!(BindValue::from_json(&json!(null)).is_err());
+        assert!(BindValue::from_json(&json!([1])).is_err());
     }
 
     #[test]

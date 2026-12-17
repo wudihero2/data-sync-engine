@@ -14,15 +14,15 @@
 
 #![cfg(feature = "it")]
 
-use arrow::array::{Array, Decimal128Array, Int64Array, StringArray, TimestampMicrosecondArray};
+use arrow::array::{Array, Int64Array, StringArray, TimestampMicrosecondArray};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDate, Utc};
 use dse_core::cdc_holes::Tracker;
 use dse_core::traits::{SecretProvider, Source};
 use dse_core::{Error, Result};
 use dse_source_oracle::{
-    ChangeProbeTarget, ChunkMethod, DictLevel, DictView, OracleClient, OracleConfig,
-    OracleConnector, OracleSource, PlanRequest,
+    CdcColumnNames, ChangeProbeTarget, ChunkMethod, DictLevel, DictView, OracleClient,
+    OracleConfig, OracleConnector, OracleSource, PlanRequest, SourceSchema, SourceSchemaOptions,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -93,6 +93,18 @@ fn make_client(dsn: &str, user: &str, pass: &str, tz: &str, batch_size: usize) -
 fn owner_connect(env: &ItEnv) -> oracle::Connection {
     oracle::Connection::connect(&env.owner_user, &env.owner_pass, &env.dsn)
         .expect("connect as DSE_IT owner")
+}
+
+async fn lot_hist_cdc_schema(client: &OracleClient, env: &ItEnv) -> SourceSchema {
+    client
+        .source_schema(
+            &env.owner_user,
+            "LOT_HIST",
+            Some(("LOT_HIST_CDC", CdcColumnNames::default())),
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -219,7 +231,13 @@ async fn planner_coverage_sum_of_chunks_equals_count_star() {
         meta: &dse_source_oracle::TableMeta,
         splits: &[dse_core::Split],
     ) -> usize {
-        let mut src = OracleSource::new(client.clone(), meta.clone());
+        let schema = SourceSchema::from_table_meta(
+            meta,
+            client.connector().timezone(),
+            &SourceSchemaOptions::default(),
+        )
+        .unwrap();
+        let mut src = OracleSource::new(client.clone(), schema);
         let mut total = 0usize;
         for sp in splits {
             while let Some(batch) = src.read(sp).await.unwrap() {
@@ -307,10 +325,7 @@ async fn cdc_reader_sees_bu_pairs_same_serial_and_change_probe() {
         "Asia/Taipei",
         1,
     );
-    let cdc_meta = reader
-        .table_metadata(&env.owner_user, "LOT_HIST_CDC")
-        .await
-        .unwrap();
+    let cdc_meta = lot_hist_cdc_schema(&reader, &env).await;
 
     let hw_before: u64 = owner_connect(&env)
         .query_row_as::<Option<i64>>("SELECT MAX(SERIAL_ID) FROM LOT_HIST_CDC", &[])
@@ -366,7 +381,7 @@ async fn cdc_reader_sees_bu_pairs_same_serial_and_change_probe() {
             .column_by_name("SERIAL_ID")
             .unwrap()
             .as_any()
-            .downcast_ref::<Decimal128Array>()
+            .downcast_ref::<Int64Array>()
             .unwrap();
         let ops: Vec<&str> = (0..op_col.len()).map(|i| op_col.value(i)).collect();
         if ops.contains(&"B") || ops.contains(&"U") {
@@ -374,7 +389,7 @@ async fn cdc_reader_sees_bu_pairs_same_serial_and_change_probe() {
             assert_eq!(cb.batch.num_rows(), 2);
             assert_eq!(ser_col.value(0), ser_col.value(1));
             assert_eq!(cb.serial_ids[0], cb.serial_ids[1]);
-            assert_eq!(ser_col.value(0), i128::from(cb.serial_ids[0]));
+            assert_eq!(ser_col.value(0), cb.serial_ids[0] as i64);
             assert!(ops.contains(&"B") && ops.contains(&"U"));
             let seqs: Vec<i64> = (0..seq_col.len()).map(|i| seq_col.value(i)).collect();
             assert!(seqs.contains(&1) && seqs.contains(&2));
@@ -390,21 +405,9 @@ async fn cdc_reader_sees_bu_pairs_same_serial_and_change_probe() {
     let probe = reader
         .change_probe(
             &[
-                ChangeProbeTarget {
-                    tag: "lot".into(),
-                    owner: env.owner_user.clone(),
-                    cdc_table: "LOT_HIST_CDC".into(),
-                },
-                ChangeProbeTarget {
-                    tag: "wo".into(),
-                    owner: env.owner_user.clone(),
-                    cdc_table: "WORK_ORDER_CDC".into(),
-                },
-                ChangeProbeTarget {
-                    tag: "txn".into(),
-                    owner: env.owner_user.clone(),
-                    cdc_table: "PROD_TXN_CDC".into(),
-                },
+                ChangeProbeTarget::new("lot", &env.owner_user, "LOT_HIST_CDC"),
+                ChangeProbeTarget::new("wo", &env.owner_user, "WORK_ORDER_CDC"),
+                ChangeProbeTarget::new("txn", &env.owner_user, "PROD_TXN_CDC"),
             ],
             2,
         )
@@ -424,10 +427,7 @@ async fn cdc_long_tx_creates_hole_that_later_fills() {
         "Asia/Taipei",
         100,
     );
-    let cdc_meta = reader
-        .table_metadata(&env.owner_user, "LOT_HIST_CDC")
-        .await
-        .unwrap();
+    let cdc_meta = lot_hist_cdc_schema(&reader, &env).await;
 
     let hw_start: u64 = owner_connect(&env)
         .query_row_as::<Option<i64>>("SELECT MAX(SERIAL_ID) FROM LOT_HIST_CDC", &[])
@@ -515,10 +515,7 @@ async fn cdc_rollback_hole_stays_unfilled() {
         "Asia/Taipei",
         100,
     );
-    let cdc_meta = reader
-        .table_metadata(&env.owner_user, "LOT_HIST_CDC")
-        .await
-        .unwrap();
+    let cdc_meta = lot_hist_cdc_schema(&reader, &env).await;
 
     let hw_start: u64 = owner_connect(&env)
         .query_row_as::<Option<i64>>("SELECT MAX(SERIAL_ID) FROM LOT_HIST_CDC", &[])
@@ -620,7 +617,12 @@ async fn dst_conversion_and_incremental_window() {
         100,
     );
     let eqp_meta = la_client
-        .table_metadata(&env.owner_user, "EQP_PARAM")
+        .source_schema(
+            &env.owner_user,
+            "EQP_PARAM",
+            None,
+            &SourceSchemaOptions::default(),
+        )
         .await
         .unwrap();
 
@@ -739,17 +741,20 @@ async fn binary_search_serial_at_timestamp() {
         )
         .unwrap() as u64;
 
-    let found = reader
-        .binary_search_serial_at(&env.owner_user, "WORK_ORDER_CDC", mid_utc)
+    let wo = reader
+        .source_schema(
+            &env.owner_user,
+            "WORK_ORDER",
+            Some(("WORK_ORDER_CDC", CdcColumnNames::default())),
+            &SourceSchemaOptions::default(),
+        )
         .await
         .unwrap();
+    let found = reader.binary_search_serial_at(&wo, mid_utc).await.unwrap();
     assert_eq!(found, Some(expected_first_group2));
 
     // Far future timestamp -> None
     let future = Utc::now() + chrono::Duration::hours(24);
-    let none_found = reader
-        .binary_search_serial_at(&env.owner_user, "WORK_ORDER_CDC", future)
-        .await
-        .unwrap();
+    let none_found = reader.binary_search_serial_at(&wo, future).await.unwrap();
     assert_eq!(none_found, None);
 }

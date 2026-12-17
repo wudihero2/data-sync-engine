@@ -1,6 +1,6 @@
 //! Convert fetched Oracle rows into Arrow `RecordBatch`es with UTC timezone conversion.
 
-use crate::metadata::ColumnMeta;
+use crate::schema::ReadColumn;
 use crate::types::{OracleColumnType, parse_decimal128};
 use crate::tz::{DstAmbiguityWarning, oracle_timestamp_to_utc};
 use arrow::array::{
@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// Columnar builder accumulating Oracle rows into one Arrow `RecordBatch`.
 pub struct RecordBatchBuilder {
     schema: SchemaRef,
-    columns: Vec<ColumnMeta>,
+    columns: Vec<ReadColumn>,
     builders: Vec<ColBuilder>,
     source_tz: Tz,
     row_count: usize,
@@ -38,16 +38,32 @@ enum ColBuilder {
 }
 
 impl RecordBatchBuilder {
+    /// `columns` must line up with the SELECT list and with `schema`'s fields.
     pub fn new(
-        columns: Vec<ColumnMeta>,
+        columns: Vec<ReadColumn>,
         schema: SchemaRef,
         source_tz: Tz,
         capacity: usize,
     ) -> Result<Self> {
+        if columns.len() != schema.fields().len() {
+            return Err(Error::InvalidInput(format!(
+                "read plan has {} columns but schema has {} fields",
+                columns.len(),
+                schema.fields().len()
+            )));
+        }
         let mut builders = Vec::with_capacity(columns.len());
-        for col in &columns {
-            let dt = col.oracle_type.to_arrow_type()?;
-            let b = match dt {
+        for (col, field) in columns.iter().zip(schema.fields()) {
+            if field.data_type() != &col.arrow_type {
+                return Err(Error::InvalidInput(format!(
+                    "column {} reads as {:?} but schema field {} is {:?}",
+                    col.name,
+                    col.arrow_type,
+                    field.name(),
+                    field.data_type()
+                )));
+            }
+            let b = match col.arrow_type.clone() {
                 DataType::Int64 => ColBuilder::Int64(Int64Builder::with_capacity(capacity)),
                 DataType::Decimal128(p, s) => ColBuilder::Decimal128 {
                     builder: Decimal128Builder::with_capacity(capacity)
@@ -120,7 +136,14 @@ impl RecordBatchBuilder {
                         .map_err(|e| Error::Backend(format!("read {} (decimal): {e}", col.name)))?;
                     match s {
                         Some(text) => {
-                            let parsed = parse_decimal128(&text, *precision, *scale)?;
+                            let parsed =
+                                parse_decimal128(&text, *precision, *scale).map_err(|e| {
+                                    Error::InvalidInput(format!(
+                                        "column {} value {text} does not fit DECIMAL({precision},{scale}): {e}; \
+                                         set a NUMBER override for this column",
+                                        col.name
+                                    ))
+                                })?;
                             builder.append_value(parsed);
                         }
                         None => builder.append_null(),

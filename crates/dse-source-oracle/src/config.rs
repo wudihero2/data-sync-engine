@@ -169,15 +169,47 @@ impl OracleConnector {
         let dsn = self.config.dsn.clone();
         let tz = self.tz;
 
-        tokio::task::spawn_blocking(move || {
-            let conn = oracle::Connection::connect(&user, &password, &dsn)
-                .map_err(|e| Error::Backend(format!("Oracle connect to '{dsn}' failed: {e}")))?;
-            init_session(&conn, tz)?;
-            Ok(conn)
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("Oracle connect task join error: {e}")))?
+        let mut attempt = 0u32;
+        loop {
+            let (u, p, d) = (user.clone(), password.clone(), dsn.clone());
+            let res = tokio::task::spawn_blocking(move || oracle::Connection::connect(&u, &p, &d))
+                .await
+                .map_err(|e| Error::Backend(format!("Oracle connect task join error: {e}")))?;
+            match res {
+                Ok(conn) => {
+                    return tokio::task::spawn_blocking(move || {
+                        init_session(&conn, tz)?;
+                        Ok(conn)
+                    })
+                    .await
+                    .map_err(|e| Error::Backend(format!("Oracle session init join error: {e}")))?;
+                }
+                Err(e) if attempt < CONNECT_RETRIES && is_transient_listener_error(&e) => {
+                    attempt += 1;
+                    tracing::warn!(dsn = %dsn, attempt, error = %e, "Oracle listener busy; retrying connect");
+                    tokio::time::sleep(std::time::Duration::from_millis(200 << attempt)).await;
+                }
+                Err(e) => {
+                    return Err(Error::Backend(format!(
+                        "Oracle connect to '{dsn}' failed: {e}"
+                    )));
+                }
+            }
+        }
     }
+}
+
+/// Connect retries for transient listener refusals (about 12 s in total).
+const CONNECT_RETRIES: u32 = 5;
+
+/// ORA-12516 / ORA-12519 / ORA-12520: the listener has no handler ready right
+/// now (connection bursts, dedicated server spawn rate). Safe to retry.
+fn is_transient_listener_error(e: &oracle::Error) -> bool {
+    e.db_error()
+        .is_some_and(|d| matches!(d.code(), 12516 | 12519 | 12520))
+        || ["ORA-12516", "ORA-12519", "ORA-12520"]
+            .iter()
+            .any(|c| e.to_string().contains(c))
 }
 
 #[cfg(test)]

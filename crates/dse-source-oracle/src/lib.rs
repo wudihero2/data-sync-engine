@@ -1,4 +1,6 @@
-//! Oracle source implementation (Part 1):
+//! Oracle source implementation:
+//! - [`SourceSchema`]: ordered columns with Oracle / Arrow / Doris types, unique key,
+//!   source timezone and CDC table columns (no engine metadata names; see `schema`)
 //! - Connection configuration, `SecretProvider` integration, and session NLS/timezone init
 //! - Dictionary view resolver (`DBA_` -> `ALL_` -> `USER_`) cached per source
 //! - Table, column (Arrow + Doris DDL), index, partition, statistics, and IOT introspection
@@ -11,6 +13,7 @@ pub mod dict;
 pub mod metadata;
 pub mod planner;
 pub mod reader;
+pub mod schema;
 pub mod sql;
 pub mod types;
 pub mod tz;
@@ -19,7 +22,11 @@ pub use config::{OracleConfig, OracleConnector};
 pub use dict::{DictLevel, DictResolver, DictView};
 pub use metadata::{ColumnMeta, IndexMeta, PartitionMeta, TableMeta, TableStats};
 pub use planner::{ChunkAxis, ChunkMethod, PlanRequest};
-pub use reader::{CdcBatch, OracleClient, OracleSource};
+pub use reader::{CdcBatch, OracleClient, OracleSource, read_cdc_serial_range};
+pub use schema::{
+    CdcColumnNames, CdcTable, FIELD_META_CDC_ROLE, NumberMapping, SourceColumn, SourceSchema,
+    SourceSchemaOptions, UniqueKeyOrigin, rename_cdc_fields,
+};
 pub use sql::ChangeProbeTarget;
 pub use types::{OracleColumnType, OracleRowId};
 pub use tz::DstAmbiguityWarning;
