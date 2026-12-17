@@ -57,6 +57,45 @@ Oracle source: metadata, chunk planning and readers that return Arrow `RecordBat
   `MetaColumnNames` (`rename_cdc_fields` does that and checks collisions with source columns);
   `tests/no_meta_names.rs` fails if a default physical metadata name appears in this crate.
 
+## Purge (source side)
+
+`purge` removes applied rows from a CDC table. Two methods:
+
+- **Batched DELETE** below the safe bound and older than the retention window:
+  `DELETE ... WHERE SERIAL_ID < :bound AND CDC_CREATED_AT < :cutoff AND ROWNUM <= :batch`,
+  one commit per batch (`delete_batch_rows`, default 10,000; `max_delete_batches` caps a run).
+- **TRUNCATE / DROP PARTITION** when the CDC table is partitioned (read from
+  `ALL_TAB_PARTITIONS`). A partition is purged only if it is non-empty, its
+  `MAX(SERIAL_ID)` is below the bound and its newest row is older than the cutoff. DROP is used
+  only for interval partitions and only when asked (`PurgeMethod::DropPartition`); the range
+  partition the interval starts from is truncated instead. DDL uses
+  `UPDATE GLOBAL INDEXES`. `PurgeMethod::Auto` picks partitions when the table has them.
+
+Safety. The caller passes `PurgeGuards`: the applied high watermark, the open hole starts and
+the low watermarks of active DataInit / Replay jobs (`PurgeGuards::from_tracker` fills the first
+two from `cdc_holes::Tracker`). Nothing at or above the minimum of these is purged. If any of
+the three is missing (`None`; an empty list means "none open") the purge is refused with an
+error naming the missing guard.
+
+Flow:
+
+1. `OracleClient::purge_preview(&schema, &PurgeRequest)` is read-only and returns a
+   `PurgePlan` (serde) for the approval step: method, safe bound and which guard limits it,
+   Oracle time and retention cutoff, estimated rows and DELETE batches, and per partition the
+   row count, max serial, newest row and action (`truncate`, `drop`, or `skip` with a reason).
+   `PurgePlan::summary()` is a one-line text form.
+2. `OracleClient::purge_execute(&schema, &plan, &fresh_guards)` uses the lower of the plan's
+   bound and the bound from guards taken at execution time. For partitions it takes
+   `LOCK TABLE ... PARTITION ... IN EXCLUSIVE MODE NOWAIT`, re-reads the partition stats and
+   skips (with a reason in `PurgeReport::skipped`) any partition that is locked, changed or no
+   longer below the bound and cutoff. It never upgrades an approved TRUNCATE to DROP.
+
+The purge user needs DELETE on the CDC table for the DELETE method; partition DDL on another
+schema's table needs DROP ANY TABLE, so in practice run partition purges as the CDC table owner. `tests/oracle_purge_it.rs` covers a hole from an uncommitted transaction that
+blocks the partition holding it, an active job low watermark that blocks everything, a fresh
+hole appearing between preview and execution, batch limits, retention, and a reader without
+privileges.
+
 ## Tests
 
 - Unit and property tests: `cargo test -p dse-source-oracle` (type mapping, decimal parsing,

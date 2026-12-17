@@ -9,6 +9,10 @@
 //! The bench creates its own throwaway objects (an Oracle table in the given
 //! owner schema and a random `dse_it_bench_*` Doris database) and drops them
 //! afterwards. Defaults stay far below 1 GB of data.
+//!
+//! [`cdc`] adds the many-tables CDC lag mode and the change-probe cost mode.
+
+pub mod cdc;
 
 use arrow::array::{Array, ArrayRef};
 use arrow::compute::{cast, concat_batches};
@@ -130,7 +134,7 @@ pub fn markdown_table(rows: &[Measurement]) -> String {
     out
 }
 
-struct StaticSecret(String);
+pub(crate) struct StaticSecret(pub(crate) String);
 
 #[async_trait]
 impl SecretProvider for StaticSecret {
@@ -139,11 +143,11 @@ impl SecretProvider for StaticSecret {
     }
 }
 
-fn backend(e: impl std::fmt::Display) -> Error {
+pub(crate) fn backend(e: impl std::fmt::Display) -> Error {
     Error::Backend(e.to_string())
 }
 
-fn random_suffix() -> String {
+pub(crate) fn random_suffix() -> String {
     // Nanosecond clock + pid is unique enough for throwaway object names.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -388,7 +392,7 @@ pub async fn bench_source(
 
 /// Timestamps become `YYYY-MM-DDTHH:MM:SS.ffffff` UTC wall-clock text so
 /// Doris `DATETIME(6)` parses them regardless of session time zone.
-fn doris_ready(batch: &RecordBatch) -> Result<RecordBatch> {
+pub(crate) fn doris_ready(batch: &RecordBatch) -> Result<RecordBatch> {
     let schema = batch.schema();
     let mut fields = Vec::with_capacity(schema.fields().len());
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());

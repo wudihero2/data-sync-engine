@@ -12,6 +12,7 @@ pub mod config;
 pub mod dict;
 pub mod metadata;
 pub mod planner;
+pub mod purge;
 pub mod reader;
 pub mod schema;
 pub mod sql;
@@ -22,6 +23,10 @@ pub use config::{OracleConfig, OracleConnector};
 pub use dict::{DictLevel, DictResolver, DictView};
 pub use metadata::{ColumnMeta, IndexMeta, PartitionMeta, TableMeta, TableStats};
 pub use planner::{ChunkAxis, ChunkMethod, PlanRequest};
+pub use purge::{
+    BoundLimit, PartitionAction, PurgeGuards, PurgeMethod, PurgePlan, PurgeReport, PurgeRequest,
+    SafeBound,
+};
 pub use reader::{CdcBatch, OracleClient, OracleSource, read_cdc_serial_range};
 pub use schema::{
     CdcColumnNames, CdcTable, FIELD_META_CDC_ROLE, NumberMapping, SourceColumn, SourceSchema,
