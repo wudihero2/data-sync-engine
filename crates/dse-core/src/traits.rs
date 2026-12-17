@@ -113,13 +113,50 @@ pub struct Checkpoint {
     pub token: FencingToken,
     pub state: Value,
 }
+#[derive(Debug, Clone, Copy)]
+pub struct StateStoreGuarantees {
+    pub reject_stale_writes: bool,
+    pub atomic_batch: bool,
+}
+#[derive(Debug)]
+pub struct TableSaveResult {
+    pub table: String,
+    pub result: Result<()>,
+}
 #[async_trait]
 pub trait StateStore: Send + Sync {
+    /// Legacy implementations provide strict transactional semantics by default.
+    fn guarantees(&self) -> StateStoreGuarantees {
+        StateStoreGuarantees {
+            reject_stale_writes: true,
+            atomic_batch: true,
+        }
+    }
+    /// Never expose a token lower than the highest successfully stored token for
+    /// this table. Stale writes may be rejected or stored but remain invisible.
     async fn load(&self, table: &str) -> Result<Option<Checkpoint>>;
-    /// Incremental updates only: tables absent from this batch remain intact.
-    /// Reject a token below the stored token. Validate the entire batch before
-    /// mutation; any stale entry rejects the batch without partial writes.
+    /// Incremental writes: omitted tables remain intact. Atomic per table only
+    /// unless guarantees().atomic_batch is true. On an error callers may retry
+    /// all entries; use save_batch_report for individual retry decisions.
     async fn save_batch(&self, updates: &[Checkpoint]) -> Result<()>;
+    /// One result per input entry, in input order. An error may mean an uncertain
+    /// outcome (for example a network timeout after upload); retries are safe.
+    /// Nontransactional implementations MUST override this method to report
+    /// individual outcomes instead of hiding partial success.
+    async fn save_batch_report(&self, updates: &[Checkpoint]) -> Vec<TableSaveResult> {
+        let outcome = self.save_batch(updates).await;
+        updates
+            .iter()
+            .map(|c| TableSaveResult {
+                table: c.table.clone(),
+                result: match &outcome {
+                    Ok(()) => Ok(()),
+                    Err(crate::Error::StaleToken) => Err(crate::Error::StaleToken),
+                    Err(e) => Err(crate::Error::Backend(e.to_string())),
+                },
+            })
+            .collect()
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigEntry {

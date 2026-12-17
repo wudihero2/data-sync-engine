@@ -957,3 +957,18 @@ WHERE i.table_owner = :owner AND i.table_name = :tab;
   - RisingWave 也是串流系統，而且也用它存狀態。
 - 測試用 OpenDAL 的 `memory` 或 `fs` 後端，不用起 MinIO。
 - `dse-state-s3` 包在 `StateStore` 介面後面，之後要換回 `object_store` 也只影響這個 crate。
+
+### 2026-12-18 實作決策：StateStore 的保證分兩級
+- **共同保證（所有實作都要做到）：**
+  1. 讀取時，不會讀到 token 比該表目前最高 token 還小的寫入。
+  2. 舊持有者的寫入，可以在寫入時就被拒絕，也可以寫入成功但永遠不會被讀到。
+  3. `save_batch` 只保證「每張表各自是原子的」，不保證跨表一起成功；部分成功時要逐表回報，讓呼叫端重試。
+- **嚴格保證（選配，用 capability 宣告）：** 寫入時就拒絕舊 token、`save_batch` 跨表原子。記憶體版和 PG 版都要做到；S3 版只做到共同保證。
+- 理由：正確性不靠 checkpoint（log 至少一次 + raw 冪等套用），checkpoint 只是讓重啟時少重播一點。
+
+### 2026-12-18 實作決策：本機的 S3 改用 SeaweedFS
+- MinIO 已經不再在 Docker Hub 公開發布 image（`minio/minio`、`minio/mc` 拉不到，quay.io 也要登入）。
+- 本機開發和測試改用 **SeaweedFS**（`chrislusf/seaweedfs`，本機已經有這個 image）的 S3 相容模式。正式環境照樣用公司的 MinIO。
+- 不使用第三方重新打包的 MinIO image（例如 `pgsty/minio`），因為來源不可信。
+- 程式只依賴 S3 API（OpenDAL 的 s3 後端），compose 的服務名稱和環境變數用中性的 `s3` / `DSE_S3_*`。
+- 上線前要在公司的 MinIO 上再跑一次 S3 整合測試。

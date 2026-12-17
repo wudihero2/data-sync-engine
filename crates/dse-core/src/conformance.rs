@@ -100,7 +100,7 @@ pub async fn concurrency_limiter<T: ConcurrencyLimiter + 'static>(
     assert!(matches!(s.release(&held[0]).await, Err(Error::StaleToken)));
     s.release(&next).await.unwrap();
 }
-pub async fn state_store<T: StateStore>(factory: impl Fn() -> T) {
+pub async fn state_store_strict<T: StateStore>(factory: impl Fn() -> T) {
     let s = factory();
     let a = Checkpoint {
         table: "a".into(),
@@ -151,4 +151,38 @@ pub async fn config_store<T: ConfigStore + 'static>(factory: impl Fn() -> T) {
             > version
     );
     assert_eq!(s.get("x").await.unwrap(), Some(b));
+}
+
+/// Common read-fencing and incremental persistence contract; additionally runs
+/// the strict suite for implementations advertising transactional guarantees.
+pub async fn state_store<T: StateStore>(factory: impl Fn() -> T) {
+    let s = factory();
+    let a = Checkpoint {
+        table: "common_a".into(),
+        token: 9,
+        state: json!(9),
+    };
+    let report = s.save_batch_report(std::slice::from_ref(&a)).await;
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].table, a.table);
+    assert!(report[0].result.is_ok());
+    let stale = Checkpoint {
+        token: 1,
+        state: json!(1),
+        ..a.clone()
+    };
+    let report = s.save_batch_report(&[stale]).await;
+    assert!(report[0].result.is_ok() || matches!(report[0].result, Err(Error::StaleToken)));
+    assert_eq!(s.load(&a.table).await.unwrap(), Some(a.clone()));
+    let b = Checkpoint {
+        table: "common_b".into(),
+        token: 1,
+        state: json!(2),
+    };
+    assert!(s.save_batch_report(&[b]).await[0].result.is_ok());
+    assert_eq!(s.load(&a.table).await.unwrap(), Some(a));
+    let guarantees = s.guarantees();
+    if guarantees.atomic_batch && guarantees.reject_stale_writes {
+        state_store_strict(factory).await;
+    }
 }
