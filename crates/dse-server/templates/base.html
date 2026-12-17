@@ -40,6 +40,8 @@
           <a class="cc-nav-link{% if active == "tables" %} active{% endif %}" href="/tables">{{ t.nav_tables }}</a>
           <a class="cc-nav-link{% if active == "sources" %} active{% endif %}" href="/sources">{{ t.nav_sources }}</a>
           <a class="cc-nav-link{% if active == "schedules" %} active{% endif %}" href="/schedules">{{ t.nav_schedules }}</a>
+          <a class="cc-nav-link{% if active == "jobs" %} active{% endif %}" href="/jobs">{{ t.nav_jobs }}</a>
+          <a class="cc-nav-link{% if active == "cluster" %} active{% endif %}" href="/cluster">{{ t.nav_cluster }}</a>
           <a class="cc-nav-link{% if active == "approvals" %} active{% endif %}" href="/approvals">
             <span>{{ t.nav_approvals }}</span>
             {% if nav.pending_approvals > 0 %}<span class="cc-nav-badge">{{ nav.pending_approvals }}</span>{% endif %}

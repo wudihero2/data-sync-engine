@@ -79,6 +79,8 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
         ("/tables", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
         ("/sources", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
         ("/schedules", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
+        ("/jobs", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
+        ("/cluster", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
         ("/approvals", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
         ("/audit", StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, StatusCode::OK, StatusCode::OK),
         ("/users", StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, StatusCode::OK),
@@ -183,6 +185,16 @@ async fn rbac_matrix_post_config_routes() {
             ],
         ),
         ("/schedules/nightly_reconcile/toggle", vec![("expected_version", "1")]),
+        ("/schedules/nightly_reconcile/run", vec![]),
+        (
+            "/approvals/preview",
+            vec![
+                ("action", "Replay"),
+                ("target_table", "lot_hist"),
+                ("params", "{}"),
+                ("reason", "preview check"),
+            ],
+        ),
     ];
 
     for (path, fields) in &routes {

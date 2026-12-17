@@ -51,6 +51,7 @@
           {% if can_operate %}
           <td>
             <div class="d-flex gap-1">
+              <button type="button" class="btn btn-sm btn-outline-success" data-bs-toggle="modal" data-bs-target="#modal-run-schedule-{{ row.idx }}">{{ t.sch_run_now }}</button>
               <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-edit-schedule-{{ row.idx }}">{{ t.edit }}</button>
               <button type="button" class="btn btn-sm btn-outline-warning" data-bs-toggle="modal" data-bs-target="#modal-toggle-schedule-{{ row.idx }}">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</button>
             </div>
@@ -155,6 +156,25 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
           <button type="submit" class="btn btn-primary">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="modal-run-schedule-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.sch_run_now }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/schedules/{{ row.name }}/run">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-mono">{{ row.name }} ({{ row.job_kind }})</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-success">{{ t.sch_run_now }}</button>
         </div>
       </form>
     </div>

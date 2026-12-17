@@ -1,8 +1,13 @@
 mod common;
 
 use axum::http::StatusCode;
+use chrono::Utc;
 use common::{TestEnv, body_text, form_encode};
+use dse_core::traits::Checkpoint;
+use dse_core::{Split, SplitPayload};
 use dse_server::{ApprovalStatus, DangerousAction, Role};
+use serde_json::json;
+use std::time::Duration;
 
 #[tokio::test]
 async fn two_person_approval_rejects_self_approval_and_allows_different_approver() {
@@ -347,4 +352,309 @@ async fn sources_schedules_next_five_fires_healthz_metrics_and_static() {
     assert!(metrics_body.contains("# TYPE dse_http_requests_total counter"));
     assert!(metrics_body.contains("dse_http_requests_total{"));
     assert!(metrics_body.contains("dse_audit_entries_total "));
+}
+
+#[tokio::test]
+async fn overview_jobs_cluster_render_live_state_and_schedule_run_now_enqueues_work() {
+    let env = TestEnv::new().await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+
+    let v0 = env.state.config_repo.config_version().await.unwrap();
+    let audit0 = env.state.audit.count().await.unwrap();
+
+    // Create source -> bumps config_version & writes audit
+    let src_form = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "ora_mfga"),
+        ("kind", "oracle"),
+        ("dsn", "127.0.0.1:11521/FREEPDB1"),
+        ("username", "DSE_READER"),
+        ("secret_ref", "env:DSE_ORACLE_PASS"),
+        ("timezone", "Asia/Taipei"),
+    ]);
+    assert_eq!(
+        env.post_form("/sources", &src_form, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let v1 = env.state.config_repo.config_version().await.unwrap();
+    let audit1 = env.state.audit.count().await.unwrap();
+    assert!(v1 > v0, "creating source must bump config_version");
+    assert_eq!(audit1, audit0 + 1);
+
+    // Create table -> bumps config_version & writes audit
+    let tbl_form = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "lot_hist"),
+        ("source", "ora_mfga"),
+        ("mode", "cdc"),
+        ("src_table", "MFGA.LOT_HIST"),
+        ("cdc_table", "MFGA.LOT_HIST_CDC"),
+        ("uk_cols", "LOT_ID,SEQ_NO"),
+        ("group_commit", "off"),
+    ]);
+    assert_eq!(
+        env.post_form("/tables", &tbl_form, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let v2 = env.state.config_repo.config_version().await.unwrap();
+    let audit2 = env.state.audit.count().await.unwrap();
+    assert!(v2 > v1, "creating table must bump config_version");
+    assert_eq!(audit2, audit1 + 1);
+
+    // Create schedule -> bumps config_version & writes audit
+    let sch_form = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "reconcile_hourly"),
+        ("sync_table", "lot_hist"),
+        ("job_kind", "reconcile"),
+        ("cron", "0 * * * *"),
+        ("timezone", "Asia/Taipei"),
+        ("misfire_policy", "run_once"),
+        ("overlap_policy", "skip"),
+    ]);
+    assert_eq!(
+        env.post_form("/schedules", &sch_form, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let v3 = env.state.config_repo.config_version().await.unwrap();
+    let audit3 = env.state.audit.count().await.unwrap();
+    assert!(v3 > v2, "creating schedule must bump config_version");
+    assert_eq!(audit3, audit2 + 1);
+
+    // Save real StateStore checkpoint with hw, open holes, suspect holes, last_batch_id, lag
+    let old_ms = (Utc::now().timestamp_millis() - 7_200_000) as u64; // 2h ago -> suspect!
+    env.state
+        .state_store
+        .save_batch(&[Checkpoint {
+            table: "lot_hist".into(),
+            token: 11,
+            state: json!({
+                "source_name": "ora_mfga",
+                "epoch": 1,
+                "hw": 987654,
+                "holes": [
+                    { "start": 500, "end": 502, "first_seen_ms": old_ms },
+                    { "start": 900, "end": 900, "first_seen_ms": Utc::now().timestamp_millis() as u64 }
+                ],
+                "last_batch_id": 333,
+                "applied_batch_id": 333,
+                "lag_seconds": 17
+            }),
+        }])
+        .await
+        .unwrap();
+
+    // Overview renders live checkpoint metrics
+    let ov_html = body_text(env.get("/", Some(&oper_c)).await).await;
+    assert!(ov_html.contains("lot_hist"));
+    assert!(ov_html.contains("987654")); // hw
+    assert!(ov_html.contains("333")); // last_batch_id
+    assert!(ov_html.contains("17s")); // lag
+    assert!(ov_html.contains(&format!("v{v3}"))); // config_version
+    assert!(ov_html.contains(">4<")); // total holes (3 + 1)
+    assert!(ov_html.contains(">3<")); // suspect holes (3)
+
+    // Schedule run_now enqueues onto WorkQueue and records audit entry
+    let run_resp = env
+        .post_form(
+            "/schedules/reconcile_hourly/run",
+            &form_encode(&[("_csrf", &oper_csrf)]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(run_resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        run_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
+        Some("/jobs")
+    );
+    let audit4 = env.state.audit.count().await.unwrap();
+    assert_eq!(audit4, audit3 + 1);
+    let latest_audit = &env.state.audit.list(1).await.unwrap()[0];
+    assert_eq!(latest_audit.action, "schedule.run_now");
+    assert_eq!(latest_audit.target, "reconcile_hourly");
+
+    // Enqueue + lease a split, elect leader, and acquire an enumerator lease
+    env.state
+        .work_queue
+        .enqueue(Split {
+            id: 4242,
+            job_id: 77,
+            table: "lot_hist".into(),
+            partition: None,
+            payload: SplitPayload::Watermark {
+                lower: None,
+                upper: None,
+            },
+            estimated_rows: Some(5000),
+        })
+        .await
+        .unwrap();
+    let leased = env
+        .state
+        .work_queue
+        .lease("worker-alpha", 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(leased.len(), 1);
+    let leader_lease = env
+        .state
+        .leader_election
+        .campaign("pod-leader-0", Duration::from_secs(60))
+        .await
+        .unwrap()
+        .expect("leader lease acquired");
+    let enum_lease = env
+        .state
+        .lease_store
+        .acquire("enum:lot_hist", "worker-beta", Duration::from_secs(60))
+        .await
+        .unwrap()
+        .expect("enumerator lease acquired");
+
+    // /jobs renders WorkQueue items and Leases with owner, token, expiry
+    let jobs_html = body_text(env.get("/jobs", Some(&oper_c)).await).await;
+    assert!(jobs_html.contains("4242"));
+    assert!(jobs_html.contains("worker-alpha"));
+    assert!(jobs_html.contains("lease:enum:lot_hist"));
+    assert!(jobs_html.contains("worker-beta"));
+    assert!(jobs_html.contains(&enum_lease.token.to_string()));
+    assert!(jobs_html.contains("pod-leader-0"));
+
+    // /cluster renders current leader + active workers
+    let cluster_html = body_text(env.get("/cluster", Some(&oper_c)).await).await;
+    assert!(cluster_html.contains("pod-leader-0"));
+    assert!(cluster_html.contains(&leader_lease.token.to_string()));
+    assert!(cluster_html.contains("worker-alpha"));
+    assert!(cluster_html.contains("worker-beta"));
+    assert!(cluster_html.contains("local"));
+}
+
+#[tokio::test]
+async fn replay_preview_and_secret_hygiene_enforcement() {
+    let env = TestEnv::new().await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+    let (appr_c, appr_csrf) = env.login_as("appr1", "Pass1234!").await;
+
+    // Secret hygiene: inline password in DSN or raw password pattern in secret_ref rejected
+    let inline_dsn = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "ora_leak"),
+        ("kind", "oracle"),
+        ("dsn", "oracle://scott:tiger123@127.0.0.1:11521/FREEPDB1"),
+        ("username", "scott"),
+        ("secret_ref", "env:SCOTT_PASS"),
+        ("timezone", "Asia/Taipei"),
+    ]);
+    assert_eq!(
+        env.post_form("/sources", &inline_dsn, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let raw_pw_ref = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "ora_leak2"),
+        ("kind", "oracle"),
+        ("dsn", "127.0.0.1:11521/FREEPDB1"),
+        ("username", "scott"),
+        ("secret_ref", "password=super_secret_pw"),
+        ("timezone", "Asia/Taipei"),
+    ]);
+    assert_eq!(
+        env.post_form("/sources", &raw_pw_ref, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    // Neither secret string leaked into /sources or audit
+    let src_html = body_text(env.get("/sources", Some(&oper_c)).await).await;
+    assert!(!src_html.contains("tiger123"));
+    assert!(!src_html.contains("super_secret_pw"));
+
+    // Setup table + checkpoint, then run Replay Preview -> Submit -> Different Approver Approves
+    let good_tbl = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "mfg_lot_hist"),
+        ("source", "ora_mfga"),
+        ("mode", "cdc"),
+        ("src_table", "MFGA.LOT_HIST"),
+        ("cdc_table", "MFGA.LOT_HIST_CDC"),
+        ("uk_cols", "LOT_ID"),
+        ("group_commit", "off"),
+    ]);
+    assert_eq!(
+        env.post_form("/tables", &good_tbl, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    env.state
+        .state_store
+        .save_batch(&[Checkpoint {
+            table: "mfg_lot_hist".into(),
+            token: 5,
+            state: json!({ "hw": 55000, "holes": [], "last_batch_id": 88, "applied_batch_id": 88 }),
+        }])
+        .await
+        .unwrap();
+
+    // Preview does NOT create an approval record yet, but renders impact + confirmation modal
+    let preview_resp = env
+        .post_form(
+            "/approvals/preview",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("action", "Replay"),
+                ("target_table", "mfg_lot_hist"),
+                ("params", r#"{"from_batch":80}"#),
+                ("reason", "replay missing batch"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(preview_resp.status(), StatusCode::OK);
+    let pv_html = body_text(preview_resp).await;
+    assert!(pv_html.contains("mfg_lot_hist"));
+    assert!(pv_html.contains("55000"));
+    assert!(pv_html.contains("modal-confirm-preview"));
+    assert_eq!(env.state.approvals.list().await.unwrap().len(), 0);
+
+    // Confirm submission -> creates pending request -> appr1 approves
+    let req_resp = env
+        .post_form(
+            "/approvals/request",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("action", "Replay"),
+                ("target_table", "mfg_lot_hist"),
+                ("params", r#"{"from_batch":80}"#),
+                ("reason", "replay missing batch"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(req_resp.status(), StatusCode::SEE_OTHER);
+    let req = &env.state.approvals.list().await.unwrap()[0];
+    assert_eq!(req.status, ApprovalStatus::Pending);
+
+    let appr_resp = env
+        .post_form(
+            &format!("/approvals/{}/approve", req.id),
+            &form_encode(&[("_csrf", &appr_csrf), ("note", "preview verified")]),
+            Some(&appr_c),
+        )
+        .await;
+    assert_eq!(appr_resp.status(), StatusCode::SEE_OTHER);
+    let done = &env.state.approvals.list().await.unwrap()[0];
+    assert_eq!(done.status, ApprovalStatus::ApprovedExecuted);
+    assert_eq!(done.decided_by.as_deref(), Some("appr1"));
 }

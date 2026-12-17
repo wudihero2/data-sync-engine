@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+it = []
+
 [dependencies]
 dse-core = { path = "../dse-core" }
 dse-coord-local = { path = "../dse-coord-local" }
+dse-coord-pg = { path = "../dse-coord-pg" }
+dse-state-pg = { path = "../dse-state-pg" }
+sqlx.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query", "matched-path"] }
 askama = "0.14"
 argon2 = "0.5"

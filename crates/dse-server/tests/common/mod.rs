@@ -3,12 +3,10 @@
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, Response, StatusCode, header};
-use dse_coord_local::Local;
 use dse_server::{
-    AppState, InMemoryAuditStore, LoginRateLimiter, Role, SESSION_COOKIE_NAME, build_router,
+    AppState, LoginRateLimiter, Role, SESSION_COOKIE_NAME, StoreBundle, build_router,
 };
 use http_body_util::BodyExt;
-use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
 
@@ -28,12 +26,13 @@ impl TestEnv {
     }
 
     pub async fn with_rate_limiter(limiter: LoginRateLimiter) -> Self {
-        let store = Arc::new(Local::default());
-        let audit = Arc::new(InMemoryAuditStore::new());
+        Self::from_bundle(StoreBundle::local(), limiter).await
+    }
+
+    pub async fn from_bundle(bundle: StoreBundle, limiter: LoginRateLimiter) -> Self {
         let signing_key = b"test-signing-key-32-bytes-long!!".to_vec();
-        let state = AppState::with_options(
-            store,
-            audit,
+        let state = AppState::from_bundle_with_options(
+            bundle,
             signing_key,
             Duration::from_secs(3600),
             limiter,

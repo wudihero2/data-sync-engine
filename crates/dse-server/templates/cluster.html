@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_cluster }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_cluster }}</li>
+    </ol>
+  </nav>
+</div>
+{% endblock %}
+{% block content %}
+<div class="row g-3 mb-3" data-tour="1" data-tour-title="{{ t.nav_cluster }}" data-tour-text="{{ t.tour_cluster_summary }}">
+  <div class="col-md-4">
+    <div class="cc-stat cc-stat-gold">
+      <div class="cc-stat-label">{{ t.cluster_leader }}</div>
+      <div class="cc-stat-value cc-mono">{% if let Some(l) = leader %}{{ l.owner }}{% else %}{{ t.cluster_no_leader }}{% endif %}</div>
+    </div>
+  </div>
+  <div class="col-md-4">
+    <div class="cc-stat">
+      <div class="cc-stat-label">{{ t.cluster_store_mode }}</div>
+      <div class="cc-stat-value cc-mono">{{ store_mode }}</div>
+    </div>
+  </div>
+  <div class="col-md-4">
+    <div class="cc-stat">
+      <div class="cc-stat-label">{{ t.card_config_version }}</div>
+      <div class="cc-stat-value cc-mono">v{{ config_version }}</div>
+    </div>
+  </div>
+</div>
+
+{% if let Some(l) = leader %}
+<div class="cc-panel mb-3">
+  <div class="cc-panel-head px-3 py-2 border-bottom fw-semibold">{{ t.cluster_leader }}</div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>{{ t.lease_key }}</th>
+          <th>{{ t.job_owner }}</th>
+          <th>{{ t.job_token }}</th>
+          <th>{{ t.job_expires }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="cc-mono">{{ l.key }}</td>
+          <td class="cc-mono">{{ l.owner }}</td>
+          <td class="cc-mono">{{ l.token }}</td>
+          <td class="cc-mono">{{ l.expires_at }}</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+<div class="cc-panel" data-tour="2" data-tour-title="{{ t.cluster_workers }}" data-tour-text="{{ t.tour_cluster_workers }}">
+  <div class="cc-panel-head px-3 py-2 border-bottom fw-semibold">{{ t.cluster_workers }}</div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>{{ t.job_owner }}</th>
+          <th>{{ t.cluster_is_leader }}</th>
+          <th>{{ t.cluster_lease_count }}</th>
+          <th>{{ t.cluster_held_keys }}</th>
+          <th>{{ t.cluster_latest_expiry }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if workers.is_empty() %}
+        <tr><td colspan="5" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for w in workers %}
+        <tr>
+          <td class="cc-name cc-mono">{{ w.owner }}</td>
+          <td>{% if w.is_leader %}<span class="cc-tag cc-tag-info">{{ t.cluster_is_leader }}</span>{% else %}-{% endif %}</td>
+          <td class="cc-mono">{{ w.active_leases }}</td>
+          <td class="cc-mono">{{ w.held_keys }}</td>
+          <td class="cc-mono">{{ w.latest_expiry }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

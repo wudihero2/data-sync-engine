@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_jobs }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_jobs }}</li>
+    </ol>
+  </nav>
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel mb-3" data-tour="1" data-tour-title="{{ t.jobs_work_queue }}" data-tour-text="{{ t.tour_jobs_work }}">
+  <div class="cc-panel-head px-3 py-2 border-bottom fw-semibold">{{ t.jobs_work_queue }}</div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>{{ t.job_split_id }}</th>
+          <th>{{ t.job_id }}</th>
+          <th>{{ t.tbl_name }}</th>
+          <th>{{ t.job_payload }}</th>
+          <th>{{ t.job_est_rows }}</th>
+          <th>{{ t.status }}</th>
+          <th>{{ t.job_owner }}</th>
+          <th>{{ t.job_token }}</th>
+          <th>{{ t.job_expires }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if work_items.is_empty() %}
+        <tr><td colspan="9" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in work_items %}
+        <tr>
+          <td class="cc-mono">{{ row.id }}</td>
+          <td class="cc-mono">{{ row.job_id }}</td>
+          <td class="cc-name cc-mono">{{ row.table }}</td>
+          <td><span class="cc-tag cc-tag-info">{{ row.payload_kind }}</span></td>
+          <td class="cc-mono">{{ row.estimated_rows }}</td>
+          <td><span class="cc-jst cc-jst-{{ row.state }}">{{ row.state }}</span></td>
+          <td class="cc-mono">{{ row.owner }}</td>
+          <td class="cc-mono">{{ row.token }}</td>
+          <td class="cc-mono">{{ row.expires_at }}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="cc-panel" data-tour="2" data-tour-title="{{ t.jobs_leases }}" data-tour-text="{{ t.tour_jobs_leases }}">
+  <div class="cc-panel-head px-3 py-2 border-bottom fw-semibold">{{ t.jobs_leases }}</div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>{{ t.lease_key }}</th>
+          <th>{{ t.lease_category }}</th>
+          <th>{{ t.job_owner }}</th>
+          <th>{{ t.job_token }}</th>
+          <th>{{ t.job_expires }}</th>
+          <th>{{ t.status }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if leases.is_empty() %}
+        <tr><td colspan="6" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for l in leases %}
+        <tr{% if !l.active %} class="cc-off"{% endif %}>
+          <td class="cc-mono">{{ l.key }}</td>
+          <td><span class="cc-tag cc-tag-info">{{ l.category }}</span></td>
+          <td class="cc-mono">{{ l.owner }}</td>
+          <td class="cc-mono">{{ l.token }}</td>
+          <td class="cc-mono">{{ l.expires_at }}</td>
+          <td>{% if l.active %}<span class="cc-status cc-status-on">{{ t.lease_active }}</span>{% else %}<span class="cc-status cc-status-off">{{ t.lease_expired }}</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

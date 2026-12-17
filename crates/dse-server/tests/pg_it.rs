@@ -1,0 +1,500 @@
+#![cfg(feature = "it")]
+//! PostgreSQL integration tests for `dse-server` (`StoreMode::Pg`, `PgCoord`, `PgStateStore`,
+//! `PgAuditStore`, `PgApprovalStore`, `PgRuntimeInspector`, and full HTTP console flows).
+//!
+//! Uses a unique random schema per test and drops it (`DROP SCHEMA ... CASCADE`) unconditionally
+//! afterwards. Requires `DSE_PG_URL`; when `DSE_IT_REQUIRED=1` and `DSE_PG_URL` is unset, panics
+//! instead of skipping.
+
+mod common;
+
+use axum::http::StatusCode;
+use chrono::Utc;
+use common::{TestEnv, body_text, form_encode};
+use dse_core::traits::Checkpoint;
+use dse_core::{Error, Split, SplitPayload};
+use dse_server::{
+    ApprovalService, ApprovalStatus, ApprovalStore, AuditEntry, AuditStore, DangerousAction,
+    LoginRateLimiter, Metrics, PgApprovalStore, PgAuditStore, Role, StoreBundle, StoreConfig,
+    StoreMode, run_console_migrations,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn require_pg_url() -> Option<String> {
+    match std::env::var("DSE_PG_URL") {
+        Ok(url) if !url.trim().is_empty() => Some(url),
+        _ => {
+            if std::env::var("DSE_IT_REQUIRED").as_deref() == Ok("1") {
+                panic!("DSE_PG_URL must be set when DSE_IT_REQUIRED=1");
+            }
+            eprintln!("skipping dse-server PG integration test: DSE_PG_URL is unset");
+            None
+        }
+    }
+}
+
+async fn setup_schema() -> Option<(PgPool, PgPool, String)> {
+    let url = require_pg_url()?;
+    let admin = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .expect("connect PostgreSQL admin pool");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let seq = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
+    let schema = format!("dse_srv_it_{}_{}_{}", std::process::id(), nanos, seq);
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .expect("create random test schema");
+
+    let search_schema = schema.clone();
+    let pool = PgPoolOptions::new()
+        .max_connections(10)
+        .after_connect(move |conn, _| {
+            let sql = format!("SET search_path TO {search_schema}");
+            Box::pin(async move {
+                sqlx::query(&sql).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .expect("connect schema-scoped PG pool");
+    Some((admin, pool, schema))
+}
+
+async fn cleanup_schema(admin: PgPool, pool: PgPool, schema: String) {
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .expect("drop random test schema");
+    admin.close().await;
+}
+
+/// Run an async block against an isolated random PG schema and drop the schema afterwards.
+macro_rules! with_pg_schema {
+    ($pool:ident, $body:block) => {{
+        if let Some((admin, $pool, schema)) = setup_schema().await {
+            $body
+            cleanup_schema(admin, $pool, schema).await;
+        }
+    }};
+}
+
+#[tokio::test]
+async fn pg_migrations_are_idempotent_and_config_rejects_missing_url() {
+    // StoreConfig in Pg mode without URL must fail cleanly
+    let err = StoreBundle::from_config(&StoreConfig {
+        mode: StoreMode::Pg,
+        pg_url: None,
+        pg_max_connections: 2,
+    })
+    .await
+    .err()
+    .expect("pg mode without url must fail");
+    assert!(matches!(err, Error::InvalidInput(_)));
+
+    with_pg_schema!(pool, {
+        let b1 = StoreBundle::from_pg_pool(pool.clone())
+            .await
+            .expect("first migration pass");
+        assert_eq!(b1.mode, StoreMode::Pg);
+        // Running migrations a second time on the same schema must succeed cleanly
+        let b2 = StoreBundle::from_pg_pool(pool.clone())
+            .await
+            .expect("second idempotent migration pass");
+        assert_eq!(b2.mode, StoreMode::Pg);
+        run_console_migrations(&pool)
+            .await
+            .expect("direct third idempotent migration pass");
+    });
+}
+
+#[tokio::test]
+async fn pg_audit_store_persists_and_enforces_append_only_at_db_level() {
+    with_pg_schema!(pool, {
+        let store = PgAuditStore::new(pool.clone()).await.unwrap();
+        let id1 = store
+            .append(AuditEntry {
+                id: 0,
+                timestamp: Utc::now(),
+                actor: "oper1".into(),
+                role: Role::Operator,
+                action: "source.create".into(),
+                target: "ora_mfga".into(),
+                before: None,
+                after: Some(json!({"secret_ref": "env:DSE_ORACLE_PASS"})),
+                result: "ok".into(),
+                emergency: false,
+                reason: None,
+            })
+            .await
+            .unwrap();
+        let id2 = store
+            .append(AuditEntry {
+                id: 0,
+                timestamp: Utc::now(),
+                actor: "admin1".into(),
+                role: Role::Admin,
+                action: "approval.emergency.Replay".into(),
+                target: "lot_hist#1".into(),
+                before: None,
+                after: Some(json!({"emergency": true})),
+                result: "ok".into(),
+                emergency: true,
+                reason: Some("urgent recovery".into()),
+            })
+            .await
+            .unwrap();
+        assert!(id2 > id1);
+        assert_eq!(store.count().await.unwrap(), 2);
+
+        let items = store.list(10).await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, id2);
+        assert!(items[0].emergency);
+        assert_eq!(items[0].reason.as_deref(), Some("urgent recovery"));
+        assert_eq!(items[1].id, id1);
+
+        // Database trigger MUST block UPDATE and DELETE on dse_audit
+        let upd_err = sqlx::query("UPDATE dse_audit SET result = 'tampered' WHERE id = $1")
+            .bind(id1 as i64)
+            .execute(&pool)
+            .await
+            .expect_err("UPDATE on dse_audit must be rejected by append-only trigger");
+        assert!(
+            upd_err.to_string().contains("append-only"),
+            "unexpected UPDATE error: {upd_err}"
+        );
+
+        let del_err = sqlx::query("DELETE FROM dse_audit WHERE id = $1")
+            .bind(id1 as i64)
+            .execute(&pool)
+            .await
+            .expect_err("DELETE on dse_audit must be rejected by append-only trigger");
+        assert!(
+            del_err.to_string().contains("append-only"),
+            "unexpected DELETE error: {del_err}"
+        );
+        assert_eq!(store.count().await.unwrap(), 2);
+    });
+}
+
+#[tokio::test]
+async fn pg_approval_store_persists_two_person_rule_atomic_conflict_and_emergency() {
+    with_pg_schema!(pool, {
+        let audit = Arc::new(PgAuditStore::new(pool.clone()).await.unwrap());
+        let approvals = Arc::new(PgApprovalStore::from_pool(pool.clone()));
+        let metrics = Arc::new(Metrics::new());
+        let svc = ApprovalService::new(
+            Arc::clone(&approvals) as _,
+            Arc::clone(&audit) as _,
+            Arc::clone(&metrics),
+        );
+
+        let req = svc
+            .request(
+                "oper1",
+                Role::Operator,
+                DangerousAction::Replay,
+                "lot_hist",
+                json!({"from_batch": 100}),
+                "backfill gap",
+            )
+            .await
+            .unwrap();
+        assert_eq!(req.status, ApprovalStatus::Pending);
+        assert_eq!(svc.pending_count().await.unwrap(), 1);
+
+        // Self-approval rejected even for admin requesting & approving own item
+        let self_req = svc
+            .request(
+                "admin1",
+                Role::Admin,
+                DangerousAction::DataInit,
+                "lot_hist",
+                json!({}),
+                "reinit",
+            )
+            .await
+            .unwrap();
+        assert!(
+            svc.approve_and_execute("admin1", Role::Admin, self_req.id, None)
+                .await
+                .is_err()
+        );
+
+        // Different approver approves -> succeeds; second approval hits atomic Conflict
+        let approved = svc
+            .approve_and_execute("appr1", Role::Approver, req.id, Some("lgtm"))
+            .await
+            .unwrap();
+        assert_eq!(approved.status, ApprovalStatus::ApprovedExecuted);
+        assert_eq!(approved.decided_by.as_deref(), Some("appr1"));
+        let dup = svc
+            .approve_and_execute("admin1", Role::Admin, req.id, Some("duplicate"))
+            .await;
+        assert!(matches!(dup, Err(Error::Conflict)));
+
+        // Emergency single-person execution persisted and flagged in dse_audit
+        let em = svc
+            .emergency_execute(
+                "admin1",
+                Role::Admin,
+                DangerousAction::SwitchSource,
+                "lot_hist",
+                json!({"to": "MFGB"}),
+                "primary DB outage",
+            )
+            .await
+            .unwrap();
+        assert_eq!(em.status, ApprovalStatus::EmergencyExecuted);
+        assert!(em.emergency);
+
+        // Fresh PgApprovalStore instance on same schema sees persisted records
+        let reloaded = PgApprovalStore::from_pool(pool.clone());
+        assert_eq!(reloaded.list().await.unwrap().len(), 3);
+        assert_eq!(reloaded.pending_count().await.unwrap(), 1);
+        let audit_rows = audit.list(20).await.unwrap();
+        assert!(
+            audit_rows
+                .iter()
+                .any(|e| e.emergency && e.action == "approval.emergency.SwitchSource")
+        );
+    });
+}
+
+#[tokio::test]
+async fn pg_console_end_to_end_config_checkpoints_jobs_cluster_and_reload() {
+    with_pg_schema!(pool, {
+        let bundle = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        let env = TestEnv::from_bundle(
+            bundle,
+            LoginRateLimiter::new(5, Duration::from_secs(600), Duration::from_secs(600)),
+        )
+        .await;
+
+        let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+        let (appr_c, appr_csrf) = env.login_as("appr1", "Pass1234!").await;
+
+        let v0 = env.state.config_repo.config_version().await.unwrap();
+
+        // 1. Create Source, SyncTable, Schedule via HTTP handlers -> backed by PG ConfigStore
+        assert_eq!(
+            env.post_form(
+                "/sources",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("name", "ora_mfga"),
+                    ("kind", "oracle"),
+                    ("source_group", "mfg"),
+                    ("dsn", "127.0.0.1:11521/FREEPDB1"),
+                    ("username", "DSE_READER"),
+                    ("secret_ref", "env:DSE_ORACLE_MFGA_PASS"),
+                    ("timezone", "Asia/Taipei"),
+                    ("change_probe", "true"),
+                ]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            env.post_form(
+                "/tables",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("name", "mfg_lot_hist"),
+                    ("source", "ora_mfga"),
+                    ("mode", "cdc"),
+                    ("src_table", "MFGA.LOT_HIST"),
+                    ("cdc_table", "MFGA.LOT_HIST_CDC"),
+                    ("uk_cols", "LOT_ID,SEQ_NO"),
+                    ("group_commit", "off"),
+                ]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            env.post_form(
+                "/schedules",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("name", "dq_hourly"),
+                    ("sync_table", "mfg_lot_hist"),
+                    ("job_kind", "dq"),
+                    ("cron", "0 * * * *"),
+                    ("timezone", "Asia/Taipei"),
+                    ("misfire_policy", "run_once"),
+                    ("overlap_policy", "skip"),
+                ]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        let v_after = env.state.config_repo.config_version().await.unwrap();
+        assert!(v_after >= v0 + 3, "PG config_version must increment on every write");
+
+        // 2. Write real PG StateStore checkpoint and verify Overview renders it
+        let old_ms = (Utc::now().timestamp_millis() - 5_000_000) as u64;
+        env.state
+            .state_store
+            .save_batch(&[Checkpoint {
+                table: "mfg_lot_hist".into(),
+                token: 9,
+                state: json!({
+                    "source_name": "ora_mfga",
+                    "epoch": 2,
+                    "hw": 123456,
+                    "holes": [{ "start": 700, "end": 701, "first_seen_ms": old_ms }],
+                    "last_batch_id": 808,
+                    "applied_batch_id": 808,
+                    "lag_seconds": 9
+                }),
+            }])
+            .await
+            .unwrap();
+
+        let ov_html = body_text(env.get("/", Some(&oper_c)).await).await;
+        assert!(ov_html.contains("pg"));
+        assert!(ov_html.contains("mfg_lot_hist"));
+        assert!(ov_html.contains("123456"));
+        assert!(ov_html.contains("808"));
+        assert!(ov_html.contains("9s"));
+        assert!(ov_html.contains(">2<")); // 2 holes (700..=701), both suspect
+
+        // 3. Schedule run_now + PG WorkQueue + PG LeaderElection + PG LeaseStore -> /jobs & /cluster
+        assert_eq!(
+            env.post_form(
+                "/schedules/dq_hourly/run",
+                &form_encode(&[("_csrf", &oper_csrf)]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        env.state
+            .work_queue
+            .enqueue(Split {
+                id: 9001,
+                job_id: 44,
+                table: "mfg_lot_hist".into(),
+                partition: None,
+                payload: SplitPayload::Serial {
+                    lower: Some(1),
+                    upper: Some(1000),
+                },
+                estimated_rows: Some(1000),
+            })
+            .await
+            .unwrap();
+        let leased = env
+            .state
+            .work_queue
+            .lease("pg-worker-1", 1, Duration::from_secs(120))
+            .await
+            .unwrap();
+        assert_eq!(leased.len(), 1);
+        let leader = env
+            .state
+            .leader_election
+            .campaign("pg-leader-1", Duration::from_secs(120))
+            .await
+            .unwrap()
+            .expect("PG leader election");
+        let enum_l = env
+            .state
+            .lease_store
+            .acquire("enum:mfg_lot_hist", "pg-worker-2", Duration::from_secs(120))
+            .await
+            .unwrap()
+            .expect("PG enumerator lease");
+
+        let jobs_html = body_text(env.get("/jobs", Some(&oper_c)).await).await;
+        assert!(jobs_html.contains("9001"));
+        assert!(jobs_html.contains("pg-worker-1"));
+        assert!(jobs_html.contains("lease:enum:mfg_lot_hist"));
+        assert!(jobs_html.contains("pg-worker-2"));
+        assert!(jobs_html.contains(&enum_l.token.to_string()));
+
+        let cluster_html = body_text(env.get("/cluster", Some(&oper_c)).await).await;
+        assert!(cluster_html.contains("pg-leader-1"));
+        assert!(cluster_html.contains(&leader.token.to_string()));
+        assert!(cluster_html.contains("pg-worker-1"));
+        assert!(cluster_html.contains("pg-worker-2"));
+
+        // 4. Replay preview + two-person approval persisted in PG
+        let pv_resp = env
+            .post_form(
+                "/approvals/preview",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("action", "Replay"),
+                    ("target_table", "mfg_lot_hist"),
+                    ("params", r#"{"from_batch":800}"#),
+                    ("reason", "pg replay verify"),
+                ]),
+                Some(&oper_c),
+            )
+            .await;
+        assert_eq!(pv_resp.status(), StatusCode::OK);
+        let pv_html = body_text(pv_resp).await;
+        assert!(pv_html.contains("123456"));
+        assert!(pv_html.contains("ora_mfga"));
+
+        assert_eq!(
+            env.post_form(
+                "/approvals/request",
+                &form_encode(&[
+                    ("_csrf", &oper_csrf),
+                    ("action", "Replay"),
+                    ("target_table", "mfg_lot_hist"),
+                    ("params", r#"{"from_batch":800}"#),
+                    ("reason", "pg replay verify"),
+                ]),
+                Some(&oper_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        let req_id = env.state.approvals.list().await.unwrap()[0].id;
+        assert_eq!(
+            env.post_form(
+                &format!("/approvals/{req_id}/approve"),
+                &form_encode(&[("_csrf", &appr_csrf), ("note", "approved in pg")]),
+                Some(&appr_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+
+        // 5. Simulate server restart: fresh StoreBundle on same PG schema sees everything persisted
+        let bundle2 = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        assert_eq!(bundle2.config_store.config_version().await.unwrap(), v_after);
+        assert!(bundle2.audit_store.count().await.unwrap() >= 6);
+        let saved_apprs = bundle2.approval_store.list().await.unwrap();
+        assert_eq!(saved_apprs.len(), 1);
+        assert_eq!(saved_apprs[0].status, ApprovalStatus::ApprovedExecuted);
+    });
+}

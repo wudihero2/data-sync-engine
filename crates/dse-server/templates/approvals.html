@@ -10,6 +10,7 @@
   </nav>
   <div class="cc-pagebar-actions" data-tour="2" data-tour-title="{{ t.actions }}" data-tour-text="{{ t.tour_approvals_actions }}">
     {% if can_operate %}
+    <button type="button" class="btn btn-outline-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-preview-approval">{{ t.appr_preview_btn }}</button>
     <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-request-approval">{{ t.appr_request_btn }}</button>
     {% endif %}
     {% if can_admin %}
@@ -19,6 +20,26 @@
 </div>
 {% endblock %}
 {% block content %}
+{% if let Some(pv) = preview %}
+<div class="cc-panel mb-3">
+  <div class="cc-panel-head d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
+    <span class="fw-semibold">{{ t.appr_preview_title }}</span>
+    {% if can_operate %}
+    <button type="button" class="btn btn-sm btn-primary" data-bs-toggle="modal" data-bs-target="#modal-confirm-preview">{{ t.appr_confirm_submit }}</button>
+    {% endif %}
+  </div>
+  <div class="p-3">
+    <div class="row g-2 mb-2">
+      <div class="col-md-3"><span class="cc-muted">{{ t.appr_action }}:</span> <span class="cc-tag cc-tag-info">{{ pv.action }}</span></div>
+      <div class="col-md-3"><span class="cc-muted">{{ t.appr_target }}:</span> <span class="cc-mono">{{ pv.target_table }}</span></div>
+      <div class="col-md-3"><span class="cc-muted">{{ t.tbl_source }}:</span> <span class="cc-mono">{{ pv.bound_source }}</span></div>
+      <div class="col-md-3"><span class="cc-muted">{{ t.ov_hw }}:</span> <span class="cc-mono">{{ pv.checkpoint_hw }}</span></div>
+    </div>
+    <div class="cc-mono small">{{ t.appr_impact }}: {{ pv.impact_summary }}</div>
+  </div>
+</div>
+{% endif %}
+
 <div class="cc-panel" data-tour="1" data-tour-title="{{ t.nav_approvals }}" data-tour-text="{{ t.tour_approvals_list }}">
   <div class="table-responsive">
     <table class="table cc-table align-middle">
@@ -69,6 +90,55 @@
 </div>
 
 {% if can_operate %}
+<div class="modal fade" id="modal-preview-approval" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.appr_preview_title }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/approvals/preview">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" name="action"><option value="Replay">Replay</option><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Purge">Purge</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" name="target_table" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="params" value="{}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" name="reason" required></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.appr_preview_btn }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% if let Some(pv) = preview %}
+<div class="modal fade" id="modal-confirm-preview" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.appr_confirm_submit }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/approvals/request">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="action" value="{{ pv.action }}">
+        <input type="hidden" name="target_table" value="{{ pv.target_table }}">
+        <input type="hidden" name="params" value="{{ pv.params_json }}">
+        <input type="hidden" name="reason" value="{{ pv.reason }}">
+        <div class="modal-body cc-mono">{{ pv.impact_summary }}</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.appr_confirm_submit }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+
 <div class="modal fade" id="modal-request-approval" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog modal-lg">
     <div class="modal-content">

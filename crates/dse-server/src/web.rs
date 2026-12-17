@@ -1,7 +1,7 @@
 //! Axum HTTP router, Askama HTML views, embedded static assets, RBAC & CSRF enforcement,
 //! `/healthz`, and `/metrics`.
 
-use crate::approval::{ApprovalService, ApprovalStatus, DangerousAction};
+use crate::approval::{ApprovalPreview, ApprovalService, ApprovalStatus, DangerousAction};
 use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::{
     CSRF_COOKIE_NAME, LANG_COOKIE_NAME, LoginRateLimiter, Role, SESSION_COOKIE_NAME, Session,
@@ -9,20 +9,25 @@ use crate::auth::{
 };
 use crate::i18n::{Lang, Strings};
 use crate::metrics::Metrics;
-use crate::models::{ConfigRepo, ScheduleConfig, SourceConfig, SyncTableConfig};
+use crate::models::{
+    CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig,
+    SyncTableConfig,
+};
+use crate::stores::{LeaseView, RuntimeInspector, StoreBundle, StoreMode, WorkItemView, WorkerView};
 use askama::Template;
+use axum::Router;
 use axum::extract::{Form, MatchedPath, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use axum::Router;
 use chrono::Utc;
-use dse_core::traits::ConfigStore;
-use dse_core::Error;
+use dse_core::traits::{LeaderElection, LeaseStore, StateStore, WorkQueue};
+use dse_core::{Error, Split, SplitPayload};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 const STATIC_BOOTSTRAP_CSS: &[u8] = include_bytes!("../static/bootstrap.min.css");
@@ -37,52 +42,65 @@ const CSP_HEADER: &str =
 /// Shared application state for the console HTTP server.
 #[derive(Clone)]
 pub struct AppState {
+    pub store_mode: StoreMode,
     pub config_repo: ConfigRepo,
+    pub state_store: Arc<dyn StateStore>,
+    pub lease_store: Arc<dyn LeaseStore>,
+    pub leader_election: Arc<dyn LeaderElection>,
+    pub work_queue: Arc<dyn WorkQueue>,
+    pub inspector: Arc<dyn RuntimeInspector>,
     pub users: UserService,
     pub approvals: ApprovalService,
     pub audit: Arc<dyn AuditStore>,
     pub sessions: SessionManager,
     pub rate_limiter: LoginRateLimiter,
     pub metrics: Arc<Metrics>,
+    manual_run_seq: Arc<AtomicU64>,
 }
 
 impl AppState {
-    /// Construct a new [`AppState`] with default session TTL (8h) and login lockout
-    /// (5 failures in 15m triggers a 15m lockout).
-    pub fn new(
-        config_store: Arc<dyn ConfigStore>,
-        audit: Arc<dyn AuditStore>,
-        signing_key: Vec<u8>,
-    ) -> Self {
-        Self::with_options(
-            config_store,
-            audit,
+    /// Construct an [`AppState`] from a [`StoreBundle`] (`local` or `pg`) with default
+    /// session TTL (8h) and login lockout (5 failures in 15m triggers a 15m lockout).
+    pub fn from_bundle(bundle: StoreBundle, signing_key: Vec<u8>) -> Self {
+        Self::from_bundle_with_options(
+            bundle,
             signing_key,
             Duration::from_secs(8 * 3600),
             LoginRateLimiter::new(5, Duration::from_secs(15 * 60), Duration::from_secs(15 * 60)),
         )
     }
 
-    pub fn with_options(
-        config_store: Arc<dyn ConfigStore>,
-        audit: Arc<dyn AuditStore>,
+    pub fn from_bundle_with_options(
+        bundle: StoreBundle,
         signing_key: Vec<u8>,
         session_ttl: Duration,
         rate_limiter: LoginRateLimiter,
     ) -> Self {
         let metrics = Arc::new(Metrics::new());
-        let config_repo = ConfigRepo::new(Arc::clone(&config_store));
-        let users = UserService::new(Arc::clone(&config_store));
-        let approvals = ApprovalService::new(config_store, Arc::clone(&audit), Arc::clone(&metrics));
+        let config_repo = ConfigRepo::new(Arc::clone(&bundle.config_store));
+        let users = UserService::new(Arc::clone(&bundle.config_store));
+        let approvals = ApprovalService::new(
+            Arc::clone(&bundle.approval_store),
+            Arc::clone(&bundle.audit_store),
+            Arc::clone(&metrics),
+        );
         let sessions = SessionManager::new(signing_key, session_ttl);
+        let seed_seq = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(1) << 12;
         Self {
+            store_mode: bundle.mode,
             config_repo,
+            state_store: bundle.state_store,
+            lease_store: bundle.lease_store,
+            leader_election: bundle.leader_election,
+            work_queue: bundle.work_queue,
+            inspector: bundle.inspector,
             users,
             approvals,
-            audit,
+            audit: bundle.audit_store,
             sessions,
             rate_limiter,
             metrics,
+            manual_run_seq: Arc::new(AtomicU64::new(seed_seq.max(1))),
         }
     }
 }
@@ -110,7 +128,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/schedules", get(schedules_page).post(schedules_create))
         .route("/schedules/{name}/edit", post(schedules_edit))
         .route("/schedules/{name}/toggle", post(schedules_toggle))
+        .route("/schedules/{name}/run", post(schedules_run_now))
+        .route("/jobs", get(jobs_page))
+        .route("/cluster", get(cluster_page))
         .route("/approvals", get(approvals_page))
+        .route("/approvals/preview", post(approvals_preview))
         .route("/approvals/request", post(approvals_request))
         .route("/approvals/{id}/approve", post(approvals_approve))
         .route("/approvals/{id}/reject", post(approvals_reject))
@@ -558,8 +580,20 @@ async fn logout_submit(
 }
 
 // ---------------------------------------------------------------------------
-// 1. Overview (總覽)
+// 1. Overview (總覽) — live per-table checkpoint status from StateStore
 // ---------------------------------------------------------------------------
+
+struct OverviewTableRow {
+    name: String,
+    source: String,
+    mode: String,
+    paused: bool,
+    high_watermark: String,
+    hole_count: usize,
+    suspect_hole_count: usize,
+    last_batch_id: String,
+    lag_display: String,
+}
 
 #[derive(Template)]
 #[template(path = "overview.html")]
@@ -569,11 +603,14 @@ struct OverviewTemplate {
     active: &'static str,
     flash_error: Option<String>,
     flash_ok: Option<String>,
+    store_mode: &'static str,
+    config_version: u64,
     source_count: usize,
     table_count: usize,
     schedule_count: usize,
     pending_approvals: usize,
     audit_count: u64,
+    tables: Vec<OverviewTableRow>,
 }
 
 async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -584,21 +621,54 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
     };
     let nav = build_nav(&state, &auth).await;
     let source_count = state.config_repo.list_sources().await.map(|v| v.len()).unwrap_or(0);
-    let table_count = state.config_repo.list_tables().await.map(|v| v.len()).unwrap_or(0);
+    let table_cfgs = state.config_repo.list_tables().await.unwrap_or_default();
+    let table_count = table_cfgs.len();
     let schedule_count = state.config_repo.list_schedules().await.map(|v| v.len()).unwrap_or(0);
+    let config_version = state.config_repo.config_version().await.unwrap_or(0);
     let pending_approvals = nav.pending_approvals;
     let audit_count = state.audit.count().await.unwrap_or(0);
+
+    let now = Utc::now();
+    let mut tables = Vec::with_capacity(table_cfgs.len());
+    for v in table_cfgs {
+        let cp = state.state_store.load(&v.item.name).await.ok().flatten();
+        let sum =
+            CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        tables.push(OverviewTableRow {
+            name: v.item.name,
+            source: v.item.source,
+            mode: v.item.mode,
+            paused: v.item.paused,
+            high_watermark: if sum.has_checkpoint {
+                sum.high_watermark.to_string()
+            } else {
+                "-".into()
+            },
+            hole_count: sum.hole_count,
+            suspect_hole_count: sum.suspect_hole_count,
+            last_batch_id: if sum.has_checkpoint {
+                sum.last_batch_id.to_string()
+            } else {
+                "-".into()
+            },
+            lag_display: sum.lag_display,
+        });
+    }
+
     let tmpl = OverviewTemplate {
         t,
         nav: Some(nav),
         active: "overview",
         flash_error: None,
         flash_ok: None,
+        store_mode: state.store_mode.as_str(),
+        config_version,
         source_count,
         table_count,
         schedule_count,
         pending_approvals,
         audit_count,
+        tables,
     };
     render_template(StatusCode::OK, &tmpl)
 }
@@ -1573,9 +1643,198 @@ async fn schedules_toggle(
     }
 }
 
+async fn schedules_run_now(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(existing) = state.config_repo.get_schedule(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "schedule not found").into_response();
+    };
+    let split_id = state.manual_run_seq.fetch_add(1, Ordering::Relaxed);
+    let target_table = existing
+        .item
+        .sync_table
+        .clone()
+        .unwrap_or_else(|| existing.item.name.clone());
+    let payload = match existing.item.job_kind.as_str() {
+        "batch_incr" => SplitPayload::Watermark {
+            lower: None,
+            upper: None,
+        },
+        "full" => SplitPayload::RowId {
+            lower: None,
+            upper: None,
+        },
+        _ => SplitPayload::Serial {
+            lower: None,
+            upper: None,
+        },
+    };
+    let split = Split {
+        id: split_id,
+        job_id: split_id,
+        table: target_table.clone(),
+        partition: None,
+        payload,
+        estimated_rows: None,
+    };
+    match state.work_queue.enqueue(split).await {
+        Ok(()) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "schedule.run_now",
+                    target: &existing.item.name,
+                    before: None,
+                    after: Some(json!({
+                        "schedule": existing.item.name,
+                        "job_kind": existing.item.job_kind,
+                        "table": target_table,
+                        "split_id": split_id
+                    })),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/jobs").into_response()
+        }
+        Err(e) => {
+            render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4b. Jobs (工作 — read-only WorkQueue & Leases)
+// ---------------------------------------------------------------------------
+
+#[derive(Template)]
+#[template(path = "jobs.html")]
+struct JobsTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    work_items: Vec<WorkItemView>,
+    leases: Vec<LeaseView>,
+}
+
+async fn jobs_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let nav = build_nav(&state, &auth).await;
+    let work_items = state.inspector.list_work_items(200).await.unwrap_or_default();
+    let leases = state.inspector.list_leases(200).await.unwrap_or_default();
+    let tmpl = JobsTemplate {
+        t,
+        nav: Some(nav),
+        active: "jobs",
+        flash_error: None,
+        flash_ok: None,
+        work_items,
+        leases,
+    };
+    render_template(StatusCode::OK, &tmpl)
+}
+
+// ---------------------------------------------------------------------------
+// 4c. Cluster (叢集 — read-only Leader & Active Workers)
+// ---------------------------------------------------------------------------
+
+#[derive(Template)]
+#[template(path = "cluster.html")]
+struct ClusterTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    store_mode: &'static str,
+    config_version: u64,
+    leader: Option<LeaseView>,
+    workers: Vec<WorkerView>,
+}
+
+async fn cluster_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let nav = build_nav(&state, &auth).await;
+    let config_version = state.config_repo.config_version().await.unwrap_or(0);
+    let snap = state.inspector.cluster_snapshot().await.unwrap_or_default();
+    let tmpl = ClusterTemplate {
+        t,
+        nav: Some(nav),
+        active: "cluster",
+        flash_error: None,
+        flash_ok: None,
+        store_mode: state.store_mode.as_str(),
+        config_version,
+        leader: snap.leader,
+        workers: snap.workers,
+    };
+    render_template(StatusCode::OK, &tmpl)
+}
+
 // ---------------------------------------------------------------------------
 // 5. Approvals (核准)
 // ---------------------------------------------------------------------------
+
+struct ApprovalPreviewView {
+    action: &'static str,
+    target_table: String,
+    params_json: String,
+    reason: String,
+    bound_source: String,
+    checkpoint_hw: String,
+    impact_summary: String,
+}
+
+impl From<ApprovalPreview> for ApprovalPreviewView {
+    fn from(p: ApprovalPreview) -> Self {
+        Self {
+            action: p.action.as_str(),
+            target_table: p.target_table,
+            params_json: serde_json::to_string(&p.params).unwrap_or_else(|_| "{}".into()),
+            reason: p.reason,
+            bound_source: p.bound_source.unwrap_or_else(|| "-".into()),
+            checkpoint_hw: p
+                .checkpoint_hw
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
+            impact_summary: p.impact_summary,
+        }
+    }
+}
 
 struct ApprovalRowView {
     id: u64,
@@ -1602,6 +1861,7 @@ struct ApprovalsTemplate {
     can_approve: bool,
     can_admin: bool,
     csrf: String,
+    preview: Option<ApprovalPreviewView>,
     items: Vec<ApprovalRowView>,
 }
 
@@ -1612,6 +1872,18 @@ async fn render_approvals_page(
     status: StatusCode,
     flash_error: Option<String>,
     flash_ok: Option<String>,
+) -> Response {
+    render_approvals_page_with_preview(state, auth, t, status, flash_error, flash_ok, None).await
+}
+
+async fn render_approvals_page_with_preview(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    preview: Option<ApprovalPreviewView>,
 ) -> Response {
     let nav = build_nav(state, auth).await;
     let rows = state.approvals.list().await.unwrap_or_default();
@@ -1651,6 +1923,7 @@ async fn render_approvals_page(
         can_approve,
         can_admin: auth.role.can_admin(),
         csrf: auth.session.csrf_token.clone(),
+        preview,
         items,
     };
     render_template(status, &tmpl)
@@ -1675,6 +1948,102 @@ struct ApprovalRequestForm {
     params: String,
     #[serde(default)]
     reason: String,
+}
+
+async fn approvals_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ApprovalRequestForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let action = match DangerousAction::parse(&form.action) {
+        Ok(a) => a,
+        Err(e) => {
+            return render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let params_val: Value = if form.params.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(&form.params) {
+            Ok(v) => v,
+            Err(e) => {
+                return render_approvals_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(format!("invalid JSON params: {e}")),
+                    None,
+                )
+                .await;
+            }
+        }
+    };
+    let target = form.target_table.trim();
+    let table_cfg = state
+        .config_repo
+        .get_table(target)
+        .await
+        .ok()
+        .flatten()
+        .map(|v| v.item);
+    let cp = state.state_store.load(target).await.ok().flatten();
+    let cp_sum = CheckpointSummary::from_checkpoint(
+        cp.as_ref(),
+        Utc::now(),
+        DEFAULT_HOLE_SUSPECT_AFTER_MS,
+    );
+    match ApprovalService::build_preview(
+        action,
+        target,
+        params_val,
+        &form.reason,
+        table_cfg.as_ref(),
+        Some(&cp_sum),
+    ) {
+        Ok(preview) => {
+            render_approvals_page_with_preview(
+                &state,
+                &auth,
+                t,
+                StatusCode::OK,
+                None,
+                None,
+                Some(preview.into()),
+            )
+            .await
+        }
+        Err(e) => {
+            render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
 }
 
 async fn approvals_request(

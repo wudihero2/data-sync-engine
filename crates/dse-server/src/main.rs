@@ -1,17 +1,20 @@
 //! Binary entrypoint for `dse-server`.
 //!
-//! Binds `127.0.0.1:8080` by default and supports first-admin bootstrap via CLI flags or
-//! environment variables (`--bootstrap-admin` / `DSE_BOOTSTRAP_ADMIN` and
-//! `--bootstrap-admin-password` / `DSE_BOOTSTRAP_ADMIN_PASSWORD`). Never uses a default password.
+//! Binds `127.0.0.1:8080` by default, builds its stores from config (`--store-mode local|pg` /
+//! `DSE_STORE_MODE`, `--pg-url` / `DSE_PG_URL`), and supports first-admin bootstrap via CLI flags
+//! or environment variables (`--bootstrap-admin` / `DSE_BOOTSTRAP_ADMIN` and
+//! `--bootstrap-admin-password` / `DSE_BOOTSTRAP_ADMIN_PASSWORD`). Never uses a default password
+//! and never prints secrets or connection URLs.
 
-use dse_coord_local::Local;
-use dse_server::{AppState, InMemoryAuditStore, build_router, generate_signing_key};
+use dse_server::{
+    AppState, StoreBundle, StoreConfig, StoreMode, build_router, generate_signing_key,
+};
 use std::env;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 struct CliArgs {
     bind: SocketAddr,
+    store: StoreConfig,
     bootstrap_admin: Option<String>,
     bootstrap_admin_password: Option<String>,
     session_secret: Option<String>,
@@ -19,6 +22,8 @@ struct CliArgs {
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut bind_str = env::var("DSE_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
+    let mut pg_url = env::var("DSE_PG_URL").ok().filter(|s| !s.trim().is_empty());
+    let mut store_mode_str = env::var("DSE_STORE_MODE").ok();
     let mut bootstrap_admin = env::var("DSE_BOOTSTRAP_ADMIN").ok();
     let mut bootstrap_admin_password = env::var("DSE_BOOTSTRAP_ADMIN_PASSWORD").ok();
     let mut session_secret = env::var("DSE_SESSION_SECRET").ok();
@@ -30,6 +35,18 @@ fn parse_args() -> Result<CliArgs, String> {
                 bind_str = args
                     .next()
                     .ok_or_else(|| "--bind requires an address value".to_string())?;
+            }
+            "--store-mode" => {
+                store_mode_str = Some(
+                    args.next()
+                        .ok_or_else(|| "--store-mode requires 'local' or 'pg'".to_string())?,
+                );
+            }
+            "--pg-url" => {
+                pg_url = Some(
+                    args.next()
+                        .ok_or_else(|| "--pg-url requires a PostgreSQL URL".to_string())?,
+                );
             }
             "--bootstrap-admin" => {
                 bootstrap_admin = Some(
@@ -51,8 +68,8 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: dse-server [--bind 127.0.0.1:8080] \
-                     [--bootstrap-admin USER --bootstrap-admin-password PASS] \
+                    "Usage: dse-server [--bind 127.0.0.1:8080] [--store-mode local|pg] \
+                     [--pg-url URL] [--bootstrap-admin USER --bootstrap-admin-password PASS] \
                      [--session-secret SECRET]"
                 );
                 std::process::exit(0);
@@ -65,8 +82,19 @@ fn parse_args() -> Result<CliArgs, String> {
         .parse()
         .map_err(|e| format!("invalid --bind address '{bind_str}': {e}"))?;
 
+    let mode = match store_mode_str {
+        Some(raw) => StoreMode::parse(&raw).map_err(|e| e.to_string())?,
+        None if pg_url.is_some() => StoreMode::Pg,
+        None => StoreMode::Local,
+    };
+
     Ok(CliArgs {
         bind,
+        store: StoreConfig {
+            mode,
+            pg_url,
+            pg_max_connections: 10,
+        },
         bootstrap_admin,
         bootstrap_admin_password,
         session_secret,
@@ -92,9 +120,18 @@ async fn main() {
         None => generate_signing_key(),
     };
 
-    let coord = Arc::new(Local::default());
-    let audit = Arc::new(InMemoryAuditStore::new());
-    let state = AppState::new(coord, audit, signing_key);
+    let bundle = match StoreBundle::from_config(&cli.store).await {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!(
+                "error: failed to initialize {} store: {e}",
+                cli.store.mode.as_str()
+            );
+            std::process::exit(1);
+        }
+    };
+
+    let state = AppState::from_bundle(bundle, signing_key);
 
     match (cli.bootstrap_admin, cli.bootstrap_admin_password) {
         (Some(user), Some(pass)) => {
@@ -122,7 +159,11 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("dse-server listening on http://{}", cli.bind);
+    eprintln!(
+        "dse-server listening on http://{} (store={})",
+        cli.bind,
+        cli.store.mode.as_str()
+    );
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("server error: {e}");
         std::process::exit(1);

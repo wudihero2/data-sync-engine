@@ -14,11 +14,14 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{TestEnv, body_text};
+use common::{TestEnv, body_text, form_encode};
+use dse_core::traits::Checkpoint;
+use dse_core::{Split, SplitPayload};
 use dse_server::{DangerousAction, Role, ScheduleConfig, SourceConfig, SyncTableConfig};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 fn read_templates() -> Vec<(String, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
@@ -194,6 +197,46 @@ async fn seed_all_pages(env: &TestEnv) {
         )
         .await
         .unwrap();
+    env.state
+        .state_store
+        .save_batch(&[Checkpoint {
+            table: "lot_hist".into(),
+            token: 3,
+            state: json!({
+                "hw": 4200,
+                "holes": [{ "start": 100, "end": 101, "first_seen_ms": 1000 }],
+                "last_batch_id": 55,
+                "applied_batch_id": 55,
+                "lag_seconds": 4
+            }),
+        }])
+        .await
+        .unwrap();
+    env.state
+        .work_queue
+        .enqueue(Split {
+            id: 7001,
+            job_id: 90,
+            table: "lot_hist".into(),
+            partition: None,
+            payload: SplitPayload::Serial {
+                lower: Some(1),
+                upper: Some(100),
+            },
+            estimated_rows: Some(100),
+        })
+        .await
+        .unwrap();
+    env.state
+        .leader_election
+        .campaign("pod-leader-1", Duration::from_secs(60))
+        .await
+        .unwrap();
+    env.state
+        .lease_store
+        .acquire("enum:lot_hist", "pod-worker-1", Duration::from_secs(60))
+        .await
+        .unwrap();
 }
 
 fn assert_rendered_page_rules(route: &str, lang: &str, html: &str, is_console_page: bool) {
@@ -305,13 +348,15 @@ fn assert_rendered_page_rules(route: &str, lang: &str, html: &str, is_console_pa
 async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
     let env = TestEnv::new().await;
     seed_all_pages(&env).await;
-    let (admin_c, _) = env.login_as("admin1", "Pass1234!").await;
+    let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
 
     let console_routes = [
         "/",
         "/tables",
         "/sources",
         "/schedules",
+        "/jobs",
+        "/cluster",
         "/approvals",
         "/audit",
         "/users",
@@ -365,6 +410,21 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
                 println!("=== SNIPPET {route} ===\n{snippet}\n");
             }
         }
+
+        // Also check rendered /approvals/preview response obeys all page rules
+        let pv_body = form_encode(&[
+            ("_csrf", &admin_csrf),
+            ("action", "Replay"),
+            ("target_table", "lot_hist"),
+            ("params", r#"{"from_batch":10}"#),
+            ("reason", "replay preview check"),
+        ]);
+        let pv_resp = env
+            .post_form("/approvals/preview", &pv_body, Some(&cookie))
+            .await;
+        assert_eq!(pv_resp.status(), StatusCode::OK);
+        let pv_html = body_text(pv_resp).await;
+        assert_rendered_page_rules("/approvals/preview", lang_code, &pv_html, true);
     }
 
     // Verify /lang/en and /lang/zh-TW switcher sets cookie and redirects cleanly

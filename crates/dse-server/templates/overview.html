@@ -10,11 +10,17 @@
 </div>
 {% endblock %}
 {% block content %}
-<div class="row g-3" data-tour="1" data-tour-title="{{ t.nav_overview }}" data-tour-text="{{ t.tour_overview_cards }}">
+<div class="row g-3 mb-3" data-tour="1" data-tour-title="{{ t.nav_overview }}" data-tour-text="{{ t.tour_overview_cards }}">
   <div class="col-md-4 col-lg-2">
     <div class="cc-stat cc-stat-healthy">
       <div class="cc-stat-label">{{ t.card_engine_status }}</div>
-      <div class="cc-stat-value cc-health-healthy">{{ t.status_ready }}</div>
+      <div class="cc-stat-value cc-health-healthy">{{ store_mode }}</div>
+    </div>
+  </div>
+  <div class="col-md-4 col-lg-2">
+    <div class="cc-stat">
+      <div class="cc-stat-label">{{ t.card_config_version }}</div>
+      <div class="cc-stat-value cc-mono">v{{ config_version }}</div>
     </div>
   </div>
   <div class="col-md-4 col-lg-2">
@@ -30,12 +36,6 @@
     </div>
   </div>
   <div class="col-md-4 col-lg-2">
-    <div class="cc-stat">
-      <div class="cc-stat-label">{{ t.card_schedules }}</div>
-      <div class="cc-stat-value">{{ schedule_count }}</div>
-    </div>
-  </div>
-  <div class="col-md-4 col-lg-2">
     <div class="cc-stat cc-stat-gold">
       <div class="cc-stat-label">{{ t.card_pending_approvals }}</div>
       <div class="cc-stat-value">{{ pending_approvals }}</div>
@@ -46,6 +46,49 @@
       <div class="cc-stat-label">{{ t.card_audit_events }}</div>
       <div class="cc-stat-value">{{ audit_count }}</div>
     </div>
+  </div>
+</div>
+
+<div class="cc-panel" data-tour="2" data-tour-title="{{ t.ov_table_status }}" data-tour-text="{{ t.tour_overview_table }}">
+  <div class="cc-panel-head d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
+    <span class="fw-semibold">{{ t.ov_table_status }}</span>
+    <span class="cc-muted cc-mono">{{ t.card_schedules }}: {{ schedule_count }}</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>{{ t.tbl_name }}</th>
+          <th>{{ t.tbl_source }}</th>
+          <th>{{ t.tbl_mode }}</th>
+          <th>{{ t.ov_hw }}</th>
+          <th>{{ t.ov_holes }}</th>
+          <th>{{ t.ov_suspect_holes }}</th>
+          <th>{{ t.ov_last_batch }}</th>
+          <th>{{ t.ov_lag }}</th>
+          <th>{{ t.status }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if tables.is_empty() %}
+        <tr><td colspan="9" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in tables %}
+        <tr{% if row.paused %} class="cc-off"{% endif %}>
+          <td class="cc-name cc-mono">{{ row.name }}</td>
+          <td class="cc-mono">{{ row.source }}</td>
+          <td><span class="cc-tag cc-tag-info">{{ row.mode }}</span></td>
+          <td class="cc-mono">{{ row.high_watermark }}</td>
+          <td class="cc-mono">{{ row.hole_count }}</td>
+          <td class="cc-mono">{% if row.suspect_hole_count > 0 %}<span class="cc-tag cc-tag-danger">{{ row.suspect_hole_count }}</span>{% else %}0{% endif %}</td>
+          <td class="cc-mono">{{ row.last_batch_id }}</td>
+          <td class="cc-mono">{{ row.lag_display }}</td>
+          <td>{% if row.paused %}<span class="cc-status cc-status-off">{{ t.paused }}</span>{% else %}<span class="cc-status cc-status-on">{{ t.active }}</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
   </div>
 </div>
 {% endblock %}

@@ -1,13 +1,19 @@
-//! `dse-server` — Web console and HTTP API skeleton for `doris-sync-engine`.
+//! `dse-server` — Web console and HTTP API for `doris-sync-engine`.
 //!
 //! Provides:
+//! - Configurable storage backends via [`StoreBundle`] (`local` using `dse-coord-local` +
+//!   in-memory stores, or `pg` using `dse-coord-pg` + `dse-state-pg` + PostgreSQL append-only
+//!   `dse_audit` and `dse_approval` tables)
 //! - Axum + Askama bilingual (`zh-TW` / `en`) console with embedded Bootstrap 5.3 assets
 //! - Argon2id password authentication, HMAC-signed `HttpOnly; SameSite=Lax` cookies,
 //!   CSRF verification on every `POST`, login lockout rate limiting, and explicit first-admin bootstrap
 //! - 4-role RBAC (`viewer`, `operator`, `approver`, `admin`) enforced on every route
-//! - Append-only [`AuditStore`] trait + [`InMemoryAuditStore`]
-//! - Two-person approval workflow (`DataInit`, `SwitchSource`, `Replay`, `Purge`) plus
+//! - Append-only [`AuditStore`] trait (`InMemoryAuditStore`, `PgAuditStore`)
+//! - Two-person approval workflow (`DataInit`, `SwitchSource`, `Replay`, `Purge`) with pre-submit
+//!   impact preview, backed by [`ApprovalStore`] (`InMemoryApprovalStore`, `PgApprovalStore`), plus
 //!   admin-only emergency single-person execution flagged in audit
+//! - Read-only Overview checkpoints (`StateStore`), `/jobs` (`WorkQueue` + leases), and `/cluster`
+//!   (leader/rebalancer + active workers)
 //! - `/healthz` and Prometheus `/metrics`
 
 pub mod approval;
@@ -16,9 +22,13 @@ pub mod auth;
 pub mod i18n;
 pub mod metrics;
 pub mod models;
+pub mod stores;
 pub mod web;
 
-pub use approval::{ApprovalRequest, ApprovalService, ApprovalStatus, DangerousAction};
+pub use approval::{
+    ApprovalPreview, ApprovalRequest, ApprovalService, ApprovalStatus, ApprovalStore,
+    DangerousAction, InMemoryApprovalStore,
+};
 pub use audit::{AuditEntry, AuditStore, InMemoryAuditStore};
 pub use auth::{
     CSRF_COOKIE_NAME, LANG_COOKIE_NAME, LoginRateLimiter, PublicUser, Role, SESSION_COOKIE_NAME,
@@ -26,5 +36,13 @@ pub use auth::{
 };
 pub use i18n::{Lang, Strings};
 pub use metrics::Metrics;
-pub use models::{ConfigRepo, ScheduleConfig, SourceConfig, SyncTableConfig, Versioned};
+pub use models::{
+    CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig,
+    SyncTableConfig, Versioned,
+};
+pub use stores::{
+    ClusterSnapshot, LeaseView, LocalRuntime, PgApprovalStore, PgAuditStore, PgRuntimeInspector,
+    RuntimeInspector, StoreBundle, StoreConfig, StoreMode, WorkItemView, WorkerView,
+    run_console_migrations,
+};
 pub use web::{AppState, build_router};

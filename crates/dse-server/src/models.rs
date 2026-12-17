@@ -3,9 +3,10 @@
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use dse_core::schedule::next_fire;
-use dse_core::traits::ConfigStore;
+use dse_core::traits::{Checkpoint, ConfigStore};
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -40,12 +41,31 @@ impl SourceConfig {
         if self.dsn.trim().is_empty() {
             return Err(Error::InvalidInput("dsn is required".into()));
         }
+        if self.dsn.contains('@') && self.dsn.contains("://") {
+            return Err(Error::InvalidInput(
+                "dsn must not embed inline credentials; use username + secret_ref".into(),
+            ));
+        }
         if self.username.trim().is_empty() {
             return Err(Error::InvalidInput("username is required".into()));
         }
-        if self.secret_ref.trim().is_empty() {
+        let sref = self.secret_ref.trim();
+        if sref.is_empty() {
             return Err(Error::InvalidInput(
                 "secret_ref (secret name) is required".into(),
+            ));
+        }
+        let lower_ref = sref.to_ascii_lowercase();
+        if sref.len() > 128
+            || sref.bytes().any(|b| b.is_ascii_whitespace())
+            || lower_ref.contains("password=")
+            || lower_ref.contains("secret=")
+            || !sref.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':')
+            })
+        {
+            return Err(Error::InvalidInput(
+                "secret_ref must be a SecretProvider reference (e.g. env:DSE_ORACLE_PASS or oracle/mfga), never a raw password".into(),
             ));
         }
         Tz::from_str(self.timezone.trim()).map_err(|_| {
@@ -392,6 +412,132 @@ impl ConfigRepo {
             version: entry.version,
         })
     }
+
+    pub async fn config_version(&self) -> Result<u64> {
+        self.store.config_version().await
+    }
+}
+
+/// Default suspect-hole threshold (1 hour, matching `docs/schema.md` `hole_suspect_after`).
+pub const DEFAULT_HOLE_SUSPECT_AFTER_MS: u64 = 3_600_000;
+
+/// Parsed checkpoint status summary displayed on the Overview page and Approval previews.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointSummary {
+    pub has_checkpoint: bool,
+    pub token: u64,
+    pub epoch: u32,
+    pub high_watermark: u64,
+    pub hole_count: usize,
+    pub suspect_hole_count: usize,
+    pub last_batch_id: u64,
+    pub applied_batch_id: u64,
+    pub lag_seconds: Option<u64>,
+    pub lag_display: String,
+}
+
+#[derive(Deserialize)]
+struct RawSavedHole {
+    #[serde(default)]
+    start: u64,
+    #[serde(default)]
+    end: u64,
+    #[serde(default)]
+    first_seen_ms: u64,
+    #[serde(default)]
+    suspect: Option<bool>,
+}
+
+impl CheckpointSummary {
+    /// Parse a [`Checkpoint`] stored by `dse-engine` (or compatible JSON) into display metrics.
+    pub fn from_checkpoint(cp: Option<&Checkpoint>, now: DateTime<Utc>, suspect_after_ms: u64) -> Self {
+        let Some(cp) = cp else {
+            return Self {
+                has_checkpoint: false,
+                lag_display: "-".into(),
+                ..Self::default()
+            };
+        };
+        let state = &cp.state;
+        let hw = state.get("hw").and_then(Value::as_u64).unwrap_or(0);
+        let epoch = state.get("epoch").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let last_batch_id = state
+            .get("last_batch_id")
+            .or_else(|| state.get("log_batch"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let applied_batch_id = state
+            .get("applied_batch_id")
+            .or_else(|| state.get("applied_batch"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        let now_ms = u64::try_from(now.timestamp_millis()).unwrap_or(0);
+        let mut hole_count = 0usize;
+        let mut suspect_hole_count = 0usize;
+        if let Some(arr) = state.get("holes").and_then(Value::as_array) {
+            for item in arr {
+                if let Ok(h) = serde_json::from_value::<RawSavedHole>(item.clone()) {
+                    let span_len = if h.end >= h.start && h.start > 0 {
+                        usize::try_from(h.end - h.start + 1).unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    hole_count = hole_count.saturating_add(span_len);
+                    let is_suspect = match h.suspect {
+                        Some(flag) => flag,
+                        None => {
+                            h.first_seen_ms > 0
+                                && now_ms.saturating_sub(h.first_seen_ms) >= suspect_after_ms
+                        }
+                    };
+                    if is_suspect {
+                        suspect_hole_count = suspect_hole_count.saturating_add(span_len);
+                    }
+                }
+            }
+        }
+
+        // Compute lag display from explicit lag_seconds, last_cdc_created_at_ms / updated_at_ms,
+        // or pending unapplied batches if no timestamp is present in the checkpoint.
+        let lag_seconds = if let Some(s) = state.get("lag_seconds").and_then(Value::as_u64) {
+            Some(s)
+        } else if let Some(ts_ms) = state
+            .get("last_cdc_created_at_ms")
+            .or_else(|| state.get("updated_at_ms"))
+            .or_else(|| state.get("incr_watermark_ms"))
+            .and_then(Value::as_i64)
+            .filter(|&v| v > 0)
+        {
+            let diff_ms = now.timestamp_millis().saturating_sub(ts_ms).max(0) as u64;
+            Some(diff_ms / 1000)
+        } else {
+            None
+        };
+
+        let lag_display = match lag_seconds {
+            Some(s) if s < 60 => format!("{s}s"),
+            Some(s) if s < 3600 => format!("{}m {}s", s / 60, s % 60),
+            Some(s) => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+            None if last_batch_id > applied_batch_id => {
+                format!("Δ{}b", last_batch_id - applied_batch_id)
+            }
+            None => "0s".into(),
+        };
+
+        Self {
+            has_checkpoint: true,
+            token: cp.token,
+            epoch,
+            high_watermark: hw,
+            hole_count,
+            suspect_hole_count,
+            last_batch_id,
+            applied_batch_id,
+            lag_seconds,
+            lag_display,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -471,5 +617,65 @@ mod tests {
         assert_eq!(fires.len(), 5);
         assert_eq!(fires[0], "2026-06-01 08:30 CST");
         assert_eq!(fires[4], "2026-06-01 10:30 CST");
+    }
+
+    #[test]
+    fn source_validation_rejects_inline_credentials_and_raw_passwords() {
+        let mut src = SourceConfig {
+            name: "ora_mfga".into(),
+            kind: "oracle".into(),
+            source_group: Some("mfg".into()),
+            dsn: "postgres://user:rawpass@127.0.0.1:5432/db".into(),
+            username: "DSE_READER".into(),
+            secret_ref: "env:DSE_ORACLE_PASS".into(),
+            timezone: "Asia/Taipei".into(),
+            change_probe: false,
+            enabled: true,
+        };
+        assert!(src.validate().is_err());
+
+        src.dsn = "127.0.0.1:11521/FREEPDB1".into();
+        src.secret_ref = "password=supersecret".into();
+        assert!(src.validate().is_err());
+
+        src.secret_ref = "my secret with spaces".into();
+        assert!(src.validate().is_err());
+
+        src.secret_ref = "env:DSE_ORACLE_MFGA_PASSWORD".into();
+        assert!(src.validate().is_ok());
+    }
+
+    #[test]
+    fn checkpoint_summary_parses_hw_holes_suspect_holes_and_lag() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+        let old_ms = (now.timestamp_millis() - 4_000_000) as u64; // > 1h ago -> suspect
+        let fresh_ms = (now.timestamp_millis() - 30_000) as u64; // 30s ago -> not suspect
+        let cp = Checkpoint {
+            table: "lot_hist".into(),
+            token: 7,
+            state: serde_json::json!({
+                "source_name": "MFGA",
+                "epoch": 2,
+                "hw": 12345,
+                "holes": [
+                    { "start": 100, "end": 101, "first_seen_ms": old_ms },
+                    { "start": 200, "end": 200, "first_seen_ms": fresh_ms }
+                ],
+                "last_batch_id": 900,
+                "applied_batch_id": 899,
+                "last_cdc_created_at_ms": now.timestamp_millis() - 42_000
+            }),
+        };
+        let sum = CheckpointSummary::from_checkpoint(Some(&cp), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        assert!(sum.has_checkpoint);
+        assert_eq!(sum.token, 7);
+        assert_eq!(sum.epoch, 2);
+        assert_eq!(sum.high_watermark, 12345);
+        assert_eq!(sum.hole_count, 3);
+        assert_eq!(sum.suspect_hole_count, 2);
+        assert_eq!(sum.last_batch_id, 900);
+        assert_eq!(sum.applied_batch_id, 899);
+        assert_eq!(sum.lag_seconds, Some(42));
+        assert_eq!(sum.lag_display, "42s");
     }
 }

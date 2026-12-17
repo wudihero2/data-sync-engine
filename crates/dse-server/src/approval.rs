@@ -1,17 +1,20 @@
 //! Two-person approval workflow for dangerous actions (`DataInit`, `SwitchSource`,
 //! `Replay`, `Purge`) plus an admin-only emergency single-person override flagged in audit.
+//!
+//! Backed by the [`ApprovalStore`] trait with both [`InMemoryApprovalStore`] (local/dev)
+//! and `PgApprovalStore` (PostgreSQL table `dse_approval`).
 
 use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::Role;
 use crate::metrics::Metrics;
+use crate::models::{CheckpointSummary, SyncTableConfig};
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dse_core::traits::ConfigStore;
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-const APPROVALS_KEY: &str = "approvals:records";
+use tokio::sync::RwLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DangerousAction {
@@ -61,6 +64,16 @@ impl ApprovalStatus {
             Self::EmergencyExecuted => "emergency_executed",
         }
     }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim() {
+            "pending" => Ok(Self::Pending),
+            "approved_executed" => Ok(Self::ApprovedExecuted),
+            "rejected" => Ok(Self::Rejected),
+            "emergency_executed" => Ok(Self::EmergencyExecuted),
+            other => Err(Error::Backend(format!("unknown approval status '{other}'"))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,49 +93,204 @@ pub struct ApprovalRequest {
     pub execution_stub: Option<String>,
 }
 
+/// Pre-submission impact preview for a dangerous action (e.g., Replay, DataInit, SwitchSource, Purge).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalPreview {
+    pub action: DangerousAction,
+    pub target_table: String,
+    pub params: Value,
+    pub reason: String,
+    pub table_found: bool,
+    pub bound_source: Option<String>,
+    pub sync_mode: Option<String>,
+    pub checkpoint_hw: Option<u64>,
+    pub checkpoint_holes: usize,
+    pub checkpoint_last_batch: Option<u64>,
+    pub impact_summary: String,
+}
+
+/// Persistent storage contract for two-person approval requests.
+#[async_trait]
+pub trait ApprovalStore: Send + Sync {
+    async fn list(&self) -> Result<Vec<ApprovalRequest>>;
+    async fn get(&self, id: u64) -> Result<Option<ApprovalRequest>>;
+    async fn pending_count(&self) -> Result<usize>;
+    async fn insert(&self, req: ApprovalRequest) -> Result<ApprovalRequest>;
+    /// Atomically transition request `id` from `expected` to `updated.status`.
+    /// Must return `Error::NotFound` if `id` does not exist or `Error::Conflict` if its status
+    /// no longer matches `expected`.
+    async fn transition(
+        &self,
+        id: u64,
+        expected: ApprovalStatus,
+        updated: ApprovalRequest,
+    ) -> Result<ApprovalRequest>;
+}
+
+/// In-memory [`ApprovalStore`] used in `local` mode and unit tests.
+#[derive(Default, Clone)]
+pub struct InMemoryApprovalStore {
+    items: Arc<RwLock<Vec<ApprovalRequest>>>,
+}
+
+impl InMemoryApprovalStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl ApprovalStore for InMemoryApprovalStore {
+    async fn list(&self) -> Result<Vec<ApprovalRequest>> {
+        let g = self.items.read().await;
+        Ok(g.iter().rev().cloned().collect())
+    }
+
+    async fn get(&self, id: u64) -> Result<Option<ApprovalRequest>> {
+        let g = self.items.read().await;
+        Ok(g.iter().find(|r| r.id == id).cloned())
+    }
+
+    async fn pending_count(&self) -> Result<usize> {
+        let g = self.items.read().await;
+        Ok(g.iter()
+            .filter(|r| r.status == ApprovalStatus::Pending)
+            .count())
+    }
+
+    async fn insert(&self, mut req: ApprovalRequest) -> Result<ApprovalRequest> {
+        let mut g = self.items.write().await;
+        let id = g.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        req.id = id;
+        g.push(req.clone());
+        Ok(req)
+    }
+
+    async fn transition(
+        &self,
+        id: u64,
+        expected: ApprovalStatus,
+        mut updated: ApprovalRequest,
+    ) -> Result<ApprovalRequest> {
+        let mut g = self.items.write().await;
+        let item = g.iter_mut().find(|r| r.id == id).ok_or(Error::NotFound)?;
+        if item.status != expected {
+            return Err(Error::Conflict);
+        }
+        updated.id = id;
+        *item = updated.clone();
+        Ok(updated)
+    }
+}
+
 #[derive(Clone)]
 pub struct ApprovalService {
-    config: Arc<dyn ConfigStore>,
+    store: Arc<dyn ApprovalStore>,
     audit: Arc<dyn AuditStore>,
     metrics: Arc<Metrics>,
 }
 
 impl ApprovalService {
     pub fn new(
-        config: Arc<dyn ConfigStore>,
+        store: Arc<dyn ApprovalStore>,
         audit: Arc<dyn AuditStore>,
         metrics: Arc<Metrics>,
     ) -> Self {
         Self {
-            config,
+            store,
             audit,
             metrics,
         }
     }
 
-    async fn load_all(&self) -> Result<(Option<u64>, Vec<ApprovalRequest>)> {
-        match self.config.get(APPROVALS_KEY).await? {
-            Some(entry) => {
-                let list: Vec<ApprovalRequest> =
-                    serde_json::from_value(entry.value).map_err(|e| Error::Backend(e.to_string()))?;
-                Ok((Some(entry.version), list))
-            }
-            None => Ok((None, Vec::new())),
-        }
-    }
-
     pub async fn list(&self) -> Result<Vec<ApprovalRequest>> {
-        let (_, mut items) = self.load_all().await?;
-        items.reverse();
-        Ok(items)
+        self.store.list().await
     }
 
     pub async fn pending_count(&self) -> Result<usize> {
-        let (_, items) = self.load_all().await?;
-        Ok(items
-            .iter()
-            .filter(|r| r.status == ApprovalStatus::Pending)
-            .count())
+        self.store.pending_count().await
+    }
+
+    /// Build a read-only preview of a dangerous action (e.g. Replay / DataInit / SwitchSource /
+    /// Purge) using current table config and checkpoint state before submitting for two-person
+    /// approval.
+    pub fn build_preview(
+        action: DangerousAction,
+        target_table: &str,
+        params: Value,
+        reason: &str,
+        table_cfg: Option<&SyncTableConfig>,
+        checkpoint: Option<&CheckpointSummary>,
+    ) -> Result<ApprovalPreview> {
+        let target = target_table.trim();
+        let reason_clean = reason.trim();
+        if target.is_empty() {
+            return Err(Error::InvalidInput("target_table is required".into()));
+        }
+        if reason_clean.is_empty() {
+            return Err(Error::InvalidInput("reason is required".into()));
+        }
+
+        let (table_found, bound_source, sync_mode) = match table_cfg {
+            Some(c) => (true, Some(c.source.clone()), Some(c.mode.clone())),
+            None => (false, None, None),
+        };
+        let (checkpoint_hw, checkpoint_holes, checkpoint_last_batch) = match checkpoint {
+            Some(cp) if cp.has_checkpoint => (
+                Some(cp.high_watermark),
+                cp.hole_count,
+                Some(cp.last_batch_id),
+            ),
+            _ => (None, 0, None),
+        };
+
+        let impact_summary = match action {
+            DangerousAction::Replay => format!(
+                "Replay log->raw on {} (hw={}, holes={}, last_batch={}); params={}",
+                target,
+                checkpoint_hw
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                checkpoint_holes,
+                checkpoint_last_batch
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                params
+            ),
+            DangerousAction::DataInit => format!(
+                "Full shadow rebuild + atomic swap on {} (source={}, mode={})",
+                target,
+                bound_source.as_deref().unwrap_or("-"),
+                sync_mode.as_deref().unwrap_or("-")
+            ),
+            DangerousAction::SwitchSource => format!(
+                "Switch active source binding for {} (current={}); epoch+1 + rewind",
+                target,
+                bound_source.as_deref().unwrap_or("-")
+            ),
+            DangerousAction::Purge => format!(
+                "Purge retention window on {} (hw={}); params={}",
+                target,
+                checkpoint_hw
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                params
+            ),
+        };
+
+        Ok(ApprovalPreview {
+            action,
+            target_table: target.to_string(),
+            params,
+            reason: reason_clean.to_string(),
+            table_found,
+            bound_source,
+            sync_mode,
+            checkpoint_hw,
+            checkpoint_holes,
+            checkpoint_last_batch,
+            impact_summary,
+        })
     }
 
     /// Submit a new two-person approval request (Operator or Admin).
@@ -136,7 +304,9 @@ impl ApprovalService {
         reason: &str,
     ) -> Result<ApprovalRequest> {
         if !role.can_operate() {
-            return Err(Error::InvalidInput("role cannot submit approval requests".into()));
+            return Err(Error::InvalidInput(
+                "role cannot submit approval requests".into(),
+            ));
         }
         let target = target_table.trim();
         let reason_clean = reason.trim();
@@ -147,10 +317,8 @@ impl ApprovalService {
             return Err(Error::InvalidInput("reason is required".into()));
         }
 
-        let (expected, mut list) = self.load_all().await?;
-        let id = list.iter().map(|r| r.id).max().unwrap_or(0) + 1;
         let req = ApprovalRequest {
-            id,
+            id: 0,
             action,
             target_table: target.to_string(),
             params,
@@ -164,14 +332,7 @@ impl ApprovalService {
             emergency: false,
             execution_stub: None,
         };
-        list.push(req.clone());
-        self.config
-            .put(
-                APPROVALS_KEY,
-                expected,
-                serde_json::to_value(&list).map_err(|e| Error::Backend(e.to_string()))?,
-            )
-            .await?;
+        let saved = self.store.insert(req).await?;
 
         self.audit
             .append(AuditEntry {
@@ -180,15 +341,15 @@ impl ApprovalService {
                 actor: actor.to_string(),
                 role,
                 action: format!("approval.request.{}", action.as_str()),
-                target: format!("{target}#{id}"),
+                target: format!("{target}#{}", saved.id),
                 before: None,
-                after: Some(serde_json::to_value(&req).unwrap_or(Value::Null)),
+                after: Some(serde_json::to_value(&saved).unwrap_or(Value::Null)),
                 result: "ok".into(),
                 emergency: false,
                 reason: Some(reason_clean.to_string()),
             })
             .await?;
-        Ok(req)
+        Ok(saved)
     }
 
     /// Approve and stub-execute a pending request (Approver or Admin; MUST be a different user).
@@ -202,24 +363,20 @@ impl ApprovalService {
         if !role.can_approve() {
             return Err(Error::InvalidInput("role cannot approve requests".into()));
         }
-        let (expected, mut list) = self.load_all().await?;
-        let item = list
-            .iter_mut()
-            .find(|r| r.id == id)
-            .ok_or(Error::NotFound)?;
-        if item.status != ApprovalStatus::Pending {
+        let existing = self.store.get(id).await?.ok_or(Error::NotFound)?;
+        if existing.status != ApprovalStatus::Pending {
             return Err(Error::Conflict);
         }
-        if item.requested_by == actor {
+        if existing.requested_by == actor {
             self.audit
                 .append(AuditEntry {
                     id: 0,
                     timestamp: Utc::now(),
                     actor: actor.to_string(),
                     role,
-                    action: format!("approval.approve.{}", item.action.as_str()),
-                    target: format!("{}#{id}", item.target_table),
-                    before: Some(serde_json::to_value(&*item).unwrap_or(Value::Null)),
+                    action: format!("approval.approve.{}", existing.action.as_str()),
+                    target: format!("{}#{id}", existing.target_table),
+                    before: Some(serde_json::to_value(&existing).unwrap_or(Value::Null)),
                     after: None,
                     result: "denied:self_approval".into(),
                     emergency: false,
@@ -231,26 +388,26 @@ impl ApprovalService {
             ));
         }
 
-        let before = serde_json::to_value(&*item).unwrap_or(Value::Null);
+        let before = serde_json::to_value(&existing).unwrap_or(Value::Null);
         let now = Utc::now();
-        item.status = ApprovalStatus::ApprovedExecuted;
-        item.decided_by = Some(actor.to_string());
-        item.decided_at = Some(now);
-        item.decision_note = note.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        item.execution_stub = Some(format!(
+        let mut next = existing;
+        next.status = ApprovalStatus::ApprovedExecuted;
+        next.decided_by = Some(actor.to_string());
+        next.decided_at = Some(now);
+        next.decision_note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        next.execution_stub = Some(format!(
             "stub: recorded {} for {} (approved by {})",
-            item.action.as_str(),
-            item.target_table,
+            next.action.as_str(),
+            next.target_table,
             actor
         ));
-        let updated = item.clone();
 
-        self.config
-            .put(
-                APPROVALS_KEY,
-                expected,
-                serde_json::to_value(&list).map_err(|e| Error::Backend(e.to_string()))?,
-            )
+        let updated = self
+            .store
+            .transition(id, ApprovalStatus::Pending, next)
             .await?;
 
         self.audit
@@ -282,28 +439,24 @@ impl ApprovalService {
         if !role.can_approve() {
             return Err(Error::InvalidInput("role cannot reject requests".into()));
         }
-        let (expected, mut list) = self.load_all().await?;
-        let item = list
-            .iter_mut()
-            .find(|r| r.id == id)
-            .ok_or(Error::NotFound)?;
-        if item.status != ApprovalStatus::Pending {
+        let existing = self.store.get(id).await?.ok_or(Error::NotFound)?;
+        if existing.status != ApprovalStatus::Pending {
             return Err(Error::Conflict);
         }
-        let before = serde_json::to_value(&*item).unwrap_or(Value::Null);
+        let before = serde_json::to_value(&existing).unwrap_or(Value::Null);
         let now = Utc::now();
-        item.status = ApprovalStatus::Rejected;
-        item.decided_by = Some(actor.to_string());
-        item.decided_at = Some(now);
-        item.decision_note = note.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let updated = item.clone();
+        let mut next = existing;
+        next.status = ApprovalStatus::Rejected;
+        next.decided_by = Some(actor.to_string());
+        next.decided_at = Some(now);
+        next.decision_note = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
-        self.config
-            .put(
-                APPROVALS_KEY,
-                expected,
-                serde_json::to_value(&list).map_err(|e| Error::Backend(e.to_string()))?,
-            )
+        let updated = self
+            .store
+            .transition(id, ApprovalStatus::Pending, next)
             .await?;
 
         self.audit
@@ -350,11 +503,9 @@ impl ApprovalService {
             ));
         }
 
-        let (expected, mut list) = self.load_all().await?;
-        let id = list.iter().map(|r| r.id).max().unwrap_or(0) + 1;
         let now = Utc::now();
         let req = ApprovalRequest {
-            id,
+            id: 0,
             action,
             target_table: target.to_string(),
             params,
@@ -373,15 +524,7 @@ impl ApprovalService {
                 actor
             )),
         };
-        list.push(req.clone());
-
-        self.config
-            .put(
-                APPROVALS_KEY,
-                expected,
-                serde_json::to_value(&list).map_err(|e| Error::Backend(e.to_string()))?,
-            )
-            .await?;
+        let saved = self.store.insert(req).await?;
 
         self.metrics.inc_emergency_approval();
         self.audit
@@ -391,10 +534,10 @@ impl ApprovalService {
                 actor: actor.to_string(),
                 role,
                 action: format!("approval.emergency.{}", action.as_str()),
-                target: format!("{target}#{id}"),
+                target: format!("{target}#{}", saved.id),
                 before: None,
                 after: Some(json!({
-                    "request": req,
+                    "request": saved,
                     "emergency": true
                 })),
                 result: "ok".into(),
@@ -403,6 +546,6 @@ impl ApprovalService {
             })
             .await?;
 
-        Ok(req)
+        Ok(saved)
     }
 }
