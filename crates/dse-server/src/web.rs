@@ -1,0 +1,2328 @@
+//! Axum HTTP router, Askama HTML views, embedded static assets, RBAC & CSRF enforcement,
+//! `/healthz`, and `/metrics`.
+
+use crate::approval::{ApprovalService, ApprovalStatus, DangerousAction};
+use crate::audit::{AuditEntry, AuditStore};
+use crate::auth::{
+    CSRF_COOKIE_NAME, LANG_COOKIE_NAME, LoginRateLimiter, Role, SESSION_COOKIE_NAME, Session,
+    SessionManager, UserService, constant_time_eq, get_cookie, random_hex,
+};
+use crate::i18n::{Lang, Strings};
+use crate::metrics::Metrics;
+use crate::models::{ConfigRepo, ScheduleConfig, SourceConfig, SyncTableConfig};
+use askama::Template;
+use axum::extract::{Form, MatchedPath, Path, Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use chrono::Utc;
+use dse_core::traits::ConfigStore;
+use dse_core::Error;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+const STATIC_BOOTSTRAP_CSS: &[u8] = include_bytes!("../static/bootstrap.min.css");
+const STATIC_BOOTSTRAP_JS: &[u8] = include_bytes!("../static/bootstrap.bundle.min.js");
+const STATIC_APP_CSS: &[u8] = include_bytes!("../static/app.css");
+const STATIC_APP_JS: &[u8] = include_bytes!("../static/app.js");
+const STATIC_FAVICON_SVG: &[u8] = include_bytes!("../static/favicon.svg");
+
+const CSP_HEADER: &str =
+    "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:";
+
+/// Shared application state for the console HTTP server.
+#[derive(Clone)]
+pub struct AppState {
+    pub config_repo: ConfigRepo,
+    pub users: UserService,
+    pub approvals: ApprovalService,
+    pub audit: Arc<dyn AuditStore>,
+    pub sessions: SessionManager,
+    pub rate_limiter: LoginRateLimiter,
+    pub metrics: Arc<Metrics>,
+}
+
+impl AppState {
+    /// Construct a new [`AppState`] with default session TTL (8h) and login lockout
+    /// (5 failures in 15m triggers a 15m lockout).
+    pub fn new(
+        config_store: Arc<dyn ConfigStore>,
+        audit: Arc<dyn AuditStore>,
+        signing_key: Vec<u8>,
+    ) -> Self {
+        Self::with_options(
+            config_store,
+            audit,
+            signing_key,
+            Duration::from_secs(8 * 3600),
+            LoginRateLimiter::new(5, Duration::from_secs(15 * 60), Duration::from_secs(15 * 60)),
+        )
+    }
+
+    pub fn with_options(
+        config_store: Arc<dyn ConfigStore>,
+        audit: Arc<dyn AuditStore>,
+        signing_key: Vec<u8>,
+        session_ttl: Duration,
+        rate_limiter: LoginRateLimiter,
+    ) -> Self {
+        let metrics = Arc::new(Metrics::new());
+        let config_repo = ConfigRepo::new(Arc::clone(&config_store));
+        let users = UserService::new(Arc::clone(&config_store));
+        let approvals = ApprovalService::new(config_store, Arc::clone(&audit), Arc::clone(&metrics));
+        let sessions = SessionManager::new(signing_key, session_ttl);
+        Self {
+            config_repo,
+            users,
+            approvals,
+            audit,
+            sessions,
+            rate_limiter,
+            metrics,
+        }
+    }
+}
+
+/// Build the complete Axum [`Router`] with all console pages, static assets, `/healthz`,
+/// `/metrics`, security headers, and Prometheus HTTP request counters.
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        // Observability & embedded static assets
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics_endpoint))
+        .route("/static/{file}", get(static_asset))
+        // Language switcher & auth
+        .route("/lang/{lang}", get(switch_lang))
+        .route("/login", get(login_page).post(login_submit))
+        .route("/logout", post(logout_submit))
+        // Console pages
+        .route("/", get(overview_page))
+        .route("/tables", get(tables_page).post(tables_create))
+        .route("/tables/{name}/edit", post(tables_edit))
+        .route("/tables/{name}/pause", post(tables_pause))
+        .route("/tables/{name}/resume", post(tables_resume))
+        .route("/sources", get(sources_page).post(sources_create))
+        .route("/sources/{name}/edit", post(sources_edit))
+        .route("/schedules", get(schedules_page).post(schedules_create))
+        .route("/schedules/{name}/edit", post(schedules_edit))
+        .route("/schedules/{name}/toggle", post(schedules_toggle))
+        .route("/approvals", get(approvals_page))
+        .route("/approvals/request", post(approvals_request))
+        .route("/approvals/{id}/approve", post(approvals_approve))
+        .route("/approvals/{id}/reject", post(approvals_reject))
+        .route("/approvals/emergency", post(approvals_emergency))
+        .route("/audit", get(audit_page))
+        .route("/users", get(users_page).post(users_create))
+        .route("/users/{username}/role", post(users_change_role))
+        .route("/users/{username}/toggle", post(users_toggle))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            metrics_and_security_headers,
+        ))
+        .with_state(state)
+}
+
+async fn metrics_and_security_headers(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let mut resp = next.run(req).await;
+    state
+        .metrics
+        .record_http_request(&method, &path, resp.status().as_u16());
+
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(CSP_HEADER),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: language, auth, RBAC, CSRF, audit, rendering
+// ---------------------------------------------------------------------------
+
+struct AuthUser {
+    session: Session,
+    role: Role,
+}
+
+fn detect_lang(headers: &HeaderMap) -> Lang {
+    headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| get_cookie(c, LANG_COOKIE_NAME))
+        .map(Lang::from_code)
+        .unwrap_or(Lang::ZhTw)
+}
+
+async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<AuthUser, Response> {
+    let cookie_hdr = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some(signed) = get_cookie(cookie_hdr, SESSION_COOKIE_NAME) else {
+        return Err(Redirect::to("/login").into_response());
+    };
+    let Some(session) = state.sessions.lookup(signed).await else {
+        return Err(Redirect::to("/login").into_response());
+    };
+    let Ok(Some((user, _))) = state.users.get(&session.username).await else {
+        state.sessions.revoke(&session.id).await;
+        return Err(Redirect::to("/login").into_response());
+    };
+    if !user.enabled {
+        state.sessions.revoke(&session.id).await;
+        return Err(Redirect::to("/login").into_response());
+    }
+    Ok(AuthUser {
+        session,
+        role: user.role,
+    })
+}
+
+fn check_permission(allowed: bool, t: &'static Strings) -> Result<(), Response> {
+    if allowed {
+        Ok(())
+    } else {
+        Err((StatusCode::FORBIDDEN, t.err_forbidden).into_response())
+    }
+}
+
+fn check_csrf(expected: &str, provided: &str) -> Result<(), Response> {
+    if expected.is_empty() || !constant_time_eq(expected, provided) {
+        Err((StatusCode::FORBIDDEN, "CSRF token mismatch").into_response())
+    } else {
+        Ok(())
+    }
+}
+
+async fn build_nav(state: &AppState, auth: &AuthUser) -> NavContext {
+    let pending_approvals = state.approvals.pending_count().await.unwrap_or(0);
+    let initial = auth
+        .session
+        .username
+        .chars()
+        .next()
+        .unwrap_or('U')
+        .to_ascii_uppercase()
+        .to_string();
+    NavContext {
+        username: auth.session.username.clone(),
+        initial,
+        role: auth.role.as_str(),
+        csrf: auth.session.csrf_token.clone(),
+        pending_approvals,
+        can_view_audit: auth.role.can_view_audit(),
+        can_admin: auth.role.can_admin(),
+    }
+}
+
+fn render_template<T: Template>(status: StatusCode, tmpl: &T) -> Response {
+    match tmpl.render() {
+        Ok(html) => (status, Html(html)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("template render error: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+fn parse_checkbox(val: &Option<String>) -> bool {
+    matches!(
+        val.as_deref().map(str::trim),
+        Some("true" | "on" | "1" | "yes")
+    )
+}
+
+fn opt_non_empty(s: Option<String>) -> Option<String> {
+    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+struct AuditParams<'a> {
+    actor: &'a str,
+    role: Role,
+    action: &'a str,
+    target: &'a str,
+    before: Option<Value>,
+    after: Option<Value>,
+    result: &'a str,
+}
+
+async fn record_audit(state: &AppState, params: AuditParams<'_>) {
+    let _ = state
+        .audit
+        .append(AuditEntry {
+            id: 0,
+            timestamp: Utc::now(),
+            actor: params.actor.to_string(),
+            role: params.role,
+            action: params.action.to_string(),
+            target: params.target.to_string(),
+            before: params.before,
+            after: params.after,
+            result: params.result.to_string(),
+            emergency: false,
+            reason: None,
+        })
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// Public endpoints: /healthz, /metrics, /static/*, /lang/*
+// ---------------------------------------------------------------------------
+
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, "ok")
+}
+
+async fn metrics_endpoint(State(state): State<AppState>) -> Response {
+    let audit_count = state.audit.count().await.unwrap_or(0);
+    let body = state.metrics.render_prometheus(audit_count);
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
+}
+
+async fn static_asset(Path(file): Path<String>) -> Response {
+    let (content_type, bytes): (&'static str, &'static [u8]) = match file.as_str() {
+        "bootstrap.min.css" => ("text/css; charset=utf-8", STATIC_BOOTSTRAP_CSS),
+        "bootstrap.bundle.min.js" => ("application/javascript; charset=utf-8", STATIC_BOOTSTRAP_JS),
+        "app.css" => ("text/css; charset=utf-8", STATIC_APP_CSS),
+        "app.js" => ("application/javascript; charset=utf-8", STATIC_APP_JS),
+        "favicon.svg" => ("image/svg+xml", STATIC_FAVICON_SVG),
+        _ => return (StatusCode::NOT_FOUND, "not found").into_response(),
+    };
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    resp
+}
+
+async fn switch_lang(Path(lang): Path<String>, headers: HeaderMap) -> Response {
+    let chosen = Lang::from_code(&lang);
+    let target = headers
+        .get(header::REFERER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_safe_relative_path)
+        .unwrap_or_else(|| "/".to_string());
+    let cookie = format!(
+        "{LANG_COOKIE_NAME}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000",
+        chosen.code()
+    );
+    let mut resp = Redirect::to(&target).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+fn extract_safe_relative_path(referer: &str) -> Option<String> {
+    let path = if let Some(rest) = referer.strip_prefix("http://").or_else(|| referer.strip_prefix("https://")) {
+        let idx = rest.find('/')?;
+        &rest[idx..]
+    } else {
+        referer
+    };
+    if path.starts_with('/') && !path.starts_with("//") {
+        Some(path.to_string())
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Login & Logout
+// ---------------------------------------------------------------------------
+
+struct NavContext {
+    username: String,
+    initial: String,
+    role: &'static str,
+    csrf: String,
+    pending_approvals: usize,
+    can_view_audit: bool,
+    can_admin: bool,
+}
+
+#[derive(Template)]
+#[template(path = "login.html")]
+struct LoginTemplate {
+    t: &'static Strings,
+    flash_error: Option<String>,
+    login_csrf: String,
+}
+
+fn render_login_with_csrf(
+    status: StatusCode,
+    t: &'static Strings,
+    flash_error: Option<String>,
+) -> Response {
+    let login_csrf = random_hex(24);
+    let tmpl = LoginTemplate {
+        t,
+        flash_error,
+        login_csrf: login_csrf.clone(),
+    };
+    let mut resp = render_template(status, &tmpl);
+    let cookie = format!(
+        "{CSRF_COOKIE_NAME}={login_csrf}; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600"
+    );
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn login_page(headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    render_login_with_csrf(StatusCode::OK, t, None)
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+}
+
+async fn login_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let cookie_csrf = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| get_cookie(c, CSRF_COOKIE_NAME))
+        .unwrap_or("");
+    if let Err(resp) = check_csrf(cookie_csrf, &form._csrf) {
+        return resp;
+    }
+
+    let username = form.username.trim().to_string();
+    let key = username.to_ascii_lowercase();
+
+    if state.rate_limiter.check_locked(&key).await.is_some() {
+        state.metrics.inc_login_failure();
+        record_audit(
+            &state,
+            AuditParams {
+                actor: &username,
+                role: Role::Viewer,
+                action: "auth.login",
+                target: &username,
+                before: None,
+                after: None,
+                result: "locked",
+            },
+        )
+        .await;
+        return render_login_with_csrf(
+            StatusCode::TOO_MANY_REQUESTS,
+            t,
+            Some(t.err_locked.to_string()),
+        );
+    }
+
+    match state.users.authenticate(&username, &form.password).await {
+        Ok(Some(user)) => {
+            state.rate_limiter.clear(&key).await;
+            let (_session, session_cookie) = state.sessions.create(&user.username).await;
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &user.username,
+                    role: user.role,
+                    action: "auth.login",
+                    target: &user.username,
+                    before: None,
+                    after: Some(json!({"role": user.role.as_str()})),
+                    result: "ok",
+                },
+            )
+            .await;
+            let mut resp = Redirect::to("/").into_response();
+            if let Ok(hv) = HeaderValue::from_str(&session_cookie) {
+                resp.headers_mut().append(header::SET_COOKIE, hv);
+            }
+            resp
+        }
+        _ => {
+            state.metrics.inc_login_failure();
+            let now_locked = state.rate_limiter.record_failure(&key).await;
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &username,
+                    role: Role::Viewer,
+                    action: "auth.login",
+                    target: &username,
+                    before: None,
+                    after: None,
+                    result: if now_locked {
+                        "locked"
+                    } else {
+                        "invalid_credentials"
+                    },
+                },
+            )
+            .await;
+            if now_locked {
+                render_login_with_csrf(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    t,
+                    Some(t.err_locked.to_string()),
+                )
+            } else {
+                render_login_with_csrf(
+                    StatusCode::UNAUTHORIZED,
+                    t,
+                    Some(t.err_invalid_login.to_string()),
+                )
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CsrfOnlyForm {
+    #[serde(default)]
+    _csrf: String,
+}
+
+async fn logout_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    state.sessions.revoke(&auth.session.id).await;
+    record_audit(
+        &state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action: "auth.logout",
+            target: &auth.session.username,
+            before: None,
+            after: None,
+            result: "ok",
+        },
+    )
+    .await;
+    let mut resp = Redirect::to("/login").into_response();
+    if let Ok(hv) = HeaderValue::from_str(&SessionManager::clear_cookie_header()) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// 1. Overview (總覽)
+// ---------------------------------------------------------------------------
+
+#[derive(Template)]
+#[template(path = "overview.html")]
+struct OverviewTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    source_count: usize,
+    table_count: usize,
+    schedule_count: usize,
+    pending_approvals: usize,
+    audit_count: u64,
+}
+
+async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let nav = build_nav(&state, &auth).await;
+    let source_count = state.config_repo.list_sources().await.map(|v| v.len()).unwrap_or(0);
+    let table_count = state.config_repo.list_tables().await.map(|v| v.len()).unwrap_or(0);
+    let schedule_count = state.config_repo.list_schedules().await.map(|v| v.len()).unwrap_or(0);
+    let pending_approvals = nav.pending_approvals;
+    let audit_count = state.audit.count().await.unwrap_or(0);
+    let tmpl = OverviewTemplate {
+        t,
+        nav: Some(nav),
+        active: "overview",
+        flash_error: None,
+        flash_ok: None,
+        source_count,
+        table_count,
+        schedule_count,
+        pending_approvals,
+        audit_count,
+    };
+    render_template(StatusCode::OK, &tmpl)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Sync Tables (同步表)
+// ---------------------------------------------------------------------------
+
+struct TableRowView {
+    idx: usize,
+    name: String,
+    source: String,
+    mode: String,
+    src_table: String,
+    cdc_table: String,
+    uk_cols: String,
+    seq_column: String,
+    group_commit: String,
+    two_phase_commit: bool,
+    paused: bool,
+    version: u64,
+}
+
+#[derive(Template)]
+#[template(path = "tables.html")]
+struct TablesTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    can_operate: bool,
+    csrf: String,
+    items: Vec<TableRowView>,
+}
+
+async fn render_tables_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
+    let rows = state.config_repo.list_tables().await.unwrap_or_default();
+    let items = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, v)| TableRowView {
+            idx,
+            name: v.item.name,
+            source: v.item.source,
+            mode: v.item.mode,
+            src_table: v.item.src_table,
+            cdc_table: v.item.cdc_table.unwrap_or_default(),
+            uk_cols: v.item.uk_cols.join(", "),
+            seq_column: v.item.seq_column.unwrap_or_default(),
+            group_commit: v.item.group_commit,
+            two_phase_commit: v.item.two_phase_commit,
+            paused: v.item.paused,
+            version: v.version,
+        })
+        .collect();
+    let tmpl = TablesTemplate {
+        t,
+        nav: Some(nav),
+        active: "tables",
+        flash_error,
+        flash_ok,
+        can_operate: auth.role.can_operate(),
+        csrf: auth.session.csrf_token.clone(),
+        items,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn tables_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    render_tables_page(&state, &auth, t, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct TableCreateForm {
+    #[serde(default)]
+    _csrf: String,
+    name: String,
+    source: String,
+    mode: String,
+    src_table: String,
+    #[serde(default)]
+    cdc_table: Option<String>,
+    uk_cols: String,
+    #[serde(default)]
+    seq_column: Option<String>,
+    #[serde(default = "default_off")]
+    group_commit: String,
+    #[serde(default)]
+    two_phase_commit: Option<String>,
+}
+
+fn default_off() -> String {
+    "off".into()
+}
+
+fn parse_uk_cols(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+async fn tables_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<TableCreateForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let cfg = SyncTableConfig {
+        name: form.name.trim().to_string(),
+        source: form.source.trim().to_string(),
+        mode: form.mode.trim().to_string(),
+        src_table: form.src_table.trim().to_string(),
+        cdc_table: opt_non_empty(form.cdc_table),
+        uk_cols: parse_uk_cols(&form.uk_cols),
+        seq_column: opt_non_empty(form.seq_column),
+        group_commit: form.group_commit.trim().to_string(),
+        two_phase_commit: parse_checkbox(&form.two_phase_commit),
+        paused: false,
+    };
+    match state.config_repo.put_table(cfg, None).await {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "table.create",
+                    target: &saved.item.name,
+                    before: None,
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/tables").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TableEditForm {
+    #[serde(default)]
+    _csrf: String,
+    expected_version: u64,
+    source: String,
+    mode: String,
+    src_table: String,
+    #[serde(default)]
+    cdc_table: Option<String>,
+    uk_cols: String,
+    #[serde(default)]
+    seq_column: Option<String>,
+    #[serde(default = "default_off")]
+    group_commit: String,
+    #[serde(default)]
+    two_phase_commit: Option<String>,
+}
+
+async fn tables_edit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<TableEditForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(existing) = state.config_repo.get_table(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "table not found").into_response();
+    };
+    let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let updated = SyncTableConfig {
+        name: existing.item.name,
+        source: form.source.trim().to_string(),
+        mode: form.mode.trim().to_string(),
+        src_table: form.src_table.trim().to_string(),
+        cdc_table: opt_non_empty(form.cdc_table),
+        uk_cols: parse_uk_cols(&form.uk_cols),
+        seq_column: opt_non_empty(form.seq_column),
+        group_commit: form.group_commit.trim().to_string(),
+        two_phase_commit: parse_checkbox(&form.two_phase_commit),
+        paused: existing.item.paused,
+    };
+    match state
+        .config_repo
+        .put_table(updated, Some(form.expected_version))
+        .await
+    {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "table.edit",
+                    target: &saved.item.name,
+                    before: Some(before),
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/tables").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct VersionedActionForm {
+    #[serde(default)]
+    _csrf: String,
+    expected_version: u64,
+}
+
+async fn tables_pause(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<VersionedActionForm>,
+) -> Response {
+    tables_set_paused(state, name, headers, form, true).await
+}
+
+async fn tables_resume(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<VersionedActionForm>,
+) -> Response {
+    tables_set_paused(state, name, headers, form, false).await
+}
+
+async fn tables_set_paused(
+    state: AppState,
+    name: String,
+    headers: HeaderMap,
+    form: VersionedActionForm,
+    paused: bool,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(existing) = state.config_repo.get_table(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "table not found").into_response();
+    };
+    let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let mut updated = existing.item;
+    updated.paused = paused;
+    match state
+        .config_repo
+        .put_table(updated, Some(form.expected_version))
+        .await
+    {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: if paused { "table.pause" } else { "table.resume" },
+                    target: &saved.item.name,
+                    before: Some(before),
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/tables").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Sources (來源)
+// ---------------------------------------------------------------------------
+
+struct SourceRowView {
+    idx: usize,
+    name: String,
+    kind: String,
+    source_group: String,
+    dsn: String,
+    username: String,
+    secret_ref: String,
+    timezone: String,
+    change_probe: bool,
+    version: u64,
+}
+
+#[derive(Template)]
+#[template(path = "sources.html")]
+struct SourcesTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    can_operate: bool,
+    csrf: String,
+    items: Vec<SourceRowView>,
+}
+
+async fn render_sources_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
+    let rows = state.config_repo.list_sources().await.unwrap_or_default();
+    let items = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, v)| SourceRowView {
+            idx,
+            name: v.item.name,
+            kind: v.item.kind,
+            source_group: v.item.source_group.unwrap_or_default(),
+            dsn: v.item.dsn,
+            username: v.item.username,
+            secret_ref: v.item.secret_ref,
+            timezone: v.item.timezone,
+            change_probe: v.item.change_probe,
+            version: v.version,
+        })
+        .collect();
+    let tmpl = SourcesTemplate {
+        t,
+        nav: Some(nav),
+        active: "sources",
+        flash_error,
+        flash_ok,
+        can_operate: auth.role.can_operate(),
+        csrf: auth.session.csrf_token.clone(),
+        items,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn sources_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    render_sources_page(&state, &auth, t, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct SourceCreateForm {
+    #[serde(default)]
+    _csrf: String,
+    name: String,
+    kind: String,
+    #[serde(default)]
+    source_group: Option<String>,
+    dsn: String,
+    username: String,
+    secret_ref: String,
+    timezone: String,
+    #[serde(default)]
+    change_probe: Option<String>,
+}
+
+async fn sources_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<SourceCreateForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let cfg = SourceConfig {
+        name: form.name.trim().to_string(),
+        kind: form.kind.trim().to_string(),
+        source_group: opt_non_empty(form.source_group),
+        dsn: form.dsn.trim().to_string(),
+        username: form.username.trim().to_string(),
+        secret_ref: form.secret_ref.trim().to_string(),
+        timezone: form.timezone.trim().to_string(),
+        change_probe: parse_checkbox(&form.change_probe),
+        enabled: true,
+    };
+    match state.config_repo.put_source(cfg, None).await {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "source.create",
+                    target: &saved.item.name,
+                    before: None,
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/sources").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_sources_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_sources_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SourceEditForm {
+    #[serde(default)]
+    _csrf: String,
+    expected_version: u64,
+    kind: String,
+    #[serde(default)]
+    source_group: Option<String>,
+    dsn: String,
+    username: String,
+    secret_ref: String,
+    timezone: String,
+    #[serde(default)]
+    change_probe: Option<String>,
+}
+
+async fn sources_edit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<SourceEditForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(existing) = state.config_repo.get_source(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "source not found").into_response();
+    };
+    let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let updated = SourceConfig {
+        name: existing.item.name,
+        kind: form.kind.trim().to_string(),
+        source_group: opt_non_empty(form.source_group),
+        dsn: form.dsn.trim().to_string(),
+        username: form.username.trim().to_string(),
+        secret_ref: form.secret_ref.trim().to_string(),
+        timezone: form.timezone.trim().to_string(),
+        change_probe: parse_checkbox(&form.change_probe),
+        enabled: existing.item.enabled,
+    };
+    match state
+        .config_repo
+        .put_source(updated, Some(form.expected_version))
+        .await
+    {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "source.edit",
+                    target: &saved.item.name,
+                    before: Some(before),
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/sources").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_sources_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_sources_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Schedules (排程)
+// ---------------------------------------------------------------------------
+
+struct ScheduleRowView {
+    idx: usize,
+    name: String,
+    sync_table: String,
+    job_kind: String,
+    cron: String,
+    timezone: String,
+    misfire_policy: String,
+    overlap_policy: String,
+    paused: bool,
+    version: u64,
+    first_fire: String,
+    next_fires: Vec<String>,
+}
+
+#[derive(Template)]
+#[template(path = "schedules.html")]
+struct SchedulesTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    can_operate: bool,
+    csrf: String,
+    items: Vec<ScheduleRowView>,
+}
+
+async fn render_schedules_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
+    let rows = state.config_repo.list_schedules().await.unwrap_or_default();
+    let now = Utc::now();
+    let items = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, v)| {
+            let next_fires = v.item.next_five_fires(now).unwrap_or_default();
+            let first_fire = next_fires
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "-".to_string());
+            ScheduleRowView {
+                idx,
+                name: v.item.name,
+                sync_table: v.item.sync_table.unwrap_or_default(),
+                job_kind: v.item.job_kind,
+                cron: v.item.cron,
+                timezone: v.item.timezone,
+                misfire_policy: v.item.misfire_policy,
+                overlap_policy: v.item.overlap_policy,
+                paused: v.item.paused,
+                version: v.version,
+                first_fire,
+                next_fires,
+            }
+        })
+        .collect();
+    let tmpl = SchedulesTemplate {
+        t,
+        nav: Some(nav),
+        active: "schedules",
+        flash_error,
+        flash_ok,
+        can_operate: auth.role.can_operate(),
+        csrf: auth.session.csrf_token.clone(),
+        items,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn schedules_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    render_schedules_page(&state, &auth, t, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct ScheduleCreateForm {
+    #[serde(default)]
+    _csrf: String,
+    name: String,
+    #[serde(default)]
+    sync_table: Option<String>,
+    job_kind: String,
+    cron: String,
+    timezone: String,
+    misfire_policy: String,
+    overlap_policy: String,
+}
+
+async fn schedules_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ScheduleCreateForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let cfg = ScheduleConfig {
+        name: form.name.trim().to_string(),
+        sync_table: opt_non_empty(form.sync_table),
+        job_kind: form.job_kind.trim().to_string(),
+        cron: form.cron.trim().to_string(),
+        timezone: form.timezone.trim().to_string(),
+        misfire_policy: form.misfire_policy.trim().to_string(),
+        overlap_policy: form.overlap_policy.trim().to_string(),
+        paused: false,
+    };
+    match state.config_repo.put_schedule(cfg, None).await {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "schedule.create",
+                    target: &saved.item.name,
+                    before: None,
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/schedules").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ScheduleEditForm {
+    #[serde(default)]
+    _csrf: String,
+    expected_version: u64,
+    #[serde(default)]
+    sync_table: Option<String>,
+    job_kind: String,
+    cron: String,
+    timezone: String,
+    misfire_policy: String,
+    overlap_policy: String,
+}
+
+async fn schedules_edit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<ScheduleEditForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(existing) = state.config_repo.get_schedule(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "schedule not found").into_response();
+    };
+    let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let updated = ScheduleConfig {
+        name: existing.item.name,
+        sync_table: opt_non_empty(form.sync_table),
+        job_kind: form.job_kind.trim().to_string(),
+        cron: form.cron.trim().to_string(),
+        timezone: form.timezone.trim().to_string(),
+        misfire_policy: form.misfire_policy.trim().to_string(),
+        overlap_policy: form.overlap_policy.trim().to_string(),
+        paused: existing.item.paused,
+    };
+    match state
+        .config_repo
+        .put_schedule(updated, Some(form.expected_version))
+        .await
+    {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "schedule.edit",
+                    target: &saved.item.name,
+                    before: Some(before),
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/schedules").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn schedules_toggle(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<VersionedActionForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let Some(existing) = state.config_repo.get_schedule(&name).await.ok().flatten() else {
+        return (StatusCode::NOT_FOUND, "schedule not found").into_response();
+    };
+    let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let mut updated = existing.item;
+    updated.paused = !updated.paused;
+    let action = if updated.paused {
+        "schedule.pause"
+    } else {
+        "schedule.resume"
+    };
+    match state
+        .config_repo
+        .put_schedule(updated, Some(form.expected_version))
+        .await
+    {
+        Ok(saved) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action,
+                    target: &saved.item.name,
+                    before: Some(before),
+                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/schedules").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Approvals (核准)
+// ---------------------------------------------------------------------------
+
+struct ApprovalRowView {
+    id: u64,
+    action: &'static str,
+    target_table: String,
+    requested_by: String,
+    decided_by: String,
+    reason: String,
+    status: &'static str,
+    status_css: &'static str,
+    emergency: bool,
+    can_decide: bool,
+}
+
+#[derive(Template)]
+#[template(path = "approvals.html")]
+struct ApprovalsTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    can_operate: bool,
+    can_approve: bool,
+    can_admin: bool,
+    csrf: String,
+    items: Vec<ApprovalRowView>,
+}
+
+async fn render_approvals_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
+    let rows = state.approvals.list().await.unwrap_or_default();
+    let can_approve = auth.role.can_approve();
+    let items = rows
+        .into_iter()
+        .map(|r| {
+            let status_css = match r.status {
+                ApprovalStatus::Pending => "pending",
+                ApprovalStatus::ApprovedExecuted | ApprovalStatus::EmergencyExecuted => "done",
+                ApprovalStatus::Rejected => "failed",
+            };
+            let can_decide = can_approve
+                && r.status == ApprovalStatus::Pending
+                && r.requested_by != auth.session.username;
+            ApprovalRowView {
+                id: r.id,
+                action: r.action.as_str(),
+                target_table: r.target_table,
+                requested_by: r.requested_by,
+                decided_by: r.decided_by.unwrap_or_else(|| "-".into()),
+                reason: r.reason,
+                status: r.status.as_str(),
+                status_css,
+                emergency: r.emergency,
+                can_decide,
+            }
+        })
+        .collect();
+    let tmpl = ApprovalsTemplate {
+        t,
+        nav: Some(nav),
+        active: "approvals",
+        flash_error,
+        flash_ok,
+        can_operate: auth.role.can_operate(),
+        can_approve,
+        can_admin: auth.role.can_admin(),
+        csrf: auth.session.csrf_token.clone(),
+        items,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn approvals_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    render_approvals_page(&state, &auth, t, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct ApprovalRequestForm {
+    #[serde(default)]
+    _csrf: String,
+    action: String,
+    target_table: String,
+    #[serde(default)]
+    params: String,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn approvals_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ApprovalRequestForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let action = match DangerousAction::parse(&form.action) {
+        Ok(a) => a,
+        Err(e) => {
+            return render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let params_val: Value = if form.params.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(&form.params) {
+            Ok(v) => v,
+            Err(e) => {
+                return render_approvals_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(format!("invalid JSON params: {e}")),
+                    None,
+                )
+                .await;
+            }
+        }
+    };
+    match state
+        .approvals
+        .request(
+            &auth.session.username,
+            auth.role,
+            action,
+            &form.target_table,
+            params_val,
+            &form.reason,
+        )
+        .await
+    {
+        Ok(_) => Redirect::to("/approvals").into_response(),
+        Err(e) => {
+            render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ApprovalDecisionForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn approvals_approve(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<ApprovalDecisionForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_approve(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    match state
+        .approvals
+        .approve_and_execute(&auth.session.username, auth.role, id, form.note.as_deref())
+        .await
+    {
+        Ok(_) => Redirect::to("/approvals").into_response(),
+        Err(Error::InvalidInput(msg)) if msg.contains("two-person rule") => {
+            render_approvals_page(&state, &auth, t, StatusCode::FORBIDDEN, Some(msg), None).await
+        }
+        Err(Error::NotFound) => (StatusCode::NOT_FOUND, "approval request not found").into_response(),
+        Err(Error::Conflict) => {
+            render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn approvals_reject(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<ApprovalDecisionForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_approve(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    match state
+        .approvals
+        .reject(&auth.session.username, auth.role, id, form.note.as_deref())
+        .await
+    {
+        Ok(_) => Redirect::to("/approvals").into_response(),
+        Err(Error::NotFound) => (StatusCode::NOT_FOUND, "approval request not found").into_response(),
+        Err(Error::Conflict) => {
+            render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn approvals_emergency(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ApprovalRequestForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let action = match DangerousAction::parse(&form.action) {
+        Ok(a) => a,
+        Err(e) => {
+            return render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let params_val: Value = if form.params.trim().is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str(&form.params) {
+            Ok(v) => v,
+            Err(e) => {
+                return render_approvals_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(format!("invalid JSON params: {e}")),
+                    None,
+                )
+                .await;
+            }
+        }
+    };
+    match state
+        .approvals
+        .emergency_execute(
+            &auth.session.username,
+            auth.role,
+            action,
+            &form.target_table,
+            params_val,
+            &form.reason,
+        )
+        .await
+    {
+        Ok(_) => Redirect::to("/approvals").into_response(),
+        Err(e) => {
+            render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Audit (稽核)
+// ---------------------------------------------------------------------------
+
+struct AuditRowView {
+    id: u64,
+    timestamp: String,
+    actor: String,
+    role: &'static str,
+    action: String,
+    target: String,
+    result: String,
+    emergency: bool,
+    before_json: String,
+    after_json: String,
+}
+
+#[derive(Template)]
+#[template(path = "audit.html")]
+struct AuditTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    items: Vec<AuditRowView>,
+}
+
+async fn audit_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_view_audit(), t) {
+        return resp;
+    }
+    let nav = build_nav(&state, &auth).await;
+    let rows = state.audit.list(200).await.unwrap_or_default();
+    let items = rows
+        .into_iter()
+        .map(|e| AuditRowView {
+            id: e.id,
+            timestamp: e.timestamp.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            actor: e.actor,
+            role: e.role.as_str(),
+            action: e.action,
+            target: e.target,
+            result: e.result,
+            emergency: e.emergency,
+            before_json: e
+                .before
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_else(|| "null".into()),
+            after_json: e
+                .after
+                .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                .unwrap_or_else(|| "null".into()),
+        })
+        .collect();
+    let tmpl = AuditTemplate {
+        t,
+        nav: Some(nav),
+        active: "audit",
+        flash_error: None,
+        flash_ok: None,
+        items,
+    };
+    render_template(StatusCode::OK, &tmpl)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Users (帳號)
+// ---------------------------------------------------------------------------
+
+struct UserRowView {
+    idx: usize,
+    username: String,
+    role: &'static str,
+    enabled: bool,
+    version: u64,
+}
+
+#[derive(Template)]
+#[template(path = "users.html")]
+struct UsersTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    csrf: String,
+    items: Vec<UserRowView>,
+}
+
+async fn render_users_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
+    let rows = state.users.list().await.unwrap_or_default();
+    let items = rows
+        .into_iter()
+        .enumerate()
+        .map(|(idx, u)| UserRowView {
+            idx,
+            username: u.username,
+            role: u.role.as_str(),
+            enabled: u.enabled,
+            version: u.version,
+        })
+        .collect();
+    let tmpl = UsersTemplate {
+        t,
+        nav: Some(nav),
+        active: "users",
+        flash_error,
+        flash_ok,
+        csrf: auth.session.csrf_token.clone(),
+        items,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn users_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
+        return resp;
+    }
+    render_users_page(&state, &auth, t, StatusCode::OK, None, None).await
+}
+
+#[derive(Deserialize)]
+struct UserCreateForm {
+    #[serde(default)]
+    _csrf: String,
+    username: String,
+    password: String,
+    role: String,
+}
+
+async fn users_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UserCreateForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let role = match Role::parse(&form.role) {
+        Ok(r) => r,
+        Err(e) => {
+            return render_users_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    match state
+        .users
+        .create_user(&form.username, &form.password, role)
+        .await
+    {
+        Ok(created) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "user.create",
+                    target: &created.username,
+                    before: None,
+                    after: Some(serde_json::to_value(&created).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/users").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_users_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_users_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UserRoleForm {
+    #[serde(default)]
+    _csrf: String,
+    expected_version: u64,
+    role: String,
+}
+
+async fn users_change_role(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<UserRoleForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let role = match Role::parse(&form.role) {
+        Ok(r) => r,
+        Err(e) => {
+            return render_users_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    match state
+        .users
+        .update_role(&username, form.expected_version, role)
+        .await
+    {
+        Ok((before, after)) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "user.role",
+                    target: &username,
+                    before: Some(serde_json::to_value(&before).unwrap_or(Value::Null)),
+                    after: Some(serde_json::to_value(&after).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/users").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_users_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(Error::NotFound) => (StatusCode::NOT_FOUND, "user not found").into_response(),
+        Err(e) => {
+            render_users_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UserToggleForm {
+    #[serde(default)]
+    _csrf: String,
+    expected_version: u64,
+    enabled: String,
+}
+
+async fn users_toggle(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<UserToggleForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let enabled = matches!(form.enabled.trim(), "true" | "1" | "on");
+    match state
+        .users
+        .set_enabled(&username, form.expected_version, enabled)
+        .await
+    {
+        Ok((before, after)) => {
+            if !enabled {
+                state.sessions.revoke_user(&username).await;
+            }
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: if enabled {
+                        "user.enable"
+                    } else {
+                        "user.disable"
+                    },
+                    target: &username,
+                    before: Some(serde_json::to_value(&before).unwrap_or(Value::Null)),
+                    after: Some(serde_json::to_value(&after).unwrap_or(Value::Null)),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/users").into_response()
+        }
+        Err(Error::Conflict) => {
+            render_users_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await
+        }
+        Err(Error::NotFound) => (StatusCode::NOT_FOUND, "user not found").into_response(),
+        Err(e) => {
+            render_users_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}

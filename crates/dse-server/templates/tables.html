@@ -1,0 +1,154 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_tables }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_tables }}</li>
+    </ol>
+  </nav>
+  {% if can_operate %}
+  <div class="cc-pagebar-actions">
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-create-table" data-tour="2" data-tour-title="{{ t.tbl_add }}" data-tour-text="{{ t.tour_tables_add }}">{{ t.tbl_add }}</button>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel" data-tour="1" data-tour-title="{{ t.nav_tables }}" data-tour-text="{{ t.tour_tables_list }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.tbl_name }}</th>
+          <th>{{ t.tbl_source }}</th>
+          <th>{{ t.tbl_mode }}</th>
+          <th>{{ t.tbl_src_table }}</th>
+          <th>{{ t.tbl_group_commit }}</th>
+          <th>{{ t.status }}</th>
+          <th>{{ t.version }}</th>
+          {% if can_operate %}<th class="cc-w-act">{{ t.actions }}</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% if items.is_empty() %}
+        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in items %}
+        <tr{% if row.paused %} class="cc-off"{% endif %}>
+          <td class="cc-name">{{ row.name }}</td>
+          <td>{{ row.source }}</td>
+          <td><span class="cc-tag cc-tag-info">{{ row.mode }}</span></td>
+          <td class="cc-mono">{{ row.src_table }}</td>
+          <td class="cc-mono">{{ row.group_commit }}{% if row.two_phase_commit %} + 2PC{% endif %}</td>
+          <td>
+            {% if row.paused %}
+            <span class="cc-status cc-status-off">{{ t.paused }}</span>
+            {% else %}
+            <span class="cc-status cc-status-on">{{ t.active }}</span>
+            {% endif %}
+          </td>
+          <td class="cc-num">v{{ row.version }}</td>
+          {% if can_operate %}
+          <td>
+            <div class="d-flex gap-1">
+              <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-edit-table-{{ row.idx }}">{{ t.edit }}</button>
+              {% if row.paused %}
+              <button type="button" class="btn btn-sm btn-outline-success" data-bs-toggle="modal" data-bs-target="#modal-toggle-table-{{ row.idx }}">{{ t.resume }}</button>
+              {% else %}
+              <button type="button" class="btn btn-sm btn-outline-warning" data-bs-toggle="modal" data-bs-target="#modal-toggle-table-{{ row.idx }}">{{ t.pause }}</button>
+              {% endif %}
+            </div>
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if can_operate %}
+<div class="modal fade" id="modal-create-table" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.tbl_add }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/tables">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_source }}</label></div><div class="cc-row-ctl"><input class="form-control" name="source" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_mode }}</label></div><div class="cc-row-ctl"><select class="form-select" name="mode"><option value="cdc">cdc</option><option value="batch_incr">batch_incr</option><option value="batch_full">batch_full</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_src_table }}</label></div><div class="cc-row-ctl"><input class="form-control" name="src_table" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_cdc_table }}</label></div><div class="cc-row-ctl"><input class="form-control" name="cdc_table"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_uk_cols }}</label></div><div class="cc-row-ctl"><input class="form-control" name="uk_cols" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_seq_col }}</label></div><div class="cc-row-ctl"><input class="form-control" name="seq_column"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_group_commit }}</label></div><div class="cc-row-ctl"><select class="form-select" name="group_commit"><option value="off">off</option><option value="sync">sync</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_2pc }}</label></div><div class="cc-row-ctl"><input class="form-check-input" type="checkbox" name="two_phase_commit" value="true"></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.create }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% for row in items %}
+<div class="modal fade" id="modal-edit-table-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.edit }} {{ row.name }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/tables/{{ row.name }}/edit">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ row.version }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_source }}</label></div><div class="cc-row-ctl"><input class="form-control" name="source" value="{{ row.source }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_mode }}</label></div><div class="cc-row-ctl"><select class="form-select" name="mode"><option value="cdc"{% if row.mode == "cdc" %} selected{% endif %}>cdc</option><option value="batch_incr"{% if row.mode == "batch_incr" %} selected{% endif %}>batch_incr</option><option value="batch_full"{% if row.mode == "batch_full" %} selected{% endif %}>batch_full</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_src_table }}</label></div><div class="cc-row-ctl"><input class="form-control" name="src_table" value="{{ row.src_table }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_cdc_table }}</label></div><div class="cc-row-ctl"><input class="form-control" name="cdc_table" value="{{ row.cdc_table }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_uk_cols }}</label></div><div class="cc-row-ctl"><input class="form-control" name="uk_cols" value="{{ row.uk_cols }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_seq_col }}</label></div><div class="cc-row-ctl"><input class="form-control" name="seq_column" value="{{ row.seq_column }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_group_commit }}</label></div><div class="cc-row-ctl"><select class="form-select" name="group_commit"><option value="off"{% if row.group_commit == "off" %} selected{% endif %}>off</option><option value="sync"{% if row.group_commit == "sync" %} selected{% endif %}>sync</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_2pc }}</label></div><div class="cc-row-ctl"><input class="form-check-input" type="checkbox" name="two_phase_commit" value="true"{% if row.two_phase_commit %} checked{% endif %}></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.save }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="modal-toggle-table-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/tables/{{ row.name }}/{% if row.paused %}resume{% else %}pause{% endif %}">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ row.version }}">
+        <div class="modal-body cc-mono">{{ row.name }}</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endfor %}
+{% endif %}
+{% endblock %}

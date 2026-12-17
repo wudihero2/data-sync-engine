@@ -1,0 +1,350 @@
+mod common;
+
+use axum::http::StatusCode;
+use common::{TestEnv, body_text, form_encode};
+use dse_server::{ApprovalStatus, DangerousAction, Role};
+
+#[tokio::test]
+async fn two_person_approval_rejects_self_approval_and_allows_different_approver() {
+    let env = TestEnv::new().await;
+    let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
+    let (appr_c, appr_csrf) = env.login_as("appr1", "Pass1234!").await;
+
+    // admin1 submits a DataInit request
+    let req_body = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("action", "DataInit"),
+        ("target_table", "lot_hist"),
+        ("params", "{\"parallelism\":4}"),
+        ("reason", "initial bootstrap"),
+    ]);
+    assert_eq!(
+        env.post_form("/approvals/request", &req_body, Some(&admin_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    let list = env.state.approvals.list().await.unwrap();
+    assert_eq!(list.len(), 1);
+    let req_id = list[0].id;
+    assert_eq!(list[0].status, ApprovalStatus::Pending);
+
+    // admin1 tries to self-approve -> MUST fail with 403 and remain Pending
+    let self_body = form_encode(&[("_csrf", &admin_csrf), ("note", "self")]);
+    let self_resp = env
+        .post_form(&format!("/approvals/{req_id}/approve"), &self_body, Some(&admin_c))
+        .await;
+    assert_eq!(self_resp.status(), StatusCode::FORBIDDEN);
+    let self_html = body_text(self_resp).await;
+    assert!(self_html.contains("two-person rule"));
+
+    let audit_entries = env.state.audit.list(50).await.unwrap();
+    assert!(
+        audit_entries
+            .iter()
+            .any(|e| e.result == "denied:self_approval" && e.actor == "admin1"),
+        "self-approval denial must be recorded in audit"
+    );
+
+    // Different user (appr1) approves -> succeeds & stub-executes
+    let appr_body = form_encode(&[("_csrf", &appr_csrf), ("note", "verified")]);
+    let appr_resp = env
+        .post_form(&format!("/approvals/{req_id}/approve"), &appr_body, Some(&appr_c))
+        .await;
+    assert_eq!(appr_resp.status(), StatusCode::SEE_OTHER);
+
+    let after = env.state.approvals.list().await.unwrap();
+    assert_eq!(after[0].status, ApprovalStatus::ApprovedExecuted);
+    assert_eq!(after[0].decided_by.as_deref(), Some("appr1"));
+    assert!(
+        after[0]
+            .execution_stub
+            .as_deref()
+            .unwrap_or("")
+            .contains("DataInit")
+    );
+}
+
+#[tokio::test]
+async fn emergency_single_person_path_requires_reason_and_is_flagged_in_audit() {
+    let env = TestEnv::new().await;
+    let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
+
+    // Empty reason -> 400 Bad Request
+    let no_reason = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("action", "SwitchSource"),
+        ("target_table", "lot_hist"),
+        ("params", "{\"to\":\"MFGB\"}"),
+        ("reason", "   "),
+    ]);
+    let bad = env
+        .post_form("/approvals/emergency", &no_reason, Some(&admin_c))
+        .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Valid reason -> succeeds & flags audit + metrics
+    let valid = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("action", "SwitchSource"),
+        ("target_table", "lot_hist"),
+        ("params", "{\"to\":\"MFGB\"}"),
+        ("reason", "MFGA outage failover INC-4021"),
+    ]);
+    let ok = env
+        .post_form("/approvals/emergency", &valid, Some(&admin_c))
+        .await;
+    assert_eq!(ok.status(), StatusCode::SEE_OTHER);
+
+    let list = env.state.approvals.list().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].action, DangerousAction::SwitchSource);
+    assert_eq!(list[0].status, ApprovalStatus::EmergencyExecuted);
+    assert!(list[0].emergency);
+
+    let entries = env.state.audit.list(50).await.unwrap();
+    let emergency_audit = entries
+        .iter()
+        .find(|e| e.action == "approval.emergency.SwitchSource")
+        .expect("emergency audit entry missing");
+    assert!(emergency_audit.emergency);
+    assert_eq!(emergency_audit.actor, "admin1");
+    assert_eq!(emergency_audit.role, Role::Admin);
+    assert_eq!(
+        emergency_audit.reason.as_deref(),
+        Some("MFGA outage failover INC-4021")
+    );
+
+    // Verify audit page displays emergency badge and Prometheus counter increments
+    let audit_html = body_text(env.get("/audit", Some(&admin_c)).await).await;
+    assert!(audit_html.contains("approval.emergency.SwitchSource"));
+    assert!(audit_html.contains("緊急單人"));
+
+    let metrics_text = body_text(env.get("/metrics", None).await).await;
+    assert!(metrics_text.contains("dse_approvals_emergency_total 1"));
+}
+
+#[tokio::test]
+async fn table_validation_rules_and_optimistic_conflict_shown_to_user() {
+    let env = TestEnv::new().await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+
+    // 1. batch_incr without seq_column -> 400
+    let missing_seq = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "orders_incr"),
+        ("source", "ora_mfga"),
+        ("mode", "batch_incr"),
+        ("src_table", "MFGA.ORDERS"),
+        ("uk_cols", "ORDER_ID"),
+        ("group_commit", "off"),
+    ]);
+    let resp = env.post_form("/tables", &missing_seq, Some(&oper_c)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let html = body_text(resp).await;
+    assert!(html.contains("seq_column"));
+
+    // 2. group_commit=sync + two_phase_commit=true -> 400
+    let gc_2pc = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "lot_hist"),
+        ("source", "ora_mfga"),
+        ("mode", "cdc"),
+        ("src_table", "MFGA.LOT_HIST"),
+        ("cdc_table", "MFGA.LOT_HIST_CDC"),
+        ("uk_cols", "LOT_ID,SEQ_NO"),
+        ("group_commit", "sync"),
+        ("two_phase_commit", "true"),
+    ]);
+    let resp = env.post_form("/tables", &gc_2pc, Some(&oper_c)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let html = body_text(resp).await;
+    assert!(html.contains("two_phase_commit"));
+
+    // 3. Valid create -> 303
+    let valid = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "lot_hist"),
+        ("source", "ora_mfga"),
+        ("mode", "cdc"),
+        ("src_table", "MFGA.LOT_HIST"),
+        ("cdc_table", "MFGA.LOT_HIST_CDC"),
+        ("uk_cols", "LOT_ID,SEQ_NO"),
+        ("group_commit", "sync"),
+    ]);
+    assert_eq!(
+        env.post_form("/tables", &valid, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    // 4. First edit with version 1 succeeds (bumps version to 2)
+    let edit_v1 = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("expected_version", "1"),
+        ("source", "ora_mfga"),
+        ("mode", "cdc"),
+        ("src_table", "MFGA.LOT_HIST"),
+        ("cdc_table", "MFGA.LOT_HIST_CDC"),
+        ("uk_cols", "LOT_ID,SEQ_NO"),
+        ("group_commit", "off"),
+    ]);
+    assert_eq!(
+        env.post_form("/tables/lot_hist/edit", &edit_v1, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    // 5. Stale edit with version 1 -> 409 Conflict with user-visible conflict alert (zh-TW)
+    let stale_resp = env
+        .post_form("/tables/lot_hist/edit", &edit_v1, Some(&oper_c))
+        .await;
+    assert_eq!(stale_resp.status(), StatusCode::CONFLICT);
+    let conflict_html = body_text(stale_resp).await;
+    assert!(
+        conflict_html.contains("設定已被其他人修改"),
+        "zh-TW conflict message missing: {conflict_html}"
+    );
+
+    // 6. Same stale edit in English -> 409 Conflict with English conflict alert
+    let en_cookie = format!("{oper_c}; dse_lang=en");
+    let stale_en = env
+        .post_form("/tables/lot_hist/edit", &edit_v1, Some(&en_cookie))
+        .await;
+    assert_eq!(stale_en.status(), StatusCode::CONFLICT);
+    let conflict_en = body_text(stale_en).await;
+    assert!(conflict_en.contains("Configuration was modified by another user"));
+
+    // 7. Pause (v2 -> v3) and Resume (v3 -> v4) round-trip with audit before/after
+    let pause_v2 = form_encode(&[("_csrf", &oper_csrf), ("expected_version", "2")]);
+    assert_eq!(
+        env.post_form("/tables/lot_hist/pause", &pause_v2, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(env.state.config_repo.get_table("lot_hist").await.unwrap().unwrap().item.paused);
+
+    let resume_v3 = form_encode(&[("_csrf", &oper_csrf), ("expected_version", "3")]);
+    assert_eq!(
+        env.post_form("/tables/lot_hist/resume", &resume_v3, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert!(!env.state.config_repo.get_table("lot_hist").await.unwrap().unwrap().item.paused);
+
+    let audits = env.state.audit.list(50).await.unwrap();
+    assert!(audits.iter().any(|e| e.action == "table.pause" && e.before.is_some() && e.after.is_some()));
+    assert!(audits.iter().any(|e| e.action == "table.resume" && e.before.is_some() && e.after.is_some()));
+}
+
+#[tokio::test]
+async fn sources_schedules_next_five_fires_healthz_metrics_and_static() {
+    let env = TestEnv::new().await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+
+    // Invalid timezone rejected
+    let bad_tz = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "ora_bad"),
+        ("kind", "oracle"),
+        ("dsn", "127.0.0.1:11521/FREEPDB1"),
+        ("username", "DSE_READER"),
+        ("secret_ref", "ora/bad"),
+        ("timezone", "+08:00"),
+    ]);
+    assert_eq!(
+        env.post_form("/sources", &bad_tz, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Valid source with secret_ref + change_probe
+    let good_src = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "ora_mfga"),
+        ("kind", "oracle"),
+        ("source_group", "mfg"),
+        ("dsn", "127.0.0.1:11521/FREEPDB1"),
+        ("username", "DSE_READER"),
+        ("secret_ref", "vault/oracle_mfga"),
+        ("timezone", "Asia/Taipei"),
+        ("change_probe", "true"),
+    ]);
+    assert_eq!(
+        env.post_form("/sources", &good_src, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let src_html = body_text(env.get("/sources", Some(&oper_c)).await).await;
+    assert!(src_html.contains("vault/oracle_mfga"));
+    assert!(src_html.contains("Asia/Taipei"));
+
+    // Valid schedule computes and renders 5 next fire times
+    let good_sch = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "every_15m"),
+        ("sync_table", "lot_hist"),
+        ("job_kind", "batch_incr"),
+        ("cron", "*/15 * * * *"),
+        ("timezone", "Asia/Taipei"),
+        ("misfire_policy", "run_once"),
+        ("overlap_policy", "skip"),
+    ]);
+    assert_eq!(
+        env.post_form("/schedules", &good_sch, Some(&oper_c))
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let sch_html = body_text(env.get("/schedules", Some(&oper_c)).await).await;
+    // The next-5-fires modal lists 5 <li> elements inside <ol class="cc-steplist cc-mono">
+    let ol_start = sch_html
+        .find("cc-steplist cc-mono")
+        .expect("next 5 fires list missing");
+    let ol_slice = &sch_html[ol_start..];
+    let ol_end = ol_slice.find("</ol>").unwrap();
+    let fire_count = ol_slice[..ol_end].matches("<li>").count();
+    assert_eq!(fire_count, 5, "schedule must render exactly 5 next fire times");
+
+    // Healthz
+    let hz = env.get("/healthz", None).await;
+    assert_eq!(hz.status(), StatusCode::OK);
+    assert_eq!(body_text(hz).await, "ok");
+
+    // Static assets (no CDN)
+    for asset in [
+        "/static/bootstrap.min.css",
+        "/static/bootstrap.bundle.min.js",
+        "/static/app.css",
+        "/static/app.js",
+        "/static/favicon.svg",
+    ] {
+        let resp = env.get(asset, None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "static asset {asset}");
+    }
+    assert_eq!(
+        env.get("/static/missing.js", None).await.status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Metrics (Prometheus text format)
+    let m = env.get("/metrics", None).await;
+    assert_eq!(m.status(), StatusCode::OK);
+    let ct = m
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.starts_with("text/plain; version=0.0.4"));
+    let metrics_body = body_text(m).await;
+    assert!(metrics_body.contains("# TYPE dse_http_requests_total counter"));
+    assert!(metrics_body.contains("dse_http_requests_total{"));
+    assert!(metrics_body.contains("dse_audit_entries_total "));
+}

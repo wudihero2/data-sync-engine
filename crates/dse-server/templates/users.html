@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_users }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_users }}</li>
+    </ol>
+  </nav>
+  <div class="cc-pagebar-actions">
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-create-user" data-tour="2" data-tour-title="{{ t.usr_add }}" data-tour-text="{{ t.tour_users_add }}">{{ t.usr_add }}</button>
+  </div>
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel" data-tour="1" data-tour-title="{{ t.nav_users }}" data-tour-text="{{ t.tour_users_list }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.username }}</th>
+          <th>{{ t.usr_role }}</th>
+          <th>{{ t.status }}</th>
+          <th>{{ t.version }}</th>
+          <th class="cc-w-act">{{ t.actions }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if items.is_empty() %}
+        <tr><td colspan="5" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in items %}
+        <tr{% if !row.enabled %} class="cc-off"{% endif %}>
+          <td class="cc-name">{{ row.username }}</td>
+          <td><span class="cc-role">{{ row.role }}</span></td>
+          <td>{% if row.enabled %}<span class="cc-acct cc-acct-active">{{ t.enabled }}</span>{% else %}<span class="cc-acct cc-acct-disabled">{{ t.disabled }}</span>{% endif %}</td>
+          <td class="cc-num">v{{ row.version }}</td>
+          <td>
+            <div class="d-flex gap-1">
+              <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-role-user-{{ row.idx }}">{{ t.usr_change_role }}</button>
+              <button type="button" class="btn btn-sm btn-outline-warning" data-bs-toggle="modal" data-bs-target="#modal-toggle-user-{{ row.idx }}">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="modal fade" id="modal-create-user" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.usr_add }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/users">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.username }}</label></div><div class="cc-row-ctl"><input class="form-control" name="username" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.password }}</label></div><div class="cc-row-ctl"><input class="form-control" type="password" name="password" minlength="8" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.usr_role }}</label></div><div class="cc-row-ctl"><select class="form-select" name="role"><option value="viewer">viewer</option><option value="operator">operator</option><option value="approver">approver</option><option value="admin">admin</option></select></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.create }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% for row in items %}
+<div class="modal fade" id="modal-role-user-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.usr_change_role }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/users/{{ row.username }}/role">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ row.version }}">
+        <div class="modal-body">
+          <div class="cc-mono mb-2">{{ row.username }}</div>
+          <select class="form-select" name="role">
+            <option value="viewer"{% if row.role == "viewer" %} selected{% endif %}>viewer</option>
+            <option value="operator"{% if row.role == "operator" %} selected{% endif %}>operator</option>
+            <option value="approver"{% if row.role == "approver" %} selected{% endif %}>approver</option>
+            <option value="admin"{% if row.role == "admin" %} selected{% endif %}>admin</option>
+          </select>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.save }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="modal-toggle-user-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/users/{{ row.username }}/toggle">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ row.version }}">
+        <input type="hidden" name="enabled" value="{% if row.enabled %}false{% else %}true{% endif %}">
+        <div class="modal-body cc-mono">{{ row.username }}</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_schedules }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_schedules }}</li>
+    </ol>
+  </nav>
+  {% if can_operate %}
+  <div class="cc-pagebar-actions">
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-create-schedule" data-tour="2" data-tour-title="{{ t.sch_add }}" data-tour-text="{{ t.tour_schedules_add }}">{{ t.sch_add }}</button>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel" data-tour="1" data-tour-title="{{ t.nav_schedules }}" data-tour-text="{{ t.tour_schedules_list }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>{{ t.sch_name }}</th>
+          <th>{{ t.sch_kind }}</th>
+          <th>{{ t.sch_cron }}</th>
+          <th>{{ t.sch_tz }}</th>
+          <th>{{ t.sch_misfire }}</th>
+          <th>{{ t.sch_overlap }}</th>
+          <th>{{ t.sch_next_fires }}</th>
+          <th>{{ t.status }}</th>
+          {% if can_operate %}<th class="cc-w-act">{{ t.actions }}</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% if items.is_empty() %}
+        <tr><td colspan="9" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in items %}
+        <tr{% if row.paused %} class="cc-off"{% endif %}>
+          <td class="cc-name">{{ row.name }}</td>
+          <td><span class="cc-tag cc-tag-info">{{ row.job_kind }}</span></td>
+          <td class="cc-mono">{{ row.cron }}</td>
+          <td class="cc-mono">{{ row.timezone }}</td>
+          <td class="cc-mono">{{ row.misfire_policy }}</td>
+          <td class="cc-mono">{{ row.overlap_policy }}</td>
+          <td>
+            <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#modal-fires-{{ row.idx }}">{{ row.first_fire }}</button>
+          </td>
+          <td>{% if row.paused %}<span class="cc-status cc-status-off">{{ t.paused }}</span>{% else %}<span class="cc-status cc-status-on">{{ t.active }}</span>{% endif %}</td>
+          {% if can_operate %}
+          <td>
+            <div class="d-flex gap-1">
+              <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-edit-schedule-{{ row.idx }}">{{ t.edit }}</button>
+              <button type="button" class="btn btn-sm btn-outline-warning" data-bs-toggle="modal" data-bs-target="#modal-toggle-schedule-{{ row.idx }}">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</button>
+            </div>
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% for row in items %}
+<div class="modal fade" id="modal-fires-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ row.name }} — {{ t.sch_next_fires }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <div class="modal-body">
+        <ol class="cc-steplist cc-mono">
+          {% for f in row.next_fires %}<li>{{ f }}</li>{% endfor %}
+        </ol>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.close }}</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endfor %}
+
+{% if can_operate %}
+<div class="modal fade" id="modal-create-schedule" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.sch_add }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/schedules">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_table }}</label></div><div class="cc-row-ctl"><input class="form-control" name="sync_table"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" name="job_kind"><option value="batch_incr">batch_incr</option><option value="full">full</option><option value="reconcile">reconcile</option><option value="dq">dq</option><option value="purge">purge</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_cron }}</label></div><div class="cc-row-ctl"><input class="form-control" name="cron" value="*/5 * * * *" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_tz }}</label></div><div class="cc-row-ctl"><input class="form-control" name="timezone" value="Asia/Taipei" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_misfire }}</label></div><div class="cc-row-ctl"><select class="form-select" name="misfire_policy"><option value="run_once">run_once</option><option value="skip">skip</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_overlap }}</label></div><div class="cc-row-ctl"><select class="form-select" name="overlap_policy"><option value="skip">skip</option><option value="queue">queue</option><option value="cancel_old">cancel_old</option></select></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.create }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% for row in items %}
+<div class="modal fade" id="modal-edit-schedule-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.edit }} {{ row.name }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/schedules/{{ row.name }}/edit">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ row.version }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_table }}</label></div><div class="cc-row-ctl"><input class="form-control" name="sync_table" value="{{ row.sync_table }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" name="job_kind"><option value="batch_incr"{% if row.job_kind == "batch_incr" %} selected{% endif %}>batch_incr</option><option value="full"{% if row.job_kind == "full" %} selected{% endif %}>full</option><option value="reconcile"{% if row.job_kind == "reconcile" %} selected{% endif %}>reconcile</option><option value="dq"{% if row.job_kind == "dq" %} selected{% endif %}>dq</option><option value="purge"{% if row.job_kind == "purge" %} selected{% endif %}>purge</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_cron }}</label></div><div class="cc-row-ctl"><input class="form-control" name="cron" value="{{ row.cron }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_tz }}</label></div><div class="cc-row-ctl"><input class="form-control" name="timezone" value="{{ row.timezone }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_misfire }}</label></div><div class="cc-row-ctl"><select class="form-select" name="misfire_policy"><option value="run_once"{% if row.misfire_policy == "run_once" %} selected{% endif %}>run_once</option><option value="skip"{% if row.misfire_policy == "skip" %} selected{% endif %}>skip</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_overlap }}</label></div><div class="cc-row-ctl"><select class="form-select" name="overlap_policy"><option value="skip"{% if row.overlap_policy == "skip" %} selected{% endif %}>skip</option><option value="queue"{% if row.overlap_policy == "queue" %} selected{% endif %}>queue</option><option value="cancel_old"{% if row.overlap_policy == "cancel_old" %} selected{% endif %}>cancel_old</option></select></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.save }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade" id="modal-toggle-schedule-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/schedules/{{ row.name }}/toggle">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <input type="hidden" name="expected_version" value="{{ row.version }}">
+        <div class="modal-body cc-mono">{{ row.name }}</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endfor %}
+{% endif %}
+{% endblock %}

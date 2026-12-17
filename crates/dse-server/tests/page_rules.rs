@@ -1,0 +1,379 @@
+//! Automated UI / page-rule tests (design section 14, patterned after `cdc-console/tests/ui_rules.rs`).
+//!
+//! Verifies BOTH raw templates/JS AND every rendered HTTP page in both `zh-TW` and `en`:
+//! 1. Minimal text (no `alert-info`, `cc-lead`, `<footer>`, or explanation `<p>` outside the tour).
+//! 2. Every action is a visible button (`.btn`); no plain clickable text links (except sidebar,
+//!    breadcrumbs, and language switcher); no hidden `⋯` / `dropdown-item` menus.
+//! 3. Any non-navigation `<button type="button">` opens a Bootstrap modal dialog (`data-bs-toggle="modal"`)
+//!    whose `data-bs-target="#..."` exists on the same page.
+//! 4. No `confirm()`, `alert()`, `prompt()`, inline `<script>`, `onclick=`, or `onsubmit=`.
+//! 5. Help text lives ONLY in the guided tour (`data-tour` + `data-tour-text`), and every console
+//!    page has a guided tour.
+//! 6. Zero CDN / external asset URLs (100% intranet-safe).
+
+mod common;
+
+use axum::http::StatusCode;
+use common::{TestEnv, body_text};
+use dse_server::{DangerousAction, Role, ScheduleConfig, SourceConfig, SyncTableConfig};
+use serde_json::json;
+use std::fs;
+use std::path::Path;
+
+fn read_templates() -> Vec<(String, String)> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("templates");
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("html") {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            out.push((name, fs::read_to_string(&path).unwrap()));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn read_app_js() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("static/app.js");
+    fs::read_to_string(path).unwrap()
+}
+
+/// Extract every `<tag ...>` opening tag slice from HTML.
+fn extract_tags<'a>(html: &'a str, tag: &str) -> Vec<&'a str> {
+    let needle = format!("<{tag}");
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        if after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+            && let Some(end) = after.find('>')
+        {
+            out.push(&rest[pos..=pos + needle.len() + end]);
+            rest = &after[end + 1..];
+            continue;
+        }
+        rest = after;
+    }
+    out
+}
+
+fn attr_value<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let pos = tag.find(&needle)?;
+    let rest = &tag[pos + needle.len()..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+#[test]
+fn static_templates_and_js_forbid_native_dialogs_inline_handlers_cdn_and_bloat() {
+    let forbidden = [
+        "confirm(",
+        "alert(",
+        "prompt(",
+        "onclick=",
+        "onsubmit=",
+        "onchange=",
+        "javascript:",
+        "dropdown-item",
+        "⋯",
+        "alert-info",
+        "cc-lead",
+        "<footer",
+        "<p>",
+        "<p ",
+        "https://",
+        "http://",
+        "cdn.jsdelivr",
+        "unpkg.com",
+        "cdnjs.",
+    ];
+
+    for (name, src) in read_templates() {
+        for pat in forbidden {
+            assert!(
+                !src.contains(pat),
+                "template {name} violates page rules by containing forbidden token `{pat}`"
+            );
+        }
+        // Only external <script src="/static/..."> allowed; never inline <script>
+        assert!(
+            !src.contains("<script>"),
+            "template {name} contains inline <script>"
+        );
+        // Every console page (not base.html or login.html) must carry tour attributes
+        if name != "base.html" && name != "login.html" {
+            assert!(
+                src.contains("data-tour="),
+                "console template {name} is missing data-tour"
+            );
+            assert!(
+                src.contains("data-tour-text=\"{{ t.tour_"),
+                "console template {name} must place tour help text in i18n t.tour_*"
+            );
+        }
+    }
+
+    let js = read_app_js();
+    for pat in ["confirm(", "alert(", "prompt(", "https://", "http://"] {
+        assert!(
+            !js.contains(pat),
+            "static/app.js violates page rules by containing `{pat}`"
+        );
+    }
+}
+
+async fn seed_all_pages(env: &TestEnv) {
+    env.state
+        .config_repo
+        .put_source(
+            SourceConfig {
+                name: "ora_mfga".into(),
+                kind: "oracle".into(),
+                source_group: Some("mfg".into()),
+                dsn: "127.0.0.1:11521/FREEPDB1".into(),
+                username: "DSE_READER".into(),
+                secret_ref: "oracle/mfga".into(),
+                timezone: "Asia/Taipei".into(),
+                change_probe: true,
+                enabled: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    env.state
+        .config_repo
+        .put_table(
+            SyncTableConfig {
+                name: "lot_hist".into(),
+                source: "ora_mfga".into(),
+                mode: "cdc".into(),
+                src_table: "MFGA.LOT_HIST".into(),
+                cdc_table: Some("MFGA.LOT_HIST_CDC".into()),
+                uk_cols: vec!["LOT_ID".into(), "SEQ_NO".into()],
+                seq_column: None,
+                group_commit: "off".into(),
+                two_phase_commit: false,
+                paused: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    env.state
+        .config_repo
+        .put_schedule(
+            ScheduleConfig {
+                name: "reconcile_daily".into(),
+                sync_table: Some("lot_hist".into()),
+                job_kind: "reconcile".into(),
+                cron: "0 2 * * *".into(),
+                timezone: "Asia/Taipei".into(),
+                misfire_policy: "run_once".into(),
+                overlap_policy: "skip".into(),
+                paused: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    env.state
+        .approvals
+        .request(
+            "oper1",
+            Role::Operator,
+            DangerousAction::DataInit,
+            "lot_hist",
+            json!({"chunks": 16}),
+            "seed data init",
+        )
+        .await
+        .unwrap();
+}
+
+fn assert_rendered_page_rules(route: &str, lang: &str, html: &str, is_console_page: bool) {
+    // 1. Minimal text & forbidden patterns
+    for pat in [
+        "confirm(",
+        "alert(",
+        "prompt(",
+        "onclick=",
+        "onsubmit=",
+        "<script>",
+        "dropdown-item",
+        "⋯",
+        "alert-info",
+        "cc-lead",
+        "<footer",
+        "<p>",
+        "<p ",
+    ] {
+        assert!(
+            !html.contains(pat),
+            "rendered {route} ({lang}) violates rule: found `{pat}`"
+        );
+    }
+
+    // 2. Zero external CDN assets in <link> or <script>
+    for tag in extract_tags(html, "link")
+        .into_iter()
+        .chain(extract_tags(html, "script"))
+    {
+        if let Some(href) = attr_value(tag, "href").or_else(|| attr_value(tag, "src")) {
+            assert!(
+                href.starts_with("/static/"),
+                "rendered {route} ({lang}) loads non-local asset: {href}"
+            );
+        }
+    }
+
+    // 3. Every <a> tag is navigation (sidebar, breadcrumb, language switcher) or .btn
+    for a_tag in extract_tags(html, "a") {
+        let href = attr_value(a_tag, "href").unwrap_or("");
+        let cls = attr_value(a_tag, "class").unwrap_or("");
+        let is_sidebar = cls.contains("cc-nav-link");
+        let is_btn = cls.split_whitespace().any(|c| c == "btn");
+        let is_lang = href.starts_with("/lang/");
+        let is_breadcrumb_home = href == "/";
+        assert!(
+            is_sidebar || is_btn || is_lang || is_breadcrumb_home,
+            "rendered {route} ({lang}) has plain text link (not a button/nav): {a_tag}"
+        );
+    }
+
+    // 4. Every non-navigation <button type="button"> must open a modal dialog (except dismiss/offcanvas/tour)
+    for btn in extract_tags(html, "button") {
+        let btype = attr_value(btn, "type").unwrap_or("submit");
+        if btype != "button" {
+            continue;
+        }
+        let is_dismiss = btn.contains("data-bs-dismiss=");
+        let is_offcanvas = btn.contains("data-bs-toggle=\"offcanvas\"");
+        let is_tour = btn.contains("data-tour-start");
+        if is_dismiss || is_offcanvas || is_tour {
+            continue;
+        }
+        assert!(
+            btn.contains("data-bs-toggle=\"modal\""),
+            "rendered {route} ({lang}) has non-nav button that does NOT open a modal: {btn}"
+        );
+        let target = attr_value(btn, "data-bs-target")
+            .unwrap_or_else(|| panic!("modal button missing data-bs-target on {route}: {btn}"));
+        let modal_id = target.strip_prefix('#').expect("target must start with #");
+        assert!(
+            html.contains(&format!("id=\"{modal_id}\"")),
+            "rendered {route} ({lang}) modal button targets missing #{modal_id}"
+        );
+    }
+
+    // 5. Every POST form carries hidden _csrf
+    for (idx, chunk) in html.split("<form method=\"post\"").enumerate() {
+        if idx == 0 {
+            continue;
+        }
+        let form_end = chunk.find("</form>").unwrap_or(chunk.len());
+        let form_body = &chunk[..form_end];
+        assert!(
+            form_body.contains("name=\"_csrf\""),
+            "rendered {route} ({lang}) has POST form missing _csrf hidden field"
+        );
+    }
+
+    // 6. Console pages must have guided tour steps with non-empty text
+    if is_console_page {
+        assert!(
+            html.contains("data-tour-start"),
+            "rendered {route} ({lang}) missing tour button"
+        );
+        assert!(
+            html.contains("data-tour=\"1\""),
+            "rendered {route} ({lang}) missing data-tour=\"1\""
+        );
+        assert!(
+            html.contains("data-tour-text=\""),
+            "rendered {route} ({lang}) missing data-tour-text"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
+    let env = TestEnv::new().await;
+    seed_all_pages(&env).await;
+    let (admin_c, _) = env.login_as("admin1", "Pass1234!").await;
+
+    let console_routes = [
+        "/",
+        "/tables",
+        "/sources",
+        "/schedules",
+        "/approvals",
+        "/audit",
+        "/users",
+    ];
+
+    for (lang_code, html_lang, expected_title_word) in [
+        ("zh-TW", "lang=\"zh-Hant\"", "主控台"),
+        ("en", "lang=\"en\"", "Console"),
+    ] {
+        // Check /login
+        let login_resp = env
+            .get("/login", Some(&format!("dse_lang={lang_code}")))
+            .await;
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let login_html = body_text(login_resp).await;
+        assert!(login_html.contains(html_lang));
+        assert!(login_html.contains(expected_title_word));
+        assert_rendered_page_rules("/login", lang_code, &login_html, false);
+        if lang_code == "zh-TW"
+            && let Some(start) = login_html.find("<div class=\"cc-login\">")
+        {
+            let slice = &login_html[start..];
+            let snippet: String = slice.chars().take(360).collect();
+            println!("=== SNIPPET /login ===\n{snippet}\n");
+        }
+
+        // Check every console page
+        let cookie = format!("{admin_c}; dse_lang={lang_code}");
+        for route in console_routes {
+            let resp = env.get(route, Some(&cookie)).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "GET {route} ({lang_code}) failed"
+            );
+            let html = body_text(resp).await;
+            assert!(
+                html.contains(html_lang),
+                "{route} ({lang_code}) missing {html_lang}"
+            );
+            assert!(
+                html.contains(expected_title_word),
+                "{route} ({lang_code}) missing localized app name"
+            );
+            assert_rendered_page_rules(route, lang_code, &html, true);
+            if lang_code == "zh-TW"
+                && let Some(start) = html.find("<main class=\"cc-main\">")
+            {
+                let slice = &html[start..];
+                let snippet: String = slice.chars().take(360).collect();
+                println!("=== SNIPPET {route} ===\n{snippet}\n");
+            }
+        }
+    }
+
+    // Verify /lang/en and /lang/zh-TW switcher sets cookie and redirects cleanly
+    let sw = env.get("/lang/en", Some(&admin_c)).await;
+    assert_eq!(sw.status(), StatusCode::SEE_OTHER);
+    let set_cookie = sw
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(set_cookie.contains("dse_lang=en"));
+}

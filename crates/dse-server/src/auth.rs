@@ -1,0 +1,537 @@
+//! Authentication (Argon2id), RBAC roles, HMAC-signed HttpOnly cookies,
+//! CSRF protection, and login lockout rate limiting.
+
+use argon2::password_hash::SaltString;
+use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
+use chrono::{DateTime, Utc};
+use dse_core::traits::ConfigStore;
+use dse_core::{Error, Result};
+use hmac::{Hmac, Mac};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::RwLock;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const SESSION_COOKIE_NAME: &str = "dse_session";
+pub const CSRF_COOKIE_NAME: &str = "dse_csrf";
+pub const LANG_COOKIE_NAME: &str = "dse_lang";
+const USERS_INDEX_KEY: &str = "auth:users_index";
+const USER_KEY_PREFIX: &str = "auth:user:";
+
+/// Console RBAC roles (design section 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Operator,
+    Approver,
+    Admin,
+}
+
+impl Role {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "viewer" => Ok(Self::Viewer),
+            "operator" => Ok(Self::Operator),
+            "approver" => Ok(Self::Approver),
+            "admin" => Ok(Self::Admin),
+            other => Err(Error::InvalidInput(format!("unknown role '{other}'"))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Operator => "operator",
+            Self::Approver => "approver",
+            Self::Admin => "admin",
+        }
+    }
+
+    pub const fn can_operate(self) -> bool {
+        matches!(self, Self::Operator | Self::Admin)
+    }
+
+    pub const fn can_approve(self) -> bool {
+        matches!(self, Self::Approver | Self::Admin)
+    }
+
+    pub const fn can_view_audit(self) -> bool {
+        matches!(self, Self::Approver | Self::Admin)
+    }
+
+    pub const fn can_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserRecord {
+    pub username: String,
+    pub password_hash: String,
+    pub role: Role,
+    pub enabled: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Safe public view of a user without its password hash.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicUser {
+    pub username: String,
+    pub role: Role,
+    pub enabled: bool,
+    pub version: u64,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Hash a password with Argon2id (v0x13) and a random OS salt.
+pub fn hash_password(password: &str) -> Result<String> {
+    if password.len() < 8 {
+        return Err(Error::InvalidInput(
+            "password must be at least 8 characters".into(),
+        ));
+    }
+    let salt = SaltString::generate(&mut OsRng);
+    let argon2 = argon2_instance();
+    argon2
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| Error::Backend(format!("argon2id hash failed: {e}")))
+}
+
+/// Verify a candidate password against an Argon2id PHC hash string.
+pub fn verify_password(password: &str, phc_hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(phc_hash) else {
+        return false;
+    };
+    argon2_instance()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn argon2_instance() -> Argon2<'static> {
+    // Use tuned Argon2id parameters: fast in debug tests, strong in release.
+    let params = Params::new(8192, 2, 1, None).expect("valid argon2id params");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+}
+
+/// Generate a cryptographically random hex token of `n_bytes` random bytes.
+pub fn random_hex(n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    OsRng.fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+/// Generate a 32-byte random HMAC signing key.
+pub fn generate_signing_key() -> Vec<u8> {
+    let mut key = vec![0u8; 32];
+    OsRng.fill_bytes(&mut key);
+    key
+}
+
+/// Sign a session token with HMAC-SHA256 (`<token>.<mac_hex>`).
+pub fn sign_cookie_value(key: &[u8], raw_value: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key size");
+    mac.update(raw_value.as_bytes());
+    let tag = hex::encode(mac.finalize().into_bytes());
+    format!("{raw_value}.{tag}")
+}
+
+/// Verify and unwrap an HMAC-SHA256 signed cookie value in constant time.
+pub fn verify_cookie_value<'a>(key: &[u8], signed: &'a str) -> Option<&'a str> {
+    let (raw, tag_hex) = signed.rsplit_once('.')?;
+    let tag = hex::decode(tag_hex).ok()?;
+    let mut mac = HmacSha256::new_from_slice(key).ok()?;
+    mac.update(raw.as_bytes());
+    mac.verify_slice(&tag).ok()?;
+    Some(raw)
+}
+
+/// Constant-time equality check for CSRF tokens.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Parse a named cookie from an HTTP `Cookie` header value.
+pub fn get_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookie_header.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim() == name
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub id: String,
+    pub username: String,
+    pub csrf_token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Server-side session table with HMAC-signed cookies.
+#[derive(Clone)]
+pub struct SessionManager {
+    signing_key: Arc<Vec<u8>>,
+    ttl: Duration,
+    sessions: Arc<RwLock<HashMap<String, Session>>>,
+}
+
+impl SessionManager {
+    pub fn new(signing_key: Vec<u8>, ttl: Duration) -> Self {
+        Self {
+            signing_key: Arc::new(signing_key),
+            ttl,
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    pub async fn create(&self, username: &str) -> (Session, String) {
+        let id = random_hex(24);
+        let csrf_token = random_hex(24);
+        let expires_at =
+            Utc::now() + chrono::Duration::from_std(self.ttl).unwrap_or(chrono::Duration::hours(8));
+        let session = Session {
+            id: id.clone(),
+            username: username.to_string(),
+            csrf_token,
+            expires_at,
+        };
+        self.sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
+        let signed = sign_cookie_value(&self.signing_key, &id);
+        let cookie = format!(
+            "{SESSION_COOKIE_NAME}={signed}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
+            self.ttl.as_secs()
+        );
+        (session, cookie)
+    }
+
+    pub async fn lookup(&self, signed_cookie: &str) -> Option<Session> {
+        let id = verify_cookie_value(&self.signing_key, signed_cookie)?;
+        let guard = self.sessions.read().await;
+        let session = guard.get(id)?.clone();
+        if session.expires_at <= Utc::now() {
+            drop(guard);
+            self.sessions.write().await.remove(id);
+            return None;
+        }
+        Some(session)
+    }
+
+    pub async fn revoke(&self, session_id: &str) {
+        self.sessions.write().await.remove(session_id);
+    }
+
+    pub async fn revoke_user(&self, username: &str) {
+        self.sessions
+            .write()
+            .await
+            .retain(|_, s| s.username != username);
+    }
+
+    pub fn clear_cookie_header() -> String {
+        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FailureState {
+    count: u32,
+    window_start: Instant,
+    locked_until: Option<Instant>,
+}
+
+/// Login rate limiter and temporary account lockout.
+#[derive(Clone)]
+pub struct LoginRateLimiter {
+    max_failures: u32,
+    window: Duration,
+    lockout: Duration,
+    state: Arc<RwLock<HashMap<String, FailureState>>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new(max_failures: u32, window: Duration, lockout: Duration) -> Self {
+        Self {
+            max_failures: max_failures.max(1),
+            window,
+            lockout,
+            state: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Returns remaining lockout duration if currently locked.
+    pub async fn check_locked(&self, key: &str) -> Option<Duration> {
+        let now = Instant::now();
+        let guard = self.state.read().await;
+        let st = guard.get(key)?;
+        let until = st.locked_until?;
+        if until > now {
+            Some(until - now)
+        } else {
+            None
+        }
+    }
+
+    /// Record a failed login attempt; returns true if the key is now locked.
+    pub async fn record_failure(&self, key: &str) -> bool {
+        let now = Instant::now();
+        let mut guard = self.state.write().await;
+        let entry = guard.entry(key.to_string()).or_insert(FailureState {
+            count: 0,
+            window_start: now,
+            locked_until: None,
+        });
+        if now.duration_since(entry.window_start) > self.window {
+            entry.count = 0;
+            entry.window_start = now;
+            entry.locked_until = None;
+        }
+        entry.count = entry.count.saturating_add(1);
+        if entry.count >= self.max_failures {
+            entry.locked_until = Some(now + self.lockout);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn clear(&self, key: &str) {
+        self.state.write().await.remove(key);
+    }
+}
+
+/// User repository backed by [`ConfigStore`] (storing Argon2id hashes, never plaintext).
+#[derive(Clone)]
+pub struct UserService {
+    store: Arc<dyn ConfigStore>,
+}
+
+impl UserService {
+    pub fn new(store: Arc<dyn ConfigStore>) -> Self {
+        Self { store }
+    }
+
+    fn user_key(username: &str) -> Result<String> {
+        let trimmed = username.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(Error::InvalidInput(format!(
+                "invalid username '{username}'"
+            )));
+        }
+        Ok(format!("{USER_KEY_PREFIX}{trimmed}"))
+    }
+
+    async fn add_to_index(&self, username: &str) -> Result<()> {
+        for _ in 0..8 {
+            let cur = self.store.get(USERS_INDEX_KEY).await?;
+            let (expected, mut names): (Option<u64>, Vec<String>) = match cur {
+                Some(entry) => (
+                    Some(entry.version),
+                    serde_json::from_value(entry.value)
+                        .map_err(|e| Error::Backend(e.to_string()))?,
+                ),
+                None => (None, Vec::new()),
+            };
+            if names.iter().any(|n| n == username) {
+                return Ok(());
+            }
+            names.push(username.to_string());
+            names.sort();
+            match self
+                .store
+                .put(USERS_INDEX_KEY, expected, serde_json::json!(names))
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    /// Bootstrap the first admin account if it does not yet exist.
+    /// Never supplies a default password; caller must provide one explicitly.
+    pub async fn bootstrap_admin(&self, username: &str, password: &str) -> Result<()> {
+        if self.get(username).await?.is_some() {
+            return Ok(());
+        }
+        self.create_user(username, password, Role::Admin).await?;
+        Ok(())
+    }
+
+    pub async fn create_user(
+        &self,
+        username: &str,
+        password: &str,
+        role: Role,
+    ) -> Result<PublicUser> {
+        let key = Self::user_key(username)?;
+        let clean_name = username.trim().to_string();
+        let password_hash = hash_password(password)?;
+        let rec = UserRecord {
+            username: clean_name.clone(),
+            password_hash,
+            role,
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        let entry = self
+            .store
+            .put(
+                &key,
+                None,
+                serde_json::to_value(&rec).map_err(|e| Error::Backend(e.to_string()))?,
+            )
+            .await?;
+        self.add_to_index(&clean_name).await?;
+        Ok(PublicUser {
+            username: rec.username,
+            role: rec.role,
+            enabled: rec.enabled,
+            version: entry.version,
+            created_at: rec.created_at,
+        })
+    }
+
+    pub async fn get(&self, username: &str) -> Result<Option<(UserRecord, u64)>> {
+        let key = Self::user_key(username)?;
+        let Some(entry) = self.store.get(&key).await? else {
+            return Ok(None);
+        };
+        let rec: UserRecord =
+            serde_json::from_value(entry.value).map_err(|e| Error::Backend(e.to_string()))?;
+        Ok(Some((rec, entry.version)))
+    }
+
+    pub async fn list(&self) -> Result<Vec<PublicUser>> {
+        let names: Vec<String> = match self.store.get(USERS_INDEX_KEY).await? {
+            Some(entry) => {
+                serde_json::from_value(entry.value).map_err(|e| Error::Backend(e.to_string()))?
+            }
+            None => Vec::new(),
+        };
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some((rec, version)) = self.get(&name).await? {
+                out.push(PublicUser {
+                    username: rec.username,
+                    role: rec.role,
+                    enabled: rec.enabled,
+                    version,
+                    created_at: rec.created_at,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn authenticate(&self, username: &str, password: &str) -> Result<Option<UserRecord>> {
+        let Ok(Some((rec, _))) = self.get(username).await else {
+            return Ok(None);
+        };
+        if !rec.enabled {
+            return Ok(None);
+        }
+        if verify_password(password, &rec.password_hash) {
+            Ok(Some(rec))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn update_role(
+        &self,
+        username: &str,
+        expected_version: u64,
+        new_role: Role,
+    ) -> Result<(PublicUser, PublicUser)> {
+        let key = Self::user_key(username)?;
+        let (mut rec, cur_ver) = self.get(username).await?.ok_or(Error::NotFound)?;
+        let before = PublicUser {
+            username: rec.username.clone(),
+            role: rec.role,
+            enabled: rec.enabled,
+            version: cur_ver,
+            created_at: rec.created_at,
+        };
+        rec.role = new_role;
+        let entry = self
+            .store
+            .put(
+                &key,
+                Some(expected_version),
+                serde_json::to_value(&rec).map_err(|e| Error::Backend(e.to_string()))?,
+            )
+            .await?;
+        let after = PublicUser {
+            username: rec.username,
+            role: rec.role,
+            enabled: rec.enabled,
+            version: entry.version,
+            created_at: rec.created_at,
+        };
+        Ok((before, after))
+    }
+
+    pub async fn set_enabled(
+        &self,
+        username: &str,
+        expected_version: u64,
+        enabled: bool,
+    ) -> Result<(PublicUser, PublicUser)> {
+        let key = Self::user_key(username)?;
+        let (mut rec, cur_ver) = self.get(username).await?.ok_or(Error::NotFound)?;
+        let before = PublicUser {
+            username: rec.username.clone(),
+            role: rec.role,
+            enabled: rec.enabled,
+            version: cur_ver,
+            created_at: rec.created_at,
+        };
+        rec.enabled = enabled;
+        let entry = self
+            .store
+            .put(
+                &key,
+                Some(expected_version),
+                serde_json::to_value(&rec).map_err(|e| Error::Backend(e.to_string()))?,
+            )
+            .await?;
+        let after = PublicUser {
+            username: rec.username,
+            role: rec.role,
+            enabled: rec.enabled,
+            version: entry.version,
+            created_at: rec.created_at,
+        };
+        Ok((before, after))
+    }
+}

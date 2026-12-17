@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="{{ t.html_lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ t.nav_overview }}{% endblock %} | {{ t.app_name }}</title>
+<link rel="stylesheet" href="/static/bootstrap.min.css">
+<link rel="stylesheet" href="/static/app.css">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+</head>
+<body data-tour-prev="{{ t.tour_prev }}" data-tour-next="{{ t.tour_next }}" data-tour-done="{{ t.tour_done }}" data-tour-close="{{ t.tour_close }}">
+{% block body %}
+<header class="cc-header">
+  <div class="cc-header-inner d-flex align-items-center">
+    {% if nav.is_some() %}
+    <button class="btn cc-menu-btn d-lg-none me-2" type="button" data-bs-toggle="offcanvas" data-bs-target="#cc-sidebar" aria-controls="cc-sidebar" aria-label="{{ t.menu }}">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
+    </button>
+    {% endif %}
+    <div class="cc-brand">
+      <span class="cc-mark">DSE</span>
+      <span class="cc-brand-title">{{ t.app_name }}</span>
+    </div>
+    {% if nav.is_some() %}
+    <button type="button" class="btn btn-sm cc-tour-btn ms-auto" data-tour-start hidden>{{ t.tour_button }}</button>
+    {% endif %}
+  </div>
+</header>
+<div class="cc-shell">
+  {% if let Some(nav) = nav %}
+  <div class="cc-side">
+    <aside class="offcanvas-lg offcanvas-start cc-sidebar" tabindex="-1" id="cc-sidebar" aria-label="{{ t.menu }}">
+      <div class="offcanvas-header d-lg-none">
+        <span class="fw-semibold">{{ t.menu }}</span>
+        <button type="button" class="btn-close" data-bs-dismiss="offcanvas" data-bs-target="#cc-sidebar" aria-label="{{ t.close }}"></button>
+      </div>
+      <div class="offcanvas-body d-flex flex-column p-0">
+        <nav class="cc-nav">
+          <a class="cc-nav-link{% if active == "overview" %} active{% endif %}" href="/">{{ t.nav_overview }}</a>
+          <a class="cc-nav-link{% if active == "tables" %} active{% endif %}" href="/tables">{{ t.nav_tables }}</a>
+          <a class="cc-nav-link{% if active == "sources" %} active{% endif %}" href="/sources">{{ t.nav_sources }}</a>
+          <a class="cc-nav-link{% if active == "schedules" %} active{% endif %}" href="/schedules">{{ t.nav_schedules }}</a>
+          <a class="cc-nav-link{% if active == "approvals" %} active{% endif %}" href="/approvals">
+            <span>{{ t.nav_approvals }}</span>
+            {% if nav.pending_approvals > 0 %}<span class="cc-nav-badge">{{ nav.pending_approvals }}</span>{% endif %}
+          </a>
+          {% if nav.can_view_audit %}
+          <a class="cc-nav-link{% if active == "audit" %} active{% endif %}" href="/audit">{{ t.nav_audit }}</a>
+          {% endif %}
+          {% if nav.can_admin %}
+          <a class="cc-nav-link{% if active == "users" %} active{% endif %}" href="/users">{{ t.nav_users }}</a>
+          {% endif %}
+        </nav>
+        <div class="cc-foot mt-auto">
+          <div class="cc-me">
+            <div class="cc-me-who">
+              <span class="cc-avatar">{{ nav.initial }}</span>
+              <span class="cc-me-text">
+                <span class="cc-me-name">{{ nav.username }}</span>
+                <span class="cc-me-role">{{ nav.role }}</span>
+              </span>
+            </div>
+            <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#modal-logout">{{ t.logout }}</button>
+          </div>
+          <div class="cc-foot-meta">
+            <span class="cc-lang-links" aria-label="{{ t.language }}">
+              <a href="/lang/zh-TW"{% if t.html_lang == "zh-Hant" %} class="active" aria-current="true"{% endif %}>中文</a>
+              <span aria-hidden="true">·</span>
+              <a href="/lang/en"{% if t.html_lang == "en" %} class="active" aria-current="true"{% endif %}>English</a>
+            </span>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+  <div class="modal fade" id="modal-logout" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-sm">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title">{{ t.logout }}</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+        </div>
+        <form method="post" action="/logout">
+          <input type="hidden" name="_csrf" value="{{ nav.csrf }}">
+          <div class="modal-body">{{ nav.username }}</div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+            <button type="submit" class="btn btn-primary">{{ t.logout }}</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+  {% endif %}
+  <div class="cc-content">
+    {% block pagebar %}{% endblock %}
+    <main class="cc-main">
+      {% if let Some(err) = flash_error %}<div class="alert alert-danger py-2">{{ err }}</div>{% endif %}
+      {% if let Some(ok) = flash_ok %}<div class="alert alert-success py-2">{{ ok }}</div>{% endif %}
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+</div>
+{% endblock %}
+<script src="/static/bootstrap.bundle.min.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

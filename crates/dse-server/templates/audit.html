@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_audit }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_audit }}</li>
+    </ol>
+  </nav>
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel" data-tour="1" data-tour-title="{{ t.nav_audit }}" data-tour-text="{{ t.tour_audit_list }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>{{ t.aud_time }}</th>
+          <th>{{ t.aud_actor }}</th>
+          <th>{{ t.aud_role }}</th>
+          <th>{{ t.aud_action }}</th>
+          <th>{{ t.aud_target }}</th>
+          <th>{{ t.aud_result }}</th>
+          <th class="cc-w-act-sm">{{ t.aud_detail }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if items.is_empty() %}
+        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in items %}
+        <tr>
+          <td class="cc-num">{{ row.id }}</td>
+          <td class="cc-time">{{ row.timestamp }}</td>
+          <td>{{ row.actor }}</td>
+          <td><span class="cc-role">{{ row.role }}</span></td>
+          <td>
+            <span class="cc-tone {% if row.emergency %}cc-tone-danger{% else %}cc-tone-change{% endif %}">{{ row.action }}</span>
+            {% if row.emergency %}<span class="cc-tag cc-tag-danger">{{ t.appr_emergency_badge }}</span>{% endif %}
+          </td>
+          <td class="cc-mono">{{ row.target }}</td>
+          <td class="cc-mono">{{ row.result }}</td>
+          <td><button type="button" class="btn btn-sm btn-outline-secondary" data-bs-toggle="modal" data-bs-target="#modal-audit-{{ row.id }}">{{ t.aud_detail }}</button></td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% for row in items %}
+<div class="modal fade" id="modal-audit-{{ row.id }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">#{{ row.id }} {{ row.action }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-2"><strong>{{ t.aud_before }}</strong></div>
+        <pre class="cc-sql-preview">{{ row.before_json }}</pre>
+        <div class="mb-2"><strong>{{ t.aud_after }}</strong></div>
+        <pre class="cc-sql-preview">{{ row.after_json }}</pre>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.close }}</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,31 @@
+[package]
+name = "dse-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dse-core = { path = "../dse-core" }
+dse-coord-local = { path = "../dse-coord-local" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query", "matched-path"] }
+askama = "0.14"
+argon2 = "0.5"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+rand_core = { version = "0.6", features = ["getrandom"] }
+async-trait.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+chrono-tz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[lints]
+workspace = true

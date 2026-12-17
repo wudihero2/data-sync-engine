@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}{{ t.login_page }}{% endblock %}
+{% block body %}
+<div class="cc-login">
+  <section class="cc-login-side">
+    <div class="cc-brand"><span class="cc-mark">DSE</span></div>
+    <h1>{{ t.app_name }}</h1>
+    <div class="cc-rule"></div>
+  </section>
+  <section class="cc-login-main">
+    <div class="cc-lang cc-login-lang">
+      <a href="/lang/zh-TW"{% if t.html_lang == "zh-Hant" %} class="active" aria-current="true"{% endif %}>中文</a>
+      <a href="/lang/en"{% if t.html_lang == "en" %} class="active" aria-current="true"{% endif %}>English</a>
+    </div>
+    <div class="cc-login-form">
+      <h2 class="mb-4">{{ t.login_title }}</h2>
+      {% if let Some(err) = flash_error %}<div class="alert alert-danger py-2">{{ err }}</div>{% endif %}
+      <form method="post" action="/login">
+        <input type="hidden" name="_csrf" value="{{ login_csrf }}">
+        <div class="mb-3">
+          <label class="cc-label" for="username">{{ t.username }}</label>
+          <input class="form-control" id="username" name="username" autocomplete="username" required autofocus>
+        </div>
+        <div class="mb-4">
+          <label class="cc-label" for="password">{{ t.password }}</label>
+          <input class="form-control" id="password" name="password" type="password" autocomplete="current-password" required>
+        </div>
+        <button type="submit" class="btn btn-primary w-100 py-2">{{ t.sign_in }}</button>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}

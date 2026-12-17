@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_overview }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_overview }}</li>
+    </ol>
+  </nav>
+</div>
+{% endblock %}
+{% block content %}
+<div class="row g-3" data-tour="1" data-tour-title="{{ t.nav_overview }}" data-tour-text="{{ t.tour_overview_cards }}">
+  <div class="col-md-4 col-lg-2">
+    <div class="cc-stat cc-stat-healthy">
+      <div class="cc-stat-label">{{ t.card_engine_status }}</div>
+      <div class="cc-stat-value cc-health-healthy">{{ t.status_ready }}</div>
+    </div>
+  </div>
+  <div class="col-md-4 col-lg-2">
+    <div class="cc-stat">
+      <div class="cc-stat-label">{{ t.card_sources }}</div>
+      <div class="cc-stat-value">{{ source_count }}</div>
+    </div>
+  </div>
+  <div class="col-md-4 col-lg-2">
+    <div class="cc-stat">
+      <div class="cc-stat-label">{{ t.card_tables }}</div>
+      <div class="cc-stat-value">{{ table_count }}</div>
+    </div>
+  </div>
+  <div class="col-md-4 col-lg-2">
+    <div class="cc-stat">
+      <div class="cc-stat-label">{{ t.card_schedules }}</div>
+      <div class="cc-stat-value">{{ schedule_count }}</div>
+    </div>
+  </div>
+  <div class="col-md-4 col-lg-2">
+    <div class="cc-stat cc-stat-gold">
+      <div class="cc-stat-label">{{ t.card_pending_approvals }}</div>
+      <div class="cc-stat-value">{{ pending_approvals }}</div>
+    </div>
+  </div>
+  <div class="col-md-4 col-lg-2">
+    <div class="cc-stat">
+      <div class="cc-stat-label">{{ t.card_audit_events }}</div>
+      <div class="cc-stat-value">{{ audit_count }}</div>
+    </div>
+  </div>
+</div>
+{% endblock %}

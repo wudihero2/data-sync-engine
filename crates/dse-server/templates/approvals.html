@@ -1,0 +1,174 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_approvals }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_approvals }}</li>
+    </ol>
+  </nav>
+  <div class="cc-pagebar-actions" data-tour="2" data-tour-title="{{ t.actions }}" data-tour-text="{{ t.tour_approvals_actions }}">
+    {% if can_operate %}
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-request-approval">{{ t.appr_request_btn }}</button>
+    {% endif %}
+    {% if can_admin %}
+    <button type="button" class="btn btn-danger btn-sm" data-bs-toggle="modal" data-bs-target="#modal-emergency-exec">{{ t.appr_emergency_btn }}</button>
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel" data-tour="1" data-tour-title="{{ t.nav_approvals }}" data-tour-text="{{ t.tour_approvals_list }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>{{ t.appr_action }}</th>
+          <th>{{ t.appr_target }}</th>
+          <th>{{ t.appr_requester }}</th>
+          <th>{{ t.appr_decider }}</th>
+          <th>{{ t.reason }}</th>
+          <th>{{ t.status }}</th>
+          {% if can_approve %}<th class="cc-w-act">{{ t.actions }}</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% if items.is_empty() %}
+        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in items %}
+        <tr>
+          <td class="cc-num">{{ row.id }}</td>
+          <td>
+            <span class="cc-tag cc-tag-info">{{ row.action }}</span>
+            {% if row.emergency %}<span class="cc-tag cc-tag-danger">{{ t.appr_emergency_badge }}</span>{% endif %}
+          </td>
+          <td class="cc-mono">{{ row.target_table }}</td>
+          <td>{{ row.requested_by }}</td>
+          <td>{{ row.decided_by }}</td>
+          <td class="cc-msg">{{ row.reason }}</td>
+          <td><span class="cc-jst cc-jst-{{ row.status_css }}">{{ row.status }}</span></td>
+          {% if can_approve %}
+          <td>
+            {% if row.can_decide %}
+            <div class="d-flex gap-1">
+              <button type="button" class="btn btn-sm btn-success" data-bs-toggle="modal" data-bs-target="#modal-approve-{{ row.id }}">{{ t.appr_approve }}</button>
+              <button type="button" class="btn btn-sm btn-outline-danger" data-bs-toggle="modal" data-bs-target="#modal-reject-{{ row.id }}">{{ t.appr_reject }}</button>
+            </div>
+            {% endif %}
+          </td>
+          {% endif %}
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if can_operate %}
+<div class="modal fade" id="modal-request-approval" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.appr_request_btn }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/approvals/request">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" name="action"><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Replay">Replay</option><option value="Purge">Purge</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" name="target_table" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="params" value="{}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" name="reason" required></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.appr_request_btn }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+{% if can_admin %}
+<div class="modal fade cc-modal-danger" id="modal-emergency-exec" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.appr_emergency_btn }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/approvals/emergency">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" name="action"><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Replay">Replay</option><option value="Purge">Purge</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" name="target_table" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="params" value="{}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" name="reason" required></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-danger">{{ t.appr_emergency_btn }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+{% if can_approve %}
+{% for row in items %}
+{% if row.can_decide %}
+<div class="modal fade" id="modal-approve-{{ row.id }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.appr_approve }} #{{ row.id }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/approvals/{{ row.id }}/approve">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body">
+          <div class="cc-mono mb-2">{{ row.action }} {{ row.target_table }}</div>
+          <label class="cc-label">{{ t.reason }}</label>
+          <input class="form-control" name="note">
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-success">{{ t.appr_approve }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade cc-modal-danger" id="modal-reject-{{ row.id }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.appr_reject }} #{{ row.id }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/approvals/{{ row.id }}/reject">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body">
+          <div class="cc-mono mb-2">{{ row.action }} {{ row.target_table }}</div>
+          <label class="cc-label">{{ t.reason }}</label>
+          <input class="form-control" name="note">
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-danger">{{ t.appr_reject }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endfor %}
+{% endif %}
+{% endblock %}
