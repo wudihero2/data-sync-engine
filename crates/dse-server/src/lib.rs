@@ -17,6 +17,7 @@
 //!   `/jobs` (`WorkQueue` + leases), and `/cluster` (leader + `WorkerRegistry` heartbeats)
 //! - `/healthz` and Prometheus `/metrics`
 
+pub mod api;
 pub mod approval;
 pub mod audit;
 pub mod auth;
@@ -26,6 +27,12 @@ pub mod models;
 pub mod stores;
 pub mod web;
 
+pub use api::{
+    ApiApprovalDecision, ApiCheckpointStatus, ApiClusterResponse, ApiConfigBundle,
+    ApiConfigDiffItem, ApiConfigImportRequest, ApiConfigImportResponse, ApiErrorBody,
+    ApiJobsResponse, ApiLease, ApiReplayRequest, ApiSchedule, ApiScheduleRunResponse, ApiSource,
+    ApiTable, ApiWorkItem, ApiWorker,
+};
 pub use approval::{
     ApprovalPreview, ApprovalRequest, ApprovalService, ApprovalStatus, ApprovalStore,
     DangerousAction, InMemoryApprovalStore,
@@ -33,8 +40,9 @@ pub use approval::{
 pub use audit::{AuditEntry, AuditStore, InMemoryAuditStore};
 pub use auth::{
     CSRF_COOKIE_NAME, InMemorySessionStore, LANG_COOKIE_NAME, LoginRateLimiter, PublicUser, Role,
-    SESSION_COOKIE_NAME, Session, SessionManager, SessionRecord, SessionStore, UserService,
-    generate_signing_key, hash_password, hash_session_token, verify_password,
+    SESSION_COOKIE_NAME, Session, SessionManager, SessionPruneConfig, SessionPrunerHandle,
+    SessionRecord, SessionStore, UserService, generate_signing_key, hash_password,
+    hash_session_token, verify_password,
 };
 pub use i18n::{Lang, Strings};
 pub use metrics::Metrics;

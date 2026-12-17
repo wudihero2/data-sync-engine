@@ -1,8 +1,14 @@
 mod common;
 
 use axum::http::StatusCode;
+use chrono::Utc;
 use common::{TestEnv, body_text, extract_set_cookie, form_encode};
-use dse_server::{SESSION_COOKIE_NAME, hash_password, verify_password};
+use dse_server::{
+    InMemorySessionStore, SESSION_COOKIE_NAME, SessionManager, SessionPruneConfig, SessionRecord,
+    SessionStore, hash_password, hash_session_token, verify_password,
+};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[tokio::test]
 async fn argon2id_hash_and_verify() {
@@ -250,4 +256,62 @@ async fn bootstrap_admin_is_idempotent_and_disabling_user_revokes_session() {
             .and_then(|v| v.to_str().ok()),
         Some("/login")
     );
+}
+
+#[tokio::test]
+async fn local_session_pruner_deletes_expired_in_bounded_batches_and_preserves_active() {
+    let store = Arc::new(InMemorySessionStore::new());
+    let mgr = SessionManager::with_store(
+        b"local-pruner-signing-key-32bytes".to_vec(),
+        Duration::from_secs(3600),
+        Arc::clone(&store) as Arc<dyn SessionStore>,
+    );
+
+    // Seed 5 expired sessions and 2 active sessions
+    for i in 0..5 {
+        store
+            .put(SessionRecord {
+                token_hash: hash_session_token(&format!("expired-{i}")),
+                username: "oper1".into(),
+                csrf_token: "csrf".into(),
+                expires_at: Utc::now() - chrono::Duration::seconds(30 + i),
+            })
+            .await
+            .unwrap();
+    }
+    let (_, active_tok_1) = mgr.create_token("oper1").await;
+    let (_, active_tok_2) = mgr.create_token("admin1").await;
+
+    // Bounded batch pruning: batch_limit = 2 -> 2, then 2, then 1, then 0
+    assert_eq!(mgr.prune_expired_once(2).await.unwrap(), 2);
+    assert_eq!(mgr.prune_expired_once(2).await.unwrap(), 2);
+    assert_eq!(mgr.prune_expired_once(2).await.unwrap(), 1);
+    assert_eq!(mgr.prune_expired_once(2).await.unwrap(), 0);
+
+    // Active sessions are completely untouched
+    assert!(mgr.lookup(&active_tok_1).await.is_some());
+    assert!(mgr.lookup(&active_tok_2).await.is_some());
+
+    // Now seed 3 more expired sessions and verify the background pruner task clears them
+    for i in 0..3 {
+        store
+            .put(SessionRecord {
+                token_hash: hash_session_token(&format!("bg-expired-{i}")),
+                username: "oper1".into(),
+                csrf_token: "csrf".into(),
+                expires_at: Utc::now() - chrono::Duration::seconds(5),
+            })
+            .await
+            .unwrap();
+    }
+    let handle = mgr.spawn_pruner(SessionPruneConfig {
+        interval: Duration::from_millis(25),
+        batch_limit: 2,
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    handle.shutdown().await;
+
+    assert_eq!(mgr.prune_expired_once(10).await.unwrap(), 0);
+    assert!(mgr.lookup(&active_tok_1).await.is_some());
+    assert!(mgr.lookup(&active_tok_2).await.is_some());
 }

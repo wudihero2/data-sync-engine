@@ -14,7 +14,7 @@ const SOURCES_INDEX: &str = "index:sources";
 const TABLES_INDEX: &str = "index:sync_tables";
 const SCHEDULES_INDEX: &str = "index:schedules";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceConfig {
     pub name: String,
     /// `oracle` or `doris`
@@ -78,7 +78,7 @@ impl SourceConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncTableConfig {
     pub name: String,
     pub source: String,
@@ -163,7 +163,7 @@ impl SyncTableConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleConfig {
     pub name: String,
     pub sync_table: Option<String>,

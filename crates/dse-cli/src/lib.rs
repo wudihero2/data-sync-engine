@@ -1,0 +1,1065 @@
+//! `dse-cli` — Thin HTTP CLI client (`dse`) for `dse-server`.
+//!
+//! All reads and mutations go through `dse-server`'s `/api/v1/*` JSON API so RBAC,
+//! two-person approvals, config validation, and append-only audit trails apply uniformly.
+
+pub mod cli;
+pub mod client;
+pub mod output;
+
+use crate::cli::{
+    ApprovalsAction, AuditAction, Cli, Command, ConfigAction, EXIT_BAD_INPUT, EXIT_OK, JobsAction,
+    ReplayAction, SchedulesAction, SourcesAction, TablesAction,
+};
+use crate::client::{ApiClient, CliError, resolve_token};
+use crate::output::{summarize_json_diff, write_json, write_table};
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::io::Write;
+
+// ---------------------------------------------------------------------------
+// Wire DTOs matching `dse-server`'s `/api/v1/*` payloads
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SourceItem {
+    version: u64,
+    name: String,
+    kind: String,
+    source_group: Option<String>,
+    dsn: String,
+    username: String,
+    secret_ref: String,
+    timezone: String,
+    change_probe: bool,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CheckpointStatus {
+    has_checkpoint: bool,
+    token: u64,
+    epoch: u32,
+    high_watermark: u64,
+    hole_count: usize,
+    suspect_hole_count: usize,
+    last_batch_id: u64,
+    applied_batch_id: u64,
+    lag_seconds: Option<u64>,
+    lag_display: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TableItem {
+    version: u64,
+    name: String,
+    source: String,
+    mode: String,
+    src_table: String,
+    cdc_table: Option<String>,
+    uk_cols: Vec<String>,
+    seq_column: Option<String>,
+    group_commit: String,
+    two_phase_commit: bool,
+    paused: bool,
+    checkpoint: CheckpointStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScheduleItem {
+    version: u64,
+    name: String,
+    sync_table: Option<String>,
+    job_kind: String,
+    cron: String,
+    timezone: String,
+    misfire_policy: String,
+    overlap_policy: String,
+    paused: bool,
+    #[serde(default)]
+    next_fires: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ScheduleRunResponse {
+    schedule: String,
+    table: String,
+    job_kind: String,
+    split_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkItem {
+    id: u64,
+    job_id: u64,
+    table: String,
+    payload_kind: String,
+    estimated_rows: Option<u64>,
+    state: String,
+    owner: Option<String>,
+    token: Option<u64>,
+    expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LeaseItem {
+    key: String,
+    owner: String,
+    token: u64,
+    expires_at: String,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobsResponse {
+    work_items: Vec<WorkItem>,
+    leases: Vec<LeaseItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WorkerItem {
+    id: String,
+    host: String,
+    version: String,
+    capabilities: Vec<String>,
+    started_at: String,
+    heartbeat_at: String,
+    expires_at: String,
+    is_leader: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ClusterResponse {
+    store_mode: String,
+    config_version: u64,
+    leader: Option<LeaseItem>,
+    workers: Vec<WorkerItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReplayPreview {
+    action: String,
+    target_table: String,
+    params: Value,
+    reason: String,
+    table_found: bool,
+    bound_source: Option<String>,
+    sync_mode: Option<String>,
+    checkpoint_hw: Option<u64>,
+    checkpoint_holes: usize,
+    checkpoint_last_batch: Option<u64>,
+    impact_summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ApprovalItem {
+    id: u64,
+    action: String,
+    target_table: String,
+    params: Value,
+    reason: String,
+    requested_by: String,
+    requested_at: String,
+    status: String,
+    decided_by: Option<String>,
+    decided_at: Option<String>,
+    decision_note: Option<String>,
+    emergency: bool,
+    execution_stub: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AuditItem {
+    id: u64,
+    timestamp: String,
+    actor: String,
+    role: String,
+    action: String,
+    target: String,
+    result: String,
+    emergency: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfigBundle {
+    #[serde(default)]
+    config_version: u64,
+    #[serde(default)]
+    sources: Vec<Value>,
+    #[serde(default)]
+    tables: Vec<Value>,
+    #[serde(default)]
+    schedules: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfigDiffItem {
+    kind: String,
+    name: String,
+    action: String,
+    #[serde(default)]
+    before: Option<Value>,
+    after: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ConfigImportResponse {
+    dry_run: bool,
+    applied_count: usize,
+    config_version: u64,
+    changes: Vec<ConfigDiffItem>,
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint helper (testable without spawning a subprocess)
+// ---------------------------------------------------------------------------
+
+/// Parse CLI args, execute against `dse-server`, write output to `out`/`err`, and return exit code:
+/// - `0` ok
+/// - `2` bad input
+/// - `3` not authorized
+/// - `4` server error
+pub async fn run_with_args<I, T>(
+    args: I,
+    env_token: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let parsed = match Cli::try_parse_from(args) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = match e.kind() {
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
+                    let _ = write!(out, "{e}");
+                    EXIT_OK
+                }
+                _ => {
+                    let _ = write!(err, "{e}");
+                    EXIT_BAD_INPUT
+                }
+            };
+            return code;
+        }
+    };
+
+    match execute(parsed, env_token, out, err).await {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            let _ = writeln!(err, "error: {}", e.message);
+            e.exit_code
+        }
+    }
+}
+
+fn validate_path_segment<'a>(label: &str, name: &'a str) -> Result<&'a str, CliError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed == "."
+        || trimmed == ".."
+    {
+        return Err(CliError::bad_input(format!("invalid {label} '{name}'")));
+    }
+    Ok(trimmed)
+}
+
+async fn execute(
+    cli: Cli,
+    env_token: Option<&str>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), CliError> {
+    let token = resolve_token(cli.token_file.as_deref(), env_token)?;
+    let api = ApiClient::new(&cli.server, token)?;
+
+    let io_err = |e: std::io::Error| CliError::server_error(format!("output write failed: {e}"));
+
+    match cli.command {
+        Command::Sources { action } => match action {
+            SourcesAction::List => {
+                let items: Vec<SourceItem> = api.get_json("/api/v1/sources").await?;
+                if cli.json {
+                    write_json(out, &items).map_err(io_err)?;
+                } else {
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|s| {
+                            vec![
+                                s.name,
+                                s.kind,
+                                s.dsn,
+                                s.username,
+                                s.secret_ref,
+                                s.timezone,
+                                if s.change_probe { "on" } else { "off" }.into(),
+                                if s.enabled { "enabled" } else { "disabled" }.into(),
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "NAME",
+                            "KIND",
+                            "DSN",
+                            "USER",
+                            "SECRET_REF",
+                            "TIMEZONE",
+                            "PROBE",
+                            "STATUS",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            SourcesAction::Show { name } => {
+                let seg = validate_path_segment("source name", &name)?;
+                let item: SourceItem = api.get_json(&format!("/api/v1/sources/{seg}")).await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    let rows = vec![
+                        vec!["name".into(), item.name],
+                        vec!["version".into(), item.version.to_string()],
+                        vec!["kind".into(), item.kind],
+                        vec![
+                            "source_group".into(),
+                            item.source_group.unwrap_or_else(|| "-".into()),
+                        ],
+                        vec!["dsn".into(), item.dsn],
+                        vec!["username".into(), item.username],
+                        vec!["secret_ref".into(), item.secret_ref],
+                        vec!["timezone".into(), item.timezone],
+                        vec!["change_probe".into(), item.change_probe.to_string()],
+                        vec!["enabled".into(), item.enabled.to_string()],
+                    ];
+                    write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                }
+            }
+        },
+
+        Command::Tables { action } => match action {
+            TablesAction::List => {
+                let items: Vec<TableItem> = api.get_json("/api/v1/tables").await?;
+                if cli.json {
+                    write_json(out, &items).map_err(io_err)?;
+                } else {
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|t| {
+                            let hw = if t.checkpoint.has_checkpoint {
+                                t.checkpoint.high_watermark.to_string()
+                            } else {
+                                "-".into()
+                            };
+                            let batch = if t.checkpoint.has_checkpoint {
+                                t.checkpoint.last_batch_id.to_string()
+                            } else {
+                                "-".into()
+                            };
+                            vec![
+                                t.name,
+                                t.source,
+                                t.mode,
+                                if t.paused { "paused" } else { "active" }.into(),
+                                hw,
+                                format!(
+                                    "{}/{}",
+                                    t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
+                                ),
+                                batch,
+                                t.checkpoint.lag_display,
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "TABLE",
+                            "SOURCE",
+                            "MODE",
+                            "STATUS",
+                            "HW",
+                            "HOLES/SUSPECT",
+                            "LAST_BATCH",
+                            "LAG",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::Show { name } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let t: TableItem = api.get_json(&format!("/api/v1/tables/{seg}")).await?;
+                if cli.json {
+                    write_json(out, &t).map_err(io_err)?;
+                } else {
+                    let rows = vec![
+                        vec!["name".into(), t.name],
+                        vec!["version".into(), t.version.to_string()],
+                        vec!["source".into(), t.source],
+                        vec!["mode".into(), t.mode],
+                        vec!["src_table".into(), t.src_table],
+                        vec![
+                            "cdc_table".into(),
+                            t.cdc_table.unwrap_or_else(|| "-".into()),
+                        ],
+                        vec!["uk_cols".into(), t.uk_cols.join(",")],
+                        vec![
+                            "seq_column".into(),
+                            t.seq_column.unwrap_or_else(|| "-".into()),
+                        ],
+                        vec!["group_commit".into(), t.group_commit],
+                        vec!["two_phase_commit".into(), t.two_phase_commit.to_string()],
+                        vec!["paused".into(), t.paused.to_string()],
+                        vec![
+                            "checkpoint.has_checkpoint".into(),
+                            t.checkpoint.has_checkpoint.to_string(),
+                        ],
+                        vec![
+                            "checkpoint.high_watermark".into(),
+                            t.checkpoint.high_watermark.to_string(),
+                        ],
+                        vec![
+                            "checkpoint.holes".into(),
+                            format!(
+                                "{} (suspect={})",
+                                t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
+                            ),
+                        ],
+                        vec![
+                            "checkpoint.last_batch_id".into(),
+                            t.checkpoint.last_batch_id.to_string(),
+                        ],
+                        vec!["checkpoint.lag".into(), t.checkpoint.lag_display],
+                    ];
+                    write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                }
+            }
+        },
+
+        Command::Schedules { action } => match action {
+            SchedulesAction::List => {
+                let items: Vec<ScheduleItem> = api.get_json("/api/v1/schedules").await?;
+                if cli.json {
+                    write_json(out, &items).map_err(io_err)?;
+                } else {
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|s| {
+                            vec![
+                                s.name,
+                                s.sync_table.unwrap_or_else(|| "-".into()),
+                                s.job_kind,
+                                s.cron,
+                                s.timezone,
+                                if s.paused { "paused" } else { "active" }.into(),
+                                s.next_fires.first().cloned().unwrap_or_else(|| "-".into()),
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "NAME",
+                            "TABLE",
+                            "KIND",
+                            "CRON",
+                            "TIMEZONE",
+                            "STATUS",
+                            "NEXT_FIRE",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            SchedulesAction::Pause { name } => {
+                let seg = validate_path_segment("schedule name", &name)?;
+                let item: ScheduleItem = api
+                    .post_empty(&format!("/api/v1/schedules/{seg}/pause"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "schedule '{}' paused (version={})",
+                        item.name, item.version
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            SchedulesAction::Resume { name } => {
+                let seg = validate_path_segment("schedule name", &name)?;
+                let item: ScheduleItem = api
+                    .post_empty(&format!("/api/v1/schedules/{seg}/resume"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "schedule '{}' resumed (version={})",
+                        item.name, item.version
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            SchedulesAction::RunNow { name } => {
+                let seg = validate_path_segment("schedule name", &name)?;
+                let resp: ScheduleRunResponse = api
+                    .post_empty(&format!("/api/v1/schedules/{seg}/run-now"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "enqueued split {} for schedule '{}' (table={}, kind={})",
+                        resp.split_id, resp.schedule, resp.table, resp.job_kind
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+        },
+
+        Command::Jobs { action } => match action {
+            JobsAction::List => {
+                let resp: JobsResponse = api.get_json("/api/v1/jobs").await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    writeln!(out, "WORK QUEUE").map_err(io_err)?;
+                    let w_rows: Vec<Vec<String>> = resp
+                        .work_items
+                        .into_iter()
+                        .map(|w| {
+                            vec![
+                                w.id.to_string(),
+                                w.job_id.to_string(),
+                                w.table,
+                                w.payload_kind,
+                                w.state,
+                                w.owner.unwrap_or_else(|| "-".into()),
+                                w.token.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
+                                w.expires_at.unwrap_or_else(|| "-".into()),
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "SPLIT_ID", "JOB_ID", "TABLE", "PAYLOAD", "STATE", "OWNER", "TOKEN",
+                            "EXPIRES",
+                        ],
+                        &w_rows,
+                    )
+                    .map_err(io_err)?;
+
+                    writeln!(out).map_err(io_err)?;
+                    writeln!(out, "LEASES").map_err(io_err)?;
+                    let l_rows: Vec<Vec<String>> = resp
+                        .leases
+                        .into_iter()
+                        .map(|l| {
+                            vec![
+                                l.key,
+                                l.owner,
+                                l.token.to_string(),
+                                if l.active { "active" } else { "expired" }.into(),
+                                l.expires_at,
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &["KEY", "OWNER", "TOKEN", "STATUS", "EXPIRES"],
+                        &l_rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+        },
+
+        Command::Cluster => {
+            let resp: ClusterResponse = api.get_json("/api/v1/cluster").await?;
+            if cli.json {
+                write_json(out, &resp).map_err(io_err)?;
+            } else {
+                let leader_str = match &resp.leader {
+                    Some(l) => format!("{} (token={}, expires={})", l.owner, l.token, l.expires_at),
+                    None => "none".into(),
+                };
+                writeln!(
+                    out,
+                    "store_mode={}  config_version=v{}  leader={}",
+                    resp.store_mode, resp.config_version, leader_str
+                )
+                .map_err(io_err)?;
+                writeln!(out).map_err(io_err)?;
+                let rows: Vec<Vec<String>> = resp
+                    .workers
+                    .into_iter()
+                    .map(|w| {
+                        vec![
+                            w.id,
+                            if w.is_leader { "leader" } else { "-" }.into(),
+                            w.host,
+                            w.version,
+                            w.capabilities.join(","),
+                            w.heartbeat_at,
+                            w.expires_at,
+                        ]
+                    })
+                    .collect();
+                write_table(
+                    out,
+                    &[
+                        "WORKER_ID",
+                        "ROLE",
+                        "HOST",
+                        "VERSION",
+                        "CAPABILITIES",
+                        "HEARTBEAT",
+                        "EXPIRES",
+                    ],
+                    &rows,
+                )
+                .map_err(io_err)?;
+            }
+        }
+
+        Command::Replay { action } => match action {
+            ReplayAction::Preview(args) => {
+                let params: Value = serde_json::from_str(&args.params)
+                    .map_err(|e| CliError::bad_input(format!("invalid --params JSON: {e}")))?;
+                let payload = json!({
+                    "target_table": args.table,
+                    "params": params,
+                    "reason": args.reason,
+                });
+                let pv: ReplayPreview = api.post_json("/api/v1/replay/preview", &payload).await?;
+                if cli.json {
+                    write_json(out, &pv).map_err(io_err)?;
+                } else {
+                    let rows = vec![
+                        vec!["action".into(), pv.action],
+                        vec!["target_table".into(), pv.target_table],
+                        vec!["table_found".into(), pv.table_found.to_string()],
+                        vec![
+                            "bound_source".into(),
+                            pv.bound_source.unwrap_or_else(|| "-".into()),
+                        ],
+                        vec![
+                            "sync_mode".into(),
+                            pv.sync_mode.unwrap_or_else(|| "-".into()),
+                        ],
+                        vec![
+                            "checkpoint_hw".into(),
+                            pv.checkpoint_hw
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        ],
+                        vec!["checkpoint_holes".into(), pv.checkpoint_holes.to_string()],
+                        vec!["impact".into(), pv.impact_summary],
+                    ];
+                    write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                }
+            }
+            ReplayAction::Submit(args) => {
+                let params: Value = serde_json::from_str(&args.params)
+                    .map_err(|e| CliError::bad_input(format!("invalid --params JSON: {e}")))?;
+                let payload = json!({
+                    "target_table": args.table,
+                    "params": params,
+                    "reason": args.reason,
+                });
+                let req: ApprovalItem = api.post_json("/api/v1/replay/submit", &payload).await?;
+                if cli.json {
+                    write_json(out, &req).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "submitted approval #{} ({} on {}, status={})",
+                        req.id, req.action, req.target_table, req.status
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+        },
+
+        Command::Approvals { action } => match action {
+            ApprovalsAction::List => {
+                let items: Vec<ApprovalItem> = api.get_json("/api/v1/approvals").await?;
+                if cli.json {
+                    write_json(out, &items).map_err(io_err)?;
+                } else {
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|a| {
+                            vec![
+                                a.id.to_string(),
+                                a.action,
+                                a.target_table,
+                                a.requested_by,
+                                a.decided_by.unwrap_or_else(|| "-".into()),
+                                a.status,
+                                a.reason,
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "ID",
+                            "ACTION",
+                            "TARGET",
+                            "REQUESTER",
+                            "REVIEWER",
+                            "STATUS",
+                            "REASON",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            ApprovalsAction::Approve { id, note } => {
+                let item: ApprovalItem = api
+                    .post_json(
+                        &format!("/api/v1/approvals/{id}/approve"),
+                        &json!({ "note": note }),
+                    )
+                    .await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "approved #{} ({} on {}, status={})",
+                        item.id, item.action, item.target_table, item.status
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            ApprovalsAction::Reject { id, note } => {
+                let item: ApprovalItem = api
+                    .post_json(
+                        &format!("/api/v1/approvals/{id}/reject"),
+                        &json!({ "note": note }),
+                    )
+                    .await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "rejected #{} ({} on {}, status={})",
+                        item.id, item.action, item.target_table, item.status
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+        },
+
+        Command::Audit { action } => match action {
+            AuditAction::Tail { limit } => {
+                let lim = limit.clamp(1, 1000);
+                let items: Vec<AuditItem> =
+                    api.get_json(&format!("/api/v1/audit?limit={lim}")).await?;
+                if cli.json {
+                    write_json(out, &items).map_err(io_err)?;
+                } else {
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|e| {
+                            vec![
+                                e.id.to_string(),
+                                e.timestamp,
+                                e.actor,
+                                e.role,
+                                e.action,
+                                e.target,
+                                e.result,
+                                if e.emergency { "YES" } else { "-" }.into(),
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "ID",
+                            "TIMESTAMP",
+                            "ACTOR",
+                            "ROLE",
+                            "ACTION",
+                            "TARGET",
+                            "RESULT",
+                            "EMERGENCY",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+        },
+
+        Command::Config { action } => match action {
+            ConfigAction::Export => {
+                let bundle: ConfigBundle = api.get_json("/api/v1/config/export").await?;
+                if cli.json {
+                    write_json(out, &bundle).map_err(io_err)?;
+                } else {
+                    let yaml = serde_yaml::to_string(&bundle)
+                        .map_err(|e| CliError::server_error(format!("YAML encode failed: {e}")))?;
+                    write!(out, "{yaml}").map_err(io_err)?;
+                }
+            }
+            ConfigAction::Import { file, yes } => {
+                let raw = std::fs::read_to_string(&file).map_err(|e| {
+                    CliError::bad_input(format!(
+                        "failed to read config file '{}': {e}",
+                        file.display()
+                    ))
+                })?;
+                let bundle: ConfigBundle = serde_yaml::from_str(&raw).map_err(|e| {
+                    CliError::bad_input(format!("invalid YAML in '{}': {e}", file.display()))
+                })?;
+
+                // Always compute dry-run diff first so the operator sees exact planned changes
+                let dry_payload = json!({
+                    "sources": bundle.sources,
+                    "tables": bundle.tables,
+                    "schedules": bundle.schedules,
+                    "dry_run": true,
+                });
+                let preview: ConfigImportResponse =
+                    api.post_json("/api/v1/config/import", &dry_payload).await?;
+                let pending_changes = preview
+                    .changes
+                    .iter()
+                    .filter(|c| c.action != "unchanged")
+                    .count();
+
+                if !yes {
+                    render_config_diff(out, &preview, cli.json).map_err(io_err)?;
+                    if pending_changes > 0 {
+                        let _ = writeln!(
+                            err,
+                            "dry-run only ({pending_changes} pending change(s)); re-run with --yes to apply"
+                        );
+                        return Err(CliError::bad_input(
+                            "import requires --yes to apply pending changes",
+                        ));
+                    }
+                    return Ok(());
+                }
+
+                let apply_payload = json!({
+                    "sources": bundle.sources,
+                    "tables": bundle.tables,
+                    "schedules": bundle.schedules,
+                    "dry_run": false,
+                });
+                let applied: ConfigImportResponse = api
+                    .post_json("/api/v1/config/import", &apply_payload)
+                    .await?;
+                render_config_diff(out, &applied, cli.json).map_err(io_err)?;
+            }
+        },
+    }
+
+    Ok(())
+}
+
+fn render_config_diff(
+    out: &mut dyn Write,
+    resp: &ConfigImportResponse,
+    as_json: bool,
+) -> std::io::Result<()> {
+    if as_json {
+        return write_json(out, resp);
+    }
+    let rows: Vec<Vec<String>> = resp
+        .changes
+        .iter()
+        .map(|c| {
+            vec![
+                c.kind.clone(),
+                c.name.clone(),
+                c.action.clone(),
+                summarize_json_diff(c.before.as_ref(), &c.after),
+            ]
+        })
+        .collect();
+    write_table(out, &["KIND", "NAME", "ACTION", "DIFF"], &rows)?;
+    writeln!(
+        out,
+        "mode={}  applied={}  config_version=v{}",
+        if resp.dry_run { "dry-run" } else { "applied" },
+        resp.applied_count,
+        resp.config_version
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{EXIT_BAD_INPUT, EXIT_NOT_AUTHORIZED, EXIT_SERVER_ERROR};
+    use crate::client::map_http_error;
+    use reqwest::StatusCode;
+
+    #[test]
+    fn clap_parses_all_subcommands_and_global_flags() {
+        let c1 = Cli::try_parse_from([
+            "dse",
+            "--server",
+            "http://127.0.0.1:9999",
+            "--json",
+            "sources",
+            "show",
+            "ora_mfga",
+        ])
+        .unwrap();
+        assert_eq!(c1.server, "http://127.0.0.1:9999");
+        assert!(c1.json);
+        assert!(matches!(
+            c1.command,
+            Command::Sources {
+                action: SourcesAction::Show { .. }
+            }
+        ));
+
+        let c2 = Cli::try_parse_from([
+            "dse",
+            "replay",
+            "submit",
+            "--table",
+            "lot_hist",
+            "--reason",
+            "backfill",
+            "--params",
+            r#"{"from_batch":10}"#,
+            "--json",
+        ])
+        .unwrap();
+        assert!(c2.json);
+        assert!(matches!(
+            c2.command,
+            Command::Replay {
+                action: ReplayAction::Submit(_)
+            }
+        ));
+
+        let c3 = Cli::try_parse_from(["dse", "config", "import", "cfg.yaml", "--yes"]).unwrap();
+        assert!(matches!(
+            c3.command,
+            Command::Config {
+                action: ConfigAction::Import { yes: true, .. }
+            }
+        ));
+
+        let c4 = Cli::try_parse_from(["dse", "schedules", "run-now", "dq_hourly"]).unwrap();
+        assert!(matches!(
+            c4.command,
+            Command::Schedules {
+                action: SchedulesAction::RunNow { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn token_resolution_supports_env_and_file_and_never_leaks_secret_on_error() {
+        // Missing token -> NotAuthorized (exit 3)
+        let missing = resolve_token(None, None).unwrap_err();
+        assert_eq!(missing.exit_code, EXIT_NOT_AUTHORIZED);
+
+        // Env token trimmed
+        assert_eq!(
+            resolve_token(None, Some("  tok.abc  \n")).unwrap(),
+            "tok.abc"
+        );
+
+        // Missing file -> BadInput (exit 2)
+        let bad_file = resolve_token(
+            Some(std::path::Path::new("/nonexistent/dse_token_xyz")),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(bad_file.exit_code, EXIT_BAD_INPUT);
+
+        // ApiClient Debug redacts token
+        let client = ApiClient::new("http://127.0.0.1:8080", "super-secret-token".into()).unwrap();
+        let dbg = format!("{client:?}");
+        assert!(!dbg.contains("super-secret-token"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn http_status_maps_to_standardized_exit_codes() {
+        assert_eq!(
+            map_http_error(StatusCode::BAD_REQUEST, r#"{"error":"bad"}"#).exit_code,
+            EXIT_BAD_INPUT
+        );
+        assert_eq!(
+            map_http_error(StatusCode::NOT_FOUND, r#"{"error":"missing"}"#).exit_code,
+            EXIT_BAD_INPUT
+        );
+        assert_eq!(
+            map_http_error(StatusCode::CONFLICT, r#"{"error":"conflict"}"#).exit_code,
+            EXIT_BAD_INPUT
+        );
+        assert_eq!(
+            map_http_error(StatusCode::UNAUTHORIZED, r#"{"error":"unauth"}"#).exit_code,
+            EXIT_NOT_AUTHORIZED
+        );
+        assert_eq!(
+            map_http_error(StatusCode::FORBIDDEN, r#"{"error":"denied"}"#).exit_code,
+            EXIT_NOT_AUTHORIZED
+        );
+        assert_eq!(
+            map_http_error(StatusCode::INTERNAL_SERVER_ERROR, "oops").exit_code,
+            EXIT_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn table_and_diff_formatters_align_columns_and_show_field_changes() {
+        let mut buf = Vec::new();
+        write_table(
+            &mut buf,
+            &["NAME", "MODE"],
+            &[
+                vec!["lot_hist".into(), "cdc".into()],
+                vec!["orders".into(), "batch_incr".into()],
+            ],
+        )
+        .unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "NAME      MODE");
+        assert_eq!(lines[1], "--------  ----------");
+        assert_eq!(lines[2], "lot_hist  cdc");
+        assert_eq!(lines[3], "orders    batch_incr");
+
+        let diff = summarize_json_diff(
+            Some(&json!({"cron": "0 * * * *", "paused": false})),
+            &json!({"cron": "*/15 * * * *", "paused": false}),
+        );
+        assert!(diff.contains("cron: 0 * * * * -> */15 * * * *"));
+        assert!(!diff.contains("paused"));
+    }
+}

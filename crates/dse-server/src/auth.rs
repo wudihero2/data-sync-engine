@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
+use tokio::task::JoinHandle;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -213,6 +214,9 @@ pub trait SessionStore: Send + Sync {
     async fn delete(&self, token_hash: &str) -> Result<()>;
     /// Revoke all sessions belonging to `username` (user disable).
     async fn delete_for_user(&self, username: &str) -> Result<()>;
+    /// Delete up to `batch_limit` expired sessions (`expires_at <= now()`).
+    /// Must be safe to invoke concurrently from multiple server pods.
+    async fn prune_expired(&self, batch_limit: usize) -> Result<u64>;
 }
 
 /// In-memory [`SessionStore`] used in `local` mode and unit tests.
@@ -262,6 +266,56 @@ impl SessionStore for InMemorySessionStore {
             .retain(|_, s| s.username != username);
         Ok(())
     }
+
+    async fn prune_expired(&self, batch_limit: usize) -> Result<u64> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+        let now = Utc::now();
+        let mut guard = self.sessions.write().await;
+        let doomed: Vec<String> = guard
+            .iter()
+            .filter(|(_, rec)| rec.expires_at <= now)
+            .take(batch_limit)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = doomed.len() as u64;
+        for k in doomed {
+            guard.remove(&k);
+        }
+        Ok(count)
+    }
+}
+
+/// Configuration for the background expired-session pruner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionPruneConfig {
+    /// Delay between pruning rounds (default: 10 minutes).
+    pub interval: Duration,
+    /// Maximum expired rows deleted per round (default: 1000).
+    pub batch_limit: usize,
+}
+
+impl Default for SessionPruneConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(600),
+            batch_limit: 1000,
+        }
+    }
+}
+
+/// Handle to stop the background expired-session pruner gracefully.
+pub struct SessionPrunerHandle {
+    stop_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl SessionPrunerHandle {
+    pub async fn shutdown(self) {
+        let _ = self.stop_tx.send(true);
+        let _ = self.task.await;
+    }
 }
 
 /// Server-side session manager with HMAC-signed cookies and hashed-token persistence via [`SessionStore`].
@@ -285,7 +339,8 @@ impl SessionManager {
         }
     }
 
-    pub async fn create(&self, username: &str) -> (Session, String) {
+    /// Create a new session and return `(session, signed_token)` suitable for `Authorization: Bearer`.
+    pub async fn create_token(&self, username: &str) -> (Session, String) {
         let raw_token = random_hex(24);
         let token_hash = hash_session_token(&raw_token);
         let csrf_token = random_hex(24);
@@ -305,6 +360,11 @@ impl SessionManager {
             expires_at,
         };
         let signed = sign_cookie_value(&self.signing_key, &raw_token);
+        (session, signed)
+    }
+
+    pub async fn create(&self, username: &str) -> (Session, String) {
+        let (session, signed) = self.create_token(username).await;
         let cookie = format!(
             "{SESSION_COOKIE_NAME}={signed}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
             self.ttl.as_secs()
@@ -334,6 +394,47 @@ impl SessionManager {
 
     pub async fn revoke_user(&self, username: &str) {
         let _ = self.store.delete_for_user(username).await;
+    }
+
+    /// Execute one bounded pruning round deleting up to `batch_limit` expired sessions.
+    pub async fn prune_expired_once(&self, batch_limit: usize) -> Result<u64> {
+        self.store.prune_expired(batch_limit).await
+    }
+
+    /// Spawn a background task that prunes expired sessions in bounded batches on `cfg.interval`.
+    /// Safe to run on multiple server pods simultaneously (`FOR UPDATE SKIP LOCKED` in PG).
+    pub fn spawn_pruner(&self, cfg: SessionPruneConfig) -> SessionPrunerHandle {
+        let store = Arc::clone(&self.store);
+        let interval_dur = cfg.interval.max(Duration::from_millis(10));
+        let batch_limit = cfg.batch_limit.max(1);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate tick at t=0; first prune runs after one interval (or call prune_expired_once).
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        match store.prune_expired(batch_limit).await {
+                            Ok(pruned) if pruned > 0 => {
+                                tracing::debug!(pruned, batch_limit, "pruned expired console sessions");
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                tracing::warn!(error = %e, "session prune round failed");
+                            }
+                        }
+                    }
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        SessionPrunerHandle { stop_tx, task }
     }
 
     pub fn clear_cookie_header() -> String {

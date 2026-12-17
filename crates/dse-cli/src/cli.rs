@@ -1,0 +1,164 @@
+//! Command-line argument definitions and exit-code constants for `dse`.
+
+use clap::{Args, Parser, Subcommand};
+use std::path::PathBuf;
+
+/// Standardized CLI exit codes.
+pub const EXIT_OK: i32 = 0;
+pub const EXIT_BAD_INPUT: i32 = 2;
+pub const EXIT_NOT_AUTHORIZED: i32 = 3;
+pub const EXIT_SERVER_ERROR: i32 = 4;
+
+/// Thin HTTP CLI client for `dse-server`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "dse",
+    version,
+    about = "Doris Sync Engine CLI (thin HTTP client)"
+)]
+pub struct Cli {
+    /// Base URL of dse-server (e.g. http://127.0.0.1:8080).
+    #[arg(
+        long,
+        env = "DSE_SERVER",
+        default_value = "http://127.0.0.1:8080",
+        global = true
+    )]
+    pub server: String,
+
+    /// Path to a file containing the Bearer token (alternative to DSE_TOKEN env).
+    #[arg(long, global = true)]
+    pub token_file: Option<PathBuf>,
+
+    /// Emit machine-readable JSON instead of tables (or YAML for config export).
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Manage data sources (read-only).
+    Sources {
+        #[command(subcommand)]
+        action: SourcesAction,
+    },
+    /// Inspect sync tables, bindings, and checkpoint status.
+    Tables {
+        #[command(subcommand)]
+        action: TablesAction,
+    },
+    /// Inspect and control schedules.
+    Schedules {
+        #[command(subcommand)]
+        action: SchedulesAction,
+    },
+    /// Inspect WorkQueue splits and active leases.
+    Jobs {
+        #[command(subcommand)]
+        action: JobsAction,
+    },
+    /// Show cluster leader/rebalancer and registered workers.
+    Cluster,
+    /// Preview or submit a Replay approval request.
+    Replay {
+        #[command(subcommand)]
+        action: ReplayAction,
+    },
+    /// List, approve, or reject two-person approval requests.
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsAction,
+    },
+    /// Tail append-only audit log entries.
+    Audit {
+        #[command(subcommand)]
+        action: AuditAction,
+    },
+    /// Export or import declarative configuration as YAML.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SourcesAction {
+    List,
+    Show { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TablesAction {
+    List,
+    Show { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SchedulesAction {
+    List,
+    Pause { name: String },
+    Resume { name: String },
+    RunNow { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum JobsAction {
+    List,
+}
+
+#[derive(Debug, Args)]
+pub struct ReplayArgs {
+    /// Target sync table name.
+    #[arg(long)]
+    pub table: String,
+    /// Mandatory operational reason.
+    #[arg(long)]
+    pub reason: String,
+    /// Optional JSON parameters object (e.g. '{"from_batch":100}').
+    #[arg(long, default_value = "{}")]
+    pub params: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReplayAction {
+    Preview(ReplayArgs),
+    Submit(ReplayArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ApprovalsAction {
+    List,
+    Approve {
+        id: u64,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Reject {
+        id: u64,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditAction {
+    Tail {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// Export sources, tables, and schedules as YAML (or JSON with --json).
+    Export,
+    /// Import sources, tables, and schedules from a YAML file (shows diff; requires --yes to apply).
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
+}

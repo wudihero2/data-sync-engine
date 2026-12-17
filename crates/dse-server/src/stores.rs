@@ -420,6 +420,33 @@ impl SessionStore for PgSessionStore {
             .map_err(pg_err)?;
         Ok(())
     }
+
+    async fn prune_expired(&self, batch_limit: usize) -> Result<u64> {
+        if batch_limit == 0 {
+            return Ok(0);
+        }
+        let lim = i64::try_from(batch_limit).map_err(|_| Error::Overflow)?;
+        // Multi-pod safe bounded batch delete: FOR UPDATE SKIP LOCKED ensures concurrent
+        // pruners across server pods lock disjoint rows without blocking or deadlocking.
+        let res = sqlx::query(
+            "WITH doomed AS ( \
+                SELECT token_hash \
+                FROM dse_session \
+                WHERE expires_at <= now() \
+                ORDER BY expires_at ASC \
+                LIMIT $1 \
+                FOR UPDATE SKIP LOCKED \
+             ) \
+             DELETE FROM dse_session s \
+             USING doomed d \
+             WHERE s.token_hash = d.token_hash",
+        )
+        .bind(lim)
+        .execute(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        Ok(res.rows_affected())
+    }
 }
 
 // ---------------------------------------------------------------------------

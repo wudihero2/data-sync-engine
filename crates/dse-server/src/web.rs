@@ -113,6 +113,10 @@ impl AppState {
             manual_run_seq: Arc::new(AtomicU64::new(seed_seq.max(1))),
         }
     }
+
+    pub(crate) fn next_manual_run_id(&self) -> u64 {
+        self.manual_run_seq.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 /// Build the complete Axum [`Router`] with all console pages, static assets, `/healthz`,
@@ -151,6 +155,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/users", get(users_page).post(users_create))
         .route("/users/{username}/role", post(users_change_role))
         .route("/users/{username}/toggle", post(users_toggle))
+        // JSON API for dse-cli
+        .merge(crate::api::api_router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             metrics_and_security_headers,
@@ -1846,10 +1852,7 @@ impl From<WorkItemInfo> for WorkItemRowView {
                 .unwrap_or_else(|| "-".into()),
             state: w.state.as_str(),
             owner: w.owner.unwrap_or_else(|| "-".into()),
-            token: w
-                .token
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "-".into()),
+            token: w.token.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
             expires_at: w.expires_at.map(fmt_utc).unwrap_or_else(|| "-".into()),
         }
     }

@@ -1,0 +1,818 @@
+//! End-to-end tests driving `dse-cli` against an in-process `dse-server` (local mode)
+//! bound to `127.0.0.1` on an OS-assigned ephemeral port.
+
+use chrono::Utc;
+use dse_cli::cli::{EXIT_BAD_INPUT, EXIT_NOT_AUTHORIZED, EXIT_OK, EXIT_SERVER_ERROR};
+use dse_cli::run_with_args;
+use dse_core::traits::{Checkpoint, WorkerInfo};
+use dse_core::{Split, SplitPayload};
+use dse_server::{
+    AppState, Role, ScheduleConfig, SourceConfig, StoreBundle, SyncTableConfig, build_router,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct RunningServer {
+    base_url: String,
+    state: AppState,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl RunningServer {
+    async fn start() -> Self {
+        let state = AppState::from_bundle(
+            StoreBundle::local(),
+            b"e2e-cli-signing-key-32-bytes!!!!".to_vec(),
+        );
+        state
+            .users
+            .create_user("viewer1", "Pass1234!", Role::Viewer)
+            .await
+            .unwrap();
+        state
+            .users
+            .create_user("oper1", "Pass1234!", Role::Operator)
+            .await
+            .unwrap();
+        state
+            .users
+            .create_user("appr1", "Pass1234!", Role::Approver)
+            .await
+            .unwrap();
+        state
+            .users
+            .create_user("admin1", "Pass1234!", Role::Admin)
+            .await
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(state.clone());
+        let (tx, rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            state,
+            shutdown_tx: Some(tx),
+            handle,
+        }
+    }
+
+    async fn issue_token(&self, username: &str) -> String {
+        self.state.sessions.create_token(username).await.1
+    }
+
+    async fn seed_sample_data(&self) {
+        self.state
+            .config_repo
+            .put_source(
+                SourceConfig {
+                    name: "ora_mfga".into(),
+                    kind: "oracle".into(),
+                    source_group: Some("mfg".into()),
+                    dsn: "127.0.0.1:11521/FREEPDB1".into(),
+                    username: "DSE_READER".into(),
+                    secret_ref: "env:DSE_ORACLE_MFGA_PASS".into(),
+                    timezone: "Asia/Taipei".into(),
+                    change_probe: true,
+                    enabled: true,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        self.state
+            .config_repo
+            .put_table(
+                SyncTableConfig {
+                    name: "lot_hist".into(),
+                    source: "ora_mfga".into(),
+                    mode: "cdc".into(),
+                    src_table: "MFGA.LOT_HIST".into(),
+                    cdc_table: Some("MFGA.LOT_HIST_CDC".into()),
+                    uk_cols: vec!["LOT_ID".into(), "SEQ_NO".into()],
+                    seq_column: None,
+                    group_commit: "off".into(),
+                    two_phase_commit: false,
+                    paused: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        self.state
+            .config_repo
+            .put_schedule(
+                ScheduleConfig {
+                    name: "dq_hourly".into(),
+                    sync_table: Some("lot_hist".into()),
+                    job_kind: "dq".into(),
+                    cron: "0 * * * *".into(),
+                    timezone: "Asia/Taipei".into(),
+                    misfire_policy: "run_once".into(),
+                    overlap_policy: "skip".into(),
+                    paused: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let old_ms = (Utc::now().timestamp_millis() - 5_000_000) as u64;
+        self.state
+            .state_store
+            .save_batch(&[Checkpoint {
+                table: "lot_hist".into(),
+                token: 7,
+                state: json!({
+                    "source_name": "ora_mfga",
+                    "epoch": 2,
+                    "hw": 88440,
+                    "holes": [{ "start": 100, "end": 101, "first_seen_ms": old_ms }],
+                    "last_batch_id": 512,
+                    "applied_batch_id": 512,
+                    "lag_seconds": 14
+                }),
+            }])
+            .await
+            .unwrap();
+
+        self.state
+            .work_queue
+            .enqueue(Split {
+                id: 3001,
+                job_id: 19,
+                table: "lot_hist".into(),
+                partition: None,
+                payload: SplitPayload::Serial {
+                    lower: Some(1),
+                    upper: Some(1000),
+                },
+                estimated_rows: Some(1000),
+            })
+            .await
+            .unwrap();
+        self.state
+            .work_queue
+            .lease("worker-1", 1, Duration::from_secs(120))
+            .await
+            .unwrap();
+        self.state
+            .leader_election
+            .campaign("worker-1", Duration::from_secs(120))
+            .await
+            .unwrap();
+        self.state
+            .worker_registry
+            .register(
+                &WorkerInfo {
+                    id: "worker-1".into(),
+                    host: "node-a.local".into(),
+                    version: "0.1.0".into(),
+                    capabilities: vec!["cdc".into(), "rebalancer".into()],
+                },
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn stop(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.handle.await;
+    }
+}
+
+async fn run_cli(args: &[&str], env_token: Option<&str>) -> (i32, String, String) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = run_with_args(args.iter().copied(), env_token, &mut out, &mut err).await;
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+fn temp_file_path(prefix: &str, ext: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "dse_cli_{prefix}_{}_{seq}.{ext}",
+        std::process::id()
+    ))
+}
+
+#[tokio::test]
+async fn e2e_sources_tables_schedules_jobs_cluster_and_token_file() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper_token = srv.issue_token("oper1").await;
+    let appr_token = srv.issue_token("appr1").await;
+
+    // Write operator token to a temp file to exercise --token-file (CLI itself never writes tokens)
+    let tok_path = temp_file_path("token", "txt");
+    std::fs::write(&tok_path, format!("{oper_token}\n")).unwrap();
+    let tok_path_str = tok_path.to_str().unwrap();
+
+    // 1. sources list & show (table + --json, via --token-file)
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--token-file",
+            tok_path_str,
+            "sources",
+            "list",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("ora_mfga"));
+    assert!(out.contains("env:DSE_ORACLE_MFGA_PASS"));
+    assert!(!out.contains(&oper_token), "CLI must never print token");
+    assert!(!err.contains(&oper_token), "CLI must never print token");
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "sources",
+            "show",
+            "ora_mfga",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let src_json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(src_json["name"], "ora_mfga");
+    assert_eq!(src_json["timezone"], "Asia/Taipei");
+
+    // 2. tables list & show (binding + mode + checkpoint status)
+    let (code, out, err) = run_cli(
+        &["dse", "--server", &srv.base_url, "tables", "list"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("lot_hist"));
+    assert!(out.contains("ora_mfga"));
+    assert!(out.contains("cdc"));
+    assert!(out.contains("88440"));
+    assert!(out.contains("2/2")); // 2 holes, 2 suspect
+    assert!(out.contains("512"));
+    assert!(out.contains("14s"));
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "tables",
+            "show",
+            "lot_hist",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let tbl_json: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(tbl_json["source"], "ora_mfga");
+    assert_eq!(tbl_json["checkpoint"]["high_watermark"], 88440);
+    assert_eq!(tbl_json["checkpoint"]["suspect_hole_count"], 2);
+
+    // 3. schedules list / pause / resume / run-now
+    let (code, out, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "schedules", "list"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("dq_hourly"));
+
+    let (code, out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "schedules",
+            "pause",
+            "dq_hourly",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("paused"));
+
+    let (code, out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "schedules",
+            "resume",
+            "dq_hourly",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("resumed"));
+
+    let (code, out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "schedules",
+            "run-now",
+            "dq_hourly",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    let run_json: Value = serde_json::from_str(&out).unwrap();
+    let enqueued_split_id = run_json["split_id"].as_u64().unwrap();
+    assert_eq!(run_json["schedule"], "dq_hourly");
+
+    // 4. jobs list sees both the seeded split and the newly run-now split
+    let (code, out, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "jobs", "list"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("3001"));
+    assert!(out.contains(&enqueued_split_id.to_string()));
+    assert!(out.contains("worker-1"));
+
+    // 5. cluster shows leader and WorkerRegistry worker
+    let (code, out, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "cluster"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("worker-1"));
+    assert!(out.contains("node-a.local"));
+    assert!(out.contains("cdc,rebalancer"));
+
+    // 6. audit tail (as approver) contains schedule pause/resume/run_now
+    let (code, out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "audit",
+            "tail",
+            "--limit",
+            "20",
+        ],
+        Some(&appr_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("schedule.pause"));
+    assert!(out.contains("schedule.resume"));
+    assert!(out.contains("schedule.run_now"));
+
+    let _ = std::fs::remove_file(&tok_path);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_replay_preview_submit_and_two_person_approval_flow() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper_token = srv.issue_token("oper1").await;
+    let appr_token = srv.issue_token("appr1").await;
+    let admin_token = srv.issue_token("admin1").await;
+
+    // 1. Operator runs replay preview -> sees checkpoint HW, does not create approval yet
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "replay",
+            "preview",
+            "--table",
+            "lot_hist",
+            "--reason",
+            "backfill gap",
+            "--params",
+            r#"{"from_batch":500}"#,
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("88440"));
+    assert!(out.contains("ora_mfga"));
+    assert_eq!(srv.state.approvals.list().await.unwrap().len(), 0);
+
+    // 2. Admin submits Replay request (so we can also test self-approval rejection!)
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "replay",
+            "submit",
+            "--table",
+            "lot_hist",
+            "--reason",
+            "backfill gap",
+            "--params",
+            r#"{"from_batch":500}"#,
+        ],
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let req_json: Value = serde_json::from_str(&out).unwrap();
+    let req_id = req_json["id"].as_u64().unwrap();
+    let req_id_str = req_id.to_string();
+    assert_eq!(req_json["status"], "Pending");
+
+    // 3. Same user (admin1) trying to approve own request -> EXIT_NOT_AUTHORIZED (3)
+    let (code, _, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "approvals",
+            "approve",
+            &req_id_str,
+        ],
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(
+        code, EXIT_NOT_AUTHORIZED,
+        "self-approval must exit 3: {err}"
+    );
+
+    // 4. Different user (appr1) lists and approves -> EXIT_OK
+    let (code, out, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "approvals", "list"],
+        Some(&appr_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(out.contains("lot_hist"));
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "approvals",
+            "approve",
+            &req_id_str,
+            "--note",
+            "peer reviewed",
+        ],
+        Some(&appr_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("ApprovedExecuted"));
+
+    // 5. Re-approving same request fails with EXIT_BAD_INPUT (409 Conflict)
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "approvals",
+            "approve",
+            &req_id_str,
+        ],
+        Some(&appr_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+
+    // 6. Operator submits a second replay request and approver rejects it
+    let (code, out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "replay",
+            "submit",
+            "--table",
+            "lot_hist",
+            "--reason",
+            "cancel test",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    let req2_id = serde_json::from_str::<Value>(&out).unwrap()["id"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "approvals",
+            "reject",
+            &req2_id,
+            "--note",
+            "not needed",
+        ],
+        Some(&appr_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("Rejected"));
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_unauthorized_bad_input_and_server_error_exit_codes() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let viewer_token = srv.issue_token("viewer1").await;
+    let oper_token = srv.issue_token("oper1").await;
+
+    // Missing token -> EXIT_NOT_AUTHORIZED (3)
+    let (code, _, _) = run_cli(&["dse", "--server", &srv.base_url, "sources", "list"], None).await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // Invalid token -> EXIT_NOT_AUTHORIZED (3)
+    let (code, _, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "sources", "list"],
+        Some("forged.token"),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // Viewer cannot pause schedules or read audit -> EXIT_NOT_AUTHORIZED (3)
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "schedules",
+            "pause",
+            "dq_hourly",
+        ],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    let (code, _, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "audit", "tail"],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // Operator cannot read audit -> EXIT_NOT_AUTHORIZED (3)
+    let (code, _, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "audit", "tail"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // Bad inputs -> EXIT_BAD_INPUT (2)
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "sources",
+            "show",
+            "missing",
+        ],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "replay",
+            "preview",
+            "--table",
+            "lot_hist",
+            "--reason",
+            "x",
+            "--params",
+            "not-json",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+
+    // Unknown CLI flag -> EXIT_BAD_INPUT (2)
+    let (code, _, _) = run_cli(&["dse", "--not-a-real-flag"], Some(&oper_token)).await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+
+    // Disabled user's token is immediately rejected -> EXIT_NOT_AUTHORIZED (3)
+    let (_, ver) = srv.state.users.get("viewer1").await.unwrap().unwrap();
+    srv.state
+        .users
+        .set_enabled("viewer1", ver, false)
+        .await
+        .unwrap();
+    let (code, _, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "sources", "list"],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // Unreachable server -> EXIT_SERVER_ERROR (4)
+    srv.stop().await;
+    let (code, _, _) = run_cli(
+        &["dse", "--server", "http://127.0.0.1:1", "cluster"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn e2e_config_export_and_import_yaml_shows_diff_and_requires_yes() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper_token = srv.issue_token("oper1").await;
+    let appr_token = srv.issue_token("appr1").await;
+
+    // 1. Export current config as YAML
+    let (code, yaml_out, err) = run_cli(
+        &["dse", "--server", &srv.base_url, "config", "export"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(yaml_out.contains("ora_mfga"));
+    assert!(yaml_out.contains("lot_hist"));
+    assert!(yaml_out.contains("dq_hourly"));
+
+    // 2. Edit YAML: add a second source, update dq_hourly cron, keep lot_hist unchanged
+    let mut doc: serde_yaml::Value = serde_yaml::from_str(&yaml_out).unwrap();
+    let new_src: serde_yaml::Value = serde_yaml::from_str(
+        r#"
+name: ora_mfgb
+kind: oracle
+source_group: mfg
+dsn: 127.0.0.1:11521/FREEPDB1
+username: DSE_READER
+secret_ref: env:DSE_ORACLE_MFGB_PASS
+timezone: Asia/Taipei
+change_probe: false
+enabled: true
+"#,
+    )
+    .unwrap();
+    doc["sources"].as_sequence_mut().unwrap().push(new_src);
+    doc["schedules"][0]["cron"] = serde_yaml::Value::String("*/15 * * * *".into());
+
+    let cfg_path = temp_file_path("import", "yaml");
+    std::fs::write(&cfg_path, serde_yaml::to_string(&doc).unwrap()).unwrap();
+    let cfg_path_str = cfg_path.to_str().unwrap();
+
+    let v_before = srv.state.config_repo.config_version().await.unwrap();
+
+    // 3. Import WITHOUT --yes -> prints diff AND exits with EXIT_BAD_INPUT (2), does NOT apply
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "config",
+            "import",
+            cfg_path_str,
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+    assert!(out.contains("ora_mfgb"));
+    assert!(out.contains("create"));
+    assert!(out.contains("dq_hourly"));
+    assert!(out.contains("update"));
+    assert!(out.contains("unchanged"));
+    assert!(err.contains("--yes"));
+    assert_eq!(
+        srv.state.config_repo.config_version().await.unwrap(),
+        v_before,
+        "dry-run import without --yes must not mutate ConfigStore"
+    );
+
+    // 4. Import WITH --yes -> applies changes, bumps config_version, writes audit
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "config",
+            "import",
+            cfg_path_str,
+            "--yes",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("applied=2"));
+    assert!(srv.state.config_repo.config_version().await.unwrap() > v_before);
+    assert!(
+        srv.state
+            .config_repo
+            .get_source("ora_mfgb")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        srv.state
+            .config_repo
+            .get_schedule("dq_hourly")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .cron,
+        "*/15 * * * *"
+    );
+
+    // 5. Re-running import WITHOUT --yes when 0 changes remain -> EXIT_OK
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "config",
+            "import",
+            cfg_path_str,
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("unchanged"));
+
+    // 6. Audit records config.import.source.create and config.import.schedule.update
+    let (code, audit_out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "audit",
+            "tail",
+            "--limit",
+            "20",
+        ],
+        Some(&appr_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(audit_out.contains("config.import.source.create"));
+    assert!(audit_out.contains("config.import.schedule.update"));
+
+    let _ = std::fs::remove_file(&cfg_path);
+    srv.stop().await;
+}

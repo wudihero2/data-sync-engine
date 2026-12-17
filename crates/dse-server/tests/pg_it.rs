@@ -14,10 +14,10 @@ use common::{TestEnv, body_text, form_encode};
 use dse_core::traits::{Checkpoint, WorkerInfo};
 use dse_core::{Error, Split, SplitPayload};
 use dse_server::{
-    ApprovalService, ApprovalStatus, ApprovalStore, AppState, AuditEntry, AuditStore,
+    AppState, ApprovalService, ApprovalStatus, ApprovalStore, AuditEntry, AuditStore,
     DangerousAction, LoginRateLimiter, Metrics, PgApprovalStore, PgAuditStore, PgSessionStore,
-    Role, SESSION_COOKIE_NAME, SessionRecord, SessionStore, StoreBundle, StoreConfig, StoreMode,
-    build_router, hash_session_token, run_console_migrations,
+    Role, SESSION_COOKIE_NAME, SessionManager, SessionPruneConfig, SessionRecord, SessionStore,
+    StoreBundle, StoreConfig, StoreMode, build_router, hash_session_token, run_console_migrations,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -665,5 +665,111 @@ async fn pg_session_store_hashes_tokens_persists_expires_and_revokes_on_logout_a
             .await
             .unwrap();
         assert!(pg_sessions.get(&exp_hash).await.unwrap().is_none());
+    });
+}
+
+#[tokio::test]
+async fn pg_session_pruning_bounded_batches_multi_pod_concurrent_and_background_task() {
+    with_pg_schema!(pool, {
+        run_console_migrations(&pool).await.unwrap();
+        let store = Arc::new(PgSessionStore::from_pool(pool.clone()));
+        let mgr = SessionManager::with_store(
+            b"pg-pruner-signing-key-32-bytes!!".to_vec(),
+            Duration::from_secs(3600),
+            Arc::clone(&store) as Arc<dyn SessionStore>,
+        );
+
+        // 1. Seed 7 expired + 2 active sessions; verify bounded batch deletion (3, 3, 1, 0)
+        for i in 0..7 {
+            store
+                .put(SessionRecord {
+                    token_hash: hash_session_token(&format!("pg-exp-{i}")),
+                    username: "oper1".into(),
+                    csrf_token: "csrf".into(),
+                    expires_at: Utc::now() - chrono::Duration::seconds(60 + i),
+                })
+                .await
+                .unwrap();
+        }
+        let (_, active_1) = mgr.create_token("oper1").await;
+        let (_, active_2) = mgr.create_token("admin1").await;
+
+        assert_eq!(mgr.prune_expired_once(3).await.unwrap(), 3);
+        assert_eq!(mgr.prune_expired_once(3).await.unwrap(), 3);
+        assert_eq!(mgr.prune_expired_once(3).await.unwrap(), 1);
+        assert_eq!(mgr.prune_expired_once(3).await.unwrap(), 0);
+
+        // Active sessions remain intact
+        assert!(mgr.lookup(&active_1).await.is_some());
+        assert!(mgr.lookup(&active_2).await.is_some());
+
+        // 2. Multi-pod concurrency safety: 4 pods concurrently pruning 20 expired rows
+        //    in bounded batches (LIMIT 3) using FOR UPDATE SKIP LOCKED
+        for i in 0..20 {
+            store
+                .put(SessionRecord {
+                    token_hash: hash_session_token(&format!("pg-race-exp-{i}")),
+                    username: "oper1".into(),
+                    csrf_token: "csrf".into(),
+                    expires_at: Utc::now() - chrono::Duration::seconds(120 + i),
+                })
+                .await
+                .unwrap();
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..4 {
+            let pod_store = PgSessionStore::from_pool(pool.clone());
+            set.spawn(async move {
+                let mut total = 0u64;
+                loop {
+                    let n = pod_store.prune_expired(3).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                }
+                total
+            });
+        }
+        let mut total_pruned = 0u64;
+        while let Some(res) = set.join_next().await {
+            total_pruned += res.unwrap();
+        }
+        assert_eq!(total_pruned, 20);
+        let remaining_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dse_session")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining_rows, 2,
+            "only the 2 active sessions should remain"
+        );
+
+        // 3. Background pruner task deletes newly expired sessions automatically in PG
+        for i in 0..4 {
+            store
+                .put(SessionRecord {
+                    token_hash: hash_session_token(&format!("pg-bg-exp-{i}")),
+                    username: "oper1".into(),
+                    csrf_token: "csrf".into(),
+                    expires_at: Utc::now() - chrono::Duration::seconds(10),
+                })
+                .await
+                .unwrap();
+        }
+        let pruner = mgr.spawn_pruner(SessionPruneConfig {
+            interval: Duration::from_millis(30),
+            batch_limit: 2,
+        });
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        pruner.shutdown().await;
+
+        let remaining_after_bg: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dse_session")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining_after_bg, 2);
+        assert!(mgr.lookup(&active_1).await.is_some());
+        assert!(mgr.lookup(&active_2).await.is_some());
     });
 }

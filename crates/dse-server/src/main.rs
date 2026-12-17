@@ -7,14 +7,17 @@
 //! and never prints secrets or connection URLs.
 
 use dse_server::{
-    AppState, StoreBundle, StoreConfig, StoreMode, build_router, generate_signing_key,
+    AppState, SessionPruneConfig, StoreBundle, StoreConfig, StoreMode, build_router,
+    generate_signing_key,
 };
 use std::env;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 struct CliArgs {
     bind: SocketAddr,
     store: StoreConfig,
+    session_prune: SessionPruneConfig,
     bootstrap_admin: Option<String>,
     bootstrap_admin_password: Option<String>,
     session_secret: Option<String>,
@@ -27,6 +30,14 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut bootstrap_admin = env::var("DSE_BOOTSTRAP_ADMIN").ok();
     let mut bootstrap_admin_password = env::var("DSE_BOOTSTRAP_ADMIN_PASSWORD").ok();
     let mut session_secret = env::var("DSE_SESSION_SECRET").ok();
+    let mut prune_interval_secs: u64 = env::var("DSE_SESSION_PRUNE_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(600);
+    let mut prune_batch_limit: usize = env::var("DSE_SESSION_PRUNE_BATCH_LIMIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -66,11 +77,28 @@ fn parse_args() -> Result<CliArgs, String> {
                         "--session-secret requires a hex/string secret".to_string()
                     })?);
             }
+            "--session-prune-interval-secs" => {
+                let raw = args.next().ok_or_else(|| {
+                    "--session-prune-interval-secs requires a positive integer".to_string()
+                })?;
+                prune_interval_secs = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --session-prune-interval-secs '{raw}'"))?;
+            }
+            "--session-prune-batch-limit" => {
+                let raw = args.next().ok_or_else(|| {
+                    "--session-prune-batch-limit requires a positive integer".to_string()
+                })?;
+                prune_batch_limit = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --session-prune-batch-limit '{raw}'"))?;
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: dse-server [--bind 127.0.0.1:8080] [--store-mode local|pg] \
                      [--pg-url URL] [--bootstrap-admin USER --bootstrap-admin-password PASS] \
-                     [--session-secret SECRET]"
+                     [--session-secret SECRET] [--session-prune-interval-secs 600] \
+                     [--session-prune-batch-limit 1000]"
                 );
                 std::process::exit(0);
             }
@@ -88,12 +116,23 @@ fn parse_args() -> Result<CliArgs, String> {
         None => StoreMode::Local,
     };
 
+    if prune_interval_secs == 0 {
+        return Err("--session-prune-interval-secs must be > 0".to_string());
+    }
+    if prune_batch_limit == 0 {
+        return Err("--session-prune-batch-limit must be > 0".to_string());
+    }
+
     Ok(CliArgs {
         bind,
         store: StoreConfig {
             mode,
             pg_url,
             pg_max_connections: 10,
+        },
+        session_prune: SessionPruneConfig {
+            interval: Duration::from_secs(prune_interval_secs),
+            batch_limit: prune_batch_limit,
         },
         bootstrap_admin,
         bootstrap_admin_password,
@@ -151,10 +190,12 @@ async fn main() {
         (None, None) => {}
     }
 
+    let pruner = state.sessions.spawn_pruner(cli.session_prune);
     let app = build_router(state);
     let listener = match tokio::net::TcpListener::bind(cli.bind).await {
         Ok(l) => l,
         Err(e) => {
+            pruner.shutdown().await;
             eprintln!("error: failed to bind {}: {e}", cli.bind);
             std::process::exit(1);
         }
@@ -165,7 +206,9 @@ async fn main() {
         cli.store.mode.as_str()
     );
     if let Err(e) = axum::serve(listener, app).await {
+        pruner.shutdown().await;
         eprintln!("server error: {e}");
         std::process::exit(1);
     }
+    pruner.shutdown().await;
 }

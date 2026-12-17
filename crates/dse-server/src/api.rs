@@ -1,0 +1,1153 @@
+//! JSON HTTP API (`/api/v1/*`) for `dse-cli` and automation clients.
+//!
+//! Shares the exact same `AppState`, RBAC roles, `ConfigRepo`, `ApprovalService`, `AuditStore`,
+//! `StateStore`, `WorkQueue`, and `RuntimeInspector` as the HTML console, authenticated with
+//! `Authorization: Bearer <token>` backed by `SessionManager` / `SessionStore`.
+
+use crate::approval::{ApprovalPreview, ApprovalRequest, ApprovalService, DangerousAction};
+use crate::audit::{AuditEntry, AuditStore};
+use crate::auth::{Role, Session};
+use crate::models::{
+    CheckpointSummary, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig, SyncTableConfig,
+};
+use crate::web::AppState;
+use axum::Json;
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use chrono::{DateTime, Utc};
+use dse_core::traits::{LeaseInfo, WorkItemInfo, WorkerRecord};
+use dse_core::{Error, Split, SplitPayload};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+/// Build the `/api/v1/*` sub-router mounted by [`crate::web::build_router`].
+pub fn api_router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v1/sources", get(api_sources_list))
+        .route("/api/v1/sources/{name}", get(api_sources_show))
+        .route("/api/v1/tables", get(api_tables_list))
+        .route("/api/v1/tables/{name}", get(api_tables_show))
+        .route("/api/v1/schedules", get(api_schedules_list))
+        .route("/api/v1/schedules/{name}/pause", post(api_schedules_pause))
+        .route(
+            "/api/v1/schedules/{name}/resume",
+            post(api_schedules_resume),
+        )
+        .route(
+            "/api/v1/schedules/{name}/run-now",
+            post(api_schedules_run_now),
+        )
+        .route("/api/v1/jobs", get(api_jobs_list))
+        .route("/api/v1/cluster", get(api_cluster_show))
+        .route("/api/v1/replay/preview", post(api_replay_preview))
+        .route("/api/v1/replay/submit", post(api_replay_submit))
+        .route("/api/v1/approvals", get(api_approvals_list))
+        .route(
+            "/api/v1/approvals/{id}/approve",
+            post(api_approvals_approve),
+        )
+        .route("/api/v1/approvals/{id}/reject", post(api_approvals_reject))
+        .route("/api/v1/audit", get(api_audit_tail))
+        .route("/api/v1/config/export", get(api_config_export))
+        .route("/api/v1/config/import", post(api_config_import))
+}
+
+// ---------------------------------------------------------------------------
+// API error & auth helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiErrorBody {
+    pub code: String,
+    pub error: String,
+}
+
+fn api_error(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
+    (
+        status,
+        Json(ApiErrorBody {
+            code: code.to_string(),
+            error: msg.into(),
+        }),
+    )
+        .into_response()
+}
+
+fn map_core_error(err: Error) -> Response {
+    match err {
+        Error::InvalidInput(msg) => api_error(StatusCode::BAD_REQUEST, "bad_request", msg),
+        Error::NotFound => api_error(StatusCode::NOT_FOUND, "not_found", "resource not found"),
+        Error::Conflict => api_error(
+            StatusCode::CONFLICT,
+            "conflict",
+            "optimistic version conflict",
+        ),
+        Error::StaleToken => api_error(StatusCode::CONFLICT, "stale_token", "stale fencing token"),
+        Error::Busy => api_error(StatusCode::CONFLICT, "busy", "resource busy"),
+        Error::Overflow => api_error(StatusCode::BAD_REQUEST, "overflow", "numeric overflow"),
+        Error::Backend(msg) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "backend_error", msg),
+    }
+}
+
+struct ApiAuthUser {
+    session: Session,
+    role: Role,
+}
+
+async fn require_api_auth(state: &AppState, headers: &HeaderMap) -> Result<ApiAuthUser, Response> {
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some(token) = auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing or malformed Authorization: Bearer token",
+        ));
+    };
+
+    let Some(session) = state.sessions.lookup(token).await else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid or expired token",
+        ));
+    };
+
+    let Ok(Some((user, _))) = state.users.get(&session.username).await else {
+        state.sessions.revoke(&session.id).await;
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "account not found",
+        ));
+    };
+    if !user.enabled {
+        state.sessions.revoke(&session.id).await;
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "account disabled",
+        ));
+    }
+
+    Ok(ApiAuthUser {
+        session,
+        role: user.role,
+    })
+}
+
+fn require_api_perm(allowed: bool) -> Result<(), Response> {
+    if allowed {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "insufficient role permissions",
+        ))
+    }
+}
+
+async fn write_audit(
+    audit: &dyn AuditStore,
+    auth: &ApiAuthUser,
+    action: &str,
+    target: &str,
+    before: Option<Value>,
+    after: Option<Value>,
+    result: &str,
+) {
+    let _ = audit
+        .append(AuditEntry {
+            id: 0,
+            timestamp: Utc::now(),
+            actor: auth.session.username.clone(),
+            role: auth.role,
+            action: action.to_string(),
+            target: target.to_string(),
+            before,
+            after,
+            result: result.to_string(),
+            emergency: false,
+            reason: None,
+        })
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// API response/request DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiSource {
+    pub version: u64,
+    #[serde(flatten)]
+    pub source: SourceConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiCheckpointStatus {
+    pub has_checkpoint: bool,
+    pub token: u64,
+    pub epoch: u32,
+    pub high_watermark: u64,
+    pub hole_count: usize,
+    pub suspect_hole_count: usize,
+    pub last_batch_id: u64,
+    pub applied_batch_id: u64,
+    pub lag_seconds: Option<u64>,
+    pub lag_display: String,
+}
+
+impl From<CheckpointSummary> for ApiCheckpointStatus {
+    fn from(s: CheckpointSummary) -> Self {
+        Self {
+            has_checkpoint: s.has_checkpoint,
+            token: s.token,
+            epoch: s.epoch,
+            high_watermark: s.high_watermark,
+            hole_count: s.hole_count,
+            suspect_hole_count: s.suspect_hole_count,
+            last_batch_id: s.last_batch_id,
+            applied_batch_id: s.applied_batch_id,
+            lag_seconds: s.lag_seconds,
+            lag_display: s.lag_display,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiTable {
+    pub version: u64,
+    #[serde(flatten)]
+    pub table: SyncTableConfig,
+    pub checkpoint: ApiCheckpointStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiSchedule {
+    pub version: u64,
+    #[serde(flatten)]
+    pub schedule: ScheduleConfig,
+    pub next_fires: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiScheduleRunResponse {
+    pub schedule: String,
+    pub table: String,
+    pub job_kind: String,
+    pub split_id: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiWorkItem {
+    pub id: u64,
+    pub job_id: u64,
+    pub table: String,
+    pub payload_kind: String,
+    pub estimated_rows: Option<u64>,
+    pub state: String,
+    pub owner: Option<String>,
+    pub token: Option<u64>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl From<WorkItemInfo> for ApiWorkItem {
+    fn from(w: WorkItemInfo) -> Self {
+        let payload_kind = match w.split.payload {
+            SplitPayload::RowId { .. } => "rowid",
+            SplitPayload::Index { .. } => "index",
+            SplitPayload::Serial { .. } => "serial",
+            SplitPayload::Holes(_) => "holes",
+            SplitPayload::Watermark { .. } => "watermark",
+            SplitPayload::Null { .. } => "null",
+        };
+        Self {
+            id: w.split.id,
+            job_id: w.split.job_id,
+            table: w.split.table,
+            payload_kind: payload_kind.to_string(),
+            estimated_rows: w.split.estimated_rows,
+            state: w.state.as_str().to_string(),
+            owner: w.owner,
+            token: w.token,
+            expires_at: w.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiLease {
+    pub key: String,
+    pub owner: String,
+    pub token: u64,
+    pub expires_at: DateTime<Utc>,
+    pub active: bool,
+}
+
+impl From<LeaseInfo> for ApiLease {
+    fn from(l: LeaseInfo) -> Self {
+        Self {
+            key: l.key,
+            owner: l.owner,
+            token: l.token,
+            expires_at: l.expires_at,
+            active: l.active,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiJobsResponse {
+    pub work_items: Vec<ApiWorkItem>,
+    pub leases: Vec<ApiLease>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiWorker {
+    pub id: String,
+    pub host: String,
+    pub version: String,
+    pub capabilities: Vec<String>,
+    pub started_at: DateTime<Utc>,
+    pub heartbeat_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub is_leader: bool,
+}
+
+impl ApiWorker {
+    fn from_record(w: WorkerRecord, leader_owner: Option<&str>) -> Self {
+        let is_leader = leader_owner.is_some_and(|o| o == w.info.id);
+        Self {
+            id: w.info.id,
+            host: w.info.host,
+            version: w.info.version,
+            capabilities: w.info.capabilities,
+            started_at: w.started_at,
+            heartbeat_at: w.heartbeat_at,
+            expires_at: w.expires_at,
+            is_leader,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiClusterResponse {
+    pub store_mode: String,
+    pub config_version: u64,
+    pub leader: Option<ApiLease>,
+    pub workers: Vec<ApiWorker>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiReplayRequest {
+    pub target_table: String,
+    #[serde(default)]
+    pub params: Option<Value>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiApprovalDecision {
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiConfigBundle {
+    #[serde(default)]
+    pub config_version: u64,
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
+    #[serde(default)]
+    pub tables: Vec<SyncTableConfig>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiConfigImportRequest {
+    #[serde(default)]
+    pub sources: Vec<SourceConfig>,
+    #[serde(default)]
+    pub tables: Vec<SyncTableConfig>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleConfig>,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiConfigDiffItem {
+    pub kind: String,
+    pub name: String,
+    /// `create`, `update`, or `unchanged`
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<Value>,
+    pub after: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiConfigImportResponse {
+    pub dry_run: bool,
+    pub applied_count: usize,
+    pub config_version: u64,
+    pub changes: Vec<ApiConfigDiffItem>,
+}
+
+// ---------------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------------
+
+async fn api_sources_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.list_sources().await {
+        Ok(rows) => {
+            let out: Vec<ApiSource> = rows
+                .into_iter()
+                .map(|v| ApiSource {
+                    version: v.version,
+                    source: v.item,
+                })
+                .collect();
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_sources_show(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.get_source(&name).await {
+        Ok(Some(v)) => (
+            StatusCode::OK,
+            Json(ApiSource {
+                version: v.version,
+                source: v.item,
+            }),
+        )
+            .into_response(),
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("source '{name}' not found"),
+        ),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn build_api_table(
+    state: &AppState,
+    version: u64,
+    table: SyncTableConfig,
+    now: DateTime<Utc>,
+) -> ApiTable {
+    let cp = state.state_store.load(&table.name).await.ok().flatten();
+    let sum = CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    ApiTable {
+        version,
+        table,
+        checkpoint: sum.into(),
+    }
+}
+
+async fn api_tables_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.list_tables().await {
+        Ok(rows) => {
+            let now = Utc::now();
+            let mut out = Vec::with_capacity(rows.len());
+            for v in rows {
+                out.push(build_api_table(&state, v.version, v.item, now).await);
+            }
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_tables_show(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => {
+            let item = build_api_table(&state, v.version, v.item, Utc::now()).await;
+            (StatusCode::OK, Json(item)).into_response()
+        }
+        Ok(None) => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("table '{name}' not found"),
+        ),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_schedules_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.list_schedules().await {
+        Ok(rows) => {
+            let now = Utc::now();
+            let out: Vec<ApiSchedule> = rows
+                .into_iter()
+                .map(|v| {
+                    let next_fires = v.item.next_five_fires(now).unwrap_or_default();
+                    ApiSchedule {
+                        version: v.version,
+                        schedule: v.item,
+                        next_fires,
+                    }
+                })
+                .collect();
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_schedule_set_paused(
+    state: AppState,
+    name: String,
+    headers: HeaderMap,
+    paused: bool,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let existing = match state.config_repo.get_schedule(&name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("schedule '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let mut updated = existing.item;
+    updated.paused = paused;
+    let action = if paused {
+        "schedule.pause"
+    } else {
+        "schedule.resume"
+    };
+    match state
+        .config_repo
+        .put_schedule(updated, Some(existing.version))
+        .await
+    {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                action,
+                &saved.item.name,
+                Some(before),
+                Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                "ok",
+            )
+            .await;
+            let next_fires = saved.item.next_five_fires(Utc::now()).unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(ApiSchedule {
+                    version: saved.version,
+                    schedule: saved.item,
+                    next_fires,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_schedules_pause(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    api_schedule_set_paused(state, name, headers, true).await
+}
+
+async fn api_schedules_resume(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    api_schedule_set_paused(state, name, headers, false).await
+}
+
+async fn api_schedules_run_now(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let existing = match state.config_repo.get_schedule(&name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("schedule '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let split_id = state.next_manual_run_id();
+    let target_table = existing
+        .item
+        .sync_table
+        .clone()
+        .unwrap_or_else(|| existing.item.name.clone());
+    let payload = match existing.item.job_kind.as_str() {
+        "batch_incr" => SplitPayload::Watermark {
+            lower: None,
+            upper: None,
+        },
+        "full" => SplitPayload::RowId {
+            lower: None,
+            upper: None,
+        },
+        _ => SplitPayload::Serial {
+            lower: None,
+            upper: None,
+        },
+    };
+    let split = Split {
+        id: split_id,
+        job_id: split_id,
+        table: target_table.clone(),
+        partition: None,
+        payload,
+        estimated_rows: None,
+    };
+    match state.work_queue.enqueue(split).await {
+        Ok(()) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "schedule.run_now",
+                &existing.item.name,
+                None,
+                Some(json!({
+                    "schedule": existing.item.name,
+                    "job_kind": existing.item.job_kind,
+                    "table": target_table,
+                    "split_id": split_id
+                })),
+                "ok",
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(ApiScheduleRunResponse {
+                    schedule: existing.item.name,
+                    table: target_table,
+                    job_kind: existing.item.job_kind,
+                    split_id,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_jobs_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let work_items = match state.inspector.list_work_items(200).await {
+        Ok(v) => v.into_iter().map(ApiWorkItem::from).collect(),
+        Err(e) => return map_core_error(e),
+    };
+    let leases = match state.inspector.list_leases(200).await {
+        Ok(v) => v.into_iter().map(ApiLease::from).collect(),
+        Err(e) => return map_core_error(e),
+    };
+    (StatusCode::OK, Json(ApiJobsResponse { work_items, leases })).into_response()
+}
+
+async fn api_cluster_show(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let config_version = match state.config_repo.config_version().await {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    let leader_info = match state.inspector.current_leader().await {
+        Ok(l) => l,
+        Err(e) => return map_core_error(e),
+    };
+    let leader_owner = leader_info.as_ref().map(|l| l.owner.clone());
+    let worker_records = match state.inspector.list_workers().await {
+        Ok(w) => w,
+        Err(e) => return map_core_error(e),
+    };
+    let workers = worker_records
+        .into_iter()
+        .map(|w| ApiWorker::from_record(w, leader_owner.as_deref()))
+        .collect();
+    (
+        StatusCode::OK,
+        Json(ApiClusterResponse {
+            store_mode: state.store_mode.as_str().to_string(),
+            config_version,
+            leader: leader_info.map(ApiLease::from),
+            workers,
+        }),
+    )
+        .into_response()
+}
+
+async fn api_replay_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiReplayRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let target = body.target_table.trim();
+    let table_cfg = state
+        .config_repo
+        .get_table(target)
+        .await
+        .ok()
+        .flatten()
+        .map(|v| v.item);
+    let cp = state.state_store.load(target).await.ok().flatten();
+    let cp_sum =
+        CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    let params = body.params.unwrap_or_else(|| json!({}));
+    match ApprovalService::build_preview(
+        DangerousAction::Replay,
+        target,
+        params,
+        &body.reason,
+        table_cfg.as_ref(),
+        Some(&cp_sum),
+    ) {
+        Ok(preview) => (StatusCode::OK, Json::<ApprovalPreview>(preview)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_replay_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiReplayRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let params = body.params.unwrap_or_else(|| json!({}));
+    match state
+        .approvals
+        .request(
+            &auth.session.username,
+            auth.role,
+            DangerousAction::Replay,
+            &body.target_table,
+            params,
+            &body.reason,
+        )
+        .await
+    {
+        Ok(req) => (StatusCode::CREATED, Json::<ApprovalRequest>(req)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_approvals_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.approvals.list().await {
+        Ok(items) => (StatusCode::OK, Json(items)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_approvals_approve(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Json(body): Json<ApiApprovalDecision>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_approve()) {
+        return resp;
+    }
+    match state
+        .approvals
+        .approve_and_execute(&auth.session.username, auth.role, id, body.note.as_deref())
+        .await
+    {
+        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
+        Err(Error::InvalidInput(msg)) if msg.contains("two-person rule") => {
+            api_error(StatusCode::FORBIDDEN, "self_approval_forbidden", msg)
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_approvals_reject(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Json(body): Json<ApiApprovalDecision>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_approve()) {
+        return resp;
+    }
+    match state
+        .approvals
+        .reject(&auth.session.username, auth.role, id, body.note.as_deref())
+        .await
+    {
+        Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_audit_tail(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_view_audit()) {
+        return resp;
+    }
+    let limit = query.limit.unwrap_or(50).clamp(1, 1000);
+    match state.audit.list(limit).await {
+        Ok(entries) => (StatusCode::OK, Json(entries)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_config_export(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let _auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let config_version = match state.config_repo.config_version().await {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    let sources = match state.config_repo.list_sources().await {
+        Ok(v) => v.into_iter().map(|e| e.item).collect(),
+        Err(e) => return map_core_error(e),
+    };
+    let tables = match state.config_repo.list_tables().await {
+        Ok(v) => v.into_iter().map(|e| e.item).collect(),
+        Err(e) => return map_core_error(e),
+    };
+    let schedules = match state.config_repo.list_schedules().await {
+        Ok(v) => v.into_iter().map(|e| e.item).collect(),
+        Err(e) => return map_core_error(e),
+    };
+    (
+        StatusCode::OK,
+        Json(ApiConfigBundle {
+            config_version,
+            sources,
+            tables,
+            schedules,
+        }),
+    )
+        .into_response()
+}
+
+async fn api_config_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiConfigImportRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+
+    // Validate EVERY entry up front (including duplicate names within the import payload)
+    // before writing anything to ConfigStore.
+    let mut seen_src = BTreeSet::new();
+    for s in &body.sources {
+        if !seen_src.insert(&s.name) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "duplicate_name",
+                format!("duplicate source '{}' in import payload", s.name),
+            );
+        }
+        if let Err(e) = s.validate() {
+            return map_core_error(e);
+        }
+    }
+    let mut seen_tbl = BTreeSet::new();
+    for t in &body.tables {
+        if !seen_tbl.insert(&t.name) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "duplicate_name",
+                format!("duplicate table '{}' in import payload", t.name),
+            );
+        }
+        if let Err(e) = t.validate() {
+            return map_core_error(e);
+        }
+    }
+    let mut seen_sch = BTreeSet::new();
+    for sc in &body.schedules {
+        if !seen_sch.insert(&sc.name) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "duplicate_name",
+                format!("duplicate schedule '{}' in import payload", sc.name),
+            );
+        }
+        if let Err(e) = sc.validate() {
+            return map_core_error(e);
+        }
+    }
+
+    let mut changes = Vec::new();
+    let mut applied_count = 0usize;
+
+    // 1. Sources
+    for src in body.sources {
+        let existing = match state.config_repo.get_source(&src.name).await {
+            Ok(v) => v,
+            Err(e) => return map_core_error(e),
+        };
+        let after_val = serde_json::to_value(&src).unwrap_or(Value::Null);
+        let (action, before_val, expected) = match existing {
+            None => ("create", None, None),
+            Some(ex) if ex.item == src => (
+                "unchanged",
+                Some(serde_json::to_value(&ex.item).unwrap_or(Value::Null)),
+                Some(ex.version),
+            ),
+            Some(ex) => (
+                "update",
+                Some(serde_json::to_value(&ex.item).unwrap_or(Value::Null)),
+                Some(ex.version),
+            ),
+        };
+        if !body.dry_run && action != "unchanged" {
+            match state.config_repo.put_source(src.clone(), expected).await {
+                Ok(_) => {
+                    applied_count += 1;
+                    write_audit(
+                        state.audit.as_ref(),
+                        &auth,
+                        &format!("config.import.source.{action}"),
+                        &src.name,
+                        before_val.clone(),
+                        Some(after_val.clone()),
+                        "ok",
+                    )
+                    .await;
+                }
+                Err(e) => return map_core_error(e),
+            }
+        }
+        changes.push(ApiConfigDiffItem {
+            kind: "source".into(),
+            name: src.name,
+            action: action.into(),
+            before: before_val,
+            after: after_val,
+        });
+    }
+
+    // 2. Sync tables
+    for tbl in body.tables {
+        let existing = match state.config_repo.get_table(&tbl.name).await {
+            Ok(v) => v,
+            Err(e) => return map_core_error(e),
+        };
+        let after_val = serde_json::to_value(&tbl).unwrap_or(Value::Null);
+        let (action, before_val, expected) = match existing {
+            None => ("create", None, None),
+            Some(ex) if ex.item == tbl => (
+                "unchanged",
+                Some(serde_json::to_value(&ex.item).unwrap_or(Value::Null)),
+                Some(ex.version),
+            ),
+            Some(ex) => (
+                "update",
+                Some(serde_json::to_value(&ex.item).unwrap_or(Value::Null)),
+                Some(ex.version),
+            ),
+        };
+        if !body.dry_run && action != "unchanged" {
+            match state.config_repo.put_table(tbl.clone(), expected).await {
+                Ok(_) => {
+                    applied_count += 1;
+                    write_audit(
+                        state.audit.as_ref(),
+                        &auth,
+                        &format!("config.import.table.{action}"),
+                        &tbl.name,
+                        before_val.clone(),
+                        Some(after_val.clone()),
+                        "ok",
+                    )
+                    .await;
+                }
+                Err(e) => return map_core_error(e),
+            }
+        }
+        changes.push(ApiConfigDiffItem {
+            kind: "table".into(),
+            name: tbl.name,
+            action: action.into(),
+            before: before_val,
+            after: after_val,
+        });
+    }
+
+    // 3. Schedules
+    for sch in body.schedules {
+        let existing = match state.config_repo.get_schedule(&sch.name).await {
+            Ok(v) => v,
+            Err(e) => return map_core_error(e),
+        };
+        let after_val = serde_json::to_value(&sch).unwrap_or(Value::Null);
+        let (action, before_val, expected) = match existing {
+            None => ("create", None, None),
+            Some(ex) if ex.item == sch => (
+                "unchanged",
+                Some(serde_json::to_value(&ex.item).unwrap_or(Value::Null)),
+                Some(ex.version),
+            ),
+            Some(ex) => (
+                "update",
+                Some(serde_json::to_value(&ex.item).unwrap_or(Value::Null)),
+                Some(ex.version),
+            ),
+        };
+        if !body.dry_run && action != "unchanged" {
+            match state.config_repo.put_schedule(sch.clone(), expected).await {
+                Ok(_) => {
+                    applied_count += 1;
+                    write_audit(
+                        state.audit.as_ref(),
+                        &auth,
+                        &format!("config.import.schedule.{action}"),
+                        &sch.name,
+                        before_val.clone(),
+                        Some(after_val.clone()),
+                        "ok",
+                    )
+                    .await;
+                }
+                Err(e) => return map_core_error(e),
+            }
+        }
+        changes.push(ApiConfigDiffItem {
+            kind: "schedule".into(),
+            name: sch.name,
+            action: action.into(),
+            before: before_val,
+            after: after_val,
+        });
+    }
+
+    let config_version = match state.config_repo.config_version().await {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    (
+        StatusCode::OK,
+        Json(ApiConfigImportResponse {
+            dry_run: body.dry_run,
+            applied_count,
+            config_version,
+            changes,
+        }),
+    )
+        .into_response()
+}
