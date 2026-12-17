@@ -94,7 +94,10 @@ impl DqEngine {
     /// with live Oracle CDC `MAX(SERIAL_ID)` and Doris `raw`/`log` `MAX(__serial_id)`.
     async fn capture_position(&self, spec: &TableDqSpec) -> Result<CdcPosition> {
         let mut pos = if let Some(provider) = &self.positions {
-            provider.position_for(&spec.table_name).await?.unwrap_or_default()
+            provider
+                .position_for(&spec.table_name)
+                .await?
+                .unwrap_or_default()
         } else {
             CdcPosition::default()
         };
@@ -244,13 +247,14 @@ impl DqEngine {
             spec.max_diff_keys.max(1),
         );
 
-        let pending_keys: HashSet<Vec<String>> = if !drill.diffs.is_empty() && pos.has_unapplied_range() {
-            self.oracle
-                .pending_cdc_keys(spec, pos.applied_hw_serial, &pos.open_holes)
-                .await?
-        } else {
-            HashSet::new()
-        };
+        let pending_keys: HashSet<Vec<String>> =
+            if !drill.diffs.is_empty() && pos.has_unapplied_range() {
+                self.oracle
+                    .pending_cdc_keys(spec, pos.applied_hw_serial, &pos.open_holes)
+                    .await?
+            } else {
+                HashSet::new()
+            };
 
         let (status, breakdown) =
             classify_fingerprint_diffs(&drill.diffs, drill.truncated, &pos, &pending_keys);
@@ -333,13 +337,17 @@ impl DqEngine {
             },
         };
 
-        let ora_buckets = self.oracle.cdc_buckets(spec, from_serial, to_serial).await?;
+        let ora_buckets = self
+            .oracle
+            .cdc_buckets(spec, from_serial, to_serial)
+            .await?;
         let dor_buckets = self
             .doris
             .log_cdc_buckets(spec, from_serial, to_serial)
             .await?;
 
-        let (status, cmp) = classify_cdc_vs_log(&ora_buckets, &dor_buckets, spec.cdc_bucket_size, &pos);
+        let (status, cmp) =
+            classify_cdc_vs_log(&ora_buckets, &dor_buckets, spec.cdc_bucket_size, &pos);
         let summary = json!({
             "table": spec.table_name,
             "window": [from_serial, to_serial],

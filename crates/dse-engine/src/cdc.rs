@@ -408,7 +408,9 @@ impl CdcStreamJob {
         while offset < to_flush.len() {
             let slice = &to_flush[offset..];
             let serial_ids: Vec<u64> = slice.iter().map(|r| r.serial_id).collect();
-            let target = usize::try_from(self.aimd.size()).unwrap_or(usize::MAX).max(1);
+            let target = usize::try_from(self.aimd.size())
+                .unwrap_or(usize::MAX)
+                .max(1);
             let ends = batch_ends(&serial_ids, target)?;
             let chunk_len = ends[0];
             let chunk = &slice[..chunk_len];
@@ -562,11 +564,7 @@ impl CdcStreamJob {
         };
         let apply_res = self.raw_applier.apply_log_to_raw(&live_req).await;
 
-        let dual = self
-            .dual_apply
-            .lock()
-            .map(|g| *g)
-            .unwrap_or_default();
+        let dual = self.dual_apply.lock().map(|g| *g).unwrap_or_default();
         let shadow_res = if apply_res.is_ok() && dual.active {
             let shadow_req = ApplyRequest {
                 table: self.cfg.table.clone(),

@@ -1,0 +1,369 @@
+//! Buffered Content-Length Stream Load and SQL access.
+use async_trait::async_trait;
+use dse_core::{
+    Error, RecordBatch, Result,
+    batching::{Aimd, OomAction},
+    traits::{Encoder, EncoderCapabilities},
+};
+use mysql_async::{OptsBuilder, Pool, Row, prelude::Queryable};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, OwnedRwLockWriteGuard, RwLock};
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::Backend(e.to_string())
+}
+/// Cancel a legacy/in-flight chunked upload by corrupting the chunk framing
+/// before closing. Normal buffered loads use Content-Length and never call this.
+/// A caller must separately abort a known precommitted transaction via 2PC.
+pub async fn abort_chunked_upload(mut stream: tokio::net::TcpStream) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    tokio::time::timeout(Duration::from_millis(500), async {
+        stream.write_all(b"Z\r\n").await?;
+        stream.shutdown().await
+    })
+    .await
+    .map_err(err)?
+    .map_err(err)
+}
+#[derive(Clone, Copy, Debug)]
+pub enum Format {
+    Csv,
+    CsvZstd,
+    JsonLines,
+}
+pub struct DorisEncoder(pub Format);
+#[async_trait]
+impl Encoder for DorisEncoder {
+    fn capabilities(&self) -> EncoderCapabilities {
+        EncoderCapabilities {
+            format: match self.0 {
+                Format::JsonLines => "json",
+                _ => "csv",
+            }
+            .into(),
+            compression: matches!(self.0, Format::CsvZstd).then(|| "zstd".into()),
+        }
+    }
+    async fn encode(&self, batch: RecordBatch) -> Result<Vec<u8>> {
+        let mut writer = arrow::json::LineDelimitedWriter::new(Vec::new());
+        writer.write(&batch).map_err(err)?;
+        writer.finish().map_err(err)?;
+        let json = writer.into_inner();
+        if matches!(self.0, Format::JsonLines) {
+            return Ok(json);
+        }
+        let mut csv = String::new();
+        for line in json.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let row: Value = serde_json::from_slice(line).map_err(err)?;
+            for (i, field) in batch.schema().fields().iter().enumerate() {
+                if i > 0 {
+                    csv.push(',');
+                }
+                match &row[field.name()] {
+                    Value::Null => csv.push_str("\\N"),
+                    value => {
+                        let text = match value {
+                            Value::String(s) => s.clone(),
+                            v => v.to_string(),
+                        };
+                        csv.push('"');
+                        for c in text.chars() {
+                            if c == '"' || c == '\\' {
+                                csv.push('\\');
+                            }
+                            csv.push(c);
+                        }
+                        csv.push('"');
+                    }
+                }
+            }
+            csv.push('\n');
+        }
+        if matches!(self.0, Format::CsvZstd) {
+            zstd::encode_all(csv.as_bytes(), 1).map_err(err)
+        } else {
+            Ok(csv.into_bytes())
+        }
+    }
+}
+/// Sync group commit cannot be combined with two-phase commit. Async is absent.
+#[derive(Clone, Copy, Debug)]
+pub enum LoadMode {
+    Off,
+    TwoPhase,
+    Sync,
+}
+#[derive(Debug)]
+pub struct LoadResult {
+    pub label: String,
+    pub transaction: Option<u64>,
+    pub response: Value,
+}
+#[derive(Clone)]
+pub struct Doris {
+    http: reqwest::Client,
+    pub sql: Pool,
+    user: String,
+    password: String,
+    backends: Arc<RwLock<Vec<String>>>,
+    next: Arc<AtomicUsize>,
+    gates: Arc<Mutex<BTreeMap<String, Arc<RwLock<()>>>>>,
+}
+impl Doris {
+    pub fn new(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        connect: Duration,
+        read: Duration,
+    ) -> Result<Self> {
+        let opts = OptsBuilder::default()
+            .prefer_socket(false)
+            .ip_or_hostname(host)
+            .tcp_port(port)
+            .user(Some(user))
+            .pass(Some(password));
+        Ok(Self {
+            http: reqwest::Client::builder()
+                .connect_timeout(connect)
+                .read_timeout(read)
+                .timeout(read)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(err)?,
+            sql: Pool::new(opts),
+            user: user.into(),
+            password: password.into(),
+            backends: Arc::new(RwLock::new(Vec::new())),
+            next: Arc::new(AtomicUsize::new(0)),
+            gates: Arc::new(Mutex::new(BTreeMap::new())),
+        })
+    }
+    pub async fn query(&self, sql: &str) -> Result<Vec<Row>> {
+        self.sql
+            .get_conn()
+            .await
+            .map_err(err)?
+            .query(sql)
+            .await
+            .map_err(err)
+    }
+    /// Override advertised addresses only through an explicit deployment mapping
+    /// (for example Docker publishes internal BE addresses on localhost).
+    pub async fn discover(&self, map: impl Fn(&str, u16) -> String) -> Result<()> {
+        let rows = self.query("SHOW BACKENDS").await?;
+        let mut backends = Vec::new();
+        for r in rows {
+            if r.get::<String, _>("Alive")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            {
+                let host = r
+                    .get::<String, _>("Host")
+                    .ok_or_else(|| err("missing BE Host"))?;
+                let port = r
+                    .get::<u16, _>("HttpPort")
+                    .ok_or_else(|| err("missing BE HttpPort"))?;
+                backends.push(map(&host, port));
+            }
+        }
+        if backends.is_empty() {
+            return Err(err("no alive backends"));
+        }
+        *self.backends.write().await = backends;
+        Ok(())
+    }
+    async fn endpoint(&self) -> Result<String> {
+        let b = self.backends.read().await;
+        if b.is_empty() {
+            return Err(err("discover backends before loading"));
+        }
+        Ok(b[self.next.fetch_add(1, Ordering::Relaxed) % b.len()].clone())
+    }
+    async fn gate(&self, db: &str, table: &str) -> Arc<RwLock<()>> {
+        self.gates
+            .lock()
+            .await
+            .entry(format!("{db}.{table}"))
+            .or_insert_with(|| Arc::new(RwLock::new(())))
+            .clone()
+    }
+    /// Hold the returned guard across a swap. It drains active HTTP loads and
+    /// blocks new ones; the engine must also resolve precommitted transactions.
+    pub async fn drain_table(&self, db: &str, table: &str) -> OwnedRwLockWriteGuard<()> {
+        self.gate(db, table).await.write_owned().await
+    }
+    pub async fn load(
+        &self,
+        db: &str,
+        table: &str,
+        batch: u64,
+        format: Format,
+        mode: LoadMode,
+        body: Vec<u8>,
+    ) -> Result<LoadResult> {
+        for name in [db, table] {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(Error::InvalidInput("unsafe identifier".into()));
+            }
+        }
+        let label = format!("{table}_{batch}_{}", uuid::Uuid::new_v4().simple());
+        let _guard = self.gate(db, table).await.read_owned().await;
+        let endpoint = self.endpoint().await?;
+        let mut request = self
+            .http
+            .put(format!("{endpoint}/api/{db}/{table}/_stream_load"))
+            .basic_auth(&self.user, Some(&self.password))
+            .header("Content-Length", body.len())
+            .header("strict_mode", "true")
+            .header("max_filter_ratio", "0");
+        request = match mode {
+            LoadMode::Sync => request.header("group_commit", "sync_mode"),
+            LoadMode::TwoPhase => request
+                .header("label", &label)
+                .header("group_commit", "off_mode")
+                .header("two_phase_commit", "true"),
+            LoadMode::Off => request
+                .header("label", &label)
+                .header("group_commit", "off_mode"),
+        };
+        request = match format {
+            Format::JsonLines => request
+                .header("format", "json")
+                .header("read_json_by_line", "true"),
+            Format::Csv | Format::CsvZstd => request
+                .header("format", "csv")
+                .header("column_separator", ",")
+                .header("enclose", "\"")
+                .header("escape", "\\"),
+        };
+        if matches!(format, Format::CsvZstd) {
+            request = request.header("compress_type", "zstd");
+        }
+        let response: Value = request
+            .body(body)
+            .send()
+            .await
+            .map_err(err)?
+            .error_for_status()
+            .map_err(err)?
+            .json()
+            .await
+            .map_err(err)?;
+        if !matches!(
+            response["Status"].as_str(),
+            Some("Success" | "Publish Timeout")
+        ) {
+            return Err(err(response));
+        }
+        Ok(LoadResult {
+            label,
+            transaction: response["TxnId"].as_u64(),
+            response,
+        })
+    }
+    pub async fn finish_transaction(&self, db: &str, transaction: u64, commit: bool) -> Result<()> {
+        if db.is_empty() || !db.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(Error::InvalidInput("unsafe database".into()));
+        }
+        let response: Value = self
+            .http
+            .put(format!(
+                "{}/api/{db}/_stream_load_2pc",
+                self.endpoint().await?
+            ))
+            .basic_auth(&self.user, Some(&self.password))
+            .header("txn_id", transaction)
+            .header("txn_operation", if commit { "commit" } else { "abort" })
+            .body(Vec::new())
+            .send()
+            .await
+            .map_err(err)?
+            .error_for_status()
+            .map_err(err)?
+            .json()
+            .await
+            .map_err(err)?;
+        if response["status"]
+            .as_str()
+            .or(response["Status"].as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("success"))
+        {
+            Ok(())
+        } else {
+            Err(err(response))
+        }
+    }
+}
+/// The engine decides retry versus pause; never silently discard a failed batch.
+pub fn apply_oom(error: &Error, aimd: &mut Aimd) -> Option<OomAction> {
+    error
+        .to_string()
+        .contains("MEM_LIMIT_EXCEEDED")
+        .then(|| aimd.oom())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::{
+        array::StringArray,
+        datatypes::{DataType, Field, Schema},
+    };
+    #[tokio::test]
+    async fn encoders() {
+        let b = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, true)])),
+            vec![Arc::new(StringArray::from(vec![
+                Some("a,\n\"\\N"),
+                None,
+                Some(""),
+            ]))],
+        )
+        .unwrap();
+        let csv = DorisEncoder(Format::Csv).encode(b.clone()).await.unwrap();
+        assert_eq!(
+            String::from_utf8(csv.clone()).unwrap(),
+            "\"a,\n\\\"\\\\N\"\n\\N\n\"\"\n"
+        );
+        assert_eq!(
+            zstd::decode_all(
+                DorisEncoder(Format::CsvZstd)
+                    .encode(b.clone())
+                    .await
+                    .unwrap()
+                    .as_slice()
+            )
+            .unwrap(),
+            csv
+        );
+        assert_eq!(
+            DorisEncoder(Format::JsonLines)
+                .encode(b)
+                .await
+                .unwrap()
+                .split(|b| *b == b'\n')
+                .filter(|l| !l.is_empty())
+                .count(),
+            3
+        );
+    }
+    #[test]
+    fn oom() {
+        let mut a = Aimd::new(10, 5, 20, 2).unwrap();
+        assert_eq!(
+            apply_oom(&err("MEM_LIMIT_EXCEEDED"), &mut a),
+            Some(OomAction::Retry)
+        );
+        assert_eq!(
+            apply_oom(&err("MEM_LIMIT_EXCEEDED"), &mut a),
+            Some(OomAction::PauseTable)
+        );
+    }
+}

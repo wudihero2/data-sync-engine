@@ -3,8 +3,8 @@
 //! graceful shutdown, parallel backlog splits, and DataInit for BatchIncr).
 
 use dse_coord_local::Local;
-use dse_core::traits::{LeaderElection, LeaseStore, WorkQueue};
 use dse_core::Error;
+use dse_core::traits::{LeaderElection, LeaseStore, WorkQueue};
 use dse_engine::{
     BatchIncrConfig, BatchIncrJob, CdcStepOutcome, CdcStreamConfig, CdcStreamJob,
     DataInitCdcConfig, DataInitCdcSession, DataInitIncrJob, DataInitPhase, DualApplyState,
@@ -113,7 +113,10 @@ impl Harness {
             .into_iter()
             .map(|(k, r)| (k, r.value))
             .collect();
-        assert_eq!(actual, expected, "raw_v diverged from Oracle on table {table}");
+        assert_eq!(
+            actual, expected,
+            "raw_v diverged from Oracle on table {table}"
+        );
     }
 }
 
@@ -136,7 +139,9 @@ async fn scenario_a_long_transaction_hole_becomes_suspect_then_fills_on_commit()
         assert_eq!(s1, 1);
 
         for i in 2..=6 {
-            h.oracle.insert("lot_hist", format!("LOT_{i}"), i * 10).unwrap();
+            h.oracle
+                .insert("lot_hist", format!("LOT_{i}"), i * 10)
+                .unwrap();
         }
         cdc.step_once(false).await.unwrap();
         assert_eq!(cdc.open_holes(), vec![(1, 1)]);
@@ -265,7 +270,10 @@ async fn scenario_d_rac_sequence_jumps_no_data_loss_and_reconcile_clean() {
             .await
             .unwrap();
         let dor_cnt = h.doris.log_distinct_count("lot_hist", 1, max_s);
-        assert_eq!(ora_cnt, dor_cnt, "Reconcile must not false-alarm on RAC sequence jumps");
+        assert_eq!(
+            ora_cnt, dor_cnt,
+            "Reconcile must not false-alarm on RAC sequence jumps"
+        );
     })
     .await;
 }
@@ -287,7 +295,9 @@ async fn scenario_e_uk_changing_update_soft_deletes_old_uk_and_upserts_new_uk() 
         cdc.step_once(false).await.unwrap();
         assert_eq!(h.doris.raw_v("lot_hist")["OLD_KEY"].value, 42);
 
-        h.oracle.update("lot_hist", "OLD_KEY", "NEW_KEY", 99).unwrap();
+        h.oracle
+            .update("lot_hist", "OLD_KEY", "NEW_KEY", 99)
+            .unwrap();
         cdc.step_once(false).await.unwrap();
 
         h.assert_raw_v_matches("lot_hist", &h.oracle);
@@ -383,7 +393,13 @@ async fn scenario_h_leader_failover_re_elects_within_ttl() {
             .await
             .unwrap()
             .expect("pod-1 wins initial election");
-        assert!(h.coord.campaign("pod-leader-2", ttl).await.unwrap().is_none());
+        assert!(
+            h.coord
+                .campaign("pod-leader-2", ttl)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         h.clock.advance(Duration::from_secs(15));
         let l2 = h
@@ -395,7 +411,9 @@ async fn scenario_h_leader_failover_re_elects_within_ttl() {
         assert!(l2.token > l1.token);
 
         assert!(matches!(
-            LeaderElection::renew(h.coord.as_ref(), &l1, ttl).await.unwrap_err(),
+            LeaderElection::renew(h.coord.as_ref(), &l1, ttl)
+                .await
+                .unwrap_err(),
             Error::StaleToken
         ));
     })
@@ -410,7 +428,9 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
     with_timeout(async {
         let h = Harness::new("MFGA");
         for i in 1..=20 {
-            h.oracle.insert("full_tbl", format!("K{i:02}"), i * 5).unwrap();
+            h.oracle
+                .insert("full_tbl", format!("K{i:02}"), i * 5)
+                .unwrap();
         }
         h.doris
             .write_raw(&RawWriteBatch {
@@ -440,14 +460,10 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
             drain_timeout: Duration::from_secs(5),
             backup_retention: Duration::from_secs(3600),
         };
-        let splits = FullJob::plan_and_enqueue(
-            &cfg,
-            h.oracle.as_ref(),
-            h.doris.as_ref(),
-            h.coord.as_ref(),
-        )
-        .await
-        .unwrap();
+        let splits =
+            FullJob::plan_and_enqueue(&cfg, h.oracle.as_ref(), h.doris.as_ref(), h.coord.as_ref())
+                .await
+                .unwrap();
         assert_eq!(splits.len(), 4);
 
         let r1 = h.reader("worker-1");
@@ -462,7 +478,13 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
         )
         .await
         .unwrap();
-        assert!(matches!(crash, ReaderStepOutcome::Failed { retryable: true, .. }));
+        assert!(matches!(
+            crash,
+            ReaderStepOutcome::Failed {
+                retryable: true,
+                ..
+            }
+        ));
 
         let mut completed = 0usize;
         let mut total_rows = 0u64;
@@ -501,10 +523,15 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
         assert_eq!(completed, 4);
         assert_eq!(total_rows, 20);
 
-        let (receipt, retention) =
-            FullJob::finalize(&cfg, total_rows, h.doris.as_ref(), &h.gate, h.clock.as_ref())
-                .await
-                .unwrap();
+        let (receipt, retention) = FullJob::finalize(
+            &cfg,
+            total_rows,
+            h.doris.as_ref(),
+            &h.gate,
+            h.clock.as_ref(),
+        )
+        .await
+        .unwrap();
         assert_eq!(receipt.live_rows_after_swap, 20);
         assert_eq!(receipt.backup_rows_in_shadow, 1);
         assert!(retention.retain_until_ms > retention.swapped_at_ms);
@@ -647,7 +674,9 @@ async fn scenario_l_datainit_cdc_continuous_writes_no_regression_and_exact_conve
             .unwrap();
 
         for i in 1..=10 {
-            h.oracle.insert("lot_hist", format!("K{i:02}"), i * 10).unwrap();
+            h.oracle
+                .insert("lot_hist", format!("K{i:02}"), i * 10)
+                .unwrap();
         }
         cdc.step_once(false).await.unwrap();
         h.assert_raw_v_matches("lot_hist", &h.oracle);
@@ -689,7 +718,9 @@ async fn scenario_l_datainit_cdc_continuous_writes_no_regression_and_exact_conve
                     h.oracle.delete("lot_hist", "K02").unwrap();
                 }
                 2 => {
-                    h.oracle.update("lot_hist", "K03", "K03_RENAMED", 333).unwrap();
+                    h.oracle
+                        .update("lot_hist", "K03", "K03_RENAMED", 333)
+                        .unwrap();
                     h.oracle.insert("lot_hist", "K_NEW", 888).unwrap();
                 }
                 3 => {
@@ -763,7 +794,9 @@ async fn scenario_m_switch_source_light_increments_epoch_and_replays_from_standb
 
         // Steady traffic on MFGA (mirrored to MFGB with independent serials)
         for i in 1..=5 {
-            h.oracle.insert("lot_hist", format!("K{i}"), i * 10).unwrap();
+            h.oracle
+                .insert("lot_hist", format!("K{i}"), i * 10)
+                .unwrap();
             cdc.step_once(false).await.unwrap();
             h.clock.advance(Duration::from_secs(60));
         }
@@ -833,7 +866,13 @@ async fn scenario_n_oom_aimd_halving_recovery_and_floor_pause() {
         }
 
         let out = cdc.step_once(false).await.unwrap();
-        assert!(matches!(out, CdcStepOutcome::Processed { rows_logged: 12, .. }));
+        assert!(matches!(
+            out,
+            CdcStepOutcome::Processed {
+                rows_logged: 12,
+                ..
+            }
+        ));
         assert!(cdc.aimd_batch_size() <= 5);
         h.assert_raw_v_matches("lot_hist", &h.oracle);
 
@@ -920,7 +959,11 @@ async fn write_gate_prevents_doris_spike3_silent_loss_and_aborts_on_drain_timeou
 
         tokio::time::sleep(Duration::from_millis(10)).await;
         clock_clone.advance(Duration::from_secs(6));
-        let err = swap_task.await.unwrap().err().expect("swap must abort on drain timeout");
+        let err = swap_task
+            .await
+            .unwrap()
+            .err()
+            .expect("swap must abort on drain timeout");
         assert!(matches!(err, Error::Busy));
         assert!(!h.notifier.alerts().is_empty());
 
@@ -930,7 +973,13 @@ async fn write_gate_prevents_doris_spike3_silent_loss_and_aborts_on_drain_timeou
             .acquire_exclusive("t1", "swapper-2", Duration::from_secs(5), Duration::ZERO)
             .await
             .unwrap();
-        assert!(h.gate.try_acquire_shared("t1", "writer-2").await.unwrap().is_none());
+        assert!(
+            h.gate
+                .try_acquire_shared("t1", "writer-2")
+                .await
+                .unwrap()
+                .is_none()
+        );
         excl.release().await.unwrap();
         let p2 = h.gate.acquire_shared("t1", "writer-2").await.unwrap();
         p2.release().await.unwrap();
@@ -974,7 +1023,11 @@ async fn runtime_pause_resume_graceful_shutdown_parallel_backlog_and_datainit_in
 
         let reader = h.reader("reader-1");
         for _ in 0..3 {
-            let leased = h.coord.lease("reader-1", 1, Duration::from_secs(10)).await.unwrap();
+            let leased = h
+                .coord
+                .lease("reader-1", 1, Duration::from_secs(10))
+                .await
+                .unwrap();
             assert_eq!(leased.len(), 1);
             let rows = cdc.ingest_parallel_split(&leased[0].split).await.unwrap();
             assert!(rows > 0);
@@ -1174,7 +1227,8 @@ async fn switch_source_multi_batch_rewind_and_post_switch_datainit_have_zero_reg
 /// DataInit dual-apply (`P = 12`), and lets `apply_pending_batches` run across that batch range.
 /// Without `epoch_filter: Some(dual.epoch)` in `cdc.rs`, `K_DUAL_DEL` resurrects in Shadow!
 #[tokio::test]
-async fn dual_apply_epoch_filter_prevents_unapplied_old_epoch_batch_from_resurrecting_deleted_row() {
+async fn dual_apply_epoch_filter_prevents_unapplied_old_epoch_batch_from_resurrecting_deleted_row()
+{
     with_timeout(async {
         let h = Harness::new("MFGA");
         let mfga = FakeOracle::with_start_serial("MFGA", Arc::clone(&h.clock) as _, 500_000);
@@ -1195,7 +1249,12 @@ async fn dual_apply_epoch_filter_prevents_unapplied_old_epoch_batch_from_resurre
         // without being applied to Live yet!
         let held_gate = h
             .gate
-            .acquire_exclusive("lot_hist", "blocker", Duration::from_secs(5), Duration::ZERO)
+            .acquire_exclusive(
+                "lot_hist",
+                "blocker",
+                Duration::from_secs(5),
+                Duration::ZERO,
+            )
             .await
             .unwrap();
         mfga.insert("lot_hist", "K_DUAL_DEL", 123).unwrap();
@@ -1411,7 +1470,10 @@ async fn datainit_waits_for_cdc_to_reach_snapshot_max_serial_preventing_regressi
         cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
         cfg.max_poll_serials = Some(1);
-        let mut cdc = h.start_cdc_with_cfg(cfg, Arc::clone(&h.oracle)).await.unwrap();
+        let mut cdc = h
+            .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
+            .await
+            .unwrap();
 
         // Serial 1: K1 = 10 -> synced to Live
         h.oracle.insert("lot_hist", "K1", 10).unwrap();

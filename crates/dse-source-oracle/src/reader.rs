@@ -66,9 +66,11 @@ impl OracleClient {
         let owner = owner.to_string();
         let table = table.to_string();
         let tz = self.connector.timezone();
-        tokio::task::spawn_blocking(move || fetch_table_metadata(&conn, &resolver, &owner, &table, tz))
-            .await
-            .map_err(|e| Error::Backend(format!("metadata task join error: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            fetch_table_metadata(&conn, &resolver, &owner, &table, tz)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("metadata task join error: {e}")))?
     }
 
     /// Plan splits for a table using `crate::planner::plan_chunks`.
@@ -81,9 +83,11 @@ impl OracleClient {
         let resolver = self.resolver.clone();
         let meta = meta.clone();
         let req = req.clone();
-        tokio::task::spawn_blocking(move || crate::planner::plan_chunks(&conn, &resolver, &meta, &req))
-            .await
-            .map_err(|e| Error::Backend(format!("chunk planner task join error: {e}")))?
+        tokio::task::spawn_blocking(move || {
+            crate::planner::plan_chunks(&conn, &resolver, &meta, &req)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("chunk planner task join error: {e}")))?
     }
 
     /// Read all Arrow `RecordBatch`es for a snapshot split (`RowId`, `Index`, or `Null`).
@@ -182,8 +186,12 @@ impl OracleClient {
                 .map_err(|e| Error::Backend(format!("execute CDC tail query: {e}")))?;
 
             let mut raw_serials = Vec::new();
-            let mut builder =
-                RecordBatchBuilder::new(meta.columns.clone(), schema.clone(), tz, max_rows.min(cfg.batch_size))?;
+            let mut builder = RecordBatchBuilder::new(
+                meta.columns.clone(),
+                schema.clone(),
+                tz,
+                max_rows.min(cfg.batch_size),
+            )?;
             for r in rows {
                 let r = r.map_err(|e| Error::Backend(format!("fetch CDC row: {e}")))?;
                 let sid: i64 = r
@@ -210,11 +218,12 @@ impl OracleClient {
                     .iter()
                     .rposition(|&id| id != last_sid)
                     .map_or(0, |idx| idx + 1);
-                let exact_sql = build_cdc_exact_serial_query(&meta.owner, &meta.table_name, &col_names)?;
+                let exact_sql =
+                    build_cdc_exact_serial_query(&meta.owner, &meta.table_name, &col_names)?;
                 let last_sid_i64 = i64::try_from(last_sid).map_err(|_| Error::Overflow)?;
-                let tail_rows = conn
-                    .query(&exact_sql, &[&last_sid_i64])
-                    .map_err(|e| Error::Backend(format!("fetch boundary SERIAL_ID {last_sid}: {e}")))?;
+                let tail_rows = conn.query(&exact_sql, &[&last_sid_i64]).map_err(|e| {
+                    Error::Backend(format!("fetch boundary SERIAL_ID {last_sid}: {e}"))
+                })?;
 
                 let mut tail_builder =
                     RecordBatchBuilder::new(meta.columns.clone(), schema.clone(), tz, 4)?;
@@ -277,7 +286,8 @@ impl OracleClient {
         tokio::task::spawn_blocking(move || {
             let serial_idx = find_column_index(&meta, "SERIAL_ID")?;
             let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
-            let queries = build_cdc_holes_queries(&meta.owner, &meta.table_name, &col_names, &plan)?;
+            let queries =
+                build_cdc_holes_queries(&meta.owner, &meta.table_name, &col_names, &plan)?;
             let schema = meta.arrow_schema()?;
 
             let mut builder =
@@ -369,12 +379,8 @@ impl OracleClient {
             let hi_naive = utc_to_source_naive(hi_utc, tz);
 
             let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
-            let sql = build_incremental_query(
-                &meta.owner,
-                &meta.table_name,
-                &col_names,
-                &watermark_col,
-            )?;
+            let sql =
+                build_incremental_query(&meta.owner, &meta.table_name, &col_names, &watermark_col)?;
             let schema = meta.arrow_schema()?;
 
             let mut stmt = conn
@@ -429,9 +435,8 @@ impl OracleClient {
         let tz = self.connector.timezone();
 
         tokio::task::spawn_blocking(move || {
-            let minmax_sql = format!(
-                "SELECT MIN(\"SERIAL_ID\"), MAX(\"SERIAL_ID\") FROM {table_ref}"
-            );
+            let minmax_sql =
+                format!("SELECT MIN(\"SERIAL_ID\"), MAX(\"SERIAL_ID\") FROM {table_ref}");
             let (min_opt, max_opt): (Option<i64>, Option<i64>) = conn
                 .query_row_as(&minmax_sql, &[])
                 .map_err(|e| Error::Backend(format!("binary search MIN/MAX failed: {e}")))?;
@@ -458,7 +463,8 @@ impl OracleClient {
                 let probe = stmt.query_row(&[&mid_i64]);
                 match probe {
                     Ok(row) => {
-                        let actual_i64: i64 = row.get(0).map_err(|e| Error::Backend(e.to_string()))?;
+                        let actual_i64: i64 =
+                            row.get(0).map_err(|e| Error::Backend(e.to_string()))?;
                         let actual = u64::try_from(actual_i64).map_err(|_| Error::Overflow)?;
                         let ts: oracle::sql_type::Timestamp =
                             row.get(1).map_err(|e| Error::Backend(e.to_string()))?;
@@ -519,7 +525,8 @@ impl OracleClient {
                 for r in rows {
                     let r = r.map_err(|e| Error::Backend(e.to_string()))?;
                     let tag: String = r.get(0).map_err(|e| Error::Backend(e.to_string()))?;
-                    let max_ser: Option<i64> = r.get(1).map_err(|e| Error::Backend(e.to_string()))?;
+                    let max_ser: Option<i64> =
+                        r.get(1).map_err(|e| Error::Backend(e.to_string()))?;
                     let parsed = match max_ser {
                         Some(v) => Some(u64::try_from(v).map_err(|_| Error::Overflow)?),
                         None => None,
@@ -580,8 +587,7 @@ impl OracleSource {
                         }
                     }
                     SplitPayload::Serial { lower, upper } => {
-                        let batches =
-                            read_cdc_serial_range(&client, &meta, *lower, *upper).await?;
+                        let batches = read_cdc_serial_range(&client, &meta, *lower, *upper).await?;
                         for cb in batches {
                             if tx.send(Ok(cb.batch)).await.is_err() {
                                 break;
@@ -702,7 +708,9 @@ async fn read_cdc_serial_range(
         let mut serials = Vec::new();
         for r in rows {
             let r = r.map_err(|e| Error::Backend(e.to_string()))?;
-            let sid: i64 = r.get(serial_idx).map_err(|e| Error::Backend(e.to_string()))?;
+            let sid: i64 = r
+                .get(serial_idx)
+                .map_err(|e| Error::Backend(e.to_string()))?;
             serials.push(u64::try_from(sid).map_err(|_| Error::Overflow)?);
             builder.append_row(&r)?;
         }
@@ -756,7 +764,9 @@ async fn read_explicit_holes(
                 .map_err(|e| Error::Backend(format!("execute explicit holes query: {e}")))?;
             for r in rows {
                 let r = r.map_err(|e| Error::Backend(e.to_string()))?;
-                let sid: i64 = r.get(serial_idx).map_err(|e| Error::Backend(e.to_string()))?;
+                let sid: i64 = r
+                    .get(serial_idx)
+                    .map_err(|e| Error::Backend(e.to_string()))?;
                 serials.push(u64::try_from(sid).map_err(|_| Error::Overflow)?);
                 builder.append_row(&r)?;
             }
@@ -838,9 +848,9 @@ fn bind_values_to_sql(binds: &[BindValue]) -> Vec<&dyn ToSql> {
 }
 
 fn parse_json_utc(val: Option<&serde_json::Value>) -> Result<DateTime<Utc>> {
-    let s = val
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| Error::InvalidInput("Watermark split requires RFC3339 string bounds".into()))?;
+    let s = val.and_then(|v| v.as_str()).ok_or_else(|| {
+        Error::InvalidInput("Watermark split requires RFC3339 string bounds".into())
+    })?;
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .map_err(|e| Error::InvalidInput(format!("invalid RFC3339 watermark '{s}': {e}")))

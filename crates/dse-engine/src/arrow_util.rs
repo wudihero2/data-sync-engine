@@ -105,12 +105,7 @@ pub fn encode_data_batch(rows: &[DecodedDataRow]) -> Result<RecordBatch> {
 
     RecordBatch::try_new(
         data_schema(),
-        vec![
-            Arc::new(uks),
-            Arc::new(vals),
-            Arc::new(upd),
-            Arc::new(vers),
-        ],
+        vec![Arc::new(uks), Arc::new(vals), Arc::new(upd), Arc::new(vers)],
     )
     .map_err(|e| Error::Backend(format!("arrow encode data batch failed: {e}")))
 }

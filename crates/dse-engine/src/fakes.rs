@@ -7,9 +7,7 @@
 //!   `INSERT ... SELECT` if swapped without `WriteGate`), and configurable OOM (`MEM_LIMIT_EXCEEDED`)
 //!   fault injection.
 
-use crate::arrow_util::{
-    DecodedCdcRow, DecodedDataRow, encode_cdc_batch, encode_data_batch,
-};
+use crate::arrow_util::{DecodedCdcRow, DecodedDataRow, encode_cdc_batch, encode_data_batch};
 use crate::traits::{
     ApplyReceipt, ApplyRequest, CdcOp, EngineSource, LogBatch, LogRow, LogSink, LogWriteReceipt,
     OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, SwapReceipt, SwapTarget,

@@ -60,7 +60,10 @@ impl OracleDqClient {
     }
 
     /// Query `MIN(SERIAL_ID)` and `MAX(SERIAL_ID)` from the Oracle CDC table.
-    pub async fn cdc_serial_bounds(&self, spec: &TableDqSpec) -> Result<(Option<i64>, Option<i64>)> {
+    pub async fn cdc_serial_bounds(
+        &self,
+        spec: &TableDqSpec,
+    ) -> Result<(Option<i64>, Option<i64>)> {
         let Some(cdc_table) = spec.oracle_cdc_table.as_deref() else {
             return Ok((None, None));
         };

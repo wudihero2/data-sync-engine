@@ -98,8 +98,9 @@ pub fn select_chunk_axis(
         });
     }
 
-    let must_use_index =
-        meta.is_iot || meta.is_view || matches!(method, ChunkMethod::Histogram | ChunkMethod::IndexFfs);
+    let must_use_index = meta.is_iot
+        || meta.is_view
+        || matches!(method, ChunkMethod::Histogram | ChunkMethod::IndexFfs);
     if !must_use_index {
         return Ok(ChunkAxis::RowId);
     }
@@ -147,7 +148,13 @@ fn find_index_leading_with<'a>(meta: &'a TableMeta, col_upper: &str) -> Option<&
     meta.indexes
         .iter()
         .filter(|idx| idx.columns.first().map(String::as_str) == Some(col_upper))
-        .min_by_key(|idx| (!idx.is_primary_key, !idx.unique, idx.clustering_factor.unwrap_or(u64::MAX)))
+        .min_by_key(|idx| {
+            (
+                !idx.is_primary_key,
+                !idx.unique,
+                idx.clustering_factor.unwrap_or(u64::MAX),
+            )
+        })
 }
 
 /// Rank candidate indexes by design 7.2 criteria:
@@ -207,7 +214,11 @@ pub fn compute_sample_block_pct(num_rows: Option<u64>, target_rows: u64) -> f64 
 ///
 /// For `SampleBlock`, applies 4-8x oversplitting relative to `reader_count` (Stage 0 Spike 6
 /// measured CV=0.94 on `SAMPLE BLOCK`, so oversplitting + GSS absorbs block-cluster skew).
-pub fn target_chunk_count(method: ChunkMethod, reader_count: usize, oversplit_factor: usize) -> usize {
+pub fn target_chunk_count(
+    method: ChunkMethod,
+    reader_count: usize,
+    oversplit_factor: usize,
+) -> usize {
     let readers = reader_count.max(1);
     match method {
         ChunkMethod::SampleBlock => {
@@ -222,7 +233,10 @@ pub fn target_chunk_count(method: ChunkMethod, reader_count: usize, oversplit_fa
 
 /// Group ordered extent rows into `target_chunks` roughly equal-block ROWID splits,
 /// returning the internal boundary ROWIDs (sorted in Oracle Base64 ROWID order).
-pub fn group_extents_to_boundaries(extents: &[ExtentRow], target_chunks: usize) -> Vec<OracleRowId> {
+pub fn group_extents_to_boundaries(
+    extents: &[ExtentRow],
+    target_chunks: usize,
+) -> Vec<OracleRowId> {
     if extents.len() <= 1 || target_chunks <= 1 {
         return Vec::new();
     }
@@ -584,7 +598,10 @@ fn fetch_index_boundaries(
                 precision: Some(p),
                 scale: Some(0),
             } if *p <= 18 => {
-                if let Some(v) = r.get::<_, Option<i64>>(0).map_err(|e| Error::Backend(e.to_string()))? {
+                if let Some(v) = r
+                    .get::<_, Option<i64>>(0)
+                    .map_err(|e| Error::Backend(e.to_string()))?
+                {
                     keys.push(OrderedKey::Int(v));
                 }
             }
@@ -785,7 +802,8 @@ mod tests {
         assert_eq!(bounds.len(), 2);
 
         let mut next_id = 1;
-        let splits = build_rowid_splits(99, "mfg__t", None, &bounds, Some(300), &mut next_id).unwrap();
+        let splits =
+            build_rowid_splits(99, "mfg__t", None, &bounds, Some(300), &mut next_id).unwrap();
         assert_eq!(splits.len(), 3);
         assert_eq!(
             splits[0].payload,

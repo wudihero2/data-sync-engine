@@ -174,14 +174,38 @@ mod tests {
     #[test]
     fn compare_segments_detects_count_and_hash_mismatches() {
         let ora = vec![
-            SegmentFingerprint { segment_id: 0, row_count: 10, hash_sum: 111 },
-            SegmentFingerprint { segment_id: 1, row_count: 5, hash_sum: 222 },
-            SegmentFingerprint { segment_id: 2, row_count: 3, hash_sum: 333 },
+            SegmentFingerprint {
+                segment_id: 0,
+                row_count: 10,
+                hash_sum: 111,
+            },
+            SegmentFingerprint {
+                segment_id: 1,
+                row_count: 5,
+                hash_sum: 222,
+            },
+            SegmentFingerprint {
+                segment_id: 2,
+                row_count: 3,
+                hash_sum: 333,
+            },
         ];
         let dor = vec![
-            SegmentFingerprint { segment_id: 0, row_count: 10, hash_sum: 111 },
-            SegmentFingerprint { segment_id: 1, row_count: 5, hash_sum: 999 }, // value diff
-            SegmentFingerprint { segment_id: 2, row_count: 2, hash_sum: 333 }, // missing row
+            SegmentFingerprint {
+                segment_id: 0,
+                row_count: 10,
+                hash_sum: 111,
+            },
+            SegmentFingerprint {
+                segment_id: 1,
+                row_count: 5,
+                hash_sum: 999,
+            }, // value diff
+            SegmentFingerprint {
+                segment_id: 2,
+                row_count: 2,
+                hash_sum: 333,
+            }, // missing row
         ];
         let summary = compare_segments(&ora, &dor, 4);
         assert_eq!(summary.mismatched_segments, vec![1, 2]);
@@ -193,14 +217,32 @@ mod tests {
     fn drill_down_identifies_missing_extra_and_value_diff_and_respects_cap() {
         let cols = vec!["QTY".to_string(), "STATUS".to_string()];
         let ora = vec![
-            CanonicalRow { uk: vec!["V1".into()], values: vec!["V10.00".into(), "VOK".into()] },
-            CanonicalRow { uk: vec!["V2".into()], values: vec!["V20.00".into(), "VOK".into()] }, // changed
-            CanonicalRow { uk: vec!["V3".into()], values: vec!["V30.00".into(), "VOK".into()] }, // missing in raw
+            CanonicalRow {
+                uk: vec!["V1".into()],
+                values: vec!["V10.00".into(), "VOK".into()],
+            },
+            CanonicalRow {
+                uk: vec!["V2".into()],
+                values: vec!["V20.00".into(), "VOK".into()],
+            }, // changed
+            CanonicalRow {
+                uk: vec!["V3".into()],
+                values: vec!["V30.00".into(), "VOK".into()],
+            }, // missing in raw
         ];
         let dor = vec![
-            CanonicalRow { uk: vec!["V1".into()], values: vec!["V10.00".into(), "VOK".into()] },
-            CanonicalRow { uk: vec!["V2".into()], values: vec!["V25.00".into(), "VOK".into()] },
-            CanonicalRow { uk: vec!["V4".into()], values: vec!["V40.00".into(), "VOK".into()] }, // extra in raw
+            CanonicalRow {
+                uk: vec!["V1".into()],
+                values: vec!["V10.00".into(), "VOK".into()],
+            },
+            CanonicalRow {
+                uk: vec!["V2".into()],
+                values: vec!["V25.00".into(), "VOK".into()],
+            },
+            CanonicalRow {
+                uk: vec!["V4".into()],
+                values: vec!["V40.00".into(), "VOK".into()],
+            }, // extra in raw
         ];
 
         let full = drill_down_rows(&ora, &dor, &cols, 100);

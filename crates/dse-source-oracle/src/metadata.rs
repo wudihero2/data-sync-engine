@@ -176,9 +176,7 @@ pub fn fetch_table_metadata(
         let view_lvl = resolver.resolve(conn, DictView::Views)?;
         let view_dict = DictView::Views.qualified_name(view_lvl);
         let exists_view = if view_lvl.has_owner_column() {
-            let sql = format!(
-                "SELECT 1 FROM {view_dict} WHERE owner = :1 AND view_name = :2"
-            );
+            let sql = format!("SELECT 1 FROM {view_dict} WHERE owner = :1 AND view_name = :2");
             conn.query_row(&sql, &[&owner, &table_name]).is_ok()
         } else {
             let sql = format!("SELECT 1 FROM {view_dict} WHERE view_name = :1");
@@ -208,7 +206,13 @@ pub fn fetch_table_metadata(
     let indexes = if is_view {
         Vec::new()
     } else {
-        fetch_indexes(conn, resolver, &owner, &table_name, pk_index_name.as_deref())?
+        fetch_indexes(
+            conn,
+            resolver,
+            &owner,
+            &table_name,
+            pk_index_name.as_deref(),
+        )?
     };
 
     // 5. Partitions
@@ -439,15 +443,17 @@ fn fetch_indexes(
         let lb: Option<i64> = r.get(4).map_err(|e| Error::Backend(e.to_string()))?;
         let col: String = r.get(5).map_err(|e| Error::Backend(e.to_string()))?;
 
-        let entry = idx_map.entry(upper_name.clone()).or_insert_with(|| IndexMeta {
-            is_primary_key: pk_index_name == Some(upper_name.as_str()),
-            name: upper_name,
-            unique: uniqueness == "UNIQUE",
-            columns: Vec::new(),
-            clustering_factor: opt_i64_to_u64(cf),
-            distinct_keys: opt_i64_to_u64(dk),
-            leaf_blocks: opt_i64_to_u64(lb),
-        });
+        let entry = idx_map
+            .entry(upper_name.clone())
+            .or_insert_with(|| IndexMeta {
+                is_primary_key: pk_index_name == Some(upper_name.as_str()),
+                name: upper_name,
+                unique: uniqueness == "UNIQUE",
+                columns: Vec::new(),
+                clustering_factor: opt_i64_to_u64(cf),
+                distinct_keys: opt_i64_to_u64(dk),
+                leaf_blocks: opt_i64_to_u64(lb),
+            });
         entry.columns.push(col.to_ascii_uppercase());
     }
 

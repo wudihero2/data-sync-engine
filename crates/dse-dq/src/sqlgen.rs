@@ -269,9 +269,7 @@ impl SegmentPlan {
     pub fn hash_buckets(num_segments: usize) -> Result<Self> {
         let n = num_segments.max(1);
         let span: u64 = 1u64 << 32;
-        let bounds: Vec<u64> = (1..n)
-            .map(|i| (span * (i as u64)) / (n as u64))
-            .collect();
+        let bounds: Vec<u64> = (1..n).map(|i| (span * (i as u64)) / (n as u64)).collect();
         let chunks = from_samples(&bounds, false)?;
         Ok(Self::HashBuckets { chunks })
     }
@@ -313,19 +311,23 @@ impl SegmentPlan {
     }
 
     /// SQL `WHERE` predicate selecting ONLY rows belonging to `segment_id` (for drill-down).
-    pub fn oracle_segment_where_sql(&self, spec: &TableDqSpec, segment_id: usize) -> Result<String> {
+    pub fn oracle_segment_where_sql(
+        &self,
+        spec: &TableDqSpec,
+        segment_id: usize,
+    ) -> Result<String> {
         match self {
             Self::NumericRange { column, chunks } => {
-                let chunk = chunks
-                    .get(segment_id)
-                    .ok_or_else(|| Error::InvalidInput(format!("invalid segment_id {segment_id}")))?;
+                let chunk = chunks.get(segment_id).ok_or_else(|| {
+                    Error::InvalidInput(format!("invalid segment_id {segment_id}"))
+                })?;
                 let q = quote_oracle_ident(column)?;
                 Ok(chunk_where_i64(&q, chunk))
             }
             Self::HashBuckets { chunks } => {
-                let chunk = chunks
-                    .get(segment_id)
-                    .ok_or_else(|| Error::InvalidInput(format!("invalid segment_id {segment_id}")))?;
+                let chunk = chunks.get(segment_id).ok_or_else(|| {
+                    Error::InvalidInput(format!("invalid segment_id {segment_id}"))
+                })?;
                 let uk_payload = oracle_payload_sql(&spec.uk_columns, &spec.norm_opts)?;
                 let key_hash = oracle_md5_u32_sql(&uk_payload);
                 Ok(chunk_where_u64(&key_hash, chunk))
@@ -336,16 +338,16 @@ impl SegmentPlan {
     pub fn doris_segment_where_sql(&self, spec: &TableDqSpec, segment_id: usize) -> Result<String> {
         match self {
             Self::NumericRange { column, chunks } => {
-                let chunk = chunks
-                    .get(segment_id)
-                    .ok_or_else(|| Error::InvalidInput(format!("invalid segment_id {segment_id}")))?;
+                let chunk = chunks.get(segment_id).ok_or_else(|| {
+                    Error::InvalidInput(format!("invalid segment_id {segment_id}"))
+                })?;
                 let q = quote_doris_ident(column)?;
                 Ok(chunk_where_i64(&q, chunk))
             }
             Self::HashBuckets { chunks } => {
-                let chunk = chunks
-                    .get(segment_id)
-                    .ok_or_else(|| Error::InvalidInput(format!("invalid segment_id {segment_id}")))?;
+                let chunk = chunks.get(segment_id).ok_or_else(|| {
+                    Error::InvalidInput(format!("invalid segment_id {segment_id}"))
+                })?;
                 let uk_payload = doris_payload_sql(&spec.uk_columns, &spec.norm_opts)?;
                 let key_hash = doris_md5_u32_sql(&uk_payload);
                 Ok(chunk_where_u64(&key_hash, chunk))
@@ -360,10 +362,7 @@ fn case_expr_i64(expr: &str, chunks: &[Chunk<i64>]) -> String {
     }
     let mut s = String::from("CASE");
     for (idx, chunk) in chunks.iter().enumerate() {
-        if let Chunk::Range {
-            upper: Some(u), ..
-        } = chunk
-        {
+        if let Chunk::Range { upper: Some(u), .. } = chunk {
             s.push_str(&format!(" WHEN {expr} < {u} THEN {idx}"));
         }
     }
@@ -377,10 +376,7 @@ fn case_expr_u64(expr: &str, chunks: &[Chunk<u64>]) -> String {
     }
     let mut s = String::from("CASE");
     for (idx, chunk) in chunks.iter().enumerate() {
-        if let Chunk::Range {
-            upper: Some(u), ..
-        } = chunk
-        {
+        if let Chunk::Range { upper: Some(u), .. } = chunk {
             s.push_str(&format!(" WHEN {expr} < {u} THEN {idx}"));
         }
     }
@@ -441,14 +437,13 @@ pub fn oracle_count_sql(spec: &TableDqSpec) -> Result<String> {
 /// Doris `source_vs_raw_count` query (live rows only: `__is_deleted = 0`).
 pub fn doris_raw_count_sql(spec: &TableDqSpec) -> Result<String> {
     let fqn = doris_fqn(&spec.doris_raw_db, &spec.doris_raw_table)?;
-    Ok(format!("SELECT COUNT(*) FROM {fqn} WHERE `__is_deleted` = 0"))
+    Ok(format!(
+        "SELECT COUNT(*) FROM {fqn} WHERE `__is_deleted` = 0"
+    ))
 }
 
 /// Oracle per-segment `(seg_id, row_count, hash_sum_text)` fingerprint query.
-pub fn oracle_segment_fingerprints_sql(
-    spec: &TableDqSpec,
-    plan: &SegmentPlan,
-) -> Result<String> {
+pub fn oracle_segment_fingerprints_sql(spec: &TableDqSpec, plan: &SegmentPlan) -> Result<String> {
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
     let all_cols = spec.all_columns();
     let payload = oracle_payload_sql(&all_cols, &spec.norm_opts)?;
@@ -463,10 +458,7 @@ pub fn oracle_segment_fingerprints_sql(
 }
 
 /// Doris per-segment `(seg_id, row_count, hash_sum_text)` fingerprint query (`__is_deleted = 0`).
-pub fn doris_segment_fingerprints_sql(
-    spec: &TableDqSpec,
-    plan: &SegmentPlan,
-) -> Result<String> {
+pub fn doris_segment_fingerprints_sql(spec: &TableDqSpec, plan: &SegmentPlan) -> Result<String> {
     let fqn = doris_fqn(&spec.doris_raw_db, &spec.doris_raw_table)?;
     let all_cols = spec.all_columns();
     let payload = doris_payload_sql(&all_cols, &spec.norm_opts)?;
@@ -648,7 +640,14 @@ mod tests {
                 DqColumn::new("SEQ_NO", DqColumnType::Integer, false),
             ],
             value_columns: vec![
-                DqColumn::new("QTY", DqColumnType::Decimal { precision: 18, scale: 4 }, true),
+                DqColumn::new(
+                    "QTY",
+                    DqColumnType::Decimal {
+                        precision: 18,
+                        scale: 4,
+                    },
+                    true,
+                ),
                 DqColumn::new("UPDATED_AT", DqColumnType::DateTimeUtc { frac: 6 }, true),
             ],
             segment_count: 4,
@@ -686,12 +685,18 @@ mod tests {
         let plan = SegmentPlan::numeric_from_samples("ID", &[100, 200, 300]).unwrap();
         assert_eq!(plan.num_segments(), 4);
         let spec = sample_spec();
-        assert_eq!(plan.oracle_segment_where_sql(&spec, 0).unwrap(), "\"ID\" < 100");
+        assert_eq!(
+            plan.oracle_segment_where_sql(&spec, 0).unwrap(),
+            "\"ID\" < 100"
+        );
         assert_eq!(
             plan.oracle_segment_where_sql(&spec, 1).unwrap(),
             "\"ID\" >= 100 AND \"ID\" < 200"
         );
-        assert_eq!(plan.doris_segment_where_sql(&spec, 3).unwrap(), "`ID` >= 300");
+        assert_eq!(
+            plan.doris_segment_where_sql(&spec, 3).unwrap(),
+            "`ID` >= 300"
+        );
     }
 
     #[test]

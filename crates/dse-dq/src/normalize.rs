@@ -187,7 +187,9 @@ pub fn canonicalize_integer(raw: &str) -> Result<String> {
         || !int_part.bytes().all(|b| b.is_ascii_digit())
         || !frac_part.bytes().all(|b| b == b'0')
     {
-        return Err(Error::InvalidInput(format!("invalid integer value '{raw}'")));
+        return Err(Error::InvalidInput(format!(
+            "invalid integer value '{raw}'"
+        )));
     }
     let digits = int_part.trim_start_matches('0');
     if digits.is_empty() {
@@ -226,7 +228,9 @@ pub fn canonicalize_decimal_fixed(raw: &str, scale: u8) -> Result<String> {
         || !int_raw.bytes().all(|b| b.is_ascii_digit())
         || !frac_raw.bytes().all(|b| b.is_ascii_digit())
     {
-        return Err(Error::InvalidInput(format!("invalid decimal value '{raw}'")));
+        return Err(Error::InvalidInput(format!(
+            "invalid decimal value '{raw}'"
+        )));
     }
     let sc = scale as usize;
     let frac_trimmed = frac_raw.trim_end_matches('0');
@@ -435,26 +439,65 @@ mod tests {
 
         // NULL & Oracle empty string alignment
         assert_eq!(
-            normalize_value(&DqColumnType::String { fixed_char: false }, None, ValueOrigin::OracleLocal, &opts).unwrap(),
-            normalize_value(&DqColumnType::String { fixed_char: false }, Some(""), ValueOrigin::DorisUtc, &opts).unwrap()
+            normalize_value(
+                &DqColumnType::String { fixed_char: false },
+                None,
+                ValueOrigin::OracleLocal,
+                &opts
+            )
+            .unwrap(),
+            normalize_value(
+                &DqColumnType::String { fixed_char: false },
+                Some(""),
+                ValueOrigin::DorisUtc,
+                &opts
+            )
+            .unwrap()
         );
         assert_eq!(
-            normalize_value(&DqColumnType::String { fixed_char: false }, None, ValueOrigin::OracleLocal, &opts).unwrap(),
+            normalize_value(
+                &DqColumnType::String { fixed_char: false },
+                None,
+                ValueOrigin::OracleLocal,
+                &opts
+            )
+            .unwrap(),
             "N"
         );
 
         // Fixed CHAR(n) right-padding in Oracle vs trimmed in Doris
         assert_eq!(
-            normalize_value(&DqColumnType::String { fixed_char: true }, Some("OK    "), ValueOrigin::OracleLocal, &opts).unwrap(),
-            normalize_value(&DqColumnType::String { fixed_char: true }, Some("OK"), ValueOrigin::DorisUtc, &opts).unwrap()
+            normalize_value(
+                &DqColumnType::String { fixed_char: true },
+                Some("OK    "),
+                ValueOrigin::OracleLocal,
+                &opts
+            )
+            .unwrap(),
+            normalize_value(
+                &DqColumnType::String { fixed_char: true },
+                Some("OK"),
+                ValueOrigin::DorisUtc,
+                &opts
+            )
+            .unwrap()
         );
         assert_eq!(
-            normalize_value(&DqColumnType::String { fixed_char: true }, Some("    "), ValueOrigin::OracleLocal, &opts).unwrap(),
+            normalize_value(
+                &DqColumnType::String { fixed_char: true },
+                Some("    "),
+                ValueOrigin::OracleLocal,
+                &opts
+            )
+            .unwrap(),
             "N"
         );
 
         // Decimals
-        let dec4 = DqColumnType::Decimal { precision: 18, scale: 4 };
+        let dec4 = DqColumnType::Decimal {
+            precision: 18,
+            scale: 4,
+        };
         assert_eq!(
             normalize_value(&dec4, Some(".5"), ValueOrigin::OracleLocal, &opts).unwrap(),
             normalize_value(&dec4, Some("0.5000"), ValueOrigin::DorisUtc, &opts).unwrap()
@@ -471,13 +514,37 @@ mod tests {
         // Dates & Timestamps: Oracle Asia/Taipei (+08:00) vs Doris UTC
         let dt6 = DqColumnType::DateTimeUtc { frac: 6 };
         assert_eq!(
-            normalize_value(&dt6, Some("2026-06-15 20:30:45.12"), ValueOrigin::OracleLocal, &opts).unwrap(),
-            normalize_value(&dt6, Some("2026-06-15 12:30:45.120000"), ValueOrigin::DorisUtc, &opts).unwrap()
+            normalize_value(
+                &dt6,
+                Some("2026-06-15 20:30:45.12"),
+                ValueOrigin::OracleLocal,
+                &opts
+            )
+            .unwrap(),
+            normalize_value(
+                &dt6,
+                Some("2026-06-15 12:30:45.120000"),
+                ValueOrigin::DorisUtc,
+                &opts
+            )
+            .unwrap()
         );
         let dt0 = DqColumnType::DateTimeUtc { frac: 0 };
         assert_eq!(
-            normalize_value(&dt0, Some("2026-06-15 08:00:00"), ValueOrigin::OracleLocal, &opts).unwrap(),
-            normalize_value(&dt0, Some("2026-06-15 00:00:00"), ValueOrigin::DorisUtc, &opts).unwrap()
+            normalize_value(
+                &dt0,
+                Some("2026-06-15 08:00:00"),
+                ValueOrigin::OracleLocal,
+                &opts
+            )
+            .unwrap(),
+            normalize_value(
+                &dt0,
+                Some("2026-06-15 00:00:00"),
+                ValueOrigin::DorisUtc,
+                &opts
+            )
+            .unwrap()
         );
 
         // Order-independent fingerprint sum

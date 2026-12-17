@@ -38,7 +38,12 @@ enum ColBuilder {
 }
 
 impl RecordBatchBuilder {
-    pub fn new(columns: Vec<ColumnMeta>, schema: SchemaRef, source_tz: Tz, capacity: usize) -> Result<Self> {
+    pub fn new(
+        columns: Vec<ColumnMeta>,
+        schema: SchemaRef,
+        source_tz: Tz,
+        capacity: usize,
+    ) -> Result<Self> {
         let mut builders = Vec::with_capacity(columns.len());
         for col in &columns {
             let dt = col.oracle_type.to_arrow_type()?;
@@ -92,7 +97,12 @@ impl RecordBatchBuilder {
 
     /// Append one `oracle::Row` matching the schema column order.
     pub fn append_row(&mut self, row: &oracle::Row) -> Result<()> {
-        for (idx, (col, builder)) in self.columns.iter().zip(self.builders.iter_mut()).enumerate() {
+        for (idx, (col, builder)) in self
+            .columns
+            .iter()
+            .zip(self.builders.iter_mut())
+            .enumerate()
+        {
             match builder {
                 ColBuilder::Int64(b) => {
                     let v: Option<i64> = row

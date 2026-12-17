@@ -7,7 +7,9 @@
 use crate::arrow_util::decode_data_batch;
 use crate::cdc::{CdcStreamConfig, CdcStreamJob, DualApplyState};
 use crate::checkpoint::TableCheckpointState;
-use crate::runtime::{EnumeratorLease, PauseController, ReaderRuntime, ReaderStepOutcome, ShutdownSignal};
+use crate::runtime::{
+    EnumeratorLease, PauseController, ReaderRuntime, ReaderStepOutcome, ShutdownSignal,
+};
 use crate::traits::{
     ApplyRequest, BackupRetention, EngineSource, LogSink, RawApplier, RawRowInput, RawTarget,
     RawWriteBatch, RawWriter, SwapReceipt, SwapTarget, retention_deadline_ms,
@@ -95,7 +97,9 @@ impl BatchIncrJob {
             Some((a, b)) => (Some(a), b),
             None => {
                 let to_ms = source.current_time_ms().saturating_sub(safety_ms);
-                let from_opt = saved.incr_watermark_ms.map(|w| w.saturating_sub(overlap_ms));
+                let from_opt = saved
+                    .incr_watermark_ms
+                    .map(|w| w.saturating_sub(overlap_ms));
                 (from_opt, to_ms)
             }
         };
@@ -347,7 +351,9 @@ impl FullJob {
         write_gate: &WriteGate,
         clock: &dyn Clock,
     ) -> Result<(SwapReceipt, BackupRetention)> {
-        let shadow_rows = swap_target.count_rows(&cfg.table, RawTarget::Shadow).await?;
+        let shadow_rows = swap_target
+            .count_rows(&cfg.table, RawTarget::Shadow)
+            .await?;
         if shadow_rows < expected_min_rows {
             return Err(Error::Backend(format!(
                 "FullFinalize completeness check failed for '{}': shadow has {} rows, expected at least {}",
@@ -389,14 +395,24 @@ impl FullJob {
         write_gate: &WriteGate,
         clock: &dyn Clock,
     ) -> Result<FullJobResult> {
-        let splits =
-            Self::plan_and_enqueue(cfg, source.as_ref(), swap_target.as_ref(), work_queue.as_ref())
-                .await?;
+        let splits = Self::plan_and_enqueue(
+            cfg,
+            source.as_ref(),
+            swap_target.as_ref(),
+            work_queue.as_ref(),
+        )
+        .await?;
         let mut completed = 0usize;
         let mut total_rows = 0u64;
         while completed < splits.len() {
-            match Self::run_one_chunk(cfg, Arc::clone(&source), Arc::clone(&raw_writer), reader, false)
-                .await?
+            match Self::run_one_chunk(
+                cfg,
+                Arc::clone(&source),
+                Arc::clone(&raw_writer),
+                reader,
+                false,
+            )
+            .await?
             {
                 ReaderStepOutcome::Completed { rows, .. } => {
                     completed += 1;
@@ -668,7 +684,9 @@ impl DataInitCdcSession {
             }
             DataInitPhase::PostSwapRewind => {
                 // Post-swap N-minute rewind replay (design 8.1 step 6): idempotent second safety net
-                let swap_ms = self.swap_time_ms.unwrap_or_else(|| source.current_time_ms());
+                let swap_ms = self
+                    .swap_time_ms
+                    .unwrap_or_else(|| source.current_time_ms());
                 let rewind_ms = i64::try_from(self.cfg.rewind_window.as_millis()).unwrap_or(0);
                 let since_ms = swap_ms.saturating_sub(rewind_ms);
                 let batch_ids = log_sink.batch_ids_since(&self.cfg.table, since_ms).await?;
@@ -777,9 +795,13 @@ impl DataInitIncrJob {
         let (receipt, retention) =
             FullJob::finalize(full_cfg, 0, swap_target.as_ref(), write_gate, clock).await?;
 
-        if let Some(lease) =
-            EnumeratorLease::acquire(leases, &incr_cfg.table, &incr_cfg.worker_id, incr_cfg.lease_ttl)
-                .await?
+        if let Some(lease) = EnumeratorLease::acquire(
+            leases,
+            &incr_cfg.table,
+            &incr_cfg.worker_id,
+            incr_cfg.lease_ttl,
+        )
+        .await?
         {
             let mut saved = match state_store.load(&incr_cfg.table).await? {
                 Some(cp) => TableCheckpointState::from_json(&cp.state)?,
@@ -861,9 +883,13 @@ pub async fn switch_source_light(
     };
 
     // 3. Acquire a fresh lease to write the incremented-epoch checkpoint with a newer fencing token
-    let Some(switch_lease) =
-        EnumeratorLease::acquire(Arc::clone(&leases), &table, &new_cfg.worker_id, new_cfg.lease_ttl)
-            .await?
+    let Some(switch_lease) = EnumeratorLease::acquire(
+        Arc::clone(&leases),
+        &table,
+        &new_cfg.worker_id,
+        new_cfg.lease_ttl,
+    )
+    .await?
     else {
         return Err(Error::Busy);
     };

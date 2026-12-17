@@ -408,12 +408,7 @@ impl ConfigStore for DorisConfigStore {
         self.get_on_conn(&mut conn, key).await
     }
 
-    async fn put(
-        &self,
-        key: &str,
-        expected: Option<u64>,
-        value: Value,
-    ) -> Result<ConfigEntry> {
+    async fn put(&self, key: &str, expected: Option<u64>, value: Value) -> Result<ConfigEntry> {
         validate_key("config key", key)?;
         let _guard = self.write_lock.lock().await;
         let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
@@ -470,7 +465,10 @@ mod tests {
     #[test]
     fn validates_identifiers_and_keys() {
         assert_eq!(validate_ident("dse_meta").unwrap(), "dse_meta");
-        assert_eq!(validate_ident("dse_it_state_123").unwrap(), "dse_it_state_123");
+        assert_eq!(
+            validate_ident("dse_it_state_123").unwrap(),
+            "dse_it_state_123"
+        );
         assert!(validate_ident("").is_err());
         assert!(validate_ident("1bad").is_err());
         assert!(validate_ident("bad;drop").is_err());

@@ -22,15 +22,17 @@ pub mod sqlgen;
 pub mod types;
 
 pub use checks::{CdcPositionProvider, DqEngine, KindDqCheck, StaticPositionProvider};
-pub use diff::{CanonicalRow, DrillDownResult, SegmentCompareSummary, compare_segments, drill_down_rows};
+pub use diff::{
+    CanonicalRow, DrillDownResult, SegmentCompareSummary, compare_segments, drill_down_rows,
+};
 pub use doris::{DorisDqClient, doris_pool_opts};
 pub use lag::{
     BucketMismatch, CdcVsLogSummary, FingerprintLagBreakdown, classify_cdc_vs_log, classify_count,
     classify_fingerprint_diffs,
 };
 pub use normalize::{
-    DqColumn, DqColumnType, FIELD_SEP, NormOptions, StringTrimRule, ValueOrigin,
-    canonicalize_bool, canonicalize_datetime_utc, canonicalize_decimal_fixed, canonicalize_float,
+    DqColumn, DqColumnType, FIELD_SEP, NormOptions, StringTrimRule, ValueOrigin, canonicalize_bool,
+    canonicalize_datetime_utc, canonicalize_decimal_fixed, canonicalize_float,
     canonicalize_integer, fingerprint_canonical_rows, md5_u32_prefix, md5_u64_prefix,
     normalize_value, row_payload,
 };

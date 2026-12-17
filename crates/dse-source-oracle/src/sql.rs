@@ -63,9 +63,7 @@ pub fn format_table_ref(owner: &str, table: &str, partition: Option<&str>) -> Re
 /// Format a comma-separated list of quoted column names.
 pub fn format_column_list(columns: &[String]) -> Result<String> {
     if columns.is_empty() {
-        return Err(Error::InvalidInput(
-            "column list must not be empty".into(),
-        ));
+        return Err(Error::InvalidInput("column list must not be empty".into()));
     }
     let quoted: Vec<String> = columns
         .iter()
@@ -129,7 +127,10 @@ pub fn build_snapshot_query(
     let sql = if preds.is_empty() {
         format!("SELECT {select_cols} FROM {from_ref}")
     } else {
-        format!("SELECT {select_cols} FROM {from_ref} WHERE {}", preds.join(" AND "))
+        format!(
+            "SELECT {select_cols} FROM {from_ref} WHERE {}",
+            preds.join(" AND ")
+        )
     };
     Ok((sql, binds))
 }
@@ -436,8 +437,8 @@ mod tests {
     fn cdc_holes_queries_chunk_large_in_lists_and_build_between() {
         let cols = vec!["SERIAL_ID".into(), "OP_TYPE".into()];
         let big_ids: Vec<u64> = (1..=1005).collect();
-        let in_qs = build_cdc_holes_queries("mfg", "lot_hist_cdc", &cols, &QueryPlan::In(big_ids))
-            .unwrap();
+        let in_qs =
+            build_cdc_holes_queries("mfg", "lot_hist_cdc", &cols, &QueryPlan::In(big_ids)).unwrap();
         assert_eq!(in_qs.len(), 2);
         assert_eq!(in_qs[0].1.len(), 1000);
         assert_eq!(in_qs[1].1.len(), 5);
@@ -451,7 +452,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(btw_qs.len(), 1);
-        assert!(btw_qs[0].0.contains("(\"SERIAL_ID\" BETWEEN :1 AND :2) OR (\"SERIAL_ID\" BETWEEN :3 AND :4)"));
+        assert!(
+            btw_qs[0]
+                .0
+                .contains("(\"SERIAL_ID\" BETWEEN :1 AND :2) OR (\"SERIAL_ID\" BETWEEN :3 AND :4)")
+        );
         assert_eq!(btw_qs[0].1, vec![10, 20, 50, 100]);
     }
 
@@ -483,19 +488,14 @@ mod tests {
 
     #[test]
     fn sample_block_and_index_ffs_sql_format() {
-        let sb = build_sample_block_ntile_sql("mfg", "lot_hist", None, "ROWID", 5.0, 7, 32).unwrap();
+        let sb =
+            build_sample_block_ntile_sql("mfg", "lot_hist", None, "ROWID", 5.0, 7, 32).unwrap();
         assert!(sb.contains("SAMPLE BLOCK (5.0000) SEED (7)"));
         assert!(sb.contains("ROWIDTOCHAR(MIN(k))"));
 
-        let ffs = build_index_ffs_ntile_sql(
-            "mfg",
-            "work_order",
-            None,
-            "PK_WORK_ORDER",
-            "ORDER_ID",
-            16,
-        )
-        .unwrap();
+        let ffs =
+            build_index_ffs_ntile_sql("mfg", "work_order", None, "PK_WORK_ORDER", "ORDER_ID", 16)
+                .unwrap();
         assert!(ffs.contains("/*+ INDEX_FFS(t PK_WORK_ORDER) */"));
         assert!(ffs.contains("NTILE(16)"));
     }

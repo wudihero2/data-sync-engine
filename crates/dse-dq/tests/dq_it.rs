@@ -100,7 +100,12 @@ fn unique_doris_db() -> String {
         .unwrap()
         .as_nanos();
     let seq = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("dse_it_dq_{}_{}_{}", std::process::id(), nanos % 1_000_000_000, seq)
+    format!(
+        "dse_it_dq_{}_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000,
+        seq
+    )
 }
 
 fn make_oracle_client(env: &ItEnv) -> OracleDqClient {
@@ -210,11 +215,46 @@ fn reset_oracle_tables(env: &ItEnv) {
 
     // Seed 5 rows in DQ_LOT_HIST (Asia/Taipei timestamps, CHAR(8) right-padded, NULL + non-NULL NOTE, decimals)
     let seed_rows = [
-        ("LOT001", 1, "12.3400", "OK", Some("alpha"), "2026-06-15 08:30:00.123456"),
-        ("LOT002", 2, "0.5000", "HOLD", None, "2026-06-15 20:45:10.000000"),
-        ("LOT003", 3, "-0.2500", "DONE", Some("gamma"), "2026-06-16 00:00:00.500000"),
-        ("LOT004", 4, "0.0000", "NEW", None, "2026-06-16 12:15:30.000001"),
-        ("LOT005", 5, "999.9900", "OK", Some("omega"), "2026-06-16 23:59:59.999999"),
+        (
+            "LOT001",
+            1,
+            "12.3400",
+            "OK",
+            Some("alpha"),
+            "2026-06-15 08:30:00.123456",
+        ),
+        (
+            "LOT002",
+            2,
+            "0.5000",
+            "HOLD",
+            None,
+            "2026-06-15 20:45:10.000000",
+        ),
+        (
+            "LOT003",
+            3,
+            "-0.2500",
+            "DONE",
+            Some("gamma"),
+            "2026-06-16 00:00:00.500000",
+        ),
+        (
+            "LOT004",
+            4,
+            "0.0000",
+            "NEW",
+            None,
+            "2026-06-16 12:15:30.000001",
+        ),
+        (
+            "LOT005",
+            5,
+            "999.9900",
+            "OK",
+            Some("omega"),
+            "2026-06-16 23:59:59.999999",
+        ),
     ];
     for (idx, (lot, seq, qty, status, note, ts)) in seed_rows.iter().enumerate() {
         conn.execute(
@@ -307,7 +347,14 @@ fn lot_hist_spec(owner: &str, doris_db: &str, max_diff_keys: usize) -> TableDqSp
             DqColumn::new("SEQ_NO", DqColumnType::Integer, false),
         ],
         value_columns: vec![
-            DqColumn::new("QTY", DqColumnType::Decimal { precision: 18, scale: 4 }, true),
+            DqColumn::new(
+                "QTY",
+                DqColumnType::Decimal {
+                    precision: 18,
+                    scale: 4,
+                },
+                true,
+            ),
             DqColumn::new("STATUS", DqColumnType::String { fixed_char: true }, true),
             DqColumn::new("NOTE", DqColumnType::String { fixed_char: false }, true),
             DqColumn::new("UPDATED_AT", DqColumnType::DateTimeUtc { frac: 6 }, true),
@@ -339,7 +386,10 @@ fn work_order_spec(owner: &str, doris_db: &str) -> TableDqSpec {
         uk_columns: vec![DqColumn::new("ORDER_ID", DqColumnType::Integer, false)],
         value_columns: vec![DqColumn::new(
             "AMOUNT",
-            DqColumnType::Decimal { precision: 18, scale: 2 },
+            DqColumnType::Decimal {
+                precision: 18,
+                scale: 2,
+            },
             true,
         )],
         segment_count: 4,
@@ -395,7 +445,8 @@ async fn dq_identical_data_passes_all_three_checks_and_numeric_range_segmentatio
             let fp_val = fp_check.check("mfg__dq_lot_hist").await.unwrap();
             let fp_rep: DqReport = serde_json::from_value(fp_val).unwrap();
             assert_eq!(
-                fp_rep.status, DqStatus::Pass,
+                fp_rep.status,
+                DqStatus::Pass,
                 "expected identical data to pass fingerprint check: {}",
                 fp_rep.summary
             );
@@ -404,7 +455,8 @@ async fn dq_identical_data_passes_all_three_checks_and_numeric_range_segmentatio
             let wo_val = fp_check.check("mfg__dq_work_order").await.unwrap();
             let wo_rep: DqReport = serde_json::from_value(wo_val).unwrap();
             assert_eq!(
-                wo_rep.status, DqStatus::Pass,
+                wo_rep.status,
+                DqStatus::Pass,
                 "expected work_order numeric-range fingerprint to pass: {}",
                 wo_rep.summary
             );
@@ -414,7 +466,8 @@ async fn dq_identical_data_passes_all_three_checks_and_numeric_range_segmentatio
             let cdc_val = cdc_check.check("mfg__dq_lot_hist").await.unwrap();
             let cdc_rep: DqReport = serde_json::from_value(cdc_val).unwrap();
             assert_eq!(
-                cdc_rep.status, DqStatus::Pass,
+                cdc_rep.status,
+                DqStatus::Pass,
                 "expected cdc_vs_log to pass with duplicate in log: {}",
                 cdc_rep.summary
             );

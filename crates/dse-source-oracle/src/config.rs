@@ -189,8 +189,16 @@ mod tests {
         let tz = parse_iana_tz("America/Los_Angeles").unwrap();
         let stmts = session_init_statements(tz);
         assert_eq!(stmts.len(), 5);
-        assert!(stmts.iter().any(|s| s.contains("NLS_NUMERIC_CHARACTERS = '.,'")));
-        assert!(stmts.iter().any(|s| s.contains("TIME_ZONE = 'America/Los_Angeles'")));
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("NLS_NUMERIC_CHARACTERS = '.,'"))
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("TIME_ZONE = 'America/Los_Angeles'"))
+        );
     }
 
     #[test]

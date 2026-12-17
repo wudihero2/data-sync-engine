@@ -126,11 +126,7 @@ impl WriteGate {
         table: &str,
         owner: &str,
     ) -> Result<Option<SharedWritePermit>> {
-        if self
-            .closing_tables
-            .lock()
-            .is_ok_and(|g| g.contains(table))
-        {
+        if self.closing_tables.lock().is_ok_and(|g| g.contains(table)) {
             return Ok(None);
         }
         let scope = write_gate_scope(table);
@@ -164,11 +160,7 @@ impl WriteGate {
         poll_step: Duration,
     ) -> Result<ExclusiveWritePermit> {
         let swap_key = swap_coordinator_key(table);
-        let Some(swap_lease) = self
-            .leases
-            .acquire(&swap_key, owner, self.slot_ttl)
-            .await?
-        else {
+        let Some(swap_lease) = self.leases.acquire(&swap_key, owner, self.slot_ttl).await? else {
             return Err(Error::Busy);
         };
 

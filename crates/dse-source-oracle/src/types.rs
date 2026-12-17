@@ -148,9 +148,10 @@ impl OracleColumnType {
             Self::Date
             | Self::Timestamp { .. }
             | Self::TimestampTz { .. }
-            | Self::TimestampLtz { .. } => {
-                Ok(DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())))
-            }
+            | Self::TimestampLtz { .. } => Ok(DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some("UTC".into()),
+            )),
             Self::Raw { .. } => Ok(DataType::Binary),
             Self::Unsupported(t) => Err(Error::InvalidInput(format!(
                 "unsupported Oracle column type '{t}' (LOBs are not supported in v1)"
@@ -203,9 +204,9 @@ impl OracleColumnType {
                 }
             }
             Self::Date => Ok("DATETIME".into()),
-            Self::Timestamp { .. }
-            | Self::TimestampTz { .. }
-            | Self::TimestampLtz { .. } => Ok("DATETIME(6)".into()),
+            Self::Timestamp { .. } | Self::TimestampTz { .. } | Self::TimestampLtz { .. } => {
+                Ok("DATETIME(6)".into())
+            }
             Self::Raw { byte_len } => {
                 let scaled = byte_len.saturating_mul(2).max(2);
                 if scaled <= DORIS_MAX_VARCHAR_BYTES {
@@ -373,7 +374,10 @@ mod tests {
         assert_eq!(bigint_col.to_doris_ddl_type().unwrap(), "BIGINT");
 
         let dec_col = OracleColumnType::from_dictionary("NUMBER", None, Some(18), Some(4), None);
-        assert_eq!(dec_col.to_arrow_type().unwrap(), DataType::Decimal128(18, 4));
+        assert_eq!(
+            dec_col.to_arrow_type().unwrap(),
+            DataType::Decimal128(18, 4)
+        );
         assert_eq!(dec_col.to_doris_ddl_type().unwrap(), "DECIMAL(18,4)");
 
         let unspec_num = OracleColumnType::from_dictionary("NUMBER", None, None, None, None);

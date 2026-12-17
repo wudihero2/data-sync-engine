@@ -78,29 +78,26 @@ pub fn oracle_timestamp_to_utc(
     has_tz_offset: bool,
     source_tz: Tz,
 ) -> Result<(DateTime<Utc>, Option<DstAmbiguityWarning>)> {
-    let date = chrono::NaiveDate::from_ymd_opt(ts.year(), ts.month(), ts.day()).ok_or_else(|| {
-        Error::InvalidInput(format!(
-            "invalid Oracle date {}-{:02}-{:02}",
-            ts.year(),
-            ts.month(),
-            ts.day()
-        ))
-    })?;
-    let time = chrono::NaiveTime::from_hms_nano_opt(
-        ts.hour(),
-        ts.minute(),
-        ts.second(),
-        ts.nanosecond(),
-    )
-    .ok_or_else(|| {
-        Error::InvalidInput(format!(
-            "invalid Oracle time {:02}:{:02}:{:02}.{:09}",
-            ts.hour(),
-            ts.minute(),
-            ts.second(),
-            ts.nanosecond()
-        ))
-    })?;
+    let date =
+        chrono::NaiveDate::from_ymd_opt(ts.year(), ts.month(), ts.day()).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "invalid Oracle date {}-{:02}-{:02}",
+                ts.year(),
+                ts.month(),
+                ts.day()
+            ))
+        })?;
+    let time =
+        chrono::NaiveTime::from_hms_nano_opt(ts.hour(), ts.minute(), ts.second(), ts.nanosecond())
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "invalid Oracle time {:02}:{:02}:{:02}.{:09}",
+                    ts.hour(),
+                    ts.minute(),
+                    ts.second(),
+                    ts.nanosecond()
+                ))
+            })?;
     let naive = NaiveDateTime::new(date, time);
 
     if has_tz_offset {
@@ -131,7 +128,10 @@ mod tests {
 
     #[test]
     fn parses_iana_and_rejects_fixed_offsets() {
-        assert_eq!(parse_iana_tz("Asia/Taipei").unwrap(), chrono_tz::Asia::Taipei);
+        assert_eq!(
+            parse_iana_tz("Asia/Taipei").unwrap(),
+            chrono_tz::Asia::Taipei
+        );
         assert_eq!(
             parse_iana_tz("America/Los_Angeles").unwrap(),
             chrono_tz::America::Los_Angeles

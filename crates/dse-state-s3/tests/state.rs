@@ -109,6 +109,10 @@ async fn minio() {
         .map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
         .collect();
     let Some(v) = values else {
+        assert!(
+            std::env::var("DSE_IT_REQUIRED").as_deref() != Ok("1"),
+            "all four DSE_S3 variables are required"
+        );
         eprintln!(
             "Skipping MinIO integration test: DSE_S3_ENDPOINT, DSE_S3_BUCKET, DSE_S3_ACCESS_KEY and DSE_S3_SECRET_KEY must all be set"
         );

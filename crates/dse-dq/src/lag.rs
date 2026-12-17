@@ -21,7 +21,10 @@ pub fn classify_count(
         return DqStatus::Pass;
     }
     let abs_delta = oracle_count.abs_diff(raw_count);
-    if pos.has_unapplied_range() && pending_row_delta_bound > 0 && abs_delta <= pending_row_delta_bound {
+    if pos.has_unapplied_range()
+        && pending_row_delta_bound > 0
+        && abs_delta <= pending_row_delta_bound
+    {
         DqStatus::Lag
     } else {
         DqStatus::Diff
@@ -227,7 +230,10 @@ mod tests {
             applied_hw_serial: Some(100),
             open_holes: vec![],
         };
-        assert_eq!(classify_count(1001, 1000, &pos_caught_up, 0), DqStatus::Diff);
+        assert_eq!(
+            classify_count(1001, 1000, &pos_caught_up, 0),
+            DqStatus::Diff
+        );
     }
 
     #[test]
@@ -275,14 +281,38 @@ mod tests {
         };
         // Bucket size = 100 -> buckets 0:[0..99], 1:[100..199], 2:[200..299]
         let ora = vec![
-            CdcBucketCount { bucket_id: 0, op_type: "I".into(), distinct_count: 100 },
-            CdcBucketCount { bucket_id: 1, op_type: "I".into(), distinct_count: 100 }, // hole 120 in bucket 1
-            CdcBucketCount { bucket_id: 2, op_type: "I".into(), distinct_count: 50 },  // > log_hw=200
+            CdcBucketCount {
+                bucket_id: 0,
+                op_type: "I".into(),
+                distinct_count: 100,
+            },
+            CdcBucketCount {
+                bucket_id: 1,
+                op_type: "I".into(),
+                distinct_count: 100,
+            }, // hole 120 in bucket 1
+            CdcBucketCount {
+                bucket_id: 2,
+                op_type: "I".into(),
+                distinct_count: 50,
+            }, // > log_hw=200
         ];
         let dor_lag = vec![
-            CdcBucketCount { bucket_id: 0, op_type: "I".into(), distinct_count: 100 },
-            CdcBucketCount { bucket_id: 1, op_type: "I".into(), distinct_count: 99 },
-            CdcBucketCount { bucket_id: 2, op_type: "I".into(), distinct_count: 1 },
+            CdcBucketCount {
+                bucket_id: 0,
+                op_type: "I".into(),
+                distinct_count: 100,
+            },
+            CdcBucketCount {
+                bucket_id: 1,
+                op_type: "I".into(),
+                distinct_count: 99,
+            },
+            CdcBucketCount {
+                bucket_id: 2,
+                op_type: "I".into(),
+                distinct_count: 1,
+            },
         ];
         let (st, sum) = classify_cdc_vs_log(&ora, &dor_lag, 100, &pos);
         assert_eq!(st, DqStatus::Lag);
@@ -291,9 +321,21 @@ mod tests {
 
         // Mismatch in settled bucket 0 (<= 99, no open hole) -> Diff!
         let dor_diff = vec![
-            CdcBucketCount { bucket_id: 0, op_type: "I".into(), distinct_count: 95 },
-            CdcBucketCount { bucket_id: 1, op_type: "I".into(), distinct_count: 99 },
-            CdcBucketCount { bucket_id: 2, op_type: "I".into(), distinct_count: 1 },
+            CdcBucketCount {
+                bucket_id: 0,
+                op_type: "I".into(),
+                distinct_count: 95,
+            },
+            CdcBucketCount {
+                bucket_id: 1,
+                op_type: "I".into(),
+                distinct_count: 99,
+            },
+            CdcBucketCount {
+                bucket_id: 2,
+                op_type: "I".into(),
+                distinct_count: 1,
+            },
         ];
         let (st, sum) = classify_cdc_vs_log(&ora, &dor_diff, 100, &pos);
         assert_eq!(st, DqStatus::Diff);

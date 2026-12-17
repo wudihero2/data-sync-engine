@@ -17,11 +17,7 @@ pub trait DqResultSink: Send + Sync {
     async fn record(&self, report: &DqReport) -> Result<i64>;
 
     /// Fetch the most recent DQ results (optionally filtered by `sync_table_id`).
-    async fn list_recent(
-        &self,
-        sync_table_id: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<DqReport>>;
+    async fn list_recent(&self, sync_table_id: Option<i64>, limit: usize) -> Result<Vec<DqReport>>;
 }
 
 /// Thread-safe in-memory [`DqResultSink`] for unit tests and lightweight runs.
@@ -47,11 +43,7 @@ impl DqResultSink for InMemoryDqResultSink {
         Ok(id)
     }
 
-    async fn list_recent(
-        &self,
-        sync_table_id: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<DqReport>> {
+    async fn list_recent(&self, sync_table_id: Option<i64>, limit: usize) -> Result<Vec<DqReport>> {
         let guard = self.rows.read().await;
         let iter = guard
             .iter()
@@ -121,11 +113,7 @@ impl DqResultSink for PgDqResultSink {
         Ok(row.get::<i64, _>("id"))
     }
 
-    async fn list_recent(
-        &self,
-        sync_table_id: Option<i64>,
-        limit: usize,
-    ) -> Result<Vec<DqReport>> {
+    async fn list_recent(&self, sync_table_id: Option<i64>, limit: usize) -> Result<Vec<DqReport>> {
         let lim = i64::try_from(if limit == 0 { 100 } else { limit }).unwrap_or(100);
         let rows = if let Some(tid) = sync_table_id {
             sqlx::query(

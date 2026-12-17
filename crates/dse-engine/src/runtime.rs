@@ -278,7 +278,11 @@ impl ReaderRuntime {
     ///
     /// If `simulate_crash` is true, the split is leased and NEVER completed/failed so its
     /// lease expires and another worker can pick it up (Scenario J).
-    pub async fn poll_once<F, Fut>(&self, handler: F, simulate_crash: bool) -> Result<ReaderStepOutcome>
+    pub async fn poll_once<F, Fut>(
+        &self,
+        handler: F,
+        simulate_crash: bool,
+    ) -> Result<ReaderStepOutcome>
     where
         F: FnOnce(Split) -> Fut,
         Fut: std::future::Future<Output = Result<u64>>,

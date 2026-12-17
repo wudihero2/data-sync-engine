@@ -190,20 +190,50 @@ mod tests {
 
         // Reject start == 0, start > end, end > hw, and overlapping holes
         let mut bad_zero = BTreeMap::new();
-        bad_zero.insert(0, Hole { first_seen: Duration::ZERO, end: 1 });
+        bad_zero.insert(
+            0,
+            Hole {
+                first_seen: Duration::ZERO,
+                end: 1,
+            },
+        );
         assert!(Tracker::from_parts(10, bad_zero).is_err());
 
         let mut bad_rev = BTreeMap::new();
-        bad_rev.insert(5, Hole { first_seen: Duration::ZERO, end: 4 });
+        bad_rev.insert(
+            5,
+            Hole {
+                first_seen: Duration::ZERO,
+                end: 4,
+            },
+        );
         assert!(Tracker::from_parts(10, bad_rev).is_err());
 
         let mut bad_hw = BTreeMap::new();
-        bad_hw.insert(5, Hole { first_seen: Duration::ZERO, end: 11 });
+        bad_hw.insert(
+            5,
+            Hole {
+                first_seen: Duration::ZERO,
+                end: 11,
+            },
+        );
         assert!(Tracker::from_parts(10, bad_hw).is_err());
 
         let mut bad_overlap = BTreeMap::new();
-        bad_overlap.insert(2, Hole { first_seen: Duration::ZERO, end: 5 });
-        bad_overlap.insert(5, Hole { first_seen: Duration::ZERO, end: 7 });
+        bad_overlap.insert(
+            2,
+            Hole {
+                first_seen: Duration::ZERO,
+                end: 5,
+            },
+        );
+        bad_overlap.insert(
+            5,
+            Hole {
+                first_seen: Duration::ZERO,
+                end: 7,
+            },
+        );
         assert!(Tracker::from_parts(10, bad_overlap).is_err());
     }
     #[test]

@@ -500,10 +500,26 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     cdc.save_checkpoint_now().await.unwrap();
 
     // Verify WriteGate prevented every Stage 0 Spike 3 swap hazard & Snowflake prevented batch_id collisions
-    assert_eq!(doris.unsynchronized_swaps(), 0, "seed {seed}: unsynchronized swap");
-    assert_eq!(doris.lost_writes_during_swap(), 0, "seed {seed}: lost writes");
-    assert_eq!(doris.misrouted_applies_during_swap(), 0, "seed {seed}: misrouted applies");
-    assert_eq!(doris.batch_id_collisions(table), 0, "seed {seed}: __batch_id collision");
+    assert_eq!(
+        doris.unsynchronized_swaps(),
+        0,
+        "seed {seed}: unsynchronized swap"
+    );
+    assert_eq!(
+        doris.lost_writes_during_swap(),
+        0,
+        "seed {seed}: lost writes"
+    );
+    assert_eq!(
+        doris.misrouted_applies_during_swap(),
+        0,
+        "seed {seed}: misrouted applies"
+    );
+    assert_eq!(
+        doris.batch_id_collisions(table),
+        0,
+        "seed {seed}: __batch_id collision"
+    );
 
     // FINAL INVARIANT: raw_v == Oracle source table 100% identically!
     let expected: BTreeMap<String, (i64, u64)> = active_oracle
@@ -518,7 +534,8 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
         .collect();
 
     assert_eq!(
-        actual, expected,
+        actual,
+        expected,
         "seed {seed}: raw_v diverged from FakeOracle after quiescing (switched={switched}, epoch={})",
         cdc.epoch()
     );

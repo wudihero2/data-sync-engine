@@ -65,8 +65,7 @@ fn load_env() -> Option<ItEnv> {
     let reader_pass = get_req("DSE_ORACLE_PASSWORD")?;
     let dba_user = get_req("DSE_ORACLE_DBA_USER")?;
     let dba_pass = get_req("DSE_ORACLE_DBA_PASSWORD")?;
-    let owner_user =
-        std::env::var("DSE_ORACLE_OWNER").unwrap_or_else(|_| "DSE_IT_MFG".to_string());
+    let owner_user = std::env::var("DSE_ORACLE_OWNER").unwrap_or_else(|_| "DSE_IT_MFG".to_string());
     let owner_pass =
         std::env::var("DSE_ORACLE_OWNER_PASSWORD").unwrap_or_else(|_| "dse_it_owner".to_string());
 
@@ -81,13 +80,7 @@ fn load_env() -> Option<ItEnv> {
     })
 }
 
-fn make_client(
-    dsn: &str,
-    user: &str,
-    pass: &str,
-    tz: &str,
-    batch_size: usize,
-) -> OracleClient {
+fn make_client(dsn: &str, user: &str, pass: &str, tz: &str, batch_size: usize) -> OracleClient {
     let mut cfg = OracleConfig::new("IT_SRC", dsn, user, "pw", tz);
     cfg.batch_size = batch_size;
     cfg.fetch_array_size = 500;
@@ -107,7 +100,13 @@ async fn dict_resolver_all_vs_dba_and_metadata() {
     let Some(env) = load_env() else { return };
 
     // 1. ALL_-only reader must resolve ALL_TABLES and never DBA_TABLES / DBA_EXTENTS
-    let all_client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 100);
+    let all_client = make_client(
+        &env.dsn,
+        &env.reader_user,
+        &env.reader_pass,
+        "Asia/Taipei",
+        100,
+    );
     let lot_meta = all_client
         .table_metadata(&env.owner_user, "LOT_HIST")
         .await
@@ -205,7 +204,13 @@ async fn planner_coverage_sum_of_chunks_equals_count_star() {
         .unwrap();
     }
 
-    let all_client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 64);
+    let all_client = make_client(
+        &env.dsn,
+        &env.reader_user,
+        &env.reader_pass,
+        "Asia/Taipei",
+        64,
+    );
     let dba_client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "Asia/Taipei", 64);
 
     // Helper: sum rows across all planned splits using OracleSource (dse_core::traits::Source)
@@ -295,7 +300,13 @@ async fn cdc_reader_sees_bu_pairs_same_serial_and_change_probe() {
     let Some(env) = load_env() else { return };
 
     // Use tiny batch_size=1 to verify B and U sharing SERIAL_ID are NEVER split across batches
-    let reader = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 1);
+    let reader = make_client(
+        &env.dsn,
+        &env.reader_user,
+        &env.reader_pass,
+        "Asia/Taipei",
+        1,
+    );
     let cdc_meta = reader
         .table_metadata(&env.owner_user, "LOT_HIST_CDC")
         .await
@@ -406,7 +417,13 @@ async fn cdc_reader_sees_bu_pairs_same_serial_and_change_probe() {
 async fn cdc_long_tx_creates_hole_that_later_fills() {
     let Some(env) = load_env() else { return };
 
-    let reader = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 100);
+    let reader = make_client(
+        &env.dsn,
+        &env.reader_user,
+        &env.reader_pass,
+        "Asia/Taipei",
+        100,
+    );
     let cdc_meta = reader
         .table_metadata(&env.owner_user, "LOT_HIST_CDC")
         .await
@@ -447,11 +464,17 @@ async fn cdc_long_tx_creates_hole_that_later_fills() {
         .read_cdc_after_hw(&cdc_meta, tracker.high_watermark(), 100)
         .await
         .unwrap();
-    let seen: Vec<u64> = tail.iter().flat_map(|b| b.serial_ids.iter().copied()).collect();
+    let seen: Vec<u64> = tail
+        .iter()
+        .flat_map(|b| b.serial_ids.iter().copied())
+        .collect();
     assert!(!seen.contains(&long_sid));
     tracker.observe(&seen, Duration::from_secs(1));
     assert!(
-        tracker.holes().iter().any(|(&s, h)| s <= long_sid && long_sid <= h.end),
+        tracker
+            .holes()
+            .iter()
+            .any(|(&s, h)| s <= long_sid && long_sid <= h.end),
         "long_sid {long_sid} must be tracked as a hole"
     );
 
@@ -473,7 +496,10 @@ async fn cdc_long_tx_creates_hole_that_later_fills() {
     assert!(filled_ids.contains(&long_sid));
     tracker.observe(&filled_ids, Duration::from_secs(2));
     assert!(
-        !tracker.holes().iter().any(|(&s, h)| s <= long_sid && long_sid <= h.end),
+        !tracker
+            .holes()
+            .iter()
+            .any(|(&s, h)| s <= long_sid && long_sid <= h.end),
         "long_sid {long_sid} must be cleared from holes after commit"
     );
 }
@@ -482,7 +508,13 @@ async fn cdc_long_tx_creates_hole_that_later_fills() {
 async fn cdc_rollback_hole_stays_unfilled() {
     let Some(env) = load_env() else { return };
 
-    let reader = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 100);
+    let reader = make_client(
+        &env.dsn,
+        &env.reader_user,
+        &env.reader_pass,
+        "Asia/Taipei",
+        100,
+    );
     let cdc_meta = reader
         .table_metadata(&env.owner_user, "LOT_HIST_CDC")
         .await
@@ -524,16 +556,29 @@ async fn cdc_rollback_hole_stays_unfilled() {
         .read_cdc_after_hw(&cdc_meta, tracker.high_watermark(), 100)
         .await
         .unwrap();
-    let seen: Vec<u64> = tail.iter().flat_map(|b| b.serial_ids.iter().copied()).collect();
+    let seen: Vec<u64> = tail
+        .iter()
+        .flat_map(|b| b.serial_ids.iter().copied())
+        .collect();
     tracker.observe(&seen, Duration::from_secs(10));
-    assert!(tracker.holes().iter().any(|(&s, h)| s <= rb_sid && rb_sid <= h.end));
+    assert!(
+        tracker
+            .holes()
+            .iter()
+            .any(|(&s, h)| s <= rb_sid && rb_sid <= h.end)
+    );
 
     let rb_poll = reader
         .read_cdc_holes(&cdc_meta, &tracker, 500, 10)
         .await
         .unwrap();
     assert!(rb_poll.is_empty());
-    assert!(tracker.holes().iter().any(|(&s, h)| s <= rb_sid && rb_sid <= h.end));
+    assert!(
+        tracker
+            .holes()
+            .iter()
+            .any(|(&s, h)| s <= rb_sid && rb_sid <= h.end)
+    );
 }
 
 #[tokio::test]
@@ -594,8 +639,14 @@ async fn dst_conversion_and_incremental_window() {
         .await
         .unwrap();
 
-    assert_eq!(hi_utc, "2026-11-01T10:45:00Z".parse::<DateTime<Utc>>().unwrap());
-    assert!(!warnings.is_empty(), "expected DST ambiguity warning for 01:30 local");
+    assert_eq!(
+        hi_utc,
+        "2026-11-01T10:45:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+    assert!(
+        !warnings.is_empty(),
+        "expected DST ambiguity warning for 01:30 local"
+    );
 
     let mut got: HashMap<i64, DateTime<Utc>> = HashMap::new();
     for b in &batches {

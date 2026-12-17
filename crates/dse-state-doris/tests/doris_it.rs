@@ -13,12 +13,12 @@
 
 #![cfg(feature = "it")]
 
+use dse_core::Error;
 use dse_core::conformance;
 use dse_core::traits::{Checkpoint, ConfigStore, StateStore};
-use dse_core::Error;
 use dse_state_doris::{DorisConfigStore, DorisMetaOptions, DorisStateStore, doris_pool_opts};
-use mysql_async::prelude::Queryable;
 use mysql_async::Pool;
+use mysql_async::prelude::Queryable;
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,7 +74,12 @@ fn unique_db_name() -> String {
         .unwrap()
         .as_nanos();
     let seq = DB_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("dse_it_state_{}_{}_{}", std::process::id(), nanos % 1_000_000_000, seq)
+    format!(
+        "dse_it_state_{}_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000,
+        seq
+    )
 }
 
 async fn create_temp_db(pool: &Pool, db: &str) {
@@ -234,9 +239,9 @@ async fn config_store_single_leader_serializes_concurrent_puts() {
             let mut tasks = tokio::task::JoinSet::new();
             for i in 0..8u64 {
                 let s = store.clone();
-                tasks.spawn(async move {
-                    s.put("source:MFGA", Some(1), json!({"winner": i})).await
-                });
+                tasks.spawn(
+                    async move { s.put("source:MFGA", Some(1), json!({"winner": i})).await },
+                );
             }
             let mut successes = 0usize;
             let mut conflicts = 0usize;

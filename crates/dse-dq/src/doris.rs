@@ -103,8 +103,10 @@ impl DorisDqClient {
 
     /// Query `MAX(__serial_id)` from Doris log (returns `None` if empty or not configured).
     pub async fn log_max_serial(&self, spec: &TableDqSpec) -> Result<Option<i64>> {
-        let (Some(db), Some(tbl)) = (spec.doris_log_db.as_deref(), spec.doris_log_table.as_deref())
-        else {
+        let (Some(db), Some(tbl)) = (
+            spec.doris_log_db.as_deref(),
+            spec.doris_log_table.as_deref(),
+        ) else {
             return Ok(None);
         };
         let fqn = doris_fqn(db, tbl)?;
@@ -175,8 +177,10 @@ impl DorisDqClient {
         from_serial: i64,
         to_serial: i64,
     ) -> Result<Vec<CdcBucketCount>> {
-        let (Some(db), Some(tbl)) = (spec.doris_log_db.as_deref(), spec.doris_log_table.as_deref())
-        else {
+        let (Some(db), Some(tbl)) = (
+            spec.doris_log_db.as_deref(),
+            spec.doris_log_table.as_deref(),
+        ) else {
             return Err(Error::InvalidInput(format!(
                 "doris_log_db/doris_log_table not configured for '{}'",
                 spec.table_name
