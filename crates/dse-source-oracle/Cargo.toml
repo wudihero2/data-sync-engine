@@ -1,0 +1,24 @@
+[package]
+name = "dse-source-oracle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+it = []
+
+[dependencies]
+dse-core = { path = "../dse-core" }
+oracle = { version = "0.6", features = ["chrono"] }
+arrow = { version = "58", default-features = false }
+async-trait.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+chrono-tz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing = "0.1"
+
+[lints]
+workspace = true

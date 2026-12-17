@@ -1,0 +1,216 @@
+//! Oracle source connection configuration, session initialization, and identifier validation.
+
+use crate::tz::parse_iana_tz;
+use chrono_tz::Tz;
+use dse_core::traits::SecretProvider;
+use dse_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+pub const DEFAULT_FETCH_ARRAY_SIZE: u32 = 5000;
+pub const DEFAULT_PREFETCH_ROWS: u32 = 1000;
+pub const DEFAULT_BATCH_SIZE: usize = 5000;
+
+/// Configuration for connecting to an Oracle source instance (`MFGA`, `MFGB`, `MES`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OracleConfig {
+    pub source_name: String,
+    pub dsn: String,
+    pub username: String,
+    /// Reference passed to `SecretProvider::resolve`.
+    pub secret_ref: String,
+    /// IANA timezone name (e.g. `Asia/Taipei`, `America/Los_Angeles`).
+    pub timezone: String,
+    #[serde(default = "default_fetch_array_size")]
+    pub fetch_array_size: u32,
+    #[serde(default = "default_prefetch_rows")]
+    pub prefetch_rows: u32,
+    #[serde(default = "default_batch_size")]
+    pub batch_size: usize,
+}
+
+const fn default_fetch_array_size() -> u32 {
+    DEFAULT_FETCH_ARRAY_SIZE
+}
+const fn default_prefetch_rows() -> u32 {
+    DEFAULT_PREFETCH_ROWS
+}
+const fn default_batch_size() -> usize {
+    DEFAULT_BATCH_SIZE
+}
+
+impl OracleConfig {
+    pub fn new(
+        source_name: impl Into<String>,
+        dsn: impl Into<String>,
+        username: impl Into<String>,
+        secret_ref: impl Into<String>,
+        timezone: impl Into<String>,
+    ) -> Self {
+        Self {
+            source_name: source_name.into(),
+            dsn: dsn.into(),
+            username: username.into(),
+            secret_ref: secret_ref.into(),
+            timezone: timezone.into(),
+            fetch_array_size: DEFAULT_FETCH_ARRAY_SIZE,
+            prefetch_rows: DEFAULT_PREFETCH_ROWS,
+            batch_size: DEFAULT_BATCH_SIZE,
+        }
+    }
+
+    pub fn parsed_timezone(&self) -> Result<Tz> {
+        parse_iana_tz(&self.timezone)
+    }
+
+    pub fn validate(&self) -> Result<Tz> {
+        if self.dsn.trim().is_empty() {
+            return Err(Error::InvalidInput("Oracle DSN must not be empty".into()));
+        }
+        if self.username.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "Oracle username must not be empty".into(),
+            ));
+        }
+        if self.fetch_array_size == 0 {
+            return Err(Error::InvalidInput(
+                "fetch_array_size must be positive".into(),
+            ));
+        }
+        if self.batch_size == 0 {
+            return Err(Error::InvalidInput("batch_size must be positive".into()));
+        }
+        self.parsed_timezone()
+    }
+}
+
+/// Build the deterministic session-initialization DDL statements so DATE,
+/// TIMESTAMP, and numeric decimal separators are read unambiguously.
+pub fn session_init_statements(tz: Tz) -> Vec<String> {
+    vec![
+        "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'".into(),
+        "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6'".into(),
+        "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'".into(),
+        "ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,'".into(),
+        format!("ALTER SESSION SET TIME_ZONE = '{tz}'"),
+    ]
+}
+
+/// Apply `session_init_statements` on an established Oracle connection.
+pub fn init_session(conn: &oracle::Connection, tz: Tz) -> Result<()> {
+    for stmt in session_init_statements(tz) {
+        conn.execute(&stmt, &[])
+            .map_err(|e| Error::Backend(format!("Oracle session init failed ({stmt}): {e}")))?;
+    }
+    Ok(())
+}
+
+/// Validate and normalize an Oracle identifier (owner, table, column, partition, index).
+pub fn validate_ident(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(Error::InvalidInput(format!(
+            "invalid Oracle identifier length: '{raw}'"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(Error::InvalidInput(format!(
+            "Oracle identifier must start with a letter or underscore: '{raw}'"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#'))
+    {
+        return Err(Error::InvalidInput(format!(
+            "Oracle identifier contains disallowed characters: '{raw}'"
+        )));
+    }
+    Ok(trimmed.to_ascii_uppercase())
+}
+
+/// Quote a validated Oracle identifier as `"UPPER_IDENT"`.
+pub fn quote_ident(raw: &str) -> Result<String> {
+    Ok(format!("\"{}\"", validate_ident(raw)?))
+}
+
+/// Connector combining `OracleConfig` and a `SecretProvider`.
+#[derive(Clone)]
+pub struct OracleConnector {
+    config: OracleConfig,
+    secrets: Arc<dyn SecretProvider>,
+    tz: Tz,
+}
+
+impl OracleConnector {
+    pub fn new(config: OracleConfig, secrets: Arc<dyn SecretProvider>) -> Result<Self> {
+        let tz = config.validate()?;
+        Ok(Self {
+            config,
+            secrets,
+            tz,
+        })
+    }
+
+    pub fn config(&self) -> &OracleConfig {
+        &self.config
+    }
+
+    pub fn timezone(&self) -> Tz {
+        self.tz
+    }
+
+    /// Resolve password via `SecretProvider`, connect to Oracle on a blocking thread,
+    /// and apply session NLS + timezone settings.
+    pub async fn connect(&self) -> Result<oracle::Connection> {
+        let password = self.secrets.resolve(&self.config.secret_ref).await?;
+        let user = self.config.username.clone();
+        let dsn = self.config.dsn.clone();
+        let tz = self.tz;
+
+        tokio::task::spawn_blocking(move || {
+            let conn = oracle::Connection::connect(&user, &password, &dsn)
+                .map_err(|e| Error::Backend(format!("Oracle connect to '{dsn}' failed: {e}")))?;
+            init_session(&conn, tz)?;
+            Ok(conn)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("Oracle connect task join error: {e}")))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_init_includes_nls_and_timezone() {
+        let tz = parse_iana_tz("America/Los_Angeles").unwrap();
+        let stmts = session_init_statements(tz);
+        assert_eq!(stmts.len(), 5);
+        assert!(stmts.iter().any(|s| s.contains("NLS_NUMERIC_CHARACTERS = '.,'")));
+        assert!(stmts.iter().any(|s| s.contains("TIME_ZONE = 'America/Los_Angeles'")));
+    }
+
+    #[test]
+    fn validates_and_quotes_identifiers() {
+        assert_eq!(quote_ident("lot_hist").unwrap(), "\"LOT_HIST\"");
+        assert_eq!(quote_ident("MFG$1_#A").unwrap(), "\"MFG$1_#A\"");
+        assert!(validate_ident("").is_err());
+        assert!(validate_ident("1BAD").is_err());
+        assert!(validate_ident("LOT_HIST; DROP TABLE X").is_err());
+        assert!(validate_ident("LOT\"HIST").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_config() {
+        let mut cfg = OracleConfig::new("MFGA", "127.0.0.1:11521/MFGA", "DSE", "pw", "Asia/Taipei");
+        assert!(cfg.validate().is_ok());
+        cfg.fetch_array_size = 0;
+        assert!(cfg.validate().is_err());
+        cfg.fetch_array_size = 5000;
+        cfg.timezone = "+08:00".into();
+        assert!(cfg.validate().is_err());
+    }
+}

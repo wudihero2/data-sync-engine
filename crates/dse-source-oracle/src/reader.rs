@@ -1,0 +1,864 @@
+//! Oracle readers producing Arrow `RecordBatch`es:
+//! - Snapshot range reader (ROWID / Index / NULL)
+//! - CDC reader (`SERIAL_ID > hw` + hole re-poll, never splitting a `SERIAL_ID` across batches)
+//! - Batch incremental reader (`col > W - overlap AND col <= now - safety`)
+//! - Binary search for first `SERIAL_ID` with `CDC_CREATED_AT >= target_utc`
+//! - Grouped `UNION ALL` change-probe reader
+//! - `dse_core::traits::Source` streaming implementation
+
+use crate::arrow_conv::{RecordBatchBuilder, slice_record_batch};
+use crate::config::{OracleConnector, validate_ident};
+use crate::dict::DictResolver;
+use crate::metadata::{TableMeta, fetch_table_metadata};
+use crate::sql::{
+    BindValue, ChangeProbeTarget, build_cdc_exact_serial_query, build_cdc_holes_queries,
+    build_cdc_serial_range_query, build_cdc_tail_query, build_change_probe_queries,
+    build_incremental_query, build_snapshot_query, format_table_ref,
+};
+use crate::tz::{DstAmbiguityWarning, oracle_timestamp_to_utc, utc_to_source_naive};
+use arrow::record_batch::RecordBatch;
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use dse_core::cdc_holes::{QueryPlan, Tracker, batch_ends};
+use dse_core::traits::{Source, SourceCapabilities};
+use dse_core::{Error, Result, Split, SplitPayload};
+use oracle::sql_type::ToSql;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// One Arrow `RecordBatch` of CDC rows paired with its `SERIAL_ID`s and any DST warnings.
+#[derive(Debug, Clone)]
+pub struct CdcBatch {
+    pub batch: RecordBatch,
+    pub serial_ids: Vec<u64>,
+    pub dst_warnings: Vec<DstAmbiguityWarning>,
+}
+
+/// High-level Oracle client holding connector configuration and per-source dictionary cache.
+#[derive(Clone)]
+pub struct OracleClient {
+    connector: OracleConnector,
+    resolver: Arc<DictResolver>,
+}
+
+impl OracleClient {
+    pub fn new(connector: OracleConnector) -> Self {
+        Self {
+            connector,
+            resolver: Arc::new(DictResolver::new()),
+        }
+    }
+
+    pub fn connector(&self) -> &OracleConnector {
+        &self.connector
+    }
+
+    pub fn dict_resolver(&self) -> &Arc<DictResolver> {
+        &self.resolver
+    }
+
+    /// Introspect table metadata (columns, PK/UK, indexes, partitions, stats, IOT).
+    pub async fn table_metadata(&self, owner: &str, table: &str) -> Result<TableMeta> {
+        let conn = self.connector.connect().await?;
+        let resolver = self.resolver.clone();
+        let owner = owner.to_string();
+        let table = table.to_string();
+        let tz = self.connector.timezone();
+        tokio::task::spawn_blocking(move || fetch_table_metadata(&conn, &resolver, &owner, &table, tz))
+            .await
+            .map_err(|e| Error::Backend(format!("metadata task join error: {e}")))?
+    }
+
+    /// Plan splits for a table using `crate::planner::plan_chunks`.
+    pub async fn plan_chunks(
+        &self,
+        meta: &TableMeta,
+        req: &crate::planner::PlanRequest,
+    ) -> Result<Vec<Split>> {
+        let conn = self.connector.connect().await?;
+        let resolver = self.resolver.clone();
+        let meta = meta.clone();
+        let req = req.clone();
+        tokio::task::spawn_blocking(move || crate::planner::plan_chunks(&conn, &resolver, &meta, &req))
+            .await
+            .map_err(|e| Error::Backend(format!("chunk planner task join error: {e}")))?
+    }
+
+    /// Read all Arrow `RecordBatch`es for a snapshot split (`RowId`, `Index`, or `Null`).
+    pub async fn read_snapshot_split(
+        &self,
+        meta: &TableMeta,
+        split: &Split,
+    ) -> Result<(Vec<RecordBatch>, Vec<DstAmbiguityWarning>)> {
+        let conn = self.connector.connect().await?;
+        let meta = meta.clone();
+        let split = split.clone();
+        let cfg = self.connector.config().clone();
+        let tz = self.connector.timezone();
+
+        tokio::task::spawn_blocking(move || {
+            let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+            let (sql, binds) = build_snapshot_query(
+                &meta.owner,
+                &meta.table_name,
+                &col_names,
+                split.partition.as_deref(),
+                &split.payload,
+            )?;
+            let schema = meta.arrow_schema()?;
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(cfg.fetch_array_size)
+                .prefetch_rows(cfg.prefetch_rows)
+                .build()
+                .map_err(|e| Error::Backend(format!("prepare snapshot query: {e}")))?;
+
+            let bind_refs = bind_values_to_sql(&binds);
+            let rows = stmt
+                .query(&bind_refs)
+                .map_err(|e| Error::Backend(format!("execute snapshot query: {e}")))?;
+
+            let mut builder =
+                RecordBatchBuilder::new(meta.columns.clone(), schema, tz, cfg.batch_size)?;
+            let mut batches = Vec::new();
+            let mut warnings = Vec::new();
+
+            for r in rows {
+                let r = r.map_err(|e| Error::Backend(format!("fetch snapshot row: {e}")))?;
+                builder.append_row(&r)?;
+                if builder.len() >= cfg.batch_size {
+                    let (b, w) = builder.finish()?;
+                    batches.push(b);
+                    warnings.extend(w);
+                }
+            }
+            if !builder.is_empty() {
+                let (b, w) = builder.finish()?;
+                batches.push(b);
+                warnings.extend(w);
+            }
+            Ok((batches, warnings))
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("snapshot reader task join error: {e}")))?
+    }
+
+    /// Read CDC rows with `SERIAL_ID > hw` up to `max_rows`, extending past `max_rows`
+    /// if necessary so a single `SERIAL_ID` (shared by `B` and `U`) is NEVER split across
+    /// batches or across polls.
+    pub async fn read_cdc_after_hw(
+        &self,
+        cdc_meta: &TableMeta,
+        hw: u64,
+        max_rows: usize,
+    ) -> Result<Vec<CdcBatch>> {
+        if max_rows == 0 {
+            return Err(Error::InvalidInput("max_rows must be positive".into()));
+        }
+        let conn = self.connector.connect().await?;
+        let meta = cdc_meta.clone();
+        let cfg = self.connector.config().clone();
+        let tz = self.connector.timezone();
+
+        tokio::task::spawn_blocking(move || {
+            let serial_idx = find_column_index(&meta, "SERIAL_ID")?;
+            let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+            let sql = build_cdc_tail_query(&meta.owner, &meta.table_name, &col_names)?;
+            let schema = meta.arrow_schema()?;
+
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(cfg.fetch_array_size)
+                .prefetch_rows(cfg.prefetch_rows)
+                .build()
+                .map_err(|e| Error::Backend(format!("prepare CDC tail query: {e}")))?;
+
+            let hw_i64 = i64::try_from(hw).map_err(|_| Error::Overflow)?;
+            let limit_i64 = i64::try_from(max_rows).map_err(|_| Error::Overflow)?;
+            let rows = stmt
+                .query(&[&hw_i64, &limit_i64])
+                .map_err(|e| Error::Backend(format!("execute CDC tail query: {e}")))?;
+
+            let mut raw_serials = Vec::new();
+            let mut builder =
+                RecordBatchBuilder::new(meta.columns.clone(), schema.clone(), tz, max_rows.min(cfg.batch_size))?;
+            for r in rows {
+                let r = r.map_err(|e| Error::Backend(format!("fetch CDC row: {e}")))?;
+                let sid: i64 = r
+                    .get(serial_idx)
+                    .map_err(|e| Error::Backend(format!("read SERIAL_ID: {e}")))?;
+                let sid_u64 = u64::try_from(sid).map_err(|_| Error::Overflow)?;
+                raw_serials.push(sid_u64);
+                builder.append_row(&r)?;
+            }
+
+            if raw_serials.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let (mut combined_batch, mut warnings) = builder.finish()?;
+
+            // If we hit the exact row limit, the last SERIAL_ID group (e.g. B without U)
+            // may have been cut in half by FETCH FIRST :2 ROWS ONLY. Fetch the complete
+            // trailing SERIAL_ID group and replace any partial tail rows.
+            if raw_serials.len() == max_rows
+                && let Some(&last_sid) = raw_serials.last()
+            {
+                let prefix_len = raw_serials
+                    .iter()
+                    .rposition(|&id| id != last_sid)
+                    .map_or(0, |idx| idx + 1);
+                let exact_sql = build_cdc_exact_serial_query(&meta.owner, &meta.table_name, &col_names)?;
+                let last_sid_i64 = i64::try_from(last_sid).map_err(|_| Error::Overflow)?;
+                let tail_rows = conn
+                    .query(&exact_sql, &[&last_sid_i64])
+                    .map_err(|e| Error::Backend(format!("fetch boundary SERIAL_ID {last_sid}: {e}")))?;
+
+                let mut tail_builder =
+                    RecordBatchBuilder::new(meta.columns.clone(), schema.clone(), tz, 4)?;
+                let mut tail_sids = Vec::new();
+                for r in tail_rows {
+                    let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                    tail_sids.push(last_sid);
+                    tail_builder.append_row(&r)?;
+                }
+
+                if tail_sids.len() > raw_serials.len() - prefix_len {
+                    let (tail_batch, tail_warns) = tail_builder.finish()?;
+                    warnings.extend(tail_warns);
+                    let prefix_batch = combined_batch.slice(0, prefix_len);
+                    combined_batch =
+                        arrow::compute::concat_batches(&schema, &[prefix_batch, tail_batch])
+                            .map_err(|e| Error::Backend(format!("concat CDC tail batch: {e}")))?;
+                    raw_serials.truncate(prefix_len);
+                    raw_serials.extend(tail_sids);
+                }
+            }
+
+            slice_into_cdc_batches(combined_batch, &raw_serials, warnings, cfg.batch_size)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("CDC tail reader task join error: {e}")))?
+    }
+
+    /// Re-poll missing CDC `SERIAL_ID` holes using `dse_core::cdc_holes::Tracker::query_plan`.
+    ///
+    /// Automatically uses `IN (...)` when hole count <= `in_limit`, or `BETWEEN` spans
+    /// (filtering out already-seen IDs) when holes exceed `in_limit`, never splitting a `SERIAL_ID`.
+    pub async fn read_cdc_holes(
+        &self,
+        cdc_meta: &TableMeta,
+        tracker: &Tracker,
+        in_limit: usize,
+        range_limit: usize,
+    ) -> Result<Vec<CdcBatch>> {
+        let plan = tracker.query_plan(in_limit, range_limit)?;
+        let is_empty = match &plan {
+            QueryPlan::In(ids) => ids.is_empty(),
+            QueryPlan::Between(ranges) => ranges.is_empty(),
+        };
+        if is_empty {
+            return Ok(Vec::new());
+        }
+
+        // Snapshot hole ranges for filtering BETWEEN results
+        let hole_ranges: Vec<(u64, u64)> = tracker
+            .holes()
+            .iter()
+            .map(|(&start, h)| (start, h.end))
+            .collect();
+        let conn = self.connector.connect().await?;
+        let meta = cdc_meta.clone();
+        let cfg = self.connector.config().clone();
+        let tz = self.connector.timezone();
+
+        tokio::task::spawn_blocking(move || {
+            let serial_idx = find_column_index(&meta, "SERIAL_ID")?;
+            let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+            let queries = build_cdc_holes_queries(&meta.owner, &meta.table_name, &col_names, &plan)?;
+            let schema = meta.arrow_schema()?;
+
+            let mut builder =
+                RecordBatchBuilder::new(meta.columns.clone(), schema, tz, cfg.batch_size)?;
+            let mut serials = Vec::new();
+            let filter_needed = matches!(plan, QueryPlan::Between(_));
+
+            for (sql, bind_u64s) in queries {
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(cfg.fetch_array_size)
+                    .prefetch_rows(cfg.prefetch_rows)
+                    .build()
+                    .map_err(|e| Error::Backend(format!("prepare CDC holes query: {e}")))?;
+                let bind_i64s: Vec<i64> = bind_u64s
+                    .iter()
+                    .map(|&v| i64::try_from(v).map_err(|_| Error::Overflow))
+                    .collect::<Result<_>>()?;
+                let refs: Vec<&dyn ToSql> = bind_i64s.iter().map(|v| v as &dyn ToSql).collect();
+                let rows = stmt
+                    .query(&refs)
+                    .map_err(|e| Error::Backend(format!("execute CDC holes query: {e}")))?;
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                    let sid: i64 = r
+                        .get(serial_idx)
+                        .map_err(|e| Error::Backend(format!("read SERIAL_ID: {e}")))?;
+                    let sid_u64 = u64::try_from(sid).map_err(|_| Error::Overflow)?;
+                    if filter_needed && !is_in_hole_ranges(sid_u64, &hole_ranges) {
+                        continue;
+                    }
+                    serials.push(sid_u64);
+                    builder.append_row(&r)?;
+                }
+            }
+
+            if serials.is_empty() {
+                return Ok(Vec::new());
+            }
+            let (batch, warnings) = builder.finish()?;
+            slice_into_cdc_batches(batch, &serials, warnings, cfg.batch_size)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("CDC holes reader task join error: {e}")))?
+    }
+
+    /// Read a batch-incremental window: `col > watermark - overlap AND col <= now - safety_buffer`
+    /// (design section 6).
+    ///
+    /// When `oracle_now_utc` is `None`, queries `SYSTIMESTAMP` from Oracle first.
+    pub async fn read_incremental_window(
+        &self,
+        meta: &TableMeta,
+        watermark_col: &str,
+        watermark_utc: DateTime<Utc>,
+        overlap: Duration,
+        safety_buffer: Duration,
+        oracle_now_utc: Option<DateTime<Utc>>,
+    ) -> Result<(Vec<RecordBatch>, DateTime<Utc>, Vec<DstAmbiguityWarning>)> {
+        let overlap_c = ChronoDuration::from_std(overlap)
+            .map_err(|_| Error::InvalidInput("overlap duration out of range".into()))?;
+        let safety_c = ChronoDuration::from_std(safety_buffer)
+            .map_err(|_| Error::InvalidInput("safety_buffer duration out of range".into()))?;
+
+        let conn = self.connector.connect().await?;
+        let meta = meta.clone();
+        let watermark_col = validate_ident(watermark_col)?;
+        let cfg = self.connector.config().clone();
+        let tz = self.connector.timezone();
+
+        tokio::task::spawn_blocking(move || {
+            let now_utc = match oracle_now_utc {
+                Some(t) => t,
+                None => {
+                    let ts: oracle::sql_type::Timestamp = conn
+                        .query_row_as("SELECT SYSTIMESTAMP FROM DUAL", &[])
+                        .map_err(|e| Error::Backend(format!("query SYSTIMESTAMP: {e}")))?;
+                    oracle_timestamp_to_utc(&ts, true, tz)?.0
+                }
+            };
+
+            let lo_utc = watermark_utc - overlap_c;
+            let hi_utc = now_utc - safety_c;
+            if hi_utc <= lo_utc {
+                return Ok((Vec::new(), hi_utc, Vec::new()));
+            }
+
+            let lo_naive = utc_to_source_naive(lo_utc, tz);
+            let hi_naive = utc_to_source_naive(hi_utc, tz);
+
+            let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+            let sql = build_incremental_query(
+                &meta.owner,
+                &meta.table_name,
+                &col_names,
+                &watermark_col,
+            )?;
+            let schema = meta.arrow_schema()?;
+
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(cfg.fetch_array_size)
+                .prefetch_rows(cfg.prefetch_rows)
+                .build()
+                .map_err(|e| Error::Backend(format!("prepare incremental query: {e}")))?;
+            let rows = stmt
+                .query(&[&lo_naive, &hi_naive])
+                .map_err(|e| Error::Backend(format!("execute incremental query: {e}")))?;
+
+            let mut builder =
+                RecordBatchBuilder::new(meta.columns.clone(), schema, tz, cfg.batch_size)?;
+            let mut batches = Vec::new();
+            let mut warnings = Vec::new();
+
+            for r in rows {
+                let r = r.map_err(|e| Error::Backend(format!("fetch incremental row: {e}")))?;
+                builder.append_row(&r)?;
+                if builder.len() >= cfg.batch_size {
+                    let (b, w) = builder.finish()?;
+                    batches.push(b);
+                    warnings.extend(w);
+                }
+            }
+            if !builder.is_empty() {
+                let (b, w) = builder.finish()?;
+                batches.push(b);
+                warnings.extend(w);
+            }
+            Ok((batches, hi_utc, warnings))
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("incremental reader task join error: {e}")))?
+    }
+
+    /// Binary search on the `SERIAL_ID` index to find the smallest `SERIAL_ID`
+    /// whose `CDC_CREATED_AT` (converted to UTC via source timezone) is `>= target_utc`
+    /// (design section 9 SwitchSource).
+    ///
+    /// Uses ONLY `SERIAL_ID` index lookups (`MIN`/`MAX` + `WHERE SERIAL_ID >= :mid FETCH FIRST 1 ROWS ONLY`),
+    /// tolerates arbitrary sequence holes, and never performs a full table scan.
+    pub async fn binary_search_serial_at(
+        &self,
+        owner: &str,
+        cdc_table: &str,
+        target_utc: DateTime<Utc>,
+    ) -> Result<Option<u64>> {
+        let table_ref = format_table_ref(owner, cdc_table, None)?;
+        let conn = self.connector.connect().await?;
+        let tz = self.connector.timezone();
+
+        tokio::task::spawn_blocking(move || {
+            let minmax_sql = format!(
+                "SELECT MIN(\"SERIAL_ID\"), MAX(\"SERIAL_ID\") FROM {table_ref}"
+            );
+            let (min_opt, max_opt): (Option<i64>, Option<i64>) = conn
+                .query_row_as(&minmax_sql, &[])
+                .map_err(|e| Error::Backend(format!("binary search MIN/MAX failed: {e}")))?;
+            let (Some(min_id), Some(max_id)) = (min_opt, max_opt) else {
+                return Ok(None);
+            };
+
+            let probe_sql = format!(
+                "SELECT \"SERIAL_ID\", \"CDC_CREATED_AT\" FROM {table_ref} \
+                 WHERE \"SERIAL_ID\" >= :1 ORDER BY \"SERIAL_ID\" FETCH FIRST 1 ROWS ONLY"
+            );
+            let mut stmt = conn
+                .statement(&probe_sql)
+                .build()
+                .map_err(|e| Error::Backend(format!("prepare binary search probe: {e}")))?;
+
+            let mut lo = u64::try_from(min_id).map_err(|_| Error::Overflow)?;
+            let mut hi = u64::try_from(max_id).map_err(|_| Error::Overflow)?;
+            let mut candidate: Option<u64> = None;
+
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_i64 = i64::try_from(mid).map_err(|_| Error::Overflow)?;
+                let probe = stmt.query_row(&[&mid_i64]);
+                match probe {
+                    Ok(row) => {
+                        let actual_i64: i64 = row.get(0).map_err(|e| Error::Backend(e.to_string()))?;
+                        let actual = u64::try_from(actual_i64).map_err(|_| Error::Overflow)?;
+                        let ts: oracle::sql_type::Timestamp =
+                            row.get(1).map_err(|e| Error::Backend(e.to_string()))?;
+                        let (utc, _) = oracle_timestamp_to_utc(&ts, false, tz)?;
+
+                        if utc >= target_utc {
+                            candidate = Some(actual);
+                            if mid == 0 || mid == lo {
+                                break;
+                            }
+                            hi = mid - 1;
+                        } else {
+                            if actual >= hi {
+                                break;
+                            }
+                            lo = actual + 1;
+                        }
+                    }
+                    Err(e) if e.kind() == oracle::ErrorKind::NoDataFound => {
+                        if mid == 0 || mid == lo {
+                            break;
+                        }
+                        hi = mid - 1;
+                    }
+                    Err(e) => {
+                        return Err(Error::Backend(format!(
+                            "binary search probe at {mid} failed: {e}"
+                        )));
+                    }
+                }
+            }
+
+            Ok(candidate)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("binary search task join error: {e}")))?
+    }
+
+    /// Execute grouped `UNION ALL` change-probe queries returning `tag -> MAX(SERIAL_ID)`
+    /// (design section 2.6).
+    pub async fn change_probe(
+        &self,
+        targets: &[ChangeProbeTarget],
+        group_size: usize,
+    ) -> Result<BTreeMap<String, Option<u64>>> {
+        let queries = build_change_probe_queries(targets, group_size)?;
+        if queries.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let conn = self.connector.connect().await?;
+
+        tokio::task::spawn_blocking(move || {
+            let mut out = BTreeMap::new();
+            for sql in queries {
+                let rows = conn
+                    .query(&sql, &[])
+                    .map_err(|e| Error::Backend(format!("change probe query failed: {e}")))?;
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                    let tag: String = r.get(0).map_err(|e| Error::Backend(e.to_string()))?;
+                    let max_ser: Option<i64> = r.get(1).map_err(|e| Error::Backend(e.to_string()))?;
+                    let parsed = match max_ser {
+                        Some(v) => Some(u64::try_from(v).map_err(|_| Error::Overflow)?),
+                        None => None,
+                    };
+                    out.insert(tag, parsed);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("change probe task join error: {e}")))?
+    }
+}
+
+/// Streaming `dse_core::traits::Source` adapter for a single Oracle table (or CDC table).
+pub struct OracleSource {
+    client: OracleClient,
+    meta: TableMeta,
+    watermark_column: Option<String>,
+    active_split_id: Option<u64>,
+    rx: Option<mpsc::Receiver<Result<RecordBatch>>>,
+}
+
+impl OracleSource {
+    pub fn new(client: OracleClient, meta: TableMeta) -> Self {
+        Self {
+            client,
+            meta,
+            watermark_column: None,
+            active_split_id: None,
+            rx: None,
+        }
+    }
+
+    pub fn with_watermark_column(mut self, col: impl Into<String>) -> Self {
+        self.watermark_column = Some(col.into());
+        self
+    }
+
+    async fn start_stream(&mut self, split: &Split) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Result<RecordBatch>>(4);
+        let client = self.client.clone();
+        let meta = self.meta.clone();
+        let split_owned = split.clone();
+        let wm_col = self.watermark_column.clone();
+
+        tokio::spawn(async move {
+            let res: Result<()> = async {
+                match &split_owned.payload {
+                    SplitPayload::RowId { .. }
+                    | SplitPayload::Index { .. }
+                    | SplitPayload::Null { .. } => {
+                        let (batches, _) = client.read_snapshot_split(&meta, &split_owned).await?;
+                        for b in batches {
+                            if tx.send(Ok(b)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    SplitPayload::Serial { lower, upper } => {
+                        let batches =
+                            read_cdc_serial_range(&client, &meta, *lower, *upper).await?;
+                        for cb in batches {
+                            if tx.send(Ok(cb.batch)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    SplitPayload::Holes(ids) => {
+                        let batches = read_explicit_holes(&client, &meta, ids).await?;
+                        for cb in batches {
+                            if tx.send(Ok(cb.batch)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    SplitPayload::Watermark { lower, upper } => {
+                        let col = wm_col.as_deref().ok_or_else(|| {
+                            Error::InvalidInput(
+                                "watermark_column must be configured for Watermark split".into(),
+                            )
+                        })?;
+                        let lo = parse_json_utc(lower.as_ref())?;
+                        let hi = parse_json_utc(upper.as_ref())?;
+                        let (batches, _, _) = client
+                            .read_incremental_window(
+                                &meta,
+                                col,
+                                lo,
+                                Duration::ZERO,
+                                Duration::ZERO,
+                                Some(hi),
+                            )
+                            .await?;
+                        for b in batches {
+                            if tx.send(Ok(b)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .await;
+
+            if let Err(e) = res {
+                let _ = tx.send(Err(e)).await;
+            }
+        });
+
+        self.active_split_id = Some(split.id);
+        self.rx = Some(rx);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Source for OracleSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            chunking: true,
+            cdc: true,
+            incremental: true,
+            retention: false,
+            direct_csv: false,
+        }
+    }
+
+    async fn read(&mut self, split: &Split) -> Result<Option<RecordBatch>> {
+        if self.active_split_id != Some(split.id) || self.rx.is_none() {
+            self.start_stream(split).await?;
+        }
+        let rx = self.rx.as_mut().expect("receiver initialized");
+        match rx.recv().await {
+            Some(Ok(batch)) => Ok(Some(batch)),
+            Some(Err(e)) => {
+                self.rx = None;
+                self.active_split_id = None;
+                Err(e)
+            }
+            None => {
+                self.rx = None;
+                self.active_split_id = None;
+                Ok(None)
+            }
+        }
+    }
+}
+
+async fn read_cdc_serial_range(
+    client: &OracleClient,
+    meta: &TableMeta,
+    lower: Option<u64>,
+    upper: Option<u64>,
+) -> Result<Vec<CdcBatch>> {
+    let conn = client.connector().connect().await?;
+    let meta = meta.clone();
+    let cfg = client.connector().config().clone();
+    let tz = client.connector().timezone();
+
+    tokio::task::spawn_blocking(move || {
+        let serial_idx = find_column_index(&meta, "SERIAL_ID")?;
+        let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+        let (sql, binds) =
+            build_cdc_serial_range_query(&meta.owner, &meta.table_name, &col_names, lower, upper)?;
+        let schema = meta.arrow_schema()?;
+        let mut stmt = conn
+            .statement(&sql)
+            .fetch_array_size(cfg.fetch_array_size)
+            .prefetch_rows(cfg.prefetch_rows)
+            .build()
+            .map_err(|e| Error::Backend(format!("prepare serial range query: {e}")))?;
+        let refs = bind_values_to_sql(&binds);
+        let rows = stmt
+            .query(&refs)
+            .map_err(|e| Error::Backend(format!("execute serial range query: {e}")))?;
+
+        let mut builder =
+            RecordBatchBuilder::new(meta.columns.clone(), schema, tz, cfg.batch_size)?;
+        let mut serials = Vec::new();
+        for r in rows {
+            let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+            let sid: i64 = r.get(serial_idx).map_err(|e| Error::Backend(e.to_string()))?;
+            serials.push(u64::try_from(sid).map_err(|_| Error::Overflow)?);
+            builder.append_row(&r)?;
+        }
+        if serials.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (batch, warnings) = builder.finish()?;
+        slice_into_cdc_batches(batch, &serials, warnings, cfg.batch_size)
+    })
+    .await
+    .map_err(|e| Error::Backend(format!("serial range task join error: {e}")))?
+}
+
+async fn read_explicit_holes(
+    client: &OracleClient,
+    meta: &TableMeta,
+    ids: &[u64],
+) -> Result<Vec<CdcBatch>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique_ids: Vec<u64> = {
+        let set: HashSet<u64> = ids.iter().copied().collect();
+        let mut v: Vec<u64> = set.into_iter().collect();
+        v.sort_unstable();
+        v
+    };
+    let plan = QueryPlan::In(unique_ids);
+    let conn = client.connector().connect().await?;
+    let meta = meta.clone();
+    let cfg = client.connector().config().clone();
+    let tz = client.connector().timezone();
+
+    tokio::task::spawn_blocking(move || {
+        let serial_idx = find_column_index(&meta, "SERIAL_ID")?;
+        let col_names: Vec<String> = meta.columns.iter().map(|c| c.name.clone()).collect();
+        let queries = build_cdc_holes_queries(&meta.owner, &meta.table_name, &col_names, &plan)?;
+        let schema = meta.arrow_schema()?;
+
+        let mut builder =
+            RecordBatchBuilder::new(meta.columns.clone(), schema, tz, cfg.batch_size)?;
+        let mut serials = Vec::new();
+        for (sql, bind_u64s) in queries {
+            let bind_i64s: Vec<i64> = bind_u64s
+                .iter()
+                .map(|&v| i64::try_from(v).map_err(|_| Error::Overflow))
+                .collect::<Result<_>>()?;
+            let refs: Vec<&dyn ToSql> = bind_i64s.iter().map(|v| v as &dyn ToSql).collect();
+            let rows = conn
+                .query(&sql, &refs)
+                .map_err(|e| Error::Backend(format!("execute explicit holes query: {e}")))?;
+            for r in rows {
+                let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                let sid: i64 = r.get(serial_idx).map_err(|e| Error::Backend(e.to_string()))?;
+                serials.push(u64::try_from(sid).map_err(|_| Error::Overflow)?);
+                builder.append_row(&r)?;
+            }
+        }
+        if serials.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (batch, warnings) = builder.finish()?;
+        slice_into_cdc_batches(batch, &serials, warnings, cfg.batch_size)
+    })
+    .await
+    .map_err(|e| Error::Backend(format!("explicit holes task join error: {e}")))?
+}
+
+fn slice_into_cdc_batches(
+    combined: RecordBatch,
+    serials: &[u64],
+    mut warnings: Vec<DstAmbiguityWarning>,
+    target_rows: usize,
+) -> Result<Vec<CdcBatch>> {
+    let ends = batch_ends(serials, target_rows)?;
+    let slices = slice_record_batch(&combined, &ends);
+    let mut out = Vec::with_capacity(slices.len());
+    let mut start = 0usize;
+    for (idx, (batch, &end)) in slices.into_iter().zip(ends.iter()).enumerate() {
+        let batch_warns = if idx == 0 {
+            std::mem::take(&mut warnings)
+        } else {
+            Vec::new()
+        };
+        out.push(CdcBatch {
+            batch,
+            serial_ids: serials[start..end].to_vec(),
+            dst_warnings: batch_warns,
+        });
+        start = end;
+    }
+    Ok(out)
+}
+
+fn find_column_index(meta: &TableMeta, col_name: &str) -> Result<usize> {
+    let upper = col_name.to_ascii_uppercase();
+    meta.columns
+        .iter()
+        .position(|c| c.name == upper)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "column '{upper}' not found on {}.{}",
+                meta.owner, meta.table_name
+            ))
+        })
+}
+
+fn is_in_hole_ranges(id: u64, ranges: &[(u64, u64)]) -> bool {
+    ranges
+        .binary_search_by(|&(lo, hi)| {
+            if id < lo {
+                std::cmp::Ordering::Greater
+            } else if id > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+fn bind_values_to_sql(binds: &[BindValue]) -> Vec<&dyn ToSql> {
+    binds
+        .iter()
+        .map(|b| match b {
+            BindValue::String(s) => s as &dyn ToSql,
+            BindValue::Int(i) => i as &dyn ToSql,
+            BindValue::Uint(u) => u as &dyn ToSql,
+            BindValue::Float(f) => f as &dyn ToSql,
+            BindValue::Timestamp(t) => t as &dyn ToSql,
+        })
+        .collect()
+}
+
+fn parse_json_utc(val: Option<&serde_json::Value>) -> Result<DateTime<Utc>> {
+    let s = val
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| Error::InvalidInput("Watermark split requires RFC3339 string bounds".into()))?;
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| Error::InvalidInput(format!("invalid RFC3339 watermark '{s}': {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hole_range_binary_search_checks_boundaries() {
+        let ranges = vec![(1, 5), (10, 10), (20, 25)];
+        assert!(is_in_hole_ranges(1, &ranges));
+        assert!(is_in_hole_ranges(5, &ranges));
+        assert!(!is_in_hole_ranges(6, &ranges));
+        assert!(is_in_hole_ranges(10, &ranges));
+        assert!(!is_in_hole_ranges(19, &ranges));
+        assert!(is_in_hole_ranges(22, &ranges));
+        assert!(!is_in_hole_ranges(26, &ranges));
+    }
+}

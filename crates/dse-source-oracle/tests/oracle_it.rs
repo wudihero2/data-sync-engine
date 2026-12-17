@@ -1,0 +1,704 @@
+//! Integration tests against a real Oracle database (gated behind `--features it`).
+//!
+//! Required environment variables:
+//!   - `DSE_ORACLE_DSN`          (e.g. `oracle:1521/FREEPDB1`)
+//!   - `DSE_ORACLE_USER`         (ALL_-only reader, e.g. `DSE_IT_READER`)
+//!   - `DSE_ORACLE_PASSWORD`
+//!   - `DSE_ORACLE_DBA_USER`     (DBA-view reader, e.g. `DSE_IT_READER_DBA`)
+//!   - `DSE_ORACLE_DBA_PASSWORD`
+//!
+//! Optional:
+//!   - `DSE_ORACLE_OWNER`          (default: `DSE_IT_MFG`)
+//!   - `DSE_ORACLE_OWNER_PASSWORD` (default: `dse_it_owner`)
+//!   - `DSE_IT_REQUIRED=1`         (panic instead of skip when env vars are missing)
+
+#![cfg(feature = "it")]
+
+use arrow::array::{Array, Decimal128Array, Int64Array, StringArray, TimestampMicrosecondArray};
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, Utc};
+use dse_core::cdc_holes::Tracker;
+use dse_core::traits::{SecretProvider, Source};
+use dse_core::{Error, Result};
+use dse_source_oracle::{
+    ChangeProbeTarget, ChunkMethod, DictLevel, DictView, OracleClient, OracleConfig,
+    OracleConnector, OracleSource, PlanRequest,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct StaticSecrets(HashMap<String, String>);
+
+#[async_trait]
+impl SecretProvider for StaticSecrets {
+    async fn resolve(&self, reference: &str) -> Result<String> {
+        self.0
+            .get(reference)
+            .cloned()
+            .ok_or_else(|| Error::NotFound)
+    }
+}
+
+struct ItEnv {
+    dsn: String,
+    reader_user: String,
+    reader_pass: String,
+    dba_user: String,
+    dba_pass: String,
+    owner_user: String,
+    owner_pass: String,
+}
+
+fn load_env() -> Option<ItEnv> {
+    let required = std::env::var("DSE_IT_REQUIRED").ok().as_deref() == Some("1");
+    let get_req = |name: &str| -> Option<String> {
+        match std::env::var(name).ok().filter(|v| !v.is_empty()) {
+            Some(v) => Some(v),
+            None if required => panic!("DSE_IT_REQUIRED=1 but missing required env var {name}"),
+            None => None,
+        }
+    };
+
+    let dsn = get_req("DSE_ORACLE_DSN")?;
+    let reader_user = get_req("DSE_ORACLE_USER")?;
+    let reader_pass = get_req("DSE_ORACLE_PASSWORD")?;
+    let dba_user = get_req("DSE_ORACLE_DBA_USER")?;
+    let dba_pass = get_req("DSE_ORACLE_DBA_PASSWORD")?;
+    let owner_user =
+        std::env::var("DSE_ORACLE_OWNER").unwrap_or_else(|_| "DSE_IT_MFG".to_string());
+    let owner_pass =
+        std::env::var("DSE_ORACLE_OWNER_PASSWORD").unwrap_or_else(|_| "dse_it_owner".to_string());
+
+    Some(ItEnv {
+        dsn,
+        reader_user,
+        reader_pass,
+        dba_user,
+        dba_pass,
+        owner_user,
+        owner_pass,
+    })
+}
+
+fn make_client(
+    dsn: &str,
+    user: &str,
+    pass: &str,
+    tz: &str,
+    batch_size: usize,
+) -> OracleClient {
+    let mut cfg = OracleConfig::new("IT_SRC", dsn, user, "pw", tz);
+    cfg.batch_size = batch_size;
+    cfg.fetch_array_size = 500;
+    let mut map = HashMap::new();
+    map.insert("pw".into(), pass.to_string());
+    let connector = OracleConnector::new(cfg, Arc::new(StaticSecrets(map))).unwrap();
+    OracleClient::new(connector)
+}
+
+fn owner_connect(env: &ItEnv) -> oracle::Connection {
+    oracle::Connection::connect(&env.owner_user, &env.owner_pass, &env.dsn)
+        .expect("connect as DSE_IT owner")
+}
+
+#[tokio::test]
+async fn dict_resolver_all_vs_dba_and_metadata() {
+    let Some(env) = load_env() else { return };
+
+    // 1. ALL_-only reader must resolve ALL_TABLES and never DBA_TABLES / DBA_EXTENTS
+    let all_client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 100);
+    let lot_meta = all_client
+        .table_metadata(&env.owner_user, "LOT_HIST")
+        .await
+        .unwrap();
+    assert_eq!(
+        all_client.dict_resolver().get_cached(DictView::Tables),
+        Some(DictLevel::All)
+    );
+    assert!(!lot_meta.is_iot);
+    assert!(!lot_meta.partitioned);
+    assert_eq!(
+        lot_meta.preferred_unique_key(),
+        Some(&["LOT_ID".to_string(), "SEQ_NO".to_string()][..])
+    );
+    assert!(lot_meta.arrow_schema().is_ok());
+
+    let part_meta = all_client
+        .table_metadata(&env.owner_user, "PROD_TXN")
+        .await
+        .unwrap();
+    assert!(part_meta.partitioned);
+    assert!(!part_meta.partitions.is_empty());
+
+    let iot_meta = all_client
+        .table_metadata(&env.owner_user, "RECIPE_IOT")
+        .await
+        .unwrap();
+    assert!(iot_meta.is_iot);
+    assert_eq!(
+        iot_meta.primary_key,
+        vec!["RECIPE_ID".to_string(), "STEP_NO".to_string()]
+    );
+
+    // 2. DBA-view reader must resolve DBA_TABLES and DBA_EXTENTS
+    let dba_client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "Asia/Taipei", 100);
+    let _ = dba_client
+        .table_metadata(&env.owner_user, "LOT_HIST")
+        .await
+        .unwrap();
+    assert_eq!(
+        dba_client.dict_resolver().get_cached(DictView::Tables),
+        Some(DictLevel::Dba)
+    );
+    let conn = dba_client.connector().connect().await.unwrap();
+    let ext_lvl = dba_client
+        .dict_resolver()
+        .resolve(&conn, DictView::Extents)
+        .unwrap();
+    assert_eq!(ext_lvl, DictLevel::Dba);
+}
+
+#[tokio::test]
+async fn planner_coverage_sum_of_chunks_equals_count_star() {
+    let Some(env) = load_env() else { return };
+
+    // Seed LOT_HIST (heap), PROD_TXN (partitioned), RECIPE_IOT (IOT), WORK_ORDER (single NUMBER PK)
+    {
+        let conn = owner_connect(&env);
+        for i in 1..=200i64 {
+            conn.execute(
+                "INSERT INTO LOT_HIST (LOT_ID, SEQ_NO, QTY, STATUS, STEP_CODE, UPDATED_AT) \
+                 VALUES (:1, 1, :2, 'RUN', 'ETCH', SYSTIMESTAMP)",
+                &[&format!("PLAN-LOT-{i:05}"), &(i as f64 * 1.25)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO WORK_ORDER (ORDER_ID, LOT_ID, PRODUCT_CODE, PLAN_QTY, STATUS, CREATED_AT, UPDATED_AT) \
+                 VALUES (:1, :2, 'PRD-A', :3, 'ACTIVE', SYSTIMESTAMP, SYSTIMESTAMP)",
+                &[&(10_000 + i), &format!("PLAN-LOT-{i:05}"), &(i as f64)],
+            )
+            .unwrap();
+            let dt = if i <= 100 {
+                NaiveDate::from_ymd_opt(2026, 1, 15).unwrap()
+            } else {
+                NaiveDate::from_ymd_opt(2026, 2, 15).unwrap()
+            };
+            conn.execute(
+                "INSERT INTO PROD_TXN (TXN_ID, TXN_DATE, LOT_ID, EQP_ID, AMOUNT, STATUS, UPDATED_AT) \
+                 VALUES (:1, :2, :3, 'EQP-1', :4, 'DONE', SYSTIMESTAMP)",
+                &[&(20_000 + i), &dt, &format!("PLAN-LOT-{i:05}"), &(i as f64 * 2.5)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO RECIPE_IOT (RECIPE_ID, STEP_NO, RECIPE_NAME, TARGET_TEMP, DURATION_SEC, UPDATED_AT) \
+                 VALUES (:1, :2, 'RCP-IT', 350.5, 120, SYSTIMESTAMP)",
+                &[&(30_000 + (i / 10)), &(i % 10)],
+            )
+            .unwrap();
+        }
+        conn.commit().unwrap();
+        conn.execute(
+            "BEGIN DBMS_STATS.GATHER_SCHEMA_STATS(ownname => USER); END;",
+            &[],
+        )
+        .unwrap();
+    }
+
+    let all_client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 64);
+    let dba_client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "Asia/Taipei", 64);
+
+    // Helper: sum rows across all planned splits using OracleSource (dse_core::traits::Source)
+    async fn read_all_splits(
+        client: &OracleClient,
+        meta: &dse_source_oracle::TableMeta,
+        splits: &[dse_core::Split],
+    ) -> usize {
+        let mut src = OracleSource::new(client.clone(), meta.clone());
+        let mut total = 0usize;
+        for sp in splits {
+            while let Some(batch) = src.read(sp).await.unwrap() {
+                total += batch.num_rows();
+            }
+        }
+        total
+    }
+
+    // 1. Heap table via SampleBlock (ALL_-only user)
+    let lot_meta = all_client
+        .table_metadata(&env.owner_user, "LOT_HIST")
+        .await
+        .unwrap();
+    let lot_req = PlanRequest::new(1, "mfg__lot_hist", 2);
+    let lot_splits = all_client.plan_chunks(&lot_meta, &lot_req).await.unwrap();
+    let lot_actual = read_all_splits(&all_client, &lot_meta, &lot_splits).await;
+    let lot_expected: i64 = owner_connect(&env)
+        .query_row_as("SELECT COUNT(*) FROM LOT_HIST", &[])
+        .unwrap();
+    assert_eq!(lot_actual as i64, lot_expected);
+
+    // 2. Partitioned table per-partition SampleBlock (ALL_-only user)
+    let part_meta = all_client
+        .table_metadata(&env.owner_user, "PROD_TXN")
+        .await
+        .unwrap();
+    let part_req = PlanRequest::new(2, "mfg__prod_txn", 2);
+    let part_splits = all_client.plan_chunks(&part_meta, &part_req).await.unwrap();
+    assert!(part_splits.iter().all(|s| s.partition.is_some()));
+    let part_actual = read_all_splits(&all_client, &part_meta, &part_splits).await;
+    let part_expected: i64 = owner_connect(&env)
+        .query_row_as("SELECT COUNT(*) FROM PROD_TXN", &[])
+        .unwrap();
+    assert_eq!(part_actual as i64, part_expected);
+
+    // 3. IOT auto-selects Index chunking (including Null chunk)
+    let iot_meta = all_client
+        .table_metadata(&env.owner_user, "RECIPE_IOT")
+        .await
+        .unwrap();
+    let iot_req = PlanRequest::new(3, "mfg__recipe_iot", 2);
+    let iot_splits = all_client.plan_chunks(&iot_meta, &iot_req).await.unwrap();
+    assert!(
+        iot_splits
+            .iter()
+            .any(|s| matches!(s.payload, dse_core::SplitPayload::Null { .. }))
+    );
+    let iot_actual = read_all_splits(&all_client, &iot_meta, &iot_splits).await;
+    let iot_expected: i64 = owner_connect(&env)
+        .query_row_as("SELECT COUNT(*) FROM RECIPE_IOT", &[])
+        .unwrap();
+    assert_eq!(iot_actual as i64, iot_expected);
+
+    // 4. DBA user: Extents planning on LOT_HIST + IndexFfs planning on WORK_ORDER
+    let mut ext_req = PlanRequest::new(4, "mfg__lot_hist", 2);
+    ext_req.method = ChunkMethod::Extents;
+    let ext_splits = dba_client.plan_chunks(&lot_meta, &ext_req).await.unwrap();
+    let ext_actual = read_all_splits(&dba_client, &lot_meta, &ext_splits).await;
+    assert_eq!(ext_actual as i64, lot_expected);
+
+    let wo_meta = dba_client
+        .table_metadata(&env.owner_user, "WORK_ORDER")
+        .await
+        .unwrap();
+    let mut ffs_req = PlanRequest::new(5, "mfg__work_order", 2);
+    ffs_req.method = ChunkMethod::IndexFfs;
+    let ffs_splits = dba_client.plan_chunks(&wo_meta, &ffs_req).await.unwrap();
+    let ffs_actual = read_all_splits(&dba_client, &wo_meta, &ffs_splits).await;
+    let wo_expected: i64 = owner_connect(&env)
+        .query_row_as("SELECT COUNT(*) FROM WORK_ORDER", &[])
+        .unwrap();
+    assert_eq!(ffs_actual as i64, wo_expected);
+}
+
+#[tokio::test]
+async fn cdc_reader_sees_bu_pairs_same_serial_and_change_probe() {
+    let Some(env) = load_env() else { return };
+
+    // Use tiny batch_size=1 to verify B and U sharing SERIAL_ID are NEVER split across batches
+    let reader = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 1);
+    let cdc_meta = reader
+        .table_metadata(&env.owner_user, "LOT_HIST_CDC")
+        .await
+        .unwrap();
+
+    let hw_before: u64 = owner_connect(&env)
+        .query_row_as::<Option<i64>>("SELECT MAX(SERIAL_ID) FROM LOT_HIST_CDC", &[])
+        .unwrap()
+        .unwrap_or(0) as u64;
+
+    {
+        let conn = owner_connect(&env);
+        conn.execute(
+            "INSERT INTO LOT_HIST (LOT_ID, SEQ_NO, QTY, STATUS, STEP_CODE, UPDATED_AT) \
+             VALUES ('CDC-BU-LOT', 1, 10.5, 'RUN', 'CMP', SYSTIMESTAMP)",
+            &[],
+        )
+        .unwrap();
+        // UK-changing update: SEQ_NO 1 -> 2
+        conn.execute(
+            "UPDATE LOT_HIST SET SEQ_NO = 2, QTY = 20.5 WHERE LOT_ID = 'CDC-BU-LOT' AND SEQ_NO = 1",
+            &[],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM LOT_HIST WHERE LOT_ID = 'CDC-BU-LOT' AND SEQ_NO = 2",
+            &[],
+        )
+        .unwrap();
+        conn.commit().unwrap();
+    }
+
+    // max_rows = 2 deliberately cuts right after 'I' + 'B' of the UPDATE pair!
+    // Reader must pull the trailing 'U' into the same poll & same batch.
+    let batches = reader
+        .read_cdc_after_hw(&cdc_meta, hw_before, 2)
+        .await
+        .unwrap();
+    let mut found_uk_bu = false;
+    for cb in &batches {
+        let op_col = cb
+            .batch
+            .column_by_name("OP_TYPE")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let seq_col = cb
+            .batch
+            .column_by_name("SEQ_NO")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let ser_col = cb
+            .batch
+            .column_by_name("SERIAL_ID")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        let ops: Vec<&str> = (0..op_col.len()).map(|i| op_col.value(i)).collect();
+        if ops.contains(&"B") || ops.contains(&"U") {
+            // B and U MUST appear together in this batch with identical SERIAL_ID
+            assert_eq!(cb.batch.num_rows(), 2);
+            assert_eq!(ser_col.value(0), ser_col.value(1));
+            assert_eq!(cb.serial_ids[0], cb.serial_ids[1]);
+            assert_eq!(ser_col.value(0), i128::from(cb.serial_ids[0]));
+            assert!(ops.contains(&"B") && ops.contains(&"U"));
+            let seqs: Vec<i64> = (0..seq_col.len()).map(|i| seq_col.value(i)).collect();
+            assert!(seqs.contains(&1) && seqs.contains(&2));
+            found_uk_bu = true;
+        }
+    }
+    assert!(
+        found_uk_bu,
+        "expected B/U pair with identical SERIAL_ID and UK change 1 -> 2"
+    );
+
+    // Also test grouped change_probe across all 3 CDC tables
+    let probe = reader
+        .change_probe(
+            &[
+                ChangeProbeTarget {
+                    tag: "lot".into(),
+                    owner: env.owner_user.clone(),
+                    cdc_table: "LOT_HIST_CDC".into(),
+                },
+                ChangeProbeTarget {
+                    tag: "wo".into(),
+                    owner: env.owner_user.clone(),
+                    cdc_table: "WORK_ORDER_CDC".into(),
+                },
+                ChangeProbeTarget {
+                    tag: "txn".into(),
+                    owner: env.owner_user.clone(),
+                    cdc_table: "PROD_TXN_CDC".into(),
+                },
+            ],
+            2,
+        )
+        .await
+        .unwrap();
+    assert!(probe["lot"].unwrap() > hw_before);
+}
+
+#[tokio::test]
+async fn cdc_long_tx_creates_hole_that_later_fills() {
+    let Some(env) = load_env() else { return };
+
+    let reader = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 100);
+    let cdc_meta = reader
+        .table_metadata(&env.owner_user, "LOT_HIST_CDC")
+        .await
+        .unwrap();
+
+    let hw_start: u64 = owner_connect(&env)
+        .query_row_as::<Option<i64>>("SELECT MAX(SERIAL_ID) FROM LOT_HIST_CDC", &[])
+        .unwrap()
+        .unwrap_or(0) as u64;
+    let mut tracker = Tracker::new(hw_start);
+
+    let conn_long = owner_connect(&env);
+    conn_long
+        .execute(
+            "INSERT INTO LOT_HIST (LOT_ID, SEQ_NO, QTY, STATUS, STEP_CODE, UPDATED_AT) \
+             VALUES ('LONG-TX-LOT', 1, 1.0, 'HOLD', 'ETCH', SYSTIMESTAMP)",
+            &[],
+        )
+        .unwrap();
+    let long_sid: u64 = conn_long
+        .query_row_as::<i64>(
+            "SELECT SERIAL_ID FROM LOT_HIST_CDC WHERE LOT_ID = 'LONG-TX-LOT' AND OP_TYPE = 'I'",
+            &[],
+        )
+        .unwrap() as u64;
+
+    let conn_fast = owner_connect(&env);
+    conn_fast
+        .execute(
+            "INSERT INTO LOT_HIST (LOT_ID, SEQ_NO, QTY, STATUS, STEP_CODE, UPDATED_AT) \
+             VALUES ('FAST-TX-LOT', 1, 2.0, 'RUN', 'ETCH', SYSTIMESTAMP)",
+            &[],
+        )
+        .unwrap();
+    conn_fast.commit().unwrap();
+
+    let tail = reader
+        .read_cdc_after_hw(&cdc_meta, tracker.high_watermark(), 100)
+        .await
+        .unwrap();
+    let seen: Vec<u64> = tail.iter().flat_map(|b| b.serial_ids.iter().copied()).collect();
+    assert!(!seen.contains(&long_sid));
+    tracker.observe(&seen, Duration::from_secs(1));
+    assert!(
+        tracker.holes().iter().any(|(&s, h)| s <= long_sid && long_sid <= h.end),
+        "long_sid {long_sid} must be tracked as a hole"
+    );
+
+    let before_commit = reader
+        .read_cdc_holes(&cdc_meta, &tracker, 500, 10)
+        .await
+        .unwrap();
+    assert!(before_commit.is_empty());
+
+    conn_long.commit().unwrap();
+    let filled = reader
+        .read_cdc_holes(&cdc_meta, &tracker, 500, 10)
+        .await
+        .unwrap();
+    let filled_ids: Vec<u64> = filled
+        .iter()
+        .flat_map(|b| b.serial_ids.iter().copied())
+        .collect();
+    assert!(filled_ids.contains(&long_sid));
+    tracker.observe(&filled_ids, Duration::from_secs(2));
+    assert!(
+        !tracker.holes().iter().any(|(&s, h)| s <= long_sid && long_sid <= h.end),
+        "long_sid {long_sid} must be cleared from holes after commit"
+    );
+}
+
+#[tokio::test]
+async fn cdc_rollback_hole_stays_unfilled() {
+    let Some(env) = load_env() else { return };
+
+    let reader = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "Asia/Taipei", 100);
+    let cdc_meta = reader
+        .table_metadata(&env.owner_user, "LOT_HIST_CDC")
+        .await
+        .unwrap();
+
+    let hw_start: u64 = owner_connect(&env)
+        .query_row_as::<Option<i64>>("SELECT MAX(SERIAL_ID) FROM LOT_HIST_CDC", &[])
+        .unwrap()
+        .unwrap_or(0) as u64;
+    let mut tracker = Tracker::new(hw_start);
+
+    let conn_rb = owner_connect(&env);
+    conn_rb
+        .execute(
+            "INSERT INTO LOT_HIST (LOT_ID, SEQ_NO, QTY, STATUS, STEP_CODE, UPDATED_AT) \
+             VALUES ('ROLLBACK-LOT', 1, 9.0, 'HOLD', 'CMP', SYSTIMESTAMP)",
+            &[],
+        )
+        .unwrap();
+    let rb_sid: u64 = conn_rb
+        .query_row_as::<i64>(
+            "SELECT SERIAL_ID FROM LOT_HIST_CDC WHERE LOT_ID = 'ROLLBACK-LOT' AND OP_TYPE = 'I'",
+            &[],
+        )
+        .unwrap() as u64;
+    conn_rb.rollback().unwrap();
+
+    let conn_fast = owner_connect(&env);
+    conn_fast
+        .execute(
+            "INSERT INTO LOT_HIST (LOT_ID, SEQ_NO, QTY, STATUS, STEP_CODE, UPDATED_AT) \
+             VALUES ('AFTER-RB-LOT', 1, 3.0, 'DONE', 'CMP', SYSTIMESTAMP)",
+            &[],
+        )
+        .unwrap();
+    conn_fast.commit().unwrap();
+
+    let tail = reader
+        .read_cdc_after_hw(&cdc_meta, tracker.high_watermark(), 100)
+        .await
+        .unwrap();
+    let seen: Vec<u64> = tail.iter().flat_map(|b| b.serial_ids.iter().copied()).collect();
+    tracker.observe(&seen, Duration::from_secs(10));
+    assert!(tracker.holes().iter().any(|(&s, h)| s <= rb_sid && rb_sid <= h.end));
+
+    let rb_poll = reader
+        .read_cdc_holes(&cdc_meta, &tracker, 500, 10)
+        .await
+        .unwrap();
+    assert!(rb_poll.is_empty());
+    assert!(tracker.holes().iter().any(|(&s, h)| s <= rb_sid && rb_sid <= h.end));
+}
+
+#[tokio::test]
+async fn dst_conversion_and_incremental_window() {
+    let Some(env) = load_env() else { return };
+
+    // Insert 3 rows into EQP_PARAM spanning America/Los_Angeles autumn DST fall-back (2026-11-01 01:30)
+    {
+        let conn = owner_connect(&env);
+        let t_before = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(0, 30, 0)
+            .unwrap(); // 07:30 UTC (PDT -07:00)
+        let t_ambig = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(1, 30, 0)
+            .unwrap(); // Ambiguous: 08:30 UTC (PDT) or 09:30 UTC (PST) -> design 1.3 picks 08:30 UTC + warns!
+        let t_after = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap(); // 10:30 UTC (PST -08:00)
+
+        for (id, ts) in [(9001i64, t_before), (9002, t_ambig), (9003, t_after)] {
+            conn.execute(
+                "INSERT INTO EQP_PARAM (PARAM_ID, EQP_ID, PARAM_NAME, PARAM_VALUE, UNIT, LAST_UPDATE_TIME) \
+                 VALUES (:1, 'EQP-DST', 'TEMP', 100.0, 'C', :2)",
+                &[&id, &ts],
+            )
+            .unwrap();
+        }
+        conn.commit().unwrap();
+    }
+
+    let la_client = make_client(
+        &env.dsn,
+        &env.reader_user,
+        &env.reader_pass,
+        "America/Los_Angeles",
+        100,
+    );
+    let eqp_meta = la_client
+        .table_metadata(&env.owner_user, "EQP_PARAM")
+        .await
+        .unwrap();
+
+    // Window: watermark=08:00 UTC, overlap=1h (-> lo=07:00 UTC), now=11:00 UTC, safety=15m (-> hi=10:45 UTC)
+    let wm: DateTime<Utc> = "2026-11-01T08:00:00Z".parse().unwrap();
+    let now: DateTime<Utc> = "2026-11-01T11:00:00Z".parse().unwrap();
+    let (batches, hi_utc, warnings) = la_client
+        .read_incremental_window(
+            &eqp_meta,
+            "LAST_UPDATE_TIME",
+            wm,
+            Duration::from_secs(3600),
+            Duration::from_secs(900),
+            Some(now),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(hi_utc, "2026-11-01T10:45:00Z".parse::<DateTime<Utc>>().unwrap());
+    assert!(!warnings.is_empty(), "expected DST ambiguity warning for 01:30 local");
+
+    let mut got: HashMap<i64, DateTime<Utc>> = HashMap::new();
+    for b in &batches {
+        let ids = b
+            .column_by_name("PARAM_ID")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let luts = b
+            .column_by_name("LAST_UPDATE_TIME")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        for i in 0..b.num_rows() {
+            let dt = DateTime::from_timestamp_micros(luts.value(i)).unwrap();
+            got.insert(ids.value(i), dt);
+        }
+    }
+
+    assert_eq!(
+        got[&9001],
+        "2026-11-01T07:30:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+    // Ambiguous 01:30 local -> earlier instant (08:30 UTC) per design 1.3
+    assert_eq!(
+        got[&9002],
+        "2026-11-01T08:30:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+    assert_eq!(
+        got[&9003],
+        "2026-11-01T10:30:00Z".parse::<DateTime<Utc>>().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn binary_search_serial_at_timestamp() {
+    let Some(env) = load_env() else { return };
+
+    let reader = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 100);
+    let conn = owner_connect(&env);
+    // Use WORK_ORDER_CDC (separate sequence from LOT_HIST_CDC so timestamps are isolated and clean)
+    conn.execute("ALTER SESSION SET TIME_ZONE = 'UTC'", &[])
+        .unwrap();
+
+    // Group 1 (t1): 3 rows
+    for i in 1..=3i64 {
+        conn.execute(
+            "INSERT INTO WORK_ORDER (ORDER_ID, LOT_ID, PRODUCT_CODE, PLAN_QTY, STATUS, CREATED_AT, UPDATED_AT) \
+             VALUES (:1, 'BS-1', 'PRD-BS', 10, 'RUN', SYSTIMESTAMP, SYSTIMESTAMP)",
+            &[&(500_000 + i)],
+        )
+        .unwrap();
+    }
+    conn.commit().unwrap();
+
+    std::thread::sleep(Duration::from_millis(1200));
+    let mid_ts: oracle::sql_type::Timestamp = conn
+        .query_row_as("SELECT SYSTIMESTAMP FROM DUAL", &[])
+        .unwrap();
+    let (mid_utc, _) =
+        dse_source_oracle::tz::oracle_timestamp_to_utc(&mid_ts, true, chrono_tz::UTC).unwrap();
+
+    // Inject a rollback hole right at the boundary to ensure binary search tolerates holes
+    conn.execute(
+        "INSERT INTO WORK_ORDER (ORDER_ID, LOT_ID, PRODUCT_CODE, PLAN_QTY, STATUS, CREATED_AT, UPDATED_AT) \
+         VALUES (500999, 'BS-HOLE', 'PRD-BS', 10, 'RUN', SYSTIMESTAMP, SYSTIMESTAMP)",
+        &[],
+    )
+    .unwrap();
+    conn.rollback().unwrap();
+
+    std::thread::sleep(Duration::from_millis(1200));
+    // Group 2 (t2 > mid_utc): 3 rows
+    for i in 1..=3i64 {
+        conn.execute(
+            "INSERT INTO WORK_ORDER (ORDER_ID, LOT_ID, PRODUCT_CODE, PLAN_QTY, STATUS, CREATED_AT, UPDATED_AT) \
+             VALUES (:1, 'BS-2', 'PRD-BS', 10, 'RUN', SYSTIMESTAMP, SYSTIMESTAMP)",
+            &[&(501_000 + i)],
+        )
+        .unwrap();
+    }
+    conn.commit().unwrap();
+
+    let expected_first_group2: u64 = conn
+        .query_row_as::<i64>(
+            "SELECT MIN(SERIAL_ID) FROM WORK_ORDER_CDC WHERE LOT_ID = 'BS-2'",
+            &[],
+        )
+        .unwrap() as u64;
+
+    let found = reader
+        .binary_search_serial_at(&env.owner_user, "WORK_ORDER_CDC", mid_utc)
+        .await
+        .unwrap();
+    assert_eq!(found, Some(expected_first_group2));
+
+    // Far future timestamp -> None
+    let future = Utc::now() + chrono::Duration::hours(24);
+    let none_found = reader
+        .binary_search_serial_at(&env.owner_user, "WORK_ORDER_CDC", future)
+        .await
+        .unwrap();
+    assert_eq!(none_found, None);
+}
