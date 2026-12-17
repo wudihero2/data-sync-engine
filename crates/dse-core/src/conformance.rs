@@ -186,3 +186,214 @@ pub async fn state_store<T: StateStore>(factory: impl Fn() -> T) {
         state_store_strict(factory).await;
     }
 }
+
+/// Conformance suite for [`WorkerRegistry`]: register, heartbeat renewal, TTL expiry,
+/// re-registration, and graceful deregistration.
+pub async fn worker_registry<T: WorkerRegistry>(
+    factory: impl Fn() -> T,
+    advance: impl Fn(Duration),
+) {
+    let reg = factory();
+    let w1 = WorkerInfo {
+        id: "worker-1".into(),
+        host: "pod-1.local".into(),
+        version: "0.1.0".into(),
+        capabilities: vec!["cdc".into(), "snapshot".into()],
+    };
+    let w2 = WorkerInfo {
+        id: "worker-2".into(),
+        host: "pod-2.local".into(),
+        version: "0.1.0".into(),
+        capabilities: vec!["dq".into()],
+    };
+
+    // Zero TTL rejected
+    assert!(matches!(
+        reg.register(&w1, Duration::ZERO).await,
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        reg.heartbeat("worker-1", Duration::ZERO).await,
+        Err(Error::InvalidInput(_))
+    ));
+    // Unknown worker heartbeat -> NotFound
+    assert!(matches!(
+        reg.heartbeat("missing", TTL).await,
+        Err(Error::NotFound)
+    ));
+
+    // Register both workers
+    reg.register(&w1, TTL).await.unwrap();
+    reg.register(&w2, TTL).await.unwrap();
+    let list = reg.list_workers().await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].info, w1);
+    assert_eq!(list[1].info, w2);
+    assert!(list[0].expires_at > list[0].heartbeat_at);
+
+    // Advance half TTL and heartbeat w1 only; then advance past w2's original TTL
+    advance(Duration::from_secs(6));
+    reg.heartbeat(&w1.id, TTL).await.unwrap();
+    advance(Duration::from_secs(6));
+
+    let alive = reg.list_workers().await.unwrap();
+    assert_eq!(alive.len(), 1);
+    assert_eq!(alive[0].info.id, w1.id);
+    // Expired worker cannot heartbeat without re-registering
+    assert!(matches!(
+        reg.heartbeat(&w2.id, TTL).await,
+        Err(Error::NotFound)
+    ));
+
+    // Re-registering w2 brings it back; deregistering w1 removes it immediately (and is idempotent)
+    reg.register(&w2, TTL).await.unwrap();
+    reg.deregister(&w1.id).await.unwrap();
+    reg.deregister(&w1.id).await.unwrap();
+    let final_list = reg.list_workers().await.unwrap();
+    assert_eq!(final_list.len(), 1);
+    assert_eq!(final_list[0].info.id, w2.id);
+    reg.deregister(&w2.id).await.unwrap();
+    assert!(reg.list_workers().await.unwrap().is_empty());
+}
+
+/// Conformance suite for [`RuntimeInspector`] paired with a [`StateStore`] on the same backend.
+pub async fn runtime_inspector<T, S>(
+    coord_factory: impl Fn() -> T,
+    state_factory: impl Fn() -> S,
+    advance: impl Fn(Duration),
+) where
+    T: LeaseStore + LeaderElection + WorkQueue + WorkerRegistry + RuntimeInspector,
+    S: StateStore,
+{
+    let coord = coord_factory();
+    let state = state_factory();
+
+    // Initially empty
+    assert!(
+        RuntimeInspector::list_work_items(&coord, 100)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        RuntimeInspector::current_leader(&coord)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        RuntimeInspector::list_workers(&coord)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        RuntimeInspector::list_checkpoint_tables(&coord)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 1. Work items: pending -> leased -> done
+    let s1 = split(10);
+    let s2 = split(20);
+    coord.enqueue(s1.clone()).await.unwrap();
+    coord.enqueue(s2.clone()).await.unwrap();
+    let pending = RuntimeInspector::list_work_items(&coord, 100)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(pending.iter().all(|w| w.state == WorkItemState::Pending));
+
+    // Highest est_rows (id=20) is leased first
+    let leased = coord.lease("reader-a", 1, TTL).await.unwrap();
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0].split.id, 20);
+    let after_lease = RuntimeInspector::list_work_items(&coord, 100)
+        .await
+        .unwrap();
+    let w20 = after_lease.iter().find(|w| w.split.id == 20).unwrap();
+    assert_eq!(w20.state, WorkItemState::Leased);
+    assert_eq!(w20.owner.as_deref(), Some("reader-a"));
+    assert_eq!(w20.token, Some(leased[0].lease.token));
+    assert!(w20.expires_at.is_some());
+
+    coord.complete(&leased[0].lease).await.unwrap();
+    let after_done = RuntimeInspector::list_work_items(&coord, 100)
+        .await
+        .unwrap();
+    let w20_done = after_done.iter().find(|w| w.split.id == 20).unwrap();
+    assert_eq!(w20_done.state, WorkItemState::Done);
+    assert!(w20_done.owner.is_none());
+
+    // 2. Leases & LeaderElection
+    let leader_l = coord.campaign("leader-1", TTL).await.unwrap().unwrap();
+    let cur_leader = RuntimeInspector::current_leader(&coord)
+        .await
+        .unwrap()
+        .expect("active leader must be visible");
+    assert_eq!(cur_leader.owner, "leader-1");
+    assert_eq!(cur_leader.token, leader_l.token);
+    assert!(cur_leader.active);
+
+    let enum_l = LeaseStore::acquire(&coord, "enum:t1", "worker-x", TTL)
+        .await
+        .unwrap()
+        .unwrap();
+    let leases = RuntimeInspector::list_leases(&coord, 100).await.unwrap();
+    let found_enum = leases
+        .iter()
+        .find(|l| l.key == enum_l.key)
+        .expect("enumerator lease must appear in list_leases");
+    assert_eq!(found_enum.owner, "worker-x");
+    assert_eq!(found_enum.token, enum_l.token);
+    assert!(found_enum.active);
+
+    // 3. Workers via RuntimeInspector::list_workers
+    let worker = WorkerInfo {
+        id: "worker-x".into(),
+        host: "host-x".into(),
+        version: "0.2.0".into(),
+        capabilities: vec!["cdc".into()],
+    };
+    coord.register(&worker, TTL).await.unwrap();
+    let workers = RuntimeInspector::list_workers(&coord).await.unwrap();
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0].info, worker);
+
+    // 4. Checkpoint tables via StateStore + RuntimeInspector::list_checkpoint_tables
+    state
+        .save_batch(&[
+            Checkpoint {
+                table: "tbl_b".into(),
+                token: 1,
+                state: json!({"hw": 10}),
+            },
+            Checkpoint {
+                table: "tbl_a".into(),
+                token: 1,
+                state: json!({"hw": 20}),
+            },
+        ])
+        .await
+        .unwrap();
+    let cp_tables = RuntimeInspector::list_checkpoint_tables(&coord)
+        .await
+        .unwrap();
+    assert_eq!(cp_tables, vec!["tbl_a".to_string(), "tbl_b".to_string()]);
+
+    // 5. After TTL expiry, leader and worker expire
+    advance(TTL);
+    assert!(
+        RuntimeInspector::current_leader(&coord)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        RuntimeInspector::list_workers(&coord)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

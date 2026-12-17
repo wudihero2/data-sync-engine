@@ -7,3 +7,13 @@ CREATE TABLE IF NOT EXISTS dse_scope(scope text PRIMARY KEY, slots bigint NOT NU
 CREATE TABLE IF NOT EXISTS dse_config(key text PRIMARY KEY, version bigint NOT NULL, value jsonb NOT NULL);
 CREATE TABLE IF NOT EXISTS dse_config_version(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),version bigint NOT NULL);
 INSERT INTO dse_config_version VALUES(true,0) ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS dse_worker(
+    id text PRIMARY KEY,
+    host text NOT NULL,
+    version text NOT NULL,
+    capabilities jsonb NOT NULL DEFAULT '[]'::jsonb,
+    started_at timestamptz NOT NULL DEFAULT now(),
+    heartbeat_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX IF NOT EXISTS dse_worker_expires ON dse_worker(expires_at);

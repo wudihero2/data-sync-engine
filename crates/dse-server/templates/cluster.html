@@ -64,24 +64,28 @@
     <table class="table cc-table align-middle mb-0">
       <thead>
         <tr>
-          <th>{{ t.job_owner }}</th>
+          <th>{{ t.worker_id }}</th>
           <th>{{ t.cluster_is_leader }}</th>
-          <th>{{ t.cluster_lease_count }}</th>
-          <th>{{ t.cluster_held_keys }}</th>
-          <th>{{ t.cluster_latest_expiry }}</th>
+          <th>{{ t.worker_host }}</th>
+          <th>{{ t.worker_version }}</th>
+          <th>{{ t.worker_caps }}</th>
+          <th>{{ t.worker_heartbeat }}</th>
+          <th>{{ t.worker_expires }}</th>
         </tr>
       </thead>
       <tbody>
         {% if workers.is_empty() %}
-        <tr><td colspan="5" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        <tr><td colspan="7" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
         {% else %}
         {% for w in workers %}
         <tr>
-          <td class="cc-name cc-mono">{{ w.owner }}</td>
+          <td class="cc-name cc-mono">{{ w.id }}</td>
           <td>{% if w.is_leader %}<span class="cc-tag cc-tag-info">{{ t.cluster_is_leader }}</span>{% else %}-{% endif %}</td>
-          <td class="cc-mono">{{ w.active_leases }}</td>
-          <td class="cc-mono">{{ w.held_keys }}</td>
-          <td class="cc-mono">{{ w.latest_expiry }}</td>
+          <td class="cc-mono">{{ w.host }}</td>
+          <td class="cc-mono">{{ w.version }}</td>
+          <td class="cc-mono">{{ w.capabilities }}</td>
+          <td class="cc-mono">{{ w.heartbeat_at }}</td>
+          <td class="cc-mono">{{ w.expires_at }}</td>
         </tr>
         {% endfor %}
         {% endif %}

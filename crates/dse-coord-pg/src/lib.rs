@@ -280,3 +280,201 @@ impl ConfigStore for PgCoord {
         )
     }
 }
+#[async_trait]
+impl WorkerRegistry for PgCoord {
+    async fn register(&self, info: &WorkerInfo, d: Duration) -> Result<()> {
+        if info.id.trim().is_empty() {
+            return Err(Error::InvalidInput("worker id must not be empty".into()));
+        }
+        let caps =
+            serde_json::to_value(&info.capabilities).map_err(|e| Error::Backend(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO dse_worker(id,host,version,capabilities,started_at,heartbeat_at,expires_at) \
+             VALUES($1,$2,$3,$4,now(),now(),now()+$5*interval '1 second') \
+             ON CONFLICT(id) DO UPDATE SET \
+               host=EXCLUDED.host, \
+               version=EXCLUDED.version, \
+               capabilities=EXCLUDED.capabilities, \
+               started_at=CASE WHEN dse_worker.expires_at<=now() THEN now() ELSE dse_worker.started_at END, \
+               heartbeat_at=now(), \
+               expires_at=EXCLUDED.expires_at",
+        )
+        .bind(&info.id)
+        .bind(&info.host)
+        .bind(&info.version)
+        .bind(caps)
+        .bind(ttl(d)?)
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+    async fn heartbeat(&self, worker_id: &str, d: Duration) -> Result<()> {
+        let n = sqlx::query(
+            "UPDATE dse_worker SET heartbeat_at=now(), expires_at=now()+$2*interval '1 second' \
+             WHERE id=$1 AND expires_at>now()",
+        )
+        .bind(worker_id)
+        .bind(ttl(d)?)
+        .execute(&self.pool)
+        .await
+        .map_err(err)?
+        .rows_affected();
+        if n == 1 { Ok(()) } else { Err(Error::NotFound) }
+    }
+    async fn deregister(&self, worker_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM dse_worker WHERE id=$1")
+            .bind(worker_id)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+    async fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
+        let rows = sqlx::query(
+            "SELECT id,host,version,capabilities,started_at,heartbeat_at,expires_at \
+             FROM dse_worker WHERE expires_at>now() ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let caps_val: Value = r.get("capabilities");
+            let capabilities: Vec<String> =
+                serde_json::from_value(caps_val).map_err(|e| Error::Backend(e.to_string()))?;
+            out.push(WorkerRecord {
+                info: WorkerInfo {
+                    id: r.get("id"),
+                    host: r.get("host"),
+                    version: r.get("version"),
+                    capabilities,
+                },
+                started_at: r.get("started_at"),
+                heartbeat_at: r.get("heartbeat_at"),
+                expires_at: r.get("expires_at"),
+            });
+        }
+        Ok(out)
+    }
+}
+#[async_trait]
+impl RuntimeInspector for PgCoord {
+    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        let lim = if limit == 0 {
+            1000i64
+        } else {
+            i64::try_from(limit).map_err(|_| Error::Overflow)?
+        };
+        let rows = sqlx::query(
+            "SELECT w.split, w.done, l.owner, l.token, l.expires, (l.expires > now()) AS lease_active \
+             FROM dse_work w \
+             LEFT JOIN dse_lease l ON l.key = 'work:' || w.id \
+             ORDER BY w.done ASC, w.est_rows DESC, w.id ASC \
+             LIMIT $1",
+        )
+        .bind(lim)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let split: Split = serde_json::from_value(r.get("split"))
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            let done: bool = r.get("done");
+            let lease_active: Option<bool> = r.get("lease_active");
+            let is_leased = lease_active.unwrap_or(false);
+            let state = if done {
+                WorkItemState::Done
+            } else if is_leased {
+                WorkItemState::Leased
+            } else {
+                WorkItemState::Pending
+            };
+            let (owner, token, expires_at) = if is_leased {
+                let owner: Option<String> = r.get("owner");
+                let token: Option<i64> = r.get("token");
+                let expires: Option<DateTime<Utc>> = r.get("expires");
+                (owner, token.and_then(|t| u64::try_from(t).ok()), expires)
+            } else {
+                (None, None, None)
+            };
+            out.push(WorkItemInfo {
+                split,
+                state,
+                owner,
+                token,
+                expires_at,
+            });
+        }
+        Ok(out)
+    }
+    async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>> {
+        let lim = if limit == 0 {
+            1000i64
+        } else {
+            i64::try_from(limit).map_err(|_| Error::Overflow)?
+        };
+        let rows = sqlx::query(
+            "SELECT key, owner, token, expires, (expires > now()) AS active \
+             FROM dse_lease \
+             ORDER BY active DESC, key ASC \
+             LIMIT $1",
+        )
+        .bind(lim)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let token = u64::try_from(r.get::<i64, _>("token")).map_err(|_| Error::Overflow)?;
+            out.push(LeaseInfo {
+                key: r.get("key"),
+                owner: r.get("owner"),
+                token,
+                expires_at: r.get("expires"),
+                active: r.get("active"),
+            });
+        }
+        Ok(out)
+    }
+    async fn current_leader(&self) -> Result<Option<LeaseInfo>> {
+        let row = sqlx::query(
+            "SELECT key, owner, token, expires \
+             FROM dse_lease \
+             WHERE key = 'leader' AND expires > now()",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(err)?;
+        row.map(|r| {
+            let token = u64::try_from(r.get::<i64, _>("token")).map_err(|_| Error::Overflow)?;
+            Ok(LeaseInfo {
+                key: r.get("key"),
+                owner: r.get("owner"),
+                token,
+                expires_at: r.get("expires"),
+                active: true,
+            })
+        })
+        .transpose()
+    }
+    async fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
+        <Self as WorkerRegistry>::list_workers(self).await
+    }
+    async fn list_checkpoint_tables(&self) -> Result<Vec<String>> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT to_regclass(format('%I.dse_checkpoint', current_schema())) IS NOT NULL",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(err)?;
+        if !exists {
+            return Ok(Vec::new());
+        }
+        sqlx::query_scalar("SELECT table_name FROM dse_checkpoint ORDER BY table_name ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)
+    }
+}

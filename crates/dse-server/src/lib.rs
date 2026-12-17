@@ -3,17 +3,18 @@
 //! Provides:
 //! - Configurable storage backends via [`StoreBundle`] (`local` using `dse-coord-local` +
 //!   in-memory stores, or `pg` using `dse-coord-pg` + `dse-state-pg` + PostgreSQL append-only
-//!   `dse_audit` and `dse_approval` tables)
+//!   `dse_audit`, `dse_approval`, and hashed-token `dse_session` tables)
 //! - Axum + Askama bilingual (`zh-TW` / `en`) console with embedded Bootstrap 5.3 assets
-//! - Argon2id password authentication, HMAC-signed `HttpOnly; SameSite=Lax` cookies,
-//!   CSRF verification on every `POST`, login lockout rate limiting, and explicit first-admin bootstrap
+//! - Argon2id password authentication, HMAC-signed `HttpOnly; SameSite=Lax` cookies backed by
+//!   [`SessionStore`] (`InMemorySessionStore` / `PgSessionStore`), CSRF verification on every
+//!   `POST`, login lockout rate limiting, and explicit first-admin bootstrap
 //! - 4-role RBAC (`viewer`, `operator`, `approver`, `admin`) enforced on every route
 //! - Append-only [`AuditStore`] trait (`InMemoryAuditStore`, `PgAuditStore`)
 //! - Two-person approval workflow (`DataInit`, `SwitchSource`, `Replay`, `Purge`) with pre-submit
 //!   impact preview, backed by [`ApprovalStore`] (`InMemoryApprovalStore`, `PgApprovalStore`), plus
 //!   admin-only emergency single-person execution flagged in audit
-//! - Read-only Overview checkpoints (`StateStore`), `/jobs` (`WorkQueue` + leases), and `/cluster`
-//!   (leader/rebalancer + active workers)
+//! - Read-only Overview checkpoints (`StateStore` + `dse_core::traits::RuntimeInspector`),
+//!   `/jobs` (`WorkQueue` + leases), and `/cluster` (leader + `WorkerRegistry` heartbeats)
 //! - `/healthz` and Prometheus `/metrics`
 
 pub mod approval;
@@ -31,8 +32,9 @@ pub use approval::{
 };
 pub use audit::{AuditEntry, AuditStore, InMemoryAuditStore};
 pub use auth::{
-    CSRF_COOKIE_NAME, LANG_COOKIE_NAME, LoginRateLimiter, PublicUser, Role, SESSION_COOKIE_NAME,
-    Session, SessionManager, UserService, generate_signing_key, hash_password, verify_password,
+    CSRF_COOKIE_NAME, InMemorySessionStore, LANG_COOKIE_NAME, LoginRateLimiter, PublicUser, Role,
+    SESSION_COOKIE_NAME, Session, SessionManager, SessionRecord, SessionStore, UserService,
+    generate_signing_key, hash_password, hash_session_token, verify_password,
 };
 pub use i18n::{Lang, Strings};
 pub use metrics::Metrics;
@@ -41,8 +43,7 @@ pub use models::{
     SyncTableConfig, Versioned,
 };
 pub use stores::{
-    ClusterSnapshot, LeaseView, LocalRuntime, PgApprovalStore, PgAuditStore, PgRuntimeInspector,
-    RuntimeInspector, StoreBundle, StoreConfig, StoreMode, WorkItemView, WorkerView,
+    PgApprovalStore, PgAuditStore, PgSessionStore, StoreBundle, StoreConfig, StoreMode,
     run_console_migrations,
 };
 pub use web::{AppState, build_router};

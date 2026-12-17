@@ -30,6 +30,13 @@ struct Held {
     lease: Lease,
     until: Duration,
 }
+#[derive(Clone)]
+struct HeldWorker {
+    info: WorkerInfo,
+    started: Duration,
+    heartbeat: Duration,
+    until: Duration,
+}
 #[derive(Default)]
 struct Data {
     token: u64,
@@ -39,12 +46,14 @@ struct Data {
     limits: BTreeMap<String, usize>,
     checkpoints: BTreeMap<String, Checkpoint>,
     configs: BTreeMap<String, ConfigEntry>,
+    workers: BTreeMap<String, HeldWorker>,
     version: u64,
 }
 #[derive(Clone)]
 pub struct Local {
     data: Arc<Mutex<Data>>,
     clock: Arc<dyn Clock>,
+    base_wall: DateTime<Utc>,
 }
 impl Default for Local {
     fn default() -> Self {
@@ -56,7 +65,11 @@ impl Local {
         Self {
             data: Arc::new(Mutex::new(Data::default())),
             clock,
+            base_wall: Utc::now(),
         }
+    }
+    fn wall_time(&self, d: Duration) -> DateTime<Utc> {
+        self.base_wall + chrono::Duration::from_std(d).unwrap_or_else(|_| chrono::Duration::zero())
     }
     fn deadline(&self, ttl: Duration) -> Result<Duration> {
         if ttl.is_zero() {
@@ -107,7 +120,7 @@ impl Local {
     async fn release_inner(&self, l: &Lease) -> Result<()> {
         let mut d = self.data.lock().await;
         self.validate(&d, l)?;
-        d.leases.remove(&l.key);
+        d.leases.get_mut(&l.key).unwrap().until = self.clock.now();
         Ok(())
     }
     async fn finish(&self, l: &Lease, retry: bool) -> Result<()> {
@@ -119,7 +132,7 @@ impl Local {
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or(Error::StaleToken)?;
         d.work.get_mut(&id).ok_or(Error::NotFound)?.1 = !retry;
-        d.leases.remove(&l.key);
+        d.leases.get_mut(&l.key).unwrap().until = self.clock.now();
         Ok(())
     }
 }
@@ -279,5 +292,140 @@ impl ConfigStore for Local {
     }
     async fn config_version(&self) -> Result<u64> {
         Ok(self.data.lock().await.version)
+    }
+}
+#[async_trait]
+impl WorkerRegistry for Local {
+    async fn register(&self, info: &WorkerInfo, ttl: Duration) -> Result<()> {
+        if info.id.trim().is_empty() {
+            return Err(Error::InvalidInput("worker id must not be empty".into()));
+        }
+        let until = self.deadline(ttl)?;
+        let now = self.clock.now();
+        let mut d = self.data.lock().await;
+        let started = d
+            .workers
+            .get(&info.id)
+            .filter(|w| w.until > now)
+            .map(|w| w.started)
+            .unwrap_or(now);
+        d.workers.insert(
+            info.id.clone(),
+            HeldWorker {
+                info: info.clone(),
+                started,
+                heartbeat: now,
+                until,
+            },
+        );
+        Ok(())
+    }
+    async fn heartbeat(&self, worker_id: &str, ttl: Duration) -> Result<()> {
+        let until = self.deadline(ttl)?;
+        let now = self.clock.now();
+        let mut d = self.data.lock().await;
+        let w = d.workers.get_mut(worker_id).ok_or(Error::NotFound)?;
+        if w.until <= now {
+            return Err(Error::NotFound);
+        }
+        w.heartbeat = now;
+        w.until = until;
+        Ok(())
+    }
+    async fn deregister(&self, worker_id: &str) -> Result<()> {
+        self.data.lock().await.workers.remove(worker_id);
+        Ok(())
+    }
+    async fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
+        let now = self.clock.now();
+        let d = self.data.lock().await;
+        Ok(d.workers
+            .values()
+            .filter(|w| w.until > now)
+            .map(|w| WorkerRecord {
+                info: w.info.clone(),
+                started_at: self.wall_time(w.started),
+                heartbeat_at: self.wall_time(w.heartbeat),
+                expires_at: self.wall_time(w.until),
+            })
+            .collect())
+    }
+}
+#[async_trait]
+impl RuntimeInspector for Local {
+    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        let now = self.clock.now();
+        let d = self.data.lock().await;
+        let mut items: Vec<&(Split, bool)> = d.work.values().collect();
+        items.sort_by_key(|(s, done)| {
+            (
+                *done,
+                std::cmp::Reverse(s.estimated_rows.unwrap_or(0)),
+                s.id,
+            )
+        });
+        let take_n = if limit == 0 { items.len() } else { limit };
+        Ok(items
+            .into_iter()
+            .take(take_n)
+            .map(|(split, done)| {
+                let lease_key = format!("work:{}", split.id);
+                let active_lease = d.leases.get(&lease_key).filter(|h| h.until > now);
+                let state = if *done {
+                    WorkItemState::Done
+                } else if active_lease.is_some() {
+                    WorkItemState::Leased
+                } else {
+                    WorkItemState::Pending
+                };
+                WorkItemInfo {
+                    split: split.clone(),
+                    state,
+                    owner: active_lease.map(|h| h.lease.owner.clone()),
+                    token: active_lease.map(|h| h.lease.token),
+                    expires_at: active_lease.map(|h| self.wall_time(h.until)),
+                }
+            })
+            .collect())
+    }
+    async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>> {
+        let now = self.clock.now();
+        let d = self.data.lock().await;
+        let mut out: Vec<LeaseInfo> = d
+            .leases
+            .values()
+            .map(|h| LeaseInfo {
+                key: h.lease.key.clone(),
+                owner: h.lease.owner.clone(),
+                token: h.lease.token,
+                expires_at: self.wall_time(h.until),
+                active: h.until > now,
+            })
+            .collect();
+        out.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.key.cmp(&b.key)));
+        if limit > 0 {
+            out.truncate(limit);
+        }
+        Ok(out)
+    }
+    async fn current_leader(&self) -> Result<Option<LeaseInfo>> {
+        let now = self.clock.now();
+        let d = self.data.lock().await;
+        Ok(d.leases
+            .get("leader")
+            .filter(|h| h.until > now)
+            .map(|h| LeaseInfo {
+                key: h.lease.key.clone(),
+                owner: h.lease.owner.clone(),
+                token: h.lease.token,
+                expires_at: self.wall_time(h.until),
+                active: true,
+            }))
+    }
+    async fn list_workers(&self) -> Result<Vec<WorkerRecord>> {
+        <Self as WorkerRegistry>::list_workers(self).await
+    }
+    async fn list_checkpoint_tables(&self) -> Result<Vec<String>> {
+        Ok(self.data.lock().await.checkpoints.keys().cloned().collect())
     }
 }

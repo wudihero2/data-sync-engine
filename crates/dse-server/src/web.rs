@@ -13,7 +13,7 @@ use crate::models::{
     CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig,
     SyncTableConfig,
 };
-use crate::stores::{LeaseView, RuntimeInspector, StoreBundle, StoreMode, WorkItemView, WorkerView};
+use crate::stores::{StoreBundle, StoreMode};
 use askama::Template;
 use axum::Router;
 use axum::extract::{Form, MatchedPath, Path, Request, State};
@@ -21,11 +21,15 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
-use chrono::Utc;
-use dse_core::traits::{LeaderElection, LeaseStore, StateStore, WorkQueue};
+use chrono::{DateTime, Utc};
+use dse_core::traits::{
+    LeaderElection, LeaseInfo, LeaseStore, RuntimeInspector, StateStore, WorkItemInfo, WorkQueue,
+    WorkerRecord, WorkerRegistry,
+};
 use dse_core::{Error, Split, SplitPayload};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -48,6 +52,7 @@ pub struct AppState {
     pub lease_store: Arc<dyn LeaseStore>,
     pub leader_election: Arc<dyn LeaderElection>,
     pub work_queue: Arc<dyn WorkQueue>,
+    pub worker_registry: Arc<dyn WorkerRegistry>,
     pub inspector: Arc<dyn RuntimeInspector>,
     pub users: UserService,
     pub approvals: ApprovalService,
@@ -66,7 +71,11 @@ impl AppState {
             bundle,
             signing_key,
             Duration::from_secs(8 * 3600),
-            LoginRateLimiter::new(5, Duration::from_secs(15 * 60), Duration::from_secs(15 * 60)),
+            LoginRateLimiter::new(
+                5,
+                Duration::from_secs(15 * 60),
+                Duration::from_secs(15 * 60),
+            ),
         )
     }
 
@@ -84,7 +93,7 @@ impl AppState {
             Arc::clone(&bundle.audit_store),
             Arc::clone(&metrics),
         );
-        let sessions = SessionManager::new(signing_key, session_ttl);
+        let sessions = SessionManager::with_store(signing_key, session_ttl, bundle.session_store);
         let seed_seq = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(1) << 12;
         Self {
             store_mode: bundle.mode,
@@ -93,6 +102,7 @@ impl AppState {
             lease_store: bundle.lease_store,
             leader_election: bundle.leader_election,
             work_queue: bundle.work_queue,
+            worker_registry: bundle.worker_registry,
             inspector: bundle.inspector,
             users,
             approvals,
@@ -369,7 +379,10 @@ async fn switch_lang(Path(lang): Path<String>, headers: HeaderMap) -> Response {
 }
 
 fn extract_safe_relative_path(referer: &str) -> Option<String> {
-    let path = if let Some(rest) = referer.strip_prefix("http://").or_else(|| referer.strip_prefix("https://")) {
+    let path = if let Some(rest) = referer
+        .strip_prefix("http://")
+        .or_else(|| referer.strip_prefix("https://"))
+    {
         let idx = rest.find('/')?;
         &rest[idx..]
     } else {
@@ -416,9 +429,8 @@ fn render_login_with_csrf(
         login_csrf: login_csrf.clone(),
     };
     let mut resp = render_template(status, &tmpl);
-    let cookie = format!(
-        "{CSRF_COOKIE_NAME}={login_csrf}; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600"
-    );
+    let cookie =
+        format!("{CSRF_COOKIE_NAME}={login_csrf}; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600");
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
     }
@@ -620,17 +632,29 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         Err(resp) => return resp,
     };
     let nav = build_nav(&state, &auth).await;
-    let source_count = state.config_repo.list_sources().await.map(|v| v.len()).unwrap_or(0);
+    let source_count = state
+        .config_repo
+        .list_sources()
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
     let table_cfgs = state.config_repo.list_tables().await.unwrap_or_default();
     let table_count = table_cfgs.len();
-    let schedule_count = state.config_repo.list_schedules().await.map(|v| v.len()).unwrap_or(0);
+    let schedule_count = state
+        .config_repo
+        .list_schedules()
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
     let config_version = state.config_repo.config_version().await.unwrap_or(0);
     let pending_approvals = nav.pending_approvals;
     let audit_count = state.audit.count().await.unwrap_or(0);
 
     let now = Utc::now();
+    let mut seen_tables = BTreeSet::new();
     let mut tables = Vec::with_capacity(table_cfgs.len());
     for v in table_cfgs {
+        seen_tables.insert(v.item.name.clone());
         let cp = state.state_store.load(&v.item.name).await.ok().flatten();
         let sum =
             CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
@@ -639,6 +663,38 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
             source: v.item.source,
             mode: v.item.mode,
             paused: v.item.paused,
+            high_watermark: if sum.has_checkpoint {
+                sum.high_watermark.to_string()
+            } else {
+                "-".into()
+            },
+            hole_count: sum.hole_count,
+            suspect_hole_count: sum.suspect_hole_count,
+            last_batch_id: if sum.has_checkpoint {
+                sum.last_batch_id.to_string()
+            } else {
+                "-".into()
+            },
+            lag_display: sum.lag_display,
+        });
+    }
+    for cp_table in state
+        .inspector
+        .list_checkpoint_tables()
+        .await
+        .unwrap_or_default()
+    {
+        if !seen_tables.insert(cp_table.clone()) {
+            continue;
+        }
+        let cp = state.state_store.load(&cp_table).await.ok().flatten();
+        let sum =
+            CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        tables.push(OverviewTableRow {
+            name: cp_table,
+            source: "-".into(),
+            mode: "-".into(),
+            paused: false,
             high_watermark: if sum.has_checkpoint {
                 sum.high_watermark.to_string()
             } else {
@@ -1014,7 +1070,11 @@ async fn tables_set_paused(
                 AuditParams {
                     actor: &auth.session.username,
                     role: auth.role,
-                    action: if paused { "table.pause" } else { "table.resume" },
+                    action: if paused {
+                        "table.pause"
+                    } else {
+                        "table.resume"
+                    },
                     target: &saved.item.name,
                     before: Some(before),
                     after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
@@ -1728,8 +1788,124 @@ async fn schedules_run_now(
 }
 
 // ---------------------------------------------------------------------------
-// 4b. Jobs (工作 — read-only WorkQueue & Leases)
+// 4b. Jobs (工作 — read-only WorkQueue & Leases via dse_core::traits::RuntimeInspector)
 // ---------------------------------------------------------------------------
+
+fn fmt_utc(dt: DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%d %H:%M:%S UTC").to_string()
+}
+
+fn payload_kind_label(payload: &SplitPayload) -> &'static str {
+    match payload {
+        SplitPayload::RowId { .. } => "rowid",
+        SplitPayload::Index { .. } => "index",
+        SplitPayload::Serial { .. } => "serial",
+        SplitPayload::Holes(_) => "holes",
+        SplitPayload::Watermark { .. } => "watermark",
+        SplitPayload::Null { .. } => "null",
+    }
+}
+
+fn lease_category_label(key: &str) -> &'static str {
+    if key == "leader" {
+        "leader"
+    } else if key.starts_with("lease:") {
+        "lease"
+    } else if key.starts_with("work:") {
+        "work"
+    } else if key.starts_with("slot:") {
+        "slot"
+    } else {
+        "other"
+    }
+}
+
+struct WorkItemRowView {
+    id: String,
+    job_id: u64,
+    table: String,
+    payload_kind: &'static str,
+    estimated_rows: String,
+    state: &'static str,
+    owner: String,
+    token: String,
+    expires_at: String,
+}
+
+impl From<WorkItemInfo> for WorkItemRowView {
+    fn from(w: WorkItemInfo) -> Self {
+        Self {
+            id: w.split.id.to_string(),
+            job_id: w.split.job_id,
+            table: w.split.table,
+            payload_kind: payload_kind_label(&w.split.payload),
+            estimated_rows: w
+                .split
+                .estimated_rows
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
+            state: w.state.as_str(),
+            owner: w.owner.unwrap_or_else(|| "-".into()),
+            token: w
+                .token
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into()),
+            expires_at: w.expires_at.map(fmt_utc).unwrap_or_else(|| "-".into()),
+        }
+    }
+}
+
+struct LeaseRowView {
+    key: String,
+    category: &'static str,
+    owner: String,
+    token: u64,
+    expires_at: String,
+    active: bool,
+}
+
+impl From<LeaseInfo> for LeaseRowView {
+    fn from(l: LeaseInfo) -> Self {
+        Self {
+            category: lease_category_label(&l.key),
+            key: l.key,
+            owner: l.owner,
+            token: l.token,
+            expires_at: fmt_utc(l.expires_at),
+            active: l.active,
+        }
+    }
+}
+
+struct WorkerRowView {
+    id: String,
+    is_leader: bool,
+    host: String,
+    version: String,
+    capabilities: String,
+    heartbeat_at: String,
+    expires_at: String,
+}
+
+impl WorkerRowView {
+    fn from_record(w: WorkerRecord, leader_owner: Option<&str>) -> Self {
+        let is_leader = leader_owner.is_some_and(|o| o == w.info.id);
+        let capabilities = if w.info.capabilities.is_empty() {
+            "-".into()
+        } else {
+            w.info.capabilities.join(", ")
+        };
+        Self {
+            id: w.info.id,
+            is_leader,
+            host: w.info.host,
+            version: w.info.version,
+            capabilities,
+            heartbeat_at: fmt_utc(w.heartbeat_at),
+            expires_at: fmt_utc(w.expires_at),
+        }
+    }
+}
 
 #[derive(Template)]
 #[template(path = "jobs.html")]
@@ -1739,8 +1915,8 @@ struct JobsTemplate {
     active: &'static str,
     flash_error: Option<String>,
     flash_ok: Option<String>,
-    work_items: Vec<WorkItemView>,
-    leases: Vec<LeaseView>,
+    work_items: Vec<WorkItemRowView>,
+    leases: Vec<LeaseRowView>,
 }
 
 async fn jobs_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1750,8 +1926,22 @@ async fn jobs_page(State(state): State<AppState>, headers: HeaderMap) -> Respons
         Err(resp) => return resp,
     };
     let nav = build_nav(&state, &auth).await;
-    let work_items = state.inspector.list_work_items(200).await.unwrap_or_default();
-    let leases = state.inspector.list_leases(200).await.unwrap_or_default();
+    let work_items = state
+        .inspector
+        .list_work_items(200)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(WorkItemRowView::from)
+        .collect();
+    let leases = state
+        .inspector
+        .list_leases(200)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(LeaseRowView::from)
+        .collect();
     let tmpl = JobsTemplate {
         t,
         nav: Some(nav),
@@ -1765,7 +1955,7 @@ async fn jobs_page(State(state): State<AppState>, headers: HeaderMap) -> Respons
 }
 
 // ---------------------------------------------------------------------------
-// 4c. Cluster (叢集 — read-only Leader & Active Workers)
+// 4c. Cluster (叢集 — read-only Leader & WorkerRegistry heartbeats)
 // ---------------------------------------------------------------------------
 
 #[derive(Template)]
@@ -1778,8 +1968,8 @@ struct ClusterTemplate {
     flash_ok: Option<String>,
     store_mode: &'static str,
     config_version: u64,
-    leader: Option<LeaseView>,
-    workers: Vec<WorkerView>,
+    leader: Option<LeaseRowView>,
+    workers: Vec<WorkerRowView>,
 }
 
 async fn cluster_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1790,7 +1980,13 @@ async fn cluster_page(State(state): State<AppState>, headers: HeaderMap) -> Resp
     };
     let nav = build_nav(&state, &auth).await;
     let config_version = state.config_repo.config_version().await.unwrap_or(0);
-    let snap = state.inspector.cluster_snapshot().await.unwrap_or_default();
+    let leader_info = state.inspector.current_leader().await.ok().flatten();
+    let leader_owner = leader_info.as_ref().map(|l| l.owner.clone());
+    let worker_records = state.inspector.list_workers().await.unwrap_or_default();
+    let workers = worker_records
+        .into_iter()
+        .map(|w| WorkerRowView::from_record(w, leader_owner.as_deref()))
+        .collect();
     let tmpl = ClusterTemplate {
         t,
         nav: Some(nav),
@@ -1799,8 +1995,8 @@ async fn cluster_page(State(state): State<AppState>, headers: HeaderMap) -> Resp
         flash_ok: None,
         store_mode: state.store_mode.as_str(),
         config_version,
-        leader: snap.leader,
-        workers: snap.workers,
+        leader: leader_info.map(LeaseRowView::from),
+        workers,
     };
     render_template(StatusCode::OK, &tmpl)
 }
@@ -2007,11 +2203,8 @@ async fn approvals_preview(
         .flatten()
         .map(|v| v.item);
     let cp = state.state_store.load(target).await.ok().flatten();
-    let cp_sum = CheckpointSummary::from_checkpoint(
-        cp.as_ref(),
-        Utc::now(),
-        DEFAULT_HOLE_SUSPECT_AFTER_MS,
-    );
+    let cp_sum =
+        CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
     match ApprovalService::build_preview(
         action,
         target,
@@ -2155,7 +2348,9 @@ async fn approvals_approve(
         Err(Error::InvalidInput(msg)) if msg.contains("two-person rule") => {
             render_approvals_page(&state, &auth, t, StatusCode::FORBIDDEN, Some(msg), None).await
         }
-        Err(Error::NotFound) => (StatusCode::NOT_FOUND, "approval request not found").into_response(),
+        Err(Error::NotFound) => {
+            (StatusCode::NOT_FOUND, "approval request not found").into_response()
+        }
         Err(Error::Conflict) => {
             render_approvals_page(
                 &state,
@@ -2204,7 +2399,9 @@ async fn approvals_reject(
         .await
     {
         Ok(_) => Redirect::to("/approvals").into_response(),
-        Err(Error::NotFound) => (StatusCode::NOT_FOUND, "approval request not found").into_response(),
+        Err(Error::NotFound) => {
+            (StatusCode::NOT_FOUND, "approval request not found").into_response()
+        }
         Err(Error::Conflict) => {
             render_approvals_page(
                 &state,

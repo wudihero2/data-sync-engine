@@ -68,9 +68,7 @@ impl TestEnv {
             ("username", username),
             ("password", password),
         ]);
-        let resp = self
-            .post_form("/login", &body, Some(&login_cookie))
-            .await;
+        let resp = self.post_form("/login", &body, Some(&login_cookie)).await;
         assert_eq!(
             resp.status(),
             StatusCode::SEE_OTHER,
@@ -122,12 +120,7 @@ impl TestEnv {
             .unwrap()
     }
 
-    pub async fn post_form(
-        &self,
-        uri: &str,
-        body: &str,
-        cookie: Option<&str>,
-    ) -> Response<Body> {
+    pub async fn post_form(&self, uri: &str, body: &str, cookie: Option<&str>) -> Response<Body> {
         let mut req = Request::builder()
             .method("POST")
             .uri(uri)

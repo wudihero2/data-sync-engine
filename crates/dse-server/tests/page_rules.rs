@@ -15,7 +15,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{TestEnv, body_text, form_encode};
-use dse_core::traits::Checkpoint;
+use dse_core::traits::{Checkpoint, WorkerInfo};
 use dse_core::{Split, SplitPayload};
 use dse_server::{DangerousAction, Role, ScheduleConfig, SourceConfig, SyncTableConfig};
 use serde_json::json;
@@ -235,6 +235,19 @@ async fn seed_all_pages(env: &TestEnv) {
     env.state
         .lease_store
         .acquire("enum:lot_hist", "pod-worker-1", Duration::from_secs(60))
+        .await
+        .unwrap();
+    env.state
+        .worker_registry
+        .register(
+            &WorkerInfo {
+                id: "pod-leader-1".into(),
+                host: "node-1.intranet".into(),
+                version: "0.1.0".into(),
+                capabilities: vec!["cdc".into(), "snapshot".into()],
+            },
+            Duration::from_secs(60),
+        )
         .await
         .unwrap();
 }

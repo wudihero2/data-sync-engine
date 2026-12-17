@@ -2,23 +2,35 @@
 mod support;
 use dse_coord_pg::PgCoord;
 use dse_core::{Split, SplitPayload, conformance, traits::*};
+use dse_state_pg::PgStateStore;
 use std::time::Duration;
 async fn suite(which: u8) {
     let Some((admin, pool, schema)) = support::setup().await else {
         return;
     };
     let s = PgCoord::new(pool.clone()).await.unwrap();
+    let st = if which == 7 {
+        Some(PgStateStore::new(pool.clone()).await.unwrap())
+    } else {
+        None
+    };
     let result = tokio::spawn(async move {
         // Conformance uses a synchronous clock callback. These suites run on a
         // multithread runtime and wait real server time, never a simulated clock.
-        let advance = |d: Duration| std::thread::sleep(d + Duration::from_millis(30));
+        // Add a modest buffer for container/VM clock skew under parallel load.
+        let advance = |d: Duration| std::thread::sleep(d + Duration::from_millis(250));
         match which {
             0 => conformance::lease_store(|| s.clone(), advance).await,
             1 => conformance::leader(|| s.clone(), advance).await,
             2 => conformance::work_queue(|| s.clone(), advance).await,
             3 => conformance::trigger_dedup(|| s.clone()).await,
             4 => conformance::concurrency_limiter(|| s.clone(), advance).await,
-            _ => conformance::config_store(|| s.clone()).await,
+            5 => conformance::config_store(|| s.clone()).await,
+            6 => conformance::worker_registry(|| s.clone(), advance).await,
+            _ => {
+                let st = st.unwrap();
+                conformance::runtime_inspector(|| s.clone(), || st.clone(), advance).await;
+            }
         }
     })
     .await;
@@ -48,6 +60,14 @@ async fn slots() {
 #[tokio::test(flavor = "multi_thread")]
 async fn config() {
     suite(5).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn workers() {
+    suite(6).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn inspector() {
+    suite(7).await;
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn contention() {

@@ -48,3 +48,14 @@ async fn state() {
 async fn config() {
     conformance::config_store(Local::default).await;
 }
+#[tokio::test]
+async fn workers() {
+    let c = Arc::new(Manual::default());
+    conformance::worker_registry(|| Local::new(c.clone()), |d| c.advance(d)).await;
+}
+#[tokio::test]
+async fn inspector() {
+    let c = Arc::new(Manual::default());
+    let local = Local::new(c.clone());
+    conformance::runtime_inspector(|| local.clone(), || local.clone(), |d| c.advance(d)).await;
+}

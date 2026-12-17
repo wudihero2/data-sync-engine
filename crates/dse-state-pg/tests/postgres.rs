@@ -9,6 +9,8 @@ async fn common_and_strict() {
     let store = PgStateStore::new(pool.clone()).await.unwrap();
     let result = tokio::spawn(async move {
         dse_core::conformance::state_store(|| store.clone()).await;
+        let tables = store.list_checkpoint_tables().await.unwrap();
+        assert_eq!(tables, vec!["a", "b", "common_a", "common_b"]);
     })
     .await;
     support::cleanup(admin, pool, schema).await;

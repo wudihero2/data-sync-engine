@@ -45,3 +45,14 @@ CREATE TABLE IF NOT EXISTS dse_approval (
     execution_stub  text
 );
 CREATE INDEX IF NOT EXISTS dse_approval_status_idx ON dse_approval (status, id DESC);
+
+-- Server-side console sessions (stores SHA-256 token hash only; never plaintext session tokens).
+CREATE TABLE IF NOT EXISTS dse_session (
+    token_hash  text PRIMARY KEY,
+    username    text NOT NULL,
+    csrf_token  text NOT NULL,
+    expires_at  timestamptz NOT NULL,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS dse_session_user_idx ON dse_session (username);
+CREATE INDEX IF NOT EXISTS dse_session_exp_idx ON dse_session (expires_at);

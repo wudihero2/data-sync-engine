@@ -3,13 +3,14 @@
 
 use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_core::traits::ConfigStore;
 use dse_core::{Error, Result};
 use hmac::{Hmac, Mac};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -179,47 +180,131 @@ pub fn get_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+/// Hash a raw session token with SHA-256 hex so persistent stores never hold plaintext tokens.
+pub fn hash_session_token(raw_token: &str) -> String {
+    hex::encode(Sha256::digest(raw_token.as_bytes()))
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
+    /// Hashed session token (`SHA-256` hex); never the raw cookie token.
     pub id: String,
     pub username: String,
     pub csrf_token: String,
     pub expires_at: DateTime<Utc>,
 }
 
-/// Server-side session table with HMAC-signed cookies.
+/// Persistent session storage record (keyed by SHA-256 `token_hash` only).
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+    pub token_hash: String,
+    pub username: String,
+    pub csrf_token: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Session persistence contract (`InMemorySessionStore` in local mode, `PgSessionStore` in pg mode).
+#[async_trait]
+pub trait SessionStore: Send + Sync {
+    async fn put(&self, record: SessionRecord) -> Result<()>;
+    /// Return the session for `token_hash` only if it exists and is not expired.
+    async fn get(&self, token_hash: &str) -> Result<Option<SessionRecord>>;
+    /// Revoke a single session by its `token_hash` (logout).
+    async fn delete(&self, token_hash: &str) -> Result<()>;
+    /// Revoke all sessions belonging to `username` (user disable).
+    async fn delete_for_user(&self, username: &str) -> Result<()>;
+}
+
+/// In-memory [`SessionStore`] used in `local` mode and unit tests.
+#[derive(Default, Clone)]
+pub struct InMemorySessionStore {
+    sessions: Arc<RwLock<HashMap<String, SessionRecord>>>,
+}
+
+impl InMemorySessionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl SessionStore for InMemorySessionStore {
+    async fn put(&self, record: SessionRecord) -> Result<()> {
+        self.sessions
+            .write()
+            .await
+            .insert(record.token_hash.clone(), record);
+        Ok(())
+    }
+
+    async fn get(&self, token_hash: &str) -> Result<Option<SessionRecord>> {
+        let guard = self.sessions.read().await;
+        let Some(rec) = guard.get(token_hash).cloned() else {
+            return Ok(None);
+        };
+        if rec.expires_at <= Utc::now() {
+            drop(guard);
+            self.sessions.write().await.remove(token_hash);
+            return Ok(None);
+        }
+        Ok(Some(rec))
+    }
+
+    async fn delete(&self, token_hash: &str) -> Result<()> {
+        self.sessions.write().await.remove(token_hash);
+        Ok(())
+    }
+
+    async fn delete_for_user(&self, username: &str) -> Result<()> {
+        self.sessions
+            .write()
+            .await
+            .retain(|_, s| s.username != username);
+        Ok(())
+    }
+}
+
+/// Server-side session manager with HMAC-signed cookies and hashed-token persistence via [`SessionStore`].
 #[derive(Clone)]
 pub struct SessionManager {
     signing_key: Arc<Vec<u8>>,
     ttl: Duration,
-    sessions: Arc<RwLock<HashMap<String, Session>>>,
+    store: Arc<dyn SessionStore>,
 }
 
 impl SessionManager {
     pub fn new(signing_key: Vec<u8>, ttl: Duration) -> Self {
+        Self::with_store(signing_key, ttl, Arc::new(InMemorySessionStore::new()))
+    }
+
+    pub fn with_store(signing_key: Vec<u8>, ttl: Duration, store: Arc<dyn SessionStore>) -> Self {
         Self {
             signing_key: Arc::new(signing_key),
             ttl,
-            sessions: Arc::new(RwLock::new(HashMap::new())),
+            store,
         }
     }
 
     pub async fn create(&self, username: &str) -> (Session, String) {
-        let id = random_hex(24);
+        let raw_token = random_hex(24);
+        let token_hash = hash_session_token(&raw_token);
         let csrf_token = random_hex(24);
         let expires_at =
             Utc::now() + chrono::Duration::from_std(self.ttl).unwrap_or(chrono::Duration::hours(8));
+        let record = SessionRecord {
+            token_hash: token_hash.clone(),
+            username: username.to_string(),
+            csrf_token: csrf_token.clone(),
+            expires_at,
+        };
+        let _ = self.store.put(record).await;
         let session = Session {
-            id: id.clone(),
+            id: token_hash,
             username: username.to_string(),
             csrf_token,
             expires_at,
         };
-        self.sessions
-            .write()
-            .await
-            .insert(id.clone(), session.clone());
-        let signed = sign_cookie_value(&self.signing_key, &id);
+        let signed = sign_cookie_value(&self.signing_key, &raw_token);
         let cookie = format!(
             "{SESSION_COOKIE_NAME}={signed}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}",
             self.ttl.as_secs()
@@ -228,26 +313,27 @@ impl SessionManager {
     }
 
     pub async fn lookup(&self, signed_cookie: &str) -> Option<Session> {
-        let id = verify_cookie_value(&self.signing_key, signed_cookie)?;
-        let guard = self.sessions.read().await;
-        let session = guard.get(id)?.clone();
-        if session.expires_at <= Utc::now() {
-            drop(guard);
-            self.sessions.write().await.remove(id);
+        let raw_token = verify_cookie_value(&self.signing_key, signed_cookie)?;
+        let token_hash = hash_session_token(raw_token);
+        let rec = self.store.get(&token_hash).await.ok()??;
+        if rec.expires_at <= Utc::now() {
+            let _ = self.store.delete(&token_hash).await;
             return None;
         }
-        Some(session)
+        Some(Session {
+            id: rec.token_hash,
+            username: rec.username,
+            csrf_token: rec.csrf_token,
+            expires_at: rec.expires_at,
+        })
     }
 
     pub async fn revoke(&self, session_id: &str) {
-        self.sessions.write().await.remove(session_id);
+        let _ = self.store.delete(session_id).await;
     }
 
     pub async fn revoke_user(&self, username: &str) {
-        self.sessions
-            .write()
-            .await
-            .retain(|_, s| s.username != username);
+        let _ = self.store.delete_for_user(username).await;
     }
 
     pub fn clear_cookie_header() -> String {
@@ -287,11 +373,7 @@ impl LoginRateLimiter {
         let guard = self.state.read().await;
         let st = guard.get(key)?;
         let until = st.locked_until?;
-        if until > now {
-            Some(until - now)
-        } else {
-            None
-        }
+        if until > now { Some(until - now) } else { None }
     }
 
     /// Record a failed login attempt; returns true if the key is now locked.

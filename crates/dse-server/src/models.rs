@@ -60,9 +60,9 @@ impl SourceConfig {
             || sref.bytes().any(|b| b.is_ascii_whitespace())
             || lower_ref.contains("password=")
             || lower_ref.contains("secret=")
-            || !sref.bytes().all(|b| {
-                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':')
-            })
+            || !sref
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'))
         {
             return Err(Error::InvalidInput(
                 "secret_ref must be a SecretProvider reference (e.g. env:DSE_ORACLE_PASS or oracle/mfga), never a raw password".into(),
@@ -196,7 +196,10 @@ impl ScheduleConfig {
                 self.misfire_policy
             )));
         }
-        if !matches!(self.overlap_policy.as_str(), "skip" | "queue" | "cancel_old") {
+        if !matches!(
+            self.overlap_policy.as_str(),
+            "skip" | "queue" | "cancel_old"
+        ) {
             return Err(Error::InvalidInput(format!(
                 "invalid overlap_policy '{}'",
                 self.overlap_policy
@@ -215,7 +218,11 @@ impl ScheduleConfig {
         let mut cursor = from;
         for _ in 0..5 {
             let fire = next_fire(&self.cron, &self.timezone, cursor)?;
-            out.push(fire.with_timezone(&tz).format("%Y-%m-%d %H:%M %Z").to_string());
+            out.push(
+                fire.with_timezone(&tz)
+                    .format("%Y-%m-%d %H:%M %Z")
+                    .to_string(),
+            );
             cursor = fire;
         }
         Ok(out)
@@ -450,7 +457,11 @@ struct RawSavedHole {
 
 impl CheckpointSummary {
     /// Parse a [`Checkpoint`] stored by `dse-engine` (or compatible JSON) into display metrics.
-    pub fn from_checkpoint(cp: Option<&Checkpoint>, now: DateTime<Utc>, suspect_after_ms: u64) -> Self {
+    pub fn from_checkpoint(
+        cp: Option<&Checkpoint>,
+        now: DateTime<Utc>,
+        suspect_after_ms: u64,
+    ) -> Self {
         let Some(cp) = cp else {
             return Self {
                 has_checkpoint: false,

@@ -14,5 +14,6 @@ chrono.workspace = true
 serde_json.workspace = true
 [dev-dependencies]
 dse-core = { path = "../dse-core", features = ["conformance"] }
+dse-state-pg = { path = "../dse-state-pg" }
 [lints]
 workspace = true

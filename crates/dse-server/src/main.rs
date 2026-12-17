@@ -55,16 +55,16 @@ fn parse_args() -> Result<CliArgs, String> {
                 );
             }
             "--bootstrap-admin-password" => {
-                bootstrap_admin_password = Some(
-                    args.next()
-                        .ok_or_else(|| "--bootstrap-admin-password requires a password".to_string())?,
-                );
+                bootstrap_admin_password =
+                    Some(args.next().ok_or_else(|| {
+                        "--bootstrap-admin-password requires a password".to_string()
+                    })?);
             }
             "--session-secret" => {
-                session_secret = Some(
-                    args.next()
-                        .ok_or_else(|| "--session-secret requires a hex/string secret".to_string())?,
-                );
+                session_secret =
+                    Some(args.next().ok_or_else(|| {
+                        "--session-secret requires a hex/string secret".to_string()
+                    })?);
             }
             "--help" | "-h" => {
                 eprintln!(

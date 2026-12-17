@@ -75,15 +75,69 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
 
     // (path, viewer, operator, approver, admin)
     let matrix: &[(&str, StatusCode, StatusCode, StatusCode, StatusCode)] = &[
-        ("/", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
-        ("/tables", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
-        ("/sources", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
-        ("/schedules", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
-        ("/jobs", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
-        ("/cluster", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
-        ("/approvals", StatusCode::OK, StatusCode::OK, StatusCode::OK, StatusCode::OK),
-        ("/audit", StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, StatusCode::OK, StatusCode::OK),
-        ("/users", StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, StatusCode::FORBIDDEN, StatusCode::OK),
+        (
+            "/",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/tables",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/sources",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/schedules",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/jobs",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/cluster",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/approvals",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/audit",
+            StatusCode::FORBIDDEN,
+            StatusCode::FORBIDDEN,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/users",
+            StatusCode::FORBIDDEN,
+            StatusCode::FORBIDDEN,
+            StatusCode::FORBIDDEN,
+            StatusCode::OK,
+        ),
     ];
 
     for &(path, exp_v, exp_o, exp_ap, exp_ad) in matrix {
@@ -96,10 +150,26 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
             "anon GET {path} location"
         );
 
-        assert_eq!(env.get(path, Some(&viewer_c)).await.status(), exp_v, "viewer GET {path}");
-        assert_eq!(env.get(path, Some(&oper_c)).await.status(), exp_o, "operator GET {path}");
-        assert_eq!(env.get(path, Some(&appr_c)).await.status(), exp_ap, "approver GET {path}");
-        assert_eq!(env.get(path, Some(&admin_c)).await.status(), exp_ad, "admin GET {path}");
+        assert_eq!(
+            env.get(path, Some(&viewer_c)).await.status(),
+            exp_v,
+            "viewer GET {path}"
+        );
+        assert_eq!(
+            env.get(path, Some(&oper_c)).await.status(),
+            exp_o,
+            "operator GET {path}"
+        );
+        assert_eq!(
+            env.get(path, Some(&appr_c)).await.status(),
+            exp_ap,
+            "approver GET {path}"
+        );
+        assert_eq!(
+            env.get(path, Some(&admin_c)).await.status(),
+            exp_ad,
+            "admin GET {path}"
+        );
     }
 }
 
@@ -184,7 +254,10 @@ async fn rbac_matrix_post_config_routes() {
                 ("overlap_policy", "skip"),
             ],
         ),
-        ("/schedules/nightly_reconcile/toggle", vec![("expected_version", "1")]),
+        (
+            "/schedules/nightly_reconcile/toggle",
+            vec![("expected_version", "1")],
+        ),
         ("/schedules/nightly_reconcile/run", vec![]),
         (
             "/approvals/preview",

@@ -1,34 +1,31 @@
-//! Store wiring (`local` vs `pg`), PostgreSQL implementations of [`AuditStore`] and
-//! [`ApprovalStore`], and read-only runtime inspection for `/jobs` and `/cluster`.
+//! Store wiring (`local` vs `pg`) and PostgreSQL implementations of [`AuditStore`],
+//! [`ApprovalStore`], and [`SessionStore`].
 //!
-//! - `local` mode uses [`dse_coord_local::Local`] wrapped by [`LocalRuntime`] (which mirrors
-//!   active work items and leases for read-only UI inspection without modifying `dse-core`),
-//!   alongside [`InMemoryAuditStore`] and [`InMemoryApprovalStore`].
-//! - `pg` mode uses [`dse_coord_pg::PgCoord`] and [`dse_state_pg::PgStateStore`], runs
-//!   idempotent console migrations (`migrations/001_console.sql`) for `dse_audit` (append-only)
-//!   and `dse_approval`, and reads live `dse_work` and `dse_lease` rows via [`PgRuntimeInspector`].
+//! - `local` mode uses [`dse_coord_local::Local`] directly for `ConfigStore`, `StateStore`,
+//!   `LeaseStore`, `LeaderElection`, `WorkQueue`, `WorkerRegistry`, and `RuntimeInspector`,
+//!   alongside [`InMemoryAuditStore`], [`InMemoryApprovalStore`], and [`InMemorySessionStore`].
+//! - `pg` mode uses [`dse_coord_pg::PgCoord`] and [`dse_state_pg::PgStateStore`] directly for
+//!   all coordination, state, worker registry, and runtime inspection traits, runs idempotent
+//!   console migrations (`migrations/001_console.sql`) for `dse_audit` (append-only),
+//!   `dse_approval`, and `dse_session` (hashed tokens only).
 
 use crate::approval::{
     ApprovalRequest, ApprovalStatus, ApprovalStore, DangerousAction, InMemoryApprovalStore,
 };
 use crate::audit::{AuditEntry, AuditStore, InMemoryAuditStore};
-use crate::auth::Role;
+use crate::auth::{InMemorySessionStore, Role, SessionRecord, SessionStore};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use dse_coord_local::Local;
 use dse_coord_pg::PgCoord;
 use dse_core::traits::{
-    ConfigStore, LeaderElection, Lease, LeaseStore, LeasedSplit, StateStore, WorkQueue,
+    ConfigStore, LeaderElection, LeaseStore, RuntimeInspector, StateStore, WorkQueue,
+    WorkerRegistry,
 };
-use dse_core::{Error, Result, Split, SplitPayload};
+use dse_core::{Error, Result};
 use dse_state_pg::PgStateStore;
-use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};
-use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::RwLock;
 
 /// Storage backend mode selected via CLI `--store-mode` or `DSE_STORE_MODE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,394 +84,15 @@ impl std::fmt::Debug for StoreConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Read-only RuntimeInspector views (for /jobs and /cluster)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct WorkItemView {
-    pub id: String,
-    pub job_id: u64,
-    pub table: String,
-    pub payload_kind: String,
-    pub estimated_rows: String,
-    pub state: String,
-    pub owner: String,
-    pub token: String,
-    pub expires_at: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct LeaseView {
-    pub key: String,
-    pub category: String,
-    pub owner: String,
-    pub token: u64,
-    pub expires_at: String,
-    pub active: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct WorkerView {
-    pub owner: String,
-    pub is_leader: bool,
-    pub active_leases: usize,
-    pub held_keys: String,
-    pub latest_expiry: String,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ClusterSnapshot {
-    pub leader: Option<LeaseView>,
-    pub workers: Vec<WorkerView>,
-}
-
-/// Read-only inspection contract for `/jobs` and `/cluster`.
-///
-/// `dse-core`'s coordination traits (`LeaseStore`, `WorkQueue`, `LeaderElection`) intentionally
-/// expose write/claim primitives only; this internal trait bridges read-only UI inspection for
-/// both PostgreSQL (`dse_work` / `dse_lease`) and Local mode.
-#[async_trait]
-pub trait RuntimeInspector: Send + Sync {
-    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemView>>;
-    async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseView>>;
-    async fn cluster_snapshot(&self) -> Result<ClusterSnapshot>;
-}
-
-fn payload_kind_label(payload: &SplitPayload) -> &'static str {
-    match payload {
-        SplitPayload::RowId { .. } => "rowid",
-        SplitPayload::Index { .. } => "index",
-        SplitPayload::Serial { .. } => "serial",
-        SplitPayload::Holes(_) => "holes",
-        SplitPayload::Watermark { .. } => "watermark",
-        SplitPayload::Null { .. } => "null",
-    }
-}
-
-fn lease_category(key: &str) -> &'static str {
-    if key == "leader" {
-        "leader"
-    } else if key.starts_with("lease:") {
-        "lease"
-    } else if key.starts_with("work:") {
-        "work"
-    } else if key.starts_with("slot:") {
-        "slot"
-    } else {
-        "other"
-    }
-}
-
-fn fmt_ts(dt: DateTime<Utc>) -> String {
-    dt.format("%Y-%m-%d %H:%M:%S UTC").to_string()
-}
-
-fn aggregate_cluster(active_leases: Vec<LeaseView>) -> ClusterSnapshot {
-    let mut leader: Option<LeaseView> = None;
-    let mut by_owner: BTreeMap<String, (bool, Vec<String>, String)> = BTreeMap::new();
-
-    for l in active_leases {
-        if !l.active {
-            continue;
-        }
-        let is_leader_key = l.key == "leader";
-        if is_leader_key {
-            leader = Some(l.clone());
-        }
-        let entry = by_owner
-            .entry(l.owner.clone())
-            .or_insert_with(|| (false, Vec::new(), l.expires_at.clone()));
-        if is_leader_key {
-            entry.0 = true;
-        }
-        entry.1.push(l.key);
-        if l.expires_at > entry.2 {
-            entry.2 = l.expires_at;
-        }
-    }
-
-    let workers = by_owner
-        .into_iter()
-        .map(|(owner, (is_leader, keys, latest_expiry))| {
-            let active_leases = keys.len();
-            let held_keys = if keys.len() <= 3 {
-                keys.join(", ")
-            } else {
-                format!("{}, +{}", keys[..3].join(", "), keys.len() - 3)
-            };
-            WorkerView {
-                owner,
-                is_leader,
-                active_leases,
-                held_keys,
-                latest_expiry,
-            }
-        })
-        .collect();
-
-    ClusterSnapshot { leader, workers }
-}
-
-// ---------------------------------------------------------------------------
-// LocalRuntime: wraps dse_coord_local::Local + mirrors work/leases for UI
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct TrackedLease {
-    key: String,
-    owner: String,
-    token: u64,
-    expires_at: DateTime<Utc>,
-}
-
-#[derive(Clone)]
-struct TrackedWork {
-    split: Split,
-    done: bool,
-}
-
-#[derive(Default)]
-struct LocalMirror {
-    work: BTreeMap<u64, TrackedWork>,
-    leases: BTreeMap<String, TrackedLease>,
-}
-
-/// Wrapper around [`dse_coord_local::Local`] that delegates all coordination calls to `Local`
-/// and records active work items and leases so `/jobs` and `/cluster` work in `local` mode.
-#[derive(Clone)]
-pub struct LocalRuntime {
-    inner: Arc<Local>,
-    mirror: Arc<RwLock<LocalMirror>>,
-}
-
-impl LocalRuntime {
-    pub fn new(inner: Arc<Local>) -> Self {
-        Self {
-            inner,
-            mirror: Arc::new(RwLock::new(LocalMirror::default())),
-        }
-    }
-
-    async fn record_lease(&self, lease: &Lease, ttl: Duration) {
-        let expires_at =
-            Utc::now() + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::zero());
-        let mut g = self.mirror.write().await;
-        g.leases.insert(
-            lease.key.clone(),
-            TrackedLease {
-                key: lease.key.clone(),
-                owner: lease.owner.clone(),
-                token: lease.token,
-                expires_at,
-            },
-        );
-    }
-
-    async fn expire_lease(&self, key: &str) {
-        let mut g = self.mirror.write().await;
-        if let Some(l) = g.leases.get_mut(key) {
-            l.expires_at = Utc::now() - chrono::Duration::seconds(1);
-        }
-    }
-}
-
-#[async_trait]
-impl LeaseStore for LocalRuntime {
-    async fn acquire(&self, key: &str, owner: &str, ttl: Duration) -> Result<Option<Lease>> {
-        let res = self.inner.acquire(key, owner, ttl).await?;
-        if let Some(ref l) = res {
-            self.record_lease(l, ttl).await;
-        }
-        Ok(res)
-    }
-
-    async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()> {
-        <Local as LeaseStore>::renew(&*self.inner, lease, ttl).await?;
-        self.record_lease(lease, ttl).await;
-        Ok(())
-    }
-
-    async fn release(&self, lease: &Lease) -> Result<()> {
-        <Local as LeaseStore>::release(&*self.inner, lease).await?;
-        self.expire_lease(&lease.key).await;
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl LeaderElection for LocalRuntime {
-    async fn campaign(&self, owner: &str, ttl: Duration) -> Result<Option<Lease>> {
-        let res = self.inner.campaign(owner, ttl).await?;
-        if let Some(ref l) = res {
-            self.record_lease(l, ttl).await;
-        }
-        Ok(res)
-    }
-
-    async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()> {
-        <Local as LeaderElection>::renew(&*self.inner, lease, ttl).await?;
-        self.record_lease(lease, ttl).await;
-        Ok(())
-    }
-
-    async fn resign(&self, lease: &Lease) -> Result<()> {
-        self.inner.resign(lease).await?;
-        self.expire_lease(&lease.key).await;
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl WorkQueue for LocalRuntime {
-    async fn enqueue(&self, split: Split) -> Result<()> {
-        self.inner.enqueue(split.clone()).await?;
-        let mut g = self.mirror.write().await;
-        g.work.insert(split.id, TrackedWork { split, done: false });
-        Ok(())
-    }
-
-    async fn lease(&self, worker: &str, n: usize, ttl: Duration) -> Result<Vec<LeasedSplit>> {
-        let res = self.inner.lease(worker, n, ttl).await?;
-        for ls in &res {
-            self.record_lease(&ls.lease, ttl).await;
-        }
-        Ok(res)
-    }
-
-    async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()> {
-        <Local as WorkQueue>::renew(&*self.inner, lease, ttl).await?;
-        self.record_lease(lease, ttl).await;
-        Ok(())
-    }
-
-    async fn complete(&self, lease: &Lease) -> Result<()> {
-        self.inner.complete(lease).await?;
-        if let Some(id) = lease
-            .key
-            .strip_prefix("work:")
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            let mut g = self.mirror.write().await;
-            if let Some(w) = g.work.get_mut(&id) {
-                w.done = true;
-            }
-            if let Some(l) = g.leases.get_mut(&lease.key) {
-                l.expires_at = Utc::now() - chrono::Duration::seconds(1);
-            }
-        }
-        Ok(())
-    }
-
-    async fn fail(&self, lease: &Lease, retryable: bool) -> Result<()> {
-        self.inner.fail(lease, retryable).await?;
-        if let Some(id) = lease
-            .key
-            .strip_prefix("work:")
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            let mut g = self.mirror.write().await;
-            if let Some(w) = g.work.get_mut(&id) {
-                w.done = !retryable;
-            }
-            if let Some(l) = g.leases.get_mut(&lease.key) {
-                l.expires_at = Utc::now() - chrono::Duration::seconds(1);
-            }
-        }
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl RuntimeInspector for LocalRuntime {
-    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemView>> {
-        let now = Utc::now();
-        let g = self.mirror.read().await;
-        let mut items: Vec<&TrackedWork> = g.work.values().collect();
-        items.sort_by_key(|w| {
-            (
-                w.done,
-                std::cmp::Reverse(w.split.estimated_rows.unwrap_or(0)),
-                w.split.id,
-            )
-        });
-        let take_n = if limit == 0 { items.len() } else { limit };
-        let out = items
-            .into_iter()
-            .take(take_n)
-            .map(|w| {
-                let lease_key = format!("work:{}", w.split.id);
-                let active_lease = g.leases.get(&lease_key).filter(|l| l.expires_at > now);
-                let state = if w.done {
-                    "done"
-                } else if active_lease.is_some() {
-                    "leased"
-                } else {
-                    "pending"
-                };
-                WorkItemView {
-                    id: w.split.id.to_string(),
-                    job_id: w.split.job_id,
-                    table: w.split.table.clone(),
-                    payload_kind: payload_kind_label(&w.split.payload).to_string(),
-                    estimated_rows: w
-                        .split
-                        .estimated_rows
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    state: state.into(),
-                    owner: active_lease
-                        .map(|l| l.owner.clone())
-                        .unwrap_or_else(|| "-".into()),
-                    token: active_lease
-                        .map(|l| l.token.to_string())
-                        .unwrap_or_else(|| "-".into()),
-                    expires_at: active_lease
-                        .map(|l| fmt_ts(l.expires_at))
-                        .unwrap_or_else(|| "-".into()),
-                }
-            })
-            .collect();
-        Ok(out)
-    }
-
-    async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseView>> {
-        let now = Utc::now();
-        let g = self.mirror.read().await;
-        let mut rows: Vec<LeaseView> = g
-            .leases
-            .values()
-            .map(|l| LeaseView {
-                key: l.key.clone(),
-                category: lease_category(&l.key).into(),
-                owner: l.owner.clone(),
-                token: l.token,
-                expires_at: fmt_ts(l.expires_at),
-                active: l.expires_at > now,
-            })
-            .collect();
-        rows.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.key.cmp(&b.key)));
-        if limit > 0 {
-            rows.truncate(limit);
-        }
-        Ok(rows)
-    }
-
-    async fn cluster_snapshot(&self) -> Result<ClusterSnapshot> {
-        let leases = self.list_leases(0).await?;
-        Ok(aggregate_cluster(leases))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// PostgreSQL stores: migrations, PgAuditStore, PgApprovalStore, PgRuntimeInspector
+// PostgreSQL stores: migrations, PgAuditStore, PgApprovalStore, PgSessionStore
 // ---------------------------------------------------------------------------
 
 fn pg_err(e: sqlx::Error) -> Error {
     Error::Backend(e.to_string())
 }
 
-/// Run idempotent console migrations (`dse_audit` append-only table + trigger, `dse_approval`)
-/// under a schema-scoped advisory transaction lock.
+/// Run idempotent console migrations (`dse_audit` append-only table + trigger, `dse_approval`,
+/// and `dse_session`) under a schema-scoped advisory transaction lock.
 pub async fn run_console_migrations(pool: &PgPool) -> Result<()> {
     let mut tx = pool.begin().await.map_err(pg_err)?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || $1, 0))")
@@ -719,7 +337,6 @@ impl ApprovalStore for PgApprovalStore {
         match row {
             Some(r) => Self::row_to_request(&r),
             None => {
-                // Distinguish NotFound vs Conflict (status already changed).
                 if self.get(id).await?.is_some() {
                     Err(Error::Conflict)
                 } else {
@@ -730,136 +347,78 @@ impl ApprovalStore for PgApprovalStore {
     }
 }
 
-/// Read-only PostgreSQL runtime inspector reading live `dse_work` and `dse_lease` tables
-/// maintained by `dse-coord-pg`.
+/// PostgreSQL [`SessionStore`] backed by `dse_session` (stores SHA-256 token hashes only).
 #[derive(Clone)]
-pub struct PgRuntimeInspector {
+pub struct PgSessionStore {
     pool: PgPool,
 }
 
-impl PgRuntimeInspector {
+impl PgSessionStore {
     pub fn from_pool(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    pub async fn new(pool: PgPool) -> Result<Self> {
+        run_console_migrations(&pool).await?;
+        Ok(Self { pool })
     }
 }
 
 #[async_trait]
-impl RuntimeInspector for PgRuntimeInspector {
-    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemView>> {
-        let lim = if limit == 0 {
-            1000i64
-        } else {
-            i64::try_from(limit).map_err(|_| Error::Overflow)?
-        };
-        let rows = sqlx::query(
-            "SELECT w.id, w.split, w.est_rows::text AS est_rows, w.done, \
-                    l.owner, l.token, l.expires, (l.expires > now()) AS lease_active \
-             FROM dse_work w \
-             LEFT JOIN dse_lease l ON l.key = 'work:' || w.id \
-             ORDER BY w.done ASC, w.est_rows DESC, w.id ASC \
-             LIMIT $1",
+impl SessionStore for PgSessionStore {
+    async fn put(&self, record: SessionRecord) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO dse_session (token_hash, username, csrf_token, expires_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (token_hash) DO UPDATE SET \
+               username = EXCLUDED.username, \
+               csrf_token = EXCLUDED.csrf_token, \
+               expires_at = EXCLUDED.expires_at",
         )
-        .bind(lim)
-        .fetch_all(&self.pool)
+        .bind(&record.token_hash)
+        .bind(&record.username)
+        .bind(&record.csrf_token)
+        .bind(record.expires_at)
+        .execute(&self.pool)
         .await
         .map_err(pg_err)?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let id: String = r.get("id");
-            let split_val: Value = r.get("split");
-            let est_rows: String = r.get("est_rows");
-            let done: bool = r.get("done");
-            let owner: Option<String> = r.get("owner");
-            let token: Option<i64> = r.get("token");
-            let expires: Option<DateTime<Utc>> = r.get("expires");
-            let lease_active: Option<bool> = r.get("lease_active");
-
-            let (job_id, table, payload_kind) =
-                if let Ok(split) = serde_json::from_value::<Split>(split_val) {
-                    (
-                        split.job_id,
-                        split.table,
-                        payload_kind_label(&split.payload).to_string(),
-                    )
-                } else {
-                    (0, "-".into(), "unknown".into())
-                };
-
-            let is_leased = lease_active.unwrap_or(false);
-            let state = if done {
-                "done"
-            } else if is_leased {
-                "leased"
-            } else {
-                "pending"
-            };
-            out.push(WorkItemView {
-                id,
-                job_id,
-                table,
-                payload_kind,
-                estimated_rows: est_rows,
-                state: state.into(),
-                owner: if is_leased {
-                    owner.unwrap_or_else(|| "-".into())
-                } else {
-                    "-".into()
-                },
-                token: if is_leased {
-                    token.map(|v| v.to_string()).unwrap_or_else(|| "-".into())
-                } else {
-                    "-".into()
-                },
-                expires_at: if is_leased {
-                    expires.map(fmt_ts).unwrap_or_else(|| "-".into())
-                } else {
-                    "-".into()
-                },
-            });
-        }
-        Ok(out)
+        Ok(())
     }
 
-    async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseView>> {
-        let lim = if limit == 0 {
-            1000i64
-        } else {
-            i64::try_from(limit).map_err(|_| Error::Overflow)?
-        };
-        let rows = sqlx::query(
-            "SELECT key, owner, token, expires, (expires > now()) AS active \
-             FROM dse_lease \
-             ORDER BY active DESC, key ASC \
-             LIMIT $1",
+    async fn get(&self, token_hash: &str) -> Result<Option<SessionRecord>> {
+        let row = sqlx::query(
+            "SELECT token_hash, username, csrf_token, expires_at \
+             FROM dse_session \
+             WHERE token_hash = $1 AND expires_at > now()",
         )
-        .bind(lim)
-        .fetch_all(&self.pool)
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
         .await
         .map_err(pg_err)?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let key: String = r.get("key");
-            let owner: String = r.get("owner");
-            let token = u64::try_from(r.get::<i64, _>("token")).unwrap_or(0);
-            let expires: DateTime<Utc> = r.get("expires");
-            let active: bool = r.get("active");
-            out.push(LeaseView {
-                category: lease_category(&key).into(),
-                key,
-                owner,
-                token,
-                expires_at: fmt_ts(expires),
-                active,
-            });
-        }
-        Ok(out)
+        Ok(row.map(|r| SessionRecord {
+            token_hash: r.get("token_hash"),
+            username: r.get("username"),
+            csrf_token: r.get("csrf_token"),
+            expires_at: r.get("expires_at"),
+        }))
     }
 
-    async fn cluster_snapshot(&self) -> Result<ClusterSnapshot> {
-        let leases = self.list_leases(0).await?;
-        Ok(aggregate_cluster(leases))
+    async fn delete(&self, token_hash: &str) -> Result<()> {
+        sqlx::query("DELETE FROM dse_session WHERE token_hash = $1")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    async fn delete_for_user(&self, username: &str) -> Result<()> {
+        sqlx::query("DELETE FROM dse_session WHERE username = $1")
+            .bind(username)
+            .execute(&self.pool)
+            .await
+            .map_err(pg_err)?;
+        Ok(())
     }
 }
 
@@ -876,9 +435,11 @@ pub struct StoreBundle {
     pub lease_store: Arc<dyn LeaseStore>,
     pub leader_election: Arc<dyn LeaderElection>,
     pub work_queue: Arc<dyn WorkQueue>,
+    pub worker_registry: Arc<dyn WorkerRegistry>,
+    pub inspector: Arc<dyn RuntimeInspector>,
     pub audit_store: Arc<dyn AuditStore>,
     pub approval_store: Arc<dyn ApprovalStore>,
-    pub inspector: Arc<dyn RuntimeInspector>,
+    pub session_store: Arc<dyn SessionStore>,
 }
 
 impl StoreBundle {
@@ -889,17 +450,18 @@ impl StoreBundle {
 
     /// Build a `local` bundle sharing an existing [`dse_coord_local::Local`] instance.
     pub fn from_local(local: Arc<Local>) -> Self {
-        let runtime = Arc::new(LocalRuntime::new(Arc::clone(&local)));
         Self {
             mode: StoreMode::Local,
             config_store: Arc::clone(&local) as Arc<dyn ConfigStore>,
-            state_store: local as Arc<dyn StateStore>,
-            lease_store: Arc::clone(&runtime) as Arc<dyn LeaseStore>,
-            leader_election: Arc::clone(&runtime) as Arc<dyn LeaderElection>,
-            work_queue: Arc::clone(&runtime) as Arc<dyn WorkQueue>,
+            state_store: Arc::clone(&local) as Arc<dyn StateStore>,
+            lease_store: Arc::clone(&local) as Arc<dyn LeaseStore>,
+            leader_election: Arc::clone(&local) as Arc<dyn LeaderElection>,
+            work_queue: Arc::clone(&local) as Arc<dyn WorkQueue>,
+            worker_registry: Arc::clone(&local) as Arc<dyn WorkerRegistry>,
+            inspector: local as Arc<dyn RuntimeInspector>,
             audit_store: Arc::new(InMemoryAuditStore::new()),
             approval_store: Arc::new(InMemoryApprovalStore::new()),
-            inspector: runtime as Arc<dyn RuntimeInspector>,
+            session_store: Arc::new(InMemorySessionStore::new()),
         }
     }
 
@@ -912,17 +474,19 @@ impl StoreBundle {
         run_console_migrations(&pool).await?;
         let audit = Arc::new(PgAuditStore::from_pool(pool.clone()));
         let approval = Arc::new(PgApprovalStore::from_pool(pool.clone()));
-        let inspector = Arc::new(PgRuntimeInspector::from_pool(pool));
+        let session = Arc::new(PgSessionStore::from_pool(pool));
         Ok(Self {
             mode: StoreMode::Pg,
             config_store: Arc::clone(&coord) as Arc<dyn ConfigStore>,
             state_store: state as Arc<dyn StateStore>,
             lease_store: Arc::clone(&coord) as Arc<dyn LeaseStore>,
             leader_election: Arc::clone(&coord) as Arc<dyn LeaderElection>,
-            work_queue: coord as Arc<dyn WorkQueue>,
+            work_queue: Arc::clone(&coord) as Arc<dyn WorkQueue>,
+            worker_registry: Arc::clone(&coord) as Arc<dyn WorkerRegistry>,
+            inspector: coord as Arc<dyn RuntimeInspector>,
             audit_store: audit as Arc<dyn AuditStore>,
             approval_store: approval as Arc<dyn ApprovalStore>,
-            inspector: inspector as Arc<dyn RuntimeInspector>,
+            session_store: session as Arc<dyn SessionStore>,
         })
     }
 

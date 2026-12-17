@@ -11,12 +11,13 @@ mod common;
 use axum::http::StatusCode;
 use chrono::Utc;
 use common::{TestEnv, body_text, form_encode};
-use dse_core::traits::Checkpoint;
+use dse_core::traits::{Checkpoint, WorkerInfo};
 use dse_core::{Error, Split, SplitPayload};
 use dse_server::{
-    ApprovalService, ApprovalStatus, ApprovalStore, AuditEntry, AuditStore, DangerousAction,
-    LoginRateLimiter, Metrics, PgApprovalStore, PgAuditStore, Role, StoreBundle, StoreConfig,
-    StoreMode, run_console_migrations,
+    ApprovalService, ApprovalStatus, ApprovalStore, AppState, AuditEntry, AuditStore,
+    DangerousAction, LoginRateLimiter, Metrics, PgApprovalStore, PgAuditStore, PgSessionStore,
+    Role, SESSION_COOKIE_NAME, SessionRecord, SessionStore, StoreBundle, StoreConfig, StoreMode,
+    build_router, hash_session_token, run_console_migrations,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -351,7 +352,10 @@ async fn pg_console_end_to_end_config_checkpoints_jobs_cluster_and_reload() {
             StatusCode::SEE_OTHER
         );
         let v_after = env.state.config_repo.config_version().await.unwrap();
-        assert!(v_after >= v0 + 3, "PG config_version must increment on every write");
+        assert!(
+            v_after >= v0 + 3,
+            "PG config_version must increment on every write"
+        );
 
         // 2. Write real PG StateStore checkpoint and verify Overview renders it
         let old_ms = (Utc::now().timestamp_millis() - 5_000_000) as u64;
@@ -428,6 +432,32 @@ async fn pg_console_end_to_end_config_checkpoints_jobs_cluster_and_reload() {
             .await
             .unwrap()
             .expect("PG enumerator lease");
+        env.state
+            .worker_registry
+            .register(
+                &WorkerInfo {
+                    id: "pg-leader-1".into(),
+                    host: "k8s-pod-0.dse".into(),
+                    version: "0.1.0".into(),
+                    capabilities: vec!["cdc".into(), "rebalancer".into()],
+                },
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap();
+        env.state
+            .worker_registry
+            .register(
+                &WorkerInfo {
+                    id: "pg-worker-2".into(),
+                    host: "k8s-pod-2.dse".into(),
+                    version: "0.1.0".into(),
+                    capabilities: vec!["snapshot".into(), "dq".into()],
+                },
+                Duration::from_secs(120),
+            )
+            .await
+            .unwrap();
 
         let jobs_html = body_text(env.get("/jobs", Some(&oper_c)).await).await;
         assert!(jobs_html.contains("9001"));
@@ -439,8 +469,10 @@ async fn pg_console_end_to_end_config_checkpoints_jobs_cluster_and_reload() {
         let cluster_html = body_text(env.get("/cluster", Some(&oper_c)).await).await;
         assert!(cluster_html.contains("pg-leader-1"));
         assert!(cluster_html.contains(&leader.token.to_string()));
-        assert!(cluster_html.contains("pg-worker-1"));
+        assert!(cluster_html.contains("k8s-pod-0.dse"));
         assert!(cluster_html.contains("pg-worker-2"));
+        assert!(cluster_html.contains("k8s-pod-2.dse"));
+        assert!(cluster_html.contains("snapshot, dq"));
 
         // 4. Replay preview + two-person approval persisted in PG
         let pv_resp = env
@@ -491,10 +523,147 @@ async fn pg_console_end_to_end_config_checkpoints_jobs_cluster_and_reload() {
 
         // 5. Simulate server restart: fresh StoreBundle on same PG schema sees everything persisted
         let bundle2 = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
-        assert_eq!(bundle2.config_store.config_version().await.unwrap(), v_after);
+        assert_eq!(
+            bundle2.config_store.config_version().await.unwrap(),
+            v_after
+        );
         assert!(bundle2.audit_store.count().await.unwrap() >= 6);
         let saved_apprs = bundle2.approval_store.list().await.unwrap();
         assert_eq!(saved_apprs.len(), 1);
         assert_eq!(saved_apprs[0].status, ApprovalStatus::ApprovedExecuted);
+    });
+}
+
+#[tokio::test]
+async fn pg_session_store_hashes_tokens_persists_expires_and_revokes_on_logout_and_disable() {
+    with_pg_schema!(pool, {
+        let signing_key = b"pg-session-test-signing-key-32b!".to_vec();
+        let bundle = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        let state = AppState::from_bundle_with_options(
+            bundle,
+            signing_key.clone(),
+            Duration::from_secs(3600),
+            LoginRateLimiter::new(5, Duration::from_secs(600), Duration::from_secs(600)),
+        );
+        state
+            .users
+            .create_user("admin1", "Pass1234!", Role::Admin)
+            .await
+            .unwrap();
+        state
+            .users
+            .create_user("viewer1", "Pass1234!", Role::Viewer)
+            .await
+            .unwrap();
+        let env = TestEnv {
+            app: build_router(state.clone()),
+            state,
+        };
+
+        // 1. Login creates a hashed session in dse_session (raw token is NEVER stored!)
+        let (viewer_cookie, viewer_csrf) = env.login_as("viewer1", "Pass1234!").await;
+        let signed_val = viewer_cookie
+            .strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+            .unwrap();
+        let raw_token = signed_val.rsplit_once('.').unwrap().0;
+        let expected_hash = hash_session_token(raw_token);
+
+        let stored_hashes: Vec<String> =
+            sqlx::query_scalar("SELECT token_hash FROM dse_session WHERE username = 'viewer1'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_hashes, vec![expected_hash.clone()]);
+        assert_ne!(
+            stored_hashes[0], raw_token,
+            "raw session token must never be stored in PG"
+        );
+
+        // 2. Session remains valid on a fresh AppState / second pod sharing the same PG & signing key
+        let bundle_pod2 = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        let state_pod2 = AppState::from_bundle_with_options(
+            bundle_pod2,
+            signing_key,
+            Duration::from_secs(3600),
+            LoginRateLimiter::new(5, Duration::from_secs(600), Duration::from_secs(600)),
+        );
+        let env_pod2 = TestEnv {
+            app: build_router(state_pod2.clone()),
+            state: state_pod2,
+        };
+        assert_eq!(
+            env_pod2.get("/", Some(&viewer_cookie)).await.status(),
+            StatusCode::OK
+        );
+
+        // 3. Logout revokes the session row in PG immediately across all pods
+        assert_eq!(
+            env.post_form(
+                "/logout",
+                &form_encode(&[("_csrf", &viewer_csrf)]),
+                Some(&viewer_cookie),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            env_pod2.get("/", Some(&viewer_cookie)).await.status(),
+            StatusCode::SEE_OTHER
+        );
+        let count_after_logout: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM dse_session WHERE token_hash = $1")
+                .bind(&expected_hash)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(count_after_logout, 0);
+
+        // 4. Disabling a user revokes all of that user's PG sessions
+        let (viewer_c2, _) = env.login_as("viewer1", "Pass1234!").await;
+        assert_eq!(
+            env_pod2.get("/", Some(&viewer_c2)).await.status(),
+            StatusCode::OK
+        );
+        let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
+        let (_, ver) = env.state.users.get("viewer1").await.unwrap().unwrap();
+        assert_eq!(
+            env.post_form(
+                "/users/viewer1/toggle",
+                &form_encode(&[
+                    ("_csrf", &admin_csrf),
+                    ("expected_version", &ver.to_string()),
+                    ("enabled", "false"),
+                ]),
+                Some(&admin_c),
+            )
+            .await
+            .status(),
+            StatusCode::SEE_OTHER
+        );
+        let viewer_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM dse_session WHERE username = 'viewer1'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(viewer_rows, 0);
+        assert_eq!(
+            env_pod2.get("/", Some(&viewer_c2)).await.status(),
+            StatusCode::SEE_OTHER
+        );
+
+        // 5. Expired sessions are rejected by PgSessionStore::get (server now())
+        let pg_sessions = PgSessionStore::from_pool(pool.clone());
+        let exp_hash = hash_session_token("already-expired-token");
+        pg_sessions
+            .put(SessionRecord {
+                token_hash: exp_hash.clone(),
+                username: "admin1".into(),
+                csrf_token: "csrf".into(),
+                expires_at: Utc::now() - chrono::Duration::seconds(60),
+            })
+            .await
+            .unwrap();
+        assert!(pg_sessions.get(&exp_hash).await.unwrap().is_none());
     });
 }

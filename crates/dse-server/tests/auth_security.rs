@@ -2,9 +2,7 @@ mod common;
 
 use axum::http::StatusCode;
 use common::{TestEnv, body_text, extract_set_cookie, form_encode};
-use dse_server::{
-    SESSION_COOKIE_NAME, hash_password, verify_password,
-};
+use dse_server::{SESSION_COOKIE_NAME, hash_password, verify_password};
 
 #[tokio::test]
 async fn argon2id_hash_and_verify() {
@@ -28,7 +26,10 @@ async fn session_cookie_is_signed_httponly_samesite_lax_and_rejects_tampering() 
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 
     let set_cookie = extract_set_cookie(&resp, SESSION_COOKIE_NAME).unwrap();
-    assert!(set_cookie.contains("HttpOnly"), "missing HttpOnly: {set_cookie}");
+    assert!(
+        set_cookie.contains("HttpOnly"),
+        "missing HttpOnly: {set_cookie}"
+    );
     assert!(
         set_cookie.contains("SameSite=Lax"),
         "missing SameSite=Lax: {set_cookie}"
@@ -46,7 +47,10 @@ async fn session_cookie_is_signed_httponly_samesite_lax_and_rejects_tampering() 
     let rejected = env.get("/", Some(&tampered)).await;
     assert_eq!(rejected.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        rejected.headers().get("location").and_then(|v| v.to_str().ok()),
+        rejected
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
         Some("/login")
     );
 }
@@ -213,7 +217,10 @@ async fn bootstrap_admin_is_idempotent_and_disabling_user_revokes_session() {
         .await
         .unwrap();
     let (boot_c, _) = env.login_as("boot_admin", "InitialSecret99!").await;
-    assert_eq!(env.get("/users", Some(&boot_c)).await.status(), StatusCode::OK);
+    assert_eq!(
+        env.get("/users", Some(&boot_c)).await.status(),
+        StatusCode::OK
+    );
 
     // Admin disables viewer1 while viewer1 holds an active session
     let (viewer_c, _) = env.login_as("viewer1", "Pass1234!").await;
@@ -237,7 +244,10 @@ async fn bootstrap_admin_is_idempotent_and_disabling_user_revokes_session() {
     let after = env.get("/", Some(&viewer_c)).await;
     assert_eq!(after.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        after.headers().get("location").and_then(|v| v.to_str().ok()),
+        after
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok()),
         Some("/login")
     );
 }

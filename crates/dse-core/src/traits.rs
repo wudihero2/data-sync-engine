@@ -3,6 +3,7 @@
 use crate::{FencingToken, RecordBatch, Result, Split};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -198,4 +199,90 @@ pub trait SecretProvider: Send + Sync {
 #[async_trait]
 pub trait Notifier: Send + Sync {
     async fn notify(&self, subject: &str, message: &str) -> Result<()>;
+}
+
+/// Static metadata advertised by a worker pod when registering in [`WorkerRegistry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerInfo {
+    pub id: String,
+    pub host: String,
+    pub version: String,
+    pub capabilities: Vec<String>,
+}
+
+/// Live worker registration entry including server-assigned timestamps and expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerRecord {
+    pub info: WorkerInfo,
+    pub started_at: DateTime<Utc>,
+    pub heartbeat_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Worker liveness registry with TTL-based heartbeats and explicit graceful deregistration.
+#[async_trait]
+pub trait WorkerRegistry: Send + Sync {
+    /// Register (or re-register) a worker with a positive TTL.
+    async fn register(&self, info: &WorkerInfo, ttl: Duration) -> Result<()>;
+    /// Renew an active worker's heartbeat and expiry; returns `NotFound` if unknown or expired.
+    async fn heartbeat(&self, worker_id: &str, ttl: Duration) -> Result<()>;
+    /// Remove a worker on graceful shutdown (idempotent).
+    async fn deregister(&self, worker_id: &str) -> Result<()>;
+    /// List all non-expired workers ordered by `id`.
+    async fn list_workers(&self) -> Result<Vec<WorkerRecord>>;
+}
+
+/// Execution state of a split in [`WorkQueue`] as reported by [`RuntimeInspector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkItemState {
+    Pending,
+    Leased,
+    Done,
+}
+
+impl WorkItemState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Leased => "leased",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// Read-only view of a [`WorkQueue`] item with its current lease metadata (if leased).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkItemInfo {
+    pub split: Split,
+    pub state: WorkItemState,
+    pub owner: Option<String>,
+    pub token: Option<FencingToken>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Read-only view of a lease record with owner, fencing token, expiry, and active status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseInfo {
+    pub key: String,
+    pub owner: String,
+    pub token: FencingToken,
+    pub expires_at: DateTime<Utc>,
+    pub active: bool,
+}
+
+/// Read-only runtime inspection contract for console UIs and observability without adding
+/// listing methods to the core coordination/state mutation traits.
+#[async_trait]
+pub trait RuntimeInspector: Send + Sync {
+    /// List queued, leased, and completed work items (`limit == 0` means backend default / all).
+    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>>;
+    /// List leases ordered with active leases first (`limit == 0` means backend default / all).
+    async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>>;
+    /// Return the currently active leader / rebalancer lease, if one is elected.
+    async fn current_leader(&self) -> Result<Option<LeaseInfo>>;
+    /// List all currently active (non-expired) workers with heartbeat metadata.
+    async fn list_workers(&self) -> Result<Vec<WorkerRecord>>;
+    /// List table names that currently have a persisted checkpoint, sorted ascending.
+    async fn list_checkpoint_tables(&self) -> Result<Vec<String>>;
 }

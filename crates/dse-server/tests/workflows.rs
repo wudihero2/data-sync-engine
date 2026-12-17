@@ -3,7 +3,7 @@ mod common;
 use axum::http::StatusCode;
 use chrono::Utc;
 use common::{TestEnv, body_text, form_encode};
-use dse_core::traits::Checkpoint;
+use dse_core::traits::{Checkpoint, WorkerInfo};
 use dse_core::{Split, SplitPayload};
 use dse_server::{ApprovalStatus, DangerousAction, Role};
 use serde_json::json;
@@ -38,7 +38,11 @@ async fn two_person_approval_rejects_self_approval_and_allows_different_approver
     // admin1 tries to self-approve -> MUST fail with 403 and remain Pending
     let self_body = form_encode(&[("_csrf", &admin_csrf), ("note", "self")]);
     let self_resp = env
-        .post_form(&format!("/approvals/{req_id}/approve"), &self_body, Some(&admin_c))
+        .post_form(
+            &format!("/approvals/{req_id}/approve"),
+            &self_body,
+            Some(&admin_c),
+        )
         .await;
     assert_eq!(self_resp.status(), StatusCode::FORBIDDEN);
     let self_html = body_text(self_resp).await;
@@ -55,7 +59,11 @@ async fn two_person_approval_rejects_self_approval_and_allows_different_approver
     // Different user (appr1) approves -> succeeds & stub-executes
     let appr_body = form_encode(&[("_csrf", &appr_csrf), ("note", "verified")]);
     let appr_resp = env
-        .post_form(&format!("/approvals/{req_id}/approve"), &appr_body, Some(&appr_c))
+        .post_form(
+            &format!("/approvals/{req_id}/approve"),
+            &appr_body,
+            Some(&appr_c),
+        )
         .await;
     assert_eq!(appr_resp.status(), StatusCode::SEE_OTHER);
 
@@ -231,7 +239,16 @@ async fn table_validation_rules_and_optimistic_conflict_shown_to_user() {
             .status(),
         StatusCode::SEE_OTHER
     );
-    assert!(env.state.config_repo.get_table("lot_hist").await.unwrap().unwrap().item.paused);
+    assert!(
+        env.state
+            .config_repo
+            .get_table("lot_hist")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .paused
+    );
 
     let resume_v3 = form_encode(&[("_csrf", &oper_csrf), ("expected_version", "3")]);
     assert_eq!(
@@ -240,11 +257,28 @@ async fn table_validation_rules_and_optimistic_conflict_shown_to_user() {
             .status(),
         StatusCode::SEE_OTHER
     );
-    assert!(!env.state.config_repo.get_table("lot_hist").await.unwrap().unwrap().item.paused);
+    assert!(
+        !env.state
+            .config_repo
+            .get_table("lot_hist")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .paused
+    );
 
     let audits = env.state.audit.list(50).await.unwrap();
-    assert!(audits.iter().any(|e| e.action == "table.pause" && e.before.is_some() && e.after.is_some()));
-    assert!(audits.iter().any(|e| e.action == "table.resume" && e.before.is_some() && e.after.is_some()));
+    assert!(
+        audits
+            .iter()
+            .any(|e| e.action == "table.pause" && e.before.is_some() && e.after.is_some())
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|e| e.action == "table.resume" && e.before.is_some() && e.after.is_some())
+    );
 }
 
 #[tokio::test]
@@ -316,7 +350,10 @@ async fn sources_schedules_next_five_fires_healthz_metrics_and_static() {
     let ol_slice = &sch_html[ol_start..];
     let ol_end = ol_slice.find("</ol>").unwrap();
     let fire_count = ol_slice[..ol_end].matches("<li>").count();
-    assert_eq!(fire_count, 5, "schedule must render exactly 5 next fire times");
+    assert_eq!(
+        fire_count, 5,
+        "schedule must render exactly 5 next fire times"
+    );
 
     // Healthz
     let hz = env.get("/healthz", None).await;
@@ -519,6 +556,32 @@ async fn overview_jobs_cluster_render_live_state_and_schedule_run_now_enqueues_w
         .await
         .unwrap()
         .expect("enumerator lease acquired");
+    env.state
+        .worker_registry
+        .register(
+            &WorkerInfo {
+                id: "pod-leader-0".into(),
+                host: "host-leader-0".into(),
+                version: "0.1.0".into(),
+                capabilities: vec!["cdc".into(), "rebalancer".into()],
+            },
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    env.state
+        .worker_registry
+        .register(
+            &WorkerInfo {
+                id: "worker-beta".into(),
+                host: "host-beta".into(),
+                version: "0.1.0".into(),
+                capabilities: vec!["snapshot".into()],
+            },
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
 
     // /jobs renders WorkQueue items and Leases with owner, token, expiry
     let jobs_html = body_text(env.get("/jobs", Some(&oper_c)).await).await;
@@ -529,13 +592,24 @@ async fn overview_jobs_cluster_render_live_state_and_schedule_run_now_enqueues_w
     assert!(jobs_html.contains(&enum_lease.token.to_string()));
     assert!(jobs_html.contains("pod-leader-0"));
 
-    // /cluster renders current leader + active workers
+    // /cluster renders current leader + WorkerRegistry heartbeats
     let cluster_html = body_text(env.get("/cluster", Some(&oper_c)).await).await;
     assert!(cluster_html.contains("pod-leader-0"));
     assert!(cluster_html.contains(&leader_lease.token.to_string()));
-    assert!(cluster_html.contains("worker-alpha"));
+    assert!(cluster_html.contains("host-leader-0"));
     assert!(cluster_html.contains("worker-beta"));
+    assert!(cluster_html.contains("host-beta"));
+    assert!(cluster_html.contains("snapshot"));
     assert!(cluster_html.contains("local"));
+
+    // Deregistering worker-beta immediately removes it from /cluster
+    env.state
+        .worker_registry
+        .deregister("worker-beta")
+        .await
+        .unwrap();
+    let cluster_after = body_text(env.get("/cluster", Some(&oper_c)).await).await;
+    assert!(!cluster_after.contains("host-beta"));
 }
 
 #[tokio::test]
@@ -657,4 +731,82 @@ async fn replay_preview_and_secret_hygiene_enforcement() {
     let done = &env.state.approvals.list().await.unwrap()[0];
     assert_eq!(done.status, ApprovalStatus::ApprovedExecuted);
     assert_eq!(done.decided_by.as_deref(), Some("appr1"));
+}
+
+#[tokio::test]
+async fn approved_action_is_recorded_exactly_once() {
+    let env = TestEnv::new().await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+    let (appr_c, appr_csrf) = env.login_as("appr1", "Pass1234!").await;
+    let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
+
+    // Submit one DataInit request
+    assert_eq!(
+        env.post_form(
+            "/approvals/request",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("action", "DataInit"),
+                ("target_table", "lot_hist"),
+                ("params", r#"{"chunks":16}"#),
+                ("reason", "initial rebuild"),
+            ]),
+            Some(&oper_c),
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let req_id = env.state.approvals.list().await.unwrap()[0].id;
+
+    // First approval succeeds and records the stub execution once
+    assert_eq!(
+        env.post_form(
+            &format!("/approvals/{req_id}/approve"),
+            &form_encode(&[("_csrf", &appr_csrf), ("note", "first approval")]),
+            Some(&appr_c),
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    // Second approval attempt by another reviewer MUST fail with 409 Conflict
+    assert_eq!(
+        env.post_form(
+            &format!("/approvals/{req_id}/approve"),
+            &form_encode(&[("_csrf", &admin_csrf), ("note", "duplicate approval")]),
+            Some(&admin_c),
+        )
+        .await
+        .status(),
+        StatusCode::CONFLICT
+    );
+
+    // Exactly one approval record exists, with a recorded execution stub and single approve audit
+    let all = env.state.approvals.list().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, ApprovalStatus::ApprovedExecuted);
+    assert_eq!(all[0].decided_by.as_deref(), Some("appr1"));
+    assert!(
+        all[0]
+            .execution_stub
+            .as_deref()
+            .is_some_and(|s| s.contains("recorded DataInit for lot_hist"))
+    );
+
+    let approve_audits: Vec<_> = env
+        .state
+        .audit
+        .list(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.action == "approval.approve.DataInit" && e.result == "ok")
+        .collect();
+    assert_eq!(
+        approve_audits.len(),
+        1,
+        "approved action must be audited/recorded exactly once"
+    );
 }

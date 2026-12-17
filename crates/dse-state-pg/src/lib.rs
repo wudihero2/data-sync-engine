@@ -24,6 +24,14 @@ impl PgStateStore {
         tx.commit().await.map_err(err)?;
         Ok(Self { pool })
     }
+
+    /// Read-only helper listing all tables with a persisted checkpoint, sorted ascending.
+    pub async fn list_checkpoint_tables(&self) -> Result<Vec<String>> {
+        sqlx::query_scalar("SELECT table_name FROM dse_checkpoint ORDER BY table_name ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)
+    }
 }
 #[async_trait]
 impl StateStore for PgStateStore {

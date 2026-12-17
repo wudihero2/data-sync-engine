@@ -398,6 +398,10 @@ impl ApprovalService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        // TODO(engine-wiring): enqueue the real DataInit / SwitchSource / Replay / Purge job
+        // into `WorkQueue` once `dse-engine` is wired to the live Oracle source and Doris sink.
+        // For now, execution stays an auditable recorded stub guaranteed to execute at most once
+        // via atomic `Pending -> ApprovedExecuted` transition.
         next.execution_stub = Some(format!(
             "stub: recorded {} for {} (approved by {})",
             next.action.as_str(),
@@ -517,6 +521,8 @@ impl ApprovalService {
             decided_at: Some(now),
             decision_note: Some(reason_clean.to_string()),
             emergency: true,
+            // TODO(engine-wiring): dispatch real emergency job into `WorkQueue` once engine
+            // source/sink wiring lands; kept as a recorded audit-flagged stub for now.
             execution_stub: Some(format!(
                 "stub: EMERGENCY single-person {} for {} by {}",
                 action.as_str(),
