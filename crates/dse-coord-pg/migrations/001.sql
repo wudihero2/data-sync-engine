@@ -1,0 +1,9 @@
+CREATE SEQUENCE IF NOT EXISTS dse_fence;
+CREATE TABLE IF NOT EXISTS dse_lease(key text PRIMARY KEY, owner text NOT NULL, token bigint NOT NULL, expires timestamptz NOT NULL);
+CREATE TABLE IF NOT EXISTS dse_work(id text PRIMARY KEY, split jsonb NOT NULL, est_rows numeric(20,0) NOT NULL, done boolean NOT NULL DEFAULT false);
+CREATE INDEX IF NOT EXISTS dse_work_pending ON dse_work(est_rows DESC,id) WHERE NOT done;
+CREATE TABLE IF NOT EXISTS dse_fire(schedule_id text NOT NULL, fire_at timestamptz NOT NULL, PRIMARY KEY(schedule_id,fire_at));
+CREATE TABLE IF NOT EXISTS dse_scope(scope text PRIMARY KEY, slots bigint NOT NULL);
+CREATE TABLE IF NOT EXISTS dse_config(key text PRIMARY KEY, version bigint NOT NULL, value jsonb NOT NULL);
+CREATE TABLE IF NOT EXISTS dse_config_version(singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton),version bigint NOT NULL);
+INSERT INTO dse_config_version VALUES(true,0) ON CONFLICT DO NOTHING;

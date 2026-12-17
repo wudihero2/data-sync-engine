@@ -1,0 +1,18 @@
+[package]
+name = "dse-state-pg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+[features]
+it = []
+[dependencies]
+dse-core = { path = "../dse-core" }
+sqlx.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+[dev-dependencies]
+dse-core = { path = "../dse-core", features = ["conformance"] }
+[lints]
+workspace = true

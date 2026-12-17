@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "chrono", "json", "migrate"] }
 opendal = { version = "0.60", features = ["services-s3", "services-memory", "services-fs"] }
 arrow = { version = "58", default-features = false }
 async-trait = "0.1"
