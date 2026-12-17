@@ -982,3 +982,9 @@ WHERE i.table_owner = :owner AND i.table_name = :tab;
 - `SAMPLE BLOCK` 切點不均（CV 0.94）→ 切點數設為 reader 數的 4～8 倍，搭配 GSS 動態細切。
 - 100 萬筆 log → raw 套用 0.70 秒，結果和參考實作完全一致。
 - S3 整合測試在 SeaweedFS 上 6/6 通過。
+
+### 2026-12-18 實作決策：Oracle 整合測試在 Linux 容器裡跑
+- macOS arm64 沒有可用的 Oracle Instant Client（`libclntsh.dylib`），所以需要 Oracle 的整合測試改在 Linux 容器裡跑。容器掛載 repo，加入 Oracle 所在的 docker network，設定 `LD_LIBRARY_PATH` 指向 Instant Client。
+- 目前暫時借用 test_doris_pipeline 的 `ora2doris-dev` image（已經內含 Instant Client）。之後在 `dev/` 做 dse 自己的測試 image，並由 `scripts/it.sh` 統一呼叫。
+- 正式環境本來就是 Linux 容器（K8s），跟這個做法一致。
+- NUMBER 對照：`NUMBER(p,0)` 且 p ≤ 18 → Int64；其他有精度的 → Decimal128；沒有指定精度的 `NUMBER` 暫時對到 `DECIMAL(38,10)`，之後要能逐欄覆寫。
