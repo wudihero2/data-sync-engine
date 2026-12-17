@@ -9,6 +9,8 @@ conformance = []
 
 [dependencies]
 chrono.workspace = true
+chrono-tz.workspace = true
+croner.workspace = true
 arrow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
