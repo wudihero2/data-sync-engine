@@ -1,0 +1,901 @@
+//! Job state machines for:
+//! - `BatchIncr` (design section 6): watermark W, overlap, safety buffer, `seq_column` -> raw, split large windows
+//! - `Full` (design section 7): plan -> `FullChunk` splits -> shadow -> `FullFinalize` (count check + WriteGate + swap + retention)
+//! - `DataInit` (design section 8.1–8.4): CDC (step-by-step state machine for simulation interleaving), BatchIncr, and Full
+//! - `SwitchSource` (light, design section 9): stop old enumerator -> `epoch + 1` -> binary search start serial -> start new enumerator
+
+use crate::arrow_util::decode_data_batch;
+use crate::cdc::{CdcStreamConfig, CdcStreamJob, DualApplyState};
+use crate::checkpoint::TableCheckpointState;
+use crate::runtime::{EnumeratorLease, PauseController, ReaderRuntime, ReaderStepOutcome, ShutdownSignal};
+use crate::traits::{
+    ApplyRequest, BackupRetention, EngineSource, LogSink, RawApplier, RawRowInput, RawTarget,
+    RawWriteBatch, RawWriter, SwapReceipt, SwapTarget, retention_deadline_ms,
+};
+use crate::write_gate::WriteGate;
+use chrono::DateTime;
+use dse_coord_local::Clock;
+use dse_core::seq;
+use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
+use dse_core::{Error, Result, Split, SplitPayload};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+// ===========================================================================
+// 1. BatchIncr job (design section 6)
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+pub struct BatchIncrConfig {
+    pub table: String,
+    pub worker_id: String,
+    pub job_id: u64,
+    pub epoch: u32,
+    pub lease_ttl: Duration,
+    /// Re-read window before previous watermark `W` (absorbs late commits & same-timestamp ties).
+    pub overlap: Duration,
+    /// Lag behind source clock so uncommitted in-flight writes are not missed.
+    pub safety_buffer: Duration,
+    /// Split windows larger than this duration into multiple `SplitPayload::Watermark` splits.
+    pub max_split_window: Duration,
+    /// Hard upper bound on splits emitted per round (prevents runaway split loops).
+    pub max_splits: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchIncrResult {
+    pub from_ms: Option<i64>,
+    pub to_ms: i64,
+    pub splits_executed: usize,
+    pub rows_written: u64,
+    pub new_watermark_ms: i64,
+}
+
+pub struct BatchIncrJob;
+
+impl BatchIncrJob {
+    /// Execute one incremental round: `(W - overlap, source_now - safety_buffer] -> raw`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_round(
+        cfg: &BatchIncrConfig,
+        leases: Arc<dyn LeaseStore>,
+        source: Arc<dyn EngineSource>,
+        raw_writer: Arc<dyn RawWriter>,
+        state_store: Arc<dyn StateStore>,
+        work_queue: Arc<dyn WorkQueue>,
+        reader: &ReaderRuntime,
+        write_gate: &WriteGate,
+        target: RawTarget,
+        override_window: Option<(i64, i64)>,
+    ) -> Result<BatchIncrResult> {
+        let Some(lease) =
+            EnumeratorLease::acquire(leases, &cfg.table, &cfg.worker_id, cfg.lease_ttl).await?
+        else {
+            return Err(Error::Busy);
+        };
+
+        let mut saved = match state_store.load(&cfg.table).await? {
+            Some(cp) => TableCheckpointState::from_json(&cp.state)?,
+            None => TableCheckpointState {
+                source_name: source.source_name().to_string(),
+                epoch: cfg.epoch,
+                ..TableCheckpointState::default()
+            },
+        };
+
+        let overlap_ms = i64::try_from(cfg.overlap.as_millis()).unwrap_or(i64::MAX);
+        let safety_ms = i64::try_from(cfg.safety_buffer.as_millis()).unwrap_or(i64::MAX);
+        let max_span_ms = i64::try_from(cfg.max_split_window.as_millis())
+            .unwrap_or(i64::MAX)
+            .max(1);
+        let max_splits = cfg.max_splits.max(1) as i64;
+
+        let (from_opt, to_ms): (Option<i64>, i64) = match override_window {
+            Some((a, b)) => (Some(a), b),
+            None => {
+                let to_ms = source.current_time_ms().saturating_sub(safety_ms);
+                let from_opt = saved.incr_watermark_ms.map(|w| w.saturating_sub(overlap_ms));
+                (from_opt, to_ms)
+            }
+        };
+
+        if let Some(from_ms) = from_opt
+            && to_ms <= from_ms
+        {
+            lease.release().await?;
+            return Ok(BatchIncrResult {
+                from_ms: Some(from_ms),
+                to_ms,
+                splits_executed: 0,
+                rows_written: 0,
+                new_watermark_ms: saved.incr_watermark_ms.unwrap_or(to_ms),
+            });
+        }
+
+        // Split bounded large windows into multiple Watermark splits (strictly capped by max_splits);
+        // on initial round with no prior watermark, emit one open-lower-bound split `(None, to_ms]`.
+        let mut split_ids = Vec::new();
+        let base_split_id = (cfg.job_id << 20) + 1;
+        match from_opt {
+            None => {
+                let split = Split {
+                    id: base_split_id,
+                    job_id: cfg.job_id,
+                    table: cfg.table.clone(),
+                    partition: None,
+                    payload: SplitPayload::Watermark {
+                        lower: None,
+                        upper: Some(json!(to_ms)),
+                    },
+                    estimated_rows: None,
+                };
+                work_queue.enqueue(split).await?;
+                split_ids.push(base_split_id);
+            }
+            Some(from_ms) => {
+                let span = to_ms.saturating_sub(from_ms);
+                let min_step_for_cap = (span + max_splits - 1) / max_splits;
+                let step_ms = max_span_ms.max(min_step_for_cap).max(1);
+                let mut cursor = from_ms;
+                let mut idx = 0u64;
+                while cursor < to_ms {
+                    let next = cursor.saturating_add(step_ms).min(to_ms);
+                    let split_id = base_split_id + idx;
+                    let split = Split {
+                        id: split_id,
+                        job_id: cfg.job_id,
+                        table: cfg.table.clone(),
+                        partition: None,
+                        payload: SplitPayload::Watermark {
+                            lower: Some(json!(cursor)),
+                            upper: Some(json!(next)),
+                        },
+                        estimated_rows: None,
+                    };
+                    work_queue.enqueue(split).await?;
+                    split_ids.push(split_id);
+                    cursor = next;
+                    idx += 1;
+                }
+            }
+        }
+
+        let mut rows_written = 0u64;
+        let mut splits_executed = 0usize;
+        let epoch = saved.epoch.max(cfg.epoch);
+        let src_name = source.source_name().to_string();
+
+        for _ in 0..split_ids.len() {
+            let source_c = Arc::clone(&source);
+            let writer_c = Arc::clone(&raw_writer);
+            let gate_c = write_gate.clone();
+            let table_c = cfg.table.clone();
+            let worker_c = cfg.worker_id.clone();
+            let src_c = src_name.clone();
+
+            let outcome = reader
+                .poll_once(
+                    move |split| async move {
+                        let batches = source_c.read_split_all(&split).await?;
+                        let mut raw_rows = Vec::new();
+                        for b in batches {
+                            for r in decode_data_batch(&b)? {
+                                let dt = DateTime::from_timestamp_millis(r.updated_at_ms)
+                                    .ok_or(Error::Overflow)?;
+                                let order = seq::map_timestamp(dt, 0)?;
+                                let seq_val = seq::encode(epoch, order, 0)?;
+                                raw_rows.push(RawRowInput {
+                                    uk: r.uk,
+                                    value: r.value,
+                                    updated_at_ms: r.updated_at_ms,
+                                    seq: seq_val,
+                                    epoch,
+                                    src: src_c.clone(),
+                                    is_deleted: false,
+                                    source_version: r.source_version,
+                                });
+                            }
+                        }
+                        if raw_rows.is_empty() {
+                            return Ok(0);
+                        }
+                        let batch = RawWriteBatch {
+                            table: table_c.clone(),
+                            target,
+                            label: format!("{table_c}_incr_{}", split.id),
+                            rows: raw_rows,
+                        };
+                        if target == RawTarget::Live {
+                            let permit = gate_c.acquire_shared(&table_c, &worker_c).await?;
+                            let res = writer_c.write_raw(&batch).await;
+                            let _ = permit.release().await;
+                            res
+                        } else {
+                            writer_c.write_raw(&batch).await
+                        }
+                    },
+                    false,
+                )
+                .await?;
+
+            if let ReaderStepOutcome::Completed { rows, .. } = outcome {
+                rows_written += rows;
+                splits_executed += 1;
+            }
+        }
+
+        if target == RawTarget::Live {
+            saved.incr_watermark_ms = Some(to_ms);
+            saved.source_name = src_name;
+            let cp = Checkpoint {
+                table: cfg.table.clone(),
+                token: lease.fencing_token(),
+                state: saved.to_json()?,
+            };
+            state_store.save_batch(&[cp]).await?;
+        }
+        lease.release().await?;
+
+        Ok(BatchIncrResult {
+            from_ms: from_opt,
+            to_ms,
+            splits_executed,
+            rows_written,
+            new_watermark_ms: to_ms,
+        })
+    }
+}
+
+// ===========================================================================
+// 2. Full job (design section 7): Plan -> FullChunk*N -> FullFinalize
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+pub struct FullJobConfig {
+    pub table: String,
+    pub worker_id: String,
+    pub job_id: u64,
+    pub epoch: u32,
+    pub target_splits: usize,
+    pub drain_timeout: Duration,
+    pub backup_retention: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct FullJobResult {
+    pub splits_completed: usize,
+    pub rows_written_to_shadow: u64,
+    pub swap_receipt: SwapReceipt,
+    pub retention: BackupRetention,
+}
+
+pub struct FullJob;
+
+impl FullJob {
+    /// Plan snapshot splits, prepare shadow table, and enqueue all `FullChunk` splits.
+    pub async fn plan_and_enqueue(
+        cfg: &FullJobConfig,
+        source: &dyn EngineSource,
+        swap_target: &dyn SwapTarget,
+        work_queue: &dyn WorkQueue,
+    ) -> Result<Vec<Split>> {
+        swap_target.prepare_shadow(&cfg.table).await?;
+        let splits = source
+            .plan_snapshot_splits(cfg.job_id, &cfg.table, cfg.target_splits.max(1))
+            .await?;
+        for s in &splits {
+            work_queue.enqueue(s.clone()).await?;
+        }
+        Ok(splits)
+    }
+
+    /// Execute one `FullChunk` split via `ReaderRuntime`, writing into `RawTarget::Shadow`
+    /// with `__seq = encode(epoch, 0, 0)`.
+    pub async fn run_one_chunk(
+        cfg: &FullJobConfig,
+        source: Arc<dyn EngineSource>,
+        raw_writer: Arc<dyn RawWriter>,
+        reader: &ReaderRuntime,
+        simulate_crash: bool,
+    ) -> Result<ReaderStepOutcome> {
+        let epoch = cfg.epoch;
+        let table = cfg.table.clone();
+        let src_name = source.source_name().to_string();
+        reader
+            .poll_once(
+                move |split| async move {
+                    let batches = source.read_split_all(&split).await?;
+                    let snapshot_seq = seq::encode(epoch, 0, 0)?;
+                    let mut raw_rows = Vec::new();
+                    for b in batches {
+                        for r in decode_data_batch(&b)? {
+                            raw_rows.push(RawRowInput {
+                                uk: r.uk,
+                                value: r.value,
+                                updated_at_ms: r.updated_at_ms,
+                                seq: snapshot_seq,
+                                epoch,
+                                src: src_name.clone(),
+                                is_deleted: false,
+                                source_version: r.source_version,
+                            });
+                        }
+                    }
+                    if raw_rows.is_empty() {
+                        return Ok(0);
+                    }
+                    let batch = RawWriteBatch {
+                        table: table.clone(),
+                        target: RawTarget::Shadow,
+                        label: format!("{table}_full_{}", split.id),
+                        rows: raw_rows,
+                    };
+                    raw_writer.write_raw(&batch).await
+                },
+                simulate_crash,
+            )
+            .await
+    }
+
+    /// `FullFinalize`: verify shadow completeness against expected row count, acquire exclusive
+    /// `WriteGate`, perform atomic shadow swap, release gate, and return backup retention record.
+    pub async fn finalize(
+        cfg: &FullJobConfig,
+        expected_min_rows: u64,
+        swap_target: &dyn SwapTarget,
+        write_gate: &WriteGate,
+        clock: &dyn Clock,
+    ) -> Result<(SwapReceipt, BackupRetention)> {
+        let shadow_rows = swap_target.count_rows(&cfg.table, RawTarget::Shadow).await?;
+        if shadow_rows < expected_min_rows {
+            return Err(Error::Backend(format!(
+                "FullFinalize completeness check failed for '{}': shadow has {} rows, expected at least {}",
+                cfg.table, shadow_rows, expected_min_rows
+            )));
+        }
+
+        let permit = write_gate
+            .acquire_exclusive(
+                &cfg.table,
+                &cfg.worker_id,
+                cfg.drain_timeout,
+                Duration::ZERO,
+            )
+            .await?;
+
+        let swap_res = swap_target.swap_shadow(&cfg.table).await;
+        let _ = permit.release().await;
+        let receipt = swap_res?;
+
+        let now_ms = u64::try_from(clock.now().as_millis()).unwrap_or(u64::MAX);
+        let retention = BackupRetention {
+            table: cfg.table.clone(),
+            swapped_at_ms: now_ms,
+            retain_until_ms: retention_deadline_ms(now_ms, cfg.backup_retention),
+        };
+        Ok((receipt, retention))
+    }
+
+    /// Convenience helper running `plan_and_enqueue` -> all chunks -> `finalize`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_to_completion(
+        cfg: &FullJobConfig,
+        source: Arc<dyn EngineSource>,
+        raw_writer: Arc<dyn RawWriter>,
+        swap_target: Arc<dyn SwapTarget>,
+        work_queue: Arc<dyn WorkQueue>,
+        reader: &ReaderRuntime,
+        write_gate: &WriteGate,
+        clock: &dyn Clock,
+    ) -> Result<FullJobResult> {
+        let splits =
+            Self::plan_and_enqueue(cfg, source.as_ref(), swap_target.as_ref(), work_queue.as_ref())
+                .await?;
+        let mut completed = 0usize;
+        let mut total_rows = 0u64;
+        while completed < splits.len() {
+            match Self::run_one_chunk(cfg, Arc::clone(&source), Arc::clone(&raw_writer), reader, false)
+                .await?
+            {
+                ReaderStepOutcome::Completed { rows, .. } => {
+                    completed += 1;
+                    total_rows += rows;
+                }
+                ReaderStepOutcome::Idle => break,
+                _ => {}
+            }
+        }
+        let (swap_receipt, retention) =
+            Self::finalize(cfg, total_rows, swap_target.as_ref(), write_gate, clock).await?;
+        Ok(FullJobResult {
+            splits_completed: completed,
+            rows_written_to_shadow: total_rows,
+            swap_receipt,
+            retention,
+        })
+    }
+}
+
+// ===========================================================================
+// 3. DataInit (design section 8.1–8.4): CDC, BatchIncr, Full
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+pub struct DataInitCdcConfig {
+    pub table: String,
+    pub worker_id: String,
+    pub job_id: u64,
+    pub target_splits: usize,
+    pub drain_timeout: Duration,
+    pub rewind_window: Duration,
+    pub backup_retention: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataInitPhase {
+    Snapshotting,
+    CatchUp,
+    ReadyToSwap,
+    PostSwapRewind,
+    Done,
+}
+
+/// Step-by-step `DataInit` (CDC target) state machine implementing design 8.1 & 8.4:
+/// 1. Capture `P = low_watermark` BEFORE snapshot (CDC keeps running uninterrupted).
+/// 2. Snapshot chunks into `Shadow` (`__seq = encode(epoch, 0, 0)`).
+/// 3. Catch up `log` (`epoch == current_epoch`, `SERIAL_ID > P`) to `Shadow`, then enable dual-apply.
+/// 4. Acquire exclusive `WriteGate` (`table:{name}:write`), run final catch-up of already-logged
+///    batches into `Shadow`, atomically swap `Live <-> Shadow`, disable dual-apply, release gate.
+/// 5. Post-swap rewind replay of N minutes of log batches to the new `Live`.
+/// 6. Record backup retention for the old table (now in `Shadow`).
+pub struct DataInitCdcSession {
+    cfg: DataInitCdcConfig,
+    phase: DataInitPhase,
+    captured_p: u64,
+    epoch: u32,
+    pending_splits: Vec<Split>,
+    dual_apply: Arc<Mutex<DualApplyState>>,
+    swap_time_ms: Option<i64>,
+    swap_receipt: Option<SwapReceipt>,
+    retention: Option<BackupRetention>,
+    rewind_batches_replayed: usize,
+}
+
+impl DataInitCdcSession {
+    /// Step 1: capture `P = low_watermark` BEFORE snapshot, prepare shadow, and plan splits.
+    pub async fn begin(
+        cfg: DataInitCdcConfig,
+        cdc: &CdcStreamJob,
+        source: &dyn EngineSource,
+        swap_target: &dyn SwapTarget,
+    ) -> Result<Self> {
+        let captured_p = cdc.low_watermark();
+        let epoch = cdc.epoch();
+        swap_target.prepare_shadow(&cfg.table).await?;
+        let pending_splits = source
+            .plan_snapshot_splits(cfg.job_id, &cfg.table, cfg.target_splits.max(1))
+            .await?;
+        Ok(Self {
+            cfg,
+            phase: DataInitPhase::Snapshotting,
+            captured_p,
+            epoch,
+            pending_splits,
+            dual_apply: cdc.dual_apply_handle(),
+            swap_time_ms: None,
+            swap_receipt: None,
+            retention: None,
+            rewind_batches_replayed: 0,
+        })
+    }
+
+    pub fn phase(&self) -> DataInitPhase {
+        self.phase
+    }
+
+    pub fn captured_p(&self) -> u64 {
+        self.captured_p
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.phase == DataInitPhase::Done
+    }
+
+    pub fn swap_receipt(&self) -> Option<&SwapReceipt> {
+        self.swap_receipt.as_ref()
+    }
+
+    pub fn retention(&self) -> Option<&BackupRetention> {
+        self.retention.as_ref()
+    }
+
+    pub fn rewind_batches_replayed(&self) -> usize {
+        self.rewind_batches_replayed
+    }
+
+    /// Advance the `DataInit` state machine by one fine-grained step (allowing tests and
+    /// simulations to interleave Oracle mutations and `CdcStream` ticks between every step!).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn advance_step(
+        &mut self,
+        cdc: &CdcStreamJob,
+        source: &dyn EngineSource,
+        raw_writer: &dyn RawWriter,
+        log_sink: &dyn LogSink,
+        raw_applier: &dyn RawApplier,
+        swap_target: &dyn SwapTarget,
+        write_gate: &WriteGate,
+        clock: &dyn Clock,
+    ) -> Result<DataInitPhase> {
+        match self.phase {
+            DataInitPhase::Snapshotting => {
+                if let Some(split) = self.pending_splits.pop() {
+                    let batches = source.read_split_all(&split).await?;
+                    let snapshot_seq = seq::encode(self.epoch, 0, 0)?;
+                    let mut raw_rows = Vec::new();
+                    for b in batches {
+                        for r in decode_data_batch(&b)? {
+                            raw_rows.push(RawRowInput {
+                                uk: r.uk,
+                                value: r.value,
+                                updated_at_ms: r.updated_at_ms,
+                                seq: snapshot_seq,
+                                epoch: self.epoch,
+                                src: source.source_name().to_string(),
+                                is_deleted: false,
+                                source_version: r.source_version,
+                            });
+                        }
+                    }
+                    if !raw_rows.is_empty() {
+                        raw_writer
+                            .write_raw(&RawWriteBatch {
+                                table: self.cfg.table.clone(),
+                                target: RawTarget::Shadow,
+                                label: format!("{}_datainit_snap_{}", self.cfg.table, split.id),
+                                rows: raw_rows,
+                            })
+                            .await?;
+                    }
+                }
+                if self.pending_splits.is_empty() {
+                    self.phase = DataInitPhase::CatchUp;
+                }
+            }
+            DataInitPhase::CatchUp => {
+                // Apply all log batches up to max(cdc.last_batch_id, log.max_batch_id) with
+                // epoch == self.epoch & SERIAL_ID > P (covers batches from a crashed prior pod too).
+                let log_max = log_sink.max_batch_id(&self.cfg.table).await?;
+                let latest = cdc.last_batch_id().max(log_max);
+                if latest > 0 {
+                    raw_applier
+                        .apply_log_to_raw(&ApplyRequest {
+                            table: self.cfg.table.clone(),
+                            target: RawTarget::Shadow,
+                            batch_id_from: 1,
+                            batch_id_to: latest,
+                            epoch_filter: Some(self.epoch),
+                            min_serial_exclusive: Some(self.captured_p),
+                            job_id: self.cfg.job_id,
+                        })
+                        .await?;
+                }
+                // Enable dual-apply so all subsequent CDC applies write to BOTH Live and Shadow
+                if let Ok(mut g) = self.dual_apply.lock() {
+                    *g = DualApplyState {
+                        active: true,
+                        epoch: self.epoch,
+                        min_serial_exclusive: self.captured_p,
+                    };
+                }
+                self.phase = DataInitPhase::ReadyToSwap;
+            }
+            DataInitPhase::ReadyToSwap => {
+                // Acquire exclusive WriteGate (blocks new writers and drains in-flight writers)
+                let permit = write_gate
+                    .acquire_exclusive(
+                        &self.cfg.table,
+                        &self.cfg.worker_id,
+                        self.cfg.drain_timeout,
+                        Duration::ZERO,
+                    )
+                    .await?;
+
+                // While holding exclusive gate, ensure Shadow has caught up to every batch
+                // in `log` (including any batch applied to Live by a crashed pod prior to restart)
+                // so zero user-visible regression can occur on swap!
+                let log_max = log_sink.max_batch_id(&self.cfg.table).await?;
+                let latest_applied = cdc.applied_batch_id().max(log_max);
+                let catchup_res = if latest_applied > 0 {
+                    raw_applier
+                        .apply_log_to_raw(&ApplyRequest {
+                            table: self.cfg.table.clone(),
+                            target: RawTarget::Shadow,
+                            batch_id_from: 1,
+                            batch_id_to: latest_applied,
+                            epoch_filter: Some(self.epoch),
+                            min_serial_exclusive: Some(self.captured_p),
+                            job_id: self.cfg.job_id,
+                        })
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                };
+
+                let swap_res = match catchup_res {
+                    Ok(()) => swap_target.swap_shadow(&self.cfg.table).await,
+                    Err(e) => Err(e),
+                };
+
+                // Disable dual-apply before opening gate so writers target only the new Live
+                if let Ok(mut g) = self.dual_apply.lock() {
+                    g.active = false;
+                }
+                let _ = permit.release().await;
+
+                let receipt = swap_res?;
+                let swap_src_ms = source.current_time_ms();
+                let now_ms = u64::try_from(clock.now().as_millis()).unwrap_or(u64::MAX);
+                self.swap_time_ms = Some(swap_src_ms);
+                self.swap_receipt = Some(receipt);
+                self.retention = Some(BackupRetention {
+                    table: self.cfg.table.clone(),
+                    swapped_at_ms: now_ms,
+                    retain_until_ms: retention_deadline_ms(now_ms, self.cfg.backup_retention),
+                });
+                self.phase = DataInitPhase::PostSwapRewind;
+            }
+            DataInitPhase::PostSwapRewind => {
+                // Post-swap N-minute rewind replay (design 8.1 step 6): idempotent second safety net
+                let swap_ms = self.swap_time_ms.unwrap_or_else(|| source.current_time_ms());
+                let rewind_ms = i64::try_from(self.cfg.rewind_window.as_millis()).unwrap_or(0);
+                let since_ms = swap_ms.saturating_sub(rewind_ms);
+                let batch_ids = log_sink.batch_ids_since(&self.cfg.table, since_ms).await?;
+                if let (Some(&min_b), Some(&max_b)) = (batch_ids.first(), batch_ids.last()) {
+                    let permit = write_gate
+                        .acquire_shared(&self.cfg.table, &self.cfg.worker_id)
+                        .await?;
+                    let res = raw_applier
+                        .apply_log_to_raw(&ApplyRequest {
+                            table: self.cfg.table.clone(),
+                            target: RawTarget::Live,
+                            batch_id_from: min_b,
+                            batch_id_to: max_b,
+                            epoch_filter: Some(self.epoch),
+                            min_serial_exclusive: Some(self.captured_p),
+                            job_id: self.cfg.job_id,
+                        })
+                        .await;
+                    let _ = permit.release().await;
+                    res?;
+                    self.rewind_batches_replayed = batch_ids.len();
+                }
+                self.phase = DataInitPhase::Done;
+            }
+            DataInitPhase::Done => {}
+        }
+        Ok(self.phase)
+    }
+
+    /// Abort cleanly if DataInit is cancelled (disables dual-apply).
+    pub fn abort(&mut self) {
+        if let Ok(mut g) = self.dual_apply.lock() {
+            g.active = false;
+        }
+        self.phase = DataInitPhase::Done;
+    }
+}
+
+/// `DataInit` for a `BatchIncr` target table (design section 8.2):
+/// 1. Capture `W = MAX(watermark)` before snapshot.
+/// 2. Snapshot source into `Shadow` (`__seq = encode(epoch, 0, 0)`).
+/// 3. Catch up `Shadow` with incremental window `> W - overlap`.
+/// 4. Exclusive `WriteGate` -> atomic `swap_shadow` -> release gate -> update checkpoint watermark to `W - overlap`.
+pub struct DataInitIncrJob;
+
+impl DataInitIncrJob {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run(
+        incr_cfg: &BatchIncrConfig,
+        full_cfg: &FullJobConfig,
+        leases: Arc<dyn LeaseStore>,
+        source: Arc<dyn EngineSource>,
+        raw_writer: Arc<dyn RawWriter>,
+        swap_target: Arc<dyn SwapTarget>,
+        state_store: Arc<dyn StateStore>,
+        work_queue: Arc<dyn WorkQueue>,
+        reader: &ReaderRuntime,
+        write_gate: &WriteGate,
+        clock: &dyn Clock,
+    ) -> Result<(SwapReceipt, BackupRetention)> {
+        // 1. Capture W before snapshot
+        let captured_w = source.max_watermark(&full_cfg.table).await?.unwrap_or(0);
+
+        // 2. Snapshot source into Shadow
+        let splits = FullJob::plan_and_enqueue(
+            full_cfg,
+            source.as_ref(),
+            swap_target.as_ref(),
+            work_queue.as_ref(),
+        )
+        .await?;
+        let mut completed = 0usize;
+        while completed < splits.len() {
+            if let ReaderStepOutcome::Completed { .. } = FullJob::run_one_chunk(
+                full_cfg,
+                Arc::clone(&source),
+                Arc::clone(&raw_writer),
+                reader,
+                false,
+            )
+            .await?
+            {
+                completed += 1;
+            }
+        }
+
+        // 3. Catch up Shadow from (W - overlap) to source_now
+        let overlap_ms = i64::try_from(incr_cfg.overlap.as_millis()).unwrap_or(0);
+        let catchup_from = captured_w.saturating_sub(overlap_ms);
+        let catchup_to = source.current_time_ms();
+        let _ = BatchIncrJob::run_round(
+            incr_cfg,
+            Arc::clone(&leases),
+            Arc::clone(&source),
+            Arc::clone(&raw_writer),
+            Arc::clone(&state_store),
+            Arc::clone(&work_queue),
+            reader,
+            write_gate,
+            RawTarget::Shadow,
+            Some((catchup_from, catchup_to)),
+        )
+        .await?;
+
+        // 4. Exclusive WriteGate -> swap -> record retention -> set watermark = W - overlap
+        let (receipt, retention) =
+            FullJob::finalize(full_cfg, 0, swap_target.as_ref(), write_gate, clock).await?;
+
+        if let Some(lease) =
+            EnumeratorLease::acquire(leases, &incr_cfg.table, &incr_cfg.worker_id, incr_cfg.lease_ttl)
+                .await?
+        {
+            let mut saved = match state_store.load(&incr_cfg.table).await? {
+                Some(cp) => TableCheckpointState::from_json(&cp.state)?,
+                None => TableCheckpointState::default(),
+            };
+            saved.incr_watermark_ms = Some(catchup_from);
+            saved.source_name = source.source_name().to_string();
+            let cp = Checkpoint {
+                table: incr_cfg.table.clone(),
+                token: lease.fencing_token(),
+                state: saved.to_json()?,
+            };
+            state_store.save_batch(&[cp]).await?;
+            lease.release().await?;
+        }
+
+        Ok((receipt, retention))
+    }
+}
+
+// ===========================================================================
+// 4. SwitchSource (light, design section 9)
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+pub struct SwitchSourceResult {
+    pub old_epoch: u32,
+    pub new_epoch: u32,
+    pub new_source_name: String,
+    pub start_serial_hw: u64,
+}
+
+/// Lightweight `SwitchSource` (design section 9):
+/// 1. Stop old enumerator and release its lease.
+/// 2. Increment `epoch = old_epoch + 1`.
+/// 3. Binary search on `new_source` for the first `SERIAL_ID` with
+///    `CDC_CREATED_AT >= switch_time - rewind_window`.
+/// 4. Persist new checkpoint (`epoch + 1`, new `hw`, empty holes), start new `CdcStreamJob`,
+///    and atomically drain the rewind window `[start_serial ..= max_serial_at_switch]` into `log`
+///    before applying it to `raw` in a single `apply_log_to_raw` range so `epoch + 1` never
+///    causes transient user-visible time-travel regression on `raw_v`.
+#[allow(clippy::too_many_arguments)]
+pub async fn switch_source_light(
+    old_cdc: CdcStreamJob,
+    new_cfg: CdcStreamConfig,
+    rewind_window: Duration,
+    leases: Arc<dyn LeaseStore>,
+    new_source: Arc<dyn EngineSource>,
+    log_sink: Arc<dyn LogSink>,
+    raw_applier: Arc<dyn RawApplier>,
+    state_store: Arc<dyn StateStore>,
+    work_queue: Arc<dyn WorkQueue>,
+    write_gate: WriteGate,
+    notifier: Arc<dyn Notifier>,
+    pause: PauseController,
+    shutdown: ShutdownSignal,
+    clock: Arc<dyn Clock>,
+    dual_apply: Arc<Mutex<DualApplyState>>,
+) -> Result<(CdcStreamJob, SwitchSourceResult)> {
+    let table = old_cdc.table().to_string();
+    let old_epoch = old_cdc.epoch();
+    let last_batch_id = old_cdc.last_batch_id();
+    let applied_batch_id = old_cdc.applied_batch_id();
+
+    // 1. Stop old enumerator and release its lease
+    old_cdc.graceful_shutdown().await?;
+
+    // 2. Compute new epoch and binary-search start serial on new source
+    let new_epoch = old_epoch.checked_add(1).ok_or(Error::Overflow)?;
+    let rewind_ms = i64::try_from(rewind_window.as_millis()).unwrap_or(0);
+    let target_time_ms = new_source.current_time_ms().saturating_sub(rewind_ms);
+    let switch_max_serial = new_source.max_serial_id(&table).await?.unwrap_or(0);
+    let start_serial_hw = match new_source
+        .binary_search_serial_by_time(&table, target_time_ms)
+        .await?
+    {
+        Some(first_id) => first_id.saturating_sub(1),
+        None => switch_max_serial,
+    };
+
+    // 3. Acquire a fresh lease to write the incremented-epoch checkpoint with a newer fencing token
+    let Some(switch_lease) =
+        EnumeratorLease::acquire(Arc::clone(&leases), &table, &new_cfg.worker_id, new_cfg.lease_ttl)
+            .await?
+    else {
+        return Err(Error::Busy);
+    };
+
+    let new_state = TableCheckpointState {
+        source_name: new_source.source_name().to_string(),
+        epoch: new_epoch,
+        hw: start_serial_hw,
+        holes: Vec::new(),
+        last_batch_id,
+        applied_batch_id,
+        incr_watermark_ms: None,
+        rewind_apply_barrier: (switch_max_serial > start_serial_hw).then_some(switch_max_serial),
+    };
+    let cp = Checkpoint {
+        table: table.clone(),
+        token: switch_lease.fencing_token(),
+        state: new_state.to_json()?,
+    };
+    state_store.save_batch(&[cp]).await?;
+    switch_lease.release().await?;
+
+    // 4. Start new CdcStreamJob on new_source and defer apply until the full rewind window
+    //    `[start_serial_hw + 1 ..= switch_max_serial]` is in `log` (single atomic apply!).
+    let mut new_job = CdcStreamJob::start(
+        new_cfg,
+        leases,
+        Arc::clone(&new_source),
+        log_sink,
+        raw_applier,
+        state_store,
+        work_queue,
+        write_gate,
+        notifier,
+        pause,
+        shutdown,
+        clock,
+        dual_apply,
+    )
+    .await?
+    .ok_or(Error::Busy)?;
+
+    if switch_max_serial > start_serial_hw {
+        new_job.set_rewind_apply_barrier(switch_max_serial);
+    }
+
+    let res = SwitchSourceResult {
+        old_epoch,
+        new_epoch,
+        new_source_name: new_source.source_name().to_string(),
+        start_serial_hw,
+    };
+    Ok((new_job, res))
+}

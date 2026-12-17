@@ -1,0 +1,738 @@
+//! `CdcStream` job runtime (`docs/design.md` sections 2, 4, 5 & `docs/architecture.md` section 3).
+//!
+//! Loop:
+//! 1. Verify / renew sticky Enumerator lease (stop immediately on `Error::StaleToken`).
+//! 2. Respect per-table pause (keep lease, freeze checkpoint).
+//! 3. Poll source with `hw` + holes via `dse_core::cdc_holes::Tracker` and `EngineSource`
+//!    (emitting `SplitPayload::Serial` splits to `WorkQueue` for parallel readers when backlog is large).
+//! 4. Batch with `dse_core::cdc_holes::batch_ends` (never splitting one `SERIAL_ID`) and
+//!    `dse_core::batching::{TriggerPolicy, Aimd}` (AIMD halving on `MEM_LIMIT_EXCEEDED`, recovery on success).
+//! 5. Compute `__seq` via `dse_core::seq::encode(epoch, serial_id, op.seq_sub_order())`.
+//! 6. Write to `LogSink` -> apply `log -> raw` via `RawApplier` under shared `WriteGate`
+//!    (plus dual-apply to `Shadow` during DataInit) -> update in-memory checkpoint -> periodic `StateStore` snapshot.
+
+use crate::arrow_util::{DecodedCdcRow, decode_cdc_batch};
+use crate::checkpoint::TableCheckpointState;
+use crate::runtime::{EnumeratorLease, PauseController, ShutdownSignal};
+use crate::traits::{
+    ApplyRequest, EngineSource, LogBatch, LogRow, LogSink, RawApplier, RawTarget, is_oom_error,
+};
+use crate::write_gate::WriteGate;
+use dse_coord_local::Clock;
+use dse_core::batching::{Aimd, OomAction, TriggerPolicy};
+use dse_core::cdc_holes::{QueryPlan, Tracker, batch_ends};
+use dse_core::seq;
+use dse_core::snowflake::Snowflake;
+use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
+use dse_core::{Error, Result, Split, SplitPayload};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Shared dual-apply directive toggled by [`crate::jobs::DataInitCdcSession`] during DataInit (design 8.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DualApplyState {
+    pub active: bool,
+    pub epoch: u32,
+    pub min_serial_exclusive: u64,
+}
+
+/// Configuration for a single table's `CdcStream` job.
+#[derive(Debug, Clone)]
+pub struct CdcStreamConfig {
+    pub table: String,
+    pub worker_id: String,
+    pub worker_no: u16,
+    pub job_id: u64,
+    pub lease_ttl: Duration,
+    pub checkpoint_interval: Duration,
+    pub hole_suspect_after: Duration,
+    pub hole_in_limit: usize,
+    pub hole_range_limit: usize,
+    /// When `max_serial - hw > parallel_split_threshold`, emit serial-range splits to `WorkQueue`.
+    pub parallel_split_threshold: u64,
+    pub parallel_split_size: u64,
+    pub trigger_max_rows: u64,
+    pub trigger_max_bytes: u64,
+    pub trigger_max_wait: Duration,
+    pub aimd_initial: u64,
+    pub aimd_floor: u64,
+    pub aimd_ceiling: u64,
+    pub aimd_successes_to_grow: u64,
+}
+
+impl CdcStreamConfig {
+    pub fn default_for(table: impl Into<String>, worker_id: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+            worker_id: worker_id.into(),
+            worker_no: 1,
+            job_id: 1,
+            lease_ttl: Duration::from_secs(15),
+            checkpoint_interval: Duration::from_secs(5),
+            hole_suspect_after: Duration::from_secs(3600),
+            hole_in_limit: 500,
+            hole_range_limit: 8,
+            parallel_split_threshold: 50_000,
+            parallel_split_size: 10_000,
+            trigger_max_rows: 10_000,
+            trigger_max_bytes: 64 * 1024 * 1024,
+            trigger_max_wait: Duration::from_secs(1),
+            aimd_initial: 10_000,
+            aimd_floor: 1,
+            aimd_ceiling: 50_000,
+            aimd_successes_to_grow: 3,
+        }
+    }
+}
+
+/// Outcome of one `CdcStreamJob::step_once` tick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CdcStepOutcome {
+    Shutdown,
+    Paused,
+    PausedOnOom,
+    Idle,
+    /// Emitted parallel serial-range splits into `WorkQueue` for readers.
+    EnqueuedBacklogSplits(usize),
+    /// Processed rows through log -> raw (and optional shadow dual-apply).
+    Processed {
+        rows_logged: u64,
+        batches_written: u64,
+        applied_to_raw: bool,
+        checkpoint_saved: bool,
+    },
+}
+
+/// Sticky `CdcStream` enumerator owning one table's lease, hole tracker, AIMD, and checkpoint.
+pub struct CdcStreamJob {
+    cfg: CdcStreamConfig,
+    lease: EnumeratorLease,
+    source: Arc<dyn EngineSource>,
+    log_sink: Arc<dyn LogSink>,
+    raw_applier: Arc<dyn RawApplier>,
+    state_store: Arc<dyn StateStore>,
+    work_queue: Arc<dyn WorkQueue>,
+    write_gate: WriteGate,
+    notifier: Arc<dyn Notifier>,
+    pause: PauseController,
+    shutdown: ShutdownSignal,
+    clock: Arc<dyn Clock>,
+    dual_apply: Arc<Mutex<DualApplyState>>,
+
+    tracker: Tracker,
+    aimd: Aimd,
+    snowflake: Snowflake,
+    epoch: u32,
+    last_batch_id: u64,
+    applied_batch_id: u64,
+    last_checkpoint_at: Duration,
+    last_flush_at: Duration,
+    checkpoint_dirty: bool,
+    next_split_id: u64,
+    attempt_counter: u64,
+    pending_buffer: Vec<DecodedCdcRow>,
+    rewind_apply_barrier: Option<u64>,
+}
+
+impl CdcStreamJob {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(
+        cfg: CdcStreamConfig,
+        leases: Arc<dyn LeaseStore>,
+        source: Arc<dyn EngineSource>,
+        log_sink: Arc<dyn LogSink>,
+        raw_applier: Arc<dyn RawApplier>,
+        state_store: Arc<dyn StateStore>,
+        work_queue: Arc<dyn WorkQueue>,
+        write_gate: WriteGate,
+        notifier: Arc<dyn Notifier>,
+        pause: PauseController,
+        shutdown: ShutdownSignal,
+        clock: Arc<dyn Clock>,
+        dual_apply: Arc<Mutex<DualApplyState>>,
+    ) -> Result<Option<Self>> {
+        let Some(lease) =
+            EnumeratorLease::acquire(leases, &cfg.table, &cfg.worker_id, cfg.lease_ttl).await?
+        else {
+            return Ok(None);
+        };
+
+        let saved = match state_store.load(&cfg.table).await? {
+            Some(cp) => TableCheckpointState::from_json(&cp.state)?,
+            None => TableCheckpointState {
+                source_name: source.source_name().to_string(),
+                ..TableCheckpointState::default()
+            },
+        };
+
+        let tracker = saved.restore_tracker();
+        let aimd = Aimd::new(
+            cfg.aimd_initial,
+            cfg.aimd_floor,
+            cfg.aimd_ceiling,
+            cfg.aimd_successes_to_grow,
+        )?;
+        let snowflake = Snowflake::new(cfg.worker_no)?;
+        let now = clock.now();
+
+        Ok(Some(Self {
+            cfg,
+            lease,
+            source,
+            log_sink,
+            raw_applier,
+            state_store,
+            work_queue,
+            write_gate,
+            notifier,
+            pause,
+            shutdown,
+            clock,
+            dual_apply,
+            tracker,
+            aimd,
+            snowflake,
+            epoch: saved.epoch,
+            last_batch_id: saved.last_batch_id,
+            applied_batch_id: saved.applied_batch_id,
+            last_checkpoint_at: now,
+            last_flush_at: now,
+            checkpoint_dirty: false,
+            next_split_id: 1,
+            attempt_counter: 0,
+            pending_buffer: Vec::new(),
+            rewind_apply_barrier: saved.rewind_apply_barrier,
+        }))
+    }
+
+    /// Defer `apply_log_to_raw` until `hw >= target_serial` (used by `SwitchSource` light
+    /// so the 30-minute rewind is applied in one deduplicated pass without transient regression).
+    pub fn set_rewind_apply_barrier(&mut self, target_serial: u64) {
+        self.rewind_apply_barrier = Some(target_serial);
+        self.checkpoint_dirty = true;
+    }
+
+    pub fn table(&self) -> &str {
+        &self.cfg.table
+    }
+
+    pub fn fencing_token(&self) -> u64 {
+        self.lease.fencing_token()
+    }
+
+    pub fn is_lease_lost(&self) -> bool {
+        self.lease.is_lost()
+    }
+
+    pub fn epoch(&self) -> u32 {
+        self.epoch
+    }
+
+    pub fn high_watermark(&self) -> u64 {
+        self.tracker.high_watermark()
+    }
+
+    pub fn low_watermark(&self) -> u64 {
+        self.tracker.low_watermark()
+    }
+
+    pub fn last_batch_id(&self) -> u64 {
+        self.last_batch_id
+    }
+
+    pub fn applied_batch_id(&self) -> u64 {
+        self.applied_batch_id
+    }
+
+    pub fn aimd_batch_size(&self) -> u64 {
+        self.aimd.size()
+    }
+
+    pub fn open_holes(&self) -> Vec<(u64, u64)> {
+        self.tracker
+            .holes()
+            .iter()
+            .map(|(&s, h)| (s, h.end))
+            .collect()
+    }
+
+    pub fn suspect_holes(&self) -> Vec<(u64, u64)> {
+        self.tracker
+            .suspect(self.clock.now(), self.cfg.hole_suspect_after)
+    }
+
+    pub fn dual_apply_handle(&self) -> Arc<Mutex<DualApplyState>> {
+        Arc::clone(&self.dual_apply)
+    }
+
+    /// Renew lease immediately; marks lease lost and returns `Error::StaleToken` if expired/stolen.
+    pub async fn renew_lease(&self) -> Result<()> {
+        self.lease.renew_now().await
+    }
+
+    /// Force-flush the in-memory checkpoint to `StateStore` (subject to fencing token validation).
+    pub async fn save_checkpoint_now(&mut self) -> Result<()> {
+        if self.lease.is_lost() {
+            return Err(Error::StaleToken);
+        }
+        let mut state = TableCheckpointState {
+            source_name: self.source.source_name().to_string(),
+            epoch: self.epoch,
+            hw: self.tracker.high_watermark(),
+            holes: Vec::new(),
+            last_batch_id: self.last_batch_id,
+            applied_batch_id: self.applied_batch_id,
+            incr_watermark_ms: None,
+            rewind_apply_barrier: self.rewind_apply_barrier,
+        };
+        state.capture_tracker(&self.tracker);
+        let cp = Checkpoint {
+            table: self.cfg.table.clone(),
+            token: self.lease.fencing_token(),
+            state: state.to_json()?,
+        };
+        match self.state_store.save_batch(&[cp]).await {
+            Ok(()) => {
+                self.last_checkpoint_at = self.clock.now();
+                self.checkpoint_dirty = false;
+                Ok(())
+            }
+            Err(Error::StaleToken) => {
+                self.lease.mark_lost();
+                Err(Error::StaleToken)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Gracefully shut down: save checkpoint if valid and release enumerator lease.
+    pub async fn graceful_shutdown(mut self) -> Result<()> {
+        if !self.lease.is_lost() && self.checkpoint_dirty {
+            let _ = self.save_checkpoint_now().await;
+        }
+        self.lease.release().await
+    }
+
+    /// Execute one deterministic poll -> batch -> log -> apply -> checkpoint cycle.
+    ///
+    /// Set `skip_checkpoint_save = true` in tests/simulations to simulate a pod crash right
+    /// after writing Doris and before persisting the checkpoint (Scenario C).
+    pub async fn step_once(&mut self, skip_checkpoint_save: bool) -> Result<CdcStepOutcome> {
+        if self.shutdown.is_shutdown() {
+            return Ok(CdcStepOutcome::Shutdown);
+        }
+
+        // Verify lease before doing any work (fencing against zombie enumerators)
+        self.lease.renew_now().await?;
+
+        // Per-table pause: keep lease alive, freeze checkpoint and do not poll
+        if self.pause.is_paused(&self.cfg.table) {
+            return Ok(CdcStepOutcome::Paused);
+        }
+
+        let now = self.clock.now();
+
+        // 1. Check for large backlog -> split into parallel serial ranges via WorkQueue
+        let max_serial = self.source.max_serial_id(&self.cfg.table).await?;
+        if let Some(max_id) = max_serial {
+            let hw = self.tracker.high_watermark();
+            if max_id > hw && (max_id - hw) > self.cfg.parallel_split_threshold {
+                let mut enqueued = 0usize;
+                let mut cur = hw + 1;
+                while cur <= max_id {
+                    let end_excl = (cur.saturating_add(self.cfg.parallel_split_size))
+                        .min(max_id.saturating_add(1));
+                    let split = Split {
+                        id: self.next_split_id,
+                        job_id: self.cfg.job_id,
+                        table: self.cfg.table.clone(),
+                        partition: None,
+                        payload: SplitPayload::Serial {
+                            lower: Some(cur),
+                            upper: Some(end_excl),
+                        },
+                        estimated_rows: Some(end_excl - cur),
+                    };
+                    self.next_split_id += 1;
+                    self.work_queue.enqueue(split).await?;
+                    enqueued += 1;
+                    cur = end_excl;
+                }
+                return Ok(CdcStepOutcome::EnqueuedBacklogSplits(enqueued));
+            }
+        }
+
+        // 2. Poll open holes + new tail from source
+        let mut polled_rows = self.poll_holes_and_tail(max_serial).await?;
+        self.pending_buffer.append(&mut polled_rows);
+
+        // If we have unapplied batches from an earlier step (e.g. WriteGate was busy), retry apply!
+        if self.pending_buffer.is_empty() && self.applied_batch_id == self.last_batch_id {
+            if !skip_checkpoint_save
+                && self.checkpoint_dirty
+                && now.saturating_sub(self.last_checkpoint_at) >= self.cfg.checkpoint_interval
+            {
+                self.save_checkpoint_now().await?;
+            }
+            return Ok(CdcStepOutcome::Idle);
+        }
+
+        // 3. Check TriggerPolicy (rows / bytes / max_wait)
+        let buf_rows = self.pending_buffer.len() as u64;
+        let buf_bytes = buf_rows * 128;
+        let elapsed = now.saturating_sub(self.last_flush_at);
+        let trigger = TriggerPolicy {
+            max_rows: self.cfg.trigger_max_rows,
+            max_bytes: self.cfg.trigger_max_bytes,
+            max_wait: self.cfg.trigger_max_wait,
+        };
+        let ready = self.pending_buffer.is_empty()
+            || trigger.ready(buf_rows, buf_bytes, elapsed)
+            || buf_rows >= self.aimd.size();
+        if !ready {
+            return Ok(CdcStepOutcome::Idle);
+        }
+
+        // Sort by (serial_id, op_sub_order) so B always precedes U and batch_ends stays exact
+        let mut to_flush = std::mem::take(&mut self.pending_buffer);
+        to_flush.sort_by_key(|r| (r.serial_id, r.op.seq_sub_order()));
+
+        let mut rows_logged = 0u64;
+        let mut batches_written = 0u64;
+        let mut offset = 0usize;
+
+        while offset < to_flush.len() {
+            let slice = &to_flush[offset..];
+            let serial_ids: Vec<u64> = slice.iter().map(|r| r.serial_id).collect();
+            let target = usize::try_from(self.aimd.size()).unwrap_or(usize::MAX).max(1);
+            let ends = batch_ends(&serial_ids, target)?;
+            let chunk_len = ends[0];
+            let chunk = &slice[..chunk_len];
+
+            let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+            // Use monotonic Snowflake ID (strictly > last_batch_id) so a pod crash before
+            // checkpoint never reuses a __batch_id already present in `log`.
+            let next_batch_id = self
+                .snowflake
+                .next(now_ms)?
+                .max(self.last_batch_id.saturating_add(1));
+            self.attempt_counter += 1;
+            let label = format!(
+                "{}_{}_{}",
+                self.cfg.table, next_batch_id, self.attempt_counter
+            );
+
+            let mut log_rows = Vec::with_capacity(chunk.len());
+            for r in chunk {
+                let seq_val = seq::encode(self.epoch, r.serial_id, r.op.seq_sub_order())?;
+                let log_id = self.snowflake.next(now_ms)?;
+                log_rows.push(LogRow {
+                    serial_id: r.serial_id,
+                    op: r.op,
+                    cdc_created_at_ms: r.cdc_created_at_ms,
+                    src: self.source.source_name().to_string(),
+                    epoch: self.epoch,
+                    seq: seq_val,
+                    batch_id: next_batch_id,
+                    log_id,
+                    uk: r.uk.clone(),
+                    value: r.value,
+                    updated_at_ms: r.updated_at_ms,
+                    source_version: r.source_version,
+                });
+            }
+
+            let log_batch = LogBatch {
+                table: self.cfg.table.clone(),
+                batch_id: next_batch_id,
+                label,
+                bytes_len: (log_rows.len() as u64) * 128,
+                rows: log_rows,
+            };
+
+            match self.log_sink.write_log(&log_batch).await {
+                Ok(receipt) => {
+                    self.aimd.success();
+                    self.last_batch_id = next_batch_id;
+                    rows_logged += receipt.rows_written;
+                    batches_written += 1;
+
+                    // Observe committed serial IDs ONLY after durable write to log!
+                    let observed_ids: Vec<u64> = chunk.iter().map(|r| r.serial_id).collect();
+                    self.tracker.observe(&observed_ids, now);
+                    self.checkpoint_dirty = true;
+                    offset += chunk_len;
+                }
+                Err(err) if is_oom_error(&err) => {
+                    match self.aimd.oom() {
+                        OomAction::Retry => {
+                            // Re-slice from same `offset` with halved AIMD batch size!
+                            continue;
+                        }
+                        OomAction::PauseTable => {
+                            // Preserve unprocessed rows in pending_buffer, pause table, alert!
+                            self.pending_buffer = to_flush[offset..].to_vec();
+                            self.pause.pause(&self.cfg.table);
+                            let _ = self
+                                .notifier
+                                .notify(
+                                    &format!("CDC OOM pause: {}", self.cfg.table),
+                                    &format!(
+                                        "Table '{}' hit AIMD floor ({}) after MEM_LIMIT_EXCEEDED and was paused.",
+                                        self.cfg.table,
+                                        self.aimd.size()
+                                    ),
+                                )
+                                .await;
+                            return Ok(CdcStepOutcome::PausedOnOom);
+                        }
+                    }
+                }
+                Err(err) => {
+                    // Put remaining rows back so nothing is lost on transient failure
+                    self.pending_buffer = to_flush[offset..].to_vec();
+                    return Err(err);
+                }
+            }
+        }
+
+        self.last_flush_at = now;
+
+        // 4. Apply log -> raw (and dual-apply to shadow if DataInit active) under shared WriteGate.
+        //    If a SwitchSource rewind barrier is active, wait until `hw >= barrier` so the full
+        //    rewind window is collapsed per-key in one `apply_log_to_raw` call (zero regression).
+        let barrier_cleared = match self.rewind_apply_barrier {
+            Some(target) if self.tracker.high_watermark() < target => false,
+            Some(_) => {
+                self.rewind_apply_barrier = None;
+                self.checkpoint_dirty = true;
+                true
+            }
+            None => true,
+        };
+        let applied_to_raw = if barrier_cleared && self.applied_batch_id < self.last_batch_id {
+            self.apply_pending_batches().await?
+        } else {
+            false
+        };
+
+        // 5. Periodic StateStore checkpoint snapshot
+        let mut checkpoint_saved = false;
+        if !skip_checkpoint_save
+            && self.checkpoint_dirty
+            && (now.saturating_sub(self.last_checkpoint_at) >= self.cfg.checkpoint_interval
+                || self.cfg.checkpoint_interval.is_zero())
+        {
+            self.save_checkpoint_now().await?;
+            checkpoint_saved = true;
+        }
+
+        Ok(CdcStepOutcome::Processed {
+            rows_logged,
+            batches_written,
+            applied_to_raw,
+            checkpoint_saved,
+        })
+    }
+
+    async fn apply_pending_batches(&mut self) -> Result<bool> {
+        let Some(permit) = self
+            .write_gate
+            .try_acquire_shared(&self.cfg.table, &self.cfg.worker_id)
+            .await?
+        else {
+            // Gate is closed for a shadow swap; retry on the next tick after swap opens the gate.
+            return Ok(false);
+        };
+
+        let from_batch = self.applied_batch_id + 1;
+        let to_batch = self.last_batch_id;
+        let live_req = ApplyRequest {
+            table: self.cfg.table.clone(),
+            target: RawTarget::Live,
+            batch_id_from: from_batch,
+            batch_id_to: to_batch,
+            epoch_filter: None,
+            min_serial_exclusive: None,
+            job_id: self.cfg.job_id,
+        };
+        let apply_res = self.raw_applier.apply_log_to_raw(&live_req).await;
+
+        let dual = self
+            .dual_apply
+            .lock()
+            .map(|g| *g)
+            .unwrap_or_default();
+        let shadow_res = if apply_res.is_ok() && dual.active {
+            let shadow_req = ApplyRequest {
+                table: self.cfg.table.clone(),
+                target: RawTarget::Shadow,
+                batch_id_from: from_batch,
+                batch_id_to: to_batch,
+                epoch_filter: Some(dual.epoch),
+                min_serial_exclusive: Some(dual.min_serial_exclusive),
+                job_id: self.cfg.job_id,
+            };
+            self.raw_applier.apply_log_to_raw(&shadow_req).await
+        } else {
+            Ok(Default::default())
+        };
+
+        let _ = permit.release().await;
+
+        apply_res?;
+        shadow_res?;
+        self.applied_batch_id = to_batch;
+        self.checkpoint_dirty = true;
+        Ok(true)
+    }
+
+    /// Execute one parallel backlog split pulled by a [`crate::runtime::ReaderRuntime`] worker,
+    /// writing it to `LogSink` (at-least-once) and updating the enumerator's batch/tracker state.
+    pub async fn ingest_parallel_split(&mut self, split: &Split) -> Result<u64> {
+        let batches = self.source.read_split_all(split).await?;
+        let mut decoded = Vec::new();
+        for b in batches {
+            decoded.extend(decode_cdc_batch(&b)?);
+        }
+        if decoded.is_empty() {
+            return Ok(0);
+        }
+        decoded.sort_by_key(|r| (r.serial_id, r.op.seq_sub_order()));
+        let now = self.clock.now();
+        let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+        let next_batch_id = self
+            .snowflake
+            .next(now_ms)?
+            .max(self.last_batch_id.saturating_add(1));
+        self.attempt_counter += 1;
+
+        let mut log_rows = Vec::with_capacity(decoded.len());
+        let mut ids = Vec::with_capacity(decoded.len());
+        for r in &decoded {
+            let seq_val = seq::encode(self.epoch, r.serial_id, r.op.seq_sub_order())?;
+            let log_id = self.snowflake.next(now_ms)?;
+            ids.push(r.serial_id);
+            log_rows.push(LogRow {
+                serial_id: r.serial_id,
+                op: r.op,
+                cdc_created_at_ms: r.cdc_created_at_ms,
+                src: self.source.source_name().to_string(),
+                epoch: self.epoch,
+                seq: seq_val,
+                batch_id: next_batch_id,
+                log_id,
+                uk: r.uk.clone(),
+                value: r.value,
+                updated_at_ms: r.updated_at_ms,
+                source_version: r.source_version,
+            });
+        }
+        let log_batch = LogBatch {
+            table: self.cfg.table.clone(),
+            batch_id: next_batch_id,
+            label: format!(
+                "{}_split_{}_{}",
+                self.cfg.table, split.id, self.attempt_counter
+            ),
+            bytes_len: (log_rows.len() as u64) * 128,
+            rows: log_rows,
+        };
+        let receipt = self.log_sink.write_log(&log_batch).await?;
+        self.last_batch_id = next_batch_id;
+        self.tracker.observe(&ids, now);
+        self.checkpoint_dirty = true;
+        Ok(receipt.rows_written)
+    }
+
+    async fn poll_holes_and_tail(&self, max_serial: Option<u64>) -> Result<Vec<DecodedCdcRow>> {
+        let mut out = Vec::new();
+        let mut seen_pairs: BTreeSet<(u64, u32)> = BTreeSet::new();
+
+        // 1. Re-poll open holes using Tracker::query_plan
+        if !self.tracker.holes().is_empty() {
+            match self
+                .tracker
+                .query_plan(self.cfg.hole_in_limit, self.cfg.hole_range_limit)?
+            {
+                QueryPlan::In(ids) if !ids.is_empty() => {
+                    let split = Split {
+                        id: 0,
+                        job_id: self.cfg.job_id,
+                        table: self.cfg.table.clone(),
+                        partition: None,
+                        payload: SplitPayload::Holes(ids),
+                        estimated_rows: None,
+                    };
+                    for b in self.source.read_split_all(&split).await? {
+                        for r in decode_cdc_batch(&b)? {
+                            if seen_pairs.insert((r.serial_id, r.op.seq_sub_order())) {
+                                out.push(r);
+                            }
+                        }
+                    }
+                }
+                QueryPlan::Between(ranges) => {
+                    for (lo, hi) in ranges {
+                        let split = Split {
+                            id: 0,
+                            job_id: self.cfg.job_id,
+                            table: self.cfg.table.clone(),
+                            partition: None,
+                            payload: SplitPayload::Serial {
+                                lower: Some(lo),
+                                upper: Some(hi.saturating_add(1)),
+                            },
+                            estimated_rows: None,
+                        };
+                        for b in self.source.read_split_all(&split).await? {
+                            for r in decode_cdc_batch(&b)? {
+                                // Only keep rows that actually fill a currently-open hole!
+                                let is_open_hole = self
+                                    .tracker
+                                    .holes()
+                                    .range(..=r.serial_id)
+                                    .next_back()
+                                    .is_some_and(|(_, h)| r.serial_id <= h.end);
+                                if is_open_hole
+                                    && seen_pairs.insert((r.serial_id, r.op.seq_sub_order()))
+                                {
+                                    out.push(r);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Poll tail: SERIAL_ID > hw
+        let hw = self.tracker.high_watermark();
+        if let Some(max_id) = max_serial
+            && max_id > hw
+        {
+            let split = Split {
+                id: 0,
+                job_id: self.cfg.job_id,
+                table: self.cfg.table.clone(),
+                partition: None,
+                payload: SplitPayload::Serial {
+                    lower: Some(hw + 1),
+                    upper: Some(max_id.saturating_add(1)),
+                },
+                estimated_rows: Some(max_id - hw),
+            };
+            for b in self.source.read_split_all(&split).await? {
+                for r in decode_cdc_batch(&b)? {
+                    if seen_pairs.insert((r.serial_id, r.op.seq_sub_order())) {
+                        out.push(r);
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}

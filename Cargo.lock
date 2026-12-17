@@ -988,6 +988,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dse-engine"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "chrono",
+ "chrono-tz",
+ "dse-coord-local",
+ "dse-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "dse-server"
 version = "0.1.0"
 dependencies = [

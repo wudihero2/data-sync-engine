@@ -1,0 +1,537 @@
+//! Scenario Q: Deterministic chaos simulation + property-based verification.
+//!
+//! Runs 120 deterministic seeds (seeds `1..=120`, 180 interleaved steps per seed = 21,600 events)
+//! PLUS a `proptest` shrinking suite. Each run randomly interleaves:
+//! - Oracle INSERT, UPDATE, UK-changing UPDATE (`B` + `U` sharing `SERIAL_ID`), DELETE
+//! - Long transactions held across arbitrary steps before commit (out-of-order `SERIAL_ID`s)
+//! - Explicit rollbacks (permanent sequence holes)
+//! - RAC sequence jumps (`CACHE 20`)
+//! - Pod crashes (drop engine before checkpoint & restart from `StateStore`)
+//! - Lease loss + zombie enumerator attempting stale writes (must be fenced with `StaleToken`)
+//! - `DataInit` (CDC) started at random times with fine-grained step interleaving
+//! - `SwitchSource` (light) failing over to a standby `MFGB` with identical data and different serials
+//! - Transient `MEM_LIMIT_EXCEEDED` OOM spikes exercising AIMD backoff
+//!
+//! Invariants asserted on EVERY seed:
+//! 1. Zero user-visible regression at EVERY intermediate step during `DataInit` (no live key ever
+//!    shows a `source_version` older than before `DataInit` began).
+//! 2. Zero unsynchronized swaps / lost writes / misrouted applies (`WriteGate` holds).
+//! 3. After quiescing, `FakeDoris::raw_v` matches the active `FakeOracle` source table 100% identically.
+
+use dse_coord_local::Local;
+use dse_core::Error;
+use dse_engine::{
+    CdcStreamConfig, CdcStreamJob, DataInitCdcConfig, DataInitCdcSession, DualApplyState,
+    FakeDoris, FakeOracle, ManualClock, MemoryNotifier, PauseController, ShutdownSignal, WriteGate,
+    switch_source_light,
+};
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Deterministic xorshift64* PRNG (zero extra deps, reproducible across platforms).
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1) ^ 0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn range(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % bound
+        }
+    }
+}
+
+struct SimStats {
+    ops_applied: usize,
+    crashes: usize,
+    zombies_fenced: usize,
+    datainits_completed: usize,
+    switches_completed: usize,
+    ooms_injected: usize,
+}
+
+async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
+    let mut rng = Rng::new(seed);
+    let table = "sim_tbl";
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let coord = Arc::new(Local::new(Arc::clone(&clock) as _));
+    let mfga = FakeOracle::new("MFGA", Arc::clone(&clock) as _);
+    let mfgb = mfga.spawn_standby("MFGB", 100_000 + (seed % 5000) * 10);
+    let doris = FakeDoris::new();
+    let notifier = Arc::new(MemoryNotifier::new());
+    let pause = PauseController::new();
+    let shutdown = ShutdownSignal::new();
+    let gate = WriteGate::new(
+        Arc::clone(&coord) as _,
+        Arc::clone(&coord) as _,
+        Arc::clone(&notifier) as _,
+        Arc::clone(&clock) as _,
+        4,
+        Duration::from_secs(30),
+    );
+    let dual_apply = Arc::new(Mutex::new(DualApplyState::default()));
+
+    let mut active_oracle = Arc::clone(&mfga);
+    let mut switched = false;
+    let mut worker_seq = 1u64;
+    let mut job_seq = 1u64;
+    let mut key_seq = 1u64;
+
+    let make_cfg = |w: u64| {
+        let mut c = CdcStreamConfig::default_for(table, format!("pod-{w}"));
+        c.worker_no = (w % 500) as u16;
+        c.lease_ttl = Duration::from_secs(15);
+        c.checkpoint_interval = Duration::from_secs(2);
+        c.trigger_max_wait = Duration::ZERO;
+        c.aimd_initial = 4;
+        c.aimd_floor = 1;
+        c.aimd_ceiling = 32;
+        c.aimd_successes_to_grow = 2;
+        c
+    };
+
+    let mut cdc = CdcStreamJob::start(
+        make_cfg(worker_seq),
+        Arc::clone(&coord) as _,
+        Arc::clone(&active_oracle) as _,
+        Arc::clone(&doris) as _,
+        Arc::clone(&doris) as _,
+        Arc::clone(&coord) as _,
+        Arc::clone(&coord) as _,
+        gate.clone(),
+        Arc::clone(&notifier) as _,
+        pause.clone(),
+        shutdown.clone(),
+        Arc::clone(&clock) as _,
+        Arc::clone(&dual_apply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    let mut active_di: Option<(DataInitCdcSession, BTreeMap<String, u64>)> = None;
+    let mut stats = SimStats {
+        ops_applied: 0,
+        crashes: 0,
+        zombies_fenced: 0,
+        datainits_completed: 0,
+        switches_completed: 0,
+        ooms_injected: 0,
+    };
+
+    // Seed a handful of initial keys
+    for _ in 0..8 {
+        let k = format!("K{key_seq:04}");
+        key_seq += 1;
+        let v = (rng.next_u64() % 1000) as i64;
+        active_oracle.insert(table, k, v).unwrap();
+    }
+    cdc.step_once(false).await.unwrap();
+
+    for step in 0..steps {
+        // Advance clock 0.5s..2.5s
+        clock.advance(Duration::from_millis(500 + (rng.next_u64() % 2000)));
+
+        let action = rng.range(100);
+        match action {
+            // 0..24: Oracle INSERT
+            0..24 => {
+                let k = format!("K{key_seq:04}");
+                key_seq += 1;
+                let v = (rng.next_u64() % 10_000) as i64;
+                if active_oracle.insert(table, k, v).is_ok() {
+                    stats.ops_applied += 1;
+                }
+            }
+            // 24..42: Oracle same-UK UPDATE
+            24..42 => {
+                let keys = active_oracle.unlocked_existing_keys(table);
+                if !keys.is_empty() {
+                    let k = &keys[rng.range(keys.len())];
+                    let v = (rng.next_u64() % 10_000) as i64;
+                    if active_oracle.update(table, k, k.clone(), v).is_ok() {
+                        stats.ops_applied += 1;
+                    }
+                }
+            }
+            // 42..52: Oracle UK-changing UPDATE (B + U same SERIAL_ID)
+            42..52 => {
+                let keys = active_oracle.unlocked_existing_keys(table);
+                if !keys.is_empty() {
+                    let old_k = &keys[rng.range(keys.len())];
+                    let new_k = format!("K{key_seq:04}");
+                    key_seq += 1;
+                    let v = (rng.next_u64() % 10_000) as i64;
+                    if active_oracle.update(table, old_k, new_k, v).is_ok() {
+                        stats.ops_applied += 1;
+                    }
+                }
+            }
+            // 52..60: Oracle DELETE
+            52..60 => {
+                let keys = active_oracle.unlocked_existing_keys(table);
+                if !keys.is_empty() {
+                    let k = &keys[rng.range(keys.len())];
+                    if active_oracle.delete(table, k).is_ok() {
+                        stats.ops_applied += 1;
+                    }
+                }
+            }
+            // 60..66: Begin long transaction (held open for later commit or rollback)
+            60..66 => {
+                let tx = active_oracle.begin_tx(table);
+                let k = format!("KL{key_seq:04}");
+                key_seq += 1;
+                let v = (rng.next_u64() % 10_000) as i64;
+                let _ = active_oracle.tx_insert(tx, k, v);
+                // Optionally also update an unlocked existing key in the same long tx
+                let keys = active_oracle.unlocked_existing_keys(table);
+                if !keys.is_empty() && rng.range(2) == 0 {
+                    let old_k = &keys[rng.range(keys.len())];
+                    let _ = active_oracle.tx_update(tx, old_k, old_k.clone(), v + 1);
+                }
+            }
+            // 66..71: Commit an open long transaction
+            66..71 => {
+                let open = active_oracle.open_tx_ids();
+                if !open.is_empty() {
+                    let tx = open[rng.range(open.len())];
+                    active_oracle.commit_tx(tx).unwrap();
+                    stats.ops_applied += 1;
+                }
+            }
+            // 71..74: Rollback an open long transaction (permanent hole)
+            71..74 => {
+                let open = active_oracle.open_tx_ids();
+                if !open.is_empty() {
+                    let tx = open[rng.range(open.len())];
+                    active_oracle.rollback_tx(tx).unwrap();
+                }
+            }
+            // 74..77: RAC sequence jump
+            74..77 => {
+                let delta = 1 + (rng.next_u64() % 25);
+                active_oracle.jump_sequence(table, delta);
+            }
+            // 77..82: Pod crash (write without checkpoint -> drop -> expire lease -> restart)
+            77..82 if active_di.is_none() => {
+                let _ = cdc.step_once(true).await;
+                drop(cdc);
+                clock.advance(Duration::from_secs(16));
+                worker_seq += 1;
+                cdc = CdcStreamJob::start(
+                    make_cfg(worker_seq),
+                    Arc::clone(&coord) as _,
+                    Arc::clone(&active_oracle) as _,
+                    Arc::clone(&doris) as _,
+                    Arc::clone(&doris) as _,
+                    Arc::clone(&coord) as _,
+                    Arc::clone(&coord) as _,
+                    gate.clone(),
+                    Arc::clone(&notifier) as _,
+                    pause.clone(),
+                    shutdown.clone(),
+                    Arc::clone(&clock) as _,
+                    Arc::clone(&dual_apply),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                stats.crashes += 1;
+            }
+            // 82..86: Lease loss + Zombie enumerator fencing check
+            82..86 if active_di.is_none() => {
+                clock.advance(Duration::from_secs(16));
+                worker_seq += 1;
+                let mut replacement = CdcStreamJob::start(
+                    make_cfg(worker_seq),
+                    Arc::clone(&coord) as _,
+                    Arc::clone(&active_oracle) as _,
+                    Arc::clone(&doris) as _,
+                    Arc::clone(&doris) as _,
+                    Arc::clone(&coord) as _,
+                    Arc::clone(&coord) as _,
+                    gate.clone(),
+                    Arc::clone(&notifier) as _,
+                    pause.clone(),
+                    shutdown.clone(),
+                    Arc::clone(&clock) as _,
+                    Arc::clone(&dual_apply),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                replacement.step_once(false).await.unwrap();
+                replacement.save_checkpoint_now().await.unwrap();
+
+                // Old zombie enumerator MUST be rejected with StaleToken!
+                let err = cdc.save_checkpoint_now().await.unwrap_err();
+                assert!(
+                    matches!(err, Error::StaleToken),
+                    "seed {seed} step {step}: zombie checkpoint was not fenced!"
+                );
+                assert!(cdc.is_lease_lost());
+                cdc = replacement;
+                stats.zombies_fenced += 1;
+            }
+            // 86..91: Start DataInit (CDC)
+            86..91 if active_di.is_none() => {
+                let pre_versions: BTreeMap<String, u64> = doris
+                    .raw_v(table)
+                    .into_iter()
+                    .map(|(k, r)| (k, r.source_version))
+                    .collect();
+                job_seq += 1;
+                let di = DataInitCdcSession::begin(
+                    DataInitCdcConfig {
+                        table: table.into(),
+                        worker_id: format!("di-{job_seq}"),
+                        job_id: job_seq,
+                        target_splits: 3,
+                        drain_timeout: Duration::from_secs(5),
+                        rewind_window: Duration::from_secs(600),
+                        backup_retention: Duration::from_secs(3600),
+                    },
+                    &cdc,
+                    active_oracle.as_ref(),
+                    doris.as_ref(),
+                )
+                .await
+                .unwrap();
+                active_di = Some((di, pre_versions));
+            }
+            // 91..95: SwitchSource (light, MFGA -> MFGB) once mid-run when no DataInit is active
+            91..95 if !switched && active_di.is_none() && step > 25 => {
+                // Model failover: uncommitted txs on failed MFGA roll back on crash
+                for tx in active_oracle.open_tx_ids() {
+                    active_oracle.rollback_tx(tx).unwrap();
+                }
+                active_oracle.detach_mirrors();
+                worker_seq += 1;
+                let (new_cdc, sw) = switch_source_light(
+                    cdc,
+                    make_cfg(worker_seq),
+                    Duration::from_secs(1800),
+                    Arc::clone(&coord) as _,
+                    Arc::clone(&mfgb) as _,
+                    Arc::clone(&doris) as _,
+                    Arc::clone(&doris) as _,
+                    Arc::clone(&coord) as _,
+                    Arc::clone(&coord) as _,
+                    gate.clone(),
+                    Arc::clone(&notifier) as _,
+                    pause.clone(),
+                    shutdown.clone(),
+                    Arc::clone(&clock) as _,
+                    Arc::clone(&dual_apply),
+                )
+                .await
+                .unwrap();
+                assert_eq!(sw.new_epoch, sw.old_epoch + 1);
+                cdc = new_cdc;
+                active_oracle = Arc::clone(&mfgb);
+                switched = true;
+                stats.switches_completed += 1;
+            }
+            // 95..98: Transient OOM injection (exercising AIMD backoff)
+            95..98 => {
+                doris.inject_oom_failures(1);
+                stats.ooms_injected += 1;
+            }
+            // 98..100: Direct CDC step
+            _ => {}
+        }
+
+        // Advance CDC engine step regularly
+        if step % 2 == 0 || active_di.is_some() {
+            if pause.is_paused(table) {
+                pause.resume(table);
+            }
+            cdc.step_once(false).await.unwrap();
+        }
+
+        // Advance active DataInit by 1 fine-grained step and verify NO user-visible regression!
+        if let Some((ref mut di, ref pre_versions)) = active_di {
+            di.advance_step(
+                &cdc,
+                active_oracle.as_ref(),
+                doris.as_ref(),
+                doris.as_ref(),
+                doris.as_ref(),
+                doris.as_ref(),
+                &gate,
+                clock.as_ref(),
+            )
+            .await
+            .unwrap();
+
+            let live_now = doris.raw_v(table);
+            for (k, r) in &live_now {
+                if let Some(&old_ver) = pre_versions.get(k)
+                    && r.source_version < old_ver
+                {
+                    panic!(
+                        "seed {seed} step {step}: user-visible regression on key {k}: \
+                         now ver={} (seq={}, epoch={}, src={}) < pre-DataInit ver={old_ver}; \
+                         di_phase={:?} captured_p={} cdc_epoch={} cdc_hw={} cdc_last_batch={} \
+                         cdc_applied_batch={} switched={switched}",
+                        r.source_version,
+                        r.seq,
+                        r.epoch,
+                        r.src,
+                        di.phase(),
+                        di.captured_p(),
+                        cdc.epoch(),
+                        cdc.high_watermark(),
+                        cdc.last_batch_id(),
+                        cdc.applied_batch_id(),
+                    );
+                }
+            }
+
+            if di.is_done() {
+                active_di = None;
+                stats.datainits_completed += 1;
+            }
+        }
+    }
+
+    // Quiesce phase: settle any remaining open transactions, finish active DataInit, flush CDC
+    for tx in active_oracle.open_tx_ids() {
+        if rng.range(2) == 0 {
+            active_oracle.commit_tx(tx).unwrap();
+        } else {
+            active_oracle.rollback_tx(tx).unwrap();
+        }
+    }
+    if pause.is_paused(table) {
+        pause.resume(table);
+    }
+    if let Some((mut di, pre_versions)) = active_di.take() {
+        while !di.is_done() {
+            clock.advance(Duration::from_secs(1));
+            cdc.step_once(false).await.unwrap();
+            di.advance_step(
+                &cdc,
+                active_oracle.as_ref(),
+                doris.as_ref(),
+                doris.as_ref(),
+                doris.as_ref(),
+                doris.as_ref(),
+                &gate,
+                clock.as_ref(),
+            )
+            .await
+            .unwrap();
+
+            let live_now = doris.raw_v(table);
+            for (k, r) in &live_now {
+                if let Some(&old_ver) = pre_versions.get(k) {
+                    assert!(
+                        r.source_version >= old_ver,
+                        "seed {seed} quiesce: regression on key {k}: {} < {}",
+                        r.source_version,
+                        old_ver
+                    );
+                }
+            }
+        }
+        stats.datainits_completed += 1;
+    }
+
+    for _ in 0..8 {
+        clock.advance(Duration::from_secs(1));
+        cdc.step_once(false).await.unwrap();
+    }
+    cdc.save_checkpoint_now().await.unwrap();
+
+    // Verify WriteGate prevented every Stage 0 Spike 3 swap hazard
+    assert_eq!(doris.unsynchronized_swaps(), 0, "seed {seed}: unsynchronized swap");
+    assert_eq!(doris.lost_writes_during_swap(), 0, "seed {seed}: lost writes");
+    assert_eq!(doris.misrouted_applies_during_swap(), 0, "seed {seed}: misrouted applies");
+
+    // FINAL INVARIANT: raw_v == Oracle source table 100% identically!
+    let expected: BTreeMap<String, (i64, u64)> = active_oracle
+        .snapshot_table(table)
+        .into_iter()
+        .map(|(k, r)| (k, (r.value, r.source_version)))
+        .collect();
+    let actual: BTreeMap<String, (i64, u64)> = doris
+        .raw_v(table)
+        .into_iter()
+        .map(|(k, r)| (k, (r.value, r.source_version)))
+        .collect();
+
+    assert_eq!(
+        actual, expected,
+        "seed {seed}: raw_v diverged from FakeOracle after quiescing (switched={switched}, epoch={})",
+        cdc.epoch()
+    );
+
+    stats
+}
+
+#[tokio::test]
+async fn scenario_q_deterministic_simulation_200_seeds() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut total_ops = 0usize;
+        let mut total_crashes = 0usize;
+        let mut total_zombies = 0usize;
+        let mut total_datainits = 0usize;
+        let mut total_switches = 0usize;
+        let mut total_ooms = 0usize;
+
+        for seed in 1u64..=200 {
+            let st = tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(seed, 180))
+                .await
+                .unwrap_or_else(|_| panic!("seed {seed} timed out after 10s"));
+            total_ops += st.ops_applied;
+            total_crashes += st.crashes;
+            total_zombies += st.zombies_fenced;
+            total_datainits += st.datainits_completed;
+            total_switches += st.switches_completed;
+            total_ooms += st.ooms_injected;
+        }
+
+        // Ensure every fault/feature class was actually exercised across the 200-seed campaign
+        assert!(total_ops > 10_000);
+        assert!(total_crashes > 100);
+        assert!(total_zombies > 100);
+        assert!(total_datainits > 100);
+        assert!(total_switches > 100);
+        assert!(total_ooms > 100);
+    })
+    .await
+    .expect("200-seed simulation timed out after 60s");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn scenario_q_proptest_random_seeds(seed in 1000u64..100_000u64) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(seed, 120))
+                .await
+                .unwrap_or_else(|_| panic!("proptest seed {seed} timed out after 10s"))
+        });
+    }
+}
