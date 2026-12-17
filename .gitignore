@@ -6,3 +6,6 @@ dev/data/
 *.log
 .DS_Store
 /tmp/
+dev/tools/workload/.venv/
+dev/tools/workload/__pycache__/
+dev/tools/workload/*.pyc

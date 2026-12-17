@@ -1,0 +1,264 @@
+# doris-sync-engine local dev/test environment
+# Project name is fixed to "dse" so containers and volumes never collide with other stacks.
+# All host ports are bound to 127.0.0.1 only.
+#
+# Default profile (~7.0 GiB total memory limits):
+#   oracle (2560m) + doris-fe (1408m) + doris-be (2560m) + postgres (384m) + s3 (256m)
+#   plus transient one-shot init containers (doris-init, s3-init).
+#
+# Multi-BE profile (+4.0 GiB):
+#   docker compose --profile multi-be up -d   (adds be2, be3)
+
+name: dse
+
+services:
+  oracle:
+    image: gvenzl/oracle-free:23-slim
+    container_name: dse-oracle
+    hostname: dse-oracle
+    mem_limit: 2560m
+    environment:
+      ORACLE_PASSWORD: ${ORACLE_PASSWORD:-dse_oracle_sys}
+      # Oracle Free 23 (max_pdbs=18) supports creating dedicated PDBs per simulated source.
+      ORACLE_DATABASE: MFGA,MFGB,MES
+      ORACLE_OWNER_PASSWORD: ${ORACLE_OWNER_PASSWORD:-dse_owner}
+      ORACLE_READER_PASSWORD: ${ORACLE_READER_PASSWORD:-dse_reader}
+      ORACLE_READER_DBA_PASSWORD: ${ORACLE_READER_DBA_PASSWORD:-dse_reader_dba}
+    ports:
+      - "127.0.0.1:${ORACLE_PORT:-11521}:1521"
+    volumes:
+      - oracle-data:/opt/oracle/oradata
+      - ./init/oracle/initdb.d:/container-entrypoint-initdb.d:ro
+      - ./init/oracle/sql:/opt/dse-init:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 45
+      start_period: 60s
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.10
+
+  doris-fe:
+    image: apache/doris:fe-4.1.5
+    container_name: dse-doris-fe
+    hostname: dse-doris-fe
+    mem_limit: 1408m
+    environment:
+      FE_SERVERS: fe1:172.30.90.2:9010
+      FE_ID: "1"
+    ports:
+      - "127.0.0.1:${DORIS_FE_HTTP_PORT:-18030}:8030"
+      - "127.0.0.1:${DORIS_FE_MYSQL_PORT:-19030}:9030"
+    volumes:
+      - doris-fe-meta:/opt/apache-doris/fe/doris-meta
+      - ./config/doris/fe.conf:/opt/apache-doris/fe/conf/fe.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8030/api/bootstrap | grep -q 'success'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.2
+
+  doris-be:
+    image: apache/doris:be-4.1.5
+    container_name: dse-doris-be
+    hostname: dse-doris-be
+    mem_limit: 2560m
+    environment:
+      FE_SERVERS: fe1:172.30.90.2:9010
+      BE_ADDR: 172.30.90.3:9050
+    ports:
+      - "127.0.0.1:${DORIS_BE_HTTP_PORT:-18040}:8040"
+    ulimits:
+      nofile:
+        soft: 655350
+        hard: 655350
+    volumes:
+      - doris-be-storage:/opt/apache-doris/be/storage
+      - ./config/doris/be.conf:/opt/apache-doris/be/conf/be.conf:ro
+    depends_on:
+      doris-fe:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8040/api/health | grep -q 'OK'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.3
+
+  be2:
+    image: apache/doris:be-4.1.5
+    container_name: dse-doris-be2
+    hostname: dse-doris-be2
+    profiles: ["multi-be"]
+    mem_limit: 2048m
+    environment:
+      FE_SERVERS: fe1:172.30.90.2:9010
+      BE_ADDR: 172.30.90.4:9050
+    ports:
+      - "127.0.0.1:${DORIS_BE2_HTTP_PORT:-18041}:8040"
+    ulimits:
+      nofile:
+        soft: 655350
+        hard: 655350
+    volumes:
+      - doris-be2-storage:/opt/apache-doris/be/storage
+      - ./config/doris/be-small.conf:/opt/apache-doris/be/conf/be.conf:ro
+    depends_on:
+      doris-fe:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8040/api/health | grep -q 'OK'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.4
+
+  be3:
+    image: apache/doris:be-4.1.5
+    container_name: dse-doris-be3
+    hostname: dse-doris-be3
+    profiles: ["multi-be"]
+    mem_limit: 2048m
+    environment:
+      FE_SERVERS: fe1:172.30.90.2:9010
+      BE_ADDR: 172.30.90.5:9050
+    ports:
+      - "127.0.0.1:${DORIS_BE3_HTTP_PORT:-18042}:8040"
+    ulimits:
+      nofile:
+        soft: 655350
+        hard: 655350
+    volumes:
+      - doris-be3-storage:/opt/apache-doris/be/storage
+      - ./config/doris/be-small.conf:/opt/apache-doris/be/conf/be.conf:ro
+    depends_on:
+      doris-fe:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8040/api/health | grep -q 'OK'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.5
+
+  doris-init:
+    image: apache/doris:fe-4.1.5
+    container_name: dse-doris-init
+    mem_limit: 128m
+    restart: "no"
+    environment:
+      DORIS_FE_HOST: 172.30.90.2
+      DORIS_FE_MYSQL_PORT: "9030"
+      DORIS_USER: ${DORIS_USER:-dse}
+      DORIS_PASSWORD: ${DORIS_PASSWORD:-dse_doris_pass}
+    volumes:
+      - ./init/doris:/opt/dse-init:ro
+    entrypoint: ["/bin/bash", "/opt/dse-init/init.sh"]
+    depends_on:
+      doris-fe:
+        condition: service_healthy
+      doris-be:
+        condition: service_healthy
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.6
+
+  postgres:
+    image: postgres:18
+    container_name: dse-postgres
+    hostname: dse-postgres
+    mem_limit: 384m
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-dse}
+      POSTGRES_USER: ${POSTGRES_USER:-dse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dse_pg_pass}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./init/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.11
+
+  s3:
+    image: chrislusf/seaweedfs:latest
+    container_name: dse-s3
+    hostname: dse-s3
+    mem_limit: 256m
+    entrypoint: ["/bin/sh", "/opt/dse-init/start-s3.sh"]
+    environment:
+      DSE_S3_ACCESS_KEY: ${DSE_S3_ACCESS_KEY:-dseadmin}
+      DSE_S3_SECRET_KEY: ${DSE_S3_SECRET_KEY:-dse_s3_secret_key}
+    ports:
+      - "127.0.0.1:${S3_PORT:-19000}:8333"
+      - "127.0.0.1:${S3_FILER_PORT:-19001}:8888"
+    volumes:
+      - s3-data:/data
+      - ./init/s3:/opt/dse-init:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8333/readyz >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.12
+
+  s3-init:
+    image: chrislusf/seaweedfs:latest
+    container_name: dse-s3-init
+    mem_limit: 128m
+    restart: "no"
+    entrypoint: ["/bin/sh", "/opt/dse-init/init-bucket.sh"]
+    environment:
+      S3_MASTER_ADDR: 172.30.90.12:9333
+      S3_FILER_ADDR: 172.30.90.12:8888
+      DSE_S3_BUCKET: ${DSE_S3_BUCKET:-dse-state}
+    volumes:
+      - ./init/s3:/opt/dse-init:ro
+    depends_on:
+      s3:
+        condition: service_healthy
+    networks:
+      dse-net:
+        ipv4_address: 172.30.90.13
+
+volumes:
+  oracle-data:
+  doris-fe-meta:
+  doris-be-storage:
+  doris-be2-storage:
+  doris-be3-storage:
+  postgres-data:
+  s3-data:
+
+networks:
+  dse-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.90.0/24
