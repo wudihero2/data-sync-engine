@@ -82,6 +82,11 @@ pub enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Manage API tokens for CLI, CI, and scripts (admin only).
+    Tokens {
+        #[command(subcommand)]
+        action: TokensAction,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -161,4 +166,27 @@ pub enum ConfigAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokensAction {
+    /// List API tokens (metadata only; plaintext is never shown again).
+    List,
+    /// Create a new API token (plaintext shown once).
+    Create {
+        /// Human-readable token name (e.g. ci-deploy).
+        #[arg(long)]
+        name: String,
+        /// Role assigned to this token (viewer, operator, approver, admin; cannot exceed creator's role).
+        #[arg(long)]
+        role: String,
+        /// Account that owns this token (defaults to the authenticated admin).
+        #[arg(long)]
+        user: Option<String>,
+        /// Expiry in days (default 90; capped by server max_ttl_days).
+        #[arg(long)]
+        expires_days: Option<u64>,
+    },
+    /// Revoke an API token by ID.
+    Revoke { id: u64 },
 }

@@ -14,6 +14,7 @@ use crate::models::{
     SyncTableConfig,
 };
 use crate::stores::{StoreBundle, StoreMode};
+use crate::tokens::{ApiTokenConfig, ApiTokenService};
 use askama::Template;
 use axum::Router;
 use axum::extract::{Form, MatchedPath, Path, Request, State};
@@ -58,6 +59,7 @@ pub struct AppState {
     pub approvals: ApprovalService,
     pub audit: Arc<dyn AuditStore>,
     pub sessions: SessionManager,
+    pub tokens: ApiTokenService,
     pub rate_limiter: LoginRateLimiter,
     pub metrics: Arc<Metrics>,
     manual_run_seq: Arc<AtomicU64>,
@@ -85,6 +87,22 @@ impl AppState {
         session_ttl: Duration,
         rate_limiter: LoginRateLimiter,
     ) -> Self {
+        Self::from_bundle_full(
+            bundle,
+            signing_key,
+            session_ttl,
+            rate_limiter,
+            ApiTokenConfig::default(),
+        )
+    }
+
+    pub fn from_bundle_full(
+        bundle: StoreBundle,
+        signing_key: Vec<u8>,
+        session_ttl: Duration,
+        rate_limiter: LoginRateLimiter,
+        token_cfg: ApiTokenConfig,
+    ) -> Self {
         let metrics = Arc::new(Metrics::new());
         let config_repo = ConfigRepo::new(Arc::clone(&bundle.config_store));
         let users = UserService::new(Arc::clone(&bundle.config_store));
@@ -94,6 +112,11 @@ impl AppState {
             Arc::clone(&metrics),
         );
         let sessions = SessionManager::with_store(signing_key, session_ttl, bundle.session_store);
+        let tokens = ApiTokenService::new(
+            Arc::clone(&bundle.api_token_store),
+            Arc::clone(&bundle.audit_store),
+            token_cfg,
+        );
         let seed_seq = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(1) << 12;
         Self {
             store_mode: bundle.mode,
@@ -108,6 +131,7 @@ impl AppState {
             approvals,
             audit: bundle.audit_store,
             sessions,
+            tokens,
             rate_limiter,
             metrics,
             manual_run_seq: Arc::new(AtomicU64::new(seed_seq.max(1))),
@@ -155,6 +179,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/users", get(users_page).post(users_create))
         .route("/users/{username}/role", post(users_change_role))
         .route("/users/{username}/toggle", post(users_toggle))
+        .route("/tokens", get(tokens_page).post(tokens_create))
+        .route("/tokens/{id}/revoke", post(tokens_revoke))
         // JSON API for dse-cli
         .merge(crate::api::api_router())
         .layer(middleware::from_fn_with_state(
@@ -2889,6 +2915,249 @@ async fn users_toggle(
                 t,
                 StatusCode::BAD_REQUEST,
                 Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. API Tokens (API 權杖 — Admin only)
+// ---------------------------------------------------------------------------
+
+struct TokenRowView {
+    id: u64,
+    name: String,
+    owner_user: String,
+    role: &'static str,
+    expires_at: String,
+    last_used_at: String,
+    status: String,
+    status_css: &'static str,
+}
+
+#[derive(Template)]
+#[template(path = "tokens.html")]
+struct TokensTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    csrf: String,
+    current_user: String,
+    default_ttl_days: u64,
+    max_ttl_days: u64,
+    created_plaintext: Option<String>,
+    items: Vec<TokenRowView>,
+}
+
+async fn render_tokens_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    created_plaintext: Option<String>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
+    let rows = state.tokens.list().await.unwrap_or_default();
+    let cfg = state.tokens.config();
+    let items = rows
+        .into_iter()
+        .map(|tok| {
+            let status_css = match tok.status.as_str() {
+                "active" => "done",
+                "revoked" => "failed",
+                _ => "pending",
+            };
+            TokenRowView {
+                id: tok.id,
+                name: tok.name,
+                owner_user: tok.owner_user,
+                role: tok.role.as_str(),
+                expires_at: fmt_utc(tok.expires_at),
+                last_used_at: tok.last_used_at.map(fmt_utc).unwrap_or_else(|| "-".into()),
+                status: tok.status,
+                status_css,
+            }
+        })
+        .collect();
+    let tmpl = TokensTemplate {
+        t,
+        nav: Some(nav),
+        active: "tokens",
+        flash_error,
+        flash_ok,
+        csrf: auth.session.csrf_token.clone(),
+        current_user: auth.session.username.clone(),
+        default_ttl_days: cfg.default_ttl_days,
+        max_ttl_days: cfg.max_ttl_days,
+        created_plaintext,
+        items,
+    };
+    render_template(status, &tmpl)
+}
+
+async fn tokens_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
+        return resp;
+    }
+    render_tokens_page(&state, &auth, t, StatusCode::OK, None, None, None).await
+}
+
+#[derive(Deserialize)]
+struct TokenCreateForm {
+    #[serde(default)]
+    _csrf: String,
+    name: String,
+    #[serde(default)]
+    owner_user: Option<String>,
+    role: String,
+    #[serde(default)]
+    expires_in_days: Option<String>,
+}
+
+async fn tokens_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<TokenCreateForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let role = match Role::parse(&form.role) {
+        Ok(r) => r,
+        Err(e) => {
+            return render_tokens_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await;
+        }
+    };
+    let owner = opt_non_empty(form.owner_user).unwrap_or_else(|| auth.session.username.clone());
+    if state.users.get(&owner).await.ok().flatten().is_none() {
+        return render_tokens_page(
+            &state,
+            &auth,
+            t,
+            StatusCode::BAD_REQUEST,
+            Some(format!("owner account '{owner}' not found")),
+            None,
+            None,
+        )
+        .await;
+    }
+    let ttl_days = match opt_non_empty(form.expires_in_days) {
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(d) => Some(d),
+            Err(_) => {
+                return render_tokens_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(format!("invalid expires_in_days '{raw}'")),
+                    None,
+                    None,
+                )
+                .await;
+            }
+        },
+        None => None,
+    };
+    match state
+        .tokens
+        .create(
+            &auth.session.username,
+            auth.role,
+            &owner,
+            &form.name,
+            role,
+            ttl_days,
+        )
+        .await
+    {
+        Ok(created) => {
+            render_tokens_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CREATED,
+                None,
+                None,
+                Some(created.plaintext),
+            )
+            .await
+        }
+        Err(e) => {
+            render_tokens_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn tokens_revoke(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    match state
+        .tokens
+        .revoke(&auth.session.username, auth.role, id)
+        .await
+    {
+        Ok(_) => Redirect::to("/tokens").into_response(),
+        Err(Error::NotFound) => (StatusCode::NOT_FOUND, "token not found").into_response(),
+        Err(e) => {
+            render_tokens_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
                 None,
             )
             .await

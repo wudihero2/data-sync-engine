@@ -70,6 +70,18 @@ impl Role {
     pub const fn can_admin(self) -> bool {
         matches!(self, Self::Admin)
     }
+
+    /// Return `true` if `self` has at least all permissions of `other`.
+    /// Prevents privilege escalation when minting or using scoped API tokens.
+    pub const fn dominates(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Admin, _)
+                | (Self::Approver, Self::Approver | Self::Viewer)
+                | (Self::Operator, Self::Operator | Self::Viewer)
+                | (Self::Viewer, Self::Viewer)
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

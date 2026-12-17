@@ -7,8 +7,8 @@
 //! and never prints secrets or connection URLs.
 
 use dse_server::{
-    AppState, SessionPruneConfig, StoreBundle, StoreConfig, StoreMode, build_router,
-    generate_signing_key,
+    ApiTokenConfig, AppState, DEFAULT_TOKEN_MAX_TTL_DAYS, DEFAULT_TOKEN_TTL_DAYS, LoginRateLimiter,
+    SessionPruneConfig, StoreBundle, StoreConfig, StoreMode, build_router, generate_signing_key,
 };
 use std::env;
 use std::net::SocketAddr;
@@ -18,6 +18,7 @@ struct CliArgs {
     bind: SocketAddr,
     store: StoreConfig,
     session_prune: SessionPruneConfig,
+    token_cfg: ApiTokenConfig,
     bootstrap_admin: Option<String>,
     bootstrap_admin_password: Option<String>,
     session_secret: Option<String>,
@@ -38,6 +39,10 @@ fn parse_args() -> Result<CliArgs, String> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1000);
+    let mut token_max_ttl_days: u64 = env::var("DSE_TOKEN_MAX_TTL_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_TOKEN_MAX_TTL_DAYS);
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -93,6 +98,14 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse()
                     .map_err(|_| format!("invalid --session-prune-batch-limit '{raw}'"))?;
             }
+            "--token-max-ttl-days" => {
+                let raw = args.next().ok_or_else(|| {
+                    "--token-max-ttl-days requires a positive integer".to_string()
+                })?;
+                token_max_ttl_days = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --token-max-ttl-days '{raw}'"))?;
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: dse-server [--bind 127.0.0.1:8080] [--store-mode local|pg] \
@@ -123,6 +136,10 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("--session-prune-batch-limit must be > 0".to_string());
     }
 
+    if token_max_ttl_days == 0 {
+        return Err("--token-max-ttl-days must be > 0".to_string());
+    }
+
     Ok(CliArgs {
         bind,
         store: StoreConfig {
@@ -133,6 +150,10 @@ fn parse_args() -> Result<CliArgs, String> {
         session_prune: SessionPruneConfig {
             interval: Duration::from_secs(prune_interval_secs),
             batch_limit: prune_batch_limit,
+        },
+        token_cfg: ApiTokenConfig {
+            default_ttl_days: DEFAULT_TOKEN_TTL_DAYS.min(token_max_ttl_days),
+            max_ttl_days: token_max_ttl_days,
         },
         bootstrap_admin,
         bootstrap_admin_password,
@@ -170,7 +191,17 @@ async fn main() {
         }
     };
 
-    let state = AppState::from_bundle(bundle, signing_key);
+    let state = AppState::from_bundle_full(
+        bundle,
+        signing_key,
+        Duration::from_secs(8 * 3600),
+        LoginRateLimiter::new(
+            5,
+            Duration::from_secs(15 * 60),
+            Duration::from_secs(15 * 60),
+        ),
+        cli.token_cfg,
+    );
 
     match (cli.bootstrap_admin, cli.bootstrap_admin_password) {
         (Some(user), Some(pass)) => {

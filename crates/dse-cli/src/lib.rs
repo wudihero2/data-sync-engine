@@ -6,10 +6,11 @@
 pub mod cli;
 pub mod client;
 pub mod output;
+pub mod yaml;
 
 use crate::cli::{
     ApprovalsAction, AuditAction, Cli, Command, ConfigAction, EXIT_BAD_INPUT, EXIT_OK, JobsAction,
-    ReplayAction, SchedulesAction, SourcesAction, TablesAction,
+    ReplayAction, SchedulesAction, SourcesAction, TablesAction, TokensAction,
 };
 use crate::client::{ApiClient, CliError, resolve_token};
 use crate::output::{summarize_json_diff, write_json, write_table};
@@ -211,6 +212,26 @@ struct ConfigImportResponse {
     applied_count: usize,
     config_version: u64,
     changes: Vec<ConfigDiffItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ApiTokenItem {
+    id: u64,
+    name: String,
+    owner_user: String,
+    role: String,
+    created_by: String,
+    created_at: String,
+    expires_at: String,
+    last_used_at: Option<String>,
+    revoked_at: Option<String>,
+    status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CreatedApiTokenItem {
+    token: ApiTokenItem,
+    plaintext: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -823,7 +844,7 @@ async fn execute(
                 if cli.json {
                     write_json(out, &bundle).map_err(io_err)?;
                 } else {
-                    let yaml = serde_yaml::to_string(&bundle)
+                    let yaml = crate::yaml::to_string(&bundle)
                         .map_err(|e| CliError::server_error(format!("YAML encode failed: {e}")))?;
                     write!(out, "{yaml}").map_err(io_err)?;
                 }
@@ -835,7 +856,7 @@ async fn execute(
                         file.display()
                     ))
                 })?;
-                let bundle: ConfigBundle = serde_yaml::from_str(&raw).map_err(|e| {
+                let bundle: ConfigBundle = crate::yaml::from_str(&raw).map_err(|e| {
                     CliError::bad_input(format!("invalid YAML in '{}': {e}", file.display()))
                 })?;
 
@@ -878,6 +899,87 @@ async fn execute(
                     .post_json("/api/v1/config/import", &apply_payload)
                     .await?;
                 render_config_diff(out, &applied, cli.json).map_err(io_err)?;
+            }
+        },
+
+        Command::Tokens { action } => match action {
+            TokensAction::List => {
+                let items: Vec<ApiTokenItem> = api.get_json("/api/v1/tokens").await?;
+                if cli.json {
+                    write_json(out, &items).map_err(io_err)?;
+                } else {
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|t| {
+                            vec![
+                                t.id.to_string(),
+                                t.name,
+                                t.owner_user,
+                                t.role,
+                                t.status,
+                                t.expires_at,
+                                t.last_used_at.unwrap_or_else(|| "-".into()),
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "ID",
+                            "NAME",
+                            "OWNER",
+                            "ROLE",
+                            "STATUS",
+                            "EXPIRES",
+                            "LAST_USED",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TokensAction::Create {
+                name,
+                role,
+                user,
+                expires_days,
+            } => {
+                let payload = json!({
+                    "name": name,
+                    "role": role,
+                    "owner_user": user,
+                    "expires_in_days": expires_days,
+                });
+                let created: CreatedApiTokenItem =
+                    api.post_json("/api/v1/tokens", &payload).await?;
+                if cli.json {
+                    write_json(out, &created).map_err(io_err)?;
+                } else {
+                    let rows = vec![
+                        vec!["id".into(), created.token.id.to_string()],
+                        vec!["name".into(), created.token.name],
+                        vec!["owner".into(), created.token.owner_user],
+                        vec!["role".into(), created.token.role],
+                        vec!["expires_at".into(), created.token.expires_at],
+                        vec!["token (shown once)".into(), created.plaintext],
+                    ];
+                    write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                }
+            }
+            TokensAction::Revoke { id } => {
+                let revoked: ApiTokenItem = api
+                    .post_empty(&format!("/api/v1/tokens/{id}/revoke"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &revoked).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "revoked token #{} '{}' (status={})",
+                        revoked.id, revoked.name, revoked.status
+                    )
+                    .map_err(io_err)?;
+                }
             }
         },
     }
@@ -977,6 +1079,36 @@ mod tests {
             c4.command,
             Command::Schedules {
                 action: SchedulesAction::RunNow { .. }
+            }
+        ));
+
+        let c5 = Cli::try_parse_from([
+            "dse",
+            "tokens",
+            "create",
+            "--name",
+            "ci-bot",
+            "--role",
+            "viewer",
+            "--expires-days",
+            "30",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c5.command,
+            Command::Tokens {
+                action: TokensAction::Create {
+                    expires_days: Some(30),
+                    ..
+                }
+            }
+        ));
+
+        let c6 = Cli::try_parse_from(["dse", "tokens", "revoke", "7"]).unwrap();
+        assert!(matches!(
+            c6.command,
+            Command::Tokens {
+                action: TokensAction::Revoke { id: 7 }
             }
         ));
     }

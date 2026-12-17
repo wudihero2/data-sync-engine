@@ -8,16 +8,18 @@
 
 mod common;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use chrono::Utc;
 use common::{TestEnv, body_text, form_encode};
 use dse_core::traits::{Checkpoint, WorkerInfo};
 use dse_core::{Error, Split, SplitPayload};
 use dse_server::{
-    AppState, ApprovalService, ApprovalStatus, ApprovalStore, AuditEntry, AuditStore,
-    DangerousAction, LoginRateLimiter, Metrics, PgApprovalStore, PgAuditStore, PgSessionStore,
-    Role, SESSION_COOKIE_NAME, SessionManager, SessionPruneConfig, SessionRecord, SessionStore,
-    StoreBundle, StoreConfig, StoreMode, build_router, hash_session_token, run_console_migrations,
+    ApiTokenConfig, ApiTokenService, AppState, ApprovalService, ApprovalStatus, ApprovalStore,
+    AuditEntry, AuditStore, DangerousAction, LoginRateLimiter, Metrics, PgApiTokenStore,
+    PgApprovalStore, PgAuditStore, PgSessionStore, Role, SESSION_COOKIE_NAME, SessionManager,
+    SessionPruneConfig, SessionRecord, SessionStore, StoreBundle, StoreConfig, StoreMode,
+    build_router, hash_session_token, run_console_migrations,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -25,6 +27,7 @@ use sqlx::postgres::PgPoolOptions;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tower::ServiceExt;
 
 static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -771,5 +774,204 @@ async fn pg_session_pruning_bounded_batches_multi_pod_concurrent_and_background_
         assert_eq!(remaining_after_bg, 2);
         assert!(mgr.lookup(&active_1).await.is_some());
         assert!(mgr.lookup(&active_2).await.is_some());
+    });
+}
+
+#[tokio::test]
+async fn pg_api_token_store_hashes_tracks_last_used_audits_different_role_revokes_and_blocks_disabled_user()
+ {
+    with_pg_schema!(pool, {
+        let bundle = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        let state = AppState::from_bundle_full(
+            bundle,
+            b"pg-api-token-test-signing-key-32".to_vec(),
+            Duration::from_secs(3600),
+            LoginRateLimiter::new(5, Duration::from_secs(600), Duration::from_secs(600)),
+            ApiTokenConfig {
+                default_ttl_days: 90,
+                max_ttl_days: 180,
+            },
+        );
+        state
+            .users
+            .create_user("admin1", "Pass1234!", Role::Admin)
+            .await
+            .unwrap();
+        state
+            .users
+            .create_user("oper1", "Pass1234!", Role::Operator)
+            .await
+            .unwrap();
+        let app = build_router(state.clone());
+
+        // 1. Create a scoped viewer token owned by admin1 (different role from account role!)
+        let created = state
+            .tokens
+            .create(
+                "admin1",
+                Role::Admin,
+                "admin1",
+                "ci-read-pg",
+                Role::Viewer,
+                Some(90),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.token.role, Role::Viewer);
+        assert!(created.token.last_used_at.is_none());
+
+        // Verify PG stores ONLY SHA-256 hash, never plaintext
+        let stored_hash: String =
+            sqlx::query_scalar("SELECT token_hash FROM dse_api_token WHERE id = $1")
+                .bind(created.token.id as i64)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_hash, hash_session_token(&created.plaintext));
+        assert_ne!(stored_hash, created.plaintext);
+
+        // Max TTL exceeded rejected
+        assert!(
+            state
+                .tokens
+                .create(
+                    "admin1",
+                    Role::Admin,
+                    "oper1",
+                    "too-long",
+                    Role::Viewer,
+                    Some(181)
+                )
+                .await
+                .is_err()
+        );
+
+        // 2. Web session token must NOT work as Bearer API token
+        let (_, web_token) = state.sessions.create_token("admin1").await;
+        let web_req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/sources")
+            .header(header::AUTHORIZATION, format!("Bearer {web_token}"))
+            .body(Body::empty())
+            .unwrap();
+        let web_resp = app.clone().oneshot(web_req).await.unwrap();
+        assert_eq!(web_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Using the Viewer API token succeeds on GET /api/v1/sources, updates last_used_at,
+        //    writes `token.use_different_role` audit, and is still forbidden on admin endpoints!
+        let ok_req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/sources")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", created.plaintext),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(ok_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let forbidden_req = Request::builder()
+            .method("GET")
+            .uri("/api/v1/tokens")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", created.plaintext),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(forbidden_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Fresh PgApiTokenStore sees updated last_used_at
+        let pg_tok_store = Arc::new(PgApiTokenStore::from_pool(pool.clone()));
+        let pg_audit = Arc::new(PgAuditStore::new(pool.clone()).await.unwrap());
+        let reloaded_svc = ApiTokenService::new(
+            pg_tok_store,
+            Arc::clone(&pg_audit) as _,
+            ApiTokenConfig::default(),
+        );
+        let listed = reloaded_svc.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].last_used_at.is_some());
+
+        // 4. Token for oper1 stops working immediately when oper1 is disabled
+        let oper_tok = state
+            .tokens
+            .create(
+                "admin1",
+                Role::Admin,
+                "oper1",
+                "oper-ci",
+                Role::Operator,
+                Some(30),
+            )
+            .await
+            .unwrap();
+        let oper_req1 = Request::builder()
+            .method("GET")
+            .uri("/api/v1/sources")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", oper_tok.plaintext),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(oper_req1).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let (_, ver) = state.users.get("oper1").await.unwrap().unwrap();
+        state.users.set_enabled("oper1", ver, false).await.unwrap();
+        let oper_req2 = Request::builder()
+            .method("GET")
+            .uri("/api/v1/sources")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", oper_tok.plaintext),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(oper_req2).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 5. Revoke stops token immediately and records audit
+        reloaded_svc
+            .revoke("admin1", Role::Admin, created.token.id)
+            .await
+            .unwrap();
+        let after_revoke = Request::builder()
+            .method("GET")
+            .uri("/api/v1/sources")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", created.plaintext),
+            )
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(after_revoke).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let audits = pg_audit.list(50).await.unwrap();
+        assert!(audits.iter().any(|a| a.action == "token.create"));
+        assert!(
+            audits
+                .iter()
+                .any(|a| a.action == "token.use_different_role")
+        );
+        assert!(audits.iter().any(|a| a.action == "token.revoke"));
+        // Plaintext token never leaked into audit log
+        let audit_dump = serde_json::to_string(&audits).unwrap();
+        assert!(!audit_dump.contains(&created.plaintext));
+        assert!(!audit_dump.contains(&oper_tok.plaintext));
     });
 }

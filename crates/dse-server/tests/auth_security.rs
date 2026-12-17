@@ -1,14 +1,17 @@
 mod common;
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use chrono::Utc;
 use common::{TestEnv, body_text, extract_set_cookie, form_encode};
 use dse_server::{
-    InMemorySessionStore, SESSION_COOKIE_NAME, SessionManager, SessionPruneConfig, SessionRecord,
-    SessionStore, hash_password, hash_session_token, verify_password,
+    API_TOKEN_PREFIX, InMemorySessionStore, Role, SESSION_COOKIE_NAME, SessionManager,
+    SessionPruneConfig, SessionRecord, SessionStore, hash_password, hash_session_token,
+    verify_password,
 };
 use std::sync::Arc;
 use std::time::Duration;
+use tower::ServiceExt;
 
 #[tokio::test]
 async fn argon2id_hash_and_verify() {
@@ -314,4 +317,126 @@ async fn local_session_pruner_deletes_expired_in_bounded_batches_and_preserves_a
     assert_eq!(mgr.prune_expired_once(10).await.unwrap(), 0);
     assert!(mgr.lookup(&active_tok_1).await.is_some());
     assert!(mgr.lookup(&active_tok_2).await.is_some());
+}
+
+#[tokio::test]
+async fn api_tokens_are_separate_from_web_sessions_shown_once_audited_and_stopped_on_disable() {
+    let env = TestEnv::new().await;
+    let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
+
+    // 1. Web session token must NOT authenticate `/api/v1/*`
+    let (_, web_tok) = env.state.sessions.create_token("admin1").await;
+    let req_web = Request::builder()
+        .method("GET")
+        .uri("/api/v1/sources")
+        .header(header::AUTHORIZATION, format!("Bearer {web_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(req_web).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Admin creates a scoped Viewer API token via HTML console `/tokens`
+    let create_body = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("name", "ci-viewer-console"),
+        ("owner_user", "admin1"),
+        ("role", "viewer"),
+        ("expires_in_days", "90"),
+    ]);
+    let resp = env.post_form("/tokens", &create_body, Some(&admin_c)).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let html = body_text(resp).await;
+    // Plaintext appears once on creation page
+    let start = html
+        .find(API_TOKEN_PREFIX)
+        .expect("plaintext token must be shown once on creation");
+    let plaintext: String = html[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    assert!(plaintext.starts_with(API_TOKEN_PREFIX));
+    assert!(plaintext.len() > API_TOKEN_PREFIX.len() + 20);
+
+    // Subsequent GET /tokens NEVER shows plaintext again
+    let list_html = body_text(env.get("/tokens", Some(&admin_c)).await).await;
+    assert!(list_html.contains("ci-viewer-console"));
+    assert!(!list_html.contains(&plaintext));
+
+    // 3. Using the Viewer API token works for read routes, is forbidden for admin routes,
+    //    and writes a `token.use_different_role` audit entry (admin1 using viewer token)
+    let req_ok = Request::builder()
+        .method("GET")
+        .uri("/api/v1/sources")
+        .header(header::AUTHORIZATION, format!("Bearer {plaintext}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app.clone().oneshot(req_ok).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let req_forbidden = Request::builder()
+        .method("GET")
+        .uri("/api/v1/tokens")
+        .header(header::AUTHORIZATION, format!("Bearer {plaintext}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app
+            .clone()
+            .oneshot(req_forbidden)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. Disabling the token's owner stops the API token immediately
+    let oper_tok = env
+        .state
+        .tokens
+        .create(
+            "admin1",
+            Role::Admin,
+            "oper1",
+            "oper-script",
+            Role::Operator,
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, oper_ver) = env.state.users.get("oper1").await.unwrap().unwrap();
+    env.state
+        .users
+        .set_enabled("oper1", oper_ver, false)
+        .await
+        .unwrap();
+    let req_disabled = Request::builder()
+        .method("GET")
+        .uri("/api/v1/sources")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", oper_tok.plaintext),
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        env.app
+            .clone()
+            .oneshot(req_disabled)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let audits = env.state.audit.list(50).await.unwrap();
+    assert!(audits.iter().any(|a| a.action == "token.create"));
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.action == "token.use_different_role")
+    );
 }

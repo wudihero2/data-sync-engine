@@ -68,6 +68,7 @@ pub struct Strings {
     pub nav_approvals: &'static str,
     pub nav_audit: &'static str,
     pub nav_users: &'static str,
+    pub nav_tokens: &'static str,
 
     // Login
     pub login_page: &'static str,
@@ -181,10 +182,18 @@ pub struct Strings {
     pub aud_before: &'static str,
     pub aud_after: &'static str,
 
-    // Users
+    // Users & API Tokens
     pub usr_add: &'static str,
     pub usr_role: &'static str,
     pub usr_change_role: &'static str,
+    pub tok_add: &'static str,
+    pub tok_name: &'static str,
+    pub tok_owner: &'static str,
+    pub tok_expires_days: &'static str,
+    pub tok_expires_at: &'static str,
+    pub tok_last_used: &'static str,
+    pub tok_revoke: &'static str,
+    pub tok_created_once: &'static str,
 
     // Guided tour (all help text lives ONLY here!)
     pub tour_button: &'static str,
@@ -209,6 +218,8 @@ pub struct Strings {
     pub tour_audit_list: &'static str,
     pub tour_users_list: &'static str,
     pub tour_users_add: &'static str,
+    pub tour_tokens_list: &'static str,
+    pub tour_tokens_add: &'static str,
 }
 
 pub static ZH_TW: Strings = Strings {
@@ -249,6 +260,7 @@ pub static ZH_TW: Strings = Strings {
     nav_approvals: "核准",
     nav_audit: "稽核",
     nav_users: "帳號",
+    nav_tokens: "API 權杖",
 
     login_page: "登入",
     login_title: "帳號登入",
@@ -357,6 +369,14 @@ pub static ZH_TW: Strings = Strings {
     usr_add: "新增帳號",
     usr_role: "角色",
     usr_change_role: "變更角色",
+    tok_add: "建立權杖",
+    tok_name: "權杖名稱",
+    tok_owner: "所屬帳號",
+    tok_expires_days: "有效天數",
+    tok_expires_at: "到期時間",
+    tok_last_used: "最後使用",
+    tok_revoke: "撤銷",
+    tok_created_once: "新權杖（僅顯示一次）",
 
     tour_button: "導覽",
     tour_prev: "上一步",
@@ -380,6 +400,8 @@ pub static ZH_TW: Strings = Strings {
     tour_audit_list: "稽核紀錄只能新增不可修改，點擊明細按鈕可檢視變更前後的 JSON 內容。",
     tour_users_list: "管理主控台帳號與角色（viewer、operator、approver、admin）。",
     tour_users_add: "新增本機帳號時密碼會以 Argon2id 雜湊儲存。",
+    tour_tokens_list: "管理 CLI / CI 專用 API 權杖；僅儲存雜湊值與最後使用時間，可隨時撤銷。",
+    tour_tokens_add: "建立權杖時角色不可高於建立者，預設有效 90 天；明文權杖僅顯示一次。",
 };
 
 pub static EN: Strings = Strings {
@@ -420,6 +442,7 @@ pub static EN: Strings = Strings {
     nav_approvals: "Approvals",
     nav_audit: "Audit",
     nav_users: "Users",
+    nav_tokens: "API Tokens",
 
     login_page: "Sign In",
     login_title: "Sign In",
@@ -528,6 +551,14 @@ pub static EN: Strings = Strings {
     usr_add: "Add User",
     usr_role: "Role",
     usr_change_role: "Change Role",
+    tok_add: "Create Token",
+    tok_name: "Token Name",
+    tok_owner: "Owner Account",
+    tok_expires_days: "Expires (Days)",
+    tok_expires_at: "Expires At",
+    tok_last_used: "Last Used",
+    tok_revoke: "Revoke",
+    tok_created_once: "New Token (shown once)",
 
     tour_button: "Guide",
     tour_prev: "Back",
@@ -551,4 +582,6 @@ pub static EN: Strings = Strings {
     tour_audit_list: "Append-only audit trail; open the details dialog on any row to inspect before/after JSON values.",
     tour_users_list: "Manage console accounts and RBAC roles (viewer, operator, approver, admin).",
     tour_users_add: "New accounts hash passwords with Argon2id.",
+    tour_tokens_list: "Manage API tokens for CLI and CI; only SHA-256 hashes and last_used_at are stored.",
+    tour_tokens_add: "Create a scoped API token (role cannot exceed creator; default 90d); plaintext is shown once.",
 };

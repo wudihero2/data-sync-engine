@@ -2,14 +2,16 @@
 //!
 //! Shares the exact same `AppState`, RBAC roles, `ConfigRepo`, `ApprovalService`, `AuditStore`,
 //! `StateStore`, `WorkQueue`, and `RuntimeInspector` as the HTML console, authenticated with
-//! `Authorization: Bearer <token>` backed by `SessionManager` / `SessionStore`.
+//! `Authorization: Bearer <token>` backed by dedicated API tokens (`ApiTokenService` /
+//! `ApiTokenStore`, completely separate from web session cookies and TTL).
 
 use crate::approval::{ApprovalPreview, ApprovalRequest, ApprovalService, DangerousAction};
 use crate::audit::{AuditEntry, AuditStore};
-use crate::auth::{Role, Session};
+use crate::auth::Role;
 use crate::models::{
     CheckpointSummary, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig, SyncTableConfig,
 };
+use crate::tokens::{ApiTokenView, CreatedApiToken};
 use crate::web::AppState;
 use axum::Json;
 use axum::Router;
@@ -54,6 +56,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/audit", get(api_audit_tail))
         .route("/api/v1/config/export", get(api_config_export))
         .route("/api/v1/config/import", post(api_config_import))
+        .route(
+            "/api/v1/tokens",
+            get(api_tokens_list).post(api_tokens_create),
+        )
+        .route("/api/v1/tokens/{id}/revoke", post(api_tokens_revoke))
 }
 
 // ---------------------------------------------------------------------------
@@ -94,11 +101,16 @@ fn map_core_error(err: Error) -> Response {
 }
 
 struct ApiAuthUser {
-    session: Session,
+    username: String,
     role: Role,
 }
 
-async fn require_api_auth(state: &AppState, headers: &HeaderMap) -> Result<ApiAuthUser, Response> {
+async fn require_api_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+) -> Result<ApiAuthUser, Response> {
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -116,16 +128,19 @@ async fn require_api_auth(state: &AppState, headers: &HeaderMap) -> Result<ApiAu
         ));
     };
 
-    let Some(session) = state.sessions.lookup(token).await else {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "invalid or expired token",
-        ));
+    let tok = match state.tokens.authenticate(token).await {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "invalid, revoked, or expired API token",
+            ));
+        }
+        Err(e) => return Err(map_core_error(e)),
     };
 
-    let Ok(Some((user, _))) = state.users.get(&session.username).await else {
-        state.sessions.revoke(&session.id).await;
+    let Ok(Some((user, _))) = state.users.get(&tok.owner_user).await else {
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -133,17 +148,27 @@ async fn require_api_auth(state: &AppState, headers: &HeaderMap) -> Result<ApiAu
         ));
     };
     if !user.enabled {
-        state.sessions.revoke(&session.id).await;
         return Err(api_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "account disabled",
         ));
     }
+    if !user.role.dominates(tok.role) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "token role exceeds current account role",
+        ));
+    }
+    state
+        .tokens
+        .audit_role_difference(&tok, user.role, method, path)
+        .await;
 
     Ok(ApiAuthUser {
-        session,
-        role: user.role,
+        username: tok.owner_user,
+        role: tok.role,
     })
 }
 
@@ -172,7 +197,7 @@ async fn write_audit(
         .append(AuditEntry {
             id: 0,
             timestamp: Utc::now(),
-            actor: auth.session.username.clone(),
+            actor: auth.username.clone(),
             role: auth.role,
             action: action.to_string(),
             target: target.to_string(),
@@ -414,12 +439,22 @@ pub struct ApiConfigImportResponse {
     pub changes: Vec<ApiConfigDiffItem>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiCreateTokenRequest {
+    pub name: String,
+    pub role: String,
+    #[serde(default)]
+    pub owner_user: Option<String>,
+    #[serde(default)]
+    pub expires_in_days: Option<u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
 async fn api_sources_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/sources").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -443,7 +478,7 @@ async fn api_sources_show(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/sources/{name}").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -481,7 +516,7 @@ async fn build_api_table(
 }
 
 async fn api_tables_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/tables").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -503,7 +538,7 @@ async fn api_tables_show(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/tables/{name}").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -522,7 +557,7 @@ async fn api_tables_show(
 }
 
 async fn api_schedules_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/schedules").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -552,7 +587,12 @@ async fn api_schedule_set_paused(
     headers: HeaderMap,
     paused: bool,
 ) -> Response {
-    let auth = match require_api_auth(&state, &headers).await {
+    let route = if paused {
+        "/api/v1/schedules/{name}/pause"
+    } else {
+        "/api/v1/schedules/{name}/resume"
+    };
+    let auth = match require_api_auth(&state, &headers, "POST", route).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -630,7 +670,9 @@ async fn api_schedules_run_now(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let auth = match require_api_auth(&state, &headers).await {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/schedules/{name}/run-now")
+        .await
+    {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -709,7 +751,7 @@ async fn api_schedules_run_now(
 }
 
 async fn api_jobs_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/jobs").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -725,7 +767,7 @@ async fn api_jobs_list(State(state): State<AppState>, headers: HeaderMap) -> Res
 }
 
 async fn api_cluster_show(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/cluster").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -763,7 +805,7 @@ async fn api_replay_preview(
     headers: HeaderMap,
     Json(body): Json<ApiReplayRequest>,
 ) -> Response {
-    let auth = match require_api_auth(&state, &headers).await {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/replay/preview").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -800,7 +842,7 @@ async fn api_replay_submit(
     headers: HeaderMap,
     Json(body): Json<ApiReplayRequest>,
 ) -> Response {
-    let auth = match require_api_auth(&state, &headers).await {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/replay/submit").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -811,7 +853,7 @@ async fn api_replay_submit(
     match state
         .approvals
         .request(
-            &auth.session.username,
+            &auth.username,
             auth.role,
             DangerousAction::Replay,
             &body.target_table,
@@ -826,7 +868,7 @@ async fn api_replay_submit(
 }
 
 async fn api_approvals_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/approvals").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -842,16 +884,17 @@ async fn api_approvals_approve(
     headers: HeaderMap,
     Json(body): Json<ApiApprovalDecision>,
 ) -> Response {
-    let auth = match require_api_auth(&state, &headers).await {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
+    let auth =
+        match require_api_auth(&state, &headers, "POST", "/api/v1/approvals/{id}/approve").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
     if let Err(resp) = require_api_perm(auth.role.can_approve()) {
         return resp;
     }
     match state
         .approvals
-        .approve_and_execute(&auth.session.username, auth.role, id, body.note.as_deref())
+        .approve_and_execute(&auth.username, auth.role, id, body.note.as_deref())
         .await
     {
         Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
@@ -868,16 +911,17 @@ async fn api_approvals_reject(
     headers: HeaderMap,
     Json(body): Json<ApiApprovalDecision>,
 ) -> Response {
-    let auth = match require_api_auth(&state, &headers).await {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
+    let auth =
+        match require_api_auth(&state, &headers, "POST", "/api/v1/approvals/{id}/reject").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
     if let Err(resp) = require_api_perm(auth.role.can_approve()) {
         return resp;
     }
     match state
         .approvals
-        .reject(&auth.session.username, auth.role, id, body.note.as_deref())
+        .reject(&auth.username, auth.role, id, body.note.as_deref())
         .await
     {
         Ok(updated) => (StatusCode::OK, Json(updated)).into_response(),
@@ -890,7 +934,7 @@ async fn api_audit_tail(
     Query(query): Query<AuditQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let auth = match require_api_auth(&state, &headers).await {
+    let auth = match require_api_auth(&state, &headers, "GET", "/api/v1/audit").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -905,7 +949,7 @@ async fn api_audit_tail(
 }
 
 async fn api_config_export(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _auth = match require_api_auth(&state, &headers).await {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/config/export").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -942,7 +986,7 @@ async fn api_config_import(
     headers: HeaderMap,
     Json(body): Json<ApiConfigImportRequest>,
 ) -> Response {
-    let auth = match require_api_auth(&state, &headers).await {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/config/import").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -1150,4 +1194,88 @@ async fn api_config_import(
         }),
     )
         .into_response()
+}
+
+async fn api_tokens_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let auth = match require_api_auth(&state, &headers, "GET", "/api/v1/tokens").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_admin()) {
+        return resp;
+    }
+    match state.tokens.list().await {
+        Ok(items) => (StatusCode::OK, Json::<Vec<ApiTokenView>>(items)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_tokens_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiCreateTokenRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/tokens").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_admin()) {
+        return resp;
+    }
+    let role = match Role::parse(&body.role) {
+        Ok(r) => r,
+        Err(e) => return map_core_error(e),
+    };
+    let owner = body
+        .owner_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&auth.username)
+        .to_string();
+    match state.users.get(&owner).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("owner account '{owner}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    }
+    match state
+        .tokens
+        .create(
+            &auth.username,
+            auth.role,
+            &owner,
+            &body.name,
+            role,
+            body.expires_in_days,
+        )
+        .await
+    {
+        Ok(created) => (StatusCode::CREATED, Json::<CreatedApiToken>(created)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_tokens_revoke(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/tokens/{id}/revoke").await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_admin()) {
+        return resp;
+    }
+    match state.tokens.revoke(&auth.username, auth.role, id).await {
+        Ok(view) => (StatusCode::OK, Json::<ApiTokenView>(view)).into_response(),
+        Err(e) => map_core_error(e),
+    }
 }

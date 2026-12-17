@@ -1,0 +1,111 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_tokens }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_tokens }}</li>
+    </ol>
+  </nav>
+  <div class="cc-pagebar-actions">
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-create-token" data-tour="2" data-tour-title="{{ t.tok_add }}" data-tour-text="{{ t.tour_tokens_add }}">{{ t.tok_add }}</button>
+  </div>
+</div>
+{% endblock %}
+{% block content %}
+{% if let Some(plain) = created_plaintext %}
+<div class="alert alert-warning py-2 mb-3">
+  <div class="fw-semibold">{{ t.tok_created_once }}</div>
+  <div class="cc-mono mt-1">{{ plain }}</div>
+</div>
+{% endif %}
+
+<div class="cc-panel" data-tour="1" data-tour-title="{{ t.nav_tokens }}" data-tour-text="{{ t.tour_tokens_list }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>{{ t.tok_name }}</th>
+          <th>{{ t.tok_owner }}</th>
+          <th>{{ t.usr_role }}</th>
+          <th>{{ t.tok_expires_at }}</th>
+          <th>{{ t.tok_last_used }}</th>
+          <th>{{ t.status }}</th>
+          <th class="cc-w-act">{{ t.actions }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if items.is_empty() %}
+        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in items %}
+        <tr{% if row.status != "active" %} class="cc-off"{% endif %}>
+          <td class="cc-num">{{ row.id }}</td>
+          <td class="cc-name cc-mono">{{ row.name }}</td>
+          <td class="cc-mono">{{ row.owner_user }}</td>
+          <td><span class="cc-role">{{ row.role }}</span></td>
+          <td class="cc-mono">{{ row.expires_at }}</td>
+          <td class="cc-mono">{{ row.last_used_at }}</td>
+          <td><span class="cc-jst cc-jst-{{ row.status_css }}">{{ row.status }}</span></td>
+          <td>
+            {% if row.status == "active" %}
+            <button type="button" class="btn btn-sm btn-outline-danger" data-bs-toggle="modal" data-bs-target="#modal-revoke-token-{{ row.id }}">{{ t.tok_revoke }}</button>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="modal fade" id="modal-create-token" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.tok_add }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/tokens">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tok_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tok_owner }}</label></div><div class="cc-row-ctl"><input class="form-control" name="owner_user" placeholder="{{ current_user }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.usr_role }}</label></div><div class="cc-row-ctl"><select class="form-select" name="role"><option value="viewer">viewer</option><option value="operator">operator</option><option value="approver">approver</option><option value="admin">admin</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tok_expires_days }}</label></div><div class="cc-row-ctl"><input class="form-control" type="number" name="expires_in_days" value="{{ default_ttl_days }}" min="1" max="{{ max_ttl_days }}"></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.create }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+{% for row in items %}
+{% if row.status == "active" %}
+<div class="modal fade cc-modal-danger" id="modal-revoke-token-{{ row.id }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.tok_revoke }} #{{ row.id }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/tokens/{{ row.id }}/revoke">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-mono">{{ row.name }} ({{ row.owner_user }})</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-danger">{{ t.tok_revoke }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endfor %}
+{% endblock %}

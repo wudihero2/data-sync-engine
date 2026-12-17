@@ -1,0 +1,36 @@
+[package]
+name = "dse-coord-k8s"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Kubernetes Lease leader-memory coordination for doris-sync-engine"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Expose the in-process fake K8s Lease API server for downstream integration tests.
+test-util = []
+
+[dependencies]
+dse-core = { path = "../dse-core" }
+dse-coord-local = { path = "../dse-coord-local" }
+async-trait = { workspace = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
+bytes = "1"
+chrono = { workspace = true, features = ["serde"] }
+http = "1"
+http-body-util = "0.1"
+k8s-openapi = { version = "0.29", features = ["v1_33"] }
+kube = { version = "5.3", default-features = false, features = ["client", "rustls-tls", "ring"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+
+[dev-dependencies]
+dse-coord-k8s = { path = ".", features = ["test-util"] }
+dse-core = { path = "../dse-core", features = ["conformance"] }

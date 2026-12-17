@@ -25,13 +25,14 @@ pub mod i18n;
 pub mod metrics;
 pub mod models;
 pub mod stores;
+pub mod tokens;
 pub mod web;
 
 pub use api::{
     ApiApprovalDecision, ApiCheckpointStatus, ApiClusterResponse, ApiConfigBundle,
-    ApiConfigDiffItem, ApiConfigImportRequest, ApiConfigImportResponse, ApiErrorBody,
-    ApiJobsResponse, ApiLease, ApiReplayRequest, ApiSchedule, ApiScheduleRunResponse, ApiSource,
-    ApiTable, ApiWorkItem, ApiWorker,
+    ApiConfigDiffItem, ApiConfigImportRequest, ApiConfigImportResponse, ApiCreateTokenRequest,
+    ApiErrorBody, ApiJobsResponse, ApiLease, ApiReplayRequest, ApiSchedule, ApiScheduleRunResponse,
+    ApiSource, ApiTable, ApiWorkItem, ApiWorker,
 };
 pub use approval::{
     ApprovalPreview, ApprovalRequest, ApprovalService, ApprovalStatus, ApprovalStore,
@@ -51,7 +52,11 @@ pub use models::{
     SyncTableConfig, Versioned,
 };
 pub use stores::{
-    PgApprovalStore, PgAuditStore, PgSessionStore, StoreBundle, StoreConfig, StoreMode,
-    run_console_migrations,
+    PgApiTokenStore, PgApprovalStore, PgAuditStore, PgSessionStore, StoreBundle, StoreConfig,
+    StoreMode, run_console_migrations,
+};
+pub use tokens::{
+    API_TOKEN_PREFIX, ApiTokenConfig, ApiTokenRecord, ApiTokenService, ApiTokenStore, ApiTokenView,
+    CreatedApiToken, DEFAULT_TOKEN_MAX_TTL_DAYS, DEFAULT_TOKEN_TTL_DAYS, InMemoryApiTokenStore,
 };
 pub use web::{AppState, build_router};

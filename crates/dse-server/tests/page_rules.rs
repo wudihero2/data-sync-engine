@@ -250,6 +250,18 @@ async fn seed_all_pages(env: &TestEnv) {
         )
         .await
         .unwrap();
+    env.state
+        .tokens
+        .create(
+            "admin1",
+            Role::Admin,
+            "admin1",
+            "ci-readonly",
+            Role::Viewer,
+            Some(90),
+        )
+        .await
+        .unwrap();
 }
 
 fn assert_rendered_page_rules(route: &str, lang: &str, html: &str, is_console_page: bool) {
@@ -373,6 +385,7 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
         "/approvals",
         "/audit",
         "/users",
+        "/tokens",
     ];
 
     for (lang_code, html_lang, expected_title_word) in [

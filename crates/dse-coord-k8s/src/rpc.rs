@@ -1,0 +1,804 @@
+//! Internal pod-to-pod HTTP JSON RPC server and client for leader-memory coordination.
+//!
+//! Follower pods forward `LeaseStore`, `WorkQueue`, `TriggerDedup`, `ConcurrencyLimiter`,
+//! `WorkerRegistry`, and `RuntimeInspector` calls to the active leader's advertised pod-network
+//! URL (`dse.io/leader-addr`). If a pod has stepped down or its lease expired, it responds with
+//! `503 Service Unavailable` (`code: "not_leader"`), prompting callers to rediscover the leader
+//! from the Kubernetes `Lease`.
+
+use crate::leader_state::{LeaderMemoryState, LeaderOpError};
+use axum::Json;
+use axum::Router;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use chrono::{DateTime, Utc};
+use dse_core::traits::{
+    Lease, LeaseInfo, LeasedSplit, WorkItemInfo, WorkItemState, WorkerInfo, WorkerRecord,
+};
+use dse_core::{Error, FencingToken, Split};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::RwLock;
+
+// ---------------------------------------------------------------------------
+// Wire DTOs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireLease {
+    pub key: String,
+    pub owner: String,
+    pub token: FencingToken,
+}
+
+impl From<Lease> for WireLease {
+    fn from(l: Lease) -> Self {
+        Self {
+            key: l.key,
+            owner: l.owner,
+            token: l.token,
+        }
+    }
+}
+
+impl From<WireLease> for Lease {
+    fn from(l: WireLease) -> Self {
+        Self {
+            key: l.key,
+            owner: l.owner,
+            token: l.token,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireLeasedSplit {
+    pub split: Split,
+    pub lease: WireLease,
+}
+
+impl From<LeasedSplit> for WireLeasedSplit {
+    fn from(s: LeasedSplit) -> Self {
+        Self {
+            split: s.split,
+            lease: s.lease.into(),
+        }
+    }
+}
+
+impl From<WireLeasedSplit> for LeasedSplit {
+    fn from(s: WireLeasedSplit) -> Self {
+        Self {
+            split: s.split,
+            lease: s.lease.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireWorkerRecord {
+    pub info: WorkerInfo,
+    pub started_at: DateTime<Utc>,
+    pub heartbeat_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+impl From<WorkerRecord> for WireWorkerRecord {
+    fn from(r: WorkerRecord) -> Self {
+        Self {
+            info: r.info,
+            started_at: r.started_at,
+            heartbeat_at: r.heartbeat_at,
+            expires_at: r.expires_at,
+        }
+    }
+}
+
+impl From<WireWorkerRecord> for WorkerRecord {
+    fn from(r: WireWorkerRecord) -> Self {
+        Self {
+            info: r.info,
+            started_at: r.started_at,
+            heartbeat_at: r.heartbeat_at,
+            expires_at: r.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireWorkItemInfo {
+    pub split: Split,
+    pub state: WorkItemState,
+    pub owner: Option<String>,
+    pub token: Option<FencingToken>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl From<WorkItemInfo> for WireWorkItemInfo {
+    fn from(w: WorkItemInfo) -> Self {
+        Self {
+            split: w.split,
+            state: w.state,
+            owner: w.owner,
+            token: w.token,
+            expires_at: w.expires_at,
+        }
+    }
+}
+
+impl From<WireWorkItemInfo> for WorkItemInfo {
+    fn from(w: WireWorkItemInfo) -> Self {
+        Self {
+            split: w.split,
+            state: w.state,
+            owner: w.owner,
+            token: w.token,
+            expires_at: w.expires_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireLeaseInfo {
+    pub key: String,
+    pub owner: String,
+    pub token: FencingToken,
+    pub expires_at: DateTime<Utc>,
+    pub active: bool,
+}
+
+impl From<LeaseInfo> for WireLeaseInfo {
+    fn from(l: LeaseInfo) -> Self {
+        Self {
+            key: l.key,
+            owner: l.owner,
+            token: l.token,
+            expires_at: l.expires_at,
+            active: l.active,
+        }
+    }
+}
+
+impl From<WireLeaseInfo> for LeaseInfo {
+    fn from(l: WireLeaseInfo) -> Self {
+        Self {
+            key: l.key,
+            owner: l.owner,
+            token: l.token,
+            expires_at: l.expires_at,
+            active: l.active,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RpcErrorBody {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub pod_id: String,
+    pub is_leader: bool,
+    pub leader_token: Option<FencingToken>,
+    pub token_offset: Option<FencingToken>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LeaseAcquireReq {
+    pub key: String,
+    pub owner: String,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LeaseRenewReq {
+    pub lease: WireLease,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LeaseOnlyReq {
+    pub lease: WireLease,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkEnqueueReq {
+    pub split: Split,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkLeaseReq {
+    pub worker: String,
+    pub n: usize,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkFailReq {
+    pub lease: WireLease,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TriggerClaimReq {
+    pub schedule: String,
+    pub fire_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TriggerClaimResp {
+    pub claimed: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LimitAcquireReq {
+    pub scope: String,
+    pub owner: String,
+    pub limit: usize,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerRegisterReq {
+    pub info: WorkerInfo,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerHeartbeatReq {
+    pub worker_id: String,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerDeregisterReq {
+    pub worker_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LimitQuery {
+    #[serde(default)]
+    limit: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Server router
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct RpcServerState {
+    pub pod_id: String,
+    pub leader_state: Arc<RwLock<Option<Arc<LeaderMemoryState>>>>,
+}
+
+impl RpcServerState {
+    async fn active_leader(&self) -> std::result::Result<Arc<LeaderMemoryState>, LeaderOpError> {
+        let guard = self.leader_state.read().await;
+        let Some(st) = guard.as_ref().cloned() else {
+            return Err(LeaderOpError::NotLeader);
+        };
+        drop(guard);
+        if !st.is_active().await {
+            st.mark_stepped_down();
+            return Err(LeaderOpError::NotLeader);
+        }
+        Ok(st)
+    }
+}
+
+fn err_response(err: LeaderOpError) -> Response {
+    match err {
+        LeaderOpError::NotLeader => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(RpcErrorBody {
+                code: "not_leader".into(),
+                message: "this pod is not the active leader".into(),
+            }),
+        )
+            .into_response(),
+        LeaderOpError::Core(e) => {
+            let (status, code, message) = match e {
+                Error::InvalidInput(m) => (StatusCode::BAD_REQUEST, "invalid_input", m),
+                Error::NotFound => (StatusCode::NOT_FOUND, "not_found", "not found".into()),
+                Error::Conflict => (StatusCode::CONFLICT, "conflict", "conflict".into()),
+                Error::StaleToken => (
+                    StatusCode::CONFLICT,
+                    "stale_token",
+                    "stale fencing token".into(),
+                ),
+                Error::Busy => (StatusCode::CONFLICT, "busy", "busy".into()),
+                Error::Overflow => (
+                    StatusCode::BAD_REQUEST,
+                    "overflow",
+                    "numeric overflow".into(),
+                ),
+                Error::Backend(m) => (StatusCode::INTERNAL_SERVER_ERROR, "backend", m),
+            };
+            (
+                status,
+                Json(RpcErrorBody {
+                    code: code.into(),
+                    message,
+                }),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn ok_json<T: Serialize>(v: T) -> Response {
+    (StatusCode::OK, Json(v)).into_response()
+}
+
+fn ok_empty() -> Response {
+    (StatusCode::OK, Json(serde_json::json!({"ok": true}))).into_response()
+}
+
+/// Build the internal HTTP JSON router mounted by every pod on its internal network port.
+pub fn build_internal_router(state: RpcServerState) -> Router {
+    Router::new()
+        .route("/internal/v1/health", get(handle_health))
+        .route("/internal/v1/lease/acquire", post(handle_lease_acquire))
+        .route("/internal/v1/lease/renew", post(handle_lease_renew))
+        .route("/internal/v1/lease/release", post(handle_lease_release))
+        .route("/internal/v1/work/enqueue", post(handle_work_enqueue))
+        .route("/internal/v1/work/lease", post(handle_work_lease))
+        .route("/internal/v1/work/renew", post(handle_work_renew))
+        .route("/internal/v1/work/complete", post(handle_work_complete))
+        .route("/internal/v1/work/fail", post(handle_work_fail))
+        .route("/internal/v1/trigger/claim", post(handle_trigger_claim))
+        .route("/internal/v1/limit/acquire", post(handle_limit_acquire))
+        .route("/internal/v1/limit/renew", post(handle_limit_renew))
+        .route("/internal/v1/limit/release", post(handle_limit_release))
+        .route(
+            "/internal/v1/workers/register",
+            post(handle_worker_register),
+        )
+        .route(
+            "/internal/v1/workers/heartbeat",
+            post(handle_worker_heartbeat),
+        )
+        .route(
+            "/internal/v1/workers/deregister",
+            post(handle_worker_deregister),
+        )
+        .route("/internal/v1/workers", get(handle_worker_list))
+        .route("/internal/v1/inspect/work", get(handle_inspect_work))
+        .route("/internal/v1/inspect/leases", get(handle_inspect_leases))
+        .route(
+            "/internal/v1/inspect/checkpoints",
+            get(handle_inspect_checkpoints),
+        )
+        .with_state(state)
+}
+
+async fn handle_health(State(state): State<RpcServerState>) -> Response {
+    match state.active_leader().await {
+        Ok(st) => ok_json(HealthResponse {
+            pod_id: state.pod_id,
+            is_leader: true,
+            leader_token: Some(st.leader_lease().token),
+            token_offset: Some(st.token_offset()),
+        }),
+        Err(_) => ok_json(HealthResponse {
+            pod_id: state.pod_id,
+            is_leader: false,
+            leader_token: None,
+            token_offset: None,
+        }),
+    }
+}
+
+async fn handle_lease_acquire(
+    State(state): State<RpcServerState>,
+    Json(req): Json<LeaseAcquireReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st
+        .lease_acquire(&req.key, &req.owner, Duration::from_millis(req.ttl_ms))
+        .await
+    {
+        Ok(v) => ok_json(v.map(WireLease::from)),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_lease_renew(
+    State(state): State<RpcServerState>,
+    Json(req): Json<LeaseRenewReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    let lease: Lease = req.lease.into();
+    match st
+        .lease_renew(&lease, Duration::from_millis(req.ttl_ms))
+        .await
+    {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_lease_release(
+    State(state): State<RpcServerState>,
+    Json(req): Json<LeaseOnlyReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    let lease: Lease = req.lease.into();
+    match st.lease_release(&lease).await {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_work_enqueue(
+    State(state): State<RpcServerState>,
+    Json(req): Json<WorkEnqueueReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st.work_enqueue(req.split).await {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_work_lease(
+    State(state): State<RpcServerState>,
+    Json(req): Json<WorkLeaseReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st
+        .work_lease(&req.worker, req.n, Duration::from_millis(req.ttl_ms))
+        .await
+    {
+        Ok(items) => ok_json(
+            items
+                .into_iter()
+                .map(WireLeasedSplit::from)
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_work_renew(
+    State(state): State<RpcServerState>,
+    Json(req): Json<LeaseRenewReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    let lease: Lease = req.lease.into();
+    match st
+        .work_renew(&lease, Duration::from_millis(req.ttl_ms))
+        .await
+    {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_work_complete(
+    State(state): State<RpcServerState>,
+    Json(req): Json<LeaseOnlyReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    let lease: Lease = req.lease.into();
+    match st.work_complete(&lease).await {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_work_fail(
+    State(state): State<RpcServerState>,
+    Json(req): Json<WorkFailReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    let lease: Lease = req.lease.into();
+    match st.work_fail(&lease, req.retryable).await {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_trigger_claim(
+    State(state): State<RpcServerState>,
+    Json(req): Json<TriggerClaimReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st.trigger_claim(&req.schedule, req.fire_at).await {
+        Ok(claimed) => ok_json(TriggerClaimResp { claimed }),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_limit_acquire(
+    State(state): State<RpcServerState>,
+    Json(req): Json<LimitAcquireReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st
+        .limit_acquire(
+            &req.scope,
+            &req.owner,
+            req.limit,
+            Duration::from_millis(req.ttl_ms),
+        )
+        .await
+    {
+        Ok(v) => ok_json(v.map(WireLease::from)),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_limit_renew(
+    State(state): State<RpcServerState>,
+    Json(req): Json<LeaseRenewReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    let lease: Lease = req.lease.into();
+    match st
+        .limit_renew(&lease, Duration::from_millis(req.ttl_ms))
+        .await
+    {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_limit_release(
+    State(state): State<RpcServerState>,
+    Json(req): Json<LeaseOnlyReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    let lease: Lease = req.lease.into();
+    match st.limit_release(&lease).await {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_worker_register(
+    State(state): State<RpcServerState>,
+    Json(req): Json<WorkerRegisterReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st
+        .worker_register(&req.info, Duration::from_millis(req.ttl_ms))
+        .await
+    {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_worker_heartbeat(
+    State(state): State<RpcServerState>,
+    Json(req): Json<WorkerHeartbeatReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st
+        .worker_heartbeat(&req.worker_id, Duration::from_millis(req.ttl_ms))
+        .await
+    {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_worker_deregister(
+    State(state): State<RpcServerState>,
+    Json(req): Json<WorkerDeregisterReq>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st.worker_deregister(&req.worker_id).await {
+        Ok(()) => ok_empty(),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_worker_list(State(state): State<RpcServerState>) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st.worker_list().await {
+        Ok(v) => ok_json(
+            v.into_iter()
+                .map(WireWorkerRecord::from)
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_inspect_work(
+    State(state): State<RpcServerState>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st.inspect_work_items(q.limit).await {
+        Ok(v) => ok_json(
+            v.into_iter()
+                .map(WireWorkItemInfo::from)
+                .collect::<Vec<_>>(),
+        ),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_inspect_leases(
+    State(state): State<RpcServerState>,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st.inspect_leases(q.limit).await {
+        Ok(v) => ok_json(v.into_iter().map(WireLeaseInfo::from).collect::<Vec<_>>()),
+        Err(e) => err_response(e),
+    }
+}
+
+async fn handle_inspect_checkpoints(State(state): State<RpcServerState>) -> Response {
+    let st = match state.active_leader().await {
+        Ok(s) => s,
+        Err(e) => return err_response(e),
+    };
+    match st.inspect_checkpoint_tables().await {
+        Ok(v) => ok_json(v),
+        Err(e) => err_response(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Follower HTTP RPC client
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct RpcClient {
+    http: reqwest::Client,
+}
+
+impl Default for RpcClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RpcClient {
+    pub fn new() -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("build internal RPC HTTP client");
+        Self { http }
+    }
+
+    pub async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        base_url: &str,
+        path: &str,
+        body: &Req,
+    ) -> std::result::Result<Resp, LeaderOpError> {
+        let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+        let resp = self
+            .http
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|_| LeaderOpError::NotLeader)?;
+        decode_response(resp).await
+    }
+
+    pub async fn post_void<Req: Serialize>(
+        &self,
+        base_url: &str,
+        path: &str,
+        body: &Req,
+    ) -> std::result::Result<(), LeaderOpError> {
+        let _: serde_json::Value = self.post_json(base_url, path, body).await?;
+        Ok(())
+    }
+
+    pub async fn get_json<Resp: DeserializeOwned>(
+        &self,
+        base_url: &str,
+        path: &str,
+    ) -> std::result::Result<Resp, LeaderOpError> {
+        let url = format!("{}{}", base_url.trim_end_matches('/'), path);
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|_| LeaderOpError::NotLeader)?;
+        decode_response(resp).await
+    }
+}
+
+async fn decode_response<Resp: DeserializeOwned>(
+    resp: reqwest::Response,
+) -> std::result::Result<Resp, LeaderOpError> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| LeaderOpError::Core(Error::Backend(format!("read RPC body: {e}"))))?;
+    if status.is_success() {
+        return serde_json::from_str(&text)
+            .map_err(|e| LeaderOpError::Core(Error::Backend(format!("decode RPC body: {e}"))));
+    }
+    if let Ok(err) = serde_json::from_str::<RpcErrorBody>(&text) {
+        return Err(match err.code.as_str() {
+            "not_leader" => LeaderOpError::NotLeader,
+            "invalid_input" => LeaderOpError::Core(Error::InvalidInput(err.message)),
+            "not_found" => LeaderOpError::Core(Error::NotFound),
+            "conflict" => LeaderOpError::Core(Error::Conflict),
+            "stale_token" => LeaderOpError::Core(Error::StaleToken),
+            "busy" => LeaderOpError::Core(Error::Busy),
+            "overflow" => LeaderOpError::Core(Error::Overflow),
+            _ => LeaderOpError::Core(Error::Backend(err.message)),
+        });
+    }
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        return Err(LeaderOpError::NotLeader);
+    }
+    Err(LeaderOpError::Core(Error::Backend(format!(
+        "internal RPC HTTP {status}: {text}"
+    ))))
+}

@@ -138,6 +138,13 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
             StatusCode::FORBIDDEN,
             StatusCode::OK,
         ),
+        (
+            "/tokens",
+            StatusCode::FORBIDDEN,
+            StatusCode::FORBIDDEN,
+            StatusCode::FORBIDDEN,
+            StatusCode::OK,
+        ),
     ];
 
     for &(path, exp_v, exp_o, exp_ap, exp_ad) in matrix {
@@ -485,6 +492,74 @@ async fn rbac_matrix_approvals_and_users_post_routes() {
         env.post_form("/users", &admin_create, Some(&admin_c))
             .await
             .status(),
+        StatusCode::SEE_OTHER
+    );
+
+    // /tokens and /tokens/{id}/revoke: ONLY admin allowed
+    let seeded_tok = env
+        .state
+        .tokens
+        .create(
+            "admin1",
+            Role::Admin,
+            "admin1",
+            "rbac-tok",
+            Role::Viewer,
+            Some(30),
+        )
+        .await
+        .unwrap();
+    for (label, cookie, csrf) in [
+        ("viewer", &viewer_c, &viewer_csrf),
+        ("operator", &oper_c, &oper_csrf),
+        ("approver", &appr_c, &appr_csrf),
+    ] {
+        let create_tok = form_encode(&[
+            ("_csrf", csrf),
+            ("name", "unauth-tok"),
+            ("role", "viewer"),
+            ("expires_in_days", "30"),
+        ]);
+        assert_eq!(
+            env.post_form("/tokens", &create_tok, Some(cookie))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN,
+            "{label} POST /tokens"
+        );
+        let revoke_tok = form_encode(&[("_csrf", csrf)]);
+        assert_eq!(
+            env.post_form(
+                &format!("/tokens/{}/revoke", seeded_tok.token.id),
+                &revoke_tok,
+                Some(cookie)
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN,
+            "{label} POST /tokens/id/revoke"
+        );
+    }
+    let admin_tok = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("name", "admin-created-tok"),
+        ("role", "operator"),
+        ("expires_in_days", "60"),
+    ]);
+    assert_eq!(
+        env.post_form("/tokens", &admin_tok, Some(&admin_c))
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        env.post_form(
+            &format!("/tokens/{}/revoke", seeded_tok.token.id),
+            &form_encode(&[("_csrf", &admin_csrf)]),
+            Some(&admin_c)
+        )
+        .await
+        .status(),
         StatusCode::SEE_OTHER
     );
 }

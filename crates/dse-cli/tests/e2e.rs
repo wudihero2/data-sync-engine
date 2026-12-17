@@ -73,7 +73,20 @@ impl RunningServer {
     }
 
     async fn issue_token(&self, username: &str) -> String {
-        self.state.sessions.create_token(username).await.1
+        let (user, _) = self.state.users.get(username).await.unwrap().unwrap();
+        self.state
+            .tokens
+            .create(
+                "admin1",
+                Role::Admin,
+                username,
+                &format!("e2e-{username}"),
+                user.role,
+                Some(90),
+            )
+            .await
+            .unwrap()
+            .plaintext
     }
 
     async fn seed_sample_data(&self) {
@@ -691,9 +704,9 @@ async fn e2e_config_export_and_import_yaml_shows_diff_and_requires_yes() {
     assert!(yaml_out.contains("lot_hist"));
     assert!(yaml_out.contains("dq_hourly"));
 
-    // 2. Edit YAML: add a second source, update dq_hourly cron, keep lot_hist unchanged
-    let mut doc: serde_yaml::Value = serde_yaml::from_str(&yaml_out).unwrap();
-    let new_src: serde_yaml::Value = serde_yaml::from_str(
+    // 2. Edit YAML via dse_cli::yaml facade: add a second source, update dq_hourly cron, keep lot_hist unchanged
+    let mut doc: Value = dse_cli::yaml::from_str(&yaml_out).unwrap();
+    let new_src: Value = dse_cli::yaml::from_str(
         r#"
 name: ora_mfgb
 kind: oracle
@@ -707,11 +720,11 @@ enabled: true
 "#,
     )
     .unwrap();
-    doc["sources"].as_sequence_mut().unwrap().push(new_src);
-    doc["schedules"][0]["cron"] = serde_yaml::Value::String("*/15 * * * *".into());
+    doc["sources"].as_array_mut().unwrap().push(new_src);
+    doc["schedules"][0]["cron"] = Value::String("*/15 * * * *".into());
 
     let cfg_path = temp_file_path("import", "yaml");
-    std::fs::write(&cfg_path, serde_yaml::to_string(&doc).unwrap()).unwrap();
+    std::fs::write(&cfg_path, dse_cli::yaml::to_string(&doc).unwrap()).unwrap();
     let cfg_path_str = cfg_path.to_str().unwrap();
 
     let v_before = srv.state.config_repo.config_version().await.unwrap();
@@ -814,5 +827,164 @@ enabled: true
     assert!(audit_out.contains("config.import.schedule.update"));
 
     let _ = std::fs::remove_file(&cfg_path);
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_api_tokens_create_list_use_different_role_audit_and_revoke() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let admin_token = srv.issue_token("admin1").await;
+    let oper_token = srv.issue_token("oper1").await;
+
+    // 1. Non-admin cannot list or create tokens -> EXIT_NOT_AUTHORIZED (3)
+    let (code, _, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "tokens", "list"],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tokens",
+            "create",
+            "--name",
+            "sneaky",
+            "--role",
+            "viewer",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // 2. Web session token must NOT work as CLI Bearer token -> EXIT_NOT_AUTHORIZED (3)
+    let (_, web_session_token) = srv.state.sessions.create_token("admin1").await;
+    let (code, _, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "sources", "list"],
+        Some(&web_session_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // 3. Admin creates a scoped Viewer token owned by admin1 (different role from account role!)
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "tokens",
+            "create",
+            "--name",
+            "ci-readonly",
+            "--role",
+            "viewer",
+            "--expires-days",
+            "30",
+        ],
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let created: Value = serde_json::from_str(&out).unwrap();
+    let tok_id = created["token"]["id"].as_u64().unwrap();
+    let tok_id_str = tok_id.to_string();
+    let ci_plaintext = created["plaintext"].as_str().unwrap().to_string();
+    assert!(ci_plaintext.starts_with(dse_server::API_TOKEN_PREFIX));
+    assert_eq!(created["token"]["role"], "viewer");
+    assert_eq!(created["token"]["owner_user"], "admin1");
+    assert!(
+        !out.contains(&admin_token),
+        "caller token must never be printed"
+    );
+
+    // 4. Listing tokens NEVER reveals plaintext again
+    let (code, list_out, err) = run_cli(
+        &["dse", "--server", &srv.base_url, "tokens", "list"],
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(list_out.contains("ci-readonly"));
+    assert!(!list_out.contains(&ci_plaintext));
+
+    // 5. Using the scoped Viewer token works on read endpoints, is forbidden on admin endpoints,
+    //    updates last_used_at, and writes a `token.use_different_role` audit entry
+    let (code, _, err) = run_cli(
+        &["dse", "--server", &srv.base_url, "sources", "list"],
+        Some(&ci_plaintext),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+
+    let (code, _, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "tokens", "list"],
+        Some(&ci_plaintext),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // Verify last_used_at is populated in `dse tokens list --json`
+    let (code, list_json_out, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "--json", "tokens", "list"],
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    let listed: Vec<Value> = serde_json::from_str(&list_json_out).unwrap();
+    let ci_entry = listed
+        .iter()
+        .find(|t| t["id"].as_u64() == Some(tok_id))
+        .unwrap();
+    assert!(ci_entry["last_used_at"].is_string());
+
+    // 6. Revoking token immediately stops it and records audit
+    let (code, rev_out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tokens",
+            "revoke",
+            &tok_id_str,
+        ],
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(rev_out.contains("revoked"));
+
+    let (code, _, _) = run_cli(
+        &["dse", "--server", &srv.base_url, "sources", "list"],
+        Some(&ci_plaintext),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+
+    // 7. Audit tail shows token.create, token.use_different_role, and token.revoke
+    let (code, audit_out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "audit",
+            "tail",
+            "--limit",
+            "30",
+        ],
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(audit_out.contains("token.create"));
+    assert!(audit_out.contains("token.use_different_role"));
+    assert!(audit_out.contains("token.revoke"));
+    assert!(!audit_out.contains(&ci_plaintext));
+
     srv.stop().await;
 }

@@ -14,6 +14,7 @@ use crate::approval::{
 };
 use crate::audit::{AuditEntry, AuditStore, InMemoryAuditStore};
 use crate::auth::{InMemorySessionStore, Role, SessionRecord, SessionStore};
+use crate::tokens::{ApiTokenRecord, ApiTokenStore, InMemoryApiTokenStore};
 use async_trait::async_trait;
 use dse_coord_local::Local;
 use dse_coord_pg::PgCoord;
@@ -449,6 +450,133 @@ impl SessionStore for PgSessionStore {
     }
 }
 
+/// PostgreSQL [`ApiTokenStore`] backed by `dse_api_token` (stores SHA-256 token hashes only).
+#[derive(Clone)]
+pub struct PgApiTokenStore {
+    pool: PgPool,
+}
+
+impl PgApiTokenStore {
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn new(pool: PgPool) -> Result<Self> {
+        run_console_migrations(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    fn row_to_record(r: &sqlx::postgres::PgRow) -> Result<ApiTokenRecord> {
+        let id = u64::try_from(r.get::<i64, _>("id")).map_err(|_| Error::Overflow)?;
+        let role_str: String = r.get("role");
+        Ok(ApiTokenRecord {
+            id,
+            name: r.get("name"),
+            token_hash: r.get("token_hash"),
+            owner_user: r.get("owner_user"),
+            role: Role::parse(&role_str)?,
+            created_by: r.get("created_by"),
+            created_at: r.get("created_at"),
+            expires_at: r.get("expires_at"),
+            last_used_at: r.get("last_used_at"),
+            revoked_at: r.get("revoked_at"),
+        })
+    }
+}
+
+#[async_trait]
+impl ApiTokenStore for PgApiTokenStore {
+    async fn insert(&self, record: ApiTokenRecord) -> Result<ApiTokenRecord> {
+        let row = sqlx::query(
+            "INSERT INTO dse_api_token \
+             (name, token_hash, owner_user, role, created_by, created_at, expires_at, last_used_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             RETURNING id, name, token_hash, owner_user, role, created_by, created_at, expires_at, last_used_at, revoked_at",
+        )
+        .bind(&record.name)
+        .bind(&record.token_hash)
+        .bind(&record.owner_user)
+        .bind(record.role.as_str())
+        .bind(&record.created_by)
+        .bind(record.created_at)
+        .bind(record.expires_at)
+        .bind(record.last_used_at)
+        .bind(record.revoked_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        Self::row_to_record(&row)
+    }
+
+    async fn list(&self) -> Result<Vec<ApiTokenRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, name, token_hash, owner_user, role, created_by, created_at, expires_at, last_used_at, revoked_at \
+             FROM dse_api_token ORDER BY id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        rows.iter().map(Self::row_to_record).collect()
+    }
+
+    async fn get_by_id(&self, id: u64) -> Result<Option<ApiTokenRecord>> {
+        let id_i64 = i64::try_from(id).map_err(|_| Error::NotFound)?;
+        let row = sqlx::query(
+            "SELECT id, name, token_hash, owner_user, role, created_by, created_at, expires_at, last_used_at, revoked_at \
+             FROM dse_api_token WHERE id = $1",
+        )
+        .bind(id_i64)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        row.as_ref().map(Self::row_to_record).transpose()
+    }
+
+    async fn get_by_hash(&self, token_hash: &str) -> Result<Option<ApiTokenRecord>> {
+        let row = sqlx::query(
+            "SELECT id, name, token_hash, owner_user, role, created_by, created_at, expires_at, last_used_at, revoked_at \
+             FROM dse_api_token WHERE token_hash = $1",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        row.as_ref().map(Self::row_to_record).transpose()
+    }
+
+    async fn touch_last_used(&self, id: u64, used_at: chrono::DateTime<chrono::Utc>) -> Result<()> {
+        let id_i64 = i64::try_from(id).map_err(|_| Error::NotFound)?;
+        sqlx::query("UPDATE dse_api_token SET last_used_at = $2 WHERE id = $1")
+            .bind(id_i64)
+            .bind(used_at)
+            .execute(&self.pool)
+            .await
+            .map_err(pg_err)?;
+        Ok(())
+    }
+
+    async fn revoke(
+        &self,
+        id: u64,
+        revoked_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<ApiTokenRecord> {
+        let id_i64 = i64::try_from(id).map_err(|_| Error::NotFound)?;
+        let row = sqlx::query(
+            "UPDATE dse_api_token \
+             SET revoked_at = COALESCE(revoked_at, $2) \
+             WHERE id = $1 \
+             RETURNING id, name, token_hash, owner_user, role, created_by, created_at, expires_at, last_used_at, revoked_at",
+        )
+        .bind(id_i64)
+        .bind(revoked_at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        let row = row.ok_or(Error::NotFound)?;
+        Self::row_to_record(&row)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // StoreBundle: unified store wiring for local or pg mode
 // ---------------------------------------------------------------------------
@@ -467,6 +595,7 @@ pub struct StoreBundle {
     pub audit_store: Arc<dyn AuditStore>,
     pub approval_store: Arc<dyn ApprovalStore>,
     pub session_store: Arc<dyn SessionStore>,
+    pub api_token_store: Arc<dyn ApiTokenStore>,
 }
 
 impl StoreBundle {
@@ -489,6 +618,7 @@ impl StoreBundle {
             audit_store: Arc::new(InMemoryAuditStore::new()),
             approval_store: Arc::new(InMemoryApprovalStore::new()),
             session_store: Arc::new(InMemorySessionStore::new()),
+            api_token_store: Arc::new(InMemoryApiTokenStore::new()),
         }
     }
 
@@ -501,7 +631,8 @@ impl StoreBundle {
         run_console_migrations(&pool).await?;
         let audit = Arc::new(PgAuditStore::from_pool(pool.clone()));
         let approval = Arc::new(PgApprovalStore::from_pool(pool.clone()));
-        let session = Arc::new(PgSessionStore::from_pool(pool));
+        let session = Arc::new(PgSessionStore::from_pool(pool.clone()));
+        let api_token = Arc::new(PgApiTokenStore::from_pool(pool));
         Ok(Self {
             mode: StoreMode::Pg,
             config_store: Arc::clone(&coord) as Arc<dyn ConfigStore>,
@@ -514,6 +645,7 @@ impl StoreBundle {
             audit_store: audit as Arc<dyn AuditStore>,
             approval_store: approval as Arc<dyn ApprovalStore>,
             session_store: session as Arc<dyn SessionStore>,
+            api_token_store: api_token as Arc<dyn ApiTokenStore>,
         })
     }
 

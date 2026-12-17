@@ -56,3 +56,19 @@ CREATE TABLE IF NOT EXISTS dse_session (
 );
 CREATE INDEX IF NOT EXISTS dse_session_user_idx ON dse_session (username);
 CREATE INDEX IF NOT EXISTS dse_session_exp_idx ON dse_session (expires_at);
+
+-- Separate API tokens for CLI, CI, and scripts (SHA-256 token hash only; independent TTL).
+CREATE TABLE IF NOT EXISTS dse_api_token (
+    id           bigserial PRIMARY KEY,
+    name         text NOT NULL,
+    token_hash   text NOT NULL UNIQUE,
+    owner_user   text NOT NULL,
+    role         text NOT NULL,
+    created_by   text NOT NULL,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL,
+    last_used_at timestamptz,
+    revoked_at   timestamptz
+);
+CREATE INDEX IF NOT EXISTS dse_api_token_owner_idx ON dse_api_token (owner_user);
+CREATE INDEX IF NOT EXISTS dse_api_token_exp_idx ON dse_api_token (expires_at);
