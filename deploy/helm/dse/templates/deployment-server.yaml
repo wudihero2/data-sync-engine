@@ -1,0 +1,142 @@
+{{- include "dse.validateValues" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "dse.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dse.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  replicas: {{ .Values.server.replicas }}
+  selector:
+    matchLabels:
+      {{- include "dse.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  template:
+    metadata:
+      labels:
+        {{- include "dse.labels" . | nindent 8 }}
+        app.kubernetes.io/component: server
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: {{ .Values.server.port | quote }}
+        prometheus.io/path: "/metrics"
+        {{- with .Values.server.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "dse.serviceAccountName" . }}
+      automountServiceAccountToken: {{ include "dse.automountSaToken" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if .Values.server.topologySpreadConstraints.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .Values.server.topologySpreadConstraints.maxSkew }}
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: {{ .Values.server.topologySpreadConstraints.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "dse.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+        - maxSkew: {{ .Values.server.topologySpreadConstraints.maxSkew }}
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: {{ .Values.server.topologySpreadConstraints.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "dse.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      {{- end }}
+      containers:
+        - name: dse-server
+          image: {{ include "dse.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            {{- toYaml .Values.server.command | nindent 12 }}
+          {{- with .Values.server.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.port }}
+              protocol: TCP
+          env:
+            {{- include "dse.commonEnv" . | nindent 12 }}
+            - name: DSE_BIND
+              value: "$(POD_IP):{{ .Values.server.port }}"
+            - name: DSE_SESSION_PRUNE_INTERVAL_SECS
+              value: {{ .Values.server.sessionPruneIntervalSecs | quote }}
+            - name: DSE_SESSION_PRUNE_BATCH_LIMIT
+              value: {{ .Values.server.sessionPruneBatchLimit | quote }}
+            - name: DSE_TOKEN_MAX_TTL_DAYS
+              value: {{ .Values.server.tokenMaxTtlDays | quote }}
+            - name: DSE_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "secrets.session.existingSecret is required" .Values.secrets.session.existingSecret }}
+                  key: {{ .Values.secrets.session.key }}
+            {{- if .Values.secrets.bootstrapAdmin.enabled }}
+            - name: DSE_BOOTSTRAP_ADMIN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "secrets.bootstrapAdmin.existingSecret is required when enabled" .Values.secrets.bootstrapAdmin.existingSecret }}
+                  key: {{ .Values.secrets.bootstrapAdmin.usernameKey }}
+            - name: DSE_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.bootstrapAdmin.existingSecret }}
+                  key: {{ .Values.secrets.bootstrapAdmin.passwordKey }}
+            {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: {{ .Values.server.probes.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.server.probes.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.server.probes.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.server.probes.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: {{ .Values.server.probes.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.server.probes.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.server.probes.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.server.probes.readiness.failureThreshold }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: {{ .Values.server.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.server.probes.startup.failureThreshold }}
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: run
+              mountPath: /var/run/dse
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

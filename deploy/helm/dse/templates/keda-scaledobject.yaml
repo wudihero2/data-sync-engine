@@ -1,0 +1,31 @@
+{{- if .Values.keda.enabled }}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "dse.fullname" . }}-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dse.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "dse.fullname" . }}-worker
+  pollingInterval: {{ .Values.keda.pollingInterval }}
+  cooldownPeriod: {{ .Values.keda.cooldownPeriod }}
+  minReplicaCount: {{ .Values.keda.minReplicaCount }}
+  maxReplicaCount: {{ .Values.keda.maxReplicaCount }}
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
+        metricName: dse_work_queue_backlog
+        query: {{ default (printf "sum(dse_work_queue_depth{namespace=\"%s\",state=\"pending\"})" .Release.Namespace) .Values.keda.query | quote }}
+        threshold: {{ .Values.keda.backlogThreshold | quote }}
+        activationThreshold: {{ .Values.keda.activationThreshold | quote }}
+      {{- if .Values.keda.authenticationRef.enabled }}
+      authenticationRef:
+        name: {{ required "keda.authenticationRef.name is required when enabled" .Values.keda.authenticationRef.name }}
+      {{- end }}
+{{- end }}

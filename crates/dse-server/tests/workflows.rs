@@ -376,7 +376,57 @@ async fn sources_schedules_next_five_fires_healthz_metrics_and_static() {
         StatusCode::NOT_FOUND
     );
 
-    // Metrics (Prometheus text format)
+    // Metrics (Prometheus text format including WorkQueue depth, lag, and holes per table)
+    env.state
+        .work_queue
+        .enqueue(dse_core::Split {
+            id: 4101,
+            job_id: 1,
+            table: "lot_hist".into(),
+            partition: None,
+            payload: dse_core::SplitPayload::Serial {
+                lower: Some(1),
+                upper: Some(100),
+            },
+            estimated_rows: Some(100),
+        })
+        .await
+        .unwrap();
+    env.state
+        .work_queue
+        .enqueue(dse_core::Split {
+            id: 4102,
+            job_id: 1,
+            table: "lot_hist".into(),
+            partition: None,
+            payload: dse_core::SplitPayload::Serial {
+                lower: Some(101),
+                upper: Some(200),
+            },
+            estimated_rows: Some(100),
+        })
+        .await
+        .unwrap();
+    env.state
+        .work_queue
+        .lease("worker-metrics", 1, std::time::Duration::from_secs(60))
+        .await
+        .unwrap();
+    let old_ms = (chrono::Utc::now().timestamp_millis() - 5_000_000) as u64;
+    env.state
+        .state_store
+        .save_batch(&[dse_core::traits::Checkpoint {
+            table: "lot_hist".into(),
+            token: 1,
+            state: serde_json::json!({
+                "hw": 500,
+                "holes": [{ "start": 10, "end": 12, "first_seen_ms": old_ms }],
+                "lag_seconds": 17
+            }),
+        }])
+        .await
+        .unwrap();
+
     let m = env.get("/metrics", None).await;
     assert_eq!(m.status(), StatusCode::OK);
     let ct = m
@@ -389,6 +439,18 @@ async fn sources_schedules_next_five_fires_healthz_metrics_and_static() {
     assert!(metrics_body.contains("# TYPE dse_http_requests_total counter"));
     assert!(metrics_body.contains("dse_http_requests_total{"));
     assert!(metrics_body.contains("dse_audit_entries_total "));
+    assert!(metrics_body.contains("dse_work_queue_depth{state=\"pending\"} 1\n"));
+    assert!(metrics_body.contains("dse_work_queue_depth{state=\"leased\"} 1\n"));
+    assert!(metrics_body.contains("dse_work_queue_backlog 1\n"));
+    assert!(
+        metrics_body.contains("dse_table_queue_depth{table=\"lot_hist\",state=\"pending\"} 1\n")
+    );
+    assert!(
+        metrics_body.contains("dse_table_queue_depth{table=\"lot_hist\",state=\"leased\"} 1\n")
+    );
+    assert!(metrics_body.contains("dse_table_lag_seconds{table=\"lot_hist\"} 17\n"));
+    assert!(metrics_body.contains("dse_table_holes{table=\"lot_hist\"} 3\n"));
+    assert!(metrics_body.contains("dse_table_suspect_holes{table=\"lot_hist\"} 3\n"));
 }
 
 #[tokio::test]

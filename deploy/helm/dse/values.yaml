@@ -1,0 +1,200 @@
+# Default values for doris-sync-engine (`dse`).
+#
+# Security rule: NEVER place plaintext passwords, tokens, or connection URLs
+# containing credentials in values files. Reference pre-created Kubernetes
+# Secrets via `existingSecret` only.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: registry.corp.local/dse/doris-sync-engine
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+# - name: regcred-internal
+
+# Coordination mode: "pg" (default, PostgreSQL ConfigStore + coordination)
+# or "k8s" (Kubernetes coordination.k8s.io/v1 Lease + leader-memory RPC).
+coordination:
+  mode: pg
+  k8s:
+    leaseName: dse-leader
+    leaseDurationSeconds: 15
+    renewDeadlineSeconds: 10
+    retryPeriodSeconds: 2
+    rpcPort: 18081
+    rpcSecret:
+      # Pre-created Kubernetes Secret holding the shared internal RPC bearer secret.
+      existingSecret: dse-rpc-secret
+      key: token
+    networkPolicy:
+      enabled: true
+
+# StateStore backend: "pg" | "doris" | "s3"
+stateStore:
+  mode: pg
+
+# All secrets are referenced by name only (existingSecret pattern; never inline values).
+secrets:
+  postgres:
+    existingSecret: dse-postgres-secret
+    urlKey: pg_url
+  session:
+    existingSecret: dse-session-secret
+    key: session_secret
+  bootstrapAdmin:
+    enabled: false
+    existingSecret: dse-bootstrap-admin
+    usernameKey: username
+    passwordKey: password
+  # Optional envFrom Secret references for Oracle/Doris runtime credentials.
+  oracle:
+    enabled: true
+    existingSecret: dse-oracle-secret
+  doris:
+    enabled: true
+    existingSecret: dse-doris-secret
+  # Optional MinIO / S3-compatible StateStore settings (credentials from existingSecret).
+  s3:
+    enabled: false
+    endpoint: ""
+    bucket: dse-state
+    region: us-east-1
+    pathStyle: true
+    existingSecret: dse-s3-secret
+    accessKeyKey: access_key
+    secretKeyKey: secret_key
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  # In pg mode defaults to false; in k8s mode automatically set to true unless
+  # explicitly overridden so pods can access the Lease API.
+  automountServiceAccountToken: null
+
+# Pod-level and container-level securityContext enforced on both server and worker.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  capabilities:
+    drop:
+      - ALL
+  seccompProfile:
+    type: RuntimeDefault
+
+server:
+  replicas: 2
+  port: 8080
+  command:
+    - /usr/local/bin/dse-server
+  args: []
+  sessionPruneIntervalSecs: 600
+  sessionPruneBatchLimit: 1000
+  tokenMaxTtlDays: 365
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  probes:
+    liveness:
+      initialDelaySeconds: 10
+      periodSeconds: 15
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    startup:
+      periodSeconds: 5
+      failureThreshold: 24
+  pdb:
+    enabled: true
+    minAvailable: 1
+  topologySpreadConstraints:
+    enabled: true
+    maxSkew: 1
+    whenUnsatisfiable: ScheduleAnyway
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+worker:
+  replicas: 2
+  terminationGracePeriodSeconds: 120
+  command:
+    - /usr/local/bin/dse-worker
+  args: []
+  healthPort: 8081
+  podAnnotations: {}
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  probes:
+    liveness:
+      initialDelaySeconds: 15
+      periodSeconds: 20
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    startup:
+      periodSeconds: 5
+      failureThreshold: 24
+  pdb:
+    enabled: true
+    minAvailable: 1
+  topologySpreadConstraints:
+    enabled: true
+    maxSkew: 1
+    whenUnsatisfiable: ScheduleAnyway
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Optional KEDA ScaledObject to autoscale workers from dse-server's /metrics
+# Prometheus endpoint (`dse_work_queue_depth{state="pending"}`).
+keda:
+  enabled: false
+  pollingInterval: 15
+  cooldownPeriod: 120
+  minReplicaCount: 2
+  maxReplicaCount: 20
+  # Prometheus server scraping `dse-server` /metrics (in-cluster service URL).
+  prometheusServerAddress: http://prometheus-operated.monitoring.svc.cluster.local:9090
+  # Pending splits per worker replica before scaling out.
+  backlogThreshold: "10"
+  activationThreshold: "1"
+  # Optional custom PromQL; defaults to pending WorkQueue depth from dse-server /metrics.
+  query: ""
+  authenticationRef:
+    enabled: false
+    name: ""

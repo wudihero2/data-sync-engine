@@ -1,0 +1,28 @@
+Doris Sync Engine ({{ .Release.Name }}) has been rendered in namespace "{{ .Release.Namespace }}".
+
+Coordination mode : {{ .Values.coordination.mode }}
+StateStore mode   : {{ .Values.stateStore.mode }}
+KEDA autoscaling  : {{ .Values.keda.enabled }}
+
+Console & Prometheus metrics Service:
+  {{ include "dse.fullname" . }}-server.{{ .Release.Namespace }}.svc:{{ .Values.server.service.port }}
+  - Health endpoint  : /healthz
+  - Metrics endpoint : /metrics (dse_work_queue_depth, dse_work_queue_backlog, dse_table_lag_seconds, dse_table_holes)
+
+Ensure all referenced existingSecret objects are pre-created in namespace "{{ .Release.Namespace }}" before rollout:
+  - Session secret  : {{ .Values.secrets.session.existingSecret }}
+{{- if eq .Values.coordination.mode "pg" }}
+  - Postgres secret : {{ .Values.secrets.postgres.existingSecret }}
+{{- end }}
+{{- if eq .Values.coordination.mode "k8s" }}
+  - K8s RPC secret  : {{ .Values.coordination.k8s.rpcSecret.existingSecret }}
+{{- end }}
+{{- if or .Values.secrets.s3.enabled (eq .Values.stateStore.mode "s3") }}
+  - S3/MinIO secret : {{ .Values.secrets.s3.existingSecret }}
+{{- end }}
+{{- if .Values.secrets.oracle.enabled }}
+  - Oracle secret   : {{ .Values.secrets.oracle.existingSecret }}
+{{- end }}
+{{- if .Values.secrets.doris.enabled }}
+  - Doris secret    : {{ .Values.secrets.doris.existingSecret }}
+{{- end }}

@@ -1,0 +1,9 @@
+.git
+target
+dev/.env
+**/.env
+*.log
+*.tmp
+docs
+deploy/helm
+scripts

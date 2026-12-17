@@ -1,0 +1,53 @@
+# Example values for PostgreSQL coordination + PostgreSQL StateStore (default production mode).
+# All credentials are referenced via pre-created Kubernetes Secrets (`existingSecret`).
+
+image:
+  repository: registry.corp.local/dse/doris-sync-engine
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: regcred-corp
+
+coordination:
+  mode: pg
+
+stateStore:
+  mode: pg
+
+secrets:
+  postgres:
+    existingSecret: dse-postgres-secret
+    urlKey: pg_url
+  session:
+    existingSecret: dse-session-secret
+    key: session_secret
+  bootstrapAdmin:
+    enabled: false
+    existingSecret: dse-bootstrap-admin
+  oracle:
+    enabled: true
+    existingSecret: dse-oracle-secret
+  doris:
+    enabled: true
+    existingSecret: dse-doris-secret
+
+server:
+  replicas: 2
+  pdb:
+    enabled: true
+    minAvailable: 1
+
+worker:
+  replicas: 4
+  terminationGracePeriodSeconds: 120
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+keda:
+  enabled: true
+  minReplicaCount: 2
+  maxReplicaCount: 16
+  prometheusServerAddress: http://prometheus-operated.monitoring.svc.cluster.local:9090
+  backlogThreshold: "10"

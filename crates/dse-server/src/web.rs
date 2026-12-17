@@ -8,7 +8,7 @@ use crate::auth::{
     SessionManager, UserService, constant_time_eq, get_cookie, random_hex,
 };
 use crate::i18n::{Lang, Strings};
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, RuntimeMetricsSnapshot, TableMetricRow};
 use crate::models::{
     CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, ScheduleConfig, SourceConfig,
     SyncTableConfig,
@@ -363,8 +363,66 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn metrics_endpoint(State(state): State<AppState>) -> Response {
-    let audit_count = state.audit.count().await.unwrap_or(0);
-    let body = state.metrics.render_prometheus(audit_count);
+    let audit_entries = state.audit.count().await.unwrap_or(0);
+    let work_items = state.inspector.list_work_items(0).await.unwrap_or_default();
+
+    let mut work_queue_pending = 0u64;
+    let mut work_queue_leased = 0u64;
+    let mut per_table_counts: std::collections::BTreeMap<String, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    let mut table_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for item in work_items {
+        table_names.insert(item.split.table.clone());
+        match item.state {
+            dse_core::traits::WorkItemState::Pending => {
+                work_queue_pending += 1;
+                per_table_counts.entry(item.split.table).or_default().0 += 1;
+            }
+            dse_core::traits::WorkItemState::Leased => {
+                work_queue_leased += 1;
+                per_table_counts.entry(item.split.table).or_default().1 += 1;
+            }
+            dse_core::traits::WorkItemState::Done => {}
+        }
+    }
+
+    if let Ok(cfg_tables) = state.config_repo.list_tables().await {
+        for t in cfg_tables {
+            table_names.insert(t.item.name);
+        }
+    }
+    if let Ok(cp_tables) = state.inspector.list_checkpoint_tables().await {
+        for t in cp_tables {
+            table_names.insert(t);
+        }
+    }
+
+    let now = Utc::now();
+    let mut tables = Vec::with_capacity(table_names.len());
+    for table in table_names {
+        let (pending_splits, leased_splits) =
+            per_table_counts.get(&table).copied().unwrap_or((0, 0));
+        let cp = state.state_store.load(&table).await.ok().flatten();
+        let sum =
+            CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        tables.push(TableMetricRow {
+            table,
+            pending_splits,
+            leased_splits,
+            lag_seconds: sum.lag_seconds,
+            holes: sum.hole_count as u64,
+            suspect_holes: sum.suspect_hole_count as u64,
+        });
+    }
+
+    let snapshot = RuntimeMetricsSnapshot {
+        audit_entries,
+        work_queue_pending,
+        work_queue_leased,
+        tables,
+    };
+    let body = state.metrics.render_prometheus_with_runtime(&snapshot);
     let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

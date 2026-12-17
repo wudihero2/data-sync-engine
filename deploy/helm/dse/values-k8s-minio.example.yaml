@@ -1,0 +1,61 @@
+# Example values for Kubernetes Lease leader-memory coordination + MinIO S3 StateStore.
+# All credentials are referenced via pre-created Kubernetes Secrets (`existingSecret`).
+
+image:
+  repository: registry.corp.local/dse/doris-sync-engine
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets:
+  - name: regcred-corp
+
+coordination:
+  mode: k8s
+  k8s:
+    leaseName: dse-leader
+    leaseDurationSeconds: 15
+    renewDeadlineSeconds: 10
+    retryPeriodSeconds: 2
+    rpcPort: 18081
+    rpcSecret:
+      existingSecret: dse-rpc-secret
+      key: token
+    networkPolicy:
+      enabled: true
+
+stateStore:
+  mode: s3
+
+secrets:
+  session:
+    existingSecret: dse-session-secret
+    key: session_secret
+  oracle:
+    enabled: true
+    existingSecret: dse-oracle-secret
+  doris:
+    enabled: true
+    existingSecret: dse-doris-secret
+  s3:
+    enabled: true
+    endpoint: http://minio.storage.svc.cluster.local:9000
+    bucket: dse-state
+    region: us-east-1
+    pathStyle: true
+    existingSecret: dse-s3-secret
+    accessKeyKey: access_key
+    secretKeyKey: secret_key
+
+server:
+  replicas: 2
+
+worker:
+  replicas: 3
+  terminationGracePeriodSeconds: 120
+
+keda:
+  enabled: true
+  minReplicaCount: 3
+  maxReplicaCount: 12
+  prometheusServerAddress: http://prometheus-operated.monitoring.svc.cluster.local:9090
+  backlogThreshold: "10"
