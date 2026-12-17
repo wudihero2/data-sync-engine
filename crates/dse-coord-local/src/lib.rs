@@ -1,0 +1,283 @@
+//! Volatile single-process coordination. Clones share one backend; restarting
+//! loses all state and fencing history. Never use independent instances as a cluster.
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use dse_core::{Error, Result, Split, traits::*};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Mutex;
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Duration;
+}
+pub struct SystemClock(std::time::Instant);
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+impl Clock for SystemClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
+#[derive(Clone)]
+struct Held {
+    lease: Lease,
+    until: Duration,
+}
+#[derive(Default)]
+struct Data {
+    token: u64,
+    leases: BTreeMap<String, Held>,
+    work: BTreeMap<u64, (Split, bool)>,
+    fires: BTreeSet<(String, DateTime<Utc>)>,
+    limits: BTreeMap<String, usize>,
+    checkpoints: BTreeMap<String, Checkpoint>,
+    configs: BTreeMap<String, ConfigEntry>,
+    version: u64,
+}
+#[derive(Clone)]
+pub struct Local {
+    data: Arc<Mutex<Data>>,
+    clock: Arc<dyn Clock>,
+}
+impl Default for Local {
+    fn default() -> Self {
+        Self::new(Arc::new(SystemClock::default()))
+    }
+}
+impl Local {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self {
+            data: Arc::new(Mutex::new(Data::default())),
+            clock,
+        }
+    }
+    fn deadline(&self, ttl: Duration) -> Result<Duration> {
+        if ttl.is_zero() {
+            return Err(Error::InvalidInput("TTL must be positive".into()));
+        }
+        self.clock.now().checked_add(ttl).ok_or(Error::Overflow)
+    }
+    fn take(&self, d: &mut Data, key: String, owner: &str, ttl: Duration) -> Result<Option<Lease>> {
+        let until = self.deadline(ttl)?;
+        if d.leases
+            .get(&key)
+            .is_some_and(|h| h.until > self.clock.now())
+        {
+            return Ok(None);
+        }
+        d.token = d.token.checked_add(1).ok_or(Error::Overflow)?;
+        let lease = Lease {
+            key: key.clone(),
+            owner: owner.into(),
+            token: d.token,
+        };
+        d.leases.insert(
+            key,
+            Held {
+                lease: lease.clone(),
+                until,
+            },
+        );
+        Ok(Some(lease))
+    }
+    fn validate(&self, d: &Data, l: &Lease) -> Result<()> {
+        if d.leases
+            .get(&l.key)
+            .is_some_and(|h| h.lease == *l && h.until > self.clock.now())
+        {
+            Ok(())
+        } else {
+            Err(Error::StaleToken)
+        }
+    }
+    async fn renew_inner(&self, l: &Lease, ttl: Duration) -> Result<()> {
+        let mut d = self.data.lock().await;
+        self.validate(&d, l)?;
+        let until = self.deadline(ttl)?;
+        d.leases.get_mut(&l.key).unwrap().until = until;
+        Ok(())
+    }
+    async fn release_inner(&self, l: &Lease) -> Result<()> {
+        let mut d = self.data.lock().await;
+        self.validate(&d, l)?;
+        d.leases.remove(&l.key);
+        Ok(())
+    }
+    async fn finish(&self, l: &Lease, retry: bool) -> Result<()> {
+        let mut d = self.data.lock().await;
+        self.validate(&d, l)?;
+        let id = l
+            .key
+            .strip_prefix("work:")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(Error::StaleToken)?;
+        d.work.get_mut(&id).ok_or(Error::NotFound)?.1 = !retry;
+        d.leases.remove(&l.key);
+        Ok(())
+    }
+}
+#[async_trait]
+impl LeaseStore for Local {
+    async fn acquire(&self, key: &str, owner: &str, ttl: Duration) -> Result<Option<Lease>> {
+        self.take(
+            &mut *self.data.lock().await,
+            format!("lease:{key}"),
+            owner,
+            ttl,
+        )
+    }
+    async fn renew(&self, l: &Lease, ttl: Duration) -> Result<()> {
+        self.renew_inner(l, ttl).await
+    }
+    async fn release(&self, l: &Lease) -> Result<()> {
+        self.release_inner(l).await
+    }
+}
+#[async_trait]
+impl LeaderElection for Local {
+    async fn campaign(&self, owner: &str, ttl: Duration) -> Result<Option<Lease>> {
+        self.take(&mut *self.data.lock().await, "leader".into(), owner, ttl)
+    }
+    async fn renew(&self, l: &Lease, ttl: Duration) -> Result<()> {
+        self.renew_inner(l, ttl).await
+    }
+    async fn resign(&self, l: &Lease) -> Result<()> {
+        self.release_inner(l).await
+    }
+}
+#[async_trait]
+impl WorkQueue for Local {
+    async fn enqueue(&self, split: Split) -> Result<()> {
+        let mut d = self.data.lock().await;
+        if d.work.contains_key(&split.id) {
+            return Err(Error::Conflict);
+        }
+        d.work.insert(split.id, (split, false));
+        Ok(())
+    }
+    async fn lease(&self, worker: &str, n: usize, ttl: Duration) -> Result<Vec<LeasedSplit>> {
+        self.deadline(ttl)?;
+        let mut d = self.data.lock().await;
+        let mut splits: Vec<_> = d
+            .work
+            .values()
+            .filter(|(_, done)| !*done)
+            .map(|(s, _)| s.clone())
+            .collect();
+        splits.sort_by_key(|s| (std::cmp::Reverse(s.estimated_rows.unwrap_or(0)), s.id));
+        let mut result = Vec::new();
+        for split in splits {
+            if result.len() == n {
+                break;
+            }
+            if let Some(lease) = self.take(&mut d, format!("work:{}", split.id), worker, ttl)? {
+                result.push(LeasedSplit { split, lease });
+            }
+        }
+        Ok(result)
+    }
+    async fn renew(&self, l: &Lease, ttl: Duration) -> Result<()> {
+        self.renew_inner(l, ttl).await
+    }
+    async fn complete(&self, l: &Lease) -> Result<()> {
+        self.finish(l, false).await
+    }
+    async fn fail(&self, l: &Lease, retryable: bool) -> Result<()> {
+        self.finish(l, retryable).await
+    }
+}
+#[async_trait]
+impl TriggerDedup for Local {
+    async fn claim(&self, schedule: &str, fire_at: DateTime<Utc>) -> Result<bool> {
+        Ok(self
+            .data
+            .lock()
+            .await
+            .fires
+            .insert((schedule.into(), fire_at)))
+    }
+}
+#[async_trait]
+impl ConcurrencyLimiter for Local {
+    async fn acquire(
+        &self,
+        scope: &str,
+        owner: &str,
+        limit: usize,
+        ttl: Duration,
+    ) -> Result<Option<Lease>> {
+        self.deadline(ttl)?;
+        let mut d = self.data.lock().await;
+        if d.limits.get(scope).is_some_and(|old| *old != limit) {
+            return Err(Error::Conflict);
+        }
+        d.limits.insert(scope.into(), limit);
+        for slot in 0..limit {
+            if let Some(l) = self.take(
+                &mut d,
+                format!("slot:{}:{scope}:{slot}", scope.len()),
+                owner,
+                ttl,
+            )? {
+                return Ok(Some(l));
+            }
+        }
+        Ok(None)
+    }
+    async fn renew(&self, l: &Lease, ttl: Duration) -> Result<()> {
+        self.renew_inner(l, ttl).await
+    }
+    async fn release(&self, l: &Lease) -> Result<()> {
+        self.release_inner(l).await
+    }
+}
+#[async_trait]
+impl StateStore for Local {
+    async fn load(&self, table: &str) -> Result<Option<Checkpoint>> {
+        Ok(self.data.lock().await.checkpoints.get(table).cloned())
+    }
+    async fn save_batch(&self, updates: &[Checkpoint]) -> Result<()> {
+        let mut d = self.data.lock().await;
+        let mut next = d.checkpoints.clone();
+        for c in updates {
+            if next.get(&c.table).is_some_and(|old| old.token > c.token) {
+                return Err(Error::StaleToken);
+            }
+            next.insert(c.table.clone(), c.clone());
+        }
+        d.checkpoints = next;
+        Ok(())
+    }
+}
+#[async_trait]
+impl ConfigStore for Local {
+    async fn get(&self, key: &str) -> Result<Option<ConfigEntry>> {
+        Ok(self.data.lock().await.configs.get(key).cloned())
+    }
+    async fn put(&self, key: &str, expected: Option<u64>, value: Value) -> Result<ConfigEntry> {
+        let mut d = self.data.lock().await;
+        if d.configs.get(key).map(|e| e.version) != expected {
+            return Err(Error::Conflict);
+        }
+        let entry = ConfigEntry {
+            version: expected
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or(Error::Overflow)?,
+            value,
+        };
+        d.version = d.version.checked_add(1).ok_or(Error::Overflow)?;
+        d.configs.insert(key.into(), entry.clone());
+        Ok(entry)
+    }
+    async fn config_version(&self) -> Result<u64> {
+        Ok(self.data.lock().await.version)
+    }
+}

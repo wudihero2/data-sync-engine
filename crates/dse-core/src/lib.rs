@@ -2,6 +2,8 @@
 pub mod batching;
 pub mod cdc_holes;
 pub mod chunking;
+#[cfg(feature = "conformance")]
+pub mod conformance;
 pub mod schedule;
 pub mod seq;
 pub mod snowflake;
