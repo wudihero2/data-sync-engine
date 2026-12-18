@@ -98,6 +98,12 @@ struct WorkItem {
     job_id: u64,
     table: String,
     payload_kind: String,
+    #[serde(default)]
+    job_kind: Option<String>,
+    #[serde(default)]
+    approval_id: Option<u64>,
+    #[serde(default)]
+    schedule_name: Option<String>,
     estimated_rows: Option<u64>,
     state: String,
     owner: Option<String>,
@@ -694,7 +700,11 @@ async fn execute(
                                 w.id.to_string(),
                                 w.job_id.to_string(),
                                 w.table,
-                                w.payload_kind,
+                                w.job_kind.unwrap_or(w.payload_kind),
+                                w.approval_id
+                                    .map(|a| format!("#{a}"))
+                                    .or(w.schedule_name)
+                                    .unwrap_or_else(|| "-".into()),
                                 w.state,
                                 w.owner.unwrap_or_else(|| "-".into()),
                                 w.token.map(|t| t.to_string()).unwrap_or_else(|| "-".into()),
@@ -705,8 +715,8 @@ async fn execute(
                     write_table(
                         out,
                         &[
-                            "SPLIT_ID", "JOB_ID", "TABLE", "PAYLOAD", "STATE", "OWNER", "TOKEN",
-                            "EXPIRES",
+                            "SPLIT_ID", "JOB_ID", "TABLE", "KIND", "SOURCE", "STATE", "OWNER",
+                            "TOKEN", "EXPIRES",
                         ],
                         &w_rows,
                     )

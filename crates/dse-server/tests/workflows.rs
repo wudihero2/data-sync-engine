@@ -845,17 +845,30 @@ async fn approved_action_is_recorded_exactly_once() {
         StatusCode::CONFLICT
     );
 
-    // Exactly one approval record exists, with a recorded execution stub and single approve audit
+    // Exactly one approval record exists, with real JobSpec enqueued once in WorkQueue and job_id in audit
     let all = env.state.approvals.list().await.unwrap();
     assert_eq!(all.len(), 1);
     assert_eq!(all[0].status, ApprovalStatus::ApprovedExecuted);
     assert_eq!(all[0].decided_by.as_deref(), Some("appr1"));
-    assert!(
-        all[0]
-            .execution_stub
-            .as_deref()
-            .is_some_and(|s| s.contains("recorded DataInit for lot_hist"))
+    let expected_job_id = dse_jobs::approval_job_id(req_id);
+    assert!(all[0].execution_stub.as_deref().is_some_and(|s| {
+        s.contains(&format!("enqueued job_id={expected_job_id}")) && s.contains("DataInit")
+    }));
+
+    let queued = env.state.inspector.list_work_items(50).await.unwrap();
+    assert_eq!(
+        queued.len(),
+        1,
+        "approved action must enqueue exactly one WorkQueue item"
     );
+    assert_eq!(queued[0].split.id, expected_job_id);
+    assert_eq!(queued[0].split.job_id, expected_job_id);
+    let spec = dse_jobs::JobSpec::from_split(&queued[0].split)
+        .expect("enqueued split must carry JobSpec")
+        .unwrap();
+    assert_eq!(spec.approval_id, Some(req_id));
+    assert_eq!(spec.kind_name(), "data_init");
+    assert_eq!(spec.table, "lot_hist");
 
     let approve_audits: Vec<_> = env
         .state
@@ -870,6 +883,15 @@ async fn approved_action_is_recorded_exactly_once() {
         approve_audits.len(),
         1,
         "approved action must be audited/recorded exactly once"
+    );
+    assert_eq!(
+        approve_audits[0]
+            .after
+            .as_ref()
+            .and_then(|v| v.get("job_id"))
+            .and_then(|v| v.as_u64()),
+        Some(expected_job_id),
+        "audit entry must record the enqueued job_id"
     );
 }
 

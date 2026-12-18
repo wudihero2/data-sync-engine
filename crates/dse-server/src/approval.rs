@@ -11,7 +11,9 @@ use crate::models::{CheckpointSummary, SyncTableConfig};
 use crate::notify::NotificationDispatcher;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use dse_core::traits::WorkQueue;
 use dse_core::{Error, Result};
+use dse_jobs::{JobSpec, approval_job_id};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -194,6 +196,7 @@ pub struct ApprovalService {
     audit: Arc<dyn AuditStore>,
     metrics: Arc<Metrics>,
     notifier: Option<NotificationDispatcher>,
+    work_queue: Option<Arc<dyn WorkQueue>>,
 }
 
 impl ApprovalService {
@@ -207,6 +210,7 @@ impl ApprovalService {
             audit,
             metrics,
             notifier: None,
+            work_queue: None,
         }
     }
 
@@ -221,11 +225,42 @@ impl ApprovalService {
             audit,
             metrics,
             notifier: Some(notifier),
+            work_queue: None,
+        }
+    }
+
+    pub fn with_runtime(
+        store: Arc<dyn ApprovalStore>,
+        audit: Arc<dyn AuditStore>,
+        metrics: Arc<Metrics>,
+        notifier: NotificationDispatcher,
+        work_queue: Arc<dyn WorkQueue>,
+    ) -> Self {
+        Self {
+            store,
+            audit,
+            metrics,
+            notifier: Some(notifier),
+            work_queue: Some(work_queue),
         }
     }
 
     pub fn replace_notifier(&mut self, notifier: NotificationDispatcher) {
         self.notifier = Some(notifier);
+    }
+
+    async fn enqueue_approved_job(&self, req: &ApprovalRequest) -> Result<u64> {
+        let spec =
+            JobSpec::from_approval(req.id, req.action.as_str(), &req.target_table, &req.params)?;
+        let job_id = approval_job_id(req.id);
+        let split = spec.into_split(job_id, job_id)?;
+        if let Some(ref queue) = self.work_queue {
+            match queue.enqueue(split).await {
+                Ok(()) | Err(Error::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(job_id)
     }
 
     pub async fn list(&self) -> Result<Vec<ApprovalRequest>> {
@@ -443,6 +478,15 @@ impl ApprovalService {
         }
 
         let before = serde_json::to_value(&existing).unwrap_or(Value::Null);
+        // Validate job contract before transitioning so invalid params never finalize approval.
+        let job_id = approval_job_id(existing.id);
+        let _ = JobSpec::from_approval(
+            existing.id,
+            existing.action.as_str(),
+            &existing.target_table,
+            &existing.params,
+        )?;
+
         let now = Utc::now();
         let mut next = existing;
         next.status = ApprovalStatus::ApprovedExecuted;
@@ -452,21 +496,19 @@ impl ApprovalService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        // TODO(engine-wiring): enqueue the real DataInit / SwitchSource / Replay / Purge job
-        // into `WorkQueue` once `dse-engine` is wired to the live Oracle source and Doris sink.
-        // For now, execution stays an auditable recorded stub guaranteed to execute at most once
-        // via atomic `Pending -> ApprovedExecuted` transition.
         next.execution_stub = Some(format!(
-            "stub: recorded {} for {} (approved by {})",
+            "enqueued job_id={job_id} ({} for {}, approved by {actor})",
             next.action.as_str(),
-            next.target_table,
-            actor
+            next.target_table
         ));
 
         let updated = self
             .store
             .transition(id, ApprovalStatus::Pending, next)
             .await?;
+
+        // Idempotent on approval_id: deterministic job_id ensures WorkQueue enqueues at most once.
+        let enqueued_job_id = self.enqueue_approved_job(&updated).await?;
 
         self.audit
             .append(AuditEntry {
@@ -477,7 +519,10 @@ impl ApprovalService {
                 action: format!("approval.approve.{}", updated.action.as_str()),
                 target: format!("{}#{id}", updated.target_table),
                 before: Some(before),
-                after: Some(serde_json::to_value(&updated).unwrap_or(Value::Null)),
+                after: Some(json!({
+                    "job_id": enqueued_job_id,
+                    "request": updated,
+                })),
                 result: "ok".into(),
                 emergency: false,
                 reason: updated.decision_note.clone(),
@@ -561,6 +606,9 @@ impl ApprovalService {
             ));
         }
 
+        // Validate job contract up front before persisting emergency execution.
+        let _ = JobSpec::from_approval(1, action.as_str(), target, &params)?;
+
         let now = Utc::now();
         let req = ApprovalRequest {
             id: 0,
@@ -575,16 +623,15 @@ impl ApprovalService {
             decided_at: Some(now),
             decision_note: Some(reason_clean.to_string()),
             emergency: true,
-            // TODO(engine-wiring): dispatch real emergency job into `WorkQueue` once engine
-            // source/sink wiring lands; kept as a recorded audit-flagged stub for now.
             execution_stub: Some(format!(
-                "stub: EMERGENCY single-person {} for {} by {}",
+                "EMERGENCY single-person {} for {} by {}",
                 action.as_str(),
                 target,
                 actor
             )),
         };
         let saved = self.store.insert(req).await?;
+        let enqueued_job_id = self.enqueue_approved_job(&saved).await?;
 
         self.metrics.inc_emergency_approval();
         self.audit
@@ -597,6 +644,7 @@ impl ApprovalService {
                 target: format!("{target}#{}", saved.id),
                 before: None,
                 after: Some(json!({
+                    "job_id": enqueued_job_id,
                     "request": saved,
                     "emergency": true
                 })),

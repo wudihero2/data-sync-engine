@@ -1,0 +1,16 @@
+[package]
+name = "dse-jobs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Versioned, serializable job contract specs shared by dse-server, dse-worker, and dse-cli"
+
+[dependencies]
+dse-core = { path = "../dse-core" }
+chrono = { workspace = true, features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+
+[lints]
+workspace = true

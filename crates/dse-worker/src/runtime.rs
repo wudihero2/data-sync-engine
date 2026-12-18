@@ -9,8 +9,10 @@
 use crate::config::WorkerConfig;
 use crate::http::{WorkerHttpHandle, start_http_server};
 use crate::metrics::WorkerMetrics;
+use crate::scheduler::{LeaderlessScheduler, SchedulerConfig};
 use crate::stores::WorkerStores;
 use async_trait::async_trait;
+use chrono::Utc;
 use dse_core::traits::{SecretProvider, WorkerInfo};
 use dse_core::{Error, Result, Split};
 use dse_engine::{
@@ -251,6 +253,7 @@ pub struct RunningWorker {
     held_leases: Arc<Mutex<BTreeMap<String, EnumeratorLease>>>,
     http_handle: Option<WorkerHttpHandle>,
     heartbeat_task: Option<JoinHandle<()>>,
+    scheduler_task: Option<JoinHandle<()>>,
     enumerator_task: Option<JoinHandle<()>>,
     reader_task: Option<JoinHandle<()>>,
 }
@@ -326,6 +329,32 @@ impl RunningWorker {
                         Err(e) => {
                             warn!(worker_id = %worker_info.id, error = %e, "worker heartbeat failed");
                         }
+                    }
+                }
+            })
+        };
+
+        // 3b. Background leaderless scheduler loop (cron + IANA tz + TriggerDedup -> WorkQueue)
+        let sched_task = {
+            let scheduler = LeaderlessScheduler::new(
+                ConfigRepo::new(Arc::clone(&stores.config_store)),
+                Arc::clone(&stores.trigger_dedup),
+                Arc::clone(&stores.work_queue),
+                SchedulerConfig::default(),
+            );
+            let shutdown = shutdown.clone();
+            let worker_id = cfg.worker_id.clone();
+            let tick_interval = scheduler.config().tick_interval;
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(tick_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                while !shutdown.is_shutdown() {
+                    ticker.tick().await;
+                    if shutdown.is_shutdown() {
+                        break;
+                    }
+                    if let Err(e) = scheduler.evaluate_at(Utc::now()).await {
+                        warn!(worker_id = %worker_id, error = %e, "scheduler evaluation failed");
                     }
                 }
             })
@@ -557,6 +586,7 @@ impl RunningWorker {
             held_leases,
             http_handle: Some(http_handle),
             heartbeat_task: Some(hb_task),
+            scheduler_task: Some(sched_task),
             enumerator_task: Some(enum_task),
             reader_task: Some(reader_task),
         })
@@ -611,6 +641,10 @@ impl RunningWorker {
         if let Some(hb) = self.heartbeat_task.take() {
             hb.abort();
             let _ = hb.await;
+        }
+        if let Some(sch) = self.scheduler_task.take() {
+            sch.abort();
+            let _ = sch.await;
         }
 
         let deadline = self.cfg.shutdown_deadline();

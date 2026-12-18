@@ -11,15 +11,19 @@
 //! - Alert routing (`DSE-006` lease lost, `DSE-004` shutdown timeout) through `dse-ops`
 
 pub mod config;
+pub mod dq_executor;
 pub mod http;
 pub mod metrics;
 pub mod runtime;
+pub mod scheduler;
 pub mod stores;
 
 pub use config::{
     CoordMode, CoordinationConfig, DorisStateConfig, K8sCoordSettings, S3StateConfig,
     StateStoreConfig, StateStoreMode, WorkerConfig,
 };
+pub use dq_executor::DqJobExecutor;
 pub use metrics::WorkerMetrics;
 pub use runtime::{JobExecutor, RunningWorker, StubJobExecutor, WorkerAlertRouter};
+pub use scheduler::{LeaderlessScheduler, SchedulerConfig, SchedulerTickReport};
 pub use stores::WorkerStores;

@@ -1237,6 +1237,24 @@ tables:
     assert_eq!(code, EXIT_OK, "stderr: {err}");
     assert!(appr_out.contains("approved"));
 
+    // Verify the approved RenameMetaColumns job spec appears in `dse jobs list --json`
+    let (code, jobs_json_out, err) = run_cli(
+        &["dse", "--server", &srv.base_url, "--json", "jobs", "list"],
+        Some(&viewer_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let jobs_val: Value = serde_json::from_str(&jobs_json_out).unwrap();
+    let work_items = jobs_val["work_items"].as_array().unwrap();
+    assert!(
+        work_items
+            .iter()
+            .any(|w| w["job_kind"] == "rename_meta_columns"
+                && w["table"] == "new_orders"
+                && w["approval_id"].as_u64() == req["id"].as_u64()),
+        "approved job spec must be listed by dse jobs list: {jobs_json_out}"
+    );
+
     // 6. Direct mutation of existing table's meta_columns via config import is rejected (exit 2)
     let bad_import = import_yaml.replace("op: dse_op", "op: hijacked_op");
     std::fs::write(&yaml_path, bad_import).unwrap();

@@ -1,0 +1,703 @@
+//! Serializable, versioned job contracts shared across `dse-server`, `dse-worker`, and `dse-cli`.
+//!
+//! Deliberately free of engine, Oracle, Doris, and PostgreSQL internals so every layer can
+//! construct, validate, enqueue, inspect, and route job specs through `dse_core::Split` and
+//! `dse_core::traits::WorkQueue` without coupling to execution implementations.
+
+use chrono::{DateTime, Utc};
+use dse_core::{Error, Result, Split, SplitPayload};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+/// Current schema version for [`JobSpec`].
+pub const JOB_SPEC_VERSION: u32 = 1;
+
+/// Marker placed in [`SplitPayload::Index::column`] when a [`Split`] transports a serialized
+/// [`JobSpec`] through [`dse_core::traits::WorkQueue`].
+pub const JOB_SPEC_PAYLOAD_MARKER: &str = "__dse_job_spec__";
+
+/// Base ID offset for deterministic, idempotent approval-triggered job IDs.
+pub const APPROVAL_JOB_ID_BASE: u64 = 1_000_000_000_000;
+
+/// Compute the deterministic `job_id` / `split_id` for an approved dangerous action so repeated
+/// enqueue attempts for the same `approval_id` collide cleanly on `WorkQueue` (at-most-once).
+pub fn approval_job_id(approval_id: u64) -> u64 {
+    APPROVAL_JOB_ID_BASE.saturating_add(approval_id)
+}
+
+/// Compute a deterministic, non-zero `job_id` / `split_id` for a scheduled cron fire instant.
+/// Disjoint from [`APPROVAL_JOB_ID_BASE`] (high bit cleared, masked to `[1, 1<<60)`).
+pub fn scheduled_job_id(schedule_name: &str, fire_at: DateTime<Utc>) -> u64 {
+    let mut hasher = Sha256::new();
+    hasher.update(b"dse-scheduled-job-v1:");
+    hasher.update(schedule_name.as_bytes());
+    hasher.update(b":");
+    hasher.update(fire_at.timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
+    let digest = hasher.finalize();
+    let raw = u64::from_le_bytes(digest[..8].try_into().expect("8 bytes"));
+    let masked = raw & ((1u64 << 60) - 1);
+    masked.max(1)
+}
+
+/// Versioned job contract carried across `dse-server`, `dse-worker`, and `dse-cli`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobSpec {
+    /// Contract schema version (currently [`JOB_SPEC_VERSION`] = 1).
+    pub version: u32,
+    /// Target sync table name (or source/scope name for source-level Purge).
+    pub table: String,
+    /// Approval request ID authorizing this job (required for interactive dangerous actions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<u64>,
+    /// Originating schedule name when triggered by the scheduler or `run-now`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_name: Option<String>,
+    /// Scheduled UTC fire instant when triggered by a schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_fire_at: Option<DateTime<Utc>>,
+    /// Concrete job action and typed parameters.
+    pub action: JobAction,
+}
+
+/// Concrete action variants covering every operational job in `doris-sync-engine`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JobAction {
+    CdcStream(CdcStreamParams),
+    BatchIncr(BatchIncrParams),
+    Full(FullParams),
+    DataInit(DataInitParams),
+    SwitchSource(SwitchSourceParams),
+    Replay(ReplayParams),
+    Reconcile(ReconcileParams),
+    Dq(DqParams),
+    Purge(PurgeParams),
+    RenameMetaColumns(RenameMetaColumnsParams),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CdcStreamParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BatchIncrParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_bound: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_bound: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FullParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelism: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_old_hours: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DataInitParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallelism: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_old_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SwitchSourceParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_minutes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReplayParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_batch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_batch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_serial: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_time: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReconcileParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_keys: Option<u64>,
+}
+
+/// DQ check kinds selectable inside [`DqParams`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DqCheckKind {
+    SourceVsRawCount,
+    SourceVsRawFingerprint,
+    CdcVsLog,
+}
+
+impl DqCheckKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SourceVsRawCount => "source_vs_raw_count",
+            Self::SourceVsRawFingerprint => "source_vs_raw_fingerprint",
+            Self::CdcVsLog => "cdc_vs_log",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DqParams {
+    /// Checks to run; empty defaults to `[DqCheckKind::SourceVsRawCount]`.
+    #[serde(default)]
+    pub checks: Vec<DqCheckKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_limit: Option<usize>,
+}
+
+/// Storage layer targeted by a [`JobAction::Purge`] job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PurgeTarget {
+    #[default]
+    Log,
+    Raw,
+    OracleCdc,
+}
+
+impl PurgeTarget {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Log => "log",
+            Self::Raw => "raw",
+            Self::OracleCdc => "oracle_cdc",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "log" | "doris_log" => Ok(Self::Log),
+            "raw" | "doris_raw" => Ok(Self::Raw),
+            "oracle_cdc" | "oracle" | "cdc" => Ok(Self::OracleCdc),
+            other => Err(Error::InvalidInput(format!(
+                "unsupported purge target '{other}' (expected log, raw, or oracle_cdc)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PurgeParams {
+    #[serde(default)]
+    pub target: PurgeTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_time: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RenameMetaColumnsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_version: Option<u64>,
+    #[serde(default)]
+    pub changes: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub next_names: Value,
+}
+
+impl JobAction {
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::CdcStream(_) => "cdc_stream",
+            Self::BatchIncr(_) => "batch_incr",
+            Self::Full(_) => "full",
+            Self::DataInit(_) => "data_init",
+            Self::SwitchSource(_) => "switch_source",
+            Self::Replay(_) => "replay",
+            Self::Reconcile(_) => "reconcile",
+            Self::Dq(_) => "dq",
+            Self::Purge(_) => "purge",
+            Self::RenameMetaColumns(_) => "rename_meta_columns",
+        }
+    }
+
+    /// Whether this action requires an approval ID when triggered interactively.
+    pub const fn requires_approval(&self) -> bool {
+        matches!(
+            self,
+            Self::DataInit(_)
+                | Self::SwitchSource(_)
+                | Self::Replay(_)
+                | Self::Purge(_)
+                | Self::RenameMetaColumns(_)
+        )
+    }
+}
+
+impl JobSpec {
+    pub fn new(table: impl Into<String>, action: JobAction) -> Self {
+        Self {
+            version: JOB_SPEC_VERSION,
+            table: table.into(),
+            approval_id: None,
+            schedule_name: None,
+            scheduled_fire_at: None,
+            action,
+        }
+    }
+
+    pub fn with_approval_id(mut self, approval_id: u64) -> Self {
+        self.approval_id = Some(approval_id);
+        self
+    }
+
+    pub fn with_schedule(
+        mut self,
+        schedule_name: impl Into<String>,
+        fire_at: Option<DateTime<Utc>>,
+    ) -> Self {
+        self.schedule_name = Some(schedule_name.into());
+        self.scheduled_fire_at = fire_at;
+        self
+    }
+
+    pub fn kind_name(&self) -> &'static str {
+        self.action.kind_name()
+    }
+
+    /// Validate version, non-empty table, and approval authorization requirements.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != JOB_SPEC_VERSION {
+            return Err(Error::InvalidInput(format!(
+                "unsupported JobSpec version {} (expected {})",
+                self.version, JOB_SPEC_VERSION
+            )));
+        }
+        if self.table.trim().is_empty() {
+            return Err(Error::InvalidInput(
+                "JobSpec table must not be empty".into(),
+            ));
+        }
+        match &self.action {
+            JobAction::DataInit(_)
+            | JobAction::SwitchSource(_)
+            | JobAction::Replay(_)
+            | JobAction::RenameMetaColumns(_) => {
+                if self.approval_id.is_none() {
+                    return Err(Error::InvalidInput(format!(
+                        "job action '{}' requires an approval_id",
+                        self.action.kind_name()
+                    )));
+                }
+            }
+            JobAction::Purge(_) => {
+                if self.approval_id.is_none() && self.schedule_name.is_none() {
+                    return Err(Error::InvalidInput(
+                        "purge job requires either an approval_id or an authorized schedule_name"
+                            .into(),
+                    ));
+                }
+            }
+            JobAction::CdcStream(_)
+            | JobAction::BatchIncr(_)
+            | JobAction::Full(_)
+            | JobAction::Reconcile(_)
+            | JobAction::Dq(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Build a [`JobSpec`] for a scheduled or manual `run-now` execution.
+    pub fn from_schedule(
+        schedule_name: &str,
+        table: &str,
+        job_kind: &str,
+        fire_at: Option<DateTime<Utc>>,
+    ) -> Result<Self> {
+        let action = match job_kind.trim().to_ascii_lowercase().as_str() {
+            "cdc_stream" | "cdc" => JobAction::CdcStream(CdcStreamParams::default()),
+            "batch_incr" => JobAction::BatchIncr(BatchIncrParams::default()),
+            "full" | "batch_full" => JobAction::Full(FullParams::default()),
+            "reconcile" => JobAction::Reconcile(ReconcileParams::default()),
+            "dq" => JobAction::Dq(DqParams {
+                checks: vec![DqCheckKind::SourceVsRawCount],
+                segments: None,
+                sample_limit: None,
+            }),
+            "purge" => JobAction::Purge(PurgeParams::default()),
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "unsupported scheduled job_kind '{other}'"
+                )));
+            }
+        };
+        let spec = Self::new(table, action).with_schedule(schedule_name, fire_at);
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Build a validated [`JobSpec`] from an approved dangerous action and its JSON params.
+    pub fn from_approval(
+        approval_id: u64,
+        action_name: &str,
+        target_table: &str,
+        params: &Value,
+    ) -> Result<Self> {
+        let action = match action_name.trim() {
+            "DataInit" | "data_init" | "datainit" => JobAction::DataInit(DataInitParams {
+                parallelism: params
+                    .get("parallelism")
+                    .or_else(|| params.get("chunks"))
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                keep_old_hours: params
+                    .get("keep_old_hours")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                extra: params.clone(),
+            }),
+            "SwitchSource" | "switch_source" => JobAction::SwitchSource(SwitchSourceParams {
+                target_source: params
+                    .get("target_source")
+                    .or_else(|| params.get("to"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                rewind_minutes: params.get("rewind_minutes").and_then(Value::as_u64),
+                mode: params
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                extra: params.clone(),
+            }),
+            "Replay" | "replay" => JobAction::Replay(ReplayParams {
+                from_batch: params.get("from_batch").and_then(Value::as_u64),
+                to_batch: params.get("to_batch").and_then(Value::as_u64),
+                from_serial: params.get("from_serial").and_then(Value::as_u64),
+                from_time: params
+                    .get("from_time")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+                extra: params.clone(),
+            }),
+            "Purge" | "purge" => {
+                let target = match params
+                    .get("target")
+                    .or_else(|| params.get("layer"))
+                    .and_then(Value::as_str)
+                {
+                    Some(raw) => PurgeTarget::parse(raw)?,
+                    None => PurgeTarget::Log,
+                };
+                JobAction::Purge(PurgeParams {
+                    target,
+                    before_time: params
+                        .get("before_time")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+                    retention_days: params
+                        .get("retention_days")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                    method: params
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    source: params
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    extra: params.clone(),
+                })
+            }
+            "RenameMetaColumns" | "rename_meta_columns" => {
+                JobAction::RenameMetaColumns(RenameMetaColumnsParams {
+                    from_version: params.get("from_version").and_then(Value::as_u64),
+                    to_version: params.get("to_version").and_then(Value::as_u64),
+                    changes: params
+                        .get("changes")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                    next_names: params.get("next_names").cloned().unwrap_or(json!({})),
+                })
+            }
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "unsupported approval action '{other}'"
+                )));
+            }
+        };
+        let spec = Self::new(target_table, action).with_approval_id(approval_id);
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    /// Encode this validated [`JobSpec`] into a [`Split`] suitable for `WorkQueue::enqueue`.
+    pub fn into_split(&self, split_id: u64, job_id: u64) -> Result<Split> {
+        self.validate()?;
+        let val = serde_json::to_value(self)
+            .map_err(|e| Error::Backend(format!("failed to serialize JobSpec: {e}")))?;
+        Ok(Split {
+            id: split_id,
+            job_id,
+            table: self.table.clone(),
+            partition: Some(self.kind_name().to_string()),
+            payload: SplitPayload::Index {
+                column: JOB_SPEC_PAYLOAD_MARKER.to_string(),
+                lower: Some(val),
+                upper: None,
+            },
+            estimated_rows: None,
+        })
+    }
+
+    /// Attempt to decode a [`JobSpec`] from a [`Split`]. Returns `None` for normal data splits
+    /// (RowId / Serial / Holes / Watermark / non-marker Index splits).
+    pub fn from_split(split: &Split) -> Option<Result<Self>> {
+        match &split.payload {
+            SplitPayload::Index {
+                column,
+                lower: Some(val),
+                upper: None,
+            } if column == JOB_SPEC_PAYLOAD_MARKER => {
+                let res = serde_json::from_value::<Self>(val.clone())
+                    .map_err(|e| Error::InvalidInput(format!("invalid JobSpec payload: {e}")))
+                    .and_then(|spec| {
+                        spec.validate()?;
+                        Ok(spec)
+                    });
+                Some(res)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serde_and_split_round_trip_for_every_job_action() {
+        let now: DateTime<Utc> = "2026-12-18T00:00:00Z".parse().unwrap();
+        let specs = vec![
+            JobSpec::new(
+                "lot_hist",
+                JobAction::CdcStream(CdcStreamParams {
+                    source: Some("ora_mfga".into()),
+                    poll_interval_ms: Some(500),
+                    batch_size: Some(2000),
+                }),
+            ),
+            JobSpec::new(
+                "orders_incr",
+                JobAction::BatchIncr(BatchIncrParams {
+                    seq_column: Some("UPDATED_AT".into()),
+                    overlap_seconds: Some(300),
+                    lower_bound: Some(json!("2026-12-17T00:00:00Z")),
+                    upper_bound: None,
+                }),
+            )
+            .with_schedule("incr_15m", Some(now)),
+            JobSpec::new(
+                "dim_product",
+                JobAction::Full(FullParams {
+                    parallelism: Some(8),
+                    chunk_rows: Some(100_000),
+                    keep_old_hours: Some(24),
+                }),
+            )
+            .with_schedule("nightly_full", Some(now)),
+            JobSpec::new(
+                "lot_hist",
+                JobAction::DataInit(DataInitParams {
+                    parallelism: Some(16),
+                    keep_old_hours: Some(48),
+                    extra: json!({"chunks": 16}),
+                }),
+            )
+            .with_approval_id(10),
+            JobSpec::new(
+                "lot_hist",
+                JobAction::SwitchSource(SwitchSourceParams {
+                    target_source: Some("ora_mfgb".into()),
+                    rewind_minutes: Some(10),
+                    mode: Some("light".into()),
+                    extra: json!({}),
+                }),
+            )
+            .with_approval_id(11),
+            JobSpec::new(
+                "lot_hist",
+                JobAction::Replay(ReplayParams {
+                    from_batch: Some(100),
+                    to_batch: Some(200),
+                    from_serial: None,
+                    from_time: None,
+                    extra: json!({}),
+                }),
+            )
+            .with_approval_id(12),
+            JobSpec::new(
+                "lot_hist",
+                JobAction::Reconcile(ReconcileParams {
+                    window_minutes: Some(60),
+                    max_keys: Some(10_000),
+                }),
+            )
+            .with_schedule("reconcile_5m", Some(now)),
+            JobSpec::new(
+                "lot_hist",
+                JobAction::Dq(DqParams {
+                    checks: vec![
+                        DqCheckKind::SourceVsRawCount,
+                        DqCheckKind::SourceVsRawFingerprint,
+                        DqCheckKind::CdcVsLog,
+                    ],
+                    segments: Some(16),
+                    sample_limit: Some(50),
+                }),
+            )
+            .with_schedule("dq_hourly", Some(now)),
+            JobSpec::new(
+                "lot_hist",
+                JobAction::Purge(PurgeParams {
+                    target: PurgeTarget::Log,
+                    before_time: Some(now),
+                    retention_days: Some(30),
+                    method: Some("drop_partition".into()),
+                    source: None,
+                    extra: json!({}),
+                }),
+            )
+            .with_approval_id(13),
+            JobSpec::new(
+                "lot_hist",
+                JobAction::Purge(PurgeParams {
+                    target: PurgeTarget::Raw,
+                    before_time: Some(now),
+                    retention_days: Some(365),
+                    method: Some("drop_partition".into()),
+                    source: None,
+                    extra: json!({}),
+                }),
+            )
+            .with_approval_id(14),
+            JobSpec::new(
+                "ora_mfga",
+                JobAction::Purge(PurgeParams {
+                    target: PurgeTarget::OracleCdc,
+                    before_time: Some(now),
+                    retention_days: Some(7),
+                    method: Some("truncate_partition".into()),
+                    source: Some("ora_mfga".into()),
+                    extra: json!({}),
+                }),
+            )
+            .with_approval_id(15),
+            JobSpec::new(
+                "lot_hist",
+                JobAction::RenameMetaColumns(RenameMetaColumnsParams {
+                    from_version: Some(1),
+                    to_version: Some(2),
+                    changes: vec![json!({"logical_key":"serial_id","new_name":"dse_sid"})],
+                    next_names: json!({"serial_id":"dse_sid"}),
+                }),
+            )
+            .with_approval_id(16),
+        ];
+
+        for (idx, spec) in specs.into_iter().enumerate() {
+            spec.validate().expect("spec must validate");
+            let json_str = serde_json::to_string(&spec).unwrap();
+            let decoded: JobSpec = serde_json::from_str(&json_str).unwrap();
+            assert_eq!(decoded, spec);
+
+            let split = spec
+                .into_split(1000 + idx as u64, 1000 + idx as u64)
+                .unwrap();
+            let from_sp = JobSpec::from_split(&split).unwrap().unwrap();
+            assert_eq!(from_sp, spec);
+        }
+    }
+
+    #[test]
+    fn validation_enforces_version_and_approval_requirements() {
+        let mut bad_ver = JobSpec::new("t", JobAction::CdcStream(CdcStreamParams::default()));
+        bad_ver.version = 99;
+        assert!(bad_ver.validate().is_err());
+
+        let missing_appr = JobSpec::new("t", JobAction::DataInit(DataInitParams::default()));
+        assert!(missing_appr.validate().is_err());
+        assert!(missing_appr.with_approval_id(42).validate().is_ok());
+
+        let unauth_purge = JobSpec::new("t", JobAction::Purge(PurgeParams::default()));
+        assert!(unauth_purge.validate().is_err());
+        assert!(
+            unauth_purge
+                .clone()
+                .with_schedule("purge_daily", None)
+                .validate()
+                .is_ok()
+        );
+        assert!(unauth_purge.with_approval_id(7).validate().is_ok());
+
+        // Normal data splits are NOT treated as JobSpecs
+        let data_split = Split {
+            id: 1,
+            job_id: 1,
+            table: "t".into(),
+            partition: None,
+            payload: SplitPayload::Serial {
+                lower: Some(1),
+                upper: Some(10),
+            },
+            estimated_rows: Some(10),
+        };
+        assert!(JobSpec::from_split(&data_split).is_none());
+
+        // Deterministic IDs
+        assert_eq!(approval_job_id(42), approval_job_id(42));
+        assert_ne!(approval_job_id(42), approval_job_id(43));
+        let t1: DateTime<Utc> = "2026-03-08T10:00:00Z".parse().unwrap();
+        let t2: DateTime<Utc> = "2026-03-09T10:00:00Z".parse().unwrap();
+        assert_eq!(scheduled_job_id("dq", t1), scheduled_job_id("dq", t1));
+        assert_ne!(scheduled_job_id("dq", t1), scheduled_job_id("dq", t2));
+    }
+}

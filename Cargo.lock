@@ -1233,6 +1233,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dse-jobs"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "dse-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "dse-ops"
 version = "0.1.0"
 dependencies = [
@@ -1256,6 +1267,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dse-reconcile"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dse-core",
+ "dse-source-oracle",
+ "mysql_async",
+ "oracle",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "dse-server"
 version = "0.1.0"
 dependencies = [
@@ -1268,6 +1294,7 @@ dependencies = [
  "dse-coord-local",
  "dse-coord-pg",
  "dse-core",
+ "dse-jobs",
  "dse-ops",
  "dse-state-pg",
  "hex",
@@ -1367,15 +1394,19 @@ dependencies = [
  "dse-coord-local",
  "dse-coord-pg",
  "dse-core",
+ "dse-dq",
  "dse-engine",
+ "dse-jobs",
  "dse-ops",
  "dse-server",
+ "dse-source-oracle",
  "dse-state-doris",
  "dse-state-pg",
  "dse-state-s3",
  "kube",
  "mysql_async",
  "opendal",
+ "oracle",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

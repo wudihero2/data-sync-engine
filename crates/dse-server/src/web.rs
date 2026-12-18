@@ -33,7 +33,8 @@ use dse_core::traits::{
     LeaderElection, LeaseInfo, LeaseStore, RuntimeInspector, SecretProvider, StateStore,
     WorkItemInfo, WorkQueue, WorkerRecord, WorkerRegistry,
 };
-use dse_core::{Error, Split, SplitPayload};
+use dse_core::{Error, SplitPayload};
+use dse_jobs::JobSpec;
 use dse_ops::{AlertKind, AlertLang, ChainSecretProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -117,11 +118,12 @@ impl AppState {
         let users = UserService::new(Arc::clone(&bundle.config_store));
         let secrets: Arc<dyn SecretProvider> = Arc::new(ChainSecretProvider::default_standard());
         let notifications = NotificationDispatcher::new(config_repo.clone(), secrets);
-        let approvals = ApprovalService::with_notifier(
+        let approvals = ApprovalService::with_runtime(
             Arc::clone(&bundle.approval_store),
             Arc::clone(&bundle.audit_store),
             Arc::clone(&metrics),
             notifications.clone(),
+            Arc::clone(&bundle.work_queue),
         );
         let sessions = SessionManager::with_store(signing_key, session_ttl, bundle.session_store);
         let tokens = ApiTokenService::new(
@@ -1916,27 +1918,38 @@ async fn schedules_run_now(
         .sync_table
         .clone()
         .unwrap_or_else(|| existing.item.name.clone());
-    let payload = match existing.item.job_kind.as_str() {
-        "batch_incr" => SplitPayload::Watermark {
-            lower: None,
-            upper: None,
-        },
-        "full" => SplitPayload::RowId {
-            lower: None,
-            upper: None,
-        },
-        _ => SplitPayload::Serial {
-            lower: None,
-            upper: None,
-        },
+    let spec = match JobSpec::from_schedule(
+        &existing.item.name,
+        &target_table,
+        &existing.item.job_kind,
+        Some(Utc::now()),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
     };
-    let split = Split {
-        id: split_id,
-        job_id: split_id,
-        table: target_table.clone(),
-        partition: None,
-        payload,
-        estimated_rows: None,
+    let split = match spec.into_split(split_id, split_id) {
+        Ok(s) => s,
+        Err(e) => {
+            return render_schedules_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
     };
     match state.work_queue.enqueue(split).await {
         Ok(()) => {
@@ -1950,8 +1963,9 @@ async fn schedules_run_now(
                     before: None,
                     after: Some(json!({
                         "schedule": existing.item.name,
-                        "job_kind": existing.item.job_kind,
+                        "job_kind": spec.kind_name(),
                         "table": target_table,
+                        "job_id": split_id,
                         "split_id": split_id
                     })),
                     result: "ok",
@@ -2021,11 +2035,15 @@ struct WorkItemRowView {
 
 impl From<WorkItemInfo> for WorkItemRowView {
     fn from(w: WorkItemInfo) -> Self {
+        let payload_kind = match JobSpec::from_split(&w.split) {
+            Some(Ok(spec)) => spec.kind_name(),
+            _ => payload_kind_label(&w.split.payload),
+        };
         Self {
             id: w.split.id.to_string(),
             job_id: w.split.job_id,
             table: w.split.table,
-            payload_kind: payload_kind_label(&w.split.payload),
+            payload_kind,
             estimated_rows: w
                 .split
                 .estimated_rows

@@ -1,0 +1,243 @@
+//! Leaderless multi-worker cron scheduler backed by `dse-core::schedule` (cron + IANA timezone)
+//! and `dse-core::traits::TriggerDedup`.
+//!
+//! Every worker evaluates active schedules independently; `TriggerDedup::claim(schedule, fire_at)`
+//! guarantees atomically that at most one worker enqueues each scheduled fire into `WorkQueue`
+//! using a deterministic [`dse_jobs::scheduled_job_id`].
+
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use dse_core::schedule::{MisfirePolicy, next_fire};
+use dse_core::traits::{TriggerDedup, WorkQueue};
+use dse_core::{Error, Result};
+use dse_jobs::{JobSpec, scheduled_job_id};
+use dse_server::ConfigRepo;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tracing::{info, warn};
+
+const MAX_FIRES_PER_EVAL: usize = 10_000;
+
+/// Configuration for [`LeaderlessScheduler`].
+#[derive(Debug, Clone)]
+pub struct SchedulerConfig {
+    /// Evaluation tick cadence (default 1s).
+    pub tick_interval: Duration,
+    /// Fires within `[now - misfire_grace, now]` are treated as on-time; older fires are
+    /// governed by the schedule's `misfire_policy` (`run_once` or `skip`).
+    pub misfire_grace: Duration,
+    /// Maximum historical window scanned on cold start or huge forward clock jumps.
+    pub lookback_window: Duration,
+    /// Fallback misfire policy when a schedule does not specify one.
+    pub default_misfire_policy: MisfirePolicy,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            tick_interval: Duration::from_secs(1),
+            misfire_grace: Duration::from_secs(5),
+            lookback_window: Duration::from_secs(3600),
+            default_misfire_policy: MisfirePolicy::RunOnce,
+        }
+    }
+}
+
+/// Summary of one [`LeaderlessScheduler::evaluate_at`] pass.
+#[derive(Debug, Default, Clone)]
+pub struct SchedulerTickReport {
+    pub evaluated_schedules: usize,
+    pub claimed_fires: Vec<(String, DateTime<Utc>, u64)>,
+    pub skipped_paused: usize,
+    pub skipped_misfires: usize,
+}
+
+/// Leaderless scheduler running inside every worker pod.
+#[derive(Clone)]
+pub struct LeaderlessScheduler {
+    config_repo: ConfigRepo,
+    trigger_dedup: Arc<dyn TriggerDedup>,
+    work_queue: Arc<dyn WorkQueue>,
+    cfg: SchedulerConfig,
+    cursors: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
+}
+
+impl LeaderlessScheduler {
+    pub fn new(
+        config_repo: ConfigRepo,
+        trigger_dedup: Arc<dyn TriggerDedup>,
+        work_queue: Arc<dyn WorkQueue>,
+        cfg: SchedulerConfig,
+    ) -> Self {
+        Self {
+            config_repo,
+            trigger_dedup,
+            work_queue,
+            cfg,
+            cursors: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn config(&self) -> &SchedulerConfig {
+        &self.cfg
+    }
+
+    /// Explicitly seed the evaluation cursor for a schedule (useful for deterministic tests
+    /// simulating restarts, clock jumps, and DST transitions).
+    pub async fn seed_cursor(&self, schedule_name: &str, cursor: DateTime<Utc>) {
+        self.cursors
+            .lock()
+            .await
+            .insert(schedule_name.to_string(), cursor);
+    }
+
+    /// Evaluate every schedule in `ConfigStore` at wall-clock instant `now`.
+    ///
+    /// Guarantees:
+    /// - Paused schedules are never fired and advance their cursor to `now` so resuming does not
+    ///   replay backlog accumulated while paused.
+    /// - Backward clock jumps (`now < cursor`) never rewind the cursor or re-fire past instants.
+    /// - Forward clock jumps honour `misfire_policy` (`skip` drops missed fires older than
+    ///   `misfire_grace`; `run_once` coalesces missed fires into a single catch-up fire).
+    /// - `TriggerDedup::claim` + deterministic [`scheduled_job_id`] guarantee exactly-once enqueue
+    ///   across arbitrary concurrent workers.
+    pub async fn evaluate_at(&self, now: DateTime<Utc>) -> Result<SchedulerTickReport> {
+        let schedules = self.config_repo.list_schedules().await?;
+        let mut report = SchedulerTickReport {
+            evaluated_schedules: schedules.len(),
+            ..SchedulerTickReport::default()
+        };
+
+        let grace = ChronoDuration::from_std(self.cfg.misfire_grace)
+            .unwrap_or_else(|_| ChronoDuration::seconds(5));
+        let lookback = ChronoDuration::from_std(self.cfg.lookback_window)
+            .unwrap_or_else(|_| ChronoDuration::hours(1));
+        let init_step = ChronoDuration::from_std(self.cfg.tick_interval)
+            .unwrap_or_else(|_| ChronoDuration::seconds(1));
+
+        for entry in schedules {
+            let sch = entry.item;
+
+            // Read & maintain monotonic per-schedule cursor
+            let prev_cursor = {
+                let mut guard = self.cursors.lock().await;
+                *guard
+                    .entry(sch.name.clone())
+                    .or_insert_with(|| now - init_step)
+            };
+
+            if sch.paused {
+                report.skipped_paused += 1;
+                if now > prev_cursor {
+                    self.cursors.lock().await.insert(sch.name.clone(), now);
+                }
+                continue;
+            }
+
+            // Backward clock jump protection: never rewind cursor or re-evaluate already-passed window
+            if now <= prev_cursor {
+                continue;
+            }
+
+            let min_cursor = now - lookback;
+            let mut probe = prev_cursor.max(min_cursor);
+            let mut due_fires = Vec::new();
+            for _ in 0..MAX_FIRES_PER_EVAL {
+                match next_fire(&sch.cron, &sch.timezone, probe) {
+                    Ok(fire_at) if fire_at <= now => {
+                        due_fires.push(fire_at);
+                        probe = fire_at;
+                    }
+                    Ok(_) => break,
+                    Err(e) => {
+                        warn!(
+                            schedule = %sch.name,
+                            cron = %sch.cron,
+                            tz = %sch.timezone,
+                            error = %e,
+                            "invalid schedule cron/timezone; skipping"
+                        );
+                        break;
+                    }
+                }
+            }
+
+            // Advance cursor monotonically to `now` before/after claiming
+            self.cursors.lock().await.insert(sch.name.clone(), now);
+
+            if due_fires.is_empty() {
+                continue;
+            }
+
+            let misfire_cutoff = now - grace;
+            let mut misfired = Vec::new();
+            let mut on_time = Vec::new();
+            for fire_at in due_fires {
+                if fire_at < misfire_cutoff {
+                    misfired.push(fire_at);
+                } else {
+                    on_time.push(fire_at);
+                }
+            }
+
+            let policy = parse_misfire_policy(&sch.misfire_policy, self.cfg.default_misfire_policy);
+            let mut selected = Vec::new();
+            match policy {
+                MisfirePolicy::Skip => {
+                    report.skipped_misfires += misfired.len();
+                    selected.extend(on_time);
+                }
+                MisfirePolicy::RunOnce => {
+                    if !on_time.is_empty() {
+                        // Coalesce missed fires into the on-time tick
+                        report.skipped_misfires += misfired.len();
+                        selected.extend(on_time);
+                    } else if let Some(latest_missed) = misfired.pop() {
+                        report.skipped_misfires += misfired.len();
+                        selected.push(latest_missed);
+                    }
+                }
+            }
+
+            let target_table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
+
+            for fire_at in selected {
+                let claimed = self.trigger_dedup.claim(&sch.name, fire_at).await?;
+                if !claimed {
+                    continue;
+                }
+                let spec =
+                    JobSpec::from_schedule(&sch.name, &target_table, &sch.job_kind, Some(fire_at))?;
+                let job_id = scheduled_job_id(&sch.name, fire_at);
+                let split = spec.into_split(job_id, job_id)?;
+                match self.work_queue.enqueue(split).await {
+                    Ok(()) | Err(Error::Conflict) => {
+                        info!(
+                            schedule = %sch.name,
+                            table = %target_table,
+                            job_kind = spec.kind_name(),
+                            job_id,
+                            fire_at = %fire_at,
+                            "scheduled job enqueued"
+                        );
+                        report
+                            .claimed_fires
+                            .push((sch.name.clone(), fire_at, job_id));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        Ok(report)
+    }
+}
+
+fn parse_misfire_policy(raw: &str, default_policy: MisfirePolicy) -> MisfirePolicy {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "skip" => MisfirePolicy::Skip,
+        "run_once" | "catch_up_once" => MisfirePolicy::RunOnce,
+        _ => default_policy,
+    }
+}

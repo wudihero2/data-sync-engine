@@ -27,7 +27,8 @@ use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
 use dse_core::meta_columns::{MetaColumnNames, MetaColumnNamesRevision};
 use dse_core::traits::{LeaseInfo, WorkItemInfo, WorkerRecord};
-use dse_core::{Error, Split, SplitPayload};
+use dse_core::{Error, SplitPayload};
+use dse_jobs::JobSpec;
 use dse_ops::{AlertCatalogueEntry, AlertLang, ChannelDeliveryReport, catalogue_entries};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -315,6 +316,12 @@ pub struct ApiWorkItem {
     pub job_id: u64,
     pub table: String,
     pub payload_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_name: Option<String>,
     pub estimated_rows: Option<u64>,
     pub state: String,
     pub owner: Option<String>,
@@ -324,19 +331,35 @@ pub struct ApiWorkItem {
 
 impl From<WorkItemInfo> for ApiWorkItem {
     fn from(w: WorkItemInfo) -> Self {
-        let payload_kind = match w.split.payload {
-            SplitPayload::RowId { .. } => "rowid",
-            SplitPayload::Index { .. } => "index",
-            SplitPayload::Serial { .. } => "serial",
-            SplitPayload::Holes(_) => "holes",
-            SplitPayload::Watermark { .. } => "watermark",
-            SplitPayload::Null { .. } => "null",
+        let decoded = JobSpec::from_split(&w.split).and_then(Result::ok);
+        let payload_kind = if let Some(ref spec) = decoded {
+            spec.kind_name()
+        } else {
+            match w.split.payload {
+                SplitPayload::RowId { .. } => "rowid",
+                SplitPayload::Index { .. } => "index",
+                SplitPayload::Serial { .. } => "serial",
+                SplitPayload::Holes(_) => "holes",
+                SplitPayload::Watermark { .. } => "watermark",
+                SplitPayload::Null { .. } => "null",
+            }
+        };
+        let (job_kind, approval_id, schedule_name) = match decoded {
+            Some(spec) => (
+                Some(spec.kind_name().to_string()),
+                spec.approval_id,
+                spec.schedule_name,
+            ),
+            None => (None, None, None),
         };
         Self {
             id: w.split.id,
             job_id: w.split.job_id,
             table: w.split.table,
             payload_kind: payload_kind.to_string(),
+            job_kind,
+            approval_id,
+            schedule_name,
             estimated_rows: w.split.estimated_rows,
             state: w.state.as_str().to_string(),
             owner: w.owner,
@@ -773,27 +796,18 @@ async fn api_schedules_run_now(
         .sync_table
         .clone()
         .unwrap_or_else(|| existing.item.name.clone());
-    let payload = match existing.item.job_kind.as_str() {
-        "batch_incr" => SplitPayload::Watermark {
-            lower: None,
-            upper: None,
-        },
-        "full" => SplitPayload::RowId {
-            lower: None,
-            upper: None,
-        },
-        _ => SplitPayload::Serial {
-            lower: None,
-            upper: None,
-        },
+    let spec = match JobSpec::from_schedule(
+        &existing.item.name,
+        &target_table,
+        &existing.item.job_kind,
+        Some(Utc::now()),
+    ) {
+        Ok(s) => s,
+        Err(e) => return map_core_error(e),
     };
-    let split = Split {
-        id: split_id,
-        job_id: split_id,
-        table: target_table.clone(),
-        partition: None,
-        payload,
-        estimated_rows: None,
+    let split = match spec.into_split(split_id, split_id) {
+        Ok(s) => s,
+        Err(e) => return map_core_error(e),
     };
     match state.work_queue.enqueue(split).await {
         Ok(()) => {
@@ -805,8 +819,9 @@ async fn api_schedules_run_now(
                 None,
                 Some(json!({
                     "schedule": existing.item.name,
-                    "job_kind": existing.item.job_kind,
+                    "job_kind": spec.kind_name(),
                     "table": target_table,
+                    "job_id": split_id,
                     "split_id": split_id
                 })),
                 "ok",
@@ -817,7 +832,7 @@ async fn api_schedules_run_now(
                 Json(ApiScheduleRunResponse {
                     schedule: existing.item.name,
                     table: target_table,
-                    job_kind: existing.item.job_kind,
+                    job_kind: spec.kind_name().to_string(),
                     split_id,
                 }),
             )

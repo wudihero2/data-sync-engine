@@ -7,7 +7,7 @@ use dse_coord_local::Local;
 use dse_coord_pg::PgCoord;
 use dse_core::traits::{
     ConcurrencyLimiter, ConfigStore, LeaderElection, LeaseStore, RuntimeInspector, SecretProvider,
-    StateStore, WorkQueue, WorkerRegistry,
+    StateStore, TriggerDedup, WorkQueue, WorkerRegistry,
 };
 use dse_core::{Error, Result};
 use dse_state_doris::{DorisConfigStore, DorisMetaOptions, DorisStateStore, doris_pool_opts};
@@ -26,6 +26,7 @@ pub struct WorkerStores {
     pub lease_store: Arc<dyn LeaseStore>,
     pub leader_election: Arc<dyn LeaderElection>,
     pub work_queue: Arc<dyn WorkQueue>,
+    pub trigger_dedup: Arc<dyn TriggerDedup>,
     pub concurrency_limiter: Arc<dyn ConcurrencyLimiter>,
     pub worker_registry: Arc<dyn WorkerRegistry>,
     pub state_store: Arc<dyn StateStore>,
@@ -41,6 +42,7 @@ impl WorkerStores {
             lease_store: Arc::clone(&local) as _,
             leader_election: Arc::clone(&local) as _,
             work_queue: Arc::clone(&local) as _,
+            trigger_dedup: Arc::clone(&local) as _,
             concurrency_limiter: Arc::clone(&local) as _,
             worker_registry: Arc::clone(&local) as _,
             state_store: Arc::clone(&local) as _,
@@ -58,6 +60,7 @@ impl WorkerStores {
             lease_store: Arc::clone(&coord) as _,
             leader_election: Arc::clone(&coord) as _,
             work_queue: Arc::clone(&coord) as _,
+            trigger_dedup: Arc::clone(&coord) as _,
             concurrency_limiter: Arc::clone(&coord) as _,
             worker_registry: Arc::clone(&coord) as _,
             state_store: state,
@@ -157,6 +160,7 @@ impl WorkerStores {
                     lease_store: Arc::clone(&local) as _,
                     leader_election: Arc::clone(&local) as _,
                     work_queue: Arc::clone(&local) as _,
+                    trigger_dedup: Arc::clone(&local) as _,
                     concurrency_limiter: Arc::clone(&local) as _,
                     worker_registry: Arc::clone(&local) as _,
                     state_store,
@@ -172,6 +176,7 @@ impl WorkerStores {
                     lease_store: Arc::clone(&coord) as _,
                     leader_election: Arc::clone(&coord) as _,
                     work_queue: Arc::clone(&coord) as _,
+                    trigger_dedup: Arc::clone(&coord) as _,
                     concurrency_limiter: Arc::clone(&coord) as _,
                     worker_registry: Arc::clone(&coord) as _,
                     state_store,
@@ -235,6 +240,7 @@ impl WorkerStores {
                     lease_store: Arc::clone(&node) as _,
                     leader_election: Arc::clone(&node) as _,
                     work_queue: Arc::clone(&node) as _,
+                    trigger_dedup: Arc::clone(&node) as _,
                     concurrency_limiter: Arc::clone(&node) as _,
                     worker_registry: Arc::clone(&node) as _,
                     state_store,
