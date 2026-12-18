@@ -526,12 +526,14 @@ impl RunningWorker {
             }))
         };
 
-        // 5. Concurrent background Reader loops with active WorkQueue & slot lease renewal
-        // so long-running splits (e.g. CdcStream) keep their lease while healthy, failover
-        // automatically after SIGKILL, and never block concurrent DataInit/DQ/Purge splits.
+        // 5. Single WorkQueue dispatcher per worker fanning out up to `reader_concurrency`
+        // concurrent split tasks via a semaphore + JoinSet. Polling once per worker (instead of
+        // once per idle reader slot) cuts idle PG WorkQueue QPS by ~reader_concurrency-fold, while
+        // bounded batch leasing (<= 8 splits/tick with a short inter-batch yield) spreads tables
+        // evenly across workers during startup and after peer SIGKILL failover.
         let reader_count = cfg.reader_concurrency.max(1);
-        let mut reader_tasks = Vec::with_capacity(reader_count);
-        for _ in 0..reader_count {
+        let max_lease_batch = (reader_count / 12).clamp(1, 8);
+        let reader_tasks = {
             let stores = Arc::clone(&stores);
             let metrics = Arc::clone(&metrics);
             let executor = Arc::clone(&executor);
@@ -542,124 +544,232 @@ impl RunningWorker {
             let ora_limit = cfg.oracle_concurrency_limit.max(1);
             let dor_limit = cfg.doris_concurrency_limit.max(1);
             let worker_id = cfg.worker_id.clone();
-            reader_tasks.push(tokio::spawn(async move {
-                while !shutdown.is_shutdown() {
-                    let ora_slot = match stores
-                        .concurrency_limiter
-                        .acquire("oracle:default", &worker_id, ora_limit, lease_ttl)
-                        .await
-                    {
-                        Ok(Some(l)) => l,
-                        Ok(None) => {
-                            tokio::time::sleep(poll_interval).await;
-                            continue;
-                        }
-                        Err(e) => {
-                            warn!(worker_id = %worker_id, error = %e, "oracle slot acquire failed");
-                            tokio::time::sleep(poll_interval).await;
-                            continue;
-                        }
-                    };
-                    let dor_slot = match stores
-                        .concurrency_limiter
-                        .acquire("doris:default", &worker_id, dor_limit, lease_ttl)
-                        .await
-                    {
-                        Ok(Some(l)) => l,
-                        Ok(None) => {
-                            let _ = stores.concurrency_limiter.release(&ora_slot).await;
-                            tokio::time::sleep(poll_interval).await;
-                            continue;
-                        }
-                        Err(e) => {
-                            let _ = stores.concurrency_limiter.release(&ora_slot).await;
-                            warn!(worker_id = %worker_id, error = %e, "doris slot acquire failed");
-                            tokio::time::sleep(poll_interval).await;
-                            continue;
-                        }
-                    };
+            let permits = Arc::new(tokio::sync::Semaphore::new(reader_count));
+            let dispatcher = tokio::spawn(async move {
+                let mut active: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
-                    let leased = match stores.work_queue.lease(&worker_id, 1, lease_ttl).await {
+                // Small deterministic per-worker startup stagger so multiple workers do not poll
+                // in lockstep and stampede the same batch of splits onto one pod.
+                let stagger_ms = worker_id.bytes().fold(0u64, |acc, b| {
+                    acc.wrapping_mul(31).wrapping_add(u64::from(b))
+                }) % 75;
+                if stagger_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
+                }
+
+                while !shutdown.is_shutdown() {
+                    while active.try_join_next().is_some() {}
+
+                    let first_permit = match tokio::time::timeout(
+                        poll_interval,
+                        Arc::clone(&permits).acquire_owned(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(_)) => break,
+                        Err(_) => continue,
+                    };
+                    if shutdown.is_shutdown() {
+                        drop(first_permit);
+                        break;
+                    }
+
+                    let mut batch_permits = Vec::with_capacity(max_lease_batch);
+                    batch_permits.push(first_permit);
+                    while batch_permits.len() < max_lease_batch {
+                        match Arc::clone(&permits).try_acquire_owned() {
+                            Ok(p) => batch_permits.push(p),
+                            Err(_) => break,
+                        }
+                    }
+
+                    let requested = batch_permits.len();
+                    let leased = match stores
+                        .work_queue
+                        .lease(&worker_id, requested, lease_ttl)
+                        .await
+                    {
                         Ok(v) => v,
                         Err(e) => {
-                            let _ = stores.concurrency_limiter.release(&dor_slot).await;
-                            let _ = stores.concurrency_limiter.release(&ora_slot).await;
+                            drop(batch_permits);
                             warn!(worker_id = %worker_id, error = %e, "work queue lease failed");
                             tokio::time::sleep(poll_interval).await;
                             continue;
                         }
                     };
 
-                    let Some(item) = leased.into_iter().next() else {
-                        let _ = stores.concurrency_limiter.release(&dor_slot).await;
-                        let _ = stores.concurrency_limiter.release(&ora_slot).await;
+                    if leased.is_empty() {
+                        drop(batch_permits);
                         tokio::time::sleep(poll_interval).await;
                         continue;
-                    };
+                    }
 
-                    // Keep the split lease and concurrency slots alive while the split executes.
-                    let renew_task = {
-                        let wq = Arc::clone(&stores.work_queue);
-                        let lim = Arc::clone(&stores.concurrency_limiter);
-                        let split_lease = item.lease.clone();
-                        let ora_l = ora_slot.clone();
-                        let dor_l = dor_slot.clone();
-                        let sd = shutdown.clone();
-                        tokio::spawn(async move {
-                            let mut ticker = tokio::time::interval(renew_interval);
-                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                            ticker.tick().await;
-                            while !sd.is_shutdown() {
-                                ticker.tick().await;
-                                if sd.is_shutdown() {
-                                    break;
-                                }
-                                let _ = lim.renew(&ora_l, lease_ttl).await;
-                                let _ = lim.renew(&dor_l, lease_ttl).await;
-                                if wq.renew(&split_lease, lease_ttl).await.is_err() {
-                                    break;
+                    let got = leased.len();
+                    for (item, permit) in leased.into_iter().zip(batch_permits) {
+                        let stores = Arc::clone(&stores);
+                        let metrics = Arc::clone(&metrics);
+                        let executor = Arc::clone(&executor);
+                        let shutdown = shutdown.clone();
+                        let worker_id = worker_id.clone();
+                        active.spawn(async move {
+                            let _permit = permit;
+                            // Long-running CdcStream splits bound their own per-operation
+                            // Oracle/Doris concurrency and run across hundreds of tables
+                            // concurrently, so they do not pin global one-shot concurrency
+                            // slots for their entire lifetime.
+                            let is_cdc_stream = dse_jobs::JobSpec::from_split(&item.split)
+                                .and_then(std::result::Result::ok)
+                                .is_some_and(|spec| {
+                                    matches!(spec.action, dse_jobs::JobAction::CdcStream(_))
+                                });
+
+                            let mut ora_slot = None;
+                            let mut dor_slot = None;
+                            if !is_cdc_stream {
+                                let acquired = loop {
+                                    if shutdown.is_shutdown() {
+                                        break false;
+                                    }
+                                    let ora = match stores
+                                        .concurrency_limiter
+                                        .acquire("oracle:default", &worker_id, ora_limit, lease_ttl)
+                                        .await
+                                    {
+                                        Ok(Some(l)) => l,
+                                        Ok(None) => {
+                                            let _ = stores
+                                                .work_queue
+                                                .renew(&item.lease, lease_ttl)
+                                                .await;
+                                            tokio::time::sleep(poll_interval).await;
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            warn!(worker_id = %worker_id, error = %e, "oracle slot acquire failed");
+                                            tokio::time::sleep(poll_interval).await;
+                                            continue;
+                                        }
+                                    };
+                                    match stores
+                                        .concurrency_limiter
+                                        .acquire("doris:default", &worker_id, dor_limit, lease_ttl)
+                                        .await
+                                    {
+                                        Ok(Some(l)) => {
+                                            ora_slot = Some(ora);
+                                            dor_slot = Some(l);
+                                            break true;
+                                        }
+                                        Ok(None) => {
+                                            let _ =
+                                                stores.concurrency_limiter.release(&ora).await;
+                                            let _ = stores
+                                                .work_queue
+                                                .renew(&item.lease, lease_ttl)
+                                                .await;
+                                            tokio::time::sleep(poll_interval).await;
+                                        }
+                                        Err(e) => {
+                                            let _ =
+                                                stores.concurrency_limiter.release(&ora).await;
+                                            warn!(worker_id = %worker_id, error = %e, "doris slot acquire failed");
+                                            tokio::time::sleep(poll_interval).await;
+                                        }
+                                    }
+                                };
+                                if !acquired {
+                                    let _ = stores.work_queue.fail(&item.lease, true).await;
+                                    return;
                                 }
                             }
-                        })
-                    };
 
-                    metrics.inc_jobs_running();
-                    let res = executor.execute_split(&item.split).await;
-                    metrics.dec_jobs_running();
+                            // Keep the split lease (and any held concurrency slots) alive while the split executes.
+                            let renew_task = {
+                                let wq = Arc::clone(&stores.work_queue);
+                                let lim = Arc::clone(&stores.concurrency_limiter);
+                                let split_lease = item.lease.clone();
+                                let ora_l = ora_slot.clone();
+                                let dor_l = dor_slot.clone();
+                                let sd = shutdown.clone();
+                                tokio::spawn(async move {
+                                    let mut ticker = tokio::time::interval(renew_interval);
+                                    ticker.set_missed_tick_behavior(
+                                        tokio::time::MissedTickBehavior::Delay,
+                                    );
+                                    ticker.tick().await;
+                                    while !sd.is_shutdown() {
+                                        ticker.tick().await;
+                                        if sd.is_shutdown() {
+                                            break;
+                                        }
+                                        if let Some(ref l) = ora_l {
+                                            let _ = lim.renew(l, lease_ttl).await;
+                                        }
+                                        if let Some(ref l) = dor_l {
+                                            let _ = lim.renew(l, lease_ttl).await;
+                                        }
+                                        if wq.renew(&split_lease, lease_ttl).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                })
+                            };
 
-                    renew_task.abort();
-                    let _ = renew_task.await;
-                    let _ = stores.concurrency_limiter.release(&dor_slot).await;
-                    let _ = stores.concurrency_limiter.release(&ora_slot).await;
+                            metrics.inc_jobs_running();
+                            let res = executor.execute_split(&item.split).await;
+                            metrics.dec_jobs_running();
 
-                    match res {
-                        Ok(_) => {
-                            let _ = stores.work_queue.complete(&item.lease).await;
-                            metrics.inc_splits_completed();
-                        }
-                        Err(e) => {
-                            let retryable = matches!(
-                                e,
-                                Error::Backend(_)
-                                    | Error::Busy
-                                    | Error::StaleToken
-                                    | Error::Conflict
-                            );
-                            warn!(
-                                worker_id = %worker_id,
-                                split_id = item.split.id,
-                                table = %item.split.table,
-                                retryable,
-                                error = %e,
-                                "split execution failed"
-                            );
-                            let _ = stores.work_queue.fail(&item.lease, retryable).await;
-                            metrics.inc_splits_failed();
-                        }
+                            renew_task.abort();
+                            let _ = renew_task.await;
+                            if let Some(ref l) = dor_slot {
+                                let _ = stores.concurrency_limiter.release(l).await;
+                            }
+                            if let Some(ref l) = ora_slot {
+                                let _ = stores.concurrency_limiter.release(l).await;
+                            }
+
+                            match res {
+                                Ok(_) => {
+                                    let _ = stores.work_queue.complete(&item.lease).await;
+                                    metrics.inc_splits_completed();
+                                }
+                                Err(e) => {
+                                    let retryable = matches!(
+                                        e,
+                                        Error::Backend(_)
+                                            | Error::Busy
+                                            | Error::StaleToken
+                                            | Error::Conflict
+                                    );
+                                    warn!(
+                                        worker_id = %worker_id,
+                                        split_id = item.split.id,
+                                        table = %item.split.table,
+                                        retryable,
+                                        error = %e,
+                                        "split execution failed"
+                                    );
+                                    let _ = stores.work_queue.fail(&item.lease, retryable).await;
+                                    metrics.inc_splits_failed();
+                                }
+                            }
+                        });
+                    }
+
+                    // Brief inter-batch yield lets sibling workers claim splits in parallel
+                    // instead of one worker monopolizing an entire burst of tables.
+                    if got == requested && !shutdown.is_shutdown() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                 }
-            }));
-        }
+
+                // Wait for in-flight split tasks to drain cleanly (if shutdown deadline expires,
+                // aborting this dispatcher drops `active` and cancels every remaining task).
+                while active.join_next().await.is_some() {}
+            });
+            vec![dispatcher]
+        };
 
         info!(
             worker_id = %cfg.worker_id,

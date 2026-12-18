@@ -15,8 +15,9 @@ use crate::stores::WorkerStores;
 use async_trait::async_trait;
 use chrono::Utc;
 use dse_core::meta_columns::{MetaColumnNames, MetaColumnNamesRevision};
-use dse_core::traits::{ConfigStore, Notifier, SecretProvider};
-use dse_core::{Error, Result, Split};
+use dse_core::traits::{ConfigStore, Notifier, SecretProvider, Source, SourceCapabilities};
+use dse_core::{Error, RecordBatch, Result, Split};
+use dse_engine::EngineSource;
 use dse_jobs::{JobAction, JobSpec};
 use dse_ops::{AlertEvent, AlertKind, AlertSeverity};
 use dse_pipeline::bootstrap::bootstrap_into;
@@ -37,7 +38,7 @@ use dse_source_oracle::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tracing::info;
 
 const META_REVISIONS_KEY_PREFIX: &str = "meta_columns:revisions:";
@@ -289,6 +290,126 @@ fn split_owner_table(raw: &str, default_owner: Option<&str>) -> Result<(String, 
     )))
 }
 
+/// [`Source`] wrapper that gates every `read()` call with a shared per-worker Oracle semaphore
+/// so hundreds of concurrent streaming tables cannot exhaust Oracle `processes` / `sessions`.
+struct BoundedSource {
+    inner: Box<dyn Source>,
+    permits: Arc<Semaphore>,
+}
+
+#[async_trait]
+impl Source for BoundedSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn read(&mut self, split: &Split) -> Result<Option<RecordBatch>> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        self.inner.read(split).await
+    }
+}
+
+/// [`EngineSource`] wrapper around [`OracleEngineSource`] enforcing a per-worker cap on
+/// simultaneous Oracle operations (connections) across all tables sharing the worker.
+#[derive(Clone)]
+struct BoundedEngineSource {
+    inner: OracleEngineSource,
+    permits: Arc<Semaphore>,
+}
+
+impl BoundedEngineSource {
+    fn new(inner: OracleEngineSource, permits: Arc<Semaphore>) -> Self {
+        Self { inner, permits }
+    }
+}
+
+#[async_trait]
+impl EngineSource for BoundedEngineSource {
+    fn source_name(&self) -> &str {
+        self.inner.source_name()
+    }
+
+    fn open_reader(&self) -> Box<dyn Source> {
+        Box::new(BoundedSource {
+            inner: self.inner.open_reader(),
+            permits: Arc::clone(&self.permits),
+        })
+    }
+
+    async fn max_serial_id(&self, table: &str) -> Result<Option<u64>> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        self.inner.max_serial_id(table).await
+    }
+
+    async fn binary_search_serial_by_time(
+        &self,
+        table: &str,
+        target_time_ms: i64,
+    ) -> Result<Option<u64>> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        self.inner
+            .binary_search_serial_by_time(table, target_time_ms)
+            .await
+    }
+
+    async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        self.inner.max_watermark(table).await
+    }
+
+    async fn plan_snapshot_splits(
+        &self,
+        job_id: u64,
+        table: &str,
+        target_splits: usize,
+    ) -> Result<Vec<Split>> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        self.inner
+            .plan_snapshot_splits(job_id, table, target_splits)
+            .await
+    }
+
+    async fn reconcile_cdc_distinct_count(
+        &self,
+        table: &str,
+        from_serial: u64,
+        to_serial: u64,
+    ) -> Result<u64> {
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        self.inner
+            .reconcile_cdc_distinct_count(table, from_serial, to_serial)
+            .await
+    }
+
+    fn current_time_ms(&self) -> i64 {
+        self.inner.current_time_ms()
+    }
+}
+
 /// On-demand loader that resolves sources and sync tables from `ConfigStore`, builds their
 /// [`OracleEngineSource`] and idempotently bootstraps/binds them into [`PipelineContext`].
 #[derive(Clone)]
@@ -301,6 +422,7 @@ pub struct DynamicPipelineLoader {
     raw_v_db: String,
     ddl_options: DdlOptions,
     sources: Arc<Mutex<HashMap<String, OracleEngineSource>>>,
+    oracle_permits: Arc<Semaphore>,
 }
 
 impl DynamicPipelineLoader {
@@ -322,7 +444,14 @@ impl DynamicPipelineLoader {
             raw_v_db: raw_v_db.into(),
             ddl_options,
             sources: Arc::new(Mutex::new(HashMap::new())),
+            oracle_permits: Arc::new(Semaphore::new(32)),
         }
+    }
+
+    /// Cap simultaneous Oracle operations across all dynamically loaded tables in this worker.
+    pub fn with_oracle_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.oracle_permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        self
     }
 
     pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
@@ -359,7 +488,10 @@ impl DynamicPipelineLoader {
     ) -> Result<OracleEngineSource> {
         let cached = self.get_or_load_source(source_name).await?;
         if ctx.source(source_name).is_err() {
-            ctx.add_source(Arc::new(cached.clone()))?;
+            ctx.add_source(Arc::new(BoundedEngineSource::new(
+                cached.clone(),
+                Arc::clone(&self.oracle_permits),
+            )))?;
         }
         Ok(cached)
     }
@@ -432,6 +564,9 @@ impl DynamicPipelineLoader {
                 if mirror_ora.table(table_name).is_err()
                     || !existing.cdc_tables.contains_key(&mname)
                 {
+                    let _permit = self.oracle_permits.acquire().await.map_err(|_| {
+                        Error::Backend("oracle concurrency semaphore closed".into())
+                    })?;
                     let ms = mirror_ora
                         .client()
                         .source_schema(
@@ -502,6 +637,11 @@ impl DynamicPipelineLoader {
             .iter()
             .map(|(m, o)| (m, o.as_str()))
             .collect();
+        let _permit = self
+            .oracle_permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
         let _report = bootstrap_into(ctx, &ora_source, &mirror_refs, &self.doris, &spec).await?;
         Ok(())
     }

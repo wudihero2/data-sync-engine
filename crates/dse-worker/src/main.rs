@@ -115,15 +115,27 @@ async fn build_executor(
 
     let mut settings = PipelineSettings {
         lease_ttl: cfg.lease_ttl(),
-        poll_interval: cfg.poll_interval(),
-        checkpoint_interval: Duration::from_secs(1).min(cfg.lease_ttl() / 2),
-        max_wait: Duration::from_millis(250),
+        poll_interval: d
+            .poll_interval_ms
+            .map(|ms| Duration::from_millis(ms.max(1)))
+            .unwrap_or_else(|| cfg.poll_interval()),
+        checkpoint_interval: d
+            .checkpoint_interval_secs
+            .map(|s| Duration::from_secs(s.max(1)))
+            .unwrap_or_else(|| Duration::from_secs(1).min(cfg.lease_ttl() / 2)),
+        max_wait: d
+            .max_wait_ms
+            .map(|ms| Duration::from_millis(ms.max(1)))
+            .unwrap_or_else(|| Duration::from_millis(250)),
         drain_timeout: cfg.shutdown_deadline(),
         oracle_readers: cfg.oracle_concurrency_limit.max(1),
         doris_writers: cfg.doris_concurrency_limit.max(1),
         switch,
         ..Default::default()
     };
+    if let Some(ms) = d.control_poll_ms {
+        settings.control_poll = Duration::from_millis(ms.max(1));
+    }
     if let Some(cap) = d.max_poll_serials {
         settings.max_poll_serials = Some(cap.max(1));
     }
@@ -144,7 +156,8 @@ async fn build_executor(
         &d.raw_db,
         &d.raw_v_db,
         ddl_options,
-    );
+    )
+    .with_oracle_concurrency(cfg.oracle_concurrency_limit.max(1));
 
     let ctx = build_pipeline_context(
         &cfg.worker_id,

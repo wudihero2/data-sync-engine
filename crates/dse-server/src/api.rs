@@ -897,11 +897,11 @@ async fn api_jobs_list(State(state): State<AppState>, headers: HeaderMap) -> Res
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let work_items = match state.inspector.list_work_items(200).await {
+    let work_items = match state.inspector.list_work_items(0).await {
         Ok(v) => v.into_iter().map(ApiWorkItem::from).collect(),
         Err(e) => return map_core_error(e),
     };
-    let leases = match state.inspector.list_leases(200).await {
+    let leases = match state.inspector.list_leases(0).await {
         Ok(v) => v.into_iter().map(ApiLease::from).collect(),
         Err(e) => return map_core_error(e),
     };

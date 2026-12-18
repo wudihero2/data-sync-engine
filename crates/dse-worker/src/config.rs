@@ -255,6 +255,18 @@ pub struct DorisPipelineConfig {
     /// Optional reconcile bucket size (`DSE_PIPELINE_RECONCILE_BUCKET_SIZE`).
     #[serde(default)]
     pub reconcile_bucket_size: Option<u64>,
+    /// Optional CDC idle poll interval in ms (`DSE_PIPELINE_POLL_INTERVAL_MS`).
+    #[serde(default)]
+    pub poll_interval_ms: Option<u64>,
+    /// Optional control-record poll interval in ms (`DSE_PIPELINE_CONTROL_POLL_MS`).
+    #[serde(default)]
+    pub control_poll_ms: Option<u64>,
+    /// Optional checkpoint persist interval in seconds (`DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS`).
+    #[serde(default)]
+    pub checkpoint_interval_secs: Option<u64>,
+    /// Optional max batch wait in ms (`DSE_PIPELINE_MAX_WAIT_MS`).
+    #[serde(default)]
+    pub max_wait_ms: Option<u64>,
 }
 
 /// Complete configuration for one `dse-worker` pod.
@@ -397,6 +409,14 @@ impl WorkerConfig {
         if let Some(v) = get("DSE_WORKER_READER_CONCURRENCY") {
             self.reader_concurrency = parse_u64("DSE_WORKER_READER_CONCURRENCY", &v)? as usize;
         }
+        if let Some(v) = get("DSE_WORKER_ORACLE_CONCURRENCY_LIMIT") {
+            self.oracle_concurrency_limit =
+                parse_u64("DSE_WORKER_ORACLE_CONCURRENCY_LIMIT", &v)? as usize;
+        }
+        if let Some(v) = get("DSE_WORKER_DORIS_CONCURRENCY_LIMIT") {
+            self.doris_concurrency_limit =
+                parse_u64("DSE_WORKER_DORIS_CONCURRENCY_LIMIT", &v)? as usize;
+        }
         if let Some(v) = get("DSE_SECRETS_DIR") {
             self.secrets_dir = Some(PathBuf::from(v));
         }
@@ -412,6 +432,10 @@ impl WorkerConfig {
         if let Some(v) = get("DSE_PG_SCHEMA") {
             self.coordination.pg_schema = Some(v.clone());
             self.state_store.pg_schema = Some(v);
+        }
+        if let Some(v) = get("DSE_PG_MAX_CONNECTIONS") {
+            self.coordination.pg_max_connections =
+                parse_u64("DSE_PG_MAX_CONNECTIONS", &v)?.min(u64::from(u32::MAX)) as u32;
         }
         if let Some(v) = get("DSE_K8S_NAMESPACE").or_else(|| get("POD_NAMESPACE")) {
             self.coordination.k8s.namespace = v;
@@ -497,6 +521,10 @@ impl WorkerConfig {
                     switch_rewind_secs: None,
                     switch_max_txn_secs: None,
                     reconcile_bucket_size: None,
+                    poll_interval_ms: None,
+                    control_poll_ms: None,
+                    checkpoint_interval_secs: None,
+                    max_wait_ms: None,
                 });
             entry.mysql_host = host;
         }
@@ -538,6 +566,19 @@ impl WorkerConfig {
             if let Some(v) = get("DSE_PIPELINE_RECONCILE_BUCKET_SIZE") {
                 entry.reconcile_bucket_size =
                     Some(parse_u64("DSE_PIPELINE_RECONCILE_BUCKET_SIZE", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_POLL_INTERVAL_MS") {
+                entry.poll_interval_ms = Some(parse_u64("DSE_PIPELINE_POLL_INTERVAL_MS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_CONTROL_POLL_MS") {
+                entry.control_poll_ms = Some(parse_u64("DSE_PIPELINE_CONTROL_POLL_MS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS") {
+                entry.checkpoint_interval_secs =
+                    Some(parse_u64("DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_MAX_WAIT_MS") {
+                entry.max_wait_ms = Some(parse_u64("DSE_PIPELINE_MAX_WAIT_MS", &v)?);
             }
         }
 
@@ -889,6 +930,14 @@ tables:
             ("DSE_STATE_STORE_MODE", "pg"),
             ("DSE_WORKER_HEALTH_BIND", "10.244.1.9:8081"),
             ("DSE_WORKER_SHUTDOWN_DEADLINE_SECS", "90"),
+            ("DSE_WORKER_ORACLE_CONCURRENCY_LIMIT", "12"),
+            ("DSE_WORKER_DORIS_CONCURRENCY_LIMIT", "14"),
+            ("DSE_PG_MAX_CONNECTIONS", "16"),
+            ("DSE_DORIS_MYSQL_HOST", "127.0.0.1"),
+            ("DSE_PIPELINE_POLL_INTERVAL_MS", "2500"),
+            ("DSE_PIPELINE_CONTROL_POLL_MS", "3000"),
+            ("DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS", "5"),
+            ("DSE_PIPELINE_MAX_WAIT_MS", "1500"),
         ]);
         cfg.apply_env_with(|k| env.get(k).map(|s| (*s).to_string()))
             .unwrap();
@@ -898,6 +947,14 @@ tables:
         assert_eq!(cfg.state_store.mode, StateStoreMode::Pg);
         assert_eq!(cfg.health_bind, "10.244.1.9:8081");
         assert_eq!(cfg.shutdown_deadline_secs, 90);
+        assert_eq!(cfg.oracle_concurrency_limit, 12);
+        assert_eq!(cfg.doris_concurrency_limit, 14);
+        assert_eq!(cfg.coordination.pg_max_connections, 16);
+        let dp = cfg.doris_pipeline.as_ref().unwrap();
+        assert_eq!(dp.poll_interval_ms, Some(2500));
+        assert_eq!(dp.control_poll_ms, Some(3000));
+        assert_eq!(dp.checkpoint_interval_secs, Some(5));
+        assert_eq!(dp.max_wait_ms, Some(1500));
         cfg.validate().unwrap();
     }
 
