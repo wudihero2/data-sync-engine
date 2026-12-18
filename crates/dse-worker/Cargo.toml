@@ -20,6 +20,7 @@ dse-engine = { path = "../dse-engine" }
 dse-jobs = { path = "../dse-jobs" }
 dse-pipeline = { path = "../dse-pipeline" }
 dse-purge-doris = { path = "../dse-purge-doris" }
+dse-sink-doris = { path = "../dse-sink-doris" }
 dse-source-oracle = { path = "../dse-source-oracle" }
 dse-coord-local = { path = "../dse-coord-local" }
 dse-coord-pg = { path = "../dse-coord-pg" }
@@ -47,7 +48,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [dev-dependencies]
-dse-sink-doris = { path = "../dse-sink-doris" }
 oracle = { version = "0.6", features = ["chrono"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 tempfile = "3"

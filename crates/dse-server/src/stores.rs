@@ -62,6 +62,9 @@ pub struct StoreConfig {
     /// PostgreSQL connection URL (`DSE_PG_URL`); required when `mode == StoreMode::Pg`.
     /// Never logged or rendered.
     pub pg_url: Option<String>,
+    /// Optional PostgreSQL schema (`DSE_PG_SCHEMA`) applied via `SET search_path TO <schema>`
+    /// on every pooled connection.
+    pub pg_schema: Option<String>,
     pub pg_max_connections: u32,
 }
 
@@ -70,6 +73,7 @@ impl Default for StoreConfig {
         Self {
             mode: StoreMode::Local,
             pg_url: None,
+            pg_schema: None,
             pg_max_connections: 10,
         }
     }
@@ -80,9 +84,29 @@ impl std::fmt::Debug for StoreConfig {
         f.debug_struct("StoreConfig")
             .field("mode", &self.mode)
             .field("pg_url", &self.pg_url.as_ref().map(|_| "<redacted>"))
+            .field("pg_schema", &self.pg_schema)
             .field("pg_max_connections", &self.pg_max_connections)
             .finish()
     }
+}
+
+pub(crate) fn validate_pg_schema(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 63
+        || !trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(Error::InvalidInput(format!(
+            "invalid PostgreSQL schema identifier '{raw}'"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -670,8 +694,23 @@ impl StoreBundle {
                         "DSE_PG_URL (or --pg-url) must not be empty".into(),
                     ));
                 }
-                let pool = PgPoolOptions::new()
-                    .max_connections(cfg.pg_max_connections.max(1))
+                let schema = cfg
+                    .pg_schema
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(validate_pg_schema)
+                    .transpose()?;
+                let mut opts = PgPoolOptions::new().max_connections(cfg.pg_max_connections.max(1));
+                if let Some(schema_name) = schema {
+                    opts = opts.after_connect(move |conn, _meta| {
+                        let sql = format!("SET search_path TO \"{schema_name}\"");
+                        Box::pin(async move {
+                            sqlx::query(&sql).execute(conn).await?;
+                            Ok(())
+                        })
+                    });
+                }
+                let pool = opts
                     .connect(url)
                     .await
                     .map_err(|e| Error::Backend(format!("connect PostgreSQL failed: {e}")))?;

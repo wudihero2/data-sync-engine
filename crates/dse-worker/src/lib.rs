@@ -21,14 +21,14 @@ pub mod scheduler;
 pub mod stores;
 
 pub use config::{
-    CoordMode, CoordinationConfig, DorisStateConfig, K8sCoordSettings, S3StateConfig,
-    StateStoreConfig, StateStoreMode, WorkerConfig,
+    CoordMode, CoordinationConfig, DorisPipelineConfig, DorisStateConfig, K8sCoordSettings,
+    S3StateConfig, StateStoreConfig, StateStoreMode, WorkerConfig,
 };
-pub use dq_executor::DqJobExecutor;
+pub use dq_executor::{DqJobExecutor, DynamicDqExecutor};
 pub use metrics::WorkerMetrics;
 pub use pipeline_executor::{
-    ConfigStoreMetaNamesStore, DorisPurgeGuardCallback, PipelineJobExecutor, WorkerNotifierBridge,
-    build_pipeline_context,
+    ConfigStoreMetaNamesStore, DorisPurgeGuardCallback, DynamicPipelineLoader, PipelineJobExecutor,
+    WorkerNotifierBridge, build_pipeline_context,
 };
 pub use purge_executor::{
     DorisTableBinding, OracleCdcPurgeTarget, OraclePurgeGuardsProvider, PurgeJobExecutor,

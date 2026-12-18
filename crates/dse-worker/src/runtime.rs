@@ -15,9 +15,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use dse_core::traits::{SecretProvider, WorkerInfo};
 use dse_core::{Error, Result, Split};
-use dse_engine::{
-    EnumeratorLease, ReaderConcurrency, ReaderRuntime, ReaderStepOutcome, ShutdownSignal,
-};
+use dse_engine::{EnumeratorLease, ShutdownSignal};
 use dse_ops::{
     AlertContext, AlertEvent, AlertKind, AlertLang, AlertSeverity, DeliveryPolicy, FanOutNotifier,
     GuardedNotifier, RichNotifier, SmtpConfig, SmtpNotifier, SmtpTlsMode, WebhookConfig,
@@ -47,6 +45,17 @@ pub trait JobExecutor: Send + Sync {
         let _ = (table, fencing_token);
         Ok(None)
     }
+
+    /// Return `true` when this executor acquires and manages per-table `EnumeratorLease`s itself
+    /// (for example `PipelineJobExecutor` delegating `CdcStream` to `dse-pipeline`), so
+    /// [`RunningWorker`] does not acquire competing dummy enumerator leases.
+    fn manages_enumerator_leases(&self) -> bool {
+        false
+    }
+
+    /// Invoked when [`RunningWorker::shutdown`] begins so long-running jobs (e.g. `CdcStream`)
+    /// can observe shutdown and drain cleanly within `shutdown_deadline_secs`.
+    fn on_shutdown(&self) {}
 }
 
 /// Default placeholder [`JobExecutor`] that logs received splits and enumerator ticks and
@@ -247,6 +256,7 @@ fn build_static_notifier(
 pub struct RunningWorker {
     cfg: WorkerConfig,
     stores: Arc<WorkerStores>,
+    executor: Arc<dyn JobExecutor>,
     metrics: Arc<WorkerMetrics>,
     alerts: WorkerAlertRouter,
     shutdown: ShutdownSignal,
@@ -255,7 +265,7 @@ pub struct RunningWorker {
     heartbeat_task: Option<JoinHandle<()>>,
     scheduler_task: Option<JoinHandle<()>>,
     enumerator_task: Option<JoinHandle<()>>,
-    reader_task: Option<JoinHandle<()>>,
+    reader_tasks: Vec<JoinHandle<()>>,
 }
 
 impl RunningWorker {
@@ -360,8 +370,11 @@ impl RunningWorker {
             })
         };
 
-        // 4. Background Enumerator loop (acquires sticky leases, renews, detects loss -> DSE-006)
-        let enum_task = {
+        // 4. Background Enumerator loop (acquires sticky leases, renews, detects loss -> DSE-006).
+        // Skipped when the executor manages per-table EnumeratorLeases itself (e.g. PipelineJobExecutor).
+        let enum_task = if executor.manages_enumerator_leases() {
+            None
+        } else {
             let stores = Arc::clone(&stores);
             let metrics = Arc::clone(&metrics);
             let alerts = alerts.clone();
@@ -374,7 +387,7 @@ impl RunningWorker {
             let renew_interval = cfg.lease_renew_interval();
             let poll_interval = cfg.poll_interval();
             let config_repo = ConfigRepo::new(Arc::clone(&stores.config_store));
-            tokio::spawn(async move {
+            Some(tokio::spawn(async move {
                 while !shutdown.is_shutdown() {
                     // Discover tables from ConfigStore + static config
                     let mut target_tables: BTreeSet<String> =
@@ -510,76 +523,157 @@ impl RunningWorker {
                         tokio::time::sleep(poll_interval).await;
                     }
                 }
-            })
+            }))
         };
 
-        // 5. Background Reader loop using `dse_engine::ReaderRuntime`
-        let reader_task = {
-            let reader = ReaderRuntime::new(
-                cfg.worker_id.clone(),
-                Arc::clone(&stores.work_queue),
-                Arc::clone(&stores.concurrency_limiter),
-                ReaderConcurrency::for_endpoints(
-                    "default",
-                    cfg.oracle_concurrency_limit,
-                    "default",
-                    cfg.doris_concurrency_limit,
-                    cfg.lease_ttl(),
-                ),
-                cfg.lease_ttl(),
-                shutdown.clone(),
-            );
+        // 5. Concurrent background Reader loops with active WorkQueue & slot lease renewal
+        // so long-running splits (e.g. CdcStream) keep their lease while healthy, failover
+        // automatically after SIGKILL, and never block concurrent DataInit/DQ/Purge splits.
+        let reader_count = cfg.reader_concurrency.max(1);
+        let mut reader_tasks = Vec::with_capacity(reader_count);
+        for _ in 0..reader_count {
+            let stores = Arc::clone(&stores);
             let metrics = Arc::clone(&metrics);
             let executor = Arc::clone(&executor);
             let shutdown = shutdown.clone();
             let poll_interval = cfg.poll_interval();
+            let lease_ttl = cfg.lease_ttl();
+            let renew_interval = cfg.lease_renew_interval();
+            let ora_limit = cfg.oracle_concurrency_limit.max(1);
+            let dor_limit = cfg.doris_concurrency_limit.max(1);
             let worker_id = cfg.worker_id.clone();
-            tokio::spawn(async move {
+            reader_tasks.push(tokio::spawn(async move {
                 while !shutdown.is_shutdown() {
-                    let exec = Arc::clone(&executor);
-                    let m = Arc::clone(&metrics);
-                    let step = reader
-                        .poll_once(
-                            move |split| async move {
-                                m.inc_jobs_running();
-                                let res = exec.execute_split(&split).await;
-                                m.dec_jobs_running();
-                                res
-                            },
-                            false,
-                        )
-                        .await;
-                    match step {
-                        Ok(ReaderStepOutcome::Shutdown) => break,
-                        Ok(ReaderStepOutcome::Completed { .. }) => {
-                            metrics.inc_splits_completed();
-                        }
-                        Ok(ReaderStepOutcome::Failed { .. }) => {
-                            metrics.inc_splits_failed();
-                        }
-                        Ok(ReaderStepOutcome::Idle | ReaderStepOutcome::ConcurrencySaturated) => {
+                    let ora_slot = match stores
+                        .concurrency_limiter
+                        .acquire("oracle:default", &worker_id, ora_limit, lease_ttl)
+                        .await
+                    {
+                        Ok(Some(l)) => l,
+                        Ok(None) => {
                             tokio::time::sleep(poll_interval).await;
+                            continue;
                         }
                         Err(e) => {
-                            warn!(worker_id = %worker_id, error = %e, "reader poll_once error");
+                            warn!(worker_id = %worker_id, error = %e, "oracle slot acquire failed");
                             tokio::time::sleep(poll_interval).await;
+                            continue;
+                        }
+                    };
+                    let dor_slot = match stores
+                        .concurrency_limiter
+                        .acquire("doris:default", &worker_id, dor_limit, lease_ttl)
+                        .await
+                    {
+                        Ok(Some(l)) => l,
+                        Ok(None) => {
+                            let _ = stores.concurrency_limiter.release(&ora_slot).await;
+                            tokio::time::sleep(poll_interval).await;
+                            continue;
+                        }
+                        Err(e) => {
+                            let _ = stores.concurrency_limiter.release(&ora_slot).await;
+                            warn!(worker_id = %worker_id, error = %e, "doris slot acquire failed");
+                            tokio::time::sleep(poll_interval).await;
+                            continue;
+                        }
+                    };
+
+                    let leased = match stores.work_queue.lease(&worker_id, 1, lease_ttl).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = stores.concurrency_limiter.release(&dor_slot).await;
+                            let _ = stores.concurrency_limiter.release(&ora_slot).await;
+                            warn!(worker_id = %worker_id, error = %e, "work queue lease failed");
+                            tokio::time::sleep(poll_interval).await;
+                            continue;
+                        }
+                    };
+
+                    let Some(item) = leased.into_iter().next() else {
+                        let _ = stores.concurrency_limiter.release(&dor_slot).await;
+                        let _ = stores.concurrency_limiter.release(&ora_slot).await;
+                        tokio::time::sleep(poll_interval).await;
+                        continue;
+                    };
+
+                    // Keep the split lease and concurrency slots alive while the split executes.
+                    let renew_task = {
+                        let wq = Arc::clone(&stores.work_queue);
+                        let lim = Arc::clone(&stores.concurrency_limiter);
+                        let split_lease = item.lease.clone();
+                        let ora_l = ora_slot.clone();
+                        let dor_l = dor_slot.clone();
+                        let sd = shutdown.clone();
+                        tokio::spawn(async move {
+                            let mut ticker = tokio::time::interval(renew_interval);
+                            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            ticker.tick().await;
+                            while !sd.is_shutdown() {
+                                ticker.tick().await;
+                                if sd.is_shutdown() {
+                                    break;
+                                }
+                                let _ = lim.renew(&ora_l, lease_ttl).await;
+                                let _ = lim.renew(&dor_l, lease_ttl).await;
+                                if wq.renew(&split_lease, lease_ttl).await.is_err() {
+                                    break;
+                                }
+                            }
+                        })
+                    };
+
+                    metrics.inc_jobs_running();
+                    let res = executor.execute_split(&item.split).await;
+                    metrics.dec_jobs_running();
+
+                    renew_task.abort();
+                    let _ = renew_task.await;
+                    let _ = stores.concurrency_limiter.release(&dor_slot).await;
+                    let _ = stores.concurrency_limiter.release(&ora_slot).await;
+
+                    match res {
+                        Ok(_) => {
+                            let _ = stores.work_queue.complete(&item.lease).await;
+                            metrics.inc_splits_completed();
+                        }
+                        Err(e) => {
+                            let retryable = matches!(
+                                e,
+                                Error::Backend(_)
+                                    | Error::Busy
+                                    | Error::StaleToken
+                                    | Error::Conflict
+                            );
+                            warn!(
+                                worker_id = %worker_id,
+                                split_id = item.split.id,
+                                table = %item.split.table,
+                                retryable,
+                                error = %e,
+                                "split execution failed"
+                            );
+                            let _ = stores.work_queue.fail(&item.lease, retryable).await;
+                            metrics.inc_splits_failed();
                         }
                     }
                 }
-            })
-        };
+            }));
+        }
 
         info!(
             worker_id = %cfg.worker_id,
             http_addr = %http_handle.bound_addr(),
             coord_mode = cfg.coordination.mode.as_str(),
             state_mode = cfg.state_store.mode.as_str(),
+            reader_concurrency = reader_count,
             "dse-worker started"
         );
 
         Ok(Self {
             cfg,
             stores,
+            executor,
             metrics,
             alerts,
             shutdown,
@@ -587,8 +681,8 @@ impl RunningWorker {
             http_handle: Some(http_handle),
             heartbeat_task: Some(hb_task),
             scheduler_task: Some(sched_task),
-            enumerator_task: Some(enum_task),
-            reader_task: Some(reader_task),
+            enumerator_task: enum_task,
+            reader_tasks,
         })
     }
 
@@ -637,6 +731,7 @@ impl RunningWorker {
         );
         self.metrics.set_ready(false);
         self.shutdown.request_shutdown();
+        self.executor.on_shutdown();
 
         if let Some(hb) = self.heartbeat_task.take() {
             hb.abort();
@@ -649,17 +744,17 @@ impl RunningWorker {
 
         let deadline = self.cfg.shutdown_deadline();
         let mut enum_task = self.enumerator_task.take();
-        let mut reader_task = self.reader_task.take();
+        let mut reader_tasks = std::mem::take(&mut self.reader_tasks);
 
         let drained_cleanly = tokio::time::timeout(deadline, async {
             if let Some(t) = enum_task.as_mut() {
                 let _ = t.await;
                 enum_task = None;
             }
-            if let Some(t) = reader_task.as_mut() {
+            for t in reader_tasks.iter_mut() {
                 let _ = t.await;
-                reader_task = None;
             }
+            reader_tasks.clear();
         })
         .await
         .is_ok();
@@ -681,7 +776,7 @@ impl RunningWorker {
                 t.abort();
                 let _ = t.await;
             }
-            if let Some(t) = reader_task.take() {
+            for t in reader_tasks.drain(..) {
                 t.abort();
                 let _ = t.await;
             }

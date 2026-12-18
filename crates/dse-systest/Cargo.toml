@@ -1,0 +1,26 @@
+[package]
+name = "dse-systest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "End-to-end operator-flow system test driving real dse-server, dse-worker, and dse CLI binaries"
+
+[features]
+default = []
+it = []
+
+[dependencies]
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+mysql_async = { version = "0.36", default-features = false, features = ["minimal", "rustls-tls"] }
+oracle = { version = "0.6", features = ["chrono"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio = { version = "1", features = ["macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

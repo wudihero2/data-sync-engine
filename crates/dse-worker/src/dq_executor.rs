@@ -7,10 +7,19 @@
 
 use crate::runtime::{JobExecutor, StubJobExecutor, WorkerAlertRouter};
 use async_trait::async_trait;
-use dse_core::{Result, Split};
-use dse_dq::{DqEngine, DqReport, DqStatus};
+use dse_core::traits::{SecretProvider, StateStore};
+use dse_core::{Error, Result, Split};
+use dse_dq::{
+    CdcPosition, CdcPositionProvider, DorisDqClient, DqColumn, DqColumnType, DqEngine, DqReport,
+    DqResultSink, DqStatus, NormOptions, OracleDqClient, StringTrimRule, TableDqSpec,
+};
 use dse_jobs::{DqCheckKind, JobAction, JobSpec};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
+use dse_server::ConfigRepo;
+use dse_source_oracle::types::OracleColumnType;
+use dse_source_oracle::{OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions};
+use mysql_async::Pool as DorisPool;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::{info, warn};
 
@@ -113,5 +122,247 @@ impl JobExecutor for DqJobExecutor {
 
     async fn enumerate_tick(&self, table: &str, fencing_token: u64) -> Result<Option<u64>> {
         self.fallback.enumerate_tick(table, fencing_token).await
+    }
+}
+
+struct StateStorePositionProvider {
+    state_store: Arc<dyn StateStore>,
+}
+
+#[async_trait]
+impl CdcPositionProvider for StateStorePositionProvider {
+    async fn position_for(&self, table: &str) -> Result<Option<CdcPosition>> {
+        let Some(cp) = self.state_store.load(table).await? else {
+            return Ok(None);
+        };
+        let hw = cp.state.get("hw").and_then(serde_json::Value::as_u64);
+        let mut holes = Vec::new();
+        if let Some(arr) = cp.state.get("holes").and_then(serde_json::Value::as_array) {
+            for v in arr {
+                if let (Some(start), Some(end)) = (
+                    v.get("start").and_then(serde_json::Value::as_u64),
+                    v.get("end").and_then(serde_json::Value::as_u64),
+                ) {
+                    let cap_end = end.min(start.saturating_add(10_000));
+                    for s in start..=cap_end {
+                        holes.push(s as i64);
+                    }
+                }
+            }
+        }
+        Ok(Some(CdcPosition {
+            oracle_max_serial: None,
+            log_hw_serial: hw.map(|v| v as i64),
+            applied_hw_serial: hw.map(|v| v as i64),
+            open_holes: holes,
+        }))
+    }
+}
+
+fn oracle_type_to_dq(ty: &OracleColumnType) -> DqColumnType {
+    match ty {
+        OracleColumnType::Number { scale: Some(0), .. } => DqColumnType::Integer,
+        OracleColumnType::Number {
+            precision: Some(p),
+            scale: Some(s),
+        } if *s > 0 => DqColumnType::Decimal {
+            precision: (*p).min(38),
+            scale: *s as u8,
+        },
+        OracleColumnType::Number { .. } => DqColumnType::Decimal {
+            precision: 38,
+            scale: 10,
+        },
+        OracleColumnType::Float { .. }
+        | OracleColumnType::BinaryFloat
+        | OracleColumnType::BinaryDouble => DqColumnType::Float,
+        OracleColumnType::Char { .. } | OracleColumnType::NChar { .. } => {
+            DqColumnType::String { fixed_char: true }
+        }
+        OracleColumnType::Date => DqColumnType::DateTimeUtc { frac: 0 },
+        OracleColumnType::Timestamp { scale }
+        | OracleColumnType::TimestampTz { scale }
+        | OracleColumnType::TimestampLtz { scale } => DqColumnType::DateTimeUtc {
+            frac: (*scale).min(6),
+        },
+        OracleColumnType::Varchar2 { .. }
+        | OracleColumnType::NVarchar2 { .. }
+        | OracleColumnType::Raw { .. }
+        | OracleColumnType::Unsupported(_) => DqColumnType::String { fixed_char: false },
+    }
+}
+
+fn split_owner_table(raw: &str, default_owner: Option<&str>) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    if let Some((owner, tbl)) = trimmed.split_once('.') {
+        let o = owner.trim();
+        let t = tbl.trim();
+        if o.is_empty() || t.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "invalid Oracle table reference '{raw}' (expected OWNER.TABLE)"
+            )));
+        }
+        return Ok((o.to_string(), t.to_string()));
+    }
+    if let Some(o) = default_owner
+        && !trimmed.is_empty()
+    {
+        return Ok((o.to_string(), trimmed.to_string()));
+    }
+    Err(Error::InvalidInput(format!(
+        "Oracle table '{raw}' must include schema owner (OWNER.TABLE)"
+    )))
+}
+
+/// Dynamic [`JobExecutor`] for `JobAction::Dq` that resolves table and source metadata on demand
+/// from [`ConfigRepo`], introspects Oracle columns, executes [`DqEngine`], persists results via
+/// [`DqResultSink`], and alerts `DSE-001` only when a check reports [`DqStatus::Diff`].
+pub struct DynamicDqExecutor {
+    config_repo: ConfigRepo,
+    state_store: Arc<dyn StateStore>,
+    doris_pool: DorisPool,
+    secrets: Arc<dyn SecretProvider>,
+    sink: Arc<dyn DqResultSink>,
+    alerts: WorkerAlertRouter,
+    log_db: String,
+    raw_db: String,
+    alert_lang: AlertLang,
+}
+
+impl DynamicDqExecutor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config_repo: ConfigRepo,
+        state_store: Arc<dyn StateStore>,
+        doris_pool: DorisPool,
+        secrets: Arc<dyn SecretProvider>,
+        sink: Arc<dyn DqResultSink>,
+        alerts: WorkerAlertRouter,
+        log_db: impl Into<String>,
+        raw_db: impl Into<String>,
+    ) -> Self {
+        Self {
+            config_repo,
+            state_store,
+            doris_pool,
+            secrets,
+            sink,
+            alerts,
+            log_db: log_db.into(),
+            raw_db: raw_db.into(),
+            alert_lang: AlertLang::ZhTw,
+        }
+    }
+
+    async fn build_engine_for(&self, table_name: &str) -> Result<DqEngine> {
+        let tbl = self
+            .config_repo
+            .get_table(table_name)
+            .await?
+            .ok_or_else(|| Error::InvalidInput(format!("unknown table '{table_name}' for DQ")))?
+            .item;
+        let src = self
+            .config_repo
+            .get_source(&tbl.source)
+            .await?
+            .ok_or_else(|| Error::InvalidInput(format!("unknown source '{}' for DQ", tbl.source)))?
+            .item;
+
+        let (owner, ora_table) = split_owner_table(&tbl.src_table, None)?;
+        let ora_cdc = match &tbl.cdc_table {
+            Some(raw) if !raw.trim().is_empty() => Some(split_owner_table(raw, Some(&owner))?.1),
+            _ => None,
+        };
+
+        let ora_cfg = OracleConfig::new(
+            &src.name,
+            &src.dsn,
+            &src.username,
+            &src.secret_ref,
+            &src.timezone,
+        );
+        let connector = OracleConnector::new(ora_cfg.clone(), Arc::clone(&self.secrets))?;
+        let client = OracleClient::new(connector);
+        let schema = client
+            .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
+            .await?;
+
+        let uk_set: HashSet<String> = tbl
+            .uk_cols
+            .iter()
+            .map(|c| c.trim().to_ascii_uppercase())
+            .collect();
+        let mut uk_columns = Vec::new();
+        let mut value_columns = Vec::new();
+        for col in &schema.columns {
+            let dq_col = DqColumn::new(
+                col.name.clone(),
+                oracle_type_to_dq(&col.oracle_type),
+                col.nullable,
+            );
+            if uk_set.contains(&col.name.to_ascii_uppercase()) {
+                uk_columns.push(dq_col);
+            } else {
+                value_columns.push(dq_col);
+            }
+        }
+        if uk_columns.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "no UK columns matched Oracle schema for DQ table '{table_name}'"
+            )));
+        }
+
+        let spec = TableDqSpec {
+            sync_table_id: None,
+            table_name: tbl.name.clone(),
+            oracle_owner: owner,
+            oracle_table: ora_table,
+            oracle_cdc_table: ora_cdc,
+            doris_raw_db: self.raw_db.clone(),
+            doris_raw_table: tbl.name.clone(),
+            doris_log_db: Some(self.log_db.clone()),
+            doris_log_table: Some(tbl.name.clone()),
+            uk_columns,
+            value_columns,
+            segment_count: 8,
+            max_diff_keys: 100,
+            cdc_bucket_size: 10_000,
+            cdc_window: None,
+            norm_opts: NormOptions {
+                varchar_trim: StringTrimRule::None,
+                empty_string_is_null: true,
+                float_scale: 6,
+                source_timezone: src.timezone,
+            },
+            meta_columns: tbl.meta_columns,
+        };
+
+        let ora_dq = OracleDqClient::new(ora_cfg, Arc::clone(&self.secrets))?;
+        let doris_dq = DorisDqClient::new(self.doris_pool.clone());
+        let positions = Arc::new(StateStorePositionProvider {
+            state_store: Arc::clone(&self.state_store),
+        });
+        Ok(
+            DqEngine::new(ora_dq, doris_dq, vec![spec], Arc::clone(&self.sink))
+                .with_position_provider(positions),
+        )
+    }
+}
+
+#[async_trait]
+impl JobExecutor for DynamicDqExecutor {
+    async fn execute_split(&self, split: &Split) -> Result<u64> {
+        let Some(decoded) = JobSpec::from_split(split) else {
+            return Ok(0);
+        };
+        let spec = decoded?;
+        let JobAction::Dq(ref params) = spec.action else {
+            return Ok(0);
+        };
+        let engine = Arc::new(self.build_engine_for(&spec.table).await?);
+        let runner =
+            DqJobExecutor::new(engine, self.alerts.clone()).with_alert_lang(self.alert_lang);
+        let reports = runner.run_dq_job(&spec, &params.checks).await?;
+        Ok(reports.len() as u64)
     }
 }

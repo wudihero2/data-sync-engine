@@ -1,16 +1,28 @@
 //! `dse-worker` binary entrypoint.
 //!
-//! Loads YAML config + env overrides, builds secrets/coordination/state stores, starts
-//! [`RunningWorker`] with [`StubJobExecutor`], waits for `SIGTERM` or `SIGINT`, and performs
-//! bounded-deadline graceful shutdown.
+//! Loads YAML config + env overrides, builds secrets/coordination/state stores, wires
+//! [`PipelineJobExecutor`] + [`DynamicDqExecutor`] + [`PurgeJobExecutor`] when Doris is
+//! configured (falling back to [`StubJobExecutor`] otherwise), starts [`RunningWorker`], waits
+//! for `SIGTERM` or `SIGINT`, and performs bounded-deadline graceful shutdown.
 
 use clap::Parser;
 use dse_core::traits::SecretProvider;
+use dse_dq::{DqResultSink, InMemoryDqResultSink, PgDqResultSink, doris_pool_opts};
 use dse_ops::ChainSecretProvider;
+use dse_pipeline::{PipelineSettings, Sinks};
+use dse_purge_doris::DorisPurgeClient;
 use dse_server::ConfigRepo;
-use dse_worker::{RunningWorker, StubJobExecutor, WorkerAlertRouter, WorkerConfig, WorkerStores};
+use dse_sink_doris::Doris;
+use dse_sink_doris::ddl::DdlOptions;
+use dse_worker::{
+    DynamicDqExecutor, DynamicPipelineLoader, JobExecutor, PipelineJobExecutor, PurgeJobExecutor,
+    RunningWorker, StubJobExecutor, WorkerAlertRouter, WorkerConfig, WorkerStores,
+    build_pipeline_context,
+};
+use mysql_async::Pool as DorisPool;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
@@ -41,6 +53,137 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
         info!("received Ctrl-C");
     }
+}
+
+async fn build_executor(
+    cfg: &WorkerConfig,
+    stores: &WorkerStores,
+    secrets: Arc<dyn SecretProvider>,
+    alerts: WorkerAlertRouter,
+) -> Result<Arc<dyn JobExecutor>, String> {
+    let Some(ref d) = cfg.doris_pipeline else {
+        info!("doris_pipeline not configured; starting worker with StubJobExecutor");
+        return Ok(Arc::new(StubJobExecutor));
+    };
+
+    let doris_password = match d.password_secret_ref.as_deref().map(str::trim) {
+        Some(sref) if !sref.is_empty() => secrets
+            .resolve(sref)
+            .await
+            .map_err(|e| format!("failed to resolve Doris password secret: {e}"))?,
+        _ => std::env::var("DSE_DORIS_PASSWORD").unwrap_or_default(),
+    };
+
+    let doris = Doris::new(
+        &d.mysql_host,
+        d.mysql_port,
+        &d.user,
+        &doris_password,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+    )
+    .map_err(|e| format!("failed to create Doris client: {e}"))?;
+
+    let be_host = d.be_host.clone();
+    doris
+        .discover(move |h, p| format!("http://{}:{p}", be_host.as_deref().unwrap_or(h)))
+        .await
+        .map_err(|e| format!("failed to discover Doris BE: {e}"))?;
+
+    let (sinks, _bindings) = Sinks::doris(
+        doris.clone(),
+        &cfg.worker_id,
+        Duration::from_secs(72 * 3600),
+        None,
+    )
+    .map_err(|e| format!("failed to initialize Doris sinks: {e}"))?;
+
+    let settings = PipelineSettings {
+        lease_ttl: cfg.lease_ttl(),
+        poll_interval: cfg.poll_interval(),
+        checkpoint_interval: Duration::from_secs(1).min(cfg.lease_ttl() / 2),
+        max_wait: Duration::from_millis(250),
+        drain_timeout: cfg.shutdown_deadline(),
+        oracle_readers: cfg.oracle_concurrency_limit.max(1),
+        doris_writers: cfg.doris_concurrency_limit.max(1),
+        ..Default::default()
+    };
+
+    let ctx = build_pipeline_context(
+        &cfg.worker_id,
+        stores,
+        Arc::clone(&secrets),
+        alerts.clone(),
+        sinks,
+        settings,
+        None,
+    );
+
+    let config_repo = ConfigRepo::new(Arc::clone(&stores.config_store));
+    let ddl_options = DdlOptions {
+        buckets: Some(1),
+        replication_num: Some(d.replication_num.min(u32::from(u16::MAX)) as u16),
+    };
+    let loader = DynamicPipelineLoader::new(
+        config_repo.clone(),
+        doris,
+        Arc::clone(&secrets),
+        &d.log_db,
+        &d.raw_db,
+        &d.raw_v_db,
+        ddl_options,
+    );
+
+    let doris_pool = DorisPool::new(doris_pool_opts(
+        &d.mysql_host,
+        d.mysql_port,
+        &d.user,
+        (!doris_password.is_empty()).then_some(doris_password),
+    ));
+
+    let dq_sink: Arc<dyn DqResultSink> = match &stores.pg_pool {
+        Some(pool) => Arc::new(
+            PgDqResultSink::new(pool.clone())
+                .await
+                .map_err(|e| format!("failed to initialize PgDqResultSink: {e}"))?,
+        ),
+        None => Arc::new(InMemoryDqResultSink::new()),
+    };
+
+    let dq_executor = Arc::new(DynamicDqExecutor::new(
+        config_repo,
+        Arc::clone(&stores.state_store),
+        doris_pool.clone(),
+        Arc::clone(&secrets),
+        dq_sink,
+        alerts.clone(),
+        &d.log_db,
+        &d.raw_db,
+    ));
+
+    let purge_client = DorisPurgeClient::new(doris_pool);
+    let purge_executor = Arc::new(PurgeJobExecutor::new(
+        Some(purge_client),
+        Arc::clone(&stores.config_store),
+        alerts,
+    ));
+
+    info!(
+        worker_id = %cfg.worker_id,
+        doris_host = %d.mysql_host,
+        doris_port = d.mysql_port,
+        log_db = %d.log_db,
+        raw_db = %d.raw_db,
+        raw_v_db = %d.raw_v_db,
+        "wired real PipelineJobExecutor + DynamicDqExecutor + PurgeJobExecutor"
+    );
+
+    Ok(Arc::new(
+        PipelineJobExecutor::new(ctx)
+            .with_dynamic_loader(loader)
+            .with_dq_executor(dq_executor)
+            .with_purge(purge_executor),
+    ))
 }
 
 #[tokio::main]
@@ -78,8 +221,15 @@ async fn main() {
     };
 
     let config_repo = ConfigRepo::new(Arc::clone(&stores.config_store));
-    let alerts = WorkerAlertRouter::new(config_repo, cfg.notifications.clone(), secrets);
-    let executor = Arc::new(StubJobExecutor);
+    let alerts =
+        WorkerAlertRouter::new(config_repo, cfg.notifications.clone(), Arc::clone(&secrets));
+    let executor = match build_executor(&cfg, &stores, secrets, alerts.clone()).await {
+        Ok(e) => e,
+        Err(e) => {
+            error!(error = %e, "failed to initialize worker executor");
+            std::process::exit(1);
+        }
+    };
 
     let worker = match RunningWorker::start(cfg, stores, executor, alerts).await {
         Ok(w) => w,

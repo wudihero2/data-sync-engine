@@ -229,7 +229,7 @@ impl ScheduleConfig {
         validate_slug("schedule name", &self.name)?;
         if !matches!(
             self.job_kind.as_str(),
-            "batch_incr" | "full" | "reconcile" | "dq" | "purge"
+            "cdc_stream" | "batch_incr" | "full" | "reconcile" | "dq" | "purge"
         ) {
             return Err(Error::InvalidInput(format!(
                 "invalid job_kind '{}'",
@@ -307,6 +307,10 @@ impl ConfigRepo {
 
     pub fn raw_store(&self) -> &dyn ConfigStore {
         &*self.store
+    }
+
+    pub fn raw_store_arc(&self) -> Arc<dyn ConfigStore> {
+        Arc::clone(&self.store)
     }
 
     async fn add_index(&self, index_key: &str, name: &str) -> Result<()> {
@@ -836,7 +840,9 @@ impl CheckpointSummary {
         }
 
         // Compute lag display from explicit lag_seconds, last_cdc_created_at_ms / updated_at_ms,
+        // Snowflake timestamp embedded in applied_batch_id (bits 22..63 when >= 2020-01-01 UTC),
         // or pending unapplied batches if no timestamp is present in the checkpoint.
+        const MIN_EPOCH_MS_2020: u64 = 1_577_836_800_000;
         let lag_seconds = if let Some(s) = state.get("lag_seconds").and_then(Value::as_u64) {
             Some(s)
         } else if let Some(ts_ms) = state
@@ -849,7 +855,13 @@ impl CheckpointSummary {
             let diff_ms = now.timestamp_millis().saturating_sub(ts_ms).max(0) as u64;
             Some(diff_ms / 1000)
         } else {
-            None
+            let snowflake_ms = (applied_batch_id >> 22).max(last_batch_id >> 22);
+            if snowflake_ms >= MIN_EPOCH_MS_2020 {
+                let diff_ms = now_ms.saturating_sub(snowflake_ms);
+                Some(diff_ms / 1000)
+            } else {
+                None
+            }
         };
 
         let lag_display = match lag_seconds {

@@ -116,6 +116,8 @@ pub struct CoordinationConfig {
     pub mode: CoordMode,
     #[serde(default = "default_pg_url_secret_ref")]
     pub pg_url_secret_ref: String,
+    #[serde(default)]
+    pub pg_schema: Option<String>,
     #[serde(default = "default_pg_max_connections")]
     pub pg_max_connections: u32,
     #[serde(default)]
@@ -127,6 +129,7 @@ impl Default for CoordinationConfig {
         Self {
             mode: CoordMode::Local,
             pg_url_secret_ref: default_pg_url_secret_ref(),
+            pg_schema: None,
             pg_max_connections: default_pg_max_connections(),
             k8s: K8sCoordSettings::default(),
         }
@@ -201,6 +204,8 @@ pub struct StateStoreConfig {
     #[serde(default = "default_pg_url_secret_ref")]
     pub pg_url_secret_ref: String,
     #[serde(default)]
+    pub pg_schema: Option<String>,
+    #[serde(default)]
     pub doris: DorisStateConfig,
     #[serde(default)]
     pub s3: S3StateConfig,
@@ -211,10 +216,33 @@ impl Default for StateStoreConfig {
         Self {
             mode: StateStoreMode::Local,
             pg_url_secret_ref: default_pg_url_secret_ref(),
+            pg_schema: None,
             doris: DorisStateConfig::default(),
             s3: S3StateConfig::default(),
         }
     }
+}
+
+/// Optional Doris sink target configuration for real pipeline/DQ/purge execution in `dse-worker`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DorisPipelineConfig {
+    pub mysql_host: String,
+    #[serde(default = "default_doris_port")]
+    pub mysql_port: u16,
+    #[serde(default)]
+    pub be_host: Option<String>,
+    #[serde(default = "default_doris_user")]
+    pub user: String,
+    #[serde(default)]
+    pub password_secret_ref: Option<String>,
+    #[serde(default = "default_doris_log_db")]
+    pub log_db: String,
+    #[serde(default = "default_doris_raw_db")]
+    pub raw_db: String,
+    #[serde(default = "default_doris_raw_v_db")]
+    pub raw_v_db: String,
+    #[serde(default = "default_doris_replication_num")]
+    pub replication_num: u32,
 }
 
 /// Complete configuration for one `dse-worker` pod.
@@ -246,6 +274,9 @@ pub struct WorkerConfig {
     pub oracle_concurrency_limit: usize,
     #[serde(default = "default_concurrency_limit")]
     pub doris_concurrency_limit: usize,
+    /// Number of concurrent Reader split loops inside this worker (default 4).
+    #[serde(default = "default_reader_concurrency")]
+    pub reader_concurrency: usize,
     /// Optional mounted Kubernetes secrets directory for bare `SecretProvider` keys.
     #[serde(default)]
     pub secrets_dir: Option<PathBuf>,
@@ -253,6 +284,9 @@ pub struct WorkerConfig {
     pub coordination: CoordinationConfig,
     #[serde(default)]
     pub state_store: StateStoreConfig,
+    /// Optional Doris pipeline sink target (when set, `dse-worker` wires real pipeline/DQ/purge).
+    #[serde(default)]
+    pub doris_pipeline: Option<DorisPipelineConfig>,
     /// Optional static table names to enumerate in addition to tables discovered from `ConfigStore`.
     #[serde(default)]
     pub tables: Vec<String>,
@@ -276,9 +310,11 @@ impl Default for WorkerConfig {
             poll_interval_ms: default_poll_interval_ms(),
             oracle_concurrency_limit: default_concurrency_limit(),
             doris_concurrency_limit: default_concurrency_limit(),
+            reader_concurrency: default_reader_concurrency(),
             secrets_dir: None,
             coordination: CoordinationConfig::default(),
             state_store: StateStoreConfig::default(),
+            doris_pipeline: None,
             tables: Vec::new(),
             notifications: Vec::new(),
         }
@@ -331,6 +367,24 @@ impl WorkerConfig {
         if let Some(v) = get("DSE_WORKER_SHUTDOWN_DEADLINE_SECS") {
             self.shutdown_deadline_secs = parse_u64("DSE_WORKER_SHUTDOWN_DEADLINE_SECS", &v)?;
         }
+        if let Some(v) = get("DSE_WORKER_HEARTBEAT_INTERVAL_SECS") {
+            self.heartbeat_interval_secs = parse_u64("DSE_WORKER_HEARTBEAT_INTERVAL_SECS", &v)?;
+        }
+        if let Some(v) = get("DSE_WORKER_HEARTBEAT_TTL_SECS") {
+            self.heartbeat_ttl_secs = parse_u64("DSE_WORKER_HEARTBEAT_TTL_SECS", &v)?;
+        }
+        if let Some(v) = get("DSE_WORKER_LEASE_TTL_SECS") {
+            self.lease_ttl_secs = parse_u64("DSE_WORKER_LEASE_TTL_SECS", &v)?;
+        }
+        if let Some(v) = get("DSE_WORKER_LEASE_RENEW_INTERVAL_SECS") {
+            self.lease_renew_interval_secs = parse_u64("DSE_WORKER_LEASE_RENEW_INTERVAL_SECS", &v)?;
+        }
+        if let Some(v) = get("DSE_WORKER_POLL_INTERVAL_MS") {
+            self.poll_interval_ms = parse_u64("DSE_WORKER_POLL_INTERVAL_MS", &v)?;
+        }
+        if let Some(v) = get("DSE_WORKER_READER_CONCURRENCY") {
+            self.reader_concurrency = parse_u64("DSE_WORKER_READER_CONCURRENCY", &v)? as usize;
+        }
         if let Some(v) = get("DSE_SECRETS_DIR") {
             self.secrets_dir = Some(PathBuf::from(v));
         }
@@ -342,6 +396,10 @@ impl WorkerConfig {
         if let Some(v) = get("DSE_PG_URL_SECRET_REF") {
             self.coordination.pg_url_secret_ref = v.clone();
             self.state_store.pg_url_secret_ref = v;
+        }
+        if let Some(v) = get("DSE_PG_SCHEMA") {
+            self.coordination.pg_schema = Some(v.clone());
+            self.state_store.pg_schema = Some(v);
         }
         if let Some(v) = get("DSE_K8S_NAMESPACE").or_else(|| get("POD_NAMESPACE")) {
             self.coordination.k8s.namespace = v;
@@ -407,6 +465,50 @@ impl WorkerConfig {
         }
         if let Some(v) = get("DSE_S3_SECRET_KEY_SECRET_REF") {
             self.state_store.s3.secret_key_secret_ref = v;
+        }
+
+        // Doris pipeline sink overrides
+        if let Some(host) = get("DSE_DORIS_MYSQL_HOST") {
+            let entry = self
+                .doris_pipeline
+                .get_or_insert_with(|| DorisPipelineConfig {
+                    mysql_host: host.clone(),
+                    mysql_port: default_doris_port(),
+                    be_host: None,
+                    user: default_doris_user(),
+                    password_secret_ref: None,
+                    log_db: default_doris_log_db(),
+                    raw_db: default_doris_raw_db(),
+                    raw_v_db: default_doris_raw_v_db(),
+                    replication_num: default_doris_replication_num(),
+                });
+            entry.mysql_host = host;
+        }
+        if let Some(entry) = self.doris_pipeline.as_mut() {
+            if let Some(v) = get("DSE_DORIS_MYSQL_PORT") {
+                entry.mysql_port = parse_u16("DSE_DORIS_MYSQL_PORT", &v)?;
+            }
+            if let Some(v) = get("DSE_DORIS_BE_HOST") {
+                entry.be_host = Some(v);
+            }
+            if let Some(v) = get("DSE_DORIS_USER") {
+                entry.user = v;
+            }
+            if let Some(v) = get("DSE_DORIS_PASSWORD_SECRET_REF") {
+                entry.password_secret_ref = Some(v);
+            }
+            if let Some(v) = get("DSE_DORIS_LOG_DB") {
+                entry.log_db = v;
+            }
+            if let Some(v) = get("DSE_DORIS_RAW_DB") {
+                entry.raw_db = v;
+            }
+            if let Some(v) = get("DSE_DORIS_RAW_V_DB") {
+                entry.raw_v_db = v;
+            }
+            if let Some(v) = get("DSE_DORIS_REPLICATION_NUM") {
+                entry.replication_num = parse_u64("DSE_DORIS_REPLICATION_NUM", &v)? as u32;
+            }
         }
 
         Ok(())
@@ -613,6 +715,22 @@ fn default_poll_interval_ms() -> u64 {
 
 fn default_concurrency_limit() -> usize {
     8
+}
+
+fn default_reader_concurrency() -> usize {
+    4
+}
+
+fn default_doris_log_db() -> String {
+    "log".into()
+}
+
+fn default_doris_raw_db() -> String {
+    "raw".into()
+}
+
+fn default_doris_raw_v_db() -> String {
+    "raw_v".into()
 }
 
 fn default_pg_url_secret_ref() -> String {

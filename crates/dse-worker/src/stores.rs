@@ -32,6 +32,51 @@ pub struct WorkerStores {
     pub state_store: Arc<dyn StateStore>,
     pub inspector: Option<Arc<dyn RuntimeInspector>>,
     pub k8s_handle: Option<NodeHandle>,
+    pub pg_pool: Option<PgPool>,
+}
+
+fn validate_pg_schema(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 63
+        || !trimmed
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(Error::InvalidInput(format!(
+            "invalid PostgreSQL schema identifier '{raw}'"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn connect_pg_pool(
+    url: &str,
+    max_connections: u32,
+    schema: Option<&str>,
+    label: &str,
+) -> Result<PgPool> {
+    let schema_name = schema
+        .filter(|s| !s.trim().is_empty())
+        .map(validate_pg_schema)
+        .transpose()?;
+    let mut opts = PgPoolOptions::new().max_connections(max_connections.max(1));
+    if let Some(s) = schema_name {
+        opts = opts.after_connect(move |conn, _meta| {
+            let sql = format!("SET search_path TO \"{s}\"");
+            Box::pin(async move {
+                sqlx::query(&sql).execute(conn).await?;
+                Ok(())
+            })
+        });
+    }
+    opts.connect(url)
+        .await
+        .map_err(|e| Error::Backend(format!("failed to connect {label}: {e}")))
 }
 
 impl WorkerStores {
@@ -48,13 +93,14 @@ impl WorkerStores {
             state_store: Arc::clone(&local) as _,
             inspector: Some(local as _),
             k8s_handle: None,
+            pg_pool: None,
         }
     }
 
     /// Wire all traits to an existing schema-scoped PostgreSQL pool (used by PG IT tests).
     pub async fn from_pg_pool(pool: PgPool) -> Result<Self> {
         let coord = Arc::new(PgCoord::new(pool.clone()).await?);
-        let state = Arc::new(PgStateStore::new(pool).await?);
+        let state = Arc::new(PgStateStore::new(pool.clone()).await?);
         Ok(Self {
             config_store: Arc::clone(&coord) as _,
             lease_store: Arc::clone(&coord) as _,
@@ -66,6 +112,7 @@ impl WorkerStores {
             state_store: state,
             inspector: Some(coord as _),
             k8s_handle: None,
+            pg_pool: Some(pool),
         })
     }
 
@@ -88,11 +135,13 @@ impl WorkerStores {
 
         if need_coord_pg {
             let url = secrets.resolve(&cfg.coordination.pg_url_secret_ref).await?;
-            let pool = PgPoolOptions::new()
-                .max_connections(cfg.coordination.pg_max_connections)
-                .connect(&url)
-                .await
-                .map_err(|e| Error::Backend(format!("failed to connect PG coord pool: {e}")))?;
+            let pool = connect_pg_pool(
+                &url,
+                cfg.coordination.pg_max_connections,
+                cfg.coordination.pg_schema.as_deref(),
+                "PG coord pool",
+            )
+            .await?;
             pg_pool = Some((cfg.coordination.pg_url_secret_ref.clone(), pool));
         }
 
@@ -102,18 +151,26 @@ impl WorkerStores {
             StateStoreMode::Local => Arc::clone(local_shared.as_ref().unwrap()) as _,
             StateStoreMode::Pg => {
                 let pool = match &pg_pool {
-                    Some((sref, p)) if sref == &cfg.state_store.pg_url_secret_ref => p.clone(),
+                    Some((sref, p))
+                        if sref == &cfg.state_store.pg_url_secret_ref
+                            && cfg.coordination.pg_schema == cfg.state_store.pg_schema =>
+                    {
+                        p.clone()
+                    }
                     _ => {
                         let url = secrets.resolve(&cfg.state_store.pg_url_secret_ref).await?;
-                        PgPoolOptions::new()
-                            .max_connections(cfg.coordination.pg_max_connections.max(4))
-                            .connect(&url)
-                            .await
-                            .map_err(|e| {
-                                Error::Backend(format!("failed to connect PG state pool: {e}"))
-                            })?
+                        connect_pg_pool(
+                            &url,
+                            cfg.coordination.pg_max_connections.max(4),
+                            cfg.state_store.pg_schema.as_deref(),
+                            "PG state pool",
+                        )
+                        .await?
                     }
                 };
+                if pg_pool.is_none() {
+                    pg_pool = Some((cfg.state_store.pg_url_secret_ref.clone(), pool.clone()));
+                }
                 Arc::new(PgStateStore::new(pool).await?)
             }
             StateStoreMode::Doris => {
@@ -152,6 +209,8 @@ impl WorkerStores {
             }
         };
 
+        let shared_pg_pool = pg_pool.as_ref().map(|(_, p)| p.clone());
+
         // 2. Build Coordination + ConfigStore
         match cfg.coordination.mode {
             CoordMode::Local => {
@@ -167,11 +226,12 @@ impl WorkerStores {
                     state_store,
                     inspector: Some(local as _),
                     k8s_handle: None,
+                    pg_pool: shared_pg_pool,
                 })
             }
             CoordMode::Pg => {
                 let (_, pool) = pg_pool.expect("pg_pool initialized for CoordMode::Pg");
-                let coord = Arc::new(PgCoord::new(pool).await?);
+                let coord = Arc::new(PgCoord::new(pool.clone()).await?);
                 Ok(Self {
                     config_store: Arc::clone(&coord) as _,
                     lease_store: Arc::clone(&coord) as _,
@@ -183,6 +243,7 @@ impl WorkerStores {
                     state_store,
                     inspector: Some(coord as _),
                     k8s_handle: None,
+                    pg_pool: Some(pool),
                 })
             }
             CoordMode::K8s => {
@@ -249,6 +310,7 @@ impl WorkerStores {
                     state_store,
                     inspector: Some(node as _),
                     k8s_handle: Some(handle),
+                    pg_pool: shared_pg_pool,
                 })
             }
         }

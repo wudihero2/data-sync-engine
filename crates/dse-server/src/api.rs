@@ -9,7 +9,7 @@ use crate::approval::{
     ApprovalPreview, ApprovalRequest, ApprovalService, DangerousAction, check_replay_guard_params,
 };
 use crate::audit::{AuditEntry, AuditStore};
-use crate::auth::Role;
+use crate::auth::{PublicUser, Role};
 use crate::bootstrap::TableBootstrapStatus;
 use crate::meta::{
     MetaColumnEntryView, MetaRenamePreview, apply_override_pairs, build_column_views,
@@ -40,11 +40,24 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Build the `/api/v1/*` sub-router mounted by [`crate::web::build_router`].
 pub fn api_router() -> Router<AppState> {
     Router::new()
-        .route("/api/v1/sources", get(api_sources_list))
+        .route(
+            "/api/v1/sources",
+            get(api_sources_list).post(api_sources_create),
+        )
         .route("/api/v1/sources/{name}", get(api_sources_show))
-        .route("/api/v1/tables", get(api_tables_list))
+        .route(
+            "/api/v1/tables",
+            get(api_tables_list).post(api_tables_create),
+        )
         .route("/api/v1/tables/{name}", get(api_tables_show))
-        .route("/api/v1/schedules", get(api_schedules_list))
+        .route(
+            "/api/v1/tables/{name}/bootstrap",
+            post(api_tables_bootstrap),
+        )
+        .route(
+            "/api/v1/schedules",
+            get(api_schedules_list).post(api_schedules_create),
+        )
         .route("/api/v1/schedules/{name}/pause", post(api_schedules_pause))
         .route(
             "/api/v1/schedules/{name}/resume",
@@ -59,7 +72,11 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/replay/preview", post(api_replay_preview))
         .route("/api/v1/replay/submit", post(api_replay_submit))
         .route("/api/v1/purge/preview", post(api_purge_preview))
-        .route("/api/v1/approvals", get(api_approvals_list))
+        .route(
+            "/api/v1/approvals",
+            get(api_approvals_list).post(api_approvals_submit),
+        )
+        .route("/api/v1/users", post(api_users_create))
         .route(
             "/api/v1/approvals/{id}/approve",
             post(api_approvals_approve),
@@ -553,6 +570,22 @@ pub struct ApiNotificationChannel {
     pub version: u64,
     #[serde(flatten)]
     pub channel: NotificationChannelConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiSubmitApprovalRequest {
+    pub action: String,
+    pub target_table: String,
+    #[serde(default)]
+    pub params: Option<Value>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiCreateUserRequest {
+    pub username: String,
+    pub password: String,
+    pub role: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1929,4 +1962,294 @@ async fn api_alerts_catalogue(State(state): State<AppState>, headers: HeaderMap)
     };
     let entries: Vec<AlertCatalogueEntry> = catalogue_entries();
     (StatusCode::OK, Json(entries)).into_response()
+}
+
+async fn api_sources_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<SourceConfig>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/sources").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    if let Err(e) = body.validate() {
+        return map_core_error(e);
+    }
+    match state.config_repo.put_source(body.clone(), None).await {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "source.create",
+                &saved.item.name,
+                None,
+                Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                "ok",
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(ApiSource {
+                    version: saved.version,
+                    source: saved.item,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_tables_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<SyncTableConfig>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/tables").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let global_profile = match state.config_repo.get_global_meta_profile().await {
+        Ok(v) => v.item,
+        Err(e) => return map_core_error(e),
+    };
+    body.meta_columns = match global_profile.overlay(&body.meta_columns) {
+        Ok(m) => m,
+        Err(e) => return map_core_error(e),
+    };
+    body.meta_columns_version = body.meta_columns_version.max(1);
+    if let Err(e) = body.validate() {
+        return map_core_error(e);
+    }
+    match state.config_repo.put_table(body, None).await {
+        Ok(saved) => {
+            let rev = MetaColumnNamesRevision {
+                table: saved.item.name.clone(),
+                version: saved.item.meta_columns_version,
+                names: saved.item.meta_columns.clone(),
+                changed_by: auth.username.clone(),
+                changed_at_ms: Utc::now().timestamp_millis(),
+                reason: Some("initial table binding (api)".to_string()),
+            };
+            let _ = state.meta_revisions.append(&rev).await;
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "table.create",
+                &saved.item.name,
+                None,
+                Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                "ok",
+            )
+            .await;
+            let item = build_api_table(&state, saved.version, saved.item, Utc::now()).await;
+            (StatusCode::CREATED, Json(item)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_tables_bootstrap(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let auth =
+        match require_api_auth(&state, &headers, "POST", "/api/v1/tables/{name}/bootstrap").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let Some(ref bootstrapper) = state.bootstrapper else {
+        return api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "bootstrap_unconfigured",
+            "table bootstrapper is not configured on this server",
+        );
+    };
+    let table = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v.item,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let source = match state.config_repo.get_source(&table.source).await {
+        Ok(opt) => opt.map(|v| v.item),
+        Err(e) => return map_core_error(e),
+    };
+    match bootstrapper.bootstrap(&table, source.as_ref()).await {
+        Ok(status) => {
+            let _ = state
+                .config_repo
+                .put_table_bootstrap(&table.name, &status)
+                .await;
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "table.bootstrap",
+                &table.name,
+                None,
+                Some(serde_json::to_value(&status).unwrap_or(Value::Null)),
+                "ok",
+            )
+            .await;
+            (StatusCode::OK, Json(status)).into_response()
+        }
+        Err(e) => {
+            let err_status = TableBootstrapStatus::from_error(e.to_string(), Utc::now());
+            let _ = state
+                .config_repo
+                .put_table_bootstrap(&table.name, &err_status)
+                .await;
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "table.bootstrap",
+                &table.name,
+                None,
+                Some(serde_json::to_value(&err_status).unwrap_or(Value::Null)),
+                "error",
+            )
+            .await;
+            map_core_error(e)
+        }
+    }
+}
+
+async fn api_schedules_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ScheduleConfig>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/schedules").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    if let Err(e) = body.validate() {
+        return map_core_error(e);
+    }
+    match state.config_repo.put_schedule(body, None).await {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "schedule.create",
+                &saved.item.name,
+                None,
+                Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                "ok",
+            )
+            .await;
+            let next_fires = saved.item.next_five_fires(Utc::now()).unwrap_or_default();
+            (
+                StatusCode::CREATED,
+                Json(ApiSchedule {
+                    version: saved.version,
+                    schedule: saved.item,
+                    next_fires,
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_approvals_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiSubmitApprovalRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/approvals").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let action = match DangerousAction::parse(&body.action) {
+        Ok(a) => a,
+        Err(e) => return map_core_error(e),
+    };
+    let params = body.params.unwrap_or_else(|| json!({}));
+    if action == DangerousAction::Replay
+        && let Err(e) = check_replay_guard_params(
+            state.config_repo.raw_store(),
+            body.target_table.trim(),
+            &params,
+        )
+        .await
+    {
+        return map_core_error(e);
+    }
+    match state
+        .approvals
+        .request(
+            &auth.username,
+            auth.role,
+            action,
+            &body.target_table,
+            params,
+            &body.reason,
+        )
+        .await
+    {
+        Ok(req) => (StatusCode::CREATED, Json::<ApprovalRequest>(req)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_users_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiCreateUserRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/users").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_admin()) {
+        return resp;
+    }
+    let role = match Role::parse(&body.role) {
+        Ok(r) => r,
+        Err(e) => return map_core_error(e),
+    };
+    match state
+        .users
+        .create_user(&body.username, &body.password, role)
+        .await
+    {
+        Ok(created) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "user.create",
+                &created.username,
+                None,
+                Some(serde_json::to_value(&created).unwrap_or(Value::Null)),
+                "ok",
+            )
+            .await;
+            (StatusCode::CREATED, Json::<PublicUser>(created)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
 }

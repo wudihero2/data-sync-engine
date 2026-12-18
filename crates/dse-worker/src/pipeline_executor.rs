@@ -19,14 +19,21 @@ use dse_core::traits::{ConfigStore, Notifier, SecretProvider};
 use dse_core::{Error, Result, Split};
 use dse_jobs::{JobAction, JobSpec};
 use dse_ops::{AlertEvent, AlertKind, AlertSeverity};
+use dse_pipeline::schema::DorisLocation;
 use dse_pipeline::{
-    Hooks, MetaNamesStore, PipelineContext, PipelineSettings, PurgeGuard, PurgedBounds, Sinks,
-    Stores, WallClock, run_job,
+    Hooks, MetaNamesStore, OracleEngineSource, PipelineContext, PipelineSettings, PurgeGuard,
+    PurgedBounds, Sinks, Stores, SyncMode, TableSpec, WallClock, bootstrap_table, run_job,
 };
 use dse_purge_doris::load_purge_guard;
 use dse_server::{ConfigRepo, MetaRevisionStore};
-use std::collections::BTreeMap;
+use dse_sink_doris::Doris;
+use dse_sink_doris::ddl::DdlOptions;
+use dse_source_oracle::{
+    CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 use tracing::info;
 
 const META_REVISIONS_KEY_PREFIX: &str = "meta_columns:revisions:";
@@ -252,32 +259,205 @@ pub fn build_pipeline_context(
         sinks,
         settings,
     )
+    .with_config_store(Arc::clone(&stores.config_store))
     .with_hooks(hooks)
 }
 
+fn split_owner_table(raw: &str, default_owner: Option<&str>) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    if let Some((owner, tbl)) = trimmed.split_once('.') {
+        let o = owner.trim();
+        let t = tbl.trim();
+        if o.is_empty() || t.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "invalid Oracle table reference '{raw}' (expected OWNER.TABLE)"
+            )));
+        }
+        return Ok((o.to_string(), t.to_string()));
+    }
+    if let Some(o) = default_owner
+        && !trimmed.is_empty()
+    {
+        return Ok((o.to_string(), trimmed.to_string()));
+    }
+    Err(Error::InvalidInput(format!(
+        "Oracle table '{raw}' must include schema owner (OWNER.TABLE)"
+    )))
+}
+
+/// On-demand loader that resolves sources and sync tables from `ConfigStore`, builds their
+/// [`OracleEngineSource`] and idempotently bootstraps/binds them into [`PipelineContext`].
+#[derive(Clone)]
+pub struct DynamicPipelineLoader {
+    config_repo: ConfigRepo,
+    doris: Doris,
+    secrets: Arc<dyn SecretProvider>,
+    log_db: String,
+    raw_db: String,
+    raw_v_db: String,
+    ddl_options: DdlOptions,
+    sources: Arc<Mutex<HashMap<String, OracleEngineSource>>>,
+}
+
+impl DynamicPipelineLoader {
+    pub fn new(
+        config_repo: ConfigRepo,
+        doris: Doris,
+        secrets: Arc<dyn SecretProvider>,
+        log_db: impl Into<String>,
+        raw_db: impl Into<String>,
+        raw_v_db: impl Into<String>,
+        ddl_options: DdlOptions,
+    ) -> Self {
+        Self {
+            config_repo,
+            doris,
+            secrets,
+            log_db: log_db.into(),
+            raw_db: raw_db.into(),
+            raw_v_db: raw_v_db.into(),
+            ddl_options,
+            sources: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub async fn ensure_source_loaded(
+        &self,
+        ctx: &PipelineContext,
+        source_name: &str,
+    ) -> Result<OracleEngineSource> {
+        {
+            let guard = self.sources.lock().await;
+            if let Some(existing) = guard.get(source_name) {
+                if ctx.source(source_name).is_err() {
+                    ctx.add_source(Arc::new(existing.clone()))?;
+                }
+                return Ok(existing.clone());
+            }
+        }
+        let src = self
+            .config_repo
+            .get_source(source_name)
+            .await?
+            .ok_or_else(|| Error::InvalidInput(format!("unknown source '{source_name}'")))?
+            .item;
+        let ora_cfg = OracleConfig::new(
+            &src.name,
+            &src.dsn,
+            &src.username,
+            &src.secret_ref,
+            &src.timezone,
+        );
+        let connector = OracleConnector::new(ora_cfg, Arc::clone(&self.secrets))?;
+        let ora_source = OracleEngineSource::new(OracleClient::new(connector));
+        let mut guard = self.sources.lock().await;
+        let cached = guard.entry(src.name.clone()).or_insert(ora_source).clone();
+        if ctx.source(&src.name).is_err() {
+            ctx.add_source(Arc::new(cached.clone()))?;
+        }
+        Ok(cached)
+    }
+
+    pub async fn ensure_table_loaded(&self, ctx: &PipelineContext, table_name: &str) -> Result<()> {
+        if ctx.table(table_name).is_ok() {
+            return Ok(());
+        }
+        let tbl = self
+            .config_repo
+            .get_table(table_name)
+            .await?
+            .ok_or_else(|| Error::InvalidInput(format!("unknown table '{table_name}'")))?
+            .item;
+        let ora_source = self.ensure_source_loaded(ctx, &tbl.source).await?;
+        let (owner, source_table) = split_owner_table(&tbl.src_table, None)?;
+        let cdc_table = match &tbl.cdc_table {
+            Some(raw) if !raw.trim().is_empty() => {
+                let (_cdc_owner, cdc_tbl) = split_owner_table(raw, Some(&owner))?;
+                Some((cdc_tbl, CdcColumnNames::default()))
+            }
+            _ => None,
+        };
+        let mode = match tbl.mode.as_str() {
+            "cdc" => SyncMode::Cdc,
+            "batch_incr" => SyncMode::Incremental {
+                watermark_column: tbl.seq_column.clone().ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "batch_incr table '{}' requires seq_column",
+                        tbl.name
+                    ))
+                })?,
+            },
+            "batch_full" => SyncMode::Incremental {
+                watermark_column: tbl.seq_column.clone().unwrap_or_default(),
+            },
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "unsupported sync mode '{other}' for table '{}'",
+                    tbl.name
+                )));
+            }
+        };
+        let spec = TableSpec {
+            table: tbl.name.clone(),
+            owner,
+            source_table,
+            cdc_table,
+            mode,
+            meta: tbl.meta_columns.clone(),
+            meta_version: Some(tbl.meta_columns_version),
+            schema_options: SourceSchemaOptions::default(),
+            doris: DorisLocation {
+                log_db: self.log_db.clone(),
+                log_table: tbl.name.clone(),
+                raw_db: self.raw_db.clone(),
+                raw_table: tbl.name.clone(),
+                raw_v_db: self.raw_v_db.clone(),
+            },
+            ddl_options: self.ddl_options.clone(),
+        };
+        let report = bootstrap_table(&ora_source, &self.doris, &spec).await?;
+        ctx.put_table(report.entry(&spec, &tbl.source))?;
+        Ok(())
+    }
+}
+
 /// Worker [`JobExecutor`] dispatching:
-/// - `JobAction::Dq` -> configured [`DqJobExecutor`] (or `fallback`)
+/// - `JobAction::Dq` -> configured DQ executor (or `fallback`)
 /// - `JobAction::Purge` -> configured [`PurgeJobExecutor`] (or `fallback`)
 /// - All other `JobAction` variants -> [`dse_pipeline::run_job`]
 /// - Non-`JobSpec` splits -> `fallback`
 pub struct PipelineJobExecutor {
     ctx: PipelineContext,
-    dq: Option<Arc<DqJobExecutor>>,
+    loader: Option<DynamicPipelineLoader>,
+    dq: Option<Arc<dyn JobExecutor>>,
     purge: Option<Arc<PurgeJobExecutor>>,
     fallback: Arc<dyn JobExecutor>,
+    active_cdc_streams: Arc<Mutex<HashSet<String>>>,
 }
 
 impl PipelineJobExecutor {
     pub fn new(ctx: PipelineContext) -> Self {
         Self {
             ctx,
+            loader: None,
             dq: None,
             purge: None,
             fallback: Arc::new(StubJobExecutor),
+            active_cdc_streams: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
+    pub fn with_dynamic_loader(mut self, loader: DynamicPipelineLoader) -> Self {
+        self.loader = Some(loader);
+        self
+    }
+
     pub fn with_dq(mut self, dq: Arc<DqJobExecutor>) -> Self {
+        self.dq = Some(dq as Arc<dyn JobExecutor>);
+        self
+    }
+
+    pub fn with_dq_executor(mut self, dq: Arc<dyn JobExecutor>) -> Self {
         self.dq = Some(dq);
         self
     }
@@ -294,6 +474,25 @@ impl PipelineJobExecutor {
 
     pub fn context(&self) -> &PipelineContext {
         &self.ctx
+    }
+}
+
+struct ActiveStreamGuard {
+    set: Arc<Mutex<HashSet<String>>>,
+    table: String,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        let set = Arc::clone(&self.set);
+        let table = self.table.clone();
+        if let Ok(mut g) = set.try_lock() {
+            g.remove(&table);
+        } else {
+            tokio::spawn(async move {
+                set.lock().await.remove(&table);
+            });
+        }
     }
 }
 
@@ -324,7 +523,56 @@ impl JobExecutor for PipelineJobExecutor {
                     }
                     return self.fallback.execute_split(split).await;
                 }
+                JobAction::CdcStream(_) => {
+                    {
+                        let mut g = self.active_cdc_streams.lock().await;
+                        if !g.insert(spec.table.clone()) {
+                            info!(
+                                job_id = split.job_id,
+                                table = %spec.table,
+                                "cdc_stream already active in this worker; acknowledging duplicate split"
+                            );
+                            return Ok(0);
+                        }
+                    }
+                    let _guard = ActiveStreamGuard {
+                        set: Arc::clone(&self.active_cdc_streams),
+                        table: spec.table.clone(),
+                    };
+                    if let Some(ref loader) = self.loader {
+                        loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                    }
+                    let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
+                    info!(
+                        job_id = split.job_id,
+                        kind = outcome.kind,
+                        table = %outcome.table,
+                        summary = %outcome.summary,
+                        "pipeline job completed"
+                    );
+                    return Ok(outcome_row_count(&outcome.detail));
+                }
+                JobAction::SwitchSource(params) => {
+                    if let Some(ref loader) = self.loader {
+                        loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                        if let Some(ref target) = params.target_source {
+                            loader.ensure_source_loaded(&self.ctx, target).await?;
+                        }
+                    }
+                    let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
+                    info!(
+                        job_id = split.job_id,
+                        kind = outcome.kind,
+                        table = %outcome.table,
+                        summary = %outcome.summary,
+                        "pipeline job completed"
+                    );
+                    return Ok(outcome_row_count(&outcome.detail));
+                }
                 _ => {
+                    if let Some(ref loader) = self.loader {
+                        loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                    }
                     let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
                     info!(
                         job_id = split.job_id,
@@ -342,6 +590,14 @@ impl JobExecutor for PipelineJobExecutor {
 
     async fn enumerate_tick(&self, table: &str, fencing_token: u64) -> Result<Option<u64>> {
         self.fallback.enumerate_tick(table, fencing_token).await
+    }
+
+    fn manages_enumerator_leases(&self) -> bool {
+        true
+    }
+
+    fn on_shutdown(&self) {
+        self.ctx.shutdown.request_shutdown();
     }
 }
 

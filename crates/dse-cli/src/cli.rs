@@ -40,17 +40,17 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Manage data sources (read-only).
+    /// Manage data sources.
     Sources {
         #[command(subcommand)]
         action: SourcesAction,
     },
-    /// Inspect sync tables, bindings, and checkpoint status.
+    /// Inspect, create, and bootstrap sync tables.
     Tables {
         #[command(subcommand)]
         action: TablesAction,
     },
-    /// Inspect and control schedules.
+    /// Inspect, create, and control schedules.
     Schedules {
         #[command(subcommand)]
         action: SchedulesAction,
@@ -97,23 +97,128 @@ pub enum Command {
         #[command(subcommand)]
         action: MetaAction,
     },
+    /// Manage user accounts (admin only).
+    Users {
+        #[command(subcommand)]
+        action: UsersAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UsersAction {
+    /// Create a user account reading the password from an environment variable.
+    Create {
+        #[arg(long)]
+        username: String,
+        /// Environment variable containing the user's password (never passed on argv).
+        #[arg(long)]
+        password_env: String,
+        /// Role: viewer, operator, approver, or admin.
+        #[arg(long)]
+        role: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct SourceCreateArgs {
+    #[arg(long)]
+    pub name: String,
+    /// `oracle` or `doris`.
+    #[arg(long, default_value = "oracle")]
+    pub kind: String,
+    #[arg(long)]
+    pub source_group: Option<String>,
+    #[arg(long)]
+    pub dsn: String,
+    #[arg(long)]
+    pub username: String,
+    /// SecretProvider reference (e.g. `env:DSE_ORACLE_PASSWORD`).
+    #[arg(long)]
+    pub secret_ref: String,
+    #[arg(long, default_value = "UTC")]
+    pub timezone: String,
+    #[arg(long, default_value_t = false)]
+    pub change_probe: bool,
+    #[arg(long, default_value_t = false)]
+    pub disabled: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SourcesAction {
     List,
     Show { name: String },
+    Create(SourceCreateArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TableCreateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub source: String,
+    /// `cdc`, `batch_incr`, or `batch_full`.
+    #[arg(long, default_value = "cdc")]
+    pub mode: String,
+    /// Source table (`OWNER.TABLE`).
+    #[arg(long)]
+    pub src_table: String,
+    /// Oracle CDC table (`OWNER.CDC_TABLE`), required when `--mode cdc`.
+    #[arg(long)]
+    pub cdc_table: Option<String>,
+    /// Unique key column(s) (repeatable or comma-separated).
+    #[arg(long = "uk", required = true)]
+    pub uk_cols: Vec<String>,
+    #[arg(long)]
+    pub seq_column: Option<String>,
+    #[arg(long, default_value = "off")]
+    pub group_commit: String,
+    #[arg(long, default_value_t = false)]
+    pub two_phase_commit: bool,
+    #[arg(long, default_value_t = false)]
+    pub paused: bool,
+    /// Optional metadata column name overrides (`KEY=PHYSICAL_NAME`, repeatable).
+    #[arg(long = "meta", value_name = "KEY=NAME")]
+    pub meta_overrides: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum TablesAction {
     List,
-    Show { name: String },
+    Show {
+        name: String,
+    },
+    Create(TableCreateArgs),
+    /// Ensure Doris `log`, `raw`, and `raw_v` objects exist and record drift status.
+    Bootstrap {
+        name: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ScheduleCreateArgs {
+    #[arg(long)]
+    pub name: String,
+    #[arg(long)]
+    pub table: Option<String>,
+    /// `cdc_stream`, `batch_incr`, `full`, `reconcile`, `dq`, or `purge`.
+    #[arg(long)]
+    pub kind: String,
+    #[arg(long)]
+    pub cron: String,
+    #[arg(long, default_value = "UTC")]
+    pub timezone: String,
+    #[arg(long, default_value = "run_once")]
+    pub misfire_policy: String,
+    #[arg(long, default_value = "skip")]
+    pub overlap_policy: String,
+    #[arg(long, default_value_t = false)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SchedulesAction {
     List,
+    Create(ScheduleCreateArgs),
     Pause { name: String },
     Resume { name: String },
     RunNow { name: String },
@@ -170,9 +275,26 @@ pub enum PurgeAction {
     Preview(PurgePreviewArgs),
 }
 
+#[derive(Debug, Args)]
+pub struct ApprovalSubmitArgs {
+    /// Dangerous action: `datainit`, `switch_source`, `replay`, or `purge`.
+    #[arg(long)]
+    pub action: String,
+    /// Target sync table name.
+    #[arg(long)]
+    pub table: String,
+    /// Mandatory operational reason.
+    #[arg(long)]
+    pub reason: String,
+    /// Optional JSON parameters object.
+    #[arg(long, default_value = "{}")]
+    pub params: String,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ApprovalsAction {
     List,
+    Submit(ApprovalSubmitArgs),
     Approve {
         id: u64,
         #[arg(long)]

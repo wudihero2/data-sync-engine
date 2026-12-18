@@ -65,14 +65,14 @@ python3 -c 'import os,socket; host,port=os.environ["DSE_DORIS_FE_MYSQL"].rsplit(
 if [[ $# -gt 0 ]]; then
     for arg in "$@"; do
         case "$arg" in
-            dse-bench|dse-source-oracle|dse-dq|dse-reconcile|dse-worker|dse-pipeline|--workspace|--all)
+            dse-bench|dse-source-oracle|dse-dq|dse-reconcile|dse-worker|dse-pipeline|dse-systest|--workspace|--all)
                 echo 'Use the default run to route Oracle-dependent packages safely' >&2; exit 2 ;;
         esac
     done
     run_step selected-host cargo test --features it "$@"
 else
     # dse-purge-doris remains in the host workspace selection, including its IT.
-    host_excludes=(--exclude dse-bench --exclude dse-source-oracle --exclude dse-dq --exclude dse-reconcile --exclude dse-worker)
+    host_excludes=(--exclude dse-bench --exclude dse-source-oracle --exclude dse-dq --exclude dse-reconcile --exclude dse-worker --exclude dse-systest)
     pipeline_present=false
     if [[ -f crates/dse-pipeline/Cargo.toml ]]; then
         pipeline_present=true
@@ -87,8 +87,8 @@ else
     network="${DSE_ORACLE_IT_NETWORK:-test_doris_pipeline_pipeline}"
     if ! docker image inspect "$image" >/dev/null 2>&1 || ! docker network inspect "$network" >/dev/null 2>&1 || ! docker container inspect "$DSE_IT_ORACLE_CONTAINER" >/dev/null 2>&1; then
         echo 'Skipping Oracle-dependent tests: the configured local test image, network, or Oracle container is missing; nothing will be pulled or started.' >&2
-        RESULT_NAMES+=(oracle-source oracle-dq oracle-reconcile oracle-bench worker-all)
-        RESULT_CODES+=(unavailable unavailable unavailable unavailable unavailable)
+        RESULT_NAMES+=(oracle-source oracle-dq oracle-reconcile oracle-bench worker-all systest)
+        RESULT_CODES+=(unavailable unavailable unavailable unavailable unavailable unavailable)
         if [[ $pipeline_present == true ]]; then
             RESULT_NAMES+=(pipeline)
             RESULT_CODES+=(unavailable)
@@ -124,6 +124,7 @@ else
                 RESULT_CODES+=(pending)
             fi
         fi
+        run_step systest "$oracle_users" dev/it/run-oracle-it.sh dse-systest
     fi
 fi
 exit "$FAILED"

@@ -11,7 +11,7 @@ pub mod yaml;
 use crate::cli::{
     ApprovalsAction, AuditAction, Cli, Command, ConfigAction, EXIT_BAD_INPUT, EXIT_OK, JobsAction,
     MetaAction, PurgeAction, ReplayAction, SchedulesAction, SourcesAction, TablesAction,
-    TokensAction,
+    TokensAction, UsersAction,
 };
 use crate::client::{ApiClient, CliError, resolve_token};
 use crate::output::{summarize_json_diff, write_json, write_table};
@@ -55,6 +55,26 @@ struct CheckpointStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct BootstrapStatusItem {
+    bootstrapped_at: String,
+    log_state: String,
+    raw_state: String,
+    raw_v_state: String,
+    clean: bool,
+    #[serde(default)]
+    drift_items: Vec<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UserItem {
+    username: String,
+    role: String,
+    enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TableItem {
     version: u64,
     name: String,
@@ -68,6 +88,8 @@ struct TableItem {
     two_phase_commit: bool,
     paused: bool,
     checkpoint: CheckpointStatus,
+    #[serde(default)]
+    bootstrap: Option<BootstrapStatusItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -515,6 +537,30 @@ async fn execute(
                     write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
                 }
             }
+            SourcesAction::Create(args) => {
+                let payload = json!({
+                    "name": args.name,
+                    "kind": args.kind,
+                    "source_group": args.source_group,
+                    "dsn": args.dsn,
+                    "username": args.username,
+                    "secret_ref": args.secret_ref,
+                    "timezone": args.timezone,
+                    "change_probe": args.change_probe,
+                    "enabled": !args.disabled,
+                });
+                let item: SourceItem = api.post_json("/api/v1/sources", &payload).await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "created source '{}' (kind={}, version={})",
+                        item.name, item.kind, item.version
+                    )
+                    .map_err(io_err)?;
+                }
+            }
         },
 
         Command::Tables { action } => match action {
@@ -616,6 +662,62 @@ async fn execute(
                     write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
                 }
             }
+            TablesAction::Create(args) => {
+                let uk_cols: Vec<String> = args
+                    .uk_cols
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let meta_columns = parse_key_value_overrides(&args.meta_overrides)?;
+                let payload = json!({
+                    "name": args.name,
+                    "source": args.source,
+                    "mode": args.mode,
+                    "src_table": args.src_table,
+                    "cdc_table": args.cdc_table,
+                    "uk_cols": uk_cols,
+                    "seq_column": args.seq_column,
+                    "group_commit": args.group_commit,
+                    "two_phase_commit": args.two_phase_commit,
+                    "paused": args.paused,
+                    "meta_columns": meta_columns,
+                    "meta_columns_version": 1,
+                });
+                let item: TableItem = api.post_json("/api/v1/tables", &payload).await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "created table '{}' (source={}, mode={}, version={})",
+                        item.name, item.source, item.mode, item.version
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::Bootstrap { name } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let status: BootstrapStatusItem = api
+                    .post_empty(&format!("/api/v1/tables/{seg}/bootstrap"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &status).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "bootstrapped table '{}' (log={}, raw={}, raw_v={}, clean={}, drift={})",
+                        seg,
+                        status.log_state,
+                        status.raw_state,
+                        status.raw_v_state,
+                        status.clean,
+                        status.drift_items.len()
+                    )
+                    .map_err(io_err)?;
+                }
+            }
         },
 
         Command::Schedules { action } => match action {
@@ -650,6 +752,29 @@ async fn execute(
                             "NEXT_FIRE",
                         ],
                         &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            SchedulesAction::Create(args) => {
+                let payload = json!({
+                    "name": args.name,
+                    "sync_table": args.table,
+                    "job_kind": args.kind,
+                    "cron": args.cron,
+                    "timezone": args.timezone,
+                    "misfire_policy": args.misfire_policy,
+                    "overlap_policy": args.overlap_policy,
+                    "paused": args.paused,
+                });
+                let item: ScheduleItem = api.post_json("/api/v1/schedules", &payload).await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "created schedule '{}' (kind={}, cron='{}', version={})",
+                        item.name, item.job_kind, item.cron, item.version
                     )
                     .map_err(io_err)?;
                 }
@@ -967,6 +1092,27 @@ async fn execute(
                             "REASON",
                         ],
                         &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            ApprovalsAction::Submit(args) => {
+                let params: Value = serde_json::from_str(&args.params)
+                    .map_err(|e| CliError::bad_input(format!("invalid --params JSON: {e}")))?;
+                let payload = json!({
+                    "action": args.action,
+                    "target_table": args.table,
+                    "params": params,
+                    "reason": args.reason,
+                });
+                let req: ApprovalItem = api.post_json("/api/v1/approvals", &payload).await?;
+                if cli.json {
+                    write_json(out, &req).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "submitted approval #{} ({} on {}, status={})",
+                        req.id, req.action, req.target_table, req.status
                     )
                     .map_err(io_err)?;
                 }
@@ -1359,6 +1505,40 @@ async fn execute(
                         )
                         .map_err(io_err)?;
                     }
+                }
+            }
+        },
+        Command::Users { action } => match action {
+            UsersAction::Create {
+                username,
+                password_env,
+                role,
+            } => {
+                let password = std::env::var(&password_env).map_err(|_| {
+                    CliError::bad_input(format!(
+                        "password environment variable '{password_env}' is not set"
+                    ))
+                })?;
+                if password.is_empty() {
+                    return Err(CliError::bad_input(format!(
+                        "password environment variable '{password_env}' is empty"
+                    )));
+                }
+                let payload = json!({
+                    "username": username,
+                    "password": password,
+                    "role": role,
+                });
+                let created: UserItem = api.post_json("/api/v1/users", &payload).await?;
+                if cli.json {
+                    write_json(out, &created).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "created user '{}' (role={}, enabled={})",
+                        created.username, created.role, created.enabled
+                    )
+                    .map_err(io_err)?;
                 }
             }
         },

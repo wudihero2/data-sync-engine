@@ -446,6 +446,7 @@ async fn metrics_endpoint(State(state): State<AppState>) -> Response {
     }
 
     let now = Utc::now();
+    let control_store = dse_pipeline::ControlStore::new(state.config_repo.raw_store_arc());
     let mut tables = Vec::with_capacity(table_names.len());
     for table in table_names {
         let (pending_splits, leased_splits) =
@@ -453,11 +454,27 @@ async fn metrics_endpoint(State(state): State<AppState>) -> Response {
         let cp = state.state_store.load(&table).await.ok().flatten();
         let sum =
             CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let control_lag = control_store
+            .load(&table)
+            .await
+            .ok()
+            .and_then(|ctl| ctl.coverage)
+            .filter(|cov| cov.poll_ms > 0)
+            .map(|cov| {
+                let diff_ms = now.timestamp_millis().saturating_sub(cov.poll_ms).max(0) as u64;
+                diff_ms / 1000
+            });
+        let lag_seconds = match (sum.lag_seconds, control_lag) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         tables.push(TableMetricRow {
             table,
             pending_splits,
             leased_splits,
-            lag_seconds: sum.lag_seconds,
+            lag_seconds,
             holes: sum.hole_count as u64,
             suspect_holes: sum.suspect_hole_count as u64,
         });

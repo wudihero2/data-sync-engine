@@ -34,9 +34,10 @@ pub mod web;
 pub use api::{
     ApiApprovalDecision, ApiCheckpointStatus, ApiClusterResponse, ApiConfigBundle,
     ApiConfigDiffItem, ApiConfigImportRequest, ApiConfigImportResponse, ApiCreateTokenRequest,
-    ApiErrorBody, ApiJobsResponse, ApiLease, ApiMetaProfileResponse, ApiMetaRenameRequest,
-    ApiMetaTableResponse, ApiMetaUpdateProfileRequest, ApiNotificationChannel, ApiReplayRequest,
-    ApiSchedule, ApiScheduleRunResponse, ApiSource, ApiTable, ApiWorkItem, ApiWorker,
+    ApiCreateUserRequest, ApiErrorBody, ApiJobsResponse, ApiLease, ApiMetaProfileResponse,
+    ApiMetaRenameRequest, ApiMetaTableResponse, ApiMetaUpdateProfileRequest,
+    ApiNotificationChannel, ApiReplayRequest, ApiSchedule, ApiScheduleRunResponse, ApiSource,
+    ApiSubmitApprovalRequest, ApiTable, ApiWorkItem, ApiWorker,
 };
 pub use approval::{
     ApprovalPreview, ApprovalRequest, ApprovalService, ApprovalStatus, ApprovalStore,

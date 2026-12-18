@@ -6,13 +6,31 @@
 //! `--bootstrap-admin-password` / `DSE_BOOTSTRAP_ADMIN_PASSWORD`). Never uses a default password
 //! and never prints secrets or connection URLs.
 
+use dse_core::traits::SecretProvider;
+use dse_ops::ChainSecretProvider;
 use dse_server::{
     ApiTokenConfig, AppState, DEFAULT_TOKEN_MAX_TTL_DAYS, DEFAULT_TOKEN_TTL_DAYS, LoginRateLimiter,
-    SessionPruneConfig, StoreBundle, StoreConfig, StoreMode, build_router, generate_signing_key,
+    PipelineTableBootstrapper, SessionPruneConfig, StoreBundle, StoreConfig, StoreMode,
+    build_router, generate_signing_key,
 };
+use dse_sink_doris::Doris;
+use dse_sink_doris::ddl::DdlOptions;
 use std::env;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
+
+struct DorisCliConfig {
+    mysql_host: String,
+    mysql_port: u16,
+    be_host: Option<String>,
+    user: String,
+    password: String,
+    log_db: String,
+    raw_db: String,
+    raw_v_db: String,
+    replication_num: u16,
+}
 
 struct CliArgs {
     bind: SocketAddr,
@@ -22,11 +40,15 @@ struct CliArgs {
     bootstrap_admin: Option<String>,
     bootstrap_admin_password: Option<String>,
     session_secret: Option<String>,
+    doris: Option<DorisCliConfig>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
     let mut bind_str = env::var("DSE_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     let mut pg_url = env::var("DSE_PG_URL").ok().filter(|s| !s.trim().is_empty());
+    let mut pg_schema = env::var("DSE_PG_SCHEMA")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
     let mut store_mode_str = env::var("DSE_STORE_MODE").ok();
     let mut bootstrap_admin = env::var("DSE_BOOTSTRAP_ADMIN").ok();
     let mut bootstrap_admin_password = env::var("DSE_BOOTSTRAP_ADMIN_PASSWORD").ok();
@@ -62,6 +84,12 @@ fn parse_args() -> Result<CliArgs, String> {
                 pg_url = Some(
                     args.next()
                         .ok_or_else(|| "--pg-url requires a PostgreSQL URL".to_string())?,
+                );
+            }
+            "--pg-schema" => {
+                pg_schema = Some(
+                    args.next()
+                        .ok_or_else(|| "--pg-schema requires a schema name".to_string())?,
                 );
             }
             "--bootstrap-admin" => {
@@ -140,11 +168,59 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("--token-max-ttl-days must be > 0".to_string());
     }
 
+    let doris = env::var("DSE_DORIS_MYSQL_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|mysql_host| {
+            let mysql_port = env::var("DSE_DORIS_MYSQL_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(9030);
+            let be_host = env::var("DSE_DORIS_BE_HOST")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let user = env::var("DSE_DORIS_USER")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "root".to_string());
+            let password = env::var("DSE_DORIS_PASSWORD").unwrap_or_default();
+            let log_db = env::var("DSE_DORIS_LOG_DB")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "log".to_string());
+            let raw_db = env::var("DSE_DORIS_RAW_DB")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "raw".to_string());
+            let raw_v_db = env::var("DSE_DORIS_RAW_V_DB")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "raw_v".to_string());
+            let replication_num = env::var("DSE_DORIS_REPLICATION_NUM")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(1);
+            DorisCliConfig {
+                mysql_host,
+                mysql_port,
+                be_host,
+                user,
+                password,
+                log_db,
+                raw_db,
+                raw_v_db,
+                replication_num,
+            }
+        });
+
     Ok(CliArgs {
         bind,
         store: StoreConfig {
             mode,
             pg_url,
+            pg_schema,
             pg_max_connections: 10,
         },
         session_prune: SessionPruneConfig {
@@ -158,6 +234,7 @@ fn parse_args() -> Result<CliArgs, String> {
         bootstrap_admin,
         bootstrap_admin_password,
         session_secret,
+        doris,
     })
 }
 
@@ -194,7 +271,7 @@ async fn main() {
         }
     };
 
-    let state = AppState::from_bundle_full(
+    let mut state = AppState::from_bundle_full(
         bundle,
         signing_key,
         Duration::from_secs(8 * 3600),
@@ -205,6 +282,40 @@ async fn main() {
         ),
         cli.token_cfg,
     );
+
+    if let Some(d) = cli.doris {
+        let doris = match Doris::new(
+            &d.mysql_host,
+            d.mysql_port,
+            &d.user,
+            &d.password,
+            Duration::from_secs(5),
+            Duration::from_secs(120),
+        ) {
+            Ok(client) => client,
+            Err(e) => {
+                eprintln!("error: failed to build Doris client for table bootstrapper: {e}");
+                std::process::exit(1);
+            }
+        };
+        let be_host = d.be_host.clone();
+        if let Err(e) = doris
+            .discover(move |h, p| format!("http://{}:{p}", be_host.as_deref().unwrap_or(h)))
+            .await
+        {
+            eprintln!("error: failed to discover Doris BE for table bootstrapper: {e}");
+            std::process::exit(1);
+        }
+        let secrets: Arc<dyn SecretProvider> = Arc::new(ChainSecretProvider::default_standard());
+        let ddl_opts = DdlOptions {
+            buckets: Some(1),
+            replication_num: Some(d.replication_num),
+        };
+        let bootstrapper = PipelineTableBootstrapper::new(doris, secrets)
+            .with_databases(d.log_db, d.raw_db, d.raw_v_db)
+            .with_ddl_options(ddl_opts);
+        state = state.with_bootstrapper(Arc::new(bootstrapper));
+    }
 
     match (cli.bootstrap_admin, cli.bootstrap_admin_password) {
         (Some(user), Some(pass)) => {
@@ -234,9 +345,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let actual_addr = listener.local_addr().unwrap_or(cli.bind);
     eprintln!(
         "dse-server listening on http://{} (store={})",
-        cli.bind,
+        actual_addr,
         cli.store.mode.as_str()
     );
     if let Err(e) = axum::serve(listener, app).await {
