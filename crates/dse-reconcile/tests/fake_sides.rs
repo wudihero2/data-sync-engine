@@ -1,0 +1,341 @@
+//! Engine tests against in-memory sides.
+
+use dse_reconcile::testing::MemSide;
+use dse_reconcile::{
+    Key, RangeCount, ReconcileLimits, ReconcileReport, ReconcileRequest, SerialRange, reconcile,
+};
+use proptest::prelude::*;
+use std::collections::BTreeSet;
+
+fn k(serial: u64, op: char) -> Key {
+    Key { serial, op }
+}
+
+/// One I per serial, B + U on every third serial (they share the serial).
+fn oracle_keys(range: std::ops::Range<u64>) -> Vec<Key> {
+    let mut v = Vec::new();
+    for s in range {
+        if s % 3 == 0 {
+            v.push(k(s, 'B'));
+            v.push(k(s, 'U'));
+        } else {
+            v.push(k(s, 'I'));
+        }
+    }
+    v
+}
+
+fn run(o: &MemSide, l: &MemSide, req: &ReconcileRequest) -> ReconcileReport {
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(reconcile(o, l, req))
+        .unwrap()
+}
+
+fn expand(side: &MemSide, ranges: &[RangeCount]) -> BTreeSet<Key> {
+    ranges
+        .iter()
+        .flat_map(|r| side.keys_in(r.range).copied().collect::<Vec<_>>())
+        .collect()
+}
+
+#[test]
+fn identical_sides_with_duplicates_match_in_two_queries() {
+    let keys = oracle_keys(1..5000);
+    let o = MemSide::new(keys.clone());
+    let l = MemSide::new(keys.iter().chain(keys.iter().step_by(7)).copied());
+    let req = ReconcileRequest::new(SerialRange::new(1, 5000), 1000, 4999);
+    let r = run(&o, &l, &req);
+    assert!(r.is_clean() && r.extra_keys.is_empty() && r.extra_ranges.is_empty());
+    assert_eq!((r.buckets, r.matched_buckets), (5, 5));
+    assert_eq!(r.matched, vec![SerialRange::new(1, 5000)]);
+    assert_eq!(r.reconciled_through, 5000);
+    assert_eq!(r.queries(), 2);
+    assert!(r.repull.is_empty());
+}
+
+#[test]
+fn classifies_missing_pending_extra_and_purged() {
+    let all = oracle_keys(1..20_000);
+    let o = MemSide::new(all.clone());
+    let dropped: BTreeSet<Key> = [
+        k(5, 'I'),      // below the purge bound: ignored
+        k(1_200, 'U'),  // missing: only the U of a B+U pair
+        k(7_777, 'I'),  // missing, in a matched-count bucket after an extra
+        k(15_001, 'I'), // inside the open hole: pending
+        k(19_998, 'U'), // above the high watermark: pending
+    ]
+    .into_iter()
+    .collect();
+    let mut log: Vec<Key> = all
+        .iter()
+        .filter(|x| !dropped.contains(x))
+        // the log is missing the whole bucket [3000, 4000)
+        .filter(|x| !(3_000..4_000).contains(&x.serial))
+        .copied()
+        .collect();
+    log.push(k(7_778, 'D')); // extra (wrong op), same bucket as a missing key: counts equal
+    log.push(k(50, 'X')); // extra below the purge bound: ignored
+    log.extend(all.iter().take(500).copied()); // duplicates
+    let l = MemSide::new(log);
+
+    let mut req = ReconcileRequest::new(SerialRange::new(1, 20_000), 1_000, 19_990);
+    req.open_holes = vec![(15_000, 15_010)];
+    req.purge_bound = Some(1_000);
+    let r = run(&o, &l, &req);
+    println!("{}", r.summary());
+
+    assert_eq!(r.skipped_purged, Some(SerialRange::new(1, 1_000)));
+    assert_eq!(r.compared, SerialRange::new(1_000, 20_000));
+    assert_eq!(r.missing_keys, vec![k(1_200, 'U'), k(7_777, 'I')]);
+    assert_eq!(r.missing_ranges.len(), 1);
+    assert_eq!(r.missing_ranges[0].range, SerialRange::new(3_000, 4_000));
+    assert_eq!(r.missing_ranges[0].log_keys, 0);
+    assert_eq!(r.missing_ranges[0].oracle_keys, 1_000 + 334);
+    assert_eq!(r.pending_keys, vec![k(15_001, 'I'), k(19_998, 'U')]);
+    assert_eq!(r.extra_keys, vec![k(7_778, 'D')]);
+    assert!(r.extra_ranges.is_empty() && r.unresolved.is_empty());
+    assert_eq!(
+        r.repull,
+        vec![
+            SerialRange::new(1_200, 1_201),
+            SerialRange::new(3_000, 4_000),
+            SerialRange::new(7_777, 7_778),
+        ]
+    );
+    assert_eq!(r.reconciled_through, 1_200);
+    assert_eq!((r.buckets, r.matched_buckets), (19, 14));
+    assert!(!r.budget_exhausted);
+}
+
+#[test]
+fn whole_ranges_settle_without_key_queries() {
+    let o = MemSide::new(oracle_keys(1..10_000));
+    // log has nothing from 5000 on, and an extra block Oracle never had
+    let mut log: Vec<Key> = oracle_keys(1..5_000);
+    log.extend((20_000..20_050).map(|s| k(s, 'I')));
+    let l = MemSide::new(log);
+    let req = ReconcileRequest::new(SerialRange::new(0, 21_000), 1_000, 20_999);
+    let r = run(&o, &l, &req);
+    assert_eq!(r.queries(), 2, "one digest pair settles everything");
+    assert_eq!(
+        r.missing_ranges
+            .iter()
+            .map(|m| m.range.start)
+            .collect::<Vec<_>>(),
+        vec![5_000, 6_000, 7_000, 8_000, 9_000]
+    );
+    assert_eq!(r.repull, vec![SerialRange::new(5_000, 10_000)]);
+    assert_eq!(r.extra_ranges.len(), 1);
+    assert_eq!(r.extra_ranges[0].log_keys, 50);
+    assert_eq!(r.reconciled_through, 5_000);
+}
+
+#[test]
+fn budget_cap_reports_unresolved_ranges() {
+    let all = oracle_keys(1..100_000);
+    let o = MemSide::new(all.clone());
+    let l = MemSide::new(all.iter().filter(|x| x.serial % 9_973 != 0).copied());
+    let mut req = ReconcileRequest::new(SerialRange::new(1, 100_000), 10_000, 99_999);
+    req.limits.max_queries = 4;
+    req.limits.max_probes_per_query = 3;
+    let r = run(&o, &l, &req);
+    assert!(r.budget_exhausted);
+    assert_eq!(r.queries(), 4);
+    assert!(!r.unresolved.is_empty());
+    // the first narrowing batch ran, the rest is unresolved; nothing missing is lost
+    let truth: BTreeSet<u64> = (1..100_000).filter(|s| s % 9_973 == 0).collect();
+    for s in &truth {
+        assert!(r.repull.iter().any(|x| x.contains(*s)), "{s} not re-pulled");
+    }
+    assert!(r.reconciled_through <= *truth.first().unwrap());
+    assert_eq!(o.queries() + l.queries(), 4);
+}
+
+#[test]
+fn range_entirely_purged_or_empty() {
+    let o = MemSide::new(oracle_keys(1..100));
+    let l = MemSide::new(Vec::new());
+    let mut req = ReconcileRequest::new(SerialRange::new(1, 100), 10, 99);
+    req.purge_bound = Some(500);
+    let r = run(&o, &l, &req);
+    assert!(r.compared.is_empty() && r.is_clean());
+    assert_eq!(r.reconciled_through, 100);
+    assert_eq!(r.queries(), 0);
+}
+
+#[test]
+fn report_serializes() {
+    let o = MemSide::new(oracle_keys(1..10));
+    let l = MemSide::new(oracle_keys(1..5));
+    let r = run(
+        &o,
+        &l,
+        &ReconcileRequest::new(SerialRange::new(1, 10), 4, 9),
+    );
+    let json = serde_json::to_string(&r).unwrap();
+    let back: ReconcileReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, r);
+}
+
+#[derive(Debug, Clone)]
+struct Case {
+    span: u64,
+    oracle: Vec<Key>,
+    log: Vec<Key>,
+    hw: u64,
+    holes: Vec<(u64, u64)>,
+    purge: Option<u64>,
+    bucket: u64,
+    fanout: u64,
+    leaf: u64,
+}
+
+fn case() -> impl Strategy<Value = Case> {
+    (50u64..3_000).prop_flat_map(|span| {
+        (
+            proptest::collection::vec((1..span, 0usize..4), 0..400),
+            proptest::collection::vec(any::<prop::sample::Index>(), 0..60), // gaps
+            proptest::collection::vec(any::<prop::sample::Index>(), 0..60), // duplicates
+            proptest::collection::vec((1..span, 0usize..4), 0..20),         // extras
+            proptest::collection::vec((1..span, 0u64..40), 0..4),           // holes
+            0..span + 10,
+            prop::option::of(0..span / 2),
+            1u64..400,
+            2u64..20,
+            1u64..64,
+            any::<bool>(),
+        )
+            .prop_map(
+                move |(o, gaps, dups, extras, holes, hw, purge, bucket, fanout, leaf, big_gap)| {
+                    let ops = ['I', 'B', 'U', 'D'];
+                    let oracle: BTreeSet<Key> = o.iter().map(|(s, i)| k(*s, ops[*i])).collect();
+                    let ov: Vec<Key> = oracle.iter().copied().collect();
+                    let mut gone: BTreeSet<Key> = gaps
+                        .iter()
+                        .filter(|_| !ov.is_empty())
+                        .map(|i| *i.get(&ov))
+                        .collect();
+                    if big_gap {
+                        gone.extend(ov.iter().filter(|x| x.serial < span / 3).copied());
+                    }
+                    let mut log: Vec<Key> =
+                        ov.iter().filter(|x| !gone.contains(x)).copied().collect();
+                    let kept = log.clone();
+                    if !kept.is_empty() {
+                        log.extend(dups.iter().map(|i| *i.get(&kept)));
+                    }
+                    log.extend(
+                        extras
+                            .iter()
+                            .map(|(s, i)| k(*s, ops[*i]))
+                            .filter(|x| !oracle.contains(x)),
+                    );
+                    Case {
+                        span,
+                        oracle: ov,
+                        log,
+                        hw,
+                        holes: holes.iter().map(|(s, l)| (*s, s + l)).collect(),
+                        purge,
+                        bucket,
+                        fanout,
+                        leaf,
+                    }
+                },
+            )
+    })
+}
+
+fn request(c: &Case, max_queries: u32) -> ReconcileRequest {
+    let mut req = ReconcileRequest::new(SerialRange::new(1, c.span), c.bucket, c.hw);
+    req.open_holes = c.holes.clone();
+    req.purge_bound = c.purge;
+    req.limits = ReconcileLimits {
+        max_queries,
+        fanout: c.fanout,
+        leaf_width: c.leaf,
+        max_probes_per_query: 7,
+        max_leaf_width_per_query: 200,
+    };
+    req
+}
+
+fn pending(c: &Case, s: u64) -> bool {
+    s > c.hw || c.holes.iter().any(|(a, b)| *a <= s && s <= *b)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1000))]
+
+    /// With enough budget, every gap and every extra is found exactly and nothing else is reported.
+    #[test]
+    fn gaps_and_extras_found_exactly(c in case()) {
+        let o = MemSide::new(c.oracle.clone());
+        let l = MemSide::new(c.log.clone());
+        let r = run(&o, &l, &request(&c, 100_000));
+        let from = c.purge.unwrap_or(1).max(1);
+        let ov: BTreeSet<Key> = c.oracle.iter().filter(|x| x.serial >= from).copied().collect();
+        let lv: BTreeSet<Key> = c.log.iter().filter(|x| x.serial >= from).copied().collect();
+        let gaps: BTreeSet<Key> = ov.difference(&lv).copied().collect();
+        let want_missing: BTreeSet<Key> = gaps.iter().filter(|x| !pending(&c, x.serial)).copied().collect();
+        let want_pending: BTreeSet<Key> = gaps.iter().filter(|x| pending(&c, x.serial)).copied().collect();
+        let want_extra: BTreeSet<Key> = lv.difference(&ov).copied().collect();
+
+        let mut missing: BTreeSet<Key> = r.missing_keys.iter().copied().collect();
+        missing.extend(expand(&o, &r.missing_ranges));
+        let mut pend: BTreeSet<Key> = r.pending_keys.iter().copied().collect();
+        pend.extend(expand(&o, &r.pending_ranges));
+        let mut extra: BTreeSet<Key> = r.extra_keys.iter().copied().collect();
+        extra.extend(expand(&l, &r.extra_ranges));
+
+        prop_assert!(r.unresolved.is_empty() && !r.budget_exhausted);
+        prop_assert_eq!(&missing, &want_missing);
+        prop_assert_eq!(&pend, &want_pending);
+        prop_assert_eq!(&extra, &want_extra);
+        // whole-range reports really are one-sided
+        for m in r.missing_ranges.iter().chain(&r.pending_ranges) {
+            prop_assert_eq!(l.keys_in(m.range).count(), 0);
+        }
+        for m in &r.extra_ranges {
+            prop_assert_eq!(o.keys_in(m.range).count(), 0);
+        }
+        // re-pull covers exactly the missing serials (ranges only where the log has nothing)
+        for x in &want_missing {
+            prop_assert!(r.repull.iter().any(|g| g.contains(x.serial)));
+        }
+        for g in &r.repull {
+            prop_assert!((g.start..g.end).all(|s| !pending(&c, s)), "pending serial in re-pull {:?}", g);
+        }
+        // reconciled point: never past a gap, a hole or hw + 1 (a whole missing range
+        // holds it at the range start), never before the compared start
+        let first_gap = gaps.iter().map(|x| x.serial).min().unwrap_or(u64::MAX);
+        let first_hole = c.holes.iter().map(|h| h.0).min().unwrap_or(u64::MAX);
+        let first_range = r.missing_ranges.first().map_or(u64::MAX, |m| m.range.start);
+        let limit = [c.span, first_gap, first_hole, c.hw + 1, first_range].into_iter().min().unwrap();
+        prop_assert_eq!(r.reconciled_through, limit.max(r.compared.start));
+    }
+
+    /// With a tight budget, whatever is reported is still true and nothing missing is lost.
+    #[test]
+    fn tight_budget_stays_sound(c in case(), q in 2u32..8) {
+        let o = MemSide::new(c.oracle.clone());
+        let l = MemSide::new(c.log.clone());
+        let r = run(&o, &l, &request(&c, q));
+        prop_assert!(r.queries() <= q);
+        let from = r.compared.start;
+        let ov: BTreeSet<Key> = c.oracle.iter().filter(|x| x.serial >= from).copied().collect();
+        let lv: BTreeSet<Key> = c.log.iter().filter(|x| x.serial >= from).copied().collect();
+        for x in &r.missing_keys {
+            prop_assert!(ov.contains(x) && !lv.contains(x) && !pending(&c, x.serial));
+        }
+        for x in &r.extra_keys {
+            prop_assert!(lv.contains(x) && !ov.contains(x));
+        }
+        for x in ov.difference(&lv).filter(|x| !pending(&c, x.serial)) {
+            prop_assert!(r.repull.iter().any(|g| g.contains(x.serial)), "{:?} lost", x);
+            prop_assert!(r.reconciled_through <= x.serial);
+        }
+    }
+}
