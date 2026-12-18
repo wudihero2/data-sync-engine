@@ -1,4 +1,7 @@
 //! Buffered Content-Length Stream Load and SQL access.
+pub mod apply;
+pub mod sql;
+pub mod swap;
 use async_trait::async_trait;
 use dse_core::{
     Error, RecordBatch, Result,

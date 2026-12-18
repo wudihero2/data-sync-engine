@@ -1,0 +1,430 @@
+//! Shadow table lifecycle and atomic swap on Doris (`SwapTarget`, design 7.1 / 8.1).
+//!
+//! * `prepare_shadow` creates `raw.{table}__shadow` with `CREATE TABLE ... LIKE` the live
+//!   table. An existing shadow is dropped first unless it is a backup still inside its
+//!   retention window, which is an error.
+//! * `swap_shadow` runs `ALTER TABLE raw.X REPLACE WITH TABLE X__shadow PROPERTIES('swap'='true')`.
+//!   The caller must hold the engine's exclusive `WriteGate`. Before swapping, this client's
+//!   HTTP loads into both tables are drained ([`Doris::drain_table`]) and every two-phase
+//!   transaction on either table that is still precommitted is settled through a
+//!   [`TxnResolver`] (commit or abort); the swap then waits until no transaction for those
+//!   tables is still preparing, precommitted or committed-but-unpublished. Stage 0 spike 3
+//!   showed that a load in flight across a swap is silently lost.
+//! * After the swap the old live table (now `X__shadow`) is marked as a backup with a table
+//!   COMMENT `dse:backup of=<X> swapped_at_ms=<ms> retain_until_ms=<ms>`, and the new live
+//!   table gets the old live table's comment back.
+//! * `drop_shadow` drops the shadow unless it is a backup whose retention has not expired.
+//!
+//! Transactions are matched to a table by the Stream Load label `{table}_{batch}_{uuid}` that
+//! [`Doris::load`] assigns.
+use crate::{
+    Doris,
+    apply::{Bindings, TableBinding, map_missing},
+    sql::qualified,
+};
+use async_trait::async_trait;
+use dse_core::{Error, Result, meta_columns::MetaColumn};
+use dse_engine::traits::{BackupRetention, RawTarget, SwapReceipt, SwapTarget};
+use mysql_async::{Row, prelude::Queryable};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::Backend(e.to_string())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+const BACKUP_TAG: &str = "dse:backup";
+
+/// The backup marker COMMENT for a swapped-out table.
+pub fn backup_comment(r: &BackupRetention) -> String {
+    format!(
+        "{BACKUP_TAG} of={} swapped_at_ms={} retain_until_ms={}",
+        r.table, r.swapped_at_ms, r.retain_until_ms
+    )
+}
+
+/// Parse a backup marker COMMENT; `None` when the comment is not one.
+pub fn parse_backup_comment(comment: &str) -> Option<BackupRetention> {
+    let rest = comment.strip_prefix(BACKUP_TAG)?;
+    let (mut table, mut swapped, mut retain) = (None, None, None);
+    for part in rest.split_whitespace() {
+        match part.split_once('=')? {
+            ("of", v) => table = Some(v.to_string()),
+            ("swapped_at_ms", v) => swapped = v.parse().ok(),
+            ("retain_until_ms", v) => retain = v.parse().ok(),
+            _ => {}
+        }
+    }
+    Some(BackupRetention {
+        table: table?,
+        swapped_at_ms: swapped?,
+        retain_until_ms: retain?,
+    })
+}
+
+fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// Golden SQL for the swap statements.
+pub fn prepare_shadow_sql(b: &TableBinding) -> Result<String> {
+    Ok(format!(
+        "CREATE TABLE {} LIKE {}",
+        b.raw(RawTarget::Shadow)?,
+        b.raw(RawTarget::Live)?
+    ))
+}
+pub fn swap_sql(b: &TableBinding) -> Result<String> {
+    Ok(format!(
+        "ALTER TABLE {} REPLACE WITH TABLE {} PROPERTIES('swap' = 'true')",
+        b.raw(RawTarget::Live)?,
+        crate::sql::identifier(&b.shadow_table())?
+    ))
+}
+pub fn comment_sql(b: &TableBinding, target: RawTarget, comment: &str) -> Result<String> {
+    Ok(format!(
+        "ALTER TABLE {} MODIFY COMMENT {}",
+        b.raw(target)?,
+        literal(comment)
+    ))
+}
+pub fn count_live_sql(b: &TableBinding, target: RawTarget) -> Result<String> {
+    Ok(format!(
+        "SELECT COUNT(*) FROM {} WHERE {} = 0",
+        b.raw(target)?,
+        crate::sql::identifier(b.schema.meta_name(MetaColumn::IsDeleted))?
+    ))
+}
+
+/// One two-phase Stream Load transaction found on a table before a swap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTxn {
+    pub id: u64,
+    pub label: String,
+    /// Physical table the label belongs to.
+    pub table: String,
+    /// Doris `TransactionStatus` (`PREPARE`, `PRECOMMITTED`, `COMMITTED`).
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnDecision {
+    Commit,
+    Abort,
+}
+
+/// Decides what happens to a precommitted transaction found before a swap. The engine knows
+/// whether the batch behind the label was checkpointed (commit) or will be resent (abort).
+#[async_trait]
+pub trait TxnResolver: Send + Sync {
+    async fn decide(&self, txn: &OpenTxn) -> Result<TxnDecision>;
+}
+
+/// Resolver that gives every precommitted transaction the same decision.
+pub struct Always(pub TxnDecision);
+
+#[async_trait]
+impl TxnResolver for Always {
+    async fn decide(&self, _txn: &OpenTxn) -> Result<TxnDecision> {
+        Ok(self.0)
+    }
+}
+
+/// Whether `label` was produced by [`Doris::load`] for `table`: `{table}_{digits}_{32 hex}`.
+pub fn label_matches(label: &str, table: &str) -> bool {
+    let Some(rest) = label.strip_prefix(table).and_then(|r| r.strip_prefix('_')) else {
+        return false;
+    };
+    let Some((batch, id)) = rest.split_once('_') else {
+        return false;
+    };
+    !batch.is_empty()
+        && batch.bytes().all(|c| c.is_ascii_digit())
+        && id.len() == 32
+        && id.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// [`SwapTarget`] on a real Doris cluster.
+pub struct DorisSwapTarget {
+    doris: Doris,
+    bindings: Bindings,
+    resolver: Arc<dyn TxnResolver>,
+    retention: Duration,
+    settle_timeout: Duration,
+}
+
+impl DorisSwapTarget {
+    pub fn new(
+        doris: Doris,
+        bindings: Bindings,
+        resolver: Arc<dyn TxnResolver>,
+        retention: Duration,
+    ) -> Self {
+        Self {
+            doris,
+            bindings,
+            resolver,
+            retention,
+            settle_timeout: Duration::from_secs(60),
+        }
+    }
+
+    pub fn with_settle_timeout(mut self, timeout: Duration) -> Self {
+        self.settle_timeout = timeout;
+        self
+    }
+
+    async fn first_u64(&self, sql: String) -> Result<u64> {
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let v: Option<u64> = conn.query_first(sql).await.map_err(map_missing)?;
+        Ok(v.unwrap_or(0))
+    }
+
+    async fn exec(&self, sql: String) -> Result<()> {
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        conn.query_drop(sql).await.map_err(map_missing)
+    }
+
+    /// Table COMMENT, or `None` when the table does not exist.
+    pub async fn table_comment(&self, db: &str, table: &str) -> Result<Option<String>> {
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let row: Option<Option<String>> = conn
+            .exec_first(
+                "SELECT TABLE_COMMENT FROM information_schema.tables \
+                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                (db, table),
+            )
+            .await
+            .map_err(err)?;
+        Ok(row.map(Option::unwrap_or_default))
+    }
+
+    /// Retention marker of the shadow table, if it is a swapped-out backup.
+    pub async fn backup_retention(&self, table: &str) -> Result<Option<BackupRetention>> {
+        let b = self.bindings.get(table)?;
+        Ok(self
+            .table_comment(&b.raw_db, &b.shadow_table())
+            .await?
+            .as_deref()
+            .and_then(parse_backup_comment))
+    }
+
+    /// Drop the shadow unless it is a backup still inside its retention window.
+    async fn drop_unretained(&self, b: &TableBinding) -> Result<()> {
+        let Some(comment) = self.table_comment(&b.raw_db, &b.shadow_table()).await? else {
+            return Ok(());
+        };
+        if let Some(r) = parse_backup_comment(&comment)
+            && r.retain_until_ms > now_ms()
+        {
+            return Err(Error::InvalidInput(format!(
+                "{} is a backup of {} retained until {} ms",
+                b.shadow_table(),
+                r.table,
+                r.retain_until_ms
+            )));
+        }
+        self.exec(format!(
+            "DROP TABLE IF EXISTS {}",
+            b.raw(RawTarget::Shadow)?
+        ))
+        .await
+    }
+
+    /// Transactions on `tables` in `db` that are not finished yet.
+    pub async fn open_transactions(&self, db: &str, tables: &[String]) -> Result<Vec<OpenTxn>> {
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let dbs: Vec<Row> = conn.query("SHOW PROC '/transactions'").await.map_err(err)?;
+        let Some(db_id) = dbs.iter().find_map(|r| {
+            (r.get_opt::<String, _>("DbName")?.ok()? == db)
+                .then(|| r.get_opt::<String, _>("DbId")?.ok())
+                .flatten()
+        }) else {
+            return Ok(Vec::new());
+        };
+        if !db_id.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(err(format!("unexpected DbId {db_id}")));
+        }
+        let rows: Vec<Row> = conn
+            .query(format!("SHOW PROC '/transactions/{db_id}/running'"))
+            .await
+            .map_err(err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let get = |name: &str| r.get_opt::<String, _>(name).and_then(|v| v.ok());
+            let (Some(id), Some(label), Some(status)) =
+                (get("TransactionId"), get("Label"), get("TransactionStatus"))
+            else {
+                continue;
+            };
+            // `label_matches` on `X` also rejects `X__shadow_...`: its batch part is not digits.
+            if let Some(table) = tables.iter().find(|t| label_matches(&label, t)) {
+                out.push(OpenTxn {
+                    id: id.parse().map_err(err)?,
+                    label,
+                    table: table.clone(),
+                    status,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Commit or abort every precommitted transaction on the tables and wait until no
+    /// transaction on them is still running.
+    pub async fn settle_transactions(&self, db: &str, tables: &[String]) -> Result<Vec<OpenTxn>> {
+        let deadline = Instant::now() + self.settle_timeout;
+        let mut settled = Vec::new();
+        loop {
+            let open = self.open_transactions(db, tables).await?;
+            if open.is_empty() {
+                return Ok(settled);
+            }
+            for txn in open.iter().filter(|t| t.status == "PRECOMMITTED") {
+                let decision = self.resolver.decide(txn).await?;
+                self.doris
+                    .finish_transaction(db, txn.id, decision == TxnDecision::Commit)
+                    .await?;
+                settled.push(txn.clone());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Backend(format!(
+                    "transactions still open on {db}.{tables:?} after {:?}: {open:?}",
+                    self.settle_timeout
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+#[async_trait]
+impl SwapTarget for DorisSwapTarget {
+    async fn prepare_shadow(&self, table: &str) -> Result<()> {
+        let b = self.bindings.get(table)?;
+        self.drop_unretained(&b).await?;
+        self.exec(prepare_shadow_sql(&b)?).await
+    }
+
+    async fn count_rows(&self, table: &str, target: RawTarget) -> Result<u64> {
+        let b = self.bindings.get(table)?;
+        self.first_u64(count_live_sql(&b, target)?).await
+    }
+
+    async fn swap_shadow(&self, table: &str) -> Result<SwapReceipt> {
+        let b = self.bindings.get(table)?;
+        let shadow = b.shadow_table();
+        if self.table_comment(&b.raw_db, &shadow).await?.is_none() {
+            return Err(Error::NotFound);
+        }
+        let live_comment = self
+            .table_comment(&b.raw_db, &b.raw_table)
+            .await?
+            .ok_or(Error::NotFound)?;
+        // Lock order: live name sorts before `{live}__shadow`.
+        let _live = self.doris.drain_table(&b.raw_db, &b.raw_table).await;
+        let _shadow = self.doris.drain_table(&b.raw_db, &shadow).await;
+        self.settle_transactions(&b.raw_db, &[b.raw_table.clone(), shadow.clone()])
+            .await?;
+        self.exec(swap_sql(&b)?).await?;
+        let swapped_at_ms = now_ms();
+        let retention = BackupRetention {
+            table: b.raw_table.clone(),
+            swapped_at_ms,
+            retain_until_ms: swapped_at_ms + self.retention.as_millis() as u64,
+        };
+        self.exec(comment_sql(
+            &b,
+            RawTarget::Shadow,
+            &backup_comment(&retention),
+        )?)
+        .await?;
+        if parse_backup_comment(&live_comment).is_none() {
+            self.exec(comment_sql(&b, RawTarget::Live, &live_comment)?)
+                .await?;
+        }
+        Ok(SwapReceipt {
+            table: table.to_string(),
+            live_rows_after_swap: self.count_rows(table, RawTarget::Live).await?,
+            backup_rows_in_shadow: self.count_rows(table, RawTarget::Shadow).await?,
+        })
+    }
+
+    async fn drop_shadow(&self, table: &str) -> Result<()> {
+        let b = self.bindings.get(table)?;
+        self.drop_unretained(&b).await
+    }
+}
+
+/// `db.table` of the shadow, for logs and errors.
+pub fn shadow_name(b: &TableBinding) -> Result<String> {
+    qualified(&b.raw_db, &b.shadow_table())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_engine::testkit::{lot_schema, lot_schema_with_meta, renamed_meta};
+
+    #[test]
+    fn swap_golden() {
+        let b = TableBinding::new(lot_schema("lot"), "log", "raw");
+        assert_eq!(
+            prepare_shadow_sql(&b).unwrap(),
+            "CREATE TABLE `raw`.`lot__shadow` LIKE `raw`.`lot`"
+        );
+        assert_eq!(
+            swap_sql(&b).unwrap(),
+            "ALTER TABLE `raw`.`lot` REPLACE WITH TABLE `lot__shadow` PROPERTIES('swap' = 'true')"
+        );
+        assert_eq!(
+            count_live_sql(&b, RawTarget::Shadow).unwrap(),
+            "SELECT COUNT(*) FROM `raw`.`lot__shadow` WHERE `__is_deleted` = 0"
+        );
+        let r = TableBinding::new(lot_schema_with_meta("lot", renamed_meta()), "log", "raw");
+        assert_eq!(
+            count_live_sql(&r, RawTarget::Live).unwrap(),
+            "SELECT COUNT(*) FROM `raw`.`lot` WHERE `chg_deleted` = 0"
+        );
+        assert_eq!(
+            comment_sql(&b, RawTarget::Shadow, "it's").unwrap(),
+            "ALTER TABLE `raw`.`lot__shadow` MODIFY COMMENT 'it''s'"
+        );
+        assert_eq!(shadow_name(&b).unwrap(), "`raw`.`lot__shadow`");
+    }
+
+    #[test]
+    fn backup_comment_roundtrip() {
+        let r = BackupRetention {
+            table: "lot".into(),
+            swapped_at_ms: 5,
+            retain_until_ms: 9,
+        };
+        let c = backup_comment(&r);
+        assert_eq!(c, "dse:backup of=lot swapped_at_ms=5 retain_until_ms=9");
+        assert_eq!(parse_backup_comment(&c), Some(r));
+        assert_eq!(parse_backup_comment("raw table"), None);
+        assert_eq!(parse_backup_comment("dse:backup of=lot"), None);
+    }
+
+    #[test]
+    fn labels_match_only_their_table() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert!(label_matches(&format!("lot_42_{id}"), "lot"));
+        assert!(!label_matches(&format!("lot__shadow_42_{id}"), "lot"));
+        assert!(label_matches(
+            &format!("lot__shadow_42_{id}"),
+            "lot__shadow"
+        ));
+        assert!(!label_matches(&format!("lot_x_42_{id}"), "lot"));
+        assert!(!label_matches("lot_42_short", "lot"));
+    }
+}

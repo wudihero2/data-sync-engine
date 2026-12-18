@@ -1,0 +1,353 @@
+//! Live shadow lifecycle, swap and two-phase settlement on the test Doris.
+#![cfg(feature = "it")]
+mod support;
+
+use dse_coord_local::{Local, SystemClock};
+use dse_core::meta_columns::MetaColumn;
+use dse_engine::{
+    MemoryNotifier, RawTarget, SwapTarget, WriteGate,
+    testkit::{lot_schema, lot_schema_with_meta, renamed_meta},
+};
+use dse_sink_doris::{
+    Doris, Format, LoadMode,
+    apply::{Bindings, TableBinding},
+    swap::{Always, DorisSwapTarget, TxnDecision, parse_backup_comment},
+};
+use mysql_async::prelude::Queryable;
+use serde_json::{Map, Value, json};
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use support::*;
+
+fn target(
+    doris: &Doris,
+    b: &TableBinding,
+    decision: TxnDecision,
+    retention: Duration,
+) -> DorisSwapTarget {
+    let bindings = Bindings::default();
+    bindings.insert(b.clone()).unwrap();
+    DorisSwapTarget::new(
+        doris.clone(),
+        bindings,
+        Arc::new(Always(decision)),
+        retention,
+    )
+    .with_settle_timeout(Duration::from_secs(30))
+}
+
+/// JSON lines for direct raw rows with the given LOT_IDs.
+fn raw_rows(b: &TableBinding, keys: &[String], seq: i64) -> Vec<u8> {
+    let s = &b.schema;
+    let n = |c| s.meta_name(c).to_string();
+    let mut body = Vec::new();
+    for k in keys {
+        let mut o = Map::new();
+        o.insert("LOT_ID".into(), json!(k));
+        o.insert("STEP_NO".into(), json!(1));
+        o.insert("QTY".into(), json!("1.000"));
+        o.insert("NOTE".into(), Value::Null);
+        o.insert("UPDATED_AT".into(), json!(ts_text(BASE_US)));
+        o.insert("ROW_VERSION".into(), json!(1));
+        o.insert(n(MetaColumn::Src), json!("MFGA"));
+        o.insert(n(MetaColumn::Epoch), json!(1));
+        o.insert(n(MetaColumn::Seq), json!(seq.to_string()));
+        o.insert(n(MetaColumn::Mode), json!("batch_full"));
+        o.insert(n(MetaColumn::JobId), json!(1));
+        o.insert(n(MetaColumn::Worker), json!("it"));
+        o.insert(n(MetaColumn::ExtractedAt), json!(ts_text(BASE_US)));
+        o.insert(n(MetaColumn::IsDeleted), json!(0));
+        o.insert(n(MetaColumn::WriteId), json!(1));
+        serde_json::to_writer(&mut body, &Value::Object(o)).unwrap();
+        body.push(b'\n');
+    }
+    body
+}
+
+async fn keys(doris: &Doris, b: &TableBinding, t: RawTarget) -> BTreeSet<String> {
+    let mut conn = doris.sql.get_conn().await.unwrap();
+    conn.query::<String, _>(format!("SELECT LOT_ID FROM {}", b.raw(t).unwrap()))
+        .await
+        .unwrap()
+        .into_iter()
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shadow_lifecycle_swap_and_backup_marker() {
+    with_db(|doris, db| async move {
+        let b = binding(lot_schema_with_meta("lot_swap", renamed_meta()), &db);
+        create_tables(&doris, &b).await;
+        doris
+            .query(&format!(
+                "ALTER TABLE {} MODIFY COMMENT 'raw lot table'",
+                b.raw(RawTarget::Live).unwrap()
+            ))
+            .await
+            .unwrap();
+        let swap = target(&doris, &b, TxnDecision::Abort, Duration::from_secs(3600));
+        let old: Vec<String> = (0..3).map(|i| format!("OLD{i}")).collect();
+        let new: Vec<String> = (0..5).map(|i| format!("NEW{i}")).collect();
+        doris
+            .load(&db, &b.raw_table, 1, Format::JsonLines, LoadMode::Off, raw_rows(&b, &old, 1))
+            .await
+            .unwrap();
+
+        // Missing shadow: swap is NotFound.
+        assert!(matches!(
+            swap.swap_shadow("lot_swap").await,
+            Err(dse_core::Error::NotFound)
+        ));
+        swap.prepare_shadow("lot_swap").await.unwrap();
+        assert_eq!(swap.count_rows("lot_swap", RawTarget::Shadow).await.unwrap(), 0);
+        doris
+            .load(&db, &b.shadow_table(), 1, Format::JsonLines, LoadMode::Off, raw_rows(&b, &new, 1))
+            .await
+            .unwrap();
+        // A second prepare on an unswapped shadow recreates it empty.
+        swap.prepare_shadow("lot_swap").await.unwrap();
+        assert_eq!(swap.count_rows("lot_swap", RawTarget::Shadow).await.unwrap(), 0);
+        doris
+            .load(&db, &b.shadow_table(), 1, Format::JsonLines, LoadMode::Off, raw_rows(&b, &new, 1))
+            .await
+            .unwrap();
+        assert_eq!(swap.count_rows("lot_swap", RawTarget::Shadow).await.unwrap(), 5);
+        assert_eq!(swap.count_rows("lot_swap", RawTarget::Live).await.unwrap(), 3);
+
+        let receipt = swap.swap_shadow("lot_swap").await.unwrap();
+        assert_eq!(receipt.live_rows_after_swap, 5);
+        assert_eq!(receipt.backup_rows_in_shadow, 3);
+        assert_eq!(keys(&doris, &b, RawTarget::Live).await, new.iter().cloned().collect());
+        assert_eq!(keys(&doris, &b, RawTarget::Shadow).await, old.iter().cloned().collect());
+
+        let marker = swap.backup_retention("lot_swap").await.unwrap().unwrap();
+        assert_eq!(marker.table, "lot_swap");
+        assert_eq!(marker.retain_until_ms - marker.swapped_at_ms, 3_600_000);
+        let shadow_comment = swap
+            .table_comment(&db, &b.shadow_table())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_backup_comment(&shadow_comment), Some(marker));
+        assert_eq!(
+            swap.table_comment(&db, &b.raw_table).await.unwrap().as_deref(),
+            Some("raw lot table"),
+            "new live table keeps the live comment"
+        );
+        // Sequence column and MOW survive the swap on the new live table.
+        let create: Vec<(String, String)> = doris
+            .sql
+            .get_conn()
+            .await
+            .unwrap()
+            .query(format!("SHOW CREATE TABLE {}", b.raw(RawTarget::Live).unwrap()))
+            .await
+            .unwrap();
+        assert!(create[0].1.contains("chg_seq"), "{}", create[0].1);
+
+        // Retained backup: neither drop nor prepare may remove it.
+        assert!(swap.drop_shadow("lot_swap").await.is_err());
+        assert!(swap.prepare_shadow("lot_swap").await.is_err());
+        assert_eq!(swap.count_rows("lot_swap", RawTarget::Shadow).await.unwrap(), 3);
+        // Once retention has expired the backup goes.
+        let expired = target(&doris, &b, TxnDecision::Abort, Duration::ZERO);
+        let again = expired.prepare_shadow("lot_swap").await;
+        // The first target recorded a 1 h retention; rewrite the marker as expired.
+        assert!(again.is_err());
+        doris
+            .query(&format!(
+                "ALTER TABLE {} MODIFY COMMENT 'dse:backup of=lot_swap swapped_at_ms=1 retain_until_ms=2'",
+                b.raw(RawTarget::Shadow).unwrap()
+            ))
+            .await
+            .unwrap();
+        expired.drop_shadow("lot_swap").await.unwrap();
+        assert!(swap.backup_retention("lot_swap").await.unwrap().is_none());
+        assert!(swap.table_comment(&db, &b.shadow_table()).await.unwrap().is_none());
+        // Dropping an absent shadow is fine.
+        expired.drop_shadow("lot_swap").await.unwrap();
+    })
+    .await;
+}
+
+/// Precommitted 2PC loads on either table are settled before the swap.
+#[tokio::test(flavor = "multi_thread")]
+async fn swap_settles_precommitted_transactions() {
+    for decision in [TxnDecision::Commit, TxnDecision::Abort] {
+        with_db(move |doris, db| async move {
+            let b = binding(lot_schema("lot_2pc"), &db);
+            create_tables(&doris, &b).await;
+            let swap = target(&doris, &b, decision, Duration::from_secs(60));
+            swap.prepare_shadow("lot_2pc").await.unwrap();
+            let live = doris
+                .load(
+                    &db,
+                    &b.raw_table,
+                    7,
+                    Format::JsonLines,
+                    LoadMode::TwoPhase,
+                    raw_rows(&b, &["P_LIVE".into()], 1),
+                )
+                .await
+                .unwrap();
+            let shadow = doris
+                .load(
+                    &db,
+                    &b.shadow_table(),
+                    8,
+                    Format::JsonLines,
+                    LoadMode::TwoPhase,
+                    raw_rows(&b, &["P_SHADOW".into()], 1),
+                )
+                .await
+                .unwrap();
+            let open = swap
+                .open_transactions(&db, &[b.raw_table.clone(), b.shadow_table()])
+                .await
+                .unwrap();
+            let ids: BTreeSet<u64> = open.iter().map(|t| t.id).collect();
+            assert_eq!(
+                ids,
+                [live.transaction.unwrap(), shadow.transaction.unwrap()].into(),
+                "{open:?}"
+            );
+            assert!(open.iter().all(|t| t.status == "PRECOMMITTED"), "{open:?}");
+
+            swap.swap_shadow("lot_2pc").await.unwrap();
+            assert!(
+                swap.open_transactions(&db, &[b.raw_table.clone(), b.shadow_table()])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            // Committed rows landed before the swap: live's row is now in the backup.
+            let (in_live, in_backup) = (
+                keys(&doris, &b, RawTarget::Live).await,
+                keys(&doris, &b, RawTarget::Shadow).await,
+            );
+            match decision {
+                TxnDecision::Commit => {
+                    assert_eq!(in_live, ["P_SHADOW".to_string()].into());
+                    assert_eq!(in_backup, ["P_LIVE".to_string()].into());
+                }
+                TxnDecision::Abort => {
+                    assert!(in_live.is_empty() && in_backup.is_empty());
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// A writer keeps loading into live under the shared write gate while the swap takes the
+/// exclusive gate: every acknowledged row ends up in exactly the table it was written to.
+#[tokio::test(flavor = "multi_thread")]
+async fn swap_under_write_gate_loses_no_rows() {
+    with_db(|doris, db| async move {
+        let b = binding(lot_schema("lot_gate"), &db);
+        create_tables(&doris, &b).await;
+        let swap = Arc::new(target(
+            &doris,
+            &b,
+            TxnDecision::Abort,
+            Duration::from_secs(60),
+        ));
+        swap.prepare_shadow("lot_gate").await.unwrap();
+        doris
+            .load(
+                &db,
+                &b.shadow_table(),
+                1,
+                Format::JsonLines,
+                LoadMode::Off,
+                raw_rows(&b, &["SEED".into()], 1),
+            )
+            .await
+            .unwrap();
+        let clock = Arc::new(SystemClock::default());
+        let coord = Arc::new(Local::new(clock.clone() as _));
+        let gate = Arc::new(WriteGate::new(
+            coord.clone() as _,
+            coord.clone() as _,
+            Arc::new(MemoryNotifier::new()) as _,
+            clock as _,
+            2,
+            Duration::from_secs(30),
+        ));
+        let swapped = Arc::new(AtomicBool::new(false));
+
+        let writer = {
+            let (doris, db, b, gate, swapped) = (
+                doris.clone(),
+                db.clone(),
+                b.clone(),
+                gate.clone(),
+                swapped.clone(),
+            );
+            tokio::spawn(async move {
+                let (mut before, mut after) = (Vec::new(), Vec::new());
+                for i in 0..40 {
+                    let permit = loop {
+                        match gate.acquire_shared("lot_gate", "writer").await {
+                            Ok(p) => break p,
+                            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                        }
+                    };
+                    let key = format!("W{i:03}");
+                    let was_swapped = swapped.load(Ordering::SeqCst);
+                    doris
+                        .load(
+                            &db,
+                            &b.raw_table,
+                            i,
+                            Format::JsonLines,
+                            LoadMode::Off,
+                            raw_rows(&b, std::slice::from_ref(&key), 1),
+                        )
+                        .await
+                        .unwrap();
+                    permit.release().await.unwrap();
+                    if was_swapped {
+                        after.push(key)
+                    } else {
+                        before.push(key)
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+                (before, after)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let permit = gate
+            .acquire_exclusive(
+                "lot_gate",
+                "swapper",
+                Duration::from_secs(30),
+                Duration::from_millis(20),
+            )
+            .await
+            .unwrap();
+        swap.swap_shadow("lot_gate").await.unwrap();
+        swapped.store(true, Ordering::SeqCst);
+        permit.release().await.unwrap();
+        let (before, after) = writer.await.unwrap();
+        assert!(
+            !before.is_empty() && !after.is_empty(),
+            "{before:?} {after:?}"
+        );
+
+        let live = keys(&doris, &b, RawTarget::Live).await;
+        let backup = keys(&doris, &b, RawTarget::Shadow).await;
+        let expect_live: BTreeSet<String> =
+            after.iter().cloned().chain(["SEED".to_string()]).collect();
+        assert_eq!(live, expect_live);
+        assert_eq!(backup, before.iter().cloned().collect());
+    })
+    .await;
+}

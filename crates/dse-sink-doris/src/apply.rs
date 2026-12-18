@@ -1,0 +1,545 @@
+//! Server-side `log -> raw` apply (`RawApplier`, docs/schema.md 3.1).
+//!
+//! One `INSERT INTO raw SELECT ... FROM log` runs inside Doris over a `batch_id` range. It has
+//! the same semantics as the engine's `FakeDoris` apply, which is the behaviour spec:
+//!
+//! 1. Log rows are filtered by `batch_id_from..=batch_id_to`, then by the optional `epoch`
+//!    filter and the optional `serial_id > P` bound.
+//! 2. Among `I` / `U` / `D` rows, each composite unique key keeps the row with the highest
+//!    `seq`. Duplicates of one log row (at-least-once resends) carry the same `seq`; the one
+//!    with the highest `batch_id`, then `log_id`, wins, as the later write does in the fake.
+//!    A `D` row becomes a soft delete (`is_deleted = 1`, `deleted_at = cdc_created_at`).
+//! 3. `B` and `U` rows are paired by `(epoch, serial_id)` after each side is deduplicated with
+//!    `ROW_NUMBER` (lowest `batch_id`, then `log_id`, as the fake keeps the first). When the `B`
+//!    key differs from the `U` key the update changed the unique key, and the old key gets a
+//!    tombstone built from the `B` row with the `B` row's `seq`.
+//! 4. Both sets are written in one statement; the raw table's merge-on-write sequence column
+//!    (`seq`) decides between them and against rows already in `raw`, so ranges can be applied
+//!    in any order, in parallel, and rerun without changing the result.
+//!
+//! Every metadata column name comes from the table's [`MetaColumnNames`]
+//! (`TableSchema::meta`); source values are read from the log `json_payload` with an explicit
+//! `CAST` to the source column's Doris type ([`doris_type`]).
+//!
+//! **Payload contract** (for the log writer): `json_payload` is a JSON object keyed by source
+//! column name. Integers are JSON numbers, decimals are JSON strings or numbers holding the exact
+//! decimal text, timestamps are UTC text `YYYY-MM-DD HH:MM:SS[.ffffff]`, dates `YYYY-MM-DD`, and
+//! NULL is JSON `null`.
+//!
+//! `write_id` is a snowflake-shaped id computed in SQL from a millisecond range the applier
+//! reserves for the statement (`ROW_NUMBER` spread over 4096 ids per millisecond). Give the
+//! applier a worker number that no other snowflake generator uses.
+use crate::{Doris, sql::identifier, sql::qualified};
+use async_trait::async_trait;
+use dse_core::{Error, Result, meta_columns::MetaColumn};
+use dse_engine::{
+    TableSchema,
+    traits::{ApplyReceipt, ApplyRequest, RawApplier, RawTarget},
+};
+use mysql_async::prelude::Queryable;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::Backend(e.to_string())
+}
+
+/// Physical location of one synced table's `log`, `raw` and shadow tables.
+#[derive(Debug, Clone)]
+pub struct TableBinding {
+    pub schema: Arc<TableSchema>,
+    pub log_db: String,
+    pub log_table: String,
+    pub raw_db: String,
+    pub raw_table: String,
+}
+
+impl TableBinding {
+    /// Log and raw tables named after `schema.table` in the given databases.
+    pub fn new(schema: Arc<TableSchema>, log_db: &str, raw_db: &str) -> Self {
+        let table = schema.table.clone();
+        Self {
+            schema,
+            log_db: log_db.into(),
+            log_table: table.clone(),
+            raw_db: raw_db.into(),
+            raw_table: table,
+        }
+    }
+
+    /// `{raw_table}__shadow` (docs/schema.md 1): the shadow before a swap, the backup after it.
+    pub fn shadow_table(&self) -> String {
+        format!("{}__shadow", self.raw_table)
+    }
+
+    pub fn target_table(&self, target: RawTarget) -> String {
+        match target {
+            RawTarget::Live => self.raw_table.clone(),
+            RawTarget::Shadow => self.shadow_table(),
+        }
+    }
+
+    pub fn log(&self) -> Result<String> {
+        qualified(&self.log_db, &self.log_table)
+    }
+
+    pub fn raw(&self, target: RawTarget) -> Result<String> {
+        qualified(&self.raw_db, &self.target_table(target))
+    }
+
+    fn meta(&self, col: MetaColumn) -> Result<String> {
+        identifier(self.schema.meta_name(col))
+    }
+}
+
+/// Shared table registry keyed by the engine table name (`ApplyRequest::table`).
+#[derive(Debug, Clone, Default)]
+pub struct Bindings(Arc<RwLock<HashMap<String, TableBinding>>>);
+
+impl Bindings {
+    pub fn insert(&self, binding: TableBinding) -> Result<()> {
+        binding.schema.validate()?;
+        self.0
+            .write()
+            .map_err(|_| err("bindings poisoned"))?
+            .insert(binding.schema.table.clone(), binding);
+        Ok(())
+    }
+
+    pub fn get(&self, table: &str) -> Result<TableBinding> {
+        self.0
+            .read()
+            .map_err(|_| err("bindings poisoned"))?
+            .get(table)
+            .cloned()
+            .ok_or_else(|| Error::InvalidInput(format!("no Doris binding for table {table}")))
+    }
+}
+
+/// Doris type used to `CAST` a payload value and to declare the raw column.
+pub fn doris_type(data_type: &arrow::datatypes::DataType) -> Result<String> {
+    use arrow::datatypes::{DataType as D, TimeUnit};
+    Ok(match data_type {
+        D::Boolean => "BOOLEAN".into(),
+        D::Int8 => "TINYINT".into(),
+        D::Int16 | D::UInt8 => "SMALLINT".into(),
+        D::Int32 | D::UInt16 => "INT".into(),
+        D::Int64 | D::UInt32 => "BIGINT".into(),
+        D::UInt64 => "LARGEINT".into(),
+        D::Float32 => "FLOAT".into(),
+        D::Float64 => "DOUBLE".into(),
+        D::Utf8 | D::LargeUtf8 | D::Utf8View => "STRING".into(),
+        D::Decimal128(p, s) if *p >= 1 && *p <= 38 && *s >= 0 && (*s as u8) <= *p => {
+            format!("DECIMAL({p},{s})")
+        }
+        D::Date32 => "DATE".into(),
+        D::Timestamp(TimeUnit::Second, _) => "DATETIME".into(),
+        D::Timestamp(TimeUnit::Millisecond, _) => "DATETIME(3)".into(),
+        D::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _) => "DATETIME(6)".into(),
+        other => {
+            return Err(Error::InvalidInput(format!(
+                "no Doris type for source column type {other}"
+            )));
+        }
+    })
+}
+
+/// Raw metadata columns the apply writes, in statement order (`WrittenAt` uses its default).
+const RAW_APPLY_META: [MetaColumn; 17] = [
+    MetaColumn::SerialId,
+    MetaColumn::Op,
+    MetaColumn::CdcCreatedAt,
+    MetaColumn::Src,
+    MetaColumn::Epoch,
+    MetaColumn::LogId,
+    MetaColumn::BatchId,
+    MetaColumn::IngestedAt,
+    MetaColumn::Seq,
+    MetaColumn::Mode,
+    MetaColumn::JobId,
+    MetaColumn::SplitId,
+    MetaColumn::Worker,
+    MetaColumn::ExtractedAt,
+    MetaColumn::IsDeleted,
+    MetaColumn::DeletedAt,
+    MetaColumn::WriteId,
+];
+
+/// Log metadata carried through the statement, with the internal alias used for it.
+const CARRIED: [(MetaColumn, &str); 10] = [
+    (MetaColumn::SerialId, "__dse_serial"),
+    (MetaColumn::Op, "__dse_op"),
+    (MetaColumn::CdcCreatedAt, "__dse_created"),
+    (MetaColumn::Src, "__dse_src"),
+    (MetaColumn::Epoch, "__dse_epoch"),
+    (MetaColumn::LogId, "__dse_log_id"),
+    (MetaColumn::BatchId, "__dse_batch"),
+    (MetaColumn::IngestedAt, "__dse_ingested"),
+    (MetaColumn::Seq, "__dse_seq"),
+    (MetaColumn::SplitId, "__dse_split"),
+];
+const EXTRACTED_ALIAS: &str = "__dse_extracted";
+
+/// Values the applier stamps on every row it writes.
+#[derive(Debug, Clone)]
+pub struct ApplyStamp {
+    pub worker: String,
+    /// Snowflake worker number (< 1024) reserved for this applier's `write_id`s.
+    pub worker_no: u16,
+    /// First reserved millisecond; ids are `(ms << 22) | (worker_no << 12) | n`.
+    pub write_ms: u64,
+}
+
+fn sql_string(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// Filter on the log rows for one request.
+fn log_filter(b: &TableBinding, req: &ApplyRequest) -> Result<String> {
+    if req.batch_id_from > req.batch_id_to {
+        return Err(Error::InvalidInput(format!(
+            "empty batch range {}..={}",
+            req.batch_id_from, req.batch_id_to
+        )));
+    }
+    let mut f = format!(
+        "l.{} BETWEEN {} AND {}",
+        b.meta(MetaColumn::BatchId)?,
+        req.batch_id_from,
+        req.batch_id_to
+    );
+    if let Some(e) = req.epoch_filter {
+        f.push_str(&format!(" AND l.{} = {e}", b.meta(MetaColumn::Epoch)?));
+    }
+    if let Some(p) = req.min_serial_exclusive {
+        f.push_str(&format!(" AND l.{} > {p}", b.meta(MetaColumn::SerialId)?));
+    }
+    Ok(f)
+}
+
+/// `SELECT COUNT(*)` of the log rows a request covers (an upper bound on rows written).
+pub fn count_sql(b: &TableBinding, req: &ApplyRequest) -> Result<String> {
+    Ok(format!(
+        "SELECT COUNT(*) FROM {} l WHERE {}",
+        b.log()?,
+        log_filter(b, req)?
+    ))
+}
+
+/// The `INSERT INTO raw SELECT` statement for one request.
+pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Result<String> {
+    let schema = &b.schema;
+    schema.validate()?;
+    if stamp.worker_no >= 1024 {
+        return Err(Error::InvalidInput("worker_no must be < 1024".into()));
+    }
+    let filter = log_filter(b, req)?;
+    let log = b.log()?;
+    let payload = b.meta(MetaColumn::JsonPayload)?;
+    let op = b.meta(MetaColumn::Op)?;
+    let src_alias = |i: usize| format!("`__dse_c{i}`");
+    let (e, s, bt, li) = (
+        b.meta(MetaColumn::Epoch)?,
+        b.meta(MetaColumn::SerialId)?,
+        b.meta(MetaColumn::BatchId)?,
+        b.meta(MetaColumn::LogId)?,
+    );
+
+    // Projection of one log row: casts of the source values plus carried metadata.
+    let mut proj = Vec::new();
+    for (i, c) in schema.columns.iter().enumerate() {
+        proj.push(format!(
+            "CAST(l.{payload}[{}] AS {}) AS {}",
+            sql_string(&c.name),
+            doris_type(&c.data_type)?,
+            src_alias(i)
+        ));
+    }
+    for (col, alias) in CARRIED {
+        proj.push(format!("l.{} AS `{alias}`", b.meta(col)?));
+    }
+    proj.push(format!(
+        "l.{} AS `{EXTRACTED_ALIAS}`",
+        b.meta(MetaColumn::ExtractedAt)?
+    ));
+    let proj = proj.join(", ");
+    let rows = |ops: &str, order: &str| {
+        format!(
+            "SELECT {proj}, ROW_NUMBER() OVER (PARTITION BY l.{e}, l.{s} ORDER BY l.{bt} {order}, l.{li} {order}) AS `__dse_dup` \
+             FROM {log} l WHERE {filter} AND l.{op} IN ({ops})"
+        )
+    };
+
+    let all_aliases: Vec<String> = (0..schema.columns.len())
+        .map(src_alias)
+        .chain(CARRIED.iter().map(|(_, a)| format!("`{a}`")))
+        .chain(std::iter::once(format!("`{EXTRACTED_ALIAS}`")))
+        .collect();
+    let key_aliases: Vec<String> = schema.key_indices().into_iter().map(src_alias).collect();
+    let pick = |p: &str| {
+        all_aliases
+            .iter()
+            .map(|a| format!("{p}.{a}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    // I / U / D: one winner per key by seq; duplicates resolved toward the latest write.
+    let winners = format!(
+        "SELECT {}, IF(w.`__dse_op` = 'D', 1, 0) AS `__dse_del` FROM (\
+         SELECT x.*, ROW_NUMBER() OVER (PARTITION BY {} ORDER BY x.`__dse_seq` DESC, x.`__dse_batch` DESC, x.`__dse_log_id` DESC) AS `__dse_win` \
+         FROM ({}) x) w WHERE w.`__dse_win` = 1",
+        pick("w"),
+        key_aliases
+            .iter()
+            .map(|a| format!("x.{a}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        rows("'I', 'U', 'D'", "DESC"),
+    );
+    // B rows whose key differs from the paired U row: tombstone the old key.
+    let same_key = key_aliases
+        .iter()
+        .map(|a| format!("bb.{a} <=> uu.{a}"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let tombstones = format!(
+        "SELECT {}, 1 AS `__dse_del` FROM ({}) bb JOIN ({}) uu \
+         ON bb.`__dse_epoch` = uu.`__dse_epoch` AND bb.`__dse_serial` = uu.`__dse_serial` AND uu.`__dse_dup` = 1 \
+         WHERE bb.`__dse_dup` = 1 AND NOT ({same_key})",
+        pick("bb"),
+        rows("'B'", "ASC"),
+        rows("'U'", "ASC"),
+    );
+
+    let mut columns: Vec<String> = schema
+        .columns
+        .iter()
+        .map(|c| identifier(&c.name))
+        .collect::<Result<_>>()?;
+    for col in RAW_APPLY_META {
+        columns.push(b.meta(col)?);
+    }
+    let mut select: Vec<String> = (0..schema.columns.len())
+        .map(|i| format!("c.{}", src_alias(i)))
+        .collect();
+    let carried = |col: MetaColumn| {
+        CARRIED
+            .iter()
+            .find(|(c, _)| *c == col)
+            .map(|(_, a)| format!("c.`{a}`"))
+            .expect("carried column")
+    };
+    let id_base = (stamp.write_ms << 22) | (u64::from(stamp.worker_no) << 12);
+    for col in RAW_APPLY_META {
+        select.push(match col {
+            MetaColumn::Mode => "'cdc'".into(),
+            MetaColumn::JobId => req.job_id.to_string(),
+            MetaColumn::Worker => sql_string(&stamp.worker),
+            MetaColumn::ExtractedAt => format!("c.`{EXTRACTED_ALIAS}`"),
+            MetaColumn::IsDeleted => "c.`__dse_del`".into(),
+            MetaColumn::DeletedAt => "IF(c.`__dse_del` = 1, c.`__dse_created`, NULL)".into(),
+            MetaColumn::WriteId => {
+                format!("{id_base} + (c.`__dse_rn` DIV 4096) * 4194304 + c.`__dse_rn` MOD 4096")
+            }
+            other => carried(other),
+        });
+    }
+    Ok(format!(
+        "INSERT INTO {} ({}) SELECT {} FROM (SELECT u.*, ROW_NUMBER() OVER (ORDER BY u.`__dse_seq`, u.`__dse_del`) - 1 AS `__dse_rn` \
+         FROM ({winners} UNION ALL {tombstones}) u) c",
+        b.raw(req.target)?,
+        columns.join(", "),
+        select.join(", ")
+    ))
+}
+
+/// Milliseconds of snowflake space a statement writing up to `rows` rows needs.
+fn reserved_ms(rows: u64) -> u64 {
+    rows.div_ceil(4096).max(1)
+}
+
+/// [`RawApplier`] on a real Doris cluster.
+pub struct DorisRawApplier {
+    doris: Doris,
+    bindings: Bindings,
+    worker: String,
+    worker_no: u16,
+    next_ms: Mutex<u64>,
+}
+
+impl DorisRawApplier {
+    pub fn new(doris: Doris, bindings: Bindings, worker: &str, worker_no: u16) -> Result<Self> {
+        if worker_no >= 1024 {
+            return Err(Error::InvalidInput("worker_no must be < 1024".into()));
+        }
+        Ok(Self {
+            doris,
+            bindings,
+            worker: worker.into(),
+            worker_no,
+            next_ms: Mutex::new(0),
+        })
+    }
+
+    /// Reserve a millisecond range for `rows` ids that never overlaps an earlier reservation.
+    fn reserve(&self, rows: u64) -> Result<u64> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(err)?
+            .as_millis() as u64;
+        let mut next = self.next_ms.lock().map_err(|_| err("id range poisoned"))?;
+        let start = now.max(*next);
+        *next = start + reserved_ms(rows);
+        Ok(start)
+    }
+}
+
+pub(crate) fn map_missing(e: mysql_async::Error) -> Error {
+    let text = e.to_string();
+    if text.contains("does not exist") || text.contains("Unknown table") {
+        Error::NotFound
+    } else {
+        Error::Backend(text)
+    }
+}
+
+#[async_trait]
+impl RawApplier for DorisRawApplier {
+    async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
+        let b = self.bindings.get(&req.table)?;
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let candidates: Option<u64> = conn
+            .query_first(count_sql(&b, req)?)
+            .await
+            .map_err(map_missing)?;
+        let candidates = candidates.unwrap_or(0);
+        if candidates == 0 {
+            return Ok(ApplyReceipt { rows_applied: 0 });
+        }
+        let stamp = ApplyStamp {
+            worker: self.worker.clone(),
+            worker_no: self.worker_no,
+            write_ms: self.reserve(candidates)?,
+        };
+        conn.query_drop("SET enable_insert_strict = true")
+            .await
+            .map_err(err)?;
+        conn.query_drop(apply_sql(&b, req, &stamp)?)
+            .await
+            .map_err(map_missing)?;
+        Ok(ApplyReceipt {
+            rows_applied: conn.affected_rows(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_engine::testkit::{lot_schema, lot_schema_with_meta, renamed_meta};
+
+    fn req() -> ApplyRequest {
+        ApplyRequest {
+            table: "lot".into(),
+            target: RawTarget::Live,
+            batch_id_from: 10,
+            batch_id_to: 20,
+            epoch_filter: None,
+            min_serial_exclusive: None,
+            job_id: 7,
+        }
+    }
+    fn stamp() -> ApplyStamp {
+        ApplyStamp {
+            worker: "w'1".into(),
+            worker_no: 3,
+            write_ms: 1,
+        }
+    }
+
+    /// Compare with a golden file; `DSE_BLESS=1` rewrites it.
+    fn golden(name: &str, sql: &str) {
+        let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+        // One clause per line keeps golden diffs readable.
+        let pretty = sql
+            .replace(" FROM (", "\nFROM (")
+            .replace(" UNION ALL ", "\nUNION ALL\n")
+            + "\n";
+        if std::env::var("DSE_BLESS").as_deref() == Ok("1") {
+            std::fs::write(&path, &pretty).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pretty, "{path}");
+    }
+
+    #[test]
+    fn apply_golden_default_names() {
+        let b = TableBinding::new(lot_schema("lot"), "log", "raw");
+        let sql = apply_sql(&b, &req(), &stamp()).unwrap();
+        golden("apply_default.sql", &sql);
+    }
+
+    #[test]
+    fn apply_golden_renamed_meta_shadow_and_filters() {
+        let b = TableBinding::new(lot_schema_with_meta("lot", renamed_meta()), "log", "raw");
+        let mut r = req();
+        r.target = RawTarget::Shadow;
+        r.epoch_filter = Some(2);
+        r.min_serial_exclusive = Some(99);
+        let sql = apply_sql(&b, &r, &stamp()).unwrap();
+        golden("apply_renamed.sql", &sql);
+        assert!(!sql.contains("`__seq`") && !sql.contains("`__op`"));
+        assert!(sql.starts_with("INSERT INTO `raw`.`lot__shadow` ("));
+        assert_eq!(
+            count_sql(&b, &r).unwrap(),
+            "SELECT COUNT(*) FROM `log`.`lot` l WHERE l.`chg_batch` BETWEEN 10 AND 20 \
+             AND l.`chg_epoch` = 2 AND l.`chg_serial` > 99"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_requests() {
+        let b = TableBinding::new(lot_schema("lot"), "log", "raw");
+        let mut r = req();
+        r.batch_id_from = 21;
+        assert!(apply_sql(&b, &r, &stamp()).is_err());
+        let mut s = stamp();
+        s.worker_no = 1024;
+        assert!(apply_sql(&b, &req(), &s).is_err());
+    }
+
+    #[test]
+    fn write_ids_are_snowflake_shaped() {
+        assert_eq!(reserved_ms(0), 1);
+        assert_eq!(reserved_ms(4096), 1);
+        assert_eq!(reserved_ms(4097), 2);
+        // id_base + 4096th row moves to the next millisecond, keeping worker bits.
+        let base = (5u64 << 22) | (3 << 12);
+        let row = 4096u64;
+        let id = base + (row / 4096) * 4_194_304 + row % 4096;
+        assert_eq!(id >> 22, 6);
+        assert_eq!((id >> 12) & 1023, 3);
+    }
+
+    #[test]
+    fn doris_types() {
+        use arrow::datatypes::{DataType, TimeUnit};
+        assert_eq!(
+            doris_type(&DataType::Decimal128(18, 3)).unwrap(),
+            "DECIMAL(18,3)"
+        );
+        assert_eq!(
+            doris_type(&DataType::Timestamp(
+                TimeUnit::Microsecond,
+                Some("UTC".into())
+            ))
+            .unwrap(),
+            "DATETIME(6)"
+        );
+        assert!(doris_type(&DataType::Decimal128(40, 2)).is_err());
+        assert!(doris_type(&DataType::Binary).is_err());
+    }
+}
