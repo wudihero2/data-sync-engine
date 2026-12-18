@@ -103,6 +103,7 @@ impl RunningServer {
                     timezone: "Asia/Taipei".into(),
                     change_probe: true,
                     enabled: true,
+                    default_owner: None,
                 },
                 None,
             )
@@ -142,6 +143,7 @@ impl RunningServer {
                     misfire_policy: "run_once".into(),
                     overlap_policy: "skip".into(),
                     paused: false,
+                    params: None,
                 },
                 None,
             )

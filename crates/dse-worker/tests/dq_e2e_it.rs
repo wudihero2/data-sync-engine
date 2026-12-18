@@ -274,6 +274,7 @@ async fn live_schedule_fire_to_dq_worker_to_stored_result_and_diff_alert() {
             misfire_policy: "run_once".into(),
             overlap_policy: "skip".into(),
             paused: false,
+            params: None,
         },
         None,
     )

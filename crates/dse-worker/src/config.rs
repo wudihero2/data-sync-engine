@@ -243,6 +243,18 @@ pub struct DorisPipelineConfig {
     pub raw_v_db: String,
     #[serde(default = "default_doris_replication_num")]
     pub replication_num: u32,
+    /// Optional cap on distinct CDC serials read per poll step (`DSE_PIPELINE_MAX_POLL_SERIALS`).
+    #[serde(default)]
+    pub max_poll_serials: Option<u64>,
+    /// Optional default SwitchSource rewind window in seconds (`DSE_PIPELINE_SWITCH_REWIND_SECS`).
+    #[serde(default)]
+    pub switch_rewind_secs: Option<u64>,
+    /// Optional default SwitchSource max transaction duration in seconds (`DSE_PIPELINE_SWITCH_MAX_TXN_SECS`).
+    #[serde(default)]
+    pub switch_max_txn_secs: Option<u64>,
+    /// Optional reconcile bucket size (`DSE_PIPELINE_RECONCILE_BUCKET_SIZE`).
+    #[serde(default)]
+    pub reconcile_bucket_size: Option<u64>,
 }
 
 /// Complete configuration for one `dse-worker` pod.
@@ -481,6 +493,10 @@ impl WorkerConfig {
                     raw_db: default_doris_raw_db(),
                     raw_v_db: default_doris_raw_v_db(),
                     replication_num: default_doris_replication_num(),
+                    max_poll_serials: None,
+                    switch_rewind_secs: None,
+                    switch_max_txn_secs: None,
+                    reconcile_bucket_size: None,
                 });
             entry.mysql_host = host;
         }
@@ -508,6 +524,20 @@ impl WorkerConfig {
             }
             if let Some(v) = get("DSE_DORIS_REPLICATION_NUM") {
                 entry.replication_num = parse_u64("DSE_DORIS_REPLICATION_NUM", &v)? as u32;
+            }
+            if let Some(v) = get("DSE_PIPELINE_MAX_POLL_SERIALS") {
+                entry.max_poll_serials = Some(parse_u64("DSE_PIPELINE_MAX_POLL_SERIALS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_SWITCH_REWIND_SECS") {
+                entry.switch_rewind_secs = Some(parse_u64("DSE_PIPELINE_SWITCH_REWIND_SECS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_SWITCH_MAX_TXN_SECS") {
+                entry.switch_max_txn_secs =
+                    Some(parse_u64("DSE_PIPELINE_SWITCH_MAX_TXN_SECS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_RECONCILE_BUCKET_SIZE") {
+                entry.reconcile_bucket_size =
+                    Some(parse_u64("DSE_PIPELINE_RECONCILE_BUCKET_SIZE", &v)?);
             }
         }
 

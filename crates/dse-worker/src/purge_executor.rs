@@ -17,10 +17,12 @@ use dse_core::traits::{ConfigStore, StateStore};
 use dse_core::{Error, Result, Split};
 use dse_jobs::{JobAction, JobSpec, PurgeParams, PurgeTarget};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
+use dse_pipeline::ControlStore;
 use dse_purge_doris::{
     DEFAULT_DELETE_BATCH_ROWS, DorisPurgeClient, DorisPurgeLayer, DorisPurgeMethod,
     DorisPurgeRequest, DynamicPartitionConfig, PartitionPurgeOp, PurgeCutoff,
 };
+use dse_server::ConfigRepo;
 use dse_source_oracle::OracleClient;
 use dse_source_oracle::purge::{
     DEFAULT_DELETE_BATCH_ROWS as ORACLE_DEFAULT_BATCH_ROWS, PurgeGuards,
@@ -133,6 +135,9 @@ pub struct OracleCdcPurgeTarget {
 pub struct PurgeJobExecutor {
     doris: Option<DorisPurgeClient>,
     config_store: Arc<dyn ConfigStore>,
+    config_repo: Option<ConfigRepo>,
+    default_log_db: Option<String>,
+    default_raw_db: Option<String>,
     alerts: WorkerAlertRouter,
     doris_targets: HashMap<String, DorisTableBinding>,
     oracle_targets: HashMap<String, OracleCdcPurgeTarget>,
@@ -149,12 +154,30 @@ impl PurgeJobExecutor {
         Self {
             doris,
             config_store,
+            config_repo: None,
+            default_log_db: None,
+            default_raw_db: None,
             alerts,
             doris_targets: HashMap::new(),
             oracle_targets: HashMap::new(),
             fallback: Arc::new(StubJobExecutor),
             alert_lang: AlertLang::ZhTw,
         }
+    }
+
+    pub fn with_config_repo(mut self, config_repo: ConfigRepo) -> Self {
+        self.config_repo = Some(config_repo);
+        self
+    }
+
+    pub fn with_default_dbs(
+        mut self,
+        log_db: impl Into<String>,
+        raw_db: impl Into<String>,
+    ) -> Self {
+        self.default_log_db = Some(log_db.into());
+        self.default_raw_db = Some(raw_db.into());
+        self
     }
 
     pub fn with_doris_target(
@@ -199,18 +222,39 @@ impl PurgeJobExecutor {
         self.alerts.emit(&event).await;
     }
 
-    fn build_doris_request(
+    async fn resolve_doris_binding(&self, logical_table: &str) -> DorisTableBinding {
+        if let Some(b) = self.doris_targets.get(logical_table) {
+            return b.clone();
+        }
+        let mut binding = DorisTableBinding::default_for(logical_table);
+        if let Some(ref db) = self.default_log_db {
+            binding.log_db = db.clone();
+        }
+        if let Some(ref db) = self.default_raw_db {
+            binding.raw_db = db.clone();
+        }
+        if let Some(ref repo) = self.config_repo
+            && let Ok(Some(tbl)) = repo.get_table(logical_table).await
+        {
+            binding.meta_columns = tbl.item.meta_columns;
+        }
+        let ctl_store = ControlStore::new(Arc::clone(&self.config_store));
+        if let Ok(ctl) = ctl_store.load(logical_table).await
+            && let Some(names) = ctl.meta_names
+        {
+            binding.meta_columns = names;
+        }
+        binding
+    }
+
+    async fn build_doris_request(
         &self,
         spec: &JobSpec,
         params: &PurgeParams,
         layer: DorisPurgeLayer,
         now_utc: DateTime<Utc>,
     ) -> Result<DorisPurgeRequest> {
-        let binding = self
-            .doris_targets
-            .get(&spec.table)
-            .cloned()
-            .unwrap_or_else(|| DorisTableBinding::default_for(&spec.table));
+        let binding = self.resolve_doris_binding(&spec.table).await;
 
         let (database, table) = match layer {
             DorisPurgeLayer::Log => (binding.log_db, binding.log_table),
@@ -324,7 +368,7 @@ impl PurgeJobExecutor {
             Error::InvalidInput("DorisPurgeClient is not configured on this worker".into())
         })?;
         let now = Utc::now();
-        let req = self.build_doris_request(spec, params, layer, now)?;
+        let req = self.build_doris_request(spec, params, layer, now).await?;
         let preview = doris.preview_at(&req, now).await?;
         info!(
             table = %spec.table,
@@ -360,6 +404,7 @@ impl PurgeJobExecutor {
                 self.doris_targets
                     .get(&spec.table)
                     .map(|b| b.raw_db.clone())
+                    .or_else(|| self.default_raw_db.clone())
             })
             .unwrap_or_else(|| spec.table.clone());
         let now = params.before_time.unwrap_or_else(Utc::now);

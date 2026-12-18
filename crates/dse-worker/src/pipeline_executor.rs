@@ -19,18 +19,22 @@ use dse_core::traits::{ConfigStore, Notifier, SecretProvider};
 use dse_core::{Error, Result, Split};
 use dse_jobs::{JobAction, JobSpec};
 use dse_ops::{AlertEvent, AlertKind, AlertSeverity};
+use dse_pipeline::bootstrap::bootstrap_into;
 use dse_pipeline::schema::DorisLocation;
 use dse_pipeline::{
     Hooks, MetaNamesStore, OracleEngineSource, PipelineContext, PipelineSettings, PurgeGuard,
-    PurgedBounds, Sinks, Stores, SyncMode, TableSpec, WallClock, bootstrap_table, run_job,
+    PurgedBounds, ReconcileSides, Sinks, Stores, SyncMode, TableEntry, TableSpec, WallClock,
+    run_job,
 };
 use dse_purge_doris::load_purge_guard;
+use dse_reconcile::{DorisLogSide, KeySide, OracleCdcSide, ReconcileBinding};
 use dse_server::{ConfigRepo, MetaRevisionStore};
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::DdlOptions;
 use dse_source_oracle::{
     CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
 };
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -321,17 +325,10 @@ impl DynamicPipelineLoader {
         }
     }
 
-    pub async fn ensure_source_loaded(
-        &self,
-        ctx: &PipelineContext,
-        source_name: &str,
-    ) -> Result<OracleEngineSource> {
+    pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
         {
             let guard = self.sources.lock().await;
             if let Some(existing) = guard.get(source_name) {
-                if ctx.source(source_name).is_err() {
-                    ctx.add_source(Arc::new(existing.clone()))?;
-                }
                 return Ok(existing.clone());
             }
         }
@@ -352,22 +349,64 @@ impl DynamicPipelineLoader {
         let ora_source = OracleEngineSource::new(OracleClient::new(connector));
         let mut guard = self.sources.lock().await;
         let cached = guard.entry(src.name.clone()).or_insert(ora_source).clone();
-        if ctx.source(&src.name).is_err() {
+        Ok(cached)
+    }
+
+    pub async fn ensure_source_loaded(
+        &self,
+        ctx: &PipelineContext,
+        source_name: &str,
+    ) -> Result<OracleEngineSource> {
+        let cached = self.get_or_load_source(source_name).await?;
+        if ctx.source(source_name).is_err() {
             ctx.add_source(Arc::new(cached.clone()))?;
         }
         Ok(cached)
     }
 
     pub async fn ensure_table_loaded(&self, ctx: &PipelineContext, table_name: &str) -> Result<()> {
-        if ctx.table(table_name).is_ok() {
-            return Ok(());
-        }
         let tbl = self
             .config_repo
             .get_table(table_name)
             .await?
             .ok_or_else(|| Error::InvalidInput(format!("unknown table '{table_name}'")))?
             .item;
+        let primary_src = self
+            .config_repo
+            .get_source(&tbl.source)
+            .await?
+            .ok_or_else(|| Error::InvalidInput(format!("unknown source '{}'", tbl.source)))?
+            .item;
+
+        // Discover all enabled Oracle mirror sources in the same source_group (plus any active
+        // checkpoint source), so SwitchSource, failover, and Reconcile have every mirror bound.
+        let mut peer_sources: Vec<(String, Option<String>)> = Vec::new();
+        if let Some(ref grp) = primary_src.source_group
+            && let Ok(all_sources) = self.config_repo.list_sources().await
+        {
+            for s in all_sources {
+                let s = s.item;
+                if s.enabled
+                    && s.kind == "oracle"
+                    && s.name != primary_src.name
+                    && s.source_group.as_deref() == Some(grp.as_str())
+                {
+                    peer_sources.push((s.name, s.default_owner));
+                }
+            }
+        }
+        if let Ok(Some(cp)) = ctx.state.load(table_name).await
+            && let Some(active_src) = cp
+                .state
+                .get("source_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && *s != primary_src.name)
+            && !peer_sources.iter().any(|(n, _)| n == active_src)
+            && let Ok(Some(v)) = self.config_repo.get_source(active_src).await
+        {
+            peer_sources.push((v.item.name, v.item.default_owner));
+        }
+
         let ora_source = self.ensure_source_loaded(ctx, &tbl.source).await?;
         let (owner, source_table) = split_owner_table(&tbl.src_table, None)?;
         let cdc_table = match &tbl.cdc_table {
@@ -377,6 +416,50 @@ impl DynamicPipelineLoader {
             }
             _ => None,
         };
+
+        let mut loaded_mirrors: Vec<(OracleEngineSource, String)> = Vec::new();
+        for (peer_name, peer_default_owner) in peer_sources {
+            let peer_ora = self.ensure_source_loaded(ctx, &peer_name).await?;
+            let peer_owner = peer_default_owner.unwrap_or_else(|| owner.clone());
+            loaded_mirrors.push((peer_ora, peer_owner));
+        }
+
+        if let Ok(mut existing) = ctx.table(table_name) {
+            let mut changed = false;
+            let cdc_arg = cdc_table.as_ref().map(|(t, c)| (t.as_str(), c.clone()));
+            for (mirror_ora, mirror_owner) in &loaded_mirrors {
+                let mname = dse_engine::EngineSource::source_name(mirror_ora).to_string();
+                if mirror_ora.table(table_name).is_err()
+                    || !existing.cdc_tables.contains_key(&mname)
+                {
+                    let ms = mirror_ora
+                        .client()
+                        .source_schema(
+                            mirror_owner,
+                            &source_table,
+                            cdc_arg.clone(),
+                            &SourceSchemaOptions::default(),
+                        )
+                        .await?;
+                    mirror_ora.register(
+                        table_name,
+                        ms.clone(),
+                        existing.schema().watermark_column.clone(),
+                    );
+                    if let Some(c) = &ms.cdc {
+                        existing
+                            .cdc_tables
+                            .insert(mname, (c.owner.clone(), c.table.clone(), c.columns.clone()));
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                ctx.put_table(existing)?;
+            }
+            return Ok(());
+        }
+
         let mode = match tbl.mode.as_str() {
             "cdc" => SyncMode::Cdc,
             "batch_incr" => SyncMode::Incremental {
@@ -415,9 +498,56 @@ impl DynamicPipelineLoader {
             },
             ddl_options: self.ddl_options.clone(),
         };
-        let report = bootstrap_table(&ora_source, &self.doris, &spec).await?;
-        ctx.put_table(report.entry(&spec, &tbl.source))?;
+        let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
+            .iter()
+            .map(|(m, o)| (m, o.as_str()))
+            .collect();
+        let _report = bootstrap_into(ctx, &ora_source, &mirror_refs, &self.doris, &spec).await?;
         Ok(())
+    }
+}
+
+/// [`dse_pipeline::ReconcileSides`] implementation backed by [`DynamicPipelineLoader`] so
+/// `Reconcile` works for any dynamically registered table and source (including post-SwitchSource).
+#[derive(Clone)]
+pub struct DynamicReconcileSides {
+    loader: DynamicPipelineLoader,
+    doris: Doris,
+}
+
+impl DynamicReconcileSides {
+    pub fn new(loader: DynamicPipelineLoader, doris: Doris) -> Self {
+        Self { loader, doris }
+    }
+}
+
+#[async_trait]
+impl ReconcileSides for DynamicReconcileSides {
+    async fn sides(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+    ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+        let source = self.loader.get_or_load_source(&entry.source).await?;
+        let (owner, cdc, cols) = entry.cdc_tables.get(&entry.source).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{} has no CDC table on {}",
+                entry.ddl.binding.raw_table, entry.source
+            ))
+        })?;
+        let b = &entry.ddl.binding;
+        let binding = ReconcileBinding {
+            oracle_owner: owner.clone(),
+            oracle_cdc_table: cdc.clone(),
+            cdc_columns: cols.clone(),
+            doris_db: b.log_db.clone(),
+            doris_log_table: b.log_table.clone(),
+            meta_names: b.schema.meta.clone(),
+            log_epoch: Some(i64::from(epoch)),
+        };
+        let oracle = OracleCdcSide::connect(source.client().connector(), &binding).await?;
+        let log = DorisLogSide::new(self.doris.sql.clone(), &binding)?;
+        Ok((Box::new(oracle), Box::new(log)))
     }
 }
 
@@ -560,6 +690,39 @@ impl JobExecutor for PipelineJobExecutor {
                         }
                     }
                     let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
+                    info!(
+                        job_id = split.job_id,
+                        kind = outcome.kind,
+                        table = %outcome.table,
+                        summary = %outcome.summary,
+                        "pipeline job completed"
+                    );
+                    return Ok(outcome_row_count(&outcome.detail));
+                }
+                JobAction::RenameMetaColumns(params) => {
+                    if let Some(ref loader) = self.loader {
+                        loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                    }
+                    // Adapt `dse-server`'s `MetaRenameChange` (`logical_key`/`new_name`) entries
+                    // to the `key`/`to` shape accepted by `dse_pipeline::runners::next_names`.
+                    let mut normalized = spec.clone();
+                    let mut norm_params = params.clone();
+                    norm_params.changes = params
+                        .changes
+                        .iter()
+                        .map(|c| {
+                            if let (Some(k), Some(n)) = (
+                                c.get("logical_key").and_then(Value::as_str),
+                                c.get("new_name").and_then(Value::as_str),
+                            ) {
+                                json!({"key": k, "to": n})
+                            } else {
+                                c.clone()
+                            }
+                        })
+                        .collect();
+                    normalized.action = JobAction::RenameMetaColumns(norm_params);
+                    let outcome = run_job(&self.ctx, &normalized, split.job_id).await?;
                     info!(
                         job_id = split.job_id,
                         kind = outcome.kind,

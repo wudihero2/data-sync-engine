@@ -147,6 +147,7 @@ async fn seed_all_pages(env: &TestEnv) {
                 timezone: "Asia/Taipei".into(),
                 change_probe: true,
                 enabled: true,
+                default_owner: None,
             },
             None,
         )
@@ -199,6 +200,7 @@ async fn seed_all_pages(env: &TestEnv) {
                 misfire_policy: "run_once".into(),
                 overlap_policy: "skip".into(),
                 paused: false,
+                params: None,
             },
             None,
         )

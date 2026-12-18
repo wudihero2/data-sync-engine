@@ -288,6 +288,10 @@ pub struct ApiCheckpointStatus {
     pub applied_batch_id: u64,
     pub lag_seconds: Option<u64>,
     pub lag_display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewind_apply_barrier: Option<u64>,
 }
 
 impl From<CheckpointSummary> for ApiCheckpointStatus {
@@ -303,6 +307,8 @@ impl From<CheckpointSummary> for ApiCheckpointStatus {
             applied_batch_id: s.applied_batch_id,
             lag_seconds: s.lag_seconds,
             lag_display: s.lag_display,
+            source_name: s.source_name,
+            rewind_apply_barrier: s.rewind_apply_barrier,
         }
     }
 }
@@ -842,12 +848,10 @@ async fn api_schedules_run_now(
         .sync_table
         .clone()
         .unwrap_or_else(|| existing.item.name.clone());
-    let spec = match JobSpec::from_schedule(
-        &existing.item.name,
-        &target_table,
-        &existing.item.job_kind,
-        Some(Utc::now()),
-    ) {
+    let spec = match existing
+        .item
+        .build_job_spec(&target_table, Some(Utc::now()))
+    {
         Ok(s) => s,
         Err(e) => return map_core_error(e),
     };

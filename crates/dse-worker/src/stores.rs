@@ -10,6 +10,7 @@ use dse_core::traits::{
     StateStore, TriggerDedup, WorkQueue, WorkerRegistry,
 };
 use dse_core::{Error, Result};
+use dse_server::{LocalMetaRevisionStore, MetaRevisionStore, PgMetaRevisionStore};
 use dse_state_doris::{DorisConfigStore, DorisMetaOptions, DorisStateStore, doris_pool_opts};
 use dse_state_pg::PgStateStore;
 use dse_state_s3::S3StateStore;
@@ -33,6 +34,7 @@ pub struct WorkerStores {
     pub inspector: Option<Arc<dyn RuntimeInspector>>,
     pub k8s_handle: Option<NodeHandle>,
     pub pg_pool: Option<PgPool>,
+    pub meta_revisions: Option<Arc<dyn MetaRevisionStore>>,
 }
 
 fn validate_pg_schema(raw: &str) -> Result<String> {
@@ -91,9 +93,10 @@ impl WorkerStores {
             concurrency_limiter: Arc::clone(&local) as _,
             worker_registry: Arc::clone(&local) as _,
             state_store: Arc::clone(&local) as _,
-            inspector: Some(local as _),
+            inspector: Some(Arc::clone(&local) as _),
             k8s_handle: None,
             pg_pool: None,
+            meta_revisions: Some(Arc::new(LocalMetaRevisionStore(local))),
         }
     }
 
@@ -110,9 +113,10 @@ impl WorkerStores {
             concurrency_limiter: Arc::clone(&coord) as _,
             worker_registry: Arc::clone(&coord) as _,
             state_store: state,
-            inspector: Some(coord as _),
+            inspector: Some(Arc::clone(&coord) as _),
             k8s_handle: None,
             pg_pool: Some(pool),
+            meta_revisions: Some(Arc::new(PgMetaRevisionStore((*coord).clone()))),
         })
     }
 
@@ -224,9 +228,10 @@ impl WorkerStores {
                     concurrency_limiter: Arc::clone(&local) as _,
                     worker_registry: Arc::clone(&local) as _,
                     state_store,
-                    inspector: Some(local as _),
+                    inspector: Some(Arc::clone(&local) as _),
                     k8s_handle: None,
                     pg_pool: shared_pg_pool,
+                    meta_revisions: Some(Arc::new(LocalMetaRevisionStore(local))),
                 })
             }
             CoordMode::Pg => {
@@ -241,9 +246,10 @@ impl WorkerStores {
                     concurrency_limiter: Arc::clone(&coord) as _,
                     worker_registry: Arc::clone(&coord) as _,
                     state_store,
-                    inspector: Some(coord as _),
+                    inspector: Some(Arc::clone(&coord) as _),
                     k8s_handle: None,
                     pg_pool: Some(pool),
+                    meta_revisions: Some(Arc::new(PgMetaRevisionStore((*coord).clone()))),
                 })
             }
             CoordMode::K8s => {
@@ -311,6 +317,7 @@ impl WorkerStores {
                     inspector: Some(node as _),
                     k8s_handle: Some(handle),
                     pg_pool: shared_pg_pool,
+                    meta_revisions: None,
                 })
             }
         }

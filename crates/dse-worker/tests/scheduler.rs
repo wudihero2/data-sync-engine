@@ -37,6 +37,7 @@ fn make_schedule(
         misfire_policy: misfire.into(),
         overlap_policy: "skip".into(),
         paused,
+        params: None,
     }
 }
 

@@ -9,15 +9,15 @@ use clap::Parser;
 use dse_core::traits::SecretProvider;
 use dse_dq::{DqResultSink, InMemoryDqResultSink, PgDqResultSink, doris_pool_opts};
 use dse_ops::ChainSecretProvider;
-use dse_pipeline::{PipelineSettings, Sinks};
+use dse_pipeline::{PipelineSettings, Sinks, SourceGroupSettings, SwitchSettings};
 use dse_purge_doris::DorisPurgeClient;
 use dse_server::ConfigRepo;
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::DdlOptions;
 use dse_worker::{
-    DynamicDqExecutor, DynamicPipelineLoader, JobExecutor, PipelineJobExecutor, PurgeJobExecutor,
-    RunningWorker, StubJobExecutor, WorkerAlertRouter, WorkerConfig, WorkerStores,
-    build_pipeline_context,
+    DynamicDqExecutor, DynamicPipelineLoader, DynamicReconcileSides, JobExecutor,
+    PipelineJobExecutor, PurgeJobExecutor, RunningWorker, StubJobExecutor, WorkerAlertRouter,
+    WorkerConfig, WorkerStores, build_pipeline_context,
 };
 use mysql_async::Pool as DorisPool;
 use std::path::PathBuf;
@@ -98,7 +98,22 @@ async fn build_executor(
     )
     .map_err(|e| format!("failed to initialize Doris sinks: {e}"))?;
 
-    let settings = PipelineSettings {
+    let mut switch = SwitchSettings::default();
+    if d.switch_rewind_secs.is_some() || d.switch_max_txn_secs.is_some() {
+        let mut group = SourceGroupSettings::default();
+        if let Some(secs) = d.switch_max_txn_secs {
+            group.max_transaction_duration = Duration::from_secs(secs);
+        }
+        if let Some(secs) = d.switch_rewind_secs {
+            group.rewind = Duration::from_secs(secs);
+        }
+        group
+            .validate()
+            .map_err(|e| format!("invalid pipeline switch rewind config: {e}"))?;
+        switch.default = group;
+    }
+
+    let mut settings = PipelineSettings {
         lease_ttl: cfg.lease_ttl(),
         poll_interval: cfg.poll_interval(),
         checkpoint_interval: Duration::from_secs(1).min(cfg.lease_ttl() / 2),
@@ -106,18 +121,15 @@ async fn build_executor(
         drain_timeout: cfg.shutdown_deadline(),
         oracle_readers: cfg.oracle_concurrency_limit.max(1),
         doris_writers: cfg.doris_concurrency_limit.max(1),
+        switch,
         ..Default::default()
     };
-
-    let ctx = build_pipeline_context(
-        &cfg.worker_id,
-        stores,
-        Arc::clone(&secrets),
-        alerts.clone(),
-        sinks,
-        settings,
-        None,
-    );
+    if let Some(cap) = d.max_poll_serials {
+        settings.max_poll_serials = Some(cap.max(1));
+    }
+    if let Some(bucket) = d.reconcile_bucket_size {
+        settings.reconcile_bucket_size = bucket.max(1);
+    }
 
     let config_repo = ConfigRepo::new(Arc::clone(&stores.config_store));
     let ddl_options = DdlOptions {
@@ -126,13 +138,24 @@ async fn build_executor(
     };
     let loader = DynamicPipelineLoader::new(
         config_repo.clone(),
-        doris,
+        doris.clone(),
         Arc::clone(&secrets),
         &d.log_db,
         &d.raw_db,
         &d.raw_v_db,
         ddl_options,
     );
+
+    let ctx = build_pipeline_context(
+        &cfg.worker_id,
+        stores,
+        Arc::clone(&secrets),
+        alerts.clone(),
+        sinks,
+        settings,
+        stores.meta_revisions.clone(),
+    )
+    .with_reconcile(Arc::new(DynamicReconcileSides::new(loader.clone(), doris)));
 
     let doris_pool = DorisPool::new(doris_pool_opts(
         &d.mysql_host,
@@ -151,7 +174,7 @@ async fn build_executor(
     };
 
     let dq_executor = Arc::new(DynamicDqExecutor::new(
-        config_repo,
+        config_repo.clone(),
         Arc::clone(&stores.state_store),
         doris_pool.clone(),
         Arc::clone(&secrets),
@@ -162,11 +185,11 @@ async fn build_executor(
     ));
 
     let purge_client = DorisPurgeClient::new(doris_pool);
-    let purge_executor = Arc::new(PurgeJobExecutor::new(
-        Some(purge_client),
-        Arc::clone(&stores.config_store),
-        alerts,
-    ));
+    let purge_executor = Arc::new(
+        PurgeJobExecutor::new(Some(purge_client), Arc::clone(&stores.config_store), alerts)
+            .with_default_dbs(&d.log_db, &d.raw_db)
+            .with_config_repo(config_repo),
+    );
 
     info!(
         worker_id = %cfg.worker_id,

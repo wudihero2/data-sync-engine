@@ -38,6 +38,8 @@ struct SourceItem {
     timezone: String,
     change_probe: bool,
     enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_owner: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +54,10 @@ struct CheckpointStatus {
     applied_batch_id: u64,
     lag_seconds: Option<u64>,
     lag_display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rewind_apply_barrier: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -548,6 +554,7 @@ async fn execute(
                     "timezone": args.timezone,
                     "change_probe": args.change_probe,
                     "enabled": !args.disabled,
+                    "default_owner": args.default_owner,
                 });
                 let item: SourceItem = api.post_json("/api/v1/sources", &payload).await?;
                 if cli.json {
@@ -757,6 +764,14 @@ async fn execute(
                 }
             }
             SchedulesAction::Create(args) => {
+                let params: Option<Value> = match args.params.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        Some(serde_json::from_str(raw).map_err(|e| {
+                            CliError::bad_input(format!("invalid --params JSON: {e}"))
+                        })?)
+                    }
+                    _ => None,
+                };
                 let payload = json!({
                     "name": args.name,
                     "sync_table": args.table,
@@ -766,6 +781,7 @@ async fn execute(
                     "misfire_policy": args.misfire_policy,
                     "overlap_policy": args.overlap_policy,
                     "paused": args.paused,
+                    "params": params,
                 });
                 let item: ScheduleItem = api.post_json("/api/v1/schedules", &payload).await?;
                 if cli.json {

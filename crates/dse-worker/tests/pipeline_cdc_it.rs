@@ -256,6 +256,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             timezone: tz.clone(),
             change_probe: false,
             enabled: true,
+            default_owner: None,
         };
         let tbl_cfg = SyncTableConfig {
             name: logical_table.clone(),

@@ -36,6 +36,10 @@ pub struct SourceConfig {
     pub timezone: String,
     pub change_probe: bool,
     pub enabled: bool,
+    /// Optional default Oracle schema owner when this source participates as a mirror in a
+    /// `source_group` with a different schema name than the table's initial `src_table`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_owner: Option<String>,
 }
 
 impl SourceConfig {
@@ -222,6 +226,11 @@ pub struct ScheduleConfig {
     /// `skip`, `queue`, or `cancel_old`
     pub overlap_policy: String,
     pub paused: bool,
+    /// Optional job-specific schedule parameters (e.g. `{"checks": ["source_vs_raw_count",
+    /// "source_vs_raw_fingerprint", "cdc_vs_log"]}` for `dq`, or `{"window_minutes": 60}` for
+    /// `reconcile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
 }
 
 impl ScheduleConfig {
@@ -272,6 +281,54 @@ impl ScheduleConfig {
             cursor = fire;
         }
         Ok(out)
+    }
+
+    /// Build a [`dse_jobs::JobSpec`] for this schedule, applying any optional `params` overrides.
+    pub fn build_job_spec(
+        &self,
+        target_table: &str,
+        fire_at: Option<DateTime<Utc>>,
+    ) -> Result<dse_jobs::JobSpec> {
+        let mut spec =
+            dse_jobs::JobSpec::from_schedule(&self.name, target_table, &self.job_kind, fire_at)?;
+        if let Some(ref params) = self.params {
+            match &mut spec.action {
+                dse_jobs::JobAction::Dq(dq) => {
+                    if let Some(arr) = params.get("checks").and_then(Value::as_array) {
+                        let mut parsed = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let kind: dse_jobs::DqCheckKind = serde_json::from_value(item.clone())
+                                .map_err(|e| {
+                                    Error::InvalidInput(format!(
+                                        "invalid DQ check kind {item}: {e}"
+                                    ))
+                                })?;
+                            parsed.push(kind);
+                        }
+                        if !parsed.is_empty() {
+                            dq.checks = parsed;
+                        }
+                    }
+                    if let Some(seg) = params.get("segments").and_then(Value::as_u64) {
+                        dq.segments = Some(seg as u32);
+                    }
+                    if let Some(lim) = params.get("sample_limit").and_then(Value::as_u64) {
+                        dq.sample_limit = Some(lim as usize);
+                    }
+                }
+                dse_jobs::JobAction::Reconcile(rec) => {
+                    if let Some(w) = params.get("window_minutes").and_then(Value::as_u64) {
+                        rec.window_minutes = Some(w);
+                    }
+                    if let Some(m) = params.get("max_keys").and_then(Value::as_u64) {
+                        rec.max_keys = Some(m);
+                    }
+                }
+                _ => {}
+            }
+            spec.validate()?;
+        }
+        Ok(spec)
     }
 }
 
@@ -771,6 +828,8 @@ pub struct CheckpointSummary {
     pub applied_batch_id: u64,
     pub lag_seconds: Option<u64>,
     pub lag_display: String,
+    pub source_name: Option<String>,
+    pub rewind_apply_barrier: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -874,6 +933,13 @@ impl CheckpointSummary {
             None => "0s".into(),
         };
 
+        let source_name = state
+            .get("source_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let rewind_apply_barrier = state.get("rewind_apply_barrier").and_then(Value::as_u64);
+
         Self {
             has_checkpoint: true,
             token: cp.token,
@@ -885,6 +951,8 @@ impl CheckpointSummary {
             applied_batch_id,
             lag_seconds,
             lag_display,
+            source_name,
+            rewind_apply_barrier,
         }
     }
 }
@@ -945,6 +1013,7 @@ mod tests {
             timezone: "+08:00".into(),
             change_probe: true,
             enabled: true,
+            default_owner: None,
         };
         assert!(src.validate().is_err());
         src.timezone = "Asia/Taipei".into();
@@ -962,6 +1031,7 @@ mod tests {
             misfire_policy: "run_once".into(),
             overlap_policy: "skip".into(),
             paused: false,
+            params: None,
         };
         assert!(sch.validate().is_ok());
         let start = Utc.with_ymd_and_hms(2026, 6, 1, 0, 0, 0).unwrap();
@@ -983,6 +1053,7 @@ mod tests {
             timezone: "Asia/Taipei".into(),
             change_probe: false,
             enabled: true,
+            default_owner: None,
         };
         assert!(src.validate().is_err());
 

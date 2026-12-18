@@ -13,8 +13,10 @@ use dse_dq::{
     CdcPosition, CdcPositionProvider, DorisDqClient, DqColumn, DqColumnType, DqEngine, DqReport,
     DqResultSink, DqStatus, NormOptions, OracleDqClient, StringTrimRule, TableDqSpec,
 };
-use dse_jobs::{DqCheckKind, JobAction, JobSpec};
+use dse_jobs::{DqCheckKind, DqParams, JobAction, JobSpec};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
+use dse_pipeline::ControlStore;
+use dse_purge_doris::load_purge_guard;
 use dse_server::ConfigRepo;
 use dse_source_oracle::types::OracleColumnType;
 use dse_source_oracle::{OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions};
@@ -254,25 +256,52 @@ impl DynamicDqExecutor {
         }
     }
 
-    async fn build_engine_for(&self, table_name: &str) -> Result<DqEngine> {
+    async fn build_engine_for(&self, table_name: &str, params: &DqParams) -> Result<DqEngine> {
         let tbl = self
             .config_repo
             .get_table(table_name)
             .await?
             .ok_or_else(|| Error::InvalidInput(format!("unknown table '{table_name}' for DQ")))?
             .item;
+
+        let cp = self.state_store.load(table_name).await?;
+        let active_source_name = cp
+            .as_ref()
+            .and_then(|c| {
+                c.state
+                    .get("source_name")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| tbl.source.clone());
+
         let src = self
             .config_repo
-            .get_source(&tbl.source)
+            .get_source(&active_source_name)
             .await?
-            .ok_or_else(|| Error::InvalidInput(format!("unknown source '{}' for DQ", tbl.source)))?
+            .ok_or_else(|| {
+                Error::InvalidInput(format!("unknown source '{active_source_name}' for DQ"))
+            })?
             .item;
 
-        let (owner, ora_table) = split_owner_table(&tbl.src_table, None)?;
+        let (initial_owner, ora_table) = split_owner_table(&tbl.src_table, None)?;
+        let owner = if active_source_name != tbl.source {
+            src.default_owner.clone().unwrap_or(initial_owner)
+        } else {
+            initial_owner
+        };
         let ora_cdc = match &tbl.cdc_table {
             Some(raw) if !raw.trim().is_empty() => Some(split_owner_table(raw, Some(&owner))?.1),
             _ => None,
         };
+
+        let ctl_store = ControlStore::new(self.config_repo.raw_store_arc());
+        let ctl = ctl_store.load(table_name).await.ok();
+        let meta_columns = ctl
+            .as_ref()
+            .and_then(|c| c.meta_names.clone())
+            .unwrap_or(tbl.meta_columns);
 
         let ora_cfg = OracleConfig::new(
             &src.name,
@@ -312,7 +341,26 @@ impl DynamicDqExecutor {
             )));
         }
 
-        let spec = TableDqSpec {
+        let ora_dq = OracleDqClient::new(ora_cfg, Arc::clone(&self.secrets))?;
+
+        let epoch_floor = cp
+            .as_ref()
+            .and_then(|c| c.state.get("epoch").and_then(serde_json::Value::as_u64))
+            .and_then(|e| u32::try_from(e).ok())
+            .and_then(|epoch| ctl.as_ref()?.epochs.get(&epoch).map(|s| s.start_serial));
+        let purge_floor = load_purge_guard(self.config_repo.raw_store(), table_name)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|g| g.log.and_then(|l| l.purged_before_serial));
+        let min_floor = match (epoch_floor, purge_floor) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let mut spec = TableDqSpec {
             sync_table_id: None,
             table_name: tbl.name.clone(),
             oracle_owner: owner,
@@ -324,8 +372,8 @@ impl DynamicDqExecutor {
             doris_log_table: Some(tbl.name.clone()),
             uk_columns,
             value_columns,
-            segment_count: 8,
-            max_diff_keys: 100,
+            segment_count: params.segments.map(|s| s as usize).unwrap_or(8).max(1),
+            max_diff_keys: params.sample_limit.unwrap_or(100).max(1),
             cdc_bucket_size: 10_000,
             cdc_window: None,
             norm_opts: NormOptions {
@@ -334,10 +382,19 @@ impl DynamicDqExecutor {
                 float_scale: 6,
                 source_timezone: src.timezone,
             },
-            meta_columns: tbl.meta_columns,
+            meta_columns,
         };
 
-        let ora_dq = OracleDqClient::new(ora_cfg, Arc::clone(&self.secrets))?;
+        if let Some(floor) = min_floor
+            && floor > 1
+            && let Ok((_, Some(max_ser))) = ora_dq.cdc_serial_bounds(&spec).await
+        {
+            let floor_i64 = i64::try_from(floor).unwrap_or(i64::MAX);
+            if max_ser >= floor_i64 {
+                spec.cdc_window = Some((floor_i64, max_ser));
+            }
+        }
+
         let doris_dq = DorisDqClient::new(self.doris_pool.clone());
         let positions = Arc::new(StateStorePositionProvider {
             state_store: Arc::clone(&self.state_store),
@@ -359,7 +416,7 @@ impl JobExecutor for DynamicDqExecutor {
         let JobAction::Dq(ref params) = spec.action else {
             return Ok(0);
         };
-        let engine = Arc::new(self.build_engine_for(&spec.table).await?);
+        let engine = Arc::new(self.build_engine_for(&spec.table, params).await?);
         let runner =
             DqJobExecutor::new(engine, self.alerts.clone()).with_alert_lang(self.alert_lang);
         let reports = runner.run_dq_job(&spec, &params.checks).await?;

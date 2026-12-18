@@ -1497,6 +1497,7 @@ async fn sources_create(
         timezone: form.timezone.trim().to_string(),
         change_probe: parse_checkbox(&form.change_probe),
         enabled: true,
+        default_owner: None,
     };
     match state.config_repo.put_source(cfg, None).await {
         Ok(saved) => {
@@ -1587,6 +1588,7 @@ async fn sources_edit(
         timezone: form.timezone.trim().to_string(),
         change_probe: parse_checkbox(&form.change_probe),
         enabled: existing.item.enabled,
+        default_owner: existing.item.default_owner,
     };
     match state
         .config_repo
@@ -1763,6 +1765,7 @@ async fn schedules_create(
         misfire_policy: form.misfire_policy.trim().to_string(),
         overlap_policy: form.overlap_policy.trim().to_string(),
         paused: false,
+        params: None,
     };
     match state.config_repo.put_schedule(cfg, None).await {
         Ok(saved) => {
@@ -1850,6 +1853,7 @@ async fn schedules_edit(
         misfire_policy: form.misfire_policy.trim().to_string(),
         overlap_policy: form.overlap_policy.trim().to_string(),
         paused: existing.item.paused,
+        params: existing.item.params,
     };
     match state
         .config_repo
@@ -1997,12 +2001,10 @@ async fn schedules_run_now(
         .sync_table
         .clone()
         .unwrap_or_else(|| existing.item.name.clone());
-    let spec = match JobSpec::from_schedule(
-        &existing.item.name,
-        &target_table,
-        &existing.item.job_kind,
-        Some(Utc::now()),
-    ) {
+    let spec = match existing
+        .item
+        .build_job_spec(&target_table, Some(Utc::now()))
+    {
         Ok(s) => s,
         Err(e) => {
             return render_schedules_page(

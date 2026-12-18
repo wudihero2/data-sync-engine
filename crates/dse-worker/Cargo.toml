@@ -20,6 +20,7 @@ dse-engine = { path = "../dse-engine" }
 dse-jobs = { path = "../dse-jobs" }
 dse-pipeline = { path = "../dse-pipeline" }
 dse-purge-doris = { path = "../dse-purge-doris" }
+dse-reconcile = { path = "../dse-reconcile" }
 dse-sink-doris = { path = "../dse-sink-doris" }
 dse-source-oracle = { path = "../dse-source-oracle" }
 dse-coord-local = { path = "../dse-coord-local" }

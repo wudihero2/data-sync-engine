@@ -72,4 +72,6 @@ DSE_PG_URL="$(python3 -c 'import os; print(os.environ["DSE_PG_URL"].replace("@12
 export DSE_PG_URL
 
 exec crates/dse-source-oracle/it/with-oracle-users.sh \
-    dev/it/run-oracle-it.sh dse-systest -- --test operator_flow_it -- --nocapture "$@"
+    crates/dse-pipeline/it/as-mfgb.sh \
+    crates/dse-source-oracle/it/with-oracle-users.sh \
+    dev/it/run-oracle-it.sh dse-systest -- --test operator_flow_it -- --test-threads=1 --nocapture "$@"

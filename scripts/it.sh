@@ -124,7 +124,7 @@ else
                 RESULT_CODES+=(pending)
             fi
         fi
-        run_step systest "$oracle_users" dev/it/run-oracle-it.sh dse-systest
+        run_step systest "$oracle_users" crates/dse-pipeline/it/as-mfgb.sh "$oracle_users" dev/it/run-oracle-it.sh dse-systest
     fi
 fi
 exit "$FAILED"

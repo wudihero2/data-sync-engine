@@ -1352,6 +1352,7 @@ async fn table_create_runs_bootstrapper_and_displays_drift_on_tables_page_and_ap
                 timezone: "Asia/Taipei".into(),
                 change_probe: false,
                 enabled: true,
+                default_owner: None,
             },
             None,
         )

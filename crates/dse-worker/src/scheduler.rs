@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dse_core::schedule::{MisfirePolicy, next_fire};
 use dse_core::traits::{TriggerDedup, WorkQueue};
 use dse_core::{Error, Result};
-use dse_jobs::{JobSpec, scheduled_job_id};
+use dse_jobs::scheduled_job_id;
 use dse_server::ConfigRepo;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -207,8 +207,7 @@ impl LeaderlessScheduler {
                 if !claimed {
                     continue;
                 }
-                let spec =
-                    JobSpec::from_schedule(&sch.name, &target_table, &sch.job_kind, Some(fire_at))?;
+                let spec = sch.build_job_spec(&target_table, Some(fire_at))?;
                 let job_id = scheduled_job_id(&sch.name, fire_at);
                 let split = spec.into_split(job_id, job_id)?;
                 match self.work_queue.enqueue(split).await {

@@ -13,6 +13,7 @@ it = []
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+chrono = { workspace = true }
 mysql_async = { version = "0.36", default-features = false, features = ["minimal", "rustls-tls"] }
 oracle = { version = "0.6", features = ["chrono"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

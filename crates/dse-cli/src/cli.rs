@@ -141,6 +141,9 @@ pub struct SourceCreateArgs {
     pub change_probe: bool,
     #[arg(long, default_value_t = false)]
     pub disabled: bool,
+    /// Optional default Oracle schema owner when acting as a mirror in a source group.
+    #[arg(long)]
+    pub default_owner: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -213,6 +216,9 @@ pub struct ScheduleCreateArgs {
     pub overlap_policy: String,
     #[arg(long, default_value_t = false)]
     pub paused: bool,
+    /// Optional JSON parameters object (e.g. '{"checks":["source_vs_raw_count","source_vs_raw_fingerprint","cdc_vs_log"]}').
+    #[arg(long)]
+    pub params: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

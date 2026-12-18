@@ -1411,6 +1411,7 @@ name = "dse-systest"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "mysql_async",
  "oracle",
  "reqwest 0.12.28",
@@ -1439,6 +1440,7 @@ dependencies = [
  "dse-ops",
  "dse-pipeline",
  "dse-purge-doris",
+ "dse-reconcile",
  "dse-server",
  "dse-sink-doris",
  "dse-source-oracle",
