@@ -1,13 +1,17 @@
 //! Engine-facing sink, applier, swap, and source extension traits.
 //!
+//! Payloads are Arrow [`RecordBatch`]es described by [`TableSchema`] (see [`crate::payload`]).
+//!
 //! Defined inside `dse-engine` so the job runtime and deterministic simulation are decoupled
 //! from concrete Oracle/Doris clients; `dse-sink-doris` and `dse-source-oracle` can implement
 //! these traits directly (or they can be promoted into `dse-core` once stabilized).
 
+use crate::payload::TableSchema;
 use async_trait::async_trait;
 use dse_core::traits::Source;
 use dse_core::{Error, RecordBatch, Result, Split};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Sentinel substring identifying Doris memory-limit OOM errors for AIMD backoff.
@@ -64,32 +68,26 @@ impl CdcOp {
     }
 }
 
-/// One encoded CDC row written to the `log` (bronze) layer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogRow {
-    pub serial_id: u64,
-    pub op: CdcOp,
-    pub cdc_created_at_ms: i64,
-    pub src: String,
-    pub epoch: u32,
-    pub seq: i128,
-    pub batch_id: u64,
-    pub log_id: u64,
-    pub uk: String,
-    pub value: i64,
-    pub updated_at_ms: i64,
-    /// Monotonic source version (used by simulation invariants to assert no regression).
-    pub source_version: u64,
-}
-
 /// Batch of CDC rows ready to be written to `LogSink` (at-least-once).
+///
+/// `data` has the layout of [`TableSchema::log_arrow_schema`]: the source columns (for `B`
+/// rows the `:old` image, so a key change carries the old key values) followed by the
+/// [`crate::payload::LOG_META`] metadata columns named through `schema.meta`. Rows are sorted
+/// by `(serial_id, op sub-order)` and a `SERIAL_ID` is never split across batches.
 #[derive(Debug, Clone)]
 pub struct LogBatch {
     pub table: String,
+    pub schema: Arc<TableSchema>,
     pub batch_id: u64,
     pub label: String,
-    pub rows: Vec<LogRow>,
+    pub data: RecordBatch,
     pub bytes_len: u64,
+}
+
+impl LogBatch {
+    pub fn num_rows(&self) -> usize {
+        self.data.num_rows()
+    }
 }
 
 /// Receipt returned after durably writing a batch to `LogSink`.
@@ -146,26 +144,24 @@ pub trait RawApplier: Send + Sync {
     async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt>;
 }
 
-/// One row written directly to `raw` or `shadow` (used by BatchIncr, Full, DataInit snapshots).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RawRowInput {
-    pub uk: String,
-    pub value: i64,
-    pub updated_at_ms: i64,
-    pub seq: i128,
-    pub epoch: u32,
-    pub src: String,
-    pub is_deleted: bool,
-    pub source_version: u64,
-}
-
-/// Batch of rows written directly to `raw` or `shadow`.
+/// Batch of rows written directly to `raw` or `shadow` (BatchIncr, Full, DataInit snapshots).
+///
+/// `data` has the layout of [`TableSchema::raw_arrow_schema`]: the source columns followed by
+/// the [`crate::payload::RAW_META`] metadata columns named through `schema.meta`. The sink
+/// merges by the composite unique key with the `seq` column as the MOW sequence column.
 #[derive(Debug, Clone)]
 pub struct RawWriteBatch {
     pub table: String,
+    pub schema: Arc<TableSchema>,
     pub target: RawTarget,
     pub label: String,
-    pub rows: Vec<RawRowInput>,
+    pub data: RecordBatch,
+}
+
+impl RawWriteBatch {
+    pub fn num_rows(&self) -> usize {
+        self.data.num_rows()
+    }
 }
 
 /// Direct writer into `raw` / `shadow` with sequence-column merge semantics.

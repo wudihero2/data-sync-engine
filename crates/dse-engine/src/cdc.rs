@@ -11,20 +11,21 @@
 //! 6. Write to `LogSink` -> apply `log -> raw` via `RawApplier` under shared `WriteGate`
 //!    (plus dual-apply to `Shadow` during DataInit) -> update in-memory checkpoint -> periodic `StateStore` snapshot.
 
-use crate::arrow_util::{DecodedCdcRow, decode_cdc_batch};
 use crate::checkpoint::TableCheckpointState;
+use crate::payload::{CdcColumnsView, LogMeta, TableSchema, gather};
 use crate::runtime::{EnumeratorLease, PauseController, ShutdownSignal};
 use crate::traits::{
-    ApplyRequest, EngineSource, LogBatch, LogRow, LogSink, RawApplier, RawTarget, is_oom_error,
+    ApplyRequest, CdcOp, EngineSource, LogBatch, LogSink, RawApplier, RawTarget, is_oom_error,
 };
 use crate::write_gate::WriteGate;
+use arrow::array::ArrayRef;
 use dse_coord_local::Clock;
 use dse_core::batching::{Aimd, OomAction, TriggerPolicy};
 use dse_core::cdc_holes::{QueryPlan, Tracker, batch_ends};
 use dse_core::seq;
 use dse_core::snowflake::Snowflake;
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
-use dse_core::{Error, Result, Split, SplitPayload};
+use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,6 +42,8 @@ pub struct DualApplyState {
 #[derive(Debug, Clone)]
 pub struct CdcStreamConfig {
     pub table: String,
+    /// Source columns, unique key, CDC column names and metadata column names of `table`.
+    pub schema: Arc<TableSchema>,
     pub worker_id: String,
     pub worker_no: u16,
     pub job_id: u64,
@@ -62,9 +65,10 @@ pub struct CdcStreamConfig {
 }
 
 impl CdcStreamConfig {
-    pub fn default_for(table: impl Into<String>, worker_id: impl Into<String>) -> Self {
+    pub fn default_for(schema: Arc<TableSchema>, worker_id: impl Into<String>) -> Self {
         Self {
-            table: table.into(),
+            table: schema.table.clone(),
+            schema,
             worker_id: worker_id.into(),
             worker_no: 1,
             job_id: 1,
@@ -86,6 +90,76 @@ impl CdcStreamConfig {
             aimd_ceiling: 50_000,
             aimd_successes_to_grow: 3,
         }
+    }
+}
+
+/// One polled CDC row: its CDC columns plus where its source columns live.
+#[derive(Debug, Clone, Copy)]
+struct PendingRow {
+    serial: u64,
+    op: CdcOp,
+    created_us: i64,
+    batch: usize,
+    row: usize,
+}
+
+/// Polled CDC rows not yet written to `log`, with the source columns of the batches they
+/// came from (kept as Arrow columns; rows are gathered with `interleave` when flushed).
+#[derive(Debug, Clone, Default)]
+struct PendingRows {
+    batches: Vec<Vec<ArrayRef>>,
+    rows: Vec<PendingRow>,
+}
+
+impl PendingRows {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Add the rows of `batch` that `keep(serial, op)` accepts.
+    fn absorb(
+        &mut self,
+        schema: &TableSchema,
+        batch: &RecordBatch,
+        mut keep: impl FnMut(u64, CdcOp) -> bool,
+    ) -> Result<()> {
+        let view = CdcColumnsView::new(schema, batch)?;
+        let b = self.batches.len();
+        let mut any = false;
+        for i in 0..batch.num_rows() {
+            let (serial, op) = (view.serial(i)?, view.op(i)?);
+            if keep(serial, op) {
+                any = true;
+                self.rows.push(PendingRow {
+                    serial,
+                    op,
+                    created_us: view.created_us(i),
+                    batch: b,
+                    row: i,
+                });
+            }
+        }
+        if any {
+            self.batches.push(schema.source_columns(batch)?);
+        }
+        Ok(())
+    }
+
+    fn append(&mut self, other: PendingRows) {
+        let off = self.batches.len();
+        self.batches.extend(other.batches);
+        self.rows.extend(other.rows.into_iter().map(|mut r| {
+            r.batch += off;
+            r
+        }));
+    }
+
+    fn sort(&mut self) {
+        self.rows.sort_by_key(|r| (r.serial, r.op.seq_sub_order()));
     }
 }
 
@@ -134,7 +208,7 @@ pub struct CdcStreamJob {
     checkpoint_dirty: bool,
     next_split_id: u64,
     attempt_counter: u64,
-    pending_buffer: Vec<DecodedCdcRow>,
+    pending_buffer: PendingRows,
     rewind_apply_barrier: Option<u64>,
 }
 
@@ -204,7 +278,7 @@ impl CdcStreamJob {
             checkpoint_dirty: false,
             next_split_id: 1,
             attempt_counter: 0,
-            pending_buffer: Vec::new(),
+            pending_buffer: PendingRows::default(),
             rewind_apply_barrier: saved.rewind_apply_barrier,
         }))
     }
@@ -223,6 +297,10 @@ impl CdcStreamJob {
 
     pub fn table(&self) -> &str {
         &self.cfg.table
+    }
+
+    pub fn schema(&self) -> &Arc<TableSchema> {
+        &self.cfg.schema
     }
 
     pub fn fencing_token(&self) -> u64 {
@@ -372,8 +450,8 @@ impl CdcStreamJob {
         }
 
         // 2. Poll open holes + new tail from source
-        let mut polled_rows = self.poll_holes_and_tail(max_serial).await?;
-        self.pending_buffer.append(&mut polled_rows);
+        let polled_rows = self.poll_holes_and_tail(max_serial).await?;
+        self.pending_buffer.append(polled_rows);
 
         // If we have unapplied batches from an earlier step (e.g. WriteGate was busy), retry apply!
         if self.pending_buffer.is_empty() && self.applied_batch_id == self.last_batch_id {
@@ -399,15 +477,15 @@ impl CdcStreamJob {
 
         // Sort by (serial_id, op_sub_order) so B always precedes U and batch_ends stays exact
         let mut to_flush = std::mem::take(&mut self.pending_buffer);
-        to_flush.sort_by_key(|r| (r.serial_id, r.op.seq_sub_order()));
+        to_flush.sort();
 
         let mut rows_logged = 0u64;
         let mut batches_written = 0u64;
         let mut offset = 0usize;
 
         while offset < to_flush.len() {
-            let slice = &to_flush[offset..];
-            let serial_ids: Vec<u64> = slice.iter().map(|r| r.serial_id).collect();
+            let slice = &to_flush.rows[offset..];
+            let serial_ids: Vec<u64> = slice.iter().map(|r| r.serial).collect();
             let target = usize::try_from(self.aimd.size())
                 .unwrap_or(usize::MAX)
                 .max(1);
@@ -428,33 +506,8 @@ impl CdcStreamJob {
                 self.cfg.table, next_batch_id, self.attempt_counter
             );
 
-            let mut log_rows = Vec::with_capacity(chunk.len());
-            for r in chunk {
-                let seq_val = seq::encode(self.epoch, r.serial_id, r.op.seq_sub_order())?;
-                let log_id = self.snowflake.next(now_ms)?;
-                log_rows.push(LogRow {
-                    serial_id: r.serial_id,
-                    op: r.op,
-                    cdc_created_at_ms: r.cdc_created_at_ms,
-                    src: self.source.source_name().to_string(),
-                    epoch: self.epoch,
-                    seq: seq_val,
-                    batch_id: next_batch_id,
-                    log_id,
-                    uk: r.uk.clone(),
-                    value: r.value,
-                    updated_at_ms: r.updated_at_ms,
-                    source_version: r.source_version,
-                });
-            }
-
-            let log_batch = LogBatch {
-                table: self.cfg.table.clone(),
-                batch_id: next_batch_id,
-                label,
-                bytes_len: (log_rows.len() as u64) * 128,
-                rows: log_rows,
-            };
+            let log_batch =
+                self.build_log_batch(&to_flush.batches, chunk, next_batch_id, label, None, now_ms)?;
 
             match self.log_sink.write_log(&log_batch).await {
                 Ok(receipt) => {
@@ -464,7 +517,7 @@ impl CdcStreamJob {
                     batches_written += 1;
 
                     // Observe committed serial IDs ONLY after durable write to log!
-                    let observed_ids: Vec<u64> = chunk.iter().map(|r| r.serial_id).collect();
+                    let observed_ids: Vec<u64> = chunk.iter().map(|r| r.serial).collect();
                     self.tracker.observe(&observed_ids, now);
                     self.checkpoint_dirty = true;
                     offset += chunk_len;
@@ -477,7 +530,8 @@ impl CdcStreamJob {
                         }
                         OomAction::PauseTable => {
                             // Preserve unprocessed rows in pending_buffer, pause table, alert!
-                            self.pending_buffer = to_flush[offset..].to_vec();
+                            to_flush.rows.drain(..offset);
+                            self.pending_buffer = to_flush;
                             self.pause.pause(&self.cfg.table);
                             let _ = self
                                 .notifier
@@ -496,7 +550,8 @@ impl CdcStreamJob {
                 }
                 Err(err) => {
                     // Put remaining rows back so nothing is lost on transient failure
-                    self.pending_buffer = to_flush[offset..].to_vec();
+                    to_flush.rows.drain(..offset);
+                    self.pending_buffer = to_flush;
                     return Err(err);
                 }
             }
@@ -593,14 +648,14 @@ impl CdcStreamJob {
     /// writing it to `LogSink` (at-least-once) and updating the enumerator's batch/tracker state.
     pub async fn ingest_parallel_split(&mut self, split: &Split) -> Result<u64> {
         let batches = self.source.read_split_all(split).await?;
-        let mut decoded = Vec::new();
-        for b in batches {
-            decoded.extend(decode_cdc_batch(&b)?);
+        let mut rows = PendingRows::default();
+        for b in &batches {
+            rows.absorb(&self.cfg.schema, b, |_, _| true)?;
         }
-        if decoded.is_empty() {
+        if rows.is_empty() {
             return Ok(0);
         }
-        decoded.sort_by_key(|r| (r.serial_id, r.op.seq_sub_order()));
+        rows.sort();
         let now = self.clock.now();
         let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
         let next_batch_id = self
@@ -608,38 +663,19 @@ impl CdcStreamJob {
             .next(now_ms)?
             .max(self.last_batch_id.saturating_add(1));
         self.attempt_counter += 1;
-
-        let mut log_rows = Vec::with_capacity(decoded.len());
-        let mut ids = Vec::with_capacity(decoded.len());
-        for r in &decoded {
-            let seq_val = seq::encode(self.epoch, r.serial_id, r.op.seq_sub_order())?;
-            let log_id = self.snowflake.next(now_ms)?;
-            ids.push(r.serial_id);
-            log_rows.push(LogRow {
-                serial_id: r.serial_id,
-                op: r.op,
-                cdc_created_at_ms: r.cdc_created_at_ms,
-                src: self.source.source_name().to_string(),
-                epoch: self.epoch,
-                seq: seq_val,
-                batch_id: next_batch_id,
-                log_id,
-                uk: r.uk.clone(),
-                value: r.value,
-                updated_at_ms: r.updated_at_ms,
-                source_version: r.source_version,
-            });
-        }
-        let log_batch = LogBatch {
-            table: self.cfg.table.clone(),
-            batch_id: next_batch_id,
-            label: format!(
-                "{}_split_{}_{}",
-                self.cfg.table, split.id, self.attempt_counter
-            ),
-            bytes_len: (log_rows.len() as u64) * 128,
-            rows: log_rows,
-        };
+        let ids: Vec<u64> = rows.rows.iter().map(|r| r.serial).collect();
+        let label = format!(
+            "{}_split_{}_{}",
+            self.cfg.table, split.id, self.attempt_counter
+        );
+        let log_batch = self.build_log_batch(
+            &rows.batches,
+            &rows.rows,
+            next_batch_id,
+            label,
+            Some(split.id),
+            now_ms,
+        )?;
         let receipt = self.log_sink.write_log(&log_batch).await?;
         self.last_batch_id = next_batch_id;
         self.tracker.observe(&ids, now);
@@ -647,8 +683,61 @@ impl CdcStreamJob {
         Ok(receipt.rows_written)
     }
 
-    async fn poll_holes_and_tail(&self, max_serial: Option<u64>) -> Result<Vec<DecodedCdcRow>> {
-        let mut out = Vec::new();
+    /// Stamp the engine metadata on `rows` (sorted, one or more whole serials) and build the
+    /// log batch; source columns are gathered from `batches`.
+    fn build_log_batch(
+        &mut self,
+        batches: &[Vec<ArrayRef>],
+        rows: &[PendingRow],
+        batch_id: u64,
+        label: String,
+        split_id: Option<u64>,
+        now_ms: u64,
+    ) -> Result<LogBatch> {
+        let indices: Vec<(usize, usize)> = rows.iter().map(|r| (r.batch, r.row)).collect();
+        let source = gather(batches, &indices)?;
+        let mut seqs = Vec::with_capacity(rows.len());
+        let mut log_ids = Vec::with_capacity(rows.len());
+        for r in rows {
+            seqs.push(seq::encode(self.epoch, r.serial, r.op.seq_sub_order())?);
+            log_ids.push(self.snowflake.next(now_ms)?);
+        }
+        let serial_ids: Vec<u64> = rows.iter().map(|r| r.serial).collect();
+        let ops: Vec<CdcOp> = rows.iter().map(|r| r.op).collect();
+        let created_us: Vec<i64> = rows.iter().map(|r| r.created_us).collect();
+        let data = self.cfg.schema.build_log_batch(
+            source,
+            &LogMeta {
+                serial_ids: &serial_ids,
+                ops: &ops,
+                created_us: &created_us,
+                seqs: &seqs,
+                log_ids: &log_ids,
+                src: self.source.source_name(),
+                epoch: self.epoch,
+                batch_id,
+                split_id,
+                job_id: self.cfg.job_id,
+                worker: &self.cfg.worker_id,
+                label: &label,
+                extracted_at_us: i64::try_from(now_ms)
+                    .unwrap_or(i64::MAX / 1000)
+                    .saturating_mul(1000),
+            },
+        )?;
+        Ok(LogBatch {
+            table: self.cfg.table.clone(),
+            schema: Arc::clone(&self.cfg.schema),
+            batch_id,
+            label,
+            bytes_len: data.get_array_memory_size() as u64,
+            data,
+        })
+    }
+
+    async fn poll_holes_and_tail(&self, max_serial: Option<u64>) -> Result<PendingRows> {
+        let schema = Arc::clone(&self.cfg.schema);
+        let mut out = PendingRows::default();
         let mut seen_pairs: BTreeSet<(u64, u32)> = BTreeSet::new();
 
         // 1. Re-poll open holes using Tracker::query_plan
@@ -667,11 +756,9 @@ impl CdcStreamJob {
                         estimated_rows: None,
                     };
                     for b in self.source.read_split_all(&split).await? {
-                        for r in decode_cdc_batch(&b)? {
-                            if seen_pairs.insert((r.serial_id, r.op.seq_sub_order())) {
-                                out.push(r);
-                            }
-                        }
+                        out.absorb(&schema, &b, |serial, op| {
+                            seen_pairs.insert((serial, op.seq_sub_order()))
+                        })?;
                     }
                 }
                 QueryPlan::Between(ranges) => {
@@ -688,20 +775,16 @@ impl CdcStreamJob {
                             estimated_rows: None,
                         };
                         for b in self.source.read_split_all(&split).await? {
-                            for r in decode_cdc_batch(&b)? {
+                            out.absorb(&schema, &b, |serial, op| {
                                 // Only keep rows that actually fill a currently-open hole!
                                 let is_open_hole = self
                                     .tracker
                                     .holes()
-                                    .range(..=r.serial_id)
+                                    .range(..=serial)
                                     .next_back()
-                                    .is_some_and(|(_, h)| r.serial_id <= h.end);
-                                if is_open_hole
-                                    && seen_pairs.insert((r.serial_id, r.op.seq_sub_order()))
-                                {
-                                    out.push(r);
-                                }
-                            }
+                                    .is_some_and(|(_, h)| serial <= h.end);
+                                is_open_hole && seen_pairs.insert((serial, op.seq_sub_order()))
+                            })?;
                         }
                     }
                 }
@@ -727,34 +810,32 @@ impl CdcStreamJob {
                 },
                 estimated_rows: Some(max_id - hw),
             };
-            let mut tail = Vec::new();
+            let mut tail = PendingRows::default();
             for b in self.source.read_split_all(&split).await? {
-                for r in decode_cdc_batch(&b)? {
-                    if seen_pairs.insert((r.serial_id, r.op.seq_sub_order())) {
-                        tail.push(r);
-                    }
-                }
+                tail.absorb(&schema, &b, |serial, op| {
+                    seen_pairs.insert((serial, op.seq_sub_order()))
+                })?;
             }
             if let Some(limit) = self.cfg.max_poll_serials
                 && limit > 0
             {
-                tail.sort_by_key(|r| (r.serial_id, r.op.seq_sub_order()));
+                tail.sort();
                 let mut distinct_seen = 0u64;
                 let mut prev_serial: Option<u64> = None;
                 let mut cut = tail.len();
-                for (idx, r) in tail.iter().enumerate() {
-                    if prev_serial != Some(r.serial_id) {
+                for (idx, r) in tail.rows.iter().enumerate() {
+                    if prev_serial != Some(r.serial) {
                         distinct_seen += 1;
                         if distinct_seen > limit {
                             cut = idx;
                             break;
                         }
-                        prev_serial = Some(r.serial_id);
+                        prev_serial = Some(r.serial);
                     }
                 }
-                tail.truncate(cut);
+                tail.rows.truncate(cut);
             }
-            out.extend(tail);
+            out.append(tail);
         }
 
         Ok(out)

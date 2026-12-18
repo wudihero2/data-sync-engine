@@ -20,10 +20,11 @@
 
 use dse_coord_local::Local;
 use dse_core::Error;
+use dse_engine::testkit::{lot_raw_v, lot_schema, lot_schema_with_meta, renamed_meta};
 use dse_engine::{
     CdcStreamConfig, CdcStreamJob, DataInitCdcConfig, DataInitCdcSession, DualApplyState,
-    FakeDoris, FakeOracle, ManualClock, MemoryNotifier, PauseController, ShutdownSignal, WriteGate,
-    switch_source_light,
+    FakeDoris, FakeOracle, ManualClock, MemoryNotifier, PauseController, Row, RowKey,
+    ShutdownSignal, WriteGate, switch_source_light,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -101,8 +102,14 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     let mut job_seq = 1u64;
     let mut key_seq = 1u64;
 
+    // Every third seed names the metadata columns differently (log and raw layouts follow).
+    let schema = if seed.is_multiple_of(3) {
+        lot_schema_with_meta(table, renamed_meta())
+    } else {
+        lot_schema(table)
+    };
     let make_cfg = |w: u64| {
-        let mut c = CdcStreamConfig::default_for(table, format!("pod-{w}"));
+        let mut c = CdcStreamConfig::default_for(Arc::clone(&schema), format!("pod-{w}"));
         c.worker_no = (w % 500) as u16;
         c.lease_ttl = Duration::from_secs(15);
         c.checkpoint_interval = Duration::from_secs(2);
@@ -308,8 +315,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
             }
             // 85..92: Start DataInit (CDC) — biased to also run AFTER SwitchSource!
             85..92 if active_di.is_none() => {
-                let pre_versions: BTreeMap<String, u64> = doris
-                    .raw_v(table)
+                let pre_versions: BTreeMap<String, u64> = lot_raw_v(&doris, table)
                     .into_iter()
                     .map(|(k, r)| (k, r.source_version))
                     .collect();
@@ -381,7 +387,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
             }
             cdc.step_once(false).await.unwrap();
         }
-        for (k, r) in &doris.raw_v(table) {
+        for (k, r) in &lot_raw_v(&doris, table) {
             if let Some(&prev_max) = high_water_live_ver.get(k) {
                 assert!(
                     r.source_version >= prev_max,
@@ -408,7 +414,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
             .await
             .unwrap();
 
-            let live_now = doris.raw_v(table);
+            let live_now = lot_raw_v(&doris, table);
             for (k, r) in &live_now {
                 if let Some(&old_ver) = pre_versions.get(k)
                     && r.source_version < old_ver
@@ -470,7 +476,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
             .await
             .unwrap();
 
-            let live_now = doris.raw_v(table);
+            let live_now = lot_raw_v(&doris, table);
             for (k, r) in &live_now {
                 if let Some(&old_ver) = pre_versions.get(k) {
                     assert!(
@@ -522,15 +528,11 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     );
 
     // FINAL INVARIANT: raw_v == Oracle source table 100% identically!
-    let expected: BTreeMap<String, (i64, u64)> = active_oracle
-        .snapshot_table(table)
-        .into_iter()
-        .map(|(k, r)| (k, (r.value, r.source_version)))
-        .collect();
-    let actual: BTreeMap<String, (i64, u64)> = doris
+    let expected: BTreeMap<RowKey, Row> = active_oracle.rows(table);
+    let actual: BTreeMap<RowKey, Row> = doris
         .raw_v(table)
         .into_iter()
-        .map(|(k, r)| (k, (r.value, r.source_version)))
+        .map(|(k, r)| (k, r.row))
         .collect();
 
     assert_eq!(

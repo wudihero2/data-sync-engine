@@ -8,34 +8,54 @@
 //!   [`DataInitIncrJob`], and [`switch_source_light`]
 //! - Engine sink/source extension traits (`LogSink`, `RawApplier`, `RawWriter`, `SwapTarget`, `EngineSource`)
 //! - High-fidelity in-memory [`FakeOracle`] and [`FakeDoris`] (with Stage 0 Spike 3 swap quirk & OOM injection)
+//!
+//! # Row payload
+//!
+//! Rows move as Arrow `RecordBatch`es described by a [`TableSchema`]: the source columns
+//! (names, Arrow types, nullability), the unique key (a composite of one or more columns),
+//! the Oracle CDC column names and the table's `MetaColumnNames`.
+//!
+//! - [`LogBatch::data`]: source columns + the log metadata columns ([`payload::LOG_META`]:
+//!   cdc_date, serial_id, op, cdc_created_at, src, epoch, seq, batch_id, split_id, job_id,
+//!   worker, label, log_id, extracted_at), filled by the engine and named by logical id.
+//! - [`RawWriteBatch::data`]: source columns + the raw metadata columns ([`payload::RAW_META`]),
+//!   used for snapshot and incremental rows written straight to `raw` / `shadow`.
+//! - `B` rows carry the `:old` image, so a key-changing update tombstones the old composite key
+//!   when `log` is applied to `raw`.
+//!
+//! See [`payload`] for the exact layouts and [`testkit`] for the multi-column test table.
 
-pub mod arrow_util;
 pub mod cdc;
 pub mod checkpoint;
 pub mod clock;
 pub mod fakes;
 pub mod jobs;
+pub mod payload;
+pub mod row;
 pub mod runtime;
+pub mod testkit;
 pub mod traits;
 pub mod write_gate;
 
 pub use cdc::{CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState};
 pub use checkpoint::{SavedHole, TableCheckpointState};
 pub use clock::ManualClock;
-pub use fakes::{FakeDoris, FakeOracle, FakeRawRow, InFlightWriteBarrier, OracleRow};
+pub use fakes::{FakeDoris, FakeOracle, FakeRawRow, InFlightWriteBarrier, LogEntry, OracleRow};
 pub use jobs::{
     BatchIncrConfig, BatchIncrJob, BatchIncrResult, DataInitCdcConfig, DataInitCdcSession,
     DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, SwitchSourceResult,
-    switch_source_light,
+    switch_source_light, worker_no,
 };
+pub use payload::{CdcColumns, ColumnDef, TableSchema};
+pub use row::{Datum, Row, RowKey};
 pub use runtime::{
     EnumeratorLease, MemoryNotifier, PauseController, ReaderConcurrency, ReaderRuntime,
     ReaderStepOutcome, ShutdownSignal, enumerator_lease_key,
 };
 pub use traits::{
-    ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, EngineSource, LogBatch, LogRow, LogSink,
-    LogWriteReceipt, OOM_ERROR_TAG, RawApplier, RawRowInput, RawTarget, RawWriteBatch, RawWriter,
-    SwapReceipt, SwapTarget, is_oom_error,
+    ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, EngineSource, LogBatch, LogSink,
+    LogWriteReceipt, OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, SwapReceipt,
+    SwapTarget, is_oom_error,
 };
 pub use write_gate::{
     DEFAULT_WRITE_GATE_SLOTS, ExclusiveWritePermit, SharedWritePermit, WriteGate, write_gate_scope,

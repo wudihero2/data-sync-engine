@@ -4,25 +4,136 @@
 //! - `DataInit` (design section 8.1–8.4): CDC (step-by-step state machine for simulation interleaving), BatchIncr, and Full
 //! - `SwitchSource` (light, design section 9): stop old enumerator -> `epoch + 1` -> binary search start serial -> start new enumerator
 
-use crate::arrow_util::decode_data_batch;
 use crate::cdc::{CdcStreamConfig, CdcStreamJob, DualApplyState};
 use crate::checkpoint::TableCheckpointState;
+use crate::payload::{RawMeta, TableSchema};
+use crate::row::{datum_at, datum_epoch_ms};
 use crate::runtime::{
     EnumeratorLease, PauseController, ReaderRuntime, ReaderStepOutcome, ShutdownSignal,
 };
 use crate::traits::{
-    ApplyRequest, BackupRetention, EngineSource, LogSink, RawApplier, RawRowInput, RawTarget,
-    RawWriteBatch, RawWriter, SwapReceipt, SwapTarget, retention_deadline_ms,
+    ApplyRequest, BackupRetention, EngineSource, LogSink, RawApplier, RawTarget, RawWriteBatch,
+    RawWriter, SwapReceipt, SwapTarget, retention_deadline_ms,
 };
 use crate::write_gate::WriteGate;
+use arrow::compute::concat_batches;
 use chrono::DateTime;
 use dse_coord_local::Clock;
 use dse_core::seq;
+use dse_core::snowflake::Snowflake;
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
-use dse_core::{Error, Result, Split, SplitPayload};
+use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+// ===========================================================================
+// 0. Direct raw writes (snapshot and incremental rows)
+// ===========================================================================
+
+/// Snowflake worker number (0..1024) for a worker id (FNV-1a); used for raw `write_id`s.
+pub fn worker_no(worker_id: &str) -> u16 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in worker_id.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    (h % 1024) as u16
+}
+
+/// `n` raw `write_id`s from one process-wide generator per worker number.
+fn next_write_ids(worker_id: &str, n: usize, now_ms: i64) -> Result<Vec<u64>> {
+    static GENS: OnceLock<Mutex<HashMap<u16, Snowflake>>> = OnceLock::new();
+    let no = worker_no(worker_id);
+    let mut gens = GENS
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| Error::Backend("write id generator poisoned".into()))?;
+    let generator = match gens.entry(no) {
+        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+        std::collections::hash_map::Entry::Vacant(v) => v.insert(Snowflake::new(no)?),
+    };
+    let now = u64::try_from(now_ms).unwrap_or(0);
+    (0..n).map(|_| generator.next(now)).collect()
+}
+
+/// How a job stamps source rows it writes straight into `raw` / `shadow`.
+struct DirectWrite<'a> {
+    schema: &'a Arc<TableSchema>,
+    target: RawTarget,
+    mode: &'a str,
+    epoch: u32,
+    src: &'a str,
+    job_id: u64,
+    worker: &'a str,
+    now_ms: i64,
+}
+
+/// `__seq` of an incremental row: its watermark value (design section 4.2).
+fn watermark_seq(schema: &TableSchema, batch: &RecordBatch, epoch: u32) -> Result<Vec<i128>> {
+    let col = schema
+        .watermark_column
+        .as_deref()
+        .ok_or_else(|| Error::InvalidInput(format!("{}: no watermark column", schema.table)))?;
+    let i = schema.column_index(col).ok_or(Error::NotFound)?;
+    let dt = &schema.columns[i].data_type;
+    let arr = batch
+        .column_by_name(col)
+        .ok_or_else(|| Error::InvalidInput(format!("{}: batch has no {col}", schema.table)))?;
+    (0..batch.num_rows())
+        .map(|r| {
+            let ms = datum_epoch_ms(&datum_at(arr.as_ref(), r)?, dt).ok_or_else(|| {
+                Error::InvalidInput(format!("{}: NULL or bad watermark in {col}", schema.table))
+            })?;
+            let when = DateTime::from_timestamp_millis(ms).ok_or(Error::Overflow)?;
+            seq::encode(epoch, seq::map_timestamp(when, 0)?, 0)
+        })
+        .collect()
+}
+
+impl DirectWrite<'_> {
+    /// One raw batch from `batches` (source columns); `seq_of` gives each batch's `__seq`s.
+    fn build(
+        &self,
+        label: String,
+        split_id: Option<u64>,
+        batches: &[RecordBatch],
+        seq_of: impl Fn(&RecordBatch) -> Result<Vec<i128>>,
+    ) -> Result<Option<RawWriteBatch>> {
+        let mut parts = Vec::new();
+        for b in batches.iter().filter(|b| b.num_rows() > 0) {
+            let seqs = seq_of(b)?;
+            let write_ids = next_write_ids(self.worker, b.num_rows(), self.now_ms)?;
+            parts.push(self.schema.build_raw_batch(
+                b,
+                &RawMeta {
+                    seqs: &seqs,
+                    write_ids: &write_ids,
+                    src: self.src,
+                    epoch: self.epoch,
+                    mode: self.mode,
+                    job_id: self.job_id,
+                    split_id,
+                    worker: self.worker,
+                    extracted_at_us: self.now_ms.saturating_mul(1000),
+                },
+            )?);
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let data = concat_batches(&self.schema.raw_arrow_schema(), &parts)
+            .map_err(|e| Error::Backend(format!("arrow concat: {e}")))?;
+        Ok(Some(RawWriteBatch {
+            table: self.schema.table.clone(),
+            schema: Arc::clone(self.schema),
+            target: self.target,
+            label,
+            data,
+        }))
+    }
+}
 
 // ===========================================================================
 // 1. BatchIncr job (design section 6)
@@ -31,6 +142,8 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub struct BatchIncrConfig {
     pub table: String,
+    /// Table schema; `watermark_column` drives the window and `__seq`.
+    pub schema: Arc<TableSchema>,
     pub worker_id: String,
     pub job_id: u64,
     pub epoch: u32,
@@ -177,38 +290,35 @@ impl BatchIncrJob {
             let table_c = cfg.table.clone();
             let worker_c = cfg.worker_id.clone();
             let src_c = src_name.clone();
+            let schema_c = Arc::clone(&cfg.schema);
+            let job_id = cfg.job_id;
 
             let outcome = reader
                 .poll_once(
                     move |split| async move {
                         let batches = source_c.read_split_all(&split).await?;
-                        let mut raw_rows = Vec::new();
-                        for b in batches {
-                            for r in decode_data_batch(&b)? {
-                                let dt = DateTime::from_timestamp_millis(r.updated_at_ms)
-                                    .ok_or(Error::Overflow)?;
-                                let order = seq::map_timestamp(dt, 0)?;
-                                let seq_val = seq::encode(epoch, order, 0)?;
-                                raw_rows.push(RawRowInput {
-                                    uk: r.uk,
-                                    value: r.value,
-                                    updated_at_ms: r.updated_at_ms,
-                                    seq: seq_val,
-                                    epoch,
-                                    src: src_c.clone(),
-                                    is_deleted: false,
-                                    source_version: r.source_version,
-                                });
-                            }
-                        }
-                        if raw_rows.is_empty() {
-                            return Ok(0);
-                        }
-                        let batch = RawWriteBatch {
-                            table: table_c.clone(),
+                        let w = DirectWrite {
+                            schema: &schema_c,
                             target,
-                            label: format!("{table_c}_incr_{}", split.id),
-                            rows: raw_rows,
+                            mode: if target == RawTarget::Live {
+                                "batch_incr"
+                            } else {
+                                "datainit"
+                            },
+                            epoch,
+                            src: &src_c,
+                            job_id,
+                            worker: &worker_c,
+                            now_ms: source_c.current_time_ms(),
+                        };
+                        let Some(batch) = w.build(
+                            format!("{table_c}_incr_{}", split.id),
+                            Some(split.id),
+                            &batches,
+                            |b| watermark_seq(&schema_c, b, epoch),
+                        )?
+                        else {
+                            return Ok(0);
                         };
                         if target == RawTarget::Live {
                             let permit = gate_c.acquire_shared(&table_c, &worker_c).await?;
@@ -258,6 +368,7 @@ impl BatchIncrJob {
 #[derive(Debug, Clone)]
 pub struct FullJobConfig {
     pub table: String,
+    pub schema: Arc<TableSchema>,
     pub worker_id: String,
     pub job_id: u64,
     pub epoch: u32,
@@ -306,34 +417,31 @@ impl FullJob {
         let epoch = cfg.epoch;
         let table = cfg.table.clone();
         let src_name = source.source_name().to_string();
+        let schema = Arc::clone(&cfg.schema);
+        let (job_id, worker) = (cfg.job_id, cfg.worker_id.clone());
         reader
             .poll_once(
                 move |split| async move {
                     let batches = source.read_split_all(&split).await?;
                     let snapshot_seq = seq::encode(epoch, 0, 0)?;
-                    let mut raw_rows = Vec::new();
-                    for b in batches {
-                        for r in decode_data_batch(&b)? {
-                            raw_rows.push(RawRowInput {
-                                uk: r.uk,
-                                value: r.value,
-                                updated_at_ms: r.updated_at_ms,
-                                seq: snapshot_seq,
-                                epoch,
-                                src: src_name.clone(),
-                                is_deleted: false,
-                                source_version: r.source_version,
-                            });
-                        }
-                    }
-                    if raw_rows.is_empty() {
-                        return Ok(0);
-                    }
-                    let batch = RawWriteBatch {
-                        table: table.clone(),
+                    let w = DirectWrite {
+                        schema: &schema,
                         target: RawTarget::Shadow,
-                        label: format!("{table}_full_{}", split.id),
-                        rows: raw_rows,
+                        mode: "batch_full",
+                        epoch,
+                        src: &src_name,
+                        job_id,
+                        worker: &worker,
+                        now_ms: source.current_time_ms(),
+                    };
+                    let Some(batch) = w.build(
+                        format!("{table}_full_{}", split.id),
+                        Some(split.id),
+                        &batches,
+                        |b| Ok(vec![snapshot_seq; b.num_rows()]),
+                    )?
+                    else {
+                        return Ok(0);
                     };
                     raw_writer.write_raw(&batch).await
                 },
@@ -551,30 +659,23 @@ impl DataInitCdcSession {
                 if let Some(split) = self.pending_splits.pop() {
                     let batches = source.read_split_all(&split).await?;
                     let snapshot_seq = seq::encode(self.epoch, 0, 0)?;
-                    let mut raw_rows = Vec::new();
-                    for b in batches {
-                        for r in decode_data_batch(&b)? {
-                            raw_rows.push(RawRowInput {
-                                uk: r.uk,
-                                value: r.value,
-                                updated_at_ms: r.updated_at_ms,
-                                seq: snapshot_seq,
-                                epoch: self.epoch,
-                                src: source.source_name().to_string(),
-                                is_deleted: false,
-                                source_version: r.source_version,
-                            });
-                        }
-                    }
-                    if !raw_rows.is_empty() {
-                        raw_writer
-                            .write_raw(&RawWriteBatch {
-                                table: self.cfg.table.clone(),
-                                target: RawTarget::Shadow,
-                                label: format!("{}_datainit_snap_{}", self.cfg.table, split.id),
-                                rows: raw_rows,
-                            })
-                            .await?;
+                    let w = DirectWrite {
+                        schema: cdc.schema(),
+                        target: RawTarget::Shadow,
+                        mode: "datainit",
+                        epoch: self.epoch,
+                        src: source.source_name(),
+                        job_id: self.cfg.job_id,
+                        worker: &self.cfg.worker_id,
+                        now_ms: source.current_time_ms(),
+                    };
+                    if let Some(batch) = w.build(
+                        format!("{}_datainit_snap_{}", self.cfg.table, split.id),
+                        Some(split.id),
+                        &batches,
+                        |b| Ok(vec![snapshot_seq; b.num_rows()]),
+                    )? {
+                        raw_writer.write_raw(&batch).await?;
                     }
                 }
                 if self.pending_splits.is_empty() {

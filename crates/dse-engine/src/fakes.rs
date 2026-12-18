@@ -1,20 +1,33 @@
 //! High-fidelity in-memory fakes for deterministic testing and simulation:
 //! - [`FakeOracle`]: transactional source + CDC table with out-of-order commits, long transactions,
-//!   rollbacks, UK-changing updates (`B` + `U` sharing `SERIAL_ID`), RAC sequence jumps,
-//!   standby mirroring (`MFGA -> MFGB`), and full [`EngineSource`] + [`dse_core::traits::Source`] support.
-//! - [`FakeDoris`]: at-least-once `log` table, MOW sequence-column `raw` + `shadow` tables,
-//!   exact Stage 0 Spike 3 swap quirk (silent loss of in-flight Stream Load / misrouted in-flight
-//!   `INSERT ... SELECT` if swapped without `WriteGate`), and configurable OOM (`MEM_LIMIT_EXCEEDED`)
-//!   fault injection.
+//!   rollbacks, UK-changing updates (`B` + `U` sharing `SERIAL_ID`, `B` carrying the old key),
+//!   RAC sequence jumps, standby mirroring (`MFGA -> MFGB`), and full [`EngineSource`] +
+//!   [`dse_core::traits::Source`] support. Rows are generic ([`Row`] in [`TableSchema`] order,
+//!   composite [`RowKey`]); reads return Arrow batches in the same layout as `dse-source-oracle`.
+//! - [`FakeDoris`]: at-least-once `log` table, MOW `raw` + `shadow` tables keyed by the composite
+//!   unique key with the `seq` metadata column as the sequence column, exact Stage 0 Spike 3 swap
+//!   quirk (silent loss of in-flight Stream Load / misrouted in-flight `INSERT ... SELECT` if
+//!   swapped without `WriteGate`), and configurable OOM (`MEM_LIMIT_EXCEEDED`) injection. It is
+//!   the behaviour spec for the real sink: it rejects batches whose layout differs from
+//!   [`TableSchema::log_arrow_schema`] / [`TableSchema::raw_arrow_schema`] and reads every
+//!   metadata column through the table's `MetaColumnNames`.
+//!
+//! Tests use the `(uk, value)` helpers (`insert`, `update`, `delete`, `tx_*`), which build rows
+//! with the multi-column lot model in [`crate::testkit`]; the generic `*_row` methods take rows
+//! of any schema registered with [`FakeOracle::create_table`].
 
-use crate::arrow_util::{DecodedCdcRow, DecodedDataRow, encode_cdc_batch, encode_data_batch};
+use crate::payload::{TableSchema, meta_datum};
+use crate::row::{Datum, Row, RowKey, datum_at, datum_epoch_ms, datums_to_array, sortable_key};
+use crate::testkit::{LotView, lot_key, lot_row, lot_schema, lot_view};
 use crate::traits::{
-    ApplyReceipt, ApplyRequest, CdcOp, EngineSource, LogBatch, LogRow, LogSink, LogWriteReceipt,
+    ApplyReceipt, ApplyRequest, CdcOp, EngineSource, LogBatch, LogSink, LogWriteReceipt,
     OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, SwapReceipt, SwapTarget,
 };
+use arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
 use async_trait::async_trait;
 use dse_coord_local::Clock;
 use dse_core::chunking::{Chunk, from_samples};
+use dse_core::meta_columns::MetaColumn;
 use dse_core::traits::{Source, SourceCapabilities};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,36 +39,66 @@ use tokio::sync::Notify;
 // FakeOracle
 // ===========================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OracleRow {
-    pub uk: String,
-    pub value: i64,
-    pub updated_at_ms: i64,
-    pub source_version: u64,
-}
+/// Lot-model view of a committed source row (see [`crate::testkit`]).
+pub type OracleRow = LotView;
 
 #[derive(Debug, Clone)]
 enum TxMutation {
-    Upsert(OracleRow),
-    Delete(String),
+    Upsert(RowKey, Row),
+    Delete(RowKey),
+}
+
+/// One CDC table row: serial, op, created-at (µs, UTC) and the row image.
+#[derive(Debug, Clone)]
+struct CdcEntry {
+    serial: u64,
+    op: CdcOp,
+    created_us: i64,
+    row: Row,
 }
 
 #[derive(Debug, Clone)]
 struct PendingTx {
     table: String,
     mutations: Vec<TxMutation>,
-    cdc_rows: Vec<DecodedCdcRow>,
+    cdc_rows: Vec<CdcEntry>,
     /// Row keys locked by this transaction (mimics Oracle row-level locking).
-    locked_keys: BTreeSet<String>,
+    locked_keys: BTreeSet<RowKey>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OracleTableState {
-    source_rows: BTreeMap<String, OracleRow>,
-    cdc_rows: Vec<DecodedCdcRow>,
+    schema: Arc<TableSchema>,
+    key_idx: Vec<usize>,
+    source_rows: BTreeMap<RowKey, Row>,
+    cdc_rows: Vec<CdcEntry>,
     next_serial: u64,
     next_version: u64,
-    locked_keys: BTreeSet<String>,
+    locked_keys: BTreeSet<RowKey>,
+}
+
+impl OracleTableState {
+    fn new(schema: Arc<TableSchema>, start_serial: u64) -> Self {
+        Self {
+            key_idx: schema.key_indices(),
+            schema,
+            source_rows: BTreeMap::new(),
+            cdc_rows: Vec::new(),
+            next_serial: start_serial,
+            next_version: 1,
+            locked_keys: BTreeSet::new(),
+        }
+    }
+
+    fn key_of(&self, row: &[Datum]) -> RowKey {
+        self.key_idx.iter().map(|i| row[*i].clone()).collect()
+    }
+
+    fn watermark_ms(&self, row: &[Datum]) -> Option<i64> {
+        let w = self.schema.watermark_column.as_deref()?;
+        let i = self.schema.column_index(w)?;
+        datum_epoch_ms(&row[i], &self.schema.columns[i].data_type)
+    }
 }
 
 #[derive(Debug)]
@@ -64,6 +107,46 @@ struct FakeOracleInner {
     pending_txs: HashMap<u64, PendingTx>,
     next_tx_id: u64,
     default_start_serial: u64,
+}
+
+impl FakeOracleInner {
+    fn table(&mut self, table: &str) -> &mut OracleTableState {
+        let start = self.default_start_serial;
+        self.tables
+            .entry(table.to_string())
+            .or_insert_with(|| OracleTableState::new(lot_schema(table), start))
+    }
+
+    /// Current row for `key` as seen inside `tx_id` (committed state + the tx's own writes).
+    fn visible(&self, tx_id: u64, table: &str, key: &RowKey) -> Option<Row> {
+        let tx = self.pending_txs.get(&tx_id)?;
+        let mut cur = self
+            .tables
+            .get(table)
+            .and_then(|t| t.source_rows.get(key))
+            .cloned();
+        for m in &tx.mutations {
+            match m {
+                TxMutation::Upsert(k, r) if k == key => cur = Some(r.clone()),
+                TxMutation::Delete(k) if k == key => cur = None,
+                _ => {}
+            }
+        }
+        cur
+    }
+
+    /// Lock `key` for `tx_id`; `Busy` if another open transaction holds it.
+    fn lock(&mut self, tx_id: u64, table: &str, key: &RowKey) -> Result<bool> {
+        let tx_locked = self
+            .pending_txs
+            .get(&tx_id)
+            .is_some_and(|t| t.locked_keys.contains(key));
+        let tbl = self.tables.get_mut(table).ok_or(Error::NotFound)?;
+        if !tx_locked && tbl.locked_keys.contains(key) {
+            return Err(Error::Busy);
+        }
+        Ok(tx_locked)
+    }
 }
 
 /// In-memory transactional Oracle fake implementing [`EngineSource`] and [`Source`].
@@ -97,6 +180,15 @@ impl FakeOracle {
         })
     }
 
+    /// Register `schema.table` with an explicit schema (tables used without registration get
+    /// the lot model's schema).
+    pub fn create_table(&self, schema: Arc<TableSchema>) {
+        let mut g = self.inner.lock().unwrap();
+        let start = g.default_start_serial;
+        g.tables
+            .insert(schema.table.clone(), OracleTableState::new(schema, start));
+    }
+
     /// Create a standby replica (e.g. `MFGB`) containing an identical copy of current source
     /// rows and an independent CDC sequence starting at `standby_start_serial`, and attach
     /// it as a live mirror for subsequent commits.
@@ -114,16 +206,11 @@ impl FakeOracle {
             let src_g = self.inner.lock().unwrap();
             let mut dst_g = standby.inner.lock().unwrap();
             for (tname, st) in &src_g.tables {
-                dst_g.tables.insert(
-                    tname.clone(),
-                    OracleTableState {
-                        source_rows: st.source_rows.clone(),
-                        cdc_rows: Vec::new(),
-                        next_serial: standby_start_serial.max(1),
-                        next_version: st.next_version,
-                        locked_keys: BTreeSet::new(),
-                    },
-                );
+                let mut t =
+                    OracleTableState::new(Arc::clone(&st.schema), standby_start_serial.max(1));
+                t.source_rows = st.source_rows.clone();
+                t.next_version = st.next_version;
+                dst_g.tables.insert(tname.clone(), t);
             }
         }
         self.mirrors.lock().unwrap().push(Arc::clone(&standby));
@@ -139,27 +226,10 @@ impl FakeOracle {
         i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX)
     }
 
-    fn ensure_table<'a>(
-        tables: &'a mut HashMap<String, OracleTableState>,
-        table: &str,
-        default_start: u64,
-    ) -> &'a mut OracleTableState {
-        tables
-            .entry(table.to_string())
-            .or_insert_with(|| OracleTableState {
-                source_rows: BTreeMap::new(),
-                cdc_rows: Vec::new(),
-                next_serial: default_start,
-                next_version: 1,
-                locked_keys: BTreeSet::new(),
-            })
-    }
-
     /// Begin a new uncommitted transaction on `table`.
     pub fn begin_tx(&self, table: &str) -> u64 {
         let mut g = self.inner.lock().unwrap();
-        let start = g.default_start_serial;
-        Self::ensure_table(&mut g.tables, table, start);
+        g.table(table);
         let tx_id = g.next_tx_id;
         g.next_tx_id += 1;
         g.pending_txs.insert(
@@ -174,59 +244,143 @@ impl FakeOracle {
         tx_id
     }
 
-    /// Buffer an INSERT inside `tx_id`, allocating a CDC `SERIAL_ID` immediately (before commit!).
-    /// Returns `Err(Error::Busy)` if another open transaction currently locks `uk`.
-    pub fn tx_insert(&self, tx_id: u64, uk: impl Into<String>, value: i64) -> Result<u64> {
-        let uk = uk.into();
-        let ts = self.now_ms();
-        let mut g = self.inner.lock().unwrap();
-        let table = g
-            .pending_txs
+    fn tx_table(g: &FakeOracleInner, tx_id: u64) -> Result<String> {
+        Ok(g.pending_txs
             .get(&tx_id)
             .ok_or(Error::NotFound)?
             .table
-            .clone();
+            .clone())
+    }
 
-        let (serial, row) = {
-            let tx_locked = g.pending_txs.get(&tx_id).unwrap().locked_keys.contains(&uk);
-            let tbl = g.tables.get_mut(&table).ok_or(Error::NotFound)?;
-            if !tx_locked && tbl.locked_keys.contains(&uk) {
-                return Err(Error::Busy);
-            }
-            if !tx_locked && tbl.source_rows.contains_key(&uk) {
-                return Err(Error::Conflict);
-            }
-            tbl.locked_keys.insert(uk.clone());
-            let serial = tbl.next_serial;
-            tbl.next_serial += 1;
-            let ver = tbl.next_version;
-            tbl.next_version += 1;
-            let row = OracleRow {
-                uk: uk.clone(),
-                value,
-                updated_at_ms: ts,
-                source_version: ver,
-            };
-            (serial, row)
-        };
-
+    /// INSERT inside `tx_id`; `make(version, ts_ms)` builds the row. The `SERIAL_ID` is taken
+    /// immediately (before commit). `Busy` if another open transaction locks the key.
+    fn insert_with(&self, tx_id: u64, make: impl FnOnce(u64, i64) -> Row) -> Result<u64> {
+        let ts = self.now_ms();
+        let mut g = self.inner.lock().unwrap();
+        let table = Self::tx_table(&g, tx_id)?;
+        let tbl = g.table(&table);
+        let row = make(tbl.next_version, ts);
+        if row.len() != tbl.schema.columns.len() {
+            return Err(Error::InvalidInput(
+                "row does not match the table schema".into(),
+            ));
+        }
+        let key = tbl.key_of(&row);
+        let tx_locked = g.lock(tx_id, &table, &key)?;
+        let tbl = g.table(&table);
+        if !tx_locked && tbl.source_rows.contains_key(&key) {
+            return Err(Error::Conflict);
+        }
+        tbl.locked_keys.insert(key.clone());
+        let serial = tbl.next_serial;
+        tbl.next_serial += 1;
+        tbl.next_version += 1;
         let tx = g.pending_txs.get_mut(&tx_id).unwrap();
-        tx.locked_keys.insert(uk.clone());
-        tx.mutations.push(TxMutation::Upsert(row.clone()));
-        tx.cdc_rows.push(DecodedCdcRow {
-            serial_id: serial,
+        tx.locked_keys.insert(key.clone());
+        tx.mutations.push(TxMutation::Upsert(key, row.clone()));
+        tx.cdc_rows.push(CdcEntry {
+            serial,
             op: CdcOp::Insert,
-            cdc_created_at_ms: ts,
-            uk,
-            value: row.value,
-            updated_at_ms: ts,
-            source_version: row.source_version,
+            created_us: ts.saturating_mul(1000),
+            row,
         });
         Ok(serial)
     }
 
-    /// Buffer an UPDATE (optionally changing UK!) inside `tx_id`, allocating ONE `SERIAL_ID`
-    /// shared by both the `B` (`:old`) and `U` (`:new`) CDC rows.
+    /// UPDATE (optionally changing the key) inside `tx_id`: ONE `SERIAL_ID` shared by the
+    /// `B` (`:old`, old key) and `U` (`:new`) CDC rows.
+    fn update_with(
+        &self,
+        tx_id: u64,
+        old_key: &RowKey,
+        make: impl FnOnce(u64, i64) -> Row,
+    ) -> Result<u64> {
+        let ts = self.now_ms();
+        let mut g = self.inner.lock().unwrap();
+        let table = Self::tx_table(&g, tx_id)?;
+        let current = g.visible(tx_id, &table, old_key).ok_or(Error::NotFound)?;
+        let tbl = g.table(&table);
+        let new_row = make(tbl.next_version, ts);
+        let new_key = tbl.key_of(&new_row);
+        g.lock(tx_id, &table, old_key)?;
+        if &new_key != old_key {
+            g.lock(tx_id, &table, &new_key)?;
+            if g.table(&table).source_rows.contains_key(&new_key) {
+                return Err(Error::Conflict);
+            }
+        }
+        let tbl = g.table(&table);
+        tbl.locked_keys.insert(old_key.clone());
+        tbl.locked_keys.insert(new_key.clone());
+        let serial = tbl.next_serial;
+        tbl.next_serial += 1;
+        tbl.next_version += 1;
+
+        let tx = g.pending_txs.get_mut(&tx_id).unwrap();
+        tx.locked_keys.insert(old_key.clone());
+        tx.locked_keys.insert(new_key.clone());
+        if &new_key != old_key {
+            tx.mutations.push(TxMutation::Delete(old_key.clone()));
+        }
+        tx.mutations
+            .push(TxMutation::Upsert(new_key, new_row.clone()));
+        let created_us = ts.saturating_mul(1000);
+        tx.cdc_rows.push(CdcEntry {
+            serial,
+            op: CdcOp::BeforeUpdate,
+            created_us,
+            row: current,
+        });
+        tx.cdc_rows.push(CdcEntry {
+            serial,
+            op: CdcOp::Update,
+            created_us,
+            row: new_row,
+        });
+        Ok(serial)
+    }
+
+    /// DELETE inside `tx_id`; the `D` CDC row carries the `:old` image.
+    pub fn tx_delete_row(&self, tx_id: u64, key: &RowKey) -> Result<u64> {
+        let ts = self.now_ms();
+        let mut g = self.inner.lock().unwrap();
+        let table = Self::tx_table(&g, tx_id)?;
+        let current = g.visible(tx_id, &table, key).ok_or(Error::NotFound)?;
+        g.lock(tx_id, &table, key)?;
+        let tbl = g.table(&table);
+        tbl.locked_keys.insert(key.clone());
+        let serial = tbl.next_serial;
+        tbl.next_serial += 1;
+        tbl.next_version += 1;
+        let tx = g.pending_txs.get_mut(&tx_id).unwrap();
+        tx.locked_keys.insert(key.clone());
+        tx.mutations.push(TxMutation::Delete(key.clone()));
+        tx.cdc_rows.push(CdcEntry {
+            serial,
+            op: CdcOp::Delete,
+            created_us: ts.saturating_mul(1000),
+            row: current,
+        });
+        Ok(serial)
+    }
+
+    /// INSERT a row of the table's schema inside `tx_id`.
+    pub fn tx_insert_row(&self, tx_id: u64, row: Row) -> Result<u64> {
+        self.insert_with(tx_id, |_, _| row)
+    }
+
+    /// UPDATE the row at `old_key` to `new_row` (the key may change) inside `tx_id`.
+    pub fn tx_update_row(&self, tx_id: u64, old_key: &RowKey, new_row: Row) -> Result<u64> {
+        self.update_with(tx_id, old_key, |_, _| new_row)
+    }
+
+    /// Lot-model INSERT inside `tx_id`.
+    pub fn tx_insert(&self, tx_id: u64, uk: impl Into<String>, value: i64) -> Result<u64> {
+        let uk = uk.into();
+        self.insert_with(tx_id, |ver, ts| lot_row(&uk, value, ts, ver))
+    }
+
+    /// Lot-model UPDATE inside `tx_id` (supports a UK change).
     pub fn tx_update(
         &self,
         tx_id: u64,
@@ -235,171 +389,27 @@ impl FakeOracle {
         new_value: i64,
     ) -> Result<u64> {
         let new_uk = new_uk.into();
-        let ts = self.now_ms();
-        let mut g = self.inner.lock().unwrap();
-        let table = g
-            .pending_txs
-            .get(&tx_id)
-            .ok_or(Error::NotFound)?
-            .table
-            .clone();
-
-        // Determine current visible row state (including earlier mutations within the same tx)
-        let current_row = {
-            let tx = g.pending_txs.get(&tx_id).unwrap();
-            let mut cur = g
-                .tables
-                .get(&table)
-                .and_then(|t| t.source_rows.get(old_uk))
-                .cloned();
-            for m in &tx.mutations {
-                match m {
-                    TxMutation::Upsert(r) if r.uk == old_uk => cur = Some(r.clone()),
-                    TxMutation::Delete(k) if k == old_uk => cur = None,
-                    _ => {}
-                }
-            }
-            cur.ok_or(Error::NotFound)?
-        };
-
-        let (serial, new_row) = {
-            let tx_locked_old = g
-                .pending_txs
-                .get(&tx_id)
-                .unwrap()
-                .locked_keys
-                .contains(old_uk);
-            let tx_locked_new = g
-                .pending_txs
-                .get(&tx_id)
-                .unwrap()
-                .locked_keys
-                .contains(&new_uk);
-            let tbl = g.tables.get_mut(&table).ok_or(Error::NotFound)?;
-            if !tx_locked_old && tbl.locked_keys.contains(old_uk) {
-                return Err(Error::Busy);
-            }
-            if new_uk != old_uk {
-                if !tx_locked_new && tbl.locked_keys.contains(&new_uk) {
-                    return Err(Error::Busy);
-                }
-                if tbl.source_rows.contains_key(&new_uk) {
-                    return Err(Error::Conflict);
-                }
-            }
-            tbl.locked_keys.insert(old_uk.to_string());
-            tbl.locked_keys.insert(new_uk.clone());
-            let serial = tbl.next_serial;
-            tbl.next_serial += 1;
-            let ver = tbl.next_version;
-            tbl.next_version += 1;
-            let new_row = OracleRow {
-                uk: new_uk.clone(),
-                value: new_value,
-                updated_at_ms: ts,
-                source_version: ver,
-            };
-            (serial, new_row)
-        };
-
-        let tx = g.pending_txs.get_mut(&tx_id).unwrap();
-        tx.locked_keys.insert(old_uk.to_string());
-        tx.locked_keys.insert(new_uk.clone());
-        if new_uk != old_uk {
-            tx.mutations.push(TxMutation::Delete(old_uk.to_string()));
-        }
-        tx.mutations.push(TxMutation::Upsert(new_row.clone()));
-
-        // Row-level AFTER UPDATE trigger: emits B (:old) and U (:new) with the SAME SERIAL_ID
-        tx.cdc_rows.push(DecodedCdcRow {
-            serial_id: serial,
-            op: CdcOp::BeforeUpdate,
-            cdc_created_at_ms: ts,
-            uk: current_row.uk.clone(),
-            value: current_row.value,
-            updated_at_ms: current_row.updated_at_ms,
-            source_version: current_row.source_version,
-        });
-        tx.cdc_rows.push(DecodedCdcRow {
-            serial_id: serial,
-            op: CdcOp::Update,
-            cdc_created_at_ms: ts,
-            uk: new_row.uk.clone(),
-            value: new_row.value,
-            updated_at_ms: ts,
-            source_version: new_row.source_version,
-        });
-        Ok(serial)
+        self.update_with(tx_id, &lot_key(old_uk), |ver, ts| {
+            lot_row(&new_uk, new_value, ts, ver)
+        })
     }
 
-    /// Buffer a DELETE inside `tx_id`, allocating a CDC `SERIAL_ID` immediately.
+    /// Lot-model DELETE inside `tx_id`.
     pub fn tx_delete(&self, tx_id: u64, uk: &str) -> Result<u64> {
-        let ts = self.now_ms();
-        let mut g = self.inner.lock().unwrap();
-        let table = g
-            .pending_txs
-            .get(&tx_id)
-            .ok_or(Error::NotFound)?
-            .table
-            .clone();
-
-        let current_row = {
-            let tx = g.pending_txs.get(&tx_id).unwrap();
-            let mut cur = g
-                .tables
-                .get(&table)
-                .and_then(|t| t.source_rows.get(uk))
-                .cloned();
-            for m in &tx.mutations {
-                match m {
-                    TxMutation::Upsert(r) if r.uk == uk => cur = Some(r.clone()),
-                    TxMutation::Delete(k) if k == uk => cur = None,
-                    _ => {}
-                }
-            }
-            cur.ok_or(Error::NotFound)?
-        };
-
-        let (serial, del_ver) = {
-            let tx_locked = g.pending_txs.get(&tx_id).unwrap().locked_keys.contains(uk);
-            let tbl = g.tables.get_mut(&table).ok_or(Error::NotFound)?;
-            if !tx_locked && tbl.locked_keys.contains(uk) {
-                return Err(Error::Busy);
-            }
-            tbl.locked_keys.insert(uk.to_string());
-            let serial = tbl.next_serial;
-            tbl.next_serial += 1;
-            let ver = tbl.next_version;
-            tbl.next_version += 1;
-            (serial, ver)
-        };
-
-        let tx = g.pending_txs.get_mut(&tx_id).unwrap();
-        tx.locked_keys.insert(uk.to_string());
-        tx.mutations.push(TxMutation::Delete(uk.to_string()));
-        tx.cdc_rows.push(DecodedCdcRow {
-            serial_id: serial,
-            op: CdcOp::Delete,
-            cdc_created_at_ms: ts,
-            uk: current_row.uk,
-            value: current_row.value,
-            updated_at_ms: ts,
-            source_version: del_ver,
-        });
-        Ok(serial)
+        self.tx_delete_row(tx_id, &lot_key(uk))
     }
 
     /// Commit `tx_id`, making its source mutations and pre-allocated CDC `SERIAL_ID`s visible,
     /// and mirroring the logical mutations to any attached standby replicas.
     pub fn commit_tx(&self, tx_id: u64) -> Result<()> {
-        let tx = {
+        let (tx, next_version) = {
             let mut g = self.inner.lock().unwrap();
             let tx = g.pending_txs.remove(&tx_id).ok_or(Error::NotFound)?;
             let tbl = g.tables.get_mut(&tx.table).ok_or(Error::NotFound)?;
             for m in &tx.mutations {
                 match m {
-                    TxMutation::Upsert(r) => {
-                        tbl.source_rows.insert(r.uk.clone(), r.clone());
+                    TxMutation::Upsert(k, r) => {
+                        tbl.source_rows.insert(k.clone(), r.clone());
                     }
                     TxMutation::Delete(k) => {
                         tbl.source_rows.remove(k);
@@ -410,13 +420,13 @@ impl FakeOracle {
             for k in &tx.locked_keys {
                 tbl.locked_keys.remove(k);
             }
-            tx
+            (tx, tbl.next_version)
         };
 
         // Mirror committed logical changes to attached standby replicas (with independent SERIAL_IDs!)
         let mirrors = self.mirrors.lock().unwrap().clone();
         for m in mirrors {
-            m.apply_mirrored_commit(&tx.table, &tx.mutations, &tx.cdc_rows);
+            m.apply_mirrored_commit(&tx.table, &tx.mutations, &tx.cdc_rows, next_version);
         }
         Ok(())
     }
@@ -425,16 +435,16 @@ impl FakeOracle {
         &self,
         table: &str,
         mutations: &[TxMutation],
-        src_cdc: &[DecodedCdcRow],
+        src_cdc: &[CdcEntry],
+        next_version: u64,
     ) {
         let mut g = self.inner.lock().unwrap();
-        let start = g.default_start_serial;
-        let tbl = Self::ensure_table(&mut g.tables, table, start);
+        let tbl = g.table(table);
+        tbl.next_version = tbl.next_version.max(next_version);
         for m in mutations {
             match m {
-                TxMutation::Upsert(r) => {
-                    tbl.next_version = tbl.next_version.max(r.source_version + 1);
-                    tbl.source_rows.insert(r.uk.clone(), r.clone());
+                TxMutation::Upsert(k, r) => {
+                    tbl.source_rows.insert(k.clone(), r.clone());
                 }
                 TxMutation::Delete(k) => {
                     tbl.source_rows.remove(k);
@@ -444,14 +454,13 @@ impl FakeOracle {
         // Re-assign independent SERIAL_IDs on the standby (preserving B+U shared SERIAL_ID!)
         let mut serial_map: HashMap<u64, u64> = HashMap::new();
         for r in src_cdc {
-            tbl.next_version = tbl.next_version.max(r.source_version + 1);
-            let new_serial = *serial_map.entry(r.serial_id).or_insert_with(|| {
+            let new_serial = *serial_map.entry(r.serial).or_insert_with(|| {
                 let s = tbl.next_serial;
                 tbl.next_serial += 1;
                 s
             });
             let mut cloned = r.clone();
-            cloned.serial_id = new_serial;
+            cloned.serial = new_serial;
             tbl.cdc_rows.push(cloned);
         }
     }
@@ -471,16 +480,13 @@ impl FakeOracle {
     /// Simulate a RAC sequence cache drop (`CACHE 20` lost on node restart).
     pub fn jump_sequence(&self, table: &str, delta: u64) {
         let mut g = self.inner.lock().unwrap();
-        let start = g.default_start_serial;
-        let tbl = Self::ensure_table(&mut g.tables, table, start);
+        let tbl = g.table(table);
         tbl.next_serial = tbl.next_serial.saturating_add(delta);
     }
 
-    /// Convenience auto-commit INSERT.
-    pub fn insert(&self, table: &str, uk: impl Into<String>, value: i64) -> Result<u64> {
+    fn auto_commit(&self, table: &str, f: impl FnOnce(u64) -> Result<u64>) -> Result<u64> {
         let tx = self.begin_tx(table);
-        let res = self.tx_insert(tx, uk, value);
-        match res {
+        match f(tx) {
             Ok(serial) => {
                 self.commit_tx(tx)?;
                 Ok(serial)
@@ -492,7 +498,12 @@ impl FakeOracle {
         }
     }
 
-    /// Convenience auto-commit UPDATE (supports UK change).
+    /// Convenience auto-commit INSERT (lot model).
+    pub fn insert(&self, table: &str, uk: impl Into<String>, value: i64) -> Result<u64> {
+        self.auto_commit(table, |tx| self.tx_insert(tx, uk, value))
+    }
+
+    /// Convenience auto-commit UPDATE (lot model, supports UK change).
     pub fn update(
         &self,
         table: &str,
@@ -500,38 +511,16 @@ impl FakeOracle {
         new_uk: impl Into<String>,
         new_value: i64,
     ) -> Result<u64> {
-        let tx = self.begin_tx(table);
-        let res = self.tx_update(tx, old_uk, new_uk, new_value);
-        match res {
-            Ok(serial) => {
-                self.commit_tx(tx)?;
-                Ok(serial)
-            }
-            Err(e) => {
-                let _ = self.rollback_tx(tx);
-                Err(e)
-            }
-        }
+        self.auto_commit(table, |tx| self.tx_update(tx, old_uk, new_uk, new_value))
     }
 
-    /// Convenience auto-commit DELETE.
+    /// Convenience auto-commit DELETE (lot model).
     pub fn delete(&self, table: &str, uk: &str) -> Result<u64> {
-        let tx = self.begin_tx(table);
-        let res = self.tx_delete(tx, uk);
-        match res {
-            Ok(serial) => {
-                self.commit_tx(tx)?;
-                Ok(serial)
-            }
-            Err(e) => {
-                let _ = self.rollback_tx(tx);
-                Err(e)
-            }
-        }
+        self.auto_commit(table, |tx| self.tx_delete(tx, uk))
     }
 
-    /// Current committed source rows for `table` (ground truth).
-    pub fn snapshot_table(&self, table: &str) -> BTreeMap<String, OracleRow> {
+    /// Current committed source rows for `table` (ground truth), keyed by composite key.
+    pub fn rows(&self, table: &str) -> BTreeMap<RowKey, Row> {
         self.inner
             .lock()
             .unwrap()
@@ -541,7 +530,18 @@ impl FakeOracle {
             .unwrap_or_default()
     }
 
-    /// Return keys currently unlocked and present in `table` (helper for simulation generators).
+    /// Current committed lot rows for `table`, keyed by `uk`.
+    pub fn snapshot_table(&self, table: &str) -> BTreeMap<String, OracleRow> {
+        self.rows(table)
+            .values()
+            .map(|r| {
+                let v = lot_view(r);
+                (v.uk.clone(), v)
+            })
+            .collect()
+    }
+
+    /// Lot keys currently unlocked and present in `table` (helper for simulation generators).
     pub fn unlocked_existing_keys(&self, table: &str) -> Vec<String> {
         self.inner
             .lock()
@@ -550,9 +550,9 @@ impl FakeOracle {
             .get(table)
             .map(|t| {
                 t.source_rows
-                    .keys()
-                    .filter(|k| !t.locked_keys.contains(*k))
-                    .cloned()
+                    .iter()
+                    .filter(|(k, _)| !t.locked_keys.contains(*k))
+                    .map(|(_, r)| lot_view(r).uk)
                     .collect()
             })
             .unwrap_or_default()
@@ -571,6 +571,41 @@ impl FakeOracle {
         ids.sort_unstable();
         ids
     }
+}
+
+/// Source-column arrays for `rows` (schema order).
+fn source_arrays(schema: &TableSchema, rows: &[&Row]) -> Result<Vec<ArrayRef>> {
+    schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let vals: Vec<Datum> = rows.iter().map(|r| r[i].clone()).collect();
+            datums_to_array(&c.data_type, &vals)
+        })
+        .collect()
+}
+
+fn cdc_batch(schema: &TableSchema, rows: &[&CdcEntry]) -> Result<RecordBatch> {
+    let imgs: Vec<&Row> = rows.iter().map(|r| &r.row).collect();
+    let mut cols = source_arrays(schema, &imgs)?;
+    cols.push(std::sync::Arc::new(Int64Array::from_iter_values(
+        rows.iter().map(|r| r.serial as i64),
+    )));
+    cols.push(std::sync::Arc::new(StringArray::from_iter_values(
+        rows.iter().map(|r| r.op.as_str()),
+    )));
+    cols.push(std::sync::Arc::new(
+        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.created_us))
+            .with_timezone("UTC"),
+    ));
+    RecordBatch::try_new(schema.cdc_arrow_schema(), cols)
+        .map_err(|e| Error::Backend(format!("fake CDC batch: {e}")))
+}
+
+fn data_batch(schema: &TableSchema, rows: &[&Row]) -> Result<RecordBatch> {
+    RecordBatch::try_new(schema.source_arrow_schema(), source_arrays(schema, rows)?)
+        .map_err(|e| Error::Backend(format!("fake data batch: {e}")))
 }
 
 struct FakeOracleReader {
@@ -601,106 +636,59 @@ impl Source for FakeOracleReader {
             return Ok(None);
         };
 
+        let cdc = |keep: &dyn Fn(u64) -> bool| -> Result<Option<RecordBatch>> {
+            let mut rows: Vec<&CdcEntry> = tbl.cdc_rows.iter().filter(|r| keep(r.serial)).collect();
+            rows.sort_by_key(|r| (r.serial, r.op.seq_sub_order()));
+            if rows.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(cdc_batch(&tbl.schema, &rows)?))
+            }
+        };
+        let data = |keep: &dyn Fn(&RowKey, &Row) -> bool| -> Result<Option<RecordBatch>> {
+            let rows: Vec<&Row> = tbl
+                .source_rows
+                .iter()
+                .filter(|(k, r)| keep(k, r))
+                .map(|(_, r)| r)
+                .collect();
+            if rows.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(data_batch(&tbl.schema, &rows)?))
+            }
+        };
+
         match &split.payload {
             SplitPayload::Serial { lower, upper } => {
-                let mut rows: Vec<DecodedCdcRow> = tbl
-                    .cdc_rows
-                    .iter()
-                    .filter(|r| {
-                        lower.is_none_or(|lo| r.serial_id >= lo)
-                            && upper.is_none_or(|hi| r.serial_id < hi)
-                    })
-                    .cloned()
-                    .collect();
-                rows.sort_by_key(|r| (r.serial_id, r.op.seq_sub_order()));
-                if rows.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(encode_cdc_batch(&rows)?))
-                }
+                cdc(&|s| lower.is_none_or(|lo| s >= lo) && upper.is_none_or(|hi| s < hi))
             }
             SplitPayload::Holes(ids) => {
                 let set: BTreeSet<u64> = ids.iter().copied().collect();
-                let mut rows: Vec<DecodedCdcRow> = tbl
-                    .cdc_rows
-                    .iter()
-                    .filter(|r| set.contains(&r.serial_id))
-                    .cloned()
-                    .collect();
-                rows.sort_by_key(|r| (r.serial_id, r.op.seq_sub_order()));
-                if rows.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(encode_cdc_batch(&rows)?))
-                }
+                cdc(&|s| set.contains(&s))
             }
             SplitPayload::Watermark { lower, upper } => {
                 let lo = lower.as_ref().and_then(|v| v.as_i64());
                 let hi = upper.as_ref().and_then(|v| v.as_i64());
-                let rows: Vec<DecodedDataRow> = tbl
-                    .source_rows
-                    .values()
-                    .filter(|r| {
-                        lo.is_none_or(|l| r.updated_at_ms > l)
-                            && hi.is_none_or(|h| r.updated_at_ms <= h)
-                    })
-                    .map(|r| DecodedDataRow {
-                        uk: r.uk.clone(),
-                        value: r.value,
-                        updated_at_ms: r.updated_at_ms,
-                        source_version: r.source_version,
-                    })
-                    .collect();
-                if rows.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(encode_data_batch(&rows)?))
-                }
+                data(&|_, r| {
+                    tbl.watermark_ms(r)
+                        .is_some_and(|w| lo.is_none_or(|l| w > l) && hi.is_none_or(|h| w <= h))
+                })
             }
             SplitPayload::Index { lower, upper, .. } => {
-                let lo = lower.as_ref().and_then(|v| v.as_str());
-                let hi = upper.as_ref().and_then(|v| v.as_str());
-                let rows: Vec<DecodedDataRow> = tbl
-                    .source_rows
-                    .values()
-                    .filter(|r| {
-                        lo.is_none_or(|l| r.uk.as_str() >= l)
-                            && hi.is_none_or(|h| r.uk.as_str() < h)
-                    })
-                    .map(|r| DecodedDataRow {
-                        uk: r.uk.clone(),
-                        value: r.value,
-                        updated_at_ms: r.updated_at_ms,
-                        source_version: r.source_version,
-                    })
-                    .collect();
-                if rows.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(encode_data_batch(&rows)?))
-                }
+                let lo = lower.as_ref().and_then(|v| v.as_str()).map(str::to_string);
+                let hi = upper.as_ref().and_then(|v| v.as_str()).map(str::to_string);
+                data(&|k, _| {
+                    let sk = sortable_key(k);
+                    lo.as_deref().is_none_or(|l| sk.as_str() >= l)
+                        && hi.as_deref().is_none_or(|h| sk.as_str() < h)
+                })
             }
-            SplitPayload::RowId { lower, upper } => {
-                let rows: Vec<DecodedDataRow> = tbl
-                    .source_rows
-                    .values()
-                    .filter(|r| {
-                        lower.as_deref().is_none_or(|l| r.uk.as_str() >= l)
-                            && upper.as_deref().is_none_or(|h| r.uk.as_str() < h)
-                    })
-                    .map(|r| DecodedDataRow {
-                        uk: r.uk.clone(),
-                        value: r.value,
-                        updated_at_ms: r.updated_at_ms,
-                        source_version: r.source_version,
-                    })
-                    .collect();
-                if rows.is_empty() {
-                    Ok(None)
-                } else {
-                    Ok(Some(encode_data_batch(&rows)?))
-                }
-            }
+            SplitPayload::RowId { lower, upper } => data(&|k, _| {
+                let sk = sortable_key(k);
+                lower.as_deref().is_none_or(|l| sk.as_str() >= l)
+                    && upper.as_deref().is_none_or(|h| sk.as_str() < h)
+            }),
             SplitPayload::Null { .. } => Ok(None),
         }
     }
@@ -723,7 +711,7 @@ impl EngineSource for FakeOracle {
         let g = self.inner.lock().unwrap();
         Ok(g.tables
             .get(table)
-            .and_then(|t| t.cdc_rows.iter().map(|r| r.serial_id).max()))
+            .and_then(|t| t.cdc_rows.iter().map(|r| r.serial).max()))
     }
 
     async fn binary_search_serial_by_time(
@@ -741,21 +729,24 @@ impl EngineSource for FakeOracle {
         let mut by_serial: Vec<(u64, i64)> = tbl
             .cdc_rows
             .iter()
-            .map(|r| (r.serial_id, r.cdc_created_at_ms))
+            .map(|r| (r.serial, r.created_us.div_euclid(1000)))
             .collect();
         by_serial.sort_by_key(|&(s, _)| s);
         by_serial.dedup_by_key(|x| x.0);
 
-        // Binary search by SERIAL_ID index for first entry with cdc_created_at_ms >= target_time_ms
+        // Binary search by SERIAL_ID index for first entry with created_at >= target_time_ms
         let idx = by_serial.partition_point(|&(_, ts)| ts < target_time_ms);
         Ok(by_serial.get(idx).map(|&(s, _)| s))
     }
 
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
         let g = self.inner.lock().unwrap();
-        Ok(g.tables
-            .get(table)
-            .and_then(|t| t.source_rows.values().map(|r| r.updated_at_ms).max()))
+        Ok(g.tables.get(table).and_then(|t| {
+            t.source_rows
+                .values()
+                .filter_map(|r| t.watermark_ms(r))
+                .max()
+        }))
     }
 
     async fn plan_snapshot_splits(
@@ -768,7 +759,7 @@ impl EngineSource for FakeOracle {
             let g = self.inner.lock().unwrap();
             g.tables
                 .get(table)
-                .map(|t| t.source_rows.keys().cloned().collect())
+                .map(|t| t.source_rows.keys().map(|k| sortable_key(k)).collect())
                 .unwrap_or_default()
         };
         let n = target_splits.max(1);
@@ -779,6 +770,7 @@ impl EngineSource for FakeOracle {
                 samples.push(keys[idx].clone());
             }
         }
+        samples.dedup();
         let chunks = from_samples(&samples, false)?;
         let base_id = (job_id << 20) + 1000;
         let mut splits = Vec::with_capacity(chunks.len());
@@ -810,8 +802,8 @@ impl EngineSource for FakeOracle {
         let distinct: BTreeSet<(u64, CdcOp)> = tbl
             .cdc_rows
             .iter()
-            .filter(|r| r.serial_id >= from_serial && r.serial_id <= to_serial)
-            .map(|r| (r.serial_id, r.op))
+            .filter(|r| r.serial >= from_serial && r.serial <= to_serial)
+            .map(|r| (r.serial, r.op))
             .collect();
         Ok(distinct.len() as u64)
     }
@@ -822,28 +814,64 @@ impl EngineSource for FakeOracle {
 }
 
 // ===========================================================================
-// FakeDoris (with MOW sequence column + real Stage 0 Spike 3 swap quirk + OOM)
+// FakeDoris (MOW by composite UK with the seq column + Stage 0 Spike 3 swap quirk + OOM)
 // ===========================================================================
 
+/// One decoded `log` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub serial_id: u64,
+    pub op: CdcOp,
+    pub created_us: i64,
+    pub src: String,
+    pub epoch: u32,
+    pub seq: i128,
+    pub batch_id: u64,
+    pub log_id: u64,
+    pub key: RowKey,
+    pub row: Row,
+}
+
+/// One `raw` / `shadow` row: source values plus the metadata the MOW merge and tests read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FakeRawRow {
-    pub uk: String,
-    pub value: i64,
-    pub updated_at_ms: i64,
+    pub key: RowKey,
+    pub row: Row,
     pub seq: i128,
     pub epoch: u32,
     pub src: String,
     pub is_deleted: bool,
-    pub source_version: u64,
+    pub serial_id: Option<u64>,
+    pub op: Option<CdcOp>,
+    pub batch_id: Option<u64>,
+    pub mode: String,
 }
 
 #[derive(Debug, Default)]
 struct DorisTableState {
-    log: Vec<LogRow>,
+    schema: Option<Arc<TableSchema>>,
+    log: Vec<LogEntry>,
     seen_batch_ids: BTreeSet<u64>,
     batch_id_collisions: usize,
-    live: BTreeMap<String, FakeRawRow>,
-    shadow: Option<BTreeMap<String, FakeRawRow>>,
+    live: BTreeMap<RowKey, FakeRawRow>,
+    shadow: Option<BTreeMap<RowKey, FakeRawRow>>,
+}
+
+impl DorisTableState {
+    /// The table binding is fixed by the first batch; later batches must use the same schema.
+    fn bind(&mut self, schema: &Arc<TableSchema>) -> Result<()> {
+        match &self.schema {
+            Some(s) if s.as_ref() != schema.as_ref() => Err(Error::InvalidInput(format!(
+                "table {} written with a different schema or metadata names",
+                schema.table
+            ))),
+            Some(_) => Ok(()),
+            None => {
+                self.schema = Some(Arc::clone(schema));
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Optional test barrier allowing tests to hold a `Live` write open right across `swap_shadow`
@@ -871,6 +899,121 @@ impl Default for FakeDoris {
     fn default() -> Self {
         Self::new_inner()
     }
+}
+
+fn int_of(d: &Datum) -> Option<i64> {
+    match d {
+        Datum::Int(v) => Some(*v),
+        Datum::UInt(v) => i64::try_from(*v).ok(),
+        Datum::Decimal { value, scale: 0 } => i64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn str_of(d: Datum) -> Option<String> {
+    match d {
+        Datum::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn bad_meta(col: MetaColumn) -> Error {
+    Error::InvalidInput(format!("bad or NULL {} metadata value", col.key()))
+}
+
+fn check_layout(
+    actual: &arrow::datatypes::Schema,
+    expected: &arrow::datatypes::Schema,
+) -> Result<()> {
+    if actual.fields() != expected.fields() {
+        return Err(Error::InvalidInput(format!(
+            "batch layout does not match the table schema:\n  got      {:?}\n  expected {:?}",
+            actual.fields().iter().map(|f| f.name()).collect::<Vec<_>>(),
+            expected
+                .fields()
+                .iter()
+                .map(|f| f.name())
+                .collect::<Vec<_>>()
+        )));
+    }
+    Ok(())
+}
+
+fn decode_log(batch: &LogBatch) -> Result<Vec<LogEntry>> {
+    let schema = &batch.schema;
+    let data = &batch.data;
+    check_layout(data.schema().as_ref(), schema.log_arrow_schema().as_ref())?;
+    let cols = schema.source_columns(data)?;
+    let key_idx = schema.key_indices();
+    let mut out = Vec::with_capacity(data.num_rows());
+    for i in 0..data.num_rows() {
+        let row: Row = cols
+            .iter()
+            .map(|a| datum_at(a.as_ref(), i))
+            .collect::<Result<_>>()?;
+        let m = |c: MetaColumn| meta_datum(schema, data, c, i);
+        let num = |c: MetaColumn| -> Result<i64> { int_of(&m(c)?).ok_or_else(|| bad_meta(c)) };
+        let op = str_of(m(MetaColumn::Op)?).ok_or_else(|| bad_meta(MetaColumn::Op))?;
+        let created_us = match m(MetaColumn::CdcCreatedAt)? {
+            Datum::Timestamp(v) => v,
+            _ => return Err(bad_meta(MetaColumn::CdcCreatedAt)),
+        };
+        let seq = match m(MetaColumn::Seq)? {
+            Datum::Decimal { value, scale: 0 } => value,
+            _ => return Err(bad_meta(MetaColumn::Seq)),
+        };
+        out.push(LogEntry {
+            serial_id: num(MetaColumn::SerialId)? as u64,
+            op: CdcOp::parse(&op)?,
+            created_us,
+            src: str_of(m(MetaColumn::Src)?).ok_or_else(|| bad_meta(MetaColumn::Src))?,
+            epoch: num(MetaColumn::Epoch)? as u32,
+            seq,
+            batch_id: num(MetaColumn::BatchId)? as u64,
+            log_id: num(MetaColumn::LogId)? as u64,
+            key: key_idx.iter().map(|k| row[*k].clone()).collect(),
+            row,
+        });
+    }
+    Ok(out)
+}
+
+fn decode_raw(batch: &RawWriteBatch) -> Result<Vec<FakeRawRow>> {
+    let schema = &batch.schema;
+    let data = &batch.data;
+    check_layout(data.schema().as_ref(), schema.raw_arrow_schema().as_ref())?;
+    let cols = schema.source_columns(data)?;
+    let key_idx = schema.key_indices();
+    let mut out = Vec::with_capacity(data.num_rows());
+    for i in 0..data.num_rows() {
+        let row: Row = cols
+            .iter()
+            .map(|a| datum_at(a.as_ref(), i))
+            .collect::<Result<_>>()?;
+        let m = |c: MetaColumn| meta_datum(schema, data, c, i);
+        let opt = |c: MetaColumn| -> Result<Option<i64>> { Ok(int_of(&m(c)?)) };
+        let seq = match m(MetaColumn::Seq)? {
+            Datum::Decimal { value, scale: 0 } => value,
+            _ => return Err(bad_meta(MetaColumn::Seq)),
+        };
+        out.push(FakeRawRow {
+            key: key_idx.iter().map(|k| row[*k].clone()).collect(),
+            row,
+            seq,
+            epoch: opt(MetaColumn::Epoch)?.ok_or_else(|| bad_meta(MetaColumn::Epoch))? as u32,
+            src: str_of(m(MetaColumn::Src)?).ok_or_else(|| bad_meta(MetaColumn::Src))?,
+            is_deleted: opt(MetaColumn::IsDeleted)?
+                .ok_or_else(|| bad_meta(MetaColumn::IsDeleted))?
+                != 0,
+            serial_id: opt(MetaColumn::SerialId)?.map(|v| v as u64),
+            op: str_of(m(MetaColumn::Op)?)
+                .map(|s| CdcOp::parse(&s))
+                .transpose()?,
+            batch_id: opt(MetaColumn::BatchId)?.map(|v| v as u64),
+            mode: str_of(m(MetaColumn::Mode)?).ok_or_else(|| bad_meta(MetaColumn::Mode))?,
+        });
+    }
+    Ok(out)
 }
 
 impl FakeDoris {
@@ -919,8 +1062,8 @@ impl FakeDoris {
         self.misrouted_applies_during_swap.load(Ordering::SeqCst)
     }
 
-    /// Return user-visible `raw_v` (all live rows with `!is_deleted`).
-    pub fn raw_v(&self, table: &str) -> BTreeMap<String, FakeRawRow> {
+    /// User-visible `raw_v` (all live rows with `!is_deleted`), keyed by composite key.
+    pub fn raw_v(&self, table: &str) -> BTreeMap<RowKey, FakeRawRow> {
         self.tables
             .lock()
             .unwrap()
@@ -935,13 +1078,23 @@ impl FakeDoris {
             .unwrap_or_default()
     }
 
-    /// Return all `raw` rows (including soft-deleted rows with `is_deleted = true`).
-    pub fn raw_all(&self, table: &str) -> BTreeMap<String, FakeRawRow> {
+    /// All `raw` rows (including soft-deleted rows with `is_deleted = true`).
+    pub fn raw_all(&self, table: &str) -> BTreeMap<RowKey, FakeRawRow> {
         self.tables
             .lock()
             .unwrap()
             .get(table)
             .map(|t| t.live.clone())
+            .unwrap_or_default()
+    }
+
+    /// Decoded `log` rows (duplicates included).
+    pub fn log_rows(&self, table: &str) -> Vec<LogEntry> {
+        self.tables
+            .lock()
+            .unwrap()
+            .get(table)
+            .map(|t| t.log.clone())
             .unwrap_or_default()
     }
 
@@ -978,15 +1131,15 @@ impl FakeDoris {
         distinct.len() as u64
     }
 
-    /// Merge one row using Doris MOW `function_column.sequence_col` semantics:
-    /// incoming `__seq >= existing.__seq` wins (equal sequence -> later write wins).
-    fn upsert_mow(map: &mut BTreeMap<String, FakeRawRow>, row: FakeRawRow) {
-        match map.get(&row.uk) {
+    /// Merge one row using Doris MOW `function_column.sequence_col` semantics on the composite
+    /// unique key: incoming `seq >= existing.seq` wins (equal sequence -> later write wins).
+    fn upsert_mow(map: &mut BTreeMap<RowKey, FakeRawRow>, row: FakeRawRow) {
+        match map.get(&row.key) {
             Some(existing) if row.seq < existing.seq => {
                 // Stale sequence silently ignored by Doris MOW
             }
             _ => {
-                map.insert(row.uk.clone(), row);
+                map.insert(row.key.clone(), row);
             }
         }
     }
@@ -997,6 +1150,21 @@ impl FakeDoris {
             b.entered.notify_waiters();
             b.release.notified().await;
         }
+    }
+}
+
+fn raw_from_log(r: &LogEntry, is_deleted: bool) -> FakeRawRow {
+    FakeRawRow {
+        key: r.key.clone(),
+        row: r.row.clone(),
+        seq: r.seq,
+        epoch: r.epoch,
+        src: r.src.clone(),
+        is_deleted,
+        serial_id: Some(r.serial_id),
+        op: Some(r.op),
+        batch_id: Some(r.batch_id),
+        mode: "cdc".into(),
     }
 }
 
@@ -1017,20 +1185,22 @@ impl LogSink for FakeDoris {
             )));
         }
         let max_rows = self.oom_row_threshold.load(Ordering::SeqCst);
-        if (batch.rows.len() as u64) > max_rows {
+        if (batch.num_rows() as u64) > max_rows {
             return Err(Error::Backend(format!(
                 "{OOM_ERROR_TAG}: batch has {} rows > limit {max_rows}",
-                batch.rows.len()
+                batch.num_rows()
             )));
         }
 
+        let rows = decode_log(batch)?;
         let mut g = self.tables.lock().unwrap();
         let tbl = g.entry(batch.table.clone()).or_default();
+        tbl.bind(&batch.schema)?;
         if !tbl.seen_batch_ids.insert(batch.batch_id) {
             tbl.batch_id_collisions += 1;
         }
-        let written = batch.rows.len() as u64;
-        tbl.log.extend(batch.rows.iter().cloned());
+        let written = rows.len() as u64;
+        tbl.log.extend(rows);
         Ok(LogWriteReceipt {
             batch_id: batch.batch_id,
             rows_written: written,
@@ -1066,7 +1236,7 @@ impl LogSink for FakeDoris {
         let ids: BTreeSet<u64> = tbl
             .log
             .iter()
-            .filter(|r| r.cdc_created_at_ms >= since_ms)
+            .filter(|r| r.created_us.div_euclid(1000) >= since_ms)
             .map(|r| r.batch_id)
             .collect();
         Ok(ids.into_iter().collect())
@@ -1087,7 +1257,7 @@ impl RawApplier for FakeDoris {
             let tbl = g.entry(req.table.clone()).or_default();
 
             // Select matching log rows (filtering batch_id, optional epoch, optional SERIAL_ID > P)
-            let filtered: Vec<LogRow> = tbl
+            let filtered: Vec<LogEntry> = tbl
                 .log
                 .iter()
                 .filter(|r| {
@@ -1120,41 +1290,30 @@ impl RawApplier for FakeDoris {
                 RawTarget::Shadow => tbl.shadow.as_mut().ok_or(Error::NotFound)?,
             };
 
-            // Pass 1: I / U / D — deduplicate per UK picking highest __seq (schema.md 3.1)
-            let mut winners: BTreeMap<String, LogRow> = BTreeMap::new();
+            // Pass 1: I / U / D — deduplicate per composite UK picking highest seq (schema.md 3.1)
+            let mut winners: BTreeMap<RowKey, &LogEntry> = BTreeMap::new();
             for row in filtered
                 .iter()
                 .filter(|r| matches!(r.op, CdcOp::Insert | CdcOp::Update | CdcOp::Delete))
             {
-                match winners.get(&row.uk) {
+                match winners.get(&row.key) {
                     Some(prev) if row.seq < prev.seq => {}
                     _ => {
-                        winners.insert(row.uk.clone(), row.clone());
+                        winners.insert(row.key.clone(), row);
                     }
                 }
             }
 
             let mut applied = 0u64;
             for row in winners.values() {
-                FakeDoris::upsert_mow(
-                    target_map,
-                    FakeRawRow {
-                        uk: row.uk.clone(),
-                        value: row.value,
-                        updated_at_ms: row.updated_at_ms,
-                        seq: row.seq,
-                        epoch: row.epoch,
-                        src: row.src.clone(),
-                        is_deleted: row.op == CdcOp::Delete,
-                        source_version: row.source_version,
-                    },
-                );
+                FakeDoris::upsert_mow(target_map, raw_from_log(row, row.op == CdcOp::Delete));
                 applied += 1;
             }
 
-            // Pass 2: B/U join for UK-changing updates — deduplicate B and U per (epoch, serial_id)
-            let mut b_by_serial: HashMap<(u32, u64), &LogRow> = HashMap::new();
-            let mut u_by_serial: HashMap<(u32, u64), &LogRow> = HashMap::new();
+            // Pass 2: B/U join for key-changing updates — B carries the OLD key, which gets
+            // tombstoned when it differs from the U key of the same (epoch, serial_id)
+            let mut b_by_serial: HashMap<(u32, u64), &LogEntry> = HashMap::new();
+            let mut u_by_serial: HashMap<(u32, u64), &LogEntry> = HashMap::new();
             for row in &filtered {
                 match row.op {
                     CdcOp::BeforeUpdate => {
@@ -1168,21 +1327,9 @@ impl RawApplier for FakeDoris {
             }
             for ((epoch, serial_id), b_row) in b_by_serial {
                 if let Some(u_row) = u_by_serial.get(&(epoch, serial_id))
-                    && b_row.uk != u_row.uk
+                    && b_row.key != u_row.key
                 {
-                    FakeDoris::upsert_mow(
-                        target_map,
-                        FakeRawRow {
-                            uk: b_row.uk.clone(),
-                            value: b_row.value,
-                            updated_at_ms: b_row.updated_at_ms,
-                            seq: b_row.seq,
-                            epoch: b_row.epoch,
-                            src: b_row.src.clone(),
-                            is_deleted: true,
-                            source_version: b_row.source_version,
-                        },
-                    );
+                    FakeDoris::upsert_mow(target_map, raw_from_log(b_row, true));
                     applied += 1;
                 }
             }
@@ -1202,6 +1349,7 @@ impl RawApplier for FakeDoris {
 #[async_trait]
 impl RawWriter for FakeDoris {
     async fn write_raw(&self, batch: &RawWriteBatch) -> Result<u64> {
+        let rows = decode_raw(batch)?;
         let start_gen = self.live_generation.load(Ordering::SeqCst);
         if batch.target == RawTarget::Live {
             self.in_flight_live_writes.fetch_add(1, Ordering::SeqCst);
@@ -1215,32 +1363,22 @@ impl RawWriter for FakeDoris {
                 && self.live_generation.load(Ordering::SeqCst) != start_gen
             {
                 self.lost_writes_during_swap
-                    .fetch_add(batch.rows.len(), Ordering::SeqCst);
-                return Ok(batch.rows.len() as u64);
+                    .fetch_add(rows.len(), Ordering::SeqCst);
+                return Ok(rows.len() as u64);
             }
 
             let mut g = self.tables.lock().unwrap();
             let tbl = g.entry(batch.table.clone()).or_default();
+            tbl.bind(&batch.schema)?;
             let target_map = match batch.target {
                 RawTarget::Live => &mut tbl.live,
                 RawTarget::Shadow => tbl.shadow.as_mut().ok_or(Error::NotFound)?,
             };
-            for r in &batch.rows {
-                FakeDoris::upsert_mow(
-                    target_map,
-                    FakeRawRow {
-                        uk: r.uk.clone(),
-                        value: r.value,
-                        updated_at_ms: r.updated_at_ms,
-                        seq: r.seq,
-                        epoch: r.epoch,
-                        src: r.src.clone(),
-                        is_deleted: r.is_deleted,
-                        source_version: r.source_version,
-                    },
-                );
+            let n = rows.len() as u64;
+            for r in rows {
+                FakeDoris::upsert_mow(target_map, r);
             }
-            Ok(batch.rows.len() as u64)
+            Ok(n)
         })();
 
         if batch.target == RawTarget::Live {
