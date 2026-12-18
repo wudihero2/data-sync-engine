@@ -233,6 +233,27 @@ impl ConcurrencyLimiter for PgCoord {
 }
 #[async_trait]
 impl ConfigStore for PgCoord {
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<ConfigEntry>>> {
+        let rows = sqlx::query("SELECT key,version,value FROM dse_config WHERE key = ANY($1)")
+            .bind(keys)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        let entries: std::collections::HashMap<String, ConfigEntry> = rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get("key"),
+                    ConfigEntry {
+                        version: r.get::<i64, _>("version") as u64,
+                        value: r.get("value"),
+                    },
+                )
+            })
+            .collect();
+        Ok(keys.iter().map(|key| entries.get(key).cloned()).collect())
+    }
+
     async fn get(&self, k: &str) -> Result<Option<ConfigEntry>> {
         Ok(
             sqlx::query("SELECT version,value FROM dse_config WHERE key=$1")

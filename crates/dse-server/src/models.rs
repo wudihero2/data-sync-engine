@@ -493,10 +493,19 @@ impl ConfigRepo {
     // --- Schedules ---
     pub async fn list_schedules(&self) -> Result<Vec<Versioned<ScheduleConfig>>> {
         let mut out = Vec::new();
-        for name in self.list_index(SCHEDULES_INDEX).await? {
-            if let Some(v) = self.get_schedule(&name).await? {
-                out.push(v);
-            }
+        let keys: Vec<String> = self
+            .list_index(SCHEDULES_INDEX)
+            .await?
+            .into_iter()
+            .map(|name| format!("schedule:{name}"))
+            .collect();
+        for entry in self.store.get_many(&keys).await?.into_iter().flatten() {
+            let item =
+                serde_json::from_value(entry.value).map_err(|e| Error::Backend(e.to_string()))?;
+            out.push(Versioned {
+                item,
+                version: entry.version,
+            });
         }
         Ok(out)
     }

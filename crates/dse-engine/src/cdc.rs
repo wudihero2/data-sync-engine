@@ -394,6 +394,7 @@ impl CdcStreamJob {
 
     /// Force-flush the in-memory checkpoint to `StateStore` (subject to fencing token validation).
     pub async fn save_checkpoint_now(&mut self) -> Result<()> {
+        let _timer = crate::timing::Timer::start(crate::timing::Stage::CheckpointWrite);
         if self.lease.is_lost() {
             return Err(Error::StaleToken);
         }
@@ -635,6 +636,7 @@ impl CdcStreamJob {
     }
 
     async fn apply_pending_batches(&mut self) -> Result<bool> {
+        let timer = crate::timing::Timer::start(crate::timing::Stage::DorisGateWait);
         let Some(permit) = self
             .write_gate
             .try_acquire_shared(&self.cfg.table, &self.cfg.worker_id)
@@ -644,6 +646,7 @@ impl CdcStreamJob {
             return Ok(false);
         };
 
+        drop(timer);
         let from_batch = self.applied_batch_id + 1;
         let to_batch = self.last_batch_id;
         let live_req = ApplyRequest {

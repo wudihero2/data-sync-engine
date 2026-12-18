@@ -64,3 +64,5 @@ pub use traits::{
 pub use write_gate::{
     DEFAULT_WRITE_GATE_SLOTS, ExclusiveWritePermit, SharedWritePermit, WriteGate, write_gate_scope,
 };
+
+pub mod timing;

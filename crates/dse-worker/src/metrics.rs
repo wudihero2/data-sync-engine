@@ -183,6 +183,7 @@ impl WorkerMetrics {
             }
         }
 
+        out.push_str(&dse_engine::timing::render_prometheus());
         out
     }
 }

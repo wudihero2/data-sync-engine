@@ -932,6 +932,8 @@ async fn scale_300_tables_benchmark() {
     let mut worker_children: Vec<ManagedChild> = Vec::with_capacity(env.worker_count);
     let mut worker_ids: Vec<String> = Vec::with_capacity(env.worker_count);
 
+    let mut timing_endpoints = Vec::new();
+    let mut timing_snapshots = std::collections::BTreeMap::new();
     for idx in 1..=env.worker_count {
         let wid = format!("scale-worker-{idx}");
         let wport = pick_free_port();
@@ -982,6 +984,7 @@ async fn scale_300_tables_benchmark() {
             wait_http_200(&format!("http://{wbind}/readyz"), Duration::from_secs(30)).await,
             "{wid} failed to become ready"
         );
+        timing_endpoints.push(format!("http://{wbind}/metrics"));
         worker_ids.push(wid);
         worker_children.push(child);
     }
@@ -1520,6 +1523,18 @@ async fn scale_300_tables_benchmark() {
                 }
             }
 
+            for endpoint in &timing_endpoints {
+                if let Ok(response) = reqwest::Client::new()
+                    .get(endpoint)
+                    .timeout(Duration::from_secs(1))
+                    .send()
+                    .await
+                    && let Ok(body) = response.text().await
+                {
+                    timing_snapshots.insert(endpoint.clone(), body);
+                }
+            }
+
             // Mid-run SIGKILL of worker-1 at kill_at_secs
             if !kill_done && workload_start.elapsed() >= Duration::from_secs(env.kill_at_secs) {
                 kill_done = true;
@@ -1924,6 +1939,51 @@ async fn scale_300_tables_benchmark() {
 
     eprintln!("\n{md}");
     if let Some(ref dir) = env.scale_dir {
+        md.push_str("\n## Stage timing summary\n\n| Stage | Observations | Total seconds | Mean seconds |\n| --- | ---: | ---: | ---: |\n");
+        let mut totals = std::collections::BTreeMap::<String, (f64, f64)>::new();
+        for snapshot in timing_snapshots.values() {
+            for line in snapshot.lines() {
+                let count = line.starts_with("dse_stage_seconds_count{");
+                let sum = line.starts_with("dse_stage_seconds_sum{");
+                if !(count || sum) {
+                    continue;
+                }
+                let Some(stage) = line.split('"').nth(1) else {
+                    continue;
+                };
+                let Some(value) = line
+                    .split_whitespace()
+                    .last()
+                    .and_then(|v| v.parse::<f64>().ok())
+                else {
+                    continue;
+                };
+                let entry = totals.entry(stage.to_owned()).or_default();
+                if count {
+                    entry.0 += value;
+                } else {
+                    entry.1 += value;
+                }
+            }
+        }
+        for (stage, (count, sum)) in totals {
+            let mean = if count > 0.0 { sum / count } else { 0.0 };
+            md.push_str(&format!(
+                "| {stage} | {count:.0} | {sum:.3} | {mean:.6} |\n"
+            ));
+        }
+        md.push_str("\n## Stage timing snapshots\n\nCumulative per-process Prometheus histograms; killed workers retain their last successful scrape.\n\n```text\n");
+        for (endpoint, snapshot) in &timing_snapshots {
+            md.push_str(&format!("# {endpoint}\n"));
+            for line in snapshot
+                .lines()
+                .filter(|l| l.starts_with("dse_stage_seconds"))
+            {
+                md.push_str(line);
+                md.push('\n');
+            }
+        }
+        md.push_str("```\n");
         let _ = std::fs::write(dir.join("report.md"), &md);
     }
 

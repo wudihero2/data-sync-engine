@@ -219,6 +219,7 @@ impl ControlStore {
     }
 
     pub async fn load(&self, table: &str) -> Result<TableControl> {
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::ControlRead);
         Ok(self.load_versioned(table).await?.1)
     }
 

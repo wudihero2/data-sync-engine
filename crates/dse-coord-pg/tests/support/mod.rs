@@ -19,7 +19,7 @@ pub async fn setup() -> Option<(PgPool, PgPool, String)> {
         .await
         .expect("connect PostgreSQL");
     let schema = format!(
-        "dse_test_{}_{}_{}",
+        "dse_it_{}_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

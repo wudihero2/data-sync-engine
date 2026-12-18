@@ -222,7 +222,9 @@ impl Doris {
             }
         }
         let label = format!("{table}_{batch}_{}", uuid::Uuid::new_v4().simple());
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::DorisGateWait);
         let _guard = self.gate(db, table).await.read_owned().await;
+        drop(timer);
         let endpoint = self.endpoint().await?;
         let mut request = self
             .http

@@ -207,6 +207,7 @@ pub(crate) async fn load_2pc_guarded(
     body: Vec<u8>,
     guard: Option<&dse_engine::write_gate::WriteGuard>,
 ) -> Result<()> {
+    let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::StreamLoad);
     let res = doris
         .load(
             db,
@@ -218,6 +219,7 @@ pub(crate) async fn load_2pc_guarded(
         )
         .await
         .map_err(map_load_error)?;
+    drop(timer);
     let txn = res
         .transaction
         .ok_or_else(|| err(format!("two-phase load {} returned no TxnId", res.label)))?;
@@ -227,16 +229,19 @@ pub(crate) async fn load_2pc_guarded(
         let _ = doris.finish_transaction(db, txn, false).await;
         return Err(e);
     }
+    let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::Commit2pc);
     if let Err(e) = doris.finish_transaction(db, txn, true).await {
         let _ = doris.finish_transaction(db, txn, false).await;
         return Err(map_load_error(e));
     }
+    drop(timer);
     wait_visible(doris, db, txn).await
 }
 
 /// A committed transaction is published asynchronously; the engine applies a batch right
 /// after writing it, so wait until the rows are visible.
 pub(crate) async fn wait_visible(doris: &Doris, db: &str, txn: u64) -> Result<()> {
+    let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::WaitVisible);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let sql = format!(
         "SHOW TRANSACTION FROM {} WHERE ID = {txn}",

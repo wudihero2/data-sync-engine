@@ -167,6 +167,16 @@ pub struct ConfigEntry {
 #[async_trait]
 pub trait ConfigStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<ConfigEntry>>;
+    /// Read entries in input order, preserving missing keys and duplicates.
+    /// Implementations need not provide a consistent snapshot across keys.
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<ConfigEntry>>> {
+        let mut entries = Vec::with_capacity(keys.len());
+        for key in keys {
+            entries.push(self.get(key).await?);
+        }
+        Ok(entries)
+    }
+
     /// None means create-only. Each success increments both the entry version
     /// and global config_version; conflicts must not change either version.
     async fn put(&self, key: &str, expected: Option<u64>, value: Value) -> Result<ConfigEntry>;

@@ -410,6 +410,7 @@ pub(crate) fn map_missing(e: mysql_async::Error) -> Error {
 #[async_trait]
 impl RawApplier for DorisRawApplier {
     async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::ApplySql);
         let b = self.bindings.get(&req.table)?;
         let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
         let candidates: Option<u64> = conn

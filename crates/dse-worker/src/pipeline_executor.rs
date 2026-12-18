@@ -304,11 +304,14 @@ impl Source for BoundedSource {
     }
 
     async fn read(&mut self, split: &Split) -> Result<Option<RecordBatch>> {
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        drop(timer);
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         self.inner.read(split).await
     }
 }
@@ -329,6 +332,21 @@ impl BoundedEngineSource {
 
 #[async_trait]
 impl EngineSource for BoundedEngineSource {
+    // The Oracle reader has an asynchronous producer that owns its connection until EOF.
+    // Keep its permit across the entire split, including draining buffered batches, rather
+    // than releasing it after each batch and queueing again merely to observe EOF.
+    async fn read_split_all(&self, split: &Split) -> Result<Vec<RecordBatch>> {
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
+        let _permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        drop(timer);
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        self.inner.read_split_all(split).await
+    }
+
     fn source_name(&self) -> &str {
         self.inner.source_name()
     }
@@ -341,11 +359,14 @@ impl EngineSource for BoundedEngineSource {
     }
 
     async fn max_serial_id(&self, table: &str) -> Result<Option<u64>> {
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        drop(timer);
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         self.inner.max_serial_id(table).await
     }
 
@@ -354,22 +375,28 @@ impl EngineSource for BoundedEngineSource {
         table: &str,
         target_time_ms: i64,
     ) -> Result<Option<u64>> {
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        drop(timer);
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         self.inner
             .binary_search_serial_by_time(table, target_time_ms)
             .await
     }
 
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        drop(timer);
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         self.inner.max_watermark(table).await
     }
 
@@ -379,11 +406,14 @@ impl EngineSource for BoundedEngineSource {
         table: &str,
         target_splits: usize,
     ) -> Result<Vec<Split>> {
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        drop(timer);
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         self.inner
             .plan_snapshot_splits(job_id, table, target_splits)
             .await
@@ -395,11 +425,14 @@ impl EngineSource for BoundedEngineSource {
         from_serial: u64,
         to_serial: u64,
     ) -> Result<u64> {
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
         let _permit = self
             .permits
             .acquire()
             .await
             .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        drop(timer);
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         self.inner
             .reconcile_cdc_distinct_count(table, from_serial, to_serial)
             .await

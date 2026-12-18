@@ -215,3 +215,35 @@ async fn meta_column_revisions_append_only_in_pg() {
 
     support::cleanup(admin, pool, schema).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_bulk_matches_single_reads() {
+    let Some((admin, pool, schema)) = support::setup().await else {
+        return;
+    };
+    let store = PgCoord::new(pool.clone()).await.unwrap();
+    let result = tokio::spawn(async move {
+        store
+            .put("schedule:a", None, serde_json::json!({"a": 1}))
+            .await
+            .unwrap();
+        store
+            .put("schedule:b", None, serde_json::json!({"b": 2}))
+            .await
+            .unwrap();
+        store
+            .put("schedule:a", Some(1), serde_json::json!({"a": 3}))
+            .await
+            .unwrap();
+        let keys = ["schedule:b", "missing", "schedule:a", "schedule:b"].map(String::from);
+        let mut expected = Vec::new();
+        for key in &keys {
+            expected.push(store.get(key).await.unwrap());
+        }
+        assert_eq!(store.get_many(&keys).await.unwrap(), expected);
+        assert!(store.get_many(&[]).await.unwrap().is_empty());
+    })
+    .await;
+    support::cleanup(admin, pool, schema).await;
+    result.unwrap();
+}
