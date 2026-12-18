@@ -17,7 +17,8 @@ use dse_core::{Error, Result};
 use dse_engine::testkit::renamed_meta;
 use dse_engine::{DualApplyState, MemoryNotifier, switch_source_light};
 use dse_jobs::{
-    CdcStreamParams, DataInitParams, ReconcileParams, RenameMetaColumnsParams, SwitchSourceParams,
+    CdcStreamParams, DataInitParams, MetaRenameTarget, ReconcileParams, RenameMetaColumnsParams,
+    SwitchSourceParams,
 };
 use dse_pipeline::bootstrap::bootstrap_into;
 use dse_pipeline::hooks::MemoryNamesStore;
@@ -1186,10 +1187,8 @@ async fn rename_meta_columns_mid_stream() {
             &w2,
             &fx.table,
             &RenameMetaColumnsParams {
-                from_version: Some(1),
-                to_version: Some(2),
-                next_names: serde_json::to_value(renamed_meta()).unwrap(),
-                ..Default::default()
+                expected_version: 1,
+                target: MetaRenameTarget::Names(renamed_meta()),
             },
             9,
         )

@@ -17,9 +17,12 @@ mod support;
 
 use dse_coord_local::Clock;
 use dse_core::meta_columns::MetaColumn;
-use dse_core::{Result, Split};
+use dse_core::{Error, Result, Split};
 use dse_engine::{CdcStepOutcome, EngineSource, FakeOracle};
-use dse_jobs::{CdcStreamParams, DataInitParams, RenameMetaColumnsParams, SwitchSourceParams};
+use dse_jobs::{
+    CdcStreamParams, DataInitParams, MetaColumnRename, MetaRenameTarget, RenameMetaColumnsParams,
+    SwitchSourceParams,
+};
 use dse_pipeline::runners::{
     run_cdc_stream, run_data_init, run_rename_meta_columns, run_switch_source,
 };
@@ -199,10 +202,11 @@ async fn scenario(stores: CoordStores) {
         &w2,
         T,
         &RenameMetaColumnsParams {
-            next_names: json!({"seq": "chg_seq"}),
-            from_version: Some(1),
-            to_version: Some(2),
-            ..Default::default()
+            expected_version: 1,
+            target: MetaRenameTarget::Changes(vec![MetaColumnRename {
+                logical_key: MetaColumn::Seq,
+                new_name: "chg_seq".into(),
+            }]),
         },
         9,
     )
@@ -222,22 +226,20 @@ async fn scenario(stores: CoordStores) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(renamed, "the owner restarted the stream with the new names");
-    // A stale revision is refused.
-    assert!(
-        run_rename_meta_columns(
-            &w2,
-            T,
-            &RenameMetaColumnsParams {
-                next_names: json!({"seq": "x_seq"}),
-                from_version: Some(1),
-                to_version: Some(3),
-                ..Default::default()
-            },
-            10,
-        )
-        .await
-        .is_err()
-    );
+    // A stale version is refused (the table is at 2 now), and nothing is renamed.
+    let stale = run_rename_meta_columns(
+        &w2,
+        T,
+        &serde_json::from_value::<RenameMetaColumnsParams>(json!({
+            "expected_version": 1,
+            "target": {"names": {"seq": "x_seq"}}
+        }))
+        .unwrap(),
+        10,
+    )
+    .await;
+    assert!(matches!(stale, Err(Error::Conflict)), "{stale:?}");
+    assert_eq!(c.admin.renames.lock().unwrap().len(), 1);
 
     // w3 crashes too; w4 rebuilds everything from the shared state.
     h3.abandon().await;

@@ -16,7 +16,6 @@ use crate::ops::run_op;
 use crate::stream::{CdcHandle, StreamStats, load_checkpoint};
 use crate::switch::SwitchRecord;
 use chrono::{DateTime, Utc};
-use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::snowflake::Snowflake;
 use dse_core::{Error, Result, Split, SplitPayload, seq};
 use dse_engine::checkpoint::SavedHole;
@@ -933,61 +932,6 @@ pub struct RenameOutcome {
     pub stream_restarted: bool,
 }
 
-/// New names from the params: a full `MetaColumnNames` (`{"overrides": {...}}`), or a map of
-/// logical key to physical name applied over the current names.
-pub fn next_names(
-    current: &MetaColumnNames,
-    params: &RenameMetaColumnsParams,
-) -> Result<MetaColumnNames> {
-    if let Ok(n) = serde_json::from_value::<MetaColumnNames>(params.next_names.clone())
-        && !params.next_names.is_null()
-        && params.next_names.get("overrides").is_some()
-    {
-        return Ok(n);
-    }
-    let mut map: Vec<(MetaColumn, String)> = current
-        .overrides()
-        .iter()
-        .map(|(k, v)| (*k, v.clone()))
-        .collect();
-    let mut set = |key: &str, name: &str| -> Result<()> {
-        let col = MetaColumn::from_key(key)
-            .ok_or_else(|| Error::InvalidInput(format!("unknown metadata column {key}")))?;
-        map.retain(|(c, _)| *c != col);
-        if name != col.default_name() {
-            map.push((col, name.to_string()));
-        }
-        Ok(())
-    };
-    match &params.next_names {
-        Value::Object(o) => {
-            for (k, v) in o {
-                let name = v
-                    .as_str()
-                    .ok_or_else(|| Error::InvalidInput(format!("name of {k} must be a string")))?;
-                set(k, name)?;
-            }
-        }
-        Value::Null => {}
-        other => return Err(Error::InvalidInput(format!("bad next_names {other}"))),
-    }
-    for c in &params.changes {
-        let key = c
-            .get("column")
-            .or_else(|| c.get("key"))
-            .and_then(Value::as_str);
-        let name = c
-            .get("name")
-            .or_else(|| c.get("to"))
-            .and_then(Value::as_str);
-        match (key, name) {
-            (Some(k), Some(n)) => set(k, n)?,
-            _ => return Err(Error::InvalidInput(format!("bad rename change {c}"))),
-        }
-    }
-    MetaColumnNames::with_overrides(map)
-}
-
 /// Rename metadata columns: the stream owner (or this runner when no stream runs) stops the
 /// stream, takes the exclusive write gate, renames log, raw and shadow, saves the new names
 /// revision through the hook and in the control record, releases the gate and restarts the
@@ -999,20 +943,20 @@ pub async fn run_rename_meta_columns(
     _job_id: u64,
 ) -> Result<RenameOutcome> {
     let entry = ctx.refresh_table(table).await?;
-    if let (Some(want), Some(have)) = (params.from_version, entry.meta_version)
-        && want != have
-    {
+    // Optimistic concurrency: the request names the version it was made against (a table
+    // without a recorded version is at 1). The stream owner checks again under the gate.
+    if params.expected_version != entry.meta_version.unwrap_or(1) {
         return Err(Error::Conflict);
     }
-    let next = next_names(&entry.schema().meta, params)?;
+    let next = params.next_names(&entry.schema().meta)?;
     let stream_running = crate::ops::owner_exists(ctx, table).await?;
     let v = run_op(
         ctx,
         table,
         OpRequest::Rename {
             next,
-            from_version: params.from_version,
-            to_version: params.to_version,
+            from_version: Some(params.expected_version),
+            to_version: Some(params.to_version()),
         },
     )
     .await?;
@@ -1031,7 +975,7 @@ pub async fn run_rename_meta_columns(
             .unwrap_or_default()
             .to_string(),
         renamed,
-        version: params.to_version,
+        version: Some(params.to_version()),
         stream_restarted: stream_running,
     })
 }
@@ -1039,7 +983,6 @@ pub async fn run_rename_meta_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn holes_merge() {
@@ -1061,48 +1004,5 @@ mod tests {
             vec![(9, 13, 5), (20, 21, 50)]
         );
         s.restore_tracker().unwrap();
-    }
-
-    #[test]
-    fn rename_params() {
-        let cur = MetaColumnNames::defaults();
-        let p = RenameMetaColumnsParams {
-            next_names: json!({"seq": "chg_seq"}),
-            changes: vec![json!({"column": "is_deleted", "name": "chg_del"})],
-            ..Default::default()
-        };
-        let n = next_names(&cur, &p).unwrap();
-        assert_eq!(n.name(MetaColumn::Seq), "chg_seq");
-        assert_eq!(n.name(MetaColumn::IsDeleted), "chg_del");
-        // Back to the default name drops the override.
-        let back = next_names(
-            &n,
-            &RenameMetaColumnsParams {
-                next_names: json!({"seq": MetaColumn::Seq.default_name()}),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(back.name(MetaColumn::Seq), MetaColumn::Seq.default_name());
-        assert_eq!(back.name(MetaColumn::IsDeleted), "chg_del");
-        let full = next_names(
-            &cur,
-            &RenameMetaColumnsParams {
-                next_names: serde_json::to_value(&n).unwrap(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(full, n);
-        assert!(
-            next_names(
-                &cur,
-                &RenameMetaColumnsParams {
-                    next_names: json!({"nope": "x"}),
-                    ..Default::default()
-                }
-            )
-            .is_err()
-        );
     }
 }

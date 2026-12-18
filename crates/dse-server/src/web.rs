@@ -3878,12 +3878,21 @@ async fn table_meta_rename_submit(
             .await;
         }
     };
-    let params = json!({
-        "from_version": pv.from_version,
-        "to_version": pv.to_version,
-        "changes": pv.changes,
-        "next_names": pv.next_names,
-    });
+    let params = match crate::api::rename_job_params(&pv) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_table_meta_page(
+                &state,
+                &auth,
+                t,
+                &table.item,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
     match state
         .approvals
         .request(

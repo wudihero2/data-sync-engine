@@ -1066,6 +1066,34 @@ async fn meta_column_naming_profile_table_binding_preview_and_two_person_approva
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].action, DangerousAction::RenameMetaColumns);
     assert_eq!(pending[0].status, ApprovalStatus::Pending);
+    // The approval carries the typed job contract: changes against the previewed version.
+    let rename: dse_jobs::RenameMetaColumnsParams =
+        serde_json::from_value(pending[0].params.clone()).expect("typed rename params");
+    assert_eq!(rename.expected_version, 1);
+    assert!(matches!(
+        &rename.target,
+        dse_jobs::MetaRenameTarget::Changes(c) if !c.is_empty()
+    ));
+    // An unknown logical key is refused as invalid input (400), not sent to the worker.
+    let mut bad = dse_server::MetaRenamePreview {
+        table: "t".into(),
+        from_version: 1,
+        to_version: 2,
+        reason: "r".into(),
+        changes: Vec::new(),
+        next_names: Default::default(),
+    };
+    bad.changes.push(dse_server::MetaRenameChange {
+        logical_key: "no_such_column".into(),
+        old_name: "a".into(),
+        new_name: "b".into(),
+        layers: Vec::new(),
+        comment_tag: String::new(),
+    });
+    assert!(matches!(
+        dse_server::api::rename_job_params(&bad),
+        Err(dse_core::Error::InvalidInput(_))
+    ));
 
     // 7. Approver approves -> recorded once & audited
     let appr_resp = env

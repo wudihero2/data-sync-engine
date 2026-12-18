@@ -1811,12 +1811,10 @@ async fn api_meta_table_rename_submit(
         Ok(v) => v,
         Err(e) => return map_core_error(e),
     };
-    let params = json!({
-        "from_version": pv.from_version,
-        "to_version": pv.to_version,
-        "changes": pv.changes,
-        "next_names": pv.next_names,
-    });
+    let params = match rename_job_params(&pv) {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
     match state
         .approvals
         .request(
@@ -1832,6 +1830,34 @@ async fn api_meta_table_rename_submit(
         Ok(req) => (StatusCode::CREATED, Json::<ApprovalRequest>(req)).into_response(),
         Err(e) => map_core_error(e),
     }
+}
+
+/// Approval params of a metadata rename: the `dse_jobs::RenameMetaColumnsParams` job contract
+/// (the changes against the version the preview was made from). An unknown logical key is
+/// `InvalidInput` (400).
+pub fn rename_job_params(pv: &crate::MetaRenamePreview) -> dse_core::Result<Value> {
+    use dse_core::meta_columns::MetaColumn;
+    use dse_jobs::{MetaColumnRename, MetaRenameTarget, RenameMetaColumnsParams};
+    let changes = pv
+        .changes
+        .iter()
+        .map(|c| {
+            Ok(MetaColumnRename {
+                logical_key: MetaColumn::from_key(&c.logical_key).ok_or_else(|| {
+                    dse_core::Error::InvalidInput(format!(
+                        "unknown metadata column '{}'",
+                        c.logical_key
+                    ))
+                })?,
+                new_name: c.new_name.clone(),
+            })
+        })
+        .collect::<dse_core::Result<Vec<_>>>()?;
+    serde_json::to_value(RenameMetaColumnsParams {
+        expected_version: pv.from_version,
+        target: MetaRenameTarget::Changes(changes),
+    })
+    .map_err(|e| dse_core::Error::Backend(e.to_string()))
 }
 
 // ---------------------------------------------------------------------------

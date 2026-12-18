@@ -294,8 +294,8 @@ pub(crate) async fn execute(
             from_version,
             to_version,
         } => {
-            if let (Some(want), Some(have)) = (from_version, entry.meta_version)
-                && *want != have
+            if let Some(want) = from_version
+                && *want != entry.meta_version.unwrap_or(1)
             {
                 return Err(Error::Conflict);
             }

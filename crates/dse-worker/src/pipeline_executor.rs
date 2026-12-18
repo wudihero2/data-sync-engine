@@ -34,7 +34,7 @@ use dse_sink_doris::ddl::DdlOptions;
 use dse_source_oracle::{
     CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -699,30 +699,11 @@ impl JobExecutor for PipelineJobExecutor {
                     );
                     return Ok(outcome_row_count(&outcome.detail));
                 }
-                JobAction::RenameMetaColumns(params) => {
+                JobAction::RenameMetaColumns(_) => {
                     if let Some(ref loader) = self.loader {
                         loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
                     }
-                    // Adapt `dse-server`'s `MetaRenameChange` (`logical_key`/`new_name`) entries
-                    // to the `key`/`to` shape accepted by `dse_pipeline::runners::next_names`.
-                    let mut normalized = spec.clone();
-                    let mut norm_params = params.clone();
-                    norm_params.changes = params
-                        .changes
-                        .iter()
-                        .map(|c| {
-                            if let (Some(k), Some(n)) = (
-                                c.get("logical_key").and_then(Value::as_str),
-                                c.get("new_name").and_then(Value::as_str),
-                            ) {
-                                json!({"key": k, "to": n})
-                            } else {
-                                c.clone()
-                            }
-                        })
-                        .collect();
-                    normalized.action = JobAction::RenameMetaColumns(norm_params);
-                    let outcome = run_job(&self.ctx, &normalized, split.job_id).await?;
+                    let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
                     info!(
                         job_id = split.job_id,
                         kind = outcome.kind,

@@ -5,9 +5,10 @@
 //! `dse_core::traits::WorkQueue` without coupling to execution implementations.
 
 use chrono::{DateTime, Utc};
+use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::{Error, Result, Split, SplitPayload};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 /// Current schema version for [`JobSpec`].
@@ -262,16 +263,66 @@ pub struct PurgeParams {
     pub extra: Value,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Rename a table's metadata columns.
+///
+/// ```json
+/// {"expected_version": 1, "target": {"changes": [{"logical_key": "serial_id", "new_name": "dse_sid"}]}}
+/// {"expected_version": 1, "target": {"names": {"serial_id": "dse_sid", "seq": "chg_seq"}}}
+/// ```
+///
+/// Unknown fields, unknown metadata columns and unknown target kinds are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RenameMetaColumnsParams {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from_version: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub to_version: Option<u64>,
-    #[serde(default)]
-    pub changes: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub next_names: Value,
+    /// The table's current metadata names version the request was made against (optimistic
+    /// concurrency: refused with a conflict if the table is at another version). The rename
+    /// produces `expected_version + 1`.
+    pub expected_version: u64,
+    pub target: MetaRenameTarget,
+}
+
+/// What a metadata rename changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MetaRenameTarget {
+    /// Rename these columns; the others keep their current names.
+    Changes(Vec<MetaColumnRename>),
+    /// The complete set of names afterwards (columns not listed use their default name).
+    Names(MetaColumnNames),
+}
+
+/// One column to rename.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetaColumnRename {
+    pub logical_key: MetaColumn,
+    pub new_name: String,
+}
+
+impl RenameMetaColumnsParams {
+    /// The version the rename produces.
+    pub fn to_version(&self) -> u64 {
+        self.expected_version.saturating_add(1)
+    }
+
+    /// The names after the rename, given the table's `current` names (validated).
+    pub fn next_names(&self, current: &MetaColumnNames) -> Result<MetaColumnNames> {
+        let mut names = match &self.target {
+            MetaRenameTarget::Names(n) => n.overrides().clone(),
+            MetaRenameTarget::Changes(changes) => {
+                if changes.is_empty() {
+                    return Err(Error::InvalidInput("no metadata column to rename".into()));
+                }
+                let mut names = current.overrides().clone();
+                for c in changes {
+                    names.insert(c.logical_key, c.new_name.clone());
+                }
+                names
+            }
+        };
+        names.retain(|c, n| n.as_str() != c.default_name());
+        MetaColumnNames::with_overrides(names)
+    }
 }
 
 impl JobAction {
@@ -513,16 +564,9 @@ impl JobSpec {
                 })
             }
             "RenameMetaColumns" | "rename_meta_columns" => {
-                JobAction::RenameMetaColumns(RenameMetaColumnsParams {
-                    from_version: params.get("from_version").and_then(Value::as_u64),
-                    to_version: params.get("to_version").and_then(Value::as_u64),
-                    changes: params
-                        .get("changes")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default(),
-                    next_names: params.get("next_names").cloned().unwrap_or(json!({})),
-                })
+                JobAction::RenameMetaColumns(serde_json::from_value(params.clone()).map_err(
+                    |e| Error::InvalidInput(format!("bad RenameMetaColumns params: {e}")),
+                )?)
             }
             other => {
                 return Err(Error::InvalidInput(format!(
@@ -579,6 +623,101 @@ impl JobSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn rename_params_round_trip_and_reject_unknown_fields() {
+        let changes = json!({
+            "expected_version": 3,
+            "target": {"changes": [
+                {"logical_key": "serial_id", "new_name": "dse_sid"},
+                {"logical_key": "seq", "new_name": "__seq"}
+            ]}
+        });
+        let p: RenameMetaColumnsParams = serde_json::from_value(changes.clone()).unwrap();
+        assert_eq!(p.expected_version, 3);
+        assert_eq!(p.to_version(), 4);
+        assert_eq!(serde_json::to_value(&p).unwrap(), changes);
+        let names = json!({"expected_version": 1, "target": {"names": {"seq": "chg_seq"}}});
+        let p: RenameMetaColumnsParams = serde_json::from_value(names.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&p).unwrap(), names);
+        let spec = JobSpec::new("lot_hist", JobAction::RenameMetaColumns(p));
+        let back: JobSpec = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(back, spec);
+
+        for bad in [
+            // unknown top-level field, and the old ad hoc shape
+            json!({"expected_version": 1, "target": {"names": {}}, "to_version": 2}),
+            json!({"from_version": 1, "changes": [{"key": "seq", "to": "x"}]}),
+            // unknown field in a change, unknown column, unknown target kind
+            json!({"expected_version": 1, "target": {"changes": [
+                {"logical_key": "seq", "new_name": "x", "old_name": "__seq"}]}}),
+            json!({"expected_version": 1, "target": {"changes": [
+                {"logical_key": "nope", "new_name": "x"}]}}),
+            json!({"expected_version": 1, "target": {"overrides": {"seq": "x"}}}),
+            json!({"expected_version": 1, "target": {"names": {"nope": "x"}}}),
+            // the version is required
+            json!({"target": {"names": {"seq": "x"}}}),
+        ] {
+            assert!(
+                serde_json::from_value::<RenameMetaColumnsParams>(bad.clone()).is_err(),
+                "{bad}"
+            );
+            assert!(JobSpec::from_approval(1, "RenameMetaColumns", "t", &bad).is_err());
+        }
+        let ok = JobSpec::from_approval(1, "RenameMetaColumns", "t", &changes).unwrap();
+        assert!(matches!(ok.action, JobAction::RenameMetaColumns(p) if p.expected_version == 3));
+    }
+
+    #[test]
+    fn rename_next_names_overlay_changes_and_replace_with_names() {
+        let current = MetaColumnNames::with_overrides([(MetaColumn::Seq, "chg_seq")]).unwrap();
+        let change = |k, n: &str| RenameMetaColumnsParams {
+            expected_version: 2,
+            target: MetaRenameTarget::Changes(vec![MetaColumnRename {
+                logical_key: k,
+                new_name: n.into(),
+            }]),
+        };
+        let next = change(MetaColumn::SerialId, "dse_sid")
+            .next_names(&current)
+            .unwrap();
+        assert_eq!(
+            next.overrides().clone(),
+            [
+                (MetaColumn::SerialId, "dse_sid".to_string()),
+                (MetaColumn::Seq, "chg_seq".to_string())
+            ]
+            .into()
+        );
+        // Back to the default name drops the override.
+        let next = change(MetaColumn::Seq, MetaColumn::Seq.default_name())
+            .next_names(&current)
+            .unwrap();
+        assert!(next.overrides().is_empty());
+        // A full target replaces the current names.
+        let full = RenameMetaColumnsParams {
+            expected_version: 2,
+            target: MetaRenameTarget::Names(
+                MetaColumnNames::with_overrides([(MetaColumn::SerialId, "sid")]).unwrap(),
+            ),
+        };
+        assert_eq!(
+            full.next_names(&current).unwrap().overrides().clone(),
+            [(MetaColumn::SerialId, "sid".to_string())].into()
+        );
+        // Invalid identifiers and empty change lists are refused.
+        assert!(
+            change(MetaColumn::Seq, "bad name")
+                .next_names(&current)
+                .is_err()
+        );
+        let empty = RenameMetaColumnsParams {
+            expected_version: 2,
+            target: MetaRenameTarget::Changes(vec![]),
+        };
+        assert!(empty.next_names(&current).is_err());
+    }
 
     #[test]
     fn serde_and_split_round_trip_for_every_job_action() {
@@ -735,10 +874,11 @@ mod tests {
             JobSpec::new(
                 "lot_hist",
                 JobAction::RenameMetaColumns(RenameMetaColumnsParams {
-                    from_version: Some(1),
-                    to_version: Some(2),
-                    changes: vec![json!({"logical_key":"serial_id","new_name":"dse_sid"})],
-                    next_names: json!({"serial_id":"dse_sid"}),
+                    expected_version: 1,
+                    target: MetaRenameTarget::Changes(vec![MetaColumnRename {
+                        logical_key: MetaColumn::SerialId,
+                        new_name: "dse_sid".into(),
+                    }]),
                 }),
             )
             .with_approval_id(16),
