@@ -323,7 +323,7 @@ impl BatchIncrJob {
                         };
                         if target == RawTarget::Live {
                             let permit = gate_c.acquire_shared(&table_c, &worker_c).await?;
-                            let res = writer_c.write_raw(&batch).await;
+                            let res = writer_c.write_raw_guarded(&batch, permit.guard()).await;
                             let _ = permit.release().await;
                             res
                         } else {

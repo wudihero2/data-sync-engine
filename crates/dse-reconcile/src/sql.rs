@@ -2,7 +2,8 @@
 //! identifiers are validated and quoted.
 
 use crate::{
-    CHECKSUM_MOD, CHECKSUM_OP_MUL, CHECKSUM_SERIAL_MUL, Probe, ReconcileBinding, SerialRange,
+    CHECKSUM_HIGH_MUL, CHECKSUM_MOD, CHECKSUM_OP_MUL, CHECKSUM_SERIAL_MUL, Probe, ReconcileBinding,
+    SerialRange,
 };
 use dse_core::meta_columns::MetaColumn;
 use dse_core::{Error, Result};
@@ -98,10 +99,14 @@ impl KeyTable {
                     Dialect::Doris => format!("(ks - {a}) DIV {w}"),
                 };
                 let m = CHECKSUM_MOD;
+                let high = match self.dialect {
+                    Dialect::Oracle => format!("TRUNC(ks / {m})"),
+                    Dialect::Doris => format!("(ks DIV {m})"),
+                };
                 format!(
                     "SELECT {i} AS probe_no, {bucket} AS bucket_no, COUNT(*) AS key_cnt, \
                      SUM(MOD(MOD(MOD(kx * kx, {m}) * MOD(kx * kx, {m}), {m}) * kx, {m})) AS key_sum \
-                     FROM (SELECT ks, MOD(MOD(ks, {m}) * {CHECKSUM_SERIAL_MUL} + ASCII(ko) * {CHECKSUM_OP_MUL}, {m}) AS kx \
+                     FROM (SELECT ks, MOD(MOD(ks, {m}) * {CHECKSUM_SERIAL_MUL} + MOD({high}, {m}) * {CHECKSUM_HIGH_MUL} + ASCII(ko) * {CHECKSUM_OP_MUL}, {m}) AS kx \
                      FROM (SELECT DISTINCT {s} AS ks, {o} AS ko FROM {t} WHERE {pred}{extra}) d{i}) e{i} \
                      GROUP BY {bucket}",
                     s = self.serial,
@@ -186,6 +191,7 @@ mod tests {
         ));
         assert!(sql.contains("SELECT DISTINCT \"CHG_NO\" AS ks, \"CHG_KIND\" AS ko"));
         assert!(sql.contains("TRUNC((ks - 300) / 1)"));
+        assert!(sql.contains("MOD(TRUNC(ks / 2147483647), 2147483647)"));
         assert_eq!(sql.matches(" UNION ALL ").count(), 1);
         assert!(!sql.contains("chg_epoch"));
         let keys = t.keys_sql(&[SerialRange::new(1, 5), SerialRange::new(9, 10)]);
@@ -207,6 +213,7 @@ mod tests {
             "SELECT DISTINCT `chg_serial` AS ks, `chg_op` AS ko FROM `log`.`mfg__lot_hist`"
         ));
         assert!(sql.contains("AND `chg_epoch` = 2) d0) e0 GROUP BY (ks - 0) DIV 100"));
+        assert!(sql.contains("MOD((ks DIV 2147483647), 2147483647)"));
         let keys = t.keys_sql(&[SerialRange::new(7, 8)]);
         assert!(
             keys.ends_with("WHERE ((`chg_serial` >= 7 AND `chg_serial` < 8)) AND `chg_epoch` = 2")

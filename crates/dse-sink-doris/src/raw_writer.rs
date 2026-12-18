@@ -9,7 +9,7 @@
 use crate::{
     Doris,
     apply::Bindings,
-    log_sink::{encode_flat, load_2pc},
+    log_sink::{encode_flat, load_2pc_guarded},
 };
 use async_trait::async_trait;
 use dse_core::{Error, Result};
@@ -30,6 +30,23 @@ impl DorisRawWriter {
 #[async_trait]
 impl RawWriter for DorisRawWriter {
     async fn write_raw(&self, batch: &RawWriteBatch) -> Result<u64> {
+        self.write_inner(batch, None).await
+    }
+    async fn write_raw_guarded(
+        &self,
+        batch: &RawWriteBatch,
+        guard: &dse_engine::write_gate::WriteGuard,
+    ) -> Result<u64> {
+        guard.check()?;
+        self.write_inner(batch, Some(guard)).await
+    }
+}
+impl DorisRawWriter {
+    async fn write_inner(
+        &self,
+        batch: &RawWriteBatch,
+        guard: Option<&dse_engine::write_gate::WriteGuard>,
+    ) -> Result<u64> {
         let b = self.bindings.get(&batch.table)?;
         if batch.data.schema().fields() != batch.schema.raw_arrow_schema().fields() {
             return Err(Error::InvalidInput(format!(
@@ -42,12 +59,13 @@ impl RawWriter for DorisRawWriter {
         }
         let table = b.target_table(batch.target);
         // The batch id only feeds the label; raw writes have none, so use the row count.
-        load_2pc(
+        load_2pc_guarded(
             &self.doris,
             &b.raw_db,
             &table,
             batch.num_rows() as u64,
             encode_flat(&batch.data)?,
+            guard,
         )
         .await?;
         Ok(batch.num_rows() as u64)

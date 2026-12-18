@@ -167,6 +167,14 @@ impl RawWriteBatch {
 /// Direct writer into `raw` / `shadow` with sequence-column merge semantics.
 #[async_trait]
 pub trait RawWriter: Send + Sync {
+    async fn write_raw_guarded(
+        &self,
+        batch: &RawWriteBatch,
+        guard: &crate::write_gate::WriteGuard,
+    ) -> Result<u64> {
+        guard.check()?;
+        self.write_raw(batch).await
+    }
     async fn write_raw(&self, batch: &RawWriteBatch) -> Result<u64>;
 }
 

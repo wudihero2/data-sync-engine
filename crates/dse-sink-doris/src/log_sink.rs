@@ -196,6 +196,17 @@ pub(crate) async fn load_2pc(
     batch_id: u64,
     body: Vec<u8>,
 ) -> Result<()> {
+    load_2pc_guarded(doris, db, table, batch_id, body, None).await
+}
+
+pub(crate) async fn load_2pc_guarded(
+    doris: &Doris,
+    db: &str,
+    table: &str,
+    batch_id: u64,
+    body: Vec<u8>,
+    guard: Option<&dse_engine::write_gate::WriteGuard>,
+) -> Result<()> {
     let res = doris
         .load(
             db,
@@ -210,6 +221,12 @@ pub(crate) async fn load_2pc(
     let txn = res
         .transaction
         .ok_or_else(|| err(format!("two-phase load {} returned no TxnId", res.label)))?;
+    if let Some(guard) = guard
+        && let Err(e) = guard.check()
+    {
+        let _ = doris.finish_transaction(db, txn, false).await;
+        return Err(e);
+    }
     if let Err(e) = doris.finish_transaction(db, txn, true).await {
         let _ = doris.finish_transaction(db, txn, false).await;
         return Err(map_load_error(e));

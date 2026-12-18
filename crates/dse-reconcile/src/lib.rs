@@ -99,17 +99,20 @@ impl Probe {
 /// Checksum modulus (2^31 - 1) and multipliers; the SQL on both sides uses the same.
 pub const CHECKSUM_MOD: u64 = 2_147_483_647;
 pub const CHECKSUM_SERIAL_MUL: u64 = 506_952_114;
+pub const CHECKSUM_HIGH_MUL: u64 = 104_729;
 pub const CHECKSUM_OP_MUL: u64 = 40_503;
 
-/// Per-key checksum term: `x = ((serial mod P) * A + ascii(op) * B) mod P`, then
+/// Per-key checksum term: `x = ((serial mod P) * A + ((serial / P) mod P) * C + ascii(op) * B) mod P`, then
 /// `x^5 mod P`. A bucket's checksum is the sum over its distinct keys (fits in 63 bits
 /// for < 2^32 keys). The fifth power (a bijection mod P, as 5 does not divide P - 1)
 /// keeps the sum from being linear in the serials: with a linear term, a missing pair
 /// and an extra pair with the same serial sum and ops would cancel out.
 pub fn key_checksum(key: Key) -> u64 {
     let op = u64::from(key.op as u32 & 0xff);
-    let x =
-        ((key.serial % CHECKSUM_MOD) * CHECKSUM_SERIAL_MUL + op * CHECKSUM_OP_MUL) % CHECKSUM_MOD;
+    let x = ((key.serial % CHECKSUM_MOD) * CHECKSUM_SERIAL_MUL
+        + ((key.serial / CHECKSUM_MOD) % CHECKSUM_MOD) * CHECKSUM_HIGH_MUL
+        + op * CHECKSUM_OP_MUL)
+        % CHECKSUM_MOD;
     let x2 = x * x % CHECKSUM_MOD;
     let x4 = x2 * x2 % CHECKSUM_MOD;
     x4 * x % CHECKSUM_MOD
@@ -393,5 +396,20 @@ mod tests {
         r.validate().unwrap();
         r.limits.max_queries = 1;
         assert!(r.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod high_serial_regression {
+    use super::*;
+    #[test]
+    fn checksum_distinguishes_modulus_separated_serials() {
+        assert_ne!(
+            key_checksum(Key { serial: 7, op: 'I' }),
+            key_checksum(Key {
+                serial: 7 + CHECKSUM_MOD,
+                op: 'I'
+            })
+        );
     }
 }
