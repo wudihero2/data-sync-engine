@@ -1,0 +1,25 @@
+{{- if .Values.monitoring.podMonitor.enabled }}
+# Scrapes /metrics from the server (http port) and the workers (health port, which also serves
+# dse_stage_seconds and the dse_worker_* metrics).
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "dse.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dse.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.podMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "dse.selectorLabels" . | nindent 6 }}
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.monitoring.podMonitor.interval }}
+    - port: health
+      path: /metrics
+      interval: {{ .Values.monitoring.podMonitor.interval }}
+{{- end }}

@@ -20,29 +20,29 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 | `dse-server` | axum + askama 主控台、登入、角色、稽核、雙人覆核、雙語、頁面規則測試、`/metrics` | cdc-console、pitr-console 的 CSS |
 | `dse-cli` | 命令列：跑工作、看狀態、匯出 / 匯入設定 | 新寫 |
 
-## 目前實作盤點（2026-12-18）
+## 目前實作盤點（2026-12-19）
 
 原始規劃與驗收條件保留在下方。狀態以本次 git log 與 `crates/` 盤點為準：**完成（done）**表示該子項已有實作與對應測試；**進行中（in progress）**表示仍有整合或原訂驗收未完成；**未開始（not started）**表示本次盤點尚未看到對應實作或驗收啟動紀錄，不代表需求取消；已有實作但缺少驗收證據的項目列為進行中。模擬情境通過不等同真實多 pod 故障演練或效能驗收。
 
-| 階段 | 狀態 | 已落地與剩餘工作 |
-|---|---|---|
-| 0 骨架與驗證 | 進行中 | workspace、core、conformance、probes 與 Doris spike 已完成；完整 runner 重跑及原訂大表抽樣/正式 MinIO 驗收仍待確認。 |
-| 1 來源與目的地 | 進行中 | Oracle source、Doris DDL/encoder/2PC/apply/swap/rename 已實作並有 live tests；真實 pipeline 整合與一億筆效能比較尚未完成。 |
-| 2 CDC → log | 進行中 | range holes、Arrow/composite UK、CDC runtime、Reconcile 已落地；完整 Oracle→Doris pipeline 驗收仍在接線。 |
-| 3 套用與批次增量 | 進行中 | 真實 RawApplier/RawWriter、B/U tombstone、epoch filter 與序號處理已有測試；需補齊實際 pipeline 各模式驗收。 |
-| 4 協調（PG） | 進行中 | PG coordination/state、worker registry 與 conformance 已完成；真實多 pod 擴縮、故障演練與重新平衡驗收待確認。 |
-| 5 排程 | 進行中 | cron/IANA timezone、TriggerDedup、misfire 與 leaderless scheduler 已實作；仍需以完整 worker pipeline 驗收 overlap/重啟情境。 |
-| 6 DataInit、SwitchSource、Replay、Purge | 進行中 | engine 狀態機、write gate、Doris swap/precommit settlement、Oracle purge guard、獨立 Doris purge crate 已實作；持續完成真實 E2E 與 retention 整合驗收。 |
-| 7 DQ 與指標 | 進行中 | DQ、Reconcile、通知、worker probes/metrics 與 DQ executor 已實作；完整 container E2E 與全部指標驗收待重跑。 |
-| 8 主控台 | 進行中 | server/CLI、登入、RBAC、稽核、雙人覆核、metadata binding/revision 與頁面測試已實作；逐頁 Playwright 驗收待確認。 |
-| 9 第二套實作 | 進行中 | K8s coordination、Doris/S3 state 已有實作；rustls provider 測試修正進行中，leader 型故障情境待完整驗收。 |
-| 10 上線準備 | 進行中 | Helm/KEDA templates、Dockerfile、維運文件與 benchmark 工具已存在；三千表壓測與公司環境連跑一週尚未完成。 |
+| 階段 | 狀態 | 已完成（證據） | 剩餘 |
+|---|---|---|---|
+| 0 骨架與驗證 | 進行中 | workspace、`dse-core` traits 與一致性測試、`/healthz`、`/metrics`；Doris spike 結論寫在 `docs/spikes/stage0.md` | 大表 `SAMPLE BLOCK` 速度與正式 MinIO 列表一致性尚未在公司環境驗證 |
+| 1 來源與目的地 | 進行中 | `dse-source-oracle`（Oracle IT 63 項在 `dse-oracle-it:dev` image 通過）、`dse-sink-doris`（DDL、2PC、apply、swap、rename 的 live IT）；情境 J（`dse-engine/tests/scenarios.rs`） | 一億筆表與 ora2doris 的速度比較未開始 |
+| 2 CDC → log | 完成（功能） | hw + 缺號、AIMD、平行 backlog split、Reconcile（`dse-reconcile`）；情境 A～D；`dse-pipeline` e2e IT（真 Oracle 與 Doris，持續寫入下收斂） | 效能驗收併入階段 10 |
+| 3 套用與批次增量 | 完成（功能） | log → raw、B/U、軟刪除、raw_v、BatchIncr；情境 E、F、K，K2 時區（`dse-source-oracle` 與排程測試含 `America/Los_Angeles`） | 公司資料型別的全面比對 |
+| 4 協調（PG） | 進行中 | PG coordination/state 與一致性測試；情境 G、H（模擬）；`dse-systest` 情境 1 以真 binary（server、兩個 worker、CLI）做 SIGKILL failover；300 表規模測試 3 個 worker 殺 1 個，約 40 s 接手（`docs/bench/scale-300-oracle8-2026-12-18.md`） | 情境 I（2 → 5 → 2 擴縮）尚未在 K8s 上跑 |
+| 5 排程 | 完成（功能） | cron + IANA 時區、TriggerDedup、misfire（`dse-worker/tests/scheduler.rs`、`dse-core` 排程測試）；情境 P | 多 pod 長時間運行觀察併入階段 10 |
+| 6 DataInit、SwitchSource、Replay、Purge | 完成（功能） | 情境 L、M、N 與隨機測試 Q（proptest）；`dse-systest` 情境 2（MFGA → MFGB 切換、回捲中 SIGKILL、rename、purge、拒絕的 replay、reconcile）；write gate 續約與受保護的 2PC commit（含 Doris 故障注入 IT）；Q56 切換 hole 關閉（引擎） | `dse-pipeline` 串流執行器尚未接上 Q56 的 hole 關閉 |
+| 7 DQ 與指標 | 進行中 | `dse-dq` 三種檢查、通知（Webhook、SMTP）、告警目錄；server 與 worker `/metrics`、各階段耗時直方圖 `dse_stage_seconds`；Helm 的 PrometheusRule 與 Grafana 儀表板（預設關閉） | 缺少的指標：SwitchSource hole 未關閉、寫入閘門 guard 失效次數、leader 是否存在；告警尚未在真實 Prometheus 上驗證 |
+| 8 主控台 | 進行中 | server 頁面規則測試、RBAC 矩陣、登入安全、工作流程測試；CLI e2e；雙人覆核、雙語 | 逐頁 Playwright 驗收未開始 |
+| 9 第二套實作 | 進行中 | `dse-coord-k8s`（Lease 選主、leader RPC、term fencing）、`dse-state-doris`、`dse-state-s3` 與一致性測試；S3 在 SeaweedFS 上通過 | 情境 G、H 在 leader 型的真 K8s 演練；公司 MinIO 驗收 |
+| 10 上線準備 | 進行中 | Dockerfile、Helm（pg、k8s、KEDA、監控）、`scripts/helm-check.sh`、離線部署與維運手冊；300 表規模測試（`scripts/systest.sh --scale`，報告在 `docs/bench/`） | 3000 表測試、公司環境連跑一週、Keycloak SSO 皆未開始 |
 
-已完成的獨立交付項目包括 core 純邏輯/一致性測試框架、local/PG 後端、Arrow payload 合約、Doris live apply/swap/rename 及 Helm 靜態檢查腳本。這些成果不直接把整個階段標成完成。Keycloak SSO、正式環境一週驗收列為未開始；大表效能基準、三千表壓測與逐頁瀏覽器驗收目前沒有完成證據。
+**未開始**：Keycloak SSO、公司環境連跑一週、3000 表測試、逐頁 Playwright 驗收、一億筆表效能基準。
 
-新增職責已拆成 `dse-jobs`、`dse-worker`、`dse-ops`、`dse-reconcile`、`dse-purge-doris`、`dse-bench`；完整一 crate 一列的現況表見 [README crate map](../README.md#現有-crate-map)。`dse-pipeline` 正在開發，本次盤點尚無 crate；不得把缺少 crate 的略過訊息算成測試通過。
+新增職責拆成 `dse-jobs`、`dse-worker`、`dse-ops`、`dse-reconcile`、`dse-purge-doris`、`dse-bench`、`dse-pipeline`（真 Oracle 與 Doris 的 adapter、table bootstrap、各工作的 runner）、`dse-systest`（真 binary 的操作流程與規模測試）；一 crate 一列的現況表見 [README crate map](../README.md#現有-crate-map)。
 
-已提交的實作調整：log 使用按日 AUTO PARTITION，避免 late-arriving rows 被 dynamic partition 範圍拒絕；metadata 實體欄位名透過 `MetaColumnNames` 映射並帶 `dse:meta` comment；Doris rename live matrix 顯示 log 的 cdc_date 分區欄只能在建立時命名；sync group commit 不送自訂 label，且不與 2PC 同時使用。原規劃表中的職責須配合上述 crate 拆分閱讀。
+已提交的實作調整：log 使用按日 AUTO PARTITION，避免 late-arriving rows 被 dynamic partition 範圍拒絕；metadata 實體欄位名透過 `MetaColumnNames` 映射並帶 `dse:meta` comment；Doris rename live matrix 顯示 log 的 cdc_date 分區欄只能在建立時命名；sync group commit 不送自訂 label，且不與 2PC 同時使用；SwitchSource 的回捲以舊串流的 coverage point 為錨、預設 90 分鐘且不得短於 `max_transaction_duration`。原規劃表中的職責須配合上述 crate 拆分閱讀。
 
 ## 2. 階段
 

@@ -480,6 +480,114 @@ pub fn catalogue_entries() -> Vec<AlertCatalogueEntry> {
         .collect()
 }
 
+/// Prometheus metrics dse exports today (dse-server `/metrics` and dse-worker `/metrics`,
+/// including the `dse_stage_seconds` histogram from `dse_engine::timing`). Alert rules and
+/// dashboards may only use these; anything else has to be added to the exporters first.
+pub const EXPORTED_METRICS: &[&str] = &[
+    // dse-server
+    "dse_http_requests_total",
+    "dse_http_login_failures_total",
+    "dse_approvals_emergency_total",
+    "dse_audit_entries_total",
+    "dse_work_queue_depth",
+    "dse_work_queue_backlog",
+    "dse_table_queue_depth",
+    "dse_table_lag_seconds",
+    "dse_table_holes",
+    "dse_table_suspect_holes",
+    // dse-worker
+    "dse_worker_leases_held",
+    "dse_worker_jobs_running",
+    "dse_worker_heartbeat_age_seconds",
+    "dse_worker_splits_total",
+    "dse_worker_lease_lost_total",
+    "dse_worker_shutdown_timeout_total",
+    "dse_batch_size_current",
+    "dse_oracle_splits_total",
+    "dse_oracle_empty_splits_total",
+    "dse_oracle_rows_total",
+    "dse_oracle_max_checks_total",
+    "dse_oracle_max_unchanged_total",
+    "dse_stage_seconds",
+];
+
+/// One Prometheus alert shipped in the Helm chart (`deploy/helm/dse/templates/prometheusrule.yaml`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrometheusAlert {
+    /// The `alert:` name in the PrometheusRule.
+    pub name: &'static str,
+    /// The engine notification it corresponds to, if any (its `dse_code` label).
+    pub kind: Option<AlertKind>,
+    pub severity: AlertSeverity,
+    /// Exported metrics the expression reads (all in [`EXPORTED_METRICS`]).
+    pub metrics: &'static [&'static str],
+}
+
+/// Alerts evaluated by Prometheus on the exported metrics, complementing the notifications the
+/// engine sends itself ([`AlertKind`]). Kept in sync with the chart by a unit test.
+pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
+    PrometheusAlert {
+        name: "DseTableLagHigh",
+        kind: Some(AlertKind::LagOverThreshold),
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_table_lag_seconds"],
+    },
+    PrometheusAlert {
+        name: "DseTableStuck",
+        kind: None,
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_table_lag_seconds"],
+    },
+    PrometheusAlert {
+        name: "DseSuspectHoles",
+        kind: Some(AlertKind::SuspectHole),
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_table_suspect_holes"],
+    },
+    PrometheusAlert {
+        name: "DseSplitFailures",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_worker_splits_total"],
+    },
+    PrometheusAlert {
+        name: "DseEnumeratorLeaseLost",
+        kind: Some(AlertKind::LeaseLost),
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_worker_lease_lost_total"],
+    },
+    PrometheusAlert {
+        name: "DseWorkerHeartbeatStale",
+        kind: None,
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_worker_heartbeat_age_seconds"],
+    },
+    PrometheusAlert {
+        name: "DseWorkerMissing",
+        kind: None,
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_worker_heartbeat_age_seconds"],
+    },
+    PrometheusAlert {
+        name: "DseServerMetricsAbsent",
+        kind: None,
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_work_queue_backlog"],
+    },
+    PrometheusAlert {
+        name: "DseOraclePermitWaitHigh",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_stage_seconds"],
+    },
+    PrometheusAlert {
+        name: "DseDorisWaitVisibleHigh",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_stage_seconds"],
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +644,88 @@ mod tests {
             AlertSeverity::Critical
         );
         assert!(AlertSeverity::parse("unknown").is_err());
+    }
+
+    const RULE_TEMPLATE: &str =
+        include_str!("../../../deploy/helm/dse/templates/prometheusrule.yaml");
+
+    /// `(alert name, rule body up to the next alert)` pairs from the Helm template.
+    fn template_rules() -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for line in RULE_TEMPLATE.lines() {
+            if let Some(name) = line.trim().strip_prefix("- alert: ") {
+                out.push((name.trim().to_string(), String::new()));
+            } else if let Some((_, body)) = out.last_mut() {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn prometheus_alerts_match_the_helm_rule_template() {
+        let rules = template_rules();
+        let in_chart: BTreeSet<&str> = rules.iter().map(|(n, _)| n.as_str()).collect();
+        let listed: BTreeSet<&str> = PROMETHEUS_ALERTS.iter().map(|a| a.name).collect();
+        assert_eq!(
+            listed.len(),
+            PROMETHEUS_ALERTS.len(),
+            "duplicate alert names"
+        );
+        assert_eq!(in_chart, listed);
+        for a in PROMETHEUS_ALERTS {
+            let body = &rules.iter().find(|(n, _)| n == a.name).unwrap().1;
+            assert!(
+                body.contains(&format!("severity: {}", a.severity.as_str())),
+                "{}: severity differs from the chart",
+                a.name
+            );
+            match a.kind {
+                Some(k) => assert!(
+                    body.contains(&format!("dse_code: {}", k.code())),
+                    "{}: missing dse_code {}",
+                    a.name,
+                    k.code()
+                ),
+                None => assert!(
+                    !body.contains("dse_code:"),
+                    "{}: unexpected dse_code",
+                    a.name
+                ),
+            }
+            for m in a.metrics {
+                assert!(
+                    EXPORTED_METRICS.contains(m),
+                    "{}: {m} is not exported",
+                    a.name
+                );
+                assert!(body.contains(m), "{}: expression does not read {m}", a.name);
+            }
+        }
+    }
+
+    #[test]
+    fn rule_template_reads_only_exported_metrics() {
+        for (name, body) in template_rules() {
+            let expr = body
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("expr: "))
+                .unwrap_or_else(|| panic!("{name}: no expr"));
+            let mut rest = expr;
+            while let Some(i) = rest.find("dse_") {
+                let tail = &rest[i..];
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(tail.len());
+                let metric = &tail[..end];
+                let base = metric.strip_suffix("_bucket").unwrap_or(metric);
+                assert!(
+                    EXPORTED_METRICS.contains(&base),
+                    "{name}: {metric} is not an exported metric"
+                );
+                rest = &tail[end..];
+            }
+        }
     }
 }

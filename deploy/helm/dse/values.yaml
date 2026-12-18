@@ -199,3 +199,72 @@ keda:
   authenticationRef:
     enabled: false
     name: ""
+
+# Monitoring (Prometheus Operator / Grafana). Everything is off by default.
+# Metrics used below are the ones dse exports today:
+#   dse-server /metrics: dse_table_lag_seconds, dse_table_holes, dse_table_suspect_holes,
+#     dse_work_queue_depth, dse_work_queue_backlog, dse_table_queue_depth,
+#     dse_http_requests_total, dse_http_login_failures_total, dse_approvals_emergency_total,
+#     dse_audit_entries_total
+#   dse-worker /metrics (health port): dse_worker_leases_held, dse_worker_jobs_running,
+#     dse_worker_heartbeat_age_seconds, dse_worker_splits_total{outcome},
+#     dse_worker_lease_lost_total, dse_worker_shutdown_timeout_total, dse_batch_size_current,
+#     dse_oracle_*_total, dse_stage_seconds{stage} (histogram)
+# Baselines for the thresholds: docs/bench/scale-300-oracle8-2026-12-18.md (300 tables,
+# 3 workers, 200 rows/s on a laptop VM). Re-derive them from a scale run on the target cluster.
+monitoring:
+  # PodMonitor scraping /metrics on the server (http port) and the workers (health port).
+  # Needed for the worker alerts and dashboard panels; the server pods also carry
+  # prometheus.io/* annotations for annotation-based scraping.
+  podMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    # Extra labels so the Prometheus ruleSelector picks the rule up (e.g. release: kube-prometheus-stack).
+    labels: {}
+    thresholds:
+      # dse_table_lag_seconds (now - last applied batch, from the checkpoint). Baseline end-to-end
+      # lag: p95 64 s, p99 106 s, max 226 s including a worker SIGKILL; 600 s is well past the
+      # worst case seen, so it means the table is really behind.
+      tableLagSeconds: 600
+      tableLagFor: 15m
+      # A table whose lag never dropped below this for the whole window applied nothing in that
+      # window (stuck stream, lost owner, paused table). Quiet tables with no source changes look
+      # the same: list them in stuckExcludeTables (regex on the table label).
+      tableStuckSeconds: 3600
+      stuckExcludeTables: ""
+      # dse_table_suspect_holes: holes older than hole_suspect_after (default 1 h). Any suspect
+      # hole needs a look (runbook 4.4, DSE-002).
+      suspectHolesFor: 30m
+      # increase(dse_worker_splits_total{outcome="failed"}[15m]). The baseline had 0 failures.
+      splitFailuresPer15m: 3
+      # increase(dse_worker_lease_lost_total[15m]) summed over workers: enumerator leases lost or
+      # fenced. A worker that is killed cannot report its own losses, so normal failover adds
+      # little here; repeated losses mean PG trouble or two workers fighting over tables.
+      leaseLostPer15m: 5
+      # p95 of dse_stage_seconds{stage="oracle_permit_wait"}. Baseline p95 is about 29 s (mean
+      # 6.4 s, all samples <= 30 s); 45 s means the per-worker Oracle limit
+      # (DSE_WORKER_ORACLE_CONCURRENCY_LIMIT) is far too small for the table count.
+      oraclePermitWaitP95Seconds: 45
+      # p95 of dse_stage_seconds{stage="wait_visible"}. Baseline p95 is about 2 s (mean 0.34 s,
+      # all samples <= 5 s); above 5 s Doris publish is backing up.
+      waitVisibleP95Seconds: 5
+      stageP95For: 15m
+      # dse_worker_heartbeat_age_seconds: the worker lease TTL defaults to 15 s, so a heartbeat
+      # older than 60 s means the worker lost its registry heartbeat.
+      workerHeartbeatAgeSeconds: 60
+      # Fewer reporting workers than this fires DseWorkerMissing. Empty: keda.minReplicaCount
+      # when KEDA is enabled, otherwise worker.replicas.
+      minWorkers: ""
+      workerMissingFor: 5m
+      # dse-server metrics absent (server down or not scraped).
+      serverAbsentFor: 5m
+  grafanaDashboard:
+    enabled: false
+    # Label the Grafana sidecar watches for dashboards.
+    labels:
+      grafana_dashboard: "1"
+    # Optional folder annotation for the sidecar (grafana_folder).
+    folder: ""

@@ -18,7 +18,7 @@ pub mod secrets;
 
 pub use catalogue::{
     AlertCatalogueEntry, AlertContext, AlertEvent, AlertKind, AlertLang, AlertSeverity,
-    catalogue_entries,
+    EXPORTED_METRICS, PROMETHEUS_ALERTS, PrometheusAlert, catalogue_entries,
 };
 pub use notify::{
     ChannelDeliveryReport, DeliveryOutcome, DeliveryPolicy, FanOutNotifier, GuardedNotifier,

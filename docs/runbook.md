@@ -166,7 +166,7 @@
 |---|---|---|---|---|---|
 | `DSE-001` | `critical` | 資料品質比對異常（DQ Diff） | DQ 排程檢查 `source_vs_raw_count`、`source_vs_raw_fingerprint` 或 `cdc_vs_log` 回報 `diff` | 遺漏補抓、異常中斷後未重套、來源表直接被繞過 trigger 修改 | 依第 4.3 節排查；確認非延遲後決定 Reconcile、Replay 或 DataInit |
 | `DSE-002` | `warning` | CDC 可疑缺號逾時（Suspect Hole） | 某 `SERIAL_ID` 缺號停留超過 `hole_suspect_after`（預設 1 小時） | Oracle 長交易未 commit、交易 rollback 留下永久空號、或 trigger 異常 | 依第 4.4 節查 Oracle `V$TRANSACTION` 並確認是否為 rollback 空號 |
-| `DSE-003` | `warning` | 同步延遲超過門檻（Lag Over Threshold） | 表的 `dse_cdc_lag_seconds` 超過設定門檻 | 來源大批量寫入、Doris compaction 壓力、Reader 副本不足或卡住 | 檢查 `/overview`、`Jobs` 佇列深度與 Doris BE 負載；必要時擴容或檢查 AIMD 退避 |
+| `DSE-003` | `warning` | 同步延遲超過門檻（Lag Over Threshold） | 表的同步延遲超過設定門檻（Prometheus 端看 `dse_table_lag_seconds`，見 3.1） | 來源大批量寫入、Doris compaction 壓力、Reader 副本不足或卡住 | 檢查 `/overview`、`Jobs` 佇列深度與 Doris BE 負載；必要時擴容或檢查 AIMD 退避 |
 | `DSE-004` | `critical` | 寫入閘門排空逾時（Write Gate Drain Timeout） | `DataInit` / `SwitchSource` / `RenameMetaColumns` 申請獨佔寫入閘門時無法於期限內排空既有寫入 | 長時間執行的 Doris Stream Load / Apply SQL、殭屍 pod 持有未過期租約 | 依第 4.2 節排查卡住的 reader 或 lease，排除阻塞後再重試 |
 | `DSE-005` | `warning` | AIMD 退避達下限暫停（AIMD Floor Pause） | Doris 連續回報寫入過載（如 `-235` version limit），AIMD 批次大小降至下限並自動暫停保護 | Doris BE compaction 落後、tablet 數過少、或同時寫入過多表 | 檢查 Doris BE compaction score 與磁碟 I/O；待 Doris 壓力緩解後恢復表同步 |
 | `DSE-006` | `warning` | 工作租約遺失（Lease Lost） | Enumerator 或 Leader 續約失敗、或遭更高 fencing token 接手 | Pod 遭遇 OOM / GC 停頓 / 網路瞬斷、PG 或 K8s API 短暫逾時 | 檢查 `/cluster` 確認新 pod 已接手；若頻繁發生，檢查 pod 資源上限與網路延遲 |
@@ -174,6 +174,27 @@
 | `DSE-008` | `info` | SwitchSource 來源切換完成 | 來源切換成功並開始由新來源推進 | 計畫性或故障切換完成 | 確認 `/overview` 新來源 `HW` 正常推進並執行一次 DQ 驗證 |
 | `DSE-009` | `info` | Purge 資料清理完成 | 排程或手動 Purge 作業完成 | 定期保留窗口清理 | 留存紀錄，必要時檢視清理筆數與磁碟水位 |
 | `DSE-010` | `warning` | 高風險作業待雙人覆核（Approval Pending） | 有新的 `DataInit` / `SwitchSource` / `Replay` / `Purge` / `RenameMetaColumns` 申請單進入 `Pending` | 操作員於主控台或 CLI 送出高風險變更 | 另一位 `approver` / `admin` 登入 `/approvals` 檢視影響預覽並核准或駁回 |
+
+### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
+
+上表是引擎自己送出的通知。另外，Helm chart 可產生 `PrometheusRule`（`monitoring.prometheusRule.enabled=true`，預設關閉），在 Prometheus 上依匯出的指標判斷。要讓 worker 的告警生效，也要開 `monitoring.podMonitor.enabled`（抓 worker health port 上的 `/metrics`）。門檻都是 values，預設值依 300 表基準（`docs/bench/scale-300-oracle8-2026-12-18.md`）推得，說明寫在 `values.yaml` 的註解裡；上線後請用目標叢集的規模測試結果重新設定。告警名稱同步列在 `dse-ops` 的 `PROMETHEUS_ALERTS`，單元測試會檢查兩邊一致、且只用到實際匯出的指標。
+
+| 告警 | 等級 | 對應代碼 | 條件（預設） | 處置 |
+|---|---|---|---|---|
+| `DseTableLagHigh` | `warning` | `DSE-003` | `dse_table_lag_seconds` 大於 600 s 持續 15 分鐘（基準端到端最大值 226 s） | 用 1.4 節的階段耗時找出慢的階段；看 WorkQueue 深度、Doris BE 負載 |
+| `DseTableStuck` | `critical` | | 1 小時內 lag 從未低於 3600 s，即這段時間沒有套用任何批次 | 先確認來源表是否真的沒有變更（安靜的表加進 `stuckExcludeTables`）；有變更時檢查該表是否被暫停、`/cluster` 上是否有 worker 持有它的租約、worker log 是否有重複錯誤 |
+| `DseSuspectHoles` | `warning` | `DSE-002` | `dse_table_suspect_holes` 大於 0 持續 30 分鐘 | 依 4.4 節處理；切換來源後的 hole 會在 `max_transaction_duration` 後自動關閉，不在此列 |
+| `DseSplitFailures` | `warning` | | 單一 worker 15 分鐘內 split 失敗超過 3 次（基準 0 次） | 查 worker log 的 Oracle 或 Doris 錯誤；Doris 寫入過載時看 `DSE-005` |
+| `DseEnumeratorLeaseLost` | `warning` | `DSE-006` | 15 分鐘內所有 worker 合計遺失超過 5 個表租約 | 查 PG 延遲與連線數（`DSE_PG_MAX_CONNECTIONS`）、worker CPU 是否被限流導致續約來不及 |
+| `DseWorkerHeartbeatStale` | `critical` | | 某 worker 的 `dse_worker_heartbeat_age_seconds` 大於 60 s 持續 2 分鐘 | 該 worker 連不到協調層；查 PG 或 K8s API；它的表會在租約到期後由其他 worker 接手（基準約 40 s） |
+| `DseWorkerMissing` | `critical` | | 回報指標的 worker 數少於 `minWorkers`（預設 `worker.replicas`，開 KEDA 時為 `keda.minReplicaCount`）持續 5 分鐘 | `kubectl get pods` 看是否 CrashLoop、OOMKilled 或被驅逐；也可能是 PodMonitor 沒被 Prometheus 選到 |
+| `DseServerMetricsAbsent` | `critical` | | 5 分鐘內沒有任何 dse-server 指標 | dse-server 掛了或沒被抓取；此時表層級的告警也無法觸發，優先處理 |
+| `DseOraclePermitWaitHigh` | `warning` | | `oracle_permit_wait` p95 大於 45 s 持續 15 分鐘（基準 p95 約 29 s） | Oracle 讀取名額不足：Oracle 有餘裕時調高 `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` 或加 worker |
+| `DseDorisWaitVisibleHigh` | `warning` | | `wait_visible` p95 大於 5 s 持續 15 分鐘（基準 p95 約 2 s） | Doris publish 變慢：查 BE 負載、compaction 積壓、FE 交易數 |
+
+目前**無法**建立的告警（缺少對應指標，需先在 worker 或 server 匯出）：SwitchSource 留下的 hole 超過 `max_transaction_duration` 仍未關閉、寫入閘門 guard 失效或 `StaleToken` 次數、k8s 模式下 leader 不存在。
+
+Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `grafana_dashboard: "1"` 標籤的 ConfigMap（`dse-overview.json`），內容包括各表 lag 與缺號、各階段 p95 與平均、吞吐量、失敗、PG 協調（以 `control_read`、`checkpoint_write`、`doris_gate_wait` 代表，另有需要 postgres_exporter 的面板）、worker 資源（cAdvisor 的 `container_*` 指標）。
 
 ---
 

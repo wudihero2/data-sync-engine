@@ -1,0 +1,109 @@
+{{- if .Values.monitoring.prometheusRule.enabled }}
+{{- $t := .Values.monitoring.prometheusRule.thresholds }}
+{{- $minWorkers := $t.minWorkers }}
+{{- if eq (toString $minWorkers) "" }}
+{{- $minWorkers = ternary .Values.keda.minReplicaCount .Values.worker.replicas .Values.keda.enabled }}
+{{- end }}
+# Alerts on the metrics dse exports today (see monitoring in values.yaml for the inventory and
+# the baselines behind each threshold). Response steps: docs/runbook.md section 3.1.
+# Alert names are mirrored in crates/dse-ops/src/catalogue.rs (PROMETHEUS_ALERTS); a unit test
+# keeps the two in sync.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "dse.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dse.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: dse.tables
+      rules:
+        - alert: DseTableLagHigh
+          expr: max by (table) (dse_table_lag_seconds) > {{ $t.tableLagSeconds }}
+          for: {{ $t.tableLagFor }}
+          labels:
+            severity: warning
+            dse_code: DSE-003
+          annotations:
+            summary: {{`"Table {{ $labels.table }} is {{ $value | humanizeDuration }} behind"`}}
+            description: "dse_table_lag_seconds above {{ $t.tableLagSeconds }} s. Check dse_stage_seconds for the slow stage (runbook 1.4)."
+        - alert: DseTableStuck
+          expr: min by (table) (min_over_time(dse_table_lag_seconds{table!~{{ $t.stuckExcludeTables | quote }}}[{{ $t.tableStuckSeconds }}s])) > {{ $t.tableStuckSeconds }}
+          labels:
+            severity: critical
+          annotations:
+            summary: {{`"Table {{ $labels.table }} applied nothing for the whole window"`}}
+            description: "Lag never dropped below {{ $t.tableStuckSeconds }} s, so no batch was applied in that time: stuck stream, paused table or lost owner. Quiet source tables also match; exclude them with monitoring.prometheusRule.thresholds.stuckExcludeTables."
+        - alert: DseSuspectHoles
+          expr: max by (table) (dse_table_suspect_holes) > 0
+          for: {{ $t.suspectHolesFor }}
+          labels:
+            severity: warning
+            dse_code: DSE-002
+          annotations:
+            summary: {{`"Table {{ $labels.table }} has {{ $value }} suspect CDC holes"`}}
+            description: "Holes older than hole_suspect_after. Follow runbook 4.4 before any purge past them."
+    - name: dse.workers
+      rules:
+        - alert: DseSplitFailures
+          expr: sum by (worker) (increase(dse_worker_splits_total{outcome="failed"}[15m])) > {{ $t.splitFailuresPer15m }}
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"Worker {{ $labels.worker }} failed {{ $value | humanize }} splits in 15 min"`}}
+            description: "Reader splits failing repeatedly; check the worker log for the Oracle or Doris error."
+        - alert: DseEnumeratorLeaseLost
+          expr: sum(increase(dse_worker_lease_lost_total[15m])) > {{ $t.leaseLostPer15m }}
+          labels:
+            severity: warning
+            dse_code: DSE-006
+          annotations:
+            summary: {{`"{{ $value | humanize }} enumerator leases lost or fenced in 15 min"`}}
+            description: "Workers keep losing table leases: PG latency or connection limits (DSE_PG_MAX_CONNECTIONS), or lease renewal starving."
+        - alert: DseWorkerHeartbeatStale
+          expr: max by (worker) (dse_worker_heartbeat_age_seconds) > {{ $t.workerHeartbeatAgeSeconds }}
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: {{`"Worker {{ $labels.worker }} heartbeat is {{ $value | humanizeDuration }} old"`}}
+            description: "The worker cannot reach the coordination store; its tables move to other workers when its leases expire."
+        - alert: DseWorkerMissing
+          expr: (count(dse_worker_heartbeat_age_seconds) or vector(0)) < {{ $minWorkers }}
+          for: {{ $t.workerMissingFor }}
+          labels:
+            severity: critical
+          annotations:
+            summary: {{`"Only {{ $value }} dse workers report metrics"`}}
+            description: "Fewer than {{ $minWorkers }} workers are scraped (crashed, evicted, or the PodMonitor is not picked up)."
+        - alert: DseServerMetricsAbsent
+          expr: absent(dse_work_queue_backlog)
+          for: {{ $t.serverAbsentFor }}
+          labels:
+            severity: critical
+          annotations:
+            summary: "dse-server metrics are absent"
+            description: "No dse-server is scraped: the console, approvals and table lag metrics are unavailable, so the table alerts above cannot fire either."
+    - name: dse.stages
+      rules:
+        - alert: DseOraclePermitWaitHigh
+          expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{stage="oracle_permit_wait"}[10m]))) > {{ $t.oraclePermitWaitP95Seconds }}
+          for: {{ $t.stageP95For }}
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"Oracle permit wait p95 is {{ $value | humanizeDuration }}"`}}
+            description: "Reads queue for the per-worker Oracle limit (baseline p95 about 29 s). Raise DSE_WORKER_ORACLE_CONCURRENCY_LIMIT if Oracle has headroom, or add workers."
+        - alert: DseDorisWaitVisibleHigh
+          expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{stage="wait_visible"}[10m]))) > {{ $t.waitVisibleP95Seconds }}
+          for: {{ $t.stageP95For }}
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"Doris wait_visible p95 is {{ $value | humanizeDuration }}"`}}
+            description: "Committed loads take long to become VISIBLE (baseline p95 about 2 s): Doris publish or compaction is backing up."
+{{- end }}

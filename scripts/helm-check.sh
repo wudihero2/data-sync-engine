@@ -38,6 +38,19 @@ helm template dse-keda "${CHART_DIR}" -n dse \
     --set keda.enabled=true \
     > "${TMP_DIR}/keda.yaml"
 
+helm template dse-mon "${CHART_DIR}" -n dse \
+    --set monitoring.podMonitor.enabled=true \
+    --set monitoring.prometheusRule.enabled=true \
+    --set monitoring.grafanaDashboard.enabled=true \
+    > "${TMP_DIR}/monitoring.yaml"
+for kind in PodMonitor PrometheusRule; do
+    grep -q "^kind: ${kind}$" "${TMP_DIR}/monitoring.yaml" || { echo "[helm-check] monitoring render missing ${kind}" >&2; exit 1; }
+done
+grep -q "grafana_dashboard" "${TMP_DIR}/monitoring.yaml" || { echo "[helm-check] monitoring render missing dashboard ConfigMap" >&2; exit 1; }
+if grep -qE "^kind: (PodMonitor|PrometheusRule)$" "${TMP_DIR}/pg.yaml"; then
+    echo "[helm-check] monitoring resources must be off by default" >&2; exit 1
+fi
+
 echo "[helm-check] 5/5 asserting manifest invariants (no inline secrets, securityContext, k8s RBAC/NetworkPolicy, KEDA)"
 python3 - "${TMP_DIR}/pg.yaml" "${TMP_DIR}/k8s.yaml" "${TMP_DIR}/keda.yaml" <<'PY'
 import re

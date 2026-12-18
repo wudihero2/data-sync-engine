@@ -2,7 +2,7 @@
 
 把公司三台 Oracle（MFGA、MFGB、MES）的資料同步到 Doris 的 Rust 引擎，附網頁主控台。目標是取代現有的 CDC runner 和 cdc-console，成為 all-in-one 的最終版本。
 
-> 狀態（2026-12-18）：已建立 Rust workspace、同步引擎、Oracle/Doris adapter、協調與狀態後端、主控台和測試；仍在整合與驗收，尚未宣告可正式上線。最近已提交 generic Arrow payload、Doris apply/swap/2PC、metadata rename 與整合測試 runner。完整階段狀態見 [roadmap](docs/roadmap.md)，設計討論見 [open-questions](docs/open-questions.md)。
+> 狀態（2026-12-19）：引擎、Oracle 與 Doris adapter、pipeline、協調與狀態後端、主控台、CLI 都已實作，真 binary 的系統測試（DataInit、SIGKILL failover、MFGA → MFGB 切換、purge、reconcile）與 300 表規模測試已通過；仍在驗收，尚未宣告可正式上線。未開始：3000 表測試、公司環境連跑一週、Keycloak SSO、逐頁 Playwright、一億筆效能基準。完整階段狀態見 [roadmap](docs/roadmap.md)，設計討論見 [open-questions](docs/open-questions.md)。
 
 ## 一句話
 
@@ -75,12 +75,12 @@ Oracle 來源表 ──trigger──▶ CDC 表（SERIAL_ID 遞增；I / B / U /
 | `dse-dq` | 來源/raw、CDC/log 的筆數與 fingerprint 比較、差異明細與 lag 分類 |
 | `dse-reconcile` | Oracle CDC 與 Doris log 的分桶缺口偵測、checksum 與修復規劃 |
 | `dse-purge-doris` | Doris purge 執行與 swap 備份表保留期限管理 |
-| `dse-ops` | SecretProvider、Webhook/SMTP 通知、重試、去重與告警目錄 |
+| `dse-ops` | SecretProvider、Webhook/SMTP 通知、重試、去重、告警目錄與 Prometheus 告警清單 |
 | `dse-server` | axum/askama 主控台、API、登入、RBAC、稽核、雙人覆核與 metrics |
 | `dse-cli` | 設定與工作操作的命令列入口 |
 | `dse-bench` | 來源讀取與多表/CDC probe benchmark 工具 |
-
-`dse-pipeline` 正在開發，截至本次盤點尚未出現在 workspace；runner 會明確標示缺少該 crate，不能視為 pipeline 已通過驗收。
+| `dse-pipeline` | 真 Oracle 與 Doris 的 adapter、table bootstrap、各工作（CDC、DataInit、SwitchSource、Replay、Reconcile、rename）的 runner |
+| `dse-systest` | 用真 binary（server、worker、CLI）跑的操作流程系統測試與規模測試 |
 
 ## 開發與驗證
 
