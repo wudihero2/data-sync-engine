@@ -14,6 +14,7 @@
 use crate::checkpoint::{
     SWITCH_HOLE_AUDIT_KEEP, SwitchHoleAudit, SwitchHoleRange, TableCheckpointState,
 };
+use crate::ops_metrics::{self, StaleTokenSite, TableMetricsScope};
 use crate::payload::{CdcColumnsView, LogMeta, TableSchema, gather};
 use crate::runtime::{EnumeratorLease, PauseController, ShutdownSignal};
 use crate::traits::{
@@ -222,6 +223,8 @@ pub struct CdcStreamJob {
     switch_hole_audit: Vec<SwitchHoleAudit>,
     /// Why the last final read of the switch hole failed (cleared when it succeeds).
     switch_hole_error: Option<String>,
+    /// Drops this table's switch-hole metrics when the stream is dropped.
+    _metrics_scope: TableMetricsScope,
 }
 
 impl CdcStreamJob {
@@ -264,6 +267,11 @@ impl CdcStreamJob {
         )?;
         let snowflake = Snowflake::new(cfg.worker_no)?;
         let now = clock.now();
+        let scope = TableMetricsScope(cfg.table.clone());
+        if let Some(range) = saved.switch_hole {
+            let now_ms = i64::try_from(now.as_millis()).unwrap_or(i64::MAX);
+            report_switch_hole_age(&cfg.table, range, now_ms);
+        }
 
         Ok(Some(Self {
             cfg,
@@ -297,6 +305,7 @@ impl CdcStreamJob {
             switch_hole: saved.switch_hole,
             switch_hole_audit: saved.switch_hole_audit,
             switch_hole_error: None,
+            _metrics_scope: scope,
         }))
     }
 
@@ -422,6 +431,7 @@ impl CdcStreamJob {
     pub async fn save_checkpoint_now(&mut self) -> Result<()> {
         let _timer = crate::timing::Timer::start(crate::timing::Stage::CheckpointWrite);
         if self.lease.is_lost() {
+            ops_metrics::record_stale_token(StaleTokenSite::CheckpointSave);
             return Err(Error::StaleToken);
         }
         let mut state = TableCheckpointState {
@@ -451,6 +461,7 @@ impl CdcStreamJob {
             }
             Err(Error::StaleToken) => {
                 self.lease.mark_lost();
+                ops_metrics::record_stale_token(StaleTokenSite::CheckpointSave);
                 Err(Error::StaleToken)
             }
             Err(e) => Err(e),
@@ -682,6 +693,7 @@ impl CdcStreamJob {
             return Ok(None);
         };
         let now_ms = i64::try_from(now.as_millis()).unwrap_or(i64::MAX);
+        report_switch_hole_age(&self.cfg.table, range, now_ms);
         if !range.is_due(now_ms) {
             return Ok(None);
         }
@@ -705,6 +717,7 @@ impl CdcStreamJob {
                     "final read of the SwitchSource hole failed; keeping it open"
                 );
                 self.switch_hole_error = Some(e.to_string());
+                ops_metrics::record_switch_hole_close_failure(&self.cfg.table);
                 return Ok(None);
             }
         };
@@ -722,6 +735,7 @@ impl CdcStreamJob {
         };
         self.switch_hole = None;
         self.switch_hole_error = None;
+        ops_metrics::clear_switch_hole(&self.cfg.table);
         self.switch_hole_audit.push(audit.clone());
         let excess = self
             .switch_hole_audit
@@ -1101,6 +1115,12 @@ impl CdcStreamJob {
     }
 }
 
+/// Publish the age of `table`'s still-open switch hole (`dse_switch_hole_open_seconds`).
+fn report_switch_hole_age(table: &str, range: SwitchHoleRange, now_ms: i64) {
+    let age_ms = now_ms.saturating_sub(range.switched_at_ms);
+    ops_metrics::set_switch_hole_open(table, age_ms as f64 / 1000.0);
+}
+
 /// Run the live apply and then the shadow apply (if any) under a shared write permit, checking
 /// `guard` before each statement: once the permit's renewal has failed, a swapper may already
 /// hold the gate, so no further statement is sent and [`Error::StaleToken`] is returned.
@@ -1110,10 +1130,18 @@ async fn apply_guarded(
     live: &ApplyRequest,
     shadow: Option<&ApplyRequest>,
 ) -> Result<()> {
-    guard.check()?;
+    let refuse = || {
+        ops_metrics::record_stale_token(StaleTokenSite::CdcApply);
+        Err(Error::StaleToken)
+    };
+    if guard.is_lost() {
+        return refuse();
+    }
     applier.apply_log_to_raw(live).await?;
     if let Some(req) = shadow {
-        guard.check()?;
+        if guard.is_lost() {
+            return refuse();
+        }
         applier.apply_log_to_raw(req).await?;
     }
     Ok(())
@@ -1200,6 +1228,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn lost_guard_skips_the_live_apply() {
+        let lost_before = ops_metrics::write_guard_lost_total();
+        let refused_before = ops_metrics::stale_token_total(StaleTokenSite::CdcApply);
         let permit = gate(true).acquire_shared("t", "w").await.unwrap();
         // The first renewal (after ttl / 3) fails and marks the guard lost.
         tokio::time::sleep(Duration::from_millis(30)).await;
@@ -1214,6 +1244,9 @@ mod tests {
         .await;
         assert!(matches!(res, Err(Error::StaleToken)), "{res:?}");
         assert!(applier.calls.lock().unwrap().is_empty());
+        // The renewal failure and the refused apply are counted (process-wide counters).
+        assert!(ops_metrics::write_guard_lost_total() > lost_before);
+        assert!(ops_metrics::stale_token_total(StaleTokenSite::CdcApply) > refused_before);
         permit.release().await.unwrap();
     }
 

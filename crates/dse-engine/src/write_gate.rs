@@ -38,8 +38,12 @@ impl WriteGuard {
     pub fn is_lost(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+    /// `StaleToken` (counted as `dse_stale_token_total{site="guarded_write"}`) once lost.
     pub fn check(&self) -> Result<()> {
         if self.is_lost() {
+            crate::ops_metrics::record_stale_token(
+                crate::ops_metrics::StaleTokenSite::GuardedWrite,
+            );
             Err(Error::StaleToken)
         } else {
             Ok(())
@@ -67,6 +71,7 @@ fn renew_slot(
             tokio::time::sleep((ttl / 3).max(Duration::from_nanos(1))).await;
             if limiter.renew(&lease, ttl).await.is_err() {
                 health.0.store(true, Ordering::SeqCst);
+                crate::ops_metrics::record_write_guard_lost();
                 break;
             }
         }
@@ -85,6 +90,7 @@ fn renew_swap(
             tokio::time::sleep((ttl / 3).max(Duration::from_nanos(1))).await;
             if store.renew(&lease, ttl).await.is_err() {
                 health.0.store(true, Ordering::SeqCst);
+                crate::ops_metrics::record_write_guard_lost();
                 break;
             }
         }

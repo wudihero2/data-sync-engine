@@ -1,0 +1,234 @@
+//! Process-wide operational counters and gauges rendered next to the stage histograms by
+//! [`crate::timing::render_prometheus`] (the worker appends that output to its `/metrics`).
+//!
+//! - `dse_write_guard_lost_total`: write-gate permits whose renewal failed (the guard turned lost).
+//! - `dse_stale_token_total{site}`: writes refused because the writer lost its fencing:
+//!   `guarded_write` (a guarded raw write refused before its load, or a two-phase Stream Load
+//!   aborted before commit, via [`crate::write_gate::WriteGuard::check`]), `cdc_apply` (a CDC
+//!   `log -> raw` apply not sent), `checkpoint_save` (a checkpoint save fenced).
+//! - `dse_switch_hole_open_seconds{table}`: age of a still-open SwitchSource hole (Q56),
+//!   reported by the stream that owns the table and removed when the hole closes.
+//! - `dse_switch_hole_close_failures_total{table}`: failed final reads of a switch hole.
+//!
+//! Counters are relaxed atomics. Per-table state sits behind a mutex touched once per stream
+//! step only while a switch hole is open, and only for tables whose stream runs in this process:
+//! a stream removes its table when it is dropped, which bounds the label set.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Where a write was refused with `StaleToken`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleTokenSite {
+    GuardedWrite,
+    CdcApply,
+    CheckpointSave,
+}
+
+const SITES: [(StaleTokenSite, &str); 3] = [
+    (StaleTokenSite::GuardedWrite, "guarded_write"),
+    (StaleTokenSite::CdcApply, "cdc_apply"),
+    (StaleTokenSite::CheckpointSave, "checkpoint_save"),
+];
+
+static WRITE_GUARD_LOST: AtomicU64 = AtomicU64::new(0);
+static STALE_TOKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[derive(Debug, Default, Clone, Copy)]
+struct SwitchHoleState {
+    open_seconds: Option<f64>,
+    close_failures: u64,
+}
+
+static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTreeMap::new());
+
+/// A write-gate permit's renewal failed and its guard is now lost.
+pub fn record_write_guard_lost() {
+    WRITE_GUARD_LOST.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A write was refused with `StaleToken` at `site`.
+pub fn record_stale_token(site: StaleTokenSite) {
+    STALE_TOKEN[site as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn write_guard_lost_total() -> u64 {
+    WRITE_GUARD_LOST.load(Ordering::Relaxed)
+}
+
+pub fn stale_token_total(site: StaleTokenSite) -> u64 {
+    STALE_TOKEN[site as usize].load(Ordering::Relaxed)
+}
+
+fn with_holes<R>(f: impl FnOnce(&mut BTreeMap<String, SwitchHoleState>) -> R) -> R {
+    let mut g = SWITCH_HOLES.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut g)
+}
+
+/// The switch hole of `table` is still open, `open_seconds` after the switch completed.
+pub fn set_switch_hole_open(table: &str, open_seconds: f64) {
+    with_holes(|m| {
+        m.entry(table.to_string()).or_default().open_seconds = Some(open_seconds.max(0.0));
+    });
+}
+
+/// The switch hole of `table` was closed (its open gauge disappears).
+pub fn clear_switch_hole(table: &str) {
+    with_holes(|m| {
+        if let Some(s) = m.get_mut(table) {
+            s.open_seconds = None;
+            if s.close_failures == 0 {
+                m.remove(table);
+            }
+        }
+    });
+}
+
+/// The final read of `table`'s switch hole failed (the hole stays open).
+pub fn record_switch_hole_close_failure(table: &str) {
+    with_holes(|m| m.entry(table.to_string()).or_default().close_failures += 1);
+}
+
+/// Forget `table` (its stream stopped running in this process).
+pub fn forget_table(table: &str) {
+    with_holes(|m| {
+        m.remove(table);
+    });
+}
+
+/// `(open_seconds, close_failures)` reported for `table`, if any.
+pub fn switch_hole_state(table: &str) -> Option<(Option<f64>, u64)> {
+    with_holes(|m| m.get(table).map(|s| (s.open_seconds, s.close_failures)))
+}
+
+/// Removes the table's switch-hole series when the owning stream is dropped.
+#[derive(Debug)]
+pub(crate) struct TableMetricsScope(pub(crate) String);
+
+impl Drop for TableMetricsScope {
+    fn drop(&mut self) {
+        forget_table(&self.0);
+    }
+}
+
+fn escape_label(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// Prometheus text for the counters and gauges above.
+pub fn render_prometheus() -> String {
+    let mut out = String::new();
+    out.push_str("# HELP dse_write_guard_lost_total Write-gate permits whose renewal failed.\n");
+    out.push_str("# TYPE dse_write_guard_lost_total counter\n");
+    out.push_str(&format!(
+        "dse_write_guard_lost_total {}\n",
+        write_guard_lost_total()
+    ));
+    out.push_str(
+        "# HELP dse_stale_token_total Writes refused because the writer lost its fencing.\n",
+    );
+    out.push_str("# TYPE dse_stale_token_total counter\n");
+    for (site, name) in SITES {
+        out.push_str(&format!(
+            "dse_stale_token_total{{site=\"{name}\"}} {}\n",
+            stale_token_total(site)
+        ));
+    }
+    let holes: Vec<(String, SwitchHoleState)> =
+        with_holes(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
+    out.push_str("# HELP dse_switch_hole_open_seconds Age of a still-open SwitchSource hole.\n");
+    out.push_str("# TYPE dse_switch_hole_open_seconds gauge\n");
+    for (table, s) in &holes {
+        if let Some(age) = s.open_seconds {
+            out.push_str(&format!(
+                "dse_switch_hole_open_seconds{{table=\"{}\"}} {age:.3}\n",
+                escape_label(table)
+            ));
+        }
+    }
+    out.push_str(
+        "# HELP dse_switch_hole_close_failures_total Failed final reads of a SwitchSource hole.\n",
+    );
+    out.push_str("# TYPE dse_switch_hole_close_failures_total counter\n");
+    for (table, s) in &holes {
+        if s.close_failures > 0 {
+            out.push_str(&format!(
+                "dse_switch_hole_close_failures_total{{table=\"{}\"}} {}\n",
+                escape_label(table),
+                s.close_failures
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_value(text: &str, prefix: &str) -> Option<f64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .and_then(|v| v.trim().parse().ok())
+    }
+
+    #[test]
+    fn counters_increase_and_render() {
+        let lost = write_guard_lost_total();
+        let apply = stale_token_total(StaleTokenSite::CdcApply);
+        record_write_guard_lost();
+        record_stale_token(StaleTokenSite::CdcApply);
+        record_stale_token(StaleTokenSite::CdcApply);
+        // Other tests may bump the process-wide counters concurrently: compare with >=.
+        assert!(write_guard_lost_total() > lost);
+        assert!(stale_token_total(StaleTokenSite::CdcApply) >= apply + 2);
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_write_guard_lost_total counter"));
+        assert!(text.contains("# TYPE dse_stale_token_total counter"));
+        for (_, name) in SITES {
+            assert!(
+                line_value(&text, &format!("dse_stale_token_total{{site=\"{name}\"}} ")).is_some(),
+                "{name} missing"
+            );
+        }
+        assert!(line_value(&text, "dse_write_guard_lost_total ").unwrap() >= (lost + 1) as f64);
+    }
+
+    #[test]
+    fn switch_hole_gauge_appears_while_open_and_disappears_when_closed() {
+        let t = "ops_metrics_test_\"tbl\"";
+        let open = "dse_switch_hole_open_seconds{table=\"ops_metrics_test_\\\"tbl\\\"\"} ";
+        let fails = "dse_switch_hole_close_failures_total{table=\"ops_metrics_test_\\\"tbl\\\"\"} ";
+        assert!(line_value(&render_prometheus(), open).is_none());
+        set_switch_hole_open(t, 12.5);
+        assert_eq!(line_value(&render_prometheus(), open), Some(12.5));
+        assert!(line_value(&render_prometheus(), fails).is_none());
+        record_switch_hole_close_failure(t);
+        record_switch_hole_close_failure(t);
+        set_switch_hole_open(t, 20.0);
+        let text = render_prometheus();
+        assert_eq!(line_value(&text, open), Some(20.0));
+        assert_eq!(line_value(&text, fails), Some(2.0));
+        clear_switch_hole(t);
+        let text = render_prometheus();
+        assert!(line_value(&text, open).is_none());
+        assert_eq!(line_value(&text, fails), Some(2.0));
+        {
+            let _scope = TableMetricsScope(t.to_string());
+        }
+        assert_eq!(switch_hole_state(t), None);
+        assert!(line_value(&render_prometheus(), fails).is_none());
+    }
+
+    #[test]
+    fn closing_a_hole_without_failures_removes_the_table() {
+        let t = "ops_metrics_test_clean";
+        set_switch_hole_open(t, -3.0);
+        assert_eq!(switch_hole_state(t), Some((Some(0.0), 0)));
+        clear_switch_hole(t);
+        assert_eq!(switch_hole_state(t), None);
+    }
+}

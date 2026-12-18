@@ -80,5 +80,6 @@ pub fn render_prometheus() -> String {
         }
         out.push_str(&format!("dse_stage_seconds_count{{stage=\"{name}\"}} {count}\ndse_stage_seconds_sum{{stage=\"{name}\"}} {}\n", h.micros.load(Ordering::Relaxed) as f64 / 1e6));
     }
+    out.push_str(&crate::ops_metrics::render_prometheus());
     out
 }

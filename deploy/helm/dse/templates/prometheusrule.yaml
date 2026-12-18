@@ -88,6 +88,21 @@ spec:
           annotations:
             summary: "dse-server metrics are absent"
             description: "No dse-server is scraped: the console, approvals and table lag metrics are unavailable, so the table alerts above cannot fire either."
+        - alert: DseSwitchHoleNotClosed
+          expr: max by (table) (dse_switch_hole_open_seconds) > {{ add $t.maxTransactionDurationSeconds $t.switchHoleMarginSeconds }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"SwitchSource hole on {{ $labels.table }} open for {{ $value | humanizeDuration }}"`}}
+            description: "Still open {{ $t.switchHoleMarginSeconds }} s after max_transaction_duration ({{ $t.maxTransactionDurationSeconds }} s). Check dse_switch_hole_close_failures_total and the worker log for 'final read of the SwitchSource hole failed' (runbook 2.2)."
+        - alert: DseWriteGuardLost
+          expr: (sum(increase(dse_write_guard_lost_total[15m])) + sum(increase(dse_stale_token_total[15m]))) > {{ $t.writeGuardLostPer15m }}
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"{{ $value | humanize }} writes refused or aborted for lost fencing in 15 min"`}}
+            description: "Write-gate permits failed to renew or writes hit StaleToken (sites guarded_write, cdc_apply, checkpoint_save). Writes are retried; check PG latency and DSE_PG_MAX_CONNECTIONS (runbook 4.2)."
     - name: dse.stages
       rules:
         - alert: DseOraclePermitWaitHigh

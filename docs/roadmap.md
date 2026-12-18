@@ -33,7 +33,7 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 | 4 協調（PG） | 進行中 | PG coordination/state 與一致性測試；情境 G、H（模擬）；`dse-systest` 情境 1 以真 binary（server、兩個 worker、CLI）做 SIGKILL failover；300 表規模測試 3 個 worker 殺 1 個，約 40 s 接手（`docs/bench/scale-300-oracle8-2026-12-18.md`） | 情境 I（2 → 5 → 2 擴縮）尚未在 K8s 上跑 |
 | 5 排程 | 完成（功能） | cron + IANA 時區、TriggerDedup、misfire（`dse-worker/tests/scheduler.rs`、`dse-core` 排程測試）；情境 P | 多 pod 長時間運行觀察併入階段 10 |
 | 6 DataInit、SwitchSource、Replay、Purge | 完成（功能） | 情境 L、M、N 與隨機測試 Q（proptest）；`dse-systest` 情境 2（MFGA → MFGB 切換、回捲中 SIGKILL、rename、purge、拒絕的 replay、reconcile）；write gate 續約與受保護的 2PC commit（含 Doris 故障注入 IT）；Q56 切換 hole 關閉（引擎） | `dse-pipeline` 串流執行器尚未接上 Q56 的 hole 關閉 |
-| 7 DQ 與指標 | 進行中 | `dse-dq` 三種檢查、通知（Webhook、SMTP）、告警目錄；server 與 worker `/metrics`、各階段耗時直方圖 `dse_stage_seconds`；Helm 的 PrometheusRule 與 Grafana 儀表板（預設關閉） | 缺少的指標：SwitchSource hole 未關閉、寫入閘門 guard 失效次數、leader 是否存在；告警尚未在真實 Prometheus 上驗證 |
+| 7 DQ 與指標 | 進行中 | `dse-dq` 三種檢查、通知（Webhook、SMTP）、告警目錄；server 與 worker `/metrics`、各階段耗時直方圖 `dse_stage_seconds`、寫入閘門 guard 失效與 StaleToken 計數、SwitchSource hole 開啟時間與關閉失敗；Helm 的 PrometheusRule（12 條告警）與 Grafana 儀表板（預設關閉） | 缺少的指標：leader 是否存在；switch hole 指標在 dse-pipeline 串流執行器接上 Q56 前只來自引擎的 `CdcStreamJob`；告警尚未在真實 Prometheus 上驗證 |
 | 8 主控台 | 進行中 | server 頁面規則測試、RBAC 矩陣、登入安全、工作流程測試；CLI e2e；雙人覆核、雙語 | 逐頁 Playwright 驗收未開始 |
 | 9 第二套實作 | 進行中 | `dse-coord-k8s`（Lease 選主、leader RPC、term fencing）、`dse-state-doris`、`dse-state-s3` 與一致性測試；S3 在 SeaweedFS 上通過 | 情境 G、H 在 leader 型的真 K8s 演練；公司 MinIO 驗收 |
 | 10 上線準備 | 進行中 | Dockerfile、Helm（pg、k8s、KEDA、監控）、`scripts/helm-check.sh`、離線部署與維運手冊；300 表規模測試（`scripts/systest.sh --scale`，報告在 `docs/bench/`） | 3000 表測試、公司環境連跑一週、Keycloak SSO 皆未開始 |

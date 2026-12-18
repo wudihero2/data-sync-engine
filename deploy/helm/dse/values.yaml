@@ -209,7 +209,9 @@ keda:
 #   dse-worker /metrics (health port): dse_worker_leases_held, dse_worker_jobs_running,
 #     dse_worker_heartbeat_age_seconds, dse_worker_splits_total{outcome},
 #     dse_worker_lease_lost_total, dse_worker_shutdown_timeout_total, dse_batch_size_current,
-#     dse_oracle_*_total, dse_stage_seconds{stage} (histogram)
+#     dse_oracle_*_total, dse_stage_seconds{stage} (histogram), dse_write_guard_lost_total,
+#     dse_stale_token_total{site}, dse_switch_hole_open_seconds{table},
+#     dse_switch_hole_close_failures_total{table}
 # Baselines for the thresholds: docs/bench/scale-300-oracle8-2026-12-18.md (300 tables,
 # 3 workers, 200 rows/s on a laptop VM). Re-derive them from a scale run on the target cluster.
 monitoring:
@@ -261,6 +263,17 @@ monitoring:
       workerMissingFor: 5m
       # dse-server metrics absent (server down or not scraped).
       serverAbsentFor: 5m
+      # SwitchSource hole (Q56) still open this long after the switch: the engine closes it once
+      # max_transaction_duration has passed (RewindPolicy default 60 min; set this to your
+      # pipeline switch max_txn), so open longer than that plus the margin means the final read
+      # keeps failing (see dse_switch_hole_close_failures_total) or the stream is not running it.
+      maxTransactionDurationSeconds: 3600
+      switchHoleMarginSeconds: 900
+      # increase over 15 min of dse_write_guard_lost_total plus dse_stale_token_total (all sites).
+      # Each one is a write refused or aborted because its permit or lease could not be renewed;
+      # they are retried, but more than a couple per 15 min means the coordination store (PG) is
+      # struggling.
+      writeGuardLostPer15m: 2
   grafanaDashboard:
     enabled: false
     # Label the Grafana sidecar watches for dashboards.

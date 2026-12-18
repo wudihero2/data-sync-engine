@@ -509,6 +509,11 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_oracle_max_checks_total",
     "dse_oracle_max_unchanged_total",
     "dse_stage_seconds",
+    // dse-engine ops_metrics (rendered by the worker with the stage histograms)
+    "dse_write_guard_lost_total",
+    "dse_stale_token_total",
+    "dse_switch_hole_open_seconds",
+    "dse_switch_hole_close_failures_total",
 ];
 
 /// One Prometheus alert shipped in the Helm chart (`deploy/helm/dse/templates/prometheusrule.yaml`).
@@ -573,6 +578,18 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         kind: None,
         severity: AlertSeverity::Critical,
         metrics: &["dse_work_queue_backlog"],
+    },
+    PrometheusAlert {
+        name: "DseSwitchHoleNotClosed",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_switch_hole_open_seconds"],
+    },
+    PrometheusAlert {
+        name: "DseWriteGuardLost",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_write_guard_lost_total", "dse_stale_token_total"],
     },
     PrometheusAlert {
         name: "DseOraclePermitWaitHigh",
