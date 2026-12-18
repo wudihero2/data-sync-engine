@@ -378,12 +378,7 @@ impl DorisPurgeClient {
     /// Execute a previously previewed purge without touching the Replay Guard.
     /// Prefer [`Self::execute_and_record_guard`] in production so Replay/Reconcile guards stay updated.
     pub async fn execute(&self, preview: &DorisPurgePreview) -> Result<DorisPurgeReport> {
-        if preview.layer == DorisPurgeLayer::Raw && !preview.allow_raw_purge {
-            return Err(Error::InvalidInput(format!(
-                "raw purge refused for '{}.{}': allow_raw_purge must be true",
-                preview.database, preview.table
-            )));
-        }
+        check_executable(preview)?;
 
         let mut conn = self.utc_conn().await?;
         let mut report = DorisPurgeReport {
@@ -598,7 +593,12 @@ impl DorisPurgeClient {
         preview: &DorisPurgePreview,
         config_store: &dyn ConfigStore,
     ) -> Result<DorisPurgeReport> {
-        let mut report = self.execute(preview).await?;
+        // Record the bound BEFORE touching data: execution can fail after it already dropped some
+        // partitions or deleted some batches, and a Replay must never start inside a range that
+        // may be gone. If execution then fails, the guard is conservative (it may refuse a
+        // Replay whose data still exists until the purge is retried), never permissive.
+        check_executable(preview)?;
+        let mut recorded = false;
         if let Some(cutoff) = preview.effective_cutoff {
             let bound = LayerPurgeBound {
                 purged_before_time: cutoff.as_utc_time(),
@@ -608,8 +608,10 @@ impl DorisPurgeClient {
                 updated_at: Some(Utc::now()),
             };
             record_purge_bound(config_store, &preview.logical_table, preview.layer, bound).await?;
-            report.replay_guard_recorded = true;
+            recorded = true;
         }
+        let mut report = self.execute(preview).await?;
+        report.replay_guard_recorded = recorded;
         Ok(report)
     }
 
@@ -738,5 +740,88 @@ impl DorisPurgeClient {
             "DataInit backup cleanup completed"
         );
         Ok(report)
+    }
+}
+
+/// Refusals that do not depend on Doris state (checked before any guard is recorded).
+fn check_executable(preview: &DorisPurgePreview) -> Result<()> {
+    if preview.layer == DorisPurgeLayer::Raw && !preview.allow_raw_purge {
+        return Err(Error::InvalidInput(format!(
+            "raw purge refused for '{}.{}': allow_raw_purge must be true",
+            preview.database, preview.table
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_coord_local::Local;
+
+    fn log_drop_preview(cutoff: DateTime<Utc>) -> DorisPurgePreview {
+        DorisPurgePreview {
+            logical_table: "lot_hist".into(),
+            database: "log".into(),
+            table: "lot_hist".into(),
+            layer: DorisPurgeLayer::Log,
+            method_name: "drop_partition".into(),
+            method: DorisPurgeMethod::DropOrTruncatePartition {
+                op: PartitionPurgeOp::Drop,
+                cutoff: PurgeCutoff::BeforeTime(cutoff),
+            },
+            allow_raw_purge: false,
+            previewed_at: cutoff,
+            effective_cutoff: Some(PurgeCutoff::BeforeTime(cutoff)),
+            delete_column: None,
+            estimated_rows: 0,
+            estimated_batches: 0,
+            partitions: Vec::new(),
+            dynamic_partition: None,
+            summary: String::new(),
+        }
+    }
+
+    /// A client whose every connection attempt fails (nothing listens on port 1).
+    fn unreachable_client() -> DorisPurgeClient {
+        DorisPurgeClient::from_opts(doris_pool_opts("127.0.0.1", 1, "root", None))
+    }
+
+    /// A purge can fail after it already dropped some partitions (the loop stops at the first
+    /// failing DDL). The replay guard must already cover the cutoff then, or a Replay could start
+    /// inside the purged range and read a log with holes.
+    #[tokio::test]
+    async fn failed_execution_still_records_the_replay_guard() {
+        let store = Local::default();
+        let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let res = unreachable_client()
+            .execute_and_record_guard(&log_drop_preview(cutoff), &store)
+            .await;
+        assert!(res.is_err(), "the unreachable Doris must fail the purge");
+        let guard = load_purge_guard(&store, "lot_hist").await.unwrap();
+        assert_eq!(
+            guard.and_then(|g| g.log).and_then(|b| b.purged_before_time),
+            Some(cutoff),
+            "the guard must be recorded before any partition is touched"
+        );
+    }
+
+    /// A refused raw purge never touches data, so it must not record a guard either.
+    #[tokio::test]
+    async fn refused_raw_purge_records_no_guard() {
+        let store = Local::default();
+        let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let mut preview = log_drop_preview(cutoff);
+        preview.layer = DorisPurgeLayer::Raw;
+        let res = unreachable_client()
+            .execute_and_record_guard(&preview, &store)
+            .await;
+        assert!(matches!(res, Err(Error::InvalidInput(_))), "{res:?}");
+        assert!(
+            load_purge_guard(&store, "lot_hist")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -478,87 +478,56 @@ impl JobSpec {
         target_table: &str,
         params: &Value,
     ) -> Result<Self> {
+        let p = ApprovalParams(params);
         let action = match action_name.trim() {
             "DataInit" | "data_init" | "datainit" => JobAction::DataInit(DataInitParams {
-                parallelism: params
-                    .get("parallelism")
-                    .or_else(|| params.get("chunks"))
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32),
-                keep_old_hours: params
-                    .get("keep_old_hours")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u32),
+                parallelism: match p.u32("parallelism")? {
+                    Some(v) => Some(v),
+                    None => p.u32("chunks")?,
+                },
+                keep_old_hours: p.u32("keep_old_hours")?,
                 extra: params.clone(),
             }),
             "SwitchSource" | "switch_source" => JobAction::SwitchSource(SwitchSourceParams {
-                target_source: params
-                    .get("target_source")
-                    .or_else(|| params.get("to"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                rewind_minutes: params.get("rewind_minutes").and_then(Value::as_u64),
-                mode: params
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                target_source: match p.string("target_source")? {
+                    Some(v) => Some(v),
+                    None => p.string("to")?,
+                },
+                rewind_minutes: p.u64("rewind_minutes")?,
+                mode: p.string("mode")?,
                 extra: params.clone(),
             }),
             "Replay" | "replay" => JobAction::Replay(ReplayParams {
-                from_batch: params.get("from_batch").and_then(Value::as_u64),
-                to_batch: params.get("to_batch").and_then(Value::as_u64),
-                from_serial: params.get("from_serial").and_then(Value::as_u64),
-                from_time: params
-                    .get("from_time")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+                from_batch: p.u64("from_batch")?,
+                to_batch: p.u64("to_batch")?,
+                from_serial: p.u64("from_serial")?,
+                from_time: p.time("from_time")?,
                 extra: params.clone(),
             }),
             "Purge" | "purge" => {
-                let target = match params
-                    .get("target")
-                    .or_else(|| params.get("layer"))
-                    .and_then(Value::as_str)
-                {
-                    Some(raw) => PurgeTarget::parse(raw)?,
-                    None => PurgeTarget::Log,
+                let target = match p.string("target")? {
+                    Some(raw) => PurgeTarget::parse(&raw)?,
+                    None => match p.string("layer")? {
+                        Some(raw) => PurgeTarget::parse(&raw)?,
+                        None => PurgeTarget::Log,
+                    },
                 };
-                let allow_raw_purge = params
-                    .get("allow_raw_purge")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let preview = params
-                    .get("preview")
+                // `preview` stays lenient: approval requests may carry the full Doris preview
+                // (partitions as objects), which is informational and not a purge bound.
+                let preview = p
+                    .present("preview")
                     .and_then(|v| serde_json::from_value::<PurgePreviewSummary>(v.clone()).ok());
                 JobAction::Purge(PurgeParams {
                     target,
-                    before_time: params
-                        .get("before_time")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
-                    before_serial: params.get("before_serial").and_then(Value::as_u64),
-                    retention_days: params
-                        .get("retention_days")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as u32),
-                    method: params
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    source: params
-                        .get("source")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    allow_raw_purge,
-                    column: params
-                        .get("column")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    batch_rows: params.get("batch_rows").and_then(Value::as_u64),
-                    max_batches: params
-                        .get("max_batches")
-                        .and_then(Value::as_u64)
-                        .map(|v| v as u32),
+                    before_time: p.time("before_time")?,
+                    before_serial: p.u64("before_serial")?,
+                    retention_days: p.u32("retention_days")?,
+                    method: p.string("method")?,
+                    source: p.string("source")?,
+                    allow_raw_purge: p.bool("allow_raw_purge")?.unwrap_or(false),
+                    column: p.string("column")?,
+                    batch_rows: p.u64("batch_rows")?,
+                    max_batches: p.u32("max_batches")?,
                     preview,
                     extra: params.clone(),
                 })
@@ -617,6 +586,71 @@ impl JobSpec {
             }
             _ => None,
         }
+    }
+}
+
+/// Strict reader for typed approval params: an absent or `null` key is `None`, but a key that is
+/// present with the wrong type or an unparseable value is an error, so a malformed bound can never
+/// silently turn into "no bound" (an unbounded replay or a purge without the approved cutoff).
+struct ApprovalParams<'a>(&'a Value);
+
+impl<'a> ApprovalParams<'a> {
+    fn present(&self, key: &str) -> Option<&'a Value> {
+        self.0.get(key).filter(|v| !v.is_null())
+    }
+
+    fn invalid(key: &str, expected: &str, v: &Value) -> Error {
+        Error::InvalidInput(format!(
+            "approval param '{key}' must be {expected}, got {v}"
+        ))
+    }
+
+    fn u64(&self, key: &str) -> Result<Option<u64>> {
+        self.present(key)
+            .map(|v| {
+                v.as_u64()
+                    .ok_or_else(|| Self::invalid(key, "a non-negative integer", v))
+            })
+            .transpose()
+    }
+
+    fn u32(&self, key: &str) -> Result<Option<u32>> {
+        self.present(key)
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| Self::invalid(key, "a non-negative 32-bit integer", v))
+            })
+            .transpose()
+    }
+
+    fn bool(&self, key: &str) -> Result<Option<bool>> {
+        self.present(key)
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| Self::invalid(key, "a boolean", v))
+            })
+            .transpose()
+    }
+
+    fn string(&self, key: &str) -> Result<Option<String>> {
+        self.present(key)
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| Self::invalid(key, "a string", v))
+            })
+            .transpose()
+    }
+
+    fn time(&self, key: &str) -> Result<Option<DateTime<Utc>>> {
+        self.present(key)
+            .map(|v| {
+                v.as_str()
+                    .and_then(|s| s.parse::<DateTime<Utc>>().ok())
+                    .ok_or_else(|| Self::invalid(key, "an RFC 3339 timestamp", v))
+            })
+            .transpose()
     }
 }
 
@@ -896,6 +930,52 @@ mod tests {
             let from_sp = JobSpec::from_split(&split).unwrap().unwrap();
             assert_eq!(from_sp, spec);
         }
+    }
+
+    #[test]
+    fn malformed_typed_approval_params_are_rejected_not_dropped() {
+        // A malformed bound must not silently become "no bound" (an unbounded replay or a purge
+        // without the approved cutoff).
+        let cases = [
+            ("Replay", json!({"from_time": "yesterday"})),
+            ("Replay", json!({"from_serial": "100"})),
+            ("Replay", json!({"from_batch": -1})),
+            ("Purge", json!({"before_time": "2026-13-40"})),
+            ("Purge", json!({"before_serial": 1.5})),
+            ("Purge", json!({"retention_days": 4294967297u64})),
+            ("Purge", json!({"allow_raw_purge": "true", "target": "log"})),
+            ("DataInit", json!({"parallelism": 4294967297u64})),
+            ("SwitchSource", json!({"rewind_minutes": "30"})),
+        ];
+        for (action, params) in cases {
+            assert!(
+                JobSpec::from_approval(1, action, "t", &params).is_err(),
+                "{action} {params} should be rejected"
+            );
+        }
+        // Well-typed and absent params still work.
+        let ok = JobSpec::from_approval(
+            1,
+            "Replay",
+            "t",
+            &json!({"from_time": "2026-03-08T10:00:00Z", "from_serial": 5}),
+        )
+        .unwrap();
+        let JobAction::Replay(r) = ok.action else {
+            panic!()
+        };
+        assert_eq!(r.from_serial, Some(5));
+        assert!(r.from_time.is_some());
+        assert!(
+            JobSpec::from_approval(
+                1,
+                "Purge",
+                "t",
+                &json!({"retention_days": 7, "before_time": null})
+            )
+            .is_ok()
+        );
+        assert!(JobSpec::from_approval(1, "Replay", "t", &json!({})).is_ok());
     }
 
     #[test]

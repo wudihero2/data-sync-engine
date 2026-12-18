@@ -220,6 +220,30 @@ pub fn check_replay_or_reconcile_allowed(
             continue;
         };
 
+        // Fail closed when the start cannot be compared with the recorded bound: no start at
+        // all means "replay everything still there", which silently skips the purged range.
+        let time_comparable = req.from_time.is_some() && bound.purged_before_time.is_some();
+        let serial_comparable = req.from_serial.is_some() && bound.purged_before_serial.is_some();
+        let has_bound = bound.purged_before_time.is_some() || bound.purged_before_serial.is_some();
+        if has_bound && !time_comparable && !serial_comparable {
+            let needed = match (bound.purged_before_time, bound.purged_before_serial) {
+                (Some(_), Some(_)) => "from_time or from_serial",
+                (Some(_), None) => "from_time",
+                _ => "from_serial",
+            };
+            let what = if req.from_time.is_none() && req.from_serial.is_none() {
+                "no start was given"
+            } else {
+                "the start cannot be compared with it"
+            };
+            return Err(Error::InvalidInput(format!(
+                "{} refused for table '{}': {layer_name} was purged ({}) and {what}; give {needed} at or after the purge bound",
+                req.operation.as_str(),
+                guard.table,
+                describe_bound(bound),
+            )));
+        }
+
         if let (Some(req_time), Some(purged_before)) = (req.from_time, bound.purged_before_time)
             && req_time < purged_before
         {
@@ -261,6 +285,17 @@ pub fn check_replay_or_reconcile_allowed(
     Ok(())
 }
 
+fn describe_bound(b: &LayerPurgeBound) -> String {
+    let mut parts = Vec::new();
+    if let Some(t) = b.purged_before_time {
+        parts.push(format!("before {}", t.to_rfc3339()));
+    }
+    if let Some(s) = b.purged_before_serial {
+        parts.push(format!("below serial {s}"));
+    }
+    parts.join(", ")
+}
+
 /// Load the purge guard for `table` from [`ConfigStore`] and verify that a Replay or Reconcile
 /// starting at `req` is allowed.
 ///
@@ -278,6 +313,48 @@ pub async fn ensure_replay_or_reconcile_allowed(
 mod tests {
     use super::*;
     use dse_coord_local::Local;
+
+    fn time_guard(t: DateTime<Utc>) -> TablePurgeGuard {
+        TablePurgeGuard {
+            table: "lot_hist".into(),
+            log: Some(LayerPurgeBound {
+                purged_before_time: Some(t),
+                ..LayerPurgeBound::default()
+            }),
+            raw: None,
+        }
+    }
+
+    /// A Replay with no start replays everything still in `log`; after a purge that silently
+    /// skips the purged range (and, after a partition drop on raw, can resurrect deleted rows).
+    #[test]
+    fn unbounded_replay_is_refused_after_a_purge() {
+        let t: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let g = time_guard(t);
+        for req in [
+            GuardCheckRequest::replay(None, None),
+            GuardCheckRequest::reconcile(None, None),
+        ] {
+            let err = check_replay_or_reconcile_allowed(Some(&g), &req).unwrap_err();
+            assert!(err.to_string().contains("no start was given"), "{err}");
+        }
+        // Without any recorded purge an unbounded run is fine.
+        check_replay_or_reconcile_allowed(None, &GuardCheckRequest::replay(None, None)).unwrap();
+    }
+
+    /// A start in a dimension the guard does not record cannot be checked against it.
+    #[test]
+    fn start_that_cannot_be_compared_with_the_bound_is_refused() {
+        let t: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let g = time_guard(t);
+        let err =
+            check_replay_or_reconcile_allowed(Some(&g), &GuardCheckRequest::replay(None, Some(5)))
+                .unwrap_err();
+        assert!(err.to_string().contains("from_time"), "{err}");
+        // A comparable start at or after the bound is allowed.
+        check_replay_or_reconcile_allowed(Some(&g), &GuardCheckRequest::replay(Some(t), Some(5)))
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn guard_persists_monotonically_and_blocks_replay_and_reconcile_before_bound() {

@@ -90,13 +90,15 @@ pub fn drill_down_rows(
     value_column_names: &[String],
     max_diff_keys: usize,
 ) -> DrillDownResult {
-    let mut ora_map: BTreeMap<&[String], &[String]> = BTreeMap::new();
+    // Keep every row per key: canonical keys can repeat (a nullable UK, or values that
+    // canonicalize alike), and collapsing them would hide a row-count mismatch.
+    let mut ora_map: BTreeMap<&[String], Vec<&[String]>> = BTreeMap::new();
     for r in oracle_rows {
-        ora_map.insert(&r.uk, &r.values);
+        ora_map.entry(&r.uk).or_default().push(&r.values);
     }
-    let mut dor_map: BTreeMap<&[String], &[String]> = BTreeMap::new();
+    let mut dor_map: BTreeMap<&[String], Vec<&[String]>> = BTreeMap::new();
     for r in doris_rows {
-        dor_map.insert(&r.uk, &r.values);
+        dor_map.entry(&r.uk).or_default().push(&r.values);
     }
 
     let mut all_keys: BTreeSet<&[String]> = BTreeSet::new();
@@ -105,63 +107,48 @@ pub fn drill_down_rows(
 
     let mut result = DrillDownResult::default();
     for key in all_keys {
-        match (ora_map.get(key), dor_map.get(key)) {
-            (Some(_), None) => {
-                result.missing_in_raw += 1;
-                result.total_diff_keys += 1;
-                if result.diffs.len() < max_diff_keys {
-                    result.diffs.push(RowDiff {
-                        kind: DiffKind::MissingInRaw,
-                        key: key.to_vec(),
-                        columns: Vec::new(),
-                    });
-                } else {
-                    result.truncated = true;
-                }
-            }
-            (None, Some(_)) => {
-                result.extra_in_raw += 1;
-                result.total_diff_keys += 1;
-                if result.diffs.len() < max_diff_keys {
-                    result.diffs.push(RowDiff {
-                        kind: DiffKind::ExtraInRaw,
-                        key: key.to_vec(),
-                        columns: Vec::new(),
-                    });
-                } else {
-                    result.truncated = true;
-                }
-            }
-            (Some(ov), Some(dv)) => {
-                let mut col_diffs = Vec::new();
-                for (idx, (o_val, d_val)) in ov.iter().zip(dv.iter()).enumerate() {
-                    if o_val != d_val {
-                        let col_name = value_column_names
-                            .get(idx)
-                            .cloned()
-                            .unwrap_or_else(|| format!("col_{idx}"));
-                        col_diffs.push(ColumnDiff {
-                            column: col_name,
-                            oracle: o_val.clone(),
-                            doris: d_val.clone(),
-                        });
-                    }
-                }
-                if !col_diffs.is_empty() {
-                    result.value_diffs += 1;
-                    result.total_diff_keys += 1;
-                    if result.diffs.len() < max_diff_keys {
-                        result.diffs.push(RowDiff {
-                            kind: DiffKind::ValueDiff,
-                            key: key.to_vec(),
-                            columns: col_diffs,
-                        });
-                    } else {
-                        result.truncated = true;
-                    }
-                }
-            }
-            (None, None) => {}
+        let mut ov = ora_map.get(key).cloned().unwrap_or_default();
+        let mut dv = dor_map.get(key).cloned().unwrap_or_default();
+        let (kind, columns) = if ov.len() > dv.len() {
+            (DiffKind::MissingInRaw, Vec::new())
+        } else if ov.len() < dv.len() {
+            (DiffKind::ExtraInRaw, Vec::new())
+        } else {
+            ov.sort_unstable();
+            dv.sort_unstable();
+            let Some((o, d)) = ov.iter().zip(dv.iter()).find(|(o, d)| o != d) else {
+                continue;
+            };
+            let col_diffs: Vec<ColumnDiff> = o
+                .iter()
+                .zip(d.iter())
+                .enumerate()
+                .filter(|(_, (o_val, d_val))| o_val != d_val)
+                .map(|(idx, (o_val, d_val))| ColumnDiff {
+                    column: value_column_names
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("col_{idx}")),
+                    oracle: o_val.clone(),
+                    doris: d_val.clone(),
+                })
+                .collect();
+            (DiffKind::ValueDiff, col_diffs)
+        };
+        match kind {
+            DiffKind::MissingInRaw => result.missing_in_raw += 1,
+            DiffKind::ExtraInRaw => result.extra_in_raw += 1,
+            DiffKind::ValueDiff => result.value_diffs += 1,
+        }
+        result.total_diff_keys += 1;
+        if result.diffs.len() < max_diff_keys {
+            result.diffs.push(RowDiff {
+                kind,
+                key: key.to_vec(),
+                columns,
+            });
+        } else {
+            result.truncated = true;
         }
     }
     result
@@ -211,6 +198,49 @@ mod tests {
         assert_eq!(summary.mismatched_segments, vec![1, 2]);
         assert_eq!(summary.oracle_total_rows, 18);
         assert_eq!(summary.doris_total_rows, 17);
+    }
+
+    #[test]
+    fn duplicate_keys_are_not_collapsed_into_a_false_pass() {
+        // Two Oracle rows share a canonical key (e.g. a nullable UK with NULLs); Doris raw holds
+        // one. The segment fingerprints disagree on row_count, so drill-down must not report
+        // "no diff keys" (which classifies as Pass).
+        let cols = vec!["QTY".to_string()];
+        let row = |v: &str| CanonicalRow {
+            uk: vec!["N".into()],
+            values: vec![v.into()],
+        };
+        let ora = vec![row("V1"), row("V1")];
+        let dor = vec![row("V1")];
+        let seg = compare_segments(
+            &[SegmentFingerprint {
+                segment_id: 0,
+                row_count: 2,
+                hash_sum: 20,
+            }],
+            &[SegmentFingerprint {
+                segment_id: 0,
+                row_count: 1,
+                hash_sum: 10,
+            }],
+            1,
+        );
+        assert_eq!(seg.mismatched_segments, vec![0]);
+        let drill = drill_down_rows(&ora, &dor, &cols, 100);
+        assert_eq!(drill.missing_in_raw, 1, "{drill:?}");
+        assert_eq!(drill.total_diff_keys, 1);
+        assert_eq!(drill.diffs[0].kind, DiffKind::MissingInRaw);
+
+        // The reverse (an extra duplicate in raw) and differing duplicates are diffs too.
+        let drill = drill_down_rows(&dor, &ora, &cols, 100);
+        assert_eq!(drill.extra_in_raw, 1, "{drill:?}");
+        let drill = drill_down_rows(&[row("V1"), row("V2")], &[row("V2"), row("V1")], &cols, 100);
+        assert_eq!(
+            drill.total_diff_keys, 0,
+            "same multiset of rows is not a diff"
+        );
+        let drill = drill_down_rows(&[row("V1"), row("V2")], &[row("V1"), row("V3")], &cols, 100);
+        assert_eq!(drill.total_diff_keys, 1, "{drill:?}");
     }
 
     #[test]
