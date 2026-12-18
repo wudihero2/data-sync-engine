@@ -46,6 +46,7 @@ impl SecretProvider for MapSecrets {
     }
 }
 
+#[derive(Clone)]
 struct ItEnv {
     oracle_dsn: String,
     oracle_user: String,
@@ -204,14 +205,48 @@ async fn drop_doris_db(pool: &Pool, db: &str) {
     }
 }
 
-fn reset_oracle_tables(env: &ItEnv) {
+fn drop_oracle_tables(env: &ItEnv) {
     let conn = connect_oracle_owner(env);
-    for stmt in [
-        "TRUNCATE TABLE DQ_LOT_HIST",
-        "TRUNCATE TABLE DQ_LOT_HIST_CDC",
-        "TRUNCATE TABLE DQ_WORK_ORDER",
+    for tbl in ["DQ_LOT_HIST_CDC", "DQ_LOT_HIST", "DQ_WORK_ORDER"] {
+        let _ = conn.execute(&format!("DROP TABLE {tbl} PURGE"), &[]);
+    }
+}
+
+fn setup_oracle_tables(env: &ItEnv) {
+    drop_oracle_tables(env);
+    let conn = connect_oracle_owner(env);
+    for ddl in [
+        "CREATE TABLE DQ_LOT_HIST ( \
+            LOT_ID VARCHAR2(64) NOT NULL, \
+            SEQ_NO NUMBER(10) NOT NULL, \
+            QTY NUMBER(18, 4), \
+            STATUS CHAR(8), \
+            NOTE VARCHAR2(256), \
+            UPDATED_AT TIMESTAMP(6), \
+            CONSTRAINT PK_DQ_LOT_HIST PRIMARY KEY (LOT_ID, SEQ_NO) \
+         )",
+        "CREATE TABLE DQ_LOT_HIST_CDC ( \
+            SERIAL_ID NUMBER(18) NOT NULL, \
+            OP_TYPE CHAR(1) NOT NULL, \
+            CDC_CREATED_AT TIMESTAMP(6) NOT NULL, \
+            LOT_ID VARCHAR2(64), \
+            SEQ_NO NUMBER(10), \
+            QTY NUMBER(18, 4), \
+            STATUS CHAR(8), \
+            NOTE VARCHAR2(256), \
+            UPDATED_AT TIMESTAMP(6) \
+         )",
+        "CREATE TABLE DQ_WORK_ORDER ( \
+            ORDER_ID NUMBER(18) NOT NULL, \
+            AMOUNT NUMBER(18, 2), \
+            CONSTRAINT PK_DQ_WORK_ORDER PRIMARY KEY (ORDER_ID) \
+         )",
     ] {
-        conn.execute(stmt, &[]).expect(stmt);
+        conn.execute(ddl, &[]).expect(ddl);
+    }
+    for tbl in ["DQ_LOT_HIST", "DQ_LOT_HIST_CDC", "DQ_WORK_ORDER"] {
+        let grant = format!("GRANT SELECT ON {tbl} TO {}", env.oracle_user);
+        conn.execute(&grant, &[]).expect(&grant);
     }
 
     // Seed 5 rows in DQ_LOT_HIST (Asia/Taipei timestamps, CHAR(8) right-padded, NULL + non-NULL NOTE, decimals)
@@ -426,10 +461,11 @@ async fn dq_identical_data_passes_all_three_checks_and_numeric_range_segmentatio
     setup_doris_db(&pool, &db).await;
 
     let res = tokio::spawn({
+        let env = env.clone();
         let pool = pool.clone();
         let db = db.clone();
         async move {
-            reset_oracle_tables(&env);
+            setup_oracle_tables(&env);
             seed_doris_matching(&pool, &db).await;
 
             let ora = make_oracle_client(&env);
@@ -492,6 +528,7 @@ async fn dq_identical_data_passes_all_three_checks_and_numeric_range_segmentatio
     })
     .await;
 
+    drop_oracle_tables(&env);
     drop_doris_db(&pool, &db).await;
     let _ = pool.disconnect().await;
     res.unwrap();
@@ -510,10 +547,11 @@ async fn dq_detects_changed_value_missing_row_and_extra_row_exactly() {
     setup_doris_db(&pool, &db).await;
 
     let res = tokio::spawn({
+        let env = env.clone();
         let pool = pool.clone();
         let db = db.clone();
         async move {
-            reset_oracle_tables(&env);
+            setup_oracle_tables(&env);
             seed_doris_matching(&pool, &db).await;
 
             // Inject 3 exact discrepancies in Doris raw:
@@ -580,6 +618,7 @@ async fn dq_detects_changed_value_missing_row_and_extra_row_exactly() {
     })
     .await;
 
+    drop_oracle_tables(&env);
     drop_doris_db(&pool, &db).await;
     let _ = pool.disconnect().await;
     res.unwrap();
@@ -598,10 +637,11 @@ async fn dq_classifies_unapplied_cdc_tail_as_lag_across_all_three_checks() {
     setup_doris_db(&pool, &db).await;
 
     let res = tokio::spawn({
+        let env = env.clone();
         let pool = pool.clone();
         let db = db.clone();
         async move {
-            reset_oracle_tables(&env);
+            setup_oracle_tables(&env);
             seed_doris_matching(&pool, &db).await;
 
             // Insert a brand-new row in Oracle source + Oracle CDC at SERIAL_ID=250
@@ -665,6 +705,7 @@ async fn dq_classifies_unapplied_cdc_tail_as_lag_across_all_three_checks() {
     })
     .await;
 
+    drop_oracle_tables(&env);
     drop_doris_db(&pool, &db).await;
     let _ = pool.disconnect().await;
     res.unwrap();

@@ -26,6 +26,7 @@
           <th>{{ t.tbl_mode }}</th>
           <th>{{ t.tbl_src_table }}</th>
           <th>{{ t.tbl_group_commit }}</th>
+          <th>{{ t.tbl_drift }}</th>
           <th>{{ t.status }}</th>
           <th>{{ t.version }}</th>
           <th class="cc-w-act">{{ t.actions }}</th>
@@ -33,7 +34,7 @@
       </thead>
       <tbody>
         {% if items.is_empty() %}
-        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        <tr><td colspan="9" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
         {% else %}
         {% for row in items %}
         <tr{% if row.paused %} class="cc-off"{% endif %}>
@@ -42,6 +43,17 @@
           <td><span class="cc-tag cc-tag-info">{{ row.mode }}</span></td>
           <td class="cc-mono">{{ row.src_table }}</td>
           <td class="cc-mono">{{ row.group_commit }}{% if row.two_phase_commit %} + 2PC{% endif %}</td>
+          <td>
+            {% if !row.bootstrap_checked %}
+            <span class="cc-muted">—</span>
+            {% else if !row.bootstrap_error.is_empty() %}
+            <button type="button" class="btn btn-sm btn-outline-danger" data-bs-toggle="modal" data-bs-target="#modal-drift-{{ row.idx }}">{{ t.drift_error }}</button>
+            {% else if row.bootstrap_clean %}
+            <span class="cc-status cc-status-on">{{ t.drift_clean }}</span>
+            {% else %}
+            <button type="button" class="btn btn-sm btn-outline-warning" data-bs-toggle="modal" data-bs-target="#modal-drift-{{ row.idx }}">{{ row.drift_items.len() }} {{ t.drift_count }}</button>
+            {% endif %}
+          </td>
           <td>
             {% if row.paused %}
             <span class="cc-status cc-status-off">{{ t.paused }}</span>
@@ -154,4 +166,33 @@
 </div>
 {% endfor %}
 {% endif %}
+{% for row in items %}
+{% if row.bootstrap_checked && (!row.bootstrap_clean || !row.bootstrap_error.is_empty()) %}
+<div class="modal fade" id="modal-drift-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.drift_detail }} — {{ row.name }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <div class="modal-body">
+        {% if !row.bootstrap_error.is_empty() %}
+        <div class="alert alert-danger mb-2 cc-mono">{{ row.bootstrap_error }}</div>
+        {% endif %}
+        {% if !row.drift_items.is_empty() %}
+        <ul class="list-group list-group-flush">
+          {% for diff in row.drift_items %}
+          <li class="list-group-item cc-mono small">{{ diff }}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.close }}</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endfor %}
 {% endblock %}

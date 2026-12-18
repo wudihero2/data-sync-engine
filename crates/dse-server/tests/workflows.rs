@@ -1291,3 +1291,220 @@ async fn notification_channels_test_alert_audit_and_approval_pending_webhook() {
     assert_eq!(cat_json.len(), 10);
     assert!(cat_json.iter().any(|e| e["code"] == "DSE-010"));
 }
+
+#[tokio::test]
+async fn table_create_runs_bootstrapper_and_displays_drift_on_tables_page_and_api() {
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use chrono::Utc;
+    use dse_server::{
+        AppState, SourceConfig, StoreBundle, SyncTableConfig, TableBootstrapStatus,
+        TableBootstrapper, build_router,
+    };
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct StubBootstrapper;
+
+    #[async_trait]
+    impl TableBootstrapper for StubBootstrapper {
+        async fn bootstrap(
+            &self,
+            table: &SyncTableConfig,
+            _source: Option<&SourceConfig>,
+        ) -> dse_core::Result<TableBootstrapStatus> {
+            Ok(TableBootstrapStatus {
+                bootstrapped_at: Utc::now(),
+                log_state: "created".into(),
+                raw_state: "existing".into(),
+                raw_v_state: "created".into(),
+                clean: false,
+                drift_items: vec![format!(
+                    "raw.{}.QTY: type mismatch (expected=DECIMAL(18,4), actual=DOUBLE)",
+                    table.name
+                )],
+                error: None,
+            })
+        }
+    }
+
+    let state = AppState::from_bundle(
+        StoreBundle::local(),
+        b"bootstrap-test-signing-key-32b!!".to_vec(),
+    )
+    .with_bootstrapper(Arc::new(StubBootstrapper));
+    state
+        .users
+        .create_user("oper1", "Pass1234!", Role::Operator)
+        .await
+        .unwrap();
+    state
+        .config_repo
+        .put_source(
+            SourceConfig {
+                name: "ora_mfga".into(),
+                kind: "oracle".into(),
+                source_group: Some("mfg".into()),
+                dsn: "oracle:1521/FREEPDB1".into(),
+                username: "DSE_READER".into(),
+                secret_ref: "env:ORA_PW".into(),
+                timezone: "Asia/Taipei".into(),
+                change_probe: false,
+                enabled: true,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let app = build_router(state.clone());
+
+    // Log in via POST /login to obtain session cookie + CSRF token
+    let login_page = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pre_cookie = login_page
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let login_html = body_text(login_page).await;
+    let csrf_pos = login_html.find("name=\"_csrf\" value=\"").unwrap() + 20;
+    let pre_csrf = &login_html[csrf_pos..csrf_pos + login_html[csrf_pos..].find('"').unwrap()];
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/login")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, &pre_cookie)
+                .body(Body::from(form_encode(&[
+                    ("_csrf", pre_csrf),
+                    ("username", "oper1"),
+                    ("password", "Pass1234!"),
+                ])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::SEE_OTHER);
+    let cookie = login_resp
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    // Fetch /tables to read authenticated CSRF token
+    let tables_pre = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/tables")
+                .header(header::COOKIE, format!("{cookie}; dse_lang=en"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pre_html = body_text(tables_pre).await;
+    let cpos = pre_html.find("name=\"_csrf\" value=\"").unwrap() + 20;
+    let csrf = pre_html[cpos..cpos + pre_html[cpos..].find('"').unwrap()].to_string();
+
+    // Create table -> invokes StubBootstrapper and stores drift status
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/tables")
+                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .header(header::COOKIE, format!("{cookie}; dse_lang=en"))
+                .body(Body::from(form_encode(&[
+                    ("_csrf", &csrf),
+                    ("name", "drifted_lot"),
+                    ("source", "ora_mfga"),
+                    ("mode", "cdc"),
+                    ("src_table", "MFG.LOT_HIST"),
+                    ("cdc_table", "MFG.LOT_HIST_CDC"),
+                    ("uk_cols", "LOT_ID,SEQ_NO"),
+                    ("group_commit", "off"),
+                ])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::SEE_OTHER);
+
+    // GET /tables renders drift count button and drift detail modal
+    let tables_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/tables")
+                .header(header::COOKIE, format!("{cookie}; dse_lang=en"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tables_resp.status(), StatusCode::OK);
+    let html = body_text(tables_resp).await;
+    assert!(
+        html.contains("1 drift"),
+        "expected drift badge in /tables HTML"
+    );
+    assert!(
+        html.contains("id=\"modal-drift-0\"")
+            && html.contains("raw.drifted_lot.QTY: type mismatch"),
+        "expected drift detail modal in /tables HTML"
+    );
+
+    // GET /api/v1/tables exposes bootstrap status + drift_items
+    let tok = state
+        .tokens
+        .create(
+            "oper1",
+            Role::Admin,
+            "oper1",
+            "bs-api",
+            Role::Operator,
+            Some(30),
+        )
+        .await
+        .unwrap()
+        .plaintext;
+    let api_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/tables/drifted_lot")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_resp.status(), StatusCode::OK);
+    let tbl_json: serde_json::Value = serde_json::from_str(&body_text(api_resp).await).unwrap();
+    assert_eq!(tbl_json["bootstrap"]["clean"], false);
+    assert_eq!(
+        tbl_json["bootstrap"]["drift_items"][0],
+        "raw.drifted_lot.QTY: type mismatch (expected=DECIMAL(18,4), actual=DOUBLE)"
+    );
+}

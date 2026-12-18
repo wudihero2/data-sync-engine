@@ -21,6 +21,7 @@ pub mod api;
 pub mod approval;
 pub mod audit;
 pub mod auth;
+pub mod bootstrap;
 pub mod i18n;
 pub mod meta;
 pub mod metrics;
@@ -48,6 +49,7 @@ pub use auth::{
     SessionRecord, SessionStore, UserService, generate_signing_key, hash_password,
     hash_session_token, verify_password,
 };
+pub use bootstrap::{PipelineTableBootstrapper, TableBootstrapStatus, TableBootstrapper};
 pub use i18n::{Lang, Strings};
 pub use meta::{
     LocalMetaRevisionStore, MetaColumnEntryView, MetaRenameChange, MetaRenamePreview,

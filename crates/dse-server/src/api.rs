@@ -10,6 +10,7 @@ use crate::approval::{
 };
 use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::Role;
+use crate::bootstrap::TableBootstrapStatus;
 use crate::meta::{
     MetaColumnEntryView, MetaRenamePreview, apply_override_pairs, build_column_views,
     validate_table_rename,
@@ -295,6 +296,8 @@ pub struct ApiTable {
     #[serde(flatten)]
     pub table: SyncTableConfig,
     pub checkpoint: ApiCheckpointStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<TableBootstrapStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -611,10 +614,17 @@ async fn build_api_table(
 ) -> ApiTable {
     let cp = state.state_store.load(&table.name).await.ok().flatten();
     let sum = CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    let bootstrap = state
+        .config_repo
+        .get_table_bootstrap(&table.name)
+        .await
+        .ok()
+        .flatten();
     ApiTable {
         version,
         table,
         checkpoint: sum.into(),
+        bootstrap,
     }
 }
 

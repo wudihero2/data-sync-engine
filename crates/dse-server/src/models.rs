@@ -474,6 +474,38 @@ impl ConfigRepo {
         self.store.config_version().await
     }
 
+    // --- Table Bootstrap & Layout Drift Status ---
+    pub async fn get_table_bootstrap(
+        &self,
+        table: &str,
+    ) -> Result<Option<crate::bootstrap::TableBootstrapStatus>> {
+        let key = format!("table_bootstrap:{}", table.trim());
+        match self.store.get(&key).await? {
+            Some(entry) => serde_json::from_value(entry.value)
+                .map(Some)
+                .map_err(|e| Error::Backend(e.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn put_table_bootstrap(
+        &self,
+        table: &str,
+        status: &crate::bootstrap::TableBootstrapStatus,
+    ) -> Result<()> {
+        let key = format!("table_bootstrap:{}", table.trim());
+        let val = serde_json::to_value(status).map_err(|e| Error::Backend(e.to_string()))?;
+        for _ in 0..8 {
+            let expected = self.store.get(&key).await?.map(|e| e.version);
+            match self.store.put(&key, expected, val.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
     // --- Global Metadata Column Naming Profile ---
     pub async fn get_global_meta_profile(&self) -> Result<Versioned<MetaColumnNames>> {
         match self.store.get(META_GLOBAL_PROFILE_KEY).await? {

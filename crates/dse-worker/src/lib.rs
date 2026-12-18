@@ -14,6 +14,7 @@ pub mod config;
 pub mod dq_executor;
 pub mod http;
 pub mod metrics;
+pub mod pipeline_executor;
 pub mod purge_executor;
 pub mod runtime;
 pub mod scheduler;
@@ -25,6 +26,10 @@ pub use config::{
 };
 pub use dq_executor::DqJobExecutor;
 pub use metrics::WorkerMetrics;
+pub use pipeline_executor::{
+    ConfigStoreMetaNamesStore, DorisPurgeGuardCallback, PipelineJobExecutor, WorkerNotifierBridge,
+    build_pipeline_context,
+};
 pub use purge_executor::{
     DorisTableBinding, OracleCdcPurgeTarget, OraclePurgeGuardsProvider, PurgeJobExecutor,
     StateStoreOracleGuardsProvider,

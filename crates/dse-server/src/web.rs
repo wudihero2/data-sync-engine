@@ -7,6 +7,7 @@ use crate::auth::{
     CSRF_COOKIE_NAME, LANG_COOKIE_NAME, LoginRateLimiter, Role, SESSION_COOKIE_NAME, Session,
     SessionManager, UserService, constant_time_eq, get_cookie, random_hex,
 };
+use crate::bootstrap::{TableBootstrapStatus, TableBootstrapper};
 use crate::i18n::{Lang, Strings};
 use crate::meta::{
     MetaRevisionStore, build_column_views, format_overrides_lines, parse_overrides_text,
@@ -72,6 +73,7 @@ pub struct AppState {
     pub tokens: ApiTokenService,
     pub rate_limiter: LoginRateLimiter,
     pub metrics: Arc<Metrics>,
+    pub bootstrapper: Option<Arc<dyn TableBootstrapper>>,
     manual_run_seq: Arc<AtomicU64>,
 }
 
@@ -150,12 +152,20 @@ impl AppState {
             tokens,
             rate_limiter,
             metrics,
+            bootstrapper: None,
             manual_run_seq: Arc::new(AtomicU64::new(seed_seq.max(1))),
         }
     }
 
     pub(crate) fn next_manual_run_id(&self) -> u64 {
         self.manual_run_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Attach a [`TableBootstrapper`] invoked during table creation to ensure Doris objects and
+    /// record layout drift for the `/tables` page.
+    pub fn with_bootstrapper(mut self, bootstrapper: Arc<dyn TableBootstrapper>) -> Self {
+        self.bootstrapper = Some(bootstrapper);
+        self
     }
 
     /// Replace the [`SecretProvider`] used by notification dispatchers and approval alerts
@@ -873,6 +883,10 @@ struct TableRowView {
     two_phase_commit: bool,
     paused: bool,
     version: u64,
+    bootstrap_checked: bool,
+    bootstrap_clean: bool,
+    bootstrap_error: String,
+    drift_items: Vec<String>,
 }
 
 #[derive(Template)]
@@ -898,10 +912,24 @@ async fn render_tables_page(
 ) -> Response {
     let nav = build_nav(state, auth).await;
     let rows = state.config_repo.list_tables().await.unwrap_or_default();
-    let items = rows
-        .into_iter()
-        .enumerate()
-        .map(|(idx, v)| TableRowView {
+    let mut items = Vec::with_capacity(rows.len());
+    for (idx, v) in rows.into_iter().enumerate() {
+        let bs = state
+            .config_repo
+            .get_table_bootstrap(&v.item.name)
+            .await
+            .ok()
+            .flatten();
+        let (bootstrap_checked, bootstrap_clean, bootstrap_error, drift_items) = match bs {
+            Some(s) => (
+                true,
+                s.clean && s.error.is_none(),
+                s.error.unwrap_or_default(),
+                s.drift_items,
+            ),
+            None => (false, false, String::new(), Vec::new()),
+        };
+        items.push(TableRowView {
             idx,
             name: v.item.name,
             source: v.item.source,
@@ -914,8 +942,12 @@ async fn render_tables_page(
             two_phase_commit: v.item.two_phase_commit,
             paused: v.item.paused,
             version: v.version,
-        })
-        .collect();
+            bootstrap_checked,
+            bootstrap_clean,
+            bootstrap_error,
+            drift_items,
+        });
+    }
     let tmpl = TablesTemplate {
         t,
         nav: Some(nav),
@@ -1058,6 +1090,36 @@ async fn tables_create(
                 reason: Some("initial table binding".to_string()),
             };
             let _ = state.meta_revisions.append(&rev).await;
+            let bootstrap_status = if let Some(ref bootstrapper) = state.bootstrapper {
+                let source_cfg = state
+                    .config_repo
+                    .get_source(&saved.item.source)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|v| v.item);
+                let status = match bootstrapper
+                    .bootstrap(&saved.item, source_cfg.as_ref())
+                    .await
+                {
+                    Ok(st) => st,
+                    Err(e) => TableBootstrapStatus::from_error(e.to_string(), Utc::now()),
+                };
+                let _ = state
+                    .config_repo
+                    .put_table_bootstrap(&saved.item.name, &status)
+                    .await;
+                Some(status)
+            } else {
+                None
+            };
+            let mut after_val = serde_json::to_value(&saved.item).unwrap_or(Value::Null);
+            if let (Some(obj), Some(bs)) = (after_val.as_object_mut(), bootstrap_status) {
+                obj.insert(
+                    "bootstrap".to_string(),
+                    serde_json::to_value(&bs).unwrap_or(Value::Null),
+                );
+            }
             record_audit(
                 &state,
                 AuditParams {
@@ -1066,7 +1128,7 @@ async fn tables_create(
                     action: "table.create",
                     target: &saved.item.name,
                     before: None,
-                    after: Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+                    after: Some(after_val),
                     result: "ok",
                 },
             )

@@ -107,6 +107,11 @@ pub struct Strings {
     pub tbl_seq_col: &'static str,
     pub tbl_group_commit: &'static str,
     pub tbl_2pc: &'static str,
+    pub tbl_drift: &'static str,
+    pub drift_clean: &'static str,
+    pub drift_count: &'static str,
+    pub drift_error: &'static str,
+    pub drift_detail: &'static str,
 
     // Sources
     pub src_add: &'static str,
@@ -352,6 +357,11 @@ pub static ZH_TW: Strings = Strings {
     tbl_seq_col: "順序欄位",
     tbl_group_commit: "群組提交",
     tbl_2pc: "兩階段提交",
+    tbl_drift: "結構偏移",
+    drift_clean: "一致",
+    drift_count: "項偏移",
+    drift_error: "建表失敗",
+    drift_detail: "結構偏移詳情",
 
     src_add: "新增來源",
     src_name: "名稱",
@@ -588,6 +598,11 @@ pub static EN: Strings = Strings {
     tbl_seq_col: "Seq Column",
     tbl_group_commit: "Group Commit",
     tbl_2pc: "2PC",
+    tbl_drift: "Drift",
+    drift_clean: "Clean",
+    drift_count: "drift",
+    drift_error: "Error",
+    drift_detail: "Layout Drift Details",
 
     src_add: "Add Source",
     src_name: "Name",
