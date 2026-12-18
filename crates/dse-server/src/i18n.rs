@@ -78,6 +78,10 @@ pub struct Strings {
     pub username: &'static str,
     pub password: &'static str,
     pub sign_in: &'static str,
+    pub sign_in_sso: &'static str,
+    pub local_login_disabled: &'static str,
+    pub sso_failed: &'static str,
+    pub sso_no_role: &'static str,
 
     // Overview
     pub card_sources: &'static str,
@@ -332,6 +336,10 @@ pub static ZH_TW: Strings = Strings {
     username: "帳號",
     password: "密碼",
     sign_in: "登入",
+    sign_in_sso: "使用單一登入（SSO）",
+    local_login_disabled: "本機帳號密碼登入已停用，請使用單一登入。",
+    sso_failed: "單一登入失敗，請重新登入。",
+    sso_no_role: "您的帳號沒有對應到任何 DSE 角色，請聯絡管理員。",
 
     card_sources: "來源數",
     card_tables: "同步表數",
@@ -575,6 +583,10 @@ pub static EN: Strings = Strings {
     username: "Username",
     password: "Password",
     sign_in: "Sign In",
+    sign_in_sso: "Sign in with SSO",
+    local_login_disabled: "Local password sign-in is disabled; use single sign-on.",
+    sso_failed: "Single sign-on failed; please sign in again.",
+    sso_no_role: "Your account is not mapped to any DSE role; contact an administrator.",
 
     card_sources: "Sources",
     card_tables: "Sync Tables",

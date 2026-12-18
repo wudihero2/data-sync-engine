@@ -77,6 +77,34 @@ spec:
               value: {{ .Values.server.sessionPruneBatchLimit | quote }}
             - name: DSE_TOKEN_MAX_TTL_DAYS
               value: {{ .Values.server.tokenMaxTtlDays | quote }}
+            {{- $publicUrl := include "dse.publicUrl" . }}
+            {{- if $publicUrl }}
+            - name: DSE_PUBLIC_URL
+              value: {{ $publicUrl | quote }}
+            {{- end }}
+            {{- if ne (toString .Values.server.cookieSecure) "" }}
+            - name: DSE_COOKIE_SECURE
+              value: {{ .Values.server.cookieSecure | toString | quote }}
+            {{- end }}
+            {{- if .Values.server.oidc.enabled }}
+            - name: DSE_OIDC_ISSUER
+              value: {{ required "server.oidc.issuerUrl is required when OIDC is enabled" .Values.server.oidc.issuerUrl | quote }}
+            - name: DSE_OIDC_CLIENT_ID
+              value: {{ required "server.oidc.clientId is required when OIDC is enabled" .Values.server.oidc.clientId | quote }}
+            - name: DSE_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "server.oidc.clientSecret.existingSecret is required when OIDC is enabled" .Values.server.oidc.clientSecret.existingSecret }}
+                  key: {{ .Values.server.oidc.clientSecret.key }}
+            - name: DSE_OIDC_SCOPES
+              value: {{ .Values.server.oidc.scopes | quote }}
+            - name: DSE_OIDC_ROLE_CLAIM
+              value: {{ .Values.server.oidc.roleClaim | quote }}
+            - name: DSE_OIDC_ROLE_MAP
+              value: {{ required "server.oidc.roleMap needs at least one entry when OIDC is enabled" (include "dse.oidcRoleMap" . | default "") | quote }}
+            - name: DSE_OIDC_DISABLE_LOCAL_LOGIN
+              value: {{ .Values.server.oidc.disableLocalLogin | toString | quote }}
+            {{- end }}
             - name: DSE_SESSION_SECRET
               valueFrom:
                 secretKeyRef:

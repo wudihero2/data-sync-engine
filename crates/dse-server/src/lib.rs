@@ -27,6 +27,7 @@ pub mod meta;
 pub mod metrics;
 pub mod models;
 pub mod notify;
+pub mod oidc;
 pub mod stores;
 pub mod tokens;
 pub mod web;
@@ -64,6 +65,7 @@ pub use models::{
     ScheduleConfig, SourceConfig, SyncTableConfig, Versioned, redact_url_to_origin,
 };
 pub use notify::NotificationDispatcher;
+pub use oidc::{OidcClient, OidcConfig};
 pub use stores::{
     PgApiTokenStore, PgApprovalStore, PgAuditStore, PgSessionStore, StoreBundle, StoreConfig,
     StoreMode, run_console_migrations,

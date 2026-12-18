@@ -91,7 +91,29 @@ pub struct UserRecord {
     pub role: Role,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
+    /// Set for accounts created just in time by OIDC sign-on. Such accounts have no usable
+    /// password; their role follows the identity provider's claims at each sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcIdentity>,
 }
+
+/// External identity behind an OIDC account. `issuer` plus `subject` is the stable key; the
+/// display name may change without creating a new principal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OidcIdentity {
+    pub issuer: String,
+    pub subject: String,
+    #[serde(default)]
+    pub display_name: String,
+    /// True when sign-on disabled the account because no claim mapped to a role; a later
+    /// sign-in with a mapped role re-enables it. Accounts an admin disabled stay disabled.
+    #[serde(default)]
+    pub auto_disabled: bool,
+}
+
+/// Placeholder password hash for accounts that can only sign in through OIDC (never verifies).
+pub const NO_PASSWORD_HASH: &str = "!oidc-no-password";
+const OIDC_IDENTITY_PREFIX: &str = "auth:oidc_identity:";
 
 /// Safe public view of a user without its password hash.
 #[derive(Debug, Clone, Serialize)]
@@ -375,6 +397,16 @@ impl SessionManager {
         (session, signed)
     }
 
+    /// HMAC-sign a value with the session key (for short-lived state cookies).
+    pub fn sign_value(&self, raw: &str) -> String {
+        sign_cookie_value(&self.signing_key, raw)
+    }
+
+    /// Verify a value signed by [`Self::sign_value`] and return the raw part.
+    pub fn verify_value<'a>(&self, signed: &'a str) -> Option<&'a str> {
+        verify_cookie_value(&self.signing_key, signed)
+    }
+
     pub async fn create(&self, username: &str) -> (Session, String) {
         let (session, signed) = self.create_token(username).await;
         let cookie = format!(
@@ -575,6 +607,25 @@ impl LoginRateLimiter {
     }
 }
 
+/// Result of [`UserService::upsert_oidc_user`].
+#[derive(Debug, Clone)]
+pub struct OidcSignIn {
+    pub user: UserRecord,
+    pub previous_role: Option<Role>,
+    pub created: bool,
+    pub outcome: OidcSignInOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OidcSignInOutcome {
+    /// Signed in with a mapped role.
+    Allowed,
+    /// No claim mapped to a role: access refused (an existing account is disabled).
+    NoRole,
+    /// An admin disabled the account in dse.
+    Disabled,
+}
+
 /// User repository backed by [`ConfigStore`] (storing Argon2id hashes, never plaintext).
 #[derive(Clone)]
 pub struct UserService {
@@ -632,6 +683,202 @@ impl UserService {
 
     /// Bootstrap the first admin account if it does not yet exist.
     /// Never supplies a default password; caller must provide one explicitly.
+    /// Write a full user record (compare-and-set on `expected_version`; `None` creates).
+    async fn put_record(&self, rec: &UserRecord, expected_version: Option<u64>) -> Result<u64> {
+        let key = Self::user_key(&rec.username)?;
+        let entry = self
+            .store
+            .put(
+                &key,
+                expected_version,
+                serde_json::to_value(rec).map_err(|e| Error::Backend(e.to_string()))?,
+            )
+            .await?;
+        Ok(entry.version)
+    }
+
+    fn oidc_identity_key(issuer: &str, subject: &str) -> String {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(format!("{issuer}\n{subject}").as_bytes());
+        format!("{OIDC_IDENTITY_PREFIX}{}", hex::encode(digest))
+    }
+
+    /// Account bound to an OIDC identity (`issuer` + `subject`), if one exists.
+    pub async fn find_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<(UserRecord, u64)>> {
+        let Some(entry) = self
+            .store
+            .get(&Self::oidc_identity_key(issuer, subject))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let username = entry
+            .value
+            .get("username")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| Error::Backend("malformed OIDC identity record".into()))?
+            .to_string();
+        self.get(&username).await
+    }
+
+    /// Sign-in result for an OIDC identity whose claims mapped to `role` (`None`: no mapping).
+    ///
+    /// The account name is chosen once, from the display name plus a hash of issuer and
+    /// subject, and is then fixed by an identity record, so renaming the user at the provider
+    /// never yields a second principal. Returns the account and whether it was just created.
+    pub async fn upsert_oidc_user(
+        &self,
+        issuer: &str,
+        subject: &str,
+        display_name: &str,
+        role: Option<Role>,
+    ) -> Result<OidcSignIn> {
+        if let Some((mut rec, version)) = self.find_oidc_user(issuer, subject).await? {
+            let ident = rec.oidc.clone().unwrap_or(OidcIdentity {
+                issuer: issuer.into(),
+                subject: subject.into(),
+                display_name: String::new(),
+                auto_disabled: false,
+            });
+            let before = rec.clone();
+            let outcome = match role {
+                None => {
+                    if rec.enabled {
+                        rec.enabled = false;
+                        rec.oidc = Some(OidcIdentity {
+                            auto_disabled: true,
+                            ..ident
+                        });
+                    }
+                    OidcSignInOutcome::NoRole
+                }
+                Some(_) if !rec.enabled && !ident.auto_disabled => OidcSignInOutcome::Disabled,
+                Some(r) => {
+                    rec.enabled = true;
+                    rec.role = r;
+                    rec.oidc = Some(OidcIdentity {
+                        display_name: display_name.to_string(),
+                        auto_disabled: false,
+                        ..ident
+                    });
+                    OidcSignInOutcome::Allowed
+                }
+            };
+            let changed =
+                rec.enabled != before.enabled || rec.role != before.role || rec.oidc != before.oidc;
+            if changed {
+                self.put_record(&rec, Some(version)).await?;
+            }
+            return Ok(OidcSignIn {
+                previous_role: Some(before.role),
+                user: rec,
+                created: false,
+                outcome,
+            });
+        }
+        let Some(role) = role else {
+            return Ok(OidcSignIn {
+                user: UserRecord {
+                    username: String::new(),
+                    password_hash: NO_PASSWORD_HASH.into(),
+                    role: Role::Viewer,
+                    enabled: false,
+                    created_at: Utc::now(),
+                    oidc: None,
+                },
+                previous_role: None,
+                created: false,
+                outcome: OidcSignInOutcome::NoRole,
+            });
+        };
+        let ident_key = Self::oidc_identity_key(issuer, subject);
+        let hash = ident_key
+            .trim_start_matches(OIDC_IDENTITY_PREFIX)
+            .to_string();
+        let base: String = display_name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(40)
+            .collect();
+        let base = if base.trim_matches(['_', '.', '-']).is_empty() {
+            "sso".to_string()
+        } else {
+            base
+        };
+        let existing: Vec<String> = self
+            .list()
+            .await?
+            .into_iter()
+            .map(|u| crate::approval::canonical_principal(&u.username))
+            .collect();
+        let candidates = [
+            format!("{base}-{}", &hash[..10]),
+            format!("{base}-{}", &hash[..20]),
+            format!("sso-{}", &hash[..40]),
+        ];
+        let Some(username) = candidates
+            .into_iter()
+            .find(|c| !existing.contains(&crate::approval::canonical_principal(c)))
+        else {
+            return Err(Error::Conflict);
+        };
+        let rec = UserRecord {
+            username: username.clone(),
+            password_hash: NO_PASSWORD_HASH.into(),
+            role,
+            enabled: true,
+            created_at: Utc::now(),
+            oidc: Some(OidcIdentity {
+                issuer: issuer.into(),
+                subject: subject.into(),
+                display_name: display_name.to_string(),
+                auto_disabled: false,
+            }),
+        };
+        // Claim the identity first: a concurrent first sign-in loses here and retries.
+        if let Err(e) = self
+            .store
+            .put(
+                &ident_key,
+                None,
+                serde_json::json!({ "username": username }),
+            )
+            .await
+        {
+            if matches!(e, Error::Conflict)
+                && let Some((user, _)) = self.find_oidc_user(issuer, subject).await?
+            {
+                return Ok(OidcSignIn {
+                    previous_role: Some(user.role),
+                    user,
+                    created: false,
+                    outcome: OidcSignInOutcome::Allowed,
+                });
+            }
+            return Err(e);
+        }
+        self.put_record(&rec, None).await?;
+        self.add_to_index(&username).await?;
+        Ok(OidcSignIn {
+            user: rec,
+            previous_role: None,
+            created: true,
+            outcome: OidcSignInOutcome::Allowed,
+        })
+    }
+
     pub async fn bootstrap_admin(&self, username: &str, password: &str) -> Result<()> {
         if self.get(username).await?.is_some() {
             return Ok(());
@@ -655,6 +902,7 @@ impl UserService {
             role,
             enabled: true,
             created_at: Utc::now(),
+            oidc: None,
         };
         let entry = self
             .store

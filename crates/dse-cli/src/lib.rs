@@ -463,12 +463,63 @@ async fn token_self_service(
     let io_err = |e: std::io::Error| CliError::server_error(format!("output write failed: {e}"));
     let TokenAction::Create {
         username,
+        id_token_file,
         password_file,
         password_env,
         name,
         role,
         expires_days,
     } = action;
+    let payload = if let Some(path) = id_token_file {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            CliError::bad_input(format!(
+                "failed to read ID token file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let id_token = raw.trim();
+        if id_token.is_empty() {
+            return Err(CliError::bad_input("ID token file is empty"));
+        }
+        json!({
+            "id_token": id_token,
+            "name": name,
+            "role": role,
+            "expires_in_days": expires_days,
+        })
+    } else {
+        let username = username.as_deref().unwrap_or_default();
+        let password = read_password(password_file.as_deref(), password_env)?;
+        json!({
+            "username": username,
+            "password": password,
+            "name": name,
+            "role": role,
+            "expires_in_days": expires_days,
+        })
+    };
+    let api = ApiClient::anonymous(&cli.server)?;
+    let created: CreatedApiTokenItem = api.post_json("/api/v1/tokens/self", &payload).await?;
+    if cli.json {
+        write_json(out, &created).map_err(io_err)?;
+    } else {
+        let rows = vec![
+            vec!["id".into(), created.token.id.to_string()],
+            vec!["name".into(), created.token.name],
+            vec!["owner".into(), created.token.owner_user],
+            vec!["role".into(), created.token.role],
+            vec!["expires_at".into(), created.token.expires_at],
+            vec!["token (shown once)".into(), created.plaintext],
+        ];
+        write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+    }
+    Ok(())
+}
+
+fn read_password(
+    password_file: Option<&std::path::Path>,
+    password_env: &str,
+) -> Result<String, CliError> {
     let password = match password_file {
         Some(path) => {
             let raw = std::fs::read_to_string(path).map_err(|e| {
@@ -486,29 +537,7 @@ async fn token_self_service(
             "missing password: pass --password-file or set {password_env}"
         )));
     }
-    let api = ApiClient::anonymous(&cli.server)?;
-    let payload = json!({
-        "username": username,
-        "password": password,
-        "name": name,
-        "role": role,
-        "expires_in_days": expires_days,
-    });
-    let created: CreatedApiTokenItem = api.post_json("/api/v1/tokens/self", &payload).await?;
-    if cli.json {
-        write_json(out, &created).map_err(io_err)?;
-    } else {
-        let rows = vec![
-            vec!["id".into(), created.token.id.to_string()],
-            vec!["name".into(), created.token.name],
-            vec!["owner".into(), created.token.owner_user],
-            vec!["role".into(), created.token.role],
-            vec!["expires_at".into(), created.token.expires_at],
-            vec!["token (shown once)".into(), created.plaintext],
-        ];
-        write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
-    }
-    Ok(())
+    Ok(password)
 }
 
 fn validate_path_segment<'a>(label: &str, name: &'a str) -> Result<&'a str, CliError> {
@@ -1908,5 +1937,44 @@ mod tests {
 
         let c = Cli::try_parse_from(["dse", "--insecure", "jobs", "list"]).unwrap();
         assert!(c.insecure);
+    }
+
+    #[test]
+    fn token_create_takes_a_password_or_an_id_token() {
+        use crate::cli::TokenAction;
+        let c = Cli::try_parse_from([
+            "dse",
+            "token",
+            "create",
+            "--id-token-file",
+            "/tmp/t",
+            "--name",
+            "sso",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.command,
+            Command::Token {
+                action: TokenAction::Create {
+                    id_token_file: Some(_),
+                    username: None,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "dse",
+                "token",
+                "create",
+                "--id-token-file",
+                "/tmp/t",
+                "--password-file",
+                "/tmp/p",
+                "--name",
+                "x",
+            ])
+            .is_err()
+        );
     }
 }

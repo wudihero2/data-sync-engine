@@ -21,6 +21,15 @@ Validate coordination and state store modes.
 {{- fail "secrets.s3.existingSecret is required when stateStore.mode=s3" -}}
 {{- end -}}
 {{- end -}}
+{{- $cookieSecure := toString .Values.server.cookieSecure -}}
+{{- if and (ne $cookieSecure "") (ne $cookieSecure "true") (ne $cookieSecure "false") -}}
+{{- fail (printf "server.cookieSecure must be empty, true or false, got '%s'" $cookieSecure) -}}
+{{- end -}}
+{{- if .Values.server.oidc.enabled -}}
+{{- if not (include "dse.publicUrl" .) -}}
+{{- fail "OIDC needs a public URL for its redirect URI: set server.publicUrl or server.ingress.host" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "dse.name" -}}
@@ -151,4 +160,26 @@ server and worker pods. All credentials come strictly from SecretKeyRef.
       name: {{ .Values.secrets.s3.existingSecret }}
       key: {{ .Values.secrets.s3.secretKeyKey }}
 {{- end }}
+{{- end -}}
+
+{{/*
+Public URL of the console: server.publicUrl, else derived from the ingress host and TLS.
+*/}}
+{{- define "dse.publicUrl" -}}
+{{- if .Values.server.publicUrl -}}
+{{- .Values.server.publicUrl -}}
+{{- else if and .Values.server.ingress.enabled .Values.server.ingress.host -}}
+{{- if .Values.server.ingress.tls.enabled -}}https://{{- else -}}http://{{- end -}}{{ .Values.server.ingress.host }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+OIDC role map rendered as "value=role,value=role" (order is precedence).
+*/}}
+{{- define "dse.oidcRoleMap" -}}
+{{- $out := list -}}
+{{- range .Values.server.oidc.roleMap -}}
+{{- $out = append $out (printf "%s=%s" .value .role) -}}
+{{- end -}}
+{{- join "," $out -}}
 {{- end -}}

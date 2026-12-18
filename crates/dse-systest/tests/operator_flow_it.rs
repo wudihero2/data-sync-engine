@@ -1162,15 +1162,14 @@ fn spawn_dse_server(
         server_bind,
         "--store-mode",
         "pg",
-        "--pg-url",
-        &env.pg_url,
         "--pg-schema",
         pg_schema,
         "--bootstrap-admin",
         "admin",
-        "--bootstrap-admin-password",
-        admin_pw,
     ])
+    // Secrets go through the environment, never argv (visible in `ps`).
+    .env("DSE_PG_URL", &env.pg_url)
+    .env("DSE_BOOTSTRAP_ADMIN_PASSWORD", admin_pw)
     .env("DSE_DORIS_MYSQL_HOST", &env.doris_host)
     .env("DSE_DORIS_MYSQL_PORT", env.doris_port.to_string())
     .env("DSE_DORIS_USER", &env.doris_user)

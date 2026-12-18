@@ -310,7 +310,7 @@ keda:
   - Console：登入後到「API Token」頁面新增；非管理員只看得到、也只能撤銷自己的 token，管理員仍可替他人產生。
   - API：`POST /api/v1/tokens/self`，JSON `{"username","password","name","role"?,"expires_in_days"?}`。只接受帳號密碼（不接受 Bearer token），失敗次數與 console 登入共用同一個鎖定計數。
   - 稽核：`token.create` 的 `after.self_minted` 記錄是否為自己產生。仍要注意：管理員可以建立新帳號，所以請一併檢查稽核中的 `user.create`。
-- **Cookie 的 `Secure` 屬性**：設定 `DSE_PUBLIC_URL`（使用者實際開啟的網址）為 `https://...` 時，所有 cookie 預設加上 `Secure`；也可以用 `DSE_COOKIE_SECURE=true|false` 明確指定（優先於 `DSE_PUBLIC_URL`）。經由 TLS ingress 對外服務時務必設定其中一項；未設定且綁定非 loopback 位址時，啟動會印出警告。
+- **Cookie 的 `Secure` 屬性**：設定 `DSE_PUBLIC_URL`（使用者實際開啟的網址）為 `https://...` 時，所有 cookie 預設加上 `Secure`；也可以用 `DSE_COOKIE_SECURE=true|false` 明確指定（優先於 `DSE_PUBLIC_URL`）。經由 TLS ingress 對外服務時務必設定其中一項；未設定且綁定非 loopback 位址時，啟動會印出警告。Helm：`server.publicUrl` 直接指定 `DSE_PUBLIC_URL`；留空時若啟用 `server.ingress`（`host`，加上 `tls.enabled` 與既有的 TLS Secret `tls.secretName`），會自動設為 `https://<host>`（未啟用 TLS 時為 `http://<host>`）。`server.cookieSecure` 填 `"true"` 或 `"false"` 時設定 `DSE_COOKIE_SECURE`，留空則依公開網址判斷。
 - **登入鎖定**：以「帳號 + 用戶端 IP」計算失敗次數（15 分鐘內 5 次失敗鎖定 15 分鐘），所以別人在自己的 IP 猜密碼不會把真正的使用者鎖在外面。IP 取自 TCP 連線位址，不採信 `X-Forwarded-For`；放在反向代理後面時，所有使用者共用代理的 IP，效果等同只依帳號鎖定。記錄最多 10,000 筆，滿了先丟掉過期的，再丟最舊的未鎖定紀錄。
 - **核准清單分頁**：`GET /api/v1/approvals?limit=&before=` 由新到舊回傳（預設 100 筆，上限 1000；超出範圍回 400）；還有更舊的資料時，回應標頭 `x-dse-next-before` 是下一頁的 `before`。CLI：`dse approvals list --limit N --before ID`（還有下一頁時會在 stderr 提示）。Console 的核准頁每頁 50 筆，底部有「較舊的申請」連結。
 - **Webhook 網址遮蔽**：viewer 與 approver（不能編輯通知管道的角色）在 `GET /api/v1/notifications` 與 console 通知頁只看得到 `scheme://host/<redacted>`；operator 與 admin 看得到完整網址。`/api/v1/config/export` 不含通知管道。
@@ -320,6 +320,69 @@ keda:
 - **Replay 的起點**：送審與核准時都會比對 purge guard；沒有起點的 Replay 在做過 purge 之後一律拒絕，`from_time`（RFC 3339 字串）或 `from_serial`（非負整數）格式不對時直接拒絕，不會當成沒給。
 - **`/api/v1/jobs`**：一次最多回傳 `limit` 筆（預設 500，上限 5000；`limit=0` 回 400），回應的 `truncated` 表示清單被截斷。
 - **快取**：除了 `/static/*`，所有回應都帶 `Cache-Control: no-store`。
+
+### 6.2 單一登入（OIDC，以 Keycloak 為例）
+
+dse-server 支援 OpenID Connect 授權碼流程（PKCE `S256`）。Console 的登入頁會出現「使用單一登入（SSO）」按鈕；API 則用 ID token 換取 dse API token（見下方）。
+
+**運作方式**
+- 啟動時不連線；第一次登入時從 `<issuer>/.well-known/openid-configuration` 取得端點，文件中的 `issuer` 必須與設定完全相同。除了 loopback 位址，所有端點都必須是 `https://`。
+- ID token 必須以 `RS256` 或 `ES256` 簽章，依 `kid` 從 JWKS 取公鑰驗證；遇到未知的 `kid` 會重新抓一次 JWKS（最多每 30 秒一次），所以 Keycloak 輪替金鑰不需重啟；快取超過 10 分鐘會重抓，已撤下的金鑰隨之失效。另外檢查 `iss`、`aud`（必須包含 client ID；有 `azp` 時必須等於 client ID）、`exp`／`nbf`（允許 60 秒時鐘誤差）與 `nonce`。
+- 登入流程的 `state`、`nonce` 與 PKCE verifier 放在以 session 金鑰簽章、10 分鐘到期的 cookie（`dse_oidc`，只送往 `/auth/oidc`），所以任何一個 dse-server 副本都能完成回呼。
+- **角色對應**：從 `roleClaim` 指定的 claim（例如 `groups`，或巢狀路徑 `realm_access.roles`）取值，依 `roleMap` 的順序找第一個符合的項目決定角色（viewer、operator、approver、admin）。**沒有任何對應就不能使用**：新身分不會建立帳號；既有帳號會被停用並登出所有 session，之後重新對應到角色時自動恢復。管理員在 dse 手動停用的 SSO 帳號不會因登入而恢復。
+- **帳號（just-in-time）**：第一次登入時建立帳號，以 issuer + subject（`sub`）為唯一鍵；帳號名稱是顯示名稱加上身分雜湊（例如 `alice_smith-3fa2b1c4d5`），之後固定不變，即使使用者在 Keycloak 改名也不會變成另一個主體。雙人規則比對的就是這個帳號（正規化後），所以同一個 SSO 身分不能自己送審再自己核准。SSO 帳號沒有可用的密碼，角色在每次登入時依 claim 更新（在 dse 手動改的角色會在下次登入被覆蓋）。若同一個人另有本機帳號，那是另一個主體；需要嚴格雙人分離時請停用本機登入（`disableLocalLogin`），只保留緊急用的管理員帳號並監看稽核。
+- **登出**：SSO 帳號登出時，除了刪除 dse session，也會導向 Keycloak 的 end-session 端點（帶 `client_id` 與 `post_logout_redirect_uri=<公開網址>/login`）。
+- **稽核**：`auth.oidc.login`（`ok`，或 `denied:wrong_audience`、`denied:expired`、`denied:bad_nonce`、`denied:unknown_kid`、`denied:bad_signature`、`denied:wrong_issuer`、`denied:invalid_token`、`denied:bad_state`、`denied:code_exchange`、`denied:provider`、`denied:no_role`、`denied:disabled`）；第一次登入建立帳號記為 `user.create`（actor `oidc`），角色變更記為 `user.role`。
+
+**Keycloak 設定**
+1. 在 realm（例如 `corp`）建立 client：Client ID `dse-console`，Client authentication 開啟（confidential），Standard flow 開啟，其他 flow（Direct access grants、Implicit）關閉。
+2. Valid redirect URIs：`https://dse.example.com/auth/oidc/callback`；Valid post logout redirect URIs：`https://dse.example.com/login`；Web origins 留空。
+3. Advanced → Proof Key for Code Exchange Code Challenge Method：`S256`。
+4. 建立群組（例如 `/dse-admins`、`/dse-approvers`、`/dse-operators`、`/dse-viewers`），在 client 的 dedicated scope 加上 **Group Membership** mapper：Token Claim Name `groups`、Full group path 開啟、Add to ID token 開啟。改用 realm role 時，`roleClaim` 設為 `realm_access.roles`。
+5. 簽章演算法使用預設的 `RS256`（或 `ES256`）；不支援 `HS256`。
+6. 把 client secret 存成 Kubernetes Secret（不要寫進 values）：
+
+```sh
+kubectl -n dse create secret generic dse-oidc-client --from-literal=client_secret='<Keycloak 產生的 secret>'
+```
+
+**Helm values**
+
+```yaml
+server:
+  ingress:
+    enabled: true
+    host: dse.example.com
+    tls:
+      enabled: true
+      secretName: dse-tls          # 既有的 TLS Secret
+  oidc:
+    enabled: true
+    issuerUrl: https://sso.example.com/realms/corp
+    clientId: dse-console
+    clientSecret:
+      existingSecret: dse-oidc-client   # 只能用 Secret 參照
+      key: client_secret
+    roleClaim: groups
+    roleMap:                       # 依順序，第一個符合的生效
+      - { value: /dse-admins, role: admin }
+      - { value: /dse-approvers, role: approver }
+      - { value: /dse-operators, role: operator }
+      - { value: /dse-viewers, role: viewer }
+    disableLocalLogin: false
+```
+
+Chart 會設定 `DSE_OIDC_ISSUER`、`DSE_OIDC_CLIENT_ID`、`DSE_OIDC_CLIENT_SECRET`（`secretKeyRef`）、`DSE_OIDC_SCOPES`、`DSE_OIDC_ROLE_CLAIM`、`DSE_OIDC_ROLE_MAP`（`值=角色,值=角色`）與 `DSE_OIDC_DISABLE_LOCAL_LOGIN`；啟用 OIDC 時必須有公開網址（`server.publicUrl` 或 `server.ingress.host`），否則 render 失敗。不用 Helm 時，client secret 也可以放在檔案並以 `DSE_OIDC_CLIENT_SECRET_FILE` 指定。
+
+**停用本機登入**：`disableLocalLogin: true` 時，console 不再顯示帳號密碼表單，`POST /login` 與 `POST /api/v1/tokens/self` 的帳號密碼方式都回 403。請先確認至少一個 SSO 身分對應到 admin。
+
+**API 與 CLI**：SSO 使用者可以在 console 的「API Token」頁面自行產生 token；或把 Keycloak 簽發給 `dse-console` 的 ID token（10 分鐘內簽發）換成 dse token：
+
+```sh
+dse --server https://dse.example.com token create --id-token-file ./id_token --name laptop
+```
+
+（對應 `POST /api/v1/tokens/self`，JSON `{"id_token": "...", "name": "..."}`。）換得的 token 由該 SSO 帳號自己產生，可以送審與核准。
 
 ---
 

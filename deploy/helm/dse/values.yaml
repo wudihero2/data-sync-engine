@@ -103,6 +103,46 @@ server:
   sessionPruneIntervalSecs: 600
   sessionPruneBatchLimit: 1000
   tokenMaxTtlDays: 365
+  # Address users open in the browser (sets DSE_PUBLIC_URL). Empty: derived from ingress.host
+  # (https:// when ingress.tls.enabled). Needed for OIDC (redirect URI) and Secure cookies.
+  publicUrl: ""
+  # "true" / "false" forces DSE_COOKIE_SECURE; empty means on exactly when the public URL is https.
+  cookieSecure: ""
+  ingress:
+    enabled: false
+    className: ""
+    host: ""
+    annotations: {}
+    tls:
+      enabled: false
+      # Existing kubernetes.io/tls Secret for the host (the chart never creates Secrets).
+      secretName: ""
+  # OIDC single sign-on (e.g. Keycloak). See docs/deploy.md section 6.2.
+  oidc:
+    enabled: false
+    # Issuer URL exactly as in the provider's discovery document,
+    # e.g. https://sso.example.com/realms/corp
+    issuerUrl: ""
+    clientId: dse-console
+    # Client secret by Secret reference only (env DSE_OIDC_CLIENT_SECRET via secretKeyRef).
+    clientSecret:
+      existingSecret: ""
+      key: client_secret
+    scopes: "openid profile email"
+    # Claim holding groups or roles; dotted paths reach nested claims (realm_access.roles).
+    roleClaim: groups
+    # Claim value -> dse role. The first matching entry wins; users matching none get no access.
+    roleMap: []
+    #  - value: /dse-admins
+    #    role: admin
+    #  - value: /dse-approvers
+    #    role: approver
+    #  - value: /dse-operators
+    #    role: operator
+    #  - value: /dse-viewers
+    #    role: viewer
+    # Refuse local username/password login (console and POST /api/v1/tokens/self).
+    disableLocalLogin: false
   service:
     type: ClusterIP
     port: 8080

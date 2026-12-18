@@ -575,10 +575,17 @@ pub struct ApiCreateTokenRequest {
 /// Body of `POST /api/v1/tokens/self`: mint a token owned by the authenticating user.
 /// Authenticates with username and password (never with a Bearer token, so a delegated token
 /// cannot be turned into a self-minted one). `role` defaults to the user's own role.
+///
+/// With OIDC configured, an `id_token` from the provider (audience = dse's client ID, at most
+/// 10 minutes old) can be given instead of username and password.
 #[derive(Clone, Deserialize)]
 pub struct ApiSelfTokenRequest {
+    #[serde(default)]
     pub username: String,
+    #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub id_token: Option<String>,
     pub name: String,
     #[serde(default)]
     pub role: Option<String>,
@@ -591,6 +598,7 @@ impl std::fmt::Debug for ApiSelfTokenRequest {
         f.debug_struct("ApiSelfTokenRequest")
             .field("username", &self.username)
             .field("password", &"<redacted>")
+            .field("id_token", &self.id_token.as_ref().map(|_| "<redacted>"))
             .field("name", &self.name)
             .field("role", &self.role)
             .field("expires_in_days", &self.expires_in_days)
@@ -1645,6 +1653,16 @@ async fn api_tokens_create_self(
     peer: crate::web::PeerAddr,
     Json(body): Json<ApiSelfTokenRequest>,
 ) -> Response {
+    if let Some(id_token) = body.id_token.as_deref().filter(|t| !t.trim().is_empty()) {
+        return api_tokens_exchange_id_token(&state, id_token, &body).await;
+    }
+    if !state.local_login_enabled() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "local_login_disabled",
+            "password sign-in is disabled; exchange an OIDC id_token instead",
+        );
+    }
     let username = body.username.trim().to_string();
     let key = crate::auth::login_limit_key(&username, crate::web::peer_ip(&peer));
     let audit_fail = |result: &'static str| {
@@ -1705,6 +1723,69 @@ async fn api_tokens_create_self(
         }
     };
     state.rate_limiter.clear(&key).await;
+    let role = match body
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(raw) => match Role::parse(raw) {
+            Ok(r) => r,
+            Err(e) => return map_core_error(e),
+        },
+        None => user.role,
+    };
+    match state
+        .tokens
+        .create_self(
+            &user.username,
+            user.role,
+            &body.name,
+            role,
+            body.expires_in_days,
+        )
+        .await
+    {
+        Ok(created) => (StatusCode::CREATED, Json::<CreatedApiToken>(created)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+/// SSO variant of `POST /api/v1/tokens/self`: validate an OIDC ID token, map it to the
+/// just-in-time account and mint a self-owned token for it.
+async fn api_tokens_exchange_id_token(
+    state: &AppState,
+    id_token: &str,
+    body: &ApiSelfTokenRequest,
+) -> Response {
+    let Some(oidc) = state.oidc.clone() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "single sign-on is not configured",
+        );
+    };
+    let max_age = oidc.config().exchange_max_age;
+    let claims = match oidc.validate_id_token(id_token, None, Some(max_age)).await {
+        Ok(c) => c,
+        Err(e) => {
+            crate::web::audit_oidc_failure(state, &e).await;
+            return api_error(StatusCode::UNAUTHORIZED, "unauthorized", e.to_string());
+        }
+    };
+    let user = match crate::web::oidc_sign_in(state, &oidc, &claims).await {
+        Ok(u) => u,
+        Err(crate::web::SsoDenied::NoRole) | Err(crate::web::SsoDenied::Disabled) => {
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "this identity is not mapped to a dse role",
+            );
+        }
+        Err(crate::web::SsoDenied::Backend(e)) => {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e);
+        }
+    };
     let role = match body
         .role
         .as_deref()

@@ -380,9 +380,13 @@ pub enum TokenAction {
     /// minted by their owner (this command or the console Tokens page) may submit or approve
     /// dangerous actions. Needs no DSE_TOKEN.
     Create {
-        /// Your account name.
-        #[arg(long, env = "DSE_USERNAME")]
-        username: String,
+        /// Your account name (local accounts; not needed with --id-token-file).
+        #[arg(long, env = "DSE_USERNAME", required_unless_present = "id_token_file")]
+        username: Option<String>,
+        /// Single sign-on: read an OIDC ID token (issued for dse's client ID, at most 10
+        /// minutes old) from this file instead of using a password.
+        #[arg(long, conflicts_with = "password_file")]
+        id_token_file: Option<PathBuf>,
         /// Read the password from this file (first line).
         #[arg(long)]
         password_file: Option<PathBuf>,

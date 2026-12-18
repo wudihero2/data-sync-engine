@@ -1,0 +1,35 @@
+{{- if .Values.server.ingress.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "dse.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "dse.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- with .Values.server.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.server.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- if .Values.server.ingress.tls.enabled }}
+  tls:
+    - hosts:
+        - {{ required "server.ingress.host is required" .Values.server.ingress.host | quote }}
+      secretName: {{ required "server.ingress.tls.secretName is required when TLS is enabled" .Values.server.ingress.tls.secretName }}
+  {{- end }}
+  rules:
+    - host: {{ required "server.ingress.host is required when the ingress is enabled" .Values.server.ingress.host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "dse.fullname" . }}-server
+                port:
+                  name: http
+{{- end }}

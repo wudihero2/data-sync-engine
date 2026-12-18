@@ -43,6 +43,7 @@ struct CliArgs {
     doris: Option<DorisCliConfig>,
     approval_ttl_days: i64,
     cookie_secure: bool,
+    oidc: Option<dse_server::OidcConfig>,
 }
 
 /// Secrets passed as flags are visible to other local users (`ps`, `/proc/<pid>/cmdline`) and
@@ -190,6 +191,11 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("--session-prune-batch-limit must be > 0".to_string());
     }
 
+    let oidc = dse_server::OidcConfig::from_env_vars(
+        |k| env::var(k).ok(),
+        env::var("DSE_PUBLIC_URL").ok().as_deref(),
+    )?;
+
     let cookie_secure = dse_server::resolve_cookie_secure(
         env::var("DSE_COOKIE_SECURE").ok().as_deref(),
         env::var("DSE_PUBLIC_URL").ok().as_deref(),
@@ -272,6 +278,7 @@ fn parse_args() -> Result<CliArgs, String> {
         doris,
         approval_ttl_days,
         cookie_secure,
+        oidc,
     })
 }
 
@@ -324,6 +331,24 @@ async fn main() {
         .clone()
         .with_approval_ttl(chrono::Duration::days(cli.approval_ttl_days));
     state = state.with_cookie_secure(cli.cookie_secure);
+    if let Some(cfg) = cli.oidc {
+        let local = if cfg.disable_local_login {
+            "disabled"
+        } else {
+            "enabled"
+        };
+        eprintln!(
+            "OIDC sign-on: issuer {} client {} (local password sign-in {local})",
+            cfg.issuer, cfg.client_id
+        );
+        match dse_server::OidcClient::new(cfg) {
+            Ok(client) => state = state.with_oidc(client),
+            Err(e) => {
+                eprintln!("error: OIDC configuration: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if !cli.cookie_secure && !cli.bind.ip().is_loopback() {
         eprintln!(
             "warning: console cookies are sent without the Secure attribute; set DSE_PUBLIC_URL \

@@ -15,6 +15,10 @@
     <div class="cc-login-form">
       <h2 class="mb-4">{{ t.login_title }}</h2>
       {% if let Some(err) = flash_error %}<div class="alert alert-danger py-2">{{ err }}</div>{% endif %}
+      {% if sso_enabled %}
+      <a class="btn btn-primary w-100 py-2 mb-3" href="/auth/oidc/login">{{ t.sign_in_sso }}</a>
+      {% endif %}
+      {% if local_login %}
       <form method="post" action="/login">
         <input type="hidden" name="_csrf" value="{{ login_csrf }}">
         <div class="mb-3">
@@ -25,8 +29,9 @@
           <label class="cc-label" for="password">{{ t.password }}</label>
           <input class="form-control" id="password" name="password" type="password" autocomplete="current-password" required>
         </div>
-        <button type="submit" class="btn btn-primary w-100 py-2">{{ t.sign_in }}</button>
+        <button type="submit" class="btn {% if sso_enabled %}btn-outline-secondary{% else %}btn-primary{% endif %} w-100 py-2">{{ t.sign_in }}</button>
       </form>
+      {% endif %}
     </div>
   </section>
 </div>

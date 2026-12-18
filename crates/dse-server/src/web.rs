@@ -78,6 +78,8 @@ pub struct AppState {
     pub bootstrapper: Option<Arc<dyn TableBootstrapper>>,
     /// Add `Secure` to every cookie the console sets (see [`resolve_cookie_secure`]).
     pub cookie_secure: bool,
+    /// OIDC single sign-on, when configured.
+    pub oidc: Option<crate::oidc::OidcClient>,
     /// Minimum time between two runtime scans behind `/metrics`; scrapes in between are served
     /// from the cached snapshot.
     pub metrics_refresh: Duration,
@@ -192,10 +194,24 @@ impl AppState {
             metrics,
             bootstrapper: None,
             cookie_secure: false,
+            oidc: None,
             metrics_refresh: DEFAULT_METRICS_REFRESH,
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
             manual_run_seq: Arc::new(AtomicU64::new(seed_seq.max(1))),
         }
+    }
+
+    /// Enable OIDC single sign-on.
+    pub fn with_oidc(mut self, oidc: crate::oidc::OidcClient) -> Self {
+        self.oidc = Some(oidc);
+        self
+    }
+
+    /// True unless OIDC is configured with local password sign-in disabled.
+    pub fn local_login_enabled(&self) -> bool {
+        self.oidc
+            .as_ref()
+            .is_none_or(|o| !o.config().disable_local_login)
     }
 
     /// Mark every cookie the console sets as `Secure` (send over HTTPS only).
@@ -243,6 +259,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/lang/{lang}", get(switch_lang))
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout_submit))
+        .route(crate::oidc::OIDC_LOGIN_PATH, get(oidc_login))
+        .route(crate::oidc::OIDC_CALLBACK_PATH, get(oidc_callback))
         // Console pages
         .route("/", get(overview_page))
         .route("/tables", get(tables_page).post(tables_create))
@@ -681,9 +699,12 @@ struct LoginTemplate {
     t: &'static Strings,
     flash_error: Option<String>,
     login_csrf: String,
+    sso_enabled: bool,
+    local_login: bool,
 }
 
 fn render_login_with_csrf(
+    state: &AppState,
     status: StatusCode,
     t: &'static Strings,
     flash_error: Option<String>,
@@ -693,6 +714,8 @@ fn render_login_with_csrf(
         t,
         flash_error,
         login_csrf: login_csrf.clone(),
+        sso_enabled: state.oidc.is_some(),
+        local_login: state.local_login_enabled(),
     };
     let mut resp = render_template(status, &tmpl);
     let cookie =
@@ -703,9 +726,9 @@ fn render_login_with_csrf(
     resp
 }
 
-async fn login_page(headers: HeaderMap) -> Response {
+async fn login_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let t = detect_lang(&headers).strings();
-    render_login_with_csrf(StatusCode::OK, t, None)
+    render_login_with_csrf(&state, StatusCode::OK, t, None)
 }
 
 #[derive(Deserialize)]
@@ -741,6 +764,14 @@ async fn login_submit(
     if let Err(resp) = check_csrf(cookie_csrf, &form._csrf) {
         return resp;
     }
+    if !state.local_login_enabled() {
+        return render_login_with_csrf(
+            &state,
+            StatusCode::FORBIDDEN,
+            t,
+            Some(t.local_login_disabled.to_string()),
+        );
+    }
 
     let username = form.username.trim().to_string();
     let key = login_limit_key(&username, peer_ip(&peer));
@@ -761,6 +792,7 @@ async fn login_submit(
         )
         .await;
         return render_login_with_csrf(
+            &state,
             StatusCode::TOO_MANY_REQUESTS,
             t,
             Some(t.err_locked.to_string()),
@@ -812,12 +844,14 @@ async fn login_submit(
             .await;
             if now_locked {
                 render_login_with_csrf(
+                    &state,
                     StatusCode::TOO_MANY_REQUESTS,
                     t,
                     Some(t.err_locked.to_string()),
                 )
             } else {
                 render_login_with_csrf(
+                    &state,
                     StatusCode::UNAUTHORIZED,
                     t,
                     Some(t.err_invalid_login.to_string()),
@@ -831,6 +865,259 @@ async fn login_submit(
 struct CsrfOnlyForm {
     #[serde(default)]
     _csrf: String,
+}
+
+// ---------------------------------------------------------------------------
+// OIDC single sign-on
+// ---------------------------------------------------------------------------
+
+/// Cookie carrying the signed [`crate::oidc::PendingLogin`] between login and callback.
+pub const OIDC_FLOW_COOKIE: &str = "dse_oidc";
+const OIDC_FLOW_TTL: Duration = Duration::from_secs(600);
+
+/// Outcome of mapping validated ID token claims to a dse account.
+pub(crate) enum SsoDenied {
+    NoRole,
+    Disabled,
+    Backend(String),
+}
+
+/// Map validated claims to a just-in-time account (keyed by issuer + subject), with audit.
+pub(crate) async fn oidc_sign_in(
+    state: &AppState,
+    oidc: &crate::oidc::OidcClient,
+    claims: &crate::oidc::IdTokenClaims,
+) -> std::result::Result<crate::auth::UserRecord, SsoDenied> {
+    use crate::auth::OidcSignInOutcome;
+    let role = oidc.map_role(claims);
+    let display = claims.display_name();
+    let identity = json!({"issuer": claims.iss, "subject": claims.sub, "display_name": display});
+    let signin = match state
+        .users
+        .upsert_oidc_user(&claims.iss, &claims.sub, &display, role)
+        .await
+    {
+        Ok(s) => s,
+        Err(e) => return Err(SsoDenied::Backend(e.to_string())),
+    };
+    let actor = if signin.user.username.is_empty() {
+        display.clone()
+    } else {
+        signin.user.username.clone()
+    };
+    if signin.created {
+        record_audit(
+            state,
+            AuditParams {
+                actor: "oidc",
+                role: Role::Admin,
+                action: "user.create",
+                target: &signin.user.username,
+                before: None,
+                after: Some(json!({
+                    "role": signin.user.role.as_str(),
+                    "source": "oidc",
+                    "identity": identity,
+                })),
+                result: "ok",
+            },
+        )
+        .await;
+    } else if let Some(prev) = signin.previous_role
+        && signin.outcome == OidcSignInOutcome::Allowed
+        && prev != signin.user.role
+    {
+        record_audit(
+            state,
+            AuditParams {
+                actor: "oidc",
+                role: Role::Admin,
+                action: "user.role",
+                target: &signin.user.username,
+                before: Some(json!({"role": prev.as_str()})),
+                after: Some(json!({"role": signin.user.role.as_str(), "source": "oidc"})),
+                result: "ok",
+            },
+        )
+        .await;
+    }
+    let result = match signin.outcome {
+        OidcSignInOutcome::Allowed => "ok",
+        OidcSignInOutcome::NoRole => "denied:no_role",
+        OidcSignInOutcome::Disabled => "denied:disabled",
+    };
+    record_audit(
+        state,
+        AuditParams {
+            actor: &actor,
+            role: signin.user.role,
+            action: "auth.oidc.login",
+            target: &actor,
+            before: None,
+            after: Some(json!({
+                "identity": identity,
+                "role": role.map(|r| r.as_str()),
+            })),
+            result,
+        },
+    )
+    .await;
+    match signin.outcome {
+        OidcSignInOutcome::Allowed => Ok(signin.user),
+        OidcSignInOutcome::NoRole => {
+            if !signin.user.username.is_empty() {
+                state.sessions.revoke_user(&signin.user.username).await;
+            }
+            Err(SsoDenied::NoRole)
+        }
+        OidcSignInOutcome::Disabled => Err(SsoDenied::Disabled),
+    }
+}
+
+/// Audit a refused sign-on (token or provider error) under `auth.oidc.login`.
+pub(crate) async fn audit_oidc_failure(state: &AppState, err: &crate::oidc::OidcError) {
+    let result = format!("denied:{}", err.code);
+    record_audit(
+        state,
+        AuditParams {
+            actor: "oidc",
+            role: Role::Viewer,
+            action: "auth.oidc.login",
+            target: "-",
+            before: None,
+            after: Some(json!({"detail": err.detail})),
+            result: &result,
+        },
+    )
+    .await;
+}
+
+fn oidc_flow_cookie(value: &str, max_age: u64) -> String {
+    format!(
+        "{OIDC_FLOW_COOKIE}={value}; HttpOnly; SameSite=Lax; Path=/auth/oidc; Max-Age={max_age}"
+    )
+}
+
+async fn oidc_login(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let Some(oidc) = state.oidc.clone() else {
+        return (StatusCode::NOT_FOUND, "single sign-on is not configured").into_response();
+    };
+    let pending = crate::oidc::PendingLogin::new(OIDC_FLOW_TTL);
+    let url = match oidc.authorize_url(&pending).await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(error = %e, "OIDC discovery failed");
+            audit_oidc_failure(&state, &e).await;
+            return render_login_with_csrf(
+                &state,
+                StatusCode::BAD_GATEWAY,
+                t,
+                Some(t.sso_failed.to_string()),
+            );
+        }
+    };
+    let signed = state.sessions.sign_value(&pending.encode());
+    let mut resp = Redirect::to(&url).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&oidc_flow_cookie(&signed, OIDC_FLOW_TTL.as_secs())) {
+        resp.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackQuery {
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+async fn oidc_callback(
+    State(state): State<AppState>,
+    Query(q): Query<OidcCallbackQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let Some(oidc) = state.oidc.clone() else {
+        return (StatusCode::NOT_FOUND, "single sign-on is not configured").into_response();
+    };
+    let fail = |status: StatusCode, msg: &'static str| {
+        let mut resp = render_login_with_csrf(&state, status, t, Some(msg.to_string()));
+        if let Ok(hv) = HeaderValue::from_str(&oidc_flow_cookie("", 0)) {
+            resp.headers_mut().append(header::SET_COOKIE, hv);
+        }
+        resp
+    };
+    // The flow cookie binds the callback to the browser that started the sign-on.
+    let pending = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|c| get_cookie(c, OIDC_FLOW_COOKIE))
+        .and_then(|signed| state.sessions.verify_value(signed))
+        .and_then(crate::oidc::PendingLogin::decode);
+    let Some(pending) = pending else {
+        let err = crate::oidc::OidcError {
+            code: "bad_state",
+            detail: "missing or invalid sign-on cookie".into(),
+        };
+        audit_oidc_failure(&state, &err).await;
+        return fail(StatusCode::BAD_REQUEST, t.sso_failed);
+    };
+    if pending.expires_at < Utc::now().timestamp()
+        || !constant_time_eq(q.state.as_deref().unwrap_or(""), &pending.state)
+    {
+        let err = crate::oidc::OidcError {
+            code: "bad_state",
+            detail: "state does not match this sign-on".into(),
+        };
+        audit_oidc_failure(&state, &err).await;
+        return fail(StatusCode::BAD_REQUEST, t.sso_failed);
+    }
+    if let Some(error) = q.error {
+        let err = crate::oidc::OidcError {
+            code: "provider",
+            detail: format!("provider returned error '{error}'"),
+        };
+        audit_oidc_failure(&state, &err).await;
+        return fail(StatusCode::UNAUTHORIZED, t.sso_failed);
+    }
+    let code = q.code.unwrap_or_default();
+    let claims = match oidc.exchange_code(&code, &pending.verifier).await {
+        Ok(id_token) => {
+            oidc.validate_id_token(&id_token, Some(&pending.nonce), None)
+                .await
+        }
+        Err(e) => Err(e),
+    };
+    let claims = match claims {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "OIDC sign-on refused");
+            audit_oidc_failure(&state, &e).await;
+            return fail(StatusCode::UNAUTHORIZED, t.sso_failed);
+        }
+    };
+    let user = match oidc_sign_in(&state, &oidc, &claims).await {
+        Ok(u) => u,
+        Err(SsoDenied::NoRole) | Err(SsoDenied::Disabled) => {
+            return fail(StatusCode::FORBIDDEN, t.sso_no_role);
+        }
+        Err(SsoDenied::Backend(e)) => {
+            tracing::warn!(error = %e, "OIDC account update failed");
+            return fail(StatusCode::INTERNAL_SERVER_ERROR, t.sso_failed);
+        }
+    };
+    let (_session, session_cookie) = state.sessions.create(&user.username).await;
+    let mut resp = Redirect::to("/").into_response();
+    for c in [session_cookie, oidc_flow_cookie("", 0)] {
+        if let Ok(hv) = HeaderValue::from_str(&c) {
+            resp.headers_mut().append(header::SET_COOKIE, hv);
+        }
+    }
+    resp
 }
 
 async fn logout_submit(
@@ -859,7 +1146,16 @@ async fn logout_submit(
         },
     )
     .await;
-    let mut resp = Redirect::to("/login").into_response();
+    // SSO accounts also end the provider session (RP-initiated logout) when supported.
+    let mut target = "/login".to_string();
+    if let Some(oidc) = &state.oidc
+        && let Ok(Some((user, _))) = state.users.get(&auth.session.username).await
+        && user.oidc.is_some()
+        && let Some(url) = oidc.end_session_url().await
+    {
+        target = url;
+    }
+    let mut resp = Redirect::to(&target).into_response();
     if let Ok(hv) = HeaderValue::from_str(&SessionManager::clear_cookie_header()) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
     }
