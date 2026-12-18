@@ -1,25 +1,22 @@
-//! SwitchSource: deterministic reproductions of the rows the engine's light switch loses, and
-//! an engine-level simulation (two mirrored FakeOracles, real `CdcStreamJob`, FakeDoris) that
-//! the pipeline's switch never skips a row committed after the switch.
+//! SwitchSource through the pipeline: the switch runs from another worker (`run_switch_source`
+//! queues it in the control record) while the stream owner keeps stepping, and the rewind is
+//! anchored on the coverage point the owner persisted. The same reproductions run directly
+//! against the engine in `dse-engine/tests/switch_source.rs`; here they check that the
+//! cross-process path feeds the engine the right inputs.
 //!
 //! The sources are two independent FakeOracles fed the same changes, each assigning its own
 //! `SERIAL_ID` and `CDC_CREATED_AT` at insert time, like MFGA and MFGB written by the same
-//! application (the engine's `spawn_standby` mirror assigns serials at commit time and would
-//! hide insert-time effects).
+//! application.
 
 mod support;
 
-use dse_coord_local::Local;
 use dse_core::Error;
-use dse_engine::{DualApplyState, SwitchSourceResult, switch_source_light};
 use dse_jobs::{CdcStreamParams, SwitchSourceParams};
 use dse_pipeline::runners::{SwitchSourceOutcome, run_switch_source};
-use dse_pipeline::stream::cdc_config;
 use dse_pipeline::{CdcHandle, PipelineContext, SourceGroupSettings};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::{Cluster, CoordStores, Mirror, MirrorTx, T, diff, drain};
 
@@ -37,52 +34,6 @@ fn cluster(m: &Mirror, group: SourceGroupSettings) -> Cluster {
     c
 }
 
-/// How to switch.
-#[derive(Clone, Copy)]
-enum Switch {
-    /// The engine's `switch_source_light` with this rewind.
-    Engine(Duration),
-    /// `run_switch_source` from another worker while the owner keeps stepping.
-    Pipeline,
-}
-
-async fn engine_switch(
-    ctx: &PipelineContext,
-    h: &CdcHandle,
-    rewind: Duration,
-) -> SwitchSourceResult {
-    let old = h.lock().await.take().expect("running job");
-    let target = ctx.source("MFGB").unwrap();
-    let cfg = cdc_config(
-        ctx,
-        ctx.table(T).unwrap().schema(),
-        &CdcStreamParams::default(),
-        1,
-    );
-    let (job, r) = switch_source_light(
-        old,
-        cfg,
-        rewind,
-        Arc::clone(&ctx.leases),
-        target,
-        Arc::clone(&ctx.sinks.log),
-        Arc::clone(&ctx.sinks.applier),
-        Arc::clone(&ctx.state),
-        Arc::new(Local::new(Arc::clone(&ctx.clock))),
-        ctx.write_gate.clone(),
-        Arc::clone(&ctx.notifier),
-        ctx.pause.clone(),
-        ctx.shutdown.clone(),
-        Arc::clone(&ctx.clock),
-        Arc::new(Mutex::new(DualApplyState::default())),
-    )
-    .await
-    .unwrap();
-    // The handle restarts the stream from the checkpoint the engine saved.
-    job.graceful_shutdown().await.unwrap();
-    r
-}
-
 /// Switch to MFGB from worker `w2` while `h` (owned by another worker) keeps stepping.
 async fn pipeline_switch(
     w2: &PipelineContext,
@@ -98,25 +49,21 @@ async fn pipeline_switch(
     task.await.unwrap()
 }
 
-async fn do_switch(c: &Cluster, w1: &PipelineContext, h: &CdcHandle, how: Switch) -> u64 {
-    match how {
-        Switch::Engine(r) => engine_switch(w1, h, r).await.start_serial_hw,
-        Switch::Pipeline => {
-            let w2 = c.worker("w2");
-            let out = pipeline_switch(
-                &w2,
-                h,
-                SwitchSourceParams {
-                    target_source: Some("MFGB".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!((out.new_source.as_str(), out.new_epoch), ("MFGB", 1));
-            out.start_serial_hw
-        }
-    }
+/// Switch to MFGB from worker `w2` and check the outcome.
+async fn do_switch(c: &Cluster, h: &CdcHandle) -> SwitchSourceOutcome {
+    let out = pipeline_switch(
+        &c.worker("w2"),
+        h,
+        SwitchSourceParams {
+            target_source: Some("MFGB".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((out.new_source.as_str(), out.new_epoch), ("MFGB", 1));
+    assert!(out.coverage_ms.is_some(), "{out:?}");
+    out
 }
 
 fn seed(m: &Mirror, n: usize) {
@@ -126,7 +73,7 @@ fn seed(m: &Mirror, n: usize) {
 }
 
 /// A transaction that starts before the rewind start and commits after the switch.
-async fn txn_across_switch(how: Switch, group: SourceGroupSettings) -> Vec<String> {
+async fn txn_across_switch(group: SourceGroupSettings) -> Vec<String> {
     let m = Mirror::new(START_MS);
     let c = cluster(&m, group);
     seed(&m, 10);
@@ -150,7 +97,7 @@ async fn txn_across_switch(how: Switch, group: SourceGroupSettings) -> Vec<Strin
         );
     }
     drain(&h).await; // LONG and K01's update are holes on MFGA
-    do_switch(&c, &w1, &h, how).await;
+    do_switch(&c, &h).await;
     m.tick(Duration::from_secs(1));
     m.commit(long);
     m.tick(Duration::from_secs(1));
@@ -162,18 +109,6 @@ async fn txn_across_switch(how: Switch, group: SourceGroupSettings) -> Vec<Strin
 
 #[tokio::test(flavor = "multi_thread")]
 async fn repro_transaction_open_across_the_rewind_start() {
-    // The engine re-reads MFGB from now - 5 s: the 21 s old transaction is skipped.
-    let short = SourceGroupSettings {
-        rewind: Duration::from_secs(5),
-        max_transaction_duration: Duration::from_secs(5),
-    };
-    let lost = txn_across_switch(Switch::Engine(short.rewind), short).await;
-    assert_eq!(
-        lost,
-        vec!["K01", "LONG"],
-        "engine switch skips the open transaction"
-    );
-
     // A rewind shorter than the longest transaction is refused.
     let m = Mirror::new(START_MS);
     let c = cluster(
@@ -209,15 +144,12 @@ async fn repro_transaction_open_across_the_rewind_start() {
         rewind: Duration::from_secs(45),
         max_transaction_duration: Duration::from_secs(30),
     };
-    assert_eq!(
-        txn_across_switch(Switch::Pipeline, ok).await,
-        Vec::<String>::new()
-    );
+    assert_eq!(txn_across_switch(ok).await, Vec::<String>::new());
 }
 
 /// Quiet table: a transaction starts after the rewind start and is still open at the switch;
 /// the first committed serial after the rewind start is newer than its serials.
-async fn quiet_table(how: Switch) -> Vec<String> {
+async fn quiet_table() -> Vec<String> {
     let group = SourceGroupSettings {
         rewind: Duration::from_secs(60),
         max_transaction_duration: Duration::from_secs(45),
@@ -238,7 +170,7 @@ async fn quiet_table(how: Switch) -> Vec<String> {
     m.insert("X", 1); // first commit after the rewind start, newer serial than LONG
     m.tick(Duration::from_secs(10));
     drain(&h).await;
-    do_switch(&c, &w1, &h, how).await;
+    do_switch(&c, &h).await;
     m.commit(long);
     m.tick(Duration::from_secs(1));
     drain(&h).await;
@@ -247,17 +179,12 @@ async fn quiet_table(how: Switch) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn repro_first_serial_minus_one_skips_an_open_transaction() {
-    assert_eq!(
-        quiet_table(Switch::Engine(Duration::from_secs(60))).await,
-        vec!["LONG"],
-        "engine starts at first_after_T0 - 1 = LONG's serial"
-    );
-    assert_eq!(quiet_table(Switch::Pipeline).await, Vec::<String>::new());
+    assert_eq!(quiet_table().await, Vec::<String>::new());
 }
 
 /// The live failure: the old stream lags (its last complete poll is long before the switch)
 /// and the rewind is anchored on "now".
-async fn lagging_stream(how: Switch) -> Vec<String> {
+async fn lagging_stream() -> Vec<String> {
     let group = SourceGroupSettings {
         rewind: Duration::from_secs(5),
         max_transaction_duration: Duration::from_secs(2),
@@ -282,20 +209,16 @@ async fn lagging_stream(how: Switch) -> Vec<String> {
     m.tick(Duration::from_secs(14));
     m.insert("RECENT", 2);
     m.tick(Duration::from_secs(1));
-    do_switch(&c, &w1, &h, how).await;
+    do_switch(&c, &h).await;
     drain(&h).await;
     diff(&m.b.rows(T), &c.raw_v())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn repro_lagging_old_stream_loses_and_leaves_stale_rows() {
-    // Missing: GAP_INS and K04X (inserted / re-keyed in the gap); stale: K03 (deleted), K04
-    // (old key of the re-key), K05 (old value). RECENT is inside the 5 s rewind and arrives.
-    assert_eq!(
-        lagging_stream(Switch::Engine(Duration::from_secs(5))).await,
-        vec!["GAP_INS", "K03", "K04", "K04X", "K05"]
-    );
-    assert_eq!(lagging_stream(Switch::Pipeline).await, Vec::<String>::new());
+    // GAP_INS, K03 (deleted), K04 -> K04X (re-keyed) and K05 change in the 20 s the owner
+    // does not poll; the rewind starts before the coverage point the owner persisted.
+    assert_eq!(lagging_stream().await, Vec::<String>::new());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -314,7 +237,7 @@ struct OpenTx {
 /// Random mirrored workload with transactions up to `max_transaction_duration`, a stream that
 /// lags in random stretches, and one switch in the middle. Returns the keys raw_v gets wrong
 /// and how many holes the new stream tracked right after the switch.
-async fn simulate(seed: u64, how: Switch) -> (Vec<String>, usize) {
+async fn simulate(seed: u64) -> (Vec<String>, usize) {
     let group = SourceGroupSettings {
         rewind: Duration::from_secs(30),
         max_transaction_duration: Duration::from_secs(20),
@@ -441,7 +364,7 @@ async fn simulate(seed: u64, how: Switch) -> (Vec<String>, usize) {
             }
         }
         if step == steps / 2 {
-            do_switch(&c, &w1, &h, how).await;
+            do_switch(&c, &h).await;
             // Serials of transactions still open are holes on the new source.
             h.step().await.unwrap();
             h.step().await.unwrap();
@@ -466,31 +389,16 @@ async fn simulate(seed: u64, how: Switch) -> (Vec<String>, usize) {
 #[tokio::test(flavor = "multi_thread")]
 async fn simulated_switches_never_skip_a_committed_row() {
     const SEEDS: u64 = 64;
-    let (mut engine_failures, mut with_holes) = (0, 0);
+    let mut with_holes = 0;
     for seed in 0..SEEDS {
-        let (bad, holes) = simulate(seed, Switch::Pipeline).await;
+        let (bad, holes) = simulate(seed).await;
         assert!(
             bad.is_empty(),
             "seed {seed}: pipeline switch got {bad:?} wrong"
         );
         with_holes += usize::from(holes > 0);
-        if !simulate(seed, Switch::Engine(Duration::from_secs(30)))
-            .await
-            .0
-            .is_empty()
-        {
-            engine_failures += 1;
-        }
     }
-    // The workload is sharp enough to catch the engine's light switch, and transactions open
-    // across the switch were tracked as holes on the new source.
-    assert!(
-        engine_failures > 0,
-        "the simulation never caught a lost row"
-    );
+    // Transactions open across the switch were tracked as holes on the new source.
     assert!(with_holes > 0, "no transaction was open across a switch");
-    eprintln!(
-        "engine switch lost rows in {engine_failures} of {SEEDS} seeds; holes on the new \
-         source after {with_holes} switches"
-    );
+    eprintln!("holes on the new source after {with_holes} of {SEEDS} switches");
 }

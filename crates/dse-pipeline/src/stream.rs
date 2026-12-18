@@ -7,9 +7,9 @@
 //! - runs queued operations (SwitchSource, rewind, re-read serials, rename) that need the
 //!   stream stopped or restarted ([`crate::ops`]),
 //!
-//! so runners in other processes never touch its memory. It also records the stream's
-//! **coverage point** (the last poll after which everything committed before it was in the
-//! log), persisted with each checkpoint save, which SwitchSource anchors its rewind on.
+//! so runners in other processes never touch its memory. It also persists the job's
+//! **coverage point** ([`CdcStreamJob::saved_coverage_ms`]) in the control record with each
+//! checkpoint save, which SwitchSource anchors its rewind on from any process.
 //!
 //! When the backlog is large the job splits it into serial ranges; they go to a queue private
 //! to this stream (no other job kind can lease them) and `backlog_readers` readers read them in
@@ -115,15 +115,12 @@ impl EngineSource for PrefetchSource {
     }
 }
 
-/// Coverage bookkeeping of the running job (see the module docs).
+/// Coverage persisted for the running job (the point itself is tracked by the engine job).
 #[derive(Debug, Default, Clone, Copy)]
 struct CoverState {
     epoch: u32,
-    /// End of the last `Processed` step (or the job start).
-    last_flush: Duration,
-    /// Start of the last step that left nothing unread before it.
-    poll: Option<Duration>,
-    persisted: Option<Duration>,
+    /// Last coverage point written to the control record (clock epoch ms).
+    persisted: Option<i64>,
 }
 
 /// The running job and what belongs to it.
@@ -262,8 +259,6 @@ impl CdcHandle {
         if let Ok(mut c) = self.cover.lock() {
             *c = CoverState {
                 epoch: job.epoch(),
-                last_flush: ctx.clock.now(),
-                poll: None,
                 persisted: None,
             };
         }
@@ -304,8 +299,6 @@ impl CdcHandle {
             }
         }
         let r = g.as_mut().ok_or(Error::Busy)?;
-        let t0 = self.ctx.clock.now();
-        let max_before = r.source.max_serial_id(&self.table).await.ok().flatten();
         let out = r.job.step_once(false).await;
         self.steps.fetch_add(1, Ordering::Relaxed);
         match &out {
@@ -317,39 +310,22 @@ impl CdcHandle {
             }) => {
                 self.rows.fetch_add(*rows_logged, Ordering::Relaxed);
                 self.batches.fetch_add(*batches_written, Ordering::Relaxed);
-                let now = self.ctx.clock.now();
-                let caught_up = r.job.high_watermark() >= max_before.unwrap_or(0);
-                if let Ok(mut c) = self.cover.lock() {
-                    c.last_flush = now;
-                    if caught_up {
-                        c.poll = Some(t0);
-                    }
-                }
                 if *checkpoint_saved {
-                    self.persist_coverage(r.job.epoch()).await;
+                    self.persist_coverage(r.job.epoch(), r.job.saved_coverage_ms())
+                        .await;
                 }
             }
             Ok(CdcStepOutcome::Idle) => {
-                // Idle with nothing buffered: the buffer is flushed at the latest `max_wait`
-                // after the last flush, so an idle step started later had nothing pending.
-                let (since_flush, persisted) = self
-                    .cover
-                    .lock()
-                    .map(|c| (t0.saturating_sub(c.last_flush), c.persisted))
-                    .unwrap_or_default();
-                if since_flush >= self.ctx.settings.max_wait
-                    && r.job.high_watermark() >= max_before.unwrap_or(0)
-                {
-                    if let Ok(mut c) = self.cover.lock() {
-                        c.poll = Some(t0);
-                    }
-                    let stale = persisted.is_none_or(|p| {
-                        t0.saturating_sub(p) >= self.ctx.settings.checkpoint_interval
-                    });
-                    // Persist the coverage only with a checkpoint at least as new.
-                    if stale && r.job.save_checkpoint_now().await.is_ok() {
-                        self.persist_coverage(r.job.epoch()).await;
-                    }
+                // A quiet table saves no checkpoints: move the persisted coverage forward
+                // with an explicit save every `checkpoint_interval`.
+                let persisted = self.cover.lock().ok().and_then(|c| c.persisted);
+                let interval = ms(self.ctx.settings.checkpoint_interval);
+                let stale = r.job.coverage_ms().is_some_and(|c| {
+                    persisted.is_none_or(|p| c.saturating_sub(p) >= interval.max(1))
+                });
+                if stale && r.job.save_checkpoint_now().await.is_ok() {
+                    self.persist_coverage(r.job.epoch(), r.job.saved_coverage_ms())
+                        .await;
                 }
             }
             Ok(CdcStepOutcome::EnqueuedBacklogSplits(n)) => {
@@ -366,30 +342,40 @@ impl CdcHandle {
         out
     }
 
-    /// Persist the in-memory coverage point (call right after a checkpoint save).
-    async fn persist_coverage(&self, epoch: u32) {
-        let Some(poll) = self.cover.lock().ok().and_then(|c| c.poll) else {
+    /// Persist a coverage point of `epoch` that the saved checkpoint backs.
+    async fn persist_coverage(&self, epoch: u32, poll_ms: Option<i64>) {
+        let Some(poll_ms) = poll_ms else {
             return;
         };
         let res = self
             .ctx
             .control
             .update(&self.table, |c| {
-                c.cover(Coverage {
-                    epoch,
-                    poll_ms: ms(poll),
-                });
+                c.cover(Coverage { epoch, poll_ms });
                 Ok(())
             })
             .await;
         match res {
             Ok(_) => {
                 if let Ok(mut c) = self.cover.lock() {
-                    c.persisted = Some(poll);
+                    c.persisted = Some(poll_ms);
                 }
             }
             Err(e) => tracing::warn!(table = %self.table, error = %e, "saving coverage failed"),
         }
+    }
+
+    /// Stop the job: save its checkpoint, persist the coverage it backs, release the lease.
+    async fn stop_job(&self, r: Running) -> Result<()> {
+        let mut job = r.job;
+        let epoch = job.epoch();
+        let saved = job.save_checkpoint_now().await.is_ok();
+        let coverage = job.saved_coverage_ms();
+        job.graceful_shutdown().await?;
+        if saved {
+            self.persist_coverage(epoch, coverage).await;
+        }
+        Ok(())
     }
 
     /// Read the control record: mirror the dual-apply directive and run the next queued
@@ -435,9 +421,7 @@ impl CdcHandle {
     ) -> Result<serde_json::Value> {
         let mut g = self.job.lock().await;
         if let Some(r) = g.take() {
-            let epoch = r.job.epoch();
-            r.job.graceful_shutdown().await?;
-            self.persist_coverage(epoch).await;
+            self.stop_job(r).await?;
         }
         let lease = acquire_lease(&self.ctx, &self.table).await?;
         let res = crate::ops::execute(&self.ctx, &self.table, id, req, &lease).await;
@@ -634,12 +618,7 @@ impl CdcHandle {
         let running = self.job.lock().await.take();
         ctx.remove_stream(&self.table);
         match running {
-            Some(r) => {
-                let epoch = r.job.epoch();
-                r.job.graceful_shutdown().await?;
-                self.persist_coverage(epoch).await;
-                Ok(())
-            }
+            Some(r) => self.stop_job(r).await,
             None => Ok(()),
         }
     }

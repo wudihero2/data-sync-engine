@@ -1,0 +1,286 @@
+//! Light SwitchSource planning: where to re-read the new source so that no row committed after
+//! the switch is ever skipped.
+//!
+//! # The rule
+//!
+//! `SERIAL_ID` and `CDC_CREATED_AT` come from the insert (trigger), not the commit. The old
+//! stream's **coverage point** `C` ([`crate::CdcStreamJob::coverage_ms`]) is the start of its
+//! last poll after which every change committed before it was in `log`. A change committed on
+//! the old source after `C` belongs to a transaction that started at or after
+//! `C - max_transaction_duration`, and the standby has the same changes. So the new source is
+//! re-read from
+//!
+//! ```text
+//! T0       = min(now, C) - rewind,      rewind >= max_transaction_duration (validated)
+//! start_hw = MAX(committed SERIAL_ID with CDC_CREATED_AT < T0)     (the predecessor)
+//! ```
+//!
+//! Two mistakes this rules out:
+//!
+//! 1. **Anchoring on now.** When the old stream lags (slow log loads and applies, a stalled old
+//!    source, the usual reason to switch), `now - rewind` is after `C`: inserts committed in
+//!    the gap never reach raw (missing rows) and deletes and key changes in the gap are never
+//!    applied (stale rows).
+//! 2. **`first - 1` instead of the predecessor.** `binary_search_serial_by_time` returns the
+//!    first *committed* serial with `CDC_CREATED_AT >= T0`. A transaction that started after
+//!    `T0` and is still open holds smaller serials than that, and `first - 1` puts them at or
+//!    below the new high watermark, so they are never read.
+//!
+//! Serials above `start_hw` that are not visible yet (open transactions) become holes on the
+//! new source as soon as newer serials are read, exactly as in normal CDC. Applies wait until
+//! the high watermark reaches the new source's `MAX(SERIAL_ID)` at the switch (the rewind apply
+//! barrier), so the rewind window lands in one apply without a transient regression.
+//!
+//! The margin `rewind - max_transaction_duration` also absorbs clock skew between the worker
+//! and the sources. Serial order must follow insert time (`ORDER` sequences on RAC).
+
+use crate::checkpoint::TableCheckpointState;
+use crate::payload::{CdcColumnsView, TableSchema};
+use crate::runtime::EnumeratorLease;
+use crate::traits::EngineSource;
+use dse_core::traits::{Checkpoint, StateStore};
+use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// How far a switch re-reads the new source, for one group of sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewindPolicy {
+    /// How far before the old stream's coverage point the new source is re-read.
+    pub rewind: Duration,
+    /// Longest transaction expected on the sources.
+    pub max_transaction_duration: Duration,
+}
+
+impl Default for RewindPolicy {
+    /// 90 minutes of rewind for transactions of up to an hour.
+    fn default() -> Self {
+        Self {
+            rewind: Duration::from_secs(90 * 60),
+            max_transaction_duration: Duration::from_secs(60 * 60),
+        }
+    }
+}
+
+impl RewindPolicy {
+    pub fn new(rewind: Duration, max_transaction_duration: Duration) -> Self {
+        Self {
+            rewind,
+            max_transaction_duration,
+        }
+    }
+
+    /// The rewind must cover the longest transaction.
+    pub fn validate(&self) -> Result<()> {
+        if self.rewind < self.max_transaction_duration {
+            return Err(Error::InvalidInput(format!(
+                "SwitchSource rewind {:?} is shorter than max_transaction_duration {:?}: a \
+                 transaction open across the switch would be skipped",
+                self.rewind, self.max_transaction_duration
+            )));
+        }
+        Ok(())
+    }
+
+    /// This policy with an explicit rewind (validate again before use).
+    pub fn with_rewind(mut self, rewind: Option<Duration>) -> Self {
+        if let Some(r) = rewind {
+            self.rewind = r;
+        }
+        self
+    }
+
+    fn rewind_ms(&self) -> i64 {
+        i64::try_from(self.rewind.as_millis()).unwrap_or(i64::MAX)
+    }
+}
+
+/// What the rewind start is derived from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewindAnchor {
+    /// The old stream's coverage point (`None`: it never completed a poll, which is refused).
+    Coverage(Option<i64>),
+    /// An explicit rewind start chosen by an operator (epoch milliseconds).
+    StartTime(i64),
+}
+
+/// The rewind start `T0` for a switch at `now_ms` with the old stream covered up to
+/// `coverage_ms` (see the module docs).
+pub fn rewind_start_ms(now_ms: i64, coverage_ms: Option<i64>, rewind: Duration) -> i64 {
+    let anchor = coverage_ms.map_or(now_ms, |c| c.min(now_ms));
+    anchor.saturating_sub(i64::try_from(rewind.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// `MAX(SERIAL_ID)` among committed rows with `CDC_CREATED_AT < t0_ms` (0 if none): every
+/// serial above it was inserted at or after `t0_ms`.
+pub async fn start_serial_before(
+    source: &dyn EngineSource,
+    schema: &TableSchema,
+    t0_ms: i64,
+) -> Result<u64> {
+    let table = schema.table.as_str();
+    let Some(first) = source.binary_search_serial_by_time(table, t0_ms).await? else {
+        // Nothing committed at or after T0: everything visible is older.
+        return Ok(source.max_serial_id(table).await?.unwrap_or(0));
+    };
+    // The predecessor: probe [first - k, first) with k doubling (usually k = 1 finds it).
+    let mut k: u64 = 1;
+    loop {
+        let lo = first.saturating_sub(k).max(1);
+        if lo >= first {
+            return Ok(0);
+        }
+        let split = Split {
+            id: 0,
+            job_id: 0,
+            table: table.to_string(),
+            partition: None,
+            payload: SplitPayload::Serial {
+                lower: Some(lo),
+                upper: Some(first),
+            },
+            estimated_rows: None,
+        };
+        let mut best: Option<u64> = None;
+        for b in source.read_split_all(&split).await? {
+            if let Some(m) = max_serial_in(schema, &b)? {
+                best = Some(best.map_or(m, |x| x.max(m)));
+            }
+        }
+        if let Some(p) = best {
+            return Ok(p);
+        }
+        if lo == 1 {
+            return Ok(0);
+        }
+        k = k.saturating_mul(2);
+    }
+}
+
+fn max_serial_in(schema: &TableSchema, b: &RecordBatch) -> Result<Option<u64>> {
+    let view = CdcColumnsView::new(schema, b)?;
+    let mut best = None;
+    for i in 0..b.num_rows() {
+        let s = view.serial(i)?;
+        best = Some(best.map_or(s, |x: u64| x.max(s)));
+    }
+    Ok(best)
+}
+
+/// What a switch decided, and the checkpoint the new stream starts from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchPlan {
+    pub old_source: String,
+    pub new_source: String,
+    pub old_epoch: u32,
+    pub new_epoch: u32,
+    /// `T0`: everything inserted at or after it on the new source is re-read.
+    pub rewind_start_ms: i64,
+    /// The old stream's coverage point the rewind was anchored on.
+    pub coverage_ms: Option<i64>,
+    /// New high watermark: the predecessor of the first serial created at or after `T0`.
+    pub start_serial_hw: u64,
+    /// The new source's `MAX(SERIAL_ID)` at the switch (the apply barrier when above the start).
+    pub switch_max_serial: u64,
+    /// The checkpoint to save for the new epoch.
+    pub next: TableCheckpointState,
+}
+
+/// Plan a switch of a table whose stream is stopped at `current` to `new_source`.
+pub async fn plan_switch(
+    current: &TableCheckpointState,
+    schema: &TableSchema,
+    new_source: &dyn EngineSource,
+    policy: RewindPolicy,
+    anchor: RewindAnchor,
+    now_ms: i64,
+) -> Result<SwitchPlan> {
+    policy.validate()?;
+    let table = schema.table.as_str();
+    let (t0, coverage_ms) = match anchor {
+        RewindAnchor::StartTime(t) => (t, None),
+        RewindAnchor::Coverage(None) => {
+            return Err(Error::InvalidInput(format!(
+                "{table}: the stream on {} (epoch {}) has no coverage point (it never \
+                 completed a poll), so the rewind start is unknown; choose one explicitly",
+                current.source_name, current.epoch
+            )));
+        }
+        RewindAnchor::Coverage(c) => (rewind_start_ms(now_ms, c, policy.rewind), c),
+    };
+    let new_epoch = current.epoch.checked_add(1).ok_or(Error::Overflow)?;
+    let switch_max_serial = new_source.max_serial_id(table).await?.unwrap_or(0);
+    let start_serial_hw = start_serial_before(new_source, schema, t0).await?;
+    let next = TableCheckpointState {
+        source_name: new_source.source_name().to_string(),
+        epoch: new_epoch,
+        hw: start_serial_hw,
+        holes: Vec::new(),
+        last_batch_id: current.last_batch_id,
+        applied_batch_id: current.applied_batch_id,
+        incr_watermark_ms: None,
+        rewind_apply_barrier: (switch_max_serial > start_serial_hw).then_some(switch_max_serial),
+    };
+    Ok(SwitchPlan {
+        old_source: current.source_name.clone(),
+        new_source: next.source_name.clone(),
+        old_epoch: current.epoch,
+        new_epoch,
+        rewind_start_ms: t0,
+        coverage_ms,
+        start_serial_hw,
+        switch_max_serial,
+        next,
+    })
+}
+
+impl SwitchPlan {
+    /// The coverage the new epoch starts with: everything created before `T0 + rewind` that
+    /// the old stream had read is in `log`, and the new stream re-reads from `T0`.
+    pub fn carried_coverage_ms(&self, policy: RewindPolicy) -> i64 {
+        self.rewind_start_ms.saturating_add(policy.rewind_ms())
+    }
+
+    /// Save the new epoch's checkpoint of `table` under `lease` (its enumerator lease).
+    pub async fn save(
+        &self,
+        state_store: &dyn StateStore,
+        table: &str,
+        lease: &EnumeratorLease,
+    ) -> Result<()> {
+        state_store
+            .save_batch(&[Checkpoint {
+                table: table.to_string(),
+                token: lease.fencing_token(),
+                state: self.next.to_json()?,
+            }])
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewind_is_validated_against_the_longest_transaction() {
+        RewindPolicy::default().validate().unwrap();
+        assert_eq!(RewindPolicy::default().rewind, Duration::from_secs(5400));
+        let short = RewindPolicy::new(Duration::from_secs(60), Duration::from_secs(120));
+        assert!(short.validate().is_err());
+        assert!(
+            short
+                .with_rewind(Some(Duration::from_secs(120)))
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn rewind_starts_before_the_older_of_now_and_coverage() {
+        let r = Duration::from_secs(10);
+        assert_eq!(rewind_start_ms(100_000, None, r), 90_000);
+        assert_eq!(rewind_start_ms(100_000, Some(50_000), r), 40_000);
+        assert_eq!(rewind_start_ms(100_000, Some(150_000), r), 90_000);
+    }
+}

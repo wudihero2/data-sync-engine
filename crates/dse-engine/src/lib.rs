@@ -33,6 +33,7 @@ pub mod jobs;
 pub mod payload;
 pub mod row;
 pub mod runtime;
+pub mod switch;
 pub mod testkit;
 pub mod traits;
 pub mod write_gate;
@@ -51,6 +52,9 @@ pub use row::{Datum, Row, RowKey};
 pub use runtime::{
     EnumeratorLease, MemoryNotifier, PauseController, ReaderConcurrency, ReaderRuntime,
     ReaderStepOutcome, ShutdownSignal, enumerator_lease_key,
+};
+pub use switch::{
+    RewindAnchor, RewindPolicy, SwitchPlan, plan_switch, rewind_start_ms, start_serial_before,
 };
 pub use traits::{
     ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, EngineSource, LogBatch, LogSink,

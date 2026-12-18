@@ -13,7 +13,8 @@ use dse_engine::{
     DataInitCdcConfig, DataInitCdcSession, DataInitIncrJob, DataInitPhase, DualApplyState,
     EngineSource, FakeDoris, FakeOracle, FullJob, FullJobConfig, InFlightWriteBarrier, ManualClock,
     MemoryNotifier, PauseController, RawTarget, RawWriter, ReaderConcurrency, ReaderRuntime,
-    ReaderStepOutcome, Row, RowKey, ShutdownSignal, SwapTarget, WriteGate, switch_source_light,
+    ReaderStepOutcome, RewindPolicy, Row, RowKey, ShutdownSignal, SwapTarget, WriteGate,
+    switch_source_light,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -813,6 +814,8 @@ async fn scenario_m_switch_source_light_increments_epoch_and_replays_from_standb
 
         let mut cfg = CdcStreamConfig::default_for(lot_schema("lot_hist"), "pod-1");
         cfg.lease_ttl = Duration::from_secs(120);
+        // The rewind starts before every MFGB serial (hw 0, 500k below them): read it inline.
+        cfg.parallel_split_threshold = 1_000_000;
         cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
         let mut cdc = h
@@ -840,7 +843,7 @@ async fn scenario_m_switch_source_light_increments_epoch_and_replays_from_standb
         let (mut cdc_b, sw) = switch_source_light(
             cdc,
             cfg,
-            Duration::from_secs(1800),
+            RewindPolicy::new(Duration::from_secs(1800), Duration::from_secs(1800)),
             Arc::clone(&h.coord) as _,
             Arc::clone(&mfgb) as _,
             Arc::clone(&h.doris) as _,
@@ -861,7 +864,11 @@ async fn scenario_m_switch_source_light_increments_epoch_and_replays_from_standb
         assert_eq!(sw.new_epoch, 1);
         assert_eq!(sw.new_source_name, "MFGB");
         assert_eq!(cdc_b.epoch(), 1);
-        assert!(sw.start_serial_hw >= 499_999);
+        // Every MFGB row is inside the rewind: the predecessor of the first one is 0 (no serial
+        // before it), not `first - 1`.
+        assert_eq!(sw.start_serial_hw, 0);
+        assert!(sw.plan.coverage_ms.is_some());
+        assert_eq!(sw.plan.switch_max_serial, 500_006);
 
         cdc_b.step_once(false).await.unwrap();
         h.assert_raw_v_matches("lot_hist", &mfgb);
@@ -1136,7 +1143,8 @@ async fn switch_source_multi_batch_rewind_and_post_switch_datainit_have_zero_reg
         let mfgb = mfga.spawn_standby("MFGB", 10);
 
         let mut cfg = CdcStreamConfig::default_for(lot_schema("lot_hist"), "pod-1");
-        cfg.lease_ttl = Duration::from_secs(120);
+        // Outlives the one-hour jump that puts the history before the rewind start.
+        cfg.lease_ttl = Duration::from_secs(7200);
         cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
         cfg.aimd_initial = 2;
@@ -1151,7 +1159,15 @@ async fn switch_source_multi_batch_rewind_and_post_switch_datainit_have_zero_reg
             .await
             .unwrap();
 
-        // K_DEL inserted at serial 500_000; K1 mutates 4 times (10 -> 20 -> 30 -> 40) at 500_001..500_004
+        // History older than the rewind start (MFGA 500_000, MFGB 10): MFGB is re-read from
+        // its predecessor, so the switch opens no hole below MFGB's serials.
+        mfga.insert("lot_hist", "K_OLD", 0).unwrap();
+        for _ in 0..2 {
+            cdc.step_once(false).await.unwrap();
+        }
+        h.clock.advance(Duration::from_secs(3600));
+
+        // K_DEL inserted at serial 500_001; K1 mutates 4 times (10 -> 20 -> 30 -> 40) at 500_002..500_005
         mfga.insert("lot_hist", "K_DEL", 999).unwrap();
         mfga.insert("lot_hist", "K1", 10).unwrap();
         mfga.update("lot_hist", "K1", "K1", 20).unwrap();
@@ -1172,7 +1188,7 @@ async fn switch_source_multi_batch_rewind_and_post_switch_datainit_have_zero_reg
         let (mut cdc_b, sw) = switch_source_light(
             cdc,
             cfg.clone(),
-            Duration::from_secs(1800),
+            RewindPolicy::new(Duration::from_secs(1800), Duration::from_secs(1800)),
             Arc::clone(&h.coord) as _,
             Arc::clone(&mfgb) as _,
             Arc::clone(&h.doris) as _,
@@ -1262,7 +1278,8 @@ async fn dual_apply_epoch_filter_prevents_unapplied_old_epoch_batch_from_resurre
         let mfgb = mfga.spawn_standby("MFGB", 10);
 
         let mut cfg = CdcStreamConfig::default_for(lot_schema("lot_hist"), "pod-1");
-        cfg.lease_ttl = Duration::from_secs(120);
+        // Outlives the one-hour jump that puts the history before the rewind start.
+        cfg.lease_ttl = Duration::from_secs(7200);
         cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
         cfg.parallel_split_threshold = 1_000_000;
@@ -1271,6 +1288,14 @@ async fn dual_apply_epoch_filter_prevents_unapplied_old_epoch_batch_from_resurre
             .start_cdc_with_cfg(cfg.clone(), Arc::clone(&mfga))
             .await
             .unwrap();
+
+        // History older than the rewind start: MFGB is re-read from its predecessor (serial 10),
+        // so the switch opens no hole below MFGB's serials and DataInit's `P` is MFGB's hw.
+        mfga.insert("lot_hist", "K_OLD", 0).unwrap();
+        cdc.step_once(false).await.unwrap();
+        let applied_old = cdc.applied_batch_id();
+        assert_eq!(applied_old, cdc.last_batch_id());
+        h.clock.advance(Duration::from_secs(3600));
 
         // Hold exclusive WriteGate so epoch-0 batch is logged (`last_batch_id > applied_batch_id`)
         // without being applied to Live yet!
@@ -1297,7 +1322,7 @@ async fn dual_apply_epoch_filter_prevents_unapplied_old_epoch_batch_from_resurre
         let (mut cdc_b, _) = switch_source_light(
             cdc,
             cfg,
-            Duration::from_secs(1800),
+            RewindPolicy::new(Duration::from_secs(1800), Duration::from_secs(1800)),
             Arc::clone(&h.coord) as _,
             Arc::clone(&mfgb) as _,
             Arc::clone(&h.doris) as _,
@@ -1314,13 +1339,14 @@ async fn dual_apply_epoch_filter_prevents_unapplied_old_epoch_batch_from_resurre
         .await
         .unwrap();
 
-        // Log MFGB's changes (including DELETE K_DUAL_DEL at serial 12) while WriteGate is still held,
+        // Log MFGB's changes (including DELETE K_DUAL_DEL at serial 13) while WriteGate is still held,
         // so `applied_batch_id` STILL lags behind the epoch-0 batch!
         cdc_b.step_once(false).await.unwrap();
-        assert!(cdc_b.high_watermark() >= 12);
-        assert_eq!(cdc_b.applied_batch_id(), 0);
+        assert_eq!(cdc_b.high_watermark(), 14);
+        assert_eq!(cdc_b.low_watermark(), 14, "no hole: P is past the delete");
+        assert_eq!(cdc_b.applied_batch_id(), applied_old);
 
-        // Start DataInit (`P = 12`): snapshot of MFGB has NO K_DUAL_DEL; CatchUp enables dual-apply!
+        // Start DataInit (`P = 14`): snapshot of MFGB has NO K_DUAL_DEL; CatchUp enables dual-apply!
         let mut di = DataInitCdcSession::begin(
             DataInitCdcConfig {
                 table: "lot_hist".into(),

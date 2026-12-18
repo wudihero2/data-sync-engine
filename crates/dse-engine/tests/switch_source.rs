@@ -1,0 +1,668 @@
+//! SwitchSource (light): deterministic reproductions of the rows a switch can lose, and a
+//! simulation where the old stream lags and transactions stay open across the switch.
+//!
+//! The sources are two independent FakeOracles fed the same changes, each assigning its own
+//! `SERIAL_ID` and `CDC_CREATED_AT` at insert time, like MFGA and MFGB written by the same
+//! application (`spawn_standby` assigns serials at commit time and would hide insert-time
+//! effects).
+//!
+//! Each reproduction guards one rule of [`dse_engine::switch`]:
+//! - `transaction_open_across_the_rewind_start`: the rewind covers the longest transaction
+//!   (and a shorter one is refused),
+//! - `quiet_table_open_transaction_after_the_rewind_start`: the start is the predecessor of the
+//!   first serial created at or after `T0`, not `first - 1`,
+//! - `lagging_old_stream`: `T0` is anchored on the old stream's coverage point, not on now.
+
+use dse_coord_local::{Clock, Local};
+use dse_core::Error;
+use dse_engine::testkit::{lot_key, lot_row, lot_schema};
+use dse_engine::{
+    CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState, FakeDoris, FakeOracle,
+    ManualClock, MemoryNotifier, PauseController, RewindPolicy, Row, RowKey, ShutdownSignal,
+    SwitchSourceResult, WriteGate, switch_source_light,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const T: &str = "lot_hist";
+const START_MS: u64 = 1_766_000_000_000;
+
+/// Two sources written by the same application (insert-time serials on each).
+struct Mirror {
+    a: Arc<FakeOracle>,
+    b: Arc<FakeOracle>,
+    clock: Arc<ManualClock>,
+    version: Mutex<u64>,
+}
+
+struct MirrorTx {
+    a: u64,
+    b: u64,
+}
+
+impl Mirror {
+    fn new() -> Self {
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let a = FakeOracle::with_start_serial("MFGA", Arc::clone(&clock) as _, 1);
+        let b = FakeOracle::with_start_serial("MFGB", Arc::clone(&clock) as _, 70_001);
+        a.create_table(lot_schema(T));
+        b.create_table(lot_schema(T));
+        Self {
+            a,
+            b,
+            clock,
+            version: Mutex::new(1),
+        }
+    }
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.clock.now().as_millis()).unwrap()
+    }
+    fn tick(&self, d: Duration) {
+        self.clock.advance(d);
+    }
+    fn row(&self, uk: &str, value: i64) -> Row {
+        let mut v = self.version.lock().unwrap();
+        *v += 1;
+        lot_row(uk, value, i64::try_from(self.now_ms()).unwrap(), *v)
+    }
+    fn begin(&self) -> MirrorTx {
+        MirrorTx {
+            a: self.a.begin_tx(T),
+            b: self.b.begin_tx(T),
+        }
+    }
+    fn tx_insert(&self, tx: &MirrorTx, uk: &str, value: i64) {
+        let r = self.row(uk, value);
+        self.a.tx_insert_row(tx.a, r.clone()).unwrap();
+        self.b.tx_insert_row(tx.b, r).unwrap();
+    }
+    fn tx_update(&self, tx: &MirrorTx, uk: &str, new_uk: &str, value: i64) {
+        let r = self.row(new_uk, value);
+        self.a.tx_update_row(tx.a, &lot_key(uk), r.clone()).unwrap();
+        self.b.tx_update_row(tx.b, &lot_key(uk), r).unwrap();
+    }
+    fn tx_delete(&self, tx: &MirrorTx, uk: &str) {
+        self.a.tx_delete_row(tx.a, &lot_key(uk)).unwrap();
+        self.b.tx_delete_row(tx.b, &lot_key(uk)).unwrap();
+    }
+    fn commit(&self, tx: MirrorTx) {
+        self.a.commit_tx(tx.a).unwrap();
+        self.b.commit_tx(tx.b).unwrap();
+    }
+    fn rollback(&self, tx: MirrorTx) {
+        self.a.rollback_tx(tx.a).unwrap();
+        self.b.rollback_tx(tx.b).unwrap();
+    }
+    fn insert(&self, uk: &str, value: i64) {
+        let tx = self.begin();
+        self.tx_insert(&tx, uk, value);
+        self.commit(tx);
+    }
+    fn update(&self, uk: &str, new_uk: &str, value: i64) {
+        let tx = self.begin();
+        self.tx_update(&tx, uk, new_uk, value);
+        self.commit(tx);
+    }
+    fn delete(&self, uk: &str) {
+        let tx = self.begin();
+        self.tx_delete(&tx, uk);
+        self.commit(tx);
+    }
+}
+
+/// The engine side: FakeDoris, local coordination and a CDC stream on MFGA.
+struct Engine {
+    coord: Arc<Local>,
+    doris: Arc<FakeDoris>,
+    notifier: Arc<MemoryNotifier>,
+    pause: PauseController,
+    shutdown: ShutdownSignal,
+    gate: WriteGate,
+    dual_apply: Arc<Mutex<DualApplyState>>,
+    clock: Arc<ManualClock>,
+}
+
+impl Engine {
+    fn new(m: &Mirror) -> Self {
+        let clock = Arc::clone(&m.clock);
+        let coord = Arc::new(Local::new(Arc::clone(&clock) as _));
+        let notifier = Arc::new(MemoryNotifier::new());
+        let gate = WriteGate::new(
+            Arc::clone(&coord) as _,
+            Arc::clone(&coord) as _,
+            Arc::clone(&notifier) as _,
+            Arc::clone(&clock) as _,
+            4,
+            Duration::from_secs(30),
+        );
+        Self {
+            coord,
+            doris: FakeDoris::new(),
+            notifier,
+            pause: PauseController::new(),
+            shutdown: ShutdownSignal::new(),
+            gate,
+            dual_apply: Arc::new(Mutex::new(DualApplyState::default())),
+            clock,
+        }
+    }
+
+    fn cfg(worker: &str) -> CdcStreamConfig {
+        let mut c = CdcStreamConfig::default_for(lot_schema(T), worker);
+        // The manual clock jumps: keep the lease alive across the jumps.
+        c.lease_ttl = Duration::from_secs(24 * 3600);
+        c.trigger.max_wait = Duration::ZERO;
+        c.checkpoint_interval = Duration::ZERO;
+        c.parallel_split_threshold = 10_000_000;
+        c.max_poll_serials = Some(4);
+        c
+    }
+
+    async fn start(&self, source: &Arc<FakeOracle>) -> CdcStreamJob {
+        CdcStreamJob::start(
+            Self::cfg("pod-1"),
+            Arc::clone(&self.coord) as _,
+            Arc::clone(source) as _,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&self.coord) as _,
+            Arc::clone(&self.coord) as _,
+            self.gate.clone(),
+            Arc::clone(&self.notifier) as _,
+            self.pause.clone(),
+            self.shutdown.clone(),
+            Arc::clone(&self.clock) as _,
+            Arc::clone(&self.dual_apply),
+        )
+        .await
+        .unwrap()
+        .expect("lease")
+    }
+
+    async fn switch(
+        &self,
+        old: CdcStreamJob,
+        to: &Arc<FakeOracle>,
+        rewind: RewindPolicy,
+    ) -> dse_core::Result<(CdcStreamJob, SwitchSourceResult)> {
+        switch_source_light(
+            old,
+            Self::cfg("pod-2"),
+            rewind,
+            Arc::clone(&self.coord) as _,
+            Arc::clone(to) as _,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&self.coord) as _,
+            Arc::clone(&self.coord) as _,
+            self.gate.clone(),
+            Arc::clone(&self.notifier) as _,
+            self.pause.clone(),
+            self.shutdown.clone(),
+            Arc::clone(&self.clock) as _,
+            Arc::clone(&self.dual_apply),
+        )
+        .await
+    }
+
+    fn raw_v(&self) -> BTreeMap<RowKey, Row> {
+        self.doris
+            .raw_v(T)
+            .into_iter()
+            .map(|(k, r)| (k, r.row))
+            .collect()
+    }
+}
+
+async fn drain(job: &mut CdcStreamJob) {
+    for _ in 0..1000 {
+        if job.step_once(false).await.unwrap() == CdcStepOutcome::Idle {
+            return;
+        }
+    }
+    panic!("the stream did not catch up");
+}
+
+/// Keys of `want` and `got` that differ (missing, stale or different), by `uk`.
+fn diff(want: &BTreeMap<RowKey, Row>, got: &BTreeMap<RowKey, Row>) -> Vec<String> {
+    let uk = |k: &RowKey| match &k[0] {
+        dse_engine::Datum::Str(s) => s.clone(),
+        other => format!("{other:?}"),
+    };
+    let mut out: Vec<String> = want
+        .iter()
+        .filter(|(k, v)| got.get(*k) != Some(*v))
+        .map(|(k, _)| uk(k))
+        .chain(got.keys().filter(|k| !want.contains_key(*k)).map(uk))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn policy(rewind_s: u64, max_txn_s: u64) -> RewindPolicy {
+    RewindPolicy::new(
+        Duration::from_secs(rewind_s),
+        Duration::from_secs(max_txn_s),
+    )
+}
+
+fn seed_rows(m: &Mirror, n: usize) {
+    for i in 0..n {
+        m.insert(&format!("K{i:02}"), i as i64);
+    }
+}
+
+/// A transaction that starts long before the switch and commits after it.
+#[tokio::test]
+async fn transaction_open_across_the_rewind_start() {
+    // A rewind shorter than the longest transaction is refused, before the stream is stopped.
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    seed_rows(&m, 2);
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    let Err(err) = e.switch(job, &m.b, policy(5, 30)).await else {
+        panic!("the switch was not refused");
+    };
+    assert!(
+        matches!(&err, Error::InvalidInput(s) if s.contains("max_transaction_duration")),
+        "{err}"
+    );
+
+    // Rewind 25 s >= the 21 s transaction: nothing is lost.
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    seed_rows(&m, 10);
+    m.tick(Duration::from_secs(1));
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    m.tick(Duration::from_secs(1));
+    let long = m.begin();
+    m.tx_insert(&long, "LONG", 7);
+    m.tx_update(&long, "K01", "K01", 101);
+    for i in 0..20 {
+        m.tick(Duration::from_secs(1));
+        let k = format!("K{:02}", 2 + i % 8);
+        m.update(&k, &k, 1000 + i);
+    }
+    drain(&mut job).await; // LONG and K01's update are holes on MFGA
+    let (mut job, sw) = e.switch(job, &m.b, policy(25, 21)).await.unwrap();
+    assert_eq!((sw.old_epoch, sw.new_epoch), (0, 1));
+    m.tick(Duration::from_secs(1));
+    m.commit(long);
+    m.tick(Duration::from_secs(1));
+    m.insert("AFTER", 1);
+    drain(&mut job).await;
+    assert_eq!(m.a.rows(T), m.b.rows(T));
+    assert_eq!(diff(&m.b.rows(T), &e.raw_v()), Vec::<String>::new());
+}
+
+/// Quiet table: a transaction starts after the rewind start and is still open at the switch,
+/// so the first committed serial after the rewind start is newer than its serials.
+#[tokio::test]
+async fn quiet_table_open_transaction_after_the_rewind_start() {
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    seed_rows(&m, 5);
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    m.tick(Duration::from_secs(100));
+    let long = m.begin(); // starts 30 s before the switch (inside the 60 s rewind)
+    m.tx_insert(&long, "LONG", 7);
+    m.tick(Duration::from_secs(20));
+    m.insert("X", 1); // first commit after the rewind start, newer serial than LONG
+    m.tick(Duration::from_secs(10));
+    drain(&mut job).await;
+    let (mut job, sw) = e.switch(job, &m.b, policy(60, 45)).await.unwrap();
+    // The predecessor of X's serial on MFGB is the last seed row, not LONG's serial.
+    assert_eq!(sw.start_serial_hw, 70_005);
+    // LONG's serial is not visible yet: a hole on the new source once X is read.
+    job.step_once(false).await.unwrap();
+    assert_eq!(job.open_holes(), vec![(70_006, 70_006)]);
+    m.commit(long);
+    m.tick(Duration::from_secs(1));
+    drain(&mut job).await;
+    assert_eq!(diff(&m.b.rows(T), &e.raw_v()), Vec::<String>::new());
+    assert!(job.open_holes().is_empty());
+}
+
+/// The live failure: the old stream lags (its last complete poll is long before the switch),
+/// so a rewind anchored on now misses the gap: inserts go missing and deletes, key changes and
+/// updates are never applied.
+#[tokio::test]
+async fn lagging_old_stream() {
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    seed_rows(&m, 10);
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    let covered = job.coverage_ms().expect("caught up");
+    // The stream stops polling (slow loads, stalled source) while writes go on for 20 s.
+    m.tick(Duration::from_secs(2));
+    m.insert("GAP_INS", 1);
+    m.tick(Duration::from_secs(1));
+    m.delete("K03");
+    m.tick(Duration::from_secs(1));
+    m.update("K04", "K04X", 44);
+    m.tick(Duration::from_secs(1));
+    m.update("K05", "K05", 55);
+    m.tick(Duration::from_secs(14));
+    m.insert("RECENT", 2);
+    m.tick(Duration::from_secs(1));
+    let (mut job, sw) = e.switch(job, &m.b, policy(5, 2)).await.unwrap();
+    assert_eq!(sw.plan.coverage_ms, Some(covered));
+    assert_eq!(sw.plan.rewind_start_ms, covered - 5_000);
+    drain(&mut job).await;
+    assert_eq!(diff(&m.b.rows(T), &e.raw_v()), Vec::<String>::new());
+}
+
+/// A stream that never completed a poll has no coverage point: the switch is refused instead
+/// of guessing a rewind start.
+#[tokio::test]
+async fn switch_without_a_coverage_point_is_refused() {
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    seed_rows(&m, 3);
+    let job = e.start(&m.a).await;
+    assert_eq!(job.coverage_ms(), None);
+    let Err(err) = e.switch(job, &m.b, policy(60, 30)).await else {
+        panic!("the switch was not refused");
+    };
+    assert!(
+        matches!(&err, Error::InvalidInput(s) if s.contains("coverage")),
+        "{err}"
+    );
+}
+
+/// The coverage point never claims a change that is only buffered: a long transaction that
+/// commits into a hole is read into the buffer while the trigger waits, and coverage moves
+/// past its commit only once it is in `log`.
+#[tokio::test]
+async fn coverage_waits_for_buffered_rows() {
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    m.insert("K1", 1);
+    let long = m.begin();
+    m.tx_insert(&long, "LONG", 2);
+    m.insert("K3", 3);
+    let mut cfg = Engine::cfg("pod-1");
+    cfg.trigger.max_wait = Duration::from_secs(60);
+    cfg.trigger.max_rows = 1_000_000;
+    let mut job = CdcStreamJob::start(
+        cfg,
+        Arc::clone(&e.coord) as _,
+        Arc::clone(&m.a) as _,
+        Arc::clone(&e.doris) as _,
+        Arc::clone(&e.doris) as _,
+        Arc::clone(&e.coord) as _,
+        Arc::clone(&e.coord) as _,
+        e.gate.clone(),
+        Arc::clone(&e.notifier) as _,
+        e.pause.clone(),
+        e.shutdown.clone(),
+        Arc::clone(&e.clock) as _,
+        Arc::clone(&e.dual_apply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // K1 and K3 wait in the buffer: nothing is covered yet.
+    assert_eq!(job.step_once(false).await.unwrap(), CdcStepOutcome::Idle);
+    assert_eq!(job.coverage_ms(), None);
+    m.tick(Duration::from_secs(61));
+    let flushed_at = i64::try_from(m.now_ms()).unwrap();
+    assert!(matches!(
+        job.step_once(false).await.unwrap(),
+        CdcStepOutcome::Processed { .. }
+    ));
+    assert_eq!(job.coverage_ms(), Some(flushed_at));
+    assert_eq!(job.open_holes().len(), 1, "LONG's serial");
+    // LONG commits into the hole and is buffered (the trigger waits 60 s): not covered.
+    m.commit(long);
+    m.tick(Duration::from_secs(1));
+    assert_eq!(job.step_once(false).await.unwrap(), CdcStepOutcome::Idle);
+    assert_eq!(job.coverage_ms(), Some(flushed_at));
+    m.tick(Duration::from_secs(60));
+    let logged_at = i64::try_from(m.now_ms()).unwrap();
+    assert!(matches!(
+        job.step_once(false).await.unwrap(),
+        CdcStepOutcome::Processed { .. }
+    ));
+    assert_eq!(job.coverage_ms(), Some(logged_at));
+    assert!(job.open_holes().is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Simulation: the old stream lags and transactions stay open across the switch
+// ---------------------------------------------------------------------------------------------
+
+/// Deterministic xorshift64* PRNG.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1) ^ 0x9E37_79B9_7F4A_7C15)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 { 0 } else { self.next() % n }
+    }
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.below(hi - lo)
+    }
+}
+
+struct OpenTx {
+    tx: MirrorTx,
+    opened_ms: u64,
+    keys: Vec<String>,
+    inserts_only: bool,
+}
+
+struct SimOutcome {
+    wrong: Vec<String>,
+    holes_after_switch: usize,
+    lag_at_switch_ms: i64,
+    open_at_switch: usize,
+}
+
+/// Random mirrored workload with transactions up to `max_transaction_duration`, a stream that
+/// lags in random stretches, and one switch in the middle that always happens while the old
+/// stream lags and a transaction is open.
+async fn simulate(seed: u64) -> SimOutcome {
+    let max_txn_ms = 20_000u64;
+    let rewind = policy(30, 20);
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    let mut rng = Rng::new(seed);
+    let mut existing: BTreeSet<String> = BTreeSet::new();
+    let mut locked: BTreeSet<String> = BTreeSet::new();
+    let mut next_key = 0u32;
+    let mut fresh = |p: &str| {
+        next_key += 1;
+        format!("{p}{next_key:04}")
+    };
+    for _ in 0..20 {
+        let k = fresh("S");
+        m.insert(&k, 1);
+        existing.insert(k);
+    }
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    let mut open: Vec<OpenTx> = Vec::new();
+    let mut lag_until = 0u64;
+    let steps = 300;
+    let switch_at = steps / 2;
+    let mut out = SimOutcome {
+        wrong: Vec::new(),
+        holes_after_switch: 0,
+        lag_at_switch_ms: 0,
+        open_at_switch: 0,
+    };
+    for step in 0..steps {
+        m.tick(Duration::from_millis(rng.below(1500)));
+        let now = m.now_ms();
+        // Commit (or roll back) transactions before they exceed the longest transaction.
+        let mut i = 0;
+        while i < open.len() {
+            let age = now - open[i].opened_ms;
+            if age + 1500 >= max_txn_ms || rng.below(100) < 6 {
+                let o = open.swap_remove(i);
+                for k in &o.keys {
+                    locked.remove(k);
+                }
+                if o.inserts_only && rng.below(4) == 0 {
+                    m.rollback(o.tx);
+                    for k in &o.keys {
+                        existing.remove(k);
+                    }
+                } else {
+                    m.commit(o.tx);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        // Right before the switch, make sure a transaction is open across it.
+        let force_tx = step + 1 == switch_at && open.is_empty();
+        let free: Vec<String> = existing.difference(&locked).cloned().collect();
+        match if force_tx { 0 } else { rng.below(10) } {
+            0 if open.len() < 3 => {
+                let o = OpenTx {
+                    tx: m.begin(),
+                    opened_ms: now,
+                    keys: vec![fresh("T")],
+                    inserts_only: true,
+                };
+                m.tx_insert(&o.tx, &o.keys[0], rng.below(1000) as i64);
+                existing.insert(o.keys[0].clone());
+                locked.insert(o.keys[0].clone());
+                open.push(o);
+            }
+            1..=4 if !open.is_empty() => {
+                let i = rng.below(open.len() as u64) as usize;
+                let o = &mut open[i];
+                if free.is_empty() || rng.below(3) == 0 {
+                    let k = fresh("T");
+                    m.tx_insert(&o.tx, &k, rng.below(1000) as i64);
+                    existing.insert(k.clone());
+                    locked.insert(k.clone());
+                    o.keys.push(k);
+                } else {
+                    let k = free[rng.below(free.len() as u64) as usize].clone();
+                    o.inserts_only = false;
+                    locked.insert(k.clone());
+                    o.keys.push(k.clone());
+                    match rng.below(4) {
+                        0 => {
+                            m.tx_delete(&o.tx, &k);
+                            existing.remove(&k);
+                        }
+                        1 => {
+                            let nk = fresh("R");
+                            m.tx_update(&o.tx, &k, &nk, rng.below(1000) as i64);
+                            existing.remove(&k);
+                            existing.insert(nk.clone());
+                            locked.insert(nk.clone());
+                            o.keys.push(nk);
+                        }
+                        _ => m.tx_update(&o.tx, &k, &k, rng.below(1000) as i64),
+                    }
+                }
+            }
+            _ => {
+                if free.is_empty() || rng.below(3) == 0 {
+                    let k = fresh("A");
+                    m.insert(&k, rng.below(1000) as i64);
+                    existing.insert(k);
+                } else {
+                    let k = free[rng.below(free.len() as u64) as usize].clone();
+                    match rng.below(4) {
+                        0 => {
+                            m.delete(&k);
+                            existing.remove(&k);
+                        }
+                        1 => {
+                            let nk = fresh("R");
+                            m.update(&k, &nk, rng.below(1000) as i64);
+                            existing.remove(&k);
+                            existing.insert(nk);
+                        }
+                        _ => m.update(&k, &k, rng.below(1000) as i64),
+                    }
+                }
+            }
+        }
+        // The stream lags in random stretches of up to 40 s, and always for the 25 steps
+        // (about 19 s) before the switch.
+        if step + 25 == switch_at {
+            lag_until = u64::MAX;
+        }
+        if now >= lag_until {
+            if rng.below(25) == 0 {
+                lag_until = now + rng.range(5_000, 40_000);
+            } else {
+                job.step_once(false).await.unwrap();
+            }
+        }
+        if step == switch_at {
+            lag_until = 0;
+            let covered = job.coverage_ms().expect("the stream caught up once");
+            out.lag_at_switch_ms = i64::try_from(m.now_ms()).unwrap() - covered;
+            out.open_at_switch = open.len();
+            let (new_job, sw) = e.switch(job, &m.b, rewind).await.unwrap();
+            assert_eq!(sw.plan.coverage_ms, Some(covered), "seed {seed}");
+            job = new_job;
+            // Serials of transactions still open are holes on the new source.
+            job.step_once(false).await.unwrap();
+            job.step_once(false).await.unwrap();
+            out.holes_after_switch = job.open_holes().len();
+        }
+    }
+    for o in open.drain(..) {
+        m.commit(o.tx);
+    }
+    m.tick(Duration::from_secs(1));
+    drain(&mut job).await;
+    assert_eq!(m.a.rows(T), m.b.rows(T), "seed {seed}: sources diverged");
+    assert_eq!(job.epoch(), 1, "seed {seed}");
+    out.wrong = diff(&m.b.rows(T), &e.raw_v());
+    out
+}
+
+#[tokio::test]
+async fn simulated_switches_with_a_lagging_stream_never_skip_a_committed_row() {
+    const SEEDS: u64 = 64;
+    let mut with_holes = 0;
+    for seed in 1..=SEEDS {
+        let o = simulate(seed).await;
+        assert!(
+            o.wrong.is_empty(),
+            "seed {seed}: switch got {:?} wrong (lag {} ms, {} open transactions)",
+            o.wrong,
+            o.lag_at_switch_ms,
+            o.open_at_switch
+        );
+        assert!(
+            o.lag_at_switch_ms >= 15_000,
+            "seed {seed}: the stream did not lag"
+        );
+        assert!(o.open_at_switch > 0, "seed {seed}: no transaction was open");
+        with_holes += usize::from(o.holes_after_switch > 0);
+    }
+    // Transactions open across the switch were tracked as holes on the new source.
+    assert!(
+        with_holes > 0,
+        "no open transaction became a hole on the new source"
+    );
+    eprintln!("holes on the new source after {with_holes} of {SEEDS} switches");
+}

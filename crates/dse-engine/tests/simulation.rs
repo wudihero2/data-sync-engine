@@ -23,7 +23,7 @@ use dse_core::Error;
 use dse_engine::testkit::{lot_raw_v, lot_schema, lot_schema_with_meta, renamed_meta};
 use dse_engine::{
     CdcStreamConfig, CdcStreamJob, DataInitCdcConfig, DataInitCdcSession, DualApplyState,
-    FakeDoris, FakeOracle, ManualClock, MemoryNotifier, PauseController, Row, RowKey,
+    FakeDoris, FakeOracle, ManualClock, MemoryNotifier, PauseController, RewindPolicy, Row, RowKey,
     ShutdownSignal, WriteGate, switch_source_light,
 };
 use proptest::prelude::*;
@@ -339,7 +339,10 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
                 active_di = Some((di, pre_versions));
             }
             // 92..97: SwitchSource (light, MFGA -> MFGB) mid-run when no DataInit is active
-            92..97 if !switched && active_di.is_none() && step > 18 => {
+            // (only once the stream has a coverage point: a switch without one is refused)
+            92..97
+                if !switched && active_di.is_none() && step > 18 && cdc.coverage_ms().is_some() =>
+            {
                 // Model failover: uncommitted txs on failed MFGA roll back on crash
                 for tx in active_oracle.open_tx_ids() {
                     active_oracle.rollback_tx(tx).unwrap();
@@ -349,7 +352,10 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
                 let (new_cdc, sw) = switch_source_light(
                     cdc,
                     make_cfg(worker_seq),
-                    Duration::from_secs(1800),
+                    // MFGB mirrors commits (commit-time serials), so no transaction is ever
+                    // open on it and a short rewind is enough; it starts after MFGB's oldest
+                    // rows, so the new stream starts at a real predecessor.
+                    RewindPolicy::new(Duration::from_secs(30), Duration::from_secs(30)),
                     Arc::clone(&coord) as _,
                     Arc::clone(&mfgb) as _,
                     Arc::clone(&doris) as _,

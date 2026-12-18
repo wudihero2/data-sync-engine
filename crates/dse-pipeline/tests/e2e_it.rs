@@ -943,12 +943,11 @@ async fn switch_source_mfga_to_mfgb() {
 ///
 /// 1. The pipeline switch MFGA -> MFGB re-reads from before the old stream's coverage point:
 ///    raw_v equals the source.
-/// 2. The engine's `switch_source_light` MFGB -> MFGA with a 3 s rewind (anchored on "now")
-///    after the same kind of stall: every key raw_v gets wrong had its last change committed
-///    in the gap, i.e. not read by the MFGB stream (after its high watermark or in a hole) and
-///    not re-read from MFGA (at or before the engine's start serial).
+/// 2. The engine's `switch_source_light` MFGB -> MFGA in-process after the same kind of stall
+///    (before the fix it anchored a 3 s rewind on now and lost about 2000 keys here): it
+///    anchors on the MFGB stream's coverage point, so raw_v equals the source.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn switch_source_lagging_stream_repro() {
+async fn switch_source_after_a_stall_both_ways() {
     with_fixture("switch_lag", 500, |fx| async move {
         let h = start_stream(&fx).await;
         let task = fx.spawn_stream(&h);
@@ -992,6 +991,7 @@ async fn switch_source_lagging_stream_repro() {
             (hw, holes, g.take().unwrap())
         };
         let ctx = &fx.ctx;
+        let rewind = ctx.settings.switch.for_source("MFGA");
         let (job, r) = switch_source_light(
             old,
             cdc_config(
@@ -1000,7 +1000,7 @@ async fn switch_source_lagging_stream_repro() {
                 &CdcStreamParams::default(),
                 1,
             ),
-            Duration::from_secs(3),
+            rewind,
             Arc::clone(&ctx.leases),
             ctx.source("MFGA").unwrap(),
             Arc::clone(&ctx.sinks.log),
@@ -1019,12 +1019,22 @@ async fn switch_source_lagging_stream_repro() {
         job.graceful_shutdown().await.unwrap();
         h.shutdown(ctx).await.unwrap();
         ctx.pause.resume(&fx.table);
+        let now = i64::try_from(ctx.clock.now().as_millis()).unwrap();
+        let coverage = r.plan.coverage_ms.expect("the MFGB stream caught up once");
         eprintln!(
-            "engine switch_source_light after a 6 s stall: MFGB stream hw {hw_b} ({} holes), \
-             MFGA re-read from {}",
+            "engine switch_source_light after a 6 s stall (coverage lag {} ms): MFGB stream \
+             hw {hw_b} ({} holes), MFGA re-read from {} (T0 {})",
+            now - coverage,
             holes_b.len(),
-            r.start_serial_hw + 1
+            r.start_serial_hw + 1,
+            r.plan.rewind_start_ms
         );
+        assert!(
+            now - coverage >= 5_000,
+            "no stall: coverage lag {} ms",
+            now - coverage
+        );
+        assert_eq!(r.plan.rewind_start_ms, coverage - ms_i64(rewind.rewind));
         let h2 = start_stream(&fx).await;
         let task2 = fx.spawn_stream(&h2);
         join_all(ws).await;
@@ -1082,61 +1092,12 @@ async fn switch_source_lagging_stream_repro() {
             changed.len(),
             want.len()
         );
-        let keys: std::collections::BTreeSet<(String, i64)> = missing
-            .iter()
-            .chain(&stale)
-            .chain(&changed)
-            .cloned()
-            .collect();
         assert!(
-            !keys.is_empty(),
-            "the engine switch lost nothing: no stall?"
-        );
-        // Why: the last change of every wrong key (its composite key in the CDC images: a
-        // re-key's B row carries the old key) is in the gap.
-        let (env, t) = (fx.env.clone(), fx.t.clone());
-        let start_a = r.start_serial_hw;
-        let keys2 = keys.clone();
-        let report = tokio::task::spawn_blocking(move || {
-            let last = |c: &oracle::Connection, lot: &str, seq: i64| -> (i64, String) {
-                c.query_row_as(
-                    &format!(
-                        "SELECT MAX(SERIAL_ID), TO_CHAR(MAX(CDC_CREATED_AT), 'HH24:MI:SS.FF3') \
-                         FROM {t}_CDC WHERE LOT_ID = :1 AND SEQ_NO = :2"
-                    ),
-                    &[&lot, &seq],
-                )
-                .unwrap()
-            };
-            let (a, b) = (owner_conn(&env, &env.a), owner_conn(&env, &env.b));
-            keys2
-                .iter()
-                .map(|(lot, seq)| {
-                    (
-                        format!("{lot}/{seq}"),
-                        last(&a, lot, *seq),
-                        last(&b, lot, *seq),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap();
-        for (key, (sa, ta), (sb, tb)) in &report {
-            let (sa, sb) = (*sa as u64, *sb as u64);
-            let unread_b = sb > hw_b || holes_b.iter().any(|(lo, hi)| (*lo..=*hi).contains(&sb));
-            assert!(
-                unread_b && sa <= start_a,
-                "{key}: last change MFGA serial {sa} ({ta}), MFGB serial {sb} ({tb}); \
-                 MFGB stream hw {hw_b}, MFGA re-read from {}",
-                start_a + 1
-            );
-        }
-        eprintln!(
-            "all {} wrong keys: last change not read on MFGB (serial > {hw_b} or a hole) and \
-             not re-read on MFGA (serial <= {start_a}); e.g. {:?}",
-            report.len(),
-            &report[..report.len().min(3)]
+            missing.is_empty() && stale.is_empty() && changed.is_empty(),
+            "engine switch after a stall: missing {:?}, stale {:?}, changed {:?}",
+            &missing[..missing.len().min(5)],
+            &stale[..stale.len().min(5)],
+            &changed[..changed.len().min(5)]
         );
         fx.stop_stream(&h2, task2).await;
     })
@@ -1256,4 +1217,8 @@ async fn rename_meta_columns_mid_stream() {
         fx.stop_stream(&h, task).await;
     })
     .await;
+}
+
+fn ms_i64(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap()
 }

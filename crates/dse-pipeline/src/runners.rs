@@ -14,7 +14,7 @@ use crate::context::{PipelineContext, SyncMode, TableEntry};
 use crate::control::OpRequest;
 use crate::ops::run_op;
 use crate::stream::{CdcHandle, StreamStats, load_checkpoint};
-use crate::switch::SwitchPlan;
+use crate::switch::SwitchRecord;
 use chrono::{DateTime, Utc};
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::snowflake::Snowflake;
@@ -590,7 +590,7 @@ pub async fn run_switch_source(
         },
     )
     .await?;
-    let plan: SwitchPlan =
+    let SwitchRecord { plan, .. } =
         serde_json::from_value(v).map_err(|e| Error::Backend(format!("bad switch result: {e}")))?;
     ctx.refresh_table(table).await?;
     Ok(SwitchSourceOutcome {

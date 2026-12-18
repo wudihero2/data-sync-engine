@@ -11,6 +11,7 @@ use crate::row::{datum_at, datum_epoch_ms};
 use crate::runtime::{
     EnumeratorLease, PauseController, ReaderRuntime, ReaderStepOutcome, ShutdownSignal,
 };
+use crate::switch::{RewindAnchor, RewindPolicy, SwitchPlan, plan_switch};
 use crate::traits::{
     ApplyRequest, BackupRetention, EngineSource, LogSink, RawApplier, RawTarget, RawWriteBatch,
     RawWriter, SwapReceipt, SwapTarget, retention_deadline_ms,
@@ -933,22 +934,25 @@ pub struct SwitchSourceResult {
     pub new_epoch: u32,
     pub new_source_name: String,
     pub start_serial_hw: u64,
+    /// The full plan (rewind start, coverage point, apply barrier).
+    pub plan: SwitchPlan,
 }
 
-/// Lightweight `SwitchSource` (design section 9):
-/// 1. Stop old enumerator and release its lease.
-/// 2. Increment `epoch = old_epoch + 1`.
-/// 3. Binary search on `new_source` for the first `SERIAL_ID` with
-///    `CDC_CREATED_AT >= switch_time - rewind_window`.
-/// 4. Persist new checkpoint (`epoch + 1`, new `hw`, empty holes), start new `CdcStreamJob`,
-///    and atomically drain the rewind window `[start_serial ..= max_serial_at_switch]` into `log`
-///    before applying it to `raw` in a single `apply_log_to_raw` range so `epoch + 1` never
-///    causes transient user-visible time-travel regression on `raw_v`.
+/// Lightweight `SwitchSource` (design section 9), following the rules in [`crate::switch`]:
+/// 1. Take the old stream's coverage point, stop its enumerator and release its lease.
+/// 2. Plan the switch: `epoch + 1`, rewind start `T0 = min(now, coverage) - rewind` (the
+///    rewind validated against `max_transaction_duration`), new high watermark at the
+///    predecessor of the first serial created at or after `T0`, apply barrier at the new
+///    source's `MAX(SERIAL_ID)`.
+/// 3. Persist the new checkpoint under a fresh lease and start the new `CdcStreamJob`, which
+///    drains `[start_serial_hw + 1 ..= switch_max_serial]` into `log` (open serials become
+///    holes) before applying it to `raw` in one range, so `epoch + 1` never causes a transient
+///    time-travel regression on `raw_v`.
 #[allow(clippy::too_many_arguments)]
 pub async fn switch_source_light(
     old_cdc: CdcStreamJob,
     new_cfg: CdcStreamConfig,
-    rewind_window: Duration,
+    rewind: RewindPolicy,
     leases: Arc<dyn LeaseStore>,
     new_source: Arc<dyn EngineSource>,
     log_sink: Arc<dyn LogSink>,
@@ -962,26 +966,32 @@ pub async fn switch_source_light(
     clock: Arc<dyn Clock>,
     dual_apply: Arc<Mutex<DualApplyState>>,
 ) -> Result<(CdcStreamJob, SwitchSourceResult)> {
+    rewind.validate()?;
     let table = old_cdc.table().to_string();
-    let old_epoch = old_cdc.epoch();
-    let last_batch_id = old_cdc.last_batch_id();
-    let applied_batch_id = old_cdc.applied_batch_id();
+    let schema = Arc::clone(old_cdc.schema());
+    let coverage = old_cdc.coverage_ms();
+    let current = TableCheckpointState {
+        source_name: old_cdc.source_name().to_string(),
+        epoch: old_cdc.epoch(),
+        last_batch_id: old_cdc.last_batch_id(),
+        applied_batch_id: old_cdc.applied_batch_id(),
+        ..TableCheckpointState::default()
+    };
 
     // 1. Stop old enumerator and release its lease
     old_cdc.graceful_shutdown().await?;
 
-    // 2. Compute new epoch and binary-search start serial on new source
-    let new_epoch = old_epoch.checked_add(1).ok_or(Error::Overflow)?;
-    let rewind_ms = i64::try_from(rewind_window.as_millis()).unwrap_or(0);
-    let target_time_ms = new_source.current_time_ms().saturating_sub(rewind_ms);
-    let switch_max_serial = new_source.max_serial_id(&table).await?.unwrap_or(0);
-    let start_serial_hw = match new_source
-        .binary_search_serial_by_time(&table, target_time_ms)
-        .await?
-    {
-        Some(first_id) => first_id.saturating_sub(1),
-        None => switch_max_serial,
-    };
+    // 2. Plan from the old stream's coverage point
+    let now_ms = i64::try_from(clock.now().as_millis()).unwrap_or(i64::MAX);
+    let plan = plan_switch(
+        &current,
+        &schema,
+        new_source.as_ref(),
+        rewind,
+        RewindAnchor::Coverage(coverage),
+        now_ms,
+    )
+    .await?;
 
     // 3. Acquire a fresh lease to write the incremented-epoch checkpoint with a newer fencing token
     let Some(switch_lease) = EnumeratorLease::acquire(
@@ -994,28 +1004,13 @@ pub async fn switch_source_light(
     else {
         return Err(Error::Busy);
     };
-
-    let new_state = TableCheckpointState {
-        source_name: new_source.source_name().to_string(),
-        epoch: new_epoch,
-        hw: start_serial_hw,
-        holes: Vec::new(),
-        last_batch_id,
-        applied_batch_id,
-        incr_watermark_ms: None,
-        rewind_apply_barrier: (switch_max_serial > start_serial_hw).then_some(switch_max_serial),
-    };
-    let cp = Checkpoint {
-        table: table.clone(),
-        token: switch_lease.fencing_token(),
-        state: new_state.to_json()?,
-    };
-    state_store.save_batch(&[cp]).await?;
+    plan.save(state_store.as_ref(), &table, &switch_lease)
+        .await?;
     switch_lease.release().await?;
 
-    // 4. Start new CdcStreamJob on new_source and defer apply until the full rewind window
-    //    `[start_serial_hw + 1 ..= switch_max_serial]` is in `log` (single atomic apply!).
-    let mut new_job = CdcStreamJob::start(
+    // 4. Start new CdcStreamJob on new_source; it restores the apply barrier from the
+    //    checkpoint, so the rewind window is applied in one range.
+    let new_job = CdcStreamJob::start(
         new_cfg,
         leases,
         Arc::clone(&new_source),
@@ -1033,15 +1028,12 @@ pub async fn switch_source_light(
     .await?
     .ok_or(Error::Busy)?;
 
-    if switch_max_serial > start_serial_hw {
-        new_job.set_rewind_apply_barrier(switch_max_serial);
-    }
-
     let res = SwitchSourceResult {
-        old_epoch,
-        new_epoch,
-        new_source_name: new_source.source_name().to_string(),
-        start_serial_hw,
+        old_epoch: plan.old_epoch,
+        new_epoch: plan.new_epoch,
+        new_source_name: plan.new_source.clone(),
+        start_serial_hw: plan.start_serial_hw,
+        plan,
     };
     Ok((new_job, res))
 }

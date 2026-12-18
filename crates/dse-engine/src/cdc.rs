@@ -210,6 +210,11 @@ pub struct CdcStreamJob {
     attempt_counter: u64,
     pending_buffer: PendingRows,
     rewind_apply_barrier: Option<u64>,
+    /// Start (clock ms) of the last step after which every change committed before it on the
+    /// source was in `log` (see [`Self::coverage_ms`]).
+    coverage_ms: Option<i64>,
+    /// `coverage_ms` as of the last checkpoint save.
+    saved_coverage_ms: Option<i64>,
 }
 
 impl CdcStreamJob {
@@ -280,6 +285,8 @@ impl CdcStreamJob {
             attempt_counter: 0,
             pending_buffer: PendingRows::default(),
             rewind_apply_barrier: saved.rewind_apply_barrier,
+            coverage_ms: None,
+            saved_coverage_ms: None,
         }))
     }
 
@@ -297,6 +304,34 @@ impl CdcStreamJob {
 
     pub fn table(&self) -> &str {
         &self.cfg.table
+    }
+
+    /// Name of the source this job reads.
+    pub fn source_name(&self) -> &str {
+        self.source.source_name()
+    }
+
+    /// The **coverage point**: the start (clock epoch ms) of the last step after which every
+    /// change committed on the source before it was in `log` (the step read every hole and
+    /// reached the source's `MAX(SERIAL_ID)` taken after it started, and left nothing
+    /// buffered). `None` until such a step. SwitchSource anchors its rewind on it.
+    pub fn coverage_ms(&self) -> Option<i64> {
+        self.coverage_ms
+    }
+
+    /// [`Self::coverage_ms`] as of the last checkpoint save: never claims more than the
+    /// saved checkpoint, so it is safe to persist next to it.
+    pub fn saved_coverage_ms(&self) -> Option<i64> {
+        self.saved_coverage_ms
+    }
+
+    fn mark_covered(&mut self, step_start: Duration, max_serial: Option<u64>) {
+        if self.pending_buffer.is_empty()
+            && self.tracker.high_watermark() >= max_serial.unwrap_or(0)
+        {
+            let ms = i64::try_from(step_start.as_millis()).unwrap_or(i64::MAX);
+            self.coverage_ms = Some(self.coverage_ms.map_or(ms, |c| c.max(ms)));
+        }
     }
 
     pub fn schema(&self) -> &Arc<TableSchema> {
@@ -382,6 +417,7 @@ impl CdcStreamJob {
             Ok(()) => {
                 self.last_checkpoint_at = self.clock.now();
                 self.checkpoint_dirty = false;
+                self.saved_coverage_ms = self.coverage_ms;
                 Ok(())
             }
             Err(Error::StaleToken) => {
@@ -455,6 +491,7 @@ impl CdcStreamJob {
 
         // If we have unapplied batches from an earlier step (e.g. WriteGate was busy), retry apply!
         if self.pending_buffer.is_empty() && self.applied_batch_id == self.last_batch_id {
+            self.mark_covered(now, max_serial);
             if !skip_checkpoint_save
                 && self.checkpoint_dirty
                 && now.saturating_sub(self.last_checkpoint_at) >= self.cfg.checkpoint_interval
@@ -558,6 +595,7 @@ impl CdcStreamJob {
         }
 
         self.last_flush_at = now;
+        self.mark_covered(now, max_serial);
 
         // 4. Apply log -> raw (and dual-apply to shadow if DataInit active) under shared WriteGate.
         //    If a SwitchSource rewind barrier is active, wait until `hw >= barrier` so the full
