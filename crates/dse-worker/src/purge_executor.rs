@@ -406,15 +406,44 @@ impl PurgeJobExecutor {
         Ok(req)
     }
 
+    /// The Doris purge client for `layer` of `table`. Raw partition bounds are read in the time
+    /// zone of the table's configured source (raw tables may be partitioned by its local business
+    /// date); log partitions stay UTC. Without a config repo or a configured table the client
+    /// keeps UTC; a configured table whose source is missing is refused for raw.
+    async fn doris_client_for(
+        &self,
+        table: &str,
+        layer: DorisPurgeLayer,
+    ) -> Result<DorisPurgeClient> {
+        let doris = self.doris.clone().ok_or_else(|| {
+            Error::InvalidInput("DorisPurgeClient is not configured on this worker".into())
+        })?;
+        if layer != DorisPurgeLayer::Raw {
+            return Ok(doris);
+        }
+        let Some(ref repo) = self.config_repo else {
+            return Ok(doris);
+        };
+        let Some(tbl) = repo.get_table(table).await? else {
+            return Ok(doris);
+        };
+        let source = &tbl.item.source;
+        let src = repo.get_source(source).await?.ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "raw purge of '{table}': source '{source}' is not configured, so the partition \
+                 time zone is unknown"
+            ))
+        })?;
+        doris.with_raw_partition_time_zone_name(&src.item.timezone)
+    }
+
     async fn run_doris_layer_purge(
         &self,
         spec: &JobSpec,
         params: &PurgeParams,
         layer: DorisPurgeLayer,
     ) -> Result<u64> {
-        let doris = self.doris.as_ref().ok_or_else(|| {
-            Error::InvalidInput("DorisPurgeClient is not configured on this worker".into())
-        })?;
+        let doris = self.doris_client_for(&spec.table, layer).await?;
         let now = Utc::now();
         let req = self.build_doris_request(spec, params, layer, now).await?;
         let preview = doris.preview_at(&req, now).await?;
@@ -643,6 +672,59 @@ mod tests {
         let repo = ConfigRepo::new(Arc::clone(local) as _);
         let alerts = WorkerAlertRouter::new(repo, vec![], Arc::new(EnvSecretProvider::new()));
         PurgeJobExecutor::new(None, Arc::clone(local) as _, alerts)
+    }
+
+    /// Raw partition bounds use the time zone of the table's configured source; log stays UTC,
+    /// and a table outside the config repo keeps UTC.
+    #[tokio::test]
+    async fn raw_purge_client_uses_the_source_time_zone() {
+        use dse_server::models::{SourceConfig, SyncTableConfig};
+        let local = Arc::new(Local::default());
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let src: SourceConfig = serde_json::from_value(serde_json::json!({
+            "name": "ora_mfga", "kind": "oracle", "source_group": "mfg",
+            "dsn": "127.0.0.1:11521/FREEPDB1", "username": "DSE_READER",
+            "secret_ref": "oracle/mfga", "timezone": "America/Los_Angeles",
+            "change_probe": false, "enabled": true, "default_owner": null,
+        }))
+        .unwrap();
+        repo.put_source(src, None).await.unwrap();
+        let tbl: SyncTableConfig = serde_json::from_value(serde_json::json!({
+            "name": "t", "source": "ora_mfga", "mode": "batch_incr",
+            "src_table": "MFGA.T", "cdc_table": null, "uk_cols": ["ID"],
+            "seq_column": "LAST_UPDATE_TIME", "group_commit": "off",
+            "two_phase_commit": false, "paused": false,
+        }))
+        .unwrap();
+        repo.put_table(tbl, None).await.unwrap();
+
+        let client = DorisPurgeClient::from_opts(dse_purge_doris::doris_pool_opts(
+            "127.0.0.1",
+            9,
+            "u",
+            None,
+        ));
+        let exec = executor(&local);
+        let exec = PurgeJobExecutor {
+            doris: Some(client),
+            ..exec
+        }
+        .with_config_repo(repo);
+        let raw = exec
+            .doris_client_for("t", DorisPurgeLayer::Raw)
+            .await
+            .unwrap();
+        assert_eq!(raw.raw_partition_time_zone_name(), "America/Los_Angeles");
+        let log = exec
+            .doris_client_for("t", DorisPurgeLayer::Log)
+            .await
+            .unwrap();
+        assert_eq!(log.raw_partition_time_zone_name(), "UTC");
+        let other = exec
+            .doris_client_for("unknown", DorisPurgeLayer::Raw)
+            .await
+            .unwrap();
+        assert_eq!(other.raw_partition_time_zone_name(), "UTC");
     }
 
     fn approved_purge(params: PurgeParams) -> JobSpec {

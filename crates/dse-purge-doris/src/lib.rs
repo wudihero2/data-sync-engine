@@ -139,6 +139,21 @@ impl DorisPurgeClient {
         self
     }
 
+    /// [`Self::with_raw_partition_time_zone`] from an IANA name (e.g. a source's `timezone`).
+    pub fn with_raw_partition_time_zone_name(self, name: &str) -> Result<Self> {
+        let tz: chrono_tz::Tz = name.trim().parse().map_err(|_| {
+            Error::InvalidInput(format!(
+                "invalid IANA time zone '{name}' for raw partitions"
+            ))
+        })?;
+        Ok(self.with_raw_partition_time_zone(tz))
+    }
+
+    /// IANA name of the zone used for raw partition bounds.
+    pub fn raw_partition_time_zone_name(&self) -> &'static str {
+        self.raw_partition_tz.name()
+    }
+
     fn partition_tz(&self, layer: DorisPurgeLayer) -> chrono_tz::Tz {
         match layer {
             DorisPurgeLayer::Raw => self.raw_partition_tz,
