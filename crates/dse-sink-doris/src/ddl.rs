@@ -1,7 +1,11 @@
 //! DDL for the `log`, `raw` and `raw_v` objects of one synced table (docs/schema.md 2–3).
 //!
-//! * `log`: DUPLICATE KEY (`cdc_date`, `serial_id`), daily dynamic partitions on the
-//!   `cdc_date` column (UTC dates), source row in the `json_payload` VARIANT column.
+//! * `log`: DUPLICATE KEY (`cdc_date`, `serial_id`), daily partitions on the `cdc_date` column
+//!   (UTC dates) created on load by `AUTO PARTITION BY RANGE (date_trunc(cdc_date, 'day'))`,
+//!   source row in the `json_payload` VARIANT column. No dynamic partition window: a row is
+//!   never rejected for its date (CDC that fell behind after an outage, or a Replay of old
+//!   Oracle CDC rows, still loads). Retention belongs to the purge job (dse-purge-doris,
+//!   drop/truncate of partitions below a cutoff); do not enable `dynamic_partition` on log.
 //! * `raw`: merge-on-write UNIQUE KEY on the composite unique key (key columns first, in key
 //!   order), `function_column.sequence_col` = the `seq` column.
 //! * `raw_v`: the source columns of `raw` where `is_deleted = 0`.
@@ -32,28 +36,28 @@ fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+/// `\nPROPERTIES (...)`, or nothing when there are none.
+fn properties(props: &[(String, String)]) -> String {
+    if props.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nPROPERTIES (\n{}\n)",
+        props
+            .iter()
+            .map(|(k, v)| format!("    \"{k}\" = \"{v}\""))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    )
+}
+
 /// Physical options that are not part of the logical layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DdlOptions {
-    /// Days of log partitions kept (`dynamic_partition.start = -days`).
-    pub log_retention_days: u32,
-    /// Future daily partitions created ahead (`dynamic_partition.end`).
-    pub log_future_days: u32,
     /// `None` = `BUCKETS AUTO`.
     pub buckets: Option<u32>,
     /// `None` = cluster default replication.
     pub replication_num: Option<u16>,
-}
-
-impl Default for DdlOptions {
-    fn default() -> Self {
-        Self {
-            log_retention_days: 30,
-            log_future_days: 3,
-            buckets: None,
-            replication_num: None,
-        }
-    }
 }
 
 /// One expected column.
@@ -289,45 +293,36 @@ impl TableDdl {
         let b = &self.binding;
         let date = identifier(self.meta(MetaColumn::CdcDate))?;
         let serial = identifier(self.meta(MetaColumn::SerialId))?;
-        let o = &self.options;
-        let mut props = vec![
-            ("dynamic_partition.enable".to_string(), "true".to_string()),
-            ("dynamic_partition.time_unit".into(), "DAY".into()),
-            ("dynamic_partition.time_zone".into(), "UTC".into()),
-            (
-                "dynamic_partition.start".into(),
-                format!("-{}", o.log_retention_days),
-            ),
-            (
-                "dynamic_partition.end".into(),
-                o.log_future_days.to_string(),
-            ),
-            ("dynamic_partition.prefix".into(), "p".into()),
-            (
-                "dynamic_partition.create_history_partition".into(),
-                "true".into(),
-            ),
-        ];
-        if let Some(n) = o.buckets {
-            props.push(("dynamic_partition.buckets".into(), n.to_string()));
-        }
-        if let Some(r) = o.replication_num {
+        let mut props: Vec<(String, String)> = Vec::new();
+        if let Some(r) = self.options.replication_num {
             props.push(("replication_num".into(), r.to_string()));
-            props.push(("dynamic_partition.replication_num".into(), r.to_string()));
         }
         Ok(format!(
             "CREATE TABLE IF NOT EXISTS {} (\n{}\n)\nDUPLICATE KEY({date}, {serial})\n\
-             PARTITION BY RANGE({date}) ()\nDISTRIBUTED BY HASH({serial}) BUCKETS {}\n\
-             PROPERTIES (\n{}\n)",
+             AUTO PARTITION BY RANGE (date_trunc({date}, 'day')) ()\n\
+             DISTRIBUTED BY HASH({serial}) BUCKETS {}{}",
             b.log()?,
             Self::defs(&self.log_columns())?,
             self.buckets(),
-            props
-                .iter()
-                .map(|(k, v)| format!("    \"{k}\" = \"{v}\""))
-                .collect::<Vec<_>>()
-                .join(",\n")
+            properties(&props)
         ))
+    }
+
+    /// `SHOW CREATE TABLE` fragments the log table must contain, and ones it must not.
+    pub fn log_create_checks(&self) -> Result<Vec<(&'static str, String, bool)>> {
+        let date = identifier(self.meta(MetaColumn::CdcDate))?;
+        Ok(vec![
+            (
+                "auto partition by cdc_date day",
+                format!("AUTO PARTITION BY RANGE (date_trunc({date}, 'day'))"),
+                true,
+            ),
+            (
+                "no dynamic partition window",
+                "\"dynamic_partition.enable\" = \"true\"".into(),
+                false,
+            ),
+        ])
     }
 
     pub fn raw_sql(&self) -> Result<String> {
@@ -457,6 +452,26 @@ impl TableDdl {
                     what: what.into(),
                     expected: needle.into(),
                     actual: "absent".into(),
+                });
+            }
+        }
+        let log_create: Option<(String, String)> = conn
+            .query_first(format!("SHOW CREATE TABLE {}", b.log()?))
+            .await
+            .map_err(err)?;
+        let log_create = log_create.map(|c| c.1).unwrap_or_default();
+        for (what, needle, present) in self.log_create_checks()? {
+            if log_create.contains(&needle) != present {
+                diffs.push(LayoutDiff {
+                    object: format!("{}.{}", b.log_db, b.log_table),
+                    column: None,
+                    what: what.into(),
+                    expected: if present {
+                        needle.clone()
+                    } else {
+                        format!("no {needle}")
+                    },
+                    actual: if present { "absent".into() } else { needle },
                 });
             }
         }
@@ -633,8 +648,6 @@ mod tests {
     #[test]
     fn ddl_golden_renamed_names() {
         let d = ddl(true).with_options(DdlOptions {
-            log_retention_days: 7,
-            log_future_days: 2,
             buckets: Some(4),
             replication_num: Some(1),
         });

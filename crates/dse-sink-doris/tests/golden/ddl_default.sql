@@ -17,17 +17,8 @@ CREATE TABLE IF NOT EXISTS `log`.`mfg__lot` (
     `json_payload` VARIANT NOT NULL COMMENT 'dse:meta=json_payload'
 )
 DUPLICATE KEY(`__cdc_date`, `__serial_id`)
-PARTITION BY RANGE(`__cdc_date`) ()
-DISTRIBUTED BY HASH(`__serial_id`) BUCKETS AUTO
-PROPERTIES (
-    "dynamic_partition.enable" = "true",
-    "dynamic_partition.time_unit" = "DAY",
-    "dynamic_partition.time_zone" = "UTC",
-    "dynamic_partition.start" = "-30",
-    "dynamic_partition.end" = "3",
-    "dynamic_partition.prefix" = "p",
-    "dynamic_partition.create_history_partition" = "true"
-);
+AUTO PARTITION BY RANGE (date_trunc(`__cdc_date`, 'day')) ()
+DISTRIBUTED BY HASH(`__serial_id`) BUCKETS AUTO;
 
 CREATE TABLE IF NOT EXISTS `raw`.`mfg__lot` (
     `LOT_ID` VARCHAR(192) NOT NULL,

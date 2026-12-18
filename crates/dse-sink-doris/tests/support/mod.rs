@@ -97,7 +97,6 @@ pub fn table_ddl(b: &TableBinding) -> TableDdl {
         .with_options(DdlOptions {
             buckets: Some(1),
             replication_num: Some(1),
-            ..DdlOptions::default()
         })
 }
 
@@ -108,6 +107,8 @@ pub struct LogSpec {
     pub op: CdcOp,
     pub epoch: u32,
     pub row: Row,
+    /// CDC_CREATED_AT override; default `base_us()` plus about a second per serial.
+    pub created_us: Option<i64>,
 }
 
 pub fn seq_of(spec: &LogSpec) -> i128 {
@@ -204,7 +205,14 @@ impl LogWriter<'_> {
                 .collect();
             let serials: Vec<u64> = idx.iter().map(|i| specs[*i].serial).collect();
             let ops: Vec<CdcOp> = idx.iter().map(|i| specs[*i].op).collect();
-            let created: Vec<i64> = serials.iter().map(|s| created_us(*s)).collect();
+            let created: Vec<i64> = idx
+                .iter()
+                .map(|i| {
+                    specs[*i]
+                        .created_us
+                        .unwrap_or_else(|| created_us(specs[*i].serial))
+                })
+                .collect();
             let seqs: Vec<i128> = idx.iter().map(|i| seq_of(&specs[*i])).collect();
             let ids: Vec<u64> = idx.iter().map(|i| log_ids[*i]).collect();
             let data = schema

@@ -25,6 +25,7 @@ fn spec(serial: u64, op: CdcOp, uk: &str, value: i64, epoch: u32) -> LogSpec {
         op,
         epoch,
         row: lot_row(uk, value, 1_766_000_000_000 + value, serial),
+        created_us: None,
     }
 }
 
@@ -111,6 +112,27 @@ async fn ddl_is_idempotent_and_reports_drift_without_altering() {
             found.contains(&("EXTRA".into(), "extra column".into())),
             "{found:?}"
         );
+        // A log table created the old way (dynamic partition window) is reported.
+        let legacy = binding(lot_schema("lot_legacy"), &db);
+        let auto = table_ddl(&legacy).log_sql().unwrap();
+        let old_sql = auto
+            .replace(
+                "AUTO PARTITION BY RANGE (date_trunc(`__cdc_date`, 'day')) ()",
+                "PARTITION BY RANGE(`__cdc_date`) ()",
+            )
+            .replace(
+                "\"replication_num\" = \"1\"",
+                "\"replication_num\" = \"1\", \"dynamic_partition.enable\" = \"true\", \
+                 \"dynamic_partition.time_unit\" = \"DAY\", \"dynamic_partition.start\" = \"-30\", \
+                 \"dynamic_partition.end\" = \"3\", \"dynamic_partition.prefix\" = \"p\", \
+                 \"dynamic_partition.replication_num\" = \"1\", \"dynamic_partition.buckets\" = \"1\"",
+            );
+        assert_ne!(old_sql, auto);
+        doris.query(&old_sql).await.unwrap();
+        let report = table_ddl(&legacy).ensure(&doris).await.unwrap();
+        let kinds: Vec<&str> = report.diffs.iter().map(|d| d.what.as_str()).collect();
+        assert!(kinds.contains(&"auto partition by cdc_date day"), "{kinds:?}");
+        assert!(kinds.contains(&"no dynamic partition window"), "{kinds:?}");
         let lot = columns(&doris, &db, &b.raw_table)
             .await
             .unwrap()
@@ -118,6 +140,110 @@ async fn ddl_is_idempotent_and_reports_drift_without_altering() {
             .find(|c| c.name == "LOT_ID")
             .unwrap();
         assert_eq!(lot.sql_type.to_ascii_lowercase(), "varchar(192)");
+    })
+    .await;
+}
+
+/// The log never rejects a row for its date: CDC 400 days behind (an outage, or a Replay of
+/// old Oracle CDC rows) loads into partitions created on demand next to today's rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_accepts_rows_from_any_date() {
+    with_db(|doris, db| async move {
+        let table = "lot_old";
+        let b = binding(lot_schema(table), &db);
+        create_tables(&doris, &b).await;
+        let bindings = Bindings::default();
+        bindings.insert(b.clone()).unwrap();
+        let applier = DorisRawApplier::new(doris.clone(), bindings, "it", 905).unwrap();
+        let fake = FakeDoris::new();
+        let mut w = LogWriter {
+            doris: &doris,
+            fake: &fake,
+            db: &db,
+            binding: &b,
+            next_log_id: 1,
+        };
+        let day_us = 86_400_000_000i64;
+        let now = base_us() + 3_600_000_000;
+        let at = |s: LogSpec, us: i64| LogSpec {
+            created_us: Some(us),
+            ..s
+        };
+        use CdcOp::*;
+        // One batch spanning 400 days ago, 399 days ago and today.
+        w.write(
+            1,
+            &[
+                at(spec(1, Insert, "OLD", 1, 1), now - 400 * day_us),
+                at(spec(2, Insert, "OLD2", 2, 1), now - 399 * day_us),
+                at(spec(3, Insert, "NOW", 3, 1), now),
+                at(spec(6, Insert, "ANCIENT", 6, 1), now - 400 * day_us),
+            ],
+        )
+        .await;
+        // A later batch updates the old row today and deletes the other old one.
+        w.write(
+            2,
+            &[
+                at(spec(4, BeforeUpdate, "OLD", 1, 1), now),
+                at(spec(4, Update, "OLD", 40, 1), now),
+                at(spec(5, Delete, "OLD2", 2, 1), now),
+            ],
+        )
+        .await;
+        let mut conn = doris.sql.get_conn().await.unwrap();
+        let parts: Vec<mysql_async::Row> = conn
+            .query(format!("SHOW PARTITIONS FROM {}", b.log().unwrap()))
+            .await
+            .unwrap();
+        assert!(
+            parts.len() >= 3,
+            "one partition per day, got {}",
+            parts.len()
+        );
+        let req = ApplyRequest {
+            table: table.into(),
+            target: RawTarget::Live,
+            batch_id_from: 1,
+            batch_id_to: 2,
+            epoch_filter: None,
+            min_serial_exclusive: None,
+            job_id: 1,
+        };
+        applier.apply_log_to_raw(&req).await.unwrap();
+        fake.apply_log_to_raw(&req).await.unwrap();
+        assert_eq!(
+            doris_raw(&doris, &b, RawTarget::Live).await,
+            fake_raw(&fake, table)
+        );
+        let visible: Vec<String> = conn
+            .query(format!(
+                "SELECT LOT_ID FROM `{db}_v`.`{table}` ORDER BY LOT_ID"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(visible, ["ANCIENT", "NOW", "OLD"]);
+        // The old CDC timestamp is carried into raw as-is.
+        let old_at: Vec<String> = conn
+            .query(format!(
+                "SELECT CAST(`__cdc_created_at` AS STRING) FROM {} WHERE LOT_ID = 'ANCIENT'",
+                b.raw(RawTarget::Live).unwrap()
+            ))
+            .await
+            .unwrap();
+        assert_eq!(old_at, [ts_text(now - 400 * day_us)]);
+        let since = (now - 400 * day_us) / 1000;
+        assert_eq!(
+            DorisLogSink::new(doris.clone(), {
+                let bs = Bindings::default();
+                bs.insert(b.clone()).unwrap();
+                bs
+            })
+            .batch_ids_since(table, since)
+            .await
+            .unwrap(),
+            fake.batch_ids_since(table, since).await.unwrap()
+        );
     })
     .await;
 }

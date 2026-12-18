@@ -21,6 +21,7 @@ fn spec(serial: u64, op: CdcOp, uk: &str, value: i64) -> LogSpec {
         op,
         epoch: 1,
         row: lot_row(uk, value, 1_766_000_000_000 + value * 1_001, serial),
+        created_us: None,
     }
 }
 
