@@ -42,6 +42,16 @@ struct CliArgs {
     session_secret: Option<String>,
     doris: Option<DorisCliConfig>,
     approval_ttl_days: i64,
+    cookie_secure: bool,
+}
+
+/// Secrets passed as flags are visible to other local users (`ps`, `/proc/<pid>/cmdline`) and
+/// often end up in shell history; the flags keep working but warn.
+fn warn_secret_flag(flag: &str, env_name: &str) {
+    eprintln!(
+        "warning: {flag} puts a secret on the command line, where other local users can read it \
+         (ps, /proc) and shell history may keep it; set {env_name} instead"
+    );
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -105,12 +115,14 @@ fn parse_args() -> Result<CliArgs, String> {
                 );
             }
             "--bootstrap-admin-password" => {
+                warn_secret_flag("--bootstrap-admin-password", "DSE_BOOTSTRAP_ADMIN_PASSWORD");
                 bootstrap_admin_password =
                     Some(args.next().ok_or_else(|| {
                         "--bootstrap-admin-password requires a password".to_string()
                     })?);
             }
             "--session-secret" => {
+                warn_secret_flag("--session-secret", "DSE_SESSION_SECRET");
                 session_secret =
                     Some(args.next().ok_or_else(|| {
                         "--session-secret requires a hex/string secret".to_string()
@@ -177,6 +189,11 @@ fn parse_args() -> Result<CliArgs, String> {
     if prune_batch_limit == 0 {
         return Err("--session-prune-batch-limit must be > 0".to_string());
     }
+
+    let cookie_secure = dse_server::resolve_cookie_secure(
+        env::var("DSE_COOKIE_SECURE").ok().as_deref(),
+        env::var("DSE_PUBLIC_URL").ok().as_deref(),
+    )?;
 
     if approval_ttl_days <= 0 {
         return Err("--approval-ttl-days must be > 0".to_string());
@@ -254,6 +271,7 @@ fn parse_args() -> Result<CliArgs, String> {
         session_secret,
         doris,
         approval_ttl_days,
+        cookie_secure,
     })
 }
 
@@ -305,6 +323,13 @@ async fn main() {
         .approvals
         .clone()
         .with_approval_ttl(chrono::Duration::days(cli.approval_ttl_days));
+    state = state.with_cookie_secure(cli.cookie_secure);
+    if !cli.cookie_secure && !cli.bind.ip().is_loopback() {
+        eprintln!(
+            "warning: console cookies are sent without the Secure attribute; set DSE_PUBLIC_URL \
+             to the https:// address users open (or DSE_COOKIE_SECURE=true) when serving over TLS"
+        );
+    }
 
     if let Some(d) = cli.doris {
         let doris = match Doris::new(
@@ -374,7 +399,9 @@ async fn main() {
         actual_addr,
         cli.store.mode.as_str()
     );
-    if let Err(e) = axum::serve(listener, app).await {
+    // Connect info gives handlers the peer address (login lockout is keyed by user and IP).
+    let service = app.into_make_service_with_connect_info::<SocketAddr>();
+    if let Err(e) = axum::serve(listener, service).await {
         pruner.shutdown().await;
         eprintln!("server error: {e}");
         std::process::exit(1);

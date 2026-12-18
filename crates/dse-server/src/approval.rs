@@ -179,6 +179,16 @@ pub async fn check_replay_guard_params(
 #[async_trait]
 pub trait ApprovalStore: Send + Sync {
     async fn list(&self) -> Result<Vec<ApprovalRequest>>;
+    /// Newest-first page of at most `limit` requests with `id < before` (all when `None`).
+    async fn list_page(&self, before: Option<u64>, limit: usize) -> Result<Vec<ApprovalRequest>> {
+        Ok(self
+            .list()
+            .await?
+            .into_iter()
+            .filter(|r| before.is_none_or(|b| r.id < b))
+            .take(limit)
+            .collect())
+    }
     async fn get(&self, id: u64) -> Result<Option<ApprovalRequest>>;
     async fn pending_count(&self) -> Result<usize>;
     async fn insert(&self, req: ApprovalRequest) -> Result<ApprovalRequest>;
@@ -210,6 +220,16 @@ impl ApprovalStore for InMemoryApprovalStore {
     async fn list(&self) -> Result<Vec<ApprovalRequest>> {
         let g = self.items.read().await;
         Ok(g.iter().rev().cloned().collect())
+    }
+
+    async fn list_page(&self, before: Option<u64>, limit: usize) -> Result<Vec<ApprovalRequest>> {
+        let g = self.items.read().await;
+        Ok(g.iter()
+            .rev()
+            .filter(|r| before.is_none_or(|b| r.id < b))
+            .take(limit)
+            .cloned()
+            .collect())
     }
 
     async fn get(&self, id: u64) -> Result<Option<ApprovalRequest>> {
@@ -448,6 +468,15 @@ impl ApprovalService {
 
     pub async fn list(&self) -> Result<Vec<ApprovalRequest>> {
         self.store.list().await
+    }
+
+    /// Newest-first page of at most `limit` requests older than `before` (keyset pagination).
+    pub async fn list_page(
+        &self,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<ApprovalRequest>> {
+        self.store.list_page(before, limit).await
     }
 
     pub async fn pending_count(&self) -> Result<usize> {

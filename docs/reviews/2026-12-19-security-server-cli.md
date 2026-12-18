@@ -36,24 +36,54 @@ Security review (tests in crates/dse-server/tests/security_review.rs):
    - Test: `language_switch_does_not_redirect_off_site`.
 10. Pre-existing test breakage: the `pg_it` test `pg_console_end_to_end_config_checkpoints_jobs_cluster_and_reload` was stale. Since round 2, an approval writes its `approval:{id}` record, so the expected config version is now `v_after + 1`. It was probably not run without DSE_PG_URL.
 
-## Confirmed, not fixed (needs a decision)
-- **Single-admin bypass of the two-person rule through API tokens** (tokens.rs:199, api.rs `require_api_auth`).
-  - Only admins can create tokens, and the creator sees the plaintext. An admin can mint a token for `appr1` and approve their own request with it, or mint one for `oper1`, submit through it and approve as themselves.
-  - Both were confirmed with tests. Blocking delegated tokens breaks the current CLI flow, because every e2e token is minted by admin1, so I reverted that fix.
-  - Options:
-    - (a) self-service tokens (role at most the user's own), and refuse dangerous-action submit and approve with tokens minted for someone else;
-    - (b) store the submitting token's minter on the request and compare both minters at approval. With (b), single-admin setups can only approve in the console.
-  - docs/deploy.md 6.1 documents this.
+## Follow-up round (2026-12-19, decision: option (a))
+
+Each fix below has a test that failed with the fix switched off. Tests are in crates/dse-server/tests/security_review.rs unless noted.
+
+11. **Single-admin bypass of the two-person rule through API tokens** (was "confirmed, not fixed").
+    - Rule: a token acts only as its owner. Submitting a request that needs approval (`POST /api/v1/approvals`, `/api/v1/replay/submit`, `/api/v1/meta/tables/{name}/rename`) and approving one need a token minted by its owner (`ApiTokenRecord::is_self_minted`: canonical `created_by` equals `owner_user`). Other tokens get `403 delegated_token_forbidden` there and keep working everywhere else.
+    - A delegated admin token also cannot mint tokens (`POST /api/v1/tokens`). Otherwise admin1 could use a token minted for admin2 to mint a token that counts as self-minted by admin2.
+    - Self-service minting, role at most the user's own:
+      - `POST /api/v1/tokens/self` takes username and password, never a Bearer token, and shares the login lockout;
+      - the console `/tokens` page is open to every role; non-admins see, mint and revoke only their own tokens;
+      - CLI `dse token create --username U (--password-file F | --password-env VAR) --name N [--role R]`.
+    - Tests:
+      - `admin_cannot_self_approve_through_a_token_minted_for_another_user`;
+      - `delegated_tokens_cannot_submit_dangerous_action_requests`;
+      - `delegated_admin_token_cannot_mint_tokens`;
+      - `self_service_endpoint_mints_owned_tokens_up_to_the_user_role`, `self_service_endpoint_shares_the_login_lockout`, `console_tokens_page_is_self_service_for_every_role`;
+      - in dse-cli e2e: `e2e_self_minted_tokens_are_required_for_submit_and_approve` and `e2e_token_create_checks_password_and_role_cap`.
+    - Updated flows: the dse-cli e2e `issue_token` helper now mints through `dse token create`. dse-systest `operator_flow_it.rs` mints the approver token the same way, in both two-person flows. rbac_matrix now expects `/tokens` to be open to all roles, minting for another user to be forbidden, and minting for oneself to return 201.
+    - Remaining: an admin can still create a second account and approve with it; this shows in the audit as `user.create`, and docs/deploy.md 6.1 says to check it.
+12. **`/metrics` scanned the work queue and every table on each unauthenticated scrape** (web.rs `metrics_endpoint`).
+    - Fix: the runtime snapshot is cached and rescanned at most every 15 s (`AppState::metrics_refresh`). The lock is held during the scan, so concurrent scrapes trigger one scan. HTTP counters stay live.
+    - Test: `metrics_scrapes_are_served_from_a_cached_snapshot`.
+13. **Cookies had no `Secure` attribute.**
+    - Fix: `DSE_COOKIE_SECURE` (true/false), or by default on when `DSE_PUBLIC_URL` is `https://`. The response middleware adds `; Secure` to every `Set-Cookie`. dse-server warns at startup when it binds a non-loopback address without it.
+    - Tests: `cookie_secure_defaults_on_for_https_public_urls`, `cookies_carry_secure_when_enabled`.
+14. **Login lockout was keyed by username only and the map was unbounded.**
+    - Fix: the key is username plus the TCP peer IP (`login_limit_key`; main serves with `into_make_service_with_connect_info`; `X-Forwarded-For` is not trusted). The map holds at most 10,000 keys: stale entries go first, then the oldest unlocked one, and a locked key goes only when every key is locked.
+    - Tests: `login_lockout_is_per_username_and_client_ip`, `login_limiter_map_is_bounded_and_keeps_locks`.
+15. **`/api/v1/approvals` and the console list had no limit.**
+    - Fix: keyset paging, newest first.
+      - The new `ApprovalStore::list_page(before, limit)` has in-memory and PG implementations (`WHERE id < $1 ORDER BY id DESC LIMIT $2`).
+      - API: `?limit=` (default 100, at most 1000) and `?before=`. The body stays a JSON array, and the `x-dse-next-before` header gives the next cursor.
+      - Console: 50 per page with older and newest links.
+      - CLI: `approvals list --limit --before`.
+    - Tests: `approvals_list_is_paged_in_api_and_console`, the `list_page` assertions in pg_it `pg_approval_store_persists_two_person_rule_atomic_conflict_and_emergency`, and e2e `e2e_approvals_list_pages`.
+16. **Webhook URLs were visible to every role.**
+    - Fix: roles that cannot edit channels (viewer, approver) see only `scheme://host/<redacted>` in `GET /api/v1/notifications` and on the console notifications page.
+    - Config export contains no notification channels, so there was nothing to redact there; the test asserts that.
+    - Tests: `webhook_urls_are_redacted_for_roles_below_operator`, `redact_url_keeps_scheme_and_host_only`.
+17. **dse-cli sent the token over `http://` to any host.**
+    - Fix: `check_server_transport` refuses `http://` to a non-loopback host with exit 2 unless `--insecure` is given, which prints a warning. This also covers `dse token create`, which sends a password.
+    - Tests: e2e `e2e_cli_refuses_plain_http_to_non_loopback_servers` and the unit test `server_transport_check_allows_tls_loopback_and_explicit_insecure`.
+18. **Secrets as flags.** `--session-secret` and `--bootstrap-admin-password` still work but print a warning that names the env var to use.
+    - Test: `secret_flags_print_a_warning`, which runs the binary.
 
 ## Suspected (not proven or by design)
-- `/metrics` is unauthenticated and scans every work item on each scrape (web.rs `metrics_endpoint`, `list_work_items(0)`). Repeated scrapes amplify PG load. Options: a metrics token, a cached snapshot, or a NetworkPolicy so only Prometheus can reach the port.
-- The session cookie has no `Secure` flag (auth.rs:381, 453). Behind TLS, a `DSE_COOKIE_SECURE` option should add it.
-- `--session-secret` and `--bootstrap-admin-password` are accepted as command-line arguments (main.rs), which other users on the host can see in `ps`. The env vars are fine; consider removing the flags or warning.
-- Login lockout is keyed only by username (web.rs `login_submit`), so anyone can lock an admin out for 15 minutes. The limiter map grows with arbitrary usernames until entries expire.
-- `/api/v1/approvals` (and the console list) returns all approvals without a limit. It grows over time but is only readable by authenticated users.
-- Webhook URLs are visible to every role, including viewers (`/api/v1/notifications`, config export). URLs with embedded tokens (Slack- or Teams-style paths) would leak. `user:pass@` is already rejected.
-- dse-cli sends the bearer token over `http://` to any host (client.rs `ApiClient::new`). Consider refusing non-loopback `http://` without `--insecure`.
 - `SyncTableConfig` does not validate `src_table`, `cdc_table`, `uk_cols` or `seq_column` as identifiers. They are validated and quoted where SQL is built (dse-source-oracle `quote_ident`, the Doris DDL builders), so this is not an injection, only a late failure.
+- The Helm chart does not set `DSE_PUBLIC_URL` or `DSE_COOKIE_SECURE` yet (outside this task's ownership). Behind a TLS ingress, set one of them.
 
 ## Checked and fine
 - Every `/api/v1` route requires a Bearer token; permissions are checked per handler (map in this review).

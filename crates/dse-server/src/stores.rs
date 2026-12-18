@@ -285,6 +285,25 @@ impl ApprovalStore for PgApprovalStore {
         rows.iter().map(Self::row_to_request).collect()
     }
 
+    async fn list_page(&self, before: Option<u64>, limit: usize) -> Result<Vec<ApprovalRequest>> {
+        let before_i64 = match before {
+            Some(b) => i64::try_from(b).unwrap_or(i64::MAX),
+            None => i64::MAX,
+        };
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT id, action, target_table, params, reason, requested_by, requested_at, \
+                    status, decided_by, decided_at, decision_note, emergency, execution_stub \
+             FROM dse_approval WHERE id < $1 ORDER BY id DESC LIMIT $2",
+        )
+        .bind(before_i64)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg_err)?;
+        rows.iter().map(Self::row_to_request).collect()
+    }
+
     async fn get(&self, id: u64) -> Result<Option<ApprovalRequest>> {
         let id_i64 = i64::try_from(id).map_err(|_| Error::NotFound)?;
         let row = sqlx::query(

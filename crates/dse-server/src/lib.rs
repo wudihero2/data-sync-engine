@@ -45,10 +45,10 @@ pub use approval::{
 };
 pub use audit::{AuditEntry, AuditStore, InMemoryAuditStore};
 pub use auth::{
-    CSRF_COOKIE_NAME, InMemorySessionStore, LANG_COOKIE_NAME, LoginRateLimiter, PublicUser, Role,
-    SESSION_COOKIE_NAME, Session, SessionManager, SessionPruneConfig, SessionPrunerHandle,
-    SessionRecord, SessionStore, UserService, generate_signing_key, hash_password,
-    hash_session_token, verify_password,
+    CSRF_COOKIE_NAME, DEFAULT_LOGIN_LIMITER_MAX_KEYS, InMemorySessionStore, LANG_COOKIE_NAME,
+    LoginRateLimiter, PublicUser, Role, SESSION_COOKIE_NAME, Session, SessionManager,
+    SessionPruneConfig, SessionPrunerHandle, SessionRecord, SessionStore, UserService,
+    generate_signing_key, hash_password, hash_session_token, login_limit_key, verify_password,
 };
 pub use bootstrap::{PipelineTableBootstrapper, TableBootstrapStatus, TableBootstrapper};
 pub use i18n::{Lang, Strings};
@@ -61,7 +61,7 @@ pub use meta::{
 pub use metrics::Metrics;
 pub use models::{
     CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, NotificationChannelConfig,
-    ScheduleConfig, SourceConfig, SyncTableConfig, Versioned,
+    ScheduleConfig, SourceConfig, SyncTableConfig, Versioned, redact_url_to_origin,
 };
 pub use notify::NotificationDispatcher;
 pub use stores::{
@@ -72,4 +72,4 @@ pub use tokens::{
     API_TOKEN_PREFIX, ApiTokenConfig, ApiTokenRecord, ApiTokenService, ApiTokenStore, ApiTokenView,
     CreatedApiToken, DEFAULT_TOKEN_MAX_TTL_DAYS, DEFAULT_TOKEN_TTL_DAYS, InMemoryApiTokenStore,
 };
-pub use web::{AppState, build_router};
+pub use web::{AppState, DEFAULT_METRICS_REFRESH, build_router, resolve_cookie_secure};

@@ -4,6 +4,7 @@
 //! `Authorization: Bearer`, and NEVER prints or persists tokens.
 
 use crate::cli::{EXIT_BAD_INPUT, EXIT_NOT_AUTHORIZED, EXIT_SERVER_ERROR};
+use reqwest::header::HeaderMap;
 use reqwest::{Client, Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -72,6 +73,36 @@ pub fn resolve_token(
     ))
 }
 
+/// Refuse plain `http://` to anything but a loopback host unless `insecure` is set: the bearer
+/// token (and, for `dse token create`, the password) would cross the network in clear text.
+pub fn check_server_transport(base_url: &str, insecure: bool) -> Result<(), CliError> {
+    let trimmed = base_url.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| CliError::bad_input(format!("invalid --server URL '{base_url}': {e}")))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let host = parsed.host_str().unwrap_or("");
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            let loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if loopback || insecure {
+                Ok(())
+            } else {
+                Err(CliError::bad_input(format!(
+                    "refusing plain http:// to non-loopback server '{trimmed}': the token would be \
+                     sent unencrypted; use https:// or pass --insecure"
+                )))
+            }
+        }
+        other => Err(CliError::bad_input(format!(
+            "invalid --server URL '{base_url}' (scheme '{other}'; must be http:// or https://)"
+        ))),
+    }
+}
+
 pub struct ApiClient {
     base_url: String,
     token: String,
@@ -108,8 +139,22 @@ impl ApiClient {
         })
     }
 
+    /// Client without credentials, for endpoints that authenticate by other means
+    /// (`POST /api/v1/tokens/self`).
+    pub fn anonymous(base_url: &str) -> Result<Self, CliError> {
+        Self::new(base_url, String::new())
+    }
+
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
         self.request::<(), T>(Method::GET, path, None).await
+    }
+
+    /// GET returning the decoded body and the response headers.
+    pub async fn get_json_with_headers<T: DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> Result<(T, HeaderMap), CliError> {
+        self.request_full::<(), T>(Method::GET, path, None).await
     }
 
     pub async fn post_empty<T: DeserializeOwned>(&self, path: &str) -> Result<T, CliError> {
@@ -130,8 +175,20 @@ impl ApiClient {
         path: &str,
         body: Option<&B>,
     ) -> Result<T, CliError> {
+        self.request_full(method, path, body).await.map(|(v, _)| v)
+    }
+
+    async fn request_full<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(T, HeaderMap), CliError> {
         let url = format!("{}{}", self.base_url, path);
-        let mut req = self.http.request(method, &url).bearer_auth(&self.token);
+        let mut req = self.http.request(method, &url);
+        if !self.token.is_empty() {
+            req = req.bearer_auth(&self.token);
+        }
         if let Some(b) = body {
             req = req.json(b);
         }
@@ -140,6 +197,7 @@ impl ApiClient {
             .await
             .map_err(|e| CliError::server_error(format!("HTTP request failed: {e}")))?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let text = resp
             .text()
             .await
@@ -149,6 +207,7 @@ impl ApiClient {
             return Err(map_http_error(status, &text));
         }
         serde_json::from_str(&text)
+            .map(|v| (v, headers))
             .map_err(|e| CliError::server_error(format!("invalid JSON response from server: {e}")))
     }
 }

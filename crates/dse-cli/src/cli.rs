@@ -34,6 +34,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Allow plain http:// to a non-loopback server. Without TLS the bearer token and any
+    /// password travel in clear text, so this is refused by default.
+    #[arg(long, global = true)]
+    pub insecure: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -91,6 +96,11 @@ pub enum Command {
     Tokens {
         #[command(subcommand)]
         action: TokensAction,
+    },
+    /// Self-service: mint an API token for your own account (any role).
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
     },
     /// Inspect and manage metadata column naming profiles and per-table renames.
     Meta {
@@ -299,7 +309,15 @@ pub struct ApprovalSubmitArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ApprovalsAction {
-    List,
+    /// List approval requests, newest first, one page at a time.
+    List {
+        /// Page size (server default 100, max 1000).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Show requests with an ID lower than this (cursor printed at the end of a page).
+        #[arg(long)]
+        before: Option<u64>,
+    },
     Submit(ApprovalSubmitArgs),
     Approve {
         id: u64,
@@ -354,6 +372,34 @@ pub enum TokensAction {
     },
     /// Revoke an API token by ID.
     Revoke { id: u64 },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TokenAction {
+    /// Mint a token owned by --username after checking that account's password. Only tokens
+    /// minted by their owner (this command or the console Tokens page) may submit or approve
+    /// dangerous actions. Needs no DSE_TOKEN.
+    Create {
+        /// Your account name.
+        #[arg(long, env = "DSE_USERNAME")]
+        username: String,
+        /// Read the password from this file (first line).
+        #[arg(long)]
+        password_file: Option<PathBuf>,
+        /// Read the password from this environment variable (used when --password-file is
+        /// not given).
+        #[arg(long, default_value = "DSE_PASSWORD")]
+        password_env: String,
+        /// Human-readable token name (e.g. laptop-cli).
+        #[arg(long)]
+        name: String,
+        /// Token role; defaults to your account role and cannot exceed it.
+        #[arg(long)]
+        role: Option<String>,
+        /// Expiry in days (default 90; capped by server max_ttl_days).
+        #[arg(long)]
+        expires_days: Option<u64>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -192,11 +192,12 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
             StatusCode::FORBIDDEN,
             StatusCode::OK,
         ),
+        // Self-service: every role may open /tokens (non-admins see only their own tokens).
         (
             "/tokens",
-            StatusCode::FORBIDDEN,
-            StatusCode::FORBIDDEN,
-            StatusCode::FORBIDDEN,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
             StatusCode::OK,
         ),
     ];
@@ -602,9 +603,11 @@ async fn rbac_matrix_approvals_and_users_post_routes() {
         ("operator", &oper_c, &oper_csrf),
         ("approver", &appr_c, &appr_csrf),
     ] {
+        // Minting a token for another account stays admin-only...
         let create_tok = form_encode(&[
             ("_csrf", csrf),
             ("name", "unauth-tok"),
+            ("owner_user", "admin1"),
             ("role", "viewer"),
             ("expires_in_days", "30"),
         ]);
@@ -613,7 +616,21 @@ async fn rbac_matrix_approvals_and_users_post_routes() {
                 .await
                 .status(),
             StatusCode::FORBIDDEN,
-            "{label} POST /tokens"
+            "{label} POST /tokens for another user"
+        );
+        // ...while minting one's own token is self-service.
+        let own_tok = form_encode(&[
+            ("_csrf", csrf),
+            ("name", "own-tok"),
+            ("role", "viewer"),
+            ("expires_in_days", "30"),
+        ]);
+        assert_eq!(
+            env.post_form("/tokens", &own_tok, Some(cookie))
+                .await
+                .status(),
+            StatusCode::CREATED,
+            "{label} POST /tokens for self"
         );
         let revoke_tok = form_encode(&[("_csrf", csrf)]);
         assert_eq!(

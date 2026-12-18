@@ -67,6 +67,13 @@ pub struct ApiTokenView {
 }
 
 impl ApiTokenRecord {
+    /// True when the token was minted by its own owner (canonical username comparison).
+    /// Only self-minted tokens may submit or approve dangerous actions.
+    pub fn is_self_minted(&self) -> bool {
+        crate::approval::canonical_principal(&self.created_by)
+            == crate::approval::canonical_principal(&self.owner_user)
+    }
+
     pub fn to_view(&self, now: DateTime<Utc>) -> ApiTokenView {
         let status = if self.revoked_at.is_some() {
             "revoked"
@@ -201,6 +208,42 @@ impl ApiTokenService {
                 "creating API tokens requires admin role".into(),
             ));
         }
+        self.insert_token(
+            creator,
+            creator_role,
+            owner_user,
+            name,
+            token_role,
+            ttl_days,
+        )
+        .await
+    }
+
+    /// Self-service token minting: any authenticated (enabled) user may mint a token that they
+    /// own themselves, with a role no higher than their own. Only tokens whose creator is their
+    /// owner may submit or approve dangerous actions, so this is how approvers and operators get
+    /// API access for two-person flows.
+    pub async fn create_self(
+        &self,
+        username: &str,
+        user_role: Role,
+        name: &str,
+        token_role: Role,
+        ttl_days: Option<u64>,
+    ) -> Result<CreatedApiToken> {
+        self.insert_token(username, user_role, username, name, token_role, ttl_days)
+            .await
+    }
+
+    async fn insert_token(
+        &self,
+        creator: &str,
+        creator_role: Role,
+        owner_user: &str,
+        name: &str,
+        token_role: Role,
+        ttl_days: Option<u64>,
+    ) -> Result<CreatedApiToken> {
         if !creator_role.dominates(token_role) {
             return Err(Error::InvalidInput(format!(
                 "token role '{}' cannot exceed creator role '{}'",
@@ -263,6 +306,7 @@ impl ApiTokenService {
                     "id": saved.id,
                     "name": saved.name,
                     "owner_user": saved.owner_user,
+                    "self_minted": saved.is_self_minted(),
                     "role": saved.role.as_str(),
                     "expires_at": saved.expires_at,
                 })),
@@ -284,19 +328,19 @@ impl ApiTokenService {
         Ok(rows.into_iter().map(|r| r.to_view(now)).collect())
     }
 
+    /// Revoke a token. Admins may revoke any token; other users only tokens they own.
     pub async fn revoke(&self, actor: &str, actor_role: Role, id: u64) -> Result<ApiTokenView> {
-        if !actor_role.can_admin() {
+        let now = Utc::now();
+        let existing = self.store.get_by_id(id).await?.ok_or(Error::NotFound)?;
+        if !actor_role.can_admin()
+            && crate::approval::canonical_principal(&existing.owner_user)
+                != crate::approval::canonical_principal(actor)
+        {
             return Err(Error::InvalidInput(
-                "revoking API tokens requires admin role".into(),
+                "revoking another user's API token requires admin role".into(),
             ));
         }
-        let now = Utc::now();
-        let before = self
-            .store
-            .get_by_id(id)
-            .await?
-            .ok_or(Error::NotFound)?
-            .to_view(now);
+        let before = existing.to_view(now);
         let updated = self.store.revoke(id, now).await?;
         let after = updated.to_view(now);
 

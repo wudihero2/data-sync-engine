@@ -1439,23 +1439,27 @@ async fn scenario1_operator_flow_datainit_failover_and_dq() {
                 ],
                 &[("DSE_SYSTEST_APPROVER_PW", &approver_pw)],
             );
+            // Self-service: approver1 mints its own token with its password. Tokens an admin
+            // mints for another user cannot approve (two-person rule).
             let approver_token = run_dse_cli_json(
                 &cli_bin,
                 &server_url,
-                &admin_token,
+                "",
                 &[
-                    "tokens",
+                    "token",
                     "create",
+                    "--username",
+                    "approver1",
+                    "--password-env",
+                    "DSE_SYSTEST_APPROVER_PW",
                     "--name",
                     "systest-approver-cli",
                     "--role",
                     "approver",
-                    "--user",
-                    "approver1",
                     "--expires-days",
                     "7",
                 ],
-                &[],
+                &[("DSE_SYSTEST_APPROVER_PW", &approver_pw)],
             )["plaintext"]
                 .as_str()
                 .expect("approver plaintext token")
@@ -2146,23 +2150,27 @@ async fn scenario2_switch_source_rewind_sigkill_rename_purge_replay_reconcile() 
                 ],
                 &[("DSE_SYSTEST_APPROVER_PW", &approver_pw)],
             );
+            // Self-service: approver1 mints its own token with its password. Tokens an admin
+            // mints for another user cannot approve (two-person rule).
             let approver_token = run_dse_cli_json(
                 &cli_bin,
                 &server_url,
-                &admin_token,
+                "",
                 &[
-                    "tokens",
+                    "token",
                     "create",
+                    "--username",
+                    "approver1",
+                    "--password-env",
+                    "DSE_SYSTEST_APPROVER_PW",
                     "--name",
                     "systest-approver-cli",
                     "--role",
                     "approver",
-                    "--user",
-                    "approver1",
                     "--expires-days",
                     "7",
                 ],
-                &[],
+                &[("DSE_SYSTEST_APPROVER_PW", &approver_pw)],
             )["plaintext"]
                 .as_str()
                 .expect("approver plaintext token")

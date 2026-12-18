@@ -73,7 +73,9 @@
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tok_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" required></div></div>
+          {% if is_admin %}
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.tok_owner }}</label></div><div class="cc-row-ctl"><input class="form-control" name="owner_user" placeholder="{{ current_user }}"></div></div>
+          {% endif %}
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.usr_role }}</label></div><div class="cc-row-ctl"><select class="form-select" name="role"><option value="viewer">viewer</option><option value="operator">operator</option><option value="approver">approver</option><option value="admin">admin</option></select></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.tok_expires_days }}</label></div><div class="cc-row-ctl"><input class="form-control" type="number" name="expires_in_days" value="{{ default_ttl_days }}" min="1" max="{{ max_ttl_days }}"></div></div>
         </div>

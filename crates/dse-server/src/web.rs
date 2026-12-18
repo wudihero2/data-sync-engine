@@ -5,7 +5,7 @@ use crate::approval::{ApprovalPreview, ApprovalService, ApprovalStatus, Dangerou
 use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::{
     CSRF_COOKIE_NAME, LANG_COOKIE_NAME, LoginRateLimiter, Role, SESSION_COOKIE_NAME, Session,
-    SessionManager, UserService, constant_time_eq, get_cookie, random_hex,
+    SessionManager, UserService, constant_time_eq, get_cookie, login_limit_key, random_hex,
 };
 use crate::bootstrap::{TableBootstrapStatus, TableBootstrapper};
 use crate::i18n::{Lang, Strings};
@@ -22,8 +22,9 @@ use crate::notify::NotificationDispatcher;
 use crate::stores::{StoreBundle, StoreMode};
 use crate::tokens::{ApiTokenConfig, ApiTokenService};
 use askama::Template;
+use axum::Extension;
 use axum::Router;
-use axum::extract::{Form, MatchedPath, Path, Request, State};
+use axum::extract::{ConnectInfo, Form, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -40,6 +41,7 @@ use dse_ops::{AlertKind, AlertLang, ChainSecretProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -74,7 +76,41 @@ pub struct AppState {
     pub rate_limiter: LoginRateLimiter,
     pub metrics: Arc<Metrics>,
     pub bootstrapper: Option<Arc<dyn TableBootstrapper>>,
+    /// Add `Secure` to every cookie the console sets (see [`resolve_cookie_secure`]).
+    pub cookie_secure: bool,
+    /// Minimum time between two runtime scans behind `/metrics`; scrapes in between are served
+    /// from the cached snapshot.
+    pub metrics_refresh: Duration,
+    metrics_cache: MetricsCache,
     manual_run_seq: Arc<AtomicU64>,
+}
+
+/// Last runtime snapshot served by `/metrics` and when it was taken.
+type MetricsCache =
+    Arc<tokio::sync::Mutex<Option<(std::time::Instant, Arc<RuntimeMetricsSnapshot>)>>>;
+
+/// Default refresh interval of the cached `/metrics` runtime snapshot.
+pub const DEFAULT_METRICS_REFRESH: Duration = Duration::from_secs(15);
+
+/// Decide whether cookies get the `Secure` attribute. An explicit `DSE_COOKIE_SECURE`
+/// (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`) wins; otherwise it is on exactly when the
+/// public URL (`DSE_PUBLIC_URL`) is `https://`.
+pub fn resolve_cookie_secure(
+    flag: Option<&str>,
+    public_url: Option<&str>,
+) -> std::result::Result<bool, String> {
+    if let Some(raw) = flag.map(str::trim).filter(|s| !s.is_empty()) {
+        return match raw.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(format!(
+                "invalid DSE_COOKIE_SECURE '{raw}' (expected true or false)"
+            )),
+        };
+    }
+    Ok(public_url
+        .map(|u| u.trim().to_ascii_lowercase().starts_with("https://"))
+        .unwrap_or(false))
 }
 
 impl AppState {
@@ -155,8 +191,23 @@ impl AppState {
             rate_limiter,
             metrics,
             bootstrapper: None,
+            cookie_secure: false,
+            metrics_refresh: DEFAULT_METRICS_REFRESH,
+            metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
             manual_run_seq: Arc::new(AtomicU64::new(seed_seq.max(1))),
         }
+    }
+
+    /// Mark every cookie the console sets as `Secure` (send over HTTPS only).
+    pub fn with_cookie_secure(mut self, secure: bool) -> Self {
+        self.cookie_secure = secure;
+        self
+    }
+
+    /// Override how often `/metrics` rescans runtime state (default 15 s).
+    pub fn with_metrics_refresh(mut self, every: Duration) -> Self {
+        self.metrics_refresh = every;
+        self
     }
 
     pub(crate) fn next_manual_run_id(&self) -> u64 {
@@ -276,7 +327,36 @@ async fn metrics_and_security_headers(
     if path != "/static/{file}" && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
+    if state.cookie_secure {
+        mark_cookies_secure(headers);
+    }
     resp
+}
+
+/// Append `; Secure` to every `Set-Cookie` header that does not already carry it.
+fn mark_cookies_secure(headers: &mut HeaderMap) {
+    let cookies: Vec<HeaderValue> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .cloned()
+        .collect();
+    if cookies.is_empty() {
+        return;
+    }
+    headers.remove(header::SET_COOKIE);
+    for hv in cookies {
+        let updated = match hv.to_str() {
+            Ok(v)
+                if !v
+                    .split(';')
+                    .any(|attr| attr.trim().eq_ignore_ascii_case("secure")) =>
+            {
+                HeaderValue::from_str(&format!("{v}; Secure")).unwrap_or(hv)
+            }
+            _ => hv,
+        };
+        headers.append(header::SET_COOKIE, updated);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -419,6 +499,30 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn metrics_endpoint(State(state): State<AppState>) -> Response {
+    // `/metrics` is unauthenticated: scan runtime state at most once per `metrics_refresh`
+    // and serve the cached snapshot in between, so scrapes cannot drive load on the stores.
+    // Holding the lock across the scan also collapses concurrent scrapes into one scan.
+    let snapshot = {
+        let mut cache = state.metrics_cache.lock().await;
+        match cache.as_ref() {
+            Some((at, snap)) if at.elapsed() < state.metrics_refresh => Arc::clone(snap),
+            _ => {
+                let snap = Arc::new(collect_runtime_metrics(&state).await);
+                *cache = Some((std::time::Instant::now(), Arc::clone(&snap)));
+                snap
+            }
+        }
+    };
+    let body = state.metrics.render_prometheus_with_runtime(&snapshot);
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
+}
+
+async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
     let audit_entries = state.audit.count().await.unwrap_or(0);
     let work_items = state.inspector.list_work_items(0).await.unwrap_or_default();
 
@@ -489,19 +593,12 @@ async fn metrics_endpoint(State(state): State<AppState>) -> Response {
         });
     }
 
-    let snapshot = RuntimeMetricsSnapshot {
+    RuntimeMetricsSnapshot {
         audit_entries,
         work_queue_pending,
         work_queue_leased,
         tables,
-    };
-    let body = state.metrics.render_prometheus_with_runtime(&snapshot);
-    let mut resp = (StatusCode::OK, body).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-    );
-    resp
+    }
 }
 
 async fn static_asset(Path(file): Path<String>) -> Response {
@@ -621,8 +718,17 @@ struct LoginForm {
     password: String,
 }
 
+/// Peer address of the TCP connection, when the server was started with connect info
+/// (`into_make_service_with_connect_info`). Forwarded headers are deliberately not trusted.
+pub(crate) type PeerAddr = Option<Extension<ConnectInfo<SocketAddr>>>;
+
+pub(crate) fn peer_ip(peer: &PeerAddr) -> Option<std::net::IpAddr> {
+    peer.as_ref().map(|Extension(ConnectInfo(addr))| addr.ip())
+}
+
 async fn login_submit(
     State(state): State<AppState>,
+    peer: PeerAddr,
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
@@ -637,7 +743,7 @@ async fn login_submit(
     }
 
     let username = form.username.trim().to_string();
-    let key = username.to_ascii_lowercase();
+    let key = login_limit_key(&username, peer_ip(&peer));
 
     if state.rate_limiter.check_locked(&key).await.is_some() {
         state.metrics.inc_login_failure();
@@ -2357,7 +2463,14 @@ struct ApprovalsTemplate {
     csrf: String,
     preview: Option<ApprovalPreviewView>,
     items: Vec<ApprovalRowView>,
+    /// True when showing an older page (`?before=`).
+    is_paged: bool,
+    /// Cursor for the next (older) page, when there is one.
+    next_before: Option<u64>,
 }
+
+/// Approvals shown per console page (newest first).
+pub const APPROVALS_PAGE_SIZE: usize = 50;
 
 async fn render_approvals_page(
     state: &AppState,
@@ -2379,8 +2492,32 @@ async fn render_approvals_page_with_preview(
     flash_ok: Option<String>,
     preview: Option<ApprovalPreviewView>,
 ) -> Response {
+    render_approvals_page_at(state, auth, t, status, flash_error, flash_ok, preview, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_approvals_page_at(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    preview: Option<ApprovalPreviewView>,
+    before: Option<u64>,
+) -> Response {
     let nav = build_nav(state, auth).await;
-    let rows = state.approvals.list().await.unwrap_or_default();
+    let mut rows = state
+        .approvals
+        .list_page(before, APPROVALS_PAGE_SIZE + 1)
+        .await
+        .unwrap_or_default();
+    let next_before = if rows.len() > APPROVALS_PAGE_SIZE {
+        rows.truncate(APPROVALS_PAGE_SIZE);
+        rows.last().map(|r| r.id)
+    } else {
+        None
+    };
     let can_approve = auth.role.can_approve();
     let items = rows
         .into_iter()
@@ -2419,17 +2556,29 @@ async fn render_approvals_page_with_preview(
         csrf: auth.session.csrf_token.clone(),
         preview,
         items,
+        is_paged: before.is_some(),
+        next_before,
     };
     render_template(status, &tmpl)
 }
 
-async fn approvals_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct ApprovalsPageQuery {
+    #[serde(default)]
+    before: Option<u64>,
+}
+
+async fn approvals_page(
+    State(state): State<AppState>,
+    Query(q): Query<ApprovalsPageQuery>,
+    headers: HeaderMap,
+) -> Response {
     let t = detect_lang(&headers).strings();
     let auth = match require_auth(&state, &headers).await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    render_approvals_page(&state, &auth, t, StatusCode::OK, None, None).await
+    render_approvals_page_at(&state, &auth, t, StatusCode::OK, None, None, None, q.before).await
 }
 
 #[derive(Deserialize)]
@@ -3216,6 +3365,9 @@ struct TokensTemplate {
     flash_ok: Option<String>,
     csrf: String,
     current_user: String,
+    /// Admins see every token and may mint tokens for other users; everyone else sees and
+    /// mints only their own.
+    is_admin: bool,
     default_ttl_days: u64,
     max_ttl_days: u64,
     created_plaintext: Option<String>,
@@ -3232,10 +3384,13 @@ async fn render_tokens_page(
     created_plaintext: Option<String>,
 ) -> Response {
     let nav = build_nav(state, auth).await;
+    let is_admin = auth.role.can_admin();
+    let me = crate::approval::canonical_principal(&auth.session.username);
     let rows = state.tokens.list().await.unwrap_or_default();
     let cfg = state.tokens.config();
     let items = rows
         .into_iter()
+        .filter(|tok| is_admin || crate::approval::canonical_principal(&tok.owner_user) == me)
         .map(|tok| {
             let status_css = match tok.status.as_str() {
                 "active" => "done",
@@ -3262,6 +3417,7 @@ async fn render_tokens_page(
         flash_ok,
         csrf: auth.session.csrf_token.clone(),
         current_user: auth.session.username.clone(),
+        is_admin,
         default_ttl_days: cfg.default_ttl_days,
         max_ttl_days: cfg.max_ttl_days,
         created_plaintext,
@@ -3276,9 +3432,7 @@ async fn tokens_page(State(state): State<AppState>, headers: HeaderMap) -> Respo
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
-        return resp;
-    }
+    // Every user may see and mint their own tokens (self-service); admins see all.
     render_tokens_page(&state, &auth, t, StatusCode::OK, None, None, None).await
 }
 
@@ -3304,9 +3458,6 @@ async fn tokens_create(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
-        return resp;
-    }
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
         return resp;
     }
@@ -3326,6 +3477,13 @@ async fn tokens_create(
         }
     };
     let owner = opt_non_empty(form.owner_user).unwrap_or_else(|| auth.session.username.clone());
+    let self_service = crate::approval::canonical_principal(&owner)
+        == crate::approval::canonical_principal(&auth.session.username);
+    // Only admins may mint tokens for another account (and those tokens cannot submit or
+    // approve dangerous actions).
+    if let Err(resp) = check_permission(self_service || auth.role.can_admin(), t) {
+        return resp;
+    }
     if state.users.get(&owner).await.ok().flatten().is_none() {
         return render_tokens_page(
             &state,
@@ -3356,18 +3514,31 @@ async fn tokens_create(
         },
         None => None,
     };
-    match state
-        .tokens
-        .create(
-            &auth.session.username,
-            auth.role,
-            &owner,
-            &form.name,
-            role,
-            ttl_days,
-        )
-        .await
-    {
+    let created = if self_service {
+        state
+            .tokens
+            .create_self(
+                &auth.session.username,
+                auth.role,
+                &form.name,
+                role,
+                ttl_days,
+            )
+            .await
+    } else {
+        state
+            .tokens
+            .create(
+                &auth.session.username,
+                auth.role,
+                &owner,
+                &form.name,
+                role,
+                ttl_days,
+            )
+            .await
+    };
+    match created {
         Ok(created) => {
             render_tokens_page(
                 &state,
@@ -3406,9 +3577,6 @@ async fn tokens_revoke(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
-        return resp;
-    }
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
         return resp;
     }
@@ -3419,6 +3587,9 @@ async fn tokens_revoke(
     {
         Ok(_) => Redirect::to("/tokens").into_response(),
         Err(Error::NotFound) => (StatusCode::NOT_FOUND, "token not found").into_response(),
+        Err(Error::InvalidInput(_)) if !auth.role.can_admin() => {
+            (StatusCode::FORBIDDEN, t.err_forbidden).into_response()
+        }
         Err(e) => {
             render_tokens_page(
                 &state,
@@ -4007,7 +4178,10 @@ async fn render_notifications_page(
     let items = rows
         .into_iter()
         .enumerate()
-        .map(|(idx, v)| {
+        .map(|(idx, mut v)| {
+            if !auth.role.can_operate() {
+                v.item = v.item.redacted();
+            }
             let target_summary = v.item.target_summary();
             let secret_ref = v.item.secret_ref_display();
             let secret_ref_edit = if v.item.kind == "smtp" {

@@ -77,7 +77,7 @@
    - 把 dse-worker `purge_executor.rs` 的 `build_doris_request`（binding、meta 欄位、方法與截止點、`LogApplyCoverage`）搬到共用的地方（例如 dse-purge-doris 或 dse-jobs 的 `DorisPurgeRequest::from_job`），server 與 worker 共用，避免兩份規則不一致；
    - dse-server 要有 Doris MySQL 連線（目前只有 table bootstrapper 用的 `DSE_DORIS_MYSQL_*`，可沿用）以及 raw 分區時區（來源的 timezone）；
    - 核准時呼叫 `DorisPurgeClient::preview_at(req, approved_at)`，把分區清單與 effective cutoff 寫進 `params.preview`，worker 已會拒絕清單外的分區。
-5. 待決定（未修）：API token 只能由管理員產生，產生者會看到明文。管理員可以用替 `appr1` 產生的 token 核准自己的申請，或用替 `oper1` 產生的 token 送審後自己核准，雙人規則因此可被單一管理員繞過，而且不會像 emergency 一樣被標記。已用測試確認可以繞過；但直接擋下代發 token 會讓目前的 CLI 流程（所有 token 都由 admin1 產生）無法送審或核准。可選做法：讓使用者自己產生 token（角色不超過自己），並禁止用別人代發的 token 送審或核准；或在申請紀錄存下送審 token 的產生者，核准時把雙方的產生者都納入比對（單一管理員的環境就只能在 console 核准）。
+5. 已修（採用做法 (a)，2026-12-19）：token 只代表擁有者；送審需要雙人覆核的操作與核准，都必須用擁有者自己產生的 token，別人代發的 token 會收到 `403 delegated_token_forbidden`，其他操作照常可用；代發的 admin token 也不能再產生 token。使用者可以自行產生 token（角色不超過自己）：`dse token create`、console 的 API Token 頁面，或 `POST /api/v1/tokens/self`（帳號密碼）。dse-cli e2e 與 systest 的送審、核准流程改用自己產生的 token。測試與細節見 docs/reviews/2026-12-19-security-server-cli.md 第 11 項。
 
 ## 還需要別人改的地方
 - dse-worker purge_executor.rs：建 `DorisPurgeClient` 時要呼叫 `with_raw_partition_time_zone`，傳入來源群組的業務時區；目前沒接上，所以 raw 分區仍以 UTC 判斷。

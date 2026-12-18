@@ -11,9 +11,9 @@ pub mod yaml;
 use crate::cli::{
     ApprovalsAction, AuditAction, Cli, Command, ConfigAction, EXIT_BAD_INPUT, EXIT_OK, JobsAction,
     MetaAction, PurgeAction, ReplayAction, SchedulesAction, SourcesAction, TablesAction,
-    TokensAction, UsersAction,
+    TokenAction, TokensAction, UsersAction,
 };
-use crate::client::{ApiClient, CliError, resolve_token};
+use crate::client::{ApiClient, CliError, check_server_transport, resolve_token};
 use crate::output::{summarize_json_diff, write_json, write_table};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -454,6 +454,63 @@ where
     }
 }
 
+/// `dse token create`: authenticate with username and password and mint a self-owned token.
+async fn token_self_service(
+    cli: &Cli,
+    action: &TokenAction,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let io_err = |e: std::io::Error| CliError::server_error(format!("output write failed: {e}"));
+    let TokenAction::Create {
+        username,
+        password_file,
+        password_env,
+        name,
+        role,
+        expires_days,
+    } = action;
+    let password = match password_file {
+        Some(path) => {
+            let raw = std::fs::read_to_string(path).map_err(|e| {
+                CliError::bad_input(format!(
+                    "failed to read password file '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            raw.lines().next().unwrap_or("").to_string()
+        }
+        None => std::env::var(password_env).unwrap_or_default(),
+    };
+    if password.is_empty() {
+        return Err(CliError::bad_input(format!(
+            "missing password: pass --password-file or set {password_env}"
+        )));
+    }
+    let api = ApiClient::anonymous(&cli.server)?;
+    let payload = json!({
+        "username": username,
+        "password": password,
+        "name": name,
+        "role": role,
+        "expires_in_days": expires_days,
+    });
+    let created: CreatedApiTokenItem = api.post_json("/api/v1/tokens/self", &payload).await?;
+    if cli.json {
+        write_json(out, &created).map_err(io_err)?;
+    } else {
+        let rows = vec![
+            vec!["id".into(), created.token.id.to_string()],
+            vec!["name".into(), created.token.name],
+            vec!["owner".into(), created.token.owner_user],
+            vec!["role".into(), created.token.role],
+            vec!["expires_at".into(), created.token.expires_at],
+            vec!["token (shown once)".into(), created.plaintext],
+        ];
+        write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+    }
+    Ok(())
+}
+
 fn validate_path_segment<'a>(label: &str, name: &'a str) -> Result<&'a str, CliError> {
     let trimmed = name.trim();
     if trimmed.is_empty()
@@ -475,6 +532,17 @@ async fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), CliError> {
+    check_server_transport(&cli.server, cli.insecure)?;
+    if cli.insecure {
+        let _ = writeln!(
+            err,
+            "warning: --insecure: credentials may be sent unencrypted to {}",
+            cli.server.trim()
+        );
+    }
+    if let Command::Token { action } = &cli.command {
+        return token_self_service(&cli, action, out).await;
+    }
     let token = resolve_token(cli.token_file.as_deref(), env_token)?;
     let api = ApiClient::new(&cli.server, token)?;
 
@@ -1077,8 +1145,27 @@ async fn execute(
         },
 
         Command::Approvals { action } => match action {
-            ApprovalsAction::List => {
-                let items: Vec<ApprovalItem> = api.get_json("/api/v1/approvals").await?;
+            ApprovalsAction::List { limit, before } => {
+                let mut query = Vec::new();
+                if let Some(l) = limit {
+                    query.push(format!("limit={l}"));
+                }
+                if let Some(b) = before {
+                    query.push(format!("before={b}"));
+                }
+                let path = if query.is_empty() {
+                    "/api/v1/approvals".to_string()
+                } else {
+                    format!("/api/v1/approvals?{}", query.join("&"))
+                };
+                let (items, headers): (Vec<ApprovalItem>, _) =
+                    api.get_json_with_headers(&path).await?;
+                if let Some(nb) = headers
+                    .get("x-dse-next-before")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    let _ = writeln!(err, "more requests: rerun with --before {nb}");
+                }
                 if cli.json {
                     write_json(out, &items).map_err(io_err)?;
                 } else {
@@ -1279,6 +1366,8 @@ async fn execute(
             }
         },
 
+        // Handled before a bearer token is resolved.
+        Command::Token { .. } => unreachable!("dse token is dispatched earlier"),
         Command::Tokens { action } => match action {
             TokensAction::List => {
                 let items: Vec<ApiTokenItem> = api.get_json("/api/v1/tokens").await?;
@@ -1788,5 +1877,36 @@ mod tests {
         );
         assert!(diff.contains("cron: 0 * * * * -> */15 * * * *"));
         assert!(!diff.contains("paused"));
+    }
+
+    #[test]
+    fn server_transport_check_allows_tls_loopback_and_explicit_insecure() {
+        use crate::client::check_server_transport as check;
+        for ok in [
+            "https://dse.example.com",
+            "http://127.0.0.1:8080",
+            "http://127.9.9.9",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(check(ok, false).is_ok(), "{ok}");
+        }
+        for remote in [
+            "http://10.0.0.1:8080",
+            "http://dse.internal",
+            "http://[2001:db8::1]",
+        ] {
+            assert_eq!(
+                check(remote, false).unwrap_err().exit_code,
+                EXIT_BAD_INPUT,
+                "{remote}"
+            );
+            assert!(check(remote, true).is_ok(), "{remote} with --insecure");
+        }
+        assert!(check("ftp://x", true).is_err());
+        assert!(check("not a url", true).is_err());
+
+        let c = Cli::try_parse_from(["dse", "--insecure", "jobs", "list"]).unwrap();
+        assert!(c.insecure);
     }
 }

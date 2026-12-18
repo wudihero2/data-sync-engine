@@ -165,6 +165,8 @@ pub struct Strings {
     // Approvals
     pub appr_preview_btn: &'static str,
     pub appr_preview_title: &'static str,
+    pub appr_page_older: &'static str,
+    pub appr_page_newest: &'static str,
     pub appr_confirm_submit: &'static str,
     pub appr_impact: &'static str,
     pub appr_request_btn: &'static str,
@@ -411,6 +413,8 @@ pub static ZH_TW: Strings = Strings {
 
     appr_preview_btn: "預覽影響",
     appr_preview_title: "高風險操作影響預覽",
+    appr_page_older: "較舊的申請",
+    appr_page_newest: "回到最新",
     appr_confirm_submit: "確認送出覆核",
     appr_impact: "影響摘要",
     appr_request_btn: "提出申請",
@@ -652,6 +656,8 @@ pub static EN: Strings = Strings {
 
     appr_preview_btn: "Preview",
     appr_preview_title: "Action Impact Preview",
+    appr_page_older: "Older requests",
+    appr_page_newest: "Back to newest",
     appr_confirm_submit: "Submit for Approval",
     appr_impact: "Impact",
     appr_request_btn: "New Request",

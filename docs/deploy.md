@@ -259,6 +259,8 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 | `dse_http_requests_total` | counter | `method`, `path`, `status` | Console / API HTTP 請求計數；`path` 是路由樣板（例如 `/api/v1/tables/{name}`），沒有對應路由的請求一律記為 `<unmatched>` |
 | `dse_audit_entries_total` | counter | 無 | Append-only 稽核紀錄總數 |
 
+`/metrics` 不需要登入，所以佇列、各表 checkpoint 與稽核筆數等執行期數值最多每 15 秒重新掃描一次，期間的 scrape 都回傳快取的快照（同時到達的 scrape 只會觸發一次掃描）；`dse_http_requests_total` 等計數器則是即時值。Prometheus 的 `scrape_interval` 設為 15 秒以上即可。
+
 ### 5.2 啟用 KEDA `ScaledObject`
 
 確認叢集已離線安裝 KEDA Operator 與 Prometheus 後，於 values 啟用 `keda`：
@@ -301,7 +303,19 @@ keda:
 ### 6.1 Console 與 API 的安全設定
 
 - **核可期限**：雙人覆核申請在 `DSE_APPROVAL_TTL_DAYS`（或 `--approval-ttl-days`，預設 7 天）內沒有被核准，就不能再核准：嘗試核准時狀態會變成 `expired`，需要重新送審。
-- **雙人規則**：申請人與核准人用正規化後的帳號比對（去掉前後空白、不分大小寫），所以 `alice` 與 `Alice` 視為同一人。注意：API token 只能由管理員產生，產生者會看到明文，所以管理員可以用替別人產生的 token 代替對方送審或核准；需要嚴格雙人分離時，請讓核准一律在 console 進行，並檢查稽核中 `token.create` 的產生者。
+- **雙人規則**：申請人與核准人用正規化後的帳號比對（去掉前後空白、不分大小寫），所以 `alice` 與 `Alice` 視為同一人。
+- **API token 只代表擁有者，高風險操作需要自己產生的 token**：token 一律以擁有者（`owner_user`）身分操作。送出需要雙人覆核的申請（`POST /api/v1/approvals`、`/api/v1/replay/submit`、`/api/v1/meta/tables/{name}/rename`）與核准申請（`POST /api/v1/approvals/{id}/approve`）時，token 必須是擁有者自己產生的（`created_by` 等於 `owner_user`），否則回 `403 delegated_token_forbidden`。管理員替別人產生的 token 其他操作照常可用；但它不能再產生 token（避免轉成「自己產生」的 token）。原因：產生者看得到明文，否則單一管理員可以自己送審、再用替核准人產生的 token 核准。
+- **自助產生 token**（每個角色都可以，角色最高等於自己的帳號角色，預設等於帳號角色）：
+  - CLI：`DSE_PASSWORD=... dse --server https://dse.example.com token create --username alice --name laptop`（或 `--password-file <檔案>`，或 `--password-env <變數名>`；`--role` 可選較低角色，`--expires-days` 設期限）。不需要 `DSE_TOKEN`。
+  - Console：登入後到「API Token」頁面新增；非管理員只看得到、也只能撤銷自己的 token，管理員仍可替他人產生。
+  - API：`POST /api/v1/tokens/self`，JSON `{"username","password","name","role"?,"expires_in_days"?}`。只接受帳號密碼（不接受 Bearer token），失敗次數與 console 登入共用同一個鎖定計數。
+  - 稽核：`token.create` 的 `after.self_minted` 記錄是否為自己產生。仍要注意：管理員可以建立新帳號，所以請一併檢查稽核中的 `user.create`。
+- **Cookie 的 `Secure` 屬性**：設定 `DSE_PUBLIC_URL`（使用者實際開啟的網址）為 `https://...` 時，所有 cookie 預設加上 `Secure`；也可以用 `DSE_COOKIE_SECURE=true|false` 明確指定（優先於 `DSE_PUBLIC_URL`）。經由 TLS ingress 對外服務時務必設定其中一項；未設定且綁定非 loopback 位址時，啟動會印出警告。
+- **登入鎖定**：以「帳號 + 用戶端 IP」計算失敗次數（15 分鐘內 5 次失敗鎖定 15 分鐘），所以別人在自己的 IP 猜密碼不會把真正的使用者鎖在外面。IP 取自 TCP 連線位址，不採信 `X-Forwarded-For`；放在反向代理後面時，所有使用者共用代理的 IP，效果等同只依帳號鎖定。記錄最多 10,000 筆，滿了先丟掉過期的，再丟最舊的未鎖定紀錄。
+- **核准清單分頁**：`GET /api/v1/approvals?limit=&before=` 由新到舊回傳（預設 100 筆，上限 1000；超出範圍回 400）；還有更舊的資料時，回應標頭 `x-dse-next-before` 是下一頁的 `before`。CLI：`dse approvals list --limit N --before ID`（還有下一頁時會在 stderr 提示）。Console 的核准頁每頁 50 筆，底部有「較舊的申請」連結。
+- **Webhook 網址遮蔽**：viewer 與 approver（不能編輯通知管道的角色）在 `GET /api/v1/notifications` 與 console 通知頁只看得到 `scheme://host/<redacted>`；operator 與 admin 看得到完整網址。`/api/v1/config/export` 不含通知管道。
+- **CLI 預設拒絕明文 http**：`--server` 為 `http://` 且主機不是 loopback（`localhost`、`127.0.0.0/8`、`::1`）時，`dse` 直接拒絕（exit 2），因為 token 或密碼會以明文傳送；確定要這樣做時加上 `--insecure`（會印出警告）。
+- **命令列上的密鑰**：`--session-secret` 與 `--bootstrap-admin-password` 仍可使用，但會印出警告（其他本機使用者可從 `ps`、`/proc` 看到，shell history 也可能保留）；請改用 `DSE_SESSION_SECRET`、`DSE_BOOTSTRAP_ADMIN_PASSWORD`。
 - **核准失敗會退回**：核准後若工作無法寫進佇列，申請會退回 `pending`（稽核記錄 `failed:enqueue:rolled_back_to_pending`），排除問題後可以再核准一次。
 - **Replay 的起點**：送審與核准時都會比對 purge guard；沒有起點的 Replay 在做過 purge 之後一律拒絕，`from_time`（RFC 3339 字串）或 `from_serial`（非負整數）格式不對時直接拒絕，不會當成沒給。
 - **`/api/v1/jobs`**：一次最多回傳 `limit` 筆（預設 500，上限 5000；`limit=0` 回 400），回應的 `truncated` 表示清單被截斷。

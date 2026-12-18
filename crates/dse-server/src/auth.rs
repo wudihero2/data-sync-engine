@@ -461,12 +461,29 @@ struct FailureState {
     locked_until: Option<Instant>,
 }
 
-/// Login rate limiter and temporary account lockout.
+/// Default cap on tracked (username, client IP) keys in [`LoginRateLimiter`].
+pub const DEFAULT_LOGIN_LIMITER_MAX_KEYS: usize = 10_000;
+
+/// Lockout key for a login attempt: lowercased username plus the client IP when known.
+/// Keying by IP too means a remote attacker who hammers one username locks out only their own
+/// address, not the real user (unless both share one egress IP, e.g. behind a proxy).
+pub fn login_limit_key(username: &str, client_ip: Option<std::net::IpAddr>) -> String {
+    let user = username.trim().to_ascii_lowercase();
+    match client_ip {
+        Some(ip) => format!("{user}|{ip}"),
+        None => format!("{user}|-"),
+    }
+}
+
+/// Login rate limiter and temporary account lockout, keyed by [`login_limit_key`].
+/// The map holds at most `max_keys` entries: when full, stale entries are dropped first, then
+/// the oldest unlocked entry, and only then the oldest locked one.
 #[derive(Clone)]
 pub struct LoginRateLimiter {
     max_failures: u32,
     window: Duration,
     lockout: Duration,
+    max_keys: usize,
     state: Arc<RwLock<HashMap<String, FailureState>>>,
 }
 
@@ -476,7 +493,45 @@ impl LoginRateLimiter {
             max_failures: max_failures.max(1),
             window,
             lockout,
+            max_keys: DEFAULT_LOGIN_LIMITER_MAX_KEYS,
             state: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Override the cap on tracked keys (minimum 1).
+    pub fn with_max_keys(mut self, max_keys: usize) -> Self {
+        self.max_keys = max_keys.max(1);
+        self
+    }
+
+    /// Number of keys currently tracked.
+    pub async fn tracked_keys(&self) -> usize {
+        self.state.read().await.len()
+    }
+
+    fn make_room(&self, map: &mut HashMap<String, FailureState>, now: Instant) {
+        if map.len() < self.max_keys {
+            return;
+        }
+        // 1. Drop entries whose window passed and that are not locked.
+        map.retain(|_, st| {
+            let locked = st.locked_until.is_some_and(|u| u > now);
+            locked || now.duration_since(st.window_start) <= self.window
+        });
+        // 2. Still full: evict the oldest unlocked entry, else the oldest locked one.
+        while map.len() >= self.max_keys {
+            let victim = map
+                .iter()
+                .filter(|(_, st)| st.locked_until.is_none_or(|u| u <= now))
+                .min_by_key(|(_, st)| st.window_start)
+                .or_else(|| map.iter().min_by_key(|(_, st)| st.window_start))
+                .map(|(k, _)| k.clone());
+            match victim {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
         }
     }
 
@@ -493,6 +548,9 @@ impl LoginRateLimiter {
     pub async fn record_failure(&self, key: &str) -> bool {
         let now = Instant::now();
         let mut guard = self.state.write().await;
+        if !guard.contains_key(key) {
+            self.make_room(&mut guard, now);
+        }
         let entry = guard.entry(key.to_string()).or_insert(FailureState {
             count: 0,
             window_start: now,

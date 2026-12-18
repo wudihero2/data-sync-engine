@@ -72,7 +72,38 @@ impl RunningServer {
         }
     }
 
+    /// Mint a token the way users do: `dse token create` with the user's own password, so the
+    /// token is self-minted and may submit and approve dangerous actions.
     async fn issue_token(&self, username: &str) -> String {
+        let pw_file = temp_file_path("pw", "txt");
+        std::fs::write(&pw_file, "Pass1234!\n").unwrap();
+        let (code, out, err) = run_cli(
+            &[
+                "dse",
+                "--server",
+                &self.base_url,
+                "--json",
+                "token",
+                "create",
+                "--username",
+                username,
+                "--password-file",
+                pw_file.to_str().unwrap(),
+                "--name",
+                &format!("e2e-{username}"),
+            ],
+            None,
+        )
+        .await;
+        let _ = std::fs::remove_file(&pw_file);
+        assert_eq!(code, EXIT_OK, "token create for {username}: {err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["token"]["owner_user"], username);
+        v["plaintext"].as_str().unwrap().to_string()
+    }
+
+    /// Token an admin minted for `username` (delegated: refused for dangerous actions).
+    async fn issue_delegated_token(&self, username: &str) -> String {
         let (user, _) = self.state.users.get(username).await.unwrap().unwrap();
         self.state
             .tokens
@@ -80,7 +111,7 @@ impl RunningServer {
                 "admin1",
                 Role::Admin,
                 username,
-                &format!("e2e-{username}"),
+                &format!("e2e-deleg-{username}"),
                 user.role,
                 Some(90),
             )
@@ -1390,4 +1421,248 @@ async fn cli_purge_preview_displays_partitions_estimates_and_enforces_raw_and_lo
     assert_eq!(pv["purge_preview"]["estimated_rows"], 123);
 
     srv.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_self_minted_tokens_are_required_for_submit_and_approve() {
+    let srv = RunningServer::start().await;
+    let oper_deleg = srv.issue_delegated_token("oper1").await;
+    let appr_deleg = srv.issue_delegated_token("appr1").await;
+    let submit = |tok: String| {
+        let base = srv.base_url.clone();
+        async move {
+            run_cli(
+                &[
+                    "dse",
+                    "--server",
+                    &base,
+                    "--json",
+                    "approvals",
+                    "submit",
+                    "--action",
+                    "purge",
+                    "--table",
+                    "orders",
+                    "--params",
+                    r#"{"target":"log","retention_days":7}"#,
+                    "--reason",
+                    "cleanup",
+                ],
+                Some(&tok),
+            )
+            .await
+        }
+    };
+    let (code, _, err) = submit(oper_deleg.clone()).await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED, "{err}");
+    assert!(
+        err.contains("delegated_token_forbidden") || err.contains("minted by its owner"),
+        "{err}"
+    );
+
+    // Delegated tokens still read.
+    let (code, _, err) = run_cli(
+        &["dse", "--server", &srv.base_url, "approvals", "list"],
+        Some(&oper_deleg),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+
+    let (code, out, err) = submit(srv.issue_token("oper1").await).await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let id = serde_json::from_str::<Value>(&out).unwrap()["id"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+
+    let approve = |tok: String| {
+        let base = srv.base_url.clone();
+        let id = id.clone();
+        async move {
+            run_cli(
+                &["dse", "--server", &base, "approvals", "approve", &id],
+                Some(&tok),
+            )
+            .await
+        }
+    };
+    let (code, _, err) = approve(appr_deleg).await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED, "{err}");
+    let (code, out, err) = approve(srv.issue_token("appr1").await).await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains("approved #"), "{out}");
+}
+
+#[tokio::test]
+async fn e2e_token_create_checks_password_and_role_cap() {
+    let srv = RunningServer::start().await;
+    let pw_file = temp_file_path("pw_bad", "txt");
+    std::fs::write(&pw_file, "wrong-password\n").unwrap();
+    let (code, _, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "token",
+            "create",
+            "--username",
+            "appr1",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--name",
+            "x",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED, "{err}");
+
+    std::fs::write(&pw_file, "Pass1234!\n").unwrap();
+    let (code, _, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "token",
+            "create",
+            "--username",
+            "appr1",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--name",
+            "x",
+            "--role",
+            "admin",
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT, "role above the account role: {err}");
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "token",
+            "create",
+            "--username",
+            "appr1",
+            "--password-file",
+            pw_file.to_str().unwrap(),
+            "--name",
+            "ro",
+            "--role",
+            "viewer",
+        ],
+        None,
+    )
+    .await;
+    let _ = std::fs::remove_file(&pw_file);
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains("dse_tok_") && out.contains("viewer"), "{out}");
+}
+
+#[tokio::test]
+async fn e2e_cli_refuses_plain_http_to_non_loopback_servers() {
+    for server in ["http://10.20.30.40:8080", "http://dse.internal:8080"] {
+        let (code, _, err) = run_cli(
+            &["dse", "--server", server, "jobs", "list"],
+            Some("dse_tok_x"),
+        )
+        .await;
+        assert_eq!(code, EXIT_BAD_INPUT, "{server}: {err}");
+        assert!(err.contains("--insecure"), "{err}");
+        let (code, _, err) = run_cli(
+            &[
+                "dse",
+                "--server",
+                server,
+                "token",
+                "create",
+                "--username",
+                "u",
+                "--password-env",
+                "DSE_E2E_UNSET_PW",
+                "--name",
+                "x",
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(code, EXIT_BAD_INPUT, "{server}: {err}");
+        assert!(
+            err.contains("--insecure"),
+            "password must not go out over http: {err}"
+        );
+    }
+    // Loopback stays allowed (this whole suite uses http://127.0.0.1).
+    let srv = RunningServer::start().await;
+    let tok = srv.issue_token("viewer1").await;
+    let local = srv.base_url.replace("127.0.0.1", "localhost");
+    let (code, _, err) = run_cli(&["dse", "--server", &local, "jobs", "list"], Some(&tok)).await;
+    assert_eq!(code, EXIT_OK, "{err}");
+}
+
+#[tokio::test]
+async fn e2e_approvals_list_pages() {
+    let srv = RunningServer::start().await;
+    for _ in 0..3 {
+        srv.state
+            .approvals
+            .request(
+                "oper1",
+                Role::Operator,
+                dse_server::approval::DangerousAction::Purge,
+                "orders",
+                json!({"target": "log", "retention_days": 7}),
+                "cleanup",
+            )
+            .await
+            .unwrap();
+    }
+    let tok = srv.issue_token("viewer1").await;
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "approvals",
+            "list",
+            "--limit",
+            "2",
+        ],
+        Some(&tok),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let page: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(page.as_array().unwrap().len(), 2);
+    let next = page[1]["id"].as_u64().unwrap();
+    assert!(err.contains(&format!("--before {next}")), "{err}");
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "approvals",
+            "list",
+            "--before",
+            &next.to_string(),
+        ],
+        Some(&tok),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&out)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!err.contains("--before"), "{err}");
 }

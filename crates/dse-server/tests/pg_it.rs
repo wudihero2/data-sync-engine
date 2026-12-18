@@ -272,6 +272,18 @@ async fn pg_approval_store_persists_two_person_rule_atomic_conflict_and_emergenc
         let reloaded = PgApprovalStore::from_pool(pool.clone());
         assert_eq!(reloaded.list().await.unwrap().len(), 3);
         assert_eq!(reloaded.pending_count().await.unwrap(), 1);
+        // Keyset pages: newest first, `id < before`, at most `limit`.
+        let all_ids: Vec<u64> = reloaded
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        let page1 = reloaded.list_page(None, 2).await.unwrap();
+        assert_eq!(page1.iter().map(|r| r.id).collect::<Vec<_>>(), all_ids[..2]);
+        let page2 = reloaded.list_page(Some(page1[1].id), 2).await.unwrap();
+        assert_eq!(page2.iter().map(|r| r.id).collect::<Vec<_>>(), all_ids[2..]);
         let audit_rows = audit.list(20).await.unwrap();
         assert!(
             audit_rows

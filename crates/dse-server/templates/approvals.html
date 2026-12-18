@@ -88,6 +88,12 @@
     </table>
   </div>
 </div>
+{% if is_paged || next_before.is_some() %}
+<nav class="d-flex justify-content-between mt-2" aria-label="approvals pages">
+  <span>{% if is_paged %}<a class="btn btn-sm btn-outline-secondary" href="/approvals">{{ t.appr_page_newest }}</a>{% endif %}</span>
+  <span>{% if let Some(nb) = next_before %}<a class="btn btn-sm btn-outline-secondary" href="/approvals?before={{ nb }}">{{ t.appr_page_older }}</a>{% endif %}</span>
+</nav>
+{% endif %}
 
 {% if can_operate %}
 <div class="modal fade" id="modal-preview-approval" tabindex="-1" aria-hidden="true">

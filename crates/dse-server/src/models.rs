@@ -713,7 +713,35 @@ pub struct NotificationChannelConfig {
     pub dedup_window_secs: u64,
 }
 
+/// Reduce a URL to `scheme://host[:port]`, dropping user info, path, query and fragment
+/// (which often carry the webhook's secret token). Non-URLs become `<redacted>`.
+pub fn redact_url_to_origin(url: &str) -> String {
+    let trimmed = url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "<redacted>".into();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if scheme.is_empty() || host.is_empty() {
+        return "<redacted>".into();
+    }
+    let redacted_tail = if authority.len() < rest.len() || host.len() < authority.len() {
+        "/<redacted>"
+    } else {
+        ""
+    };
+    format!("{scheme}://{host}{redacted_tail}")
+}
+
 impl NotificationChannelConfig {
+    /// Copy with the webhook URL reduced to scheme and host, for callers who may see that a
+    /// channel exists but not its full endpoint (roles that cannot operate: viewer, approver).
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        out.webhook_url = self.webhook_url.as_deref().map(redact_url_to_origin);
+        out
+    }
+
     pub fn target_summary(&self) -> String {
         match self.kind.as_str() {
             "webhook" => self.webhook_url.clone().unwrap_or_else(|| "-".into()),

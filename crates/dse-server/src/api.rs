@@ -89,6 +89,7 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/tokens",
             get(api_tokens_list).post(api_tokens_create),
         )
+        .route("/api/v1/tokens/self", post(api_tokens_create_self))
         .route("/api/v1/tokens/{id}/revoke", post(api_tokens_revoke))
         .route(
             "/api/v1/meta/profile",
@@ -158,6 +159,8 @@ fn map_core_error(err: Error) -> Response {
 struct ApiAuthUser {
     username: String,
     role: Role,
+    /// True when the token was minted by its own owner (see [`crate::tokens::ApiTokenRecord::is_self_minted`]).
+    self_minted: bool,
 }
 
 async fn require_api_auth(
@@ -221,10 +224,29 @@ async fn require_api_auth(
         .audit_role_difference(&tok, user.role, method, path)
         .await;
 
+    let self_minted = tok.is_self_minted();
     Ok(ApiAuthUser {
         username: tok.owner_user,
         role: tok.role,
+        self_minted,
     })
+}
+
+/// Dangerous actions (submitting a request that needs two-person approval, and approving one)
+/// require a token minted by its own owner. An admin who mints a token for another account holds
+/// its plaintext, so without this check a single admin could submit as themselves and approve
+/// through a token owned by someone else.
+fn require_self_minted(auth: &ApiAuthUser) -> Result<(), Response> {
+    if auth.self_minted {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::FORBIDDEN,
+            "delegated_token_forbidden",
+            "this action needs a token minted by its owner; create one with \
+             `dse token create` or on the console Tokens page",
+        ))
+    }
 }
 
 fn require_api_perm(allowed: bool) -> Result<(), Response> {
@@ -548,6 +570,32 @@ pub struct ApiCreateTokenRequest {
     pub owner_user: Option<String>,
     #[serde(default)]
     pub expires_in_days: Option<u64>,
+}
+
+/// Body of `POST /api/v1/tokens/self`: mint a token owned by the authenticating user.
+/// Authenticates with username and password (never with a Bearer token, so a delegated token
+/// cannot be turned into a self-minted one). `role` defaults to the user's own role.
+#[derive(Clone, Deserialize)]
+pub struct ApiSelfTokenRequest {
+    pub username: String,
+    pub password: String,
+    pub name: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub expires_in_days: Option<u64>,
+}
+
+impl std::fmt::Debug for ApiSelfTokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiSelfTokenRequest")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("name", &self.name)
+            .field("role", &self.role)
+            .field("expires_in_days", &self.expires_in_days)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1080,6 +1128,9 @@ async fn api_replay_submit(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
+    if let Err(resp) = require_self_minted(&auth) {
+        return resp;
+    }
     // The purge guard is checked by ApprovalService::request (with the table's epoch).
     let params = body.params.unwrap_or_else(|| json!({}));
     match state
@@ -1098,13 +1149,57 @@ async fn api_replay_submit(
         Err(e) => map_core_error(e),
     }
 }
-async fn api_approvals_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+/// Default page size of `GET /api/v1/approvals`.
+pub const APPROVALS_LIST_DEFAULT_LIMIT: usize = 100;
+/// Largest page size accepted by `GET /api/v1/approvals`.
+pub const APPROVALS_LIST_MAX_LIMIT: usize = 1000;
+/// Response header carrying the cursor for the next (older) page of approvals.
+pub const NEXT_BEFORE_HEADER: &str = "x-dse-next-before";
+
+#[derive(Debug, Deserialize)]
+struct ApiApprovalsQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    before: Option<u64>,
+}
+
+/// Newest-first page of approval requests. The body stays a JSON array; when older requests
+/// exist the `x-dse-next-before` header holds the `before` value for the next page.
+async fn api_approvals_list(
+    State(state): State<AppState>,
+    Query(q): Query<ApiApprovalsQuery>,
+    headers: HeaderMap,
+) -> Response {
     let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/approvals").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    match state.approvals.list().await {
-        Ok(items) => (StatusCode::OK, Json(items)).into_response(),
+    let limit = q.limit.unwrap_or(APPROVALS_LIST_DEFAULT_LIMIT);
+    if limit == 0 || limit > APPROVALS_LIST_MAX_LIMIT {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            format!("limit must be between 1 and {APPROVALS_LIST_MAX_LIMIT}"),
+        );
+    }
+    match state.approvals.list_page(q.before, limit + 1).await {
+        Ok(mut items) => {
+            let next_before = if items.len() > limit {
+                items.truncate(limit);
+                items.last().map(|r| r.id)
+            } else {
+                None
+            };
+            let mut resp = (StatusCode::OK, Json(items)).into_response();
+            if let Some(nb) = next_before {
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static(NEXT_BEFORE_HEADER),
+                    header::HeaderValue::from(nb),
+                );
+            }
+            resp
+        }
         Err(e) => map_core_error(e),
     }
 }
@@ -1121,6 +1216,9 @@ async fn api_approvals_approve(
             Err(resp) => return resp,
         };
     if let Err(resp) = require_api_perm(auth.role.can_approve()) {
+        return resp;
+    }
+    if let Err(resp) = require_self_minted(&auth) {
         return resp;
     }
     match state
@@ -1542,6 +1640,99 @@ async fn api_tokens_list(State(state): State<AppState>, headers: HeaderMap) -> R
     }
 }
 
+async fn api_tokens_create_self(
+    State(state): State<AppState>,
+    peer: crate::web::PeerAddr,
+    Json(body): Json<ApiSelfTokenRequest>,
+) -> Response {
+    let username = body.username.trim().to_string();
+    let key = crate::auth::login_limit_key(&username, crate::web::peer_ip(&peer));
+    let audit_fail = |result: &'static str| {
+        let state = state.clone();
+        let username = username.clone();
+        async move {
+            let _ = state
+                .audit
+                .append(AuditEntry {
+                    id: 0,
+                    timestamp: Utc::now(),
+                    actor: username.clone(),
+                    role: Role::Viewer,
+                    action: "token.create_self".into(),
+                    target: username,
+                    before: None,
+                    after: None,
+                    result: result.into(),
+                    emergency: false,
+                    reason: None,
+                })
+                .await;
+        }
+    };
+    if state.rate_limiter.check_locked(&key).await.is_some() {
+        state.metrics.inc_login_failure();
+        audit_fail("locked").await;
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "locked",
+            "too many failed logins; try again later",
+        );
+    }
+    let user = match state.users.authenticate(&username, &body.password).await {
+        Ok(Some(u)) => u,
+        _ => {
+            state.metrics.inc_login_failure();
+            let locked = state.rate_limiter.record_failure(&key).await;
+            audit_fail(if locked {
+                "locked"
+            } else {
+                "invalid_credentials"
+            })
+            .await;
+            return if locked {
+                api_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "locked",
+                    "too many failed logins; try again later",
+                )
+            } else {
+                api_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "invalid username or password",
+                )
+            };
+        }
+    };
+    state.rate_limiter.clear(&key).await;
+    let role = match body
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(raw) => match Role::parse(raw) {
+            Ok(r) => r,
+            Err(e) => return map_core_error(e),
+        },
+        None => user.role,
+    };
+    match state
+        .tokens
+        .create_self(
+            &user.username,
+            user.role,
+            &body.name,
+            role,
+            body.expires_in_days,
+        )
+        .await
+    {
+        Ok(created) => (StatusCode::CREATED, Json::<CreatedApiToken>(created)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
 async fn api_tokens_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1552,6 +1743,11 @@ async fn api_tokens_create(
         Err(resp) => return resp,
     };
     if let Err(resp) = require_api_perm(auth.role.can_admin()) {
+        return resp;
+    }
+    // A delegated token must not mint tokens: its holder could otherwise mint a token that
+    // counts as self-minted by the delegated owner.
+    if let Err(resp) = require_self_minted(&auth) {
         return resp;
     }
     let role = match Role::parse(&body.role) {
@@ -1831,6 +2027,9 @@ async fn api_meta_table_rename_submit(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
+    if let Err(resp) = require_self_minted(&auth) {
+        return resp;
+    }
     let table = match state.config_repo.get_table(&name).await {
         Ok(Some(v)) => v.item,
         Ok(None) => {
@@ -1905,17 +2104,19 @@ pub fn rename_job_params(pv: &crate::MetaRenamePreview) -> dse_core::Result<Valu
 // ---------------------------------------------------------------------------
 
 async fn api_notifications_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/notifications").await {
+    let auth = match require_api_auth(&state, &headers, "GET", "/api/v1/notifications").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
+    // Webhook URLs usually embed a secret token: only roles that can edit channels see them.
+    let full = auth.role.can_operate();
     match state.config_repo.list_notification_channels().await {
         Ok(rows) => {
             let out: Vec<ApiNotificationChannel> = rows
                 .into_iter()
                 .map(|v| ApiNotificationChannel {
                     version: v.version,
-                    channel: v.item,
+                    channel: if full { v.item } else { v.item.redacted() },
                 })
                 .collect();
             (StatusCode::OK, Json(out)).into_response()
@@ -2252,6 +2453,9 @@ async fn api_approvals_submit(
         Err(resp) => return resp,
     };
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    if let Err(resp) = require_self_minted(&auth) {
         return resp;
     }
     let action = match DangerousAction::parse(&body.action) {
