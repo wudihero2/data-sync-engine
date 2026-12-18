@@ -1,9 +1,9 @@
 //! Shared helpers for the live Doris integration tests (`--features it`).
 //!
 //! Every test runs in its own random `dse_it_*` database that is dropped afterwards. Log and raw
-//! tables are created with plain DDL here; the sink's DDL module is not used.
+//! tables are created through `dse_sink_doris::ddl` and log rows are written through
+//! `DorisLogSink`; the same `LogBatch`es go to `FakeDoris`.
 #![allow(dead_code)]
-use arrow::datatypes::DataType;
 use chrono::{DateTime, Utc};
 use dse_core::meta_columns::MetaColumn;
 use dse_engine::{
@@ -11,11 +11,12 @@ use dse_engine::{
     testkit::rows_to_batch, traits::LogBatch,
 };
 use dse_sink_doris::{
-    Doris, Format, LoadMode,
-    apply::{TableBinding, doris_type},
+    Doris,
+    apply::{Bindings, TableBinding},
+    ddl::{DdlOptions, DdlReport, TableDdl},
+    log_sink::DorisLogSink,
 };
 use mysql_async::prelude::Queryable;
-use serde_json::{Map, Value, json};
 use std::{future::Future, sync::Arc, time::Duration};
 
 pub fn connect() -> Option<Doris> {
@@ -63,23 +64,19 @@ where
         .query(&format!("CREATE DATABASE `{db}`"))
         .await
         .unwrap();
-    let result = tokio::spawn(body(doris.clone(), db.clone())).await;
     doris
-        .query(&format!("DROP DATABASE IF EXISTS `{db}` FORCE"))
+        .query(&format!("CREATE DATABASE `{db}_v`"))
         .await
         .unwrap();
+    let result = tokio::spawn(body(doris.clone(), db.clone())).await;
+    for d in [format!("{db}_v"), db] {
+        doris
+            .query(&format!("DROP DATABASE IF EXISTS `{d}` FORCE"))
+            .await
+            .unwrap();
+    }
     if let Err(e) = result {
         std::panic::resume_unwind(e.into_panic());
-    }
-}
-
-fn source_type(schema: &TableSchema, i: usize) -> String {
-    let c = &schema.columns[i];
-    match c.data_type {
-        // STRING cannot be a key column.
-        DataType::Utf8 if schema.unique_key.contains(&c.name) => "VARCHAR(255)".into(),
-        DataType::Utf8 => "VARCHAR(1024)".into(),
-        ref t => doris_type(t).unwrap(),
     }
 }
 
@@ -87,98 +84,21 @@ fn m(schema: &TableSchema, c: MetaColumn) -> String {
     format!("`{}`", schema.meta_name(c))
 }
 
-/// Log table like docs/schema.md section 2, without partitions.
-pub fn log_ddl(b: &TableBinding) -> String {
-    let s = &b.schema;
-    let col = |c, t: &str| format!("{} {t}", m(s, c));
-    let cols = [
-        col(MetaColumn::CdcDate, "DATE NOT NULL"),
-        col(MetaColumn::SerialId, "BIGINT NOT NULL"),
-        col(MetaColumn::Op, "CHAR(1) NOT NULL"),
-        col(MetaColumn::CdcCreatedAt, "DATETIME(6) NOT NULL"),
-        col(MetaColumn::Src, "VARCHAR(16) NOT NULL"),
-        col(MetaColumn::Epoch, "INT NOT NULL"),
-        col(MetaColumn::Seq, "LARGEINT NOT NULL"),
-        col(MetaColumn::BatchId, "BIGINT NOT NULL"),
-        col(MetaColumn::SplitId, "BIGINT NULL"),
-        col(MetaColumn::JobId, "BIGINT NOT NULL"),
-        col(MetaColumn::Worker, "VARCHAR(64) NOT NULL"),
-        col(MetaColumn::Label, "VARCHAR(128) NOT NULL"),
-        col(MetaColumn::LogId, "BIGINT NOT NULL"),
-        col(MetaColumn::ExtractedAt, "DATETIME(6) NOT NULL"),
-        col(
-            MetaColumn::IngestedAt,
-            "DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
-        ),
-        col(MetaColumn::JsonPayload, "VARIANT NOT NULL"),
-    ];
-    format!(
-        "CREATE TABLE {} ({}) DUPLICATE KEY({}, {}) DISTRIBUTED BY HASH({}) BUCKETS 1 \
-         PROPERTIES ('replication_num' = '1')",
-        b.log().unwrap(),
-        cols.join(", "),
-        m(s, MetaColumn::CdcDate),
-        m(s, MetaColumn::SerialId),
-        m(s, MetaColumn::SerialId)
-    )
+/// Log, raw and raw_v (in `{db}_v`) created through `dse_sink_doris::ddl`.
+pub async fn create_tables(doris: &Doris, b: &TableBinding) -> DdlReport {
+    let report = table_ddl(b).ensure(doris).await.unwrap();
+    assert!(report.is_clean(), "{:?}", report.diffs);
+    report
 }
 
-/// Raw table like docs/schema.md section 3.
-pub fn raw_ddl(b: &TableBinding) -> String {
-    let s = &b.schema;
-    let mut cols: Vec<String> = s
-        .columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            format!(
-                "`{}` {} {}",
-                c.name,
-                source_type(s, i),
-                if c.nullable { "NULL" } else { "NOT NULL" }
-            )
+pub fn table_ddl(b: &TableBinding) -> TableDdl {
+    TableDdl::new(b.clone(), &format!("{}_v", b.raw_db))
+        .with_source_type("LOT_ID", "VARCHAR(192)")
+        .with_options(DdlOptions {
+            buckets: Some(1),
+            replication_num: Some(1),
+            ..DdlOptions::default()
         })
-        .collect();
-    let col = |c, t: &str| format!("{} {t}", m(s, c));
-    cols.extend([
-        col(MetaColumn::SerialId, "BIGINT NULL"),
-        col(MetaColumn::Op, "CHAR(1) NULL"),
-        col(MetaColumn::CdcCreatedAt, "DATETIME(6) NULL"),
-        col(MetaColumn::Src, "VARCHAR(16) NOT NULL"),
-        col(MetaColumn::Epoch, "INT NOT NULL"),
-        col(MetaColumn::LogId, "BIGINT NULL"),
-        col(MetaColumn::BatchId, "BIGINT NULL"),
-        col(MetaColumn::IngestedAt, "DATETIME(6) NULL"),
-        col(MetaColumn::Seq, "LARGEINT NOT NULL"),
-        col(MetaColumn::Mode, "VARCHAR(16) NOT NULL"),
-        col(MetaColumn::JobId, "BIGINT NOT NULL"),
-        col(MetaColumn::SplitId, "BIGINT NULL"),
-        col(MetaColumn::Worker, "VARCHAR(64) NOT NULL"),
-        col(MetaColumn::ExtractedAt, "DATETIME(6) NOT NULL"),
-        col(MetaColumn::IsDeleted, "TINYINT NOT NULL DEFAULT '0'"),
-        col(MetaColumn::DeletedAt, "DATETIME(6) NULL"),
-        col(MetaColumn::WriteId, "BIGINT NOT NULL"),
-        col(
-            MetaColumn::WrittenAt,
-            "DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
-        ),
-    ]);
-    let keys: Vec<String> = s.unique_key.iter().map(|k| format!("`{k}`")).collect();
-    format!(
-        "CREATE TABLE {} ({}) UNIQUE KEY({}) DISTRIBUTED BY HASH({}) BUCKETS 2 \
-         PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true', \
-         'function_column.sequence_col' = '{}')",
-        b.raw(dse_engine::RawTarget::Live).unwrap(),
-        cols.join(", "),
-        keys.join(", "),
-        keys[0],
-        s.meta_name(MetaColumn::Seq)
-    )
-}
-
-pub async fn create_tables(doris: &Doris, b: &TableBinding) {
-    doris.query(&log_ddl(b)).await.unwrap();
-    doris.query(&raw_ddl(b)).await.unwrap();
 }
 
 /// One CDC row in a test log batch.
@@ -198,10 +118,14 @@ pub fn seq_of(spec: &LogSpec) -> i128 {
     dse_core::seq::encode(spec.epoch, spec.serial, sub).unwrap()
 }
 
-pub const BASE_US: i64 = 1_766_000_000_000_000;
+/// One hour ago (whole seconds): log rows must fall inside the dynamic partitions.
+pub fn base_us() -> i64 {
+    static BASE: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| (chrono::Utc::now().timestamp() - 3600) * 1_000_000)
+}
 
 fn created_us(serial: u64) -> i64 {
-    BASE_US + serial as i64 * 1_000_123
+    base_us() + serial as i64 * 1_000_123
 }
 
 pub fn ts_text(us: i64) -> String {
@@ -240,20 +164,6 @@ pub fn datum_text(d: &Datum) -> Option<String> {
                 + chrono::Duration::days(i64::from(*d)))
             .to_string(),
         ),
-    }
-}
-
-/// JSON payload value following the payload contract in `dse_sink_doris::apply`.
-fn payload_value(d: &Datum) -> Value {
-    match d {
-        Datum::Null => Value::Null,
-        Datum::Bool(b) => json!(b),
-        Datum::Int(v) => json!(v),
-        Datum::UInt(v) => json!(v),
-        Datum::Str(s) => json!(s),
-        Datum::Decimal { .. } | Datum::Timestamp(_) | Datum::Date(_) => {
-            json!(datum_text(d).unwrap())
-        }
     }
 }
 
@@ -313,61 +223,27 @@ impl LogWriter<'_> {
                         job_id: 1,
                         worker: "it",
                         label: &label,
-                        extracted_at_us: BASE_US,
+                        extracted_at_us: base_us(),
                     },
                 )
                 .unwrap();
-            self.fake
-                .write_log(&LogBatch {
-                    table: schema.table.clone(),
-                    schema: Arc::clone(schema),
-                    batch_id,
-                    label: label.clone(),
-                    bytes_len: 0,
-                    data,
-                })
+            let batch = LogBatch {
+                table: schema.table.clone(),
+                schema: Arc::clone(schema),
+                batch_id,
+                label: label.clone(),
+                bytes_len: 0,
+                data,
+            };
+            self.fake.write_log(&batch).await.unwrap();
+            let bindings = Bindings::default();
+            bindings.insert(self.binding.clone()).unwrap();
+            let receipt = DorisLogSink::new(self.doris.clone(), bindings)
+                .write_log(&batch)
                 .await
                 .unwrap();
+            assert_eq!(receipt.rows_written, batch.num_rows() as u64);
         }
-
-        let mut body = Vec::new();
-        for (i, spec) in specs.iter().enumerate() {
-            let mut payload = Map::new();
-            for (c, d) in schema.columns.iter().zip(&spec.row) {
-                payload.insert(c.name.clone(), payload_value(d));
-            }
-            let created = created_us(spec.serial);
-            let n = |c| schema.meta_name(c).to_string();
-            let mut obj = Map::new();
-            obj.insert(n(MetaColumn::CdcDate), json!(ts_text(created)[..10]));
-            obj.insert(n(MetaColumn::SerialId), json!(spec.serial));
-            obj.insert(n(MetaColumn::Op), json!(spec.op.as_str()));
-            obj.insert(n(MetaColumn::CdcCreatedAt), json!(ts_text(created)));
-            obj.insert(n(MetaColumn::Src), json!("MFGA"));
-            obj.insert(n(MetaColumn::Epoch), json!(spec.epoch));
-            obj.insert(n(MetaColumn::Seq), json!(seq_of(spec).to_string()));
-            obj.insert(n(MetaColumn::BatchId), json!(batch_id));
-            obj.insert(n(MetaColumn::SplitId), Value::Null);
-            obj.insert(n(MetaColumn::JobId), json!(1));
-            obj.insert(n(MetaColumn::Worker), json!("it"));
-            obj.insert(n(MetaColumn::Label), json!(label));
-            obj.insert(n(MetaColumn::LogId), json!(log_ids[i]));
-            obj.insert(n(MetaColumn::ExtractedAt), json!(ts_text(BASE_US)));
-            obj.insert(n(MetaColumn::JsonPayload), Value::Object(payload));
-            serde_json::to_writer(&mut body, &Value::Object(obj)).unwrap();
-            body.push(b'\n');
-        }
-        self.doris
-            .load(
-                self.db,
-                &self.binding.log_table,
-                batch_id,
-                Format::JsonLines,
-                LoadMode::Off,
-                body,
-            )
-            .await
-            .unwrap();
     }
 }
 

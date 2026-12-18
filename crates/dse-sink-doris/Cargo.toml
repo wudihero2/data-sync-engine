@@ -8,6 +8,7 @@ it = []
 [dependencies]
 dse-core = { path = "../dse-core" }
 dse-engine = { path = "../dse-engine" }
+chrono.workspace = true
 arrow = { workspace = true, features = ["json"] }
 async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }
@@ -18,7 +19,6 @@ mysql_async = { version = "0.36", default-features = false, features = ["minimal
 uuid = { version = "1", features = ["v4"] }
 zstd = "0.13"
 [dev-dependencies]
-chrono.workspace = true
 dse-coord-local = { path = "../dse-coord-local" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

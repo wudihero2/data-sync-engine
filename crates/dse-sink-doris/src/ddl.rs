@@ -1,0 +1,723 @@
+//! DDL for the `log`, `raw` and `raw_v` objects of one synced table (docs/schema.md 2–3).
+//!
+//! * `log`: DUPLICATE KEY (`cdc_date`, `serial_id`), daily dynamic partitions on the
+//!   `cdc_date` column (UTC dates), source row in the `json_payload` VARIANT column.
+//! * `raw`: merge-on-write UNIQUE KEY on the composite unique key (key columns first, in key
+//!   order), `function_column.sequence_col` = the `seq` column.
+//! * `raw_v`: the source columns of `raw` where `is_deleted = 0`.
+//!
+//! Every metadata column is named through the table's `MetaColumnNames` and carries
+//! `COMMENT 'dse:meta=<logical key>'`. Source column types default to the Arrow mapping in
+//! [`crate::apply::doris_type`]; pass the Oracle-derived Doris types
+//! (`SourceColumn::doris_type` in dse-source-oracle, e.g. `VARCHAR(192)` for `VARCHAR2(64)`)
+//! with [`TableDdl::with_source_type`] so the raw table matches the source mapping.
+//!
+//! [`TableDdl::ensure`] is idempotent and never alters an existing object: it creates what is
+//! missing and compares what exists with the expected layout, returning the differences.
+use crate::{
+    Doris,
+    apply::{TableBinding, doris_type},
+    sql::{identifier, qualified},
+};
+use dse_core::{Error, Result, meta_columns::MetaColumn};
+use dse_engine::RawTarget;
+use mysql_async::prelude::Queryable;
+use std::collections::BTreeMap;
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::Backend(e.to_string())
+}
+
+fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// Physical options that are not part of the logical layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdlOptions {
+    /// Days of log partitions kept (`dynamic_partition.start = -days`).
+    pub log_retention_days: u32,
+    /// Future daily partitions created ahead (`dynamic_partition.end`).
+    pub log_future_days: u32,
+    /// `None` = `BUCKETS AUTO`.
+    pub buckets: Option<u32>,
+    /// `None` = cluster default replication.
+    pub replication_num: Option<u16>,
+}
+
+impl Default for DdlOptions {
+    fn default() -> Self {
+        Self {
+            log_retention_days: 30,
+            log_future_days: 3,
+            buckets: None,
+            replication_num: None,
+        }
+    }
+}
+
+/// One expected column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedColumn {
+    pub name: String,
+    pub sql_type: String,
+    pub nullable: bool,
+    pub default: Option<String>,
+    /// `Some(dse:meta=<key>)` for metadata columns.
+    pub comment: Option<String>,
+}
+
+impl ExpectedColumn {
+    fn definition(&self) -> Result<String> {
+        let mut d = format!(
+            "{} {} {}",
+            identifier(&self.name)?,
+            self.sql_type,
+            if self.nullable { "NULL" } else { "NOT NULL" }
+        );
+        if let Some(v) = &self.default {
+            d.push_str(&format!(" DEFAULT {v}"));
+        }
+        if let Some(c) = &self.comment {
+            d.push_str(&format!(" COMMENT {}", literal(c)));
+        }
+        Ok(d)
+    }
+}
+
+/// One difference between an existing object and the expected layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutDiff {
+    /// `db.table` of the object.
+    pub object: String,
+    /// Column name, or `None` for a table-level property.
+    pub column: Option<String>,
+    pub what: String,
+    pub expected: String,
+    pub actual: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectState {
+    Created,
+    Existing,
+}
+
+/// Outcome of [`TableDdl::ensure`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdlReport {
+    pub log: ObjectState,
+    pub raw: ObjectState,
+    pub raw_v: ObjectState,
+    pub diffs: Vec<LayoutDiff>,
+}
+
+impl DdlReport {
+    pub fn is_clean(&self) -> bool {
+        self.diffs.is_empty()
+    }
+}
+
+/// DDL generator for one table binding.
+#[derive(Debug, Clone)]
+pub struct TableDdl {
+    pub binding: TableBinding,
+    pub raw_v_db: String,
+    pub source_types: BTreeMap<String, String>,
+    pub options: DdlOptions,
+}
+
+const RAW_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 18] = [
+    (MetaColumn::SerialId, "BIGINT", true, None),
+    (MetaColumn::Op, "CHAR(1)", true, None),
+    (MetaColumn::CdcCreatedAt, "DATETIME(6)", true, None),
+    (MetaColumn::Src, "VARCHAR(16)", false, None),
+    (MetaColumn::Epoch, "INT", false, None),
+    (MetaColumn::LogId, "BIGINT", true, None),
+    (MetaColumn::BatchId, "BIGINT", true, None),
+    (MetaColumn::IngestedAt, "DATETIME(6)", true, None),
+    (MetaColumn::Seq, "LARGEINT", false, None),
+    (MetaColumn::Mode, "VARCHAR(16)", false, None),
+    (MetaColumn::JobId, "BIGINT", false, None),
+    (MetaColumn::SplitId, "BIGINT", true, None),
+    (MetaColumn::Worker, "VARCHAR(64)", false, None),
+    (MetaColumn::ExtractedAt, "DATETIME(6)", false, None),
+    (MetaColumn::IsDeleted, "TINYINT", false, Some("\"0\"")),
+    (MetaColumn::DeletedAt, "DATETIME(6)", true, None),
+    (MetaColumn::WriteId, "BIGINT", false, None),
+    (
+        MetaColumn::WrittenAt,
+        "DATETIME(6)",
+        false,
+        Some("CURRENT_TIMESTAMP(6)"),
+    ),
+];
+
+const LOG_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 16] = [
+    (MetaColumn::CdcDate, "DATE", false, None),
+    (MetaColumn::SerialId, "BIGINT", false, None),
+    (MetaColumn::Op, "CHAR(1)", false, None),
+    (MetaColumn::CdcCreatedAt, "DATETIME(6)", false, None),
+    (MetaColumn::Src, "VARCHAR(16)", false, None),
+    (MetaColumn::Epoch, "INT", false, None),
+    (MetaColumn::Seq, "LARGEINT", false, None),
+    (MetaColumn::BatchId, "BIGINT", false, None),
+    (MetaColumn::SplitId, "BIGINT", true, None),
+    (MetaColumn::JobId, "BIGINT", false, None),
+    (MetaColumn::Worker, "VARCHAR(64)", false, None),
+    (MetaColumn::Label, "VARCHAR(128)", false, None),
+    (MetaColumn::LogId, "BIGINT", false, None),
+    (MetaColumn::ExtractedAt, "DATETIME(6)", false, None),
+    (
+        MetaColumn::IngestedAt,
+        "DATETIME(6)",
+        false,
+        Some("CURRENT_TIMESTAMP(6)"),
+    ),
+    (MetaColumn::JsonPayload, "VARIANT", false, None),
+];
+
+impl TableDdl {
+    pub fn new(binding: TableBinding, raw_v_db: &str) -> Self {
+        Self {
+            binding,
+            raw_v_db: raw_v_db.into(),
+            source_types: BTreeMap::new(),
+            options: DdlOptions::default(),
+        }
+    }
+
+    /// Doris type of one source column, e.g. from dse-source-oracle's `SourceColumn::doris_type`.
+    pub fn with_source_type(mut self, column: &str, doris_type: &str) -> Self {
+        self.source_types
+            .insert(column.to_string(), doris_type.to_string());
+        self
+    }
+
+    pub fn with_options(mut self, options: DdlOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    fn meta(&self, c: MetaColumn) -> &str {
+        self.binding.schema.meta_name(c)
+    }
+
+    fn meta_column(
+        &self,
+        (c, t, nullable, default): (MetaColumn, &str, bool, Option<&str>),
+    ) -> ExpectedColumn {
+        ExpectedColumn {
+            name: self.meta(c).to_string(),
+            sql_type: t.into(),
+            nullable,
+            default: default.map(str::to_string),
+            comment: Some(c.comment_tag()),
+        }
+    }
+
+    /// Source columns in raw order: unique key columns first (in key order), then the rest.
+    fn source_columns(&self) -> Result<Vec<ExpectedColumn>> {
+        let s = &self.binding.schema;
+        let keys = s.key_indices();
+        let mut order = keys.clone();
+        order.extend((0..s.columns.len()).filter(|i| !keys.contains(i)));
+        order
+            .into_iter()
+            .map(|i| {
+                let c = &s.columns[i];
+                let is_key = s.unique_key.contains(&c.name);
+                let sql_type = match self.source_types.get(&c.name) {
+                    Some(t) => t.clone(),
+                    None => match doris_type(&c.data_type)?.as_str() {
+                        // STRING cannot be a key column.
+                        "STRING" if is_key => "VARCHAR(65533)".into(),
+                        t => t.to_string(),
+                    },
+                };
+                if sql_type.contains(['\'', '`', ';']) {
+                    return Err(Error::InvalidInput(format!(
+                        "unsafe Doris type {sql_type} for {}",
+                        c.name
+                    )));
+                }
+                Ok(ExpectedColumn {
+                    name: c.name.clone(),
+                    sql_type,
+                    nullable: c.nullable && !is_key,
+                    default: None,
+                    comment: None,
+                })
+            })
+            .collect()
+    }
+
+    pub fn log_columns(&self) -> Vec<ExpectedColumn> {
+        LOG_META_LAYOUT
+            .iter()
+            .map(|c| self.meta_column(*c))
+            .collect()
+    }
+
+    pub fn raw_columns(&self) -> Result<Vec<ExpectedColumn>> {
+        let mut cols = self.source_columns()?;
+        cols.extend(RAW_META_LAYOUT.iter().map(|c| self.meta_column(*c)));
+        Ok(cols)
+    }
+
+    /// Source columns exposed by `raw_v`, in raw order.
+    pub fn raw_v_columns(&self) -> Result<Vec<String>> {
+        Ok(self.source_columns()?.into_iter().map(|c| c.name).collect())
+    }
+
+    fn buckets(&self) -> String {
+        match self.options.buckets {
+            Some(n) => n.to_string(),
+            None => "AUTO".into(),
+        }
+    }
+
+    fn defs(cols: &[ExpectedColumn]) -> Result<String> {
+        Ok(cols
+            .iter()
+            .map(|c| c.definition().map(|d| format!("    {d}")))
+            .collect::<Result<Vec<_>>>()?
+            .join(",\n"))
+    }
+
+    pub fn log_sql(&self) -> Result<String> {
+        let b = &self.binding;
+        let date = identifier(self.meta(MetaColumn::CdcDate))?;
+        let serial = identifier(self.meta(MetaColumn::SerialId))?;
+        let o = &self.options;
+        let mut props = vec![
+            ("dynamic_partition.enable".to_string(), "true".to_string()),
+            ("dynamic_partition.time_unit".into(), "DAY".into()),
+            ("dynamic_partition.time_zone".into(), "UTC".into()),
+            (
+                "dynamic_partition.start".into(),
+                format!("-{}", o.log_retention_days),
+            ),
+            (
+                "dynamic_partition.end".into(),
+                o.log_future_days.to_string(),
+            ),
+            ("dynamic_partition.prefix".into(), "p".into()),
+            (
+                "dynamic_partition.create_history_partition".into(),
+                "true".into(),
+            ),
+        ];
+        if let Some(n) = o.buckets {
+            props.push(("dynamic_partition.buckets".into(), n.to_string()));
+        }
+        if let Some(r) = o.replication_num {
+            props.push(("replication_num".into(), r.to_string()));
+            props.push(("dynamic_partition.replication_num".into(), r.to_string()));
+        }
+        Ok(format!(
+            "CREATE TABLE IF NOT EXISTS {} (\n{}\n)\nDUPLICATE KEY({date}, {serial})\n\
+             PARTITION BY RANGE({date}) ()\nDISTRIBUTED BY HASH({serial}) BUCKETS {}\n\
+             PROPERTIES (\n{}\n)",
+            b.log()?,
+            Self::defs(&self.log_columns())?,
+            self.buckets(),
+            props
+                .iter()
+                .map(|(k, v)| format!("    \"{k}\" = \"{v}\""))
+                .collect::<Vec<_>>()
+                .join(",\n")
+        ))
+    }
+
+    pub fn raw_sql(&self) -> Result<String> {
+        let s = &self.binding.schema;
+        let keys = s
+            .unique_key
+            .iter()
+            .map(|k| identifier(k))
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        let mut props = vec![
+            (
+                "enable_unique_key_merge_on_write".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "function_column.sequence_col".into(),
+                self.meta(MetaColumn::Seq).to_string(),
+            ),
+        ];
+        if let Some(r) = self.options.replication_num {
+            props.push(("replication_num".into(), r.to_string()));
+        }
+        Ok(format!(
+            "CREATE TABLE IF NOT EXISTS {} (\n{}\n)\nUNIQUE KEY({keys})\n\
+             DISTRIBUTED BY HASH({keys}) BUCKETS {}\nPROPERTIES (\n{}\n)",
+            self.binding.raw(RawTarget::Live)?,
+            Self::defs(&self.raw_columns()?)?,
+            self.buckets(),
+            props
+                .iter()
+                .map(|(k, v)| format!("    \"{k}\" = \"{v}\""))
+                .collect::<Vec<_>>()
+                .join(",\n")
+        ))
+    }
+
+    pub fn raw_v_sql(&self) -> Result<String> {
+        let cols = self
+            .raw_v_columns()?
+            .iter()
+            .map(|c| identifier(c))
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        Ok(format!(
+            "CREATE VIEW IF NOT EXISTS {} AS SELECT {cols} FROM {} WHERE {} = 0",
+            qualified(&self.raw_v_db, &self.binding.raw_table)?,
+            self.binding.raw(RawTarget::Live)?,
+            identifier(self.meta(MetaColumn::IsDeleted))?
+        ))
+    }
+
+    /// Create missing objects and report how existing ones differ from the expected layout.
+    /// Existing objects are never altered.
+    pub async fn ensure(&self, doris: &Doris) -> Result<DdlReport> {
+        let b = &self.binding;
+        let mut conn = doris.sql.get_conn().await.map_err(err)?;
+        let mut diffs = Vec::new();
+        let state = |db: &str, t: &str| {
+            let (db, t) = (db.to_string(), t.to_string());
+            async move { exists(&db, &t, doris).await }
+        };
+        let log_state = state(&b.log_db, &b.log_table).await?;
+        let raw_state = state(&b.raw_db, &b.raw_table).await?;
+        let view_state = state(&self.raw_v_db, &b.raw_table).await?;
+        if log_state == ObjectState::Created {
+            conn.query_drop(self.log_sql()?).await.map_err(err)?;
+        }
+        if raw_state == ObjectState::Created {
+            conn.query_drop(self.raw_sql()?).await.map_err(err)?;
+        }
+        if view_state == ObjectState::Created {
+            conn.query_drop(self.raw_v_sql()?).await.map_err(err)?;
+        }
+        let actual = |db: &str, t: &str| {
+            let (db, t) = (db.to_string(), t.to_string());
+            async move { columns(doris, &db, &t).await }
+        };
+        compare(
+            &format!("{}.{}", b.log_db, b.log_table),
+            &self.log_columns(),
+            &actual(&b.log_db, &b.log_table).await?,
+            &mut diffs,
+        );
+        compare(
+            &format!("{}.{}", b.raw_db, b.raw_table),
+            &self.raw_columns()?,
+            &actual(&b.raw_db, &b.raw_table).await?,
+            &mut diffs,
+        );
+        let view_object = format!("{}.{}", self.raw_v_db, b.raw_table);
+        let view_cols: Vec<String> = actual(&self.raw_v_db, &b.raw_table)
+            .await?
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let expected_view = self.raw_v_columns()?;
+        if view_cols != expected_view {
+            diffs.push(LayoutDiff {
+                object: view_object,
+                column: None,
+                what: "columns".into(),
+                expected: expected_view.join(","),
+                actual: view_cols.join(","),
+            });
+        }
+        let create: Option<(String, String)> = conn
+            .query_first(format!("SHOW CREATE TABLE {}", b.raw(RawTarget::Live)?))
+            .await
+            .map_err(err)?;
+        let create = create.map(|c| c.1).unwrap_or_default();
+        let want = format!(
+            "\"function_column.sequence_col\" = \"{}\"",
+            self.meta(MetaColumn::Seq)
+        );
+        for (what, needle) in [
+            ("sequence column", want.as_str()),
+            (
+                "merge on write",
+                "\"enable_unique_key_merge_on_write\" = \"true\"",
+            ),
+        ] {
+            if !create.contains(needle) {
+                diffs.push(LayoutDiff {
+                    object: format!("{}.{}", b.raw_db, b.raw_table),
+                    column: None,
+                    what: what.into(),
+                    expected: needle.into(),
+                    actual: "absent".into(),
+                });
+            }
+        }
+        Ok(DdlReport {
+            log: log_state,
+            raw: raw_state,
+            raw_v: view_state,
+            diffs,
+        })
+    }
+}
+
+async fn exists(db: &str, table: &str, doris: &Doris) -> Result<ObjectState> {
+    let mut conn = doris.sql.get_conn().await.map_err(err)?;
+    let n: Option<u64> = conn
+        .exec_first(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            (db, table),
+        )
+        .await
+        .map_err(err)?;
+    Ok(if n.unwrap_or(0) > 0 {
+        ObjectState::Existing
+    } else {
+        ObjectState::Created
+    })
+}
+
+/// A column as Doris reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActualColumn {
+    pub name: String,
+    pub sql_type: String,
+    pub nullable: bool,
+    pub comment: String,
+}
+
+pub async fn columns(doris: &Doris, db: &str, table: &str) -> Result<Vec<ActualColumn>> {
+    let mut conn = doris.sql.get_conn().await.map_err(err)?;
+    let rows: Vec<(String, String, String, Option<String>)> = conn
+        .exec(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_COMMENT \
+             FROM information_schema.columns WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+             ORDER BY ORDINAL_POSITION",
+            (db, table),
+        )
+        .await
+        .map_err(err)?;
+    Ok(rows
+        .into_iter()
+        .map(|(name, sql_type, nullable, comment)| ActualColumn {
+            name,
+            sql_type,
+            nullable: nullable.eq_ignore_ascii_case("YES"),
+            comment: comment.unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// Canonical spelling of a Doris type for comparison (`information_schema` reports
+/// `decimalv3(18,3)`, `datetimev2(6)`, `varchar(64)`, `text` for STRING, ...).
+pub fn normalize_type(t: &str) -> String {
+    let t = t.trim().to_ascii_lowercase().replace(' ', "");
+    let t = t
+        .replace("decimalv3", "decimal")
+        .replace("datetimev2", "datetime")
+        .replace("datev2", "date");
+    match t.as_str() {
+        "string" | "text" => "string".into(),
+        "datetime(0)" => "datetime".into(),
+        "int(11)" => "int".into(),
+        "bigint(20)" => "bigint".into(),
+        "tinyint(4)" => "tinyint".into(),
+        "smallint(6)" => "smallint".into(),
+        "largeint(40)" => "largeint".into(),
+        "char" => "char(1)".into(),
+        _ => t,
+    }
+}
+
+/// Differences between expected and actual columns (order, type, nullability, meta comment).
+pub fn compare(
+    object: &str,
+    expected: &[ExpectedColumn],
+    actual: &[ActualColumn],
+    diffs: &mut Vec<LayoutDiff>,
+) {
+    let mut push = |column: &str, what: &str, e: String, a: String| {
+        diffs.push(LayoutDiff {
+            object: object.into(),
+            column: Some(column.into()),
+            what: what.into(),
+            expected: e,
+            actual: a,
+        });
+    };
+    let by_name: BTreeMap<String, (usize, &ActualColumn)> = actual
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.to_ascii_lowercase(), (i, c)))
+        .collect();
+    for (i, e) in expected.iter().enumerate() {
+        let Some((pos, a)) = by_name.get(&e.name.to_ascii_lowercase()) else {
+            push(&e.name, "missing column", e.sql_type.clone(), String::new());
+            continue;
+        };
+        if *pos != i {
+            push(&e.name, "position", i.to_string(), pos.to_string());
+        }
+        if normalize_type(&e.sql_type) != normalize_type(&a.sql_type) {
+            push(&e.name, "type", e.sql_type.clone(), a.sql_type.clone());
+        }
+        if e.nullable != a.nullable {
+            push(
+                &e.name,
+                "nullable",
+                e.nullable.to_string(),
+                a.nullable.to_string(),
+            );
+        }
+        if let Some(c) = &e.comment
+            && !a.comment.starts_with(c.as_str())
+        {
+            push(&e.name, "comment", c.clone(), a.comment.clone());
+        }
+    }
+    for a in actual {
+        if !expected
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(&a.name))
+        {
+            push(&a.name, "extra column", String::new(), a.sql_type.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_engine::testkit::{lot_schema, lot_schema_with_meta, renamed_meta};
+
+    fn golden(name: &str, sql: &str) {
+        let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+        let text = format!("{sql}\n");
+        if std::env::var("DSE_BLESS").as_deref() == Ok("1") {
+            std::fs::write(&path, &text).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{path}");
+    }
+
+    fn ddl(meta: bool) -> TableDdl {
+        let schema = if meta {
+            lot_schema_with_meta("mfg__lot", renamed_meta())
+        } else {
+            lot_schema("mfg__lot")
+        };
+        TableDdl::new(TableBinding::new(schema, "log", "raw"), "raw_v")
+            .with_source_type("LOT_ID", "VARCHAR(192)")
+    }
+
+    #[test]
+    fn ddl_golden_default_names() {
+        let d = ddl(false);
+        golden(
+            "ddl_default.sql",
+            &[d.log_sql(), d.raw_sql(), d.raw_v_sql()]
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+                .join(";\n\n"),
+        );
+    }
+
+    #[test]
+    fn ddl_golden_renamed_names() {
+        let d = ddl(true).with_options(DdlOptions {
+            log_retention_days: 7,
+            log_future_days: 2,
+            buckets: Some(4),
+            replication_num: Some(1),
+        });
+        let all = [d.log_sql(), d.raw_sql(), d.raw_v_sql()]
+            .into_iter()
+            .collect::<Result<Vec<_>>>()
+            .unwrap()
+            .join(";\n\n");
+        golden("ddl_renamed.sql", &all);
+        assert!(!all.contains("`__seq`") && !all.contains("`__is_deleted`"));
+        assert!(all.contains("\"function_column.sequence_col\" = \"chg_seq\""));
+        assert!(all.contains("WHERE `chg_deleted` = 0"));
+    }
+
+    #[test]
+    fn raw_layout_keys_first_and_comments() {
+        let d = ddl(false);
+        let raw = d.raw_columns().unwrap();
+        assert_eq!(raw[0].name, "LOT_ID");
+        assert_eq!(raw[1].name, "STEP_NO");
+        assert!(!raw[0].nullable);
+        let meta: Vec<_> = raw.iter().filter(|c| c.comment.is_some()).collect();
+        assert_eq!(meta.len(), 18);
+        assert!(
+            meta.iter()
+                .all(|c| c.comment.as_deref().unwrap().starts_with("dse:meta="))
+        );
+        assert_eq!(d.log_columns().len(), 16);
+        assert!(
+            d.raw_v_columns()
+                .unwrap()
+                .iter()
+                .all(|c| !c.starts_with("__"))
+        );
+    }
+
+    #[test]
+    fn compare_reports_differences() {
+        let d = ddl(false);
+        let exp = d.raw_columns().unwrap();
+        let mut act: Vec<ActualColumn> = exp
+            .iter()
+            .map(|c| ActualColumn {
+                name: c.name.clone(),
+                sql_type: c
+                    .sql_type
+                    .to_ascii_lowercase()
+                    .replace("decimal", "decimalv3"),
+                nullable: c.nullable,
+                comment: c.comment.clone().unwrap_or_default(),
+            })
+            .collect();
+        let mut diffs = Vec::new();
+        compare("raw.t", &exp, &act, &mut diffs);
+        assert!(diffs.is_empty(), "{diffs:?}");
+        act[2].sql_type = "decimalv3(10,2)".into();
+        act[3].nullable = !act[3].nullable;
+        let seq = act.iter().position(|c| c.name == "__seq").unwrap();
+        act[seq].comment = "sequence".into();
+        act.push(ActualColumn {
+            name: "EXTRA".into(),
+            sql_type: "int".into(),
+            nullable: true,
+            comment: String::new(),
+        });
+        act.remove(0);
+        compare("raw.t", &exp, &act, &mut diffs);
+        let kinds: Vec<&str> = diffs.iter().map(|d| d.what.as_str()).collect();
+        for k in [
+            "missing column",
+            "type",
+            "nullable",
+            "comment",
+            "extra column",
+            "position",
+        ] {
+            assert!(kinds.contains(&k), "{k} in {kinds:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_source_type() {
+        let d = ddl(false).with_source_type("NOTE", "STRING; DROP TABLE x");
+        assert!(d.raw_sql().is_err());
+    }
+}

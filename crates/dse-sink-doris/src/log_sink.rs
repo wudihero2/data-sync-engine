@@ -1,0 +1,451 @@
+//! `LogSink` on Stream Load (docs/schema.md 2).
+//!
+//! Each `LogBatch` is encoded as JSON lines: metadata columns at the top level under their
+//! physical names, source columns in the `json_payload` object under their source names, in
+//! the payload contract that [`crate::apply`] reads back with `CAST`:
+//!
+//! * integers are JSON numbers; `LARGEINT` (`seq`) and decimals are JSON strings holding the
+//!   exact decimal text (no float rounding);
+//! * timestamps are UTC text `YYYY-MM-DD HH:MM:SS.ffffff`, dates `YYYY-MM-DD`;
+//! * NULL is JSON `null`, never an empty string.
+//!
+//! Every batch is one two-phase Stream Load with a fresh label per attempt
+//! (`{table}_{batch}_{uuid}`): the load is precommitted, then committed; if the commit fails
+//! the transaction is aborted and the error returned, so the engine retries the batch (the
+//! log is at-least-once and the apply deduplicates). Doris memory-limit failures are
+//! reported with [`OOM_ERROR_TAG`] so the engine's AIMD halves the batch.
+use crate::{
+    Doris, Format, LoadMode,
+    apply::{Bindings, TableBinding},
+};
+use arrow::{
+    array::{Array, Float32Array, Float64Array},
+    datatypes::{DataType, TimeUnit},
+    record_batch::RecordBatch,
+};
+use async_trait::async_trait;
+use chrono::DateTime;
+use dse_core::{Error, Result, meta_columns::MetaColumn};
+use dse_engine::{
+    Datum, TableSchema,
+    row::datum_at,
+    traits::{LogBatch, LogSink, LogWriteReceipt, OOM_ERROR_TAG},
+};
+use mysql_async::prelude::Queryable;
+use serde_json::{Map, Number, Value};
+
+fn err(e: impl std::fmt::Display) -> Error {
+    Error::Backend(e.to_string())
+}
+
+/// Doris memory-limit failures, reported with the tag the engine's AIMD looks for.
+pub fn map_load_error(e: Error) -> Error {
+    let Error::Backend(text) = &e else { return e };
+    let lower = text.to_ascii_lowercase();
+    let oom = [
+        "mem_limit_exceeded",
+        "memory limit exceeded",
+        "exceed memory limit",
+        "memory exceed",
+        "memory check failed",
+        "memory_limit_exceeded",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if oom && !text.contains(OOM_ERROR_TAG) {
+        Error::Backend(format!("{OOM_ERROR_TAG}: {text}"))
+    } else {
+        e
+    }
+}
+
+/// Microseconds since the Unix epoch for a timestamp value of `unit`.
+fn to_micros(v: i64, unit: &TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => v.saturating_mul(1_000_000),
+        TimeUnit::Millisecond => v.saturating_mul(1_000),
+        TimeUnit::Microsecond => v,
+        TimeUnit::Nanosecond => v.div_euclid(1_000),
+    }
+}
+
+/// UTC text `YYYY-MM-DD HH:MM:SS.ffffff`.
+pub fn timestamp_text(micros: i64) -> Result<String> {
+    Ok(DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| Error::InvalidInput(format!("timestamp {micros} us out of range")))?
+        .format("%Y-%m-%d %H:%M:%S%.6f")
+        .to_string())
+}
+
+/// Exact decimal text of an unscaled value.
+pub fn decimal_text(value: i128, scale: i8) -> String {
+    if scale <= 0 {
+        return (value * 10i128.pow(u32::from(scale.unsigned_abs()))).to_string();
+    }
+    let p = 10i128.pow(scale as u32);
+    let sign = if value < 0 { "-" } else { "" };
+    format!(
+        "{sign}{}.{:0width$}",
+        (value / p).unsigned_abs(),
+        (value % p).unsigned_abs(),
+        width = scale as usize
+    )
+}
+
+/// One cell in the payload contract.
+pub fn cell_json(array: &dyn Array, i: usize) -> Result<Value> {
+    if array.is_null(i) {
+        return Ok(Value::Null);
+    }
+    let float = |f: f64| {
+        Number::from_f64(f)
+            .map(Value::Number)
+            .ok_or_else(|| Error::InvalidInput(format!("non-finite float {f} in payload")))
+    };
+    match array.data_type() {
+        DataType::Float32 => {
+            return float(f64::from(
+                array
+                    .as_any()
+                    .downcast_ref::<Float32Array>()
+                    .ok_or_else(|| err("float32"))?
+                    .value(i),
+            ));
+        }
+        DataType::Float64 => {
+            return float(
+                array
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .ok_or_else(|| err("float64"))?
+                    .value(i),
+            );
+        }
+        _ => {}
+    }
+    Ok(match datum_at(array, i)? {
+        Datum::Null => Value::Null,
+        Datum::Bool(b) => Value::Bool(b),
+        Datum::Int(v) => Value::from(v),
+        Datum::UInt(v) => Value::from(v),
+        Datum::Str(s) => Value::String(s),
+        Datum::Decimal { value, scale } => Value::String(decimal_text(value, scale)),
+        Datum::Timestamp(v) => {
+            let DataType::Timestamp(unit, _) = array.data_type() else {
+                return Err(err("timestamp datum from a non-timestamp column"));
+            };
+            Value::String(timestamp_text(to_micros(v, unit))?)
+        }
+        Datum::Date(d) => {
+            Value::String(timestamp_text(i64::from(d) * 86_400_000_000)?[..10].to_string())
+        }
+    })
+}
+
+/// JSON lines for a log batch: metadata on top, source values under `json_payload`.
+pub fn encode_log(schema: &TableSchema, data: &RecordBatch) -> Result<Vec<u8>> {
+    let expected = schema.log_arrow_schema();
+    if data.schema().fields() != expected.fields() {
+        return Err(Error::InvalidInput(format!(
+            "log batch layout does not match table {}",
+            schema.table
+        )));
+    }
+    let n_source = schema.columns.len();
+    let payload_name = schema.meta_name(MetaColumn::JsonPayload).to_string();
+    let fields = data.schema();
+    let mut out = Vec::with_capacity(data.num_rows() * 256);
+    for i in 0..data.num_rows() {
+        let mut payload = Map::new();
+        let mut top = Map::new();
+        for (j, (field, col)) in fields.fields().iter().zip(data.columns()).enumerate() {
+            let v = cell_json(col.as_ref(), i)?;
+            if j < n_source {
+                payload.insert(field.name().clone(), v);
+            } else {
+                top.insert(field.name().clone(), v);
+            }
+        }
+        top.insert(payload_name.clone(), Value::Object(payload));
+        serde_json::to_writer(&mut out, &Value::Object(top)).map_err(err)?;
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+/// JSON lines with one top-level key per column (raw writes).
+pub fn encode_flat(data: &RecordBatch) -> Result<Vec<u8>> {
+    let fields = data.schema();
+    let mut out = Vec::with_capacity(data.num_rows() * 256);
+    for i in 0..data.num_rows() {
+        let mut top = Map::new();
+        for (field, col) in fields.fields().iter().zip(data.columns()) {
+            top.insert(field.name().clone(), cell_json(col.as_ref(), i)?);
+        }
+        serde_json::to_writer(&mut out, &Value::Object(top)).map_err(err)?;
+        out.push(b'\n');
+    }
+    Ok(out)
+}
+
+/// Stream Load into a table with two-phase commit; aborts the transaction if the commit fails.
+pub(crate) async fn load_2pc(
+    doris: &Doris,
+    db: &str,
+    table: &str,
+    batch_id: u64,
+    body: Vec<u8>,
+) -> Result<()> {
+    let res = doris
+        .load(
+            db,
+            table,
+            batch_id,
+            Format::JsonLines,
+            LoadMode::TwoPhase,
+            body,
+        )
+        .await
+        .map_err(map_load_error)?;
+    let txn = res
+        .transaction
+        .ok_or_else(|| err(format!("two-phase load {} returned no TxnId", res.label)))?;
+    if let Err(e) = doris.finish_transaction(db, txn, true).await {
+        let _ = doris.finish_transaction(db, txn, false).await;
+        return Err(map_load_error(e));
+    }
+    wait_visible(doris, db, txn).await
+}
+
+/// A committed transaction is published asynchronously; the engine applies a batch right
+/// after writing it, so wait until the rows are visible.
+pub(crate) async fn wait_visible(doris: &Doris, db: &str, txn: u64) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let sql = format!(
+        "SHOW TRANSACTION FROM {} WHERE ID = {txn}",
+        crate::sql::identifier(db)?
+    );
+    loop {
+        let mut conn = doris.sql.get_conn().await.map_err(err)?;
+        let rows: Vec<mysql_async::Row> = conn.query(&sql).await.map_err(err)?;
+        let status = rows
+            .first()
+            .and_then(|r| r.get_opt::<String, _>("TransactionStatus"))
+            .and_then(|v| v.ok());
+        match status.as_deref() {
+            Some("VISIBLE") => return Ok(()),
+            Some("ABORTED") => return Err(err(format!("transaction {txn} aborted"))),
+            _ if std::time::Instant::now() >= deadline => {
+                return Err(err(format!(
+                    "transaction {txn} not visible after 60 s (status {status:?})"
+                )));
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    }
+}
+
+/// [`LogSink`] on a real Doris cluster.
+pub struct DorisLogSink {
+    doris: Doris,
+    bindings: Bindings,
+}
+
+impl DorisLogSink {
+    pub fn new(doris: Doris, bindings: Bindings) -> Self {
+        Self { doris, bindings }
+    }
+
+    async fn first_u64(&self, sql: String) -> Result<u64> {
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let v: Option<Option<u64>> = conn.query_first(sql).await.map_err(err)?;
+        Ok(v.flatten().unwrap_or(0))
+    }
+}
+
+fn col(b: &TableBinding, c: MetaColumn) -> Result<String> {
+    crate::sql::identifier(b.schema.meta_name(c))
+}
+
+pub fn max_batch_id_sql(b: &TableBinding) -> Result<String> {
+    Ok(format!(
+        "SELECT MAX({}) FROM {}",
+        col(b, MetaColumn::BatchId)?,
+        b.log()?
+    ))
+}
+
+pub fn max_serial_sql(b: &TableBinding, epoch: u32) -> Result<String> {
+    Ok(format!(
+        "SELECT MAX({}) FROM {} WHERE {} = {epoch}",
+        col(b, MetaColumn::SerialId)?,
+        b.log()?,
+        col(b, MetaColumn::Epoch)?
+    ))
+}
+
+pub fn batch_ids_since_sql(b: &TableBinding, since_ms: i64) -> Result<String> {
+    let ts = timestamp_text(since_ms.saturating_mul(1000))?;
+    Ok(format!(
+        "SELECT DISTINCT {bt} FROM {} WHERE {} >= '{}' AND {} >= '{ts}' ORDER BY {bt}",
+        b.log()?,
+        col(b, MetaColumn::CdcDate)?,
+        &ts[..10],
+        col(b, MetaColumn::CdcCreatedAt)?,
+        bt = col(b, MetaColumn::BatchId)?,
+    ))
+}
+
+#[async_trait]
+impl LogSink for DorisLogSink {
+    async fn write_log(&self, batch: &LogBatch) -> Result<LogWriteReceipt> {
+        let b = self.bindings.get(&batch.table)?;
+        if batch.num_rows() > 0 {
+            let body = encode_log(&batch.schema, &batch.data)?;
+            load_2pc(&self.doris, &b.log_db, &b.log_table, batch.batch_id, body).await?;
+        }
+        Ok(LogWriteReceipt {
+            batch_id: batch.batch_id,
+            rows_written: batch.num_rows() as u64,
+        })
+    }
+
+    async fn max_batch_id(&self, table: &str) -> Result<u64> {
+        self.first_u64(max_batch_id_sql(&self.bindings.get(table)?)?)
+            .await
+    }
+
+    async fn max_serial_for_epoch(&self, table: &str, epoch: u32) -> Result<u64> {
+        self.first_u64(max_serial_sql(&self.bindings.get(table)?, epoch)?)
+            .await
+    }
+
+    async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>> {
+        let sql = batch_ids_since_sql(&self.bindings.get(table)?, since_ms)?;
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        conn.query(sql).await.map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{
+        Date32Array, Decimal128Array, Int64Array, StringArray, TimestampMicrosecondArray,
+        TimestampSecondArray,
+    };
+    use dse_engine::testkit::{lot_schema, lot_schema_with_meta, renamed_meta};
+    use std::sync::Arc;
+
+    #[test]
+    fn payload_contract_cells() {
+        let dec = Decimal128Array::from(vec![Some(-1_005), Some(12_345_678), None])
+            .with_precision_and_scale(18, 3)
+            .unwrap();
+        assert_eq!(cell_json(&dec, 0).unwrap(), Value::String("-1.005".into()));
+        assert_eq!(
+            cell_json(&dec, 1).unwrap(),
+            Value::String("12345.678".into())
+        );
+        assert_eq!(cell_json(&dec, 2).unwrap(), Value::Null);
+        let s = StringArray::from(vec![Some(""), None]);
+        assert_eq!(cell_json(&s, 0).unwrap(), Value::String(String::new()));
+        assert_eq!(cell_json(&s, 1).unwrap(), Value::Null);
+        let ts = TimestampMicrosecondArray::from(vec![1_766_000_000_123_456]).with_timezone("UTC");
+        assert_eq!(
+            cell_json(&ts, 0).unwrap(),
+            Value::String("2025-12-17 19:33:20.123456".into())
+        );
+        let tsec = TimestampSecondArray::from(vec![86_400]);
+        assert_eq!(
+            cell_json(&tsec, 0).unwrap(),
+            Value::String("1970-01-02 00:00:00.000000".into())
+        );
+        assert_eq!(
+            cell_json(&Date32Array::from(vec![1]), 0).unwrap(),
+            Value::String("1970-01-02".into())
+        );
+        assert_eq!(
+            cell_json(&Int64Array::from(vec![i64::MAX]), 0).unwrap(),
+            Value::from(i64::MAX)
+        );
+        assert!(cell_json(&Float64Array::from(vec![f64::NAN]), 0).is_err());
+        assert_eq!(decimal_text(5, -2), "500");
+        assert_eq!(decimal_text(-5, 2), "-0.05");
+    }
+
+    #[test]
+    fn oom_errors_carry_the_engine_tag() {
+        let e = map_load_error(Error::Backend(
+            "{\"Message\":\"[E-241]Memory limit exceeded: query 123\"}".into(),
+        ));
+        assert!(dse_engine::is_oom_error(&e), "{e}");
+        let plain = map_load_error(Error::Backend("connection reset".into()));
+        assert!(!dse_engine::is_oom_error(&plain));
+        assert!(dse_engine::is_oom_error(&map_load_error(Error::Backend(
+            "MEM_LIMIT_EXCEEDED".into()
+        ))));
+    }
+
+    #[test]
+    fn query_golden() {
+        let b = TableBinding::new(lot_schema("lot"), "log", "raw");
+        assert_eq!(
+            max_batch_id_sql(&b).unwrap(),
+            "SELECT MAX(`__batch_id`) FROM `log`.`lot`"
+        );
+        let r = TableBinding::new(lot_schema_with_meta("lot", renamed_meta()), "log", "raw");
+        assert_eq!(
+            max_serial_sql(&r, 3).unwrap(),
+            "SELECT MAX(`chg_serial`) FROM `log`.`lot` WHERE `chg_epoch` = 3"
+        );
+        assert_eq!(
+            batch_ids_since_sql(&r, 86_400_123).unwrap(),
+            "SELECT DISTINCT `chg_batch` FROM `log`.`lot` WHERE `__cdc_date` >= '1970-01-02' \
+             AND `chg_at` >= '1970-01-02 00:00:00.123000' ORDER BY `chg_batch`"
+        );
+    }
+
+    #[test]
+    fn log_encoding_splits_metadata_and_payload() {
+        let schema = lot_schema_with_meta("lot", renamed_meta());
+        let rows = vec![dse_engine::testkit::lot_row("A", 4, 1_766_000_000_000, 1)];
+        let src = dse_engine::testkit::rows_to_batch(&schema, &rows).unwrap();
+        let data = schema
+            .build_log_batch(
+                src.columns().to_vec(),
+                &dse_engine::payload::LogMeta {
+                    serial_ids: &[7],
+                    ops: &[dse_engine::CdcOp::Insert],
+                    created_us: &[1_766_000_000_000_000],
+                    seqs: &[dse_core::seq::encode(1, 7, 1).unwrap()],
+                    log_ids: &[9],
+                    src: "MFGA",
+                    epoch: 1,
+                    batch_id: 5,
+                    split_id: None,
+                    job_id: 2,
+                    worker: "w",
+                    label: "l",
+                    extracted_at_us: 0,
+                },
+            )
+            .unwrap();
+        let line: Value = serde_json::from_slice(&encode_log(&schema, &data).unwrap()).unwrap();
+        assert_eq!(line["chg_serial"], Value::from(7));
+        assert_eq!(line["chg_op"], Value::String("I".into()));
+        assert_eq!(
+            line["chg_seq"],
+            Value::String(dse_core::seq::encode(1, 7, 1).unwrap().to_string())
+        );
+        assert_eq!(line["__split_id"], Value::Null);
+        assert_eq!(line["__cdc_date"], Value::String("2025-12-17".into()));
+        let p = &line["json_payload"];
+        assert_eq!(p["LOT_ID"], Value::String("A".into()));
+        assert_eq!(p["NOTE"], Value::Null, "value % 4 == 0 is NULL");
+        assert_eq!(p["QTY"], Value::String("4.000".into()));
+        assert!(line.get("LOT_ID").is_none());
+        let wrong = Arc::new(TableSchema::clone(&lot_schema("lot")));
+        assert!(encode_log(&wrong, &data).is_err());
+    }
+}

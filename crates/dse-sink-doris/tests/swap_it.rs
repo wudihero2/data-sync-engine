@@ -53,7 +53,7 @@ fn raw_rows(b: &TableBinding, keys: &[String], seq: i64) -> Vec<u8> {
         o.insert("STEP_NO".into(), json!(1));
         o.insert("QTY".into(), json!("1.000"));
         o.insert("NOTE".into(), Value::Null);
-        o.insert("UPDATED_AT".into(), json!(ts_text(BASE_US)));
+        o.insert("UPDATED_AT".into(), json!(ts_text(base_us())));
         o.insert("ROW_VERSION".into(), json!(1));
         o.insert(n(MetaColumn::Src), json!("MFGA"));
         o.insert(n(MetaColumn::Epoch), json!(1));
@@ -61,7 +61,7 @@ fn raw_rows(b: &TableBinding, keys: &[String], seq: i64) -> Vec<u8> {
         o.insert(n(MetaColumn::Mode), json!("batch_full"));
         o.insert(n(MetaColumn::JobId), json!(1));
         o.insert(n(MetaColumn::Worker), json!("it"));
-        o.insert(n(MetaColumn::ExtractedAt), json!(ts_text(BASE_US)));
+        o.insert(n(MetaColumn::ExtractedAt), json!(ts_text(base_us())));
         o.insert(n(MetaColumn::IsDeleted), json!(0));
         o.insert(n(MetaColumn::WriteId), json!(1));
         serde_json::to_writer(&mut body, &Value::Object(o)).unwrap();
