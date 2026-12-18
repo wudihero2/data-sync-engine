@@ -1,6 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+if [[ -z ${CARGO_HOME:-} && -d .cargo-home ]]; then export CARGO_HOME="$PWD/.cargo-home"; fi
+RESULT_NAMES=()
+RESULT_CODES=()
+FAILED=0
+run_step() {
+    local name="$1" code=0
+    shift
+    "$@" || code=$?
+    RESULT_NAMES+=("$name")
+    RESULT_CODES+=("$code")
+    if [[ $code -ne 0 ]]; then FAILED=1; fi
+    return 0
+}
+summary() {
+    local status=$? i
+    printf '\n%-32s %s\n' Suite Result
+    for ((i=0; i<${#RESULT_NAMES[@]}; i++)); do
+        printf '%-32s exit=%s\n' "${RESULT_NAMES[$i]}" "${RESULT_CODES[$i]}"
+    done
+    if [[ $status -ne 0 || $FAILED -ne 0 ]]; then echo 'Integration run FAILED'; else echo 'Integration run PASSED'; fi
+}
+trap summary EXIT
 [[ -f dev/.env ]] || { echo 'Required dev/.env is missing' >&2; exit 1; }
 set -a
 source dev/.env
@@ -22,7 +44,7 @@ export DSE_ORACLE_DBA_PASSWORD="${DSE_ORACLE_DBA_PASSWORD:-$ORACLE_READER_DBA_PA
 export DSE_ORACLE_SERVICE="${DSE_ORACLE_SERVICE:-MFGA}"
 export DSE_ORACLE_DSN="${DSE_ORACLE_DSN:-${DSE_ORACLE_HOST}:${DSE_ORACLE_PORT}/${DSE_ORACLE_SERVICE}}"
 # Health checks only inspect existing services; they do not start containers.
-dev/scripts/health.sh postgres s3
+run_step postgres-s3-health dev/scripts/health.sh postgres s3
 if [[ -n ${DSE_DORIS_ENV_FILE:-} ]]; then
     set -a
     source "$DSE_DORIS_ENV_FILE"
@@ -38,23 +60,59 @@ curl --fail --silent --show-error "${DSE_DORIS_FE_HTTP}/api/bootstrap" >/dev/nul
 python3 -c 'import os,socket; host,port=os.environ["DSE_DORIS_FE_MYSQL"].rsplit(":",1); socket.create_connection((host,int(port)),timeout=5).close()'
 # Optional cargo selection arguments allow service-specific runs.
 if [[ $# -gt 0 ]]; then
-    cargo test --features it "$@"
+    for arg in "$@"; do
+        case "$arg" in
+            dse-source-oracle|dse-dq|dse-reconcile|dse-worker|dse-pipeline|--workspace|--all)
+                echo 'Use the default run to route Oracle-dependent packages safely' >&2; exit 2 ;;
+        esac
+    done
+    run_step selected-host cargo test --features it "$@"
 else
-    cargo test --workspace --exclude dse-source-oracle --exclude dse-dq --features it
+    # dse-purge-doris remains in the host workspace selection, including its IT.
+    host_excludes=(--exclude dse-source-oracle --exclude dse-dq --exclude dse-reconcile --exclude dse-worker)
+    pipeline_present=false
+    if [[ -f crates/dse-pipeline/Cargo.toml ]]; then
+        pipeline_present=true
+        host_excludes+=(--exclude dse-pipeline)
+    else
+        echo 'Skipping dse-pipeline: its crate does not exist yet.'
+        RESULT_NAMES+=(pipeline)
+        RESULT_CODES+=(not-created)
+    fi
+    run_step host-workspace cargo test --workspace "${host_excludes[@]}" --features it
+    run_step worker-unit cargo test -p dse-worker --features it --lib --bins
+    for target in crates/dse-worker/tests/*.rs; do
+        name="$(basename "$target" .rs)"
+        [[ $name == dq_e2e_it || $name == purge_e2e_it ]] && continue
+        run_step "worker-$name" cargo test -p dse-worker --features it --test "$name"
+    done
     image="${DSE_ORACLE_IT_IMAGE:-ora2doris-dev}"
     network="${DSE_ORACLE_IT_NETWORK:-dse_dse-net}"
     if ! docker image inspect "$image" >/dev/null 2>&1 || ! docker network inspect "$network" >/dev/null 2>&1; then
         echo 'Skipping Oracle-dependent tests: the configured local test image or network is missing; nothing will be pulled or started.' >&2
-        [[ ${DSE_IT_REQUIRED:-0} != 1 ]] || exit 1
+        RESULT_NAMES+=(oracle-crates worker-dq-e2e worker-purge-e2e)
+        RESULT_CODES+=(unavailable unavailable unavailable)
+        if [[ $pipeline_present == true ]]; then
+            RESULT_NAMES+=(pipeline)
+            RESULT_CODES+=(unavailable)
+        fi
+        if [[ ${DSE_IT_REQUIRED:-0} == 1 ]]; then FAILED=1; fi
     else
-        dev/scripts/health.sh oracle
         # Container-local loopback is not the host. Use the published host ports
         # for the existing services, without changing their networks or settings.
         export DSE_ORACLE_IT_NETWORK="$network"
         export DSE_ORACLE_DSN="${DSE_ORACLE_CONTAINER_DSN:-host.docker.internal:${DSE_ORACLE_PORT}/${DSE_ORACLE_SERVICE}}"
         export DSE_DORIS_MYSQL_HOST="${DSE_DORIS_CONTAINER_HOST:-host.docker.internal}"
+        export DSE_DORIS_FE_MYSQL="${DSE_DORIS_MYSQL_HOST}:${DSE_DORIS_MYSQL_PORT}"
+        export DSE_DORIS_FE_HTTP="${DSE_DORIS_CONTAINER_HTTP:-${DSE_DORIS_FE_HTTP/127.0.0.1/host.docker.internal}}"
         export DSE_PG_URL
         DSE_PG_URL="$(python3 -c 'import os; print(os.environ["DSE_PG_URL"].replace("@127.0.0.1:","@host.docker.internal:"))')"
-        dev/it/run-oracle-it.sh dse-source-oracle dse-dq
+        run_step oracle-crates dev/it/run-oracle-it.sh dse-source-oracle dse-dq dse-reconcile
+        run_step worker-dq-e2e dev/it/run-oracle-it.sh dse-worker -- --test dq_e2e_it -- --test-threads=1
+        run_step worker-purge-e2e dev/it/run-oracle-it.sh dse-worker -- --test purge_e2e_it -- --test-threads=1
+        if [[ $pipeline_present == true ]]; then
+            run_step pipeline dev/it/run-oracle-it.sh dse-pipeline
+        fi
     fi
 fi
+exit "$FAILED"
