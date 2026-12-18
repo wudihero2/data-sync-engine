@@ -44,18 +44,26 @@ pub struct FingerprintLagBreakdown {
 /// touched in the Oracle CDC table inside the not-yet-applied range (`SERIAL_ID > applied_hw`
 /// or `SERIAL_ID IN (open_holes)`).
 ///
-/// - Zero diffs (and zero undrilled mismatches) -> `Pass`
+/// - Zero diffs (and zero undrilled mismatches) and no mismatched segment -> `Pass`
+/// - Zero diffs but `mismatched_segments > 0` (fingerprints disagree, no row differs) ->
+///   `Inconclusive`
 /// - Every diff key is present in `pending_cdc_keys` (and drill-down was not truncated) -> `Lag`
 /// - Otherwise -> `Diff`
 pub fn classify_fingerprint_diffs(
+    mismatched_segments: usize,
     diffs: &[RowDiff],
     truncated: bool,
     pos: &CdcPosition,
     pending_cdc_keys: &HashSet<Vec<String>>,
 ) -> (DqStatus, FingerprintLagBreakdown) {
     if diffs.is_empty() && !truncated {
+        let status = if mismatched_segments > 0 {
+            DqStatus::Inconclusive
+        } else {
+            DqStatus::Pass
+        };
         return (
-            DqStatus::Pass,
+            status,
             FingerprintLagBreakdown {
                 lag_explained_keys: 0,
                 unexplained_diff_keys: 0,
@@ -89,6 +97,20 @@ pub fn classify_fingerprint_diffs(
         unexplained_diffs,
     };
     (status, breakdown)
+}
+
+/// The serial window `cdc_vs_log` compares: the explicit one, else the CDC table's bounds.
+/// `None` when neither exists (empty CDC table and no window): nothing can be compared, which
+/// the check reports as [`DqStatus::Inconclusive`], never `Pass`.
+pub fn resolve_cdc_window(
+    explicit: Option<(i64, i64)>,
+    cdc_bounds: (Option<i64>, Option<i64>),
+) -> Option<(i64, i64)> {
+    match (explicit, cdc_bounds) {
+        (Some(w), _) => Some(w),
+        (None, (Some(a), Some(b))) => Some((a, b)),
+        _ => None,
+    }
 }
 
 /// One mismatched `(bucket_id, op_type)` entry in `cdc_vs_log`.
@@ -236,6 +258,44 @@ mod tests {
         );
     }
 
+    /// Segment fingerprints disagree but the drill-down found no row diff (for example the SQL
+    /// hash and the Rust canonicalization disagree): nothing was shown equal, so not Pass.
+    #[test]
+    fn mismatched_segments_without_row_diffs_are_not_pass() {
+        let seg = crate::diff::compare_segments(
+            &[crate::types::SegmentFingerprint {
+                segment_id: 0,
+                row_count: 1,
+                hash_sum: 1,
+            }],
+            &[crate::types::SegmentFingerprint {
+                segment_id: 0,
+                row_count: 1,
+                hash_sum: 2,
+            }],
+            1,
+        );
+        assert_eq!(seg.mismatched_segments, vec![0]);
+        let (status, _) = classify_fingerprint_diffs(
+            seg.mismatched_segments.len(),
+            &[],
+            false,
+            &CdcPosition::default(),
+            &HashSet::new(),
+        );
+        assert_eq!(status, DqStatus::Inconclusive);
+        let (status, _) =
+            classify_fingerprint_diffs(0, &[], false, &CdcPosition::default(), &HashSet::new());
+        assert_eq!(status, DqStatus::Pass);
+    }
+
+    #[test]
+    fn empty_cdc_window_without_explicit_window_is_not_comparable() {
+        assert_eq!(resolve_cdc_window(None, (None, None)), None);
+        assert_eq!(resolve_cdc_window(None, (Some(3), Some(9))), Some((3, 9)));
+        assert_eq!(resolve_cdc_window(Some((1, 2)), (None, None)), Some((1, 2)));
+    }
+
     #[test]
     fn fingerprint_lag_classification_uses_pending_cdc_keys() {
         let pos = CdcPosition {
@@ -259,13 +319,14 @@ mod tests {
         pending.insert(vec!["VLOT99".to_string()]);
 
         // Only pending key differs -> Lag
-        let (st, br) = classify_fingerprint_diffs(std::slice::from_ref(&d1), false, &pos, &pending);
+        let (st, br) =
+            classify_fingerprint_diffs(1, std::slice::from_ref(&d1), false, &pos, &pending);
         assert_eq!(st, DqStatus::Lag);
         assert_eq!(br.lag_explained_keys, 1);
         assert_eq!(br.unexplained_diff_keys, 0);
 
         // Mix of pending key + non-pending key -> Diff
-        let (st, br) = classify_fingerprint_diffs(&[d1, d2], false, &pos, &pending);
+        let (st, br) = classify_fingerprint_diffs(1, &[d1, d2], false, &pos, &pending);
         assert_eq!(st, DqStatus::Diff);
         assert_eq!(br.lag_explained_keys, 1);
         assert_eq!(br.unexplained_diff_keys, 1);

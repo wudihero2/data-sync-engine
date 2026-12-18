@@ -258,6 +258,87 @@ pub struct DorisPurgeRequest {
     pub meta_columns: MetaColumnNames,
     /// Purge method and parameters.
     pub method: DorisPurgeMethod,
+    /// How far the log has been applied to raw (required for `Log`: a log purge is clamped so
+    /// rows not yet applied are never purged, and refused when this is unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_coverage: Option<LogApplyCoverage>,
+    /// Partitions the approval covered. When set, a partition purge that would act on any other
+    /// partition is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_partitions: Option<Vec<String>>,
+}
+
+/// Apply progress of one logical table's log (from its checkpoint), used to clamp log purges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogApplyCoverage {
+    /// Current source and epoch of the stream.
+    pub source: String,
+    pub epoch: u32,
+    /// Log batches `<= applied_batch_id` have been applied to raw.
+    pub applied_batch_id: u64,
+    /// Contiguous CDC serial high watermark of the current epoch.
+    pub hw: u64,
+    /// Start of the lowest open CDC hole of the current epoch, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lowest_open_hole: Option<u64>,
+}
+
+impl LogApplyCoverage {
+    /// First serial of the current epoch that may not be in the log or applied yet:
+    /// `min(lowest_open_hole, hw + 1)`.
+    pub fn first_unsettled_serial(&self) -> u64 {
+        let above_hw = self.hw.saturating_add(1);
+        self.lowest_open_hole.map_or(above_hw, |h| h.min(above_hw))
+    }
+}
+
+/// Clamp a `log` purge cutoff so it never reaches a row that is not yet applied to raw.
+///
+/// `first_unapplied_time` is the earliest created-at of any log row that is not applied
+/// (batch above `applied_batch_id`, a later epoch, or a current-epoch serial at or above
+/// [`LogApplyCoverage::first_unsettled_serial`]); `first_unapplied_serial` is the lowest such
+/// serial in the current epoch. Returns the clamped cutoff and a note when it moved.
+pub fn clamp_log_cutoff(
+    cutoff: PurgeCutoff,
+    coverage: &LogApplyCoverage,
+    first_unapplied_time: Option<DateTime<Utc>>,
+    first_unapplied_serial: Option<u64>,
+) -> (PurgeCutoff, Option<String>) {
+    match cutoff {
+        PurgeCutoff::BeforeTime(_) | PurgeCutoff::BeforeDate(_) => {
+            let Some(asked) = cutoff.as_utc_time() else {
+                return (cutoff, None);
+            };
+            match first_unapplied_time {
+                Some(first) if first < asked => (
+                    PurgeCutoff::BeforeTime(first),
+                    Some(format!(
+                        "cutoff clamped from {} to {} (oldest log row not yet applied to raw)",
+                        asked.to_rfc3339(),
+                        first.to_rfc3339()
+                    )),
+                ),
+                _ => (cutoff, None),
+            }
+        }
+        PurgeCutoff::BeforeSerial(asked) => {
+            let mut limit = coverage.first_unsettled_serial();
+            if let Some(s) = first_unapplied_serial {
+                limit = limit.min(s);
+            }
+            if limit < asked {
+                (
+                    PurgeCutoff::BeforeSerial(limit),
+                    Some(format!(
+                        "serial cutoff clamped from {asked} to {limit} in epoch {} (unapplied rows, open hole or high watermark)",
+                        coverage.epoch
+                    )),
+                )
+            } else {
+                (cutoff, None)
+            }
+        }
+    }
 }
 
 impl DorisPurgeRequest {
@@ -422,6 +503,13 @@ pub struct DorisPurgePreview {
     pub dynamic_partition: Option<DynamicPartitionPlan>,
     /// Human-readable one-line summary for approval screens and audit logs.
     pub summary: String,
+    /// For a `log` serial purge: the epoch the serial cutoff belongs to. Deletes are scoped to
+    /// rows of this epoch and the Replay guard records the serial bound under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_epoch: Option<u32>,
+    /// Metadata column holding the epoch (set together with `serial_epoch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_column: Option<String>,
 }
 
 impl DorisPurgePreview {
@@ -451,4 +539,72 @@ pub struct DorisPurgeReport {
     pub dynamic_properties_applied: BTreeMap<String, String>,
     pub replay_guard_recorded: bool,
     pub summary: String,
+}
+
+#[cfg(test)]
+mod clamp_tests {
+    use super::*;
+
+    fn coverage(hole: Option<u64>) -> LogApplyCoverage {
+        LogApplyCoverage {
+            source: "mes".into(),
+            epoch: 2,
+            applied_batch_id: 10,
+            hw: 500,
+            lowest_open_hole: hole,
+        }
+    }
+
+    #[test]
+    fn log_cutoff_never_reaches_an_unapplied_row() {
+        let asked: DateTime<Utc> = "2026-06-10T00:00:00Z".parse().unwrap();
+        let first: DateTime<Utc> = "2026-06-03T07:00:00Z".parse().unwrap();
+        // Oldest unapplied row before the cutoff: clamped to it.
+        let (c, note) = clamp_log_cutoff(
+            PurgeCutoff::BeforeTime(asked),
+            &coverage(None),
+            Some(first),
+            None,
+        );
+        assert_eq!(c, PurgeCutoff::BeforeTime(first));
+        assert!(note.unwrap().contains("not yet applied"));
+        // A date cutoff is clamped the same way.
+        let (c, _) = clamp_log_cutoff(
+            PurgeCutoff::BeforeDate(NaiveDate::from_ymd_opt(2026, 6, 10).unwrap()),
+            &coverage(None),
+            Some(first),
+            None,
+        );
+        assert_eq!(c, PurgeCutoff::BeforeTime(first));
+        // Everything below the cutoff is applied: unchanged.
+        let (c, note) = clamp_log_cutoff(
+            PurgeCutoff::BeforeTime(first),
+            &coverage(None),
+            Some(asked),
+            None,
+        );
+        assert_eq!(c, PurgeCutoff::BeforeTime(first));
+        assert!(note.is_none());
+
+        // Serial: clamped to hw + 1, the lowest hole, or the lowest unapplied serial.
+        let serial = |n, hole, unapplied| {
+            clamp_log_cutoff(
+                PurgeCutoff::BeforeSerial(n),
+                &coverage(hole),
+                None,
+                unapplied,
+            )
+            .0
+        };
+        assert_eq!(serial(1000, None, None), PurgeCutoff::BeforeSerial(501));
+        assert_eq!(
+            serial(1000, Some(300), None),
+            PurgeCutoff::BeforeSerial(300)
+        );
+        assert_eq!(
+            serial(1000, Some(300), Some(120)),
+            PurgeCutoff::BeforeSerial(120)
+        );
+        assert_eq!(serial(100, Some(300), None), PurgeCutoff::BeforeSerial(100));
+    }
 }

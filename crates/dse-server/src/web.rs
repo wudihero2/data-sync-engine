@@ -126,7 +126,8 @@ impl AppState {
             Arc::clone(&metrics),
             notifications.clone(),
             Arc::clone(&bundle.work_queue),
-        );
+        )
+        .with_config_store(Arc::clone(&bundle.config_store));
         let sessions = SessionManager::with_store(signing_key, session_ttl, bundle.session_store);
         let tokens = ApiTokenService::new(
             Arc::clone(&bundle.api_token_store),

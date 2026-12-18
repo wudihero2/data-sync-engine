@@ -9,9 +9,12 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_coord_local::Local;
 use dse_core::meta_columns::MetaColumnNames;
-use dse_core::traits::{SecretProvider, WorkQueue};
+use dse_core::traits::{Checkpoint, SecretProvider, StateStore, WorkQueue};
 use dse_core::{Error, Result};
-use dse_jobs::{JobAction, JobSpec, PurgeParams, PurgeTarget};
+use dse_jobs::{
+    ApprovalRecord, ApprovalRecordStatus, JobAction, JobSpec, PurgeParams, PurgeTarget,
+    record_approval,
+};
 use dse_ops::{AlertEvent, DeliveryOutcome, EnvSecretProvider, RichNotifier};
 use dse_purge_doris::{
     DorisPurgeClient, GuardCheckRequest, doris_pool_opts, ensure_replay_or_reconcile_allowed,
@@ -134,7 +137,10 @@ async fn live_worker_doris_purge_records_guard_cleans_backups_and_emits_dse_009(
         conn.query_drop(format!(
             "CREATE TABLE `{db}`.`mfg__orders` ( \
                 `__cdc_date` DATE NOT NULL, \
-                `__serial_id` BIGINT NOT NULL \
+                `__serial_id` BIGINT NOT NULL, \
+                `__cdc_created_at` DATETIME(6) NOT NULL, \
+                `__batch_id` BIGINT NOT NULL, \
+                `__epoch` INT NOT NULL \
             ) DUPLICATE KEY (`__cdc_date`, `__serial_id`) \
             AUTO PARTITION BY RANGE (date_trunc(`__cdc_date`, 'day')) () \
             DISTRIBUTED BY HASH (`__serial_id`) BUCKETS 1 \
@@ -144,7 +150,9 @@ async fn live_worker_doris_purge_records_guard_cleans_backups_and_emits_dse_009(
         .unwrap();
         conn.query_drop(format!(
             "INSERT INTO `{db}`.`mfg__orders` VALUES \
-             ('2026-01-01', 1), ('2026-01-02', 2), ('2026-01-05', 3)"
+             ('2026-01-01', 1, '2026-01-01 01:00:00', 1, 1), \
+             ('2026-01-02', 2, '2026-01-02 01:00:00', 1, 1), \
+             ('2026-01-05', 3, '2026-01-05 01:00:00', 2, 1)"
         ))
         .await
         .unwrap();
@@ -174,6 +182,7 @@ async fn live_worker_doris_purge_records_guard_cleans_backups_and_emits_dse_009(
 
         let executor = Arc::new(
             PurgeJobExecutor::new(Some(doris_client), Arc::clone(&local) as _, alerts.clone())
+                .with_state_store(Arc::clone(&local) as _)
                 .with_doris_target(
                     "mfg__orders",
                     DorisTableBinding {
@@ -217,6 +226,31 @@ async fn live_worker_doris_purge_records_guard_cleans_backups_and_emits_dse_009(
             }),
         )
         .with_approval_id(901);
+        // The log has been applied through batch 2 (checkpoint), and the server recorded the
+        // approval before enqueueing (the worker re-checks both).
+        local
+            .save_batch(&[Checkpoint {
+                table: "mfg__orders".into(),
+                token: 1,
+                state: json!({
+                    "source_name": "mes", "epoch": 1, "hw": 3, "holes": [],
+                    "last_batch_id": 2, "applied_batch_id": 2
+                }),
+            }])
+            .await
+            .unwrap();
+        record_approval(
+            &*local,
+            &ApprovalRecord::for_job(
+                &log_purge,
+                ApprovalRecordStatus::ApprovedExecuted,
+                "appr1",
+                Utc::now(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
         local
             .enqueue(log_purge.into_split(9001, 9001).unwrap())
             .await

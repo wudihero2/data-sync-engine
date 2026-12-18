@@ -10,8 +10,8 @@ use dse_coord_local::Local;
 use dse_core::meta_columns::MetaColumnNames;
 use dse_purge_doris::{
     DorisPurgeClient, DorisPurgeLayer, DorisPurgeMethod, DorisPurgeRequest, DynamicPartitionConfig,
-    GuardCheckRequest, PartitionDecision, PartitionPurgeOp, PurgeCutoff, doris_pool_opts,
-    ensure_replay_or_reconcile_allowed, format_backup_comment, load_purge_guard,
+    GuardCheckRequest, LogApplyCoverage, PartitionDecision, PartitionPurgeOp, PurgeCutoff,
+    doris_pool_opts, ensure_replay_or_reconcile_allowed, format_backup_comment, load_purge_guard,
 };
 use mysql_async::prelude::Queryable;
 use mysql_async::{Pool, Row};
@@ -107,6 +107,8 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
             allow_raw_purge: false,
             meta_columns: MetaColumnNames::defaults(),
             method: DorisPurgeMethod::DynamicPartitionTtl(DynamicPartitionConfig::days(14)),
+            apply_coverage: None,
+            approved_partitions: None,
         };
         assert!(
             client.preview(&log_dyn_denied).await.is_err(),
@@ -127,6 +129,8 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
                 prefix: Some("p".into()),
                 ..DynamicPartitionConfig::days(14)
             }),
+            apply_coverage: None,
+            approved_partitions: None,
         };
         let dyn_preview = client.preview(&dyn_req).await.expect("preview dynamic TTL");
         let dp = dyn_preview.dynamic_partition.as_ref().expect("dynamic plan");
@@ -171,7 +175,10 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
         conn.query_drop(format!(
             "CREATE TABLE `{db}`.`log_part` ( \
                 `__cdc_date` DATE NOT NULL, \
-                `__serial_id` BIGINT NOT NULL \
+                `__serial_id` BIGINT NOT NULL, \
+                `__cdc_created_at` DATETIME(6) NOT NULL, \
+                `__batch_id` BIGINT NOT NULL, \
+                `__epoch` INT NOT NULL \
             ) DUPLICATE KEY (`__cdc_date`, `__serial_id`) \
             AUTO PARTITION BY RANGE (date_trunc(`__cdc_date`, 'day')) () \
             DISTRIBUTED BY HASH (`__serial_id`) BUCKETS 1 \
@@ -181,9 +188,11 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
         .expect("create AUTO PARTITION log table");
         conn.query_drop(format!(
             "INSERT INTO `{db}`.`log_part` VALUES \
-             ('2026-01-01', 1), ('2026-01-01', 2), \
-             ('2026-01-02', 3), \
-             ('2026-01-03', 4), ('2026-01-03', 5)"
+             ('2026-01-01', 1, '2026-01-01 01:00:00', 1, 1), \
+             ('2026-01-01', 2, '2026-01-01 02:00:00', 1, 1), \
+             ('2026-01-02', 3, '2026-01-02 03:00:00', 2, 1), \
+             ('2026-01-03', 4, '2026-01-03 04:00:00', 3, 1), \
+             ('2026-01-03', 5, '2026-01-03 05:00:00', 3, 1)"
         ))
         .await
         .unwrap();
@@ -200,7 +209,42 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
                 op: PartitionPurgeOp::Drop,
                 cutoff: drop_cutoff,
             },
+            apply_coverage: None,
+            approved_partitions: None,
         };
+        // Without apply coverage (no checkpoint) a log purge is refused.
+        let err = client.preview(&drop_req).await.unwrap_err();
+        assert!(err.to_string().contains("applied high watermark"), "{err}");
+
+        // Batch 2 (the 2026-01-02 row) is not applied to raw yet: the cutoff is clamped to it,
+        // so only the 2026-01-01 partition may go.
+        let mut drop_req = drop_req;
+        drop_req.apply_coverage = Some(LogApplyCoverage {
+            source: "mes".into(),
+            epoch: 1,
+            applied_batch_id: 1,
+            hw: 5,
+            lowest_open_hole: None,
+        });
+        let clamped = client.preview(&drop_req).await.expect("preview clamped drop");
+        assert_eq!(clamped.targeted_partition_names().len(), 1, "{}", clamped.summary);
+        assert_eq!(
+            clamped.effective_cutoff,
+            Some(PurgeCutoff::BeforeTime(
+                "2026-01-02T03:00:00Z".parse().unwrap()
+            ))
+        );
+        // An approval that covered no partition refuses the drop.
+        let mut unapproved = drop_req.clone();
+        unapproved.approved_partitions = Some(Vec::new());
+        let err = client.preview(&unapproved).await.unwrap_err();
+        assert!(err.to_string().contains("did not cover"), "{err}");
+
+        // Once batch 2 is applied the full cutoff is used.
+        drop_req.apply_coverage = Some(LogApplyCoverage {
+            applied_batch_id: 3,
+            ..drop_req.apply_coverage.clone().unwrap()
+        });
         let drop_preview = client.preview(&drop_req).await.expect("preview drop partition");
         assert_eq!(drop_preview.targeted_partition_names().len(), 2);
         assert_eq!(
@@ -293,6 +337,8 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
                 op: PartitionPurgeOp::Truncate,
                 cutoff: PurgeCutoff::BeforeDate(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()),
             },
+            apply_coverage: None,
+            approved_partitions: None,
         };
         assert!(
             client.preview(&raw_denied).await.is_err(),
@@ -329,7 +375,9 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
             "CREATE TABLE `{db}`.`log_del` ( \
                 `__cdc_date` DATE NOT NULL, \
                 `__serial_id` BIGINT NOT NULL, \
-                `__cdc_created_at` DATETIME(6) NOT NULL \
+                `__cdc_created_at` DATETIME(6) NOT NULL, \
+                `__batch_id` BIGINT NOT NULL DEFAULT '1', \
+                `__epoch` INT NOT NULL DEFAULT '1' \
             ) DUPLICATE KEY (`__cdc_date`, `__serial_id`) \
             DISTRIBUTED BY HASH (`__serial_id`) BUCKETS 1 \
             PROPERTIES ('replication_num' = '1')"
@@ -337,7 +385,7 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
         .await
         .expect("create log_del table");
         conn.query_drop(format!(
-            "INSERT INTO `{db}`.`log_del` VALUES \
+            "INSERT INTO `{db}`.`log_del` (`__cdc_date`, `__serial_id`, `__cdc_created_at`) VALUES \
              ('2026-01-01', 10, '2026-01-01 01:00:00'), \
              ('2026-01-01', 20, '2026-01-01 02:00:00'), \
              ('2026-01-01', 20, '2026-01-01 02:00:00'), \
@@ -349,6 +397,45 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
         ))
         .await
         .unwrap();
+        // A row of epoch 2 (another source, lower serials): a serial cutoff of epoch 1 must not
+        // touch it.
+        conn.query_drop(format!(
+            "INSERT INTO `{db}`.`log_del` (`__cdc_date`, `__serial_id`, `__cdc_created_at`, `__epoch`) \
+             VALUES ('2026-01-02', 5, '2026-01-02 00:00:00', 2)"
+        ))
+        .await
+        .unwrap();
+        let epoch1 = LogApplyCoverage {
+            source: "mes".into(),
+            epoch: 1,
+            applied_batch_id: 1,
+            hw: 200,
+            lowest_open_hole: None,
+        };
+
+        // An open hole at serial 30 in epoch 1 clamps the serial cutoff to 30.
+        let holed = DorisPurgeRequest {
+            logical_table: "mfg__serial_tbl".into(),
+            database: db.clone(),
+            table: "log_del".into(),
+            layer: DorisPurgeLayer::Log,
+            allow_raw_purge: false,
+            meta_columns: MetaColumnNames::defaults(),
+            method: DorisPurgeMethod::LightweightDelete {
+                cutoff: PurgeCutoff::BeforeSerial(100),
+                column: None,
+                batch_rows: 2,
+                max_batches: None,
+            },
+            apply_coverage: Some(LogApplyCoverage {
+                lowest_open_hole: Some(30),
+                ..epoch1.clone()
+            }),
+            approved_partitions: None,
+        };
+        let ph = client.preview(&holed).await.expect("preview holed delete");
+        assert_eq!(ph.effective_cutoff, Some(PurgeCutoff::BeforeSerial(30)));
+        assert_eq!(ph.estimated_rows, 3, "{}", ph.summary);
 
         // First run capped at max_batches=1, batch_rows=2 -> deletes first chunk only
         let del_log_req = DorisPurgeRequest {
@@ -364,6 +451,8 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
                 batch_rows: 2,
                 max_batches: Some(1),
             },
+            apply_coverage: Some(epoch1.clone()),
+            approved_partitions: None,
         };
         let p1 = client.preview(&del_log_req).await.expect("preview log delete 1");
         assert_eq!(p1.estimated_rows, 6);
@@ -389,7 +478,32 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(rem_del_log, 2);
+        assert_eq!(rem_del_log, 3, "two epoch-1 rows >= 100 and the epoch-2 row remain");
+        let epoch2_left: u64 = conn
+            .query_first(format!(
+                "SELECT COUNT(*) FROM `{db}`.`log_del` WHERE `__epoch` = 2"
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(epoch2_left, 1);
+        // The guard records the serial bound under epoch 1 only.
+        ensure_replay_or_reconcile_allowed(
+            &coord,
+            "mfg__serial_tbl",
+            &GuardCheckRequest::reconcile(None, Some(5)).with_serial_epoch(2),
+        )
+        .await
+        .unwrap();
+        assert!(
+            ensure_replay_or_reconcile_allowed(
+                &coord,
+                "mfg__serial_tbl",
+                &GuardCheckRequest::reconcile(None, Some(99)).with_serial_epoch(1),
+            )
+            .await
+            .is_err()
+        );
 
         // Replay/Reconcile guard blocks serial < 100 and allows >= 100
         assert!(
@@ -444,6 +558,8 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
                 batch_rows: 2,
                 max_batches: None,
             },
+            apply_coverage: None,
+            approved_partitions: None,
         };
         let rp = client.preview(&raw_del_req).await.expect("preview raw delete");
         assert_eq!(rp.estimated_rows, 3);

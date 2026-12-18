@@ -1208,10 +1208,12 @@ name = "dse-jobs"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dse-coord-local",
  "dse-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]

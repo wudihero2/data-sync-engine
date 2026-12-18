@@ -4,6 +4,13 @@
 //! construct, validate, enqueue, inspect, and route job specs through `dse_core::Split` and
 //! `dse_core::traits::WorkQueue` without coupling to execution implementations.
 
+mod approval;
+
+pub use approval::{
+    APPROVAL_RECORD_KEY_PREFIX, ApprovalRecord, ApprovalRecordStatus, approval_record_key,
+    job_params_digest, record_approval, verify_approved_job,
+};
+
 use chrono::{DateTime, Utc};
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::{Error, Result, Split, SplitPayload};
@@ -472,11 +479,26 @@ impl JobSpec {
     }
 
     /// Build a validated [`JobSpec`] from an approved dangerous action and its JSON params.
+    ///
+    /// A Purge `retention_days` without an explicit `before_time`/`before_serial` is resolved to a
+    /// fixed `before_time` here, at approval time, so the cutoff never moves forward between
+    /// approval and execution.
     pub fn from_approval(
         approval_id: u64,
         action_name: &str,
         target_table: &str,
         params: &Value,
+    ) -> Result<Self> {
+        Self::from_approval_at(approval_id, action_name, target_table, params, Utc::now())
+    }
+
+    /// [`Self::from_approval`] with an explicit approval time.
+    pub fn from_approval_at(
+        approval_id: u64,
+        action_name: &str,
+        target_table: &str,
+        params: &Value,
+        approved_at: DateTime<Utc>,
     ) -> Result<Self> {
         let p = ApprovalParams(params);
         let action = match action_name.trim() {
@@ -517,11 +539,22 @@ impl JobSpec {
                 let preview = p
                     .present("preview")
                     .and_then(|v| serde_json::from_value::<PurgePreviewSummary>(v.clone()).ok());
+                let before_serial = p.u64("before_serial")?;
+                let retention_days = p.u32("retention_days")?;
+                let before_time = match (p.time("before_time")?, before_serial, retention_days) {
+                    (Some(t), _, _) => Some(t),
+                    (None, None, Some(days)) => Some(
+                        approved_at
+                            .checked_sub_signed(chrono::Duration::days(i64::from(days)))
+                            .ok_or(Error::Overflow)?,
+                    ),
+                    _ => None,
+                };
                 JobAction::Purge(PurgeParams {
                     target,
-                    before_time: p.time("before_time")?,
-                    before_serial: p.u64("before_serial")?,
-                    retention_days: p.u32("retention_days")?,
+                    before_time,
+                    before_serial,
+                    retention_days,
                     method: p.string("method")?,
                     source: p.string("source")?,
                     allow_raw_purge: p.bool("allow_raw_purge")?.unwrap_or(false),
@@ -930,6 +963,33 @@ mod tests {
             let from_sp = JobSpec::from_split(&split).unwrap().unwrap();
             assert_eq!(from_sp, spec);
         }
+    }
+
+    #[test]
+    fn approved_retention_is_fixed_to_a_cutoff_at_approval_time() {
+        let before = Utc::now();
+        let spec = JobSpec::from_approval(1, "Purge", "t", &json!({"retention_days": 7})).unwrap();
+        let after = Utc::now();
+        let JobAction::Purge(p) = spec.action else {
+            panic!()
+        };
+        let cutoff = p
+            .before_time
+            .expect("retention resolved to a fixed before_time");
+        assert!(cutoff >= before - chrono::Duration::days(7));
+        assert!(cutoff <= after - chrono::Duration::days(7));
+        // An explicit bound is kept as approved.
+        let spec = JobSpec::from_approval(
+            1,
+            "Purge",
+            "t",
+            &json!({"retention_days": 7, "before_time": "2026-01-01T00:00:00Z"}),
+        )
+        .unwrap();
+        let JobAction::Purge(p) = spec.action else {
+            panic!()
+        };
+        assert_eq!(p.before_time, Some("2026-01-01T00:00:00Z".parse().unwrap()));
     }
 
     #[test]

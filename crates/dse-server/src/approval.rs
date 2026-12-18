@@ -13,7 +13,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_core::traits::{ConfigStore, WorkQueue};
 use dse_core::{Error, Result};
-use dse_jobs::{JobSpec, PurgePreviewSummary, PurgeTarget, approval_job_id};
+use dse_jobs::{
+    ApprovalRecord, ApprovalRecordStatus, JobSpec, PurgePreviewSummary, PurgeTarget,
+    approval_job_id, record_approval,
+};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
 use dse_purge_doris::{GuardCheckRequest, ensure_replay_or_reconcile_allowed};
 use serde::{Deserialize, Serialize};
@@ -223,6 +226,9 @@ pub struct ApprovalService {
     metrics: Arc<Metrics>,
     notifier: Option<NotificationDispatcher>,
     work_queue: Option<Arc<dyn WorkQueue>>,
+    /// Shared ConfigStore that receives the approval record the worker re-checks
+    /// (`dse_jobs::verify_approved_job`) before running an approved job.
+    config_store: Option<Arc<dyn ConfigStore>>,
 }
 
 impl ApprovalService {
@@ -237,6 +243,7 @@ impl ApprovalService {
             metrics,
             notifier: None,
             work_queue: None,
+            config_store: None,
         }
     }
 
@@ -252,6 +259,7 @@ impl ApprovalService {
             metrics,
             notifier: Some(notifier),
             work_queue: None,
+            config_store: None,
         }
     }
 
@@ -268,7 +276,20 @@ impl ApprovalService {
             metrics,
             notifier: Some(notifier),
             work_queue: Some(work_queue),
+            config_store: None,
         }
+    }
+
+    pub fn with_work_queue(mut self, work_queue: Arc<dyn WorkQueue>) -> Self {
+        self.work_queue = Some(work_queue);
+        self
+    }
+
+    /// The shared ConfigStore that approval records are written to before enqueue. Required
+    /// whenever a work queue is set: an approved job is never enqueued without its record.
+    pub fn with_config_store(mut self, config_store: Arc<dyn ConfigStore>) -> Self {
+        self.config_store = Some(config_store);
+        self
     }
 
     pub fn replace_notifier(&mut self, notifier: NotificationDispatcher) {
@@ -280,6 +301,37 @@ impl ApprovalService {
             JobSpec::from_approval(req.id, req.action.as_str(), &req.target_table, &req.params)?;
         let job_id = approval_job_id(req.id);
         let split = spec.into_split(job_id, job_id)?;
+        // Record exactly this job before enqueueing it: the worker refuses an approved job
+        // without a matching record (dse_jobs::verify_approved_job).
+        let status = match req.status {
+            ApprovalStatus::ApprovedExecuted => ApprovalRecordStatus::ApprovedExecuted,
+            ApprovalStatus::EmergencyExecuted => ApprovalRecordStatus::EmergencyExecuted,
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "approval {} is {}, not approved",
+                    req.id,
+                    other.as_str()
+                )));
+            }
+        };
+        match (&self.config_store, &self.work_queue) {
+            (Some(store), _) => {
+                let record = ApprovalRecord::for_job(
+                    &spec,
+                    status,
+                    req.decided_by.clone().unwrap_or_default(),
+                    req.decided_at.unwrap_or_else(Utc::now),
+                )?;
+                record_approval(store.as_ref(), &record).await?;
+            }
+            (None, Some(_)) => {
+                return Err(Error::InvalidInput(
+                    "approval service has a work queue but no config store for approval records"
+                        .into(),
+                ));
+            }
+            (None, None) => {}
+        }
         if let Some(ref queue) = self.work_queue {
             match queue.enqueue(split).await {
                 Ok(()) | Err(Error::Conflict) => {}
@@ -770,5 +822,69 @@ impl ApprovalService {
             .await?;
 
         Ok(saved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::InMemoryAuditStore;
+    use dse_coord_local::Local;
+    use std::time::Duration;
+
+    fn service(local: &Arc<Local>) -> ApprovalService {
+        ApprovalService::new(
+            Arc::new(InMemoryApprovalStore::new()),
+            Arc::new(InMemoryAuditStore::new()),
+            Arc::new(Metrics::new()),
+        )
+        .with_work_queue(Arc::clone(local) as _)
+        .with_config_store(Arc::clone(local) as _)
+    }
+
+    async fn leased_spec(local: &Local) -> JobSpec {
+        let leased = local
+            .lease("w", 1, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .pop()
+            .expect("an enqueued job");
+        JobSpec::from_split(&leased.split).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn approved_and_emergency_jobs_are_recorded_before_enqueue_and_verify() {
+        let local = Arc::new(Local::default());
+        let svc = service(&local);
+        let params = json!({"target": "log", "retention_days": 7});
+        let req = svc
+            .request(
+                "oper1",
+                Role::Operator,
+                DangerousAction::Purge,
+                "t",
+                params.clone(),
+                "free space",
+            )
+            .await
+            .unwrap();
+        svc.approve_and_execute("appr1", Role::Approver, req.id, None)
+            .await
+            .unwrap();
+        let spec = leased_spec(&local).await;
+        dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
+
+        svc.emergency_execute(
+            "admin1",
+            Role::Admin,
+            DangerousAction::Purge,
+            "t2",
+            params,
+            "disk full",
+        )
+        .await
+        .unwrap();
+        let spec = leased_spec(&local).await;
+        dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
     }
 }

@@ -201,7 +201,8 @@ async fn build_executor(
     let purge_executor = Arc::new(
         PurgeJobExecutor::new(Some(purge_client), Arc::clone(&stores.config_store), alerts)
             .with_default_dbs(&d.log_db, &d.raw_db)
-            .with_config_repo(config_repo),
+            .with_config_repo(config_repo)
+            .with_state_store(Arc::clone(&stores.state_store)),
     );
 
     info!(

@@ -19,6 +19,7 @@ use chrono::{DateTime, Utc};
 use dse_core::traits::ConfigStore;
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Key prefix inside [`ConfigStore`] for per-table purge bounds.
 pub const PURGE_GUARD_KEY_PREFIX: &str = "purge_guard:";
@@ -98,6 +99,35 @@ pub struct TablePurgeGuard {
     pub log: Option<LayerPurgeBound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<LayerPurgeBound>,
+    /// Log serial bounds per epoch: a serial purge of the log removes rows of one epoch only
+    /// (serial spaces of different sources are not comparable). `log.purged_before_serial`
+    /// stays the maximum over all epochs for callers that do not know the epoch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub log_serial_by_epoch: BTreeMap<u32, u64>,
+    /// Log serial bound recorded without an epoch (older purges), which applies to every epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_serial_unscoped: Option<u64>,
+}
+
+impl TablePurgeGuard {
+    /// The log serial bound a start in `epoch` must respect (`None` epoch: every epoch's).
+    pub fn log_serial_bound(&self, epoch: Option<u32>) -> Option<u64> {
+        let log = self.log.as_ref()?;
+        let Some(epoch) = epoch else {
+            return log.purged_before_serial;
+        };
+        if self.log_serial_by_epoch.is_empty() {
+            // Only bounds recorded before epochs were tracked: they apply to every epoch.
+            return log.purged_before_serial;
+        }
+        match (
+            self.log_serial_by_epoch.get(&epoch).copied(),
+            self.log_serial_unscoped,
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 /// Requested starting point for a Replay or Reconcile run.
@@ -110,6 +140,10 @@ pub struct GuardCheckRequest {
     /// Inclusive starting CDC `serial_id` of the Replay or Reconcile window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_serial: Option<u64>,
+    /// Epoch `from_serial` belongs to. `None` compares it with every epoch's log bound
+    /// (conservative); `Some(e)` compares like with like.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_epoch: Option<u32>,
 }
 
 impl GuardCheckRequest {
@@ -118,6 +152,7 @@ impl GuardCheckRequest {
             operation: GuardedOperation::Replay,
             from_time,
             from_serial,
+            serial_epoch: None,
         }
     }
 
@@ -126,7 +161,14 @@ impl GuardCheckRequest {
             operation: GuardedOperation::Reconcile,
             from_time,
             from_serial,
+            serial_epoch: None,
         }
+    }
+
+    /// Name the epoch `from_serial` belongs to.
+    pub fn with_serial_epoch(mut self, epoch: u32) -> Self {
+        self.serial_epoch = Some(epoch);
+        self
     }
 }
 
@@ -152,6 +194,18 @@ pub async fn record_purge_bound(
     layer: DorisPurgeLayer,
     incoming: LayerPurgeBound,
 ) -> Result<TablePurgeGuard> {
+    record_purge_bound_in_epoch(store, table, layer, incoming, None).await
+}
+
+/// [`record_purge_bound`] where a log serial bound belongs to `serial_epoch` (a serial purge of
+/// the log scoped to that epoch's rows).
+pub async fn record_purge_bound_in_epoch(
+    store: &dyn ConfigStore,
+    table: &str,
+    layer: DorisPurgeLayer,
+    incoming: LayerPurgeBound,
+    serial_epoch: Option<u32>,
+) -> Result<TablePurgeGuard> {
     let table_clean = table.trim();
     if table_clean.is_empty() {
         return Err(Error::InvalidInput("table must not be empty".into()));
@@ -176,11 +230,31 @@ pub async fn record_purge_bound(
                 None,
                 TablePurgeGuard {
                     table: table_clean.to_string(),
-                    log: None,
-                    raw: None,
+                    ..TablePurgeGuard::default()
                 },
             ),
         };
+
+        if layer == DorisPurgeLayer::Log
+            && let Some(serial) = incoming.purged_before_serial
+        {
+            // Before the first epoch-scoped entry, keep older (unscoped) bounds applying to
+            // every epoch.
+            let legacy = guard
+                .log
+                .as_ref()
+                .and_then(|b| b.purged_before_serial)
+                .filter(|_| guard.log_serial_by_epoch.is_empty());
+            let unscoped_now = match serial_epoch {
+                Some(_) => legacy,
+                None => Some(serial).max(legacy),
+            };
+            guard.log_serial_unscoped = guard.log_serial_unscoped.max(unscoped_now);
+            if let Some(epoch) = serial_epoch {
+                let slot = guard.log_serial_by_epoch.entry(epoch).or_insert(serial);
+                *slot = (*slot).max(serial);
+            }
+        }
 
         let slot = match layer {
             DorisPurgeLayer::Log => guard.log.get_or_insert_with(LayerPurgeBound::default),
@@ -222,11 +296,16 @@ pub fn check_replay_or_reconcile_allowed(
 
         // Fail closed when the start cannot be compared with the recorded bound: no start at
         // all means "replay everything still there", which silently skips the purged range.
+        let serial_bound = if layer_name == "log" {
+            guard.log_serial_bound(req.serial_epoch)
+        } else {
+            bound.purged_before_serial
+        };
         let time_comparable = req.from_time.is_some() && bound.purged_before_time.is_some();
-        let serial_comparable = req.from_serial.is_some() && bound.purged_before_serial.is_some();
-        let has_bound = bound.purged_before_time.is_some() || bound.purged_before_serial.is_some();
+        let serial_comparable = req.from_serial.is_some() && serial_bound.is_some();
+        let has_bound = bound.purged_before_time.is_some() || serial_bound.is_some();
         if has_bound && !time_comparable && !serial_comparable {
-            let needed = match (bound.purged_before_time, bound.purged_before_serial) {
+            let needed = match (bound.purged_before_time, serial_bound) {
                 (Some(_), Some(_)) => "from_time or from_serial",
                 (Some(_), None) => "from_time",
                 _ => "from_serial",
@@ -262,8 +341,7 @@ pub fn check_replay_or_reconcile_allowed(
             )));
         }
 
-        if let (Some(req_serial), Some(purged_before)) =
-            (req.from_serial, bound.purged_before_serial)
+        if let (Some(req_serial), Some(purged_before)) = (req.from_serial, serial_bound)
             && req_serial < purged_before
         {
             let extra = if layer_name == "raw" && bound.drops_sequence_tombstones {
@@ -321,7 +399,7 @@ mod tests {
                 purged_before_time: Some(t),
                 ..LayerPurgeBound::default()
             }),
-            raw: None,
+            ..TablePurgeGuard::default()
         }
     }
 
@@ -354,6 +432,62 @@ mod tests {
         // A comparable start at or after the bound is allowed.
         check_replay_or_reconcile_allowed(Some(&g), &GuardCheckRequest::replay(Some(t), Some(5)))
             .unwrap();
+    }
+
+    /// Serial spaces of different epochs (sources) are not comparable: a serial purge of epoch 1
+    /// below 1000 says nothing about epoch 2's serial 50, while an unknown epoch stays
+    /// conservative and older unscoped bounds keep applying to every epoch.
+    #[tokio::test]
+    async fn log_serial_bounds_are_compared_within_their_epoch() {
+        let store = Local::default();
+        let serial_bound = |s: u64| LayerPurgeBound {
+            purged_before_serial: Some(s),
+            last_method: Some("lightweight_delete".into()),
+            ..LayerPurgeBound::default()
+        };
+        record_purge_bound_in_epoch(
+            &store,
+            "t",
+            DorisPurgeLayer::Log,
+            serial_bound(1000),
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let replay = |s: u64| GuardCheckRequest::replay(None, Some(s));
+        // Same epoch: compared.
+        let err =
+            ensure_replay_or_reconcile_allowed(&store, "t", &replay(999).with_serial_epoch(1))
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("start serial 999"), "{err}");
+        // Other epoch: its serials were not purged.
+        ensure_replay_or_reconcile_allowed(&store, "t", &replay(50).with_serial_epoch(2))
+            .await
+            .unwrap();
+        // Unknown epoch: conservative.
+        ensure_replay_or_reconcile_allowed(&store, "t", &replay(50))
+            .await
+            .unwrap_err();
+
+        // An unscoped (older) bound applies to every epoch.
+        let legacy = Local::default();
+        record_purge_bound(&legacy, "t", DorisPurgeLayer::Log, serial_bound(300))
+            .await
+            .unwrap();
+        record_purge_bound_in_epoch(
+            &legacy,
+            "t",
+            DorisPurgeLayer::Log,
+            serial_bound(100),
+            Some(2),
+        )
+        .await
+        .unwrap();
+        let g = load_purge_guard(&legacy, "t").await.unwrap().unwrap();
+        assert_eq!(g.log_serial_bound(Some(2)), Some(300));
+        assert_eq!(g.log_serial_bound(Some(5)), Some(300));
+        assert_eq!(g.log_serial_bound(None), Some(300));
     }
 
     #[tokio::test]

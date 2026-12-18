@@ -129,12 +129,56 @@ pub fn build_count_before_cutoff_sql(
     table: &str,
     column: &str,
     cutoff: PurgeCutoff,
+    scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
     Ok(format!(
-        "SELECT COUNT(*) FROM {} WHERE {} < {}",
+        "SELECT COUNT(*) FROM {} WHERE {} < {}{}",
         format_table_ref(db, table)?,
         quote_ident(column)?,
-        format_cutoff_literal(cutoff)
+        format_cutoff_literal(cutoff),
+        scope_predicate(scope)?
+    ))
+}
+
+/// Restricts a lightweight delete to rows of one epoch (`AND \`epoch_col\` = N`), so a serial
+/// cutoff only touches the serial space it was taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochScope<'a> {
+    pub column: &'a str,
+    pub epoch: u32,
+}
+
+fn scope_predicate(scope: Option<EpochScope<'_>>) -> Result<String> {
+    Ok(match scope {
+        Some(s) => format!(" AND {} = {}", quote_ident(s.column)?, s.epoch),
+        None => String::new(),
+    })
+}
+
+/// Earliest created-at, and lowest current-epoch serial, of log rows not yet applied to raw:
+/// a batch above `applied_batch_id`, a later epoch, or a current-epoch serial at or above
+/// `first_unsettled_serial` (an open hole or the high watermark).
+#[allow(clippy::too_many_arguments)]
+pub fn build_first_unapplied_log_sql(
+    db: &str,
+    table: &str,
+    created_at_col: &str,
+    serial_col: &str,
+    batch_col: &str,
+    epoch_col: &str,
+    epoch: u32,
+    applied_batch_id: u64,
+    first_unsettled_serial: u64,
+) -> Result<String> {
+    let tbl = format_table_ref(db, table)?;
+    let created = quote_ident(created_at_col)?;
+    let sid = quote_ident(serial_col)?;
+    let batch = quote_ident(batch_col)?;
+    let ep = quote_ident(epoch_col)?;
+    Ok(format!(
+        "SELECT MIN({created}), MIN(CASE WHEN {ep} = {epoch} THEN {sid} END) FROM {tbl} \
+         WHERE {batch} > {applied_batch_id} OR {ep} > {epoch} \
+         OR ({ep} = {epoch} AND {sid} >= {first_unsettled_serial})"
     ))
 }
 
@@ -150,6 +194,7 @@ pub fn build_next_delete_batch_sql(
     prev_upper_literal: Option<&str>,
     cutoff: PurgeCutoff,
     batch_rows: u64,
+    scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
     if batch_rows == 0 {
         return Err(Error::InvalidInput("batch_rows must be positive".into()));
@@ -157,9 +202,10 @@ pub fn build_next_delete_batch_sql(
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
     let cut = format_cutoff_literal(cutoff);
+    let scoped = scope_predicate(scope)?;
     let predicate = match prev_upper_literal {
-        Some(prev) => format!("{col} > {prev} AND {col} < {cut}"),
-        None => format!("{col} < {cut}"),
+        Some(prev) => format!("{col} > {prev} AND {col} < {cut}{scoped}"),
+        None => format!("{col} < {cut}{scoped}"),
     };
     Ok(format!(
         "SELECT MAX(`__dse_k`), COUNT(*) FROM (\
@@ -178,15 +224,17 @@ pub fn build_delete_batch_sql(
     prev_upper_literal: Option<&str>,
     batch_upper_literal: &str,
     cutoff: PurgeCutoff,
+    scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
     let cut = format_cutoff_literal(cutoff);
+    let scoped = scope_predicate(scope)?;
     let predicate = match prev_upper_literal {
         Some(prev) => {
-            format!("{col} > {prev} AND {col} <= {batch_upper_literal} AND {col} < {cut}")
+            format!("{col} > {prev} AND {col} <= {batch_upper_literal} AND {col} < {cut}{scoped}")
         }
-        None => format!("{col} <= {batch_upper_literal} AND {col} < {cut}"),
+        None => format!("{col} <= {batch_upper_literal} AND {col} < {cut}{scoped}"),
     };
     Ok(format!("DELETE FROM {tbl} WHERE {predicate}"))
 }
@@ -199,15 +247,17 @@ pub fn build_count_batch_sql(
     prev_upper_literal: Option<&str>,
     batch_upper_literal: &str,
     cutoff: PurgeCutoff,
+    scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
     let cut = format_cutoff_literal(cutoff);
+    let scoped = scope_predicate(scope)?;
     let predicate = match prev_upper_literal {
         Some(prev) => {
-            format!("{col} > {prev} AND {col} <= {batch_upper_literal} AND {col} < {cut}")
+            format!("{col} > {prev} AND {col} <= {batch_upper_literal} AND {col} < {cut}{scoped}")
         }
-        None => format!("{col} <= {batch_upper_literal} AND {col} < {cut}"),
+        None => format!("{col} <= {batch_upper_literal} AND {col} < {cut}{scoped}"),
     };
     Ok(format!("SELECT COUNT(*) FROM {tbl} WHERE {predicate}"))
 }
@@ -283,6 +333,24 @@ pub fn parse_partition_upper_bound(range_raw: &str) -> PartitionUpperBound {
         return PartitionUpperBound::Serial(n);
     }
     PartitionUpperBound::Unknown(raw_key.to_string())
+}
+
+/// Parse a Doris `DATETIME`/`DATE` text value (read on a `+00:00` session) as UTC.
+pub fn parse_doris_utc(raw: &str) -> Result<DateTime<Utc>> {
+    let raw = raw.trim();
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(raw, fmt) {
+            return Ok(dt.and_utc());
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        && let Some(dt) = d.and_hms_opt(0, 0, 0)
+    {
+        return Ok(dt.and_utc());
+    }
+    Err(Error::Backend(format!(
+        "unexpected Doris datetime value '{raw}'"
+    )))
 }
 
 /// Decide whether a single range partition is completely below `cutoff` and eligible for purge.
@@ -453,7 +521,8 @@ mod tests {
 
         let cutoff = PurgeCutoff::BeforeTime("2026-06-01T00:00:00Z".parse().unwrap());
         let cnt =
-            build_count_before_cutoff_sql("log", "mfg__lot", "__cdc_created_at", cutoff).unwrap();
+            build_count_before_cutoff_sql("log", "mfg__lot", "__cdc_created_at", cutoff, None)
+                .unwrap();
         assert_eq!(
             cnt,
             "SELECT COUNT(*) FROM `log`.`mfg__lot` WHERE `__cdc_created_at` < '2026-06-01 00:00:00.000000'"
@@ -466,6 +535,7 @@ mod tests {
             Some("100"),
             PurgeCutoff::BeforeSerial(500),
             50,
+            None,
         )
         .unwrap();
         assert!(next_b.contains("WHERE `__serial_id` > 100 AND `__serial_id` < 500"));
@@ -478,11 +548,68 @@ mod tests {
             Some("100"),
             "149",
             PurgeCutoff::BeforeSerial(500),
+            None,
         )
         .unwrap();
         assert_eq!(
             del,
             "DELETE FROM `log`.`mfg__lot` WHERE `__serial_id` > 100 AND `__serial_id` <= 149 AND `__serial_id` < 500"
+        );
+
+        // A serial cutoff on log is scoped to its epoch.
+        let scope = Some(EpochScope {
+            column: "__epoch",
+            epoch: 3,
+        });
+        let del = build_delete_batch_sql(
+            "log",
+            "mfg__lot",
+            "__serial_id",
+            None,
+            "149",
+            PurgeCutoff::BeforeSerial(500),
+            scope,
+        )
+        .unwrap();
+        assert_eq!(
+            del,
+            "DELETE FROM `log`.`mfg__lot` WHERE `__serial_id` <= 149 AND `__serial_id` < 500 AND `__epoch` = 3"
+        );
+        let next_b = build_next_delete_batch_sql(
+            "log",
+            "mfg__lot",
+            "__serial_id",
+            None,
+            PurgeCutoff::BeforeSerial(500),
+            50,
+            scope,
+        )
+        .unwrap();
+        assert!(next_b.contains("WHERE `__serial_id` < 500 AND `__epoch` = 3"));
+        let first = build_first_unapplied_log_sql(
+            "log",
+            "mfg__lot",
+            "__cdc_created_at",
+            "__serial_id",
+            "__batch_id",
+            "__epoch",
+            3,
+            40,
+            900,
+        )
+        .unwrap();
+        assert!(first.contains("WHERE `__batch_id` > 40 OR `__epoch` > 3"));
+        assert!(first.contains("OR (`__epoch` = 3 AND `__serial_id` >= 900)"));
+        assert!(
+            build_count_before_cutoff_sql(
+                "log",
+                "mfg__lot",
+                "__serial_id",
+                PurgeCutoff::BeforeSerial(500),
+                scope
+            )
+            .unwrap()
+            .ends_with("< 500 AND `__epoch` = 3")
         );
     }
 

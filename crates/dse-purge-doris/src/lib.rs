@@ -16,16 +16,17 @@ pub use backup::{
 pub use guard::{
     GuardCheckRequest, GuardedOperation, LayerPurgeBound, PURGE_GUARD_KEY_PREFIX, TablePurgeGuard,
     check_replay_or_reconcile_allowed, ensure_replay_or_reconcile_allowed, load_purge_guard,
-    purge_guard_key, record_purge_bound,
+    purge_guard_key, record_purge_bound, record_purge_bound_in_epoch,
 };
 pub use types::{
     DEFAULT_DELETE_BATCH_ROWS, DorisPurgeLayer, DorisPurgeMethod, DorisPurgePreview,
     DorisPurgeReport, DorisPurgeRequest, DynamicPartitionConfig, DynamicPartitionPlan,
-    DynamicPartitionTimeUnit, PartitionDecision, PartitionInfo, PartitionPurgeOp,
-    PartitionPurgePlan, PartitionUpperBound, PurgeCutoff,
+    DynamicPartitionTimeUnit, LogApplyCoverage, PartitionDecision, PartitionInfo, PartitionPurgeOp,
+    PartitionPurgePlan, PartitionUpperBound, PurgeCutoff, clamp_log_cutoff,
 };
 
 use chrono::{DateTime, Utc};
+use dse_core::meta_columns::MetaColumn;
 use dse_core::traits::ConfigStore;
 use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
@@ -183,6 +184,11 @@ impl DorisPurgeClient {
     }
 
     /// Deterministic variant of [`Self::preview`] accepting an explicit `now_utc`.
+    ///
+    /// A `log` purge is clamped to the table's apply coverage ([`DorisPurgeRequest::apply_coverage`],
+    /// refused when absent) so rows not yet applied to raw are never purged, and a serial cutoff
+    /// on `log` is scoped to the current epoch. With [`DorisPurgeRequest::approved_partitions`],
+    /// a partition purge that would act on any other partition is refused.
     pub async fn preview_at(
         &self,
         req: &DorisPurgeRequest,
@@ -190,11 +196,112 @@ impl DorisPurgeClient {
     ) -> Result<DorisPurgePreview> {
         req.validate()?;
         let mut conn = self.utc_conn().await?;
+        let (req, clamp_note, serial_epoch) = self.clamp_log_request(&mut conn, req).await?;
+        let mut preview = self
+            .preview_on(&mut conn, &req, now_utc, serial_epoch.clone())
+            .await?;
+        if let Some((epoch, column)) = serial_epoch {
+            preview.serial_epoch = Some(epoch);
+            preview.epoch_column = Some(column);
+        }
+        if let Some(note) = clamp_note {
+            preview.summary = format!("{}; {note}", preview.summary);
+        }
+        if let Some(approved) = &req.approved_partitions {
+            let unapproved: Vec<String> = preview
+                .targeted_partition_names()
+                .into_iter()
+                .filter(|p| !approved.contains(p))
+                .collect();
+            if !unapproved.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "purge of {}.{} refused: it would act on partition(s) [{}] that the approval did not cover (approved: [{}])",
+                    req.database,
+                    req.table,
+                    unapproved.join(", "),
+                    approved.join(", ")
+                )));
+            }
+        }
+        Ok(preview)
+    }
+
+    /// Clamp a `log` request's cutoff to its apply coverage. Returns the request to preview, a
+    /// note when the cutoff moved, and the `(epoch, epoch column)` a serial cutoff is scoped to.
+    async fn clamp_log_request(
+        &self,
+        conn: &mut Conn,
+        req: &DorisPurgeRequest,
+    ) -> Result<(DorisPurgeRequest, Option<String>, Option<(u32, String)>)> {
+        let cutoff = match &req.method {
+            DorisPurgeMethod::DropOrTruncatePartition { cutoff, .. }
+            | DorisPurgeMethod::LightweightDelete { cutoff, .. } => *cutoff,
+            DorisPurgeMethod::DynamicPartitionTtl(_) => return Ok((req.clone(), None, None)),
+        };
+        if req.layer != DorisPurgeLayer::Log {
+            return Ok((req.clone(), None, None));
+        }
+        let coverage = req.apply_coverage.as_ref().ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "log purge of {}.{} refused: the applied high watermark of '{}' is unknown (no checkpoint), so rows not yet applied to raw could be purged",
+                req.database, req.table, req.logical_table
+            ))
+        })?;
+        let m = &req.meta_columns;
+        let probe = sql::build_first_unapplied_log_sql(
+            &req.database,
+            &req.table,
+            m.name(MetaColumn::CdcCreatedAt),
+            m.name(MetaColumn::SerialId),
+            m.name(MetaColumn::BatchId),
+            m.name(MetaColumn::Epoch),
+            coverage.epoch,
+            coverage.applied_batch_id,
+            coverage.first_unsettled_serial(),
+        )?;
+        let row: Option<Row> = conn.query_first(probe).await.map_err(backend_err)?;
+        let (first_time, first_serial) = match row {
+            Some(row) => (
+                row.as_ref(0)
+                    .and_then(mysql_val_as_string)
+                    .map(|s| sql::parse_doris_utc(&s))
+                    .transpose()?,
+                row.as_ref(1)
+                    .and_then(mysql_val_as_string)
+                    .map(|s| {
+                        s.parse::<u64>().map_err(|_| {
+                            Error::Backend(format!("unexpected serial value '{s}' in log"))
+                        })
+                    })
+                    .transpose()?,
+            ),
+            None => (None, None),
+        };
+        let (clamped, note) = clamp_log_cutoff(cutoff, coverage, first_time, first_serial);
+        let mut out = req.clone();
+        match &mut out.method {
+            DorisPurgeMethod::DropOrTruncatePartition { cutoff, .. }
+            | DorisPurgeMethod::LightweightDelete { cutoff, .. } => *cutoff = clamped,
+            DorisPurgeMethod::DynamicPartitionTtl(_) => {}
+        }
+        let scope = matches!(clamped, PurgeCutoff::BeforeSerial(_))
+            .then(|| (coverage.epoch, m.name(MetaColumn::Epoch).to_string()));
+        Ok((out, note, scope))
+    }
+
+    async fn preview_on(
+        &self,
+        conn: &mut Conn,
+        req: &DorisPurgeRequest,
+        now_utc: DateTime<Utc>,
+        serial_epoch: Option<(u32, String)>,
+    ) -> Result<DorisPurgePreview> {
+        let conn = &mut *conn;
 
         match &req.method {
             DorisPurgeMethod::DynamicPartitionTtl(cfg) => {
                 let ddl = self
-                    .show_create_table(&mut conn, &req.database, &req.table)
+                    .show_create_table(conn, &req.database, &req.table)
                     .await?;
                 let ddl_upper = ddl.to_ascii_uppercase();
                 if !ddl_upper.contains("PARTITION BY RANGE") {
@@ -220,7 +327,7 @@ impl DorisPurgeClient {
                 let effective_cutoff = PurgeCutoff::BeforeTime(cutoff_utc);
 
                 let raw_parts = self
-                    .list_partitions(&mut conn, &req.database, &req.table)
+                    .list_partitions(conn, &req.database, &req.table)
                     .await?;
                 let mut plans = Vec::with_capacity(raw_parts.len());
                 let mut est_rows = 0u64;
@@ -274,12 +381,14 @@ impl DorisPurgeClient {
                         alter_sql,
                     }),
                     summary,
+                    serial_epoch: None,
+                    epoch_column: None,
                 })
             }
 
             DorisPurgeMethod::DropOrTruncatePartition { op, cutoff } => {
                 let raw_parts = self
-                    .list_partitions(&mut conn, &req.database, &req.table)
+                    .list_partitions(conn, &req.database, &req.table)
                     .await?;
                 let mut plans = Vec::with_capacity(raw_parts.len());
                 let mut est_rows = 0u64;
@@ -330,6 +439,8 @@ impl DorisPurgeClient {
                     partitions: plans,
                     dynamic_partition: None,
                     summary,
+                    serial_epoch: None,
+                    epoch_column: None,
                 })
             }
 
@@ -337,8 +448,19 @@ impl DorisPurgeClient {
                 cutoff, batch_rows, ..
             } => {
                 let col = req.resolve_delete_column()?;
-                let cnt_sql =
-                    sql::build_count_before_cutoff_sql(&req.database, &req.table, &col, *cutoff)?;
+                let scope = serial_epoch
+                    .as_ref()
+                    .map(|(epoch, column)| sql::EpochScope {
+                        column,
+                        epoch: *epoch,
+                    });
+                let cnt_sql = sql::build_count_before_cutoff_sql(
+                    &req.database,
+                    &req.table,
+                    &col,
+                    *cutoff,
+                    scope,
+                )?;
                 let est_rows: Option<u64> = conn.query_first(cnt_sql).await.map_err(backend_err)?;
                 let est_rows = est_rows.unwrap_or(0);
                 let est_batches = est_rows.div_ceil(*batch_rows);
@@ -370,6 +492,8 @@ impl DorisPurgeClient {
                     partitions: Vec::new(),
                     dynamic_partition: None,
                     summary,
+                    serial_epoch: None,
+                    epoch_column: None,
                 })
             }
         }
@@ -498,6 +622,24 @@ impl DorisPurgeClient {
                 let col = preview.delete_column.as_deref().ok_or_else(|| {
                     Error::InvalidInput("lightweight delete preview missing delete_column".into())
                 })?;
+                let scope = match (
+                    cutoff,
+                    preview.serial_epoch,
+                    preview.epoch_column.as_deref(),
+                ) {
+                    (PurgeCutoff::BeforeSerial(_), Some(epoch), Some(column)) => {
+                        Some(sql::EpochScope { column, epoch })
+                    }
+                    (PurgeCutoff::BeforeSerial(_), _, _)
+                        if preview.layer == DorisPurgeLayer::Log =>
+                    {
+                        return Err(Error::InvalidInput(
+                            "serial lightweight delete on log needs the epoch it is scoped to"
+                                .into(),
+                        ));
+                    }
+                    _ => None,
+                };
                 let mut prev_upper: Option<String> = None;
 
                 loop {
@@ -511,6 +653,7 @@ impl DorisPurgeClient {
                         prev_upper.as_deref(),
                         *cutoff,
                         *batch_rows,
+                        scope,
                     )?;
                     let row: Option<Row> =
                         conn.query_first(probe_sql).await.map_err(backend_err)?;
@@ -542,6 +685,7 @@ impl DorisPurgeClient {
                         prev_upper.as_deref(),
                         &batch_upper_lit,
                         *cutoff,
+                        scope,
                     )?;
                     let exact_cnt: u64 = conn
                         .query_first(exact_cnt_sql)
@@ -556,6 +700,7 @@ impl DorisPurgeClient {
                         prev_upper.as_deref(),
                         &batch_upper_lit,
                         *cutoff,
+                        scope,
                     )?;
                     conn.query_drop(del_sql).await.map_err(backend_err)?;
                     report.batches += 1;
@@ -607,7 +752,14 @@ impl DorisPurgeClient {
                 drops_sequence_tombstones: preview.method.drops_sequence_tombstones(),
                 updated_at: Some(Utc::now()),
             };
-            record_purge_bound(config_store, &preview.logical_table, preview.layer, bound).await?;
+            record_purge_bound_in_epoch(
+                config_store,
+                &preview.logical_table,
+                preview.layer,
+                bound,
+                preview.serial_epoch,
+            )
+            .await?;
             recorded = true;
         }
         let mut report = self.execute(preview).await?;
@@ -779,6 +931,8 @@ mod tests {
             partitions: Vec::new(),
             dynamic_partition: None,
             summary: String::new(),
+            serial_epoch: None,
+            epoch_column: None,
         }
     }
 

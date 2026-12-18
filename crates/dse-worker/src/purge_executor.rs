@@ -20,7 +20,7 @@ use dse_ops::{AlertContext, AlertKind, AlertLang};
 use dse_pipeline::ControlStore;
 use dse_purge_doris::{
     DEFAULT_DELETE_BATCH_ROWS, DorisPurgeClient, DorisPurgeLayer, DorisPurgeMethod,
-    DorisPurgeRequest, DynamicPartitionConfig, PartitionPurgeOp, PurgeCutoff,
+    DorisPurgeRequest, DynamicPartitionConfig, LogApplyCoverage, PartitionPurgeOp, PurgeCutoff,
 };
 use dse_server::ConfigRepo;
 use dse_source_oracle::OracleClient;
@@ -143,6 +143,8 @@ pub struct PurgeJobExecutor {
     oracle_targets: HashMap<String, OracleCdcPurgeTarget>,
     fallback: Arc<dyn JobExecutor>,
     alert_lang: AlertLang,
+    /// Checkpoints (applied batch, high watermark, holes) used to clamp log purges.
+    state_store: Option<Arc<dyn StateStore>>,
 }
 
 impl PurgeJobExecutor {
@@ -162,7 +164,26 @@ impl PurgeJobExecutor {
             oracle_targets: HashMap::new(),
             fallback: Arc::new(StubJobExecutor),
             alert_lang: AlertLang::ZhTw,
+            state_store: None,
         }
+    }
+
+    /// Checkpoint store the log apply coverage is read from. Without it (or without a
+    /// checkpoint for the table) every log purge is refused.
+    pub fn with_state_store(mut self, state_store: Arc<dyn StateStore>) -> Self {
+        self.state_store = Some(state_store);
+        self
+    }
+
+    /// Apply coverage of `logical_table`'s log from its checkpoint (`None` when unknown).
+    async fn apply_coverage(&self, logical_table: &str) -> Result<Option<LogApplyCoverage>> {
+        let Some(store) = &self.state_store else {
+            return Ok(None);
+        };
+        let Some(cp) = store.load(logical_table).await? else {
+            return Ok(None);
+        };
+        Ok(log_apply_coverage(&cp.state))
     }
 
     pub fn with_config_repo(mut self, config_repo: ConfigRepo) -> Self {
@@ -273,15 +294,32 @@ impl PurgeJobExecutor {
             .trim()
             .to_ascii_lowercase();
 
-        let cutoff = if let Some(serial) = params.before_serial {
-            Some(PurgeCutoff::BeforeSerial(serial))
-        } else if let Some(t) = params.before_time {
-            Some(PurgeCutoff::BeforeTime(t))
+        let fixed = params
+            .before_serial
+            .map(PurgeCutoff::BeforeSerial)
+            .or(params.before_time.map(PurgeCutoff::BeforeTime));
+        // An approved purge executes exactly the cutoff fixed at approval (`from_approval`
+        // resolves `retention_days`); only a scheduled run derives it, from its fire time.
+        let cutoff = if spec.approval_id.is_some() {
+            fixed
         } else {
-            params
-                .retention_days
-                .map(|d| PurgeCutoff::BeforeTime(now_utc - ChronoDuration::days(i64::from(d))))
+            let base = spec.scheduled_fire_at.unwrap_or(now_utc);
+            fixed.or_else(|| {
+                params
+                    .retention_days
+                    .map(|d| PurgeCutoff::BeforeTime(base - ChronoDuration::days(i64::from(d))))
+            })
         };
+        let is_ttl = matches!(
+            method_str.as_str(),
+            "dynamic_partition_ttl" | "dynamic_partition" | "ttl"
+        );
+        if spec.approval_id.is_some() && cutoff.is_none() && !is_ttl {
+            return Err(Error::InvalidInput(format!(
+                "approved purge of '{}' has no fixed cutoff (before_time or before_serial); re-approve it so the cutoff is fixed at approval time",
+                spec.table
+            )));
+        }
 
         let method = match method_str.as_str() {
             "dynamic_partition_ttl" | "dynamic_partition" | "ttl" => {
@@ -351,6 +389,16 @@ impl PurgeJobExecutor {
             table,
             layer,
             allow_raw_purge,
+            apply_coverage: match layer {
+                DorisPurgeLayer::Log => self.apply_coverage(&spec.table).await?,
+                DorisPurgeLayer::Raw => None,
+            },
+            approved_partitions: match method {
+                DorisPurgeMethod::DropOrTruncatePartition { .. } => {
+                    params.preview.as_ref().map(|p| p.partitions.clone())
+                }
+                _ => None,
+            },
             meta_columns: binding.meta_columns,
             method,
         };
@@ -458,11 +506,18 @@ impl PurgeJobExecutor {
                     )));
                 }
             };
-            let retention = if let Some(days) = params.retention_days {
-                Duration::from_secs(u64::from(days) * 86_400)
-            } else if let Some(before) = params.before_time {
+            // A fixed before_time (set at approval) wins over retention_days, which would
+            // otherwise move the cutoff forward to the execution time.
+            let retention = if let Some(before) = params.before_time {
                 let delta = Utc::now().signed_duration_since(before);
                 delta.to_std().unwrap_or(Duration::ZERO)
+            } else if spec.approval_id.is_some() {
+                return Err(Error::InvalidInput(format!(
+                    "approved oracle_cdc purge of '{}' has no fixed before_time; re-approve it so the cutoff is fixed at approval time",
+                    spec.table
+                )));
+            } else if let Some(days) = params.retention_days {
+                Duration::from_secs(u64::from(days) * 86_400)
             } else if let Some(secs) = params
                 .extra
                 .get("retention_secs")
@@ -521,6 +576,8 @@ impl JobExecutor for PurgeJobExecutor {
         if let Some(decoded) = JobSpec::from_split(split) {
             let spec = decoded?;
             if let JobAction::Purge(ref params) = spec.action {
+                // Re-check the approval the job claims before touching anything.
+                dse_jobs::verify_approved_job(&*self.config_store, &spec).await?;
                 return match params.target {
                     PurgeTarget::Log => {
                         self.run_doris_layer_purge(&spec, params, DorisPurgeLayer::Log)
@@ -540,5 +597,185 @@ impl JobExecutor for PurgeJobExecutor {
 
     async fn enumerate_tick(&self, table: &str, fencing_token: u64) -> Result<Option<u64>> {
         self.fallback.enumerate_tick(table, fencing_token).await
+    }
+}
+
+/// Read the log apply coverage from a checkpoint's JSON state (`TableCheckpointState`).
+/// `None` unless `applied_batch_id`, `hw` and `epoch` are all present.
+fn log_apply_coverage(state: &serde_json::Value) -> Option<LogApplyCoverage> {
+    use serde_json::Value;
+    let applied_batch_id = state.get("applied_batch_id").and_then(Value::as_u64)?;
+    let hw = state.get("hw").and_then(Value::as_u64)?;
+    let epoch = u32::try_from(state.get("epoch").and_then(Value::as_u64)?).ok()?;
+    let lowest_open_hole = state
+        .get("holes")
+        .and_then(Value::as_array)
+        .and_then(|holes| {
+            holes
+                .iter()
+                .filter_map(|h| {
+                    h.get("start")
+                        .and_then(Value::as_u64)
+                        .or_else(|| h.as_u64())
+                })
+                .min()
+        });
+    Some(LogApplyCoverage {
+        source: state
+            .get("source_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        epoch,
+        applied_batch_id,
+        hw,
+        lowest_open_hole,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_coord_local::Local;
+    use dse_ops::EnvSecretProvider;
+
+    fn executor(local: &Arc<Local>) -> PurgeJobExecutor {
+        let repo = ConfigRepo::new(Arc::clone(local) as _);
+        let alerts = WorkerAlertRouter::new(repo, vec![], Arc::new(EnvSecretProvider::new()));
+        PurgeJobExecutor::new(None, Arc::clone(local) as _, alerts)
+    }
+
+    fn approved_purge(params: PurgeParams) -> JobSpec {
+        JobSpec::new("t", JobAction::Purge(params)).with_approval_id(42)
+    }
+
+    /// A Purge split carrying an approval id that the server never recorded (forged, or
+    /// tampered after approval) is refused before any purge work starts.
+    #[tokio::test]
+    async fn forged_approved_purge_is_refused_before_any_work() {
+        let local = Arc::new(Local::default());
+        let exec = executor(&local);
+        let spec = approved_purge(PurgeParams {
+            target: PurgeTarget::Backup,
+            ..PurgeParams::default()
+        });
+        let err = exec
+            .execute_split(&spec.into_split(1, 1).unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("approval 42"), "{err}");
+    }
+
+    /// An approved purge whose cutoff was not fixed at approval (only `retention_days`) must not
+    /// compute a cutoff from the execution time: that moves it forward past what was approved.
+    #[tokio::test]
+    async fn approved_purge_never_derives_its_cutoff_from_execution_time() {
+        let local = Arc::new(Local::default());
+        let exec = executor(&local);
+        let spec = approved_purge(PurgeParams {
+            target: PurgeTarget::Log,
+            retention_days: Some(7),
+            ..PurgeParams::default()
+        });
+        let JobAction::Purge(ref params) = spec.action else {
+            unreachable!()
+        };
+        let err = exec
+            .build_doris_request(&spec, params, DorisPurgeLayer::Log, Utc::now())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("fixed cutoff"), "{err}");
+    }
+
+    /// The log request carries the checkpoint's apply coverage and the approved partitions; a
+    /// table without a checkpoint has none (the purge library then refuses the log purge).
+    #[tokio::test]
+    async fn log_request_carries_apply_coverage_and_approved_partitions() {
+        let local = Arc::new(Local::default());
+        let exec = executor(&local).with_state_store(Arc::clone(&local) as _);
+        let before: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let spec = approved_purge(PurgeParams {
+            target: PurgeTarget::Log,
+            before_time: Some(before),
+            preview: Some(dse_jobs::PurgePreviewSummary {
+                partitions: vec!["p20260101".into()],
+                ..Default::default()
+            }),
+            ..PurgeParams::default()
+        });
+        let JobAction::Purge(ref params) = spec.action else {
+            unreachable!()
+        };
+        let req = exec
+            .build_doris_request(&spec, params, DorisPurgeLayer::Log, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(req.apply_coverage, None);
+        assert_eq!(req.approved_partitions, Some(vec!["p20260101".to_string()]));
+        assert_eq!(
+            req.method,
+            DorisPurgeMethod::DropOrTruncatePartition {
+                op: PartitionPurgeOp::Drop,
+                cutoff: PurgeCutoff::BeforeTime(before)
+            }
+        );
+
+        local
+            .save_batch(&[dse_core::traits::Checkpoint {
+                table: "t".into(),
+                token: 1,
+                state: serde_json::json!({
+                    "source_name": "mes", "epoch": 2, "hw": 900,
+                    "holes": [{"start": 700, "end": 710, "first_seen_ms": 1}],
+                    "last_batch_id": 12, "applied_batch_id": 11
+                }),
+            }])
+            .await
+            .unwrap();
+        let req = exec
+            .build_doris_request(&spec, params, DorisPurgeLayer::Log, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            req.apply_coverage,
+            Some(LogApplyCoverage {
+                source: "mes".into(),
+                epoch: 2,
+                applied_batch_id: 11,
+                hw: 900,
+                lowest_open_hole: Some(700),
+            })
+        );
+    }
+
+    /// A scheduled run derives its cutoff from the fire time, not from when it happens to run.
+    #[tokio::test]
+    async fn scheduled_purge_cutoff_is_relative_to_its_fire_time() {
+        let local = Arc::new(Local::default());
+        let exec = executor(&local);
+        let fire: DateTime<Utc> = "2026-06-10T00:00:00Z".parse().unwrap();
+        let spec = JobSpec::new(
+            "t",
+            JobAction::Purge(PurgeParams {
+                target: PurgeTarget::Log,
+                retention_days: Some(7),
+                ..PurgeParams::default()
+            }),
+        )
+        .with_schedule("nightly", Some(fire));
+        let JobAction::Purge(ref params) = spec.action else {
+            unreachable!()
+        };
+        let req = exec
+            .build_doris_request(&spec, params, DorisPurgeLayer::Log, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            req.method,
+            DorisPurgeMethod::DropOrTruncatePartition {
+                op: PartitionPurgeOp::Drop,
+                cutoff: PurgeCutoff::BeforeTime(fire - ChronoDuration::days(7))
+            }
+        );
     }
 }

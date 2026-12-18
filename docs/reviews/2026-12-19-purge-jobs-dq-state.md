@@ -22,3 +22,42 @@
 | dse-purge-doris sql.rs:293 | Date 分區當成 UTC 午夜；raw 以本地日期分區時會差幾小時（只在允許 raw purge 時） | 低 |
 | dse-state-s3 | 重試時第一次其實成功會得到 ConditionNotMatch，對外變成 Backend 錯誤 | 低 |
 | dse-state-doris checkpoints | 同一個 token 的延遲重試可能讓 checkpoint 倒退 | 低 |
+
+## 第二輪已修（每項都先有失敗的測試）
+1. log purge 不會刪到還沒套用到 raw 的資料（purge_executor.rs:276 那一項）。
+   - preview 時把截止點夾到「最早一筆還沒套用的 log」之前：batch 大於 checkpoint 的 `applied_batch_id`、較新的 epoch，或目前 epoch 中 serial 不小於 `min(最低的 hole, hw+1)` 的那筆。
+   - 沒有 checkpoint（高水位不明）時直接拒絕。
+   - worker 從 StateStore 的 checkpoint 讀 `LogApplyCoverage`（`PurgeJobExecutor::with_state_store`，main.rs 已接上）。
+   - 測試：IT `live_doris_all_purge_methods_replay_guard_and_backup_retention`（拿掉夾限時失敗：會多刪一個含未套用資料的分區）、`log_cutoff_never_reaches_an_unapplied_row`、`log_request_carries_apply_coverage_and_approved_partitions`。
+2. 執行的就是核可的內容。
+   - `JobSpec::from_approval` 在核可當下把 `retention_days` 換成固定的 `before_time`。
+   - worker 對有 approval_id 的 purge 不再用執行時間算截止點；沒有固定截止點就拒絕，Oracle CDC purge 也一樣。
+   - `params.preview.partitions` 有給時，preview 只要會動到清單外的分區就拒絕。
+   - 排程的 purge 以觸發時間（`scheduled_fire_at`）為基準。
+   - 測試：`approved_retention_is_fixed_to_a_cutoff_at_approval_time`、`approved_purge_never_derives_its_cutoff_from_execution_time`、`scheduled_purge_cutoff_is_relative_to_its_fire_time`，以及 IT 中 approved_partitions 為空時拒絕的檢查。
+   - 待辦：server 應該在核可時算出真正的 Doris preview，把分區清單寫進 params。目前清單只有操作者自己帶上時才會檢查。
+3. log 的 BeforeSerial purge 限定在目前 epoch。
+   - 刪除條件加上 `__epoch = E`，serial 截止點也夾在 hole、hw 和未套用的 serial 之下。
+   - purge guard 依 epoch 記錄 serial 界線（`TablePurgeGuard.log_serial_by_epoch`；舊的、沒有 epoch 的界線放在 `log_serial_unscoped`，對所有 epoch 都有效）。
+   - `GuardCheckRequest::with_serial_epoch(e)` 只和同一個 epoch 比；沒給 epoch 時和所有 epoch 的最大值比（保守做法）。
+   - 測試：IT（拿掉 epoch 限定時失敗：epoch 2 的資料被算進去並刪掉）、`log_serial_bounds_are_compared_within_their_epoch`，以及 sql 測試。
+4. dse-dq 新增 `DqStatus::Inconclusive`（metric code 4，`summary.reason` 說明原因）。
+   - 用在兩種情況：CDC 表是空的而且沒給時間窗；segment 指紋不一致但逐筆比對沒有差異。
+   - 測試：`mismatched_segments_without_row_diffs_are_not_pass`（修之前是 Pass）、`empty_cdc_window_without_explicit_window_is_not_comparable`。
+5. worker 執行核可的 purge 前，會回頭確認核可紀錄。
+   - server 在入列前把 `ApprovalRecord` 寫進 ConfigStore（`approval:{id}`，內容有狀態、動作、表和 job 參數的 SHA-256）。
+   - worker 用 `dse_jobs::verify_approved_job` 檢查：沒有紀錄、狀態不對、動作、表或參數摘要不符，一律拒絕。
+   - 測試：`verify_fails_closed_and_accepts_only_the_approved_job`、`approved_and_emergency_jobs_are_recorded_before_enqueue_and_verify`、`forged_approved_purge_is_refused_before_any_work`。
+
+## 還需要別人改的地方
+- dse-worker pipeline_executor.rs（DataInit、SwitchSource、Replay、RenameMetaColumns 的執行點）：執行前也要呼叫 `dse_jobs::verify_approved_job(&*config_store, &spec)`。目前只有 Purge 會檢查。
+- dse-worker dq_executor.rs:83：目前只對 `DqStatus::Diff` 發 DSE-001；`Inconclusive` 至少要發警告，否則「無法判定」會被當成沒事。dashboard 和告警規則也要認得 `dse_dq_status = 4`。
+- dse-server approval.rs:134 和 dse-pipeline runners.rs 的 replay 檢查：知道 epoch 時應該用 `with_serial_epoch` 帶上，不然會用所有 epoch 的最大值（安全但可能擋掉合法的 replay）。
+- log 表如果被多個邏輯表共用，夾限只看到 job 那張表的 checkpoint。目前的對應是一對一，若要支援共用，需要把所有相關表的 coverage 都傳進來。
+
+## 設計備忘：DorisConfigStore 的 CAS 競態
+`DorisConfigStore::put` 是先讀、比對、再寫，只用 process 內的 mutex 保護。k8s 模式下每個 worker pod 都自己建一個（dse-worker stores.rs:292），兩個 pod 可能同時以同一個 version 寫入，結果是後寫的蓋掉先寫的。purge guard 和核可紀錄都在 ConfigStore，所以會遺失界線。可選的做法：
+1. **寫入一律經過 leader**：follower 透過 leader 的 RPC 寫 ConfigStore（leader 已經有 `rpc_advertise_addr`）。語意最乾淨，但要新增 RPC，leader 切換時寫入會短暫失敗。
+2. **多寫入者時拒絕使用 Doris ConfigStore**：設定檢查時，只要 Doris state 模式下有超過一個 worker，就要求改用 PG（PgCoord 有真正的 CAS）。改動最小，但限制了部署方式。
+3. **真正的條件寫入**：用 Doris 的 sequence 欄加上寫入後讀回驗證還不夠，同版本後寫者仍會贏。可行的做法是每次寫入帶唯一的 writer id 與 version，讀回後若不是自己就回報 Conflict，並讓 version 由 `INSERT ... SELECT max(version)+1` 產生。但 Doris 的 MoW 沒有交易隔離，仍有窗口，只能縮小、不能消除。
+建議：短期用 2（啟動時檢查並拒絕），長期用 1。

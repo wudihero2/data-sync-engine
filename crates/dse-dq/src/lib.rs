@@ -28,7 +28,7 @@ pub use diff::{
 pub use doris::{DorisDqClient, doris_pool_opts};
 pub use lag::{
     BucketMismatch, CdcVsLogSummary, FingerprintLagBreakdown, classify_cdc_vs_log, classify_count,
-    classify_fingerprint_diffs,
+    classify_fingerprint_diffs, resolve_cdc_window,
 };
 pub use normalize::{
     DqColumn, DqColumnType, FIELD_SEP, NormOptions, StringTrimRule, ValueOrigin, canonicalize_bool,

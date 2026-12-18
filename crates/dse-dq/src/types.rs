@@ -15,6 +15,10 @@ pub enum DqStatus {
     Lag,
     Diff,
     Error,
+    /// The check ran but could not compare anything conclusively (for example an empty CDC
+    /// window with no explicit window, or segment fingerprints that disagree while no row
+    /// differs). Never a pass; `summary.reason` says why.
+    Inconclusive,
 }
 
 impl DqStatus {
@@ -24,17 +28,19 @@ impl DqStatus {
             Self::Lag => "lag",
             Self::Diff => "diff",
             Self::Error => "error",
+            Self::Inconclusive => "inconclusive",
         }
     }
 
     /// Numeric Prometheus gauge value (`dse_dq_status{check}`, design 13.2):
-    /// `0` = pass, `1` = lag, `2` = diff, `3` = error.
+    /// `0` = pass, `1` = lag, `2` = diff, `3` = error, `4` = inconclusive.
     pub const fn metric_code(self) -> u8 {
         match self {
             Self::Pass => 0,
             Self::Lag => 1,
             Self::Diff => 2,
             Self::Error => 3,
+            Self::Inconclusive => 4,
         }
     }
 
@@ -44,6 +50,7 @@ impl DqStatus {
             "lag" => Some(Self::Lag),
             "diff" => Some(Self::Diff),
             "error" => Some(Self::Error),
+            "inconclusive" => Some(Self::Inconclusive),
             _ => None,
         }
     }

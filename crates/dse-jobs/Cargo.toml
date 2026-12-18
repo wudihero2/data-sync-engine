@@ -12,5 +12,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 
+[dev-dependencies]
+dse-coord-local = { path = "../dse-coord-local" }
+tokio.workspace = true
+
 [lints]
 workspace = true

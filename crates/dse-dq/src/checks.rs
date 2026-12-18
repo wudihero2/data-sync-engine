@@ -7,7 +7,9 @@
 
 use crate::diff::{compare_segments, drill_down_rows};
 use crate::doris::DorisDqClient;
-use crate::lag::{classify_cdc_vs_log, classify_count, classify_fingerprint_diffs};
+use crate::lag::{
+    classify_cdc_vs_log, classify_count, classify_fingerprint_diffs, resolve_cdc_window,
+};
 use crate::oracle_exec::OracleDqClient;
 use crate::sink::DqResultSink;
 use crate::types::{CdcPosition, CheckKind, DqReport, DqStatus, TableDqSpec};
@@ -256,10 +258,19 @@ impl DqEngine {
                 HashSet::new()
             };
 
-        let (status, breakdown) =
-            classify_fingerprint_diffs(&drill.diffs, drill.truncated, &pos, &pending_keys);
+        let (status, breakdown) = classify_fingerprint_diffs(
+            seg_summary.mismatched_segments.len(),
+            &drill.diffs,
+            drill.truncated,
+            &pos,
+            &pending_keys,
+        );
+        let reason = (status == DqStatus::Inconclusive).then_some(
+            "segment fingerprints differ but no row differs (fingerprint SQL and row canonicalization disagree)",
+        );
 
         let summary = json!({
+            "reason": reason,
             "table": spec.table_name,
             "segments": seg_summary,
             "drill_down": {
@@ -313,28 +324,26 @@ impl DqEngine {
     async fn exec_cdc_vs_log(&self, spec: &TableDqSpec) -> Result<DqReport> {
         let pos = self.capture_position(spec).await?;
         let (min_ser, max_ser) = self.oracle.cdc_serial_bounds(spec).await?;
-        let (from_serial, to_serial) = match spec.cdc_window {
-            Some((a, b)) => (a, b),
-            None => match (min_ser, max_ser) {
-                (Some(a), Some(b)) => (a, b),
-                _ => {
-                    return Ok(DqReport {
-                        id: None,
-                        sync_table_id: spec.sync_table_id,
-                        table: spec.table_name.clone(),
-                        check_kind: CheckKind::CdcVsLog,
-                        ran_at: Utc::now(),
-                        status: DqStatus::Pass,
-                        at_position: Some(pos.to_position_string()),
-                        summary: json!({
-                            "table": spec.table_name,
-                            "empty_cdc_window": true,
-                            "position": pos,
-                        }),
-                        detail_ref: None,
-                    });
-                }
-            },
+        let Some((from_serial, to_serial)) =
+            resolve_cdc_window(spec.cdc_window, (min_ser, max_ser))
+        else {
+            // Nothing to compare (empty CDC table, no explicit window): not a pass.
+            return Ok(DqReport {
+                id: None,
+                sync_table_id: spec.sync_table_id,
+                table: spec.table_name.clone(),
+                check_kind: CheckKind::CdcVsLog,
+                ran_at: Utc::now(),
+                status: DqStatus::Inconclusive,
+                at_position: Some(pos.to_position_string()),
+                summary: json!({
+                    "table": spec.table_name,
+                    "empty_cdc_window": true,
+                    "reason": "the CDC table is empty and no explicit window was given; nothing was compared",
+                    "position": pos,
+                }),
+                detail_ref: None,
+            });
         };
 
         let ora_buckets = self
