@@ -63,19 +63,13 @@ CREATE TABLE log.mfg__mfg_lot_hist (
     json_payload      VARIANT      NOT NULL COMMENT '來源表整列（排除設定裡指定不要的欄位）'
 )
 DUPLICATE KEY (__cdc_date, __serial_id)
-PARTITION BY RANGE (__cdc_date) ()
-DISTRIBUTED BY HASH (__serial_id) BUCKETS AUTO
-PROPERTIES (
-    "dynamic_partition.enable"    = "true",
-    "dynamic_partition.time_unit" = "DAY",
-    "dynamic_partition.start"     = "-30",   -- 保留天數，建表時選（Q15）
-    "dynamic_partition.end"       = "3",
-    "dynamic_partition.prefix"    = "p"
-    -- 需要時："group_commit_interval_ms" = "2000"（group commit 只允許 off / sync）
-);
+AUTO PARTITION BY RANGE (date_trunc(__cdc_date, 'day')) ()
+DISTRIBUTED BY HASH (__serial_id) BUCKETS AUTO;
+-- 需要時於 PROPERTIES 指定："group_commit_interval_ms" = "2000"（group commit 只允許 off / sync）
 ```
 
 - log 允許重複（at-least-once），所以沒有 UNIQUE KEY。
+- log 使用 `AUTO PARTITION BY RANGE (date_trunc(__cdc_date, 'day')) ()`，**不啟用** `dynamic_partition.*` 屬性，確保延遲到達或重播（Replay）的歷史列不會被 Doris 拒絕；保留期限改由 `dse-purge-doris` 依截止點執行 `DROP PARTITION` / `TRUNCATE PARTITION` 清理。
 - 一個 `SERIAL_ID` 的 B 和 U 一定在同一批：引擎切批次時以號碼為單位，不會把同一個號碼拆到兩批。
 - 寫入的連線先 `SET time_zone = '+00:00'`，時間一律 UTC。
 

@@ -10,6 +10,13 @@ use opendal::{
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
+/// Idempotently install the workspace `rustls` `ring` CryptoProvider before building an OpenDAL
+/// S3 [`Operator`] with `http-transport-reqwest-rustls-no-provider`.
+pub fn install_rustls_crypto_provider() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 #[derive(Clone)]
 pub struct S3StateStore {
     op: Operator,

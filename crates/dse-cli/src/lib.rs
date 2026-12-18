@@ -10,7 +10,8 @@ pub mod yaml;
 
 use crate::cli::{
     ApprovalsAction, AuditAction, Cli, Command, ConfigAction, EXIT_BAD_INPUT, EXIT_OK, JobsAction,
-    MetaAction, ReplayAction, SchedulesAction, SourcesAction, TablesAction, TokensAction,
+    MetaAction, PurgeAction, ReplayAction, SchedulesAction, SourcesAction, TablesAction,
+    TokensAction,
 };
 use crate::client::{ApiClient, CliError, resolve_token};
 use crate::output::{summarize_json_diff, write_json, write_table};
@@ -147,6 +148,22 @@ struct ClusterResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct PurgePreviewSummaryItem {
+    target: String,
+    method: String,
+    #[serde(default)]
+    partitions: Vec<String>,
+    #[serde(default)]
+    estimated_rows: Option<u64>,
+    #[serde(default)]
+    estimated_batches: Option<u64>,
+    #[serde(default)]
+    allow_raw_purge: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReplayPreview {
     action: String,
     target_table: String,
@@ -159,6 +176,8 @@ struct ReplayPreview {
     checkpoint_holes: usize,
     checkpoint_last_batch: Option<u64>,
     impact_summary: String,
+    #[serde(default)]
+    purge_preview: Option<PurgePreviewSummaryItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -794,6 +813,68 @@ async fn execute(
                 .map_err(io_err)?;
             }
         }
+
+        Command::Purge { action } => match action {
+            PurgeAction::Preview(args) => {
+                let mut params: Value = serde_json::from_str(&args.params)
+                    .map_err(|e| CliError::bad_input(format!("invalid --params JSON: {e}")))?;
+                let obj = params
+                    .as_object_mut()
+                    .ok_or_else(|| CliError::bad_input("--params must be a JSON object"))?;
+                obj.entry("target".to_string())
+                    .or_insert_with(|| Value::String(args.target.clone()));
+                if let Some(ref method) = args.method {
+                    obj.insert("method".to_string(), Value::String(method.clone()));
+                }
+                if args.allow_raw_purge {
+                    obj.insert("allow_raw_purge".to_string(), Value::Bool(true));
+                }
+                let payload = json!({
+                    "target_table": args.table,
+                    "params": params,
+                    "reason": args.reason,
+                });
+                let pv: ReplayPreview = api.post_json("/api/v1/purge/preview", &payload).await?;
+                if cli.json {
+                    write_json(out, &pv).map_err(io_err)?;
+                } else {
+                    let mut rows = vec![
+                        vec!["action".into(), pv.action],
+                        vec!["target_table".into(), pv.target_table],
+                    ];
+                    if let Some(pp) = pv.purge_preview {
+                        rows.push(vec!["purge_target".into(), pp.target]);
+                        rows.push(vec!["method".into(), pp.method]);
+                        rows.push(vec![
+                            "partitions".into(),
+                            if pp.partitions.is_empty() {
+                                "-".into()
+                            } else {
+                                pp.partitions.join(", ")
+                            },
+                        ]);
+                        rows.push(vec![
+                            "estimated_rows".into(),
+                            pp.estimated_rows
+                                .map(|r| r.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                        ]);
+                        if let Some(b) = pp.estimated_batches {
+                            rows.push(vec!["estimated_batches".into(), b.to_string()]);
+                        }
+                        rows.push(vec![
+                            "allow_raw_purge".into(),
+                            pp.allow_raw_purge.to_string(),
+                        ]);
+                        if let Some(note) = pp.note {
+                            rows.push(vec!["note".into(), note]);
+                        }
+                    }
+                    rows.push(vec!["impact".into(), pv.impact_summary]);
+                    write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                }
+            }
+        },
 
         Command::Replay { action } => match action {
             ReplayAction::Preview(args) => {

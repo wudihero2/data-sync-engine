@@ -163,6 +163,9 @@ fn parse_args() -> Result<CliArgs, String> {
 
 #[tokio::main]
 async fn main() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let cli = match parse_args() {
         Ok(c) => c,
         Err(e) => {

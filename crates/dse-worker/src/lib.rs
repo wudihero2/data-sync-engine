@@ -14,6 +14,7 @@ pub mod config;
 pub mod dq_executor;
 pub mod http;
 pub mod metrics;
+pub mod purge_executor;
 pub mod runtime;
 pub mod scheduler;
 pub mod stores;
@@ -24,6 +25,10 @@ pub use config::{
 };
 pub use dq_executor::DqJobExecutor;
 pub use metrics::WorkerMetrics;
+pub use purge_executor::{
+    DorisTableBinding, OracleCdcPurgeTarget, OraclePurgeGuardsProvider, PurgeJobExecutor,
+    StateStoreOracleGuardsProvider,
+};
 pub use runtime::{JobExecutor, RunningWorker, StubJobExecutor, WorkerAlertRouter};
 pub use scheduler::{LeaderlessScheduler, SchedulerConfig, SchedulerTickReport};
 pub use stores::WorkerStores;

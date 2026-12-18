@@ -5,7 +5,9 @@
 //! `Authorization: Bearer <token>` backed by dedicated API tokens (`ApiTokenService` /
 //! `ApiTokenStore`, completely separate from web session cookies and TTL).
 
-use crate::approval::{ApprovalPreview, ApprovalRequest, ApprovalService, DangerousAction};
+use crate::approval::{
+    ApprovalPreview, ApprovalRequest, ApprovalService, DangerousAction, check_replay_guard_params,
+};
 use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::Role;
 use crate::meta::{
@@ -55,6 +57,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/cluster", get(api_cluster_show))
         .route("/api/v1/replay/preview", post(api_replay_preview))
         .route("/api/v1/replay/submit", post(api_replay_submit))
+        .route("/api/v1/purge/preview", post(api_purge_preview))
         .route("/api/v1/approvals", get(api_approvals_list))
         .route(
             "/api/v1/approvals/{id}/approve",
@@ -916,8 +919,49 @@ async fn api_replay_preview(
     let cp_sum =
         CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
     let params = body.params.unwrap_or_else(|| json!({}));
+    if let Err(e) = check_replay_guard_params(state.config_repo.raw_store(), target, &params).await
+    {
+        return map_core_error(e);
+    }
     match ApprovalService::build_preview(
         DangerousAction::Replay,
+        target,
+        params,
+        &body.reason,
+        table_cfg.as_ref(),
+        Some(&cp_sum),
+    ) {
+        Ok(preview) => (StatusCode::OK, Json::<ApprovalPreview>(preview)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_purge_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<ApiReplayRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/purge/preview").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let target = body.target_table.trim();
+    let table_cfg = state
+        .config_repo
+        .get_table(target)
+        .await
+        .ok()
+        .flatten()
+        .map(|v| v.item);
+    let cp = state.state_store.load(target).await.ok().flatten();
+    let cp_sum =
+        CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    let params = body.params.unwrap_or_else(|| json!({}));
+    match ApprovalService::build_preview(
+        DangerousAction::Purge,
         target,
         params,
         &body.reason,
@@ -942,6 +986,15 @@ async fn api_replay_submit(
         return resp;
     }
     let params = body.params.unwrap_or_else(|| json!({}));
+    if let Err(e) = check_replay_guard_params(
+        state.config_repo.raw_store(),
+        body.target_table.trim(),
+        &params,
+    )
+    .await
+    {
+        return map_core_error(e);
+    }
     match state
         .approvals
         .request(

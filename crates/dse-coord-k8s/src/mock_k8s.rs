@@ -110,6 +110,7 @@ impl FakeK8sLeaseServer {
     /// Build a real [`kube::Client`] backed by this fake API server via `tower::service_fn`,
     /// tagged with `pod_id` so network partitions can be toggled per pod.
     pub fn client_for_pod(&self, pod_id: impl Into<String>, default_namespace: &str) -> Client {
+        crate::install_rustls_crypto_provider();
         let router = self.router();
         let inner = Arc::clone(&self.inner);
         let pod = pod_id.into();

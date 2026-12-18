@@ -11,10 +11,11 @@ use crate::models::{CheckpointSummary, SyncTableConfig};
 use crate::notify::NotificationDispatcher;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dse_core::traits::WorkQueue;
+use dse_core::traits::{ConfigStore, WorkQueue};
 use dse_core::{Error, Result};
-use dse_jobs::{JobSpec, approval_job_id};
+use dse_jobs::{JobSpec, PurgePreviewSummary, PurgeTarget, approval_job_id};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
+use dse_purge_doris::{GuardCheckRequest, ensure_replay_or_reconcile_allowed};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -114,6 +115,31 @@ pub struct ApprovalPreview {
     pub checkpoint_holes: usize,
     pub checkpoint_last_batch: Option<u64>,
     pub impact_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_preview: Option<PurgePreviewSummary>,
+}
+
+/// Extract `from_time` / `from_serial` from Replay approval params and verify against any
+/// recorded `dse-purge-doris` purge guard in [`ConfigStore`].
+pub async fn check_replay_guard_params(
+    store: &dyn ConfigStore,
+    table: &str,
+    params: &Value,
+) -> Result<()> {
+    let from_time = params
+        .get("from_time")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+    let from_serial = params.get("from_serial").and_then(Value::as_u64);
+    if from_time.is_none() && from_serial.is_none() {
+        return Ok(());
+    }
+    ensure_replay_or_reconcile_allowed(
+        store,
+        table,
+        &GuardCheckRequest::replay(from_time, from_serial),
+    )
+    .await
 }
 
 /// Persistent storage contract for two-person approval requests.
@@ -304,6 +330,7 @@ impl ApprovalService {
             _ => (None, 0, None),
         };
 
+        let mut purge_preview: Option<PurgePreviewSummary> = None;
         let impact_summary = match action {
             DangerousAction::Replay => format!(
                 "Replay log->raw on {} (hw={}, holes={}, last_batch={}); params={}",
@@ -328,14 +355,101 @@ impl ApprovalService {
                 target,
                 bound_source.as_deref().unwrap_or("-")
             ),
-            DangerousAction::Purge => format!(
-                "Purge retention window on {} (hw={}); params={}",
-                target,
-                checkpoint_hw
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-".into()),
-                params
-            ),
+            DangerousAction::Purge => {
+                let target_layer = match params
+                    .get("target")
+                    .or_else(|| params.get("layer"))
+                    .and_then(Value::as_str)
+                {
+                    Some(raw) => PurgeTarget::parse(raw)?,
+                    None => PurgeTarget::Log,
+                };
+                let allow_raw_purge = params
+                    .get("allow_raw_purge")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if target_layer == PurgeTarget::Raw && !allow_raw_purge {
+                    return Err(Error::InvalidInput(format!(
+                        "raw purge refused for '{target}': raw table purge defaults to off and requires explicit allow_raw_purge=true"
+                    )));
+                }
+                let default_method = match target_layer {
+                    PurgeTarget::Log => "drop_partition",
+                    PurgeTarget::Raw => "drop_partition",
+                    PurgeTarget::OracleCdc => "auto",
+                    PurgeTarget::Backup => "backup_retention",
+                };
+                let method = params
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or(default_method)
+                    .to_string();
+                if target_layer == PurgeTarget::Log
+                    && method.eq_ignore_ascii_case("dynamic_partition_ttl")
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "dynamic_partition_ttl is forbidden on log table '{target}': log tables use AUTO PARTITION; use drop_partition or truncate_partition instead"
+                    )));
+                }
+                let preview_obj = params.get("preview");
+                let partitions: Vec<String> = params
+                    .get("partitions")
+                    .or_else(|| preview_obj.and_then(|p| p.get("partitions")))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| {
+                                v.as_str().map(str::to_string).or_else(|| {
+                                    v.get("partition")
+                                        .and_then(|p| p.get("name"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let estimated_rows = params
+                    .get("estimated_rows")
+                    .or_else(|| preview_obj.and_then(|p| p.get("estimated_rows")))
+                    .and_then(Value::as_u64);
+                let estimated_batches = params
+                    .get("estimated_batches")
+                    .or_else(|| preview_obj.and_then(|p| p.get("estimated_batches")))
+                    .and_then(Value::as_u64);
+                let note = if target_layer == PurgeTarget::Raw {
+                    Some("raw purge enabled explicitly; Replay/Reconcile guard will block earlier starts".into())
+                } else {
+                    None
+                };
+                let summary_text = format!(
+                    "Purge target={} method={} on {} (partitions={}, est_rows={}, hw={})",
+                    target_layer.as_str(),
+                    method,
+                    target,
+                    if partitions.is_empty() {
+                        "-".to_string()
+                    } else {
+                        partitions.join(",")
+                    },
+                    estimated_rows
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    checkpoint_hw
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                );
+                purge_preview = Some(PurgePreviewSummary {
+                    target: target_layer,
+                    method,
+                    partitions,
+                    estimated_rows,
+                    estimated_batches,
+                    allow_raw_purge,
+                    note,
+                });
+                summary_text
+            }
             DangerousAction::RenameMetaColumns => format!(
                 "Rename metadata columns on {} under exclusive write gate (ALTER TABLE RENAME COLUMN + recreate raw_v + append revision); params={}",
                 target, params
@@ -354,6 +468,7 @@ impl ApprovalService {
             checkpoint_holes,
             checkpoint_last_batch,
             impact_summary,
+            purge_preview,
         })
     }
 

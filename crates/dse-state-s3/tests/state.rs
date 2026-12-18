@@ -130,6 +130,7 @@ async fn minio() {
         .secret_access_key(&v[3])
         .region("us-east-1")
         .root(&root);
+    dse_state_s3::install_rustls_crypto_provider();
     let op = Operator::new(service).unwrap();
     conformance::state_store(|| S3StateStore::new(op.clone())).await;
     // Isolated test prefix only; never touch other bucket data.

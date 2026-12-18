@@ -67,6 +67,11 @@ pub enum Command {
         #[command(subcommand)]
         action: ReplayAction,
     },
+    /// Preview a Purge approval request (partitions, row estimates, method).
+    Purge {
+        #[command(subcommand)]
+        action: PurgeAction,
+    },
     /// List, approve, or reject two-person approval requests.
     Approvals {
         #[command(subcommand)]
@@ -136,6 +141,33 @@ pub struct ReplayArgs {
 pub enum ReplayAction {
     Preview(ReplayArgs),
     Submit(ReplayArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PurgePreviewArgs {
+    /// Target sync table name (or database/source name).
+    #[arg(long)]
+    pub table: String,
+    /// Mandatory operational reason.
+    #[arg(long)]
+    pub reason: String,
+    /// Purge target layer: log, raw, oracle_cdc, or backup.
+    #[arg(long, default_value = "log")]
+    pub target: String,
+    /// Purge method (e.g. dynamic_partition_ttl, drop_partition, truncate_partition, lightweight_delete).
+    #[arg(long)]
+    pub method: Option<String>,
+    /// Explicit opt-in required for raw table purge (defaults to false).
+    #[arg(long, default_value_t = false)]
+    pub allow_raw_purge: bool,
+    /// Optional JSON parameters object (e.g. '{"partitions":["p20260101"],"estimated_rows":500}').
+    #[arg(long, default_value = "{}")]
+    pub params: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PurgeAction {
+    Preview(PurgePreviewArgs),
 }
 
 #[derive(Debug, Subcommand)]

@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml = "0.9"

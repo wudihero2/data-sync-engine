@@ -43,3 +43,24 @@ pub use lease::{
 pub use node::{ElectionStep, K8sCoordConfig, K8sCoordNode, NodeHandle};
 pub use rpc::HEADER_LEADER_TERM;
 pub use secret::{K8sSecretProvider, SharedSecret};
+
+/// Idempotently install the process-level `rustls` `ring` CryptoProvider before building a
+/// [`kube::Client`] or opening TLS connections.
+pub fn install_rustls_crypto_provider() {
+    // Workspace aligns on the `ring` rustls provider across kube, sqlx, lettre, and reqwest.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Build the default [`kube::Client`] after ensuring the `rustls` crypto provider is installed.
+pub async fn try_default_kube_client() -> Result<kube::Client, kube::Error> {
+    install_rustls_crypto_provider();
+    kube::Client::try_default().await
+}
+
+/// Build a [`kube::Client`] from an explicit [`kube::Config`] after ensuring the `rustls`
+/// crypto provider is installed.
+pub fn try_kube_client_from_config(config: kube::Config) -> Result<kube::Client, kube::Error> {
+    install_rustls_crypto_provider();
+    kube::Client::try_from(config)
+}

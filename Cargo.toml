@@ -9,7 +9,21 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "chrono", "json", "migrate"] }
-opendal = { version = "0.60", features = ["services-s3", "services-memory", "services-fs"] }
+opendal = { version = "0.60", default-features = false, features = [
+    "auto-register-services",
+    "auto-simulate",
+    "http-transport-reqwest-rustls-no-provider",
+    "executors-tokio",
+    "layers-concurrent-limit",
+    "layers-logging",
+    "layers-retry",
+    "layers-timeout",
+    "services-s3",
+    "services-memory",
+    "services-fs",
+] }
+opendal-core = { version = "0.60", default-features = false, features = ["reqsign-default-crypto"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 arrow = { version = "58", default-features = false }
 async-trait = "0.1"
 chrono = "0.4"

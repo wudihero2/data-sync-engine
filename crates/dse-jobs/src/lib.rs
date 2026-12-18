@@ -190,6 +190,7 @@ pub enum PurgeTarget {
     Log,
     Raw,
     OracleCdc,
+    Backup,
 }
 
 impl PurgeTarget {
@@ -198,6 +199,7 @@ impl PurgeTarget {
             Self::Log => "log",
             Self::Raw => "raw",
             Self::OracleCdc => "oracle_cdc",
+            Self::Backup => "backup",
         }
     }
 
@@ -206,11 +208,29 @@ impl PurgeTarget {
             "log" | "doris_log" => Ok(Self::Log),
             "raw" | "doris_raw" => Ok(Self::Raw),
             "oracle_cdc" | "oracle" | "cdc" => Ok(Self::OracleCdc),
+            "backup" | "shadow" | "datainit_backup" => Ok(Self::Backup),
             other => Err(Error::InvalidInput(format!(
-                "unsupported purge target '{other}' (expected log, raw, or oracle_cdc)"
+                "unsupported purge target '{other}' (expected log, raw, oracle_cdc, or backup)"
             ))),
         }
     }
+}
+
+/// Engine-free purge dry-run preview summary displayed in approval flows and CLI output.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgePreviewSummary {
+    pub target: PurgeTarget,
+    pub method: String,
+    #[serde(default)]
+    pub partitions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_batches: Option<u64>,
+    #[serde(default)]
+    pub allow_raw_purge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -220,11 +240,24 @@ pub struct PurgeParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_time: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_serial: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Raw table purge defaults to off and requires explicit opt-in.
+    #[serde(default)]
+    pub allow_raw_purge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_rows: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_batches: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PurgePreviewSummary>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub extra: Value,
 }
@@ -326,11 +359,26 @@ impl JobSpec {
                     )));
                 }
             }
-            JobAction::Purge(_) => {
+            JobAction::Purge(p) => {
                 if self.approval_id.is_none() && self.schedule_name.is_none() {
                     return Err(Error::InvalidInput(
                         "purge job requires either an approval_id or an authorized schedule_name"
                             .into(),
+                    ));
+                }
+                if p.target == PurgeTarget::Raw && !p.allow_raw_purge {
+                    return Err(Error::InvalidInput(
+                        "raw purge defaults to off and requires explicit allow_raw_purge=true"
+                            .into(),
+                    ));
+                }
+                if p.target == PurgeTarget::Log
+                    && p.method
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case("dynamic_partition_ttl"))
+                {
+                    return Err(Error::InvalidInput(
+                        "dynamic_partition_ttl is forbidden on log tables (log uses AUTO PARTITION); use drop_partition or truncate_partition".into(),
                     ));
                 }
             }
@@ -424,12 +472,20 @@ impl JobSpec {
                     Some(raw) => PurgeTarget::parse(raw)?,
                     None => PurgeTarget::Log,
                 };
+                let allow_raw_purge = params
+                    .get("allow_raw_purge")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let preview = params
+                    .get("preview")
+                    .and_then(|v| serde_json::from_value::<PurgePreviewSummary>(v.clone()).ok());
                 JobAction::Purge(PurgeParams {
                     target,
                     before_time: params
                         .get("before_time")
                         .and_then(Value::as_str)
                         .and_then(|s| s.parse::<DateTime<Utc>>().ok()),
+                    before_serial: params.get("before_serial").and_then(Value::as_u64),
                     retention_days: params
                         .get("retention_days")
                         .and_then(Value::as_u64)
@@ -442,6 +498,17 @@ impl JobSpec {
                         .get("source")
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    allow_raw_purge,
+                    column: params
+                        .get("column")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    batch_rows: params.get("batch_rows").and_then(Value::as_u64),
+                    max_batches: params
+                        .get("max_batches")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                    preview,
                     extra: params.clone(),
                 })
             }
@@ -600,9 +667,23 @@ mod tests {
                 JobAction::Purge(PurgeParams {
                     target: PurgeTarget::Log,
                     before_time: Some(now),
+                    before_serial: None,
                     retention_days: Some(30),
                     method: Some("drop_partition".into()),
                     source: None,
+                    allow_raw_purge: false,
+                    column: None,
+                    batch_rows: None,
+                    max_batches: None,
+                    preview: Some(PurgePreviewSummary {
+                        target: PurgeTarget::Log,
+                        method: "drop_partition".into(),
+                        partitions: vec!["p20260101".into()],
+                        estimated_rows: Some(420),
+                        estimated_batches: None,
+                        allow_raw_purge: false,
+                        note: None,
+                    }),
                     extra: json!({}),
                 }),
             )
@@ -612,9 +693,15 @@ mod tests {
                 JobAction::Purge(PurgeParams {
                     target: PurgeTarget::Raw,
                     before_time: Some(now),
+                    before_serial: None,
                     retention_days: Some(365),
                     method: Some("drop_partition".into()),
                     source: None,
+                    allow_raw_purge: true,
+                    column: None,
+                    batch_rows: None,
+                    max_batches: None,
+                    preview: None,
                     extra: json!({}),
                 }),
             )
@@ -624,13 +711,27 @@ mod tests {
                 JobAction::Purge(PurgeParams {
                     target: PurgeTarget::OracleCdc,
                     before_time: Some(now),
+                    before_serial: None,
                     retention_days: Some(7),
                     method: Some("truncate_partition".into()),
                     source: Some("ora_mfga".into()),
+                    allow_raw_purge: false,
+                    column: None,
+                    batch_rows: None,
+                    max_batches: None,
+                    preview: None,
                     extra: json!({}),
                 }),
             )
             .with_approval_id(15),
+            JobSpec::new(
+                "raw",
+                JobAction::Purge(PurgeParams {
+                    target: PurgeTarget::Backup,
+                    ..PurgeParams::default()
+                }),
+            )
+            .with_schedule("backup_cleanup_hourly", Some(now)),
             JobSpec::new(
                 "lot_hist",
                 JobAction::RenameMetaColumns(RenameMetaColumnsParams {
@@ -677,6 +778,18 @@ mod tests {
                 .is_ok()
         );
         assert!(unauth_purge.with_approval_id(7).validate().is_ok());
+
+        // Raw purge requires explicit allow_raw_purge=true
+        let raw_denied = JobSpec::new(
+            "t",
+            JobAction::Purge(PurgeParams {
+                target: PurgeTarget::Raw,
+                allow_raw_purge: false,
+                ..PurgeParams::default()
+            }),
+        )
+        .with_approval_id(8);
+        assert!(raw_denied.validate().is_err());
 
         // Normal data splits are NOT treated as JobSpecs
         let data_split = Split {

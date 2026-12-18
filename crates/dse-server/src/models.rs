@@ -305,6 +305,10 @@ impl ConfigRepo {
         Self { store }
     }
 
+    pub fn raw_store(&self) -> &dyn ConfigStore {
+        &*self.store
+    }
+
     async fn add_index(&self, index_key: &str, name: &str) -> Result<()> {
         for _ in 0..8 {
             let cur = self.store.get(index_key).await?;

@@ -1,0 +1,571 @@
+//! Pure SQL builders and Doris metadata parsers for `dse-purge-doris`.
+
+use crate::types::{
+    PartitionDecision, PartitionInfo, PartitionPurgeOp, PartitionUpperBound, PurgeCutoff,
+};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use dse_core::{Error, Result};
+use std::collections::BTreeMap;
+
+/// Validate a Doris database, table, column, or partition identifier.
+pub fn validate_ident(ident: &str) -> Result<()> {
+    if ident.is_empty() || ident.len() > 128 {
+        return Err(Error::InvalidInput(format!(
+            "invalid Doris identifier '{ident}': length must be 1..=128"
+        )));
+    }
+    let mut chars = ident.chars();
+    let first = chars.next().expect("non-empty");
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err(Error::InvalidInput(format!(
+            "invalid Doris identifier '{ident}': must start with ASCII letter or underscore"
+        )));
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(Error::InvalidInput(format!(
+            "invalid Doris identifier '{ident}': only ASCII letters, digits, and underscores allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Quote a validated Doris identifier with backticks.
+pub fn quote_ident(ident: &str) -> Result<String> {
+    validate_ident(ident)?;
+    Ok(format!("`{ident}`"))
+}
+
+/// Format a validated `\`db\`.\`table\`` reference.
+pub fn format_table_ref(db: &str, table: &str) -> Result<String> {
+    Ok(format!("{}.{}", quote_ident(db)?, quote_ident(table)?))
+}
+
+/// Escape a string value for inclusion inside single-quoted SQL literals.
+pub fn escape_sql_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+/// Escape a string value for inclusion inside double-quoted Doris property literals.
+pub fn escape_prop_value(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Format a [`PurgeCutoff`] as a Doris SQL literal.
+pub fn format_cutoff_literal(cutoff: PurgeCutoff) -> String {
+    match cutoff {
+        PurgeCutoff::BeforeTime(ts) => {
+            format!("'{}'", ts.format("%Y-%m-%d %H:%M:%S%.6f"))
+        }
+        PurgeCutoff::BeforeDate(d) => format!("'{}'", d.format("%Y-%m-%d")),
+        PurgeCutoff::BeforeSerial(s) => s.to_string(),
+    }
+}
+
+/// `SHOW PARTITIONS FROM \`db\`.\`tbl\``.
+pub fn build_show_partitions_sql(db: &str, table: &str) -> Result<String> {
+    Ok(format!(
+        "SHOW PARTITIONS FROM {}",
+        format_table_ref(db, table)?
+    ))
+}
+
+/// `SHOW CREATE TABLE \`db\`.\`tbl\``.
+pub fn build_show_create_table_sql(db: &str, table: &str) -> Result<String> {
+    Ok(format!(
+        "SHOW CREATE TABLE {}",
+        format_table_ref(db, table)?
+    ))
+}
+
+/// `ALTER TABLE \`db\`.\`tbl\` SET ("dynamic_partition.enable" = "true", ...)`.
+pub fn build_alter_dynamic_partition_sql(
+    db: &str,
+    table: &str,
+    props: &BTreeMap<String, String>,
+) -> Result<String> {
+    if props.is_empty() {
+        return Err(Error::InvalidInput(
+            "dynamic_partition properties must not be empty".into(),
+        ));
+    }
+    let tbl = format_table_ref(db, table)?;
+    let mut pairs = Vec::with_capacity(props.len());
+    for (k, v) in props {
+        if !k.starts_with("dynamic_partition.")
+            || !k
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return Err(Error::InvalidInput(format!(
+                "invalid dynamic partition property key '{k}'"
+            )));
+        }
+        pairs.push(format!("\"{k}\" = \"{}\"", escape_prop_value(v)));
+    }
+    Ok(format!("ALTER TABLE {tbl} SET ({})", pairs.join(", ")))
+}
+
+/// `ALTER TABLE \`db\`.\`tbl\` DROP PARTITION \`p\``.
+pub fn build_drop_partition_sql(db: &str, table: &str, partition: &str) -> Result<String> {
+    Ok(format!(
+        "ALTER TABLE {} DROP PARTITION {}",
+        format_table_ref(db, table)?,
+        quote_ident(partition)?
+    ))
+}
+
+/// `TRUNCATE TABLE \`db\`.\`tbl\` PARTITION (\`p\`)`.
+pub fn build_truncate_partition_sql(db: &str, table: &str, partition: &str) -> Result<String> {
+    Ok(format!(
+        "TRUNCATE TABLE {} PARTITION ({})",
+        format_table_ref(db, table)?,
+        quote_ident(partition)?
+    ))
+}
+
+/// `SELECT COUNT(*) FROM \`db\`.\`tbl\` WHERE \`col\` < <cutoff>`.
+pub fn build_count_before_cutoff_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    cutoff: PurgeCutoff,
+) -> Result<String> {
+    Ok(format!(
+        "SELECT COUNT(*) FROM {} WHERE {} < {}",
+        format_table_ref(db, table)?,
+        quote_ident(column)?,
+        format_cutoff_literal(cutoff)
+    ))
+}
+
+/// SQL to find the upper key and row count of the next bounded batch of rows `< cutoff`.
+///
+/// `prev_upper_literal` is `None` for the first batch and `Some(sql_literal)` for subsequent
+/// batches (`col > prev_upper`), guaranteeing strict forward progress even when many rows share
+/// the same timestamp or serial value.
+pub fn build_next_delete_batch_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper_literal: Option<&str>,
+    cutoff: PurgeCutoff,
+    batch_rows: u64,
+) -> Result<String> {
+    if batch_rows == 0 {
+        return Err(Error::InvalidInput("batch_rows must be positive".into()));
+    }
+    let tbl = format_table_ref(db, table)?;
+    let col = quote_ident(column)?;
+    let cut = format_cutoff_literal(cutoff);
+    let predicate = match prev_upper_literal {
+        Some(prev) => format!("{col} > {prev} AND {col} < {cut}"),
+        None => format!("{col} < {cut}"),
+    };
+    Ok(format!(
+        "SELECT MAX(`__dse_k`), COUNT(*) FROM (\
+            SELECT {col} AS `__dse_k` FROM {tbl} \
+            WHERE {predicate} \
+            ORDER BY {col} ASC LIMIT {batch_rows}\
+        ) `__dse_batch`"
+    ))
+}
+
+/// SQL to delete one bounded batch (`[prev_upper, batch_upper]` strictly below `cutoff`).
+pub fn build_delete_batch_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper_literal: Option<&str>,
+    batch_upper_literal: &str,
+    cutoff: PurgeCutoff,
+) -> Result<String> {
+    let tbl = format_table_ref(db, table)?;
+    let col = quote_ident(column)?;
+    let cut = format_cutoff_literal(cutoff);
+    let predicate = match prev_upper_literal {
+        Some(prev) => {
+            format!("{col} > {prev} AND {col} <= {batch_upper_literal} AND {col} < {cut}")
+        }
+        None => format!("{col} <= {batch_upper_literal} AND {col} < {cut}"),
+    };
+    Ok(format!("DELETE FROM {tbl} WHERE {predicate}"))
+}
+
+/// SQL to count exact rows matching one bounded batch predicate (for accurate rows_purged reporting).
+pub fn build_count_batch_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper_literal: Option<&str>,
+    batch_upper_literal: &str,
+    cutoff: PurgeCutoff,
+) -> Result<String> {
+    let tbl = format_table_ref(db, table)?;
+    let col = quote_ident(column)?;
+    let cut = format_cutoff_literal(cutoff);
+    let predicate = match prev_upper_literal {
+        Some(prev) => {
+            format!("{col} > {prev} AND {col} <= {batch_upper_literal} AND {col} < {cut}")
+        }
+        None => format!("{col} <= {batch_upper_literal} AND {col} < {cut}"),
+    };
+    Ok(format!("SELECT COUNT(*) FROM {tbl} WHERE {predicate}"))
+}
+
+/// `ALTER TABLE \`db\`.\`tbl\` MODIFY COMMENT '...'` (used to stamp the DataInit backup marker).
+pub fn build_modify_table_comment_sql(db: &str, table: &str, comment: &str) -> Result<String> {
+    Ok(format!(
+        "ALTER TABLE {} MODIFY COMMENT '{}'",
+        format_table_ref(db, table)?,
+        escape_sql_string(comment)
+    ))
+}
+
+/// `DROP TABLE IF EXISTS \`db\`.\`tbl\``.
+pub fn build_drop_table_sql(db: &str, table: &str) -> Result<String> {
+    Ok(format!(
+        "DROP TABLE IF EXISTS {}",
+        format_table_ref(db, table)?
+    ))
+}
+
+/// Query `information_schema.tables` for all tables and views in `db`.
+pub fn build_list_tables_sql(db: &str) -> Result<String> {
+    validate_ident(db)?;
+    Ok(format!(
+        "SELECT TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_COMMENT, '') \
+         FROM information_schema.tables \
+         WHERE TABLE_SCHEMA = '{}' \
+         ORDER BY TABLE_NAME",
+        escape_sql_string(db)
+    ))
+}
+
+/// Parse the exclusive upper bound from Doris `SHOW PARTITIONS` `Range` text.
+///
+/// Examples:
+/// - `[types: [DATEV2]; keys: [2026-01-01]; ..types: [DATEV2]; keys: [2026-01-02]; )`
+/// - `[types: [DATETIMEV2]; keys: [2026-01-01 00:00:00]; ..types: [DATETIMEV2]; keys: [2026-01-02 00:00:00]; )`
+/// - `[types: [BIGINT]; keys: [0]; ..types: [BIGINT]; keys: [1000]; )`
+/// - `[types: [DATEV2]; keys: [2026-01-01]; ..types: [DATEV2]; keys: [MAXVALUE]; )`
+pub fn parse_partition_upper_bound(range_raw: &str) -> PartitionUpperBound {
+    let Some((_, upper_side)) = range_raw.split_once("..") else {
+        return PartitionUpperBound::Unknown(range_raw.to_string());
+    };
+    let Some((_, after_keys)) = upper_side.split_once("keys:") else {
+        return PartitionUpperBound::Unknown(range_raw.to_string());
+    };
+    let after_keys = after_keys.trim();
+    let Some(start) = after_keys.find('[') else {
+        return PartitionUpperBound::Unknown(range_raw.to_string());
+    };
+    let rest = &after_keys[start + 1..];
+    let Some(end) = rest.find(']') else {
+        return PartitionUpperBound::Unknown(range_raw.to_string());
+    };
+    let raw_key = rest[..end].trim();
+    if raw_key.eq_ignore_ascii_case("MAXVALUE") {
+        return PartitionUpperBound::MaxValue;
+    }
+    if raw_key.contains(',') {
+        // Multi-column range partition: do not guess single-column ordering.
+        return PartitionUpperBound::Unknown(raw_key.to_string());
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(raw_key, "%Y-%m-%d") {
+        return PartitionUpperBound::Date(d);
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(raw_key, fmt) {
+            return PartitionUpperBound::DateTime(dt.and_utc());
+        }
+    }
+    if let Ok(n) = raw_key.parse::<i128>() {
+        return PartitionUpperBound::Serial(n);
+    }
+    PartitionUpperBound::Unknown(raw_key.to_string())
+}
+
+/// Decide whether a single range partition is completely below `cutoff` and eligible for purge.
+///
+/// Because Doris range partitions are half-open `[lower, upper)`, a partition is strictly older
+/// than `cutoff` if and only if `upper <= cutoff`. Any partition straddling `cutoff` or ending
+/// at `MAXVALUE` is skipped.
+pub fn decide_partition_purge(
+    info: &PartitionInfo,
+    cutoff: PurgeCutoff,
+    action_if_eligible: PartitionDecision,
+) -> PartitionDecision {
+    match (&info.upper_bound, cutoff) {
+        (PartitionUpperBound::MaxValue, _) => PartitionDecision::Skip {
+            reason: "unbounded MAXVALUE partition".into(),
+        },
+        (PartitionUpperBound::Unknown(raw), _) => PartitionDecision::Skip {
+            reason: format!("unparseable partition upper bound '{raw}'"),
+        },
+        (PartitionUpperBound::Date(upper), PurgeCutoff::BeforeDate(cut)) => {
+            if *upper <= cut {
+                action_if_eligible
+            } else {
+                PartitionDecision::Skip {
+                    reason: format!("upper bound {upper} exceeds cutoff {cut}"),
+                }
+            }
+        }
+        (PartitionUpperBound::Date(upper), PurgeCutoff::BeforeTime(cut)) => {
+            let upper_utc = upper.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+            if upper_utc <= cut {
+                action_if_eligible
+            } else {
+                PartitionDecision::Skip {
+                    reason: format!(
+                        "upper bound {} exceeds cutoff {}",
+                        upper_utc.to_rfc3339(),
+                        cut.to_rfc3339()
+                    ),
+                }
+            }
+        }
+        (PartitionUpperBound::DateTime(upper), PurgeCutoff::BeforeTime(cut)) => {
+            if *upper <= cut {
+                action_if_eligible
+            } else {
+                PartitionDecision::Skip {
+                    reason: format!(
+                        "upper bound {} exceeds cutoff {}",
+                        upper.to_rfc3339(),
+                        cut.to_rfc3339()
+                    ),
+                }
+            }
+        }
+        (PartitionUpperBound::DateTime(upper), PurgeCutoff::BeforeDate(cut)) => {
+            let cut_utc = cut.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
+            if *upper <= cut_utc {
+                action_if_eligible
+            } else {
+                PartitionDecision::Skip {
+                    reason: format!(
+                        "upper bound {} exceeds cutoff {}",
+                        upper.to_rfc3339(),
+                        cut_utc.to_rfc3339()
+                    ),
+                }
+            }
+        }
+        (PartitionUpperBound::Serial(upper), PurgeCutoff::BeforeSerial(cut)) => {
+            if *upper <= i128::from(cut) {
+                action_if_eligible
+            } else {
+                PartitionDecision::Skip {
+                    reason: format!("upper bound {upper} exceeds cutoff {cut}"),
+                }
+            }
+        }
+        (upper, cut) => PartitionDecision::Skip {
+            reason: format!("partition bound {upper:?} is incompatible with cutoff {cut:?}"),
+        },
+    }
+}
+
+/// Helper converting [`PartitionPurgeOp`] into its corresponding [`PartitionDecision`].
+pub const fn op_to_decision(op: PartitionPurgeOp) -> PartitionDecision {
+    match op {
+        PartitionPurgeOp::Drop => PartitionDecision::Drop,
+        PartitionPurgeOp::Truncate => PartitionDecision::Truncate,
+    }
+}
+
+/// Parse `"dynamic_partition.*" = "..."` properties out of `SHOW CREATE TABLE` DDL.
+pub fn parse_dynamic_partition_properties(create_ddl: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in create_ddl.lines() {
+        let trimmed = line.trim().trim_end_matches(',');
+        if !trimmed.starts_with("\"dynamic_partition.") {
+            continue;
+        }
+        if let Some((lhs, rhs)) = trimmed.split_once('=') {
+            let key = lhs.trim().trim_matches('"');
+            let val = rhs.trim().trim_matches('"');
+            out.insert(key.to_string(), val.to_string());
+        }
+    }
+    out
+}
+
+/// Compute the UTC cutoff implied by a `DynamicPartitionConfig` relative to `now_utc`.
+pub fn dynamic_partition_cutoff_utc(
+    cfg: &crate::types::DynamicPartitionConfig,
+    now_utc: DateTime<Utc>,
+) -> DateTime<Utc> {
+    use crate::types::DynamicPartitionTimeUnit;
+    use chrono::Duration as ChronoDuration;
+
+    let n = i64::from(cfg.retain_units);
+    match cfg.time_unit {
+        DynamicPartitionTimeUnit::Hour => now_utc - ChronoDuration::hours(n),
+        DynamicPartitionTimeUnit::Day => now_utc - ChronoDuration::days(n),
+        DynamicPartitionTimeUnit::Week => now_utc - ChronoDuration::weeks(n),
+        DynamicPartitionTimeUnit::Month => now_utc - ChronoDuration::days(n * 30),
+        DynamicPartitionTimeUnit::Year => now_utc - ChronoDuration::days(n * 365),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DynamicPartitionConfig;
+
+    #[test]
+    fn identifier_validation_blocks_injection() {
+        assert!(validate_ident("mfg__mfg_lot_hist").is_ok());
+        assert!(validate_ident("__cdc_created_at").is_ok());
+        assert!(validate_ident("p20260101").is_ok());
+        assert!(validate_ident("").is_err());
+        assert!(validate_ident("1bad").is_err());
+        assert!(validate_ident("bad`name").is_err());
+        assert!(validate_ident("a; DROP TABLE x").is_err());
+    }
+
+    #[test]
+    fn builds_valid_sql_for_all_three_purge_methods() {
+        let cfg = DynamicPartitionConfig {
+            retain_units: 30,
+            end: Some(3),
+            prefix: Some("p".into()),
+            ..DynamicPartitionConfig::days(30)
+        };
+        let alter =
+            build_alter_dynamic_partition_sql("log", "mfg__lot", &cfg.to_properties()).unwrap();
+        assert!(alter.starts_with("ALTER TABLE `log`.`mfg__lot` SET ("));
+        assert!(alter.contains("\"dynamic_partition.enable\" = \"true\""));
+        assert!(alter.contains("\"dynamic_partition.start\" = \"-30\""));
+        assert!(alter.contains("\"dynamic_partition.end\" = \"3\""));
+        assert!(alter.contains("\"dynamic_partition.prefix\" = \"p\""));
+
+        assert_eq!(
+            build_drop_partition_sql("log", "mfg__lot", "p20260101").unwrap(),
+            "ALTER TABLE `log`.`mfg__lot` DROP PARTITION `p20260101`"
+        );
+        assert_eq!(
+            build_truncate_partition_sql("raw", "mfg__lot", "p20260101").unwrap(),
+            "TRUNCATE TABLE `raw`.`mfg__lot` PARTITION (`p20260101`)"
+        );
+
+        let cutoff = PurgeCutoff::BeforeTime("2026-06-01T00:00:00Z".parse().unwrap());
+        let cnt =
+            build_count_before_cutoff_sql("log", "mfg__lot", "__cdc_created_at", cutoff).unwrap();
+        assert_eq!(
+            cnt,
+            "SELECT COUNT(*) FROM `log`.`mfg__lot` WHERE `__cdc_created_at` < '2026-06-01 00:00:00.000000'"
+        );
+
+        let next_b = build_next_delete_batch_sql(
+            "log",
+            "mfg__lot",
+            "__serial_id",
+            Some("100"),
+            PurgeCutoff::BeforeSerial(500),
+            50,
+        )
+        .unwrap();
+        assert!(next_b.contains("WHERE `__serial_id` > 100 AND `__serial_id` < 500"));
+        assert!(next_b.contains("ORDER BY `__serial_id` ASC LIMIT 50"));
+
+        let del = build_delete_batch_sql(
+            "log",
+            "mfg__lot",
+            "__serial_id",
+            Some("100"),
+            "149",
+            PurgeCutoff::BeforeSerial(500),
+        )
+        .unwrap();
+        assert_eq!(
+            del,
+            "DELETE FROM `log`.`mfg__lot` WHERE `__serial_id` > 100 AND `__serial_id` <= 149 AND `__serial_id` < 500"
+        );
+    }
+
+    #[test]
+    fn parses_doris_partition_ranges_and_decides_eligibility() {
+        let r_date =
+            "[types: [DATEV2]; keys: [2026-01-01]; ..types: [DATEV2]; keys: [2026-01-02]; )";
+        assert_eq!(
+            parse_partition_upper_bound(r_date),
+            PartitionUpperBound::Date(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap())
+        );
+
+        let r_dt = "[types: [DATETIMEV2]; keys: [2026-01-01 00:00:00]; ..types: [DATETIMEV2]; keys: [2026-01-02 00:00:00]; )";
+        assert_eq!(
+            parse_partition_upper_bound(r_dt),
+            PartitionUpperBound::DateTime("2026-01-02T00:00:00Z".parse().unwrap())
+        );
+
+        let r_int = "[types: [BIGINT]; keys: [0]; ..types: [BIGINT]; keys: [1000]; )";
+        assert_eq!(
+            parse_partition_upper_bound(r_int),
+            PartitionUpperBound::Serial(1000)
+        );
+
+        let r_max = "[types: [DATEV2]; keys: [2026-01-02]; ..types: [DATEV2]; keys: [MAXVALUE]; )";
+        assert_eq!(
+            parse_partition_upper_bound(r_max),
+            PartitionUpperBound::MaxValue
+        );
+
+        let p_old = PartitionInfo {
+            name: "p20260101".into(),
+            range_raw: r_date.into(),
+            upper_bound: parse_partition_upper_bound(r_date),
+            row_count: 100,
+        };
+        let p_max = PartitionInfo {
+            name: "p_max".into(),
+            range_raw: r_max.into(),
+            upper_bound: parse_partition_upper_bound(r_max),
+            row_count: 5,
+        };
+
+        let cut = PurgeCutoff::BeforeDate(NaiveDate::from_ymd_opt(2026, 1, 2).unwrap());
+        assert_eq!(
+            decide_partition_purge(&p_old, cut, PartitionDecision::Drop),
+            PartitionDecision::Drop
+        );
+        assert!(matches!(
+            decide_partition_purge(&p_max, cut, PartitionDecision::Drop),
+            PartitionDecision::Skip { .. }
+        ));
+
+        // Cutoff strictly earlier than upper bound -> skip straddling partition
+        let earlier = PurgeCutoff::BeforeDate(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
+        assert!(matches!(
+            decide_partition_purge(&p_old, earlier, PartitionDecision::Drop),
+            PartitionDecision::Skip { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_dynamic_partition_properties_from_create_ddl() {
+        let ddl = r#"CREATE TABLE `mfg__lot` (
+  `__cdc_date` DATE NOT NULL
+)
+PROPERTIES (
+"replication_allocation" = "tag.location.default: 1",
+"dynamic_partition.enable" = "true",
+"dynamic_partition.time_unit" = "DAY",
+"dynamic_partition.start" = "-30",
+"dynamic_partition.end" = "3",
+"dynamic_partition.prefix" = "p"
+);"#;
+        let props = parse_dynamic_partition_properties(ddl);
+        assert_eq!(
+            props.get("dynamic_partition.start").map(String::as_str),
+            Some("-30")
+        );
+        assert_eq!(
+            props.get("dynamic_partition.time_unit").map(String::as_str),
+            Some("DAY")
+        );
+        assert_eq!(props.len(), 5);
+    }
+}

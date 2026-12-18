@@ -158,7 +158,7 @@ async fn k8s_lease_election_passes_conformance_via_tower_service_and_real_loopba
 
     let bound = k8s.bind_loopback().await;
     let uri: http::Uri = bound.uri().parse().unwrap();
-    let http_client = kube::Client::try_from(kube::Config::new(uri)).unwrap();
+    let http_client = dse_coord_k8s::try_kube_client_from_config(kube::Config::new(uri)).unwrap();
     let clock_http = Arc::new(ManualClock::new(Utc::now()));
     let seq_http = std::sync::atomic::AtomicU64::new(0);
     conformance::leader(

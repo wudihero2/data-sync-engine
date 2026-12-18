@@ -1277,3 +1277,115 @@ tables:
     let _ = std::fs::remove_file(&yaml_path);
     srv.stop().await;
 }
+
+#[tokio::test]
+async fn cli_purge_preview_displays_partitions_estimates_and_enforces_raw_and_log_rules() {
+    let srv = RunningServer::start().await;
+    let oper_token = srv.issue_token("oper1").await;
+
+    // 1. Log partition drop preview displays partitions, estimated_rows, method
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "purge",
+            "preview",
+            "--table",
+            "lot_hist",
+            "--target",
+            "log",
+            "--method",
+            "drop_partition",
+            "--params",
+            r#"{"partitions":["p20260101","p20260102"],"estimated_rows":4200}"#,
+            "--reason",
+            "30-day retention",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    assert!(out.contains("drop_partition"), "{out}");
+    assert!(out.contains("p20260101, p20260102"), "{out}");
+    assert!(out.contains("4200"), "{out}");
+
+    // 2. dynamic_partition_ttl on log is rejected (log uses AUTO PARTITION)
+    let (code, _, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "purge",
+            "preview",
+            "--table",
+            "lot_hist",
+            "--target",
+            "log",
+            "--method",
+            "dynamic_partition_ttl",
+            "--reason",
+            "should fail",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+    assert!(err.contains("AUTO PARTITION"), "{err}");
+
+    // 3. Raw purge without --allow-raw-purge is refused
+    let (code, _, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "purge",
+            "preview",
+            "--table",
+            "lot_hist",
+            "--target",
+            "raw",
+            "--method",
+            "truncate_partition",
+            "--reason",
+            "should fail",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+    assert!(err.contains("allow_raw_purge"), "{err}");
+
+    // 4. Raw purge with --allow-raw-purge succeeds in JSON mode
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "purge",
+            "preview",
+            "--table",
+            "lot_hist",
+            "--target",
+            "raw",
+            "--method",
+            "truncate_partition",
+            "--allow-raw-purge",
+            "--params",
+            r#"{"partitions":["p20260101"],"estimated_rows":123}"#,
+            "--reason",
+            "explicit raw retention",
+        ],
+        Some(&oper_token),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "stderr: {err}");
+    let pv: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(pv["purge_preview"]["target"], "raw");
+    assert_eq!(pv["purge_preview"]["method"], "truncate_partition");
+    assert_eq!(pv["purge_preview"]["allow_raw_purge"], true);
+    assert_eq!(pv["purge_preview"]["estimated_rows"], 123);
+
+    srv.stop().await;
+}

@@ -10,6 +10,8 @@ it = []
 [dependencies]
 dse-core = { path = "../dse-core" }
 opendal.workspace = true
+opendal-core.workspace = true
+rustls.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

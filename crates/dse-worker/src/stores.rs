@@ -144,6 +144,7 @@ impl WorkerStores {
                 if !s.path_style {
                     builder = builder.enable_virtual_host_style();
                 }
+                dse_state_s3::install_rustls_crypto_provider();
                 let op = Operator::new(builder)
                     .map_err(|e| Error::Backend(format!("failed to init S3 operator: {e}")))?;
                 let store = S3StateStore::new(op).with_retention(s.retention)?;
@@ -186,9 +187,11 @@ impl WorkerStores {
             }
             CoordMode::K8s => {
                 let k = &cfg.coordination.k8s;
-                let client = kube::Client::try_default().await.map_err(|e| {
-                    Error::Backend(format!("failed to initialize Kubernetes client: {e}"))
-                })?;
+                let client = dse_coord_k8s::try_default_kube_client()
+                    .await
+                    .map_err(|e| {
+                        Error::Backend(format!("failed to initialize Kubernetes client: {e}"))
+                    })?;
                 let k8s_cfg = K8sCoordConfig {
                     pod_id: cfg.worker_id.clone(),
                     bind_addr: k.rpc_bind.clone(),

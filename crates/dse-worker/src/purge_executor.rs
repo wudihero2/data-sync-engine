@@ -1,0 +1,499 @@
+//! Real [`JobExecutor`] implementation for Purge (`JobAction::Purge`) jobs covering:
+//! - Doris `log` tables via `dse-purge-doris` (`drop_partition`, `truncate_partition`, or
+//!   bounded `lightweight_delete`; `dynamic_partition_ttl` is forbidden on `log`)
+//! - Doris `raw` tables via `dse-purge-doris` (defaults to off; requires explicit opt-in)
+//! - Doris DataInit `backup` (`{table}__shadow`) retention cleanup via `dse-purge-doris`
+//! - Oracle CDC tables via `dse-source-oracle::purge` (`OracleClient::purge_preview` +
+//!   `OracleClient::purge_execute` with freshly reported `PurgeGuards`)
+//!
+//! After every Doris `log`/`raw` purge, records the purged bound in [`ConfigStore`] so Replay
+//! and Reconcile refuse earlier starts. Emits `DSE-009` (`AlertKind::PurgeDone`) via `dse-ops`.
+
+use crate::runtime::{JobExecutor, StubJobExecutor, WorkerAlertRouter};
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use dse_core::meta_columns::MetaColumnNames;
+use dse_core::traits::{ConfigStore, StateStore};
+use dse_core::{Error, Result, Split};
+use dse_jobs::{JobAction, JobSpec, PurgeParams, PurgeTarget};
+use dse_ops::{AlertContext, AlertKind, AlertLang};
+use dse_purge_doris::{
+    DEFAULT_DELETE_BATCH_ROWS, DorisPurgeClient, DorisPurgeLayer, DorisPurgeMethod,
+    DorisPurgeRequest, DynamicPartitionConfig, PartitionPurgeOp, PurgeCutoff,
+};
+use dse_source_oracle::OracleClient;
+use dse_source_oracle::purge::{
+    DEFAULT_DELETE_BATCH_ROWS as ORACLE_DEFAULT_BATCH_ROWS, PurgeGuards,
+    PurgeMethod as OracleMethod, PurgePlan as OraclePurgePlan, PurgeRequest as OraclePurgeRequest,
+};
+use dse_source_oracle::schema::SourceSchema;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::info;
+
+/// Physical Doris table binding for one logical sync table.
+#[derive(Debug, Clone)]
+pub struct DorisTableBinding {
+    pub log_db: String,
+    pub log_table: String,
+    pub raw_db: String,
+    pub raw_table: String,
+    pub meta_columns: MetaColumnNames,
+    /// Table-level explicit opt-in for raw purge (still defaults to `false`).
+    pub allow_raw_purge: bool,
+    /// Optional default time/serial column for raw lightweight delete.
+    pub raw_delete_column: Option<String>,
+}
+
+impl DorisTableBinding {
+    pub fn default_for(logical_table: &str) -> Self {
+        Self {
+            log_db: "log".into(),
+            log_table: logical_table.to_string(),
+            raw_db: "raw".into(),
+            raw_table: logical_table.to_string(),
+            meta_columns: MetaColumnNames::defaults(),
+            allow_raw_purge: false,
+            raw_delete_column: None,
+        }
+    }
+}
+
+/// Supplies fresh [`PurgeGuards`] for Oracle CDC table purge immediately before preview & execute.
+#[async_trait]
+pub trait OraclePurgeGuardsProvider: Send + Sync {
+    async fn fresh_guards(&self, logical_table: &str) -> Result<PurgeGuards>;
+}
+
+/// Reads `hw` and `holes` from [`StateStore`] checkpoint JSON and combines with active job
+/// low watermarks (defaults to empty when no active DataInit/Replay jobs are tracked).
+pub struct StateStoreOracleGuardsProvider {
+    state_store: Arc<dyn StateStore>,
+}
+
+impl StateStoreOracleGuardsProvider {
+    pub fn new(state_store: Arc<dyn StateStore>) -> Self {
+        Self { state_store }
+    }
+}
+
+#[async_trait]
+impl OraclePurgeGuardsProvider for StateStoreOracleGuardsProvider {
+    async fn fresh_guards(&self, logical_table: &str) -> Result<PurgeGuards> {
+        let Some(cp) = self.state_store.load(logical_table).await? else {
+            // Leave guards None so `PurgeGuards::safe_bound()` refuses with a clear explanation.
+            return Ok(PurgeGuards::default());
+        };
+        let hw = cp.state.get("hw").and_then(serde_json::Value::as_u64);
+        let holes = cp
+            .state
+            .get("holes")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        v.as_u64()
+                            .or_else(|| v.get("id").and_then(serde_json::Value::as_u64))
+                            .or_else(|| v.get("start").and_then(serde_json::Value::as_u64))
+                    })
+                    .collect::<Vec<u64>>()
+            })
+            .or_else(|| hw.map(|_| Vec::new()));
+        let active_jobs = cp
+            .state
+            .get("active_job_low_watermarks")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_u64)
+                    .collect::<Vec<u64>>()
+            })
+            .unwrap_or_default();
+
+        Ok(PurgeGuards {
+            applied_high_watermark: hw,
+            open_hole_starts: holes,
+            active_job_low_watermarks: Some(active_jobs),
+        })
+    }
+}
+
+/// Registered Oracle CDC purge target bound to a logical table or source key.
+#[derive(Clone)]
+pub struct OracleCdcPurgeTarget {
+    pub source_name: String,
+    pub client: Arc<OracleClient>,
+    pub schema: SourceSchema,
+    pub guards: Arc<dyn OraclePurgeGuardsProvider>,
+}
+
+/// Executes `JobAction::Purge` splits across Doris (`log`, `raw`, `backup`) and Oracle CDC,
+/// delegating all non-Purge splits to `fallback`.
+pub struct PurgeJobExecutor {
+    doris: Option<DorisPurgeClient>,
+    config_store: Arc<dyn ConfigStore>,
+    alerts: WorkerAlertRouter,
+    doris_targets: HashMap<String, DorisTableBinding>,
+    oracle_targets: HashMap<String, OracleCdcPurgeTarget>,
+    fallback: Arc<dyn JobExecutor>,
+    alert_lang: AlertLang,
+}
+
+impl PurgeJobExecutor {
+    pub fn new(
+        doris: Option<DorisPurgeClient>,
+        config_store: Arc<dyn ConfigStore>,
+        alerts: WorkerAlertRouter,
+    ) -> Self {
+        Self {
+            doris,
+            config_store,
+            alerts,
+            doris_targets: HashMap::new(),
+            oracle_targets: HashMap::new(),
+            fallback: Arc::new(StubJobExecutor),
+            alert_lang: AlertLang::ZhTw,
+        }
+    }
+
+    pub fn with_doris_target(
+        mut self,
+        logical_table: impl Into<String>,
+        binding: DorisTableBinding,
+    ) -> Self {
+        self.doris_targets.insert(logical_table.into(), binding);
+        self
+    }
+
+    pub fn with_oracle_target(
+        mut self,
+        key: impl Into<String>,
+        target: OracleCdcPurgeTarget,
+    ) -> Self {
+        self.oracle_targets.insert(key.into(), target);
+        self
+    }
+
+    pub fn with_fallback(mut self, fallback: Arc<dyn JobExecutor>) -> Self {
+        self.fallback = fallback;
+        self
+    }
+
+    pub fn with_alert_lang(mut self, lang: AlertLang) -> Self {
+        self.alert_lang = lang;
+        self
+    }
+
+    async fn emit_purge_done(&self, table: &str, source: &str, detail: String) {
+        let event = AlertKind::PurgeDone.render(
+            self.alert_lang,
+            &AlertContext {
+                table: Some(table.to_string()),
+                source: Some(source.to_string()),
+                action: Some("Purge".into()),
+                detail: Some(detail),
+                ..Default::default()
+            },
+        );
+        self.alerts.emit(&event).await;
+    }
+
+    fn build_doris_request(
+        &self,
+        spec: &JobSpec,
+        params: &PurgeParams,
+        layer: DorisPurgeLayer,
+        now_utc: DateTime<Utc>,
+    ) -> Result<DorisPurgeRequest> {
+        let binding = self
+            .doris_targets
+            .get(&spec.table)
+            .cloned()
+            .unwrap_or_else(|| DorisTableBinding::default_for(&spec.table));
+
+        let (database, table) = match layer {
+            DorisPurgeLayer::Log => (binding.log_db, binding.log_table),
+            DorisPurgeLayer::Raw => (binding.raw_db, binding.raw_table),
+        };
+        let allow_raw_purge = params.allow_raw_purge || binding.allow_raw_purge;
+
+        let default_method = match layer {
+            DorisPurgeLayer::Log => "drop_partition",
+            DorisPurgeLayer::Raw => "drop_partition",
+        };
+        let method_str = params
+            .method
+            .as_deref()
+            .unwrap_or(default_method)
+            .trim()
+            .to_ascii_lowercase();
+
+        let cutoff = if let Some(serial) = params.before_serial {
+            Some(PurgeCutoff::BeforeSerial(serial))
+        } else if let Some(t) = params.before_time {
+            Some(PurgeCutoff::BeforeTime(t))
+        } else {
+            params
+                .retention_days
+                .map(|d| PurgeCutoff::BeforeTime(now_utc - ChronoDuration::days(i64::from(d))))
+        };
+
+        let method = match method_str.as_str() {
+            "dynamic_partition_ttl" | "dynamic_partition" | "ttl" => {
+                let retain_days = params.retention_days.ok_or_else(|| {
+                    Error::InvalidInput("dynamic_partition_ttl requires retention_days > 0".into())
+                })?;
+                let mut cfg = DynamicPartitionConfig::days(retain_days);
+                if let Some(end) = params
+                    .extra
+                    .get("dynamic_partition_end")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    cfg.end = Some(end as u32);
+                }
+                if let Some(prefix) = params
+                    .extra
+                    .get("dynamic_partition_prefix")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    cfg.prefix = Some(prefix.to_string());
+                }
+                DorisPurgeMethod::DynamicPartitionTtl(cfg)
+            }
+            "drop_partition" | "drop" => DorisPurgeMethod::DropOrTruncatePartition {
+                op: PartitionPurgeOp::Drop,
+                cutoff: cutoff.ok_or_else(|| {
+                    Error::InvalidInput(
+                        "drop_partition requires before_time, before_serial, or retention_days"
+                            .into(),
+                    )
+                })?,
+            },
+            "truncate_partition" | "truncate" => DorisPurgeMethod::DropOrTruncatePartition {
+                op: PartitionPurgeOp::Truncate,
+                cutoff: cutoff.ok_or_else(|| {
+                    Error::InvalidInput(
+                        "truncate_partition requires before_time, before_serial, or retention_days"
+                            .into(),
+                    )
+                })?,
+            },
+            "lightweight_delete" | "delete" => DorisPurgeMethod::LightweightDelete {
+                cutoff: cutoff.ok_or_else(|| {
+                    Error::InvalidInput(
+                        "lightweight_delete requires before_time, before_serial, or retention_days"
+                            .into(),
+                    )
+                })?,
+                column: params.column.clone().or_else(|| {
+                    (layer == DorisPurgeLayer::Raw)
+                        .then_some(binding.raw_delete_column)
+                        .flatten()
+                }),
+                batch_rows: params.batch_rows.unwrap_or(DEFAULT_DELETE_BATCH_ROWS),
+                max_batches: params.max_batches,
+            },
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "unsupported Doris purge method '{other}'"
+                )));
+            }
+        };
+
+        let req = DorisPurgeRequest {
+            logical_table: spec.table.clone(),
+            database,
+            table,
+            layer,
+            allow_raw_purge,
+            meta_columns: binding.meta_columns,
+            method,
+        };
+        req.validate()?;
+        Ok(req)
+    }
+
+    async fn run_doris_layer_purge(
+        &self,
+        spec: &JobSpec,
+        params: &PurgeParams,
+        layer: DorisPurgeLayer,
+    ) -> Result<u64> {
+        let doris = self.doris.as_ref().ok_or_else(|| {
+            Error::InvalidInput("DorisPurgeClient is not configured on this worker".into())
+        })?;
+        let now = Utc::now();
+        let req = self.build_doris_request(spec, params, layer, now)?;
+        let preview = doris.preview_at(&req, now).await?;
+        info!(
+            table = %spec.table,
+            layer = layer.as_str(),
+            preview = %preview.summary,
+            "Doris purge preview computed"
+        );
+        let report = doris
+            .execute_and_record_guard(&preview, &*self.config_store)
+            .await?;
+        self.emit_purge_done(
+            &spec.table,
+            &format!("doris:{}.{}", report.database, report.table),
+            format!(
+                "{} (replay_guard={})",
+                report.summary, report.replay_guard_recorded
+            ),
+        )
+        .await;
+        Ok(report.rows_purged)
+    }
+
+    async fn run_backup_cleanup(&self, spec: &JobSpec, params: &PurgeParams) -> Result<u64> {
+        let doris = self.doris.as_ref().ok_or_else(|| {
+            Error::InvalidInput("DorisPurgeClient is not configured on this worker".into())
+        })?;
+        let database = params
+            .extra
+            .get("database")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                self.doris_targets
+                    .get(&spec.table)
+                    .map(|b| b.raw_db.clone())
+            })
+            .unwrap_or_else(|| spec.table.clone());
+        let now = params.before_time.unwrap_or_else(Utc::now);
+        let report = doris.drop_expired_backups(&database, now).await?;
+        self.emit_purge_done(
+            &spec.table,
+            &format!("doris:{database}"),
+            format!(
+                "backup retention cleanup: dropped {} table(s) [{}], skipped {}",
+                report.dropped.len(),
+                report.dropped.join(", "),
+                report.skipped.len()
+            ),
+        )
+        .await;
+        Ok(report.dropped.len() as u64)
+    }
+
+    async fn run_oracle_cdc_purge(&self, spec: &JobSpec, params: &PurgeParams) -> Result<u64> {
+        let target = self
+            .oracle_targets
+            .get(&spec.table)
+            .or_else(|| {
+                params
+                    .source
+                    .as_deref()
+                    .and_then(|s| self.oracle_targets.get(s))
+            })
+            .ok_or(Error::NotFound)?;
+
+        let guards = target.guards.fresh_guards(&spec.table).await?;
+        let plan = if let Some(plan_val) = params.extra.get("oracle_plan") {
+            serde_json::from_value::<OraclePurgePlan>(plan_val.clone())
+                .map_err(|e| Error::InvalidInput(format!("invalid oracle_plan JSON: {e}")))?
+        } else {
+            let method = match params
+                .method
+                .as_deref()
+                .unwrap_or("auto")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "auto" => OracleMethod::Auto,
+                "delete" | "lightweight_delete" => OracleMethod::Delete,
+                "truncate_partition" | "truncate" => OracleMethod::TruncatePartition,
+                "drop_partition" | "drop" => OracleMethod::DropPartition,
+                other => {
+                    return Err(Error::InvalidInput(format!(
+                        "unsupported Oracle CDC purge method '{other}'"
+                    )));
+                }
+            };
+            let retention = if let Some(days) = params.retention_days {
+                Duration::from_secs(u64::from(days) * 86_400)
+            } else if let Some(before) = params.before_time {
+                let delta = Utc::now().signed_duration_since(before);
+                delta.to_std().unwrap_or(Duration::ZERO)
+            } else if let Some(secs) = params
+                .extra
+                .get("retention_secs")
+                .and_then(serde_json::Value::as_u64)
+            {
+                Duration::from_secs(secs)
+            } else {
+                return Err(Error::InvalidInput(
+                    "oracle_cdc purge requires retention_days, before_time, or retention_secs"
+                        .into(),
+                ));
+            };
+            let mut req = OraclePurgeRequest::new(method, retention, guards.clone());
+            if let Some(batch) = params.batch_rows {
+                req.delete_batch_rows = u32::try_from(batch)
+                    .unwrap_or(ORACLE_DEFAULT_BATCH_ROWS)
+                    .max(1);
+            }
+            req.max_delete_batches = params.max_batches;
+            target.client.purge_preview(&target.schema, &req).await?
+        };
+
+        info!(
+            table = %spec.table,
+            source = %target.source_name,
+            plan = %plan.summary(),
+            "Oracle CDC purge preview computed"
+        );
+        let fresh_guards = target.guards.fresh_guards(&spec.table).await?;
+        let report = target
+            .client
+            .purge_execute(&target.schema, &plan, &fresh_guards)
+            .await?;
+
+        self.emit_purge_done(
+            &spec.table,
+            &target.source_name,
+            format!(
+                "oracle_cdc purge bound={} rows_deleted={} batches={} truncated={} dropped={} skipped={}",
+                report.bound,
+                report.rows_deleted,
+                report.batches,
+                report.truncated.len(),
+                report.dropped.len(),
+                report.skipped.len()
+            ),
+        )
+        .await;
+        Ok(report.rows_deleted)
+    }
+}
+
+#[async_trait]
+impl JobExecutor for PurgeJobExecutor {
+    async fn execute_split(&self, split: &Split) -> Result<u64> {
+        if let Some(decoded) = JobSpec::from_split(split) {
+            let spec = decoded?;
+            if let JobAction::Purge(ref params) = spec.action {
+                return match params.target {
+                    PurgeTarget::Log => {
+                        self.run_doris_layer_purge(&spec, params, DorisPurgeLayer::Log)
+                            .await
+                    }
+                    PurgeTarget::Raw => {
+                        self.run_doris_layer_purge(&spec, params, DorisPurgeLayer::Raw)
+                            .await
+                    }
+                    PurgeTarget::Backup => self.run_backup_cleanup(&spec, params).await,
+                    PurgeTarget::OracleCdc => self.run_oracle_cdc_purge(&spec, params).await,
+                };
+            }
+        }
+        self.fallback.execute_split(split).await
+    }
+
+    async fn enumerate_tick(&self, table: &str, fencing_token: u64) -> Result<Option<u64>> {
+        self.fallback.enumerate_tick(table, fencing_token).await
+    }
+}
