@@ -297,3 +297,27 @@ keda:
    - 具備 `ServiceAccount`、三種健康探針（liveness / readiness / startup）、`resources`、`PodDisruptionBudget` 與 `topologySpreadConstraints`
    - `k8s` 模式確實產出 `Lease`、僅限 `leases` 的 `Role` / `RoleBinding`，以及限制 RPC port 僅供 `dse` pods 存取的 `NetworkPolicy`
    - `keda.enabled=true` 確實產出以 `dse_work_queue_depth` 為觸發條件的 `ScaledObject`
+
+---
+
+## 7. 效能與併發調校（環境變數）
+
+以下預設值取自 `crates/dse-worker/src/config.rs` 與 `crates/dse-worker/src/main.rs`。數值小於 1 時一律當作 1。`DSE_PIPELINE_*` 只有在設定了 Doris pipeline（`DSE_DORIS_MYSQL_HOST`）時才會讀取。
+
+| 環境變數 | 預設 | 作用 | 調整方向 |
+|---|---|---|---|
+| `DSE_PIPELINE_POLL_INTERVAL_MS` | 未設定時沿用 `DSE_WORKER_POLL_INTERVAL_MS`（預設 200 ms） | CDC 串流沒有新資料時，兩次輪詢之間的間隔 | 調大可降低 Oracle 與 PG 負載，延遲會跟著增加 |
+| `DSE_PIPELINE_CONTROL_POLL_MS` | 200 ms | 串流擁有者多久讀一次該表的控制紀錄（暫停、DataInit、SwitchSource 等排隊操作） | 表很多時調大可降低 PG 讀取（`control_read`），操作開始執行會慢一點 |
+| `DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS` | 1 秒與 worker 租約 TTL 一半取小者（TTL 預設 15 s，所以是 1 s） | checkpoint 寫回 StateStore 的間隔 | 調大可降低 PG 寫入（`checkpoint_write`），重啟後要重讀的範圍會變大（log 允許重複，不會掉資料） |
+| `DSE_PIPELINE_MAX_WAIT_MS` | 250 ms | 一次 CDC 輪詢最多累積多久才寫進 log | 調大批次較大、Doris 交易較少，延遲增加 |
+| `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` | 8 | 每個 worker 同時進行的 Oracle 讀取數；拿不到名額的等待計入 `dse_stage_seconds{stage="oracle_permit_wait"}` | `oracle_permit_wait` 偏高時調大，前提是 Oracle 撐得住 |
+| `DSE_WORKER_DORIS_CONCURRENCY_LIMIT` | 8 | 每個 worker 同時寫 Doris（Stream Load、套用）的數量 | Doris BE 負載低、`stream_load` 正常而寫入排隊時調大；BE 記憶體吃緊時調小 |
+| `DSE_PG_MAX_CONNECTIONS` | 10 | worker 協調用 PG 連線池大小（StateStore 用 PG 時另開一個池，至少 4 條） | 出現取不到連線、`StaleToken` 或 `control_read` 變慢時調大；注意 PG 的 `max_connections` 要大於所有 worker 的總和 |
+
+### 7.1 worker 的 `/metrics`
+
+worker 的 `/metrics`（預設 `127.0.0.1:8081`，與 `/healthz`、`/readyz` 同一個位址）除了工作指標，還輸出各階段耗時直方圖 `dse_stage_seconds{stage}`，stage 有 `oracle_permit_wait`、`oracle_read`、`doris_gate_wait`、`stream_load`、`commit_2pc`、`wait_visible`、`apply_sql`、`checkpoint_write`、`control_read`。各階段的意義與 300 表基準值見 `docs/design.md` 13.3 與 `docs/runbook.md` 1.4。調整上表的參數前後，比較這些階段的平均值，比只看端到端延遲更容易找到瓶頸。
+
+### 7.2 寫入閘門與協調層
+
+寫入閘門的名額存在協調層的 `ConcurrencyLimiter`（pg 模式就是 PG），持有期間每 TTL/3 續約一次。協調層長時間連不上時續約會失敗，正在寫的批次會以 `StaleToken` 結束（CDC 套用不送出、兩階段 Stream Load 在 commit 前 abort），恢復後下一輪自動重試，不需要人工處理。pg 模式下，PG 的延遲與連線數要預留給這些續約。

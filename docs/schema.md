@@ -318,6 +318,12 @@ CREATE TABLE checkpoint (
                                                    --  incr_watermark, datainit:{phase, P, W}, batch_size_now…}
     updated_at      timestamptz NOT NULL DEFAULT now()
 );
+-- 引擎目前寫的 state 欄位（TableCheckpointState，新欄位都有預設值，舊 checkpoint 照常載入）：
+--   source_name, epoch, hw, holes:[{start, end, first_seen_ms}], last_batch_id, applied_batch_id,
+--   incr_watermark_ms, rewind_apply_barrier（SwitchSource 套用屏障）,
+--   switch_hole:{start, end, switched_at_ms, close_after_ms}（Q56：切換留下、待關閉的範圍）,
+--   switch_hole_audit:[{table, source_name, epoch, start, end, rows_read, open_spans,
+--                       switched_at_ms, closed_at_ms}]（已關閉的切換 hole，保留最近 16 筆）
 
 CREATE TABLE job_run (                             -- 每一次執行（主控台的工作頁、趨勢圖）
     id              bigserial PRIMARY KEY,

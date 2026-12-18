@@ -48,6 +48,23 @@
 - `dse_batch_size_current{table}`、`dse_backoff_total{table}`
 - `dse_dq_status{table,check}`（`0` pass、`1` lag、`2` diff、`3` error）
 - `dse_approvals_emergency_total`（緊急單人覆寫次數，應保持為 0，增加時須事後複核）
+- `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
+
+**階段耗時判讀**（平均值 = `rate(dse_stage_seconds_sum[5m]) / rate(dse_stage_seconds_count[5m])`；括號內是 300 表基準的平均值，出處 `docs/bench/scale-300-oracle8-2026-12-18.md`）：
+
+| stage | 基準 | 偏高時先查 |
+|---|---|---|
+| `oracle_permit_wait` | 6.38 s | Oracle 名額不夠：提高 `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` 或加 worker，同時注意 Oracle 負載 |
+| `oracle_read` | 0.53 s | Oracle 端慢查詢、缺號查詢太多（`dse_cdc_holes`） |
+| `doris_gate_wait` | 6 ms | 是否有 DataInit 或 Full 正在排空寫入閘門（見 4.2） |
+| `stream_load` | 0.27 s | Doris BE CPU、記憶體，批次大小 |
+| `commit_2pc` | 0.077 s | Doris FE 負載 |
+| `wait_visible` | 0.34 s | Doris publish 延遲、compaction 積壓 |
+| `apply_sql` | 0.46 s | 套用範圍是否過大、raw 表合併壓力 |
+| `checkpoint_write` | 7 ms | PG 或 S3 延遲 |
+| `control_read` | 3 ms | PG 延遲、`DSE_PIPELINE_CONTROL_POLL_MS` 是否太小 |
+
+基準下端到端延遲 p50 約 18 s、p95 約 64 s，大部分是 `oracle_permit_wait`。某一段比基準高出一個數量級，就從那一段查起。
 
 ---
 
@@ -88,6 +105,12 @@
    - 另一位覆核人核准後，引擎依序：排空舊來源讀寫（write gate）→ 將 `epoch` 遞增 1 → 依回捲時間二分搜尋新來源的起始 `SERIAL_ID` → 切換表綁定並恢復 CDC（同 key 新世代 `__seq` 恆大於舊世代，確保順序不倒退）。
 4. **驗證**：
    - 收到 `DSE-008`（SwitchSource 完成）通知後，於 `/overview` 確認新來源的 `HW` 持續前進、`Lag` 回落，並排程跑一次 DQ 驗證。
+5. **切換留下的 hole（Q56）**：
+   - 新來源起點以下還沒提交的號碼會變成 hole，切換後短時間內 `dse_cdc_holes` 上升是正常的，起點是 0 時會看到一個從 1 開始的大 hole。
+   - 從切換完成算起超過 `max_transaction_duration` 後，引擎會對這段範圍最後讀一次、套用讀到的資料，然後關閉 hole，並發出通知 `SwitchSource hole closed: {table}`，內容包含範圍、關閉前還開著的區段、最後一次讀到的筆數、切換時間與關閉時間；同一份紀錄存在該表 checkpoint 的 `switch_hole_audit`（保留最近 16 筆）。
+   - 過了 `max_transaction_duration` 仍沒有這則通知：查 worker log 中的 `final read of the SwitchSource hole failed`，常見原因是新來源連不上或讀取逾時；引擎每一輪都會重試，排除來源問題後會自動關閉。
+   - 一般 CDC 缺號不會被這條規則關閉，仍依 4.4 處理。
+   - 目前只有引擎的 `CdcStreamJob` 會關閉這段 hole；dse-pipeline 串流執行器接上之前，透過它切換的表看不到這則通知，hole 會一直留著，DataInit 的起點也會停在 hole 之前。
 
 ### 2.3 Replay（重播 log 至 raw）
 
@@ -185,6 +208,8 @@
    - 確認 `/jobs` 中該表已無卡死的 `leased` split 與過期 `write_gate` 租約。
    - 檢查表狀態是否仍為 `paused`（若是，確認原因後恢復），必要時重新預覽並提交高風險操作。
 
+**寫入名額失效（`StaleToken`）**：寫入閘門的名額每 TTL/3 續約一次，續約失敗（PG 斷線、名額過期）時該次寫入會以 `StaleToken` 結束：CDC 套用不送出 SQL、下一輪重拿名額再套；直接寫 raw 的兩階段 Stream Load 會在 commit 前 abort（`SHOW TRANSACTION` 顯示 `ABORTED`，不會有資料）。偶發一次不需處理；持續出現時先查 PG 連線與延遲（`checkpoint_write`、`control_read` 是否同時變慢）和 `DSE_PG_MAX_CONNECTIONS` 是否太小。
+
 ### 4.3 DQ 差異排查（`DSE-001`）
 
 DQ 檢查採**只告警、不自動修復**原則，避免在原因未明前覆蓋正確資料。收到 `DSE-001` 時依序判斷：
@@ -216,3 +241,33 @@ Oracle Sequence 分配的 `SERIAL_ID` 在並發交易下本來就會亂序可見
 3. **注意事項**：
    - 未確認缺號原因前，**切勿對 Oracle CDC 表執行 Purge 超過該缺號位置**，以免真正晚到的交易在補抓前就被清掉。
    - 確認無遺漏且來源端已無對應長交易後，依團隊流程紀錄該永久空號並觀察後續安全低水位推進。
+
+---
+
+## 5. 規模測試（scale test）
+
+用真實的 `dse-server`、`dse-worker`、`dse` CLI 對多張 CDC 表跑一段持續寫入，中途殺掉一個 worker，量延遲、資源、PG QPS 與各階段耗時。
+
+### 5.1 執行
+
+```sh
+pgrep -f scale_it || scripts/systest.sh --scale --report docs/bench/scale-300-$(date +%F).md
+```
+
+- 同一時間只跑一個 scale test（先確認 `pgrep -f scale_it` 沒有輸出）。
+- 選項（也可用對應的環境變數）：`--tables N`（預設 300，`DSE_SCALE_TABLES`）、`--rate N`（總寫入速率 rows/s，預設 200，`DSE_SCALE_RATE_RPS`）、`--duration N`（秒，預設 600，`DSE_SCALE_DURATION_SECS`）、`--workers N`（預設 3，`DSE_SCALE_WORKERS`）、`--kill-at N`（第幾秒 `SIGKILL` 一個 worker，預設 duration 的一半，`DSE_SCALE_KILL_AT_SECS`）、`--report PATH`（輸出 Markdown 報告，`DSE_SCALE_REPORT_PATH`）。
+- 會建立一個用完即丟的 Oracle schema，在 Oracle 容器的 runner 裡執行，受容器 IT 鎖與 4g 記憶體上限保護。
+- 記憶體保護線：doris-fe 或 doris-be 超過其記憶體上限的 80%，或 VM 可用記憶體低於 1536 MiB，就停止寫入並結束。在單機上碰到保護線，記錄為該硬體的上限，不算功能失敗。
+
+### 5.2 讀報告
+
+| 段落 | 看什麼 |
+|---|---|
+| Run Configuration & Lifecycle | 達成的寫入速率與錯誤數、Memory Guard 是否觸發、所有表的串流是否都拿到租約（Stream Startup）、被殺 worker 的表多久被接手（Failover Lease Takeover）、抽樣的表最後是否都追上（Sampled Final Convergence） |
+| End-to-End Lag | Oracle 提交到 `raw_v` 可見的 p50、p95、p99；分成殺 worker 前、故障轉移期間（被殺 worker 的表與其他表）、之後 |
+| Worker & Server Process Resources | 各行程 CPU 與 RSS，用來估每個 worker 的記憶體需求 |
+| Container Memory & VM Headroom | Doris、PG、Oracle 容器記憶體與 VM 剩餘記憶體，判斷離保護線多遠 |
+| PostgreSQL Coordination QPS | PG 每秒交易數與各表讀寫次數，`dse_lease` 通常最高 |
+| Stage timing summary、snapshots | 各階段的次數、總秒數與平均；判讀方式見 1.4 的階段耗時表 |
+
+比較兩次結果時，以 `docs/bench/scale-300-oracle8-2026-12-18.md` 為目前基準（延遲 p50 約 18 s、p95 約 64 s，failover 接手約 40 s，worker 峰值 RSS 約 250 MiB）。

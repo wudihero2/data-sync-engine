@@ -283,6 +283,14 @@ DataInit（CDC）期間 Doris 的套用量會變成兩倍，同時進行 DataIni
 - 等待逾時就放棄這次交換並告警，不硬換。
 - 倒退重播（CDC）或重疊區間（增量）保留，當作第二道保險。
 
+**名額續約與受保護的提交（2026-12-18 起）**
+
+- 名額有 TTL。持有共享名額、獨佔名額或交換租約（`table:{name}:write:swap`）的期間，背景每 TTL/3 續約一次，排空等待中也照樣續約；放掉名額時續約跟著停。
+- 續約失敗代表名額可能已經過期、被別人拿走，這時把該名額的 `WriteGuard` 標成失效（lost）。之後的寫入一律以 `StaleToken` 結束，不再送出任何 SQL。
+- log → raw 套用（CDC）：每一句套用 SQL（live，以及 DataInit 期間的 shadow 雙寫）送出前都先檢查 guard；失效就不套用，`applied_batch_id` 不前進，下一輪重新拿名額再套。
+- 直接寫 raw（BatchIncr、Replay、Full、DataInit 快照）走兩階段 Stream Load：先 load，**commit 前**再檢查一次 guard，失效就 abort 這個交易（`SHOW TRANSACTION` 會是 `ABORTED`），資料不會出現。這條路徑有 Doris 整合測試（`crates/dse-sink-doris/tests/guard_it.rs`）在 load 進行中讓續約失敗，確認交易被 abort、沒有任何列可見。
+- 限制：檢查發生在送出 commit 之前，送出之後才失去名額的情況擋不住；已經在 Doris 執行中的 SQL 也不會被中斷。這兩種情況靠 CDC 倒退重播與增量重疊區間補救。
+
 ## 9. SwitchSource（例如 MFGA → MFGB）
 
 MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence，不能互相比較（Q37）。
@@ -294,6 +302,16 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 
 - 輕量做法重播這 30 分鐘時，因為世代比較大，新來源的變更一定蓋過舊的，最後等於新來源的最新狀態。
 - 切換後不會自動跑 DQ；DQ 是固定排程的工作，主控台有「立刻跑一次」的按鈕（Q39）。
+
+### 9.1 切換留下的 hole 何時關閉（Q56，採 B）
+
+- 新來源的起點是「`CDC_CREATED_AT >= T0` 的第一個已提交號碼」，新的 hw 是它的前一個已提交號碼（predecessor）。兩者之間的號碼在切換當下還沒提交，讀到更新的號碼後會變成 hole；predecessor 是 0 時就是一個從 1 開始的 hole。
+- 切換時把這段範圍記在 checkpoint 的 `switch_hole`（起訖號碼、切換完成時間、`max_transaction_duration`）。舊 checkpoint 沒有這個欄位也能照常載入。
+- 從切換完成算起超過 `max_transaction_duration` 後，CDC 迴圈在拿到共享寫入名額的情況下，對這段範圍裡還開著的 hole 從新來源**最後讀一次**，讀到的列照一般流程寫進 log、再套用到 raw，然後關掉這段 hole。理由：超過最長交易時間後，持有這些號碼的交易不是已經提交（最後這次讀得到），就是已經 rollback（本來就沒有資料）。
+- 關閉時寫一筆稽核紀錄 `SwitchHoleAudit`：表名、來源、世代、範圍、關閉前還開著的區段、最後一次讀到並寫進 log 的筆數、切換時間、關閉時間。最近 16 筆存在 checkpoint 的 `switch_hole_audit`，同時送一則通知（主旨 `SwitchSource hole closed: {table}`）並寫進 log（tracing）。
+- 最後一次讀取或寫 log 失敗就不關，保留 hole，下一輪再試；錯誤原因可從 job 上查到。
+- 只有 `switch_hole` 範圍內的 hole 適用；一般 CDC 的 hole 規則不變（永不放棄、逾時只標成可疑）。
+- 目前狀態：規則實作在引擎的 `CdcStreamJob`（`crates/dse-engine`）。dse-pipeline 的串流執行器有自己的 CDC 迴圈，接上這條規則前，那條路徑上的 `switch_hole` 只會被保存、不會被關閉。
 
 ## 10. Replay
 
@@ -357,6 +375,25 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 | `dse_job_last_success_timestamp{job}` | 最後成功時間 |
 | `dse_dq_status{check}` | 0 通過、1 延遲、2 有差異、3 失敗 |
 | `dse_source_up` | 來源連得上嗎 |
+| `dse_stage_seconds{stage}` | 各階段耗時直方圖（worker 的 `/metrics`），見 13.3 |
+
+### 13.3 階段耗時（`dse_stage_seconds`）
+
+每個 worker 行程內累計，桶界為 1 ms、10 ms、100 ms、0.5 s、1 s、5 s、30 s、60 s。成功、失敗、被取消的操作都會計入。
+
+| stage | 量的是什麼 | 偏高代表 |
+|---|---|---|
+| `oracle_permit_wait` | 等 worker 的 Oracle 讀取名額（`DSE_WORKER_ORACLE_CONCURRENCY_LIMIT`） | 表多、名額少，讀取排隊；是端到端延遲的主要來源 |
+| `oracle_read` | 對 Oracle CDC 表的一次讀取 | Oracle 慢、讀取範圍大或缺號查詢太多 |
+| `doris_gate_wait` | 取得表的寫入閘門共享名額 | 有交換在排空，或 PG 協調慢 |
+| `stream_load` | Stream Load（寫 log、直接寫 raw）的 load 階段 | Doris BE 忙、批次太大 |
+| `commit_2pc` | 兩階段 Stream Load 的 commit | Doris FE 交易處理慢 |
+| `wait_visible` | commit 後等交易變成 `VISIBLE` | Doris publish 慢（BE 壓力、compaction） |
+| `apply_sql` | log → raw 的 `INSERT … SELECT` | 套用範圍大、raw 表 MOW 合併壓力 |
+| `checkpoint_write` | 寫 checkpoint 到 StateStore | PG 或 S3 慢 |
+| `control_read` | 讀表的控制紀錄、設定 | PG 慢或輪詢太頻繁 |
+
+300 表基準（[bench/scale-300-oracle8-2026-12-18.md](bench/scale-300-oracle8-2026-12-18.md)，3 個 worker、每秒 200 筆）的平均值：`oracle_permit_wait` 6.38 s、`oracle_read` 0.53 s、`apply_sql` 0.46 s、`wait_visible` 0.34 s、`stream_load` 0.27 s、`commit_2pc` 0.077 s、`checkpoint_write` 7 ms、`doris_gate_wait` 6 ms、`control_read` 3 ms。端到端延遲 p50 約 18 s、p95 約 64 s，大部分花在等 Oracle 名額。
 
 ## 14. 主控台
 

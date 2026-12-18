@@ -19,7 +19,7 @@ use crate::runtime::{EnumeratorLease, PauseController, ShutdownSignal};
 use crate::traits::{
     ApplyRequest, CdcOp, EngineSource, LogBatch, LogSink, RawApplier, RawTarget, is_oom_error,
 };
-use crate::write_gate::WriteGate;
+use crate::write_gate::{WriteGate, WriteGuard};
 use arrow::array::ArrayRef;
 use dse_coord_local::Clock;
 use dse_core::batching::{Aimd, OomAction, TriggerPolicy};
@@ -877,28 +877,27 @@ impl CdcStreamJob {
             min_serial_exclusive: None,
             job_id: self.cfg.job_id,
         };
-        let apply_res = self.raw_applier.apply_log_to_raw(&live_req).await;
-
         let dual = self.dual_apply.lock().map(|g| *g).unwrap_or_default();
-        let shadow_res = if apply_res.is_ok() && dual.active {
-            let shadow_req = ApplyRequest {
-                table: self.cfg.table.clone(),
-                target: RawTarget::Shadow,
-                batch_id_from: from_batch,
-                batch_id_to: to_batch,
-                epoch_filter: Some(dual.epoch),
-                min_serial_exclusive: Some(dual.min_serial_exclusive),
-                job_id: self.cfg.job_id,
-            };
-            self.raw_applier.apply_log_to_raw(&shadow_req).await
-        } else {
-            Ok(Default::default())
-        };
+        let shadow_req = dual.active.then(|| ApplyRequest {
+            table: self.cfg.table.clone(),
+            target: RawTarget::Shadow,
+            batch_id_from: from_batch,
+            batch_id_to: to_batch,
+            epoch_filter: Some(dual.epoch),
+            min_serial_exclusive: Some(dual.min_serial_exclusive),
+            job_id: self.cfg.job_id,
+        });
+        let res = apply_guarded(
+            self.raw_applier.as_ref(),
+            permit.guard(),
+            &live_req,
+            shadow_req.as_ref(),
+        )
+        .await;
 
         let _ = permit.release().await;
 
-        apply_res?;
-        shadow_res?;
+        res?;
         self.applied_batch_id = to_batch;
         self.checkpoint_dirty = true;
         Ok(true)
@@ -1099,5 +1098,164 @@ impl CdcStreamJob {
         }
 
         Ok(out)
+    }
+}
+
+/// Run the live apply and then the shadow apply (if any) under a shared write permit, checking
+/// `guard` before each statement: once the permit's renewal has failed, a swapper may already
+/// hold the gate, so no further statement is sent and [`Error::StaleToken`] is returned.
+async fn apply_guarded(
+    applier: &dyn RawApplier,
+    guard: &WriteGuard,
+    live: &ApplyRequest,
+    shadow: Option<&ApplyRequest>,
+) -> Result<()> {
+    guard.check()?;
+    applier.apply_log_to_raw(live).await?;
+    if let Some(req) = shadow {
+        guard.check()?;
+        applier.apply_log_to_raw(req).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::MemoryNotifier;
+    use crate::traits::ApplyReceipt;
+    use async_trait::async_trait;
+    use dse_coord_local::{Local, SystemClock};
+    use dse_core::traits::{ConcurrencyLimiter, Lease};
+
+    /// Limiter whose renewals always fail (the slot was lost, e.g. it expired in PG).
+    struct RenewFails(Arc<Local>);
+
+    #[async_trait]
+    impl ConcurrencyLimiter for RenewFails {
+        async fn acquire(
+            &self,
+            scope: &str,
+            owner: &str,
+            limit: usize,
+            ttl: Duration,
+        ) -> Result<Option<Lease>> {
+            ConcurrencyLimiter::acquire(self.0.as_ref(), scope, owner, limit, ttl).await
+        }
+        async fn renew(&self, _lease: &Lease, _ttl: Duration) -> Result<()> {
+            Err(Error::StaleToken)
+        }
+        async fn release(&self, lease: &Lease) -> Result<()> {
+            ConcurrencyLimiter::release(self.0.as_ref(), lease).await
+        }
+    }
+
+    /// Records applied targets; the live apply takes `live_delay`.
+    #[derive(Default)]
+    struct RecordingApplier {
+        calls: Mutex<Vec<RawTarget>>,
+        live_delay: Duration,
+    }
+
+    #[async_trait]
+    impl RawApplier for RecordingApplier {
+        async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
+            self.calls.lock().unwrap().push(req.target);
+            if req.target == RawTarget::Live && !self.live_delay.is_zero() {
+                tokio::time::sleep(self.live_delay).await;
+            }
+            Ok(ApplyReceipt::default())
+        }
+    }
+
+    fn gate(renew_fails: bool) -> WriteGate {
+        let clock = Arc::new(SystemClock::default());
+        let local = Arc::new(Local::new(clock.clone()));
+        let limiter: Arc<dyn ConcurrencyLimiter> = if renew_fails {
+            Arc::new(RenewFails(Arc::clone(&local)))
+        } else {
+            Arc::clone(&local) as _
+        };
+        WriteGate::new(
+            limiter,
+            local,
+            Arc::new(MemoryNotifier::new()),
+            clock,
+            2,
+            Duration::from_millis(30),
+        )
+    }
+
+    fn req(target: RawTarget) -> ApplyRequest {
+        ApplyRequest {
+            table: "t".into(),
+            target,
+            batch_id_from: 1,
+            batch_id_to: 2,
+            epoch_filter: None,
+            min_serial_exclusive: None,
+            job_id: 1,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_guard_skips_the_live_apply() {
+        let permit = gate(true).acquire_shared("t", "w").await.unwrap();
+        // The first renewal (after ttl / 3) fails and marks the guard lost.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(permit.is_lost());
+        let applier = RecordingApplier::default();
+        let res = apply_guarded(
+            &applier,
+            permit.guard(),
+            &req(RawTarget::Live),
+            Some(&req(RawTarget::Shadow)),
+        )
+        .await;
+        assert!(matches!(res, Err(Error::StaleToken)), "{res:?}");
+        assert!(applier.calls.lock().unwrap().is_empty());
+        permit.release().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guard_lost_during_the_live_apply_skips_the_shadow_apply() {
+        let permit = gate(true).acquire_shared("t", "w").await.unwrap();
+        assert!(!permit.is_lost());
+        let applier = RecordingApplier {
+            live_delay: Duration::from_secs(1),
+            ..RecordingApplier::default()
+        };
+        let res = apply_guarded(
+            &applier,
+            permit.guard(),
+            &req(RawTarget::Live),
+            Some(&req(RawTarget::Shadow)),
+        )
+        .await;
+        assert!(matches!(res, Err(Error::StaleToken)), "{res:?}");
+        assert_eq!(*applier.calls.lock().unwrap(), vec![RawTarget::Live]);
+        permit.release().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn healthy_guard_applies_live_then_shadow() {
+        let permit = gate(false).acquire_shared("t", "w").await.unwrap();
+        let applier = RecordingApplier {
+            live_delay: Duration::from_secs(1),
+            ..RecordingApplier::default()
+        };
+        apply_guarded(
+            &applier,
+            permit.guard(),
+            &req(RawTarget::Live),
+            Some(&req(RawTarget::Shadow)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *applier.calls.lock().unwrap(),
+            vec![RawTarget::Live, RawTarget::Shadow]
+        );
+        permit.release().await.unwrap();
     }
 }
