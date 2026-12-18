@@ -168,7 +168,26 @@ See [`dev/.env.example`](.env.example) for the complete list of dev-only default
 
 ## 7. Running Oracle Integration Tests in a Linux Container (`dev/it/run-oracle-it.sh`)
 
-macOS arm64 does not ship a native Oracle Instant Client 19/23 `libclntsh.dylib` for ODPI-C (`oracle` crate). Use [`dev/it/run-oracle-it.sh`](it/run-oracle-it.sh) to run `cargo test --features it` inside a throwaway Linux container (`ora2doris-dev`) that already includes Rust and Oracle Instant Client (`/opt/oracle/ic23` / `/opt/oracle/ic19`):
+macOS arm64 does not ship a native Oracle Instant Client 19/23 `libclntsh.dylib` for ODPI-C (`oracle` crate). Use [`dev/it/run-oracle-it.sh`](it/run-oracle-it.sh) to run `cargo test --features it` inside a throwaway Linux container from dse's own image `dse-oracle-it:dev`, which includes Rust and Oracle Instant Client 23 (`/opt/oracle/ic23`).
+
+### 7.1 Build the image once
+
+```sh
+./dev/it/build-image.sh        # docker build -t dse-oracle-it:dev dev/it
+```
+
+[`dev/it/Dockerfile`](it/Dockerfile) is a Linux arm64 image: `rust:1.95.0-slim-bookworm` (the workspace `rust-version`) plus Oracle Instant Client 23.26.4 Basic Light for ARM64, downloaded from Oracle's public URL in a separate build stage and checked against the SHA-256 recorded in the Dockerfile, with `libaio1`, `pkg-config`, `make`, `zlib1g-dev` and `libsqlite3-dev` for the build scripts and `LD_LIBRARY_PATH=/opt/oracle/ic23`. Base images are pinned by arm64 digest. Rebuild only when the Dockerfile changes (for example to bump the Rust or Instant Client version: update the version, URL and SHA-256 from Oracle's download page together). The build leaves the download stage as an untagged image; it is not removed automatically.
+
+### 7.2 Run the tests
+
+Easiest with throwaway Oracle users (created in the running `oracle` container and dropped afterwards):
+
+```sh
+pgrep -f scale_it; pgrep -f run-oracle-it   # both should print nothing
+DSE_IT_REQUIRED=1 crates/dse-source-oracle/it/with-oracle-users.sh dev/it/run-oracle-it.sh dse-source-oracle
+```
+
+Or with explicit credentials:
 
 ```sh
 DSE_ORACLE_DSN=oracle:1521/FREEPDB1 \
@@ -182,8 +201,9 @@ DSE_ORACLE_OWNER_PASSWORD=<owner_pw> \
 ```
 
 Notes:
-- **Local image only**: requires the local `ora2doris-dev` image (override with `DSE_ORACLE_IT_IMAGE`) and fails cleanly if it is missing — it never pulls or builds images.
-- **Isolated volumes**: mounts named Docker volumes `dse-it-target` (`CARGO_TARGET_DIR=/tmp/dse-it-target`) and `dse-cargo-registry` (`/usr/local/cargo/registry`), so the container never writes into the host `target/` directory or `~/.cargo/registry`.
+- **Local image only**: requires the local `dse-oracle-it:dev` image (override with `DSE_ORACLE_IT_IMAGE`) and fails cleanly if it is missing, pointing at `dev/it/build-image.sh` — it never pulls or builds images.
+- **One run at a time**: a lock directory (`$TMPDIR/dse-oracle-it.lock`) serialises container IT runs; the container is capped at `--memory 4g` (`DSE_IT_CONTAINER_MEMORY`) with `CARGO_BUILD_JOBS=3` (`DSE_IT_BUILD_JOBS`), runs with `--rm`, and publishes no ports.
+- **Isolated volumes**: mounts named Docker volumes `dse-it-target` (`CARGO_TARGET_DIR=/tmp/dse-it-target`) and `dse-cargo-registry` (`/usr/local/cargo/registry`), so the container never writes into the host `target/` directory or `~/.cargo/registry`. Docker recreates a missing volume automatically (for example after `dse-it-target` was removed to save disk); the next run then rebuilds the workspace from scratch, which takes several minutes.
 - **Mandatory execution**: always sets `DSE_IT_REQUIRED=1`, so missing required variables fail loudly rather than skipping tests.
 - **Env var passthrough**: automatically forwards every set variable matching `DSE_ORACLE_*`, `DSE_DORIS_*`, `DSE_S3_*`, `DSE_IT_*`, and `DSE_PG_URL` (printing only variable names, never secret values).
 - **In-container network addresses**: inside the throwaway container, services are reached over the Docker network rather than `127.0.0.1`. When running cross-engine tests (such as `dse-dq`), pass container hostnames — for example on `test_doris_pipeline_pipeline`: `DSE_ORACLE_DSN=oracle:1521/FREEPDB1`, `DSE_DORIS_MYSQL_HOST=doris-fe`, `DSE_DORIS_MYSQL_PORT=9030`, `DSE_DORIS_FE_HTTP=http://doris-fe:8030` (or `dse-oracle`, `dse-doris-fe`, `dse-postgres` on `dse_dse-net`).

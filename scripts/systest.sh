@@ -117,7 +117,7 @@ export DSE_DORIS_PASSWORD="${DSE_DORIS_PASSWORD-}"
 curl --fail --silent --show-error "${DSE_DORIS_FE_HTTP}/api/bootstrap" >/dev/null
 python3 -c 'import os,socket; host,port=os.environ["DSE_DORIS_FE_MYSQL"].rsplit(":",1); socket.create_connection((host,int(port)),timeout=5).close()'
 
-image="${DSE_ORACLE_IT_IMAGE:-ora2doris-dev}"
+image="${DSE_ORACLE_IT_IMAGE:-dse-oracle-it:dev}"
 network="${DSE_ORACLE_IT_NETWORK:-test_doris_pipeline_pipeline}"
 if ! docker image inspect "$image" >/dev/null 2>&1 || ! docker network inspect "$network" >/dev/null 2>&1 || ! docker container inspect "$DSE_IT_ORACLE_CONTAINER" >/dev/null 2>&1; then
     echo "ERROR: Local test image '$image', network '$network', or Oracle container '$DSE_IT_ORACLE_CONTAINER' is missing." >&2

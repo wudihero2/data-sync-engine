@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run Oracle Rust integration tests (`cargo test --features it`) inside a throwaway
-# Linux container (`ora2doris-dev`) that provides Oracle Instant Client (ODPI-C).
+# Linux container (`dse-oracle-it:dev`, built from dev/it/Dockerfile by dev/it/build-image.sh)
+# that provides Oracle Instant Client 23 (ODPI-C).
 #
 # Usage:
 #   DSE_ORACLE_DSN=oracle:1521/FREEPDB1 \
@@ -18,18 +19,19 @@
 #   DSE_ORACLE_DBA_PASSWORD    (required) DBA-view Oracle reader password
 #   DSE_ORACLE_OWNER           (optional) Schema owner for DML setup (default: DSE_IT_MFG)
 #   DSE_ORACLE_OWNER_PASSWORD  (optional) Schema owner password
-#   DSE_ORACLE_IT_IMAGE        (optional) Local Docker image name (default: ora2doris-dev)
+#   DSE_ORACLE_IT_IMAGE        (optional) Local Docker image name (default: dse-oracle-it:dev)
 #   DSE_ORACLE_IT_NETWORK      (optional) Docker network (auto-detects test_doris_pipeline_pipeline or dse_dse-net)
-#   IC                         (optional) Instant Client major version inside image: 23 (default) or 19
+#   IC                         (optional) Instant Client dir /opt/oracle/ic<IC> in the image (default 23;
+#                              dse-oracle-it:dev only ships 23)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-IMAGE="${DSE_ORACLE_IT_IMAGE:-ora2doris-dev}"
+IMAGE="${DSE_ORACLE_IT_IMAGE:-dse-oracle-it:dev}"
 IC_VER="${IC:-23}"
 
 usage() {
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 CRATES=()
@@ -65,7 +67,7 @@ fi
 # Verify local image exists; never pull or build implicitly.
 if ! docker image inspect "${IMAGE}" >/dev/null 2>&1; then
     echo "ERROR: Local Docker image '${IMAGE}' not found." >&2
-    echo "This script does not pull or build images. Build or tag '${IMAGE}' locally (e.g. from test_doris_pipeline/ora2doris/docker/Dockerfile.dev) or set DSE_ORACLE_IT_IMAGE." >&2
+    echo "This script does not pull or build images. Build it with dev/it/build-image.sh (tags dse-oracle-it:dev) or set DSE_ORACLE_IT_IMAGE to another local image." >&2
     exit 1
 fi
 
@@ -121,6 +123,8 @@ while IFS= read -r var; do
 done < <(compgen -e | sort)
 
 echo "[oracle-it] Image=${IMAGE} IC=${IC_VER} Network=${NETWORK} Crates=${CRATES[*]}"
+# Named volumes are created by `docker run` when missing (e.g. dse-it-target after it was removed
+# to free disk); the first run then rebuilds the workspace from scratch.
 echo "[oracle-it] Volumes: dse-it-target -> /tmp/dse-it-target, dse-cargo-registry -> /usr/local/cargo/registry"
 echo "[oracle-it] Forwarded env vars: DSE_IT_REQUIRED ${FORWARDED_NAMES[*]:-(none)}"
 
@@ -136,6 +140,7 @@ done
 echo $$ > "${LOCK_DIR}/pid"
 trap 'rm -rf "${LOCK_DIR}"' EXIT INT TERM
 # Cap memory and build parallelism so IT builds cannot OOM-kill other containers in the 16 GiB VM.
+# No ports are published (nothing listens beyond the Docker network); the container is --rm.
 docker run --rm -i \
     --memory "${DSE_IT_CONTAINER_MEMORY:-4g}" \
     -e CARGO_BUILD_JOBS="${DSE_IT_BUILD_JOBS:-3}" \

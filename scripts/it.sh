@@ -83,7 +83,7 @@ else
         RESULT_CODES+=(not-created)
     fi
     run_step host-workspace cargo test --workspace "${host_excludes[@]}" --features it
-    image="${DSE_ORACLE_IT_IMAGE:-ora2doris-dev}"
+    image="${DSE_ORACLE_IT_IMAGE:-dse-oracle-it:dev}"
     network="${DSE_ORACLE_IT_NETWORK:-test_doris_pipeline_pipeline}"
     if ! docker image inspect "$image" >/dev/null 2>&1 || ! docker network inspect "$network" >/dev/null 2>&1 || ! docker container inspect "$DSE_IT_ORACLE_CONTAINER" >/dev/null 2>&1; then
         echo 'Skipping Oracle-dependent tests: the configured local test image, network, or Oracle container is missing; nothing will be pulled or started.' >&2

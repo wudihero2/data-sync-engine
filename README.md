@@ -102,6 +102,6 @@ Oracle 來源表 ──trigger──▶ CDC 表（SERIAL_ID 遞增；I / B / U /
 CARGO_HOME="$PWD/.cargo-home" cargo test -p dse-core
 ```
 
-macOS host 不安裝 Oracle Instant Client；Oracle 測試使用已存在的 `ora2doris-dev` Linux image 和指定 Docker network。缺少 image/network 時不自動下載或建立，required 模式會回報失敗。服務憑證只從環境或 `dev/.env` 載入，不寫進版控；Doris 可用 `DSE_DORIS_*` 覆寫，僅在明確設定 `DSE_DORIS_ENV_FILE` 時載入額外檔案。開發 S3 endpoint 是 SeaweedFS；正式部署仍以公司 MinIO 為目標。
+macOS host 不安裝 Oracle Instant Client；Oracle 測試在 dse 自己的 Linux image `dse-oracle-it:dev`（`dev/it/Dockerfile`，Rust 1.95 + Instant Client 23，先用 `dev/it/build-image.sh` 建一次）裡跑，並加入指定的 Docker network。缺少 image/network 時不自動下載或建立，required 模式會回報失敗。服務憑證只從環境或 `dev/.env` 載入，不寫進版控；Doris 可用 `DSE_DORIS_*` 覆寫，僅在明確設定 `DSE_DORIS_ENV_FILE` 時載入額外檔案。開發 S3 endpoint 是 SeaweedFS；正式部署仍以公司 MinIO 為目標。
 
 目前 workspace 的 K8s rustls provider 測試修正仍在進行，新的整合 runner 尚待修正後完整重跑；本頁不宣稱所有檢查已綠燈。
