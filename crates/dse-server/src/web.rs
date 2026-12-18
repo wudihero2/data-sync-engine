@@ -127,7 +127,8 @@ impl AppState {
             notifications.clone(),
             Arc::clone(&bundle.work_queue),
         )
-        .with_config_store(Arc::clone(&bundle.config_store));
+        .with_config_store(Arc::clone(&bundle.config_store))
+        .with_state_store(Arc::clone(&bundle.state_store));
         let sessions = SessionManager::with_store(signing_key, session_ttl, bundle.session_store);
         let tokens = ApiTokenService::new(
             Arc::clone(&bundle.api_token_store),
@@ -244,11 +245,13 @@ async fn metrics_and_security_headers(
     next: Next,
 ) -> Response {
     let method = req.method().as_str().to_string();
+    // Label by route template only: a raw unmatched path would let any client create
+    // unbounded metric series.
     let path = req
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+        .unwrap_or_else(|| "<unmatched>".to_string());
     let mut resp = next.run(req).await;
     state
         .metrics
@@ -268,6 +271,11 @@ async fn metrics_and_security_headers(
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
     );
+    // Pages and API responses carry config, audit and CSRF tokens: never cache them. Static
+    // assets keep their own caching headers.
+    if path != "/static/{file}" && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     resp
 }
 
@@ -543,7 +551,13 @@ fn extract_safe_relative_path(referer: &str) -> Option<String> {
     } else {
         referer
     };
-    if path.starts_with('/') && !path.starts_with("//") {
+    // Browsers turn `/\host` into `//host` and drop tabs and newlines, so either could
+    // become an off-site redirect.
+    if path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+    {
         Some(path.to_string())
     } else {
         None
@@ -2374,7 +2388,7 @@ async fn render_approvals_page_with_preview(
             let status_css = match r.status {
                 ApprovalStatus::Pending => "pending",
                 ApprovalStatus::ApprovedExecuted | ApprovalStatus::EmergencyExecuted => "done",
-                ApprovalStatus::Rejected => "failed",
+                ApprovalStatus::Rejected | ApprovalStatus::Expired => "failed",
             };
             let can_decide = can_approve
                 && r.status == ApprovalStatus::Pending

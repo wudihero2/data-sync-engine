@@ -41,6 +41,7 @@ struct CliArgs {
     bootstrap_admin_password: Option<String>,
     session_secret: Option<String>,
     doris: Option<DorisCliConfig>,
+    approval_ttl_days: i64,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -65,6 +66,11 @@ fn parse_args() -> Result<CliArgs, String> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_TOKEN_MAX_TTL_DAYS);
+
+    let mut approval_ttl_days: i64 = env::var("DSE_APPROVAL_TTL_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(dse_server::approval::DEFAULT_APPROVAL_TTL_DAYS);
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -134,12 +140,20 @@ fn parse_args() -> Result<CliArgs, String> {
                     .parse()
                     .map_err(|_| format!("invalid --token-max-ttl-days '{raw}'"))?;
             }
+            "--approval-ttl-days" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--approval-ttl-days requires a positive integer".to_string())?;
+                approval_ttl_days = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --approval-ttl-days '{raw}'"))?;
+            }
             "--help" | "-h" => {
                 eprintln!(
                     "Usage: dse-server [--bind 127.0.0.1:8080] [--store-mode local|pg] \
                      [--pg-url URL] [--bootstrap-admin USER --bootstrap-admin-password PASS] \
                      [--session-secret SECRET] [--session-prune-interval-secs 600] \
-                     [--session-prune-batch-limit 1000]"
+                     [--session-prune-batch-limit 1000] [--approval-ttl-days 7]"
                 );
                 std::process::exit(0);
             }
@@ -162,6 +176,10 @@ fn parse_args() -> Result<CliArgs, String> {
     }
     if prune_batch_limit == 0 {
         return Err("--session-prune-batch-limit must be > 0".to_string());
+    }
+
+    if approval_ttl_days <= 0 {
+        return Err("--approval-ttl-days must be > 0".to_string());
     }
 
     if token_max_ttl_days == 0 {
@@ -235,6 +253,7 @@ fn parse_args() -> Result<CliArgs, String> {
         bootstrap_admin_password,
         session_secret,
         doris,
+        approval_ttl_days,
     })
 }
 
@@ -282,6 +301,10 @@ async fn main() {
         ),
         cli.token_cfg,
     );
+    state.approvals = state
+        .approvals
+        .clone()
+        .with_approval_ttl(chrono::Duration::days(cli.approval_ttl_days));
 
     if let Some(d) = cli.doris {
         let doris = match Doris::new(

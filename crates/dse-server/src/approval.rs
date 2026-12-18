@@ -11,7 +11,7 @@ use crate::models::{CheckpointSummary, SyncTableConfig};
 use crate::notify::NotificationDispatcher;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dse_core::traits::{ConfigStore, WorkQueue};
+use dse_core::traits::{ConfigStore, StateStore, WorkQueue};
 use dse_core::{Error, Result};
 use dse_jobs::{
     ApprovalRecord, ApprovalRecordStatus, JobSpec, PurgePreviewSummary, PurgeTarget,
@@ -64,6 +64,8 @@ pub enum ApprovalStatus {
     ApprovedExecuted,
     Rejected,
     EmergencyExecuted,
+    /// Still pending when the approval TTL ran out; it can no longer be approved.
+    Expired,
 }
 
 impl ApprovalStatus {
@@ -73,6 +75,7 @@ impl ApprovalStatus {
             Self::ApprovedExecuted => "approved_executed",
             Self::Rejected => "rejected",
             Self::EmergencyExecuted => "emergency_executed",
+            Self::Expired => "expired",
         }
     }
 
@@ -82,6 +85,7 @@ impl ApprovalStatus {
             "approved_executed" => Ok(Self::ApprovedExecuted),
             "rejected" => Ok(Self::Rejected),
             "emergency_executed" => Ok(Self::EmergencyExecuted),
+            "expired" => Ok(Self::Expired),
             other => Err(Error::Backend(format!("unknown approval status '{other}'"))),
         }
     }
@@ -122,27 +126,53 @@ pub struct ApprovalPreview {
     pub purge_preview: Option<PurgePreviewSummary>,
 }
 
-/// Extract `from_time` / `from_serial` from Replay approval params and verify against any
+/// Default time a request may stay pending before it can no longer be approved.
+pub const DEFAULT_APPROVAL_TTL_DAYS: i64 = 7;
+
+/// Canonical principal id used by the two-person rule: usernames are compared trimmed and
+/// ASCII case-insensitively, so `alice`, ` alice` and `ALICE` are one principal.
+pub fn canonical_principal(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+/// Extract `from_time` / `from_serial` from Replay approval params and verify them against the
 /// recorded `dse-purge-doris` purge guard in [`ConfigStore`].
+///
+/// The check always runs: a Replay without a start replays everything still in `log`, which
+/// the guard refuses after a purge. A start that is present but not parseable (`from_time` not
+/// an RFC 3339 string, `from_serial` not a non-negative integer) is rejected rather than treated
+/// as absent. `epoch` is the epoch `from_serial` belongs to (the table's current epoch); `None`
+/// compares it with every epoch's bound.
 pub async fn check_replay_guard_params(
     store: &dyn ConfigStore,
     table: &str,
     params: &Value,
+    epoch: Option<u32>,
 ) -> Result<()> {
-    let from_time = params
-        .get("from_time")
-        .and_then(Value::as_str)
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok());
-    let from_serial = params.get("from_serial").and_then(Value::as_u64);
-    if from_time.is_none() && from_serial.is_none() {
-        return Ok(());
+    let from_time = match params.get("from_time") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().parse::<DateTime<Utc>>().map_err(|e| {
+            Error::InvalidInput(format!("from_time '{s}' is not an RFC 3339 timestamp: {e}"))
+        })?),
+        Some(other) => {
+            return Err(Error::InvalidInput(format!(
+                "from_time must be an RFC 3339 string, got {other}"
+            )));
+        }
+    };
+    let from_serial = match params.get("from_serial") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "from_serial must be a non-negative integer, got {v}"
+            ))
+        })?),
+    };
+    let mut req = GuardCheckRequest::replay(from_time, from_serial);
+    if let Some(e) = epoch {
+        req = req.with_serial_epoch(e);
     }
-    ensure_replay_or_reconcile_allowed(
-        store,
-        table,
-        &GuardCheckRequest::replay(from_time, from_serial),
-    )
-    .await
+    ensure_replay_or_reconcile_allowed(store, table, &req).await
 }
 
 /// Persistent storage contract for two-person approval requests.
@@ -229,6 +259,10 @@ pub struct ApprovalService {
     /// Shared ConfigStore that receives the approval record the worker re-checks
     /// (`dse_jobs::verify_approved_job`) before running an approved job.
     config_store: Option<Arc<dyn ConfigStore>>,
+    /// Checkpoints, read for the table's current epoch when checking a Replay's start.
+    state_store: Option<Arc<dyn StateStore>>,
+    /// How long a request may stay pending before it can no longer be approved.
+    approval_ttl: chrono::Duration,
 }
 
 impl ApprovalService {
@@ -244,6 +278,8 @@ impl ApprovalService {
             notifier: None,
             work_queue: None,
             config_store: None,
+            state_store: None,
+            approval_ttl: chrono::Duration::days(DEFAULT_APPROVAL_TTL_DAYS),
         }
     }
 
@@ -260,6 +296,8 @@ impl ApprovalService {
             notifier: Some(notifier),
             work_queue: None,
             config_store: None,
+            state_store: None,
+            approval_ttl: chrono::Duration::days(DEFAULT_APPROVAL_TTL_DAYS),
         }
     }
 
@@ -277,6 +315,8 @@ impl ApprovalService {
             notifier: Some(notifier),
             work_queue: Some(work_queue),
             config_store: None,
+            state_store: None,
+            approval_ttl: chrono::Duration::days(DEFAULT_APPROVAL_TTL_DAYS),
         }
     }
 
@@ -290,6 +330,71 @@ impl ApprovalService {
     pub fn with_config_store(mut self, config_store: Arc<dyn ConfigStore>) -> Self {
         self.config_store = Some(config_store);
         self
+    }
+
+    /// Checkpoint store the current epoch is read from when a Replay's start is checked.
+    pub fn with_state_store(mut self, state_store: Arc<dyn StateStore>) -> Self {
+        self.state_store = Some(state_store);
+        self
+    }
+
+    /// How long a request may stay pending (default [`DEFAULT_APPROVAL_TTL_DAYS`] days).
+    pub fn with_approval_ttl(mut self, ttl: chrono::Duration) -> Self {
+        self.approval_ttl = ttl;
+        self
+    }
+
+    pub fn approval_ttl(&self) -> chrono::Duration {
+        self.approval_ttl
+    }
+
+    /// Current epoch of `table` from its checkpoint, if a state store is configured.
+    async fn current_epoch(&self, table: &str) -> Option<u32> {
+        let store = self.state_store.as_ref()?;
+        let cp = store.load(table).await.ok().flatten()?;
+        cp.state
+            .get("epoch")
+            .and_then(Value::as_u64)
+            .and_then(|e| u32::try_from(e).ok())
+    }
+
+    /// Check a Replay request's start against the purge guard (no-op for other actions or
+    /// without a config store).
+    async fn check_replay_guard(&self, req: &ApprovalRequest) -> Result<()> {
+        if req.action != DangerousAction::Replay {
+            return Ok(());
+        }
+        let Some(ref store) = self.config_store else {
+            return Ok(());
+        };
+        let epoch = self.current_epoch(&req.target_table).await;
+        check_replay_guard_params(store.as_ref(), &req.target_table, &req.params, epoch).await
+    }
+
+    async fn deny(
+        &self,
+        actor: &str,
+        role: Role,
+        existing: &ApprovalRequest,
+        result: &str,
+        note: Option<&str>,
+    ) -> Result<()> {
+        self.audit
+            .append(AuditEntry {
+                id: 0,
+                timestamp: Utc::now(),
+                actor: actor.to_string(),
+                role,
+                action: format!("approval.approve.{}", existing.action.as_str()),
+                target: format!("{}#{}", existing.target_table, existing.id),
+                before: Some(serde_json::to_value(existing).unwrap_or(Value::Null)),
+                after: None,
+                result: result.into(),
+                emergency: false,
+                reason: note.map(str::to_string),
+            })
+            .await
+            .map(|_| ())
     }
 
     pub fn replace_notifier(&mut self, notifier: NotificationDispatcher) {
@@ -554,7 +659,7 @@ impl ApprovalService {
             target_table: target.to_string(),
             params,
             reason: reason_clean.to_string(),
-            requested_by: actor.to_string(),
+            requested_by: actor.trim().to_string(),
             requested_at: Utc::now(),
             status: ApprovalStatus::Pending,
             decided_by: None,
@@ -563,6 +668,7 @@ impl ApprovalService {
             emergency: false,
             execution_stub: None,
         };
+        self.check_replay_guard(&req).await?;
         let saved = self.store.insert(req).await?;
 
         self.audit
@@ -623,25 +729,33 @@ impl ApprovalService {
         if existing.status != ApprovalStatus::Pending {
             return Err(Error::Conflict);
         }
-        if existing.requested_by == actor {
-            self.audit
-                .append(AuditEntry {
-                    id: 0,
-                    timestamp: Utc::now(),
-                    actor: actor.to_string(),
-                    role,
-                    action: format!("approval.approve.{}", existing.action.as_str()),
-                    target: format!("{}#{id}", existing.target_table),
-                    before: Some(serde_json::to_value(&existing).unwrap_or(Value::Null)),
-                    after: None,
-                    result: "denied:self_approval".into(),
-                    emergency: false,
-                    reason: note.map(str::to_string),
-                })
+        if canonical_principal(&existing.requested_by) == canonical_principal(actor) {
+            self.deny(actor, role, &existing, "denied:self_approval", note)
                 .await?;
             return Err(Error::InvalidInput(
                 "two-person rule: approver must be a different user than requester".into(),
             ));
+        }
+        if Utc::now() - existing.requested_at > self.approval_ttl {
+            let mut expired = existing.clone();
+            expired.status = ApprovalStatus::Expired;
+            expired.decided_at = Some(Utc::now());
+            self.store
+                .transition(id, ApprovalStatus::Pending, expired)
+                .await?;
+            self.deny(actor, role, &existing, "denied:expired", note)
+                .await?;
+            return Err(Error::InvalidInput(format!(
+                "approval {id} expired: requested at {} and not approved within {} day(s); submit a new request",
+                existing.requested_at.to_rfc3339(),
+                self.approval_ttl.num_days()
+            )));
+        }
+        // The purge guard may have advanced since the request was made.
+        if let Err(e) = self.check_replay_guard(&existing).await {
+            self.deny(actor, role, &existing, "denied:replay_guard", note)
+                .await?;
+            return Err(e);
         }
 
         let before = serde_json::to_value(&existing).unwrap_or(Value::Null);
@@ -669,13 +783,30 @@ impl ApprovalService {
             next.target_table
         ));
 
+        let pending = self.store.get(id).await?.ok_or(Error::NotFound)?;
         let updated = self
             .store
             .transition(id, ApprovalStatus::Pending, next)
             .await?;
 
         // Idempotent on approval_id: deterministic job_id ensures WorkQueue enqueues at most once.
-        let enqueued_job_id = self.enqueue_approved_job(&updated).await?;
+        // If the job cannot be enqueued, put the request back to Pending so it can be approved
+        // again instead of staying approved without a job.
+        let enqueued_job_id = match self.enqueue_approved_job(&updated).await {
+            Ok(job_id) => job_id,
+            Err(e) => {
+                let rollback = self
+                    .store
+                    .transition(id, ApprovalStatus::ApprovedExecuted, pending)
+                    .await;
+                let result = match rollback {
+                    Ok(_) => "failed:enqueue:rolled_back_to_pending",
+                    Err(_) => "failed:enqueue:rollback_failed",
+                };
+                self.deny(actor, role, &updated, result, note).await?;
+                return Err(e);
+            }
+        };
 
         self.audit
             .append(AuditEntry {
@@ -884,6 +1015,180 @@ mod tests {
         )
         .await
         .unwrap();
+        let spec = leased_spec(&local).await;
+        dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
+    }
+
+    fn bare_service(store: Arc<InMemoryApprovalStore>) -> ApprovalService {
+        ApprovalService::new(
+            store,
+            Arc::new(InMemoryAuditStore::new()),
+            Arc::new(Metrics::new()),
+        )
+    }
+
+    /// A Replay with no start (or one that cannot be parsed) replays everything still in the
+    /// log. After a purge that must be refused, both when requested and when approved (a purge
+    /// may have run in between).
+    #[tokio::test]
+    async fn replay_is_checked_against_the_purge_guard_and_bad_starts_are_rejected() {
+        let local = Arc::new(Local::default());
+        let svc = service(&local);
+        let req = svc
+            .request(
+                "oper1",
+                Role::Operator,
+                DangerousAction::Replay,
+                "t",
+                json!({}),
+                "fix",
+            )
+            .await
+            .unwrap();
+        dse_purge_doris::record_purge_bound(
+            &*local,
+            "t",
+            dse_purge_doris::DorisPurgeLayer::Log,
+            dse_purge_doris::LayerPurgeBound {
+                purged_before_time: Some("2026-06-01T00:00:00Z".parse().unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let err = svc
+            .approve_and_execute("appr1", Role::Approver, req.id, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no start was given"), "{err}");
+
+        for bad in [
+            json!({"from_time": "yesterday"}),
+            json!({"from_time": 5}),
+            json!({"from_serial": "12"}),
+            json!({"from_serial": -1}),
+        ] {
+            assert!(
+                matches!(
+                    check_replay_guard_params(&*local, "fresh", &bad, None).await,
+                    Err(Error::InvalidInput(_))
+                ),
+                "{bad} must be rejected"
+            );
+        }
+        // No purge recorded for the table: an unbounded replay is fine.
+        check_replay_guard_params(&*local, "fresh", &json!({}), None)
+            .await
+            .unwrap();
+    }
+
+    /// The requester cannot approve their own request under another spelling of their name.
+    #[tokio::test]
+    async fn self_approval_is_refused_for_the_same_principal_in_another_spelling() {
+        let local = Arc::new(Local::default());
+        let svc = service(&local);
+        let params = json!({"target": "log", "retention_days": 7});
+        for approver in [" alice", "ALICE", "Alice "] {
+            let req = svc
+                .request(
+                    "alice",
+                    Role::Admin,
+                    DangerousAction::Purge,
+                    "t",
+                    params.clone(),
+                    "x",
+                )
+                .await
+                .unwrap();
+            let err = svc
+                .approve_and_execute(approver, Role::Admin, req.id, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("two-person rule"),
+                "{approver}: {err}"
+            );
+        }
+    }
+
+    /// A request older than the approval TTL (default 7 days) can no longer be approved.
+    #[tokio::test]
+    async fn expired_requests_cannot_be_approved() {
+        let local = Arc::new(Local::default());
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let svc = bare_service(Arc::clone(&store))
+            .with_work_queue(Arc::clone(&local) as _)
+            .with_config_store(Arc::clone(&local) as _);
+        let old = store
+            .insert(ApprovalRequest {
+                id: 0,
+                action: DangerousAction::Purge,
+                target_table: "t".into(),
+                params: json!({"target": "log", "retention_days": 7}),
+                reason: "x".into(),
+                requested_by: "oper1".into(),
+                requested_at: Utc::now() - chrono::Duration::days(8),
+                status: ApprovalStatus::Pending,
+                decided_by: None,
+                decided_at: None,
+                decision_note: None,
+                emergency: false,
+                execution_stub: None,
+            })
+            .await
+            .unwrap();
+        let err = svc
+            .approve_and_execute("appr1", Role::Approver, old.id, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expired"), "{err}");
+        assert_ne!(
+            store.get(old.id).await.unwrap().unwrap().status,
+            ApprovalStatus::ApprovedExecuted
+        );
+        assert!(
+            local
+                .lease("w", 1, Duration::from_secs(30))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// When the job cannot be enqueued after approval, the request is not left approved without
+    /// a job: it goes back to Pending and a later approval succeeds.
+    #[tokio::test]
+    async fn failed_enqueue_leaves_the_request_pending_and_retryable() {
+        let local = Arc::new(Local::default());
+        let store = Arc::new(InMemoryApprovalStore::new());
+        // A work queue without a config store for approval records: enqueue fails.
+        let broken = bare_service(Arc::clone(&store)).with_work_queue(Arc::clone(&local) as _);
+        let req = broken
+            .request(
+                "oper1",
+                Role::Operator,
+                DangerousAction::Purge,
+                "t",
+                json!({"target": "log", "retention_days": 7}),
+                "x",
+            )
+            .await
+            .unwrap();
+        broken
+            .approve_and_execute("appr1", Role::Approver, req.id, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            store.get(req.id).await.unwrap().unwrap().status,
+            ApprovalStatus::Pending
+        );
+        let fixed = bare_service(Arc::clone(&store))
+            .with_work_queue(Arc::clone(&local) as _)
+            .with_config_store(Arc::clone(&local) as _);
+        fixed
+            .approve_and_execute("appr1", Role::Approver, req.id, None)
+            .await
+            .unwrap();
         let spec = leased_spec(&local).await;
         dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
     }

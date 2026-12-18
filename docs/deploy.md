@@ -256,7 +256,7 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 | `dse_table_lag_seconds` | gauge | `table` | 單表最新 checkpoint 記錄的同步延遲秒數 |
 | `dse_table_holes` | gauge | `table` | 單表目前尚未補齊的 CDC 缺號數 |
 | `dse_table_suspect_holes` | gauge | `table` | 單表逾時疑似遺漏的 CDC 缺號數 |
-| `dse_http_requests_total` | counter | `method`, `path`, `status` | Console / API HTTP 請求計數 |
+| `dse_http_requests_total` | counter | `method`, `path`, `status` | Console / API HTTP 請求計數；`path` 是路由樣板（例如 `/api/v1/tables/{name}`），沒有對應路由的請求一律記為 `<unmatched>` |
 | `dse_audit_entries_total` | counter | 無 | Append-only 稽核紀錄總數 |
 
 ### 5.2 啟用 KEDA `ScaledObject`
@@ -297,6 +297,15 @@ keda:
    - 具備 `ServiceAccount`、三種健康探針（liveness / readiness / startup）、`resources`、`PodDisruptionBudget` 與 `topologySpreadConstraints`
    - `k8s` 模式確實產出 `Lease`、僅限 `leases` 的 `Role` / `RoleBinding`，以及限制 RPC port 僅供 `dse` pods 存取的 `NetworkPolicy`
    - `keda.enabled=true` 確實產出以 `dse_work_queue_depth` 為觸發條件的 `ScaledObject`
+
+### 6.1 Console 與 API 的安全設定
+
+- **核可期限**：雙人覆核申請在 `DSE_APPROVAL_TTL_DAYS`（或 `--approval-ttl-days`，預設 7 天）內沒有被核准，就不能再核准：嘗試核准時狀態會變成 `expired`，需要重新送審。
+- **雙人規則**：申請人與核准人用正規化後的帳號比對（去掉前後空白、不分大小寫），所以 `alice` 與 `Alice` 視為同一人。注意：API token 只能由管理員產生，產生者會看到明文，所以管理員可以用替別人產生的 token 代替對方送審或核准；需要嚴格雙人分離時，請讓核准一律在 console 進行，並檢查稽核中 `token.create` 的產生者。
+- **核准失敗會退回**：核准後若工作無法寫進佇列，申請會退回 `pending`（稽核記錄 `failed:enqueue:rolled_back_to_pending`），排除問題後可以再核准一次。
+- **Replay 的起點**：送審與核准時都會比對 purge guard；沒有起點的 Replay 在做過 purge 之後一律拒絕，`from_time`（RFC 3339 字串）或 `from_serial`（非負整數）格式不對時直接拒絕，不會當成沒給。
+- **`/api/v1/jobs`**：一次最多回傳 `limit` 筆（預設 500，上限 5000；`limit=0` 回 400），回應的 `truncated` 表示清單被截斷。
+- **快取**：除了 `/static/*`，所有回應都帶 `Cache-Control: no-store`。
 
 ---
 

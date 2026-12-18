@@ -14,8 +14,8 @@
 | dse-purge-doris sql.rs ~141-212、types.rs:337 | log 的 BeforeSerial purge 沒有限定來源或 epoch；SwitchSource 之後可能刪到另一個來源的新資料 | 高 |
 | dse-state-doris DorisConfigStore::put | CAS 只靠 process 內的 mutex；k8s 模式下多個 pod 可能同時寫贏，purge guard 可能遺失 | 高（k8s + Doris state 模式） |
 | dse-jobs from_split | worker 只要看到 split 帶 approval_id 就信任，沒有回頭確認核可狀態 | 中 |
-| dse-server approval.rs:134 | 核可時沒有 from_time/from_serial 的 replay 仍會通過（guard 執行時會擋下） | 中 |
-| dse-server approval.rs:574 | 雙人規則用大小寫敏感的字串比對；核可沒有期限；入列失敗時狀態已經是 ApprovedExecuted | 中 |
+| dse-server approval.rs:134 | 核可時沒有 from_time/from_serial 的 replay 仍會通過（guard 執行時會擋下） | 中（第四輪已修） |
+| dse-server approval.rs:574 | 雙人規則用大小寫敏感的字串比對；核可沒有期限；入列失敗時狀態已經是 ApprovedExecuted | 中（第四輪已修） |
 | dse-dq checks.rs:316-337 | CDC 表是空的而且沒設時間窗時回報 Pass，應該是「無法判定」 | 中 |
 | dse-dq checks.rs ~259 | segment 指紋不一致但逐筆比對沒找到差異時仍回報 Pass | 中 |
 | dse-dq lag.rs ~168 | 跨過 log 高水位的 bucket 整個算成 Lag，會遮住高水位以下真正缺的資料 | 低（第三輪已修） |
@@ -64,6 +64,20 @@
 4. dse-purge-doris：raw 表的 `DATE` / `DATETIME` 分區界線用設定的時區解讀。
    - `DorisPurgeClient::with_raw_partition_time_zone(tz)`（預設 UTC）只用在 raw 層；log 層一律 UTC。`decide_partition_purge_in` 依時區換算（上界取較晚的時刻、日期截止點取較早的時刻；時區裡不存在的時間就略過該分區）。
    - 測試 `date_partitions_of_a_local_time_zone_end_at_local_midnight`（當成 UTC 午夜時，洛杉磯時區的分區會被誤判可刪）。
+
+## 第四輪已修（dse-server 核可流程，每項都先有失敗的測試）
+1. Replay 的 purge guard 檢查改成一定會做，並且在送審與核准時都檢查（核准前可能又做過 purge）。
+   - `check_replay_guard_params` 不再在沒有起點時直接放行；`from_time` 不是 RFC 3339 字串、`from_serial` 不是非負整數時回 InvalidInput，不再當成沒給。
+   - 用表的 checkpoint 取得目前 epoch，透過 `with_serial_epoch` 帶入（`ApprovalService::with_state_store`）。console 送審（web.rs）原本完全沒有檢查，現在由 `ApprovalService::request` 統一處理。
+   - 測試 `replay_is_checked_against_the_purge_guard_and_bad_starts_are_rejected`。
+2. 雙人規則改用正規化帳號（`canonical_principal`：去空白、不分大小寫）；新增核可期限（`DSE_APPROVAL_TTL_DAYS` / `--approval-ttl-days`，預設 7 天），逾期的申請在嘗試核准時改成 `expired` 並拒絕。
+   - 測試 `self_approval_is_refused_for_the_same_principal_in_another_spelling`、`expired_requests_cannot_be_approved`。
+3. 核准後入列失敗時，申請從 `ApprovedExecuted` 退回 `Pending`（稽核 `failed:enqueue:rolled_back_to_pending`），可以再核准。測試 `failed_enqueue_leaves_the_request_pending_and_retryable`。
+4. 核准時計算真正的 Doris purge preview：在 dse-server 內做不合理，沒有做。需要：
+   - 把 dse-worker `purge_executor.rs` 的 `build_doris_request`（binding、meta 欄位、方法與截止點、`LogApplyCoverage`）搬到共用的地方（例如 dse-purge-doris 或 dse-jobs 的 `DorisPurgeRequest::from_job`），server 與 worker 共用，避免兩份規則不一致；
+   - dse-server 要有 Doris MySQL 連線（目前只有 table bootstrapper 用的 `DSE_DORIS_MYSQL_*`，可沿用）以及 raw 分區時區（來源的 timezone）；
+   - 核准時呼叫 `DorisPurgeClient::preview_at(req, approved_at)`，把分區清單與 effective cutoff 寫進 `params.preview`，worker 已會拒絕清單外的分區。
+5. 待決定（未修）：API token 只能由管理員產生，產生者會看到明文。管理員可以用替 `appr1` 產生的 token 核准自己的申請，或用替 `oper1` 產生的 token 送審後自己核准，雙人規則因此可被單一管理員繞過，而且不會像 emergency 一樣被標記。已用測試確認可以繞過；但直接擋下代發 token 會讓目前的 CLI 流程（所有 token 都由 admin1 產生）無法送審或核准。可選做法：讓使用者自己產生 token（角色不超過自己），並禁止用別人代發的 token 送審或核准；或在申請紀錄存下送審 token 的產生者，核准時把雙方的產生者都納入比對（單一管理員的環境就只能在 console 核准）。
 
 ## 還需要別人改的地方
 - dse-worker purge_executor.rs：建 `DorisPurgeClient` 時要呼叫 `with_raw_partition_time_zone`，傳入來源群組的業務時區；目前沒接上，所以 raw 分區仍以 UTC 判斷。

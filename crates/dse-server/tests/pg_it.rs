@@ -527,9 +527,11 @@ async fn pg_console_end_to_end_config_checkpoints_jobs_cluster_and_reload() {
 
         // 5. Simulate server restart: fresh StoreBundle on same PG schema sees everything persisted
         let bundle2 = StoreBundle::from_pg_pool(pool.clone()).await.unwrap();
+        // The approval wrote its `approval:{id}` record (re-checked by the worker) on top of
+        // the config written before it.
         assert_eq!(
             bundle2.config_store.config_version().await.unwrap(),
-            v_after
+            v_after + 1
         );
         assert!(bundle2.audit_store.count().await.unwrap() >= 6);
         let saved_apprs = bundle2.approval_store.list().await.unwrap();

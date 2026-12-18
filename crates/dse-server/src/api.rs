@@ -423,6 +423,18 @@ impl From<LeaseInfo> for ApiLease {
 pub struct ApiJobsResponse {
     pub work_items: Vec<ApiWorkItem>,
     pub leases: Vec<ApiLease>,
+    /// True when either list was cut at `limit`.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Default and maximum number of work items (and of leases) `/api/v1/jobs` returns.
+pub const JOBS_LIST_DEFAULT_LIMIT: usize = 500;
+pub const JOBS_LIST_MAX_LIMIT: usize = 5000;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ApiJobsQuery {
+    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -892,20 +904,50 @@ async fn api_schedules_run_now(
     }
 }
 
-async fn api_jobs_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn api_jobs_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiJobsQuery>,
+) -> Response {
     let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/jobs").await {
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    let work_items = match state.inspector.list_work_items(0).await {
-        Ok(v) => v.into_iter().map(ApiWorkItem::from).collect(),
+    // Bounded: the inspector treats 0 as unlimited, so never pass it through.
+    let limit = q.limit.unwrap_or(JOBS_LIST_DEFAULT_LIMIT);
+    if limit == 0 || limit > JOBS_LIST_MAX_LIMIT {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_limit",
+            format!("limit must be between 1 and {JOBS_LIST_MAX_LIMIT}"),
+        );
+    }
+    let mut truncated = false;
+    let work_items = match state.inspector.list_work_items(limit + 1).await {
+        Ok(mut v) => {
+            truncated |= v.len() > limit;
+            v.truncate(limit);
+            v.into_iter().map(ApiWorkItem::from).collect()
+        }
         Err(e) => return map_core_error(e),
     };
-    let leases = match state.inspector.list_leases(0).await {
-        Ok(v) => v.into_iter().map(ApiLease::from).collect(),
+    let leases = match state.inspector.list_leases(limit + 1).await {
+        Ok(mut v) => {
+            truncated |= v.len() > limit;
+            v.truncate(limit);
+            v.into_iter().map(ApiLease::from).collect()
+        }
         Err(e) => return map_core_error(e),
     };
-    (StatusCode::OK, Json(ApiJobsResponse { work_items, leases })).into_response()
+    (
+        StatusCode::OK,
+        Json(ApiJobsResponse {
+            work_items,
+            leases,
+            truncated,
+        }),
+    )
+        .into_response()
 }
 
 async fn api_cluster_show(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -966,7 +1008,13 @@ async fn api_replay_preview(
     let cp_sum =
         CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
     let params = body.params.unwrap_or_else(|| json!({}));
-    if let Err(e) = check_replay_guard_params(state.config_repo.raw_store(), target, &params).await
+    if let Err(e) = check_replay_guard_params(
+        state.config_repo.raw_store(),
+        target,
+        &params,
+        cp_sum.has_checkpoint.then_some(cp_sum.epoch),
+    )
+    .await
     {
         return map_core_error(e);
     }
@@ -1032,16 +1080,8 @@ async fn api_replay_submit(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
+    // The purge guard is checked by ApprovalService::request (with the table's epoch).
     let params = body.params.unwrap_or_else(|| json!({}));
-    if let Err(e) = check_replay_guard_params(
-        state.config_repo.raw_store(),
-        body.target_table.trim(),
-        &params,
-    )
-    .await
-    {
-        return map_core_error(e);
-    }
     match state
         .approvals
         .request(
@@ -2218,17 +2258,8 @@ async fn api_approvals_submit(
         Ok(a) => a,
         Err(e) => return map_core_error(e),
     };
+    // A Replay's start is checked against the purge guard by ApprovalService::request.
     let params = body.params.unwrap_or_else(|| json!({}));
-    if action == DangerousAction::Replay
-        && let Err(e) = check_replay_guard_params(
-            state.config_repo.raw_store(),
-            body.target_table.trim(),
-            &params,
-        )
-        .await
-    {
-        return map_core_error(e);
-    }
     match state
         .approvals
         .request(
