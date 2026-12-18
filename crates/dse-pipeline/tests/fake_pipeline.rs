@@ -1,55 +1,26 @@
 //! Runners on FakeOracle + FakeDoris: CdcStream, DataInit (CDC target) under a concurrent
 //! workload, SwitchSource, Replay (Doris log and Oracle CDC) and the purge guard.
 
-use async_trait::async_trait;
-use dse_core::meta_columns::MetaColumnNames;
-use dse_core::traits::SecretProvider;
-use dse_core::{Error, Result};
+mod support;
+
+use dse_core::Result;
 use dse_engine::testkit::lot_schema;
-use dse_engine::{CdcStepOutcome, FakeDoris, FakeOracle, MemoryNotifier, Row, RowKey};
+use dse_engine::{FakeDoris, FakeOracle, Row, RowKey};
 use dse_jobs::{
     CdcStreamParams, DataInitParams, ReconcileParams, ReplayParams, SwitchSourceParams,
 };
 use dse_pipeline::hooks::StaticPurgeBounds;
 use dse_pipeline::runners::{run_data_init, run_reconcile, run_replay, run_switch_source};
-use dse_pipeline::{
-    CdcHandle, Hooks, PipelineContext, PipelineSettings, ReconcileSides, SinkAdmin, Sinks, Stores,
-    SyncMode, TableEntry, WallClock,
-};
+use dse_pipeline::{CdcHandle, Hooks, PipelineContext, ReconcileSides, TableEntry, WallClock};
 use dse_reconcile::KeySide;
-use dse_sink_doris::apply::TableBinding;
-use dse_sink_doris::ddl::TableDdl;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-
-const T: &str = "lot_hist";
-
-struct NoSecrets;
-#[async_trait]
-impl SecretProvider for NoSecrets {
-    async fn resolve(&self, _: &str) -> Result<String> {
-        Err(Error::NotFound)
-    }
-}
-
-struct FakeAdmin;
-#[async_trait]
-impl SinkAdmin for FakeAdmin {
-    fn bind(&self, _: &TableDdl) -> Result<()> {
-        Ok(())
-    }
-    async fn rename_meta_columns(
-        &self,
-        _: &TableDdl,
-        _: &MetaColumnNames,
-    ) -> Result<(TableDdl, String)> {
-        Err(Error::InvalidInput("FakeDoris cannot rename".into()))
-    }
-}
+use support::{Cluster, CoordStores, T};
 
 struct NoSides;
-#[async_trait]
+#[async_trait::async_trait]
 impl ReconcileSides for NoSides {
     async fn sides(&self, _: &TableEntry, _: u32) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
         panic!("reconcile must be refused before reading anything")
@@ -61,58 +32,32 @@ struct H {
     oracle: Arc<FakeOracle>,
     doris: Arc<FakeDoris>,
     purge: Arc<StaticPurgeBounds>,
+    _cluster: Cluster,
 }
 
 fn harness() -> H {
     let clock: Arc<WallClock> = Arc::new(WallClock);
     let oracle = FakeOracle::new("MFGA", clock.clone());
     oracle.create_table(lot_schema(T));
-    let doris = FakeDoris::new();
-    let sinks = Sinks {
-        log: doris.clone(),
-        applier: doris.clone(),
-        writer: doris.clone(),
-        swap: doris.clone(),
-        admin: Arc::new(FakeAdmin),
-    };
-    let settings = PipelineSettings {
-        poll_interval: Duration::from_millis(5),
-        max_wait: Duration::ZERO,
-        checkpoint_interval: Duration::ZERO,
-        drain_timeout: Duration::from_secs(5),
-        target_splits: 3,
-        ..PipelineSettings::default()
-    };
+    let cluster = Cluster::new(
+        clock.clone(),
+        CoordStores::local(clock),
+        vec![oracle.clone()],
+    );
     let purge = Arc::new(StaticPurgeBounds::default());
-    let ctx = PipelineContext::new(
-        "w1",
-        Stores::local(clock.clone()),
-        Arc::new(MemoryNotifier::new()),
-        clock,
-        Arc::new(NoSecrets),
-        sinks,
-        settings,
-    )
-    .with_hooks(Hooks {
-        purge: purge.clone(),
-        ..Hooks::default()
-    })
-    .with_reconcile(Arc::new(NoSides));
-    ctx.add_source(oracle.clone()).unwrap();
-    ctx.put_table(TableEntry {
-        ddl: TableDdl::new(TableBinding::new(lot_schema(T), "log", "raw"), "raw_v"),
-        source: "MFGA".into(),
-        mode: SyncMode::Cdc,
-        cdc_tables: HashMap::new(),
-        meta_version: None,
-        epoch_start_serial: None,
-    })
-    .unwrap();
+    let ctx = cluster
+        .worker("w1")
+        .with_hooks(Hooks {
+            purge: purge.clone(),
+            names: cluster.names.clone(),
+        })
+        .with_reconcile(Arc::new(NoSides));
     H {
         ctx,
         oracle,
-        doris,
+        doris: cluster.doris.clone(),
         purge,
+        _cluster: cluster,
     }
 }
 
@@ -126,13 +71,21 @@ impl H {
     }
 
     async fn drain(&self, h: &CdcHandle) {
-        for _ in 0..200 {
-            if h.step().await.unwrap() == CdcStepOutcome::Idle {
-                return;
-            }
-        }
-        panic!("stream did not go idle");
+        support::drain(h).await;
     }
+}
+
+/// Run `f` (a runner) while the stream owner keeps stepping.
+async fn stepping<R: Send + 'static>(
+    h: &CdcHandle,
+    f: impl Future<Output = R> + Send + 'static,
+) -> R {
+    let task = tokio::spawn(f);
+    while !task.is_finished() {
+        h.step().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    task.await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -210,16 +163,20 @@ async fn switch_source_with_rewind() {
             .unwrap();
     }
     h.oracle.delete(T, "K9").unwrap();
-    let out = run_switch_source(
-        &h.ctx,
-        T,
-        &SwitchSourceParams {
-            target_source: Some("MFGB".into()),
-            rewind_minutes: Some(30),
-            ..Default::default()
-        },
-        2,
-    )
+    let ctx = h.ctx.clone();
+    let out = stepping(&s, async move {
+        run_switch_source(
+            &ctx,
+            T,
+            &SwitchSourceParams {
+                target_source: Some("MFGB".into()),
+                rewind_minutes: Some(90),
+                ..Default::default()
+            },
+            2,
+        )
+        .await
+    })
     .await
     .unwrap();
     assert_eq!((out.old_epoch, out.new_epoch), (0, 1));
@@ -274,15 +231,19 @@ async fn replay_modes_and_purge_guard() {
 
     // Oracle CDC replay rewinds the running stream; re-reading changes nothing visible.
     let before_log = h.doris.log_len(T);
-    let r = run_replay(
-        &h.ctx,
-        T,
-        &ReplayParams {
-            from_serial: Some(3),
-            ..Default::default()
-        },
-        6,
-    )
+    let ctx = h.ctx.clone();
+    let r = stepping(&s, async move {
+        run_replay(
+            &ctx,
+            T,
+            &ReplayParams {
+                from_serial: Some(3),
+                ..Default::default()
+            },
+            6,
+        )
+        .await
+    })
     .await
     .unwrap();
     assert_eq!(r.from, Some(3));
@@ -325,15 +286,19 @@ async fn replay_modes_and_purge_guard() {
     .unwrap_err();
     assert!(e.to_string().contains("purged bound"), "{e}");
     // From the bound on is allowed.
-    run_replay(
-        &h.ctx,
-        T,
-        &ReplayParams {
-            from_serial: Some(10),
-            ..Default::default()
-        },
-        10,
-    )
+    let ctx = h.ctx.clone();
+    stepping(&s, async move {
+        run_replay(
+            &ctx,
+            T,
+            &ReplayParams {
+                from_serial: Some(10),
+                ..Default::default()
+            },
+            10,
+        )
+        .await
+    })
     .await
     .unwrap();
     h.drain(&s).await;

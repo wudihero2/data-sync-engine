@@ -1,12 +1,16 @@
 //! What every runner gets: stores, sinks, sources, the table registry, settings.
 
+use crate::control::ControlStore;
 use crate::hooks::Hooks;
 use crate::source::OracleEngineSource;
-use crate::stream::CdcHandle;
+use crate::stream::{CdcHandle, load_checkpoint};
+use crate::switch::SwitchSettings;
 use async_trait::async_trait;
 use dse_coord_local::{Clock, Local};
 use dse_core::meta_columns::MetaColumnNames;
-use dse_core::traits::{ConcurrencyLimiter, LeaseStore, Notifier, SecretProvider, StateStore};
+use dse_core::traits::{
+    ConcurrencyLimiter, ConfigStore, LeaseStore, Notifier, SecretProvider, StateStore,
+};
 use dse_core::{Error, Result};
 use dse_engine::{
     EngineSource, LogSink, PauseController, RawApplier, RawWriter, ReaderConcurrency,
@@ -161,6 +165,16 @@ impl TableEntry {
     pub fn schema(&self) -> Arc<TableSchema> {
         Arc::clone(&self.ddl.binding.schema)
     }
+
+    /// This entry with other metadata column names (same columns, tables and options).
+    pub fn with_meta_names(mut self, names: &MetaColumnNames) -> Self {
+        if self.ddl.binding.schema.meta != *names {
+            let mut schema = (*self.ddl.binding.schema).clone();
+            schema.meta = names.clone();
+            self.ddl.binding.schema = Arc::new(schema);
+        }
+        self
+    }
 }
 
 /// Reconcile needs one key reader per side.
@@ -235,6 +249,20 @@ pub struct PipelineSettings {
     pub reconcile_bucket_size: u64,
     pub oracle_readers: usize,
     pub doris_writers: usize,
+    /// SwitchSource rewind and longest transaction per source group.
+    pub switch: SwitchSettings,
+    /// Backlog (`MAX(SERIAL_ID) - hw`) above which the stream splits it into serial ranges
+    /// read in parallel (`u64::MAX` disables splitting).
+    pub parallel_split_threshold: u64,
+    pub parallel_split_size: u64,
+    /// Readers draining one table's backlog splits.
+    pub backlog_readers: usize,
+    /// How often the stream owner reads the table's control record.
+    pub control_poll: Duration,
+    /// How long a runner waits for the stream owner to run a queued operation.
+    pub op_timeout: Duration,
+    /// How long DataInit waits for the stream to reach the snapshot.
+    pub catchup_timeout: Duration,
 }
 
 impl Default for PipelineSettings {
@@ -256,6 +284,13 @@ impl Default for PipelineSettings {
             reconcile_bucket_size: 100_000,
             oracle_readers: 4,
             doris_writers: 4,
+            switch: SwitchSettings::default(),
+            parallel_split_threshold: 200_000,
+            parallel_split_size: 20_000,
+            backlog_readers: 2,
+            control_poll: Duration::from_millis(200),
+            op_timeout: Duration::from_secs(600),
+            catchup_timeout: Duration::from_secs(3600),
         }
     }
 }
@@ -277,6 +312,9 @@ pub struct PipelineContext {
     pub reconcile: Option<Arc<dyn ReconcileSides>>,
     pub hooks: Hooks,
     pub settings: PipelineSettings,
+    /// Per-table control records (must be the cluster-wide `ConfigStore` in production; see
+    /// [`Self::with_config_store`]).
+    pub control: ControlStore,
     sources: Arc<RwLock<HashMap<String, Arc<dyn EngineSource>>>>,
     tables: Arc<RwLock<HashMap<String, TableEntry>>>,
     streams: Arc<RwLock<HashMap<String, Arc<CdcHandle>>>>,
@@ -320,6 +358,7 @@ impl PipelineContext {
             settings.doris_writers.max(1),
             settings.lease_ttl,
         );
+        let control = ControlStore::new(Arc::new(Local::new(Arc::clone(&clock))));
         Self {
             worker_id: worker_id.into(),
             leases: stores.leases,
@@ -335,6 +374,7 @@ impl PipelineContext {
             reconcile: None,
             hooks: Hooks::default(),
             settings,
+            control,
             sources: Arc::default(),
             tables: Arc::default(),
             streams: Arc::default(),
@@ -349,6 +389,43 @@ impl PipelineContext {
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = hooks;
         self
+    }
+
+    /// Keep the per-table control records in `config`. Every worker of a cluster must use the
+    /// same store (the default is private to this context: single-process use only).
+    pub fn with_config_store(mut self, config: Arc<dyn ConfigStore>) -> Self {
+        self.control = ControlStore::new(config);
+        self
+    }
+
+    /// The registered entry of `table` brought up to date with the shared state: the source
+    /// and epoch start from the checkpoint and control record, the metadata names and their
+    /// revision from the control record. Every runner starts from this, so a restart or another
+    /// pod continues where the last owner stopped.
+    pub async fn refresh_table(&self, table: &str) -> Result<TableEntry> {
+        let mut e = self.table(table)?;
+        let ctl = self.control.load(table).await?;
+        if let Some(cp) = self.state.load(table).await? {
+            let cp = dse_engine::TableCheckpointState::from_json(&cp.state)?;
+            if !cp.source_name.is_empty() && self.source(&cp.source_name).is_ok() {
+                e.source = cp.source_name.clone();
+            }
+            e.epoch_start_serial = ctl.epochs.get(&cp.epoch).map(|s| s.start_serial);
+        }
+        if let Some(names) = &ctl.meta_names {
+            e = e.with_meta_names(names);
+        }
+        if ctl.meta_version.is_some() {
+            e.meta_version = ctl.meta_version;
+        }
+        self.put_table(e.clone())?;
+        Ok(e)
+    }
+
+    /// The saved checkpoint of `table` (or a fresh one for its registered source).
+    pub async fn checkpoint(&self, table: &str) -> Result<dse_engine::TableCheckpointState> {
+        let source = self.table(table)?.source;
+        load_checkpoint(self, table, &source).await
     }
 
     pub fn add_source(&self, source: Arc<dyn EngineSource>) -> Result<()> {

@@ -5,11 +5,16 @@
 //! [`JobOutcome`] (summary + JSON detail).
 //!
 //! Runners that act on a streaming table (DataInit with a CDC target, SwitchSource, Replay
-//! from Oracle CDC, Reconcile, RenameMetaColumns) use the table's [`CdcHandle`] running in the
-//! same process; Replay and Reconcile also work on the saved checkpoint when no stream runs.
+//! from Oracle CDC, Reconcile, RenameMetaColumns) never touch the stream's memory: they read
+//! the saved checkpoint and the control record, and changes that need the stream stopped go
+//! through [`crate::ops::run_op`] (run by the stream owner, wherever it runs, or directly when
+//! no stream runs). Every runner starts from [`PipelineContext::refresh_table`].
 
 use crate::context::{PipelineContext, SyncMode, TableEntry};
-use crate::stream::{CdcHandle, StreamStats, edit_checkpoint, load_checkpoint};
+use crate::control::OpRequest;
+use crate::ops::run_op;
+use crate::stream::{CdcHandle, StreamStats, load_checkpoint};
+use crate::switch::SwitchPlan;
 use chrono::{DateTime, Utc};
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::snowflake::Snowflake;
@@ -17,9 +22,9 @@ use dse_core::{Error, Result, Split, SplitPayload, seq};
 use dse_engine::checkpoint::SavedHole;
 use dse_engine::payload::RawMeta;
 use dse_engine::{
-    ApplyRequest, BatchIncrConfig, BatchIncrJob, DataInitCdcConfig, DataInitCdcSession,
-    DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, RawTarget, RawWriteBatch,
-    SharedWritePermit, TableCheckpointState, switch_source_light, worker_no,
+    ApplyRequest, BatchIncrConfig, BatchIncrJob, DataInitIncrJob, EngineSource, FullJob,
+    FullJobConfig, RawTarget, RawWriteBatch, SharedWritePermit, TableCheckpointState, TableSchema,
+    worker_no,
 };
 use dse_jobs::{
     BatchIncrParams, CdcStreamParams, DataInitParams, FullParams, JobAction, JobSpec,
@@ -128,32 +133,84 @@ async fn shared_permit(ctx: &PipelineContext, table: &str) -> Result<SharedWrite
     }
 }
 
-fn require_stream(ctx: &PipelineContext, table: &str, what: &str) -> Result<Arc<CdcHandle>> {
-    ctx.stream(table).ok_or_else(|| {
-        Error::InvalidInput(format!(
-            "{what} needs the CdcStream of {table} running in this worker"
-        ))
-    })
-}
-
-/// Current epoch, high watermark and open holes of a table (live job if streaming).
+/// Current epoch, high watermark and open holes of a table (saved checkpoint).
 async fn cdc_position(
     ctx: &PipelineContext,
     entry: &TableEntry,
 ) -> Result<(u32, u64, Vec<(u64, u64)>)> {
     let table = &entry.ddl.binding.schema.table;
-    if let Some(h) = ctx.stream(table) {
-        let g = h.lock().await;
-        if let Some(job) = g.as_ref() {
-            return Ok((job.epoch(), job.high_watermark(), job.open_holes()));
-        }
-    }
     let cp = load_checkpoint(ctx, table, &entry.source).await?;
     Ok((
         cp.epoch,
         cp.hw,
         cp.holes.iter().map(|h| (h.start, h.end)).collect(),
     ))
+}
+
+/// Read `split` from `source` and write it to `target` at sequence `seq` (snapshot rows lose to
+/// any CDC row of the same epoch). `gate`: hold a shared write permit while writing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn write_source_split(
+    ctx: &PipelineContext,
+    schema: &Arc<TableSchema>,
+    source: &dyn EngineSource,
+    split: &Split,
+    target: RawTarget,
+    mode: &str,
+    epoch: u32,
+    seq: i128,
+    job_id: u64,
+    gate: bool,
+) -> Result<u64> {
+    let table = schema.table.as_str();
+    let batches = source.read_split_all(split).await?;
+    let now_ms = ctx.now_ms();
+    let mut ids = Snowflake::new(worker_no(&ctx.worker_id))?;
+    let mut parts = Vec::new();
+    for b in batches.iter().filter(|b| b.num_rows() > 0) {
+        let n = b.num_rows();
+        let write_ids: Vec<u64> = (0..n).map(|_| ids.next(now_ms)).collect::<Result<_>>()?;
+        parts.push(
+            schema.build_raw_batch(
+                b,
+                &RawMeta {
+                    seqs: &vec![seq; n],
+                    write_ids: &write_ids,
+                    src: source.source_name(),
+                    epoch,
+                    mode,
+                    job_id,
+                    split_id: Some(split.id),
+                    worker: &ctx.worker_id,
+                    extracted_at_us: i64::try_from(now_ms)
+                        .unwrap_or(i64::MAX / 1000)
+                        .saturating_mul(1000),
+                },
+            )?,
+        );
+    }
+    if parts.is_empty() {
+        return Ok(0);
+    }
+    let data = arrow::compute::concat_batches(&schema.raw_arrow_schema(), &parts)
+        .map_err(|e| Error::Backend(format!("arrow concat: {e}")))?;
+    let batch = RawWriteBatch {
+        table: table.to_string(),
+        schema: Arc::clone(schema),
+        target,
+        label: format!("{table}_{mode}_{job_id}_{}", split.id),
+        data,
+    };
+    let permit = if gate {
+        Some(shared_permit(ctx, table).await?)
+    } else {
+        None
+    };
+    let res = ctx.sinks.writer.write_raw(&batch).await;
+    if let Some(p) = permit {
+        let _ = p.release().await;
+    }
+    res
 }
 
 fn ms_of(v: &Value) -> Result<i64> {
@@ -207,11 +264,21 @@ pub async fn run_cdc_stream(
     params: CdcStreamParams,
     job_id: u64,
 ) -> Result<StreamStats> {
-    let entry = ctx.table(table)?;
+    let entry = ctx.refresh_table(table).await?;
     if entry.mode != SyncMode::Cdc {
         return Err(Error::InvalidInput(format!("{table} is not a CDC table")));
     }
-    let handle = CdcHandle::start(ctx, table, params, job_id).await?;
+    // Stand by while another worker owns the stream (it takes over when that lease expires).
+    let handle = loop {
+        match CdcHandle::start(ctx, table, params.clone(), job_id).await {
+            Ok(h) => break h,
+            Err(Error::Busy) if !ctx.shutdown.is_shutdown() => {
+                tokio::time::sleep(ctx.settings.poll_interval.max(ctx.settings.lease_ttl / 10))
+                    .await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let res = handle.run(ctx).await;
     let shut = handle.shutdown(ctx).await;
     let stats = res?;
@@ -267,7 +334,7 @@ pub async fn run_batch_incr(
     params: &BatchIncrParams,
     job_id: u64,
 ) -> Result<BatchIncrOutcome> {
-    let entry = ctx.table(table)?;
+    let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
     let cfg = incr_config(ctx, &entry, params, job_id, epoch)?;
     let window = match (&params.lower_bound, &params.upper_bound) {
@@ -346,7 +413,7 @@ pub async fn run_full(
     params: &FullParams,
     job_id: u64,
 ) -> Result<FullOutcome> {
-    let entry = ctx.table(table)?;
+    let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
     let cfg = full_config(
         ctx,
@@ -394,8 +461,7 @@ pub struct DataInitOutcome {
 
 /// Rebuild the table from a snapshot while it keeps syncing, then swap.
 ///
-/// CDC tables: drives `DataInitCdcSession` between steps of the running stream (it steps the
-/// stream itself while catching up, so it also works when nothing else runs the stream).
+/// CDC tables: [`crate::datainit`] (any worker; the stream runs wherever its owner is).
 /// Incremental tables: `DataInitIncrJob` (snapshot, catch-up window, swap).
 pub async fn run_data_init(
     ctx: &PipelineContext,
@@ -403,7 +469,7 @@ pub async fn run_data_init(
     params: &DataInitParams,
     job_id: u64,
 ) -> Result<DataInitOutcome> {
-    let entry = ctx.table(table)?;
+    let entry = ctx.refresh_table(table).await?;
     let source = ctx.source(&entry.source)?;
     let retention = params
         .keep_old_hours
@@ -447,74 +513,10 @@ pub async fn run_data_init(
             })
         }
         SyncMode::Cdc => {
-            let handle = require_stream(ctx, table, "DataInit")?;
-            let cfg = DataInitCdcConfig {
-                table: table.to_string(),
-                worker_id: ctx.worker_id.clone(),
-                job_id,
-                target_splits: params
-                    .parallelism
-                    .map_or(ctx.settings.target_splits, |p| p as usize),
-                drain_timeout: ctx.settings.drain_timeout,
-                rewind_window: ctx.settings.rewind_window,
-                backup_retention: retention,
-            };
-            let mut session = {
-                let g = handle.lock().await;
-                let job = g.as_ref().ok_or(Error::Busy)?;
-                DataInitCdcSession::begin(cfg, job, source.as_ref(), ctx.sinks.swap.as_ref())
-                    .await?
-            };
-            let poll = handle.poll_interval(ctx);
-            while !session.is_done() {
-                if ctx.shutdown.is_shutdown() {
-                    session.abort();
-                    return Err(Error::Backend("DataInit interrupted by shutdown".into()));
-                }
-                let before = session.phase();
-                let step = {
-                    let g = handle.lock().await;
-                    let job = g.as_ref().ok_or(Error::Busy)?;
-                    session
-                        .advance_step(
-                            job,
-                            source.as_ref(),
-                            ctx.sinks.writer.as_ref(),
-                            ctx.sinks.log.as_ref(),
-                            ctx.sinks.applier.as_ref(),
-                            ctx.sinks.swap.as_ref(),
-                            &ctx.write_gate,
-                            ctx.clock.as_ref(),
-                        )
-                        .await
-                };
-                let after = match step {
-                    Ok(p) => p,
-                    Err(e) => {
-                        session.abort();
-                        return Err(e);
-                    }
-                };
-                if before == DataInitPhase::CatchUp && after == DataInitPhase::CatchUp {
-                    // Waiting for the stream to reach the snapshot's MAX(SERIAL_ID).
-                    if let Err(e) = handle.step().await {
-                        tracing::warn!(table, error = %e, "CDC step during DataInit failed");
-                    }
-                    tokio::time::sleep(poll).await;
-                }
-            }
-            let receipt = session
-                .swap_receipt()
-                .cloned()
-                .ok_or_else(|| Error::Backend("DataInit finished without a swap receipt".into()))?;
-            Ok(DataInitOutcome {
-                target: "cdc",
-                captured_serial: Some(session.captured_p()),
-                live_rows: receipt.live_rows_after_swap,
-                backup_rows: receipt.backup_rows_in_shadow,
-                rewind_batches: session.rewind_batches_replayed(),
-                backup_retain_until_ms: session.retention().map_or(0, |r| r.retain_until_ms),
-            })
+            let splits = params
+                .parallelism
+                .map_or(ctx.settings.target_splits, |p| p as usize);
+            crate::datainit::run_cdc(ctx, &entry, source, splits, retention, job_id).await
         }
     }
 }
@@ -531,16 +533,21 @@ pub struct SwitchSourceOutcome {
     pub new_epoch: u32,
     /// The new source is read from `start_serial_hw + 1` (the rewind point).
     pub start_serial_hw: u64,
+    /// Rewind start (epoch ms) and the old stream's coverage point it was anchored on.
+    pub rewind_start_ms: i64,
+    pub coverage_ms: Option<i64>,
+    /// Applies waited until the new source was re-read up to here.
+    pub switch_max_serial: u64,
 }
 
-/// Light SwitchSource: stop the stream, rewind the new source by `rewind_minutes` (or
-/// `extra.rewind_seconds`), bump the epoch and stream from there; applies wait until the
-/// rewind window is read (barrier).
+/// Light SwitchSource (see [`crate::switch`]): the new source is re-read from the rewind
+/// start before the old stream's coverage point, the epoch is bumped and applies wait until
+/// the re-read reaches the new source's `MAX(SERIAL_ID)` at the switch.
 ///
-/// The new source is re-read from the first serial whose `CDC_CREATED_AT` (insert time, not
-/// commit time) is inside the rewind window, so the window must cover the longest open
-/// transaction plus the old stream's lag: a transaction older than the window that the old
-/// source's stream had not read yet is skipped.
+/// The rewind is the target's source-group rewind (default 90 minutes), overridden by
+/// `rewind_minutes` or `extra.rewind_seconds`, never shorter than the group's
+/// `max_transaction_duration`. `extra.start_time_ms` sets the rewind start explicitly (for a
+/// table whose stream never recorded a coverage point).
 pub async fn run_switch_source(
     ctx: &PipelineContext,
     table: &str,
@@ -558,67 +565,44 @@ pub async fn run_switch_source(
         .target_source
         .clone()
         .ok_or_else(|| Error::InvalidInput("SwitchSource needs target_source".into()))?;
-    let entry = ctx.table(table)?;
+    let entry = ctx.refresh_table(table).await?;
     if entry.source == target {
         return Err(Error::InvalidInput(format!(
             "{table} already reads {target}"
         )));
     }
-    let new_source = ctx.source(&target)?;
-    let handle = require_stream(ctx, table, "SwitchSource")?;
+    ctx.source(&target)?;
     // `extra.rewind_seconds` (finer than minutes) wins over `rewind_minutes`.
     let rewind = match params.extra.get("rewind_seconds").and_then(Value::as_u64) {
-        Some(s) => Duration::from_secs(s),
-        None => params
-            .rewind_minutes
-            .map_or(ctx.settings.rewind_window, |m| Duration::from_secs(m * 60)),
+        Some(s) => Some(Duration::from_secs(s)),
+        None => params.rewind_minutes.map(|m| Duration::from_secs(m * 60)),
     };
-    let mut g = handle.lock().await;
-    let old = g.take().ok_or(Error::Busy)?;
-    let res = switch_source_light(
-        old,
-        handle.config(ctx, entry.schema()),
-        rewind,
-        Arc::clone(&ctx.leases),
-        new_source,
-        Arc::clone(&ctx.sinks.log),
-        Arc::clone(&ctx.sinks.applier),
-        Arc::clone(&ctx.state),
-        Arc::new(dse_coord_local::Local::new(Arc::clone(&ctx.clock))),
-        ctx.write_gate.clone(),
-        Arc::clone(&ctx.notifier),
-        ctx.pause.clone(),
-        ctx.shutdown.clone(),
-        Arc::clone(&ctx.clock),
-        handle.dual_apply(),
+    let group = ctx.settings.switch.for_source(&target).with_rewind(rewind);
+    group.validate()?;
+    let start_time_ms = params.extra.get("start_time_ms").map(ms_of).transpose()?;
+    let v = run_op(
+        ctx,
+        table,
+        OpRequest::Switch {
+            target,
+            rewind_ms: rewind.map(|r| u64::try_from(r.as_millis()).unwrap_or(u64::MAX)),
+            start_time_ms,
+        },
     )
-    .await;
-    match res {
-        Ok((job, r)) => {
-            *g = Some(job);
-            ctx.update_table(table, |e| {
-                e.source = target.clone();
-                e.epoch_start_serial = Some(r.start_serial_hw + 1);
-            })?;
-            Ok(SwitchSourceOutcome {
-                old_source: entry.source,
-                new_source: r.new_source_name,
-                old_epoch: r.old_epoch,
-                new_epoch: r.new_epoch,
-                start_serial_hw: r.start_serial_hw,
-            })
-        }
-        Err(e) => {
-            // The old job was shut down; resume from whatever the checkpoint now says.
-            let saved = load_checkpoint(ctx, table, &entry.source).await?;
-            if saved.source_name == target {
-                ctx.update_table(table, |en| en.source = target.clone())?;
-            }
-            let now = ctx.table(table)?;
-            *g = handle.start_job(ctx, &now).await.ok();
-            Err(e)
-        }
-    }
+    .await?;
+    let plan: SwitchPlan =
+        serde_json::from_value(v).map_err(|e| Error::Backend(format!("bad switch result: {e}")))?;
+    ctx.refresh_table(table).await?;
+    Ok(SwitchSourceOutcome {
+        old_source: plan.old_source,
+        new_source: plan.new_source,
+        old_epoch: plan.old_epoch,
+        new_epoch: plan.new_epoch,
+        start_serial_hw: plan.start_serial_hw,
+        rewind_start_ms: plan.rewind_start_ms,
+        coverage_ms: plan.coverage_ms,
+        switch_max_serial: plan.switch_max_serial,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -675,7 +659,7 @@ pub async fn run_replay(
     params: &ReplayParams,
     job_id: u64,
 ) -> Result<ReplayOutcome> {
-    let entry = ctx.table(table)?;
+    let entry = ctx.refresh_table(table).await?;
     let mode = ReplayMode::of(params)?;
     let bounds = ctx.hooks.purge.bounds(table).await?;
     let source = ctx.source(&entry.source)?;
@@ -766,29 +750,8 @@ pub async fn run_replay(
             {
                 return Err(refuse("replay", start, b));
             }
-            let max = source.max_serial_id(table).await?.unwrap_or(0);
-            let rewind = |s: &mut TableCheckpointState| -> Result<()> {
-                if start <= s.hw {
-                    s.hw = start - 1;
-                    s.holes.retain(|h| h.start < start);
-                    for h in &mut s.holes {
-                        h.end = h.end.min(start - 1);
-                    }
-                    if max > s.hw {
-                        s.rewind_apply_barrier = Some(max);
-                    }
-                }
-                Ok(())
-            };
-            match ctx.stream(table) {
-                Some(h) => {
-                    let mut g = h.lock().await;
-                    h.restart(ctx, &mut g, rewind).await?;
-                }
-                None => {
-                    edit_checkpoint(ctx, table, &entry.source, rewind).await?;
-                }
-            }
+            let v = run_op(ctx, table, OpRequest::Rewind { start }).await?;
+            let max = v.get("max").and_then(Value::as_u64).unwrap_or(0);
             Ok(ReplayOutcome {
                 mode,
                 summary: format!(
@@ -822,51 +785,21 @@ pub async fn run_replay(
             let (epoch, _, _) = cdc_position(ctx, &entry).await?;
             let schema = entry.schema();
             let snapshot_seq = seq::encode(epoch, 0, 0)?;
-            let mut ids = Snowflake::new(worker_no(&ctx.worker_id))?;
             let mut rows = 0u64;
             for split in &splits {
-                let batches = source.read_split_all(split).await?;
-                let now_ms = ctx.now_ms();
-                let mut parts = Vec::new();
-                for b in batches.iter().filter(|b| b.num_rows() > 0) {
-                    let n = b.num_rows();
-                    let write_ids: Vec<u64> =
-                        (0..n).map(|_| ids.next(now_ms)).collect::<Result<_>>()?;
-                    parts.push(
-                        schema.build_raw_batch(
-                            b,
-                            &RawMeta {
-                                seqs: &vec![snapshot_seq; n],
-                                write_ids: &write_ids,
-                                src: source.source_name(),
-                                epoch,
-                                mode: "replay",
-                                job_id,
-                                split_id: Some(split.id),
-                                worker: &ctx.worker_id,
-                                extracted_at_us: i64::try_from(now_ms)
-                                    .unwrap_or(i64::MAX / 1000)
-                                    .saturating_mul(1000),
-                            },
-                        )?,
-                    );
-                }
-                if parts.is_empty() {
-                    continue;
-                }
-                let data = arrow::compute::concat_batches(&schema.raw_arrow_schema(), &parts)
-                    .map_err(|e| Error::Backend(format!("arrow concat: {e}")))?;
-                let batch = RawWriteBatch {
-                    table: table.to_string(),
-                    schema: Arc::clone(&schema),
-                    target: RawTarget::Live,
-                    label: format!("{table}_replay_{job_id}_{}", split.id),
-                    data,
-                };
-                let permit = shared_permit(ctx, table).await?;
-                let res = ctx.sinks.writer.write_raw(&batch).await;
-                let _ = permit.release().await;
-                rows += res?;
+                rows += write_source_split(
+                    ctx,
+                    &schema,
+                    source.as_ref(),
+                    split,
+                    RawTarget::Live,
+                    "replay",
+                    epoch,
+                    snapshot_seq,
+                    job_id,
+                    true,
+                )
+                .await?;
             }
             Ok(ReplayOutcome {
                 mode,
@@ -913,7 +846,7 @@ pub async fn run_reconcile(
         .reconcile
         .clone()
         .ok_or_else(|| Error::InvalidInput("no reconcile sides configured".into()))?;
-    let entry = ctx.table(table)?;
+    let entry = ctx.refresh_table(table).await?;
     let source = ctx.source(&entry.source)?;
     let bounds = ctx.hooks.purge.bounds(table).await?;
     let (epoch, hw, holes) = cdc_position(ctx, &entry).await?;
@@ -963,20 +896,14 @@ pub async fn run_reconcile(
         serials = serials.into_iter().take(keep).collect();
     }
     if !serials.is_empty() {
-        let now = ctx.now_ms();
-        let feed = |s: &mut TableCheckpointState| -> Result<()> {
-            add_holes(s, &serials, now);
-            Ok(())
-        };
-        match ctx.stream(table) {
-            Some(h) => {
-                let mut g = h.lock().await;
-                h.restart(ctx, &mut g, feed).await?;
-            }
-            None => {
-                edit_checkpoint(ctx, table, &entry.source, feed).await?;
-            }
-        }
+        run_op(
+            ctx,
+            table,
+            OpRequest::AddHoles {
+                serials: serials.iter().copied().collect(),
+            },
+        )
+        .await?;
     }
     Ok(ReconcileOutcome {
         summary: format!(
@@ -1061,87 +988,51 @@ pub fn next_names(
     MetaColumnNames::with_overrides(map)
 }
 
-/// Rename metadata columns: stop the stream (checkpoint saved), take the exclusive write gate,
-/// rename on log, raw and shadow, save the new names revision through the hook, rebind the
-/// table, release the gate and restart the stream with the new names.
+/// Rename metadata columns: the stream owner (or this runner when no stream runs) stops the
+/// stream, takes the exclusive write gate, renames log, raw and shadow, saves the new names
+/// revision through the hook and in the control record, releases the gate and restarts the
+/// stream with the new names. Other workers pick the names up from the control record.
 pub async fn run_rename_meta_columns(
     ctx: &PipelineContext,
     table: &str,
     params: &RenameMetaColumnsParams,
     _job_id: u64,
 ) -> Result<RenameOutcome> {
-    let entry = ctx.table(table)?;
+    let entry = ctx.refresh_table(table).await?;
     if let (Some(want), Some(have)) = (params.from_version, entry.meta_version)
         && want != have
     {
         return Err(Error::Conflict);
     }
-    let current = entry.schema().meta.clone();
-    let next = next_names(&current, params)?;
-    let renamed: Vec<(String, String, String)> = current
-        .diff(&next)
-        .into_iter()
-        .map(|(c, from, to)| (c.key().to_string(), from, to))
-        .collect();
-    let handle = ctx.stream(table);
-    let mut guard = match &handle {
-        Some(h) => Some(h.lock().await),
-        None => None,
-    };
-    let mut had_job = false;
-    if let Some(g) = guard.as_mut()
-        && let Some(job) = g.take()
-    {
-        had_job = true;
-        job.graceful_shutdown().await?;
-    }
-    let res = async {
-        let permit = ctx
-            .write_gate
-            .acquire_exclusive(
-                table,
-                &ctx.worker_id,
-                ctx.settings.drain_timeout,
-                Duration::from_millis(20),
-            )
-            .await?;
-        let res = async {
-            let (ddl, summary) = ctx
-                .sinks
-                .admin
-                .rename_meta_columns(&entry.ddl, &next)
-                .await?;
-            ctx.hooks
-                .names
-                .save(table, params.to_version, &next)
-                .await?;
-            ctx.update_table(table, |e| {
-                e.ddl = ddl;
-                if params.to_version.is_some() {
-                    e.meta_version = params.to_version;
-                }
-            })?;
-            Ok::<_, Error>(summary)
-        }
-        .await;
-        let _ = permit.release().await;
-        res
-    }
-    .await;
-    let mut restarted = false;
-    if let (Some(h), Some(g)) = (&handle, guard.as_mut())
-        && had_job
-    {
-        let now = ctx.table(table)?;
-        **g = Some(h.start_job(ctx, &now).await?);
-        restarted = true;
-    }
-    let summary = res?;
+    let next = next_names(&entry.schema().meta, params)?;
+    let stream_running = crate::ops::owner_exists(ctx, table).await?;
+    let v = run_op(
+        ctx,
+        table,
+        OpRequest::Rename {
+            next,
+            from_version: params.from_version,
+            to_version: params.to_version,
+        },
+    )
+    .await?;
+    ctx.refresh_table(table).await?;
+    let renamed = v
+        .get("renamed")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| Error::Backend(format!("bad rename result: {e}")))?
+        .unwrap_or_default();
     Ok(RenameOutcome {
-        summary,
+        summary: v
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
         renamed,
         version: params.to_version,
-        stream_restarted: restarted,
+        stream_restarted: stream_running,
     })
 }
 

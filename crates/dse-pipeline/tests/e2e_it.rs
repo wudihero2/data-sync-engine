@@ -10,11 +10,12 @@
 #![cfg(feature = "it")]
 
 use async_trait::async_trait;
+use dse_coord_local::Local;
 use dse_core::meta_columns::MetaColumn;
 use dse_core::traits::SecretProvider;
 use dse_core::{Error, Result};
 use dse_engine::testkit::renamed_meta;
-use dse_engine::{CdcStepOutcome, MemoryNotifier};
+use dse_engine::{DualApplyState, MemoryNotifier, switch_source_light};
 use dse_jobs::{
     CdcStreamParams, DataInitParams, ReconcileParams, RenameMetaColumnsParams, SwitchSourceParams,
 };
@@ -24,9 +25,10 @@ use dse_pipeline::runners::{
     run_data_init, run_reconcile, run_rename_meta_columns, run_switch_source,
 };
 use dse_pipeline::schema::DorisLocation;
+use dse_pipeline::stream::cdc_config;
 use dse_pipeline::{
     CdcHandle, Hooks, OracleDorisSides, OracleEngineSource, PipelineContext, PipelineSettings,
-    Sinks, Stores, SyncMode, TableSpec, WallClock,
+    Sinks, SourceGroupSettings, Stores, SyncMode, TableSpec, WallClock,
 };
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::{DdlOptions, columns};
@@ -301,8 +303,9 @@ fn writer(conns: Vec<oracle::Connection>, t: String, ns: String, ops: usize, see
     }
 }
 
-/// A long transaction (its serials commit late, behind newer ones) and a rolled back one.
-fn long_and_rollback(conns: Vec<oracle::Connection>, t: String, hold: Duration) {
+/// A rolled back transaction, then (after `delay`) a long one: its serials commit late, behind
+/// newer ones.
+fn long_and_rollback(conns: Vec<oracle::Connection>, t: String, delay: Duration, hold: Duration) {
     let mut rng = StdRng::seed_from_u64(99);
     for c in &conns {
         for i in 0..5 {
@@ -312,6 +315,7 @@ fn long_and_rollback(conns: Vec<oracle::Connection>, t: String, hold: Duration) 
         }
         c.rollback().unwrap();
     }
+    std::thread::sleep(delay);
     for i in 0..5 {
         let (q, s, u) = upsert_values(&mut rng);
         for c in &conns {
@@ -340,6 +344,12 @@ struct Fx {
     notifier: Arc<MemoryNotifier>,
     /// Set once the long transaction of `start_writers` has committed.
     long_committed: Arc<AtomicBool>,
+    /// What another worker needs to join (shared stores, table spec, secrets).
+    local: Arc<Local>,
+    spec: TableSpec,
+    tz: String,
+    secrets: Arc<Secrets>,
+    settings: PipelineSettings,
 }
 
 impl Fx {
@@ -464,12 +474,69 @@ impl Fx {
         h.shutdown(&self.ctx).await.unwrap();
     }
 
+    /// Another worker: its own context, sources and sink bindings over the shared stores,
+    /// with the table bootstrapped (no drift) as on a fresh pod.
+    async fn worker(&self, id: &str) -> PipelineContext {
+        let src = |name: &str, u: &OraUser, secret: &str| {
+            OracleEngineSource::connect(
+                OracleConfig::new(name, &self.env.dsn, &u.user, secret, &self.tz),
+                self.secrets.clone(),
+            )
+            .unwrap()
+        };
+        let (mfga, mfgb) = (
+            src("MFGA", &self.env.a, "mfga"),
+            src("MFGB", &self.env.b, "mfgb"),
+        );
+        let (sinks, _) =
+            Sinks::doris(self.doris.clone(), id, self.settings.backup_retention, None).unwrap();
+        let ctx = PipelineContext::new(
+            id,
+            shared_stores(&self.local),
+            Arc::new(MemoryNotifier::new()),
+            Arc::new(WallClock),
+            self.secrets.clone(),
+            sinks,
+            self.settings.clone(),
+        )
+        .with_config_store(self.local.clone())
+        .with_hooks(Hooks {
+            names: self.names.clone(),
+            ..Hooks::default()
+        });
+        ctx.add_source(Arc::new(mfga.clone())).unwrap();
+        ctx.add_source(Arc::new(mfgb.clone())).unwrap();
+        let rep = bootstrap_into(
+            &ctx,
+            &mfga,
+            &[(&mfgb, &self.env.b.owner)],
+            &self.doris,
+            &self.spec,
+        )
+        .await
+        .unwrap();
+        assert!(rep.report.is_clean(), "{:?}", rep.report.diffs);
+        ctx
+    }
+
     fn start_writers(
         &self,
         mirrored: bool,
         threads: usize,
         ops: usize,
         seed: u64,
+    ) -> Vec<std::thread::JoinHandle<()>> {
+        self.start_writers_long(mirrored, threads, ops, seed, Duration::ZERO)
+    }
+
+    /// Writers plus a long transaction (6 s) opened `long_delay` after the start.
+    fn start_writers_long(
+        &self,
+        mirrored: bool,
+        threads: usize,
+        ops: usize,
+        seed: u64,
+        long_delay: Duration,
     ) -> Vec<std::thread::JoinHandle<()>> {
         let mut out = Vec::new();
         for i in 0..threads {
@@ -489,7 +556,7 @@ impl Fx {
             if mirrored {
                 conns.push(owner_conn(&env, &env.b));
             }
-            long_and_rollback(conns, t, Duration::from_secs(6));
+            long_and_rollback(conns, t, long_delay, Duration::from_secs(6));
             done.store(true, Ordering::SeqCst);
         }));
         out
@@ -504,6 +571,15 @@ async fn join_all(ws: Vec<std::thread::JoinHandle<()>>) {
     })
     .await
     .unwrap();
+}
+
+/// Leases, checkpoints and concurrency slots every worker of a test shares.
+fn shared_stores(local: &Arc<Local>) -> Stores {
+    Stores {
+        leases: local.clone(),
+        state: local.clone(),
+        limiter: local.clone(),
+    }
 }
 
 /// Set up Oracle tables on both owners, Doris databases and a context, run `body`, and drop
@@ -574,21 +650,31 @@ where
         drain_timeout: Duration::from_secs(60),
         target_splits: 4,
         reconcile_bucket_size: 1_000,
+        // Test-sized source group: transactions up to 7 s, rewind 8 s.
+        switch: dse_pipeline::SwitchSettings {
+            default: SourceGroupSettings {
+                rewind: Duration::from_secs(8),
+                max_transaction_duration: Duration::from_secs(7),
+            },
+            ..Default::default()
+        },
         ..PipelineSettings::default()
     };
+    let local = Arc::new(Local::new(clock.clone()));
     let (sinks, _) =
         Sinks::doris(doris.clone(), "it-worker", settings.backup_retention, None).unwrap();
     let names = Arc::new(MemoryNamesStore::default());
     let notifier = Arc::new(MemoryNotifier::new());
     let ctx = PipelineContext::new(
         "it-worker",
-        Stores::local(clock.clone()),
+        shared_stores(&local),
         notifier.clone(),
         clock,
-        secrets,
+        secrets.clone(),
         sinks,
-        settings,
+        settings.clone(),
     )
+    .with_config_store(local.clone())
     .with_hooks(Hooks {
         names: names.clone(),
         ..Hooks::default()
@@ -603,17 +689,6 @@ where
     ctx.add_source(Arc::new(mfga.clone())).unwrap();
     ctx.add_source(Arc::new(mfgb.clone())).unwrap();
 
-    let fx = Arc::new(Fx {
-        env: env.clone(),
-        t: t.clone(),
-        table: table.clone(),
-        db: db.clone(),
-        doris: doris.clone(),
-        ctx,
-        names,
-        notifier,
-        long_committed: Arc::new(AtomicBool::new(false)),
-    });
     let spec = TableSpec {
         table: table.clone(),
         owner: env.a.owner.clone(),
@@ -629,6 +704,22 @@ where
             replication_num: Some(1),
         },
     };
+    let fx = Arc::new(Fx {
+        env: env.clone(),
+        t: t.clone(),
+        table: table.clone(),
+        db: db.clone(),
+        doris: doris.clone(),
+        ctx,
+        names,
+        notifier,
+        long_committed: Arc::new(AtomicBool::new(false)),
+        local,
+        spec: spec.clone(),
+        tz: tz.clone(),
+        secrets,
+        settings,
+    });
     let fx2 = Arc::clone(&fx);
     let result = tokio::spawn(async move {
         let rep = bootstrap_into(
@@ -752,7 +843,8 @@ async fn data_init_under_workload() {
         let ws = fx.start_writers(false, 2, 2_000, 20);
         tokio::time::sleep(Duration::from_secs(2)).await;
 
-        let ctx = fx.ctx.clone();
+        // Another worker runs DataInit: it shares only the stores with the stream owner.
+        let ctx = fx.worker("w2").await;
         let table = fx.table.clone();
         let di = tokio::spawn(async move {
             run_data_init(&ctx, &table, &DataInitParams::default(), 77).await
@@ -800,31 +892,30 @@ async fn data_init_under_workload() {
     .await;
 }
 
-/// SwitchSource from MFGA to MFGB (mirrored writes) with a rewind; final state equal.
+/// SwitchSource from MFGA to MFGB (mirrored writes), run from another worker while a
+/// transaction is open across the switch; final state equal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn switch_source_mfga_to_mfgb() {
     with_fixture("switch_source", 1_000, |fx| async move {
         let h = start_stream(&fx).await;
         let task = fx.spawn_stream(&h);
-        let ws = fx.start_writers(true, 2, 6_000, 30);
-        // Light SwitchSource re-reads the new source by CDC_CREATED_AT (insert time): a
-        // transaction open longer than the rewind is only safe if the old source's stream
-        // already read it. Switch once the long transaction is committed and polled.
-        while !fx.long_committed.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let w2 = fx.worker("w2").await;
+        // The long transaction opens 7 s after the writers start and holds 6 s.
+        let ws = fx.start_writers_long(true, 2, 6_000, 30, Duration::from_secs(7));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(
+            !fx.long_committed.load(Ordering::SeqCst),
+            "the long transaction must be open across the switch"
+        );
         assert!(
             ws.iter().any(|w| !w.is_finished()),
             "writers must still run across the switch"
         );
         let out = run_switch_source(
-            &fx.ctx,
+            &w2,
             &fx.table,
             &SwitchSourceParams {
                 target_source: Some("MFGB".into()),
-                // A rewind shorter than the table's life: MFGB is re-read from mid-stream.
-                extra: serde_json::json!({"rewind_seconds": 3}),
                 ..Default::default()
             },
             3,
@@ -834,10 +925,8 @@ async fn switch_source_mfga_to_mfgb() {
         eprintln!("SwitchSource: {out:?}");
         assert_eq!(out.new_source, "MFGB");
         assert_eq!(out.new_epoch, out.old_epoch + 1);
-        assert!(
-            out.start_serial_hw > 1_000,
-            "rewind cut inside MFGB: {out:?}"
-        );
+        assert!(out.coverage_ms.is_some(), "{out:?}");
+        assert!(out.start_serial_hw > 0, "rewind cut inside MFGB: {out:?}");
         join_all(ws).await;
         assert_eq!(
             fx.oracle_rows(&fx.env.a).await,
@@ -845,6 +934,211 @@ async fn switch_source_mfga_to_mfgb() {
         );
         fx.converge(&fx.env.b, Duration::from_secs(120)).await;
         fx.stop_stream(&h, task).await;
+    })
+    .await;
+}
+
+/// Live reproduction of the stale and missing rows: the stream stops polling for a while (as
+/// when its loads and applies are slow) while mirrored writes go on.
+///
+/// 1. The pipeline switch MFGA -> MFGB re-reads from before the old stream's coverage point:
+///    raw_v equals the source.
+/// 2. The engine's `switch_source_light` MFGB -> MFGA with a 3 s rewind (anchored on "now")
+///    after the same kind of stall: every key raw_v gets wrong had its last change committed
+///    in the gap, i.e. not read by the MFGB stream (after its high watermark or in a hole) and
+///    not re-read from MFGA (at or before the engine's start serial).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switch_source_lagging_stream_repro() {
+    with_fixture("switch_lag", 500, |fx| async move {
+        let h = start_stream(&fx).await;
+        let task = fx.spawn_stream(&h);
+        let w2 = fx.worker("w2").await;
+        let ws = fx.start_writers_long(true, 2, 9_000, 70, Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        // 1. Stall, then the pipeline switch from w2.
+        fx.ctx.pause.pause(&fx.table);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let out = run_switch_source(
+            &w2,
+            &fx.table,
+            &SwitchSourceParams {
+                target_source: Some("MFGB".into()),
+                ..Default::default()
+            },
+            3,
+        )
+        .await
+        .unwrap();
+        fx.ctx.pause.resume(&fx.table);
+        let now = i64::try_from(fx.ctx.clock.now().as_millis()).unwrap();
+        let lag_ms = out.coverage_ms.map(|c| now - c);
+        eprintln!("pipeline SwitchSource after a 6 s stall (coverage lag {lag_ms:?} ms): {out:?}");
+
+        // 2. Stall again, then the engine's switch back to MFGA.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        fx.ctx.pause.pause(&fx.table);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(
+            ws.iter().any(|w| !w.is_finished()),
+            "writers must still run across the second switch"
+        );
+        h.stop();
+        task.await.unwrap().unwrap();
+        let (hw_b, holes_b, old) = {
+            let mut g = h.lock().await;
+            let j = g.as_ref().unwrap();
+            let (hw, holes) = (j.high_watermark(), j.open_holes());
+            (hw, holes, g.take().unwrap())
+        };
+        let ctx = &fx.ctx;
+        let (job, r) = switch_source_light(
+            old,
+            cdc_config(
+                ctx,
+                ctx.table(&fx.table).unwrap().schema(),
+                &CdcStreamParams::default(),
+                1,
+            ),
+            Duration::from_secs(3),
+            Arc::clone(&ctx.leases),
+            ctx.source("MFGA").unwrap(),
+            Arc::clone(&ctx.sinks.log),
+            Arc::clone(&ctx.sinks.applier),
+            Arc::clone(&ctx.state),
+            Arc::new(Local::new(Arc::clone(&ctx.clock))),
+            ctx.write_gate.clone(),
+            Arc::clone(&ctx.notifier),
+            ctx.pause.clone(),
+            ctx.shutdown.clone(),
+            Arc::clone(&ctx.clock),
+            Arc::new(std::sync::Mutex::new(DualApplyState::default())),
+        )
+        .await
+        .unwrap();
+        job.graceful_shutdown().await.unwrap();
+        h.shutdown(ctx).await.unwrap();
+        ctx.pause.resume(&fx.table);
+        eprintln!(
+            "engine switch_source_light after a 6 s stall: MFGB stream hw {hw_b} ({} holes), \
+             MFGA re-read from {}",
+            holes_b.len(),
+            r.start_serial_hw + 1
+        );
+        let h2 = start_stream(&fx).await;
+        let task2 = fx.spawn_stream(&h2);
+        join_all(ws).await;
+        // Let the stream read everything, then compare once.
+        let max_a = ctx
+            .source("MFGA")
+            .unwrap()
+            .max_serial_id(&fx.table)
+            .await
+            .unwrap()
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            let done = {
+                let g = h2.lock().await;
+                g.as_ref().is_some_and(|j| {
+                    j.high_watermark() >= max_a
+                        && j.open_holes().is_empty()
+                        && j.rewind_apply_barrier().is_none()
+                        && j.applied_batch_id() == j.last_batch_id()
+                })
+            };
+            if done {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "{}",
+                fx.debug_state().await
+            );
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let want = fx.oracle_rows(&fx.env.a).await;
+        let got = fx.doris_rows().await;
+        let missing: Vec<_> = want
+            .keys()
+            .filter(|k| !got.contains_key(*k))
+            .cloned()
+            .collect();
+        let stale: Vec<_> = got
+            .keys()
+            .filter(|k| !want.contains_key(*k))
+            .cloned()
+            .collect();
+        let changed: Vec<_> = want
+            .iter()
+            .filter(|(k, v)| got.get(*k).is_some_and(|g| g != *v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        eprintln!(
+            "engine switch result: {} missing, {} stale, {} with old values (of {} rows)",
+            missing.len(),
+            stale.len(),
+            changed.len(),
+            want.len()
+        );
+        let keys: std::collections::BTreeSet<(String, i64)> = missing
+            .iter()
+            .chain(&stale)
+            .chain(&changed)
+            .cloned()
+            .collect();
+        assert!(
+            !keys.is_empty(),
+            "the engine switch lost nothing: no stall?"
+        );
+        // Why: the last change of every wrong key (its composite key in the CDC images: a
+        // re-key's B row carries the old key) is in the gap.
+        let (env, t) = (fx.env.clone(), fx.t.clone());
+        let start_a = r.start_serial_hw;
+        let keys2 = keys.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            let last = |c: &oracle::Connection, lot: &str, seq: i64| -> (i64, String) {
+                c.query_row_as(
+                    &format!(
+                        "SELECT MAX(SERIAL_ID), TO_CHAR(MAX(CDC_CREATED_AT), 'HH24:MI:SS.FF3') \
+                         FROM {t}_CDC WHERE LOT_ID = :1 AND SEQ_NO = :2"
+                    ),
+                    &[&lot, &seq],
+                )
+                .unwrap()
+            };
+            let (a, b) = (owner_conn(&env, &env.a), owner_conn(&env, &env.b));
+            keys2
+                .iter()
+                .map(|(lot, seq)| {
+                    (
+                        format!("{lot}/{seq}"),
+                        last(&a, lot, *seq),
+                        last(&b, lot, *seq),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap();
+        for (key, (sa, ta), (sb, tb)) in &report {
+            let (sa, sb) = (*sa as u64, *sb as u64);
+            let unread_b = sb > hw_b || holes_b.iter().any(|(lo, hi)| (*lo..=*hi).contains(&sb));
+            assert!(
+                unread_b && sa <= start_a,
+                "{key}: last change MFGA serial {sa} ({ta}), MFGB serial {sb} ({tb}); \
+                 MFGB stream hw {hw_b}, MFGA re-read from {}",
+                start_a + 1
+            );
+        }
+        eprintln!(
+            "all {} wrong keys: last change not read on MFGB (serial > {hw_b} or a hole) and \
+             not re-read on MFGA (serial <= {start_a}); e.g. {:?}",
+            report.len(),
+            &report[..report.len().min(3)]
+        );
+        fx.stop_stream(&h2, task2).await;
     })
     .await;
 }
@@ -858,14 +1152,6 @@ async fn reconcile_restores_deleted_log_row() {
         let ws = fx.start_writers(false, 2, 300, 40);
         join_all(ws).await;
         fx.converge(&fx.env.a, Duration::from_secs(120)).await;
-        fx.stop_stream(&h, task).await;
-        // Keep a registered (not running) stream: the runner restarts it with the holes.
-        let h = start_stream(&fx).await;
-        loop {
-            if h.step().await.unwrap() == CdcStepOutcome::Idle {
-                break;
-            }
-        }
 
         let clean = run_reconcile(&fx.ctx, &fx.table, &ReconcileParams::default(), 5)
             .await
@@ -906,16 +1192,21 @@ async fn reconcile_restores_deleted_log_row() {
         eprintln!("Reconcile: {}", found.summary);
         assert_eq!(found.missing_keys, 1, "{}", found.summary);
         assert_eq!(found.reread_serials, vec![u64::try_from(victim).unwrap()]);
-        for _ in 0..20 {
-            h.step().await.unwrap();
+        // The stream owner re-reads the hole.
+        let start = Instant::now();
+        while count().await == 0 {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "log row not restored"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        assert!(count().await >= 1, "log row restored");
         let after = run_reconcile(&fx.ctx, &fx.table, &ReconcileParams::default(), 7)
             .await
             .unwrap();
         assert!(after.clean, "{}", after.summary);
         fx.converge(&fx.env.a, Duration::from_secs(30)).await;
-        h.shutdown(&fx.ctx).await.unwrap();
+        fx.stop_stream(&h, task).await;
     })
     .await;
 }
@@ -927,9 +1218,11 @@ async fn rename_meta_columns_mid_stream() {
         let h = start_stream(&fx).await;
         let task = fx.spawn_stream(&h);
         let ws = fx.start_writers(false, 2, 1_500, 50);
+        let w2 = fx.worker("w2").await;
         tokio::time::sleep(Duration::from_secs(4)).await;
+        // Requested by another worker; the stream owner runs it.
         let out = run_rename_meta_columns(
-            &fx.ctx,
+            &w2,
             &fx.table,
             &RenameMetaColumnsParams {
                 from_version: Some(1),
@@ -948,6 +1241,11 @@ async fn rename_meta_columns_mid_stream() {
         assert_eq!(entry.meta_version, Some(2));
         assert_eq!(entry.schema().meta, renamed_meta());
         assert_eq!(fx.names.saved().len(), 1);
+        let e2 = w2.refresh_table(&fx.table).await.unwrap();
+        assert_eq!(
+            (e2.meta_version, e2.schema().meta.clone()),
+            (Some(2), renamed_meta())
+        );
         join_all(ws).await;
         fx.converge(&fx.env.a, Duration::from_secs(120)).await;
         let raw = columns(&fx.doris, &fx.db, &fx.table).await.unwrap();

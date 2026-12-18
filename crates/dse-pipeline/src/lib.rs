@@ -9,22 +9,31 @@
 //!   stores, secrets, notifier, clock, write gate and table registry.
 //! - [`bootstrap`]: read the Oracle schema, ensure Doris `log`, `raw`, `raw_v`, report drift.
 //! - [`runners`]: one runner per `dse_jobs::JobAction` ([`runners::run_job`]).
-//! - [`stream::CdcHandle`]: a running CDC stream other runners interleave with.
+//! - [`stream::CdcHandle`]: the stream owner of a table; other runners, in any process,
+//!   coordinate with it through the shared [`control`] record, the write gate and leases
+//!   ([`ops`], [`datainit`]).
+//! - [`switch`]: light SwitchSource that never skips a row committed after the switch.
 
 pub mod bootstrap;
 pub mod context;
+pub mod control;
+pub mod datainit;
 pub mod hooks;
+pub mod ops;
 pub mod runners;
 pub mod schema;
 pub mod source;
 pub mod stream;
+pub mod switch;
 
 pub use bootstrap::{BootstrapReport, TableSpec, bootstrap_table};
 pub use context::{
     DorisAdmin, OracleDorisSides, PipelineContext, PipelineSettings, ReconcileSides, SinkAdmin,
     Sinks, Stores, SyncMode, TableEntry, WallClock,
 };
+pub use control::{ControlStore, TableControl};
 pub use hooks::{Hooks, MemoryNamesStore, MetaNamesStore, NoPurge, PurgeGuard, PurgedBounds};
 pub use runners::{JobOutcome, run_job};
 pub use source::OracleEngineSource;
 pub use stream::CdcHandle;
+pub use switch::{SourceGroupSettings, SwitchSettings};

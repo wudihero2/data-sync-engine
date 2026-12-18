@@ -1,0 +1,355 @@
+//! Per-table control record shared by every worker (`ConfigStore`, optimistic versions).
+//!
+//! The record is how runners in different processes coordinate on one table without sharing
+//! memory:
+//!
+//! - **Persisted facts** the in-memory registry is rebuilt from after a crash or on another
+//!   pod: the first serial of each epoch ([`EpochStart`]), the metadata column names and their
+//!   revision, and the old stream's coverage point used by SwitchSource ([`Coverage`]).
+//!   The current epoch, high watermark, holes and source stay in the engine's `StateStore`
+//!   checkpoint; an epoch start is looked up by the checkpoint's epoch, so a crash between
+//!   writing this record and the checkpoint never pairs a start with the wrong epoch.
+//! - **Directives** the stream owner (the worker holding the table's enumerator lease) polls
+//!   between CDC steps: dual-apply on/off for DataInit ([`DualApplyDirective`]) and queued
+//!   operations ([`ControlOp`]: SwitchSource, rewind, re-read serials, rename) that need the
+//!   stream stopped or restarted. With no stream owner, the requester takes the enumerator
+//!   lease and executes the operation itself.
+
+use dse_core::meta_columns::MetaColumnNames;
+use dse_core::traits::ConfigStore;
+use dse_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// `ConfigStore` key prefix of the control records.
+pub const CONTROL_KEY_PREFIX: &str = "dse-pipeline:table:";
+
+/// Done or failed operations kept for their requesters to read.
+const KEEP_FINISHED_OPS: usize = 32;
+
+/// Where an epoch starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochStart {
+    pub source: String,
+    /// First serial of the epoch on `source` (Reconcile starts here by default).
+    pub start_serial: u64,
+    /// Operation that created the epoch (makes a re-run SwitchSource idempotent).
+    #[serde(default)]
+    pub op: Option<String>,
+}
+
+/// Every source row whose transaction started before `poll_ms - max_transaction_duration` is
+/// in the log of `epoch` (see [`crate::switch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Coverage {
+    pub epoch: u32,
+    /// Wall-clock milliseconds of a poll after which the stream had read everything committed
+    /// before it (no buffered rows, high watermark at or past that poll's `MAX(SERIAL_ID)`).
+    pub poll_ms: i64,
+}
+
+/// DataInit asks the stream owner to apply every log batch to Shadow as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DualApplyDirective {
+    pub epoch: u32,
+    pub min_serial_exclusive: u64,
+    pub job_id: u64,
+}
+
+/// An operation on a table that needs its CDC stream stopped, edited or restarted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OpRequest {
+    /// Light SwitchSource to `target`.
+    Switch {
+        target: String,
+        /// Explicit rewind (milliseconds); the source group's rewind otherwise.
+        #[serde(default)]
+        rewind_ms: Option<u64>,
+        /// Explicit rewind start (epoch milliseconds), for a table whose coverage is unknown.
+        #[serde(default)]
+        start_time_ms: Option<i64>,
+    },
+    /// Re-read the stream from `start` (Replay from Oracle CDC).
+    Rewind { start: u64 },
+    /// Re-read single serials through the hole re-read (Reconcile).
+    AddHoles { serials: Vec<u64> },
+    /// Rename the metadata columns under the exclusive write gate.
+    Rename {
+        next: MetaColumnNames,
+        #[serde(default)]
+        from_version: Option<u64>,
+        #[serde(default)]
+        to_version: Option<u64>,
+    },
+}
+
+impl OpRequest {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Switch { .. } => "switch",
+            Self::Rewind { .. } => "rewind",
+            Self::AddHoles { .. } => "add_holes",
+            Self::Rename { .. } => "rename",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlOp {
+    pub id: String,
+    pub request: OpRequest,
+    pub state: OpState,
+    /// Worker running (or that ran) the operation.
+    #[serde(default)]
+    pub by: Option<String>,
+    /// When the operation was claimed (wall-clock ms).
+    #[serde(default)]
+    pub claimed_ms: Option<i64>,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ControlOp {
+    pub fn is_finished(&self) -> bool {
+        matches!(self.state, OpState::Done | OpState::Failed)
+    }
+}
+
+/// The control record of one table.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TableControl {
+    #[serde(default)]
+    pub epochs: BTreeMap<u32, EpochStart>,
+    #[serde(default)]
+    pub meta_version: Option<u64>,
+    #[serde(default)]
+    pub meta_names: Option<MetaColumnNames>,
+    #[serde(default)]
+    pub coverage: Option<Coverage>,
+    #[serde(default)]
+    pub dual_apply: Option<DualApplyDirective>,
+    #[serde(default)]
+    pub ops: Vec<ControlOp>,
+}
+
+impl TableControl {
+    pub fn op(&self, id: &str) -> Option<&ControlOp> {
+        self.ops.iter().find(|o| o.id == id)
+    }
+
+    pub fn op_mut(&mut self, id: &str) -> Option<&mut ControlOp> {
+        self.ops.iter_mut().find(|o| o.id == id)
+    }
+
+    /// The oldest operation that is pending, or running but claimed before `stale_before_ms`
+    /// (its runner died: the claim outlived the enumerator lease).
+    pub fn next_runnable(&self, stale_before_ms: i64) -> Option<&ControlOp> {
+        self.ops.iter().find(|o| match o.state {
+            OpState::Pending => true,
+            OpState::Running => o.claimed_ms.is_none_or(|t| t < stale_before_ms),
+            _ => false,
+        })
+    }
+
+    /// Record a coverage point; never moves backwards within an epoch.
+    pub fn cover(&mut self, c: Coverage) {
+        match &mut self.coverage {
+            Some(old) if old.epoch == c.epoch && old.poll_ms >= c.poll_ms => {}
+            slot => *slot = Some(c),
+        }
+    }
+
+    fn prune(&mut self) {
+        let finished = self.ops.iter().filter(|o| o.is_finished()).count();
+        let mut drop = finished.saturating_sub(KEEP_FINISHED_OPS);
+        self.ops.retain(|o| {
+            if drop > 0 && o.is_finished() {
+                drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+/// Typed access to the control records in a `ConfigStore`.
+#[derive(Clone)]
+pub struct ControlStore {
+    config: Arc<dyn ConfigStore>,
+}
+
+impl ControlStore {
+    pub fn new(config: Arc<dyn ConfigStore>) -> Self {
+        Self { config }
+    }
+
+    pub fn config(&self) -> &Arc<dyn ConfigStore> {
+        &self.config
+    }
+
+    fn key(table: &str) -> String {
+        format!("{CONTROL_KEY_PREFIX}{table}")
+    }
+
+    async fn load_versioned(&self, table: &str) -> Result<(Option<u64>, TableControl)> {
+        match self.config.get(&Self::key(table)).await? {
+            Some(e) => {
+                let c = serde_json::from_value(e.value).map_err(|err| {
+                    Error::Backend(format!("invalid control record of {table}: {err}"))
+                })?;
+                Ok((Some(e.version), c))
+            }
+            None => Ok((None, TableControl::default())),
+        }
+    }
+
+    pub async fn load(&self, table: &str) -> Result<TableControl> {
+        Ok(self.load_versioned(table).await?.1)
+    }
+
+    /// Read-modify-write with optimistic retries. `f` may run several times; returning an
+    /// error aborts without writing. Nothing is written when `f` leaves the record unchanged.
+    pub async fn update<R>(
+        &self,
+        table: &str,
+        mut f: impl FnMut(&mut TableControl) -> Result<R>,
+    ) -> Result<(R, TableControl)> {
+        for _ in 0..100 {
+            let (version, mut c) = self.load_versioned(table).await?;
+            let before = c.clone();
+            let r = f(&mut c)?;
+            if c == before {
+                return Ok((r, c));
+            }
+            c.prune();
+            let value = serde_json::to_value(&c)
+                .map_err(|e| Error::Backend(format!("serialize control record: {e}")))?;
+            match self.config.put(&Self::key(table), version, value).await {
+                Ok(_) => return Ok((r, c)),
+                Err(Error::Conflict) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Backend(format!(
+            "control record of {table}: too many concurrent updates"
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_coord_local::Local;
+
+    #[tokio::test]
+    async fn update_is_optimistic_and_skips_noops() {
+        let store = ControlStore::new(Arc::new(Local::default()));
+        let (_, c) = store
+            .update("t", |c| {
+                c.meta_version = Some(3);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(c.meta_version, Some(3));
+        let v1 = store.config.config_version().await.unwrap();
+        store.update("t", |_| Ok(())).await.unwrap();
+        assert_eq!(store.config.config_version().await.unwrap(), v1);
+
+        // Concurrent writers all land.
+        let mut tasks = Vec::new();
+        for i in 0..20u32 {
+            let s = store.clone();
+            tasks.push(tokio::spawn(async move {
+                s.update("t", |c| {
+                    c.epochs.insert(
+                        i,
+                        EpochStart {
+                            source: "A".into(),
+                            start_serial: u64::from(i),
+                            op: None,
+                        },
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(store.load("t").await.unwrap().epochs.len(), 20);
+    }
+
+    #[test]
+    fn coverage_never_moves_back_within_an_epoch() {
+        let mut c = TableControl::default();
+        c.cover(Coverage {
+            epoch: 0,
+            poll_ms: 10,
+        });
+        c.cover(Coverage {
+            epoch: 0,
+            poll_ms: 5,
+        });
+        assert_eq!(c.coverage.unwrap().poll_ms, 10);
+        c.cover(Coverage {
+            epoch: 1,
+            poll_ms: 5,
+        });
+        assert_eq!(
+            c.coverage,
+            Some(Coverage {
+                epoch: 1,
+                poll_ms: 5
+            })
+        );
+    }
+
+    #[test]
+    fn finished_ops_are_pruned_and_stale_claims_rerun() {
+        let mut c = TableControl::default();
+        for i in 0..40 {
+            c.ops.push(ControlOp {
+                id: format!("{i}"),
+                request: OpRequest::AddHoles { serials: vec![] },
+                state: OpState::Done,
+                by: None,
+                claimed_ms: None,
+                result: None,
+                error: None,
+            });
+        }
+        c.ops.push(ControlOp {
+            id: "run".into(),
+            request: OpRequest::Rewind { start: 1 },
+            state: OpState::Running,
+            by: Some("w".into()),
+            claimed_ms: Some(100),
+            result: None,
+            error: None,
+        });
+        c.prune();
+        assert_eq!(c.ops.len(), KEEP_FINISHED_OPS + 1);
+        assert!(c.next_runnable(50).is_none());
+        assert_eq!(c.next_runnable(101).unwrap().id, "run");
+    }
+}

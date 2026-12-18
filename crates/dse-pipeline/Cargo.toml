@@ -28,6 +28,9 @@ tokio.workspace = true
 tracing = "0.1"
 
 [dev-dependencies]
+dse-coord-pg = { path = "../dse-coord-pg" }
+dse-state-pg = { path = "../dse-state-pg" }
+sqlx.workspace = true
 mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust"] }
 rand = "0.9"
 uuid = { version = "1", features = ["v4"] }
