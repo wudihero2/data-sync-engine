@@ -83,7 +83,7 @@ Each fix below has a test that failed with the fix switched off. Tests are in cr
 
 ## Suspected (not proven or by design)
 - `SyncTableConfig` does not validate `src_table`, `cdc_table`, `uk_cols` or `seq_column` as identifiers. They are validated and quoted where SQL is built (dse-source-oracle `quote_ident`, the Doris DDL builders), so this is not an injection, only a late failure.
-- The Helm chart does not set `DSE_PUBLIC_URL` or `DSE_COOKIE_SECURE` yet (outside this task's ownership). Behind a TLS ingress, set one of them.
+- The Helm chart does not set `DSE_PUBLIC_URL` or `DSE_COOKIE_SECURE` yet (outside this task's ownership). Behind a TLS ingress, set one of them.（已在 f8d059e 修正）
 
 ## Checked and fine
 - Every `/api/v1` route requires a Bearer token; permissions are checked per handler (map in this review).

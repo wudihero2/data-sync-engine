@@ -34,11 +34,13 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 | 5 排程 | 完成（功能） | cron + IANA 時區、TriggerDedup、misfire（`dse-worker/tests/scheduler.rs`、`dse-core` 排程測試）；情境 P | 多 pod 長時間運行觀察併入階段 10 |
 | 6 DataInit、SwitchSource、Replay、Purge | 完成（功能） | 情境 L、M、N 與隨機測試 Q（proptest）；`dse-systest` 情境 2（MFGA → MFGB 切換、回捲中 SIGKILL、rename、purge、拒絕的 replay、reconcile）；write gate 續約與受保護的 2PC commit（含 Doris 故障注入 IT）；Q56 切換 hole 關閉（引擎） | `dse-pipeline` 串流執行器尚未接上 Q56 的 hole 關閉 |
 | 7 DQ 與指標 | 進行中 | `dse-dq` 三種檢查、通知（Webhook、SMTP）、告警目錄；server 與 worker `/metrics`、各階段耗時直方圖 `dse_stage_seconds`、寫入閘門 guard 失效與 StaleToken 計數、SwitchSource hole 開啟時間與關閉失敗；Helm 的 PrometheusRule（12 條告警）與 Grafana 儀表板（預設關閉） | 缺少的指標：leader 是否存在；switch hole 指標在 dse-pipeline 串流執行器接上 Q56 前只來自引擎的 `CdcStreamJob`；告警尚未在真實 Prometheus 上驗證 |
-| 8 主控台 | 進行中 | server 頁面規則測試、RBAC 矩陣、登入安全、工作流程測試；CLI e2e；雙人覆核、雙語 | 逐頁 Playwright 驗收未開始 |
+| 8 主控台 | 進行中 | server 頁面規則測試、RBAC 矩陣、登入安全、工作流程測試；CLI e2e；雙人覆核、雙語；**逐頁驗收（不用瀏覽器）**：`dse-server/tests/console_acceptance.rs` 以 viewer、operator、approver、admin 與 OIDC 登入的 operator 走過每一頁與每個表單，檢查 RBAC 狀態碼、每個表單帶 session CSRF 且缺少或錯誤時回 403、不洩漏密碼雜湊、token 明文（建立後）、client secret、Webhook URL（低權限角色）與他人 token、每個回應的安全標頭、zh-TW 與 en 皆可 render 且 en 無未翻譯文字；頁面清單是單一表格，並與 `build_router` 比對，新增路由沒有列入就失敗 | 真瀏覽器（Playwright）點過每一頁：只剩 JS 與版面，表單、權限與 CSRF 已由上述測試涵蓋 |
 | 9 第二套實作 | 進行中 | `dse-coord-k8s`（Lease 選主、leader RPC、term fencing）、`dse-state-doris`、`dse-state-s3` 與一致性測試；S3 在 SeaweedFS 上通過 | 情境 G、H 在 leader 型的真 K8s 演練；公司 MinIO 驗收 |
-| 10 上線準備 | 進行中 | Dockerfile、Helm（pg、k8s、KEDA、監控）、`scripts/helm-check.sh`、離線部署與維運手冊；300 表規模測試（`scripts/systest.sh --scale`，報告在 `docs/bench/`） | 3000 表測試、公司環境連跑一週、Keycloak SSO 皆未開始 |
+| 10 上線準備 | 進行中 | Dockerfile、Helm（pg、k8s、KEDA、監控、Ingress + TLS、OIDC）、`scripts/helm-check.sh`（含 Ingress、`DSE_PUBLIC_URL`、`DSE_COOKIE_SECURE`、OIDC client secret 只以 `secretKeyRef` 出現，預設 render 不含這些設定）、離線部署與維運手冊；300 表規模測試（`scripts/systest.sh --scale`，報告在 `docs/bench/`）；**OIDC SSO 完成**（f8d059e）：主控台與 API 的 OIDC 登入（授權碼 + PKCE、RS256/ES256、JWKS 快取、群組對應角色、JIT 使用者），`dse-server/tests/oidc.rs` 11 項以模擬 provider 驗證，部署設定見 `docs/deploy.md` §6.2 | 3000 表測試、公司環境連跑一週未開始；OIDC 尚未對真實 Keycloak 驗證 |
 
-**未開始**：Keycloak SSO、公司環境連跑一週、3000 表測試、逐頁 Playwright 驗收、一億筆表效能基準。
+**未開始**：公司環境連跑一週、3000 表測試、真瀏覽器（Playwright）逐頁驗收、一億筆表效能基準、OIDC 對真實 Keycloak 的驗證。
+
+**安全審查**（[docs/reviews/2026-12-19-security-server-cli.md](reviews/2026-12-19-security-server-cli.md)）：第 1～10 項與後續第 11～18 項（API token 繞過雙人覆核、`/metrics` 掃描、Cookie `Secure`、登入鎖定、列表無上限、Webhook URL 可見範圍、CLI 以 http 送 token、以 flag 傳密碼）皆已修正並有測試（5f38395）；「疑似」中 Helm 未設定 `DSE_PUBLIC_URL`、`DSE_COOKIE_SECURE` 一項已在 f8d059e 解決並由 `scripts/helm-check.sh` 檢查；主控台的權限、CSRF、安全標頭與不洩漏規則由 `console_acceptance.rs` 逐頁持續檢查。
 
 新增職責拆成 `dse-jobs`、`dse-worker`、`dse-ops`、`dse-reconcile`、`dse-purge-doris`、`dse-bench`、`dse-pipeline`（真 Oracle 與 Doris 的 adapter、table bootstrap、各工作的 runner）、`dse-systest`（真 binary 的操作流程與規模測試）；一 crate 一列的現況表見 [README crate map](../README.md#現有-crate-map)。
 
@@ -62,7 +64,7 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 
 - 第 1～3 階段先用單機做到正確，第 4 階段才做分散式。出錯時比較容易分辨是同步邏輯還是分散式的問題。
 - 主控台可以從第 4 階段開始，跟後面的階段一起做，每加一個功能就加一頁。
-- Keycloak SSO 在上線後再接。
+- Keycloak SSO 原訂上線後再接；OIDC 已提前完成（見上方盤點），剩對真實 Keycloak 的驗證。
 
 ## 3. 測試情境
 

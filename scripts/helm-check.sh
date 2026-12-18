@@ -51,13 +51,47 @@ if grep -qE "^kind: (PodMonitor|PrometheusRule)$" "${TMP_DIR}/pg.yaml"; then
     echo "[helm-check] monitoring resources must be off by default" >&2; exit 1
 fi
 
+echo "[helm-check] ingress + TLS + OIDC render"
+helm template dse-sso "${CHART_DIR}" -n dse \
+    --set server.ingress.enabled=true \
+    --set server.ingress.host=dse.example.com \
+    --set server.ingress.tls.enabled=true \
+    --set server.ingress.tls.secretName=dse-tls \
+    --set server.oidc.enabled=true \
+    --set server.oidc.issuerUrl=https://sso.example.com/realms/corp \
+    --set server.oidc.clientSecret.existingSecret=dse-oidc-client \
+    --set 'server.oidc.roleMap[0].value=/dse-admins' \
+    --set 'server.oidc.roleMap[0].role=admin' \
+    --set 'server.oidc.roleMap[1].value=/dse-viewers' \
+    --set 'server.oidc.roleMap[1].role=viewer' \
+    > "${TMP_DIR}/sso.yaml"
+helm template dse-sso-cookie "${CHART_DIR}" -n dse \
+    --set server.publicUrl=https://dse.internal.example \
+    --set server.cookieSecure=false \
+    > "${TMP_DIR}/cookie.yaml"
+# Misconfigurations must fail to render.
+if helm template x "${CHART_DIR}" --set server.oidc.enabled=true \
+    --set server.oidc.issuerUrl=https://sso.example.com/realms/corp \
+    --set server.oidc.clientSecret.existingSecret=s \
+    --set 'server.oidc.roleMap[0].value=a' --set 'server.oidc.roleMap[0].role=admin' >/dev/null 2>&1; then
+    echo "[helm-check] OIDC without a public URL must fail to render" >&2; exit 1
+fi
+if helm template x "${CHART_DIR}" --set server.publicUrl=https://a.example --set server.oidc.enabled=true \
+    --set server.oidc.issuerUrl=https://sso.example.com/realms/corp \
+    --set server.oidc.clientSecret.existingSecret=s >/dev/null 2>&1; then
+    echo "[helm-check] OIDC without a role map must fail to render" >&2; exit 1
+fi
+if helm template x "${CHART_DIR}" --set server.cookieSecure=maybe >/dev/null 2>&1; then
+    echo "[helm-check] invalid server.cookieSecure must fail to render" >&2; exit 1
+fi
+
 echo "[helm-check] 5/5 asserting manifest invariants (no inline secrets, securityContext, k8s RBAC/NetworkPolicy, KEDA)"
-python3 - "${TMP_DIR}/pg.yaml" "${TMP_DIR}/k8s.yaml" "${TMP_DIR}/keda.yaml" <<'PY'
+python3 - "${TMP_DIR}/pg.yaml" "${TMP_DIR}/k8s.yaml" "${TMP_DIR}/keda.yaml" "${TMP_DIR}/sso.yaml" "${TMP_DIR}/cookie.yaml" "${TMP_DIR}/monitoring.yaml" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-pg_path, k8s_path, keda_path = [Path(p) for p in sys.argv[1:4]]
+pg_path, k8s_path, keda_path, sso_path, cookie_path, mon_path = [Path(p) for p in sys.argv[1:7]]
 
 def split_docs(text: str):
     docs = []
@@ -196,5 +230,63 @@ assert "apiVersion: keda.sh/v1alpha1" in so
 assert "dse_work_queue_depth" in so, "KEDA ScaledObject must scale on dse_work_queue_depth"
 assert "dse-keda-dse-worker" in so or "dse-keda-worker" in so
 
-print("[helm-check] ALL CHECKS PASSED (pg, k8s, keda).")
+# 5. Ingress + TLS + OIDC
+sso_docs = split_docs(sso_path.read_text())
+assert_common_invariants("sso", sso_docs)
+ing = [d for d in sso_docs if doc_kind(d) == "Ingress"]
+assert len(ing) == 1, "sso render must have exactly one Ingress"
+assert 'host: "dse.example.com"' in ing[0] and "secretName: dse-tls" in ing[0], "Ingress host/TLS"
+svc_name = doc_name([d for d in sso_docs if doc_kind(d) == "Service"][0])
+assert re.search(r"(?m)^\s+service:\s*\n\s+name:\s*" + re.escape(svc_name) + r"\s*$", ing[0]), (
+    f"Ingress must target the server Service {svc_name}"
+)
+
+def env_block(doc: str, name: str) -> str:
+    lines = doc.splitlines()
+    for idx, line in enumerate(lines):
+        m = re.match(r"^(\s*)-\s+name:\s*" + re.escape(name) + r"\s*$", line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        block = []
+        for nxt in lines[idx + 1:]:
+            if len(nxt) - len(nxt.lstrip(" ")) <= indent:
+                break
+            block.append(nxt)
+        return "\n".join(block)
+    return ""
+
+def component(docs, comp):
+    return [d for d in docs if doc_kind(d) == "Deployment" and f"app.kubernetes.io/component: {comp}" in d][0]
+
+server = component(sso_docs, "server")
+assert 'value: "https://dse.example.com"' in env_block(server, "DSE_PUBLIC_URL"), "DSE_PUBLIC_URL from ingress host + TLS"
+assert env_block(server, "DSE_COOKIE_SECURE") == "", "cookieSecure empty: server derives it from the https public URL"
+for name, value in [
+    ("DSE_OIDC_ISSUER", '"https://sso.example.com/realms/corp"'),
+    ("DSE_OIDC_CLIENT_ID", '"dse-console"'),
+    ("DSE_OIDC_ROLE_MAP", '"/dse-admins=admin,/dse-viewers=viewer"'),
+    ("DSE_OIDC_DISABLE_LOCAL_LOGIN", '"false"'),
+]:
+    assert f"value: {value}" in env_block(server, name), f"sso render {name}"
+secret = env_block(server, "DSE_OIDC_CLIENT_SECRET")
+assert "secretKeyRef:" in secret and "name: dse-oidc-client" in secret and "key: client_secret" in secret
+assert not re.search(r"(?m)^\s+value:", secret), "OIDC client secret must only be a secretKeyRef"
+sso_all = "\n".join(sso_docs)
+assert sso_all.count("DSE_OIDC_CLIENT_SECRET") == 1, "client secret referenced once (server only)"
+worker = component(sso_docs, "worker")
+assert "DSE_OIDC" not in worker and "DSE_PUBLIC_URL" not in worker, "worker gets no console settings"
+
+cookie_docs = split_docs(cookie_path.read_text())
+cookie_server = component(cookie_docs, "server")
+assert 'value: "https://dse.internal.example"' in env_block(cookie_server, "DSE_PUBLIC_URL")
+assert 'value: "false"' in env_block(cookie_server, "DSE_COOKIE_SECURE"), "explicit cookieSecure"
+
+# 6. Default renders carry none of the optional console settings.
+for label, path in [("pg", pg_path), ("k8s", k8s_path), ("keda", keda_path), ("monitoring", mon_path)]:
+    text = path.read_text()
+    for needle in ("kind: Ingress", "DSE_PUBLIC_URL", "DSE_COOKIE_SECURE", "DSE_OIDC"):
+        assert needle not in text, f"{label} default render must not contain {needle}"
+
+print("[helm-check] ALL CHECKS PASSED (pg, k8s, keda, ingress + TLS + OIDC).")
 PY
