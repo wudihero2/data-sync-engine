@@ -179,6 +179,18 @@ pub struct LogWriter<'a> {
 
 impl LogWriter<'_> {
     pub async fn write(&mut self, batch_id: u64, specs: &[LogSpec]) {
+        let schema = Arc::clone(&self.binding.schema);
+        self.write_as(batch_id, specs, &schema).await;
+    }
+
+    /// Like [`Self::write`], but the fake receives the batch laid out with `fake_schema`
+    /// (same rows, possibly different metadata names).
+    pub async fn write_as(
+        &mut self,
+        batch_id: u64,
+        specs: &[LogSpec],
+        fake_schema: &Arc<TableSchema>,
+    ) {
         let schema: &Arc<TableSchema> = &self.binding.schema;
         let rows: Vec<Row> = specs.iter().map(|s| s.row.clone()).collect();
         let source = rows_to_batch(schema, &rows).unwrap();
@@ -198,7 +210,7 @@ impl LogWriter<'_> {
                 .collect();
             let pick =
                 arrow::array::UInt32Array::from(idx.iter().map(|i| *i as u32).collect::<Vec<_>>());
-            let cols = source
+            let cols: Vec<arrow::array::ArrayRef> = source
                 .columns()
                 .iter()
                 .map(|c| arrow::compute::take(c.as_ref(), &pick, None).unwrap())
@@ -215,35 +227,34 @@ impl LogWriter<'_> {
                 .collect();
             let seqs: Vec<i128> = idx.iter().map(|i| seq_of(&specs[*i])).collect();
             let ids: Vec<u64> = idx.iter().map(|i| log_ids[*i]).collect();
-            let data = schema
-                .build_log_batch(
-                    cols,
-                    &LogMeta {
-                        serial_ids: &serials,
-                        ops: &ops,
-                        created_us: &created,
-                        seqs: &seqs,
-                        log_ids: &ids,
-                        src: "MFGA",
-                        epoch,
-                        batch_id,
-                        split_id: None,
-                        job_id: 1,
-                        worker: "it",
-                        label: &label,
-                        extracted_at_us: base_us(),
-                    },
-                )
-                .unwrap();
-            let batch = LogBatch {
-                table: schema.table.clone(),
-                schema: Arc::clone(schema),
+            let meta = LogMeta {
+                serial_ids: &serials,
+                ops: &ops,
+                created_us: &created,
+                seqs: &seqs,
+                log_ids: &ids,
+                src: "MFGA",
+                epoch,
+                batch_id,
+                split_id: None,
+                job_id: 1,
+                worker: "it",
+                label: &label,
+                extracted_at_us: base_us(),
+            };
+            let make = |s: &Arc<TableSchema>, cols: Vec<arrow::array::ArrayRef>| LogBatch {
+                table: s.table.clone(),
+                schema: Arc::clone(s),
                 batch_id,
                 label: label.clone(),
                 bytes_len: 0,
-                data,
+                data: s.build_log_batch(cols, &meta).unwrap(),
             };
-            self.fake.write_log(&batch).await.unwrap();
+            self.fake
+                .write_log(&make(fake_schema, cols.clone()))
+                .await
+                .unwrap();
+            let batch = make(schema, cols);
             let bindings = Bindings::default();
             bindings.insert(self.binding.clone()).unwrap();
             let receipt = DorisLogSink::new(self.doris.clone(), bindings)

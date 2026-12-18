@@ -3,6 +3,7 @@ pub mod apply;
 pub mod ddl;
 pub mod log_sink;
 pub mod raw_writer;
+pub mod rename;
 pub mod sql;
 pub mod swap;
 use async_trait::async_trait;
