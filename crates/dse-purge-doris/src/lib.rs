@@ -5,6 +5,7 @@
 
 pub mod backup;
 pub mod guard;
+pub mod request;
 pub mod sql;
 pub mod types;
 
@@ -17,6 +18,10 @@ pub use guard::{
     GuardCheckRequest, GuardedOperation, LayerPurgeBound, PURGE_GUARD_KEY_PREFIX, TablePurgeGuard,
     check_replay_or_reconcile_allowed, ensure_replay_or_reconcile_allowed, load_purge_guard,
     purge_guard_key, record_purge_bound, record_purge_bound_in_epoch,
+};
+pub use request::{
+    DorisPurgeRequestInput, build_doris_purge_request, is_dynamic_partition_ttl,
+    normalized_purge_method,
 };
 pub use types::{
     DEFAULT_DELETE_BATCH_ROWS, DorisPurgeLayer, DorisPurgeMethod, DorisPurgePreview,

@@ -169,6 +169,37 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
             "expected updated end=3 in DDL: {ddl}"
         );
 
+        // An approved TTL purge may not expire a partition the approval did not show: the
+        // refusal happens in the preview, before any ALTER.
+        conn.query_drop(format!(
+            "CREATE TABLE `{db}`.`raw_ttl_old` ( \
+                `EVENT_DATE` DATE NOT NULL, \
+                `ID` BIGINT NOT NULL \
+            ) UNIQUE KEY (`EVENT_DATE`, `ID`) \
+            PARTITION BY RANGE (`EVENT_DATE`) ( \
+                PARTITION p20200101 VALUES LESS THAN ('2020-01-02'), \
+                PARTITION pfuture VALUES LESS THAN ('2099-01-01') \
+            ) \
+            DISTRIBUTED BY HASH (`ID`) BUCKETS 1 \
+            PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true')"
+        ))
+        .await
+        .expect("create range raw table with an old partition");
+        let mut ttl_req = dyn_req.clone();
+        ttl_req.table = "raw_ttl_old".into();
+        ttl_req.approved_partitions = Some(Vec::new());
+        let err = client.preview(&ttl_req).await.unwrap_err();
+        assert!(err.to_string().contains("did not cover"), "{err}");
+        ttl_req.approved_partitions = Some(vec!["p20200101".into()]);
+        let ttl_preview = client
+            .preview(&ttl_req)
+            .await
+            .expect("TTL preview within the approved partitions");
+        assert_eq!(
+            ttl_preview.targeted_partition_names(),
+            vec!["p20200101".to_string()]
+        );
+
         // =========================================================================
         // 2. Drop Partition on AUTO PARTITION log table + Replay Guard
         // =========================================================================

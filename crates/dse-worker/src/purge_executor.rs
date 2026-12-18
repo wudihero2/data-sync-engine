@@ -19,8 +19,8 @@ use dse_jobs::{JobAction, JobSpec, PurgeParams, PurgeTarget};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
 use dse_pipeline::ControlStore;
 use dse_purge_doris::{
-    DEFAULT_DELETE_BATCH_ROWS, DorisPurgeClient, DorisPurgeLayer, DorisPurgeMethod,
-    DorisPurgeRequest, DynamicPartitionConfig, LogApplyCoverage, PartitionPurgeOp, PurgeCutoff,
+    DorisPurgeClient, DorisPurgeLayer, DorisPurgeRequest, DorisPurgeRequestInput, LogApplyCoverage,
+    PurgeCutoff, build_doris_purge_request, is_dynamic_partition_ttl,
 };
 use dse_server::ConfigRepo;
 use dse_source_oracle::OracleClient;
@@ -183,7 +183,7 @@ impl PurgeJobExecutor {
         let Some(cp) = store.load(logical_table).await? else {
             return Ok(None);
         };
-        Ok(log_apply_coverage(&cp.state))
+        Ok(LogApplyCoverage::from_checkpoint_state(&cp.state))
     }
 
     pub fn with_config_repo(mut self, config_repo: ConfigRepo) -> Self {
@@ -281,19 +281,6 @@ impl PurgeJobExecutor {
             DorisPurgeLayer::Log => (binding.log_db, binding.log_table),
             DorisPurgeLayer::Raw => (binding.raw_db, binding.raw_table),
         };
-        let allow_raw_purge = params.allow_raw_purge || binding.allow_raw_purge;
-
-        let default_method = match layer {
-            DorisPurgeLayer::Log => "drop_partition",
-            DorisPurgeLayer::Raw => "drop_partition",
-        };
-        let method_str = params
-            .method
-            .as_deref()
-            .unwrap_or(default_method)
-            .trim()
-            .to_ascii_lowercase();
-
         let fixed = params
             .before_serial
             .map(PurgeCutoff::BeforeSerial)
@@ -310,100 +297,41 @@ impl PurgeJobExecutor {
                     .map(|d| PurgeCutoff::BeforeTime(base - ChronoDuration::days(i64::from(d))))
             })
         };
-        let is_ttl = matches!(
-            method_str.as_str(),
-            "dynamic_partition_ttl" | "dynamic_partition" | "ttl"
-        );
-        if spec.approval_id.is_some() && cutoff.is_none() && !is_ttl {
+        if spec.approval_id.is_some()
+            && cutoff.is_none()
+            && !is_dynamic_partition_ttl(params.method.as_deref())
+        {
             return Err(Error::InvalidInput(format!(
                 "approved purge of '{}' has no fixed cutoff (before_time or before_serial); re-approve it so the cutoff is fixed at approval time",
                 spec.table
             )));
         }
 
-        let method = match method_str.as_str() {
-            "dynamic_partition_ttl" | "dynamic_partition" | "ttl" => {
-                let retain_days = params.retention_days.ok_or_else(|| {
-                    Error::InvalidInput("dynamic_partition_ttl requires retention_days > 0".into())
-                })?;
-                let mut cfg = DynamicPartitionConfig::days(retain_days);
-                if let Some(end) = params
-                    .extra
-                    .get("dynamic_partition_end")
-                    .and_then(serde_json::Value::as_u64)
-                {
-                    cfg.end = Some(end as u32);
-                }
-                if let Some(prefix) = params
-                    .extra
-                    .get("dynamic_partition_prefix")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    cfg.prefix = Some(prefix.to_string());
-                }
-                DorisPurgeMethod::DynamicPartitionTtl(cfg)
-            }
-            "drop_partition" | "drop" => DorisPurgeMethod::DropOrTruncatePartition {
-                op: PartitionPurgeOp::Drop,
-                cutoff: cutoff.ok_or_else(|| {
-                    Error::InvalidInput(
-                        "drop_partition requires before_time, before_serial, or retention_days"
-                            .into(),
-                    )
-                })?,
-            },
-            "truncate_partition" | "truncate" => DorisPurgeMethod::DropOrTruncatePartition {
-                op: PartitionPurgeOp::Truncate,
-                cutoff: cutoff.ok_or_else(|| {
-                    Error::InvalidInput(
-                        "truncate_partition requires before_time, before_serial, or retention_days"
-                            .into(),
-                    )
-                })?,
-            },
-            "lightweight_delete" | "delete" => DorisPurgeMethod::LightweightDelete {
-                cutoff: cutoff.ok_or_else(|| {
-                    Error::InvalidInput(
-                        "lightweight_delete requires before_time, before_serial, or retention_days"
-                            .into(),
-                    )
-                })?,
-                column: params.column.clone().or_else(|| {
-                    (layer == DorisPurgeLayer::Raw)
-                        .then_some(binding.raw_delete_column)
-                        .flatten()
-                }),
-                batch_rows: params.batch_rows.unwrap_or(DEFAULT_DELETE_BATCH_ROWS),
-                max_batches: params.max_batches,
-            },
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "unsupported Doris purge method '{other}'"
-                )));
-            }
-        };
-
-        let req = DorisPurgeRequest {
+        // Same builder as the server's approval preview, so the two cannot diverge.
+        build_doris_purge_request(DorisPurgeRequestInput {
             logical_table: spec.table.clone(),
             database,
             table,
             layer,
-            allow_raw_purge,
+            method: params.method.clone(),
+            cutoff,
+            retention_days: params.retention_days,
+            extra: params.extra.clone(),
+            allow_raw_purge: params.allow_raw_purge || binding.allow_raw_purge,
+            delete_column: params.column.clone().or_else(|| {
+                (layer == DorisPurgeLayer::Raw)
+                    .then_some(binding.raw_delete_column)
+                    .flatten()
+            }),
+            batch_rows: params.batch_rows,
+            max_batches: params.max_batches,
+            meta_columns: binding.meta_columns,
             apply_coverage: match layer {
                 DorisPurgeLayer::Log => self.apply_coverage(&spec.table).await?,
                 DorisPurgeLayer::Raw => None,
             },
-            approved_partitions: match method {
-                DorisPurgeMethod::DropOrTruncatePartition { .. } => {
-                    params.preview.as_ref().map(|p| p.partitions.clone())
-                }
-                _ => None,
-            },
-            meta_columns: binding.meta_columns,
-            method,
-        };
-        req.validate()?;
-        Ok(req)
+            approved_partitions: params.preview.as_ref().map(|p| p.partitions.clone()),
+        })
     }
 
     /// The Doris purge client for `layer` of `table`. Raw partition bounds are read in the time
@@ -629,44 +557,12 @@ impl JobExecutor for PurgeJobExecutor {
     }
 }
 
-/// Read the log apply coverage from a checkpoint's JSON state (`TableCheckpointState`).
-/// `None` unless `applied_batch_id`, `hw` and `epoch` are all present.
-fn log_apply_coverage(state: &serde_json::Value) -> Option<LogApplyCoverage> {
-    use serde_json::Value;
-    let applied_batch_id = state.get("applied_batch_id").and_then(Value::as_u64)?;
-    let hw = state.get("hw").and_then(Value::as_u64)?;
-    let epoch = u32::try_from(state.get("epoch").and_then(Value::as_u64)?).ok()?;
-    let lowest_open_hole = state
-        .get("holes")
-        .and_then(Value::as_array)
-        .and_then(|holes| {
-            holes
-                .iter()
-                .filter_map(|h| {
-                    h.get("start")
-                        .and_then(Value::as_u64)
-                        .or_else(|| h.as_u64())
-                })
-                .min()
-        });
-    Some(LogApplyCoverage {
-        source: state
-            .get("source_name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
-        epoch,
-        applied_batch_id,
-        hw,
-        lowest_open_hole,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use dse_coord_local::Local;
     use dse_ops::EnvSecretProvider;
+    use dse_purge_doris::{DorisPurgeMethod, PartitionPurgeOp};
 
     fn executor(local: &Arc<Local>) -> PurgeJobExecutor {
         let repo = ConfigRepo::new(Arc::clone(local) as _);
@@ -828,6 +724,37 @@ mod tests {
                 lowest_open_hole: Some(700),
             })
         );
+    }
+
+    /// An approved `dynamic_partition_ttl` purge carries the approved partitions too, so the
+    /// purge library refuses to expire a partition the approver did not see.
+    #[tokio::test]
+    async fn ttl_request_carries_approved_partitions() {
+        let local = Arc::new(Local::default());
+        let exec = executor(&local);
+        let spec = approved_purge(PurgeParams {
+            target: PurgeTarget::Raw,
+            method: Some("dynamic_partition_ttl".into()),
+            retention_days: Some(30),
+            allow_raw_purge: true,
+            preview: Some(dse_jobs::PurgePreviewSummary {
+                partitions: vec!["p20260101".into()],
+                ..Default::default()
+            }),
+            ..PurgeParams::default()
+        });
+        let JobAction::Purge(ref params) = spec.action else {
+            unreachable!()
+        };
+        let req = exec
+            .build_doris_request(&spec, params, DorisPurgeLayer::Raw, Utc::now())
+            .await
+            .unwrap();
+        assert!(matches!(
+            req.method,
+            DorisPurgeMethod::DynamicPartitionTtl(_)
+        ));
+        assert_eq!(req.approved_partitions, Some(vec!["p20260101".to_string()]));
     }
 
     /// A scheduled run derives its cutoff from the fire time, not from when it happens to run.

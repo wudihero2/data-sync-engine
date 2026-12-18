@@ -20,9 +20,9 @@ use dse_core::{Error, Result};
 use dse_jobs::{JobAction, JobSpec, PurgeParams, PurgeTarget};
 use dse_pipeline::ControlStore;
 use dse_purge_doris::{
-    DEFAULT_DELETE_BATCH_ROWS, DorisPurgeClient, DorisPurgeLayer, DorisPurgeMethod,
-    DorisPurgePreview, DorisPurgeRequest, DynamicPartitionConfig, LogApplyCoverage,
-    PartitionDecision, PartitionPurgeOp, PurgeCutoff,
+    DorisPurgeClient, DorisPurgeLayer, DorisPurgeMethod, DorisPurgePreview, DorisPurgeRequest,
+    DorisPurgeRequestInput, LogApplyCoverage, PartitionDecision, PurgeCutoff,
+    build_doris_purge_request,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -300,70 +300,11 @@ impl PurgePreviewService {
             DorisPurgeLayer::Log => self.log_db.clone(),
             DorisPurgeLayer::Raw => self.raw_db.clone(),
         };
-        let method_str = pp
-            .method
-            .as_deref()
-            .unwrap_or("drop_partition")
-            .trim()
-            .to_ascii_lowercase();
         let fixed = pinned.or_else(|| {
             pp.before_serial
                 .map(PurgeCutoff::BeforeSerial)
                 .or(pp.before_time.map(PurgeCutoff::BeforeTime))
         });
-        let need = |what: &str| {
-            fixed.ok_or_else(|| {
-                Error::InvalidInput(format!(
-                    "{what} requires before_time, before_serial, or retention_days"
-                ))
-            })
-        };
-        let method = match method_str.as_str() {
-            "dynamic_partition_ttl" | "dynamic_partition" | "ttl" => {
-                let retain_days = pp.retention_days.ok_or_else(|| {
-                    Error::InvalidInput("dynamic_partition_ttl requires retention_days > 0".into())
-                })?;
-                let mut cfg = DynamicPartitionConfig::days(retain_days);
-                if let Some(end) = pp
-                    .extra
-                    .get("dynamic_partition_end")
-                    .and_then(Value::as_u64)
-                {
-                    cfg.end = u32::try_from(end).ok();
-                }
-                if let Some(prefix) = pp
-                    .extra
-                    .get("dynamic_partition_prefix")
-                    .and_then(Value::as_str)
-                {
-                    cfg.prefix = Some(prefix.to_string());
-                }
-                DorisPurgeMethod::DynamicPartitionTtl(cfg)
-            }
-            "drop_partition" | "drop" => DorisPurgeMethod::DropOrTruncatePartition {
-                op: PartitionPurgeOp::Drop,
-                cutoff: need("drop_partition")?,
-            },
-            "truncate_partition" | "truncate" => DorisPurgeMethod::DropOrTruncatePartition {
-                op: PartitionPurgeOp::Truncate,
-                cutoff: need("truncate_partition")?,
-            },
-            "lightweight_delete" | "delete" => DorisPurgeMethod::LightweightDelete {
-                cutoff: need("lightweight_delete")?,
-                column: pp.column.clone(),
-                batch_rows: pp.batch_rows.unwrap_or(DEFAULT_DELETE_BATCH_ROWS),
-                max_batches: pp.max_batches,
-            },
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "unsupported Doris purge method '{other}'"
-                )));
-            }
-        };
-        let requested = match &method {
-            DorisPurgeMethod::DynamicPartitionTtl(_) => None,
-            _ => fixed,
-        };
         let apply_coverage = match layer {
             DorisPurgeLayer::Log => self
                 .state_store
@@ -372,18 +313,29 @@ impl PurgePreviewService {
                 .and_then(|cp| LogApplyCoverage::from_checkpoint_state(&cp.state)),
             DorisPurgeLayer::Raw => None,
         };
-        let req = DorisPurgeRequest {
+        // Same builder as the worker's execution, so preview and execution cannot diverge. The
+        // preview itself is not bounded by an earlier preview (`approved_partitions: None`).
+        let req = build_doris_purge_request(DorisPurgeRequestInput {
             logical_table: table.to_string(),
             database,
             table: table.to_string(),
             layer,
+            method: pp.method.clone(),
+            cutoff: fixed,
+            retention_days: pp.retention_days,
+            extra: pp.extra.clone(),
             allow_raw_purge: pp.allow_raw_purge,
+            delete_column: pp.column.clone(),
+            batch_rows: pp.batch_rows,
+            max_batches: pp.max_batches,
             meta_columns: self.meta_columns(table).await,
-            method,
             apply_coverage,
             approved_partitions: None,
+        })?;
+        let requested = match &req.method {
+            DorisPurgeMethod::DynamicPartitionTtl(_) => None,
+            _ => fixed,
         };
-        req.validate()?;
         Ok((req, requested))
     }
 }
