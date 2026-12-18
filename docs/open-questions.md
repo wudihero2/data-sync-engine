@@ -997,3 +997,9 @@ WHERE i.table_owner = :owner AND i.table_name = :tab;
 - 名稱規則：英數字和底線、字母或底線開頭、最長 64 字、不能用 `__doris_` 開頭、彼此不重複，也不能和來源欄位撞名（不分大小寫）。
 - 已建好的表要改名：走雙人核可，在寫入閘門保護下對 log / raw / shadow 執行 `ALTER TABLE ... RENAME COLUMN`，再重建 `raw_v`。Doris 不允許改名的欄位（sequence 欄、key 欄、分區欄，待實測確認）只能在建表時決定。
 - 基礎型別：`crates/dse-core/src/meta_columns.rs`。
+
+### 2026-12-18 決策：SwitchSource 往回重跑的時間要涵蓋最長交易
+- 實測發現：切換來源時往回重跑的範圍，如果比還沒 commit 的長交易短，這筆交易在新來源上的 SERIAL_ID 會落在起點之前，之後 commit 了也永遠不會被抓到。
+- 規則：往回重跑的長度不能短於最長交易時間。依來源群組設定，預設 90 分鐘（最長交易約 1 小時，再加 30 分鐘餘裕）；另設 `max_transaction_duration`，重跑長度比它短時設定直接報錯。
+- 起點之後還看不到的 SERIAL_ID，在新來源上一樣當成 hole 追蹤，跟平常的 CDC 相同。
+- 先前討論中舉例的「往前跑 30 分鐘」因此改成預設 90 分鐘，可以調整。
