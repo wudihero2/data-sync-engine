@@ -3,7 +3,8 @@
 use crate::types::{
     PartitionDecision, PartitionInfo, PartitionPurgeOp, PartitionUpperBound, PurgeCutoff,
 };
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
 use dse_core::{Error, Result};
 use std::collections::BTreeMap;
 
@@ -353,16 +354,48 @@ pub fn parse_doris_utc(raw: &str) -> Result<DateTime<Utc>> {
     )))
 }
 
-/// Decide whether a single range partition is completely below `cutoff` and eligible for purge.
-///
-/// Because Doris range partitions are half-open `[lower, upper)`, a partition is strictly older
-/// than `cutoff` if and only if `upper <= cutoff`. Any partition straddling `cutoff` or ending
-/// at `MAXVALUE` is skipped.
+/// [`decide_partition_purge_in`] for partitions whose `DATE` / `DATETIME` bounds are UTC (the
+/// `log` layer, whose time columns are written on a `+00:00` session).
 pub fn decide_partition_purge(
     info: &PartitionInfo,
     cutoff: PurgeCutoff,
     action_if_eligible: PartitionDecision,
 ) -> PartitionDecision {
+    decide_partition_purge_in(info, cutoff, action_if_eligible, Tz::UTC)
+}
+
+/// `local` read as a wall-clock time in `tz`, as an instant. `latest` picks the later instant of
+/// an ambiguous (DST fold) time; a time inside a DST gap has none.
+fn local_instant(local: NaiveDateTime, tz: Tz, latest: bool) -> Option<DateTime<Utc>> {
+    let mapped = tz.from_local_datetime(&local);
+    let chosen = if latest {
+        mapped.latest()
+    } else {
+        mapped.earliest()
+    };
+    chosen.map(|t| t.with_timezone(&Utc))
+}
+
+/// Decide whether a single range partition is completely below `cutoff` and eligible for purge.
+///
+/// Because Doris range partitions are half-open `[lower, upper)`, a partition is strictly older
+/// than `cutoff` if and only if `upper <= cutoff`. Any partition straddling `cutoff` or ending
+/// at `MAXVALUE` is skipped.
+///
+/// `partition_tz` is the zone the partition column's `DATE` / `DATETIME` values are local to: a
+/// `raw` table partitioned by a local business date ends a partition at local midnight, not UTC
+/// midnight. Bounds are converted conservatively (the latest instant for an upper bound, the
+/// earliest for a date cutoff) and a bound that does not exist in the zone is skipped.
+pub fn decide_partition_purge_in(
+    info: &PartitionInfo,
+    cutoff: PurgeCutoff,
+    action_if_eligible: PartitionDecision,
+    partition_tz: Tz,
+) -> PartitionDecision {
+    let midnight = |d: NaiveDate| d.and_hms_opt(0, 0, 0).expect("midnight");
+    let not_in_zone = |what: &str| PartitionDecision::Skip {
+        reason: format!("{what} does not exist in time zone {partition_tz}"),
+    };
     match (&info.upper_bound, cutoff) {
         (PartitionUpperBound::MaxValue, _) => PartitionDecision::Skip {
             reason: "unbounded MAXVALUE partition".into(),
@@ -380,43 +413,47 @@ pub fn decide_partition_purge(
             }
         }
         (PartitionUpperBound::Date(upper), PurgeCutoff::BeforeTime(cut)) => {
-            let upper_utc = upper.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
-            if upper_utc <= cut {
+            let Some(upper_at) = local_instant(midnight(*upper), partition_tz, true) else {
+                return not_in_zone(&format!("upper bound {upper} 00:00"));
+            };
+            if upper_at <= cut {
                 action_if_eligible
             } else {
                 PartitionDecision::Skip {
                     reason: format!(
                         "upper bound {} exceeds cutoff {}",
-                        upper_utc.to_rfc3339(),
+                        upper_at.to_rfc3339(),
                         cut.to_rfc3339()
                     ),
                 }
             }
         }
         (PartitionUpperBound::DateTime(upper), PurgeCutoff::BeforeTime(cut)) => {
-            if *upper <= cut {
+            // Parsed as UTC wall-clock text; re-read it in the partition zone.
+            let Some(upper_at) = local_instant(upper.naive_utc(), partition_tz, true) else {
+                return not_in_zone(&format!("upper bound {}", upper.naive_utc()));
+            };
+            if upper_at <= cut {
                 action_if_eligible
             } else {
                 PartitionDecision::Skip {
                     reason: format!(
                         "upper bound {} exceeds cutoff {}",
-                        upper.to_rfc3339(),
+                        upper_at.to_rfc3339(),
                         cut.to_rfc3339()
                     ),
                 }
             }
         }
         (PartitionUpperBound::DateTime(upper), PurgeCutoff::BeforeDate(cut)) => {
-            let cut_utc = cut.and_hms_opt(0, 0, 0).expect("midnight").and_utc();
-            if *upper <= cut_utc {
+            // Both are wall-clock values in the partition zone: compare them as such.
+            let upper_local = upper.naive_utc();
+            let cut_local = midnight(cut);
+            if upper_local <= cut_local {
                 action_if_eligible
             } else {
                 PartitionDecision::Skip {
-                    reason: format!(
-                        "upper bound {} exceeds cutoff {}",
-                        upper.to_rfc3339(),
-                        cut_utc.to_rfc3339()
-                    ),
+                    reason: format!("upper bound {upper_local} exceeds cutoff {cut_local}"),
                 }
             }
         }
@@ -667,6 +704,52 @@ mod tests {
         let earlier = PurgeCutoff::BeforeDate(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap());
         assert!(matches!(
             decide_partition_purge(&p_old, earlier, PartitionDecision::Drop),
+            PartitionDecision::Skip { .. }
+        ));
+    }
+
+    /// A `raw` table partitioned by a local business date ends each partition at local midnight.
+    /// Read as UTC midnight, a west-of-UTC partition looked older than it is and was dropped
+    /// with rows after the cutoff; the log layer stays UTC.
+    #[test]
+    fn date_partitions_of_a_local_time_zone_end_at_local_midnight() {
+        let r_date =
+            "[types: [DATEV2]; keys: [2026-01-01]; ..types: [DATEV2]; keys: [2026-01-02]; )";
+        let p = PartitionInfo {
+            name: "p20260101".into(),
+            range_raw: r_date.into(),
+            upper_bound: parse_partition_upper_bound(r_date),
+            row_count: 1,
+        };
+        // 2026-01-02 00:00 in Los Angeles is 08:00 UTC; rows up to then are in the partition.
+        let cut = PurgeCutoff::BeforeTime("2026-01-02T04:00:00Z".parse().unwrap());
+        let la: Tz = "America/Los_Angeles".parse().unwrap();
+        assert!(matches!(
+            decide_partition_purge_in(&p, cut, PartitionDecision::Drop, la),
+            PartitionDecision::Skip { .. }
+        ));
+        assert_eq!(
+            decide_partition_purge(&p, cut, PartitionDecision::Drop),
+            PartitionDecision::Drop,
+            "UTC (log) partitions end at UTC midnight"
+        );
+        // Taipei midnight is 16:00 UTC the day before: eligible for a cutoff after it.
+        let taipei: Tz = "Asia/Taipei".parse().unwrap();
+        let cut = PurgeCutoff::BeforeTime("2026-01-01T20:00:00Z".parse().unwrap());
+        assert_eq!(
+            decide_partition_purge_in(&p, cut, PartitionDecision::Drop, taipei),
+            PartitionDecision::Drop
+        );
+        // DATETIME bounds are wall-clock text in the same zone.
+        let r_dt = "[types: [DATETIMEV2]; keys: [2026-01-01 00:00:00]; ..types: [DATETIMEV2]; keys: [2026-01-02 00:00:00]; )";
+        let p_dt = PartitionInfo {
+            upper_bound: parse_partition_upper_bound(r_dt),
+            range_raw: r_dt.into(),
+            ..p
+        };
+        let cut = PurgeCutoff::BeforeTime("2026-01-02T04:00:00Z".parse().unwrap());
+        assert!(matches!(
+            decide_partition_purge_in(&p_dt, cut, PartitionDecision::Drop, la),
             PartitionDecision::Skip { .. }
         ));
     }

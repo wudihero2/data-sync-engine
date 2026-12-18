@@ -116,16 +116,33 @@ fn row_column_str(row: &Row, col_name: &str) -> Option<String> {
 #[derive(Clone)]
 pub struct DorisPurgeClient {
     pool: Pool,
+    raw_partition_tz: chrono_tz::Tz,
 }
 
 impl DorisPurgeClient {
     pub fn new(pool: Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            raw_partition_tz: chrono_tz::Tz::UTC,
+        }
     }
 
     pub fn from_opts(opts: OptsBuilder) -> Self {
-        Self {
-            pool: Pool::new(opts),
+        Self::new(Pool::new(opts))
+    }
+
+    /// Zone of the `DATE` / `DATETIME` partition bounds of `raw` tables (default UTC), e.g. the
+    /// source's business time zone when raw tables are partitioned by a local date. Only raw
+    /// partition purges (which need `allow_raw_purge`) use it; `log` partitions stay UTC.
+    pub fn with_raw_partition_time_zone(mut self, tz: chrono_tz::Tz) -> Self {
+        self.raw_partition_tz = tz;
+        self
+    }
+
+    fn partition_tz(&self, layer: DorisPurgeLayer) -> chrono_tz::Tz {
+        match layer {
+            DorisPurgeLayer::Raw => self.raw_partition_tz,
+            DorisPurgeLayer::Log => chrono_tz::Tz::UTC,
         }
     }
 
@@ -332,10 +349,11 @@ impl DorisPurgeClient {
                 let mut plans = Vec::with_capacity(raw_parts.len());
                 let mut est_rows = 0u64;
                 for p in raw_parts {
-                    let decision = sql::decide_partition_purge(
+                    let decision = sql::decide_partition_purge_in(
                         &p,
                         effective_cutoff,
                         PartitionDecision::ExpireByTtl,
+                        self.partition_tz(req.layer),
                     );
                     if matches!(decision, PartitionDecision::ExpireByTtl) {
                         est_rows = est_rows.saturating_add(p.row_count);
@@ -395,8 +413,12 @@ impl DorisPurgeClient {
                 let target_decision = sql::op_to_decision(*op);
 
                 for p in raw_parts {
-                    let decision =
-                        sql::decide_partition_purge(&p, *cutoff, target_decision.clone());
+                    let decision = sql::decide_partition_purge_in(
+                        &p,
+                        *cutoff,
+                        target_decision.clone(),
+                        self.partition_tz(req.layer),
+                    );
                     if !matches!(decision, PartitionDecision::Skip { .. }) {
                         est_rows = est_rows.saturating_add(p.row_count);
                     }
@@ -570,9 +592,12 @@ impl DorisPurgeClient {
                         ));
                         continue;
                     };
-                    if let PartitionDecision::Skip { reason } =
-                        sql::decide_partition_purge(live, *cutoff, desired.clone())
-                    {
+                    if let PartitionDecision::Skip { reason } = sql::decide_partition_purge_in(
+                        live,
+                        *cutoff,
+                        desired.clone(),
+                        self.partition_tz(preview.layer),
+                    ) {
                         report.skipped_partitions.push((live.name.clone(), reason));
                         continue;
                     }

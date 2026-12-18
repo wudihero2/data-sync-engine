@@ -18,10 +18,10 @@
 | dse-server approval.rs:574 | 雙人規則用大小寫敏感的字串比對；核可沒有期限；入列失敗時狀態已經是 ApprovedExecuted | 中 |
 | dse-dq checks.rs:316-337 | CDC 表是空的而且沒設時間窗時回報 Pass，應該是「無法判定」 | 中 |
 | dse-dq checks.rs ~259 | segment 指紋不一致但逐筆比對沒找到差異時仍回報 Pass | 中 |
-| dse-dq lag.rs ~168 | 跨過 log 高水位的 bucket 整個算成 Lag，會遮住高水位以下真正缺的資料 | 低 |
-| dse-purge-doris sql.rs:293 | Date 分區當成 UTC 午夜；raw 以本地日期分區時會差幾小時（只在允許 raw purge 時） | 低 |
-| dse-state-s3 | 重試時第一次其實成功會得到 ConditionNotMatch，對外變成 Backend 錯誤 | 低 |
-| dse-state-doris checkpoints | 同一個 token 的延遲重試可能讓 checkpoint 倒退 | 低 |
+| dse-dq lag.rs ~168 | 跨過 log 高水位的 bucket 整個算成 Lag，會遮住高水位以下真正缺的資料 | 低（第三輪已修） |
+| dse-purge-doris sql.rs:293 | Date 分區當成 UTC 午夜；raw 以本地日期分區時會差幾小時（只在允許 raw purge 時） | 低（第三輪已修） |
+| dse-state-s3 | 重試時第一次其實成功會得到 ConditionNotMatch，對外變成 Backend 錯誤 | 低（第三輪已修） |
+| dse-state-doris checkpoints | 同一個 token 的延遲重試可能讓 checkpoint 倒退 | 低（第三輪已修） |
 
 ## 第二輪已修（每項都先有失敗的測試）
 1. log purge 不會刪到還沒套用到 raw 的資料（purge_executor.rs:276 那一項）。
@@ -49,7 +49,25 @@
    - worker 用 `dse_jobs::verify_approved_job` 檢查：沒有紀錄、狀態不對、動作、表或參數摘要不符，一律拒絕。
    - 測試：`verify_fails_closed_and_accepts_only_the_approved_job`、`approved_and_emergency_jobs_are_recorded_before_enqueue_and_verify`、`forged_approved_purge_is_refused_before_any_work`。
 
+## 第三輪已修（每項都先有失敗的測試）
+1. dse-state-s3：重試的條件寫入不再變成 Backend 錯誤。
+   - 每個物件帶唯一的 `write_id`。條件寫入得到 `ConditionNotMatch` 時讀回物件：是自己的 `write_id`（第一次其實成功，只是回應遺失）就算成功；是別人的就回 `Conflict`。
+   - 測試 `retried_create_that_already_landed_succeeds_and_a_foreign_one_conflicts`（修之前是 Backend 錯誤）；SeaweedFS（`dse-s3`）上的 IT `minio` 通過。
+2. dse-state-doris checkpoint：同一個 token 的延遲寫入不會讓 checkpoint 倒退。
+   - 新表的 sequence 欄改成 `write_seq`（`LARGEINT`）：高位是 token，低 63 位是每個 holder 自己的遞增序號（至少是目前的微秒時間，重啟後也會比之前大）。token 較高的一定贏；同 token 時較新的寫入贏。
+   - 舊表（sequence 欄是 `token`）照常可用，但沒有這個保護；`DorisStateStore::new` 會記一筆警告，要保護就重建表。
+   - 測試 `delayed_equal_token_write_cannot_regress_the_checkpoint`（只用 token 當 sequence 時失敗）。IT `delayed_equal_token_write_cannot_regress_and_legacy_tables_still_work` 已寫好，但這次 `scale_it` 在跑，還沒在 Doris 上執行。
+3. dse-dq `cdc_vs_log`：跨過 log 高水位的 bucket 不再遮住高水位以下缺的資料。
+   - `run_cdc_vs_log` 把比對窗口在 `log_hw_serial` 切成兩段（`split_cdc_window_at_log_hw`），兩邊分別查 bucket，再用 `classify_cdc_vs_log_split` 判斷：高水位以上 Oracle 較多算 Lag；高水位以下只有 bucket 內有 open hole 才算 Lag，否則是 Diff。summary 多了 `settled_window`、`above_log_hw_window`，每筆 mismatch 多了 `above_log_hw`。
+   - 沒切窗口的 `classify_cdc_vs_log` 改成保守判斷：只有整個 bucket 都在高水位以上才可能算 Lag。
+   - 測試 `a_bucket_crossing_the_log_hw_does_not_mask_a_missing_event_below_it`（修之前是 Lag）。Oracle + Doris 的 `dq_it` 這次沒跑。
+4. dse-purge-doris：raw 表的 `DATE` / `DATETIME` 分區界線用設定的時區解讀。
+   - `DorisPurgeClient::with_raw_partition_time_zone(tz)`（預設 UTC）只用在 raw 層；log 層一律 UTC。`decide_partition_purge_in` 依時區換算（上界取較晚的時刻、日期截止點取較早的時刻；時區裡不存在的時間就略過該分區）。
+   - 測試 `date_partitions_of_a_local_time_zone_end_at_local_midnight`（當成 UTC 午夜時，洛杉磯時區的分區會被誤判可刪）。
+
 ## 還需要別人改的地方
+- dse-worker purge_executor.rs：建 `DorisPurgeClient` 時要呼叫 `with_raw_partition_time_zone`，傳入來源群組的業務時區；目前沒接上，所以 raw 分區仍以 UTC 判斷。
+- dse-state-pg：checkpoint upsert 用 `token <= EXCLUDED.token`，同 token 的延遲寫入一樣可能倒退（同第三輪第 2 項），需要類似的序號。
 - dse-worker pipeline_executor.rs（DataInit、SwitchSource、Replay、RenameMetaColumns 的執行點）：執行前也要呼叫 `dse_jobs::verify_approved_job(&*config_store, &spec)`。目前只有 Purge 會檢查。
 - dse-worker dq_executor.rs:83：目前只對 `DqStatus::Diff` 發 DSE-001；`Inconclusive` 至少要發警告，否則「無法判定」會被當成沒事。dashboard 和告警規則也要認得 `dse_dq_status = 4`。
 - dse-server approval.rs:134 和 dse-pipeline runners.rs 的 replay 檢查：知道 epoch 時應該用 `with_serial_epoch` 帶上，不然會用所有 epoch 的最大值（安全但可能擋掉合法的 replay）。

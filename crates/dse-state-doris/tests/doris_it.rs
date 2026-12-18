@@ -268,3 +268,71 @@ async fn config_store_single_leader_serializes_concurrent_puts() {
     let _ = pool.disconnect().await;
     run.expect("config_store_single_leader_serializes_concurrent_puts panicked");
 }
+
+/// A save whose first attempt is delayed until after a newer save of the same holder (equal
+/// token) must not regress the checkpoint. A table created before `write_seq` still works.
+#[tokio::test]
+async fn delayed_equal_token_write_cannot_regress_and_legacy_tables_still_work() {
+    let Some(env) = load_env() else { return };
+    let pool = make_pool(&env);
+    let db = unique_db_name();
+    create_temp_db(&pool, &db).await;
+
+    let run = tokio::spawn({
+        let pool = pool.clone();
+        let db = db.clone();
+        async move {
+            let opts = DorisMetaOptions::default().with_database(&db);
+            let store = DorisStateStore::new(pool.clone(), opts)
+                .await
+                .expect("init DorisStateStore");
+            let cp = |state| Checkpoint {
+                table: "mfg__lot_hist".into(),
+                token: 7,
+                state,
+            };
+            // The first attempt's statement is built (and its sequence taken) but lands late.
+            let delayed_seq = store.next_write_seq_for(&cp(json!({"hw": 1})));
+            let delayed_sql = store
+                .checkpoint_insert_sql(&cp(json!({"hw": 1})), delayed_seq)
+                .unwrap();
+            store.save_batch(&[cp(json!({"hw": 2}))]).await.unwrap();
+            let mut conn = pool.get_conn().await.unwrap();
+            conn.query_drop(delayed_sql).await.unwrap();
+            assert_eq!(
+                store.load("mfg__lot_hist").await.unwrap(),
+                Some(cp(json!({"hw": 2}))),
+                "the delayed equal-token write regressed the checkpoint"
+            );
+
+            // A table created by an older version (sequence column `token`).
+            let mut legacy = DorisMetaOptions::default().with_database(&db);
+            legacy.checkpoint_table = "dse_checkpoint_legacy".into();
+            conn.query_drop(format!(
+                "CREATE TABLE `{db}`.`dse_checkpoint_legacy` (\
+                    `table_name` VARCHAR(256) NOT NULL, `token` LARGEINT NOT NULL, \
+                    `state` STRING NOT NULL, \
+                    `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)) \
+                 UNIQUE KEY (`table_name`) DISTRIBUTED BY HASH (`table_name`) BUCKETS 1 \
+                 PROPERTIES (\"replication_num\" = \"1\", \
+                    \"enable_unique_key_merge_on_write\" = \"true\", \
+                    \"function_column.sequence_col\" = \"token\")"
+            ))
+            .await
+            .unwrap();
+            let old = DorisStateStore::new(pool.clone(), legacy)
+                .await
+                .expect("legacy table is accepted");
+            old.save_batch(&[cp(json!({"hw": 3}))]).await.unwrap();
+            assert_eq!(
+                old.load("mfg__lot_hist").await.unwrap(),
+                Some(cp(json!({"hw": 3})))
+            );
+        }
+    })
+    .await;
+
+    drop_temp_db(&pool, &db).await;
+    let _ = pool.disconnect().await;
+    run.expect("delayed write test panicked");
+}

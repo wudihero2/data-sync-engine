@@ -121,6 +121,10 @@ pub struct BucketMismatch {
     pub oracle_distinct: u64,
     pub doris_distinct: u64,
     pub classified_as_lag: bool,
+    /// The counts cover only serials above `log_hw_serial` (the part of a bucket the log has not
+    /// ingested yet); `false` for the part at or below the HW.
+    #[serde(default)]
+    pub above_log_hw: bool,
 }
 
 /// Summary of a `cdc_vs_log` comparison.
@@ -134,96 +138,155 @@ pub struct CdcVsLogSummary {
     pub diff_mismatches: Vec<BucketMismatch>,
 }
 
-/// Compare Oracle CDC vs Doris log `COUNT(DISTINCT SERIAL_ID || OP_TYPE)` per bucket & op_type,
-/// classifying mismatches inside the not-yet-ingested range (`> log_hw_serial`) or containing
-/// an open hole as `Lag` rather than `Diff`.
+/// Bucketed counts of one serial range from both sides.
+#[derive(Debug, Clone, Copy)]
+pub struct CdcBucketWindow<'a> {
+    pub oracle: &'a [CdcBucketCount],
+    pub doris: &'a [CdcBucketCount],
+}
+
+/// An inclusive `[from, to]` serial range.
+pub type SerialRange = (i64, i64);
+
+/// Where to split a `[from, to]` serial window at the log HW: `(settled, above_hw)` ranges, each
+/// `None` when empty. Serials at or below `log_hw_serial` are settled (a mismatch there is a
+/// real diff unless an open hole explains it); serials above it are not ingested yet.
+pub fn split_cdc_window_at_log_hw(
+    window: SerialRange,
+    log_hw_serial: Option<i64>,
+) -> (Option<SerialRange>, Option<SerialRange>) {
+    let (from, to) = window;
+    if from > to {
+        return (None, None);
+    }
+    match log_hw_serial {
+        None => (Some(window), None),
+        Some(hw) if hw >= to => (Some(window), None),
+        Some(hw) if hw < from => (None, Some(window)),
+        Some(hw) => (Some((from, hw)), Some((hw + 1, to))),
+    }
+}
+
+/// Compare Oracle CDC vs Doris log `COUNT(DISTINCT SERIAL_ID || OP_TYPE)` per bucket & op_type
+/// over one window whose counts may mix serials on both sides of `log_hw_serial`.
+///
+/// Only a bucket lying entirely above the HW can be explained as not-yet-ingested: a bucket
+/// that crosses the HW could hide a missing event below it behind the un-ingested tail, so it
+/// counts as a diff unless an open hole falls inside it. Callers that know the HW should query
+/// the two sides separately and use [`classify_cdc_vs_log_split`].
 pub fn classify_cdc_vs_log(
     oracle_buckets: &[CdcBucketCount],
     doris_buckets: &[CdcBucketCount],
     bucket_size: i64,
     pos: &CdcPosition,
 ) -> (DqStatus, CdcVsLogSummary) {
+    classify_cdc_vs_log_split(
+        CdcBucketWindow {
+            oracle: oracle_buckets,
+            doris: doris_buckets,
+        },
+        CdcBucketWindow {
+            oracle: &[],
+            doris: &[],
+        },
+        bucket_size,
+        pos,
+    )
+}
+
+/// Compare `cdc_vs_log` counts queried separately for the settled range (serials at or below
+/// `log_hw_serial`) and the not-yet-ingested range above it (see
+/// [`split_cdc_window_at_log_hw`]).
+///
+/// - Above the HW, Oracle having at least as many events as the log is `Lag`.
+/// - At or below the HW, a mismatch is `Lag` only when an open hole falls inside the bucket
+///   (or the whole bucket lies above the HW, for callers that did not split); otherwise `Diff`.
+pub fn classify_cdc_vs_log_split(
+    settled: CdcBucketWindow<'_>,
+    above_hw: CdcBucketWindow<'_>,
+    bucket_size: i64,
+    pos: &CdcPosition,
+) -> (DqStatus, CdcVsLogSummary) {
     let bsize = bucket_size.max(1);
+    let mut summary = CdcVsLogSummary {
+        bucket_size: bsize,
+        total_buckets_compared: 0,
+        oracle_total_distinct: 0,
+        doris_total_distinct: 0,
+        lag_mismatches: Vec::new(),
+        diff_mismatches: Vec::new(),
+    };
+    compare_buckets(settled, false, bsize, pos, &mut summary);
+    compare_buckets(above_hw, true, bsize, pos, &mut summary);
+
+    let status = if summary.diff_mismatches.is_empty() && summary.lag_mismatches.is_empty() {
+        DqStatus::Pass
+    } else if summary.diff_mismatches.is_empty() {
+        DqStatus::Lag
+    } else {
+        DqStatus::Diff
+    };
+    (status, summary)
+}
+
+fn compare_buckets(
+    window: CdcBucketWindow<'_>,
+    above_hw: bool,
+    bsize: i64,
+    pos: &CdcPosition,
+    summary: &mut CdcVsLogSummary,
+) {
     let mut ora_map: BTreeMap<(i64, String), u64> = BTreeMap::new();
     let mut dor_map: BTreeMap<(i64, String), u64> = BTreeMap::new();
-    let mut oracle_total_distinct = 0u64;
-    let mut doris_total_distinct = 0u64;
-
-    for b in oracle_buckets {
+    for b in window.oracle {
         *ora_map.entry((b.bucket_id, b.op_type.clone())).or_insert(0) += b.distinct_count;
-        oracle_total_distinct += b.distinct_count;
+        summary.oracle_total_distinct += b.distinct_count;
     }
-    for b in doris_buckets {
+    for b in window.doris {
         *dor_map.entry((b.bucket_id, b.op_type.clone())).or_insert(0) += b.distinct_count;
-        doris_total_distinct += b.distinct_count;
+        summary.doris_total_distinct += b.distinct_count;
     }
 
     let mut all_keys: BTreeMap<(i64, String), ()> = BTreeMap::new();
     for k in ora_map.keys().chain(dor_map.keys()) {
         all_keys.insert(k.clone(), ());
     }
-
-    let mut lag_mismatches = Vec::new();
-    let mut diff_mismatches = Vec::new();
+    summary.total_buckets_compared += all_keys.len();
 
     for (bucket_id, op_type) in all_keys.keys() {
-        let o = ora_map
-            .get(&(*bucket_id, op_type.clone()))
-            .copied()
-            .unwrap_or(0);
-        let d = dor_map
-            .get(&(*bucket_id, op_type.clone()))
-            .copied()
-            .unwrap_or(0);
+        let key = (*bucket_id, op_type.clone());
+        let o = ora_map.get(&key).copied().unwrap_or(0);
+        let d = dor_map.get(&key).copied().unwrap_or(0);
         if o == d {
             continue;
         }
         let bucket_start = bucket_id.saturating_mul(bsize);
         let bucket_end = bucket_start.saturating_add(bsize - 1);
 
-        // A bucket mismatch is explained by lag if:
-        // 1. The bucket extends beyond `log_hw_serial` (and Oracle has more events than Doris), OR
-        // 2. Any active open hole falls within `[bucket_start, bucket_end]`.
-        let overlaps_uningested = pos
-            .log_hw_serial
-            .is_some_and(|hw| bucket_end > hw && o >= d);
+        // Explained by lag when the counts are all above the HW (Oracle ahead of the log), or
+        // an active open hole falls within `[bucket_start, bucket_end]`.
+        let uningested =
+            o >= d && (above_hw || pos.log_hw_serial.is_some_and(|hw| bucket_start > hw));
         let has_open_hole_in_bucket = pos
             .open_holes
             .iter()
             .any(|&h| h >= bucket_start && h <= bucket_end);
 
-        let is_lag = overlaps_uningested || has_open_hole_in_bucket;
+        let is_lag = uningested || has_open_hole_in_bucket;
         let mismatch = BucketMismatch {
             bucket_id: *bucket_id,
             op_type: op_type.clone(),
             oracle_distinct: o,
             doris_distinct: d,
             classified_as_lag: is_lag,
+            above_log_hw: above_hw,
         };
         if is_lag {
-            lag_mismatches.push(mismatch);
+            summary.lag_mismatches.push(mismatch);
         } else {
-            diff_mismatches.push(mismatch);
+            summary.diff_mismatches.push(mismatch);
         }
     }
-
-    let status = if diff_mismatches.is_empty() && lag_mismatches.is_empty() {
-        DqStatus::Pass
-    } else if diff_mismatches.is_empty() {
-        DqStatus::Lag
-    } else {
-        DqStatus::Diff
-    };
-
-    let summary = CdcVsLogSummary {
-        bucket_size: bsize,
-        total_buckets_compared: all_keys.len(),
-        oracle_total_distinct,
-        doris_total_distinct,
-        lag_mismatches,
-        diff_mismatches,
-    };
-    (status, summary)
 }
 
 #[cfg(test)]
@@ -336,11 +399,11 @@ mod tests {
     fn cdc_vs_log_lag_classification_handles_tail_lag_holes_and_real_diff() {
         let pos = CdcPosition {
             oracle_max_serial: Some(250),
-            log_hw_serial: Some(200),
-            applied_hw_serial: Some(200),
+            log_hw_serial: Some(199),
+            applied_hw_serial: Some(199),
             open_holes: vec![120],
         };
-        // Bucket size = 100 -> buckets 0:[0..99], 1:[100..199], 2:[200..299]
+        // Bucket size = 100 -> buckets 0:[0..99], 1:[100..199], 2:[200..299] (wholly above the HW)
         let ora = vec![
             CdcBucketCount {
                 bucket_id: 0,
@@ -356,7 +419,7 @@ mod tests {
                 bucket_id: 2,
                 op_type: "I".into(),
                 distinct_count: 50,
-            }, // > log_hw=200
+            }, // > log_hw=199
         ];
         let dor_lag = vec![
             CdcBucketCount {
@@ -402,5 +465,72 @@ mod tests {
         assert_eq!(st, DqStatus::Diff);
         assert_eq!(sum.diff_mismatches.len(), 1);
         assert_eq!(sum.diff_mismatches[0].bucket_id, 0);
+    }
+
+    fn bucket(bucket_id: i64, distinct_count: u64) -> CdcBucketCount {
+        CdcBucketCount {
+            bucket_id,
+            op_type: "I".into(),
+            distinct_count,
+        }
+    }
+
+    /// Bucket 1 is [100..199] and the log HW is 150. Serial 120 (below the HW, no open hole) is
+    /// missing from the log, and 160..199 are not ingested yet. Merged per bucket, Oracle still
+    /// has more than Doris, which used to read as Lag and hid the missing event.
+    #[test]
+    fn a_bucket_crossing_the_log_hw_does_not_mask_a_missing_event_below_it() {
+        let pos = CdcPosition {
+            oracle_max_serial: Some(199),
+            log_hw_serial: Some(150),
+            applied_hw_serial: Some(150),
+            open_holes: vec![],
+        };
+        // 100..=199 in Oracle; 100..=150 minus 120 in the log.
+        let (st, sum) = classify_cdc_vs_log(&[bucket(1, 100)], &[bucket(1, 50)], 100, &pos);
+        assert_eq!(st, DqStatus::Diff, "{sum:?}");
+
+        // Queried per side of the HW: the settled part shows the missing event as a Diff, the
+        // tail is Lag.
+        assert_eq!(
+            split_cdc_window_at_log_hw((100, 199), pos.log_hw_serial),
+            (Some((100, 150)), Some((151, 199)))
+        );
+        fn w<'a>(oracle: &'a [CdcBucketCount], doris: &'a [CdcBucketCount]) -> CdcBucketWindow<'a> {
+            CdcBucketWindow { oracle, doris }
+        }
+        let (st, sum) = classify_cdc_vs_log_split(
+            w(&[bucket(1, 51)], &[bucket(1, 50)]),
+            w(&[bucket(1, 49)], &[]),
+            100,
+            &pos,
+        );
+        assert_eq!(st, DqStatus::Diff);
+        assert_eq!(sum.diff_mismatches.len(), 1);
+        assert!(!sum.diff_mismatches[0].above_log_hw);
+        assert_eq!(sum.lag_mismatches.len(), 1);
+        assert!(sum.lag_mismatches[0].above_log_hw);
+
+        // Nothing missing below the HW: only the tail lags.
+        let (st, _) = classify_cdc_vs_log_split(
+            w(&[bucket(1, 51)], &[bucket(1, 51)]),
+            w(&[bucket(1, 49)], &[]),
+            100,
+            &pos,
+        );
+        assert_eq!(st, DqStatus::Lag);
+
+        assert_eq!(
+            split_cdc_window_at_log_hw((1, 9), None),
+            (Some((1, 9)), None)
+        );
+        assert_eq!(
+            split_cdc_window_at_log_hw((1, 9), Some(9)),
+            (Some((1, 9)), None)
+        );
+        assert_eq!(
+            split_cdc_window_at_log_hw((5, 9), Some(4)),
+            (None, Some((5, 9)))
+        );
     }
 }

@@ -8,11 +8,12 @@
 use crate::diff::{compare_segments, drill_down_rows};
 use crate::doris::DorisDqClient;
 use crate::lag::{
-    classify_cdc_vs_log, classify_count, classify_fingerprint_diffs, resolve_cdc_window,
+    CdcBucketWindow, classify_cdc_vs_log_split, classify_count, classify_fingerprint_diffs,
+    resolve_cdc_window, split_cdc_window_at_log_hw,
 };
 use crate::oracle_exec::OracleDqClient;
 use crate::sink::DqResultSink;
-use crate::types::{CdcPosition, CheckKind, DqReport, DqStatus, TableDqSpec};
+use crate::types::{CdcBucketCount, CdcPosition, CheckKind, DqReport, DqStatus, TableDqSpec};
 use async_trait::async_trait;
 use chrono::Utc;
 use dse_core::traits::DqCheck;
@@ -346,20 +347,35 @@ impl DqEngine {
             });
         };
 
-        let ora_buckets = self
-            .oracle
-            .cdc_buckets(spec, from_serial, to_serial)
-            .await?;
-        let dor_buckets = self
-            .doris
-            .log_cdc_buckets(spec, from_serial, to_serial)
-            .await?;
-
-        let (status, cmp) =
-            classify_cdc_vs_log(&ora_buckets, &dor_buckets, spec.cdc_bucket_size, &pos);
+        // Query the settled range (at or below the log HW) and the not-yet-ingested range above
+        // it separately, so a bucket crossing the HW cannot hide a missing event below it.
+        let (settled, above_hw) =
+            split_cdc_window_at_log_hw((from_serial, to_serial), pos.log_hw_serial);
+        let mut sides: [(Vec<CdcBucketCount>, Vec<CdcBucketCount>); 2] = Default::default();
+        for (range, side) in [settled, above_hw].into_iter().zip(sides.iter_mut()) {
+            if let Some((lo, hi)) = range {
+                side.0 = self.oracle.cdc_buckets(spec, lo, hi).await?;
+                side.1 = self.doris.log_cdc_buckets(spec, lo, hi).await?;
+            }
+        }
+        let [(settled_ora, settled_dor), (tail_ora, tail_dor)] = &sides;
+        let (status, cmp) = classify_cdc_vs_log_split(
+            CdcBucketWindow {
+                oracle: settled_ora,
+                doris: settled_dor,
+            },
+            CdcBucketWindow {
+                oracle: tail_ora,
+                doris: tail_dor,
+            },
+            spec.cdc_bucket_size,
+            &pos,
+        );
         let summary = json!({
             "table": spec.table_name,
             "window": [from_serial, to_serial],
+            "settled_window": settled,
+            "above_log_hw_window": above_hw,
             "comparison": cmp,
             "position": pos,
         });

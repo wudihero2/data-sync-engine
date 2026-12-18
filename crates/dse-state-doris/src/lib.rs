@@ -3,9 +3,14 @@
 //!
 //! # StateStore (`DorisStateStore`)
 //! Stores one row per synced table in a Doris `UNIQUE KEY` Merge-on-Write table
-//! with the fencing `token` (`LARGEINT`) configured as `function_column.sequence_col`.
+//! whose `function_column.sequence_col` is `write_seq` (`LARGEINT`): the fencing `token` in
+//! the high 64 bits and a per-holder write sequence (monotonic within the store instance and
+//! seeded from the wall clock in microseconds, so it also grows across restarts) in the low 63.
 //! Stale holders with a lower fencing token are automatically ignored on merge, so
-//! [`StateStore::load`] never exposes a lower token. Advertises common guarantees
+//! [`StateStore::load`] never exposes a lower token, and a delayed write from the same holder
+//! (same token, older sequence) cannot overwrite a newer checkpoint. Tables created before
+//! `write_seq` existed (sequence column `token`) keep working without that second guarantee;
+//! [`DorisStateStore::new`] logs a warning for them. Advertises common guarantees
 //! (`reject_stale_writes: false`, `atomic_batch: false`) with per-table atomic writes
 //! and per-table reporting via [`StateStore::save_batch_report`].
 //!
@@ -29,7 +34,9 @@ use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, OptsBuilder, Pool};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 pub const DEFAULT_DATABASE: &str = "dse_meta";
@@ -108,13 +115,15 @@ impl DorisMetaOptions {
         Ok(())
     }
 
-    /// DDL for the `StateStore` checkpoint table (UNIQUE KEY MOW, `token` as `LARGEINT` sequence col).
+    /// DDL for the `StateStore` checkpoint table (UNIQUE KEY MOW, `write_seq` as the `LARGEINT`
+    /// sequence column, see [`DorisStateStore`]).
     pub fn checkpoint_table_ddl(&self) -> Result<String> {
         self.validate()?;
         Ok(format!(
             "CREATE TABLE IF NOT EXISTS `{}`.`{}` (\
                 `table_name` VARCHAR(256) NOT NULL, \
                 `token` LARGEINT NOT NULL, \
+                `write_seq` LARGEINT NOT NULL, \
                 `state` STRING NOT NULL, \
                 `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
              ) \
@@ -123,7 +132,7 @@ impl DorisMetaOptions {
              PROPERTIES (\
                 \"replication_num\" = \"{}\", \
                 \"enable_unique_key_merge_on_write\" = \"true\", \
-                \"function_column.sequence_col\" = \"token\"\
+                \"function_column.sequence_col\" = \"write_seq\"\
              )",
             self.database, self.checkpoint_table, self.replication_num
         ))
@@ -227,11 +236,24 @@ pub fn quote_sql_string(s: &str) -> String {
     out
 }
 
-/// Doris-backed [`StateStore`] using a UNIQUE KEY MOW table with `token` as sequence column.
+/// Largest per-holder write sequence (63 bits, so `token << 63 | seq` fits a positive `LARGEINT`).
+const MAX_HOLDER_SEQ: u64 = (1 << 63) - 1;
+
+/// The `write_seq` sequence value: the fencing token in the high bits, so a higher token always
+/// wins, then the holder's own write sequence, so a later write of the same holder wins.
+fn write_seq(token: u64, holder_seq: u64) -> i128 {
+    (i128::from(token) << 63) | i128::from(holder_seq.min(MAX_HOLDER_SEQ))
+}
+
+/// Doris-backed [`StateStore`] using a UNIQUE KEY MOW table with `write_seq` as sequence column.
 #[derive(Clone)]
 pub struct DorisStateStore {
     pool: Pool,
     opts: DorisMetaOptions,
+    /// Whether the table has the `write_seq` column (false for tables created by older versions).
+    sequenced: bool,
+    /// Last holder sequence used per `(table, token)`.
+    holder_seqs: Arc<std::sync::Mutex<BTreeMap<(String, u64), u64>>>,
 }
 
 impl DorisStateStore {
@@ -240,13 +262,86 @@ impl DorisStateStore {
         let ddl = opts.checkpoint_table_ddl()?;
         let mut conn = pool.get_conn().await.map_err(backend_err)?;
         conn.query_drop(ddl).await.map_err(backend_err)?;
-        Ok(Self { pool, opts })
+        let found: Option<u64> = conn
+            .query_first(format!(
+                "SELECT COUNT(*) FROM information_schema.columns \
+                 WHERE table_schema = {} AND table_name = {} AND column_name = 'write_seq'",
+                quote_sql_string(&opts.database),
+                quote_sql_string(&opts.checkpoint_table)
+            ))
+            .await
+            .map_err(backend_err)?;
+        let sequenced = found.unwrap_or(0) > 0;
+        if !sequenced {
+            tracing::warn!(
+                database = %opts.database,
+                table = %opts.checkpoint_table,
+                "checkpoint table predates write_seq: a delayed write with an equal token can \
+                 regress a checkpoint; recreate the table to enable the per-holder sequence"
+            );
+        }
+        Ok(Self::build(pool, opts, sequenced))
     }
 
-    /// Construct without running DDL (assumes table already exists).
+    /// Construct without running DDL (assumes the table already exists with `write_seq`).
     pub fn from_existing(pool: Pool, opts: DorisMetaOptions) -> Result<Self> {
         opts.validate()?;
-        Ok(Self { pool, opts })
+        Ok(Self::build(pool, opts, true))
+    }
+
+    fn build(pool: Pool, opts: DorisMetaOptions, sequenced: bool) -> Self {
+        Self {
+            pool,
+            opts,
+            sequenced,
+            holder_seqs: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    /// Next `write_seq` for a write of `table` under `token`: strictly greater than any earlier
+    /// write of this store for the pair, and at least the current wall clock in microseconds so a
+    /// restarted holder with the same token continues above its previous writes.
+    fn next_write_seq(&self, table: &str, token: u64) -> i128 {
+        let now_micros = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_micros()).unwrap_or(MAX_HOLDER_SEQ))
+            .unwrap_or(0);
+        let mut seqs = self.holder_seqs.lock().unwrap_or_else(|e| e.into_inner());
+        let last = seqs.entry((table.to_string(), token)).or_insert(0);
+        *last = last.saturating_add(1).max(now_micros).min(MAX_HOLDER_SEQ);
+        write_seq(token, *last)
+    }
+
+    /// The `INSERT` for one checkpoint carrying `write_seq` (`None` for a table without the
+    /// column). Exposed for integration tests that replay a delayed write.
+    #[doc(hidden)]
+    pub fn checkpoint_insert_sql(&self, c: &Checkpoint, write_seq: Option<i128>) -> Result<String> {
+        validate_key("table", &c.table)?;
+        let state_json = serde_json::to_string(&c.state).map_err(backend_err)?;
+        let db = &self.opts.database;
+        let tbl = &self.opts.checkpoint_table;
+        let table = quote_sql_string(&c.table);
+        let state = quote_sql_string(&state_json);
+        Ok(match write_seq {
+            Some(seq) => format!(
+                "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `write_seq`, `state`) \
+                 VALUES ({table}, {}, {seq}, {state})",
+                c.token
+            ),
+            None => format!(
+                "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `state`) \
+                 VALUES ({table}, {}, {state})",
+                c.token
+            ),
+        })
+    }
+
+    /// The `write_seq` the next save of `c` would carry, if the table has the column. Exposed for
+    /// integration tests.
+    #[doc(hidden)]
+    pub fn next_write_seq_for(&self, c: &Checkpoint) -> Option<i128> {
+        self.sequenced
+            .then(|| self.next_write_seq(&c.table, c.token))
     }
 
     pub fn options(&self) -> &DorisMetaOptions {
@@ -255,15 +350,7 @@ impl DorisStateStore {
 
     async fn save_one(&self, c: &Checkpoint) -> Result<()> {
         validate_key("table", &c.table)?;
-        let state_json = serde_json::to_string(&c.state).map_err(backend_err)?;
-        let sql = format!(
-            "INSERT INTO `{}`.`{}` (`table_name`, `token`, `state`) VALUES ({}, {}, {})",
-            self.opts.database,
-            self.opts.checkpoint_table,
-            quote_sql_string(&c.table),
-            c.token,
-            quote_sql_string(&state_json)
-        );
+        let sql = self.checkpoint_insert_sql(c, self.next_write_seq_for(c))?;
         let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
         conn.query_drop(sql).await.map_err(backend_err)?;
         Ok(())
@@ -463,6 +550,7 @@ impl ConfigStore for DorisConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn validates_identifiers_and_keys() {
@@ -503,7 +591,8 @@ mod tests {
         assert!(ck.contains("`dse_it_state_abc`.`dse_checkpoint`"));
         assert!(ck.contains("`token` LARGEINT NOT NULL"));
         assert!(ck.contains("\"enable_unique_key_merge_on_write\" = \"true\""));
-        assert!(ck.contains("\"function_column.sequence_col\" = \"token\""));
+        assert!(ck.contains("`write_seq` LARGEINT NOT NULL"));
+        assert!(ck.contains("\"function_column.sequence_col\" = \"write_seq\""));
         assert!(ck.contains("\"replication_num\" = \"3\""));
 
         let cfg = opts.config_table_ddl().unwrap();
@@ -528,5 +617,44 @@ mod tests {
         let g = store.guarantees();
         assert!(!g.reject_stale_writes);
         assert!(!g.atomic_batch);
+    }
+
+    /// Doris MOW with a sequence column keeps the row with the greatest sequence value; on a
+    /// tie the later load wins.
+    fn mow_apply(row: &mut Option<(i128, Value)>, seq: i128, state: Value) {
+        if row.as_ref().is_none_or(|(cur, _)| seq >= *cur) {
+            *row = Some((seq, state));
+        }
+    }
+
+    /// A retry of an older save that lands after a newer save of the same holder (equal token)
+    /// must not regress the checkpoint; a higher token still beats any sequence of a lower one.
+    #[test]
+    fn delayed_equal_token_write_cannot_regress_the_checkpoint() {
+        let pool = Pool::new(mysql_async::Opts::default());
+        let store = DorisStateStore::from_existing(pool, DorisMetaOptions::default()).unwrap();
+        let c = |token, state| Checkpoint {
+            table: "t".into(),
+            token,
+            state,
+        };
+        let older = store.next_write_seq_for(&c(7, json!(1))).unwrap();
+        let newer = store.next_write_seq_for(&c(7, json!(2))).unwrap();
+        let mut row = None;
+        mow_apply(&mut row, newer, json!(2));
+        mow_apply(&mut row, older, json!(1)); // the delayed first attempt
+        assert_eq!(row.as_ref().unwrap().1, json!(2));
+
+        let lower_token = store.next_write_seq_for(&c(6, json!(0))).unwrap();
+        mow_apply(&mut row, lower_token, json!(0));
+        assert_eq!(row.as_ref().unwrap().1, json!(2));
+        let higher_token = write_seq(8, 0);
+        assert!(higher_token > newer);
+
+        assert_eq!(write_seq(u64::MAX, u64::MAX), i128::MAX);
+        let sql = store
+            .checkpoint_insert_sql(&c(7, json!(2)), Some(newer))
+            .unwrap();
+        assert!(sql.contains(&format!(", {newer}, ")), "{sql}");
     }
 }
