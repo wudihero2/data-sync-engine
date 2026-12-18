@@ -9,6 +9,11 @@
 #                         throwaway Oracle schema and a continuous host-side Docker/VM memory
 #                         guard that halts the workload if doris-fe/doris-be exceed 80% of
 #                         their memory limit or VM available RAM drops below 1536 MiB.
+#   --datainit          : runs the large-table DataInit benchmark (`dse-bench` test
+#                         `datainit_it`, release build) with the same host monitor; the guard
+#                         trips at 90% of the doris-fe/doris-be limit, VM MemAvailable below
+#                         1536 MiB, or Mac free disk below DSE_BENCH_MIN_DISK_GIB (default 15).
+#                         Options: --rows N (default 1000000), --splits "8,16,32".
 #
 # Scale options (or matching DSE_SCALE_* env vars):
 #   --tables N          Number of CDC tables (default: 300, env: DSE_SCALE_TABLES)
@@ -21,6 +26,9 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 SCALE_MODE=0
+DATAINIT_MODE=0
+DATAINIT_ROWS="${DSE_DATAINIT_ROWS:-1000000}"
+DATAINIT_SPLITS="${DSE_DATAINIT_SPLITS:-8,16,32}"
 SCALE_TABLES="${DSE_SCALE_TABLES:-300}"
 SCALE_RATE_RPS="${DSE_SCALE_RATE_RPS:-200}"
 SCALE_DURATION_SECS="${DSE_SCALE_DURATION_SECS:-600}"
@@ -34,6 +42,18 @@ while [[ $# -gt 0 ]]; do
         --scale)
             SCALE_MODE=1
             shift
+            ;;
+        --datainit)
+            DATAINIT_MODE=1
+            shift
+            ;;
+        --rows)
+            DATAINIT_ROWS="$2"
+            shift 2
+            ;;
+        --splits)
+            DATAINIT_SPLITS="$2"
+            shift 2
             ;;
         --tables)
             SCALE_TABLES="$2"
@@ -137,7 +157,7 @@ export DSE_S3_ENDPOINT="${DSE_S3_ENDPOINT/127.0.0.1/host.docker.internal}"
 DSE_PG_URL="$(python3 -c 'import os; print(os.environ["DSE_PG_URL"].replace("@127.0.0.1:","@host.docker.internal:"))')"
 export DSE_PG_URL
 
-if [[ $SCALE_MODE -eq 0 ]]; then
+if [[ $SCALE_MODE -eq 0 && $DATAINIT_MODE -eq 0 ]]; then
     exec crates/dse-source-oracle/it/with-oracle-users.sh \
         crates/dse-pipeline/it/as-mfgb.sh \
         crates/dse-source-oracle/it/with-oracle-users.sh \
@@ -151,6 +171,10 @@ SCALE_DIR_NAME=".scale-tmp-$$"
 SCALE_HOST_DIR="$PWD/$SCALE_DIR_NAME"
 SCALE_CONT_DIR="/src/$SCALE_DIR_NAME"
 mkdir -p "$SCALE_HOST_DIR"
+if [[ $DATAINIT_MODE -eq 1 ]]; then
+    export DSE_SCALE_MEM_PCT_LIMIT="${DSE_SCALE_MEM_PCT_LIMIT:-90}"
+    export DSE_MONITOR_MIN_DISK_GIB="${DSE_BENCH_MIN_DISK_GIB:-15}"
+fi
 
 MONITOR_PID=""
 cleanup_scale() {
@@ -183,6 +207,8 @@ pct_limit = float(os.environ.get("DSE_SCALE_MEM_PCT_LIMIT", "80"))
 be_limit_mib = float(os.environ.get("DSE_SCALE_DORIS_BE_LIMIT_MIB", "7168"))
 fe_limit_mib = float(os.environ.get("DSE_SCALE_DORIS_FE_LIMIT_MIB", "4608"))
 vm_min_avail_mib = float(os.environ.get("DSE_SCALE_VM_MIN_AVAIL_MIB", "1536"))
+# Optional floor for free disk on the host (the Docker VM disk grows on it); 0 = off.
+min_disk_gib = float(os.environ.get("DSE_MONITOR_MIN_DISK_GIB", "0"))
 
 containers = ["doris-fe", "doris-be", oracle_ctr, "dse-postgres"]
 
@@ -232,6 +258,9 @@ while True:
         rec["vm_total_mib"] = round(vm_total, 1)
     if vm_avail is not None:
         rec["vm_avail_mib"] = round(vm_avail, 1)
+    st = os.statvfs("/")
+    host_free_gib = st.f_bavail * st.f_frsize / (1024.0 ** 3)
+    rec["host_free_gib"] = round(host_free_gib, 2)
 
     try:
         res = subprocess.run(
@@ -299,6 +328,8 @@ while True:
             reasons.append(
                 f"Docker VM MemAvailable {vm_avail:.0f} MiB < {vm_min_avail_mib:.0f} MiB floor"
             )
+        if min_disk_gib > 0 and host_free_gib < min_disk_gib:
+            reasons.append(f"host free disk {host_free_gib:.1f} GiB < {min_disk_gib:.0f} GiB floor")
         if reasons:
             reason_str = "; ".join(reasons)
             sys.stderr.write(f"[scale-mem-guard] TRIPPED: {reason_str}\n")
@@ -313,6 +344,40 @@ while True:
     time.sleep(2.0)
 PYEOF
 MONITOR_PID=$!
+
+if [[ $DATAINIT_MODE -eq 1 ]]; then
+    export DSE_IT_DATAINIT_RUN=1
+    export DSE_IT_DATAINIT_ROWS="$DATAINIT_ROWS"
+    export DSE_IT_DATAINIT_SPLITS="$DATAINIT_SPLITS"
+    export DSE_IT_BENCH_DIR="$SCALE_CONT_DIR"
+    export DSE_IT_BENCH_VM_MIN_AVAIL_MIB="${DSE_SCALE_VM_MIN_AVAIL_MIB:-1536}"
+    status=0
+    crates/dse-source-oracle/it/with-oracle-users.sh \
+        dev/it/run-oracle-it.sh dse-bench -- --release --test datainit_it -- --test-threads=1 --nocapture ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
+        || status=$?
+    if [[ -f "$SCALE_HOST_DIR/docker-stats.jsonl" ]]; then
+        python3 - "$SCALE_HOST_DIR/docker-stats.jsonl" <<'PYEOF' || true
+import json, sys
+mx, low = {}, None
+for line in open(sys.argv[1]):
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue
+    for n, c in r.get("containers", {}).items():
+        mx[n] = max(mx.get(n, 0), c.get("rss_mib", 0))
+    if "host_free_gib" in r:
+        low = r["host_free_gib"] if low is None else min(low, r["host_free_gib"])
+print("[systest --datainit] container max RSS MiB:", {k: round(v) for k, v in mx.items()}, "min host free GiB:", low)
+PYEOF
+    fi
+    if [[ -n $SCALE_REPORT_PATH && -f "$SCALE_HOST_DIR/report.md" ]]; then
+        mkdir -p "$(dirname "$SCALE_REPORT_PATH")"
+        cp "$SCALE_HOST_DIR/report.md" "$SCALE_REPORT_PATH"
+        echo "[systest --datainit] wrote report to $SCALE_REPORT_PATH"
+    fi
+    exit "$status"
+fi
 
 export DSE_IT_SCALE_RUN=1
 export DSE_IT_SCALE_TABLES="$SCALE_TABLES"

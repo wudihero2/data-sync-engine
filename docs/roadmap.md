@@ -27,7 +27,7 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 | 階段 | 狀態 | 已完成（證據） | 剩餘 |
 |---|---|---|---|
 | 0 骨架與驗證 | 進行中 | workspace、`dse-core` traits 與一致性測試、`/healthz`、`/metrics`；Doris spike 結論寫在 `docs/spikes/stage0.md` | 大表 `SAMPLE BLOCK` 速度與正式 MinIO 列表一致性尚未在公司環境驗證 |
-| 1 來源與目的地 | 進行中 | `dse-source-oracle`（Oracle IT 63 項在 `dse-oracle-it:dev` image 通過）、`dse-sink-doris`（DDL、2PC、apply、swap、rename 的 live IT）；情境 J（`dse-engine/tests/scenarios.rs`） | 一億筆表與 ora2doris 的速度比較未開始 |
+| 1 來源與目的地 | 進行中 | `dse-source-oracle`（Oracle IT 63 項在 `dse-oracle-it:dev` image 通過）、`dse-sink-doris`（DDL、2PC、apply、swap、rename 的 live IT）；情境 J（`dse-engine/tests/scenarios.rs`）；**大表 DataInit 基準**（`scripts/systest.sh --datainit`，報告 `docs/bench/datainit-10000000-2026-12-19.md`）：一千萬筆、20 欄、複合 UK，CDC DataInit 經 pipeline API（worker 同一路徑）最佳 71.6k rows/s（140 s，parallelism 8），三種設定都通過筆數與 checksum 驗證；Oracle 讀取 517k rows/s、編碼 407k rows/s、Stream Load 執行時 175k rows/s；三千萬筆在 426.7 s 時被磁碟守門（Mac 剩 15 GiB）停止，尚未完成 | 一億筆未實測：線性外推約 23–24 分鐘（Oracle 23ai Free 與本機磁碟放不下）；CDC DataInit 逐一寫入 split 且整個 split 放在記憶體（`datainit.rs` 的 `read_split_all`），split 規劃為目標數的 6 倍且大小不均，需在 dse-pipeline／dse-source-oracle 改為並行與串流後才適合一億筆；與 ora2doris 的比較未做 |
 | 2 CDC → log | 完成（功能） | hw + 缺號、AIMD、平行 backlog split、Reconcile（`dse-reconcile`）；情境 A～D；`dse-pipeline` e2e IT（真 Oracle 與 Doris，持續寫入下收斂） | 效能驗收併入階段 10 |
 | 3 套用與批次增量 | 完成（功能） | log → raw、B/U、軟刪除、raw_v、BatchIncr；情境 E、F、K，K2 時區（`dse-source-oracle` 與排程測試含 `America/Los_Angeles`） | 公司資料型別的全面比對 |
 | 4 協調（PG） | 進行中 | PG coordination/state 與一致性測試；情境 G、H（模擬）；`dse-systest` 情境 1 以真 binary（server、兩個 worker、CLI）做 SIGKILL failover；300 表規模測試 3 個 worker 殺 1 個，約 40 s 接手（`docs/bench/scale-300-oracle8-2026-12-18.md`） | 情境 I（2 → 5 → 2 擴縮）尚未在 K8s 上跑 |
@@ -38,7 +38,7 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 | 9 第二套實作 | 進行中 | `dse-coord-k8s`（Lease 選主、leader RPC、term fencing）、`dse-state-doris`、`dse-state-s3` 與一致性測試；S3 在 SeaweedFS 上通過 | 情境 G、H 在 leader 型的真 K8s 演練；公司 MinIO 驗收 |
 | 10 上線準備 | 進行中 | Dockerfile、Helm（pg、k8s、KEDA、監控、Ingress + TLS、OIDC）、`scripts/helm-check.sh`（含 Ingress、`DSE_PUBLIC_URL`、`DSE_COOKIE_SECURE`、OIDC client secret 只以 `secretKeyRef` 出現，預設 render 不含這些設定）、離線部署與維運手冊；300 表規模測試（`scripts/systest.sh --scale`，報告在 `docs/bench/`）；**OIDC SSO 完成**（f8d059e）：主控台與 API 的 OIDC 登入（授權碼 + PKCE、RS256/ES256、JWKS 快取、群組對應角色、JIT 使用者），`dse-server/tests/oidc.rs` 11 項以模擬 provider 驗證，部署設定見 `docs/deploy.md` §6.2 | 3000 表測試、公司環境連跑一週未開始；OIDC 尚未對真實 Keycloak 驗證 |
 
-**未開始**：公司環境連跑一週、3000 表測試、真瀏覽器（Playwright）逐頁驗收、一億筆表效能基準、OIDC 對真實 Keycloak 的驗證。
+**未開始**：公司環境連跑一週、3000 表測試、真瀏覽器（Playwright）逐頁驗收、一億筆表效能基準（一千萬筆已測，見階段 1）、OIDC 對真實 Keycloak 的驗證。
 
 **安全審查**（[docs/reviews/2026-12-19-security-server-cli.md](reviews/2026-12-19-security-server-cli.md)）：第 1～10 項與後續第 11～18 項（API token 繞過雙人覆核、`/metrics` 掃描、Cookie `Secure`、登入鎖定、列表無上限、Webhook URL 可見範圍、CLI 以 http 送 token、以 flag 傳密碼）皆已修正並有測試（5f38395）；「疑似」中 Helm 未設定 `DSE_PUBLIC_URL`、`DSE_COOKIE_SECURE` 一項已在 f8d059e 解決並由 `scripts/helm-check.sh` 檢查；主控台的權限、CSRF、安全標頭與不洩漏規則由 `console_acceptance.rs` 逐頁持續檢查。
 

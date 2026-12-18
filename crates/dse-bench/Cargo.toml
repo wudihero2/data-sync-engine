@@ -23,5 +23,15 @@ clap = { version = "4", features = ["derive", "env"] }
 oracle = { version = "0.6", features = ["chrono"] }
 tokio = { workspace = true }
 
+[dev-dependencies]
+# DataInit benchmark (tests/datainit_it.rs) drives the pipeline API the worker uses.
+dse-coord-local = { path = "../dse-coord-local" }
+dse-engine = { path = "../dse-engine" }
+dse-jobs = { path = "../dse-jobs" }
+dse-pipeline = { path = "../dse-pipeline" }
+mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust", "rustls-tls"] }
+serde_json.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
 [lints]
 workspace = true

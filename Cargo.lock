@@ -1074,11 +1074,18 @@ dependencies = [
  "async-trait",
  "chrono",
  "clap",
+ "dse-coord-local",
  "dse-core",
+ "dse-engine",
+ "dse-jobs",
+ "dse-pipeline",
  "dse-sink-doris",
  "dse-source-oracle",
+ "mysql_async",
  "oracle",
+ "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
