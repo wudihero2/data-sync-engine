@@ -940,7 +940,11 @@ fn render(
     let _ = writeln!(md, "\n### DataInit runs\n");
     let _ = writeln!(
         md,
-        "| Splits (planned) | Wall | Rows/s | Encoded MiB/s | stream_load s (n) | commit_2pc s | wait_visible s | gate wait s | Other s | CPU s (cores) | Peak RSS MiB | Verified |\n|---|---|---|---|---|---|---|---|---|---|---|---|"
+        "Stage seconds are summed over all concurrent snapshot writers, so they can exceed the wall time.\n"
+    );
+    let _ = writeln!(
+        md,
+        "| Splits (planned) | Wall | Rows/s | Encoded MiB/s | stream_load s (n) | commit_2pc s | wait_visible s | gate wait s | Wall minus stages s | CPU s (cores) | Peak RSS MiB | Verified |\n|---|---|---|---|---|---|---|---|---|---|---|---|"
     );
     for r in runs {
         let s = |k: &str| r.stages.get(k).copied().unwrap_or_default();
@@ -958,7 +962,9 @@ fn render(
             s("commit_2pc").1,
             s("wait_visible").1,
             s("doris_gate_wait").1,
-            r.wall.as_secs_f64() - known,
+            // Stage seconds are summed over concurrent writers; the remainder only means
+            // something when the splits ran one at a time.
+            (r.wall.as_secs_f64() - known).max(0.0),
             r.cpu,
             r.cpu / r.wall.as_secs_f64(),
             r.peak_rss_mib,

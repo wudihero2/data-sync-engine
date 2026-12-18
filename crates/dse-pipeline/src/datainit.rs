@@ -5,7 +5,11 @@
 //!
 //! 1. `P` = low watermark and the epoch of the **saved** checkpoint (it lags the running job,
 //!    so `P` is lower: more log is replayed onto Shadow, never less).
-//! 2. Snapshot into Shadow at sequence `(epoch, 0, 0)`.
+//! 2. Snapshot into Shadow at sequence `(epoch, 0, 0)`: up to `parallelism` splits at a time,
+//!    each streamed batch by batch into Stream Loads of at most [`load_rows`] rows, so memory
+//!    is bounded by parallelism times one load. A failed split is retried from its start with
+//!    new labels; rows it loaded before failing are rewritten with the same key and sequence,
+//!    which the unique-key raw table merges (at-least-once, no duplicates after apply).
 //! 3. Catch up once the log holds every serial up to the snapshot's `MAX(SERIAL_ID)`
 //!    (`log.max_serial_for_epoch`, or the saved high watermark) and no SwitchSource barrier is
 //!    pending: apply the epoch's log batches with serial `> P` to Shadow, then ask the stream
@@ -21,12 +25,30 @@
 
 use crate::context::{PipelineContext, TableEntry};
 use crate::ops::owner_exists;
-use crate::runners::{DataInitOutcome, write_source_split};
-use dse_core::{Error, Result, seq};
+use crate::runners::DataInitOutcome;
+use arrow::record_batch::RecordBatch;
+use dse_core::snowflake::Snowflake;
+use dse_core::{Error, Result, Split, seq};
+use dse_engine::payload::RawMeta;
 use dse_engine::traits::retention_deadline_ms;
-use dse_engine::{ApplyRequest, EngineSource, RawTarget, TableCheckpointState};
-use std::sync::Arc;
+use dse_engine::{
+    ApplyRequest, EngineSource, RawTarget, RawWriteBatch, TableCheckpointState, TableSchema,
+    worker_no,
+};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Attempts per snapshot split before the DataInit fails.
+pub const SPLIT_ATTEMPTS: u32 = 3;
+
+/// Rows per snapshot Stream Load: five CDC batches (`batch_rows`, default 10,000).
+pub fn load_rows(ctx: &PipelineContext) -> usize {
+    usize::try_from(ctx.settings.batch_rows)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(5)
+        .max(1)
+}
 
 fn low_watermark(cp: &TableCheckpointState) -> u64 {
     cp.holes
@@ -111,21 +133,17 @@ async fn steps(
         .plan_snapshot_splits(job_id, table, target_splits.max(1))
         .await?;
     let snapshot_seq = seq::encode(epoch, 0, 0)?;
-    for split in &splits {
-        write_source_split(
-            ctx,
-            &schema,
-            source.as_ref(),
-            split,
-            RawTarget::Shadow,
-            "datainit",
-            epoch,
-            snapshot_seq,
-            job_id,
-            false,
-        )
-        .await?;
-    }
+    write_snapshot(
+        ctx,
+        &schema,
+        &source,
+        splits,
+        target_splits,
+        epoch,
+        snapshot_seq,
+        job_id,
+    )
+    .await?;
     let snapshot_max = source.max_serial_id(table).await?.unwrap_or(0);
 
     // 3. Catch up. The owner may hand the lease over briefly (an operation restarting the
@@ -241,4 +259,175 @@ async fn steps(
         rewind_batches,
         backup_retain_until_ms: retention_deadline_ms(now_ms, retention),
     })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshot writers
+// ---------------------------------------------------------------------------------------------
+
+/// What every snapshot writer task shares.
+struct SnapshotJob {
+    ctx: PipelineContext,
+    schema: Arc<TableSchema>,
+    source: Arc<dyn EngineSource>,
+    queue: Mutex<VecDeque<Split>>,
+    /// One generator for all tasks: two generators with the same worker number could hand out
+    /// the same id within one millisecond.
+    ids: Mutex<Snowflake>,
+    epoch: u32,
+    seq: i128,
+    job_id: u64,
+    load_rows: usize,
+}
+
+/// Write `splits` to Shadow with up to `parallelism` splits in flight. Returns rows written
+/// (rows of retried attempts count once).
+#[allow(clippy::too_many_arguments)]
+async fn write_snapshot(
+    ctx: &PipelineContext,
+    schema: &Arc<TableSchema>,
+    source: &Arc<dyn EngineSource>,
+    splits: Vec<Split>,
+    parallelism: usize,
+    epoch: u32,
+    seq: i128,
+    job_id: u64,
+) -> Result<u64> {
+    let tasks = parallelism.max(1).min(splits.len());
+    let job = Arc::new(SnapshotJob {
+        ctx: ctx.clone(),
+        schema: Arc::clone(schema),
+        source: Arc::clone(source),
+        queue: Mutex::new(splits.into()),
+        ids: Mutex::new(Snowflake::new(worker_no(&ctx.worker_id))?),
+        epoch,
+        seq,
+        job_id,
+        load_rows: load_rows(ctx),
+    });
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..tasks {
+        let job = Arc::clone(&job);
+        set.spawn(async move {
+            let mut rows = 0u64;
+            loop {
+                let next = job
+                    .queue
+                    .lock()
+                    .map_err(|_| Error::Backend("snapshot queue poisoned".into()))?
+                    .pop_front();
+                let Some(split) = next else {
+                    return Ok::<u64, Error>(rows);
+                };
+                rows += write_split(&job, &split).await?;
+            }
+        });
+    }
+    let mut total = 0u64;
+    while let Some(joined) = set.join_next().await {
+        // An error drops the set, which aborts the other writers; the DataInit fails and the
+        // shadow is prepared afresh by the next attempt.
+        total += joined.map_err(|e| Error::Backend(format!("snapshot writer: {e}")))??;
+    }
+    Ok(total)
+}
+
+/// One split with retries. Every attempt re-reads the split from its start.
+async fn write_split(job: &SnapshotJob, split: &Split) -> Result<u64> {
+    let mut attempt = 1;
+    loop {
+        match write_split_attempt(job, split, attempt).await {
+            Ok(rows) => return Ok(rows),
+            Err(e) if attempt < SPLIT_ATTEMPTS && !matches!(e, Error::Conflict) => {
+                tracing::warn!(
+                    table = %job.schema.table,
+                    split = split.id,
+                    attempt,
+                    error = %e,
+                    "DataInit snapshot split failed; retrying it from the start"
+                );
+                tokio::time::sleep(job.ctx.settings.poll_interval).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn write_split_attempt(job: &SnapshotJob, split: &Split, attempt: u32) -> Result<u64> {
+    let mut reader = job.source.open_reader();
+    let mut parts: Vec<RecordBatch> = Vec::new();
+    let mut buffered = 0usize;
+    let mut chunk = 0u32;
+    let mut written = 0u64;
+    loop {
+        let batch = reader.read(split).await?;
+        let done = batch.is_none();
+        if let Some(b) = batch.filter(|b| b.num_rows() > 0) {
+            buffered += b.num_rows();
+            parts.push(raw_batch(job, split, &b)?);
+        }
+        if buffered > 0 && (done || buffered >= job.load_rows) {
+            written += load(job, split, attempt, chunk, std::mem::take(&mut parts)).await?;
+            buffered = 0;
+            chunk += 1;
+        }
+        if done {
+            return Ok(written);
+        }
+    }
+}
+
+/// Source batch -> raw layout with the snapshot sequence and fresh write ids.
+fn raw_batch(job: &SnapshotJob, split: &Split, b: &RecordBatch) -> Result<RecordBatch> {
+    let n = b.num_rows();
+    let now_ms = job.ctx.now_ms();
+    let write_ids: Vec<u64> = {
+        let mut ids = job
+            .ids
+            .lock()
+            .map_err(|_| Error::Backend("snowflake poisoned".into()))?;
+        (0..n).map(|_| ids.next(now_ms)).collect::<Result<_>>()?
+    };
+    job.schema.build_raw_batch(
+        b,
+        &RawMeta {
+            seqs: &vec![job.seq; n],
+            write_ids: &write_ids,
+            src: job.source.source_name(),
+            epoch: job.epoch,
+            mode: "datainit",
+            job_id: job.job_id,
+            split_id: Some(split.id),
+            worker: &job.ctx.worker_id,
+            extracted_at_us: i64::try_from(now_ms)
+                .unwrap_or(i64::MAX / 1000)
+                .saturating_mul(1000),
+        },
+    )
+}
+
+/// One Stream Load into Shadow. Labels are unique per split, attempt and chunk.
+async fn load(
+    job: &SnapshotJob,
+    split: &Split,
+    attempt: u32,
+    chunk: u32,
+    parts: Vec<RecordBatch>,
+) -> Result<u64> {
+    let data = arrow::compute::concat_batches(&job.schema.raw_arrow_schema(), &parts)
+        .map_err(|e| Error::Backend(format!("arrow concat: {e}")))?;
+    drop(parts);
+    let table = job.schema.table.as_str();
+    let batch = RawWriteBatch {
+        table: table.to_string(),
+        schema: Arc::clone(&job.schema),
+        target: RawTarget::Shadow,
+        label: format!(
+            "{table}_datainit_{}_{}_a{attempt}_c{chunk}",
+            job.job_id, split.id
+        ),
+        data,
+    };
+    job.ctx.sinks.writer.write_raw(&batch).await
 }
