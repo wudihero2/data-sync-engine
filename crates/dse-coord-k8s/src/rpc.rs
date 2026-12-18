@@ -13,6 +13,7 @@
 //! - Operators should bind the listener to the pod's specific IP (not a wildcard address) and
 //!   apply a Kubernetes `NetworkPolicy` limiting ingress on this port to `dse` pods only.
 
+use crate::config_route::{ConfigTargetSlot, apply_put_as_leader};
 use crate::leader_state::{LeaderMemoryState, LeaderOpError};
 use crate::secret::SharedSecret;
 use axum::Json;
@@ -285,11 +286,30 @@ struct LimitQuery {
 // Server router
 // ---------------------------------------------------------------------------
 
+/// Follower -> leader `ConfigStore::put` (`/internal/v1/config/put`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigPutReq {
+    pub key: String,
+    #[serde(default)]
+    pub expected: Option<u64>,
+    pub value: serde_json::Value,
+}
+
+/// Wire form of [`dse_core::traits::ConfigEntry`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireConfigEntry {
+    pub version: u64,
+    pub value: serde_json::Value,
+}
+
 #[derive(Clone)]
 pub struct RpcServerState {
     pub pod_id: String,
     pub shared_secret: SharedSecret,
     pub leader_state: Arc<RwLock<Option<Arc<LeaderMemoryState>>>>,
+    /// Backend the leader applies routed `ConfigStore` writes to (set by
+    /// [`crate::K8sCoordNode::leader_routed_config_store`]).
+    pub config_target: ConfigTargetSlot,
 }
 
 impl RpcServerState {
@@ -472,6 +492,7 @@ pub fn build_internal_router(state: RpcServerState) -> Router {
         .route("/internal/v1/lease/renew", post(handle_lease_renew))
         .route("/internal/v1/lease/release", post(handle_lease_release))
         .route("/internal/v1/work/enqueue", post(handle_work_enqueue))
+        .route("/internal/v1/config/put", post(handle_config_put))
         .route("/internal/v1/work/lease", post(handle_work_lease))
         .route("/internal/v1/work/renew", post(handle_work_renew))
         .route("/internal/v1/work/complete", post(handle_work_complete))
@@ -583,6 +604,36 @@ async fn handle_lease_release(
     let lease: Lease = req.lease.into();
     match st.lease_release(&lease).await {
         Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
+    }
+}
+
+async fn handle_config_put(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+    Json(req): Json<ConfigPutReq>,
+) -> Response {
+    // Bearer secret + term fencing: a request from a lower (deposed) term is refused here.
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(target) = state.config_target.read().await.clone() else {
+        return err_response(
+            Some(term),
+            LeaderOpError::Core(Error::Backend(
+                "this leader does not route ConfigStore writes".into(),
+            )),
+        );
+    };
+    match apply_put_as_leader(&target, &st, term, &req.key, req.expected, req.value).await {
+        Ok(e) => ok_json_term(
+            term,
+            WireConfigEntry {
+                version: e.version,
+                value: e.value,
+            },
+        ),
         Err(e) => err_response(Some(term), e),
     }
 }

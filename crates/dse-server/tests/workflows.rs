@@ -1316,7 +1316,7 @@ async fn notification_channels_test_alert_audit_and_approval_pending_webhook() {
     assert_eq!(cat_resp.status(), StatusCode::OK);
     let cat_json: Vec<serde_json::Value> =
         serde_json::from_str(&body_text(cat_resp).await).unwrap();
-    assert_eq!(cat_json.len(), 10);
+    assert_eq!(cat_json.len(), 11);
     assert!(cat_json.iter().any(|e| e["code"] == "DSE-010"));
 }
 

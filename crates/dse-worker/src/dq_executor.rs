@@ -1,6 +1,9 @@
 //! Real [`JobExecutor`] implementation for DQ (`JobAction::Dq`) jobs backed by `dse-dq`,
-//! persisting results via `DqResultSink` and alerting `DSE-001` (`AlertKind::DqDiff`) via `dse-ops`
-//! whenever any check reports `DqStatus::Diff`.
+//! persisting results via `DqResultSink`, exporting each result as `dse_dq_status{table,check}`
+//! (through `dse_engine::ops_metrics`), and alerting via `dse-ops`: `DSE-001`
+//! (`AlertKind::DqDiff`) when a check reports `DqStatus::Diff`, and `DSE-011`
+//! (`AlertKind::DqInconclusive`) when it reports `DqStatus::Inconclusive` (nothing was shown equal,
+//! so it is not a pass).
 //!
 //! All non-DQ job kinds delegate cleanly to a configurable fallback executor (defaulting to
 //! [`StubJobExecutor`]) until the remaining engine pipelines are wired.
@@ -80,26 +83,19 @@ impl DqJobExecutor {
                 result_id = ?report.id,
                 "DQ check completed"
             );
-            if report.status == DqStatus::Diff {
+            dse_engine::ops_metrics::set_dq_status(
+                &report.table,
+                report.check_kind.as_str(),
+                report.status.metric_code(),
+            );
+            if let Some(event) = dq_alert(&report, self.alert_lang) {
                 warn!(
                     table = %report.table,
                     check = report.check_kind.as_str(),
+                    status = report.status.as_str(),
+                    code = %event.code,
                     summary = %report.summary,
-                    "DQ diff detected; emitting DSE-001 alert"
-                );
-                let event = AlertKind::DqDiff.render(
-                    self.alert_lang,
-                    &AlertContext {
-                        table: Some(report.table.clone()),
-                        action: Some(report.check_kind.as_str().to_string()),
-                        detail: Some(format!(
-                            "check={} position={} summary={}",
-                            report.check_kind.as_str(),
-                            report.at_position.as_deref().unwrap_or("-"),
-                            report.summary
-                        )),
-                        ..Default::default()
-                    },
+                    "DQ check needs attention; emitting alert"
                 );
                 self.alerts.emit(&event).await;
             }
@@ -421,5 +417,68 @@ impl JobExecutor for DynamicDqExecutor {
             DqJobExecutor::new(engine, self.alerts.clone()).with_alert_lang(self.alert_lang);
         let reports = runner.run_dq_job(&spec, &params.checks).await?;
         Ok(reports.len() as u64)
+    }
+}
+
+/// The alert a DQ report raises, if any: `DSE-001` for a diff, `DSE-011` for inconclusive.
+fn dq_alert(report: &DqReport, lang: AlertLang) -> Option<dse_ops::AlertEvent> {
+    let kind = match report.status {
+        DqStatus::Diff => AlertKind::DqDiff,
+        DqStatus::Inconclusive => AlertKind::DqInconclusive,
+        _ => return None,
+    };
+    Some(kind.render(
+        lang,
+        &AlertContext {
+            table: Some(report.table.clone()),
+            action: Some(report.check_kind.as_str().to_string()),
+            detail: Some(format!(
+                "check={} status={} position={} summary={}",
+                report.check_kind.as_str(),
+                report.status.as_str(),
+                report.at_position.as_deref().unwrap_or("-"),
+                report.summary
+            )),
+            ..Default::default()
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use dse_dq::CheckKind;
+    use serde_json::json;
+
+    fn report(status: DqStatus) -> DqReport {
+        DqReport {
+            id: None,
+            sync_table_id: None,
+            table: "lot_hist".into(),
+            check_kind: CheckKind::CdcVsLog,
+            ran_at: Utc::now(),
+            status,
+            at_position: None,
+            summary: json!({"reason": "the CDC table is empty"}),
+            detail_ref: None,
+        }
+    }
+
+    /// Inconclusive means nothing was shown equal: it alerts (as its own kind), like a diff.
+    #[test]
+    fn diff_and_inconclusive_alert_pass_and_lag_do_not() {
+        let diff = dq_alert(&report(DqStatus::Diff), AlertLang::En).unwrap();
+        assert_eq!(diff.code, "DSE-001");
+        let inconclusive = dq_alert(&report(DqStatus::Inconclusive), AlertLang::En)
+            .expect("inconclusive must alert");
+        assert_eq!(inconclusive.code, "DSE-011");
+        assert!(
+            inconclusive.message.contains("CDC table is empty"),
+            "{}",
+            inconclusive.message
+        );
+        assert!(dq_alert(&report(DqStatus::Pass), AlertLang::En).is_none());
+        assert!(dq_alert(&report(DqStatus::Lag), AlertLang::En).is_none());
     }
 }

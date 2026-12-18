@@ -9,6 +9,9 @@
 //! - `dse_switch_hole_open_seconds{table}`: age of a still-open SwitchSource hole (Q56),
 //!   reported by the stream that owns the table and removed when the hole closes.
 //! - `dse_switch_hole_close_failures_total{table}`: failed final reads of a switch hole.
+//! - `dse_dq_status{table,check}`: latest DQ result this process produced for the pair
+//!   (`0` pass, `1` lag, `2` diff, `3` error, `4` inconclusive). Labels are bounded to the tables
+//!   and checks whose DQ jobs ran in this process.
 //!
 //! Counters are relaxed atomics. Per-table state sits behind a mutex touched once per stream
 //! step only while a switch hole is open, and only for tables whose stream runs in this process:
@@ -42,6 +45,24 @@ struct SwitchHoleState {
 }
 
 static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTreeMap::new());
+static DQ_STATUS: Mutex<BTreeMap<(String, String), u8>> = Mutex::new(BTreeMap::new());
+
+/// Record the latest DQ result code (`DqStatus::metric_code`) for `(table, check)`.
+pub fn set_dq_status(table: &str, check: &str, code: u8) {
+    DQ_STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((table.to_string(), check.to_string()), code);
+}
+
+/// The latest DQ result code recorded for `(table, check)`, if any.
+pub fn dq_status(table: &str, check: &str) -> Option<u8> {
+    DQ_STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(table.to_string(), check.to_string()))
+        .copied()
+}
 
 /// A write-gate permit's renewal failed and its guard is now lost.
 pub fn record_write_guard_lost() {
@@ -162,6 +183,23 @@ pub fn render_prometheus() -> String {
             ));
         }
     }
+    let dq: Vec<((String, String), u8)> = DQ_STATUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    out.push_str(
+        "# HELP dse_dq_status Latest DQ result (0 pass, 1 lag, 2 diff, 3 error, 4 inconclusive).\n",
+    );
+    out.push_str("# TYPE dse_dq_status gauge\n");
+    for ((table, check), code) in &dq {
+        out.push_str(&format!(
+            "dse_dq_status{{table=\"{}\",check=\"{}\"}} {code}\n",
+            escape_label(table),
+            escape_label(check)
+        ));
+    }
     out
 }
 
@@ -173,6 +211,30 @@ mod tests {
         text.lines()
             .find_map(|l| l.strip_prefix(prefix))
             .and_then(|v| v.trim().parse().ok())
+    }
+
+    #[test]
+    fn dq_status_is_the_latest_code_per_table_and_check() {
+        set_dq_status("ops_dq_t", "cdc_vs_log", 2);
+        set_dq_status("ops_dq_t", "cdc_vs_log", 4);
+        set_dq_status("ops_dq_t", "row_count", 0);
+        assert_eq!(dq_status("ops_dq_t", "cdc_vs_log"), Some(4));
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_dq_status gauge"));
+        assert_eq!(
+            line_value(
+                &text,
+                "dse_dq_status{table=\"ops_dq_t\",check=\"cdc_vs_log\"} "
+            ),
+            Some(4.0)
+        );
+        assert_eq!(
+            line_value(
+                &text,
+                "dse_dq_status{table=\"ops_dq_t\",check=\"row_count\"} "
+            ),
+            Some(0.0)
+        );
     }
 
     #[test]

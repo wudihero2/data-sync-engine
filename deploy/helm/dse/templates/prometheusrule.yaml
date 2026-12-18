@@ -103,6 +103,24 @@ spec:
           annotations:
             summary: {{`"{{ $value | humanize }} writes refused or aborted for lost fencing in 15 min"`}}
             description: "Write-gate permits failed to renew or writes hit StaleToken (sites guarded_write, cdc_apply, checkpoint_save). Writes are retried; check PG latency and DSE_PG_MAX_CONNECTIONS (runbook 4.2)."
+    - name: dse.dq
+      rules:
+        - alert: DseDqDiff
+          expr: max by (table, check) (dse_dq_status) == 2
+          labels:
+            severity: critical
+            dse_code: DSE-001
+          annotations:
+            summary: {{`"DQ check {{ $labels.check }} on {{ $labels.table }} reports a diff"`}}
+            description: "The latest result is diff (dse_dq_status 2). Rule out lag, then follow runbook 4.3."
+        - alert: DseDqInconclusive
+          expr: max by (table, check) (dse_dq_status) == 4
+          labels:
+            severity: warning
+            dse_code: DSE-011
+          annotations:
+            summary: {{`"DQ check {{ $labels.check }} on {{ $labels.table }} is inconclusive"`}}
+            description: "The latest result is inconclusive (dse_dq_status 4): nothing was compared, so it is not a pass. Check the CDC table mapping and fingerprint settings, then rerun the check (runbook 4.3)."
     - name: dse.stages
       rules:
         - alert: DseOraclePermitWaitHigh

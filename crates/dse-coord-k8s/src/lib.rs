@@ -24,6 +24,7 @@
 //!   `NetworkPolicy` restricting ingress on that port exclusively to `dse` pods (see `README.md`).
 
 pub mod clock;
+pub mod config_route;
 pub mod leader_state;
 pub mod lease;
 #[cfg(any(test, feature = "test-util"))]
@@ -33,6 +34,7 @@ pub mod rpc;
 pub mod secret;
 
 pub use clock::{ManualClock, SystemWallClock, WallClock};
+pub use config_route::LeaderRoutedConfigStore;
 pub use leader_state::{
     CheckpointTableLister, InspectorTableLister, LeaderMemoryState, LeaderOpError, TrackedTables,
 };

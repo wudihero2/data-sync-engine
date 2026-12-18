@@ -5,6 +5,7 @@
 //! - Automatic state rebuild & fencing-token bump from [`StateStore`] on leader failover.
 
 use crate::clock::{SystemWallClock, WallClock};
+use crate::config_route::{ConfigTargetSlot, ConfigWriteTarget, LeaderRoutedConfigStore};
 use crate::leader_state::{CheckpointTableLister, LeaderMemoryState, LeaderOpError};
 use crate::lease::{K8sLeaseConfig, K8sLeaseElection, LeaderRecord};
 use crate::rpc::{
@@ -17,9 +18,9 @@ use crate::secret::SharedSecret;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_core::traits::{
-    Checkpoint, ConcurrencyLimiter, LeaderElection, Lease, LeaseInfo, LeaseStore, LeasedSplit,
-    RuntimeInspector, SecretProvider, StateStore, TriggerDedup, WorkItemInfo, WorkQueue,
-    WorkerInfo, WorkerRecord, WorkerRegistry,
+    Checkpoint, ConcurrencyLimiter, ConfigStore, LeaderElection, Lease, LeaseInfo, LeaseStore,
+    LeasedSplit, RuntimeInspector, SecretProvider, StateStore, TriggerDedup, WorkItemInfo,
+    WorkQueue, WorkerInfo, WorkerRecord, WorkerRegistry,
 };
 use dse_core::{Error, FencingToken, Result, Split};
 use kube::Client;
@@ -112,6 +113,7 @@ struct NodeInner {
     cached_leader: RwLock<Option<CachedLeader>>,
     min_observed_term: AtomicU64,
     rpc: RpcClient,
+    config_target: ConfigTargetSlot,
 }
 
 /// Cloneable handle to a running leader-memory coordination pod.
@@ -263,11 +265,13 @@ impl K8sCoordNode {
 
         let election = K8sLeaseElection::with_clock(client, cfg.lease.clone(), clock.clone())?;
         let leader_state = Arc::new(RwLock::new(None));
+        let config_target: ConfigTargetSlot = Arc::new(RwLock::new(None));
 
         let rpc_router = build_internal_router(RpcServerState {
             pod_id: cfg.pod_id.clone(),
             shared_secret: shared_secret.clone(),
             leader_state: Arc::clone(&leader_state),
+            config_target: Arc::clone(&config_target),
         });
         let (http_tx, http_rx) = oneshot::channel::<()>();
         let http_task = tokio::spawn(async move {
@@ -290,6 +294,7 @@ impl K8sCoordNode {
                 cached_leader: RwLock::new(None),
                 min_observed_term: AtomicU64::new(0),
                 rpc: RpcClient::new(shared_secret),
+                config_target,
             }),
         };
 
@@ -306,6 +311,27 @@ impl K8sCoordNode {
 
     pub fn pod_id(&self) -> &str {
         &self.inner.pod_id
+    }
+
+    /// Wrap this pod's `ConfigStore` backend so writes are routed through the leader.
+    ///
+    /// Reads go to `backend` directly. `put` runs on the active leader, which applies it to
+    /// its own backend under one process-wide mutex (re-checking under the mutex that it is
+    /// still the leader for the same term); followers forward it over the authenticated,
+    /// term-fenced internal RPC. A write that cannot find a leader fails with `Busy`.
+    /// The backend given here is also the one this pod applies routed writes to while it leads.
+    pub async fn leader_routed_config_store(
+        &self,
+        backend: Arc<dyn ConfigStore>,
+    ) -> LeaderRoutedConfigStore {
+        *self.inner.config_target.write().await =
+            Some(Arc::new(ConfigWriteTarget::new(Arc::clone(&backend))));
+        LeaderRoutedConfigStore::new(self.clone(), backend)
+    }
+
+    /// The write target registered by [`Self::leader_routed_config_store`].
+    pub(crate) async fn config_target(&self) -> Option<Arc<ConfigWriteTarget>> {
+        self.inner.config_target.read().await.clone()
     }
 
     pub fn listen_addr(&self) -> &str {
@@ -511,7 +537,7 @@ impl K8sCoordNode {
     /// Execute a coordination operation locally if this pod is the active leader, or forward over
     /// the authenticated, term-fenced internal HTTP API (with one automatic leader-rediscovery
     /// retry on `503 NotLeader` or `StaleTerm`).
-    async fn route_op<T, LocalF, LocalFut, RemoteF, RemoteFut>(
+    pub(crate) async fn route_op<T, LocalF, LocalFut, RemoteF, RemoteFut>(
         &self,
         local_op: LocalF,
         remote_op: RemoteF,

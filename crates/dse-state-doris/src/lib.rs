@@ -17,7 +17,9 @@
 //! serialized by an internal async mutex inside that single writer, updating both
 //! the entry row (`dse_config`) and the monotonic `config_version` counter row
 //! (`dse_config_meta`). Concurrent external writers bypassing the leader are NOT
-//! safe and are unsupported by design.
+//! safe and are unsupported by design: in k8s coordination mode every pod wraps its
+//! store in `dse_coord_k8s::LeaderRoutedConfigStore` (see `dse-worker` `stores.rs`), which
+//! keeps reads local and sends every `put` to the active leader over the term-fenced RPC.
 
 use async_trait::async_trait;
 use dse_core::traits::{

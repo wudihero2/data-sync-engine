@@ -1144,6 +1144,109 @@
           "legendFormat": "{{worker}}"
         }
       ]
+    },
+    {
+      "type": "row",
+      "title": "資料品質",
+      "id": 27,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 86
+      },
+      "panels": []
+    },
+    {
+      "type": "table",
+      "title": "DQ 最新結果（dse_dq_status）",
+      "id": 28,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "每個表與檢查最近一次的結果：0 pass、1 lag、2 diff（DSE-001）、3 error、4 inconclusive（DSE-011，沒有比對到任何資料，不算通過）。只列出在回報該結果的 worker 上跑過的檢查。",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 87
+      },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "pass",
+                  "color": "green",
+                  "index": 0
+                },
+                "1": {
+                  "text": "lag",
+                  "color": "yellow",
+                  "index": 1
+                },
+                "2": {
+                  "text": "diff",
+                  "color": "red",
+                  "index": 2
+                },
+                "3": {
+                  "text": "error",
+                  "color": "orange",
+                  "index": 3
+                },
+                "4": {
+                  "text": "inconclusive",
+                  "color": "purple",
+                  "index": 4
+                }
+              }
+            }
+          ],
+          "custom": {
+            "cellOptions": {
+              "type": "color-background"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Value",
+            "desc": true
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (table, check) (dse_dq_status)",
+          "format": "table",
+          "instant": true,
+          "legendFormat": "{{table}} {{check}}"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            }
+          }
+        }
+      ]
     }
   ]
 }

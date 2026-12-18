@@ -78,11 +78,12 @@ pub enum AlertKind {
     SwitchSourceDone,
     PurgeDone,
     ApprovalPending,
+    DqInconclusive,
 }
 
 impl AlertKind {
     /// Complete catalogue of all system alerts in stable code order.
-    pub const ALL: [AlertKind; 10] = [
+    pub const ALL: [AlertKind; 11] = [
         Self::DqDiff,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -93,6 +94,7 @@ impl AlertKind {
         Self::SwitchSourceDone,
         Self::PurgeDone,
         Self::ApprovalPending,
+        Self::DqInconclusive,
     ];
 
     /// Stable, immutable alert code (referenced in `docs/runbook.md` and webhook/SMTP headers).
@@ -108,6 +110,7 @@ impl AlertKind {
             Self::SwitchSourceDone => "DSE-008",
             Self::PurgeDone => "DSE-009",
             Self::ApprovalPending => "DSE-010",
+            Self::DqInconclusive => "DSE-011",
         }
     }
 
@@ -125,7 +128,8 @@ impl AlertKind {
             | Self::LagOverThreshold
             | Self::AimdFloorPause
             | Self::LeaseLost
-            | Self::ApprovalPending => AlertSeverity::Warning,
+            | Self::ApprovalPending
+            | Self::DqInconclusive => AlertSeverity::Warning,
             Self::SwitchSourceDone | Self::PurgeDone => AlertSeverity::Info,
         }
     }
@@ -153,6 +157,8 @@ impl AlertKind {
             (Self::PurgeDone, AlertLang::En) => "Purge Job Completed",
             (Self::ApprovalPending, AlertLang::ZhTw) => "高風險作業待雙人覆核",
             (Self::ApprovalPending, AlertLang::En) => "Approval Request Pending Review",
+            (Self::DqInconclusive, AlertLang::ZhTw) => "資料品質比對無法判定（DQ Inconclusive）",
+            (Self::DqInconclusive, AlertLang::En) => "Data Quality Check Inconclusive",
         }
     }
 
@@ -274,6 +280,18 @@ impl AlertKind {
             (Self::PurgeDone, AlertLang::En) => (
                 format!("[{}] Purge Completed on {}", self.code(), table),
                 format!("Purge completed for table {table} (source {source}). Details: {detail}."),
+            ),
+            (Self::DqInconclusive, AlertLang::ZhTw) => (
+                format!("[{}] 資料品質無法判定: {}", self.code(), table),
+                format!(
+                    "表 {table}（來源 {source}）的資料品質檢查 {action} 無法得出結論（不是通過）。詳情：{detail}。請依 runbook 確認 CDC 表映射或指紋設定後重跑。"
+                ),
+            ),
+            (Self::DqInconclusive, AlertLang::En) => (
+                format!("[{}] DQ Inconclusive on {}", self.code(), table),
+                format!(
+                    "Data quality check {action} on table {table} (source {source}) could not reach a conclusion (not a pass). Details: {detail}. Check the CDC table mapping or fingerprint settings per runbook and rerun."
+                ),
             ),
             (Self::ApprovalPending, AlertLang::ZhTw) => (
                 format!(
@@ -514,6 +532,7 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_stale_token_total",
     "dse_switch_hole_open_seconds",
     "dse_switch_hole_close_failures_total",
+    "dse_dq_status",
 ];
 
 /// One Prometheus alert shipped in the Helm chart (`deploy/helm/dse/templates/prometheusrule.yaml`).
@@ -592,6 +611,18 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         metrics: &["dse_write_guard_lost_total", "dse_stale_token_total"],
     },
     PrometheusAlert {
+        name: "DseDqDiff",
+        kind: Some(AlertKind::DqDiff),
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_dq_status"],
+    },
+    PrometheusAlert {
+        name: "DseDqInconclusive",
+        kind: Some(AlertKind::DqInconclusive),
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_dq_status"],
+    },
+    PrometheusAlert {
         name: "DseOraclePermitWaitHigh",
         kind: None,
         severity: AlertSeverity::Warning,
@@ -644,7 +675,7 @@ mod tests {
             assert!(!en.message.is_empty());
             assert_ne!(zh.subject, en.subject);
         }
-        assert_eq!(codes.len(), 10);
+        assert_eq!(codes.len(), 11);
     }
 
     #[test]

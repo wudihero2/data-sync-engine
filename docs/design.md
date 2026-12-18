@@ -373,7 +373,7 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 | `dse_job_duration_seconds{job}` | 每種工作的耗時 |
 | `dse_job_failures_total{job}` | 失敗次數 |
 | `dse_job_last_success_timestamp{job}` | 最後成功時間 |
-| `dse_dq_status{check}` | 0 通過、1 延遲、2 有差異、3 失敗 |
+| `dse_dq_status{table,check}` | 0 通過、1 延遲、2 有差異、3 失敗、4 無法判定（沒有比對到資料，不算通過，發 `DSE-011`） |
 | `dse_source_up` | 來源連得上嗎 |
 | `dse_stage_seconds{stage}` | 各階段耗時直方圖（worker 的 `/metrics`），見 13.3 |
 

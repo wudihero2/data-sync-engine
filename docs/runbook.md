@@ -46,7 +46,7 @@
 - `dse_cdc_holes{table}`、`dse_cdc_holes_suspect{table}`
 - `dse_work_queue_pending`、`dse_work_queue_leased`
 - `dse_batch_size_current{table}`、`dse_backoff_total{table}`
-- `dse_dq_status{table,check}`（`0` pass、`1` lag、`2` diff、`3` error）
+- `dse_dq_status{table,check}`（`0` pass、`1` lag、`2` diff、`3` error、`4` inconclusive；worker 的 `/metrics`，只列出在該 worker 上跑過的表與檢查）
 - `dse_approvals_emergency_total`（緊急單人覆寫次數，應保持為 0，增加時須事後複核）
 - `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
 
@@ -158,7 +158,7 @@
 
 ---
 
-## 3. 告警代碼對照表（`DSE-001` ~ `DSE-010`）
+## 3. 告警代碼對照表（`DSE-001` ~ `DSE-011`）
 
 所有系統告警皆定義於 `dse-ops` 的統一目錄，可於主控台 `/notifications` 或 `GET /api/v1/alerts/catalogue` 查閱，並透過 Webhook（帶 `X-Dse-Signature` HMAC-SHA256 簽章與 `X-Dse-Alert-Code` / `X-Dse-Severity` 標頭）或 SMTP（STARTTLS）送出。設定新通道後請務必點擊「發送測試告警（Send Test Alert）」（免覆核、會寫入 `notification.test` 稽核）驗證端對端連通。
 
@@ -174,6 +174,7 @@
 | `DSE-008` | `info` | SwitchSource 來源切換完成 | 來源切換成功並開始由新來源推進 | 計畫性或故障切換完成 | 確認 `/overview` 新來源 `HW` 正常推進並執行一次 DQ 驗證 |
 | `DSE-009` | `info` | Purge 資料清理完成 | 排程或手動 Purge 作業完成 | 定期保留窗口清理 | 留存紀錄，必要時檢視清理筆數與磁碟水位 |
 | `DSE-010` | `warning` | 高風險作業待雙人覆核（Approval Pending） | 有新的 `DataInit` / `SwitchSource` / `Replay` / `Purge` / `RenameMetaColumns` 申請單進入 `Pending` | 操作員於主控台或 CLI 送出高風險變更 | 另一位 `approver` / `admin` 登入 `/approvals` 檢視影響預覽並核准或駁回 |
+| `DSE-011` | `warning` | 資料品質比對無法判定（DQ Inconclusive） | DQ 檢查回報 `inconclusive`：沒有比對到任何資料（例如 `cdc_vs_log` 時 CDC 表是空的），所以不算通過 | CDC 表映射錯誤或來源已清空、比對窗口內沒有資料、指紋設定不符 | 看告警詳情的 `summary` 原因；依第 4.3 節確認 CDC 表映射與指紋設定後重跑檢查，確認來源真的沒有資料時才可忽略 |
 
 ### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
 
@@ -192,13 +193,15 @@
 | `DseOraclePermitWaitHigh` | `warning` | | `oracle_permit_wait` p95 大於 45 s 持續 15 分鐘（基準 p95 約 29 s） | Oracle 讀取名額不足：Oracle 有餘裕時調高 `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` 或加 worker |
 | `DseDorisWaitVisibleHigh` | `warning` | | `wait_visible` p95 大於 5 s 持續 15 分鐘（基準 p95 約 2 s） | Doris publish 變慢：查 BE 負載、compaction 積壓、FE 交易數 |
 | `DseSwitchHoleNotClosed` | `warning` | | `dse_switch_hole_open_seconds` 大於 `maxTransactionDurationSeconds` 加 `switchHoleMarginSeconds`（預設 3600 + 900 s）持續 5 分鐘 | 依 2.2 節第 5 步：看 `dse_switch_hole_close_failures_total` 與 worker log 的 `final read of the SwitchSource hole failed`，排除新來源連線問題後引擎會自動重試關閉；`maxTransactionDurationSeconds` 要和該來源群組的 `max_transaction_duration` 一致 |
+| `DseDqDiff` | `critical` | `DSE-001` | 某表某檢查最近一次的 `dse_dq_status` 為 2（diff） | 與引擎送出的 `DSE-001` 相同；依 4.3 節排查 |
+| `DseDqInconclusive` | `warning` | `DSE-011` | 某表某檢查最近一次的 `dse_dq_status` 為 4（inconclusive） | 與引擎送出的 `DSE-011` 相同；確認 CDC 表映射與指紋設定後重跑檢查 |
 | `DseWriteGuardLost` | `warning` | | 15 分鐘內 `dse_write_guard_lost_total` 加 `dse_stale_token_total`（各 site 合計）增加超過 2 | 寫入名額續約失敗或寫入被 fencing 拒絕（`guarded_write`：直接寫 raw 在 load 前被拒或 2PC 在 commit 前 abort；`cdc_apply`：CDC 套用沒送出；`checkpoint_save`：checkpoint 被 fencing 擋下）。這些寫入會自動重試；持續增加時依 4.2 節查 PG 延遲與 `DSE_PG_MAX_CONNECTIONS` |
 
-`dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。目前只有引擎的 `CdcStreamJob` 會回報 switch hole；dse-pipeline 串流執行器接上 Q56 之前，經由它切換的表不會出現這兩個指標，`DseSwitchHoleNotClosed` 也不會對它們觸發。
+`dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。目前只有引擎的 `CdcStreamJob` 會回報 switch hole；dse-pipeline 串流執行器接上 Q56 之前，經由它切換的表不會出現這兩個指標，`DseSwitchHoleNotClosed` 也不會對它們觸發。
 
 目前**無法**建立的告警（缺少對應指標）：k8s 模式下 leader 不存在。
 
-Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `grafana_dashboard: "1"` 標籤的 ConfigMap（`dse-overview.json`），內容包括各表 lag 與缺號、各階段 p95 與平均、吞吐量、失敗（含寫入閘門 guard 失效、StaleToken、SwitchSource hole 開啟時間與關閉失敗）、PG 協調（以 `control_read`、`checkpoint_write`、`doris_gate_wait` 代表，另有需要 postgres_exporter 的面板）、worker 資源（cAdvisor 的 `container_*` 指標）。
+Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `grafana_dashboard: "1"` 標籤的 ConfigMap（`dse-overview.json`），內容包括各表 lag 與缺號、各階段 p95 與平均、吞吐量、失敗（含寫入閘門 guard 失效、StaleToken、SwitchSource hole 開啟時間與關閉失敗）、資料品質（各表各檢查最近一次的 `dse_dq_status`）、PG 協調（以 `control_read`、`checkpoint_write`、`doris_gate_wait` 代表，另有需要 postgres_exporter 的面板）、worker 資源（cAdvisor 的 `container_*` 指標）。
 
 ---
 

@@ -6,7 +6,7 @@
 //!   [`FileSecretProvider`] (`file:/path`, with Unix permission enforcement and automatic reload
 //!   on change for mounted Kubernetes secrets), and [`ChainSecretProvider`]
 //! - [`AlertKind`] / [`AlertEvent`] / [`AlertSeverity`] / [`AlertLang`] bilingual (`zh-TW` / `en`)
-//!   alert catalogue with stable codes `DSE-001` through `DSE-010`
+//!   alert catalogue with stable codes `DSE-001` through `DSE-011`
 //! - [`WebhookNotifier`] (JSON POST with HMAC-SHA256 `X-Dse-Signature`), [`SmtpNotifier`]
 //!   (`lettre`, STARTTLS by default, secrets resolved through [`SecretProvider`]),
 //!   [`GuardedNotifier`] (severity filter, retry with exponential backoff, deduplication window,

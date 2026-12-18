@@ -289,7 +289,10 @@ impl WorkerStores {
                     let meta_opts = DorisMetaOptions::default()
                         .with_database(&d.database)
                         .with_replication_num(d.replication_num);
-                    Arc::new(DorisConfigStore::new(pool, meta_opts).await?)
+                    // DorisConfigStore's CAS is only safe inside one process, so every
+                    // pod's writes go through the leader (reads stay local).
+                    let backend = Arc::new(DorisConfigStore::new(pool, meta_opts).await?);
+                    Arc::new(node.leader_routed_config_store(backend).await)
                 } else if need_state_pg {
                     let url = secrets.resolve(&cfg.state_store.pg_url_secret_ref).await?;
                     let pool = PgPoolOptions::new()
