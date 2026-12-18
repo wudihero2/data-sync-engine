@@ -719,6 +719,9 @@ impl StoreBundle {
                     .filter(|s| !s.trim().is_empty())
                     .map(validate_pg_schema)
                     .transpose()?;
+                if let Some(schema_name) = schema.as_deref() {
+                    ensure_pg_schema(url, schema_name).await?;
+                }
                 let mut opts = PgPoolOptions::new().max_connections(cfg.pg_max_connections.max(1));
                 if let Some(schema_name) = schema {
                     opts = opts.after_connect(move |conn, _meta| {
@@ -737,4 +740,32 @@ impl StoreBundle {
             }
         }
     }
+}
+
+/// Create the configured PostgreSQL schema if it does not exist yet. Checks `pg_namespace`
+/// first so a least-privilege role that cannot CREATE still works when a DBA pre-created it.
+async fn ensure_pg_schema(url: &str, schema: &str) -> Result<()> {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await
+        .map_err(|e| Error::Backend(format!("connect PostgreSQL failed: {e}")))?;
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+            .bind(schema)
+            .fetch_one(&pool)
+            .await
+            .map_err(|e| Error::Backend(format!("check PostgreSQL schema failed: {e}")))?;
+    if !exists {
+        sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))
+            .execute(&pool)
+            .await
+            .map_err(|e| {
+                Error::Backend(format!(
+                    "PostgreSQL schema '{schema}' does not exist and could not be created: {e}"
+                ))
+            })?;
+    }
+    pool.close().await;
+    Ok(())
 }

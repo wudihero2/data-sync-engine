@@ -44,6 +44,7 @@ Oracle 來源表 ──trigger──▶ CDC 表（SERIAL_ID 遞增；I / B / U /
 
 | 文件 | 內容 |
 |---|---|
+| [docs/quickstart.md](docs/quickstart.md) | 快速入門：在開發環境從零把一張 Oracle 表同步到 Doris（server、worker、CLI、設定匯入、DataInit、SwitchSource、Purge 預覽、DQ、指標） |
 | [docs/design.md](docs/design.md) | 同步邏輯：CDC、缺號、`__seq`、套用、切塊、批次、DataInit、SwitchSource、Replay、Purge、DQ、主控台 |
 | [docs/architecture.md](docs/architecture.md) | 分散式架構：通用介面（plugin）、Enumerator / Reader、兩種協調實作、狀態儲存、排程、容量估算、GooseDB 借鑑 |
 | [docs/schema.md](docs/schema.md) | Doris 表（log、raw、view）和 PG 實作的中繼資料表 DDL |
