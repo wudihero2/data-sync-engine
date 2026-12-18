@@ -103,6 +103,16 @@ spec:
           annotations:
             summary: {{`"{{ $value | humanize }} writes refused or aborted for lost fencing in 15 min"`}}
             description: "Write-gate permits failed to renew or writes hit StaleToken (sites guarded_write, cdc_apply, checkpoint_save). Writes are retried; check PG latency and DSE_PG_MAX_CONNECTIONS (runbook 4.2)."
+        {{- if eq .Values.coordination.mode "k8s" }}
+        - alert: DseLeaderMissing
+          expr: (sum(dse_leader{mode="k8s"}) or vector(0)) == 0
+          for: {{ $t.leaderMissingFor }}
+          labels:
+            severity: critical
+          annotations:
+            summary: "No dse worker holds the K8s coordination leadership"
+            description: "sum(dse_leader{mode=\"k8s\"}) is 0: leases, the work queue and checkpoints are served by the leader, so dispatch stops until one is elected. Check the Lease {{ .Values.coordination.k8s.leaseName }} and the worker logs (runbook 3.1)."
+        {{- end }}
     - name: dse.dq
       rules:
         - alert: DseDqDiff

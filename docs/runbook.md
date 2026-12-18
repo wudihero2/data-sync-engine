@@ -193,15 +193,16 @@
 | `DseOraclePermitWaitHigh` | `warning` | | `oracle_permit_wait` p95 大於 45 s 持續 15 分鐘（基準 p95 約 29 s） | Oracle 讀取名額不足：Oracle 有餘裕時調高 `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` 或加 worker |
 | `DseDorisWaitVisibleHigh` | `warning` | | `wait_visible` p95 大於 5 s 持續 15 分鐘（基準 p95 約 2 s） | Doris publish 變慢：查 BE 負載、compaction 積壓、FE 交易數 |
 | `DseSwitchHoleNotClosed` | `warning` | | `dse_switch_hole_open_seconds` 大於 `maxTransactionDurationSeconds` 加 `switchHoleMarginSeconds`（預設 3600 + 900 s）持續 5 分鐘 | 依 2.2 節第 5 步：看 `dse_switch_hole_close_failures_total` 與 worker log 的 `final read of the SwitchSource hole failed`，排除新來源連線問題後引擎會自動重試關閉；`maxTransactionDurationSeconds` 要和該來源群組的 `max_transaction_duration` 一致 |
+| `DseLeaderMissing` | `critical` | | 只在 `coordination.mode=k8s` 產生：所有 worker 的 `dse_leader{mode="k8s"}` 總和為 0（或沒有任何 worker 回報）持續 2 分鐘（`leaderMissingFor`；正常選主在一個 lease 週期 15 s 內完成） | k8s 模式下租約、WorkQueue 與 checkpoint 都由 leader 提供，沒有 leader 時分派停止。`kubectl get lease <coordination.k8s.leaseName>` 看持有者與更新時間；查 worker log 的選主錯誤、K8s API 是否可達、worker 的 ServiceAccount 是否仍能更新 Lease |
 | `DseDqDiff` | `critical` | `DSE-001` | 某表某檢查最近一次的 `dse_dq_status` 為 2（diff） | 與引擎送出的 `DSE-001` 相同；依 4.3 節排查 |
 | `DseDqInconclusive` | `warning` | `DSE-011` | 某表某檢查最近一次的 `dse_dq_status` 為 4（inconclusive） | 與引擎送出的 `DSE-011` 相同；確認 CDC 表映射與指紋設定後重跑檢查 |
 | `DseWriteGuardLost` | `warning` | | 15 分鐘內 `dse_write_guard_lost_total` 加 `dse_stale_token_total`（各 site 合計）增加超過 2 | 寫入名額續約失敗或寫入被 fencing 拒絕（`guarded_write`：直接寫 raw 在 load 前被拒或 2PC 在 commit 前 abort；`cdc_apply`：CDC 套用沒送出；`checkpoint_save`：checkpoint 被 fencing 擋下）。這些寫入會自動重試；持續增加時依 4.2 節查 PG 延遲與 `DSE_PG_MAX_CONNECTIONS` |
 
 `dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。目前只有引擎的 `CdcStreamJob` 會回報 switch hole；dse-pipeline 串流執行器接上 Q56 之前，經由它切換的表不會出現這兩個指標，`DseSwitchHoleNotClosed` 也不會對它們觸發。
 
-目前**無法**建立的告警（缺少對應指標）：k8s 模式下 leader 不存在。
+`dse_leader{mode="k8s"}`（此 worker 是否為 leader，0/1）與 `dse_leader_term{mode="k8s"}`（此 worker 看到的最高 term）由 `dse-coord-k8s` 在每次選主步驟後寫入 `dse-engine` 的 ops_metrics，隨 worker 的 `/metrics` 輸出；PG 模式不輸出這兩個指標。dse-server 不參與選主，所以 server 的 `/metrics` 沒有它們。
 
-Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `grafana_dashboard: "1"` 標籤的 ConfigMap（`dse-overview.json`），內容包括各表 lag 與缺號、各階段 p95 與平均、吞吐量、失敗（含寫入閘門 guard 失效、StaleToken、SwitchSource hole 開啟時間與關閉失敗）、資料品質（各表各檢查最近一次的 `dse_dq_status`）、PG 協調（以 `control_read`、`checkpoint_write`、`doris_gate_wait` 代表，另有需要 postgres_exporter 的面板）、worker 資源（cAdvisor 的 `container_*` 指標）。
+Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `grafana_dashboard: "1"` 標籤的 ConfigMap（`dse-overview.json`），內容包括各表 lag 與缺號、各階段 p95 與平均、吞吐量、失敗（含寫入閘門 guard 失效、StaleToken、SwitchSource hole 開啟時間與關閉失敗）、資料品質（各表各檢查最近一次的 `dse_dq_status`）、K8s 選主（leader 數、term 與各 pod 是否為 leader）、PG 協調（以 `control_read`、`checkpoint_write`、`doris_gate_wait` 代表，另有需要 postgres_exporter 的面板）、worker 資源（cAdvisor 的 `container_*` 指標）。
 
 ---
 

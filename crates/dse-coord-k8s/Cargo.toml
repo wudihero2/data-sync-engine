@@ -16,6 +16,8 @@ test-util = []
 [dependencies]
 dse-core = { path = "../dse-core" }
 dse-coord-local = { path = "../dse-coord-local" }
+# Only for `ops_metrics` (the leader gauge the worker already renders on /metrics).
+dse-engine = { path = "../dse-engine" }
 async-trait = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 bytes = "1"

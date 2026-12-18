@@ -12,6 +12,9 @@
 //! - `dse_dq_status{table,check}`: latest DQ result this process produced for the pair
 //!   (`0` pass, `1` lag, `2` diff, `3` error, `4` inconclusive). Labels are bounded to the tables
 //!   and checks whose DQ jobs ran in this process.
+//! - `dse_leader{mode}` / `dse_leader_term{mode}`: whether this process holds the coordination
+//!   leadership (`1`/`0`) and the highest leader term it observed, set by the coordination
+//!   backend (`dse-coord-k8s` sets `mode="k8s"` after every election step). Absent until set.
 //!
 //! Counters are relaxed atomics. Per-table state sits behind a mutex touched once per stream
 //! step only while a switch hole is open, and only for tables whose stream runs in this process:
@@ -46,6 +49,37 @@ struct SwitchHoleState {
 
 static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTreeMap::new());
 static DQ_STATUS: Mutex<BTreeMap<(String, String), u8>> = Mutex::new(BTreeMap::new());
+/// `(mode, node id) -> (is_leader, observed term)`; one node per worker in production, several
+/// in tests that run many nodes in one process.
+static LEADER: Mutex<BTreeMap<(String, String), (bool, u64)>> = Mutex::new(BTreeMap::new());
+
+/// Record whether coordination node `node` (mode `mode`, e.g. `k8s`) is leader and the highest
+/// term it has observed.
+pub fn set_leader(mode: &str, node: &str, is_leader: bool, term: u64) {
+    LEADER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((mode.to_string(), node.to_string()), (is_leader, term));
+}
+
+/// Forget a node that shut down (it no longer reports leadership).
+pub fn clear_leader(mode: &str, node: &str) {
+    LEADER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(mode.to_string(), node.to_string()));
+}
+
+/// Per mode: `(any node in this process is leader, highest observed term)`.
+pub fn leader_by_mode() -> BTreeMap<String, (bool, u64)> {
+    let mut out: BTreeMap<String, (bool, u64)> = BTreeMap::new();
+    for ((mode, _), (leader, term)) in LEADER.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let e = out.entry(mode.clone()).or_default();
+        e.0 |= *leader;
+        e.1 = e.1.max(*term);
+    }
+    out
+}
 
 /// Record the latest DQ result code (`DqStatus::metric_code`) for `(table, check)`.
 pub fn set_dq_status(table: &str, check: &str, code: u8) {
@@ -200,6 +234,30 @@ pub fn render_prometheus() -> String {
             escape_label(check)
         ));
     }
+    let leader = leader_by_mode();
+    if !leader.is_empty() {
+        out.push_str(
+            "# HELP dse_leader Whether this process holds the coordination leadership (1/0).\n",
+        );
+        out.push_str("# TYPE dse_leader gauge\n");
+        for (mode, (is_leader, _)) in &leader {
+            out.push_str(&format!(
+                "dse_leader{{mode=\"{}\"}} {}\n",
+                escape_label(mode),
+                u8::from(*is_leader)
+            ));
+        }
+        out.push_str(
+            "# HELP dse_leader_term Highest coordination leader term this process observed.\n",
+        );
+        out.push_str("# TYPE dse_leader_term gauge\n");
+        for (mode, (_, term)) in &leader {
+            out.push_str(&format!(
+                "dse_leader_term{{mode=\"{}\"}} {term}\n",
+                escape_label(mode)
+            ));
+        }
+    }
     out
 }
 
@@ -211,6 +269,40 @@ mod tests {
         text.lines()
             .find_map(|l| l.strip_prefix(prefix))
             .and_then(|v| v.trim().parse().ok())
+    }
+
+    #[test]
+    fn leader_gauge_is_any_node_and_max_term_per_mode() {
+        let text = render_prometheus();
+        assert!(
+            !text.contains("dse_leader{mode=\"ops_test\"}"),
+            "absent until set"
+        );
+        set_leader("ops_test", "pod-a", false, 3);
+        set_leader("ops_test", "pod-b", true, 4);
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_leader gauge"));
+        assert_eq!(
+            line_value(&text, "dse_leader{mode=\"ops_test\"} "),
+            Some(1.0)
+        );
+        assert_eq!(
+            line_value(&text, "dse_leader_term{mode=\"ops_test\"} "),
+            Some(4.0)
+        );
+        set_leader("ops_test", "pod-b", false, 5);
+        let text = render_prometheus();
+        assert_eq!(
+            line_value(&text, "dse_leader{mode=\"ops_test\"} "),
+            Some(0.0)
+        );
+        assert_eq!(
+            line_value(&text, "dse_leader_term{mode=\"ops_test\"} "),
+            Some(5.0)
+        );
+        clear_leader("ops_test", "pod-a");
+        clear_leader("ops_test", "pod-b");
+        assert!(!render_prometheus().contains("dse_leader{mode=\"ops_test\"}"));
     }
 
     #[test]

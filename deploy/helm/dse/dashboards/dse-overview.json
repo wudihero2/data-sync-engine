@@ -1247,6 +1247,85 @@
           }
         }
       ]
+    },
+    {
+      "type": "row",
+      "title": "K8s 選主",
+      "id": 29,
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 95
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Leader 數與 term（k8s 模式）",
+      "id": 30,
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "dse_leader{mode=\"k8s\"} 各 worker 0/1 的總和應為 1；0 持續 2 分鐘會觸發 DseLeaderMissing。term 每次換手加一。PG 模式不輸出。",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 96
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "min",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(dse_leader{mode=\"k8s\"})",
+          "legendFormat": "leaders"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(dse_leader_term{mode=\"k8s\"})",
+          "legendFormat": "term"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (pod) (dse_leader{mode=\"k8s\"})",
+          "legendFormat": "leader {{pod}}"
+        }
+      ]
     }
   ]
 }

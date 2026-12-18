@@ -1116,6 +1116,7 @@ dependencies = [
  "dse-coord-k8s",
  "dse-coord-local",
  "dse-core",
+ "dse-engine",
  "http",
  "http-body-util",
  "k8s-openapi",

@@ -42,7 +42,7 @@ pub use lease::{
     ANNOTATION_FENCING_TOKEN, ANNOTATION_LEADER_ADDR, ANNOTATION_TTL_MS, K8sLeaseConfig,
     K8sLeaseElection, LeaderRecord, holder_identity_tag, leader_fencing_token,
 };
-pub use node::{ElectionStep, K8sCoordConfig, K8sCoordNode, NodeHandle};
+pub use node::{ElectionStep, K8sCoordConfig, K8sCoordNode, LEADER_METRIC_MODE, NodeHandle};
 pub use rpc::HEADER_LEADER_TERM;
 pub use secret::{K8sSecretProvider, SharedSecret};
 

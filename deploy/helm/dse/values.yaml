@@ -314,6 +314,9 @@ monitoring:
       # they are retried, but more than a couple per 15 min means the coordination store (PG) is
       # struggling.
       writeGuardLostPer15m: 2
+      # coordination.mode=k8s only: no worker reports dse_leader{mode="k8s"} 1 for this long
+      # (an election normally finishes within one lease duration, 15 s).
+      leaderMissingFor: 2m
   grafanaDashboard:
     enabled: false
     # Label the Grafana sidecar watches for dashboards.

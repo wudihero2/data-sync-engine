@@ -33,6 +33,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{RwLock, oneshot};
 use tracing::{debug, warn};
 
+/// `mode` label of the leader gauge published by this crate.
+pub const LEADER_METRIC_MODE: &str = "k8s";
+
 /// Configuration for a [`K8sCoordNode`] pod instance.
 #[derive(Debug, Clone)]
 pub struct K8sCoordConfig {
@@ -178,6 +181,7 @@ impl NodeHandle {
             let _ = task.await;
         }
         let _ = self.node.resign_leadership().await;
+        dse_engine::ops_metrics::clear_leader(LEADER_METRIC_MODE, self.node.pod_id());
         if let Some(tx) = self.http_shutdown.take() {
             let _ = tx.send(());
         }
@@ -196,6 +200,7 @@ impl NodeHandle {
         if let Some(st) = self.node.inner.leader_state.write().await.take() {
             st.mark_stepped_down();
         }
+        dse_engine::ops_metrics::clear_leader(LEADER_METRIC_MODE, self.node.pod_id());
         if let Some(tx) = self.http_shutdown.take() {
             let _ = tx.send(());
         }
@@ -387,8 +392,30 @@ impl K8sCoordNode {
         }
     }
 
-    /// Execute one leadership campaign/renewal step.
+    /// Execute one leadership campaign/renewal step, then publish `dse_leader{mode="k8s"}` and
+    /// `dse_leader_term{mode="k8s"}` for this pod (an error counts as "not leader" unless the
+    /// pod still holds an active leadership).
     pub async fn step_election(&self) -> Result<ElectionStep> {
+        let res = self.step_election_inner().await;
+        let leader = match &res {
+            Ok(ElectionStep::Leader { .. }) => true,
+            Ok(_) => false,
+            Err(_) => self.is_leader().await,
+        };
+        self.publish_leader_metric(leader);
+        res
+    }
+
+    fn publish_leader_metric(&self, is_leader: bool) {
+        dse_engine::ops_metrics::set_leader(
+            LEADER_METRIC_MODE,
+            &self.inner.pod_id,
+            is_leader,
+            self.observed_term(),
+        );
+    }
+
+    async fn step_election_inner(&self) -> Result<ElectionStep> {
         let cfg = self.inner.election.config().clone();
 
         if let Some(current) = self.inner.leader_state.read().await.clone() {
@@ -465,6 +492,7 @@ impl K8sCoordNode {
         let Some(current) = self.inner.leader_state.write().await.take() else {
             return Ok(());
         };
+        self.publish_leader_metric(false);
         current.mark_stepped_down();
         *self.inner.cached_leader.write().await = None;
         self.inner.election.resign(current.leader_lease()).await
