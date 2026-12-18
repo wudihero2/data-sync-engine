@@ -29,6 +29,60 @@ pub struct TableCheckpointState {
     /// so the entire rewind window is applied atomically without transient time-travel regression.
     #[serde(default)]
     pub rewind_apply_barrier: Option<u64>,
+    /// The serial range below the new source's start that a SwitchSource left open (Q56).
+    /// Holes inside it are closed after a final read once `max_transaction_duration` has
+    /// passed since the switch; ordinary holes never are. Absent in older checkpoints.
+    #[serde(default)]
+    pub switch_hole: Option<SwitchHoleRange>,
+    /// Audit records of switch holes closed on this table (newest last, bounded by
+    /// [`SWITCH_HOLE_AUDIT_KEEP`]).
+    #[serde(default)]
+    pub switch_hole_audit: Vec<SwitchHoleAudit>,
+}
+
+/// How many [`SwitchHoleAudit`] records a checkpoint keeps.
+pub const SWITCH_HOLE_AUDIT_KEEP: usize = 16;
+
+/// Tag for the range a SwitchSource left open below the new source's start serial: serials in
+/// `start..=end` are those below the first serial created at or after the rewind start `T0`
+/// that were not committed when the switch was planned (from 1 when the predecessor is 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchHoleRange {
+    pub start: u64,
+    pub end: u64,
+    /// When the switch completed (engine clock, epoch ms).
+    pub switched_at_ms: i64,
+    /// `max_transaction_duration` of the switch's rewind policy, in ms.
+    pub close_after_ms: u64,
+}
+
+impl SwitchHoleRange {
+    /// The earliest engine-clock time (ms) the range may be closed.
+    pub fn close_at_ms(&self) -> i64 {
+        self.switched_at_ms
+            .saturating_add(i64::try_from(self.close_after_ms).unwrap_or(i64::MAX))
+    }
+
+    /// Whether the range may be closed at `now_ms`.
+    pub fn is_due(&self, now_ms: i64) -> bool {
+        now_ms >= self.close_at_ms()
+    }
+}
+
+/// Audit record written when a switch hole is closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchHoleAudit {
+    pub table: String,
+    pub source_name: String,
+    pub epoch: u32,
+    pub start: u64,
+    pub end: u64,
+    /// Rows the final read returned for serials still open in the range (written to `log`).
+    pub rows_read: u64,
+    /// The hole spans inside the range that were still open before the final read.
+    pub open_spans: Vec<(u64, u64)>,
+    pub switched_at_ms: i64,
+    pub closed_at_ms: i64,
 }
 
 impl TableCheckpointState {
@@ -100,5 +154,38 @@ mod tests {
         let restored = state.restore_tracker().unwrap();
         assert_eq!(restored.high_watermark(), u64::MAX);
         assert_eq!(restored.holes(), orig.holes());
+    }
+
+    #[test]
+    fn checkpoint_without_switch_hole_tag_still_loads() {
+        let old = serde_json::json!({
+            "source_name": "a", "epoch": 2, "hw": 10,
+            "holes": [{"start": 3, "end": 4, "first_seen_ms": 7}],
+            "last_batch_id": 5, "applied_batch_id": 5, "incr_watermark_ms": null
+        });
+        let s = TableCheckpointState::from_json(&old).unwrap();
+        assert_eq!(s.switch_hole, None);
+        assert!(s.switch_hole_audit.is_empty());
+        assert_eq!(s.rewind_apply_barrier, None);
+        assert_eq!(s.holes.len(), 1);
+        s.restore_tracker().unwrap();
+    }
+
+    #[test]
+    fn switch_hole_range_round_trips_and_is_due_after_close_after() {
+        let r = SwitchHoleRange {
+            start: 1,
+            end: 9,
+            switched_at_ms: 1_000,
+            close_after_ms: 500,
+        };
+        let s = TableCheckpointState {
+            switch_hole: Some(r),
+            ..TableCheckpointState::default()
+        };
+        let back = TableCheckpointState::from_json(&s.to_json().unwrap()).unwrap();
+        assert_eq!(back.switch_hole, Some(r));
+        assert!(!r.is_due(1_499));
+        assert!(r.is_due(1_500));
     }
 }

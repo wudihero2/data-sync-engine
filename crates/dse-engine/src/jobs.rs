@@ -975,6 +975,7 @@ pub async fn switch_source_light(
         epoch: old_cdc.epoch(),
         last_batch_id: old_cdc.last_batch_id(),
         applied_batch_id: old_cdc.applied_batch_id(),
+        switch_hole_audit: old_cdc.switch_hole_audit().to_vec(),
         ..TableCheckpointState::default()
     };
 
@@ -983,7 +984,7 @@ pub async fn switch_source_light(
 
     // 2. Plan from the old stream's coverage point
     let now_ms = i64::try_from(clock.now().as_millis()).unwrap_or(i64::MAX);
-    let plan = plan_switch(
+    let mut plan = plan_switch(
         &current,
         &schema,
         new_source.as_ref(),
@@ -1004,6 +1005,9 @@ pub async fn switch_source_light(
     else {
         return Err(Error::Busy);
     };
+    // The switch completes when the new checkpoint is saved: the switch hole (Q56) is closed
+    // `max_transaction_duration` after this.
+    plan.mark_switched_at(i64::try_from(clock.now().as_millis()).unwrap_or(i64::MAX));
     plan.save(state_store.as_ref(), &table, &switch_lease)
         .await?;
     switch_lease.release().await?;

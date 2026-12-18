@@ -39,7 +39,9 @@ pub mod traits;
 pub mod write_gate;
 
 pub use cdc::{CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState};
-pub use checkpoint::{SavedHole, TableCheckpointState};
+pub use checkpoint::{
+    SWITCH_HOLE_AUDIT_KEEP, SavedHole, SwitchHoleAudit, SwitchHoleRange, TableCheckpointState,
+};
 pub use clock::ManualClock;
 pub use fakes::{FakeDoris, FakeOracle, FakeRawRow, InFlightWriteBarrier, LogEntry, OracleRow};
 pub use jobs::{

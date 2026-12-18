@@ -34,7 +34,7 @@
 //! The margin `rewind - max_transaction_duration` also absorbs clock skew between the worker
 //! and the sources. Serial order must follow insert time (`ORDER` sequences on RAC).
 
-use crate::checkpoint::TableCheckpointState;
+use crate::checkpoint::{SwitchHoleRange, TableCheckpointState};
 use crate::payload::{CdcColumnsView, TableSchema};
 use crate::runtime::EnumeratorLease;
 use crate::traits::EngineSource;
@@ -118,11 +118,32 @@ pub async fn start_serial_before(
     schema: &TableSchema,
     t0_ms: i64,
 ) -> Result<u64> {
+    Ok(start_serial_and_first(source, schema, t0_ms).await?.0)
+}
+
+/// [`start_serial_before`] plus the first committed serial created at or after `t0_ms` (the
+/// new source's start serial), if any.
+async fn start_serial_and_first(
+    source: &dyn EngineSource,
+    schema: &TableSchema,
+    t0_ms: i64,
+) -> Result<(u64, Option<u64>)> {
     let table = schema.table.as_str();
     let Some(first) = source.binary_search_serial_by_time(table, t0_ms).await? else {
         // Nothing committed at or after T0: everything visible is older.
-        return Ok(source.max_serial_id(table).await?.unwrap_or(0));
+        return Ok((source.max_serial_id(table).await?.unwrap_or(0), None));
     };
+    let hw = predecessor_of(source, schema, first).await?;
+    Ok((hw, Some(first)))
+}
+
+/// `MAX(SERIAL_ID)` among committed rows below `first` (0 if none).
+async fn predecessor_of(
+    source: &dyn EngineSource,
+    schema: &TableSchema,
+    first: u64,
+) -> Result<u64> {
+    let table = schema.table.as_str();
     // The predecessor: probe [first - k, first) with k doubling (usually k = 1 finds it).
     let mut k: u64 = 1;
     loop {
@@ -210,7 +231,18 @@ pub async fn plan_switch(
     };
     let new_epoch = current.epoch.checked_add(1).ok_or(Error::Overflow)?;
     let switch_max_serial = new_source.max_serial_id(table).await?.unwrap_or(0);
-    let start_serial_hw = start_serial_before(new_source, schema, t0).await?;
+    let (start_serial_hw, first) = start_serial_and_first(new_source, schema, t0).await?;
+    // Q56: serials between the predecessor and the start serial were not committed at the
+    // switch; they become a hole that is closed after `max_transaction_duration`.
+    let switch_hole = first
+        .filter(|&f| f > start_serial_hw.saturating_add(1))
+        .map(|f| SwitchHoleRange {
+            start: start_serial_hw + 1,
+            end: f - 1,
+            switched_at_ms: now_ms,
+            close_after_ms: u64::try_from(policy.max_transaction_duration.as_millis())
+                .unwrap_or(u64::MAX),
+        });
     let next = TableCheckpointState {
         source_name: new_source.source_name().to_string(),
         epoch: new_epoch,
@@ -220,6 +252,8 @@ pub async fn plan_switch(
         applied_batch_id: current.applied_batch_id,
         incr_watermark_ms: None,
         rewind_apply_barrier: (switch_max_serial > start_serial_hw).then_some(switch_max_serial),
+        switch_hole,
+        switch_hole_audit: current.switch_hole_audit.clone(),
     };
     Ok(SwitchPlan {
         old_source: current.source_name.clone(),
@@ -235,6 +269,13 @@ pub async fn plan_switch(
 }
 
 impl SwitchPlan {
+    /// Stamp the switch completion time (engine clock ms) on the switch hole tag, if any.
+    pub fn mark_switched_at(&mut self, now_ms: i64) {
+        if let Some(h) = self.next.switch_hole.as_mut() {
+            h.switched_at_ms = now_ms;
+        }
+    }
+
     /// The coverage the new epoch starts with: everything created before `T0 + rewind` that
     /// the old stream had read is in `log`, and the new stream re-reads from `T0`.
     pub fn carried_coverage_ms(&self, policy: RewindPolicy) -> i64 {

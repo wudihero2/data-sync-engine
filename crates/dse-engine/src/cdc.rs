@@ -11,7 +11,9 @@
 //! 6. Write to `LogSink` -> apply `log -> raw` via `RawApplier` under shared `WriteGate`
 //!    (plus dual-apply to `Shadow` during DataInit) -> update in-memory checkpoint -> periodic `StateStore` snapshot.
 
-use crate::checkpoint::TableCheckpointState;
+use crate::checkpoint::{
+    SWITCH_HOLE_AUDIT_KEEP, SwitchHoleAudit, SwitchHoleRange, TableCheckpointState,
+};
 use crate::payload::{CdcColumnsView, LogMeta, TableSchema, gather};
 use crate::runtime::{EnumeratorLease, PauseController, ShutdownSignal};
 use crate::traits::{
@@ -21,12 +23,12 @@ use crate::write_gate::WriteGate;
 use arrow::array::ArrayRef;
 use dse_coord_local::Clock;
 use dse_core::batching::{Aimd, OomAction, TriggerPolicy};
-use dse_core::cdc_holes::{QueryPlan, Tracker, batch_ends};
+use dse_core::cdc_holes::{Hole, QueryPlan, Tracker, batch_ends};
 use dse_core::seq;
 use dse_core::snowflake::Snowflake;
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -215,6 +217,11 @@ pub struct CdcStreamJob {
     coverage_ms: Option<i64>,
     /// `coverage_ms` as of the last checkpoint save.
     saved_coverage_ms: Option<i64>,
+    /// Range a SwitchSource left open below the new source's start serial (Q56).
+    switch_hole: Option<SwitchHoleRange>,
+    switch_hole_audit: Vec<SwitchHoleAudit>,
+    /// Why the last final read of the switch hole failed (cleared when it succeeds).
+    switch_hole_error: Option<String>,
 }
 
 impl CdcStreamJob {
@@ -287,6 +294,9 @@ impl CdcStreamJob {
             rewind_apply_barrier: saved.rewind_apply_barrier,
             coverage_ms: None,
             saved_coverage_ms: None,
+            switch_hole: saved.switch_hole,
+            switch_hole_audit: saved.switch_hole_audit,
+            switch_hole_error: None,
         }))
     }
 
@@ -304,6 +314,22 @@ impl CdcStreamJob {
 
     pub fn table(&self) -> &str {
         &self.cfg.table
+    }
+
+    /// The SwitchSource hole range still waiting to be closed (Q56), if any.
+    pub fn switch_hole(&self) -> Option<SwitchHoleRange> {
+        self.switch_hole
+    }
+
+    /// Audit records of closed switch holes (newest last).
+    pub fn switch_hole_audit(&self) -> &[SwitchHoleAudit] {
+        &self.switch_hole_audit
+    }
+
+    /// Why the last final read of the switch hole failed, if it did (the hole stays open and
+    /// the read is retried on the next step).
+    pub fn switch_hole_error(&self) -> Option<&str> {
+        self.switch_hole_error.as_deref()
     }
 
     /// Name of the source this job reads.
@@ -407,6 +433,8 @@ impl CdcStreamJob {
             applied_batch_id: self.applied_batch_id,
             incr_watermark_ms: None,
             rewind_apply_barrier: self.rewind_apply_barrier,
+            switch_hole: self.switch_hole,
+            switch_hole_audit: self.switch_hole_audit.clone(),
         };
         state.capture_tracker(&self.tracker);
         let cp = Checkpoint {
@@ -455,6 +483,11 @@ impl CdcStreamJob {
         }
 
         let now = self.clock.now();
+
+        // 0. Q56: close the SwitchSource hole once `max_transaction_duration` has passed.
+        if self.close_switch_hole_if_due(now).await?.is_some() && !skip_checkpoint_save {
+            self.save_checkpoint_now().await?;
+        }
 
         // 1. Check for large backlog -> split into parallel serial ranges via WorkQueue
         let max_serial = self.source.max_serial_id(&self.cfg.table).await?;
@@ -633,6 +666,192 @@ impl CdcStreamJob {
             applied_to_raw,
             checkpoint_saved,
         })
+    }
+
+    /// Q56: once `max_transaction_duration` has passed since the SwitchSource completed, read
+    /// the still-open part of the switch hole one final time from the source, write what it
+    /// returns to `log` (the normal apply path then applies it), and close the hole. Every
+    /// transaction that could hold a serial in the range has committed (the final read sees
+    /// it) or rolled back (there is nothing to read), so closing loses nothing.
+    ///
+    /// Runs under the shared write permit, so it never overlaps a shadow swap. If the read or
+    /// the log write fails, the hole stays open and the next step retries. Returns the audit
+    /// record when the hole was closed.
+    async fn close_switch_hole_if_due(&mut self, now: Duration) -> Result<Option<SwitchHoleAudit>> {
+        let Some(range) = self.switch_hole else {
+            return Ok(None);
+        };
+        let now_ms = i64::try_from(now.as_millis()).unwrap_or(i64::MAX);
+        if !range.is_due(now_ms) {
+            return Ok(None);
+        }
+        let Some(permit) = self
+            .write_gate
+            .try_acquire_shared(&self.cfg.table, &self.cfg.worker_id)
+            .await?
+        else {
+            // Gate closed for a shadow swap: try again on the next tick.
+            return Ok(None);
+        };
+        let res = self.final_switch_hole_pass(range, now).await;
+        let _ = permit.release().await;
+        let (open_spans, rows_read) = match res {
+            Ok(r) => r,
+            Err(Error::StaleToken) => return Err(Error::StaleToken),
+            Err(e) => {
+                tracing::warn!(
+                    table = %self.cfg.table,
+                    error = %e,
+                    "final read of the SwitchSource hole failed; keeping it open"
+                );
+                self.switch_hole_error = Some(e.to_string());
+                return Ok(None);
+            }
+        };
+        self.close_tracker_range(range.start, range.end)?;
+        let audit = SwitchHoleAudit {
+            table: self.cfg.table.clone(),
+            source_name: self.source.source_name().to_string(),
+            epoch: self.epoch,
+            start: range.start,
+            end: range.end,
+            rows_read,
+            open_spans,
+            switched_at_ms: range.switched_at_ms,
+            closed_at_ms: now_ms,
+        };
+        self.switch_hole = None;
+        self.switch_hole_error = None;
+        self.switch_hole_audit.push(audit.clone());
+        let excess = self
+            .switch_hole_audit
+            .len()
+            .saturating_sub(SWITCH_HOLE_AUDIT_KEEP);
+        self.switch_hole_audit.drain(..excess);
+        self.checkpoint_dirty = true;
+        tracing::info!(
+            table = %audit.table,
+            start = audit.start,
+            end = audit.end,
+            rows_read = audit.rows_read,
+            switched_at_ms = audit.switched_at_ms,
+            closed_at_ms = audit.closed_at_ms,
+            "closed SwitchSource hole"
+        );
+        let _ = self
+            .notifier
+            .notify(
+                &format!("SwitchSource hole closed: {}", audit.table),
+                &format!(
+                    "Table '{}' on {} (epoch {}): closed serials {}..={} (open spans {:?}) \
+                     after a final read of {} rows; switched at {} ms, closed at {} ms.",
+                    audit.table,
+                    audit.source_name,
+                    audit.epoch,
+                    audit.start,
+                    audit.end,
+                    audit.open_spans,
+                    audit.rows_read,
+                    audit.switched_at_ms,
+                    audit.closed_at_ms
+                ),
+            )
+            .await;
+        Ok(Some(audit))
+    }
+
+    /// Read the open holes inside `start..=end` and write the rows to `log` (observing them).
+    /// Returns the open spans before the read and the number of rows written.
+    async fn final_switch_hole_pass(
+        &mut self,
+        range: SwitchHoleRange,
+        now: Duration,
+    ) -> Result<(Vec<(u64, u64)>, u64)> {
+        let open_spans = self.open_spans_in(range.start, range.end);
+        let schema = Arc::clone(&self.cfg.schema);
+        let mut rows = PendingRows::default();
+        let mut seen: BTreeSet<(u64, u32)> = BTreeSet::new();
+        for &(lo, hi) in &open_spans {
+            let split = Split {
+                id: 0,
+                job_id: self.cfg.job_id,
+                table: self.cfg.table.clone(),
+                partition: None,
+                payload: SplitPayload::Serial {
+                    lower: Some(lo),
+                    upper: Some(hi.saturating_add(1)),
+                },
+                estimated_rows: None,
+            };
+            for b in self.source.read_split_all(&split).await? {
+                rows.absorb(&schema, &b, |serial, op| {
+                    serial >= lo && serial <= hi && seen.insert((serial, op.seq_sub_order()))
+                })?;
+            }
+        }
+        if rows.is_empty() {
+            return Ok((open_spans, 0));
+        }
+        rows.sort();
+        let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
+        let batch_id = self
+            .snowflake
+            .next(now_ms)?
+            .max(self.last_batch_id.saturating_add(1));
+        self.attempt_counter += 1;
+        let label = format!(
+            "{}_switchhole_{}_{}",
+            self.cfg.table, batch_id, self.attempt_counter
+        );
+        let log_batch =
+            self.build_log_batch(&rows.batches, &rows.rows, batch_id, label, None, now_ms)?;
+        let receipt = self.log_sink.write_log(&log_batch).await?;
+        self.last_batch_id = batch_id;
+        let ids: Vec<u64> = rows.rows.iter().map(|r| r.serial).collect();
+        self.tracker.observe(&ids, now);
+        self.checkpoint_dirty = true;
+        Ok((open_spans, receipt.rows_written))
+    }
+
+    /// Open hole spans clipped to `start..=end`.
+    fn open_spans_in(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
+        self.tracker
+            .holes()
+            .iter()
+            .filter(|&(&s, h)| s <= end && h.end >= start)
+            .map(|(&s, h)| (s.max(start), h.end.min(end)))
+            .collect()
+    }
+
+    /// Remove `start..=end` from the open holes (parts of a hole outside it stay open).
+    fn close_tracker_range(&mut self, start: u64, end: u64) -> Result<()> {
+        let mut holes = BTreeMap::new();
+        for (&s, h) in self.tracker.holes() {
+            if h.end < start || s > end {
+                holes.insert(s, h.clone());
+                continue;
+            }
+            if s < start {
+                holes.insert(
+                    s,
+                    Hole {
+                        first_seen: h.first_seen,
+                        end: start - 1,
+                    },
+                );
+            }
+            if h.end > end {
+                holes.insert(
+                    end + 1,
+                    Hole {
+                        first_seen: h.first_seen,
+                        end: h.end,
+                    },
+                );
+            }
+        }
+        self.tracker = Tracker::from_parts(self.tracker.high_watermark(), holes)?;
+        Ok(())
     }
 
     async fn apply_pending_batches(&mut self) -> Result<bool> {

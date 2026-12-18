@@ -107,6 +107,8 @@ struct FakeOracleInner {
     pending_txs: HashMap<u64, PendingTx>,
     next_tx_id: u64,
     default_start_serial: u64,
+    /// Injected fault: reads of exactly `SplitPayload::Serial { lower, upper }` fail.
+    failing_serial_range: Option<(u64, u64)>,
 }
 
 impl FakeOracleInner {
@@ -175,9 +177,16 @@ impl FakeOracle {
                 pending_txs: HashMap::new(),
                 next_tx_id: 1,
                 default_start_serial: start_serial.max(1),
+                failing_serial_range: None,
             })),
             mirrors: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Make reads of exactly `SplitPayload::Serial { lower: Some(lo), upper: Some(hi) }` fail
+    /// with a backend error (`None` clears the fault).
+    pub fn fail_serial_range_reads(&self, range: Option<(u64, u64)>) {
+        self.inner.lock().unwrap().failing_serial_range = range;
     }
 
     /// Register `schema.table` with an explicit schema (tables used without registration get
@@ -632,6 +641,19 @@ impl Source for FakeOracleReader {
         self.done = true;
 
         let g = self.inner.lock().unwrap();
+        if let (
+            Some((lo, hi)),
+            SplitPayload::Serial {
+                lower: Some(l),
+                upper: Some(u),
+            },
+        ) = (g.failing_serial_range, &split.payload)
+            && (lo, hi) == (*l, *u)
+        {
+            return Err(Error::Backend(format!(
+                "injected read failure for serials [{lo}, {hi})"
+            )));
+        }
         let Some(tbl) = g.tables.get(&split.table) else {
             return Ok(None);
         };

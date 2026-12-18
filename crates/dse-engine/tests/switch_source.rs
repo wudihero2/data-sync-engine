@@ -473,6 +473,7 @@ struct SimOutcome {
     holes_after_switch: usize,
     lag_at_switch_ms: i64,
     open_at_switch: usize,
+    switch_holes_closed: usize,
 }
 
 /// Random mirrored workload with transactions up to `max_transaction_duration`, a stream that
@@ -507,6 +508,7 @@ async fn simulate(seed: u64) -> SimOutcome {
         holes_after_switch: 0,
         lag_at_switch_ms: 0,
         open_at_switch: 0,
+        switch_holes_closed: 0,
     };
     for step in 0..steps {
         m.tick(Duration::from_millis(rng.below(1500)));
@@ -635,6 +637,25 @@ async fn simulate(seed: u64) -> SimOutcome {
     drain(&mut job).await;
     assert_eq!(m.a.rows(T), m.b.rows(T), "seed {seed}: sources diverged");
     assert_eq!(job.epoch(), 1, "seed {seed}");
+    // Q56: the switch hole is closed `max_transaction_duration` after the switch (well before
+    // the end of the run), and nothing above was lost by closing it.
+    m.tick(Duration::from_millis(max_txn_ms));
+    drain(&mut job).await;
+    assert_eq!(
+        job.switch_hole(),
+        None,
+        "seed {seed}: switch hole still open"
+    );
+    for a in job.switch_hole_audit() {
+        assert!(
+            job.open_holes()
+                .iter()
+                .all(|&(s, e)| e < a.start || s > a.end),
+            "seed {seed}: a hole inside the closed switch range is still open"
+        );
+        assert!(a.closed_at_ms - a.switched_at_ms >= i64::try_from(max_txn_ms).unwrap());
+    }
+    out.switch_holes_closed = job.switch_hole_audit().len();
     out.wrong = diff(&m.b.rows(T), &e.raw_v());
     out
 }
@@ -643,8 +664,10 @@ async fn simulate(seed: u64) -> SimOutcome {
 async fn simulated_switches_with_a_lagging_stream_never_skip_a_committed_row() {
     const SEEDS: u64 = 64;
     let mut with_holes = 0;
+    let mut closed = 0;
     for seed in 1..=SEEDS {
         let o = simulate(seed).await;
+        closed += o.switch_holes_closed;
         assert!(
             o.wrong.is_empty(),
             "seed {seed}: switch got {:?} wrong (lag {} ms, {} open transactions)",
@@ -664,5 +687,170 @@ async fn simulated_switches_with_a_lagging_stream_never_skip_a_committed_row() {
         with_holes > 0,
         "no open transaction became a hole on the new source"
     );
-    eprintln!("holes on the new source after {with_holes} of {SEEDS} switches");
+    // Switch holes were closed after `max_transaction_duration` without losing a row.
+    assert!(closed > 0, "no switch hole was closed");
+    eprintln!(
+        "holes on the new source after {with_holes} of {SEEDS} switches; {closed} switch holes \
+         closed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Q56: the hole below the new source's start serial is closed after
+// `max_transaction_duration`, after one final read.
+// ---------------------------------------------------------------------------
+
+/// The quiet-table setup: LONG is open across the switch with a serial below the new source's
+/// start serial (X), so `70_006..=70_006` is the switch hole. Returns the switched job.
+async fn switched_with_open_long(m: &Mirror, e: &Engine) -> (CdcStreamJob, MirrorTx) {
+    seed_rows(m, 5);
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    m.tick(Duration::from_secs(100));
+    let long = m.begin();
+    m.tx_insert(&long, "LONG", 7);
+    m.tick(Duration::from_secs(20));
+    m.insert("X", 1);
+    m.tick(Duration::from_secs(10));
+    drain(&mut job).await;
+    let (mut job, sw) = e.switch(job, &m.b, policy(60, 45)).await.unwrap();
+    assert_eq!(sw.start_serial_hw, 70_005);
+    let hole = job.switch_hole().expect("switch hole tagged");
+    assert_eq!((hole.start, hole.end), (70_006, 70_006));
+    assert_eq!(hole.switched_at_ms, i64::try_from(m.now_ms()).unwrap());
+    assert_eq!(hole.close_after_ms, 45_000);
+    job.step_once(false).await.unwrap();
+    assert_eq!(job.open_holes(), vec![(70_006, 70_006)]);
+    (job, long)
+}
+
+#[tokio::test]
+async fn switch_hole_closes_after_max_transaction_duration_with_a_final_read() {
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    let (mut job, long) = switched_with_open_long(&m, &e).await;
+    let switched_at = job.switch_hole().unwrap().switched_at_ms;
+
+    // An ordinary hole above the start serial: OPEN2 stays open for good.
+    let open2 = m.begin();
+    m.tx_insert(&open2, "OPEN2", 2);
+    m.insert("Y", 3);
+    drain(&mut job).await;
+    assert_eq!(job.open_holes(), vec![(70_006, 70_006), (70_008, 70_008)]);
+
+    // Before the deadline the switch hole stays open.
+    m.tick(Duration::from_millis(45_000 - 2));
+    drain(&mut job).await;
+    assert_eq!(job.open_holes(), vec![(70_006, 70_006), (70_008, 70_008)]);
+    assert!(job.switch_hole().is_some());
+    assert!(job.switch_hole_audit().is_empty());
+
+    // LONG commits just before the deadline, and the stream does not poll in between: the
+    // final pass reads and applies it.
+    m.tick(Duration::from_millis(1));
+    m.commit(long);
+    m.tick(Duration::from_millis(1));
+    let out = job.step_once(false).await.unwrap();
+    assert!(
+        matches!(
+            out,
+            CdcStepOutcome::Processed {
+                applied_to_raw: true,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert_eq!(job.switch_hole(), None);
+    let audit = job.switch_hole_audit().to_vec();
+    assert_eq!(audit.len(), 1);
+    let a = &audit[0];
+    assert_eq!((a.table.as_str(), a.start, a.end), (T, 70_006, 70_006));
+    assert_eq!(a.rows_read, 1);
+    assert_eq!(a.open_spans, vec![(70_006, 70_006)]);
+    assert_eq!(a.switched_at_ms, switched_at);
+    assert_eq!(a.closed_at_ms, switched_at + 45_000);
+    assert!(e.raw_v().contains_key(&lot_key("LONG")));
+    // The ordinary hole is not affected, however old it gets.
+    assert_eq!(job.open_holes(), vec![(70_008, 70_008)]);
+    m.tick(Duration::from_secs(3600));
+    drain(&mut job).await;
+    assert_eq!(job.open_holes(), vec![(70_008, 70_008)]);
+    assert_eq!(job.switch_hole_audit().len(), 1);
+
+    // The close (and the audit) is durable across a restart.
+    job.graceful_shutdown().await.unwrap();
+    let mut job = e.start(&m.b).await;
+    assert_eq!(job.switch_hole(), None);
+    assert_eq!(job.switch_hole_audit(), audit.as_slice());
+    assert_eq!(job.open_holes(), vec![(70_008, 70_008)]);
+
+    m.commit(open2);
+    drain(&mut job).await;
+    assert!(job.open_holes().is_empty());
+    assert_eq!(diff(&m.b.rows(T), &e.raw_v()), Vec::<String>::new());
+    assert!(
+        e.notifier
+            .alerts()
+            .iter()
+            .any(|(s, _)| s.contains("SwitchSource hole closed"))
+    );
+}
+
+#[tokio::test]
+async fn failed_final_read_keeps_the_switch_hole_and_retries() {
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    let (job, long) = switched_with_open_long(&m, &e).await;
+    m.rollback(long); // nothing to read: the serial never commits
+
+    // The tag survives a restart before the deadline.
+    job.graceful_shutdown().await.unwrap();
+    let mut job = e.start(&m.b).await;
+    assert_eq!(
+        job.switch_hole().map(|h| (h.start, h.end)),
+        Some((70_006, 70_006))
+    );
+
+    m.b.fail_serial_range_reads(Some((70_006, 70_007)));
+    m.tick(Duration::from_secs(46));
+    drain(&mut job).await;
+    assert!(job.switch_hole().is_some());
+    assert_eq!(job.open_holes(), vec![(70_006, 70_006)]);
+    assert!(job.switch_hole_audit().is_empty());
+    assert!(
+        job.switch_hole_error()
+            .is_some_and(|e| e.contains("injected read failure")),
+        "{:?}",
+        job.switch_hole_error()
+    );
+
+    m.b.fail_serial_range_reads(None);
+    m.tick(Duration::from_secs(1));
+    job.step_once(false).await.unwrap();
+    assert_eq!(job.switch_hole(), None);
+    assert_eq!(job.switch_hole_error(), None);
+    assert!(job.open_holes().is_empty());
+    let a = &job.switch_hole_audit()[0];
+    assert_eq!(
+        (a.rows_read, a.open_spans.clone()),
+        (0, vec![(70_006, 70_006)])
+    );
+    assert_eq!(diff(&m.b.rows(T), &e.raw_v()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn no_switch_hole_when_the_start_serial_follows_the_predecessor() {
+    // Every serial below the start serial is committed: nothing to tag.
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    seed_rows(&m, 5);
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    m.tick(Duration::from_secs(100));
+    m.insert("X", 1);
+    m.tick(Duration::from_secs(10));
+    drain(&mut job).await;
+    let (job, _) = e.switch(job, &m.b, policy(60, 45)).await.unwrap();
+    assert_eq!(job.switch_hole(), None);
 }
