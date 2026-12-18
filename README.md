@@ -1,8 +1,8 @@
-# doris-sync-engine（規劃中）
+# doris-sync-engine
 
 把公司三台 Oracle（MFGA、MFGB、MES）的資料同步到 Doris 的 Rust 引擎，附網頁主控台。目標是取代現有的 CDC runner 和 cdc-console，成為 all-in-one 的最終版本。
 
-> 狀態：**只有規劃文件，還沒有程式碼。** 設計討論的完整紀錄在 [docs/open-questions.md](docs/open-questions.md)，結論已經整理進下面的文件（2026-12-18）。
+> 狀態（2026-12-18）：已建立 Rust workspace、同步引擎、Oracle/Doris adapter、協調與狀態後端、主控台和測試；仍在整合與驗收，尚未宣告可正式上線。最近已提交 generic Arrow payload、Doris apply/swap/2PC、metadata rename 與整合測試 runner。完整階段狀態見 [roadmap](docs/roadmap.md)，設計討論見 [open-questions](docs/open-questions.md)。
 
 ## 一句話
 
@@ -53,3 +53,55 @@ Oracle 來源表 ──trigger──▶ CDC 表（SERIAL_ID 遞增；I / B / U /
 ## 現有程式的定位
 
 `test_doris_pipeline` 裡的 ora2doris、oradq、cdc-console，以及 pitr-console 的 CSS，都是 **POC**：參考它們驗證過的做法，但**不直接搬程式碼**。新專案用 Cargo workspace 重新設計，先定介面，再把驗證過的邏輯搬進對應的 crate（見 [roadmap.md](docs/roadmap.md)）。
+
+## 現有 crate map
+
+以下每列對應目前 `crates/` 中的一個 crate；有程式碼不代表全部上線驗收已完成。
+
+| Crate | 職責 |
+|---|---|
+| `dse-core` | 共用 traits、Arrow batch、序號、排程邏輯、metadata 名稱映射與 conformance suites |
+| `dse-engine` | generic TableSchema、composite UK、CDC/批次/DataInit/Replay 狀態機、write gate 與模擬測試 |
+| `dse-source-oracle` | OCI source、字典解析、型別映射、切塊規劃、CDC 讀取與 Oracle purge guard |
+| `dse-sink-doris` | Stream Load、encoder、DDL、LogSink/RawWriter/RawApplier、swap 與 metadata rename |
+| `dse-coord-local` | 單機記憶體協調、可注入時鐘與測試後端 |
+| `dse-coord-pg` | PostgreSQL lease、work queue、trigger dedup、並行限制、設定與 worker registry |
+| `dse-coord-k8s` | Kubernetes Lease 選主、leader 協調服務與內部 RPC |
+| `dse-state-pg` | PostgreSQL fenced checkpoint 與交易式 batch 寫入 |
+| `dse-state-doris` | Doris checkpoint 與單一 leader 寫入的 ConfigStore |
+| `dse-state-s3` | OpenDAL append-only checkpoint、讀取時 fencing 與物件 GC |
+| `dse-jobs` | server、CLI、worker 共用的版本化 JobSpec 與工作合約 |
+| `dse-worker` | worker process、heartbeat、排程、JobExecutor、DQ/Purge 執行與 probes |
+| `dse-dq` | 來源/raw、CDC/log 的筆數與 fingerprint 比較、差異明細與 lag 分類 |
+| `dse-reconcile` | Oracle CDC 與 Doris log 的分桶缺口偵測、checksum 與修復規劃 |
+| `dse-purge-doris` | Doris purge 執行與 swap 備份表保留期限管理 |
+| `dse-ops` | SecretProvider、Webhook/SMTP 通知、重試、去重與告警目錄 |
+| `dse-server` | axum/askama 主控台、API、登入、RBAC、稽核、雙人覆核與 metrics |
+| `dse-cli` | 設定與工作操作的命令列入口 |
+| `dse-bench` | 來源讀取與多表/CDC probe benchmark 工具 |
+
+`dse-pipeline` 正在開發，截至本次盤點尚未出現在 workspace；runner 會明確標示缺少該 crate，不能視為 pipeline 已通過驗收。
+
+## 開發與驗證
+
+從 repository 根目錄執行：
+
+```sh
+./scripts/check.sh
+./scripts/it.sh
+./scripts/helm-check.sh
+```
+
+- `check.sh`：依序跑 `cargo fmt --check`、workspace/all-targets/all-features clippy（`-D warnings`）與 all-features tests；未提供外部服務環境時，部分 IT 可略過，因此不能取代 `it.sh`。
+- `it.sh`：讀取 `dev/.env`、檢查既有服務、設定 `DSE_IT_REQUIRED=1`，在 host 跑 PG、S3、Doris 與一般 worker suites；Oracle-dependent suites 經 `dev/it/run-oracle-it.sh` 在 Linux container 執行，最後印出 suite exit-code 表，失敗回傳非零。包含 `dse-source-oracle`、`dse-dq`、`dse-reconcile`、worker 的 DQ/Purge E2E，以及存在時的 `dse-pipeline`。
+- `helm-check.sh`：需要現有 Helm CLI，對 `deploy/helm/dse` 跑 lint、template 與 manifest 檢查，涵蓋 PG、K8s/MinIO、KEDA；不連線叢集、不部署。
+
+`check.sh` 與 `it.sh` 在未設定 `CARGO_HOME` 且 `.cargo-home` 存在時，使用 gitignored 的 repo-local Cargo home，避免和其他專案競爭 registry lock。手動執行 Cargo 時可使用：
+
+```sh
+CARGO_HOME="$PWD/.cargo-home" cargo test -p dse-core
+```
+
+macOS host 不安裝 Oracle Instant Client；Oracle 測試使用已存在的 `ora2doris-dev` Linux image 和指定 Docker network。缺少 image/network 時不自動下載或建立，required 模式會回報失敗。服務憑證只從環境或 `dev/.env` 載入，不寫進版控；Doris 可用 `DSE_DORIS_*` 覆寫，僅在明確設定 `DSE_DORIS_ENV_FILE` 時載入額外檔案。開發 S3 endpoint 是 SeaweedFS；正式部署仍以公司 MinIO 為目標。
+
+目前 workspace 的 K8s rustls provider 測試修正仍在進行，新的整合 runner 尚待修正後完整重跑；本頁不宣稱所有檢查已綠燈。

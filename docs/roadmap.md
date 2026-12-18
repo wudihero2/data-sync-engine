@@ -20,6 +20,30 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 | `dse-server` | axum + askama 主控台、登入、角色、稽核、雙人覆核、雙語、頁面規則測試、`/metrics` | cdc-console、pitr-console 的 CSS |
 | `dse-cli` | 命令列：跑工作、看狀態、匯出 / 匯入設定 | 新寫 |
 
+## 目前實作盤點（2026-12-18）
+
+原始規劃與驗收條件保留在下方。狀態以本次 git log 與 `crates/` 盤點為準：**完成（done）**表示該子項已有實作與對應測試；**進行中（in progress）**表示仍有整合或原訂驗收未完成；**未開始（not started）**表示本次盤點尚未看到對應實作或驗收啟動紀錄，不代表需求取消；已有實作但缺少驗收證據的項目列為進行中。模擬情境通過不等同真實多 pod 故障演練或效能驗收。
+
+| 階段 | 狀態 | 已落地與剩餘工作 |
+|---|---|---|
+| 0 骨架與驗證 | 進行中 | workspace、core、conformance、probes 與 Doris spike 已完成；完整 runner 重跑及原訂大表抽樣/正式 MinIO 驗收仍待確認。 |
+| 1 來源與目的地 | 進行中 | Oracle source、Doris DDL/encoder/2PC/apply/swap/rename 已實作並有 live tests；真實 pipeline 整合與一億筆效能比較尚未完成。 |
+| 2 CDC → log | 進行中 | range holes、Arrow/composite UK、CDC runtime、Reconcile 已落地；完整 Oracle→Doris pipeline 驗收仍在接線。 |
+| 3 套用與批次增量 | 進行中 | 真實 RawApplier/RawWriter、B/U tombstone、epoch filter 與序號處理已有測試；需補齊實際 pipeline 各模式驗收。 |
+| 4 協調（PG） | 進行中 | PG coordination/state、worker registry 與 conformance 已完成；真實多 pod 擴縮、故障演練與重新平衡驗收待確認。 |
+| 5 排程 | 進行中 | cron/IANA timezone、TriggerDedup、misfire 與 leaderless scheduler 已實作；仍需以完整 worker pipeline 驗收 overlap/重啟情境。 |
+| 6 DataInit、SwitchSource、Replay、Purge | 進行中 | engine 狀態機、write gate、Doris swap/precommit settlement、Oracle purge guard、獨立 Doris purge crate 已實作；持續完成真實 E2E 與 retention 整合驗收。 |
+| 7 DQ 與指標 | 進行中 | DQ、Reconcile、通知、worker probes/metrics 與 DQ executor 已實作；完整 container E2E 與全部指標驗收待重跑。 |
+| 8 主控台 | 進行中 | server/CLI、登入、RBAC、稽核、雙人覆核、metadata binding/revision 與頁面測試已實作；逐頁 Playwright 驗收待確認。 |
+| 9 第二套實作 | 進行中 | K8s coordination、Doris/S3 state 已有實作；rustls provider 測試修正進行中，leader 型故障情境待完整驗收。 |
+| 10 上線準備 | 進行中 | Helm/KEDA templates、Dockerfile、維運文件與 benchmark 工具已存在；三千表壓測與公司環境連跑一週尚未完成。 |
+
+已完成的獨立交付項目包括 core 純邏輯/一致性測試框架、local/PG 後端、Arrow payload 合約、Doris live apply/swap/rename 及 Helm 靜態檢查腳本。這些成果不直接把整個階段標成完成。Keycloak SSO、正式環境一週驗收列為未開始；大表效能基準、三千表壓測與逐頁瀏覽器驗收目前沒有完成證據。
+
+新增職責已拆成 `dse-jobs`、`dse-worker`、`dse-ops`、`dse-reconcile`、`dse-purge-doris`、`dse-bench`；完整一 crate 一列的現況表見 [README crate map](../README.md#現有-crate-map)。`dse-pipeline` 正在開發，本次盤點尚無 crate；不得把缺少 crate 的略過訊息算成測試通過。
+
+已提交的實作調整：log 使用按日 AUTO PARTITION，避免 late-arriving rows 被 dynamic partition 範圍拒絕；metadata 實體欄位名透過 `MetaColumnNames` 映射並帶 `dse:meta` comment；Doris rename live matrix 顯示 log 的 cdc_date 分區欄只能在建立時命名；sync group commit 不送自訂 label，且不與 2PC 同時使用。原規劃表中的職責須配合上述 crate 拆分閱讀。
+
 ## 2. 階段
 
 | # | 階段 | 內容 | 驗收 |
@@ -66,6 +90,8 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 
 ## 4. 測試環境
 
+以下保留原訂環境與測試拓樸；目前開發環境的 S3 服務使用 SeaweedFS，實際 runner 分工與限制見第 5 節，尚未部署的拓樸不代表已驗收。
+
 - 本機環境放在 repo 的 `dev/`：docker compose（Oracle Free、Doris FE/BE、PostgreSQL 18、MinIO）、初始化 SQL、啟動 / 重設 / 健康檢查腳本、負載產生器。所有元件都要能在本機驗證效能和正確性。
 - 測試分三層：單元測試（`cargo test`，不需要外部元件）、一致性測試（每個介面的所有實作）、整合測試（`cargo test --features it`，需要 `dev/` 的環境）。
 
@@ -73,3 +99,9 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 - 兩個 Oracle 容器模擬 MFGA、MFGB（同樣的表和 trigger、各自的 sequence），MES 可以先和其中一個共用。
 - 分散式測試在 kind 或 colima 的 K8s 裡跑（3 個副本），才能測砍 pod、擴縮、K8s Lease。
 - 本機 colima 是 8 核、16 GB，開兩個 Oracle 加多 BE 的 Doris 會很吃資源，測試要分批跑。
+
+## 5. 驗證入口與開發限制
+
+從 repo 根目錄依需求執行 `./scripts/check.sh`、`./scripts/it.sh`、`./scripts/helm-check.sh`；詳細命令、環境變數與 host/container 分工見 [README 開發與驗證](../README.md#開發與驗證)。`check.sh` 的 all-features tests 不保證外部 IT 有實際執行；`it.sh` 使用 `DSE_IT_REQUIRED=1` 與 summary table，任一必要 suite 失敗必須回傳非零。Helm 檢查只有 lint/template，不會部署。
+
+Cargo 預設使用存在的 repo-local `.cargo-home`（未另設 `CARGO_HOME` 時）；macOS host 不裝 Instant Client，Oracle-dependent tests 一律交由既有 Linux container runner。開發 S3 為 SeaweedFS，相容 S3 API 不代表已完成正式 MinIO 驗收。既有服務不由測試 runner 自動啟停；缺少測試 image/network 時明確回報。
