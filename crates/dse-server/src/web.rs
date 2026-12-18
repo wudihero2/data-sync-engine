@@ -19,6 +19,7 @@ use crate::models::{
     ScheduleConfig, SourceConfig, SyncTableConfig,
 };
 use crate::notify::NotificationDispatcher;
+use crate::purge_preview::ComputedPurgePreview;
 use crate::stores::{StoreBundle, StoreMode};
 use crate::tokens::{ApiTokenConfig, ApiTokenService};
 use askama::Template;
@@ -234,6 +235,25 @@ impl AppState {
     /// record layout drift for the `/tables` page.
     pub fn with_bootstrapper(mut self, bootstrapper: Arc<dyn TableBootstrapper>) -> Self {
         self.bootstrapper = Some(bootstrapper);
+        self
+    }
+
+    /// Compute the real Doris purge preview (cutoff, partitions with row counts, clamp, epoch
+    /// scope) when a purge is requested and again when it is approved.
+    pub fn with_purge_previewer(
+        mut self,
+        previewer: Arc<dyn crate::purge_preview::PurgePreviewer>,
+        log_db: impl Into<String>,
+        raw_db: impl Into<String>,
+    ) -> Self {
+        let svc = crate::purge_preview::PurgePreviewService::new(
+            previewer,
+            self.config_repo.clone(),
+            Arc::clone(&self.state_store),
+            log_db,
+            raw_db,
+        );
+        self.approvals = self.approvals.clone().with_purge_preview(svc);
         self
     }
 
@@ -2713,6 +2733,8 @@ struct ApprovalPreviewView {
     bound_source: String,
     checkpoint_hw: String,
     impact_summary: String,
+    /// Server-computed Doris purge plan as text (empty when not a Doris purge).
+    purge_plan: String,
 }
 
 impl From<ApprovalPreview> for ApprovalPreviewView {
@@ -2728,6 +2750,11 @@ impl From<ApprovalPreview> for ApprovalPreviewView {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into()),
             impact_summary: p.impact_summary,
+            purge_plan: p
+                .computed_purge_preview
+                .and_then(|v| serde_json::from_value::<ComputedPurgePreview>(v).ok())
+                .map(|c| c.render_text())
+                .unwrap_or_default(),
         }
     }
 }
@@ -2743,6 +2770,8 @@ struct ApprovalRowView {
     status_css: &'static str,
     emergency: bool,
     can_decide: bool,
+    /// Server-computed Doris purge plan (empty for other requests).
+    purge_plan: String,
 }
 
 #[derive(Template)]
@@ -2837,6 +2866,9 @@ async fn render_approvals_page_at(
                 status_css,
                 emergency: r.emergency,
                 can_decide,
+                purge_plan: crate::purge_preview::stored_preview(&r.params)
+                    .map(|c| c.render_text())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -2956,18 +2988,31 @@ async fn approvals_preview(
         table_cfg.as_ref(),
         Some(&cp_sum),
     ) {
-        Ok(preview) => {
-            render_approvals_page_with_preview(
-                &state,
-                &auth,
-                t,
-                StatusCode::OK,
-                None,
-                None,
-                Some(preview.into()),
-            )
-            .await
-        }
+        Ok(preview) => match state.approvals.with_computed_purge_preview(preview).await {
+            Ok(preview) => {
+                render_approvals_page_with_preview(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::OK,
+                    None,
+                    None,
+                    Some(preview.into()),
+                )
+                .await
+            }
+            Err(e) => {
+                render_approvals_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(e.to_string()),
+                    None,
+                )
+                .await
+            }
+        },
         Err(e) => {
             render_approvals_page(
                 &state,

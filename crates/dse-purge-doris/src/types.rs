@@ -290,6 +290,40 @@ impl LogApplyCoverage {
         let above_hw = self.hw.saturating_add(1);
         self.lowest_open_hole.map_or(above_hw, |h| h.min(above_hw))
     }
+
+    /// Read the apply coverage from a table checkpoint's JSON state (`TableCheckpointState`).
+    /// `None` unless `applied_batch_id`, `hw` and `epoch` are all present. Read-only helper
+    /// shared by every caller that previews a log purge.
+    pub fn from_checkpoint_state(state: &serde_json::Value) -> Option<Self> {
+        use serde_json::Value;
+        let applied_batch_id = state.get("applied_batch_id").and_then(Value::as_u64)?;
+        let hw = state.get("hw").and_then(Value::as_u64)?;
+        let epoch = u32::try_from(state.get("epoch").and_then(Value::as_u64)?).ok()?;
+        let lowest_open_hole = state
+            .get("holes")
+            .and_then(Value::as_array)
+            .and_then(|holes| {
+                holes
+                    .iter()
+                    .filter_map(|h| {
+                        h.get("start")
+                            .and_then(Value::as_u64)
+                            .or_else(|| h.as_u64())
+                    })
+                    .min()
+            });
+        Some(Self {
+            source: state
+                .get("source_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            epoch,
+            applied_batch_id,
+            hw,
+            lowest_open_hole,
+        })
+    }
 }
 
 /// Clamp a `log` purge cutoff so it never reaches a row that is not yet applied to raw.

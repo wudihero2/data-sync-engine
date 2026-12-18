@@ -28,6 +28,7 @@ pub mod metrics;
 pub mod models;
 pub mod notify;
 pub mod oidc;
+pub mod purge_preview;
 pub mod stores;
 pub mod tokens;
 pub mod web;
@@ -66,6 +67,9 @@ pub use models::{
 };
 pub use notify::NotificationDispatcher;
 pub use oidc::{OidcClient, OidcConfig};
+pub use purge_preview::{
+    ComputedPurgePreview, DorisPreviewer, PurgePreviewService, PurgePreviewer, check_not_widened,
+};
 pub use stores::{
     PgApiTokenStore, PgApprovalStore, PgAuditStore, PgSessionStore, StoreBundle, StoreConfig,
     StoreMode, run_console_migrations,

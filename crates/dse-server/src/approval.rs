@@ -9,6 +9,9 @@ use crate::auth::Role;
 use crate::metrics::Metrics;
 use crate::models::{CheckpointSummary, SyncTableConfig};
 use crate::notify::NotificationDispatcher;
+use crate::purge_preview::{
+    PurgePreviewService, SubmittedPreview, check_not_widened, stored_preview,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_core::traits::{ConfigStore, StateStore, WorkQueue};
@@ -18,7 +21,7 @@ use dse_jobs::{
     approval_job_id, record_approval,
 };
 use dse_ops::{AlertContext, AlertKind, AlertLang};
-use dse_purge_doris::{GuardCheckRequest, ensure_replay_or_reconcile_allowed};
+use dse_purge_doris::{GuardCheckRequest, PurgeCutoff, ensure_replay_or_reconcile_allowed};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -124,6 +127,10 @@ pub struct ApprovalPreview {
     pub impact_summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purge_preview: Option<PurgePreviewSummary>,
+    /// The Doris purge preview computed by the server (cutoff, partitions with row counts,
+    /// clamp, epoch scope); only set by [`ApprovalService::with_computed_purge_preview`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computed_purge_preview: Option<Value>,
 }
 
 /// Default time a request may stay pending before it can no longer be approved.
@@ -281,6 +288,8 @@ pub struct ApprovalService {
     config_store: Option<Arc<dyn ConfigStore>>,
     /// Checkpoints, read for the table's current epoch when checking a Replay's start.
     state_store: Option<Arc<dyn StateStore>>,
+    /// Computes the Doris purge preview stored in `params.preview` at submit and approve.
+    purge_preview: Option<PurgePreviewService>,
     /// How long a request may stay pending before it can no longer be approved.
     approval_ttl: chrono::Duration,
 }
@@ -299,6 +308,7 @@ impl ApprovalService {
             work_queue: None,
             config_store: None,
             state_store: None,
+            purge_preview: None,
             approval_ttl: chrono::Duration::days(DEFAULT_APPROVAL_TTL_DAYS),
         }
     }
@@ -317,6 +327,7 @@ impl ApprovalService {
             work_queue: None,
             config_store: None,
             state_store: None,
+            purge_preview: None,
             approval_ttl: chrono::Duration::days(DEFAULT_APPROVAL_TTL_DAYS),
         }
     }
@@ -336,6 +347,7 @@ impl ApprovalService {
             work_queue: Some(work_queue),
             config_store: None,
             state_store: None,
+            purge_preview: None,
             approval_ttl: chrono::Duration::days(DEFAULT_APPROVAL_TTL_DAYS),
         }
     }
@@ -356,6 +368,99 @@ impl ApprovalService {
     pub fn with_state_store(mut self, state_store: Arc<dyn StateStore>) -> Self {
         self.state_store = Some(state_store);
         self
+    }
+
+    /// Compute the real Doris purge preview when a purge is requested and again when it is
+    /// approved (see [`crate::purge_preview`]).
+    pub fn with_purge_preview(mut self, svc: PurgePreviewService) -> Self {
+        self.purge_preview = Some(svc);
+        self
+    }
+
+    /// Fill `computed_purge_preview` of a dry-run preview of a Doris purge.
+    pub async fn with_computed_purge_preview(
+        &self,
+        mut preview: ApprovalPreview,
+    ) -> Result<ApprovalPreview> {
+        if preview.action == DangerousAction::Purge
+            && let Some(svc) = &self.purge_preview
+            && let Some(p) = svc
+                .compute(&preview.target_table, &preview.params, Utc::now(), None)
+                .await?
+        {
+            preview.computed_purge_preview = Some(p.to_value());
+        }
+        Ok(preview)
+    }
+
+    /// Replace `params.preview` of a Doris purge with the preview computed now. No-op for other
+    /// actions, non-Doris purge targets, or without a preview service.
+    async fn attach_purge_preview(
+        &self,
+        action: DangerousAction,
+        table: &str,
+        mut params: Value,
+    ) -> Result<Value> {
+        let (DangerousAction::Purge, Some(svc)) = (action, &self.purge_preview) else {
+            return Ok(params);
+        };
+        if let Some(p) = svc.compute(table, &params, Utc::now(), None).await?
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("preview".into(), p.to_value());
+        }
+        Ok(params)
+    }
+
+    /// Recompute the preview of a pending Doris purge at approval, with the cutoff fixed at
+    /// submission. Returns the params to approve: the fresh preview replaces the stored one
+    /// (never a wider set) and the cutoff is pinned. Refused when the purge would now act on
+    /// anything the stored preview did not cover.
+    async fn refresh_purge_preview(&self, req: &ApprovalRequest) -> Result<Value> {
+        let (DangerousAction::Purge, Some(svc)) = (req.action, &self.purge_preview) else {
+            return Ok(req.params.clone());
+        };
+        let now = Utc::now();
+        let stored = stored_preview(&req.params);
+        let pinned = stored.as_ref().and_then(|s| s.cutoff);
+        let Some(mut fresh) = svc
+            .compute(&req.target_table, &req.params, now, pinned)
+            .await?
+        else {
+            return Ok(req.params.clone());
+        };
+        let stored = stored.ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "purge approval refused: request {} carries no computed purge preview; the requester must resubmit the request",
+                req.id
+            ))
+        })?;
+        check_not_widened(&stored, &fresh)?;
+        fresh.submitted = Some(SubmittedPreview {
+            computed_at: stored.computed_at,
+            partitions: stored.partitions.clone(),
+            estimated_rows: stored.estimated_rows,
+        });
+        let mut params = req.params.clone();
+        if let Some(obj) = params.as_object_mut() {
+            // Run exactly the cutoff the approver saw, not one re-derived at execution.
+            if fresh.method != "dynamic_partition_ttl"
+                && !obj.contains_key("before_serial")
+                && !obj.contains_key("before_time")
+            {
+                match stored.cutoff {
+                    Some(PurgeCutoff::BeforeSerial(s)) => {
+                        obj.insert("before_serial".into(), json!(s));
+                    }
+                    Some(PurgeCutoff::BeforeTime(t)) => {
+                        obj.insert("before_time".into(), json!(t.to_rfc3339()));
+                    }
+                    _ => {}
+                }
+            }
+            obj.insert("preview".into(), fresh.to_value());
+        }
+        Ok(params)
     }
 
     /// How long a request may stay pending (default [`DEFAULT_APPROVAL_TTL_DAYS`] days).
@@ -655,6 +760,7 @@ impl ApprovalService {
             checkpoint_last_batch,
             impact_summary,
             purge_preview,
+            computed_purge_preview: None,
         })
     }
 
@@ -682,6 +788,7 @@ impl ApprovalService {
             return Err(Error::InvalidInput("reason is required".into()));
         }
 
+        let params = self.attach_purge_preview(action, target, params).await?;
         let req = ApprovalRequest {
             id: 0,
             action,
@@ -787,7 +894,18 @@ impl ApprovalService {
             return Err(e);
         }
 
+        // Recompute the Doris purge preview; never approve more than was shown.
         let before = serde_json::to_value(&existing).unwrap_or(Value::Null);
+        let mut existing = existing;
+        match self.refresh_purge_preview(&existing).await {
+            Ok(params) => existing.params = params,
+            Err(e) => {
+                self.deny(actor, role, &existing, "denied:purge_preview", note)
+                    .await?;
+                return Err(e);
+            }
+        }
+
         // Validate job contract before transitioning so invalid params never finalize approval.
         let job_id = approval_job_id(existing.id);
         let _ = JobSpec::from_approval(

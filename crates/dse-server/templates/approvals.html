@@ -36,6 +36,9 @@
       <div class="col-md-3"><span class="cc-muted">{{ t.ov_hw }}:</span> <span class="cc-mono">{{ pv.checkpoint_hw }}</span></div>
     </div>
     <div class="cc-mono small">{{ t.appr_impact }}: {{ pv.impact_summary }}</div>
+    {% if !pv.purge_plan.is_empty() %}
+    <div class="mt-2"><span class="cc-muted">{{ t.appr_purge_plan }}:</span><pre class="cc-mono small mb-0">{{ pv.purge_plan }}</pre></div>
+    {% endif %}
   </div>
 </div>
 {% endif %}
@@ -69,7 +72,7 @@
           <td class="cc-mono">{{ row.target_table }}</td>
           <td>{{ row.requested_by }}</td>
           <td>{{ row.decided_by }}</td>
-          <td class="cc-msg">{{ row.reason }}</td>
+          <td class="cc-msg">{{ row.reason }}{% if !row.purge_plan.is_empty() %}<details><summary class="cc-muted">{{ t.appr_purge_plan }}</summary><pre class="cc-mono small mb-0">{{ row.purge_plan }}</pre></details>{% endif %}</td>
           <td><span class="cc-jst cc-jst-{{ row.status_css }}">{{ row.status }}</span></td>
           {% if can_approve %}
           <td>

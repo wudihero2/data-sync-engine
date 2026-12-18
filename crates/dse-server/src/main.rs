@@ -384,6 +384,20 @@ async fn main() {
             buckets: Some(1),
             replication_num: Some(d.replication_num),
         };
+        // Purge approvals show (and re-check at approval) what the purge would drop, computed
+        // with the same dse-purge-doris code the worker runs.
+        let purge_client =
+            dse_purge_doris::DorisPurgeClient::from_opts(dse_purge_doris::doris_pool_opts(
+                d.mysql_host.clone(),
+                d.mysql_port,
+                d.user.clone(),
+                Some(d.password.clone()),
+            ));
+        state = state.with_purge_previewer(
+            Arc::new(dse_server::DorisPreviewer::new(purge_client)),
+            d.log_db.clone(),
+            d.raw_db.clone(),
+        );
         let bootstrapper = PipelineTableBootstrapper::new(doris, secrets)
             .with_databases(d.log_db, d.raw_db, d.raw_v_db)
             .with_ddl_options(ddl_opts);

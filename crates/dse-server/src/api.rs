@@ -1119,7 +1119,10 @@ async fn api_purge_preview(
         table_cfg.as_ref(),
         Some(&cp_sum),
     ) {
-        Ok(preview) => (StatusCode::OK, Json::<ApprovalPreview>(preview)).into_response(),
+        Ok(preview) => match state.approvals.with_computed_purge_preview(preview).await {
+            Ok(preview) => (StatusCode::OK, Json::<ApprovalPreview>(preview)).into_response(),
+            Err(e) => map_core_error(e),
+        },
         Err(e) => map_core_error(e),
     }
 }

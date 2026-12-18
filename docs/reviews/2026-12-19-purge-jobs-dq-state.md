@@ -73,10 +73,12 @@
 2. 雙人規則改用正規化帳號（`canonical_principal`：去空白、不分大小寫）；新增核可期限（`DSE_APPROVAL_TTL_DAYS` / `--approval-ttl-days`，預設 7 天），逾期的申請在嘗試核准時改成 `expired` 並拒絕。
    - 測試 `self_approval_is_refused_for_the_same_principal_in_another_spelling`、`expired_requests_cannot_be_approved`。
 3. 核准後入列失敗時，申請從 `ApprovedExecuted` 退回 `Pending`（稽核 `failed:enqueue:rolled_back_to_pending`），可以再核准。測試 `failed_enqueue_leaves_the_request_pending_and_retryable`。
-4. 核准時計算真正的 Doris purge preview：在 dse-server 內做不合理，沒有做。需要：
-   - 把 dse-worker `purge_executor.rs` 的 `build_doris_request`（binding、meta 欄位、方法與截止點、`LogApplyCoverage`）搬到共用的地方（例如 dse-purge-doris 或 dse-jobs 的 `DorisPurgeRequest::from_job`），server 與 worker 共用，避免兩份規則不一致；
-   - dse-server 要有 Doris MySQL 連線（目前只有 table bootstrapper 用的 `DSE_DORIS_MYSQL_*`，可沿用）以及 raw 分區時區（來源的 timezone）；
-   - 核准時呼叫 `DorisPurgeClient::preview_at(req, approved_at)`，把分區清單與 effective cutoff 寫進 `params.preview`，worker 已會拒絕清單外的分區。
+4. 已修（2026-12-19）：送審與核准時，dse-server 都會用 dse-purge-doris 計算真正的 Doris purge preview（`crates/dse-server/src/purge_preview.rs`）。
+   - 依 worker 同一套規則建立請求（binding、meta 欄位、固定截止點、從 StateStore 的 checkpoint 讀 `LogApplyCoverage`，新增唯讀 helper `LogApplyCoverage::from_checkpoint_state`），再呼叫 `DorisPurgeClient::preview_at`；raw 分區用來源的時區。
+   - 寫進 `params.preview`：`partitions`（名稱，worker 會拒絕清單外的）、`partition_details`（含列數）、`cutoff`、`effective_cutoff`、`clamp`（已套用 hw、最低 hole、epoch）、`epoch_scope`、`estimated_rows`、`computed_at`；API 回應與核准頁面都會顯示，`POST /api/v1/purge/preview` 與 console 預覽也有。操作者自己填的 preview 一律被取代。
+   - 核准時以送審的截止點重算；如果會動到原 preview 沒有的分區、epoch 範圍或表改變、或（lightweight delete）截止點或列數變大，就拒絕核准並要求重新送審（稽核 `denied:purge_preview`），申請維持 pending。集合變小則以較小的集合核准，並把送審的截止點寫進 `before_time` / `before_serial`，worker 會照這個截止點執行。
+   - 測試：`purge_preview::tests::*`（fake previewer：送審、核准不變、集合變大被拒、夾限、epoch 改變、無 checkpoint）與 Doris IT `live_doris_purge_preview_at_submit_and_approval`（`crates/dse-server/tests/purge_preview_it.rs`）。
+   - 尚未做：沒設定 `DSE_DORIS_MYSQL_HOST` 的 server 沒有 previewer，維持舊行為；Oracle CDC 與 backup 沒有 Doris preview；`emergency_execute` 不計算；worker 只對 drop/truncate 檢查 `preview.partitions`，`dynamic_partition_ttl` 沒有；server 的請求建構是 worker `build_doris_request` 的副本，worker 之後應改用共用的程式。
 5. 已修（採用做法 (a)，2026-12-19）：token 只代表擁有者；送審需要雙人覆核的操作與核准，都必須用擁有者自己產生的 token，別人代發的 token 會收到 `403 delegated_token_forbidden`，其他操作照常可用；代發的 admin token 也不能再產生 token。使用者可以自行產生 token（角色不超過自己）：`dse token create`、console 的 API Token 頁面，或 `POST /api/v1/tokens/self`（帳號密碼）。dse-cli e2e 與 systest 的送審、核准流程改用自己產生的 token。測試與細節見 docs/reviews/2026-12-19-security-server-cli.md 第 11 項。
 
 ## 還需要別人改的地方
