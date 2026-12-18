@@ -124,8 +124,19 @@ echo "[oracle-it] Image=${IMAGE} IC=${IC_VER} Network=${NETWORK} Crates=${CRATES
 echo "[oracle-it] Volumes: dse-it-target -> /tmp/dse-it-target, dse-cargo-registry -> /usr/local/cargo/registry"
 echo "[oracle-it] Forwarded env vars: DSE_IT_REQUIRED ${FORWARDED_NAMES[*]:-(none)}"
 
+# Only one container IT run at a time across all workers (memory in the VM is shared).
+LOCK_DIR="${TMPDIR:-/tmp}/dse-oracle-it.lock"
+until mkdir "${LOCK_DIR}" 2>/dev/null; do
+    if [ -f "${LOCK_DIR}/pid" ] && ! kill -0 "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" 2>/dev/null; then
+        rm -rf "${LOCK_DIR}"; continue
+    fi
+    echo "[run-oracle-it] waiting for another container IT run to finish..." >&2
+    sleep 10
+done
+echo $$ > "${LOCK_DIR}/pid"
+trap 'rm -rf "${LOCK_DIR}"' EXIT INT TERM
 # Cap memory and build parallelism so IT builds cannot OOM-kill other containers in the 16 GiB VM.
-exec docker run --rm -i \
+docker run --rm -i \
     --memory "${DSE_IT_CONTAINER_MEMORY:-4g}" \
     -e CARGO_BUILD_JOBS="${DSE_IT_BUILD_JOBS:-3}" \
     -v "${REPO_DIR}:/src" \
