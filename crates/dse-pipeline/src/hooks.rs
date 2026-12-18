@@ -1,0 +1,100 @@
+//! Callbacks the runners need from the rest of the system.
+
+use async_trait::async_trait;
+use dse_core::Result;
+use dse_core::meta_columns::MetaColumnNames;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// What has been purged for a table. Replay and Reconcile refuse to start before these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PurgedBounds {
+    /// Log batches with a lower `batch_id` may have been purged from Doris.
+    pub log_batch_id: Option<u64>,
+    /// Log rows with `cdc_created_at` before this (epoch ms) may have been purged from Doris.
+    pub log_time_ms: Option<i64>,
+    /// Exclusive bound: Oracle CDC serials below it may have been purged.
+    pub cdc_serial: Option<u64>,
+}
+
+/// Purge bounds of a table (dse-purge-doris and the Oracle CDC purge record them).
+#[async_trait]
+pub trait PurgeGuard: Send + Sync {
+    async fn bounds(&self, table: &str) -> Result<PurgedBounds>;
+}
+
+/// Nothing was ever purged.
+pub struct NoPurge;
+
+#[async_trait]
+impl PurgeGuard for NoPurge {
+    async fn bounds(&self, _table: &str) -> Result<PurgedBounds> {
+        Ok(PurgedBounds::default())
+    }
+}
+
+/// Fixed bounds per table (tests, static configuration).
+#[derive(Default)]
+pub struct StaticPurgeBounds(pub Mutex<HashMap<String, PurgedBounds>>);
+
+impl StaticPurgeBounds {
+    pub fn set(&self, table: &str, bounds: PurgedBounds) {
+        if let Ok(mut g) = self.0.lock() {
+            g.insert(table.to_string(), bounds);
+        }
+    }
+}
+
+#[async_trait]
+impl PurgeGuard for StaticPurgeBounds {
+    async fn bounds(&self, table: &str) -> Result<PurgedBounds> {
+        Ok(self
+            .0
+            .lock()
+            .ok()
+            .and_then(|g| g.get(table).copied())
+            .unwrap_or_default())
+    }
+}
+
+/// Saves a new `MetaColumnNames` revision after a successful rename.
+#[async_trait]
+pub trait MetaNamesStore: Send + Sync {
+    async fn save(&self, table: &str, version: Option<u64>, names: &MetaColumnNames) -> Result<()>;
+}
+
+/// Keeps the revisions in memory.
+#[derive(Default)]
+pub struct MemoryNamesStore(pub Mutex<Vec<(String, Option<u64>, MetaColumnNames)>>);
+
+impl MemoryNamesStore {
+    pub fn saved(&self) -> Vec<(String, Option<u64>, MetaColumnNames)> {
+        self.0.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+#[async_trait]
+impl MetaNamesStore for MemoryNamesStore {
+    async fn save(&self, table: &str, version: Option<u64>, names: &MetaColumnNames) -> Result<()> {
+        if let Ok(mut g) = self.0.lock() {
+            g.push((table.to_string(), version, names.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// The callbacks of a [`crate::PipelineContext`].
+#[derive(Clone)]
+pub struct Hooks {
+    pub purge: Arc<dyn PurgeGuard>,
+    pub names: Arc<dyn MetaNamesStore>,
+}
+
+impl Default for Hooks {
+    fn default() -> Self {
+        Self {
+            purge: Arc::new(NoPurge),
+            names: Arc::new(MemoryNamesStore::default()),
+        }
+    }
+}

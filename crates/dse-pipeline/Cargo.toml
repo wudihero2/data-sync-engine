@@ -1,0 +1,36 @@
+[package]
+name = "dse-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Glue between the Oracle source, the sync engine and the Doris sink: adapters, table bootstrap and one runner per job spec"
+
+[features]
+# Real end-to-end tests against Oracle and Doris (run through dev/it/run-oracle-it.sh).
+it = []
+
+[dependencies]
+dse-core = { path = "../dse-core" }
+dse-coord-local = { path = "../dse-coord-local" }
+dse-engine = { path = "../dse-engine" }
+dse-jobs = { path = "../dse-jobs" }
+dse-reconcile = { path = "../dse-reconcile" }
+dse-sink-doris = { path = "../dse-sink-doris" }
+dse-source-oracle = { path = "../dse-source-oracle" }
+arrow = { workspace = true }
+async-trait.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+oracle = { version = "0.6", features = ["chrono"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing = "0.1"
+
+[dev-dependencies]
+mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust"] }
+rand = "0.9"
+uuid = { version = "1", features = ["v4"] }
+
+[lints]
+workspace = true
