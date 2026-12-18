@@ -124,7 +124,10 @@ echo "[oracle-it] Image=${IMAGE} IC=${IC_VER} Network=${NETWORK} Crates=${CRATES
 echo "[oracle-it] Volumes: dse-it-target -> /tmp/dse-it-target, dse-cargo-registry -> /usr/local/cargo/registry"
 echo "[oracle-it] Forwarded env vars: DSE_IT_REQUIRED ${FORWARDED_NAMES[*]:-(none)}"
 
+# Cap memory and build parallelism so IT builds cannot OOM-kill other containers in the 16 GiB VM.
 exec docker run --rm -i \
+    --memory "${DSE_IT_CONTAINER_MEMORY:-4g}" \
+    -e CARGO_BUILD_JOBS="${DSE_IT_BUILD_JOBS:-3}" \
     -v "${REPO_DIR}:/src" \
     -v "dse-it-target:/tmp/dse-it-target" \
     -v "dse-cargo-registry:/usr/local/cargo/registry" \
