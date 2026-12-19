@@ -207,7 +207,7 @@ services:
     image: chrislusf/seaweedfs:latest
     container_name: dse-s3
     hostname: dse-s3
-    mem_limit: 256m
+    mem_limit: 768m
     entrypoint: ["/bin/sh", "/opt/dse-init/start-s3.sh"]
     environment:
       DSE_S3_ACCESS_KEY: ${DSE_S3_ACCESS_KEY:-dseadmin}

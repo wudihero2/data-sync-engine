@@ -36,7 +36,7 @@ Default profile container limits sum to **7.0 GiB (7,168 MiB)** steady state:
 | `doris-fe` | `1408m` (1.38 GiB) | JVM `-Xmx1024m -Xms512m` | Leaves ~384m for metaspace / off-heap |
 | `doris-be` | `2560m` (2.50 GiB) | `mem_limit = 2G`, `enable_java_support = false` | Disabling embedded JVM saves ~1–2 GiB |
 | `postgres` | `384m` (0.38 GiB) | PostgreSQL 18 defaults | Actual idle RSS ~27 MiB |
-| `s3` | `256m` (0.25 GiB) | SeaweedFS single-node S3 + filer | Actual idle RSS ~41 MiB |
+| `s3` | `768m` (0.75 GiB) | SeaweedFS single-node S3 + filer | Idle ~210 MiB; 256m OOM-killed under chaos_it s3 (2026-12-19) |
 | `doris-init` / `s3-init` | `128m` each | Transient one-shot | Exit immediately after init |
 | **Default Total** | **7,168 MiB (7.0 GiB)** | | Fits alongside light host workloads |
 | `be2` + `be3` (`multi-be`) | `+4096m` (+4.0 GiB) | `mem_limit = 1600M`, `enable_java_support = false` | Full `multi-be` total: **11.0 GiB** |
