@@ -269,6 +269,9 @@ pub struct DorisPipelineConfig {
     /// Optional max batch wait in ms (`DSE_PIPELINE_MAX_WAIT_MS`).
     #[serde(default)]
     pub max_wait_ms: Option<u64>,
+    /// Extend small CDC flush intervals under Doris publish pressure.
+    #[serde(default = "default_true")]
+    pub adaptive_flush: bool,
 }
 
 /// Complete configuration for one `dse-worker` pod.
@@ -578,6 +581,7 @@ impl WorkerConfig {
                     control_poll_ms: None,
                     checkpoint_interval_secs: None,
                     max_wait_ms: None,
+                    adaptive_flush: true,
                 });
             entry.mysql_host = host;
         }
@@ -629,6 +633,11 @@ impl WorkerConfig {
             if let Some(v) = get("DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS") {
                 entry.checkpoint_interval_secs =
                     Some(parse_u64("DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_ADAPTIVE_FLUSH") {
+                entry.adaptive_flush = v.parse().map_err(|_| {
+                    Error::InvalidInput("DSE_PIPELINE_ADAPTIVE_FLUSH must be true or false".into())
+                })?;
             }
             if let Some(v) = get("DSE_PIPELINE_MAX_WAIT_MS") {
                 entry.max_wait_ms = Some(parse_u64("DSE_PIPELINE_MAX_WAIT_MS", &v)?);
@@ -1002,6 +1011,7 @@ tables:
             ("DSE_PIPELINE_CONTROL_POLL_MS", "3000"),
             ("DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS", "5"),
             ("DSE_PIPELINE_MAX_WAIT_MS", "1500"),
+            ("DSE_PIPELINE_ADAPTIVE_FLUSH", "false"),
         ]);
         cfg.apply_env_with(|k| env.get(k).map(|s| (*s).to_string()))
             .unwrap();
@@ -1019,6 +1029,7 @@ tables:
         assert_eq!(dp.control_poll_ms, Some(3000));
         assert_eq!(dp.checkpoint_interval_secs, Some(5));
         assert_eq!(dp.max_wait_ms, Some(1500));
+        assert!(!dp.adaptive_flush);
         cfg.validate().unwrap();
     }
 

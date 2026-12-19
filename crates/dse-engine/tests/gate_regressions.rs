@@ -159,3 +159,33 @@ async fn lost_lease_is_reported_by_guard() {
     assert!(permit.is_lost());
     assert!(matches!(permit.guard().check(), Err(Error::StaleToken)));
 }
+
+#[tokio::test]
+async fn cancelled_drain_does_not_leave_local_gate_closed() {
+    let clock = Arc::new(SystemClock::default());
+    let local = Arc::new(Local::new(clock.clone()));
+    let gate = WriteGate::new(
+        local.clone(),
+        local,
+        Arc::new(MemoryNotifier::new()),
+        clock,
+        1,
+        Duration::from_millis(90),
+    );
+    let writer = gate.acquire_shared("t", "writer").await.unwrap();
+    // The only slot remains occupied. Cancel after the drain starts waiting.
+    let result = tokio::time::timeout(
+        Duration::from_millis(20),
+        gate.acquire_exclusive("t", "swap", Duration::from_secs(5), Duration::from_secs(1)),
+    )
+    .await;
+    assert!(result.is_err());
+    writer.release().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    gate.acquire_shared("t", "next")
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+}

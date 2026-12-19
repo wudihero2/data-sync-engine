@@ -359,7 +359,7 @@ pub struct PipelineContext {
     pub control: ControlStore,
     sources: Arc<RwLock<HashMap<String, Arc<dyn EngineSource>>>>,
     tables: Arc<RwLock<HashMap<String, TableEntry>>>,
-    streams: Arc<RwLock<HashMap<String, Arc<CdcHandle>>>>,
+    streams: Arc<RwLock<HashMap<String, std::sync::Weak<CdcHandle>>>>,
 }
 
 /// Coordination backends of a [`PipelineContext`].
@@ -514,15 +514,19 @@ impl PipelineContext {
 
     /// The CDC stream of `table` running in this process, if any.
     pub fn stream(&self, table: &str) -> Option<Arc<CdcHandle>> {
-        self.streams.read().ok()?.get(table).cloned()
+        self.streams.read().ok()?.get(table)?.upgrade()
     }
 
     pub(crate) fn put_stream(&self, handle: Arc<CdcHandle>) -> Result<()> {
         let mut g = self.streams.write().map_err(|_| poisoned())?;
-        if g.get(handle.table()).is_some_and(|h| !h.is_stopped()) {
+        if g.get(handle.table())
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|h| !h.is_stopped())
+        {
             return Err(Error::Busy);
         }
-        g.insert(handle.table().to_string(), handle);
+        // A cancelled runner must drop its renewal task, even without shutdown.
+        g.insert(handle.table().to_string(), Arc::downgrade(&handle));
         Ok(())
     }
 

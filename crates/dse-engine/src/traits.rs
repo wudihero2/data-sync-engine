@@ -100,6 +100,12 @@ pub struct LogWriteReceipt {
 /// At-least-once bronze `log` sink (duplicates are permitted).
 #[async_trait]
 pub trait LogSink: Send + Sync {
+    /// Minimum interval for small CDC flushes under publish pressure. Row and
+    /// byte thresholds still take precedence. Other sinks need no backoff.
+    fn flush_interval_hint(&self) -> Duration {
+        Duration::ZERO
+    }
+
     async fn write_log(&self, batch: &LogBatch) -> Result<LogWriteReceipt>;
 
     /// Return the highest `__batch_id` currently present in `log` for `table` (0 if empty).

@@ -435,3 +435,85 @@ mod pg {
         res.unwrap();
     }
 }
+
+struct WaitingLog {
+    inner: Arc<dyn dse_engine::LogSink>,
+    waiting: tokio::sync::Notify,
+    visible: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl dse_engine::LogSink for WaitingLog {
+    async fn write_log(&self, batch: &dse_engine::LogBatch) -> Result<dse_engine::LogWriteReceipt> {
+        let receipt = self.inner.write_log(batch).await?;
+        self.waiting.notify_one();
+        self.visible.notified().await;
+        Ok(receipt)
+    }
+    async fn max_batch_id(&self, table: &str) -> Result<u64> {
+        self.inner.max_batch_id(table).await
+    }
+    async fn max_serial_for_epoch(&self, table: &str, epoch: u32) -> Result<u64> {
+        self.inner.max_serial_for_epoch(table, epoch).await
+    }
+    async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>> {
+        self.inner.batch_ids_since(table, since_ms).await
+    }
+}
+
+#[tokio::test]
+async fn stream_renews_while_job_locked_beyond_ttl() {
+    let clock: Arc<dyn Clock> = Arc::new(WallClock);
+    let m = Mirror::on(clock.clone());
+    let mut c = Cluster::new(
+        clock.clone(),
+        CoordStores::local(clock),
+        vec![m.a.clone(), m.b.clone()],
+    );
+    c.settings.lease_ttl = Duration::from_millis(300);
+    m.insert("pending", 1);
+    let mut owner = c.worker("owner");
+    let log = Arc::new(WaitingLog {
+        inner: owner.sinks.log.clone(),
+        waiting: Default::default(),
+        visible: Default::default(),
+    });
+    owner.sinks.log = log.clone();
+    let other = c.worker("other");
+    let h = CdcHandle::start(&owner, T, Default::default(), 1)
+        .await
+        .unwrap();
+    let stream = h.clone();
+    let step = tokio::spawn(async move { stream.step().await });
+    tokio::time::timeout(Duration::from_secs(2), log.waiting.notified())
+        .await
+        .unwrap();
+    // DataInit on a different worker can drain all slots during log publication.
+    let swap = other
+        .write_gate
+        .acquire_exclusive(T, "other", Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert!(matches!(
+        CdcHandle::start(&other, T, Default::default(), 2).await,
+        Err(Error::Busy)
+    ));
+    assert!(!swap.is_lost());
+    swap.release().await.unwrap();
+    log.visible.notify_one();
+    assert!(matches!(
+        step.await.unwrap().unwrap(),
+        CdcStepOutcome::Processed {
+            applied_to_raw: true,
+            ..
+        }
+    ));
+    h.abandon().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        CdcHandle::start(&other, T, Default::default(), 2)
+            .await
+            .is_ok()
+    );
+}

@@ -346,3 +346,32 @@ async fn replay_compares_serial_purge_bounds_only_in_its_epoch() {
     assert!(run_replay(&h.ctx, T, &params, 7).await.is_err());
     stream.shutdown(&h.ctx).await.unwrap();
 }
+
+#[tokio::test]
+async fn deferred_flush_does_not_duplicate_buffered_rows() {
+    let mut h = harness();
+    h.ctx.settings.max_wait = Duration::from_secs(60);
+    let stream = CdcHandle::start(
+        &h.ctx,
+        T,
+        CdcStreamParams {
+            batch_size: Some(2),
+            ..Default::default()
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    h.oracle.insert(T, "first", 1).unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            stream.step().await.unwrap(),
+            dse_engine::CdcStepOutcome::Idle
+        ));
+    }
+    h.oracle.insert(T, "second", 2).unwrap();
+    stream.step().await.unwrap();
+    assert_eq!(stream.stats().rows_logged, 2);
+    assert_eq!(h.raw_v(), h.oracle.rows(T));
+    stream.shutdown(&h.ctx).await.unwrap();
+}

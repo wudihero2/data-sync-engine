@@ -422,6 +422,21 @@ impl CdcStreamJob {
         Arc::clone(&self.dual_apply)
     }
 
+    /// Live streams can spend longer than the TTL waiting for a sink. The
+    /// renewal task owns only a lease clone and never needs the job lock.
+    pub fn start_background_renewal(&mut self) {
+        self.lease
+            .start_background_renewal((self.cfg.lease_ttl / 3).max(Duration::from_millis(1)));
+    }
+
+    fn check_owner(&self) -> Result<()> {
+        if self.lease.is_lost() {
+            Err(Error::StaleToken)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Renew lease immediately; marks lease lost and returns `Error::StaleToken` if expired/stolen.
     pub async fn renew_lease(&self) -> Result<()> {
         self.lease.renew_now().await
@@ -551,8 +566,10 @@ impl CdcStreamJob {
         let buf_rows = self.pending_buffer.len() as u64;
         let buf_bytes = buf_rows * 128;
         let elapsed = now.saturating_sub(self.last_flush_at);
+        let mut trigger = self.cfg.trigger.clone();
+        trigger.max_wait = trigger.max_wait.max(self.log_sink.flush_interval_hint());
         let ready = self.pending_buffer.is_empty()
-            || self.cfg.trigger.ready(buf_rows, buf_bytes, elapsed)
+            || trigger.ready(buf_rows, buf_bytes, elapsed)
             || buf_rows >= self.aimd.size();
         if !ready {
             return Ok(CdcStepOutcome::Idle);
@@ -592,7 +609,10 @@ impl CdcStreamJob {
             let log_batch =
                 self.build_log_batch(&to_flush.batches, chunk, next_batch_id, label, None, now_ms)?;
 
-            match self.log_sink.write_log(&log_batch).await {
+            self.check_owner()?;
+            let result = self.log_sink.write_log(&log_batch).await;
+            self.check_owner()?;
+            match result {
                 Ok(receipt) => {
                     self.aimd.success();
                     self.last_batch_id = next_batch_id;
@@ -640,7 +660,13 @@ impl CdcStreamJob {
             }
         }
 
-        self.last_flush_at = now;
+        // Visibility itself may exceed the next interval. Start the
+        // cooldown at completion so slow publication reduces transaction rate.
+        self.last_flush_at = if self.log_sink.flush_interval_hint().is_zero() {
+            now
+        } else {
+            self.clock.now()
+        };
         self.mark_covered(now, max_serial);
 
         // 4. Apply log -> raw (and dual-apply to shadow if DataInit active) under shared WriteGate.
@@ -820,7 +846,9 @@ impl CdcStreamJob {
         );
         let log_batch =
             self.build_log_batch(&rows.batches, &rows.rows, batch_id, label, None, now_ms)?;
+        self.check_owner()?;
         let receipt = self.log_sink.write_log(&log_batch).await?;
+        self.check_owner()?;
         self.last_batch_id = batch_id;
         let ids: Vec<u64> = rows.rows.iter().map(|r| r.serial).collect();
         self.tracker.observe(&ids, now);
@@ -881,6 +909,10 @@ impl CdcStreamJob {
         };
 
         drop(timer);
+        if self.lease.is_lost() {
+            let _ = permit.release().await;
+            return Err(Error::StaleToken);
+        }
         let from_batch = self.applied_batch_id + 1;
         let to_batch = self.last_batch_id;
         let live_req = ApplyRequest {
@@ -950,7 +982,9 @@ impl CdcStreamJob {
             Some(split.id),
             now_ms,
         )?;
+        self.check_owner()?;
         let receipt = self.log_sink.write_log(&log_batch).await?;
+        self.check_owner()?;
         self.last_batch_id = next_batch_id;
         self.tracker.observe(&ids, now);
         self.checkpoint_dirty = true;
@@ -1012,7 +1046,14 @@ impl CdcStreamJob {
     async fn poll_holes_and_tail(&self, max_serial: Option<u64>) -> Result<PendingRows> {
         let schema = Arc::clone(&self.cfg.schema);
         let mut out = PendingRows::default();
-        let mut seen_pairs: BTreeSet<(u64, u32)> = BTreeSet::new();
+        // A deferred flush leaves the durable watermark unchanged. A later
+        // poll can read buffered rows again, including both halves of B/U.
+        let mut seen_pairs: BTreeSet<(u64, u32)> = self
+            .pending_buffer
+            .rows
+            .iter()
+            .map(|r| (r.serial, r.op.seq_sub_order()))
+            .collect();
 
         // 1. Re-poll open holes using Tracker::query_plan
         if !self.tracker.holes().is_empty() {

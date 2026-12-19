@@ -117,6 +117,10 @@ pub struct LoadResult {
 pub struct Doris {
     http: reqwest::Client,
     http_permits: Arc<tokio::sync::Semaphore>,
+    // Independent of request permits so a full queue can still commit.
+    transactions: Arc<tokio::sync::Semaphore>,
+    visibility_ms: Arc<AtomicUsize>,
+    adaptive_flush: bool,
     pub sql: Pool,
     user: String,
     password: String,
@@ -168,6 +172,9 @@ impl Doris {
             .pass(Some(password));
         Ok(Self {
             http_permits: Arc::new(tokio::sync::Semaphore::new(limit)),
+            transactions: Arc::new(tokio::sync::Semaphore::new(limit)),
+            visibility_ms: Arc::default(),
+            adaptive_flush: true,
             http: reqwest::Client::builder()
                 .pool_max_idle_per_host(0)
                 .connect_timeout(connect)
@@ -184,6 +191,12 @@ impl Doris {
             gates: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
+    /// Toggle CDC flush pacing without changing the transaction or request limits.
+    pub fn with_adaptive_flush(mut self, enabled: bool) -> Self {
+        self.adaptive_flush = enabled;
+        self
+    }
+
     pub async fn query(&self, sql: &str) -> Result<Vec<Row>> {
         self.sql
             .get_conn()

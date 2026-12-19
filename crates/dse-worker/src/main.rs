@@ -82,7 +82,8 @@ async fn build_executor(
         Duration::from_secs(120),
         cfg.doris_concurrency_limit,
     )
-    .map_err(|e| format!("failed to create Doris client: {e}"))?;
+    .map_err(|e| format!("failed to create Doris client: {e}"))?
+    .with_adaptive_flush(d.adaptive_flush);
 
     let be_host = d.be_host.clone();
     doris

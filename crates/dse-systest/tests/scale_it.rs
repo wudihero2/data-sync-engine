@@ -6,6 +6,8 @@
 //! never runs it by default.
 //!
 //! Configurable environment variables (forwarded automatically via `dev/it/run-oracle-it.sh`):
+//! - `DSE_IT_SCALE_DORIS_CAP` (default `32`): per-worker Doris limit, forwarded by the IT runner
+//! - `DSE_IT_SCALE_ADAPTIVE_FLUSH` (default `true`): compare against fixed waits with `false`
 //! - `DSE_IT_SCALE_TABLES` (default `300`): number of CDC tables created in one throwaway schema
 //! - `DSE_IT_SCALE_RATE_RPS` (default `200`): target total mixed I/U/D write rate (rows/s)
 //! - `DSE_IT_SCALE_DURATION_SECS` (default `600`): steady-state workload duration in seconds
@@ -110,6 +112,8 @@ struct ScaleEnv {
     doris_user: String,
     doris_password: String,
     doris_be_host: Option<String>,
+    doris_cap: std::num::NonZeroUsize,
+    adaptive_flush: bool,
     table_count: usize,
     rate_rps: f64,
     duration_secs: u64,
@@ -170,6 +174,15 @@ fn load_scale_env() -> Option<ScaleEnv> {
         doris_user: opt("DSE_DORIS_USER").unwrap_or_else(|| "root".into()),
         doris_password: std::env::var("DSE_DORIS_PASSWORD").unwrap_or_default(),
         doris_be_host: opt("DSE_DORIS_BE_HOST"),
+        doris_cap: opt("DSE_IT_SCALE_DORIS_CAP")
+            .or_else(|| opt("DSE_WORKER_DORIS_CONCURRENCY_LIMIT"))
+            .unwrap_or_else(|| "32".into())
+            .parse()
+            .expect("positive Doris cap"),
+        adaptive_flush: opt("DSE_IT_SCALE_ADAPTIVE_FLUSH")
+            .unwrap_or_else(|| "true".into())
+            .parse()
+            .expect("adaptive flush must be true or false"),
         table_count,
         rate_rps,
         duration_secs,
@@ -975,12 +988,16 @@ async fn scale_300_tables_benchmark() {
             .env("DSE_WORKER_ORACLE_CONCURRENCY_LIMIT", "8")
             .env(
                 "DSE_WORKER_DORIS_CONCURRENCY_LIMIT",
-                std::env::var("DSE_WORKER_DORIS_CONCURRENCY_LIMIT").unwrap_or_else(|_| "32".into()),
+                env.doris_cap.to_string(),
             )
             .env("DSE_WORKER_LEASE_TTL_SECS", "24")
             .env("DSE_WORKER_LEASE_RENEW_INTERVAL_SECS", "8")
             .env("DSE_WORKER_POLL_INTERVAL_MS", "2000")
             .env("DSE_PIPELINE_POLL_INTERVAL_MS", "5000")
+            .env(
+                "DSE_PIPELINE_ADAPTIVE_FLUSH",
+                env.adaptive_flush.to_string(),
+            )
             .env("DSE_PIPELINE_MAX_WAIT_MS", "1000")
             .env("DSE_PIPELINE_CONTROL_POLL_MS", "5000")
             .env("DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS", "5")
@@ -1725,7 +1742,6 @@ async fn scale_300_tables_benchmark() {
         }
     }
 
-    // 11. Graceful teardown & full cleanup of processes, Doris DBs, PG schema, Oracle tables
     // Preserve diagnostics before ManagedChild removes its temporary log.
     let diagnostics = PathBuf::from("/src/target/scale").join(&tag);
     if std::fs::create_dir_all(&diagnostics).is_ok() {
@@ -1736,29 +1752,7 @@ async fn scale_300_tables_benchmark() {
             );
         }
     }
-    eprintln!("[scale] shutting down workers and server...");
-    for wc in &mut worker_children {
-        wc.shutdown_graceful(Duration::from_secs(20));
-    }
-    server_child.shutdown_graceful(Duration::from_secs(15));
-
-    eprintln!("[scale] cleaning up Doris DBs, PG schema, and Oracle objects...");
-    if let Ok(mut conn) = doris_pool.get_conn().await {
-        for db in [&doris_raw_v_db, &doris_raw_db, &doris_log_db] {
-            let _ = conn
-                .query_drop(format!("DROP DATABASE IF EXISTS `{db}` FORCE"))
-                .await;
-        }
-    }
-    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{pg_schema}\" CASCADE"))
-        .execute(&pg_pool)
-        .await;
-    pg_pool.close().await;
-
-    let env_drop = env.clone();
-    let _ = tokio::task::spawn_blocking(move || drop_oracle_scale_tables(&env_drop)).await;
-
-    // 12. Build and print Markdown report
+    // 11. Persist measurements before teardown so a failed cleanup cannot lose the run.
     let buckets = lag_buckets.lock().await;
     let total_commits = total_writes_committed.load(Ordering::Relaxed);
     let total_errs = total_write_errors.load(Ordering::Relaxed);
@@ -1807,6 +1801,8 @@ async fn scale_300_tables_benchmark() {
     let _ = writeln!(md, "## Run Configuration & Lifecycle\n");
     let _ = writeln!(md, "| Metric | Value |");
     let _ = writeln!(md, "| --- | --- |");
+    let _ = writeln!(md, "| Per-worker Doris cap | {} |", env.doris_cap);
+    let _ = writeln!(md, "| Adaptive CDC flush | {} |", env.adaptive_flush);
     let _ = writeln!(
         md,
         "| Tables | {} CDC tables (1 Oracle schema) |",
@@ -2048,8 +2044,35 @@ async fn scale_300_tables_benchmark() {
             }
         }
         md.push_str("```\n");
-        let _ = std::fs::write(dir.join("report.md"), &md);
+        if let Err(e) = std::fs::write(dir.join("report.md"), &md) {
+            eprintln!("[scale] failed to persist report: {e}");
+        }
     }
+
+    drop(buckets);
+
+    // 12. Stop processes and clean up the isolated databases and schemas.
+    eprintln!("[scale] shutting down workers and server...");
+    for wc in &mut worker_children {
+        wc.shutdown_graceful(Duration::from_secs(20));
+    }
+    server_child.shutdown_graceful(Duration::from_secs(15));
+
+    eprintln!("[scale] cleaning up Doris DBs, PG schema, and Oracle objects...");
+    if let Ok(mut conn) = doris_pool.get_conn().await {
+        for db in [&doris_raw_v_db, &doris_raw_db, &doris_log_db] {
+            let _ = conn
+                .query_drop(format!("DROP DATABASE IF EXISTS `{db}` FORCE"))
+                .await;
+        }
+    }
+    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{pg_schema}\" CASCADE"))
+        .execute(&pg_pool)
+        .await;
+    pg_pool.close().await;
+
+    let env_drop = env.clone();
+    let _ = tokio::task::spawn_blocking(move || drop_oracle_scale_tables(&env_drop)).await;
 
     // Assertions: fail only if setup itself failed when memory guard did NOT trip
     if guard_tripped.is_none() {

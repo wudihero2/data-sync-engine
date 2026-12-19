@@ -12,7 +12,7 @@
 use dse_coord_local::Clock;
 use dse_core::traits::{ConcurrencyLimiter, Lease, LeaseStore, Notifier};
 use dse_core::{Error, Result};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -122,15 +122,33 @@ impl SharedWritePermit {
     }
 }
 
+// The process-local marker has no TTL. Tie it to the drain future and
+// then the exclusive permit so cancellation cannot strand a closed gate.
+// A delayed drop must not reopen a newer swapper's gate.
+struct ClosingTable {
+    tables: Arc<Mutex<HashMap<String, u64>>>,
+    table: String,
+    token: u64,
+}
+
+impl Drop for ClosingTable {
+    fn drop(&mut self) {
+        if let Ok(mut tables) = self.tables.lock()
+            && tables.get(&self.table) == Some(&self.token)
+        {
+            tables.remove(&self.table);
+        }
+    }
+}
+
 /// Exclusive write-gate guard held across an atomic shadow swap.
 /// Guarantees zero active writers on `table:{name}:write`.
 pub struct ExclusiveWritePermit {
     renewals: Vec<Renewal>,
     guard: WriteGuard,
-    table: String,
+    _closing: ClosingTable,
     limiter: Arc<dyn ConcurrencyLimiter>,
     leases: Arc<dyn LeaseStore>,
-    closing_tables: Arc<Mutex<HashSet<String>>>,
     slot_leases: Vec<Lease>,
     swap_lease: Option<Lease>,
 }
@@ -159,9 +177,6 @@ impl ExclusiveWritePermit {
         {
             first_err = Some(e);
         }
-        if let Ok(mut guard) = self.closing_tables.lock() {
-            guard.remove(&self.table);
-        }
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -179,7 +194,7 @@ pub struct WriteGate {
     max_writers: usize,
     slot_ttl: Duration,
     /// In-process closing set to prevent local writer starvation while a swapper drains slots.
-    closing_tables: Arc<Mutex<HashSet<String>>>,
+    closing_tables: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl WriteGate {
@@ -198,7 +213,7 @@ impl WriteGate {
             clock,
             max_writers: max_writers.max(1),
             slot_ttl,
-            closing_tables: Arc::new(Mutex::new(HashSet::new())),
+            closing_tables: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -213,7 +228,11 @@ impl WriteGate {
         table: &str,
         owner: &str,
     ) -> Result<Option<SharedWritePermit>> {
-        if self.closing_tables.lock().is_ok_and(|g| g.contains(table)) {
+        if self
+            .closing_tables
+            .lock()
+            .is_ok_and(|g| g.contains_key(table))
+        {
             return Ok(None);
         }
         let scope = write_gate_scope(table);
@@ -257,8 +276,13 @@ impl WriteGate {
             return Err(Error::Busy);
         };
 
+        let closing = ClosingTable {
+            tables: Arc::clone(&self.closing_tables),
+            table: table.to_string(),
+            token: swap_lease.token,
+        };
         if let Ok(mut guard) = self.closing_tables.lock() {
-            guard.insert(table.to_string());
+            guard.insert(table.to_string(), swap_lease.token);
         }
 
         let scope = write_gate_scope(table);
@@ -298,23 +322,26 @@ impl WriteGate {
                         let _ = self.limiter.release(&lease).await;
                     }
                     let _ = self.leases.release(&swap_lease).await;
-                    if let Ok(mut g) = self.closing_tables.lock() {
-                        g.remove(table);
-                    }
                     return Err(e);
                 }
             }
 
-            if self.clock.now().saturating_sub(start) >= drain_timeout {
+            let elapsed = self.clock.now().saturating_sub(start);
+            if elapsed >= drain_timeout {
+                tracing::warn!(
+                    table,
+                    owner,
+                    ?elapsed,
+                    held = acquired.len(),
+                    required = self.max_writers,
+                    "write gate drain timed out"
+                );
                 renewals.clear();
                 // Drain timed out: release every partial slot, re-open gate, alert, and abort!
                 for lease in acquired.drain(..) {
                     let _ = self.limiter.release(&lease).await;
                 }
                 let _ = self.leases.release(&swap_lease).await;
-                if let Ok(mut guard) = self.closing_tables.lock() {
-                    guard.remove(table);
-                }
                 let subject = format!("WriteGate drain timeout for table {table}");
                 let message = format!(
                     "Aborted shadow swap for '{table}' after draining {:?} (owner={owner}); \
@@ -335,10 +362,9 @@ impl WriteGate {
         Ok(ExclusiveWritePermit {
             renewals,
             guard,
-            table: table.to_string(),
+            _closing: closing,
             limiter: Arc::clone(&self.limiter),
             leases: Arc::clone(&self.leases),
-            closing_tables: Arc::clone(&self.closing_tables),
             slot_leases: acquired,
             swap_lease: Some(swap_lease),
         })

@@ -225,7 +225,7 @@ impl CdcHandle {
         });
         // Backlog splits go to a queue of this job only (split ids restart at 1 per job).
         let queue = Arc::new(Local::new(Arc::clone(&ctx.clock)));
-        let job = CdcStreamJob::start(
+        let mut job = CdcStreamJob::start(
             cdc_config(ctx, entry.schema(), &self.params, self.job_id),
             Arc::clone(&ctx.leases),
             source,
@@ -242,6 +242,7 @@ impl CdcHandle {
         )
         .await?
         .ok_or(Error::Busy)?;
+        job.start_background_renewal();
         if let Ok(mut d) = self.dual_apply.lock() {
             *d = DualApplyState::default();
         }
@@ -263,7 +264,14 @@ impl CdcHandle {
     /// Serve the control record (throttled), then run one CDC step and keep the coverage
     /// point. Returns `Idle` while the job is down (another worker owns the lease).
     pub async fn step(&self) -> Result<CdcStepOutcome> {
-        if let Err(e) = self.serve_control(false).await {
+        let owns = {
+            let guard = self.job.lock().await;
+            if guard.as_ref().is_some_and(|r| r.job.is_lease_lost()) {
+                return Err(Error::StaleToken);
+            }
+            guard.is_some()
+        };
+        if owns && let Err(e) = self.serve_control(false).await {
             tracing::warn!(table = %self.table, error = %e, "serving the control record failed");
         }
         let mut g = self.job.lock().await;
@@ -538,10 +546,23 @@ impl CdcHandle {
                     tokio::time::sleep(poll).await;
                 }
                 Err(Error::StaleToken) => {
-                    // Lost the lease: drop the job and stand by (another worker owns it now).
-                    *self.job.lock().await = None;
-                    tracing::warn!(table = %self.table, "stream lease lost");
-                    tokio::time::sleep(poll).await;
+                    // A fenced WriteGate permit does not fence the enumerator.
+                    // Keep the pending apply in that case. A genuinely lost
+                    // owner discards its state once, then stands by.
+                    let lost = {
+                        let mut guard = self.job.lock().await;
+                        if guard.as_ref().is_some_and(|r| r.job.is_lease_lost()) {
+                            *guard = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if lost {
+                        tracing::warn!(table = %self.table, "stream lease lost");
+                    }
+                    tokio::time::sleep(backoff.max(ctx.settings.lease_ttl / 10)).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
                 }
                 Err(e) => {
                     tracing::warn!(table = %self.table, error = %e, "CDC step failed");
@@ -574,9 +595,8 @@ impl CdcHandle {
     /// Simulate a crash: forget the job without saving or releasing anything (tests).
     pub async fn abandon(&self) {
         self.stop();
-        if let Some(r) = self.job.lock().await.take() {
-            std::mem::forget(r);
-        }
+        // Dropping cancels renewal without releasing the remote lease.
+        drop(self.job.lock().await.take());
         self.ctx.remove_stream(&self.table);
     }
 }

@@ -33,6 +33,8 @@ use dse_engine::{
 };
 use mysql_async::prelude::Queryable;
 use serde_json::{Map, Number, Value};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 fn err(e: impl std::fmt::Display) -> Error {
     Error::Backend(e.to_string())
@@ -207,6 +209,13 @@ pub(crate) async fn load_2pc_guarded(
     body: Vec<u8>,
     guard: Option<&dse_engine::write_gate::WriteGuard>,
 ) -> Result<()> {
+    let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::DorisGateWait);
+    // Keep a slot from before precommit through visibility or terminal error.
+    let _slot = doris.transactions.acquire().await.map_err(err)?;
+    drop(timer);
+    if let Some(guard) = guard {
+        guard.check()?;
+    }
     let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::StreamLoad);
     let res = doris
         .load(
@@ -235,14 +244,30 @@ pub(crate) async fn load_2pc_guarded(
         return Err(map_load_error(e));
     }
     drop(timer);
-    wait_visible(doris, db, txn).await
+    let started = Instant::now();
+    let result = wait_visible(doris, db, txn).await;
+    let sample = started.elapsed().as_millis().min(60_000) as usize;
+    // Smooth over recent completions across all tables on this client.
+    let _ = doris
+        .visibility_ms
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            Some((7 * old + sample) / 8)
+        });
+    result
+}
+
+fn flush_hint(ms: usize) -> Duration {
+    // Ignore normal sub-second publishing jitter. Limit extra buffering
+    // to 15 seconds and recover automatically as publish times fall.
+    Duration::from_millis((ms.saturating_sub(500) * 4).min(15_000) as u64)
 }
 
 /// A committed transaction is published asynchronously; the engine applies a batch right
 /// after writing it, so wait until the rows are visible.
 pub(crate) async fn wait_visible(doris: &Doris, db: &str, txn: u64) -> Result<()> {
     let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::WaitVisible);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut delay = Duration::from_millis(20);
     let sql = format!(
         "SHOW TRANSACTION FROM {} WHERE ID = {txn}",
         crate::sql::identifier(db)?
@@ -250,6 +275,7 @@ pub(crate) async fn wait_visible(doris: &Doris, db: &str, txn: u64) -> Result<()
     loop {
         let mut conn = doris.sql.get_conn().await.map_err(err)?;
         let rows: Vec<mysql_async::Row> = conn.query(&sql).await.map_err(err)?;
+        drop(conn); // Never hold a SQL connection during the retry sleep.
         let status = rows
             .first()
             .and_then(|r| r.get_opt::<String, _>("TransactionStatus"))
@@ -262,7 +288,10 @@ pub(crate) async fn wait_visible(doris: &Doris, db: &str, txn: u64) -> Result<()
                     "transaction {txn} not visible after 60 s (status {status:?})"
                 )));
             }
-            _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+            _ => {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
         }
     }
 }
@@ -320,6 +349,14 @@ pub fn batch_ids_since_sql(b: &TableBinding, since_ms: i64) -> Result<String> {
 
 #[async_trait]
 impl LogSink for DorisLogSink {
+    fn flush_interval_hint(&self) -> Duration {
+        if self.doris.adaptive_flush {
+            flush_hint(self.doris.visibility_ms.load(Ordering::Relaxed))
+        } else {
+            Duration::ZERO
+        }
+    }
+
     async fn write_log(&self, batch: &LogBatch) -> Result<LogWriteReceipt> {
         let b = self.bindings.get(&batch.table)?;
         if batch.num_rows() > 0 {
@@ -358,6 +395,37 @@ mod tests {
     };
     use dse_engine::testkit::{lot_schema, lot_schema_with_meta, renamed_meta};
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn fixed_flush_ignores_visibility_without_changing_transaction_budget() {
+        let client = Doris::with_connection_limit(
+            "localhost",
+            9030,
+            "test",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            2,
+        )
+        .unwrap();
+        client.visibility_ms.store(2_000, Ordering::Relaxed);
+        let adaptive = DorisLogSink::new(client.clone(), Bindings::default());
+        let fixed = DorisLogSink::new(client.with_adaptive_flush(false), Bindings::default());
+        assert_eq!(adaptive.flush_interval_hint(), Duration::from_secs(6));
+        assert_eq!(fixed.flush_interval_hint(), Duration::ZERO);
+        let slots = adaptive.doris.transactions.try_acquire_many(2).unwrap();
+        assert!(fixed.doris.transactions.try_acquire().is_err());
+        assert!(fixed.doris.http_permits.try_acquire().is_ok());
+        drop(slots);
+        assert_eq!(fixed.doris.transactions.available_permits(), 2);
+    }
+
+    #[test]
+    fn publish_backoff_has_a_dead_zone_and_a_ceiling() {
+        assert_eq!(flush_hint(400), Duration::ZERO);
+        assert_eq!(flush_hint(1500), Duration::from_secs(4));
+        assert_eq!(flush_hint(60_000), Duration::from_secs(15));
+    }
 
     #[test]
     fn payload_contract_cells() {
