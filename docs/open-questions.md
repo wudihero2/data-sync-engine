@@ -1019,3 +1019,14 @@ WHERE i.table_owner = :owner AND i.table_name = :tab;
 ### 2026-12-19 決策：本機資源與 3000 表測試
 - Mac 是 24 GB / 12 核，colima VM 維持 8 核 / 16 GB，不再加大，保留給 macOS 和 agent 使用。
 - 3000 表測試不停掉 test_doris_pipeline，直接用現有的 Doris 和 Oracle，在延遲優化完成後跑。目標是驗證協調層（lease、PG QPS、worker 記憶體、failover）在 3000 表下的擴展性，寫入速率降低，延遲目標不套用。記憶體保護線照舊；如果碰到保護線，就把它記成單機硬體的上限，不算失敗。
+
+### 2026-12-19 決策：協調模式與各種存放處各自選擇
+- **協調模式（選主、租約、工作隊列、並行名額）：** `pg`、`k8s`（K8s Lease，工作隊列在 leader 記憶體）、`local`（單節點）。內嵌 Raft、S3 條件寫入選主、Cassandra 都評估過，這一版不做。
+- **系統資料（設定、帳號、API token、核准請求、登入 session、稽核紀錄）：** 從 `pg`、`doris`、`s3`、`sqlite` 選，和協調模式無關。上了 K8s 不需要 PG。不用 ConfigMap / CRD。稽核預設跟系統資料同一個存放處，也可以分開設定。
+- **checkpoint：** 從 `pg`、`doris`、`s3`、`sqlite` 選，同樣和協調模式無關。
+- **登入 session：** 維持 server 端存放（cookie 只放隨機 ID），存在選定的系統資料存放處，所以可以單獨撤銷某個 session。不改成簽章 cookie。
+- **SQLite：** 只用於單節點（`local` 協調，server 和 worker 在同一台機器），WAL 模式，檔案要在本機磁碟，不支援多副本；Helm 與文件要標明。
+- **K8s 模式的預設：** 系統資料與 checkpoint 預設用 Doris（一定存在），可以改成 S3 或 PG。
+- **限制：** 選了 PG 的角色就要提供 PG 連線網址，跟協調模式無關。
+- **測試：** 所有存放處都跑同一套一致性測試；協調 × 系統資料 × checkpoint 的組合全部做端到端測試（含 SQLite 單節點組合），測試與腳本都留在 repo，報告放 `docs/bench/`。
+- 內嵌 Raft 評估：能用約 2～3 週、可上正式約 4～6 週，列為之後有需要再評估。
