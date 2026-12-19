@@ -16,6 +16,9 @@ Validate coordination and state store modes.
 {{- fail "coordination.k8s.renewDeadlineSeconds must be strictly less than leaseDurationSeconds" -}}
 {{- end -}}
 {{- end -}}
+{{- if and (eq .Values.stateStore.mode "doris") (not .Values.secrets.doris.enabled) -}}
+{{- fail "secrets.doris.enabled is required when stateStore.mode=doris (server and workers read the Doris password from it)" -}}
+{{- end -}}
 {{- if eq .Values.stateStore.mode "s3" -}}
 {{- if not .Values.secrets.s3.existingSecret -}}
 {{- fail "secrets.s3.existingSecret is required when stateStore.mode=s3" -}}
@@ -139,6 +142,26 @@ server and worker pods. All credentials come strictly from SecretKeyRef.
     secretKeyRef:
       name: {{ .Values.coordination.k8s.rpcSecret.existingSecret }}
       key: {{ .Values.coordination.k8s.rpcSecret.key }}
+{{- end }}
+{{- if eq .Values.stateStore.mode "doris" }}
+{{- with .Values.stateStore.doris }}
+{{- if .host }}
+- name: DSE_DORIS_MYSQL_HOST
+  value: {{ .host | quote }}
+{{- end }}
+{{- if .port }}
+- name: DSE_DORIS_MYSQL_PORT
+  value: {{ .port | quote }}
+{{- end }}
+{{- if .user }}
+- name: DSE_DORIS_USER
+  value: {{ .user | quote }}
+{{- end }}
+- name: DSE_DORIS_META_DB
+  value: {{ .metaDb | default "dse_meta" | quote }}
+- name: DSE_DORIS_PASSWORD_SECRET_REF
+  value: "env:DSE_DORIS_PASSWORD"
+{{- end }}
 {{- end }}
 {{- if or .Values.secrets.s3.enabled (eq .Values.stateStore.mode "s3") }}
 - name: DSE_S3_ENDPOINT

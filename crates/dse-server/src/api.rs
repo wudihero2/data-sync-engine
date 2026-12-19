@@ -7,6 +7,7 @@
 
 use crate::approval::{
     ApprovalPreview, ApprovalRequest, ApprovalService, DangerousAction, check_replay_guard_params,
+    load_checkpoint_for_guard,
 };
 use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::{PublicUser, Role};
@@ -1060,7 +1061,10 @@ async fn api_replay_preview(
         .ok()
         .flatten()
         .map(|v| v.item);
-    let cp = state.state_store.load(target).await.ok().flatten();
+    let cp = match load_checkpoint_for_guard(state.state_store.as_ref(), target).await {
+        Ok(cp) => cp,
+        Err(e) => return map_core_error(e),
+    };
     let cp_sum =
         CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
     let params = body.params.unwrap_or_else(|| json!({}));
@@ -1107,7 +1111,10 @@ async fn api_purge_preview(
         .ok()
         .flatten()
         .map(|v| v.item);
-    let cp = state.state_store.load(target).await.ok().flatten();
+    let cp = match load_checkpoint_for_guard(state.state_store.as_ref(), target).await {
+        Ok(cp) => cp,
+        Err(e) => return map_core_error(e),
+    };
     let cp_sum =
         CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
     let params = body.params.unwrap_or_else(|| json!({}));

@@ -71,8 +71,9 @@ pub use purge_preview::{
     ComputedPurgePreview, DorisPreviewer, PurgePreviewService, PurgePreviewer, check_not_widened,
 };
 pub use stores::{
-    PgApiTokenStore, PgApprovalStore, PgAuditStore, PgSessionStore, StoreBundle, StoreConfig,
-    StoreMode, run_console_migrations,
+    DorisStateSettings, PgApiTokenStore, PgApprovalStore, PgAuditStore, PgSessionStore,
+    S3StateSettings, StateStoreConfig, StateStoreMode, StoreBundle, StoreConfig, StoreMode,
+    run_console_migrations,
 };
 pub use tokens::{
     API_TOKEN_PREFIX, ApiTokenConfig, ApiTokenRecord, ApiTokenService, ApiTokenStore, ApiTokenView,

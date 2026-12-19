@@ -105,6 +105,7 @@ async fn pg_migrations_are_idempotent_and_config_rejects_missing_url() {
         pg_url: None,
         pg_schema: None,
         pg_max_connections: 2,
+        state: Default::default(),
     })
     .await
     .err()

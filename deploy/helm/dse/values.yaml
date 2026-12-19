@@ -35,6 +35,15 @@ coordination:
 # StateStore backend: "pg" | "doris" | "s3"
 stateStore:
   mode: pg
+  # Used when mode=doris; server and workers get the same settings (the server reads
+  # checkpoints for its views and the Replay / Purge guards). The Doris password comes from
+  # secrets.doris (envFrom, key DSE_DORIS_PASSWORD). Empty host/port/user: taken from that
+  # Secret, else the defaults (127.0.0.1, 9030, root).
+  doris:
+    host: ""
+    port: ""
+    user: ""
+    metaDb: dse_meta
 
 # All secrets are referenced by name only (existingSecret pattern; never inline values).
 secrets:

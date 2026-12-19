@@ -306,11 +306,11 @@ impl PurgePreviewService {
                 .or(pp.before_time.map(PurgeCutoff::BeforeTime))
         });
         let apply_coverage = match layer {
-            DorisPurgeLayer::Log => self
-                .state_store
-                .load(table)
-                .await?
-                .and_then(|cp| LogApplyCoverage::from_checkpoint_state(&cp.state)),
+            DorisPurgeLayer::Log => {
+                crate::approval::load_checkpoint_for_guard(self.state_store.as_ref(), table)
+                    .await?
+                    .and_then(|cp| LogApplyCoverage::from_checkpoint_state(&cp.state))
+            }
             DorisPurgeLayer::Raw => None,
         };
         // Same builder as the worker's execution, so preview and execution cannot diverge. The

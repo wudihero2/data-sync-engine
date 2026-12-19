@@ -18,6 +18,10 @@ dse-source-oracle = { path = "../dse-source-oracle" }
 dse-coord-local = { path = "../dse-coord-local" }
 dse-coord-pg = { path = "../dse-coord-pg" }
 dse-state-pg = { path = "../dse-state-pg" }
+dse-state-doris = { path = "../dse-state-doris" }
+dse-state-s3 = { path = "../dse-state-s3" }
+mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust"] }
+opendal.workspace = true
 sqlx.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query", "matched-path", "json"] }
 askama = "0.14"
@@ -42,7 +46,6 @@ tracing = "0.1"
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
-mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust"] }
 
 [lints]
 workspace = true

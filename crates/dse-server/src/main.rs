@@ -10,8 +10,8 @@ use dse_core::traits::SecretProvider;
 use dse_ops::ChainSecretProvider;
 use dse_server::{
     ApiTokenConfig, AppState, DEFAULT_TOKEN_MAX_TTL_DAYS, DEFAULT_TOKEN_TTL_DAYS, LoginRateLimiter,
-    PipelineTableBootstrapper, SessionPruneConfig, StoreBundle, StoreConfig, StoreMode,
-    build_router, generate_signing_key,
+    PipelineTableBootstrapper, SessionPruneConfig, StateStoreConfig, StoreBundle, StoreConfig,
+    StoreMode, build_router, generate_signing_key,
 };
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::DdlOptions;
@@ -263,6 +263,8 @@ fn parse_args() -> Result<CliArgs, String> {
             pg_url,
             pg_schema,
             pg_max_connections: 10,
+            state: StateStoreConfig::from_env_with(|k| env::var(k).ok())
+                .map_err(|e| e.to_string())?,
         },
         session_prune: SessionPruneConfig {
             interval: Duration::from_secs(prune_interval_secs),

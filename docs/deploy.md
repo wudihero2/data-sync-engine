@@ -184,6 +184,10 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 2. `dse-state-s3` 採用 append-only checkpoint 命名格式 `checkpoints/{table}/{token:020}-{seq:020}.json`，仰賴物件清單強一致性（MinIO 預設符合），並可透過 `S3StateStore::gc` 保留最近 N 份快照。
 3. 企業內網 MinIO 多使用 path-style URL，請將 `secrets.s3.pathStyle` 維持為 `true`，並將 `secrets.s3.endpoint` 指向內部 HTTPS/HTTP 端點（若為自簽憑證，請透過信任憑證掛載至容器 CA 路徑）。
 
+4. 保留：每次寫入 checkpoint 成功後，worker 會刪掉最舊的物件，每張表最多保留 11 份（預設保留 10 份，加上剛寫入的 1 份）。
+
+**`dse-server` 也讀同一個 StateStore**：Console 的 checkpoint 畫面，以及 Replay、Purge 的防護檢查，都從 worker 使用的 StateStore 讀取。server 讀取的環境變數與 worker 相同：`DSE_STATE_STORE_MODE`（未設定時沿用 `DSE_STORE_MODE`）；`doris` 用 `DSE_DORIS_MYSQL_HOST`、`DSE_DORIS_MYSQL_PORT`、`DSE_DORIS_USER`、`DSE_DORIS_PASSWORD_SECRET_REF`、`DSE_DORIS_META_DB`；`s3` 用 `DSE_S3_ENDPOINT`、`DSE_S3_BUCKET`、`DSE_S3_REGION`、`DSE_S3_PATH_STYLE`、`DSE_S3_ACCESS_KEY_SECRET_REF`、`DSE_S3_SECRET_KEY_SECRET_REF`。secret 參照支援 `env:` 與 `file:`。StateStore 連不上時，server 仍會啟動；但需要 checkpoint 的 Replay 或 Purge 會被拒絕，錯誤訊息寫明是 StateStore 讀不到。`DSE_STATE_STORE_MODE=pg` 需要 `DSE_STORE_MODE=pg`，否則 server 不會啟動。Chart 會把 `stateStore` 的設定同時給 server 與 worker；`stateStore.mode=doris` 時兩者都從 `secrets.doris` 讀密碼，並使用 `stateStore.doris.metaDb`（預設 `dse_meta`）。
+
 參考範例：[values-k8s-minio.example.yaml](../deploy/helm/dse/values-k8s-minio.example.yaml)
 
 ```yaml

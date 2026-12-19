@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use dse_coord_local::Local;
 use dse_coord_pg::PgCoord;
 use dse_core::traits::{
-    ConfigStore, LeaderElection, LeaseStore, RuntimeInspector, StateStore, WorkQueue,
-    WorkerRegistry,
+    ConfigStore, LeaderElection, LeaseStore, RuntimeInspector, SecretProvider, StateStore,
+    WorkQueue, WorkerRegistry,
 };
 use dse_core::{Error, Result};
 use dse_state_pg::PgStateStore;
@@ -66,6 +66,9 @@ pub struct StoreConfig {
     /// on every pooled connection.
     pub pg_schema: Option<String>,
     pub pg_max_connections: u32,
+    /// Where the workers keep checkpoints (`DSE_STATE_STORE_MODE` and its settings); the
+    /// console's checkpoint views and the Replay / Purge guards read them from there.
+    pub state: StateStoreConfig,
 }
 
 impl Default for StoreConfig {
@@ -75,6 +78,7 @@ impl Default for StoreConfig {
             pg_url: None,
             pg_schema: None,
             pg_max_connections: 10,
+            state: StateStoreConfig::default(),
         }
     }
 }
@@ -86,6 +90,7 @@ impl std::fmt::Debug for StoreConfig {
             .field("pg_url", &self.pg_url.as_ref().map(|_| "<redacted>"))
             .field("pg_schema", &self.pg_schema)
             .field("pg_max_connections", &self.pg_max_connections)
+            .field("state", &self.state)
             .finish()
     }
 }
@@ -643,6 +648,266 @@ impl ApiTokenStore for PgApiTokenStore {
 }
 
 // ---------------------------------------------------------------------------
+// StateStore selection: the same store and settings the workers use
+// ---------------------------------------------------------------------------
+
+/// Checkpoint store mode (`DSE_STATE_STORE_MODE`, same values as the worker's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StateStoreMode {
+    /// Unset: the store of [`StoreMode`] (`local` or `pg`), as before.
+    #[default]
+    SameAsStore,
+    Local,
+    Pg,
+    Doris,
+    S3,
+}
+
+impl StateStoreMode {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(Self::SameAsStore),
+            "local" => Ok(Self::Local),
+            "pg" | "postgres" | "postgresql" => Ok(Self::Pg),
+            "doris" => Ok(Self::Doris),
+            "s3" | "minio" => Ok(Self::S3),
+            other => Err(Error::InvalidInput(format!(
+                "unsupported state store mode '{other}' (expected local, pg, doris, or s3)"
+            ))),
+        }
+    }
+}
+
+/// Doris checkpoint store settings; env names and defaults match the worker's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DorisStateSettings {
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// Secret reference (`env:NAME` or `file:/path`) for the password; `None`: no password.
+    pub password_secret_ref: Option<String>,
+    pub database: String,
+    pub replication_num: u32,
+}
+
+impl Default for DorisStateSettings {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 9030,
+            user: "root".into(),
+            password_secret_ref: None,
+            database: dse_state_doris::DEFAULT_DATABASE.into(),
+            replication_num: dse_state_doris::DEFAULT_REPLICATION_NUM,
+        }
+    }
+}
+
+/// S3 checkpoint store settings; env names and defaults match the worker's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct S3StateSettings {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub path_style: bool,
+    pub access_key_secret_ref: String,
+    pub secret_key_secret_ref: String,
+}
+
+impl Default for S3StateSettings {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            bucket: "dse-state".into(),
+            region: "us-east-1".into(),
+            path_style: true,
+            access_key_secret_ref: "env:DSE_S3_ACCESS_KEY".into(),
+            secret_key_secret_ref: "env:DSE_S3_SECRET_KEY".into(),
+        }
+    }
+}
+
+/// Where the server reads checkpoints from.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StateStoreConfig {
+    pub mode: StateStoreMode,
+    pub doris: DorisStateSettings,
+    pub s3: S3StateSettings,
+}
+
+impl StateStoreConfig {
+    /// Read the worker's StateStore variables: `DSE_STATE_STORE_MODE`; for `doris`
+    /// `DSE_DORIS_MYSQL_HOST`, `DSE_DORIS_MYSQL_PORT`, `DSE_DORIS_USER`,
+    /// `DSE_DORIS_PASSWORD_SECRET_REF`, `DSE_DORIS_META_DB`; for `s3` `DSE_S3_ENDPOINT`,
+    /// `DSE_S3_BUCKET`, `DSE_S3_REGION`, `DSE_S3_PATH_STYLE`, `DSE_S3_ACCESS_KEY_SECRET_REF`,
+    /// `DSE_S3_SECRET_KEY_SECRET_REF`.
+    pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let get = |k: &str| get(k).filter(|v| !v.trim().is_empty());
+        let mut cfg = Self::default();
+        if let Some(v) = get("DSE_STATE_STORE_MODE") {
+            cfg.mode = StateStoreMode::parse(&v)?;
+        }
+        let d = &mut cfg.doris;
+        if let Some(v) = get("DSE_DORIS_MYSQL_HOST") {
+            d.host = v;
+        }
+        if let Some(v) = get("DSE_DORIS_MYSQL_PORT") {
+            d.port = v.trim().parse().map_err(|e| {
+                Error::InvalidInput(format!("DSE_DORIS_MYSQL_PORT '{v}' is not a port: {e}"))
+            })?;
+        }
+        if let Some(v) = get("DSE_DORIS_USER") {
+            d.user = v;
+        }
+        if let Some(v) = get("DSE_DORIS_PASSWORD_SECRET_REF") {
+            d.password_secret_ref = Some(v);
+        }
+        if let Some(v) = get("DSE_DORIS_META_DB") {
+            d.database = v;
+        }
+        let s3 = &mut cfg.s3;
+        if let Some(v) = get("DSE_S3_ENDPOINT") {
+            s3.endpoint = v;
+        }
+        if let Some(v) = get("DSE_S3_BUCKET") {
+            s3.bucket = v;
+        }
+        if let Some(v) = get("DSE_S3_REGION") {
+            s3.region = v;
+        }
+        if let Some(v) = get("DSE_S3_PATH_STYLE") {
+            s3.path_style = matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on");
+        }
+        if let Some(v) = get("DSE_S3_ACCESS_KEY_SECRET_REF") {
+            s3.access_key_secret_ref = v;
+        }
+        if let Some(v) = get("DSE_S3_SECRET_KEY_SECRET_REF") {
+            s3.secret_key_secret_ref = v;
+        }
+        Ok(cfg)
+    }
+}
+
+type StateInit = Box<
+    dyn Fn() -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Arc<dyn StateStore>>> + Send>,
+        > + Send
+        + Sync,
+>;
+
+/// A state store built on first use and retried on every use until it succeeds, so a Doris
+/// that is down when the server starts does not keep the console down; until then every read
+/// fails (and the guards refuse) with the reason.
+struct LazyStateStore {
+    label: &'static str,
+    init: StateInit,
+    cell: tokio::sync::OnceCell<Arc<dyn StateStore>>,
+}
+
+impl LazyStateStore {
+    async fn get(&self) -> Result<&Arc<dyn StateStore>> {
+        self.cell
+            .get_or_try_init(|| (self.init)())
+            .await
+            .map_err(|e| Error::Backend(format!("{} state store is unavailable: {e}", self.label)))
+    }
+}
+
+#[async_trait]
+impl StateStore for LazyStateStore {
+    async fn load(&self, table: &str) -> Result<Option<dse_core::traits::Checkpoint>> {
+        self.get().await?.load(table).await
+    }
+    async fn save_batch(&self, updates: &[dse_core::traits::Checkpoint]) -> Result<()> {
+        self.get().await?.save_batch(updates).await
+    }
+}
+
+/// Build the Doris checkpoint store the workers use (`dse_state_doris::DorisStateStore`). The
+/// password is resolved now; connecting (and the idempotent table DDL) happens on first use.
+pub async fn doris_state_store(
+    d: &DorisStateSettings,
+    secrets: &dyn SecretProvider,
+) -> Result<Arc<dyn StateStore>> {
+    let pass = match d.password_secret_ref.as_deref().map(str::trim) {
+        Some(sref) if !sref.is_empty() => Some(secrets.resolve(sref).await?),
+        _ => None,
+    };
+    let pool = mysql_async::Pool::new(dse_state_doris::doris_pool_opts(
+        d.host.clone(),
+        d.port,
+        d.user.clone(),
+        pass,
+    ));
+    let opts = dse_state_doris::DorisMetaOptions::default()
+        .with_database(&d.database)
+        .with_replication_num(d.replication_num);
+    Ok(Arc::new(LazyStateStore {
+        label: "Doris",
+        init: Box::new(move || {
+            let (pool, opts) = (pool.clone(), opts.clone());
+            Box::pin(async move {
+                let store = dse_state_doris::DorisStateStore::new(pool, opts).await?;
+                Ok(Arc::new(store) as Arc<dyn StateStore>)
+            })
+        }),
+        cell: tokio::sync::OnceCell::new(),
+    }))
+}
+
+/// Build the S3 checkpoint store the workers use (`dse_state_s3::S3StateStore`). The server only
+/// reads, so the retention setting does not apply.
+pub async fn s3_state_store(
+    s: &S3StateSettings,
+    secrets: &dyn SecretProvider,
+) -> Result<Arc<dyn StateStore>> {
+    if s.endpoint.trim().is_empty() || s.bucket.trim().is_empty() {
+        return Err(Error::InvalidInput(
+            "DSE_STATE_STORE_MODE=s3 needs DSE_S3_ENDPOINT and DSE_S3_BUCKET".into(),
+        ));
+    }
+    let access_key = secrets.resolve(&s.access_key_secret_ref).await?;
+    let secret_key = secrets.resolve(&s.secret_key_secret_ref).await?;
+    let mut builder = opendal::services::S3::default()
+        .endpoint(&s.endpoint)
+        .bucket(&s.bucket)
+        .region(&s.region)
+        .access_key_id(&access_key)
+        .secret_access_key(&secret_key);
+    if !s.path_style {
+        builder = builder.enable_virtual_host_style();
+    }
+    dse_state_s3::install_rustls_crypto_provider();
+    let op = opendal::Operator::new(builder)
+        .map_err(|e| Error::Backend(format!("failed to init S3 operator: {e}")))?;
+    Ok(Arc::new(dse_state_s3::S3StateStore::new(op)))
+}
+
+/// The checkpoint store for `cfg`, given the bundle's own (`local` or `pg`) store.
+pub async fn select_state_store(
+    cfg: &StateStoreConfig,
+    mode: StoreMode,
+    own: Arc<dyn StateStore>,
+    secrets: &dyn SecretProvider,
+) -> Result<Arc<dyn StateStore>> {
+    match (cfg.mode, mode) {
+        (StateStoreMode::SameAsStore, _)
+        | (StateStoreMode::Local, StoreMode::Local)
+        | (StateStoreMode::Pg, StoreMode::Pg) => Ok(own),
+        (StateStoreMode::Local, StoreMode::Pg) => Err(Error::InvalidInput(
+            "DSE_STATE_STORE_MODE=local needs store mode 'local' (the workers' local store is not \
+             reachable from the server)"
+                .into(),
+        )),
+        (StateStoreMode::Pg, StoreMode::Local) => Err(Error::InvalidInput(
+            "DSE_STATE_STORE_MODE=pg needs store mode 'pg' (DSE_PG_URL)".into(),
+        )),
+        (StateStoreMode::Doris, _) => doris_state_store(&cfg.doris, secrets).await,
+        (StateStoreMode::S3, _) => s3_state_store(&cfg.s3, secrets).await,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // StoreBundle: unified store wiring for local or pg mode
 // ---------------------------------------------------------------------------
 
@@ -721,6 +986,14 @@ impl StoreBundle {
 
     /// Build a [`StoreBundle`] from [`StoreConfig`] (`local` or `pg`).
     pub async fn from_config(cfg: &StoreConfig) -> Result<Self> {
+        let mut bundle = Self::from_store_config(cfg).await?;
+        let secrets = dse_ops::ChainSecretProvider::default_standard();
+        bundle.state_store =
+            select_state_store(&cfg.state, bundle.mode, bundle.state_store, &secrets).await?;
+        Ok(bundle)
+    }
+
+    async fn from_store_config(cfg: &StoreConfig) -> Result<Self> {
         match cfg.mode {
             StoreMode::Local => Ok(Self::local()),
             StoreMode::Pg => {
@@ -789,4 +1062,157 @@ async fn ensure_pg_schema(url: &str, schema: &str) -> Result<()> {
     }
     pool.close().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approval::load_checkpoint_for_guard;
+    use std::collections::HashMap;
+
+    struct NoSecrets;
+
+    #[async_trait]
+    impl SecretProvider for NoSecrets {
+        async fn resolve(&self, reference: &str) -> Result<String> {
+            Ok(format!("secret-for-{reference}"))
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn state_store_settings_are_read_from_the_worker_variables() {
+        let cfg = StateStoreConfig::from_env_with(env(&[])).unwrap();
+        assert_eq!(cfg, StateStoreConfig::default());
+        assert_eq!(cfg.mode, StateStoreMode::SameAsStore);
+
+        let cfg = StateStoreConfig::from_env_with(env(&[
+            ("DSE_STATE_STORE_MODE", "doris"),
+            ("DSE_DORIS_MYSQL_HOST", "fe"),
+            ("DSE_DORIS_MYSQL_PORT", "19030"),
+            ("DSE_DORIS_USER", "dse"),
+            ("DSE_DORIS_PASSWORD_SECRET_REF", "env:DORIS_PW"),
+            ("DSE_DORIS_META_DB", "meta_x"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.mode, StateStoreMode::Doris);
+        assert_eq!(
+            (
+                cfg.doris.host.as_str(),
+                cfg.doris.port,
+                cfg.doris.user.as_str()
+            ),
+            ("fe", 19030, "dse")
+        );
+        assert_eq!(
+            cfg.doris.password_secret_ref.as_deref(),
+            Some("env:DORIS_PW")
+        );
+        assert_eq!(cfg.doris.database, "meta_x");
+
+        let cfg = StateStoreConfig::from_env_with(env(&[
+            ("DSE_STATE_STORE_MODE", "MinIO"),
+            ("DSE_S3_ENDPOINT", "http://s3:9000"),
+            ("DSE_S3_BUCKET", "b"),
+            ("DSE_S3_PATH_STYLE", "false"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.mode, StateStoreMode::S3);
+        assert!(!cfg.s3.path_style);
+        assert_eq!(cfg.s3.access_key_secret_ref, "env:DSE_S3_ACCESS_KEY");
+
+        for bad in [
+            &[("DSE_STATE_STORE_MODE", "etcd")][..],
+            &[("DSE_DORIS_MYSQL_PORT", "x")][..],
+        ] {
+            assert!(StateStoreConfig::from_env_with(env(bad)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_bundle_store_is_kept_unless_another_store_is_configured() {
+        let local = Arc::new(Local::default());
+        let own = Arc::clone(&local) as Arc<dyn StateStore>;
+        let mut cfg = StateStoreConfig::default();
+        for (mode, store) in [
+            (StateStoreMode::SameAsStore, StoreMode::Pg),
+            (StateStoreMode::Local, StoreMode::Local),
+            (StateStoreMode::Pg, StoreMode::Pg),
+        ] {
+            cfg.mode = mode;
+            let got = select_state_store(&cfg, store, Arc::clone(&own), &NoSecrets)
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&got, &own));
+        }
+        for (mode, store) in [
+            (StateStoreMode::Local, StoreMode::Pg),
+            (StateStoreMode::Pg, StoreMode::Local),
+            (StateStoreMode::S3, StoreMode::Pg), // no endpoint
+        ] {
+            cfg.mode = mode;
+            let err = select_state_store(&cfg, store, Arc::clone(&own), &NoSecrets)
+                .await
+                .err()
+                .expect("rejected");
+            assert!(matches!(err, Error::InvalidInput(_)), "{err}");
+        }
+    }
+
+    /// Doris down: the server still builds the store, and every guard read fails with the
+    /// reason instead of looking like a table without a checkpoint.
+    #[tokio::test]
+    async fn an_unreachable_doris_state_store_fails_guard_reads() {
+        let cfg = StateStoreConfig {
+            mode: StateStoreMode::Doris,
+            doris: DorisStateSettings {
+                port: 1,
+                ..DorisStateSettings::default()
+            },
+            ..StateStoreConfig::default()
+        };
+        let store = select_state_store(
+            &cfg,
+            StoreMode::Local,
+            Arc::new(Local::default()),
+            &NoSecrets,
+        )
+        .await
+        .unwrap();
+        let err = load_checkpoint_for_guard(store.as_ref(), "t")
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("state store") && msg.contains("Doris"),
+            "{msg}"
+        );
+    }
+
+    /// S3 unreachable: same (no live S3 needed, nothing listens on the port).
+    #[tokio::test]
+    async fn an_unreachable_s3_state_store_fails_guard_reads() {
+        let cfg = StateStoreConfig {
+            mode: StateStoreMode::S3,
+            s3: S3StateSettings {
+                endpoint: "http://127.0.0.1:1".into(),
+                ..S3StateSettings::default()
+            },
+            ..StateStoreConfig::default()
+        };
+        let store = select_state_store(&cfg, StoreMode::Pg, Arc::new(Local::default()), &NoSecrets)
+            .await
+            .unwrap();
+        let err = load_checkpoint_for_guard(store.as_ref(), "t")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("state store"), "{err}");
+    }
 }

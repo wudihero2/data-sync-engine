@@ -122,6 +122,12 @@ spec:
                   name: {{ .Values.secrets.bootstrapAdmin.existingSecret }}
                   key: {{ .Values.secrets.bootstrapAdmin.passwordKey }}
             {{- end }}
+          {{- if eq .Values.stateStore.mode "doris" }}
+          # The Doris StateStore connection, as the workers get it: the server reads checkpoints.
+          envFrom:
+            - secretRef:
+                name: {{ required "secrets.doris.existingSecret is required when stateStore.mode=doris" .Values.secrets.doris.existingSecret }}
+          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

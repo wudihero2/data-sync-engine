@@ -182,6 +182,20 @@ pub async fn check_replay_guard_params(
     ensure_replay_or_reconcile_allowed(store, table, &req).await
 }
 
+/// Load `table`'s checkpoint for a dangerous-action guard. A store error becomes an error that
+/// names the state store, so the guard refuses instead of treating the table as checkpoint-less.
+pub async fn load_checkpoint_for_guard(
+    store: &dyn StateStore,
+    table: &str,
+) -> Result<Option<dse_core::traits::Checkpoint>> {
+    store.load(table).await.map_err(|e| {
+        Error::Backend(format!(
+            "cannot read the checkpoint of table '{table}' from the state store, so the guard \
+             refuses: {e}"
+        ))
+    })
+}
+
 /// Persistent storage contract for two-person approval requests.
 #[async_trait]
 pub trait ApprovalStore: Send + Sync {
@@ -473,14 +487,17 @@ impl ApprovalService {
         self.approval_ttl
     }
 
-    /// Current epoch of `table` from its checkpoint, if a state store is configured.
-    async fn current_epoch(&self, table: &str) -> Option<u32> {
-        let store = self.state_store.as_ref()?;
-        let cp = store.load(table).await.ok().flatten()?;
-        cp.state
-            .get("epoch")
-            .and_then(Value::as_u64)
-            .and_then(|e| u32::try_from(e).ok())
+    /// Current epoch of `table` from its checkpoint, if a state store is configured. A store
+    /// that cannot be read is an error (the guard fails closed); a table without a checkpoint
+    /// is `None`, which the guard compares with every epoch's bound (the strictest check).
+    async fn current_epoch(&self, table: &str) -> Result<Option<u32>> {
+        let Some(store) = self.state_store.as_ref() else {
+            return Ok(None);
+        };
+        Ok(load_checkpoint_for_guard(store.as_ref(), table)
+            .await?
+            .and_then(|cp| cp.state.get("epoch").and_then(Value::as_u64))
+            .and_then(|e| u32::try_from(e).ok()))
     }
 
     /// Check a Replay request's start against the purge guard (no-op for other actions or
@@ -492,7 +509,7 @@ impl ApprovalService {
         let Some(ref store) = self.config_store else {
             return Ok(());
         };
-        let epoch = self.current_epoch(&req.target_table).await;
+        let epoch = self.current_epoch(&req.target_table).await?;
         check_replay_guard_params(store.as_ref(), &req.target_table, &req.params, epoch).await
     }
 
@@ -1227,6 +1244,68 @@ mod tests {
         check_replay_guard_params(&*local, "fresh", &json!({}), None)
             .await
             .unwrap();
+    }
+
+    /// A state store that cannot be reached (Doris or S3 down, wrong credentials).
+    struct UnreachableStateStore;
+
+    #[async_trait]
+    impl StateStore for UnreachableStateStore {
+        async fn load(&self, _table: &str) -> Result<Option<dse_core::traits::Checkpoint>> {
+            Err(Error::Backend("connection refused".into()))
+        }
+        async fn save_batch(&self, _updates: &[dse_core::traits::Checkpoint]) -> Result<()> {
+            Err(Error::Backend("connection refused".into()))
+        }
+    }
+
+    /// The Replay guard needs the table's epoch from the state store. When the store cannot be
+    /// read the request is refused with an error naming the store, both at submit and at
+    /// approval, instead of continuing as if the table had no checkpoint.
+    #[tokio::test]
+    async fn replay_is_refused_when_the_state_store_cannot_be_read() {
+        let local = Arc::new(Local::default());
+        let params = json!({"from_serial": 5000});
+        let err = service(&local)
+            .with_state_store(Arc::new(UnreachableStateStore))
+            .request(
+                "oper1",
+                Role::Operator,
+                DangerousAction::Replay,
+                "t",
+                params.clone(),
+                "fix",
+            )
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("state store") && msg.contains("connection refused"),
+            "{msg}"
+        );
+
+        // Submitted while the store was fine; the store fails before approval.
+        let ok = service(&local);
+        let req = ok
+            .request(
+                "oper1",
+                Role::Operator,
+                DangerousAction::Replay,
+                "t",
+                params,
+                "fix",
+            )
+            .await
+            .unwrap();
+        let svc = ApprovalService {
+            store: Arc::clone(&ok.store),
+            ..service(&local).with_state_store(Arc::new(UnreachableStateStore))
+        };
+        let err = svc
+            .approve_and_execute("appr1", Role::Approver, req.id, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("state store"), "{err}");
     }
 
     /// The requester cannot approve their own request under another spelling of their name.

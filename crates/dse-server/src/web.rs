@@ -2977,7 +2977,22 @@ async fn approvals_preview(
         .ok()
         .flatten()
         .map(|v| v.item);
-    let cp = state.state_store.load(target).await.ok().flatten();
+    let cp = match crate::approval::load_checkpoint_for_guard(state.state_store.as_ref(), target)
+        .await
+    {
+        Ok(cp) => cp,
+        Err(e) => {
+            return render_approvals_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
     let cp_sum =
         CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
     match ApprovalService::build_preview(
