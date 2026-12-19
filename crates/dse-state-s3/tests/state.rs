@@ -54,8 +54,11 @@ async fn saves_alone_keep_the_object_count_bounded() {
             }])
             .await
             .unwrap();
+        // A lone writer keeps exactly `keep`, so two writers saving concurrently from the same
+        // listing (old and new owner around a takeover; chaos_it s3 seed 4242 left 12 with
+        // keep 10) stay within `keep + 1`.
         let n = op.list("checkpoints/busy/").await.unwrap().len();
-        assert!(n <= 4, "{n} objects after token {token} save {sequence}");
+        assert!(n <= 3, "{n} objects after token {token} save {sequence}");
     }
     let last = store.load("busy").await.unwrap().unwrap();
     assert_eq!((last.token, last.state), (4, json!(24)));

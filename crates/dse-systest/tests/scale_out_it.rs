@@ -4,9 +4,9 @@
 //! Oracle write load, as in `chaos_it.rs` (shared code in `drill/drill.rs`).
 //!
 //! 1. Start 2 workers; once all 20 streams run, load for `SCALE_WARMUP_SECS`.
-//! 2. Start 3 more and measure until each new worker holds at least one table lease
-//!    (`rebalance_after`, `None` when that never happens within `SCALE_REBALANCE_LIMIT_SECS`;
-//!    reported, not asserted, since the worker has no rebalancing of running streams).
+//! 2. Start 3 more; cooperative rebalance (incumbents above `ceil(20 / 5) + 1` streams hand
+//!    one off per renew interval at a safe point) must give each new worker at least one table
+//!    lease within `SCALE_REBALANCE_LIMIT_SECS` (`rebalance_after`, asserted and reported).
 //! 3. SIGTERM (sh builtin) the 3 workers holding the most tables; the 2 left must hold all 20
 //!    within `SCALE_TAKEOVER_LIMIT_SECS` (`takeover_after`, asserted).
 //!

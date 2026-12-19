@@ -916,6 +916,13 @@ impl JobExecutor for PipelineJobExecutor {
     fn on_shutdown(&self) {
         self.ctx.shutdown.request_shutdown();
     }
+
+    fn request_drain(&self, table: &str) -> bool {
+        self.ctx.stream(table).is_some_and(|h| {
+            h.stop();
+            true
+        })
+    }
 }
 
 #[cfg(test)]

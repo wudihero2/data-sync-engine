@@ -141,12 +141,16 @@ impl S3StateStore {
         Ok(())
     }
     /// Retention on save, since no caller schedules [`Self::gc`]: once this save landed, delete
-    /// the oldest objects of the pre-write listing so that `keep` of them remain (at most
-    /// `keep + 1` objects with the new one). Same safety argument as `gc`: only keys below the
-    /// snapshot's retained suffix go, never its maximum, and `load` re-lists on `NotFound`. A failed
-    /// delete leaves an extra object for the next save and does not fail this one.
+    /// the oldest objects of the pre-write listing so that `keep - 1` of them remain, i.e. `keep`
+    /// objects with the new one. Two writers saving from the same listing (old and new owner
+    /// around a takeover) delete the same keys and leave at most `keep + 1`. Same safety argument
+    /// as `gc`: only keys below the snapshot's retained suffix go, never its maximum (a stale
+    /// writer's new object may sort below it), and `load` re-lists on `NotFound`. A failed delete
+    /// leaves an extra object for the next save and does not fail this one.
     async fn prune(&self, snapshot: Vec<(u64, u64, String)>) {
-        let count = snapshot.len().saturating_sub(self.keep);
+        let count = (snapshot.len() + 1)
+            .saturating_sub(self.keep)
+            .min(snapshot.len().saturating_sub(1));
         for (_, _, path) in snapshot.into_iter().take(count) {
             if self.op.delete(&path).await.is_err() {
                 break;

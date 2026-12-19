@@ -25,7 +25,7 @@ use dse_server::{ConfigRepo, NotificationChannelConfig, NotificationDispatcher};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
@@ -56,6 +56,15 @@ pub trait JobExecutor: Send + Sync {
     /// Invoked when [`RunningWorker::shutdown`] begins so long-running jobs (e.g. `CdcStream`)
     /// can observe shutdown and drain cleanly within `shutdown_deadline_secs`.
     fn on_shutdown(&self) {}
+
+    /// Ask the running `CdcStream` job for `table` to drain at its next safe point (between
+    /// batches, never mid-2PC), exactly as it does on shutdown, so the worker can requeue it for
+    /// rebalancing. Returns `false` when no such stream is running here (or draining a single
+    /// table is unsupported), in which case nothing is handed off.
+    fn request_drain(&self, table: &str) -> bool {
+        let _ = table;
+        false
+    }
 }
 
 /// Default placeholder [`JobExecutor`] that logs received splits and enumerator ticks and
@@ -83,6 +92,252 @@ impl JobExecutor for StubJobExecutor {
         );
         Ok(None)
     }
+}
+
+/// Cooperative `cdc_stream` rebalance settings, read from the environment at worker start
+/// (`WorkerConfig` is owned by `config.rs`):
+///
+/// - `DSE_WORKER_REBALANCE` (default on): `0`/`false`/`off`/`no` disables rebalancing.
+/// - `DSE_WORKER_REBALANCE_COOLDOWN_SECS` (default 30): a stream is not handed off again until
+///   it has run this long on its current worker, and a worker that handed a table off rejects
+///   re-leasing that table for this long, so tables do not bounce between workers.
+///
+/// Fair share is `ceil(cdc_stream tables / live workers)`, with tables counted from the
+/// work queue (`RuntimeInspector`, not-done items) and live workers from `WorkerRegistry`. A
+/// worker running more than `share + 1` streams hands off at most one per lease renew interval
+/// by asking the job to drain ([`JobExecutor::request_drain`]) and requeueing it through the
+/// same path as a shutdown drain; idle workers then lease it normally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RebalanceSettings {
+    pub enabled: bool,
+    pub cooldown: Duration,
+}
+
+impl Default for RebalanceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cooldown: Duration::from_secs(30),
+        }
+    }
+}
+
+impl RebalanceSettings {
+    /// Read `DSE_WORKER_REBALANCE` and `DSE_WORKER_REBALANCE_COOLDOWN_SECS`; invalid values
+    /// fall back to the defaults with a warning.
+    pub fn from_env() -> Self {
+        let mut out = Self::default();
+        if let Ok(v) = std::env::var("DSE_WORKER_REBALANCE") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "0" | "false" | "off" | "no" => out.enabled = false,
+                "1" | "true" | "on" | "yes" | "" => {}
+                other => warn!(value = other, "invalid DSE_WORKER_REBALANCE; keeping it on"),
+            }
+        }
+        if let Ok(v) = std::env::var("DSE_WORKER_REBALANCE_COOLDOWN_SECS") {
+            match v.trim().parse::<u64>() {
+                Ok(secs) => out.cooldown = Duration::from_secs(secs),
+                Err(_) => warn!(
+                    value = %v,
+                    "invalid DSE_WORKER_REBALANCE_COOLDOWN_SECS; keeping the default"
+                ),
+            }
+        }
+        out
+    }
+}
+
+/// A `cdc_stream` item executing on this worker.
+#[derive(Debug, Clone)]
+struct RunningStream {
+    table: String,
+    started: Instant,
+    handing_off: bool,
+    /// The work item lease could not be renewed (e.g. after a pause): another worker may own the
+    /// item now, so this execution is never a handoff candidate.
+    lease_lost: bool,
+}
+
+type RunningStreams = Arc<std::sync::Mutex<BTreeMap<u64, RunningStream>>>;
+type RecentHandoffs = Arc<std::sync::Mutex<BTreeMap<String, Instant>>>;
+/// Whether the latest rebalance tick lets this worker lease more `cdc_stream` items.
+type AcceptHint = Arc<std::sync::atomic::AtomicBool>;
+
+fn lock_std<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `ceil(tables / live_workers)`.
+fn fair_share(tables: usize, live_workers: usize) -> usize {
+    tables.div_ceil(live_workers.max(1))
+}
+
+/// Workers still heartbeating: registry rows whose last heartbeat is within three heartbeat
+/// intervals of the newest one (relative, so clock skew between hosts does not matter). A worker
+/// that began shutting down stops heartbeating at once but stays listed until its TTL; counting
+/// it would shrink the share and stall the takeover of its streams. `self_id` always counts.
+fn live_worker_ids(
+    records: &[dse_core::traits::WorkerRecord],
+    self_id: &str,
+    heartbeat_interval: Duration,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::from([self_id.to_string()]);
+    let Some(newest) = records.iter().map(|r| r.heartbeat_at).max() else {
+        return out;
+    };
+    let window = chrono::Duration::from_std(heartbeat_interval * 3)
+        .unwrap_or_else(|_| chrono::Duration::seconds(30));
+    out.extend(
+        records
+            .iter()
+            .filter(|r| newest - r.heartbeat_at <= window)
+            .map(|r| r.info.id.clone()),
+    );
+    out
+}
+
+/// Cluster-wide `cdc_stream` balance as seen from one worker, counted from work-queue leases
+/// (not from local executions, which may include streams whose lease another worker took).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Balance {
+    tables: usize,
+    live: usize,
+    share: usize,
+    /// Streams leased by this worker.
+    own: usize,
+    /// Fewest streams leased by any live worker (this one included).
+    min_live: usize,
+}
+
+impl Balance {
+    /// `items`: `(table, active lease owner)` of every not-done `cdc_stream` work item.
+    fn compute(items: &[(String, Option<String>)], live: &BTreeSet<String>, self_id: &str) -> Self {
+        let tables: BTreeSet<&str> = items.iter().map(|(t, _)| t.as_str()).collect();
+        let mut per: BTreeMap<&str, usize> = live.iter().map(|w| (w.as_str(), 0)).collect();
+        for (_, owner) in items {
+            if let Some(n) = owner.as_deref().and_then(|o| per.get_mut(o)) {
+                *n += 1;
+            }
+        }
+        let share = fair_share(tables.len(), live.len());
+        Self {
+            tables: tables.len(),
+            live: live.len(),
+            share,
+            own: per.get(self_id).copied().unwrap_or(0),
+            min_live: per.values().copied().min().unwrap_or(0),
+        }
+    }
+
+    /// Someone live holds at least two fewer streams than this worker, so moving one helps.
+    fn someone_has_room(&self) -> bool {
+        self.min_live + 2 <= self.own
+    }
+
+    /// Lease more streams unless this worker is at `share + 1` and another live worker has room.
+    /// Never refuses when nobody else could take the stream, so items cannot be stranded.
+    fn accepts_more(&self) -> bool {
+        self.own <= self.share || !self.someone_has_room()
+    }
+
+    /// Hand one stream off: above `share + 1`, and another live worker has room.
+    fn should_hand_off(&self) -> bool {
+        self.own > self.share + 1 && self.someone_has_room()
+    }
+}
+
+/// Split id of the stream to hand off when [`Balance::should_hand_off`]: the most recently
+/// started one past `cooldown` (least warm state) whose lease is still held, none while one is
+/// draining.
+fn pick_handoff(
+    running: &BTreeMap<u64, RunningStream>,
+    balance: &Balance,
+    now: Instant,
+    cooldown: Duration,
+) -> Option<u64> {
+    if !balance.should_hand_off() || running.values().any(|r| r.handing_off) {
+        return None;
+    }
+    running
+        .iter()
+        .filter(|(_, r)| !r.lease_lost && now.saturating_duration_since(r.started) >= cooldown)
+        .max_by_key(|(id, r)| (r.started, **id))
+        .map(|(id, _)| *id)
+}
+
+/// One rebalance tick: compute the balance, publish whether to accept more streams, then ask at
+/// most one stream to drain.
+async fn rebalance_tick(
+    stores: &WorkerStores,
+    executor: &dyn JobExecutor,
+    (running, recent, accept): (&RunningStreams, &RecentHandoffs, &AcceptHint),
+    settings: RebalanceSettings,
+    worker_id: &str,
+    heartbeat_interval: Duration,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let Some(inspector) = stores.inspector.as_ref() else {
+        return Ok(());
+    };
+    let live = live_worker_ids(
+        &stores.worker_registry.list_workers().await?,
+        worker_id,
+        heartbeat_interval,
+    );
+    let items: Vec<(String, Option<String>)> = inspector
+        .list_work_items(0)
+        .await?
+        .into_iter()
+        .filter(|w| w.state != dse_core::traits::WorkItemState::Done)
+        .filter(|w| is_cdc_stream_split(&w.split))
+        .map(|w| {
+            let owner = (w.state == dse_core::traits::WorkItemState::Leased)
+                .then_some(w.owner)
+                .flatten();
+            (w.split.table, owner)
+        })
+        .collect();
+    let balance = Balance::compute(&items, &live, worker_id);
+    accept.store(balance.accepts_more(), Ordering::Relaxed);
+    let now = Instant::now();
+    let picked = {
+        let mut g = lock_std(running);
+        let id = pick_handoff(&g, &balance, now, settings.cooldown);
+        id.and_then(|id| {
+            g.get_mut(&id).map(|r| {
+                // Mark before signalling so the dispatcher requeues even if the job returns
+                // before `request_drain` does.
+                r.handing_off = true;
+                (id, r.table.clone())
+            })
+        })
+    };
+    let Some((split_id, table)) = picked else {
+        return Ok(());
+    };
+    if executor.request_drain(&table) {
+        lock_std(recent).insert(table.clone(), now);
+        info!(
+            worker_id,
+            table = %table,
+            split_id,
+            held = balance.own,
+            min_live = balance.min_live,
+            tables = balance.tables,
+            live_workers = balance.live,
+            share = balance.share,
+            "rebalance: handing off cdc_stream at next safe point"
+        );
+    } else if let Some(r) = lock_std(running).get_mut(&split_id) {
+        r.handing_off = false;
+    }
+    Ok(())
+}
+
+fn is_cdc_stream_split(split: &Split) -> bool {
+    dse_jobs::JobSpec::from_split(split)
+        .and_then(std::result::Result::ok)
+        .is_some_and(|spec| matches!(spec.action, dse_jobs::JobAction::CdcStream(_)))
 }
 
 /// Routes worker lifecycle alerts (`DSE-006` lease lost, `DSE-004` shutdown drain timeout)
@@ -275,6 +530,19 @@ impl RunningWorker {
         stores: WorkerStores,
         executor: Arc<dyn JobExecutor>,
         alerts: WorkerAlertRouter,
+    ) -> Result<Self> {
+        Self::start_with_rebalance(cfg, stores, executor, alerts, RebalanceSettings::from_env())
+            .await
+    }
+
+    /// [`Self::start`] with explicit `cdc_stream` [`RebalanceSettings`] instead of the
+    /// environment.
+    pub async fn start_with_rebalance(
+        cfg: WorkerConfig,
+        stores: WorkerStores,
+        executor: Arc<dyn JobExecutor>,
+        alerts: WorkerAlertRouter,
+        rebalance: RebalanceSettings,
     ) -> Result<Self> {
         cfg.validate()?;
         let stores = Arc::new(stores);
@@ -533,7 +801,13 @@ impl RunningWorker {
         // evenly across workers during startup and after peer SIGKILL failover.
         let reader_count = cfg.reader_concurrency.max(1);
         let max_lease_batch = (reader_count / 12).clamp(1, 8);
+        let running_streams: RunningStreams = Arc::default();
+        let recent_handoffs: RecentHandoffs = Arc::default();
+        let accept_hint: AcceptHint = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let reader_tasks = {
+            let dispatch_streams = Arc::clone(&running_streams);
+            let dispatch_handoffs = Arc::clone(&recent_handoffs);
+            let dispatch_accept = Arc::clone(&accept_hint);
             let stores = Arc::clone(&stores);
             let metrics = Arc::clone(&metrics);
             let executor = Arc::clone(&executor);
@@ -612,17 +886,33 @@ impl RunningWorker {
                         let executor = Arc::clone(&executor);
                         let shutdown = shutdown.clone();
                         let worker_id = worker_id.clone();
+                        let running_streams = Arc::clone(&dispatch_streams);
+                        let recent_handoffs = Arc::clone(&dispatch_handoffs);
+                        let accept_hint = Arc::clone(&dispatch_accept);
                         active.spawn(async move {
                             let _permit = permit;
                             // Long-running CdcStream splits bound their own per-operation
                             // Oracle/Doris concurrency and run across hundreds of tables
                             // concurrently, so they do not pin global one-shot concurrency
                             // slots for their entire lifetime.
-                            let is_cdc_stream = dse_jobs::JobSpec::from_split(&item.split)
-                                .and_then(std::result::Result::ok)
-                                .is_some_and(|spec| {
-                                    matches!(spec.action, dse_jobs::JobAction::CdcStream(_))
-                                });
+                            let is_cdc_stream = is_cdc_stream_split(&item.split);
+
+                            // A table this worker just handed off, or any stream while this
+                            // worker leases `share + 1` and another live worker has room, goes
+                            // back to the queue for another worker instead of piling up here.
+                            if is_cdc_stream && rebalance.enabled {
+                                let cooling = {
+                                    let mut g = lock_std(&recent_handoffs);
+                                    g.retain(|_, at| at.elapsed() < rebalance.cooldown);
+                                    g.contains_key(&item.split.table)
+                                };
+                                let full =
+                                    !accept_hint.load(std::sync::atomic::Ordering::Relaxed);
+                                if cooling || full {
+                                    let _ = stores.work_queue.fail(&item.lease, true).await;
+                                    return;
+                                }
+                            }
 
                             let mut ora_slot = None;
                             let mut dor_slot = None;
@@ -689,6 +979,8 @@ impl RunningWorker {
                                 let wq = Arc::clone(&stores.work_queue);
                                 let lim = Arc::clone(&stores.concurrency_limiter);
                                 let split_lease = item.lease.clone();
+                                let split_id = item.split.id;
+                                let streams = Arc::clone(&running_streams);
                                 let ora_l = ora_slot.clone();
                                 let dor_l = dor_slot.clone();
                                 let sd = shutdown.clone();
@@ -710,16 +1002,35 @@ impl RunningWorker {
                                             let _ = lim.renew(l, lease_ttl).await;
                                         }
                                         if wq.renew(&split_lease, lease_ttl).await.is_err() {
+                                            if let Some(r) = lock_std(&streams).get_mut(&split_id)
+                                            {
+                                                r.lease_lost = true;
+                                            }
                                             break;
                                         }
                                     }
                                 })
                             };
 
+                            if is_cdc_stream {
+                                lock_std(&running_streams).insert(
+                                    item.split.id,
+                                    RunningStream {
+                                        table: item.split.table.clone(),
+                                        started: Instant::now(),
+                                        handing_off: false,
+                                        lease_lost: false,
+                                    },
+                                );
+                            }
                             metrics.inc_jobs_running();
                             let res = executor.execute_split(&item.split).await;
                             let drained_on_shutdown = shutdown.is_shutdown();
                             metrics.dec_jobs_running();
+                            let handed_off = is_cdc_stream
+                                && lock_std(&running_streams)
+                                    .remove(&item.split.id)
+                                    .is_some_and(|r| r.handing_off);
 
                             renew_task.abort();
                             let _ = renew_task.await;
@@ -731,7 +1042,7 @@ impl RunningWorker {
                             }
 
                             match res {
-                                Ok(_) if is_cdc_stream && drained_on_shutdown => {
+                                Ok(_) if is_cdc_stream && (drained_on_shutdown || handed_off) => {
                                     if let Err(error) = stores.work_queue.fail(&item.lease, true).await {
                                         warn!(worker_id = %worker_id, split_id = item.split.id, %error, "failed to requeue drained split");
                                     }
@@ -776,6 +1087,38 @@ impl RunningWorker {
             });
             vec![dispatcher]
         };
+        let mut reader_tasks = reader_tasks;
+        if rebalance.enabled {
+            let stores = Arc::clone(&stores);
+            let executor = Arc::clone(&executor);
+            let shutdown = shutdown.clone();
+            let worker_id = cfg.worker_id.clone();
+            let renew_interval = cfg.lease_renew_interval();
+            let heartbeat_interval = cfg.heartbeat_interval();
+            reader_tasks.push(tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(renew_interval);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await;
+                while !shutdown.is_shutdown() {
+                    ticker.tick().await;
+                    if shutdown.is_shutdown() {
+                        break;
+                    }
+                    if let Err(e) = rebalance_tick(
+                        &stores,
+                        executor.as_ref(),
+                        (&running_streams, &recent_handoffs, &accept_hint),
+                        rebalance,
+                        &worker_id,
+                        heartbeat_interval,
+                    )
+                    .await
+                    {
+                        warn!(worker_id = %worker_id, error = %e, "rebalance tick failed");
+                    }
+                }
+            }));
+        }
 
         info!(
             worker_id = %cfg.worker_id,
@@ -938,5 +1281,137 @@ impl RunningWorker {
             "dse-worker shutdown complete"
         );
         Ok(drained_cleanly)
+    }
+}
+
+#[cfg(test)]
+mod rebalance_tests {
+    use super::*;
+
+    fn streams(ages_secs: &[u64], now: Instant) -> BTreeMap<u64, RunningStream> {
+        ages_secs
+            .iter()
+            .enumerate()
+            .map(|(i, age)| {
+                (
+                    i as u64,
+                    RunningStream {
+                        table: format!("t{i}"),
+                        started: now - Duration::from_secs(*age),
+                        handing_off: false,
+                        lease_lost: false,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn ids(v: &[&str]) -> BTreeSet<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// `owners[i]` leases table `t{i}` (`""` = pending).
+    fn balance(owners: &[&str], live: &[&str], me: &str) -> Balance {
+        let items: Vec<(String, Option<String>)> = owners
+            .iter()
+            .enumerate()
+            .map(|(i, o)| (format!("t{i}"), (!o.is_empty()).then(|| (*o).to_string())))
+            .collect();
+        Balance::compute(&items, &ids(live), me)
+    }
+
+    #[test]
+    fn fair_share_is_ceil_and_tolerates_empty_registry() {
+        assert_eq!(fair_share(20, 5), 4);
+        assert_eq!(fair_share(21, 5), 5);
+        assert_eq!(fair_share(6, 0), 6);
+    }
+
+    #[test]
+    fn hands_off_youngest_eligible_only_above_share_plus_one() {
+        let now = Instant::now() + Duration::from_secs(1000);
+        let cd = Duration::from_secs(30);
+        // 6 tables, 2 workers: share 3; "a" keeps up to 4.
+        let b4 = balance(&["a", "a", "a", "a", "b", "b"], &["a", "b"], "a");
+        assert_eq!(pick_handoff(&streams(&[100; 4], now), &b4, now, cd), None);
+        let b6 = balance(&["a"; 6], &["a", "b"], "a");
+        // Stream 2 is the youngest past the cooldown; stream 4 is still cooling.
+        let s = streams(&[100, 90, 40, 80, 5, 100], now);
+        assert_eq!(pick_handoff(&s, &b6, now, cd), Some(2));
+        // Nothing eligible while every stream is cooling down.
+        assert_eq!(pick_handoff(&streams(&[1; 6], now), &b6, now, cd), None);
+        // Executions whose work lease was lost are never candidates.
+        let mut lost = streams(&[100; 6], now);
+        for r in lost.values_mut() {
+            r.lease_lost = true;
+        }
+        assert_eq!(pick_handoff(&lost, &b6, now, cd), None);
+    }
+
+    /// Chaos seed 4242 (S3): after a SIGSTOP every worker *executed* more than `share + 1`
+    /// streams (lost-lease standbys included), every worker refused requeued items and four
+    /// tables were stranded. Counting from work leases, someone always accepts.
+    #[test]
+    fn requeued_streams_are_never_stranded() {
+        // 20 tables, 3 live workers (share 7): w1 8, w2 8, w3 0 by lease, 4 pending.
+        let mut owners = vec!["w1"; 8];
+        owners.extend(vec!["w2"; 8]);
+        owners.extend(vec![""; 4]);
+        let live = ["w1", "w2", "w3"];
+        let w1 = balance(&owners, &live, "w1");
+        let w3 = balance(&owners, &live, "w3");
+        assert_eq!((w1.share, w1.own, w1.min_live), (7, 8, 0));
+        assert!(!w1.accepts_more(), "w1 is above share and w3 has room");
+        assert!(w3.accepts_more());
+        // Everyone at share + 1 and nobody with room: accept rather than strand.
+        let full = balance(&["a", "a", "b", "b", "c", "c", ""], &["a", "b", "c"], "a");
+        assert_eq!(full.share, 3);
+        assert!(full.accepts_more());
+        // Above share + 1 but nobody has room: no handoff.
+        let even = balance(&["a", "a", "a", "b", "b", "b"], &["a", "b"], "a");
+        assert!(!even.should_hand_off());
+    }
+
+    #[test]
+    fn dead_owners_do_not_count() {
+        // "gone" is not live: its leases are ignored and it is not the minimum.
+        let b = balance(&["a", "a", "a", "gone", "gone"], &["a", "b"], "a");
+        assert_eq!(
+            (b.tables, b.live, b.share, b.own, b.min_live),
+            (5, 2, 3, 3, 0)
+        );
+    }
+
+    #[test]
+    fn stale_heartbeats_do_not_count_as_live() {
+        let t = Utc::now();
+        let rec = |id: &str, ago: i64| dse_core::traits::WorkerRecord {
+            info: WorkerInfo {
+                id: id.into(),
+                host: String::new(),
+                version: String::new(),
+                capabilities: vec![],
+            },
+            started_at: t,
+            heartbeat_at: t - chrono::Duration::seconds(ago),
+            expires_at: t,
+        };
+        let hb = Duration::from_secs(2);
+        let recs = [rec("a", 0), rec("b", 5), rec("c", 7), rec("me", 9)];
+        assert_eq!(live_worker_ids(&recs, "me", hb), ids(&["a", "b", "me"]));
+        assert_eq!(
+            live_worker_ids(&recs[..2], "me", hb),
+            ids(&["a", "b", "me"])
+        );
+        assert_eq!(live_worker_ids(&[], "me", hb), ids(&["me"]));
+    }
+
+    #[test]
+    fn one_handoff_at_a_time() {
+        let now = Instant::now() + Duration::from_secs(1000);
+        let mut s = streams(&[100; 6], now);
+        s.get_mut(&0).unwrap().handing_off = true;
+        let b = balance(&["a"; 6], &["a", "b"], "a");
+        assert_eq!(pick_handoff(&s, &b, now, Duration::ZERO), None);
     }
 }

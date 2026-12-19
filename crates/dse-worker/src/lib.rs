@@ -34,6 +34,8 @@ pub use purge_executor::{
     DorisTableBinding, OracleCdcPurgeTarget, OraclePurgeGuardsProvider, PurgeJobExecutor,
     StateStoreOracleGuardsProvider,
 };
-pub use runtime::{JobExecutor, RunningWorker, StubJobExecutor, WorkerAlertRouter};
+pub use runtime::{
+    JobExecutor, RebalanceSettings, RunningWorker, StubJobExecutor, WorkerAlertRouter,
+};
 pub use scheduler::{LeaderlessScheduler, SchedulerConfig, SchedulerTickReport};
 pub use stores::WorkerStores;

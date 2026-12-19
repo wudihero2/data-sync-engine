@@ -32,7 +32,8 @@ const SCALE_TO: usize = 5;
 /// Scale-out: load time with 2 workers before scaling up, and after scaling down.
 const SCALE_WARMUP_SECS: u64 = 40;
 const SCALE_TAIL_SECS: u64 = 40;
-/// Scale-out: longest wait for the new workers to get tables, and for the takeover.
+/// Scale-out: longest wait for the new workers to get tables (asserted; streams are handed off
+/// by cooperative rebalance, one per worker per 2 s renew interval).
 const SCALE_REBALANCE_LIMIT_SECS: u64 = 120;
 /// Scale-out: wait for an automatic takeover after SIGTERM (lease TTL is 6 s).
 const SCALE_AUTO_TAKEOVER_SECS: u64 = 30;
@@ -1106,6 +1107,12 @@ async fn scale_out(
         "[scale] {SCALE_TO} workers: {:?}; every new worker holds a table after {:?}",
         report.leases_at_5, report.rebalance_after
     );
+    assert!(
+        report.rebalance_after.is_some(),
+        "cooperative rebalance must give every new worker a table within \
+         {SCALE_REBALANCE_LIMIT_SECS}s: {:?}",
+        report.leases_at_5
+    );
 
     // Scale down: SIGTERM (sh builtin) to the 3 workers holding the most tables.
     let mut order: Vec<(usize, String)> = report
@@ -1154,7 +1161,11 @@ async fn scale_out(
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     report.leases_after_stop = lease_counts(&table_leases(pg).await, workers);
-    assert!(report.takeover_after.is_some(), "survivors must automatically take over all {TABLES} tables within {SCALE_AUTO_TAKEOVER_SECS}s: {:?}", report.leases_after_stop);
+    assert!(
+        report.takeover_after.is_some(),
+        "survivors must automatically take over all {TABLES} tables within {SCALE_AUTO_TAKEOVER_SECS}s: {:?}",
+        report.leases_after_stop
+    );
     for h in stops {
         let (id, took) = h.await.expect("stop worker");
         eprintln!("[scale] {id} exited {took:?} after SIGTERM");
