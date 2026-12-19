@@ -1,4 +1,4 @@
-Doris Sync Engine ({{ .Release.Name }}) has been rendered in namespace "{{ .Release.Namespace }}".
+Data Sync Engine ({{ .Release.Name }}) has been rendered in namespace "{{ .Release.Namespace }}".
 
 Coordination mode : {{ .Values.coordination.mode }}
 metaStore mode    : {{ include "dse.metaMode" . }}

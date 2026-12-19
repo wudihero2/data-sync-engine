@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stop and remove doris-sync-engine dev containers (preserves volumes).
+# Stop and remove data-sync-engine dev containers (preserves volumes).
 #
 # Usage:
 #   ./dev/scripts/down.sh

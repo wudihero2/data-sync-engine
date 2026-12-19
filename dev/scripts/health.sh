@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check health of doris-sync-engine dev endpoints and print a status table.
+# Check health of data-sync-engine dev endpoints and print a status table.
 # Exits 0 if all checked endpoints are healthy, non-zero otherwise.
 #
 # Usage:

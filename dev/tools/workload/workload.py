@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Oracle workload generator for doris-sync-engine dev/test environment.
+"""Oracle workload generator for data-sync-engine dev/test environment.
 
 Uses python-oracledb in thin mode (no Oracle Instant Client required).
 
@@ -645,7 +645,7 @@ def run_rollback(conn: oracledb.Connection, args: argparse.Namespace, schema: st
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Oracle workload generator for doris-sync-engine (python-oracledb thin mode)."
+        description="Oracle workload generator for data-sync-engine (python-oracledb thin mode)."
     )
     p.add_argument(
         "--dsn",

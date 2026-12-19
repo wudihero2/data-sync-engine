@@ -1,6 +1,6 @@
-# doris-sync-engine Local Dev / Test Environment (`dev/`)
+# data-sync-engine Local Dev / Test Environment (`dev/`)
 
-Reproducible, scriptable local stack for integration, correctness, and performance testing of `doris-sync-engine`.
+Reproducible, scriptable local stack for integration, correctness, and performance testing of `data-sync-engine`.
 
 Compose project name is fixed to **`dse`**, all container names are prefixed **`dse-`**, the Docker network uses a dedicated non-overlapping subnet (`172.30.90.0/24`), and **all host ports are bound to `127.0.0.1` only**.
 

@@ -1,4 +1,4 @@
-//! `dse-dq` — Data-quality verification checks for `doris-sync-engine`
+//! `dse-dq` — Data-quality verification checks for `data-sync-engine`
 //! (`docs/design.md` sections 2.3 and 13.1; `docs/schema.md` section 4.3).
 //!
 //! Implements [`dse_core::traits::DqCheck`] for:

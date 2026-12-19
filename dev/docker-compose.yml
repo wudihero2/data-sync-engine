@@ -1,4 +1,4 @@
-# doris-sync-engine local dev/test environment
+# data-sync-engine local dev/test environment
 # Project name is fixed to "dse" so containers and volumes never collide with other stacks.
 # All host ports are bound to 127.0.0.1 only.
 #

@@ -1,4 +1,4 @@
-# Default values for doris-sync-engine (`dse`).
+# Default values for data-sync-engine (`dse`).
 #
 # Security rule: NEVER place plaintext passwords, tokens, or connection URLs
 # containing credentials in values files. Reference pre-created Kubernetes
@@ -8,7 +8,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  repository: registry.corp.local/dse/doris-sync-engine
+  repository: registry.corp.local/dse/data-sync-engine
   tag: "0.1.0"
   pullPolicy: IfNotPresent
 

@@ -1,4 +1,4 @@
-//! `dse-server` — Web console and HTTP API for `doris-sync-engine`.
+//! `dse-server` — Web console and HTTP API for `data-sync-engine`.
 //!
 //! Provides:
 //! - Configurable storage backends via [`StoreBundle`] (`local` using `dse-coord-local` +

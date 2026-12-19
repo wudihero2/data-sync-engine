@@ -64,7 +64,7 @@ impl AlertLang {
     }
 }
 
-/// Every operational alert raised by `doris-sync-engine`.
+/// Every operational alert raised by `data-sync-engine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {

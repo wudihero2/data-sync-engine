@@ -1,4 +1,4 @@
-# doris-sync-engine
+# data-sync-engine
 
 把公司三台 Oracle（MFGA、MFGB、MES）的資料同步到 Doris 的 Rust 引擎，附網頁主控台。目標是取代現有的 CDC runner 和 cdc-console，成為 all-in-one 的最終版本。
 

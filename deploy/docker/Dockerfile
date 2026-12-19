@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # =============================================================================
-# Multi-stage production Dockerfile for doris-sync-engine
+# Multi-stage production Dockerfile for data-sync-engine
 # Builds: dse-server, dse (CLI), and dse-worker (worker binary).
 #
 # Pinned base images (override via --build-arg for offline company mirror):
@@ -92,9 +92,9 @@ RUN set -eu; \
 # -----------------------------------------------------------------------------
 FROM ${DEBIAN_IMAGE} AS runtime
 
-LABEL org.opencontainers.image.title="doris-sync-engine" \
+LABEL org.opencontainers.image.title="data-sync-engine" \
       org.opencontainers.image.description="Oracle to Apache Doris CDC & batch sync engine (dse-server, dse-worker, dse CLI)" \
-      org.opencontainers.image.source="https://internal.example.invalid/doris-sync-engine"
+      org.opencontainers.image.source="https://github.com/wudihero2/data-sync-engine"
 
 RUN set -eu; \
     apt-get update; \

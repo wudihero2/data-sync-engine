@@ -540,7 +540,7 @@ pub static ZH_TW: Strings = Strings {
 
 pub static EN: Strings = Strings {
     html_lang: "en",
-    app_name: "Doris Sync Engine Console",
+    app_name: "Data Sync Engine Console",
     menu: "Menu",
     language: "Language",
     logout: "Sign out",

@@ -1,5 +1,5 @@
 //! `dse-ops` — Operational secrets, alert catalogue, and notification delivery for
-//! `doris-sync-engine`.
+//! `data-sync-engine`.
 //!
 //! Provides:
 //! - [`SecretProvider`] implementations: [`EnvSecretProvider`] (`env:NAME`),

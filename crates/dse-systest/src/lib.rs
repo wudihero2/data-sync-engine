@@ -1,4 +1,4 @@
-//! End-to-end operator-flow system test helpers for `doris-sync-engine`.
+//! End-to-end operator-flow system test helpers for `data-sync-engine`.
 //!
 //! The live system test (`tests/operator_flow_it.rs`, gated by `--features it`) builds and runs
 //! the real `dse-server`, `dse-worker`, and `dse` CLI binaries against live PostgreSQL, Oracle,

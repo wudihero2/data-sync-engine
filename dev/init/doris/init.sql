@@ -1,4 +1,4 @@
--- Doris initialization SQL for doris-sync-engine local dev/test environment.
+-- Doris initialization SQL for data-sync-engine local dev/test environment.
 -- Executed by dev/init/doris/init.sh (which substitutes ${DB_PREFIX}, ${DORIS_USER}, ${DORIS_PASSWORD}).
 -- Default databases: log, raw, raw_v, dse_meta, dse_test; user: dse.
 

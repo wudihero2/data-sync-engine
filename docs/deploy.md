@@ -1,6 +1,6 @@
 # 離線企業叢集部署指南（Docker / Helm / KEDA / MinIO）
 
-本文件說明如何在無對外網路（air-gapped）的公司 Kubernetes 叢集中，建置並部署 `doris-sync-engine`（包含 `dse-server`、`dse-worker` 與 `dse` CLI）。支援兩種協調模式（`pg` 與 `k8s`）、MinIO S3 `StateStore`，以及選配的 KEDA 自動擴縮。
+本文件說明如何在無對外網路（air-gapped）的公司 Kubernetes 叢集中，建置並部署 `data-sync-engine`（包含 `dse-server`、`dse-worker` 與 `dse` CLI）。支援兩種協調模式（`pg` 與 `k8s`）、MinIO S3 `StateStore`，以及選配的 KEDA 自動擴縮。
 
 ## 1. 部署前準備與離線打包（Image Mirror 與 Bundle）
 
@@ -36,7 +36,7 @@ sha256sum instantclient-basiclite-linux.x64-23.6.0.24.10.zip
 
 3. 若建置機完全離線，請先於可連網環境執行 `cargo vendor` 並設定 `.cargo/config.toml` 指向 vendor 目錄，再傳入 `--build-arg CARGO_OFFLINE=--offline`。
 
-### 1.2 建置並推送 `doris-sync-engine` 映像
+### 1.2 建置並推送 `data-sync-engine` 映像
 
 `ORACLE_IC_SHA256` 為必填參數，未替換預設 placeholder 時建置會直接中止：
 
@@ -47,16 +47,16 @@ docker build \
   --build-arg DEBIAN_IMAGE=registry.corp.local/mirror/debian:12.10-slim \
   --build-arg ORACLE_IC_URL=https://mirror.corp.local/oracle/instantclient-basiclite-linux.x64-23.6.0.24.10.zip \
   --build-arg ORACLE_IC_SHA256=<請填入驗證過的64碼SHA256> \
-  -t registry.corp.local/dse/doris-sync-engine:0.1.0 \
+  -t registry.corp.local/dse/data-sync-engine:0.1.0 \
   .
 
-docker push registry.corp.local/dse/doris-sync-engine:0.1.0
+docker push registry.corp.local/dse/data-sync-engine:0.1.0
 ```
 
 若需要離線 tar 檔搬運，可使用 `docker save` / `ctr images import`：
 
 ```sh
-docker save registry.corp.local/dse/doris-sync-engine:0.1.0 -o dse-0.1.0.tar
+docker save registry.corp.local/dse/data-sync-engine:0.1.0 -o dse-0.1.0.tar
 ```
 
 ### 1.3 打包離線 Helm Chart
@@ -118,7 +118,7 @@ kubectl -n dse create secret generic dse-s3-secret \
 
 ```yaml
 image:
-  repository: registry.corp.local/dse/doris-sync-engine
+  repository: registry.corp.local/dse/data-sync-engine
   tag: "0.1.0"
   pullPolicy: IfNotPresent
 
@@ -218,7 +218,7 @@ k8s+pg（PG 只當存放處）與 k8s+s3 都可以使用。`scripts/helm-check.s
 
 ```yaml
 image:
-  repository: registry.corp.local/dse/doris-sync-engine
+  repository: registry.corp.local/dse/data-sync-engine
   tag: "0.1.0"
 
 imagePullSecrets:

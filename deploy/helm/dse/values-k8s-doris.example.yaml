@@ -5,7 +5,7 @@
 # All credentials are referenced via pre-created Kubernetes Secrets (`existingSecret`).
 
 image:
-  repository: registry.corp.local/dse/doris-sync-engine
+  repository: registry.corp.local/dse/data-sync-engine
   tag: "0.1.0"
   pullPolicy: IfNotPresent
 

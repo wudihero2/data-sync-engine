@@ -1,6 +1,6 @@
 # `dse-dq` — Data-Quality Verification Checks
 
-Implements the [`dse_core::traits::DqCheck`] contract for `doris-sync-engine` (`docs/design.md` sections 2.3 and 13.1; `docs/schema.md` section 4.3).
+Implements the [`dse_core::traits::DqCheck`] contract for `data-sync-engine` (`docs/design.md` sections 2.3 and 13.1; `docs/schema.md` section 4.3).
 
 ## Checks
 

@@ -3,7 +3,7 @@ name = "dse-coord-k8s"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Kubernetes Lease leader-memory coordination for doris-sync-engine"
+description = "Kubernetes Lease leader-memory coordination for data-sync-engine"
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 apiVersion: v2
 name: dse
-description: Doris Sync Engine (Oracle to Apache Doris CDC & batch synchronization) supporting PG and K8s Lease coordination modes
+description: Data Sync Engine (Oracle to Apache Doris CDC & batch synchronization) supporting PG and K8s Lease coordination modes
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
@@ -10,4 +10,4 @@ keywords:
   - cdc
   - sync
   - keda
-home: https://internal.example.invalid/doris-sync-engine
+home: https://github.com/wudihero2/data-sync-engine

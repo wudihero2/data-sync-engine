@@ -1,4 +1,4 @@
--- Parameterized Oracle source schema initializer for doris-sync-engine dev/test.
+-- Parameterized Oracle source schema initializer for data-sync-engine dev/test.
 --
 -- Usage (inside target PDB as SYSDBA):
 --   @source_schema.sql <OWNER> <OWNER_PW> <READER> <READER_PW> <READER_DBA> <READER_DBA_PW>

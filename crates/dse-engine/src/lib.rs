@@ -1,4 +1,4 @@
-//! `dse-engine` (part 1) — Job runtime and correctness core for `doris-sync-engine`.
+//! `dse-engine` (part 1) — Job runtime and correctness core for `data-sync-engine`.
 //!
 //! Provides:
 //! - Enumerator / Reader runtime with sticky `LeaseStore` leases, fencing tokens,

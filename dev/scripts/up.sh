@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start the doris-sync-engine local dev stack (compose project: dse).
+# Start the data-sync-engine local dev stack (compose project: dse).
 #
 # Usage:
 #   ./dev/scripts/up.sh                         # default profile (~7 GiB)

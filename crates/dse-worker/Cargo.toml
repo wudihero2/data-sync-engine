@@ -3,7 +3,7 @@ name = "dse-worker"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Worker pod process shell for doris-sync-engine (coordination, state, heartbeats, Enumerator/Reader runtime, health/metrics, alerts)"
+description = "Worker pod process shell for data-sync-engine (coordination, state, heartbeats, Enumerator/Reader runtime, health/metrics, alerts)"
 
 [features]
 default = []

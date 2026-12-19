@@ -25,7 +25,7 @@ use std::time::Duration;
 use tracing::{error, info};
 
 #[derive(Debug, Parser)]
-#[command(name = "dse-worker", version, about = "Doris Sync Engine worker pod")]
+#[command(name = "dse-worker", version, about = "Data Sync Engine worker pod")]
 struct Args {
     /// Path to optional YAML configuration file (env overrides apply on top).
     #[arg(long, env = "DSE_WORKER_CONFIG")]

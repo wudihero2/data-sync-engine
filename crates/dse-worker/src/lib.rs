@@ -1,4 +1,4 @@
-//! `dse-worker` — Worker pod process shell for `doris-sync-engine`.
+//! `dse-worker` — Worker pod process shell for `data-sync-engine`.
 //!
 //! Provides:
 //! - Single YAML configuration with environment variable overrides ([`WorkerConfig`])

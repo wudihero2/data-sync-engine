@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Wait for doris-sync-engine dev services to become ready.
+# Wait for data-sync-engine dev services to become ready.
 #
 # Usage:
 #   ./dev/scripts/wait-for.sh [--timeout SEC] [--profile multi-be] [service ...]

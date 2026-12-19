@@ -1,4 +1,4 @@
-# doris-sync-engine 設計
+# data-sync-engine 設計
 
 > 2026-12-18 依 [open-questions.md](open-questions.md) 的十次討論整理。括號裡的「Q 數字」是對應的問題編號。
 

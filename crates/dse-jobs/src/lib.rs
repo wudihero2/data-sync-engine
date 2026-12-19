@@ -68,7 +68,7 @@ pub struct JobSpec {
     pub action: JobAction,
 }
 
-/// Concrete action variants covering every operational job in `doris-sync-engine`.
+/// Concrete action variants covering every operational job in `data-sync-engine`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobAction {

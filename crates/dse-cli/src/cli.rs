@@ -14,7 +14,7 @@ pub const EXIT_SERVER_ERROR: i32 = 4;
 #[command(
     name = "dse",
     version,
-    about = "Doris Sync Engine CLI (thin HTTP client)"
+    about = "Data Sync Engine CLI (thin HTTP client)"
 )]
 pub struct Cli {
     /// Base URL of dse-server (e.g. http://127.0.0.1:8080).

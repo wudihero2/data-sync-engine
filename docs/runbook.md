@@ -1,4 +1,4 @@
-# Doris Sync Engine 維運手冊（Operations Runbook）
+# Data Sync Engine 維運手冊（Operations Runbook）
 
 本手冊供維運與 DBA 團隊在日常監控、高風險變更、告警排查與故障復原時使用。所有操作皆以主控台（`dse-server`）與 CLI（`dse`）為標準入口，確保 RBAC 權限控管、雙人覆核（two-person approval）與只新增不修改的稽核紀錄（`dse_audit`）完整生效。
 

@@ -4,7 +4,7 @@
 
 ## 1. 這個工作的性質
 
-| | Flink / Arroyo | doris-sync-engine |
+| | Flink / Arroyo | data-sync-engine |
 |---|---|---|
 | 工作單位 | 一條 dataflow，算子之間一直傳資料 | **幾百到幾千張表，各自獨立** |
 | shuffle | 一直在傳 | **不需要**（第 9 節） |
