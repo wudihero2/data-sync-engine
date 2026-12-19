@@ -317,7 +317,8 @@ impl EngineSource for SlowSource {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// Measure only simulated I/O time. CPU load must not count against the overlap budget.
+#[tokio::test(start_paused = true)]
 async fn backlog_is_read_by_two_readers_from_a_private_queue() {
     let clock: Arc<dyn Clock> = Arc::new(WallClock);
     let m = Mirror::on(Arc::clone(&clock));
@@ -342,7 +343,7 @@ async fn backlog_is_read_by_two_readers_from_a_private_queue() {
     let h = CdcHandle::start(&w1, T, CdcStreamParams::default(), 1)
         .await
         .unwrap();
-    let t = Instant::now();
+    let t = tokio::time::Instant::now();
     let mut rounds = 0;
     for _ in 0..100 {
         match h.step().await.unwrap() {

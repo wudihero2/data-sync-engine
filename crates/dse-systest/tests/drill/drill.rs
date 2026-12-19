@@ -23,6 +23,9 @@ const WORKERS: usize = 3;
 const SEED_ROWS: i64 = 200;
 const LOAD_THREADS: usize = 4;
 const LEASE_TTL_SECS: u64 = 6;
+fn short_drill() -> bool {
+    std::env::var("DSE_IT_SHORT").as_deref() == Ok("1")
+}
 const CHAOS_SECS: u64 = 240;
 /// Worker default S3 checkpoint retention (`state_store.s3.retention`).
 const S3_RETENTION: usize = 10;
@@ -223,6 +226,7 @@ fn binaries() -> (PathBuf, PathBuf, PathBuf) {
                 .current_dir(&root)
                 .args([
                     "build",
+                    "-j1", // Serialize links inside the memory-limited runner.
                     "--bin",
                     "dse-server",
                     "--bin",
@@ -1053,7 +1057,8 @@ async fn scale_out(
     report: &mut Report,
 ) {
     let mut double = Vec::new();
-    let warm_until = Instant::now() + Duration::from_secs(SCALE_WARMUP_SECS);
+    let warm_until =
+        Instant::now() + Duration::from_secs(if short_drill() { 12 } else { SCALE_WARMUP_SECS });
     while Instant::now() < warm_until {
         sample_leases(pg, report, &mut double).await;
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1400,6 +1405,13 @@ fn schedule(rng: &mut Rng) -> Vec<(u64, Event)> {
         (rng.range(25, 200), Event::KillRandom),
         (rng.range(25, 200), Event::KillRandom),
     ];
+    // Compress only the injection schedule. Keep every fault, real TTL,
+    // outage duration, takeover deadline and final convergence check.
+    if short_drill() {
+        for (at, _) in &mut ev {
+            *at = at.div_ceil(2);
+        }
+    }
     ev.sort_by_key(|(t, _)| *t);
     ev
 }
@@ -1973,8 +1985,9 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
         }
     }
     let rest = match scenario {
-        Scenario::Chaos => Duration::from_secs(CHAOS_SECS).saturating_sub(t0.elapsed()),
-        Scenario::ScaleOut => Duration::from_secs(SCALE_TAIL_SECS),
+        Scenario::Chaos => Duration::from_secs(if short_drill() { 135 } else { CHAOS_SECS })
+            .saturating_sub(t0.elapsed()),
+        Scenario::ScaleOut => Duration::from_secs(if short_drill() { 12 } else { SCALE_TAIL_SECS }),
     };
     tokio::time::sleep(rest).await;
     stop.store(true, Ordering::SeqCst);

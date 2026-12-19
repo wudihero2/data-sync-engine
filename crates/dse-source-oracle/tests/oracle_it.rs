@@ -340,12 +340,37 @@ async fn planner_coverage_sum_of_chunks_equals_count_star() {
     // plans afterwards (the pipeline then falls back to the sampled plan).
     let mut late = ffs_req.clone();
     late.timeout = Some(Duration::from_millis(1));
+    // The warm 200-row query can finish within 1 ms. Exercise real cancellation
+    // on a separate indexed relation without changing the coverage fixture.
+    let owner = owner_connect(&env);
+    let reader = dse_source_oracle::config::quote_ident(&env.dba_user).unwrap();
+    owner.execute("CREATE TABLE DSE_PLAN_TIMEOUT AS SELECT LEVEL AS ORDER_ID FROM DUAL CONNECT BY LEVEL <= 100000", &[]).unwrap();
+    owner
+        .execute(
+            "ALTER TABLE DSE_PLAN_TIMEOUT ADD PRIMARY KEY (ORDER_ID)",
+            &[],
+        )
+        .unwrap();
+    owner
+        .execute(
+            &format!("GRANT SELECT ON DSE_PLAN_TIMEOUT TO {reader}"),
+            &[],
+        )
+        .unwrap();
+    let slow_meta = dba_client
+        .table_metadata(&env.owner_user, "DSE_PLAN_TIMEOUT")
+        .await
+        .unwrap();
     let started = std::time::Instant::now();
-    let err = dba_client.plan_chunks(&wo_meta, &late).await.unwrap_err();
+    let result = dba_client.plan_chunks(&slow_meta, &late).await;
+    let elapsed = started.elapsed();
+    owner
+        .execute("DROP TABLE DSE_PLAN_TIMEOUT PURGE", &[])
+        .unwrap();
+    let err = result.unwrap_err();
     assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "interrupt took {:?}",
-        started.elapsed()
+        elapsed < Duration::from_secs(30),
+        "interrupt took {elapsed:?}"
     );
     let msg = err.to_string();
     assert!(

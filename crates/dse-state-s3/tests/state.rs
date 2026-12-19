@@ -106,7 +106,7 @@ async fn partial_results_and_restart() {
 }
 proptest::proptest! {
     #[test] fn interleaved_writers_and_gc(tokens in proptest::collection::vec(1u64..20,1..100),keep in 1usize..15) {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let op=Operator::new(services::Memory::default()).unwrap();
             let writers:Vec<_>=(0..20).map(|_|S3StateStore::new(op.clone()).with_retention(keep).unwrap()).collect();
             let mut winner:Option<Checkpoint>=None;

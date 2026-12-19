@@ -1,6 +1,6 @@
 //! Scenario Q: Deterministic chaos simulation + property-based verification.
 //!
-//! Runs 120 deterministic seeds (seeds `1..=120`, 180 interleaved steps per seed = 21,600 events)
+//! Runs 200 deterministic seeds (seeds `1..=200`, 180 interleaved steps per seed = 36,000 events)
 //! PLUS a `proptest` shrinking suite. Each run randomly interleaves:
 //! - Oracle INSERT, UPDATE, UK-changing UPDATE (`B` + `U` sharing `SERIAL_ID`), DELETE
 //! - Long transactions held across arbitrary steps before commit (out-of-order `SERIAL_ID`s)
@@ -551,7 +551,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     stats
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scenario_q_deterministic_simulation_200_seeds() {
     tokio::time::timeout(Duration::from_secs(60), async {
         let mut total_ops = 0usize;
@@ -562,10 +562,17 @@ async fn scenario_q_deterministic_simulation_200_seeds() {
         let mut total_switches = 0usize;
         let mut total_ooms = 0usize;
 
+        // Each seed owns its fake stores and clock. Run independent seeds on two executor threads.
+        let mut runs = tokio::task::JoinSet::new();
         for seed in 1u64..=200 {
-            let st = tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(seed, 180))
-                .await
-                .unwrap_or_else(|_| panic!("seed {seed} timed out after 10s"));
+            runs.spawn(async move {
+                tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(seed, 180))
+                    .await
+                    .unwrap_or_else(|_| panic!("seed {seed} timed out after 10s"))
+            });
+        }
+        while let Some(result) = runs.join_next().await {
+            let st = result.unwrap();
             total_ops += st.ops_applied;
             total_crashes += st.crashes;
             total_zombies += st.zombies_fenced;

@@ -256,11 +256,24 @@ fn seed(conns: &[&oracle::Connection], t: &str, prefix: &str, n: usize, seed: u6
 /// A random writer on its own key namespace: inserts, updates (some changing the key),
 /// deletes, committing every few operations. With several connections every operation is
 /// applied identically to each (mirrored sources).
-fn writer(conns: Vec<oracle::Connection>, t: String, ns: String, ops: usize, seed: u64) {
+fn writer(
+    conns: Vec<oracle::Connection>,
+    t: String,
+    ns: String,
+    ops: usize,
+    seed: u64,
+    stop: Arc<AtomicBool>,
+) {
+    let short = std::env::var("DSE_IT_SHORT").as_deref() == Ok("1");
     let mut rng = StdRng::seed_from_u64(seed);
     let mut keys: Vec<(String, i64)> = Vec::new();
     let mut next = 0usize;
+    // Keep producing through the tested operation even on a fast database.
+    // A minimum workload also covers cases which join immediately.
     for op in 0..ops {
+        if short && op >= 250 && stop.load(Ordering::Relaxed) {
+            break;
+        }
         let pick = rng.random_range(0..10);
         if keys.is_empty() || pick < 4 {
             let (q, s, u) = upsert_values(&mut rng);
@@ -520,13 +533,7 @@ impl Fx {
         ctx
     }
 
-    fn start_writers(
-        &self,
-        mirrored: bool,
-        threads: usize,
-        ops: usize,
-        seed: u64,
-    ) -> Vec<std::thread::JoinHandle<()>> {
+    fn start_writers(&self, mirrored: bool, threads: usize, ops: usize, seed: u64) -> Writers {
         self.start_writers_long(mirrored, threads, ops, seed, Duration::ZERO)
     }
 
@@ -538,16 +545,18 @@ impl Fx {
         ops: usize,
         seed: u64,
         long_delay: Duration,
-    ) -> Vec<std::thread::JoinHandle<()>> {
+    ) -> Writers {
+        let stop = Arc::new(AtomicBool::new(false));
         let mut out = Vec::new();
         for i in 0..threads {
+            let stop = stop.clone();
             let (env, t) = (self.env.clone(), self.t.clone());
             out.push(std::thread::spawn(move || {
                 let mut conns = vec![owner_conn(&env, &env.a)];
                 if mirrored {
                     conns.push(owner_conn(&env, &env.b));
                 }
-                writer(conns, t, format!("W{i}_"), ops, seed + i as u64);
+                writer(conns, t, format!("W{i}_"), ops, seed + i as u64, stop);
             }));
         }
         let (env, t) = (self.env.clone(), self.t.clone());
@@ -560,13 +569,19 @@ impl Fx {
             long_and_rollback(conns, t, long_delay, Duration::from_secs(6));
             done.store(true, Ordering::SeqCst);
         }));
-        out
+        Writers { stop, handles: out }
     }
 }
 
-async fn join_all(ws: Vec<std::thread::JoinHandle<()>>) {
+struct Writers {
+    stop: Arc<AtomicBool>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+async fn join_all(ws: Writers) {
+    ws.stop.store(true, Ordering::Relaxed);
     tokio::task::spawn_blocking(move || {
-        for w in ws {
+        for w in ws.handles {
             w.join().expect("writer thread panicked");
         }
     })
@@ -909,7 +924,7 @@ async fn switch_source_mfga_to_mfgb() {
             "the long transaction must be open across the switch"
         );
         assert!(
-            ws.iter().any(|w| !w.is_finished()),
+            ws.handles.iter().any(|w| !w.is_finished()),
             "writers must still run across the switch"
         );
         let out = run_switch_source(
@@ -980,7 +995,7 @@ async fn switch_source_after_a_stall_both_ways() {
         fx.ctx.pause.pause(&fx.table);
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(
-            ws.iter().any(|w| !w.is_finished()),
+            ws.handles.iter().any(|w| !w.is_finished()),
             "writers must still run across the second switch"
         );
         h.stop();

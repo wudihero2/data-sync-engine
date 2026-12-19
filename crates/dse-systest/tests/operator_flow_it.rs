@@ -85,6 +85,7 @@ fn build_real_binaries_once() -> (PathBuf, PathBuf, PathBuf) {
             cmd.current_dir(&root)
                 .args([
                     "build",
+                    "-j1", // Serialize links inside the memory-limited runner.
                     "--bin",
                     "dse-server",
                     "--bin",

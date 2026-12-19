@@ -65,8 +65,10 @@ fi
 export DSE_PG_URL
 DSE_PG_URL="$(python3 -c 'import os,urllib.parse as u; e=os.environ; print("postgresql://"+u.quote(e["POSTGRES_USER"],safe="")+":"+u.quote(e["POSTGRES_PASSWORD"],safe="")+"@127.0.0.1:"+e.get("POSTGRES_PORT","15432")+"/"+u.quote(e["POSTGRES_DB"],safe=""))')"
 # Finish both builds before the first test opens a live store.
-args=(--features it -p dse-worker --test storage_matrix -p dse-server --test store_select_it)
+args=(--features it -p dse-worker --test storage_matrix)
+# it.sh already ran the server matrix in the host suite.
+if [[ ${1:-} != --worker-only ]]; then args+=(-p dse-server --test store_select_it); fi
 cargo test "${args[@]}" --no-run
 idle
-cargo test "${args[@]}" -- --skip pg_coordination_with_each_meta_store --test-threads=1 --nocapture
+cargo test "${args[@]}" --no-fail-fast -- --skip pg_coordination_with_each_meta_store --test-threads=1 --nocapture
 echo "Local Kubernetes rows use a fake Lease API. Run scripts/matrix.sh --k8s separately for real Leases."

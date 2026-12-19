@@ -84,7 +84,14 @@ pub async fn concurrency_limiter<T: ConcurrencyLimiter + 'static>(
     let mut tasks = tokio::task::JoinSet::new();
     for n in 0..100 {
         let s = s.clone();
-        tasks.spawn(async move { s.acquire("oracle", &n.to_string(), 3, TTL).await.unwrap() });
+        // A queued contender can legitimately acquire a second-generation
+        // slot if the first lease expires during this 100-way race. Keep
+        // the initial grants alive until we can check them together.
+        tasks.spawn(async move {
+            s.acquire("oracle", &n.to_string(), 3, Duration::from_secs(120))
+                .await
+                .unwrap()
+        });
     }
     let mut held = Vec::new();
     while let Some(r) = tasks.join_next().await {
@@ -93,7 +100,11 @@ pub async fn concurrency_limiter<T: ConcurrencyLimiter + 'static>(
         }
     }
     assert_eq!(held.len(), 3);
-    s.renew(&held[0], TTL).await.unwrap();
+    // Verify that all three are still valid, then exercise the original
+    // short expiration interval and stale-release check.
+    for lease in &held {
+        s.renew(lease, TTL).await.unwrap();
+    }
     advance(TTL);
     let next = s.acquire("oracle", "new", 3, TTL).await.unwrap().unwrap();
     assert!(next.token > held.iter().map(|l| l.token).max().unwrap());

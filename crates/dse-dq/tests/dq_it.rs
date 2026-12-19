@@ -785,7 +785,10 @@ async fn pg_dq_result_sink_roundtrip_when_pg_url_is_configured() {
 #[tokio::test]
 async fn doris_dq_queries_succeed_with_non_default_meta_column_names() {
     let required = std::env::var("DSE_IT_REQUIRED").as_deref() == Ok("1");
-    let host = std::env::var("DSE_DORIS_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into());
+    let Ok(host) = std::env::var("DSE_DORIS_MYSQL_HOST") else {
+        assert!(!required, "DSE_DORIS_MYSQL_HOST is required");
+        return;
+    };
     let port: u16 = std::env::var("DSE_DORIS_MYSQL_PORT")
         .ok()
         .and_then(|v| v.parse().ok())

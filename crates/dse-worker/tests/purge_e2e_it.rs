@@ -479,7 +479,8 @@ async fn live_worker_oracle_cdc_purge_executes_and_emits_dse_009() {
             "mfg__ora_cdc",
             JobAction::Purge(PurgeParams {
                 target: PurgeTarget::OracleCdc,
-                retention_days: Some(3),
+                // Approval freezes the cutoff. An approved rolling window is rejected.
+                before_time: Some(Utc::now() - chrono::Duration::days(3)),
                 method: Some("delete".into()),
                 source: Some("ora_purge_it".into()),
                 batch_rows: Some(100),

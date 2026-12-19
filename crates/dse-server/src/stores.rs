@@ -1245,7 +1245,7 @@ mod tests {
     }
 
     /// S3 unreachable: same (no live S3 needed, nothing listens on the port).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn an_unreachable_s3_state_store_fails_guard_reads() {
         let cfg = StateStoreConfig {
             mode: StateStoreMode::S3,
