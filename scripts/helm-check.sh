@@ -17,8 +17,8 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 echo "[helm-check] 1/5 helm lint (pg mode, default values)"
 helm lint "${CHART_DIR}"
 
-echo "[helm-check] 2/5 helm lint (k8s mode + MinIO S3 state)"
-helm lint "${CHART_DIR}" -f "${CHART_DIR}/values-k8s-minio.example.yaml"
+echo "[helm-check] 2/5 helm lint (k8s mode + Doris state)"
+helm lint "${CHART_DIR}" -f "${CHART_DIR}/values-k8s-doris.example.yaml"
 
 echo "[helm-check] 3/5 helm lint (pg mode + KEDA enabled)"
 helm lint "${CHART_DIR}" -f "${CHART_DIR}/values-pg.example.yaml"
@@ -29,7 +29,7 @@ helm template dse-pg "${CHART_DIR}" -n dse \
     > "${TMP_DIR}/pg.yaml"
 
 helm template dse-k8s "${CHART_DIR}" -n dse \
-    -f "${CHART_DIR}/values-k8s-minio.example.yaml" \
+    -f "${CHART_DIR}/values-k8s-doris.example.yaml" \
     --set keda.enabled=false \
     > "${TMP_DIR}/k8s.yaml"
 
@@ -86,11 +86,13 @@ expect_render_failure "stateStore.mode=pg needs coordination.mode=pg" "${K8S_ARG
 expect_render_failure "stateStore.mode must be 'pg', 'doris', or 's3', got 'local'" "${K8S_ARGS[@]}" --set stateStore.mode=local
 expect_render_failure "stateStore.mode must be 'pg', 'doris', or 's3', got 'local'" --set stateStore.mode=local
 expect_render_failure "secrets.doris.enabled is required when stateStore.mode=doris" --set stateStore.mode=doris --set secrets.doris.enabled=false
-expect_render_failure "secrets.s3.endpoint and secrets.s3.bucket are required" "${K8S_ARGS[@]}" --set stateStore.mode=s3
+expect_render_failure "secrets.s3.endpoint and secrets.s3.bucket are required" --set stateStore.mode=s3
+# k8s coordination has no shared ConfigStore without Doris: each pod would keep its own config.
+expect_render_failure "stateStore.mode=s3 cannot be used with coordination.mode=k8s" "${K8S_ARGS[@]}" --set stateStore.mode=s3 --set secrets.s3.endpoint=http://s3:9000
 expect_render_failure "secrets.s3.existingSecret is required" --set stateStore.mode=s3 --set secrets.s3.existingSecret= --set secrets.s3.endpoint=http://s3:9000
 # The workable ones still render.
 helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set stateStore.mode=doris >/dev/null
-helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set stateStore.mode=s3 --set secrets.s3.endpoint=http://s3:9000 >/dev/null
+helm template x "${CHART_DIR}" -n dse --set stateStore.mode=s3 --set secrets.s3.endpoint=http://s3:9000 >/dev/null
 if helm template x "${CHART_DIR}" --set server.oidc.enabled=true \
     --set server.oidc.issuerUrl=https://sso.example.com/realms/corp \
     --set server.oidc.clientSecret.existingSecret=s \
@@ -191,6 +193,11 @@ def assert_common_invariants(label: str, docs: list[str]):
                         break
                     block.append(nxt)
                 block_text = "\n".join(block)
+                # `*_SECRET_REF` names a secret (`env:VAR` / `file:/path`) rather than holding one.
+                if env_name.endswith("_SECRET_REF") and re.search(
+                    r'value:\s*"?(env|file):', block_text
+                ):
+                    continue
                 assert "secretKeyRef:" in block_text, (
                     f"{label} Deployment/{name} env {env_name} must use secretKeyRef"
                 )
@@ -241,7 +248,8 @@ assert "podSelector:" in np and "app.kubernetes.io/name: dse" in np, (
 
 k8s_all = "\n".join(k8s_docs)
 assert "DSE_K8S_RPC_SECRET" in k8s_all and "dse-rpc-secret" in k8s_all
-assert "DSE_S3_ENDPOINT" in k8s_all and "dse-s3-secret" in k8s_all
+assert "DSE_DORIS_META_DB" in k8s_all and "dse-doris-secret" in k8s_all
+assert "DSE_S3_ENDPOINT" not in k8s_all, "k8s example uses the Doris state store"
 
 # 4. KEDA mode specifics
 keda_kinds = {doc_kind(d) for d in keda_docs}

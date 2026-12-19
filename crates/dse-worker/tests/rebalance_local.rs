@@ -207,3 +207,61 @@ async fn joining_worker_receives_handed_off_cdc_streams() {
     assert!(worker_b.shutdown().await.unwrap());
     assert!(worker_a.shutdown().await.unwrap());
 }
+
+/// Registry whose first `failures` registrations fail like a k8s follower during a leader
+/// handover ("no active leader available for coordination RPC").
+struct FlakyRegistry {
+    inner: Arc<Local>,
+    failures: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait]
+impl dse_core::traits::WorkerRegistry for FlakyRegistry {
+    async fn register(&self, info: &dse_core::traits::WorkerInfo, ttl: Duration) -> Result<()> {
+        if self
+            .failures
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Err(dse_core::Error::Backend(
+                "no active leader available for coordination RPC".into(),
+            ));
+        }
+        self.inner.register(info, ttl).await
+    }
+    async fn heartbeat(&self, worker_id: &str, ttl: Duration) -> Result<()> {
+        self.inner.heartbeat(worker_id, ttl).await
+    }
+    async fn deregister(&self, worker_id: &str) -> Result<()> {
+        self.inner.deregister(worker_id).await
+    }
+    async fn list_workers(&self) -> Result<Vec<dse_core::traits::WorkerRecord>> {
+        self.inner.list_workers().await
+    }
+}
+
+/// k8s e2e (2026-12-19): a worker pod started during a leader handover exited because its first
+/// registration found no leader. Startup now retries transient registration errors.
+#[tokio::test]
+async fn worker_start_survives_a_leader_handover() {
+    let local = Arc::new(Local::default());
+    let mut stores = WorkerStores::from_local(local.clone());
+    stores.worker_registry = Arc::new(FlakyRegistry {
+        inner: local.clone(),
+        failures: std::sync::atomic::AtomicU32::new(3),
+    });
+    let alerts = WorkerAlertRouter::new(
+        ConfigRepo::new(local.clone()),
+        vec![],
+        Arc::new(EnvSecretProvider::new()),
+    );
+    let exec = Arc::new(StreamExecutor::new(
+        "flaky",
+        Holders::default(),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let worker = RunningWorker::start(worker_config("flaky"), stores, exec, alerts)
+        .await
+        .expect("start retries registration until a leader answers");
+    assert!(worker.shutdown().await.unwrap());
+}

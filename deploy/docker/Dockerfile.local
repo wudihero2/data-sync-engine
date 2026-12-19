@@ -1,0 +1,18 @@
+# Local-only image for the k8s end-to-end test (scripts/k8s-e2e.sh) on an arm64 colima/k3s VM.
+#
+# deploy/docker/Dockerfile is the production build: it downloads the x86_64 Oracle Instant Client
+# and needs a verified checksum. This variant instead reuses the dev runner image
+# (dse-oracle-it:dev, which already carries an Instant Client for the host architecture under
+# /opt/oracle/ic23) and copies binaries built inside that same image, so glibc matches.
+#
+# Build context: a directory holding dse-server, dse-worker and dse (scripts/k8s-e2e.sh uses
+# target/k8s-bin). Tag the result dse-server:local and dse-worker:local.
+ARG BASE_IMAGE=dse-oracle-it:dev
+FROM ${BASE_IMAGE}
+COPY dse-server dse-worker dse /usr/local/bin/
+ENV LD_LIBRARY_PATH=/opt/oracle/ic23 \
+    TMPDIR=/tmp
+EXPOSE 8080 18081
+USER 10001:10001
+WORKDIR /
+ENTRYPOINT ["/usr/local/bin/dse-server"]

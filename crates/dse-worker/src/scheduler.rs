@@ -185,6 +185,17 @@ impl LeaderlessScheduler {
             let mut selected = Vec::new();
             match policy {
                 MisfirePolicy::Skip => {
+                    if let Some(last) = misfired.last() {
+                        // Otherwise invisible: a tick slower than `misfire_grace` (e.g. config
+                        // reads from a recovering Doris) silently drops a one-shot schedule.
+                        warn!(
+                            schedule = %sch.name,
+                            skipped = misfired.len(),
+                            last_fire_at = %last,
+                            evaluated_at = %now,
+                            "schedule fire missed the misfire grace; skipped (misfire_policy=skip)"
+                        );
+                    }
                     report.skipped_misfires += misfired.len();
                     selected.extend(on_time);
                 }

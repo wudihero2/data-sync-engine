@@ -1,4 +1,6 @@
-# Example values for Kubernetes Lease leader-memory coordination + MinIO S3 StateStore.
+# Example values for Kubernetes Lease leader-memory coordination + Doris StateStore.
+# k8s coordination keeps the shared ConfigStore in the Doris meta database, so it needs
+# stateStore.mode=doris (the chart rejects k8s + s3).
 # All credentials are referenced via pre-created Kubernetes Secrets (`existingSecret`).
 
 image:
@@ -24,7 +26,12 @@ coordination:
       enabled: true
 
 stateStore:
-  mode: s3
+  mode: doris
+  doris:
+    host: doris-fe.doris.svc.cluster.local
+    port: "9030"
+    user: dse
+    metaDb: dse_meta
 
 secrets:
   session:
@@ -36,15 +43,6 @@ secrets:
   doris:
     enabled: true
     existingSecret: dse-doris-secret
-  s3:
-    enabled: true
-    endpoint: http://minio.storage.svc.cluster.local:9000
-    bucket: dse-state
-    region: us-east-1
-    pathStyle: true
-    existingSecret: dse-s3-secret
-    accessKeyKey: access_key
-    secretKeyKey: secret_key
 
 server:
   replicas: 2

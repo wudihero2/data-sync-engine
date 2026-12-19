@@ -19,6 +19,9 @@ Validate coordination and state store modes.
 {{- if and (eq .Values.coordination.mode "k8s") (eq .Values.stateStore.mode "pg") -}}
 {{- fail "stateStore.mode=pg needs coordination.mode=pg (only pg mode provides DSE_PG_URL); with coordination.mode=k8s use stateStore.mode=doris or s3" -}}
 {{- end -}}
+{{- if and (eq .Values.coordination.mode "k8s") (eq .Values.stateStore.mode "s3") -}}
+{{- fail "stateStore.mode=s3 cannot be used with coordination.mode=k8s: the workers' shared ConfigStore lives in the Doris meta database, so with s3 every pod would keep its own config; use stateStore.mode=doris with coordination.mode=k8s, or coordination.mode=pg with s3" -}}
+{{- end -}}
 {{- if and (eq .Values.stateStore.mode "doris") (not .Values.secrets.doris.enabled) -}}
 {{- fail "secrets.doris.enabled is required when stateStore.mode=doris (server and workers read the Doris password from it)" -}}
 {{- end -}}

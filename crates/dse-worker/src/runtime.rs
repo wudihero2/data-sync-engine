@@ -340,6 +340,34 @@ fn is_cdc_stream_split(split: &Split) -> bool {
         .is_some_and(|spec| matches!(spec.action, dse_jobs::JobAction::CdcStream(_)))
 }
 
+/// Register in `WorkerRegistry`, retrying transient errors. With k8s coordination a pod that
+/// starts during a leader handover finds no leader to route the RPC to; exiting would only
+/// trade the wait for a crash-loop restart. Gives up after three heartbeat TTLs.
+async fn register_with_retry(
+    stores: &WorkerStores,
+    info: &WorkerInfo,
+    cfg: &WorkerConfig,
+) -> Result<()> {
+    let deadline = Instant::now() + cfg.heartbeat_ttl() * 3;
+    let pause = cfg.heartbeat_interval().max(Duration::from_millis(100));
+    loop {
+        match stores
+            .worker_registry
+            .register(info, cfg.heartbeat_ttl())
+            .await
+        {
+            Ok(()) => return Ok(()),
+            Err(e @ (Error::Backend(_) | Error::Busy | Error::StaleToken))
+                if Instant::now() + pause < deadline =>
+            {
+                warn!(worker_id = %info.id, error = %e, "worker registration failed; retrying");
+                tokio::time::sleep(pause).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Routes worker lifecycle alerts (`DSE-006` lease lost, `DSE-004` shutdown drain timeout)
 /// through `dse-ops` notifiers (configured in `ConfigStore`, static YAML channels, and any
 /// directly attached `RichNotifier`).
@@ -556,10 +584,7 @@ impl RunningWorker {
             version: env!("CARGO_PKG_VERSION").to_string(),
             capabilities: cfg.capabilities.clone(),
         };
-        stores
-            .worker_registry
-            .register(&info, cfg.heartbeat_ttl())
-            .await?;
+        register_with_retry(&stores, &info, &cfg).await?;
         metrics.record_heartbeat();
         metrics.set_ready(true);
 

@@ -169,16 +169,24 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 
 ---
 
-## 4. 協調模式二：K8s Lease 模式與 MinIO S3 StateStore
+## 4. 協調模式二：K8s Lease 模式（StateStore 用 Doris）
 
-適用無獨立 PostgreSQL、以 Kubernetes `coordination.k8s.io/v1 Lease` 進行選主與 Leader-Memory 協調的部署模式。在此模式下，Chart 會自動建立：
+適用無獨立 PostgreSQL、以 Kubernetes `coordination.k8s.io/v1 Lease` 進行選主與 Leader-Memory 協調的部署模式。
+
+**目前限制（2026-12-19 本機 k3s 端到端測試，見 [docs/bench/k8s-local-e2e-2026-12-19.md](bench/k8s-local-e2e-2026-12-19.md)）**：
+
+- k8s 模式下 worker 共用的 ConfigStore 存在 Doris meta database（`stateStore.doris.metaDb`），經 leader 轉送寫入，所以 `stateStore.mode` 必須是 `doris`；Chart 會拒絕 `coordination.mode=k8s` 搭配 `stateStore.mode=s3`（否則每個 pod 各自一份設定）。S3 StateStore 請搭配 `coordination.mode=pg`。
+- `dse-server` 尚無 k8s 協調：它只支援 local 與 pg store，在此模式下用自己行程內的 local store，Console 或 CLI 建立的設定、`tables bootstrap`、`schedules run-now` 都不會到達 worker。在 server 支援 k8s 之前，此模式只適合驗證 worker 端。
+- `stateStore.mode=doris` 一律設定 `DSE_DORIS_PASSWORD_SECRET_REF=env:DSE_DORIS_PASSWORD`，空密碼會被拒絕，Doris 帳號必須有密碼。
+
+在此模式下，Chart 會自動建立：
 
 - `Lease`（名稱由 `coordination.k8s.leaseName` 指定）
 - `Role` 與 `RoleBinding`（權限嚴格限縮於同一 namespace 內的 `coordination.k8s.io` `leases`）
 - `NetworkPolicy`（將內部 RPC port `18081` 嚴格限制僅允許同一 release 的 `dse` pods 連線）
 - 每個 Pod 透過 Downward API 綁定 `$(POD_IP):18081`（不使用 `0.0.0.0`），並強制攜帶 `dse-rpc-secret` Bearer Token 與 `x-dse-leader-term` 防舊任期請求與回應。
 
-### 4.1 MinIO 設定要點（S3 `StateStore`）
+### 4.1 MinIO 設定要點（S3 `StateStore`，搭配 `coordination.mode=pg`）
 
 1. 在公司內部 MinIO 預先建立專屬 bucket（預設 `dse-state`），並設定專用 IAM user 僅授予該 bucket 的 `s3:ListBucket`、`s3:GetObject`、`s3:PutObject`、`s3:DeleteObject` 權限。
 2. `dse-state-s3` 採用 append-only checkpoint 命名格式 `checkpoints/{table}/{token:020}-{seq:020}.json`，仰賴物件清單強一致性（MinIO 預設符合），並可透過 `S3StateStore::gc` 保留最近 N 份快照。
@@ -188,9 +196,9 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 
 **`dse-server` 也讀同一個 StateStore**：Console 的 checkpoint 畫面，以及 Replay、Purge 的防護檢查，都從 worker 使用的 StateStore 讀取。server 讀取的環境變數與 worker 相同：`DSE_STATE_STORE_MODE`（未設定時沿用 `DSE_STORE_MODE`）；`doris` 用 `DSE_DORIS_MYSQL_HOST`、`DSE_DORIS_MYSQL_PORT`、`DSE_DORIS_USER`、`DSE_DORIS_PASSWORD_SECRET_REF`、`DSE_DORIS_META_DB`；`s3` 用 `DSE_S3_ENDPOINT`、`DSE_S3_BUCKET`、`DSE_S3_REGION`、`DSE_S3_PATH_STYLE`、`DSE_S3_ACCESS_KEY_SECRET_REF`、`DSE_S3_SECRET_KEY_SECRET_REF`。secret 參照支援 `env:` 與 `file:`。StateStore 連不上時，server 仍會啟動；但需要 checkpoint 的 Replay 或 Purge 會被拒絕，錯誤訊息寫明是 StateStore 讀不到。`DSE_STATE_STORE_MODE=pg` 需要 `DSE_STORE_MODE=pg`，否則 server 不會啟動。Chart 會把 `stateStore` 的設定同時給 server 與 worker；`stateStore.mode=doris` 時兩者都從 `secrets.doris` 讀密碼，並使用 `stateStore.doris.metaDb`（預設 `dse_meta`）。
 
-Chart 會在 render 時拒絕無法運作的組合，並說明原因：`coordination.mode=k8s` 搭配 `stateStore.mode=pg`（只有 pg 協調模式會提供 `DSE_PG_URL`）；`stateStore.mode=local`；`doris` 卻沒有啟用 `secrets.doris`；`s3` 卻缺少 `secrets.s3.existingSecret`、`endpoint` 或 `bucket`。`scripts/helm-check.sh` 會逐一檢查這些情況。
+Chart 會在 render 時拒絕無法運作的組合，並說明原因：`coordination.mode=k8s` 搭配 `stateStore.mode=pg`（只有 pg 協調模式會提供 `DSE_PG_URL`）；`coordination.mode=k8s` 搭配 `stateStore.mode=s3`（k8s 模式的共用 ConfigStore 在 Doris）；`stateStore.mode=local`；`doris` 卻沒有啟用 `secrets.doris`；`s3` 卻缺少 `secrets.s3.existingSecret`、`endpoint` 或 `bucket`。`scripts/helm-check.sh` 會逐一檢查這些情況。
 
-參考範例：[values-k8s-minio.example.yaml](../deploy/helm/dse/values-k8s-minio.example.yaml)
+參考範例：[values-k8s-doris.example.yaml](../deploy/helm/dse/values-k8s-doris.example.yaml)
 
 ```yaml
 image:
@@ -215,7 +223,12 @@ coordination:
       enabled: true
 
 stateStore:
-  mode: s3
+  mode: doris
+  doris:
+    host: doris-fe.doris.svc.cluster.local
+    port: "9030"
+    user: dse
+    metaDb: dse_meta
 
 secrets:
   session:
@@ -227,15 +240,6 @@ secrets:
   doris:
     enabled: true
     existingSecret: dse-doris-secret
-  s3:
-    enabled: true
-    endpoint: http://minio.storage.svc.cluster.local:9000
-    bucket: dse-state
-    region: us-east-1
-    pathStyle: true
-    existingSecret: dse-s3-secret
-    accessKeyKey: access_key
-    secretKeyKey: secret_key
 ```
 
 安裝指令：
@@ -243,7 +247,7 @@ secrets:
 ```sh
 helm upgrade --install dse ./dist/dse-0.1.0.tgz \
   -n dse \
-  -f values-k8s-minio.yaml
+  -f values-k8s-doris.yaml
 ```
 
 ---
