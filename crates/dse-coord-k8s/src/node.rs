@@ -6,6 +6,9 @@
 
 use crate::clock::{SystemWallClock, WallClock};
 use crate::config_route::{ConfigTargetSlot, ConfigWriteTarget, LeaderRoutedConfigStore};
+use crate::console_route::{
+    ConsoleBackends, ConsoleTargetSlot, ConsoleWriteTarget, RoutedConsoleStores,
+};
 use crate::leader_state::{CheckpointTableLister, LeaderMemoryState, LeaderOpError};
 use crate::lease::{K8sLeaseConfig, K8sLeaseElection, LeaderRecord};
 use crate::rpc::{
@@ -118,6 +121,7 @@ struct NodeInner {
     min_observed_term: AtomicU64,
     rpc: RpcClient,
     config_target: ConfigTargetSlot,
+    console_target: ConsoleTargetSlot,
     takeover: RwLock<Option<TakeoverSettings>>,
     /// Work items this pod's worker holds, by lease key, so they can be resubmitted to a new
     /// leader.
@@ -291,12 +295,14 @@ impl K8sCoordNode {
         let election = K8sLeaseElection::with_clock(client, cfg.lease.clone(), clock.clone())?;
         let leader_state = Arc::new(RwLock::new(None));
         let config_target: ConfigTargetSlot = Arc::new(RwLock::new(None));
+        let console_target: ConsoleTargetSlot = Arc::new(RwLock::new(None));
 
         let rpc_router = build_internal_router(RpcServerState {
             pod_id: cfg.pod_id.clone(),
             shared_secret: shared_secret.clone(),
             leader_state: Arc::clone(&leader_state),
             config_target: Arc::clone(&config_target),
+            console_target: Arc::clone(&console_target),
         });
         let (http_tx, http_rx) = oneshot::channel::<()>();
         let http_task = tokio::spawn(async move {
@@ -320,6 +326,7 @@ impl K8sCoordNode {
                 min_observed_term: AtomicU64::new(0),
                 rpc: RpcClient::new(shared_secret),
                 config_target,
+                console_target,
                 takeover: RwLock::new(None),
                 held: std::sync::Mutex::new(HashMap::new()),
             }),
@@ -354,6 +361,22 @@ impl K8sCoordNode {
         *self.inner.config_target.write().await =
             Some(Arc::new(ConfigWriteTarget::new(Arc::clone(&backend))));
         LeaderRoutedConfigStore::new(self.clone(), backend)
+    }
+
+    /// Leader-routed console stores (audit, sessions, API tokens, approvals) over `backends`:
+    /// reads stay local, writes are applied by the active leader to its own backends. Every
+    /// pod that may lead must register its backends this way, like the config store.
+    pub async fn leader_routed_console_stores(
+        &self,
+        backends: ConsoleBackends,
+    ) -> RoutedConsoleStores {
+        *self.inner.console_target.write().await =
+            Some(Arc::new(ConsoleWriteTarget::new(backends.clone())));
+        RoutedConsoleStores::new(self.clone(), backends)
+    }
+
+    pub(crate) async fn console_target(&self) -> Option<Arc<ConsoleWriteTarget>> {
+        self.inner.console_target.read().await.clone()
     }
 
     /// The write target registered by [`Self::leader_routed_config_store`].

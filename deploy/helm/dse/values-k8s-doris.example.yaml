@@ -1,6 +1,7 @@
-# Example values for Kubernetes Lease leader-memory coordination + Doris StateStore.
-# k8s coordination keeps the shared ConfigStore in the Doris meta database, so it needs
-# stateStore.mode=doris (the chart rejects k8s + s3).
+# Example values for Kubernetes Lease leader-memory coordination + Doris meta and StateStore.
+# Every metaStore / auditStore write goes through the elected leader, so the server can run
+# several replicas. metaStore.mode and stateStore.mode may also be pg (needs secrets.postgres)
+# or s3 (needs secrets.s3).
 # All credentials are referenced via pre-created Kubernetes Secrets (`existingSecret`).
 
 image:

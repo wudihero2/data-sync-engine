@@ -25,6 +25,7 @@
 
 pub mod clock;
 pub mod config_route;
+pub mod console_route;
 pub mod leader_state;
 pub mod lease;
 #[cfg(any(test, feature = "test-util"))]
@@ -36,6 +37,7 @@ pub mod takeover;
 
 pub use clock::{ManualClock, SystemWallClock, WallClock};
 pub use config_route::LeaderRoutedConfigStore;
+pub use console_route::{ConsoleBackends, RoutedConsoleStores};
 /// Re-exported so callers can pass a [`kube::Client`] without their own `kube` dependency.
 pub use kube;
 pub use leader_state::{

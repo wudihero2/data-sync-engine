@@ -422,3 +422,4 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 - **密碼：** 透過 `SecretProvider`（環境變數、K8s Secret），不存在中繼資料裡。
 - **部署：** K8s；image 推到內部 registry、Helm chart；公司內網不能 `git clone`，原始碼用 shell 打包檔帶進去（同 `test_patroni/dist/patroni-backup-restore-bundle.sh` 的做法）（Q25）。
 - Oracle Instant Client 在執行時載入（同 ora2doris）。
+- **協調與存放處：** 協調模式（`pg` | `k8s` | `local`）與 `metaStore`、`auditStore`、`stateStore`（各為 `pg` | `doris` | `s3` | `sqlite`）各自選擇，細節見 architecture 6.1 與 deploy 4.2。k8s 模式下所有 meta 與稽核寫入都經 leader，server 可以多個 replica；pg 協調搭配 Doris 或不支援條件寫入的 S3 當 meta 時沒有 leader，Chart 限制 server 與 worker 各 1 個 replica。S3 meta 仰賴條件寫入（`If-None-Match` / `If-Match`），上線前先跑 `scripts/s3-cas-check.sh`。

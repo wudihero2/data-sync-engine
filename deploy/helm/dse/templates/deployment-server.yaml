@@ -122,11 +122,11 @@ spec:
                   name: {{ .Values.secrets.bootstrapAdmin.existingSecret }}
                   key: {{ .Values.secrets.bootstrapAdmin.passwordKey }}
             {{- end }}
-          {{- if eq .Values.stateStore.mode "doris" }}
-          # The Doris StateStore connection, as the workers get it: the server reads checkpoints.
+          {{- if include "dse.uses" (dict "ctx" . "store" "doris") }}
+          # The Doris connection, as the workers get it (meta, audit or checkpoint store).
           envFrom:
             - secretRef:
-                name: {{ required "secrets.doris.existingSecret is required when stateStore.mode=doris" .Values.secrets.doris.existingSecret }}
+                name: {{ required "secrets.doris.existingSecret is required when a store uses doris" .Values.secrets.doris.existingSecret }}
           {{- end }}
           livenessProbe:
             httpGet:

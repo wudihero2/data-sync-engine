@@ -1,12 +1,38 @@
 {{/*
 Validate coordination and state store modes.
 */}}
+{{- define "dse.metaMode" -}}
+{{- if .Values.metaStore.mode -}}{{ .Values.metaStore.mode }}{{- else if eq .Values.coordination.mode "k8s" -}}doris{{- else -}}pg{{- end -}}
+{{- end -}}
+
+{{- define "dse.auditMode" -}}
+{{- default (include "dse.metaMode" .) .Values.auditStore.mode -}}
+{{- end -}}
+
+{{/*
+"true" when any role (coordination, metaStore, auditStore, stateStore) uses the given backend.
+Call with (dict "ctx" . "store" "pg").
+*/}}
+{{- define "dse.uses" -}}
+{{- $c := .ctx -}}
+{{- $modes := list (include "dse.metaMode" $c) (include "dse.auditMode" $c) $c.Values.stateStore.mode -}}
+{{- if eq .store "pg" -}}{{- $modes = append $modes $c.Values.coordination.mode -}}{{- end -}}
+{{- if has .store $modes -}}true{{- end -}}
+{{- end -}}
+
 {{- define "dse.validateValues" -}}
 {{- if and (ne .Values.coordination.mode "pg") (ne .Values.coordination.mode "k8s") -}}
-{{- fail (printf "coordination.mode must be 'pg' or 'k8s', got '%s'" .Values.coordination.mode) -}}
+{{- fail (printf "coordination.mode must be 'pg' or 'k8s', got '%s' ('local' is the single-node SQLite mode for one host with docker or bare metal, not for this chart)" .Values.coordination.mode) -}}
 {{- end -}}
-{{- if and (ne .Values.stateStore.mode "pg") (ne .Values.stateStore.mode "doris") (ne .Values.stateStore.mode "s3") -}}
-{{- fail (printf "stateStore.mode must be 'pg', 'doris', or 's3', got '%s' (a local store is per process and cannot be shared by server and workers)" .Values.stateStore.mode) -}}
+{{- $roles := dict "metaStore.mode" (include "dse.metaMode" .) "auditStore.mode" (include "dse.auditMode" .) "stateStore.mode" .Values.stateStore.mode -}}
+{{- range $role := list "metaStore.mode" "auditStore.mode" "stateStore.mode" -}}
+{{- $m := get $roles $role -}}
+{{- if or (eq $m "sqlite") (eq $m "local") -}}
+{{- fail (printf "%s=%s is single-node only: the chart runs the server and the workers in separate pods (and k8s mode on several), which cannot share one SQLite file or process memory; use pg, doris or s3" $role $m) -}}
+{{- end -}}
+{{- if not (has $m (list "pg" "doris" "s3")) -}}
+{{- fail (printf "%s must be 'pg', 'doris', or 's3', got '%s'" $role $m) -}}
+{{- end -}}
 {{- end -}}
 {{- if eq .Values.coordination.mode "k8s" -}}
 {{- if not .Values.coordination.k8s.rpcSecret.existingSecret -}}
@@ -16,21 +42,28 @@ Validate coordination and state store modes.
 {{- fail "coordination.k8s.renewDeadlineSeconds must be strictly less than leaseDurationSeconds" -}}
 {{- end -}}
 {{- end -}}
-{{- if and (eq .Values.coordination.mode "k8s") (eq .Values.stateStore.mode "pg") -}}
-{{- fail "stateStore.mode=pg needs coordination.mode=pg (only pg mode provides DSE_PG_URL); with coordination.mode=k8s use stateStore.mode=doris or s3" -}}
+{{- if and (include "dse.uses" (dict "ctx" . "store" "pg")) (not .Values.secrets.postgres.existingSecret) -}}
+{{- fail "secrets.postgres.existingSecret is required: a store uses pg (DSE_PG_URL), whatever the coordination mode" -}}
 {{- end -}}
-{{- if and (eq .Values.coordination.mode "k8s") (eq .Values.stateStore.mode "s3") -}}
-{{- fail "stateStore.mode=s3 cannot be used with coordination.mode=k8s: the workers' shared ConfigStore lives in the Doris meta database, so with s3 every pod would keep its own config; use stateStore.mode=doris with coordination.mode=k8s, or coordination.mode=pg with s3" -}}
+{{- if and (include "dse.uses" (dict "ctx" . "store" "doris")) (not .Values.secrets.doris.enabled) -}}
+{{- fail "secrets.doris.enabled is required when a store uses doris (server and workers read the Doris password from it)" -}}
 {{- end -}}
-{{- if and (eq .Values.stateStore.mode "doris") (not .Values.secrets.doris.enabled) -}}
-{{- fail "secrets.doris.enabled is required when stateStore.mode=doris (server and workers read the Doris password from it)" -}}
-{{- end -}}
-{{- if eq .Values.stateStore.mode "s3" -}}
+{{- if include "dse.uses" (dict "ctx" . "store" "s3") -}}
 {{- if not .Values.secrets.s3.existingSecret -}}
-{{- fail "secrets.s3.existingSecret is required when stateStore.mode=s3" -}}
+{{- fail "secrets.s3.existingSecret is required when a store uses s3" -}}
 {{- end -}}
 {{- if or (not .Values.secrets.s3.endpoint) (not .Values.secrets.s3.bucket) -}}
-{{- fail "secrets.s3.endpoint and secrets.s3.bucket are required when stateStore.mode=s3" -}}
+{{- fail "secrets.s3.endpoint and secrets.s3.bucket are required when a store uses s3" -}}
+{{- end -}}
+{{- end -}}
+{{- /* Single-writer meta backends: only k8s mode has a leader to route their writes through. */ -}}
+{{- if eq .Values.coordination.mode "pg" -}}
+{{- range $pair := list (list "metaStore" (include "dse.metaMode" .)) (list "auditStore" (include "dse.auditMode" .)) -}}
+{{- $role := index $pair 0 -}}{{- $m := index $pair 1 -}}
+{{- $single := or (eq $m "doris") (and (eq $m "s3") (not $.Values.metaStore.s3.conditionalWrites)) -}}
+{{- if and $single (or (ne (int $.Values.server.replicas) 1) (ne (int $.Values.worker.replicas) 1) $.Values.keda.enabled) -}}
+{{- fail (printf "%s.mode=%s%s with coordination.mode=pg allows only one writer and pg mode has no leader to route meta writes through, so server.replicas and worker.replicas must be 1 (and keda.enabled false); for several replicas use coordination.mode=k8s (writes go through the leader), metaStore.mode=pg, or s3 with conditional writes (scripts/s3-cas-check.sh)" $role $m (ternary " without conditional writes" "" (eq $m "s3"))) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- $cookieSecure := toString .Values.server.cookieSecure -}}
@@ -121,14 +154,23 @@ server and worker pods. All credentials come strictly from SecretKeyRef.
   value: {{ .Values.coordination.mode | quote }}
 - name: DSE_STATE_STORE_MODE
   value: {{ .Values.stateStore.mode | quote }}
-{{- if eq .Values.coordination.mode "pg" }}
-- name: DSE_STORE_MODE
-  value: "pg"
+- name: DSE_META_STORE_MODE
+  value: {{ include "dse.metaMode" . | quote }}
+- name: DSE_AUDIT_STORE_MODE
+  value: {{ include "dse.auditMode" . | quote }}
+{{- if include "dse.uses" (dict "ctx" . "store" "pg") }}
+# The worker reads the URL through this reference, the server from DSE_PG_URL directly.
+- name: DSE_PG_URL_SECRET_REF
+  value: "env:DSE_PG_URL"
 - name: DSE_PG_URL
   valueFrom:
     secretKeyRef:
-      name: {{ required "secrets.postgres.existingSecret is required in pg mode" .Values.secrets.postgres.existingSecret }}
+      name: {{ .Values.secrets.postgres.existingSecret }}
       key: {{ .Values.secrets.postgres.urlKey }}
+{{- end }}
+{{- if eq .Values.coordination.mode "pg" }}
+- name: DSE_STORE_MODE
+  value: "pg"
 {{- else if eq .Values.coordination.mode "k8s" }}
 - name: DSE_K8S_NAMESPACE
   valueFrom:
@@ -152,7 +194,7 @@ server and worker pods. All credentials come strictly from SecretKeyRef.
       name: {{ .Values.coordination.k8s.rpcSecret.existingSecret }}
       key: {{ .Values.coordination.k8s.rpcSecret.key }}
 {{- end }}
-{{- if eq .Values.stateStore.mode "doris" }}
+{{- if include "dse.uses" (dict "ctx" . "store" "doris") }}
 {{- with .Values.stateStore.doris }}
 {{- if .host }}
 - name: DSE_DORIS_MYSQL_HOST
@@ -173,7 +215,9 @@ server and worker pods. All credentials come strictly from SecretKeyRef.
   value: "env-allow-empty:DSE_DORIS_PASSWORD"
 {{- end }}
 {{- end }}
-{{- if or .Values.secrets.s3.enabled (eq .Values.stateStore.mode "s3") }}
+{{- if or .Values.secrets.s3.enabled (include "dse.uses" (dict "ctx" . "store" "s3")) }}
+- name: DSE_S3_META_PREFIX
+  value: {{ .Values.metaStore.s3.prefix | quote }}
 - name: DSE_S3_ENDPOINT
   value: {{ .Values.secrets.s3.endpoint | quote }}
 - name: DSE_S3_BUCKET

@@ -15,8 +15,9 @@
 //! In k8s mode the server never runs for leader. It starts a client-only coordination node
 //! (internal RPC bound to `127.0.0.1:0`, no election loop) that finds the leader from the
 //! Kubernetes Lease and forwards the work queue, run-now, worker and lease views to it, and it
-//! wraps the metaStore's config store in the leader-routed store, so config writes are applied
-//! by the leader like the workers' writes.
+//! wraps the metaStore's config store and the four console stores (audit, sessions, API tokens,
+//! approvals) in leader-routed stores, so every meta write is applied by the leader: one writer
+//! however many server replicas run.
 //!
 //! Every store is opened at startup; an unreachable one stops the server with an error that
 //! names the role and the mode (the Doris and S3 checkpoint readers are the exception: they
@@ -383,6 +384,57 @@ impl Backends<'_> {
     }
 }
 
+/// The metaStore and auditStore of one process, for callers outside the server (the worker,
+/// whose k8s leader applies the routed meta writes).
+pub struct MetaBackends {
+    pub config: Arc<dyn ConfigStore>,
+    pub console: dse_coord_k8s::ConsoleBackends,
+    /// Native meta-column revision store, when the backend has one.
+    pub revisions: Option<Arc<dyn MetaRevisionStore>>,
+}
+
+/// Open the metaStore and auditStore selected by `cfg` (the coordination parts are not built).
+/// Errors name the role and mode like [`StoreBundle::from_config_with`].
+pub async fn open_meta_stores(
+    cfg: &StoreConfig,
+    secrets: Arc<dyn SecretProvider>,
+) -> Result<MetaBackends> {
+    validate_selection(cfg)?;
+    let mut b = Backends {
+        cfg,
+        secrets,
+        local: None,
+        pg: None,
+        pg_coord: None,
+        doris: None,
+        sqlite: None,
+        s3_meta: None,
+    };
+    let meta_mode = cfg
+        .meta
+        .meta
+        .unwrap_or(MetaStoreMode::default_for(cfg.mode));
+    let audit_mode = cfg.meta.audit.unwrap_or(meta_mode);
+    let meta = b
+        .meta(meta_mode)
+        .await
+        .map_err(|e| unreachable("metaStore", meta_mode.as_str(), e))?;
+    let audit = b
+        .audit(audit_mode)
+        .await
+        .map_err(|e| unreachable("auditStore", audit_mode.as_str(), e))?;
+    Ok(MetaBackends {
+        config: meta.config,
+        console: dse_coord_k8s::ConsoleBackends {
+            audit,
+            session: meta.session,
+            api_token: meta.api_token,
+            approval: meta.approval,
+        },
+        revisions: meta.revisions,
+    })
+}
+
 /// Reject combinations that cannot work before opening anything.
 pub fn validate_selection(cfg: &StoreConfig) -> Result<()> {
     let coord = cfg.mode;
@@ -478,6 +530,12 @@ impl StoreBundle {
         }
         let mut k8s_node = None;
         let mut config_store = meta.config;
+        let mut console = dse_coord_k8s::ConsoleBackends {
+            audit: audit_store,
+            session: meta.session,
+            api_token: meta.api_token,
+            approval: meta.approval,
+        };
         let coord = match cfg.mode {
             StoreMode::Local => {
                 let l = b.local();
@@ -512,6 +570,15 @@ impl StoreBundle {
                 .await
                 .map_err(|e| unreachable("coordination", "k8s", e))?;
                 config_store = Arc::new(node.leader_routed_config_store(config_store).await);
+                // Console writes too go through the leader, so the single-writer Doris (and
+                // non-CAS S3) console stores stay safe with several server replicas.
+                let routed = node.leader_routed_console_stores(console).await;
+                console = dse_coord_k8s::ConsoleBackends {
+                    audit: routed.audit,
+                    session: routed.session,
+                    api_token: routed.api_token,
+                    approval: routed.approval,
+                };
                 k8s_node = Some(Arc::new(handle));
                 let n = Arc::new(node);
                 Coord {
@@ -540,10 +607,10 @@ impl StoreBundle {
             work_queue: coord.queue,
             worker_registry: coord.registry,
             inspector: coord.inspector,
-            audit_store,
-            approval_store: meta.approval,
-            session_store: meta.session,
-            api_token_store: meta.api_token,
+            audit_store: console.audit,
+            approval_store: console.approval,
+            session_store: console.session,
+            api_token_store: console.api_token,
             meta_revision_store,
             k8s_node,
         })

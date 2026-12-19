@@ -226,10 +226,12 @@ async fn k8s_coordination_with_each_meta_store_routes_config_through_the_leader(
         let lease = format!("dse-leader-{}", meta.as_str());
         let cfg = live.config(StoreMode::K8s, meta);
         // The worker leader applies routed writes to the same metaStore backend.
-        let leader_backend = StoreBundle::from_config(&live.config(StoreMode::Pg, meta))
-            .await
-            .unwrap()
-            .config_store;
+        let leader_meta = dse_server::store_select::open_meta_stores(
+            &live.config(StoreMode::K8s, meta),
+            Arc::new(dse_ops::ChainSecretProvider::default_standard()),
+        )
+        .await
+        .unwrap();
         let wcfg = K8sCoordConfig::for_local_test("worker-0", &lease, secret_ref);
         let client = k8s.client_for_pod("worker-0", "default");
         let secrets: Arc<dyn SecretProvider> =
@@ -243,7 +245,10 @@ async fn k8s_coordination_with_each_meta_store_routes_config_through_the_leader(
         )
         .await
         .unwrap();
-        let _ = leader.leader_routed_config_store(leader_backend).await;
+        let _ = leader.leader_routed_config_store(leader_meta.config).await;
+        let _ = leader
+            .leader_routed_console_stores(leader_meta.console)
+            .await;
         assert!(matches!(
             leader.step_election().await.unwrap(),
             ElectionStep::Leader { .. }

@@ -160,6 +160,16 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 
 - **PG 模式：** 任何 pod 的主控台直接寫 PG。用 `version` 欄位做樂觀鎖：兩個人同時改同一張表的設定，後送出的會收到「已被別人修改」。其他 pod 每 2～5 秒輪詢 `config_version`，變了就重新載入（`ConfigStore.watch()`；第一版不用 `LISTEN / NOTIFY`，之後可以在 PG 實作裡加上去加速）。
 - **leader 記憶體模式：** Doris 沒有 row lock，不能讓每個 pod 各自寫。所以任何 pod 收到主控台的修改，都轉給 **leader**（內部 API）。leader 是唯一的寫入者：檢查 `version` → 寫進 `dse_meta` → 更新自己記憶體裡的設定 → 遞增 `config_version`，其他 pod 輪詢到就重新載入。leader 換手時，新的 leader 從 `dse_meta` 讀回全部設定。
+- **協調模式與存放處各自選擇（2026-12-19 決策）：** 協調（`pg` | `k8s` | `local`）只負責選主、租約、工作佇列與並行名額；`metaStore`（設定、帳號、API token、雙人覆核、登入 session）、`auditStore`（稽核，只新增）、`stateStore`（checkpoint）各自從 `pg` | `doris` | `s3` | `sqlite` 選擇，`auditStore` 預設跟 `metaStore` 相同。`sqlite` 與 `local` 只用於單機。任何角色選 `pg` 都需要 PG URL，不需要 ConfigMap 或 CRD。
+
+  | 協調 | meta 寫入者 | 多個 server replica |
+  |---|---|---|
+  | `k8s` | **leader**：config 走 leader 轉送的 `ConfigStore`，稽核、session、token、覆核也走同一條內部 RPC（`/internal/v1/console/op`，帶 term 防舊任期）；server 是只當 client 的節點 | 可以，任何 meta 後端都只有一個寫入者 |
+  | `pg` + meta `pg` | 各 pod 直接寫，靠 row lock 與 `version` 樂觀鎖 | 可以 |
+  | `pg` + meta `s3`（支援 `If-Match` / `If-None-Match`） | 各 pod 直接寫，靠條件寫入 | 可以 |
+  | `pg` + meta `doris`，或不支援條件寫入的 `s3` | 沒有 leader，只能單一寫入者 | 不行：Chart 要求 server 與 worker 都是 1 個 replica |
+  | `local` | 單一行程，SQLite | 不適用 |
+
 - 兩種模式都提供 CLI（`dse config export / import` 與 `dse meta show / history / set-profile / rename`）匯出 / 匯入 YAML（包含全域 `meta_profile` 與各表凍結映射），方便備份、搬環境或做版本控管；既有表的 `meta_columns` 不可直接透過 `config import` 改寫，必須走 `dse meta rename` 的預覽與雙人覆核流程。
 
 ## 7. 排程

@@ -14,6 +14,7 @@
 //!   apply a Kubernetes `NetworkPolicy` limiting ingress on this port to `dse` pods only.
 
 use crate::config_route::{ConfigTargetSlot, apply_put_as_leader};
+use crate::console_route::{ConsoleOp, ConsoleTargetSlot, apply_console_as_leader};
 use crate::leader_state::{LeaderMemoryState, LeaderOpError};
 use crate::secret::SharedSecret;
 use axum::Json;
@@ -318,6 +319,9 @@ pub struct RpcServerState {
     /// Backend the leader applies routed `ConfigStore` writes to (set by
     /// [`crate::K8sCoordNode::leader_routed_config_store`]).
     pub config_target: ConfigTargetSlot,
+    /// Backends the leader applies routed console writes to (set by
+    /// [`crate::K8sCoordNode::leader_routed_console_stores`]).
+    pub console_target: ConsoleTargetSlot,
 }
 
 impl RpcServerState {
@@ -501,6 +505,7 @@ pub fn build_internal_router(state: RpcServerState) -> Router {
         .route("/internal/v1/lease/release", post(handle_lease_release))
         .route("/internal/v1/work/enqueue", post(handle_work_enqueue))
         .route("/internal/v1/config/put", post(handle_config_put))
+        .route("/internal/v1/console/op", post(handle_console_op))
         .route("/internal/v1/work/lease", post(handle_work_lease))
         .route("/internal/v1/work/renew", post(handle_work_renew))
         .route("/internal/v1/work/resubmit", post(handle_work_resubmit))
@@ -643,6 +648,29 @@ async fn handle_config_put(
                 value: e.value,
             },
         ),
+        Err(e) => err_response(Some(term), e),
+    }
+}
+
+async fn handle_console_op(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+    Json(op): Json<ConsoleOp>,
+) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(target) = state.console_target.read().await.clone() else {
+        return err_response(
+            Some(term),
+            LeaderOpError::Core(Error::Backend(
+                "console backend: this leader does not route console store writes".into(),
+            )),
+        );
+    };
+    match apply_console_as_leader(&target, &st, term, op).await {
+        Ok(reply) => ok_json_term(term, reply),
         Err(e) => err_response(Some(term), e),
     }
 }

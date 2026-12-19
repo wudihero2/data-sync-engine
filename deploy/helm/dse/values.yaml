@@ -15,8 +15,15 @@ image:
 imagePullSecrets: []
 # - name: regcred-internal
 
-# Coordination mode: "pg" (default, PostgreSQL ConfigStore + coordination)
-# or "k8s" (Kubernetes coordination.k8s.io/v1 Lease + leader-memory RPC).
+# Coordination mode (leader election, leases, work queue, concurrency slots):
+#   "pg"  (default): PostgreSQL.
+#   "k8s": a Kubernetes coordination.k8s.io/v1 Lease elects a worker leader that keeps the work
+#          queue in memory; every other pod, the server replicas included, calls it over the
+#          internal RPC, and every metaStore write (config, users, tokens, approvals, sessions,
+#          audit) is applied by that leader, so the server can run several replicas on any
+#          metaStore.
+# "local" (single node, SQLite) is for one host with docker or bare metal, not for this chart.
+# metaStore, auditStore and stateStore below are chosen independently of this mode.
 coordination:
   mode: pg
   k8s:
@@ -32,7 +39,28 @@ coordination:
     networkPolicy:
       enabled: true
 
-# StateStore backend: "pg" | "doris" | "s3"
+# metaStore: config (tables, sources, schedules, users), API tokens, approval requests and
+# login sessions. "pg" | "doris" | "s3". Empty: "pg" with coordination.mode=pg, "doris" with
+# k8s. Any store on "pg" needs secrets.postgres (DSE_PG_URL), whatever the coordination mode.
+# "sqlite" is single-node only and is rejected by this chart (server and workers run in
+# separate pods).
+metaStore:
+  mode: ""
+  s3:
+    # Object prefix inside secrets.s3.bucket for the S3 metaStore / auditStore.
+    prefix: dse-meta/
+    # Whether the S3 store supports conditional writes (If-None-Match: * and If-Match). Some
+    # S3-compatible stores (older Ceph RGW, some NAS built-in S3) do not: run
+    # scripts/s3-cas-check.sh against yours before going live. Without them only a single
+    # writer is safe, so with coordination.mode=pg the chart then requires one server and one
+    # worker replica; with k8s the leader is the single writer anyway.
+    conditionalWrites: true
+
+# auditStore: the append-only audit log. Empty: same as metaStore.mode.
+auditStore:
+  mode: ""
+
+# StateStore (checkpoints): "pg" | "doris" | "s3".
 stateStore:
   mode: pg
   # Used when mode=doris; server and workers get the same settings (the server reads

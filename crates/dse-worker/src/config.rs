@@ -319,6 +319,25 @@ pub struct WorkerConfig {
     /// Optional static notification channels (reusing `dse-server`'s `NotificationChannelConfig`).
     #[serde(default)]
     pub notifications: Vec<NotificationChannelConfig>,
+    /// metaStore / auditStore selection, shared with `dse-server` (same env names).
+    #[serde(default)]
+    pub meta_store: MetaStoreConfig,
+}
+
+/// metaStore and auditStore selection (`DSE_META_STORE_MODE`, `DSE_AUDIT_STORE_MODE`,
+/// `DSE_SQLITE_PATH`, `DSE_S3_META_PREFIX`). Unset modes keep the coordination default: the
+/// coordination store itself with `local` and `pg`, `doris` with `k8s`. The server must use the
+/// same values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaStoreConfig {
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub audit_mode: Option<String>,
+    #[serde(default)]
+    pub sqlite_path: Option<String>,
+    #[serde(default)]
+    pub s3_prefix: Option<String>,
 }
 
 impl Default for WorkerConfig {
@@ -343,6 +362,7 @@ impl Default for WorkerConfig {
             doris_pipeline: None,
             tables: Vec::new(),
             notifications: Vec::new(),
+            meta_store: MetaStoreConfig::default(),
         }
     }
 }
@@ -464,6 +484,20 @@ impl WorkerConfig {
         }
         if let Some(v) = get("DSE_K8S_RPC_SECRET_REF") {
             self.coordination.k8s.rpc_secret_ref = v;
+        }
+
+        // metaStore / auditStore overrides
+        if let Some(v) = get("DSE_META_STORE_MODE") {
+            self.meta_store.mode = Some(v);
+        }
+        if let Some(v) = get("DSE_AUDIT_STORE_MODE") {
+            self.meta_store.audit_mode = Some(v);
+        }
+        if let Some(v) = get("DSE_SQLITE_PATH") {
+            self.meta_store.sqlite_path = Some(v);
+        }
+        if let Some(v) = get("DSE_S3_META_PREFIX") {
+            self.meta_store.s3_prefix = Some(v);
         }
 
         // StateStore overrides
@@ -661,6 +695,13 @@ impl WorkerConfig {
                 }
                 validate_secret_ref(&k.rpc_secret_ref)?;
             }
+        }
+
+        for m in [&self.meta_store.mode, &self.meta_store.audit_mode]
+            .into_iter()
+            .flatten()
+        {
+            dse_server::store_select::MetaStoreMode::parse(m)?;
         }
 
         match self.state_store.mode {

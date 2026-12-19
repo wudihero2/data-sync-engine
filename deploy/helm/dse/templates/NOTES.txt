@@ -1,6 +1,8 @@
 Doris Sync Engine ({{ .Release.Name }}) has been rendered in namespace "{{ .Release.Namespace }}".
 
 Coordination mode : {{ .Values.coordination.mode }}
+metaStore mode    : {{ include "dse.metaMode" . }}
+auditStore mode   : {{ include "dse.auditMode" . }}
 StateStore mode   : {{ .Values.stateStore.mode }}
 KEDA autoscaling  : {{ .Values.keda.enabled }}
 
@@ -11,13 +13,13 @@ Console & Prometheus metrics Service:
 
 Ensure all referenced existingSecret objects are pre-created in namespace "{{ .Release.Namespace }}" before rollout:
   - Session secret  : {{ .Values.secrets.session.existingSecret }}
-{{- if eq .Values.coordination.mode "pg" }}
+{{- if include "dse.uses" (dict "ctx" . "store" "pg") }}
   - Postgres secret : {{ .Values.secrets.postgres.existingSecret }}
 {{- end }}
 {{- if eq .Values.coordination.mode "k8s" }}
   - K8s RPC secret  : {{ .Values.coordination.k8s.rpcSecret.existingSecret }}
 {{- end }}
-{{- if or .Values.secrets.s3.enabled (eq .Values.stateStore.mode "s3") }}
+{{- if or .Values.secrets.s3.enabled (include "dse.uses" (dict "ctx" . "store" "s3")) }}
   - S3/MinIO secret : {{ .Values.secrets.s3.existingSecret }}
 {{- end }}
 {{- if .Values.secrets.oracle.enabled }}

@@ -11,7 +11,7 @@ use dse_core::traits::{
 };
 use dse_core::{Error, Result};
 use dse_server::{LocalMetaRevisionStore, MetaRevisionStore, PgMetaRevisionStore};
-use dse_state_doris::{DorisConfigStore, DorisMetaOptions, DorisStateStore, doris_pool_opts};
+use dse_state_doris::{DorisMetaOptions, DorisStateStore, doris_pool_opts};
 use dse_state_pg::PgStateStore;
 use dse_state_s3::S3StateStore;
 use mysql_async::Pool as DorisPool;
@@ -81,6 +81,61 @@ async fn connect_pg_pool(
         .map_err(|e| Error::Backend(format!("failed to connect {label}: {e}")))
 }
 
+/// The `dse-server` store selection for this worker's metaStore settings, so worker and
+/// server open the same meta backends from the same variables.
+async fn meta_store_config(
+    cfg: &WorkerConfig,
+    coord: dse_server::StoreMode,
+    secrets: &dyn SecretProvider,
+) -> Result<dse_server::StoreConfig> {
+    use dse_server::store_select::MetaStoreMode;
+    let m = &cfg.meta_store;
+    let mut sc = dse_server::StoreConfig {
+        mode: coord,
+        ..dse_server::StoreConfig::default()
+    };
+    sc.meta.meta = m.mode.as_deref().map(MetaStoreMode::parse).transpose()?;
+    sc.meta.audit = m
+        .audit_mode
+        .as_deref()
+        .map(MetaStoreMode::parse)
+        .transpose()?;
+    sc.meta.sqlite_path = m.sqlite_path.clone();
+    if let Some(p) = &m.s3_prefix {
+        let p = p.trim().trim_start_matches('/');
+        sc.meta.s3_prefix = if p.ends_with('/') {
+            p.to_string()
+        } else {
+            format!("{p}/")
+        };
+    }
+    let meta = sc.meta.meta.unwrap_or(MetaStoreMode::default_for(coord));
+    let audit = sc.meta.audit.unwrap_or(meta);
+    if meta == MetaStoreMode::Pg || audit == MetaStoreMode::Pg {
+        sc.pg_url = Some(secrets.resolve(&cfg.coordination.pg_url_secret_ref).await?);
+        sc.pg_schema = cfg.coordination.pg_schema.clone();
+    }
+    let d = &cfg.state_store.doris;
+    sc.state.doris = dse_server::DorisStateSettings {
+        host: d.host.clone(),
+        port: d.port,
+        user: d.user.clone(),
+        password_secret_ref: d.password_secret_ref.clone(),
+        database: d.database.clone(),
+        replication_num: d.replication_num,
+    };
+    let s3 = &cfg.state_store.s3;
+    sc.state.s3 = dse_server::S3StateSettings {
+        endpoint: s3.endpoint.clone(),
+        bucket: s3.bucket.clone(),
+        region: s3.region.clone(),
+        path_style: s3.path_style,
+        access_key_secret_ref: s3.access_key_secret_ref.clone(),
+        secret_key_secret_ref: s3.secret_key_secret_ref.clone(),
+    };
+    Ok(sc)
+}
+
 impl WorkerStores {
     /// Wire all traits to a shared in-memory [`Local`] backend (dev & in-process tests).
     pub fn from_local(local: Arc<Local>) -> Self {
@@ -135,7 +190,6 @@ impl WorkerStores {
         // Share a single PgPool when both coordination and state store point to the same PG URL.
         let mut pg_pool: Option<(String, PgPool)> = None;
         let need_coord_pg = cfg.coordination.mode == CoordMode::Pg;
-        let need_state_pg = cfg.state_store.mode == StateStoreMode::Pg;
 
         if need_coord_pg {
             let url = secrets.resolve(&cfg.coordination.pg_url_secret_ref).await?;
@@ -150,7 +204,6 @@ impl WorkerStores {
         }
 
         // 1. Build StateStore
-        let mut doris_pool: Option<DorisPool> = None;
         let state_store: Arc<dyn StateStore> = match cfg.state_store.mode {
             StateStoreMode::Local => Arc::clone(local_shared.as_ref().unwrap()) as _,
             StateStoreMode::Pg => {
@@ -198,7 +251,6 @@ impl WorkerStores {
                     .with_database(&d.database)
                     .with_replication_num(d.replication_num);
                 let store = DorisStateStore::new(pool.clone(), meta_opts).await?;
-                doris_pool = Some(pool);
                 Arc::new(store)
             }
             StateStoreMode::S3 => {
@@ -246,8 +298,39 @@ impl WorkerStores {
             CoordMode::Pg => {
                 let (_, pool) = pg_pool.expect("pg_pool initialized for CoordMode::Pg");
                 let coord = Arc::new(PgCoord::new(pool.clone()).await?);
+                // A metaStore other than pg keeps config there; PG then only coordinates.
+                let (config_store, meta_revisions): (
+                    Arc<dyn ConfigStore>,
+                    Arc<dyn MetaRevisionStore>,
+                ) = match cfg
+                    .meta_store
+                    .mode
+                    .as_deref()
+                    .map(dse_server::store_select::MetaStoreMode::parse)
+                    .transpose()?
+                {
+                    None | Some(dse_server::store_select::MetaStoreMode::Pg) => (
+                        Arc::clone(&coord) as _,
+                        Arc::new(PgMetaRevisionStore((*coord).clone())),
+                    ),
+                    Some(_) => {
+                        let sc =
+                            meta_store_config(cfg, dse_server::StoreMode::Pg, secrets.as_ref())
+                                .await?;
+                        let meta =
+                            dse_server::store_select::open_meta_stores(&sc, Arc::clone(&secrets))
+                                .await?;
+                        let revs: Arc<dyn MetaRevisionStore> = match meta.revisions {
+                            Some(r) => r,
+                            None => Arc::new(dse_server::ConfigMetaRevisionStore(Arc::clone(
+                                &meta.config,
+                            ))),
+                        };
+                        (meta.config, revs)
+                    }
+                };
                 Ok(Self {
-                    config_store: Arc::clone(&coord) as _,
+                    config_store,
                     lease_store: Arc::clone(&coord) as _,
                     leader_election: Arc::clone(&coord) as _,
                     work_queue: Arc::clone(&coord) as _,
@@ -258,7 +341,7 @@ impl WorkerStores {
                     inspector: Some(Arc::clone(&coord) as _),
                     k8s_handle: None,
                     pg_pool: Some(pool),
-                    meta_revisions: Some(Arc::new(PgMetaRevisionStore((*coord).clone()))),
+                    meta_revisions: Some(meta_revisions),
                 })
             }
             CoordMode::K8s => {
@@ -293,29 +376,19 @@ impl WorkerStores {
                 .await?;
                 handle.start_election_loop();
 
-                let config_store: Arc<dyn ConfigStore> = if let Some(pool) = doris_pool {
-                    let d = &cfg.state_store.doris;
-                    let meta_opts = DorisMetaOptions::default()
-                        .with_database(&d.database)
-                        .with_replication_num(d.replication_num);
-                    // DorisConfigStore's CAS is only safe inside one process, so every
-                    // pod's writes go through the leader (reads stay local).
-                    let backend = Arc::new(DorisConfigStore::new(pool, meta_opts).await?);
-                    Arc::new(node.leader_routed_config_store(backend).await)
-                } else if need_state_pg {
-                    let url = secrets.resolve(&cfg.state_store.pg_url_secret_ref).await?;
-                    let pool = PgPoolOptions::new()
-                        .max_connections(4)
-                        .connect(&url)
-                        .await
-                        .map_err(|e| {
-                            Error::Backend(format!("failed to connect PG config pool: {e}"))
-                        })?;
-                    Arc::new(PgCoord::new(pool).await?)
-                } else {
-                    Arc::new(Local::default())
-                };
-
+                // The metaStore (default doris) is opened here too: as leader this pod
+                // applies every routed config and console write (from other workers and from
+                // the server replicas) to it, so there is a single writer.
+                let sc =
+                    meta_store_config(cfg, dse_server::StoreMode::K8s, secrets.as_ref()).await?;
+                let meta =
+                    dse_server::store_select::open_meta_stores(&sc, Arc::clone(&secrets)).await?;
+                let config_store: Arc<dyn ConfigStore> =
+                    Arc::new(node.leader_routed_config_store(meta.config).await);
+                let _console = node.leader_routed_console_stores(meta.console).await;
+                let meta_revisions: Arc<dyn MetaRevisionStore> = Arc::new(
+                    dse_server::ConfigMetaRevisionStore(Arc::clone(&config_store)),
+                );
                 let node = Arc::new(node);
                 Ok(Self {
                     config_store,
@@ -329,7 +402,7 @@ impl WorkerStores {
                     inspector: Some(node as _),
                     k8s_handle: Some(handle),
                     pg_pool: shared_pg_pool,
-                    meta_revisions: None,
+                    meta_revisions: Some(meta_revisions),
                 })
             }
         }

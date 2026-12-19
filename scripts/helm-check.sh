@@ -82,17 +82,44 @@ expect_render_failure() {
     }
 }
 K8S_ARGS=(--set coordination.mode=k8s --set coordination.k8s.rpcSecret.existingSecret=dse-rpc-secret)
-expect_render_failure "stateStore.mode=pg needs coordination.mode=pg" "${K8S_ARGS[@]}" --set stateStore.mode=pg
-expect_render_failure "stateStore.mode must be 'pg', 'doris', or 's3', got 'local'" "${K8S_ARGS[@]}" --set stateStore.mode=local
-expect_render_failure "stateStore.mode must be 'pg', 'doris', or 's3', got 'local'" --set stateStore.mode=local
-expect_render_failure "secrets.doris.enabled is required when stateStore.mode=doris" --set stateStore.mode=doris --set secrets.doris.enabled=false
+S3_ARGS=(--set secrets.s3.endpoint=http://s3:9000)
+expect_render_failure "stateStore.mode must be 'pg', 'doris', or 's3', got 'x'" --set stateStore.mode=x
+expect_render_failure "stateStore.mode=local is single-node only" --set stateStore.mode=local
+expect_render_failure "metaStore.mode=sqlite is single-node only" --set metaStore.mode=sqlite
+expect_render_failure "metaStore.mode=sqlite is single-node only" "${K8S_ARGS[@]}" --set metaStore.mode=sqlite --set server.replicas=1 --set worker.replicas=1
+expect_render_failure "auditStore.mode=sqlite is single-node only" --set auditStore.mode=sqlite
+expect_render_failure "coordination.mode must be 'pg' or 'k8s', got 'local'" --set coordination.mode=local
+expect_render_failure "secrets.doris.enabled is required when a store uses doris" --set stateStore.mode=doris --set secrets.doris.enabled=false
+expect_render_failure "secrets.doris.enabled is required when a store uses doris" "${K8S_ARGS[@]}" --set stateStore.mode=pg --set secrets.doris.enabled=false
 expect_render_failure "secrets.s3.endpoint and secrets.s3.bucket are required" --set stateStore.mode=s3
-# k8s coordination has no shared ConfigStore without Doris: each pod would keep its own config.
-expect_render_failure "stateStore.mode=s3 cannot be used with coordination.mode=k8s" "${K8S_ARGS[@]}" --set stateStore.mode=s3 --set secrets.s3.endpoint=http://s3:9000
-expect_render_failure "secrets.s3.existingSecret is required" --set stateStore.mode=s3 --set secrets.s3.existingSecret= --set secrets.s3.endpoint=http://s3:9000
-# The workable ones still render.
+expect_render_failure "secrets.s3.endpoint and secrets.s3.bucket are required" --set metaStore.mode=s3
+expect_render_failure "secrets.s3.existingSecret is required" --set stateStore.mode=s3 --set secrets.s3.existingSecret= "${S3_ARGS[@]}"
+expect_render_failure "secrets.postgres.existingSecret is required" "${K8S_ARGS[@]}" --set stateStore.mode=pg --set secrets.postgres.existingSecret=
+expect_render_failure "secrets.postgres.existingSecret is required" --set secrets.postgres.existingSecret=
+# pg coordination has no leader: single-writer meta backends need exactly one server and one worker.
+SINGLE="allows only one writer and pg mode has no leader"
+expect_render_failure "metaStore.mode=doris with coordination.mode=pg ${SINGLE}" --set metaStore.mode=doris
+expect_render_failure "metaStore.mode=doris with coordination.mode=pg ${SINGLE}" --set metaStore.mode=doris --set server.replicas=1 --set worker.replicas=2
+expect_render_failure "metaStore.mode=doris with coordination.mode=pg ${SINGLE}" --set metaStore.mode=doris --set server.replicas=1 --set worker.replicas=1 --set keda.enabled=true
+expect_render_failure "auditStore.mode=doris with coordination.mode=pg ${SINGLE}" --set auditStore.mode=doris --set server.replicas=1
+expect_render_failure "metaStore.mode=s3 without conditional writes with coordination.mode=pg" --set metaStore.mode=s3 "${S3_ARGS[@]}" --set metaStore.s3.conditionalWrites=false
+# The workable ones render.
 helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set stateStore.mode=doris >/dev/null
-helm template x "${CHART_DIR}" -n dse --set stateStore.mode=s3 --set secrets.s3.endpoint=http://s3:9000 >/dev/null
+helm template x "${CHART_DIR}" -n dse --set stateStore.mode=s3 "${S3_ARGS[@]}" >/dev/null
+helm template x "${CHART_DIR}" -n dse --set metaStore.mode=doris --set server.replicas=1 --set worker.replicas=1 >/dev/null
+helm template x "${CHART_DIR}" -n dse --set metaStore.mode=s3 "${S3_ARGS[@]}" --set server.replicas=3 >/dev/null
+helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set metaStore.mode=s3 --set stateStore.mode=s3 \
+    --set metaStore.s3.conditionalWrites=false "${S3_ARGS[@]}" --set server.replicas=3 >/dev/null
+# k8s+pg: every store on pg, several server replicas (writes go through the leader); the PG URL
+# and the RPC routing must be rendered for both server and worker.
+K8S_PG="$(helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set metaStore.mode=pg --set stateStore.mode=pg --set server.replicas=3)"
+for want in 'name: DSE_PG_URL$' 'name: DSE_META_STORE_MODE' 'value: "pg"'; do
+    [[ "$(grep -c -- "${want}" <<<"${K8S_PG}")" -ge 2 ]] || { echo "[helm-check] k8s+pg render lacks '${want}' on server and worker" >&2; exit 1; }
+done
+# pg coordination with doris meta: the server gets the Doris connection even with a pg stateStore.
+PG_DORIS="$(helm template x "${CHART_DIR}" -n dse --set metaStore.mode=doris --set server.replicas=1 --set worker.replicas=1 --show-only templates/deployment-server.yaml)"
+grep -q 'name: dse-doris-secret' <<<"${PG_DORIS}" || { echo "[helm-check] server lacks the Doris secret with metaStore.mode=doris" >&2; exit 1; }
+grep -q 'value: "doris"' <<<"${PG_DORIS}" || { echo "[helm-check] server lacks DSE_META_STORE_MODE=doris" >&2; exit 1; }
 if helm template x "${CHART_DIR}" --set server.oidc.enabled=true \
     --set server.oidc.issuerUrl=https://sso.example.com/realms/corp \
     --set server.oidc.clientSecret.existingSecret=s \
