@@ -35,7 +35,7 @@ Default profile container limits sum to **7.0 GiB (7,168 MiB)** steady state:
 | `oracle` | `2560m` (2.50 GiB) | Oracle Free 23 default SGA 1.5G + PGA 0.5G | Above Oracle Free's 2 GB minimum check |
 | `doris-fe` | `1408m` (1.38 GiB) | JVM `-Xmx1024m -Xms512m` | Leaves ~384m for metaspace / off-heap |
 | `doris-be` | `2560m` (2.50 GiB) | `mem_limit = 2G`, `enable_java_support = false` | Disabling embedded JVM saves ~1–2 GiB |
-| `postgres` | `1g` | `max_connections=300`, `shared_buffers=256MB` | Raised 2026-12-19 for scale tests (was 384m, 100 connections) |
+| `postgres` | `2g` | `max_connections=400`, `shared_buffers=512MB`, `effective_cache_size=1GB`, `work_mem=8MB` | Raised 2026-12-19 for scale tests (was 384m, 100 connections) |
 | `s3` | `768m` (0.75 GiB) | SeaweedFS single-node S3 + filer | Idle ~210 MiB; 256m OOM-killed under chaos_it s3 (2026-12-19) |
 | `doris-init` / `s3-init` | `128m` each | Transient one-shot | Exit immediately after init |
 | **Default Total** | **7,168 MiB (7.0 GiB)** | | Fits alongside light host workloads |
