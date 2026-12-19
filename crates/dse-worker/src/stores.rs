@@ -183,7 +183,16 @@ impl WorkerStores {
                     Some(sref) if !sref.is_empty() => Some(secrets.resolve(sref).await?),
                     _ => None,
                 };
-                let opts = doris_pool_opts(&d.host, d.port, &d.user, pass);
+                let opts = doris_pool_opts(&d.host, d.port, &d.user, pass).pool_opts(
+                    mysql_async::PoolOpts::default().with_constraints(
+                        mysql_async::PoolConstraints::new(0, cfg.doris_concurrency_limit)
+                            .ok_or_else(|| {
+                                dse_core::Error::InvalidInput(
+                                    "Doris connection limit must be positive".into(),
+                                )
+                            })?,
+                    ),
+                );
                 let pool = DorisPool::new(opts);
                 let meta_opts = DorisMetaOptions::default()
                     .with_database(&d.database)

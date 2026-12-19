@@ -124,6 +124,17 @@ pub struct ControlOp {
 }
 
 impl ControlOp {
+    /// Pending, or running under a claim older than `stale_before_ms` (its runner is gone).
+    pub fn is_runnable(&self, stale_before_ms: i64) -> bool {
+        match self.state {
+            OpState::Pending => true,
+            OpState::Running => self.claimed_ms.is_none_or(|t| t < stale_before_ms),
+            _ => false,
+        }
+    }
+}
+
+impl ControlOp {
     pub fn is_finished(&self) -> bool {
         matches!(self.state, OpState::Done | OpState::Failed)
     }
@@ -158,11 +169,7 @@ impl TableControl {
     /// The oldest operation that is pending, or running but claimed before `stale_before_ms`
     /// (its runner died: the claim outlived the enumerator lease).
     pub fn next_runnable(&self, stale_before_ms: i64) -> Option<&ControlOp> {
-        self.ops.iter().find(|o| match o.state {
-            OpState::Pending => true,
-            OpState::Running => o.claimed_ms.is_none_or(|t| t < stale_before_ms),
-            _ => false,
-        })
+        self.ops.iter().find(|o| o.is_runnable(stale_before_ms))
     }
 
     /// Record a coverage point; never moves backwards within an epoch.
@@ -352,5 +359,22 @@ mod tests {
         assert_eq!(c.ops.len(), KEEP_FINISHED_OPS + 1);
         assert!(c.next_runnable(50).is_none());
         assert_eq!(c.next_runnable(101).unwrap().id, "run");
+    }
+
+    #[test]
+    fn a_freshly_claimed_running_op_is_not_runnable() {
+        let op = |state, claimed_ms| ControlOp {
+            id: "x".into(),
+            request: OpRequest::Rewind { start: 1 },
+            state,
+            by: None,
+            claimed_ms,
+            result: None,
+            error: None,
+        };
+        assert!(op(OpState::Pending, None).is_runnable(100));
+        assert!(!op(OpState::Running, Some(150)).is_runnable(100));
+        assert!(op(OpState::Running, Some(50)).is_runnable(100));
+        assert!(!op(OpState::Done, None).is_runnable(100));
     }
 }

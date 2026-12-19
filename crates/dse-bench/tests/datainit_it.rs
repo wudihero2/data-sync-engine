@@ -539,6 +539,7 @@ async fn doris_storage(doris: &Doris, db: &str, table: &str) -> String {
 struct RunResult {
     splits: usize,
     planned_splits: usize,
+    planning: Duration,
     wall: Duration,
     cpu: f64,
     peak_rss_mib: f64,
@@ -551,6 +552,7 @@ struct RunResult {
 }
 
 struct PhasePass {
+    planning: Duration,
     splits: usize,
     rows: u64,
     read: Duration,
@@ -714,11 +716,13 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
     // Phase pass: Oracle read + Arrow, then the flat encoding the raw writer sends, per split.
     let phase_splits = env.splits[env.splits.len() / 2];
     let phase = {
+        let planning_start = Instant::now();
         let splits = source
             .plan_snapshot_splits(9, &table, phase_splits)
             .await
             .unwrap();
         let mut p = PhasePass {
+            planning: planning_start.elapsed(),
             splits: splits.len(),
             rows: 0,
             read: Duration::ZERO,
@@ -775,11 +779,13 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
                 .await
                 .unwrap();
         }
+        let planning_start = Instant::now();
         let planned = source
             .plan_snapshot_splits(100 + i as u64, &table, n)
             .await
             .map(|s| s.len())
             .unwrap_or(0);
+        let planning = planning_start.elapsed();
         let before = stage_sums();
         let cpu0 = cpu_secs();
         sampler.take_peak_mib();
@@ -849,6 +855,7 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
         runs.push(RunResult {
             splits: n,
             planned_splits: planned,
+            planning,
             wall,
             cpu,
             peak_rss_mib,
@@ -936,8 +943,19 @@ fn render(
         mib(p.encoded_bytes),
         mib(p.encoded_bytes) / p.encode.as_secs_f64()
     );
-    let _ = writeln!(md, "\nLargest split: {} rows.", p.max_split_rows);
+    let _ = writeln!(
+        md,
+        "\nPlanning: {:.3?}. Largest split: {} rows.",
+        p.planning, p.max_split_rows
+    );
     let _ = writeln!(md, "\n### DataInit runs\n");
+    for r in runs {
+        let _ = writeln!(
+            md,
+            "Preflight planning ({} requested splits): {:.3?}, {} planned splits. This measurement is separate from DataInit wall time.\n",
+            r.splits, r.planning, r.planned_splits
+        );
+    }
     let _ = writeln!(
         md,
         "Stage seconds are summed over all concurrent snapshot writers, so they can exceed the wall time.\n"

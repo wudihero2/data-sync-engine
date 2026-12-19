@@ -7,7 +7,7 @@
 
 use clap::Parser;
 use dse_core::traits::SecretProvider;
-use dse_dq::{DqResultSink, InMemoryDqResultSink, PgDqResultSink, doris_pool_opts};
+use dse_dq::{DqResultSink, InMemoryDqResultSink, PgDqResultSink};
 use dse_ops::ChainSecretProvider;
 use dse_pipeline::{PipelineSettings, Sinks, SourceGroupSettings, SwitchSettings};
 use dse_purge_doris::DorisPurgeClient;
@@ -19,7 +19,6 @@ use dse_worker::{
     PipelineJobExecutor, PurgeJobExecutor, RunningWorker, StubJobExecutor, WorkerAlertRouter,
     WorkerConfig, WorkerStores, build_pipeline_context,
 };
-use mysql_async::Pool as DorisPool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,13 +73,14 @@ async fn build_executor(
         _ => std::env::var("DSE_DORIS_PASSWORD").unwrap_or_default(),
     };
 
-    let doris = Doris::new(
+    let doris = Doris::with_connection_limit(
         &d.mysql_host,
         d.mysql_port,
         &d.user,
         &doris_password,
         Duration::from_secs(5),
         Duration::from_secs(120),
+        cfg.doris_concurrency_limit,
     )
     .map_err(|e| format!("failed to create Doris client: {e}"))?;
 
@@ -168,14 +168,13 @@ async fn build_executor(
         settings,
         stores.meta_revisions.clone(),
     )
-    .with_reconcile(Arc::new(DynamicReconcileSides::new(loader.clone(), doris)));
+    .with_reconcile(Arc::new(DynamicReconcileSides::new(
+        loader.clone(),
+        doris.clone(),
+    )));
 
-    let doris_pool = DorisPool::new(doris_pool_opts(
-        &d.mysql_host,
-        d.mysql_port,
-        &d.user,
-        (!doris_password.is_empty()).then_some(doris_password),
-    ));
+    // DQ, purge, apply and visibility reads share the sink SQL budget.
+    let doris_pool = doris.sql.clone();
 
     let dq_sink: Arc<dyn DqResultSink> = match &stores.pg_pool {
         Some(pool) => Arc::new(

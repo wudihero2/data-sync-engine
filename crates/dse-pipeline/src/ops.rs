@@ -45,11 +45,7 @@ pub(crate) async fn claim(
             let Some(op) = c.op_mut(id) else {
                 return Ok(false);
             };
-            let runnable = match op.state {
-                OpState::Pending => true,
-                OpState::Running => op.claimed_ms.is_none_or(|t| t < stale_before),
-                _ => false,
-            };
+            let runnable = op.is_runnable(stale_before);
             if runnable {
                 op.state = OpState::Running;
                 op.by = Some(me.clone());
@@ -152,14 +148,18 @@ pub async fn run_op(ctx: &PipelineContext, table: &str, req: OpRequest) -> Resul
                 return Err(error_from_text(op.error.as_deref().unwrap_or("failed")));
             }
             OpState::Pending | OpState::Running => {
-                // The owner may be gone: take the operation over once the lease is free.
-                if let Some(lease) = EnumeratorLease::acquire(
-                    Arc::clone(&ctx.leases),
-                    table,
-                    &ctx.worker_id,
-                    ctx.settings.lease_ttl,
-                )
-                .await?
+                // The owner may be gone: take the operation over once the lease is free. Never
+                // while a live owner runs it: between stopping its job and re-taking the lease
+                // the owner briefly frees the lease, and grabbing it there fails the operation
+                // with Busy and leaves the stream stopped.
+                if op.is_runnable(stale_before(ctx))
+                    && let Some(lease) = EnumeratorLease::acquire(
+                        Arc::clone(&ctx.leases),
+                        table,
+                        &ctx.worker_id,
+                        ctx.settings.lease_ttl,
+                    )
+                    .await?
                 {
                     let res = async {
                         if !claim(ctx, table, &id, stale_before(ctx)).await? {
@@ -294,9 +294,25 @@ pub(crate) async fn execute(
             from_version,
             to_version,
         } => {
+            let current_version = entry.meta_version.unwrap_or(1);
             if let Some(want) = from_version
-                && *want != entry.meta_version.unwrap_or(1)
+                && *want != current_version
             {
+                // Already applied by an earlier attempt of the same request.
+                if to_version.is_some_and(|v| v == current_version) && entry.schema().meta == *next
+                {
+                    return Ok(json!({
+                        "summary": format!("already applied (version {current_version})"),
+                        "renamed": Vec::<(String, String, String)>::new(),
+                        "version": to_version,
+                    }));
+                }
+                tracing::warn!(
+                    table,
+                    expected_version = *want,
+                    current_version,
+                    "rename refused: the table is at another metadata names version"
+                );
                 return Err(Error::Conflict);
             }
             let current = entry.schema().meta.clone();

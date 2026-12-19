@@ -41,7 +41,10 @@ pub fn format_backup_comment(source_table: &str, retain_until: DateTime<Utc>) ->
 /// Return `Some(base_table_name)` iff `table_name` matches `{base}__shadow` with a valid,
 /// non-empty base table name per `docs/schema.md` section 1.
 pub fn backup_base_table_name(table_name: &str) -> Option<&str> {
-    let base = table_name.strip_suffix(BACKUP_TABLE_SUFFIX)?;
+    let base = table_name.strip_suffix(BACKUP_TABLE_SUFFIX).or_else(|| {
+        let (base, suffix) = table_name.rsplit_once("__backup_")?;
+        (suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit())).then_some(base)
+    })?;
     if base.is_empty() || validate_ident(base).is_err() || validate_ident(table_name).is_err() {
         return None;
     }
@@ -195,6 +198,14 @@ mod tests {
         let future: DateTime<Utc> = "2026-06-11T12:00:00Z".parse().unwrap();
 
         assert!(is_backup_table_name("mfg__lot_hist__shadow"));
+        assert_eq!(
+            backup_base_table_name("lot__backup_0123456789abcdef0123456789abcdef"),
+            Some("lot")
+        );
+        assert!(!is_backup_table_name("lot__backup_short"));
+        assert!(!is_backup_table_name(
+            "lot__backup_0123456789abcdef0123456789abcdeg"
+        ));
         assert!(!is_backup_table_name("__shadow"));
         assert!(!is_backup_table_name("mfg__lot_hist"));
         assert!(!is_backup_table_name("mfg__lot_hist__backup"));

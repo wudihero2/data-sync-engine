@@ -362,8 +362,8 @@ pub fn build_index_ffs_ntile_sql(
     column_name: &str,
     num_chunks: usize,
 ) -> Result<String> {
-    if num_chunks < 2 {
-        return Err(Error::InvalidInput("num_chunks must be >= 2".into()));
+    if num_chunks == 0 {
+        return Err(Error::InvalidInput("num_chunks must be >= 1".into()));
     }
     let from_ref = format_table_ref(owner, table, partition)?;
     let idx = validate_ident(index_name)?;

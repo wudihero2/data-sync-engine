@@ -86,7 +86,10 @@ fn make_client(dsn: &str, user: &str, pass: &str, tz: &str, batch_size: usize) -
     cfg.fetch_array_size = 500;
     let mut map = HashMap::new();
     map.insert("pw".into(), pass.to_string());
-    let connector = OracleConnector::new(cfg, Arc::new(StaticSecrets(map))).unwrap();
+    let connector = OracleConnector::new(cfg, Arc::new(StaticSecrets(map)))
+        .unwrap()
+        .with_pool(2)
+        .unwrap();
     OracleClient::new(connector)
 }
 
@@ -209,11 +212,17 @@ async fn planner_coverage_sum_of_chunks_equals_count_star() {
             .unwrap();
         }
         conn.commit().unwrap();
-        conn.execute(
-            "BEGIN DBMS_STATS.GATHER_SCHEMA_STATS(ownname => USER); END;",
-            &[],
-        )
-        .unwrap();
+        // Only this test's tables: other tests create and drop tables in the same schema
+        // concurrently, and a schema-wide gather fails on a table that is mid-DDL.
+        for t in ["LOT_HIST", "WORK_ORDER", "PROD_TXN", "RECIPE_IOT"] {
+            conn.execute(
+                &format!(
+                    "BEGIN DBMS_STATS.GATHER_TABLE_STATS(ownname => USER, tabname => '{t}'); END;"
+                ),
+                &[],
+            )
+            .unwrap();
+        }
     }
 
     let all_client = make_client(
@@ -311,6 +320,44 @@ async fn planner_coverage_sum_of_chunks_equals_count_star() {
         .query_row_as("SELECT COUNT(*) FROM WORK_ORDER", &[])
         .unwrap();
     assert_eq!(ffs_actual as i64, wo_expected);
+
+    // Pipeline snapshots request an exact count, with balanced key-index ranges.
+    ffs_req.target_chunks = Some(2);
+    ffs_req.timeout = Some(Duration::from_secs(120));
+    let exact = dba_client.plan_chunks(&wo_meta, &ffs_req).await.unwrap();
+    assert_eq!(exact.len(), 2);
+    let mut sizes = Vec::new();
+    for split in &exact {
+        sizes.push(read_all_splits(&dba_client, &wo_meta, std::slice::from_ref(split)).await);
+    }
+    assert_eq!(sizes.iter().sum::<usize>() as i64, wo_expected);
+    assert!(
+        sizes.iter().max().unwrap() - sizes.iter().min().unwrap() <= 1,
+        "{sizes:?}"
+    );
+
+    // An exact plan past its deadline is interrupted and reported, and the same client still
+    // plans afterwards (the pipeline then falls back to the sampled plan).
+    let mut late = ffs_req.clone();
+    late.timeout = Some(Duration::from_millis(1));
+    let started = std::time::Instant::now();
+    let err = dba_client.plan_chunks(&wo_meta, &late).await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "interrupt took {:?}",
+        started.elapsed()
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("deadline exceeded") || msg.contains("ORA-03156") || msg.contains("DPI-1067"),
+        "{msg}"
+    );
+    let sampled = PlanRequest::new(10, "WORK_ORDER", 2);
+    let fallback = dba_client.plan_chunks(&wo_meta, &sampled).await.unwrap();
+    assert_eq!(
+        read_all_splits(&dba_client, &wo_meta, &fallback).await as i64,
+        wo_expected
+    );
 }
 
 #[tokio::test]
@@ -757,4 +804,96 @@ async fn binary_search_serial_at_timestamp() {
     let future = Utc::now() + chrono::Duration::hours(24);
     let none_found = reader.binary_search_serial_at(&wo, future).await.unwrap();
     assert_eq!(none_found, None);
+}
+
+#[tokio::test]
+async fn pooled_session_resets_and_discards_errors() {
+    let Some(env) = load_env() else { return };
+    let client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 100);
+    let first = client.connector().checkout().await.unwrap();
+    let id = tokio::task::spawn_blocking(move || {
+        first.run(|conn| {
+            let id: String = conn
+                .query_row_as("SELECT DBMS_SESSION.UNIQUE_SESSION_ID FROM DUAL", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            conn.execute("ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            Ok(id)
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let discarded_id = id.clone();
+    let second = client.connector().checkout().await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        second.run(|conn| {
+            let format: String = conn
+                .query_row_as(
+                    "SELECT VALUE FROM NLS_SESSION_PARAMETERS WHERE PARAMETER = 'NLS_DATE_FORMAT'",
+                    &[],
+                )
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            assert_eq!(format, "YYYY-MM-DD HH24:MI:SS");
+            let next: String = conn
+                .query_row_as("SELECT DBMS_SESSION.UNIQUE_SESSION_ID FROM DUAL", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            assert_eq!(id, next);
+            Err::<(), _>(Error::Backend("force discard".into()))
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    let third = client.connector().checkout().await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        third.run(|conn| {
+            let next: String = conn
+                .query_row_as("SELECT DBMS_SESSION.UNIQUE_SESSION_ID FROM DUAL", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            assert_ne!(discarded_id, next);
+            let one: i64 = conn
+                .query_row_as("SELECT 1 FROM DUAL", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            assert_eq!(one, 1);
+            Ok(())
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pooled_success_rolls_back_uncommitted_work() {
+    let Some(env) = load_env() else { return };
+    let client = make_client(&env.dsn, &env.owner_user, &env.owner_pass, "UTC", 100);
+    let first = client.connector().checkout().await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        first.run(|conn| {
+            conn.execute("CREATE TABLE DSE_POOL_ROLLBACK_TEST (V NUMBER)", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            conn.execute("INSERT INTO DSE_POOL_ROLLBACK_TEST VALUES (1)", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            Ok(())
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let second = client.connector().checkout().await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        second.run(|conn| {
+            let count: i64 = conn
+                .query_row_as("SELECT COUNT(*) FROM DSE_POOL_ROLLBACK_TEST", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            conn.execute("DROP TABLE DSE_POOL_ROLLBACK_TEST PURGE", &[])
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            assert_eq!(count, 0);
+            Ok(())
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap();
 }

@@ -213,17 +213,34 @@ impl ManagedChild {
             return;
         };
         let pid = c.id();
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
-        let deadline = Instant::now() + timeout;
+        // The rust slim runner image has no `/bin/kill` (procps), so `Command::new("kill")`
+        // silently failed there and every graceful shutdown ended in SIGKILL; use the shell's
+        // builtin `kill` and log which path was taken.
+        let delivered = Command::new("sh")
+            .args(["-c", &format!("kill -TERM {pid}")])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !delivered {
+            eprintln!("[scale] SIGTERM to {} (pid={pid}) failed", self.label);
+        }
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             match c.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => {
+                Ok(Some(status)) => {
+                    eprintln!(
+                        "[scale] {} (pid={pid}) stopped on SIGTERM ({status})",
+                        self.label
+                    );
+                    return;
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 _ => {
+                    eprintln!(
+                        "[scale] {} (pid={pid}) did not exit within {timeout:?} of SIGTERM; sending SIGKILL",
+                        self.label
+                    );
                     let _ = c.kill();
                     let _ = c.wait();
                     return;
@@ -569,6 +586,7 @@ struct TableProbeTracker {
 
 #[derive(Default)]
 struct LagBuckets {
+    per_table: BTreeMap<(usize, &'static str), Vec<f64>>,
     overall_ms: Vec<f64>,
     pre_kill_ms: Vec<f64>,
     failover_victim_ms: Vec<f64>,
@@ -954,8 +972,11 @@ async fn scale_300_tables_benchmark() {
                 "DSE_WORKER_READER_CONCURRENCY",
                 reader_concurrency.to_string(),
             )
-            .env("DSE_WORKER_ORACLE_CONCURRENCY_LIMIT", "4")
-            .env("DSE_WORKER_DORIS_CONCURRENCY_LIMIT", "8")
+            .env("DSE_WORKER_ORACLE_CONCURRENCY_LIMIT", "8")
+            .env(
+                "DSE_WORKER_DORIS_CONCURRENCY_LIMIT",
+                std::env::var("DSE_WORKER_DORIS_CONCURRENCY_LIMIT").unwrap_or_else(|_| "32".into()),
+            )
             .env("DSE_WORKER_LEASE_TTL_SECS", "24")
             .env("DSE_WORKER_LEASE_RENEW_INTERVAL_SECS", "8")
             .env("DSE_WORKER_POLL_INTERVAL_MS", "2000")
@@ -1081,7 +1102,14 @@ async fn scale_300_tables_benchmark() {
     let mut bootstrapped_ok = 0usize;
     let mut bootstrap_errors = 0usize;
     if guard_tripped.is_none() {
-        let sem = Arc::new(Semaphore::new(8));
+        let sem = Arc::new(Semaphore::new(
+            std::env::var("DSE_IT_SCALE_CLI_CONCURRENCY")
+                .map_or(8, |v| {
+                    v.parse::<usize>()
+                        .expect("DSE_IT_SCALE_CLI_CONCURRENCY must be positive")
+                })
+                .max(1),
+        ));
         let mut set = tokio::task::JoinSet::new();
         for idx in 0..env.table_count {
             if idx % 25 == 0
@@ -1288,7 +1316,14 @@ async fn scale_300_tables_benchmark() {
     let trigger_start = Instant::now();
     let mut triggered_ok = 0usize;
     if guard_tripped.is_none() && bootstrap_errors == 0 {
-        let sem = Arc::new(Semaphore::new(8));
+        let sem = Arc::new(Semaphore::new(
+            std::env::var("DSE_IT_SCALE_CLI_CONCURRENCY")
+                .map_or(8, |v| {
+                    v.parse::<usize>()
+                        .expect("DSE_IT_SCALE_CLI_CONCURRENCY must be positive")
+                })
+                .max(1),
+        ));
         let mut set = tokio::task::JoinSet::new();
         for idx in 0..env.table_count {
             let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
@@ -1453,6 +1488,12 @@ async fn scale_300_tables_benchmark() {
                         let mut b = buckets_p.lock().await;
                         for (idx, lag_ms) in newly_recorded {
                             b.overall_ms.push(lag_ms);
+                            let window = match phase {
+                                RunPhase::PreKill => "pre-kill",
+                                RunPhase::FailoverWindow => "failover",
+                                RunPhase::PostFailover => "post-failover",
+                            };
+                            b.per_table.entry((idx, window)).or_default().push(lag_ms);
                             match phase {
                                 RunPhase::PreKill => b.pre_kill_ms.push(lag_ms),
                                 RunPhase::FailoverWindow => {
@@ -1685,6 +1726,16 @@ async fn scale_300_tables_benchmark() {
     }
 
     // 11. Graceful teardown & full cleanup of processes, Doris DBs, PG schema, Oracle tables
+    // Preserve diagnostics before ManagedChild removes its temporary log.
+    let diagnostics = PathBuf::from("/src/target/scale").join(&tag);
+    if std::fs::create_dir_all(&diagnostics).is_ok() {
+        for child in &worker_children {
+            let _ = std::fs::copy(
+                &child.log_path,
+                diagnostics.join(format!("{}.log", child.label)),
+            );
+        }
+    }
     eprintln!("[scale] shutting down workers and server...");
     for wc in &mut worker_children {
         wc.shutdown_graceful(Duration::from_secs(20));
@@ -1818,6 +1869,19 @@ async fn scale_300_tables_benchmark() {
         md,
         "| Sampled Final Convergence (`raw_v`) | {converged_tables}/{checked_tables} sampled tables caught up |"
     );
+
+    let _ = writeln!(
+        md,
+        "\n## Per-table lag distribution\n\n| Table / window | Samples | p50 | p95 | p99 | Max | Mean |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    for ((idx, window), samples) in &buckets.per_table {
+        let label = format!("{} / {window}", table_logical_name(*idx));
+        let _ = writeln!(
+            md,
+            "{}",
+            fmt_latency_row(&label, summarize_latencies(samples))
+        );
+    }
 
     let _ = writeln!(
         md,
@@ -1977,7 +2041,7 @@ async fn scale_300_tables_benchmark() {
             md.push_str(&format!("# {endpoint}\n"));
             for line in snapshot
                 .lines()
-                .filter(|l| l.starts_with("dse_stage_seconds"))
+                .filter(|l| l.starts_with("dse_stage_seconds") || l.starts_with("dse_oracle_"))
             {
                 md.push_str(line);
                 md.push('\n');

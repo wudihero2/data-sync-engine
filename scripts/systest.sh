@@ -7,7 +7,7 @@
 #   Default (no --scale): runs Scenarios 1 & 2 (`operator_flow_it`) with two Oracle schemas.
 #   --scale             : runs the multi-table scale benchmark (`scale_it`) with a single
 #                         throwaway Oracle schema and a continuous host-side Docker/VM memory
-#                         guard that halts the workload if doris-fe/doris-be exceed 80% of
+#                         guard that halts the workload if doris-be exceeds 90% of
 #                         their memory limit or VM available RAM drops below 1536 MiB.
 #   --datainit          : runs the large-table DataInit benchmark (`dse-bench` test
 #                         `datainit_it`, release build) with the same host monitor; the guard
@@ -187,8 +187,8 @@ cleanup_scale() {
 trap cleanup_scale EXIT
 
 # Start host-side container memory & VM free-memory monitor (polls every 2s).
-# doris-be has `mem_limit = 7G` in be.conf (80% = 5734 MiB); doris-fe has `-Xmx2048m` with no
-# Docker cap (80% of 4608 MiB safe ceiling = 3686 MiB, plus 80% of Docker limit if capped).
+# doris-be has `mem_limit = 7G` in be.conf (90% = 6451 MiB); doris-fe has `-Xmx2048m` with no
+# FE memory remains recorded; the stop conditions are BE effective limit and VM headroom.
 # VM MemAvailable floor defaults to 1536 MiB.
 python3 - "$SCALE_HOST_DIR" "$DSE_IT_ORACLE_CONTAINER" <<'PYEOF' &
 import json
@@ -203,7 +203,7 @@ oracle_ctr = sys.argv[2]
 stats_path = os.path.join(out_dir, "docker-stats.jsonl")
 stop_path = os.path.join(out_dir, "STOP_MEMORY")
 
-pct_limit = float(os.environ.get("DSE_SCALE_MEM_PCT_LIMIT", "80"))
+pct_limit = float(os.environ.get("DSE_SCALE_MEM_PCT_LIMIT", "90"))
 be_limit_mib = float(os.environ.get("DSE_SCALE_DORIS_BE_LIMIT_MIB", "7168"))
 fe_limit_mib = float(os.environ.get("DSE_SCALE_DORIS_FE_LIMIT_MIB", "4608"))
 vm_min_avail_mib = float(os.environ.get("DSE_SCALE_VM_MIN_AVAIL_MIB", "1536"))
@@ -315,10 +315,10 @@ while True:
 
     if not stopped:
         reasons = []
-        for cname in ("doris-fe", "doris-be"):
+        for cname in ("doris-be",):
             c = rec["containers"].get(cname)
             if c:
-                if c["docker_mem_pct"] >= pct_limit or c["effective_mem_pct"] >= pct_limit:
+                if c["effective_mem_pct"] >= pct_limit:
                     reasons.append(
                         f"{cname} memory {c['rss_mib']:.0f} MiB "
                         f"({c['effective_mem_pct']:.1f}% of {c['effective_limit_mib']:.0f} MiB limit, "

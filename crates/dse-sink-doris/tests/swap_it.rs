@@ -155,6 +155,28 @@ async fn shadow_lifecycle_swap_and_backup_marker() {
         assert!(swap.drop_shadow("lot_swap").await.is_err());
         assert!(swap.prepare_shadow("lot_swap").await.is_err());
         assert_eq!(swap.count_rows("lot_swap", RawTarget::Shadow).await.unwrap(), 3);
+        // A second DataInit archives the retained backup instead of deleting it.
+        let rotation = swap.plan_backup_rotation("lot_swap").await.unwrap();
+        assert!(rotation.drops.is_empty());
+        let archive = rotation.archive_name.clone().unwrap();
+        assert!(swap.execute_backup_rotation(&rotation).await.unwrap().is_empty());
+        assert!(swap.table_comment(&db, &archive).await.unwrap().is_some());
+        swap.prepare_shadow("lot_swap").await.unwrap();
+        // Emulate the next successful swap's retention marker: the one archive slot
+        // is occupied, so another rotation cannot break its unexpired promise.
+        doris.query(&format!("ALTER TABLE {} MODIFY COMMENT '{}'", b.raw(RawTarget::Shadow).unwrap(), shadow_comment)).await.unwrap();
+        assert!(swap.plan_backup_rotation("lot_swap").await.is_err());
+        doris.query(&format!("ALTER TABLE `{db}`.`{archive}` MODIFY COMMENT 'dse:backup of=lot_swap swapped_at_ms=1 retain_until_ms=2'")).await.unwrap();
+        let cleanup = swap.plan_backup_rotation("lot_swap").await.unwrap();
+        assert_eq!(cleanup.drops.len(), 1);
+        assert_eq!(cleanup.drops[0].archive, archive);
+        // Caller would persist this plan before executing it.
+        let dropped = swap.execute_backup_rotation(&cleanup).await.unwrap();
+        assert_eq!(dropped.len(), 1);
+        assert!(swap.table_comment(&db, &archive).await.unwrap().is_none());
+        // Restore an active shadow backup for the legacy retention checks below.
+        swap.prepare_shadow("lot_swap").await.unwrap();
+        doris.query(&format!("ALTER TABLE {} MODIFY COMMENT '{}'", b.raw(RawTarget::Shadow).unwrap(), shadow_comment)).await.unwrap();
         // Once retention has expired the backup goes.
         let expired = target(&doris, &b, TxnDecision::Abort, Duration::ZERO);
         let again = expired.prepare_shadow("lot_swap").await;

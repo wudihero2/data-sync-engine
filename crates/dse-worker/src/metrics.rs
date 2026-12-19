@@ -14,6 +14,27 @@ use std::collections::BTreeMap;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
+static ORACLE_MAX_CHECKS: AtomicU64 = AtomicU64::new(0);
+static ORACLE_MAX_UNCHANGED: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn record_oracle_max(unchanged: bool) {
+    ORACLE_MAX_CHECKS.fetch_add(1, Ordering::Relaxed);
+    if unchanged {
+        ORACLE_MAX_UNCHANGED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+static ORACLE_SPLITS: AtomicU64 = AtomicU64::new(0);
+static ORACLE_EMPTY_SPLITS: AtomicU64 = AtomicU64::new(0);
+static ORACLE_ROWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn record_oracle_split(rows: u64) {
+    ORACLE_SPLITS.fetch_add(1, Ordering::Relaxed);
+    ORACLE_ROWS.fetch_add(rows, Ordering::Relaxed);
+    if rows == 0 {
+        ORACLE_EMPTY_SPLITS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub struct WorkerMetrics {
     worker_id: String,
@@ -183,6 +204,8 @@ impl WorkerMetrics {
             }
         }
 
+        out.push_str(&format!("# TYPE dse_oracle_splits_total counter\ndse_oracle_splits_total {}\n# TYPE dse_oracle_empty_splits_total counter\ndse_oracle_empty_splits_total {}\n# TYPE dse_oracle_rows_total counter\ndse_oracle_rows_total {}\n", ORACLE_SPLITS.load(Ordering::Relaxed), ORACLE_EMPTY_SPLITS.load(Ordering::Relaxed), ORACLE_ROWS.load(Ordering::Relaxed)));
+        out.push_str(&format!("# TYPE dse_oracle_max_checks_total counter\ndse_oracle_max_checks_total {}\n# TYPE dse_oracle_max_unchanged_total counter\ndse_oracle_max_unchanged_total {}\n", ORACLE_MAX_CHECKS.load(Ordering::Relaxed), ORACLE_MAX_UNCHANGED.load(Ordering::Relaxed)));
         out.push_str(&dse_engine::timing::render_prometheus());
         out
     }

@@ -505,16 +505,16 @@ impl OracleClient {
             .map_err(|_| Error::InvalidInput("retention out of range".into()))?;
         let cdc = source.cdc_table()?.clone();
         let tz = source.timezone;
-        let conn = self.connector().connect().await?;
+        let conn = self.connector().checkout().await?;
         let resolver = self.dict_resolver().clone();
         let req = req.clone();
-        tokio::task::spawn_blocking(move || {
+        conn.spawn(move |conn| {
             let now: oracle::sql_type::Timestamp = conn
                 .query_row_as("SELECT SYSTIMESTAMP FROM DUAL", &[])
                 .map_err(backend("SYSTIMESTAMP"))?;
             let now_utc = oracle_timestamp_to_utc(&now, true, tz)?.0;
             let cutoff_utc = now_utc - retention;
-            let parts = list_partitions(&conn, &resolver, &cdc)?;
+            let parts = list_partitions(conn, &resolver, &cdc)?;
             let method = match (req.method, parts.is_empty()) {
                 (PurgeMethod::Delete, _) | (PurgeMethod::Auto, true) => ResolvedMethod::Delete,
                 (PurgeMethod::Auto, false) => ResolvedMethod::Partition,
@@ -557,7 +557,7 @@ impl OracleClient {
                         _ => PurgeMethod::TruncatePartition,
                     };
                     for (name, pos, interval) in parts {
-                        let stats = partition_stats(&conn, &cdc, tz, &name, pos, interval)?;
+                        let stats = partition_stats(conn, &cdc, tz, &name, pos, interval)?;
                         let action =
                             decide_partition(&stats, safe.bound, cutoff_utc, partition_mode);
                         if !matches!(action, PartitionAction::Skip { .. }) {
@@ -594,9 +594,9 @@ impl OracleClient {
             )));
         }
         let tz = source.timezone;
-        let conn = self.connector().connect().await?;
+        let conn = self.connector().checkout().await?;
         let plan = plan.clone();
-        tokio::task::spawn_blocking(move || {
+        conn.spawn(move |conn| {
             let mut report = PurgeReport {
                 bound,
                 ..PurgeReport::default()
@@ -647,7 +647,7 @@ impl OracleClient {
                             continue;
                         }
                         let now = partition_stats(
-                            &conn,
+                            conn,
                             &cdc,
                             tz,
                             name,

@@ -296,7 +296,9 @@ pub struct WorkerConfig {
     pub poll_interval_ms: u64,
     #[serde(default = "default_concurrency_limit")]
     pub oracle_concurrency_limit: usize,
-    #[serde(default = "default_concurrency_limit")]
+    #[serde(default = "default_doris_concurrency_limit")]
+    // Also bounds the shared pipeline SQL pool and HTTP requests separately. When Doris
+    // stores coordination/state, its additional metadata SQL pool uses the same limit.
     pub doris_concurrency_limit: usize,
     /// Number of concurrent Reader split loops inside this worker (default 4).
     #[serde(default = "default_reader_concurrency")]
@@ -333,7 +335,7 @@ impl Default for WorkerConfig {
             lease_renew_interval_secs: default_lease_renew_interval_secs(),
             poll_interval_ms: default_poll_interval_ms(),
             oracle_concurrency_limit: default_concurrency_limit(),
-            doris_concurrency_limit: default_concurrency_limit(),
+            doris_concurrency_limit: default_doris_concurrency_limit(),
             reader_concurrency: default_reader_concurrency(),
             secrets_dir: None,
             coordination: CoordinationConfig::default(),
@@ -782,6 +784,10 @@ fn default_lease_renew_interval_secs() -> u64 {
 
 fn default_poll_interval_ms() -> u64 {
     200
+}
+
+fn default_doris_concurrency_limit() -> usize {
+    32
 }
 
 fn default_concurrency_limit() -> usize {

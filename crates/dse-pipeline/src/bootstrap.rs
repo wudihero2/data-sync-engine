@@ -133,7 +133,16 @@ pub async fn bootstrap_into(
         let ms = m
             .client()
             .source_schema(owner, &spec.source_table, cdc, &spec.schema_options)
-            .await?;
+            .await
+            .map_err(|error| {
+                mirror_schema_error(
+                    error,
+                    &spec.table,
+                    owner,
+                    &spec.source_table,
+                    dse_engine::EngineSource::source_name(*m),
+                )
+            })?;
         let mirror_schema = engine_schema(&ms, &spec.table, spec.meta.clone(), None)?;
         if mirror_schema.columns != rep.schema.columns
             || mirror_schema.unique_key != rep.schema.unique_key
@@ -155,4 +164,38 @@ pub async fn bootstrap_into(
     }
     ctx.put_table(entry)?;
     Ok(rep)
+}
+
+/// Add the mirror identity to a missing or invisible Oracle table error.
+pub fn mirror_schema_error(
+    error: dse_core::Error,
+    table: &str,
+    owner: &str,
+    source_table: &str,
+    mirror: &str,
+) -> dse_core::Error {
+    match error {
+        dse_core::Error::NotFound => dse_core::Error::InvalidInput(format!(
+            "table '{table}': {owner}.{source_table} not found or not visible in mirror source '{mirror}' of source_group (every table of a group must exist in each mirror)"
+        )),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod mirror_error_tests {
+    #[test]
+    fn missing_mirror_names_the_logical_and_physical_table() {
+        let error =
+            super::mirror_schema_error(dse_core::Error::NotFound, "X", "OWNER", "T", "MFGB");
+        assert!(matches!(&error, dse_core::Error::InvalidInput(_)));
+        let message = error.to_string();
+        for part in ["'X'", "OWNER.T", "'MFGB'", "each mirror"] {
+            assert!(message.contains(part));
+        }
+        assert!(matches!(
+            super::mirror_schema_error(dse_core::Error::Busy, "X", "O", "T", "M"),
+            dse_core::Error::Busy
+        ));
+    }
 }

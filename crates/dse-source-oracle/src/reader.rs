@@ -67,16 +67,14 @@ impl OracleClient {
 
     /// Introspect table metadata (columns, PK/UK, indexes, partitions, stats, IOT).
     pub async fn table_metadata(&self, owner: &str, table: &str) -> Result<TableMeta> {
-        let conn = self.connector.connect().await?;
+        let conn = self.connector.checkout().await?;
         let resolver = self.resolver.clone();
         let owner = owner.to_string();
         let table = table.to_string();
         let tz = self.connector.timezone();
-        tokio::task::spawn_blocking(move || {
-            fetch_table_metadata(&conn, &resolver, &owner, &table, tz)
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("metadata task join error: {e}")))?
+        conn.spawn(move |conn| fetch_table_metadata(conn, &resolver, &owner, &table, tz))
+            .await
+            .map_err(|e| Error::Backend(format!("metadata task join error: {e}")))?
     }
 
     /// Build the source description for `owner.table` (and its CDC table when
@@ -105,15 +103,20 @@ impl OracleClient {
         meta: &TableMeta,
         req: &crate::planner::PlanRequest,
     ) -> Result<Vec<Split>> {
-        let conn = self.connector.connect().await?;
+        let conn = self.connector.checkout().await?;
         let resolver = self.resolver.clone();
         let meta = meta.clone();
         let req = req.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::planner::plan_chunks(&conn, &resolver, &meta, &req)
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("chunk planner task join error: {e}")))?
+        if let Some(timeout) = req.timeout {
+            return conn
+                .run_timed(timeout, move |conn| {
+                    crate::planner::plan_chunks(conn, &resolver, &meta, &req)
+                })
+                .await;
+        }
+        conn.spawn(move |conn| crate::planner::plan_chunks(conn, &resolver, &meta, &req))
+            .await
+            .map_err(|e| Error::Backend(format!("chunk planner task join error: {e}")))?
     }
 
     /// Read all Arrow `RecordBatch`es for a snapshot split (`RowId`, `Index`, or
@@ -169,12 +172,12 @@ impl OracleClient {
         T: Send + 'static,
         F: FnMut(Option<RecordBatch>, bool) -> Result<Option<T>> + Send + 'static,
     {
-        let conn = self.connector.connect().await?;
+        let conn = self.connector.checkout().await?;
         let schema = schema.clone();
         let split = split.clone();
         let cfg = self.connector.config().clone();
 
-        tokio::task::spawn_blocking(move || {
+        conn.spawn(move |conn| {
             let (sql, binds) = build_snapshot_query(
                 &schema.owner,
                 &schema.table,
@@ -236,11 +239,11 @@ impl OracleClient {
             return Err(Error::InvalidInput("max_rows must be positive".into()));
         }
         let plan = CdcPlan::new(source)?;
-        let conn = self.connector.connect().await?;
+        let conn = self.connector.checkout().await?;
         let cfg = self.connector.config().clone();
         let tz = source.timezone;
 
-        tokio::task::spawn_blocking(move || {
+        conn.spawn(move |conn| {
             let CdcPlan {
                 owner,
                 table,
@@ -357,11 +360,11 @@ impl OracleClient {
             .map(|(&start, h)| (start, h.end))
             .collect();
         let cdc = CdcPlan::new(source)?;
-        let conn = self.connector.connect().await?;
+        let conn = self.connector.checkout().await?;
         let cfg = self.connector.config().clone();
         let tz = source.timezone;
 
-        tokio::task::spawn_blocking(move || {
+        conn.spawn(move |conn| {
             let serial_idx = cdc.serial_idx;
             let queries =
                 build_cdc_holes_queries(&cdc.owner, &cdc.table, &cdc.read_cols, &cdc.names, &plan)?;
@@ -447,12 +450,12 @@ impl OracleClient {
                 wm.oracle_type
             )));
         }
-        let conn = self.connector.connect().await?;
+        let conn = self.connector.checkout().await?;
         let schema = schema.clone();
         let cfg = self.connector.config().clone();
         let tz = schema.timezone;
 
-        tokio::task::spawn_blocking(move || {
+        conn.spawn(move |conn| {
             let now_utc = match oracle_now_utc {
                 Some(t) => t,
                 None => {
@@ -534,10 +537,10 @@ impl OracleClient {
         let probe_sql =
             build_serial_probe_query(&cdc.owner, &cdc.table, &cdc.columns, &cdc.created_at_type)?;
         let has_tz = cdc.created_at_type.has_explicit_tz();
-        let conn = self.connector.connect().await?;
+        let conn = self.connector.checkout().await?;
         let tz = source.timezone;
 
-        tokio::task::spawn_blocking(move || {
+        conn.spawn(move |conn| {
             let (min_opt, max_opt): (Option<i64>, Option<i64>) = conn
                 .query_row_as(&minmax_sql, &[])
                 .map_err(|e| Error::Backend(format!("binary search MIN/MAX failed: {e}")))?;
@@ -611,9 +614,9 @@ impl OracleClient {
         if queries.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let conn = self.connector.connect().await?;
+        let conn = self.connector.checkout().await?;
 
-        tokio::task::spawn_blocking(move || {
+        conn.spawn(move |conn| {
             let mut out = BTreeMap::new();
             for sql in queries {
                 let rows = conn
@@ -785,11 +788,11 @@ pub async fn read_cdc_serial_range(
     upper: Option<u64>,
 ) -> Result<Vec<CdcBatch>> {
     let cdc = CdcPlan::new(source)?;
-    let conn = client.connector().connect().await?;
+    let conn = client.connector().checkout().await?;
     let cfg = client.connector().config().clone();
     let tz = source.timezone;
 
-    tokio::task::spawn_blocking(move || {
+    conn.spawn(move |conn| {
         let serial_idx = cdc.serial_idx;
         let (sql, binds) = build_cdc_serial_range_query(
             &cdc.owner,
@@ -846,11 +849,11 @@ async fn read_explicit_holes(
     };
     let plan = QueryPlan::In(unique_ids);
     let cdc = CdcPlan::new(source)?;
-    let conn = client.connector().connect().await?;
+    let conn = client.connector().checkout().await?;
     let cfg = client.connector().config().clone();
     let tz = source.timezone;
 
-    tokio::task::spawn_blocking(move || {
+    conn.spawn(move |conn| {
         let serial_idx = cdc.serial_idx;
         let queries =
             build_cdc_holes_queries(&cdc.owner, &cdc.table, &cdc.read_cols, &cdc.names, &plan)?;

@@ -47,7 +47,8 @@ pub fn parse_table_lag_seconds(metrics_body: &str, table_name: &str) -> Option<f
 }
 
 /// Parse the DSE backup marker stamped by `dse-sink-doris` onto `{table}__shadow` after DataInit
-/// swap: `dse:backup of=<table> swapped_at_ms=<ms> retain_until_ms=<ms>`.
+/// swap: `dse:backup=true table=<table> swapped_at_ms=<ms> retain_until_ms=<ms>` (canonical), or
+/// the legacy `dse:backup of=<table> ...`.
 pub fn parse_dse_backup_marker(comment: &str) -> Option<(String, u64, u64)> {
     let rest = comment.trim().strip_prefix("dse:backup")?;
     let mut table = None;
@@ -56,7 +57,7 @@ pub fn parse_dse_backup_marker(comment: &str) -> Option<(String, u64, u64)> {
     for part in rest.split_whitespace() {
         let (k, v) = part.split_once('=')?;
         match k {
-            "of" if !v.is_empty() => table = Some(v.to_string()),
+            "of" | "table" if !v.is_empty() => table = Some(v.to_string()),
             "swapped_at_ms" => swapped_at_ms = v.parse::<u64>().ok(),
             "retain_until_ms" => retain_until_ms = v.parse::<u64>().ok(),
             _ => {}
@@ -186,6 +187,13 @@ mod tests {
             Some(("sys_orders".into(), 1_700_000_000_000, 1_700_259_200_000))
         );
         assert_eq!(parse_dse_backup_marker("plain table comment"), None);
+        // Canonical marker written by the sink since the archive retention work.
+        assert_eq!(
+            parse_dse_backup_marker(
+                "dse:backup=true table=sys_orders swapped_at_ms=1797673925627 retain_until_ms=1797933125627"
+            ),
+            Some(("sys_orders".into(), 1_797_673_925_627, 1_797_933_125_627))
+        );
     }
 
     #[test]

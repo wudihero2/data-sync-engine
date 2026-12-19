@@ -171,9 +171,20 @@ async fn quiet_table() -> Vec<String> {
     m.tick(Duration::from_secs(10));
     drain(&h).await;
     do_switch(&c, &h).await;
+    let before = w1.checkpoint(T).await.unwrap();
+    assert!(
+        before.switch_hole.is_some(),
+        "switch range must survive pipeline restart"
+    );
     m.commit(long);
-    m.tick(Duration::from_secs(1));
+    m.tick(Duration::from_secs(46));
     drain(&h).await;
+    let after = w1.checkpoint(T).await.unwrap();
+    assert!(after.switch_hole.is_none());
+    assert_eq!(
+        after.switch_hole_audit.len(),
+        before.switch_hole_audit.len() + 1
+    );
     diff(&m.b.rows(T), &c.raw_v())
 }
 

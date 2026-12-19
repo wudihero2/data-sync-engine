@@ -487,6 +487,13 @@ pub async fn run_data_init(
                 job_id,
                 epoch,
             );
+            crate::datainit::rotate_backups(
+                ctx.sinks.admin.as_ref(),
+                ctx.control.config().as_ref(),
+                table,
+                job_id,
+            )
+            .await?;
             let (queue, reader) = ctx.private_reader(&entry.source);
             let (receipt, ret) = DataInitIncrJob::run(
                 &incr,
@@ -660,7 +667,12 @@ pub async fn run_replay(
 ) -> Result<ReplayOutcome> {
     let entry = ctx.refresh_table(table).await?;
     let mode = ReplayMode::of(params)?;
-    let bounds = ctx.hooks.purge.bounds(table).await?;
+    let serial_epoch = cdc_position(ctx, &entry).await?.0;
+    let bounds = ctx
+        .hooks
+        .purge
+        .bounds_for_epoch(table, serial_epoch)
+        .await?;
     let source = ctx.source(&entry.source)?;
     match mode {
         ReplayMode::DorisLog => {
@@ -744,6 +756,13 @@ pub async fn run_replay(
                 }
             }
             .max(1);
+            dse_purge_doris::ensure_replay_or_reconcile_allowed(
+                &**ctx.control.config(),
+                table,
+                &dse_purge_doris::GuardCheckRequest::replay(params.from_time, Some(start))
+                    .with_serial_epoch(serial_epoch),
+            )
+            .await?;
             if let Some(b) = bounds.cdc_serial
                 && start < b
             {
@@ -945,10 +964,28 @@ pub async fn run_rename_meta_columns(
     let entry = ctx.refresh_table(table).await?;
     // Optimistic concurrency: the request names the version it was made against (a table
     // without a recorded version is at 1). The stream owner checks again under the gate.
-    if params.expected_version != entry.meta_version.unwrap_or(1) {
+    let current_version = entry.meta_version.unwrap_or(1);
+    let next = params.next_names(&entry.schema().meta)?;
+    if params.expected_version != current_version {
+        // A retry of a rename that was already applied (an earlier attempt renamed, but the job
+        // failed before reporting it): the table is at the target version with exactly the
+        // requested names. Anything else is a stale request.
+        if current_version == params.to_version() && next == entry.schema().meta {
+            return Ok(RenameOutcome {
+                summary: format!("already applied (version {current_version})"),
+                renamed: Vec::new(),
+                version: Some(current_version),
+                stream_restarted: false,
+            });
+        }
+        tracing::warn!(
+            table,
+            expected_version = params.expected_version,
+            current_version,
+            "rename refused: the table is at another metadata names version"
+        );
         return Err(Error::Conflict);
     }
-    let next = params.next_names(&entry.schema().meta)?;
     let stream_running = crate::ops::owner_exists(ctx, table).await?;
     let v = run_op(
         ctx,

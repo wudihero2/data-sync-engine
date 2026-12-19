@@ -112,6 +112,41 @@ async fn same_epoch(
     Ok(cp)
 }
 
+/// Persist intent before destructive IO, then persist receipts. An interrupted operation
+/// leaves a durable planned record for reconciliation, including partially completed drops.
+pub(crate) async fn rotate_backups(
+    admin: &dyn crate::context::SinkAdmin,
+    config: &dyn dse_core::traits::ConfigStore,
+    table: &str,
+    job_id: u64,
+) -> Result<()> {
+    let rotation = admin.plan_backup_rotation(table).await?;
+    for record in &rotation.drops {
+        let key = format!("backup-drop:{job_id}:{}:{}", table, record.archive);
+        let previous = config.get(&key).await?;
+        config
+            .put(
+                &key,
+                previous.map(|e| e.version),
+                serde_json::json!({"status":"planned","record":record}),
+            )
+            .await?;
+    }
+    let dropped = admin.execute_backup_rotation(&rotation).await?;
+    for record in dropped {
+        let key = format!("backup-drop:{job_id}:{}:{}", table, record.archive);
+        let previous = config.get(&key).await?;
+        config
+            .put(
+                &key,
+                previous.map(|e| e.version),
+                serde_json::json!({"status":"completed","record":record}),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn steps(
     ctx: &PipelineContext,
@@ -128,6 +163,13 @@ async fn steps(
     let (log, applier, swap) = (&ctx.sinks.log, &ctx.sinks.applier, &ctx.sinks.swap);
 
     // 2. Snapshot into Shadow.
+    rotate_backups(
+        ctx.sinks.admin.as_ref(),
+        ctx.control.config().as_ref(),
+        table,
+        job_id,
+    )
+    .await?;
     swap.prepare_shadow(table).await?;
     let splits = source
         .plan_snapshot_splits(job_id, table, target_splits.max(1))
@@ -430,4 +472,79 @@ async fn load(
         data,
     };
     job.ctx.sinks.writer.write_raw(&batch).await
+}
+
+#[cfg(test)]
+mod backup_audit_tests {
+    use super::*;
+    use crate::{SinkAdmin, WallClock};
+    use dse_coord_local::Local;
+    use dse_core::meta_columns::MetaColumnNames;
+    use dse_core::traits::ConfigStore;
+    use dse_sink_doris::ddl::TableDdl;
+    use dse_sink_doris::swap::{BackupDrop, BackupRotation};
+
+    struct Admin {
+        config: Arc<Local>,
+        fail: bool,
+    }
+    #[async_trait::async_trait]
+    impl SinkAdmin for Admin {
+        fn bind(&self, _: &TableDdl) -> Result<()> {
+            Ok(())
+        }
+        async fn rename_meta_columns(
+            &self,
+            _: &TableDdl,
+            _: &MetaColumnNames,
+        ) -> Result<(TableDdl, String)> {
+            unreachable!()
+        }
+        async fn plan_backup_rotation(&self, table: &str) -> Result<BackupRotation> {
+            Ok(BackupRotation {
+                table: table.into(),
+                drops: vec![BackupDrop {
+                    table: table.into(),
+                    archive: "old_archive".into(),
+                    expiry_ms: 1,
+                    reason: "retention expired".into(),
+                }],
+                ..Default::default()
+            })
+        }
+        async fn execute_backup_rotation(&self, plan: &BackupRotation) -> Result<Vec<BackupDrop>> {
+            let audit = self
+                .config
+                .get("backup-drop:7:lot:old_archive")
+                .await?
+                .unwrap();
+            assert_eq!(audit.value["status"], "planned");
+            assert_eq!(audit.value["record"]["expiry_ms"], 1);
+            if self.fail {
+                return Err(Error::Backend("interrupted drop".into()));
+            }
+            Ok(plan.drops.clone())
+        }
+    }
+    #[tokio::test]
+    async fn drop_intent_precedes_io_and_survives_failure() {
+        for fail in [false, true] {
+            let config = Arc::new(Local::new(Arc::new(WallClock)));
+            let admin = Admin {
+                config: config.clone(),
+                fail,
+            };
+            let result = rotate_backups(&admin, config.as_ref(), "lot", 7).await;
+            assert_eq!(result.is_err(), fail);
+            let audit = config
+                .get("backup-drop:7:lot:old_archive")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                audit.value["status"],
+                if fail { "planned" } else { "completed" }
+            );
+        }
+    }
 }

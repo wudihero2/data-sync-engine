@@ -49,6 +49,19 @@ impl Clock for WallClock {
 /// Doris-side operations outside the engine traits.
 #[async_trait]
 pub trait SinkAdmin: Send + Sync {
+    async fn plan_backup_rotation(
+        &self,
+        _table: &str,
+    ) -> Result<dse_sink_doris::swap::BackupRotation> {
+        Ok(Default::default())
+    }
+    async fn execute_backup_rotation(
+        &self,
+        _plan: &dse_sink_doris::swap::BackupRotation,
+    ) -> Result<Vec<dse_sink_doris::swap::BackupDrop>> {
+        Ok(Vec::new())
+    }
+
     /// Make the sink use `ddl`'s binding (names and location) for its table.
     fn bind(&self, ddl: &TableDdl) -> Result<()>;
     /// Rename the metadata columns of `ddl`'s table to `next`; returns the new DDL and a
@@ -72,12 +85,26 @@ pub struct Sinks {
 
 /// [`SinkAdmin`] for a real Doris cluster.
 pub struct DorisAdmin {
+    swap: Arc<DorisSwapTarget>,
     pub doris: Doris,
     pub bindings: Bindings,
 }
 
 #[async_trait]
 impl SinkAdmin for DorisAdmin {
+    async fn plan_backup_rotation(
+        &self,
+        table: &str,
+    ) -> Result<dse_sink_doris::swap::BackupRotation> {
+        self.swap.plan_backup_rotation(table).await
+    }
+    async fn execute_backup_rotation(
+        &self,
+        plan: &dse_sink_doris::swap::BackupRotation,
+    ) -> Result<Vec<dse_sink_doris::swap::BackupDrop>> {
+        self.swap.execute_backup_rotation(plan).await
+    }
+
     fn bind(&self, ddl: &TableDdl) -> Result<()> {
         self.bindings.insert(ddl.binding.clone())
     }
@@ -111,6 +138,12 @@ impl Sinks {
     ) -> Result<(Self, Bindings)> {
         let bindings = Bindings::default();
         let resolver = resolver.unwrap_or_else(|| Arc::new(Always(TxnDecision::Abort)));
+        let swap = Arc::new(DorisSwapTarget::new(
+            doris.clone(),
+            bindings.clone(),
+            resolver,
+            backup_retention,
+        ));
         let sinks = Self {
             log: Arc::new(DorisLogSink::new(doris.clone(), bindings.clone())),
             applier: Arc::new(DorisRawApplier::new(
@@ -120,13 +153,9 @@ impl Sinks {
                 worker_no(worker_id),
             )?),
             writer: Arc::new(DorisRawWriter::new(doris.clone(), bindings.clone())),
-            swap: Arc::new(DorisSwapTarget::new(
-                doris.clone(),
-                bindings.clone(),
-                resolver,
-                backup_retention,
-            )),
+            swap: swap.clone(),
             admin: Arc::new(DorisAdmin {
+                swap,
                 doris,
                 bindings: bindings.clone(),
             }),

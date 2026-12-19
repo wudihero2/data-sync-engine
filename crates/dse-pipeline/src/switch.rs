@@ -132,7 +132,7 @@ pub async fn switch_checkpoint(
                 .map(|c| c.poll_ms),
         ),
     };
-    let plan = plan_switch(&cp, schema, new_source, group, anchor, now_ms)
+    let mut plan = plan_switch(&cp, schema, new_source, group, anchor, now_ms)
         .await
         .map_err(|e| match e {
             Error::InvalidInput(m) if m.contains("coverage point") => Error::InvalidInput(format!(
@@ -162,6 +162,7 @@ pub async fn switch_checkpoint(
             Ok(())
         })
         .await?;
+    plan.mark_switched_at(new_source.current_time_ms().max(now_ms));
     plan.save(state, table, lease).await?;
     Ok(SwitchRecord {
         plan,

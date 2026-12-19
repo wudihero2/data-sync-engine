@@ -21,6 +21,9 @@ pub struct PurgedBounds {
 #[async_trait]
 pub trait PurgeGuard: Send + Sync {
     async fn bounds(&self, table: &str) -> Result<PurgedBounds>;
+    async fn bounds_for_epoch(&self, table: &str, _epoch: u32) -> Result<PurgedBounds> {
+        self.bounds(table).await
+    }
 }
 
 /// Nothing was ever purged.

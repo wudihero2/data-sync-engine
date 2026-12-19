@@ -14,6 +14,8 @@ async-trait.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }
 base64 = "0.22"
 serde_json.workspace = true
+serde.workspace = true
+tracing = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust", "rustls-tls"] }
 uuid = { version = "1", features = ["v4"] }

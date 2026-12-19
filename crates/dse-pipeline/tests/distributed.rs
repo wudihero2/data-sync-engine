@@ -226,6 +226,25 @@ async fn scenario(stores: CoordStores) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(renamed, "the owner restarted the stream with the new names");
+    // A retry of the same job after the rename was applied (the first attempt applied it but
+    // its result was lost, e.g. the split failed afterwards) succeeds without renaming again.
+    let retry = run_rename_meta_columns(
+        &w2,
+        T,
+        &RenameMetaColumnsParams {
+            expected_version: 1,
+            target: MetaRenameTarget::Changes(vec![MetaColumnRename {
+                logical_key: MetaColumn::Seq,
+                new_name: "chg_seq".into(),
+            }]),
+        },
+        9,
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry.version, Some(2));
+    assert!(retry.renamed.is_empty());
+    assert_eq!(c.admin.renames.lock().unwrap().len(), 1);
     // A stale version is refused (the table is at 2 now), and nothing is renamed.
     let stale = run_rename_meta_columns(
         &w2,

@@ -655,7 +655,10 @@ fn poisoned() -> Error {
 
 /// Acquire the table's enumerator lease, retrying briefly (an owner hands it over).
 pub(crate) async fn acquire_lease(ctx: &PipelineContext, table: &str) -> Result<EnumeratorLease> {
-    for _ in 0..50 {
+    // Time-bounded rather than a fixed number of tries: with a slow coordination store a few
+    // dozen attempts can be gone before a peer's short hold of the lease ends.
+    let deadline = tokio::time::Instant::now() + ctx.settings.lease_ttl.max(Duration::from_secs(1));
+    while tokio::time::Instant::now() < deadline {
         if let Some(l) = EnumeratorLease::acquire(
             Arc::clone(&ctx.leases),
             table,

@@ -46,7 +46,7 @@ const BACKUP_TAG: &str = "dse:backup";
 /// The backup marker COMMENT for a swapped-out table.
 pub fn backup_comment(r: &BackupRetention) -> String {
     format!(
-        "{BACKUP_TAG} of={} swapped_at_ms={} retain_until_ms={}",
+        "{BACKUP_TAG}=true table={} swapped_at_ms={} retain_until_ms={}",
         r.table, r.swapped_at_ms, r.retain_until_ms
     )
 }
@@ -57,7 +57,7 @@ pub fn parse_backup_comment(comment: &str) -> Option<BackupRetention> {
     let (mut table, mut swapped, mut retain) = (None, None, None);
     for part in rest.split_whitespace() {
         match part.split_once('=')? {
-            ("of", v) => table = Some(v.to_string()),
+            ("of" | "table", v) => table = Some(v.to_string()),
             ("swapped_at_ms", v) => swapped = v.parse().ok(),
             ("retain_until_ms", v) => retain = v.parse().ok(),
             _ => {}
@@ -152,6 +152,22 @@ pub fn label_matches(label: &str, table: &str) -> bool {
         && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Durable audit payload returned to the pipeline for retention-driven drops.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BackupDrop {
+    pub table: String,
+    pub archive: String,
+    pub expiry_ms: u64,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Default)]
+pub struct BackupRotation {
+    pub table: String,
+    pub drops: Vec<BackupDrop>,
+    pub archive_name: Option<String>,
+    pub shadow_comment: Option<String>,
+}
+
 /// [`SwapTarget`] on a real Doris cluster.
 pub struct DorisSwapTarget {
     doris: Doris,
@@ -215,6 +231,107 @@ impl DorisSwapTarget {
             .await?
             .as_deref()
             .and_then(parse_backup_comment))
+    }
+
+    /// Plan only: the caller must durably audit every drop before executing this plan.
+    pub async fn plan_backup_rotation(&self, table: &str) -> Result<BackupRotation> {
+        let b = self.bindings.get(table)?;
+        let max = std::env::var("DSE_DORIS_MAX_ARCHIVED_BACKUPS")
+            .unwrap_or_else(|_| "1".into())
+            .parse::<usize>()
+            .map_err(|_| Error::InvalidInput("invalid archive count".into()))?;
+        let shadow_comment = self.table_comment(&b.raw_db, &b.shadow_table()).await?;
+        let shadow = shadow_comment.as_deref().and_then(parse_backup_comment);
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let rows: Vec<(String, String)> = conn.exec("SELECT TABLE_NAME,TABLE_COMMENT FROM information_schema.tables WHERE TABLE_SCHEMA=? AND TABLE_TYPE='BASE TABLE'", (&b.raw_db,)).await.map_err(err)?;
+        let prefix = format!("{}__backup_", b.raw_table);
+        let mut archives = Vec::new();
+        for (name, comment) in rows {
+            if name.strip_prefix(&prefix).is_some_and(|suffix| {
+                suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+            }) && let Some(retention) = parse_backup_comment(&comment)
+                && retention.table == b.raw_table
+            {
+                archives.push((name, retention));
+            }
+        }
+        let now = now_ms();
+        let mut plan = BackupRotation {
+            table: table.into(),
+            shadow_comment,
+            ..Default::default()
+        };
+        let retained = archives
+            .iter()
+            .filter(|(_, r)| r.retain_until_ms > now)
+            .count();
+        if shadow.as_ref().is_some_and(|r| r.retain_until_ms > now) && retained >= max {
+            return Err(Error::InvalidInput("archive limit reached by unexpired backups; wait for retention expiry before DataInit".into()));
+        }
+        for (name, retention) in archives {
+            if retention.retain_until_ms <= now {
+                plan.drops.push(BackupDrop {
+                    table: table.into(),
+                    archive: name,
+                    expiry_ms: retention.retain_until_ms,
+                    reason: "retention expired".into(),
+                });
+            }
+        }
+        if let Some(retention) = shadow {
+            if retention.table != b.raw_table {
+                return Err(Error::Conflict);
+            }
+            if retention.retain_until_ms <= now {
+                plan.drops.push(BackupDrop {
+                    table: table.into(),
+                    archive: b.shadow_table(),
+                    expiry_ms: retention.retain_until_ms,
+                    reason: "shadow retention expired".into(),
+                });
+            } else {
+                plan.archive_name = Some(format!("{}{}", prefix, uuid::Uuid::new_v4().simple()));
+            }
+        }
+        Ok(plan)
+    }
+
+    pub async fn execute_backup_rotation(&self, plan: &BackupRotation) -> Result<Vec<BackupDrop>> {
+        let b = self.bindings.get(&plan.table)?;
+        if self.table_comment(&b.raw_db, &b.shadow_table()).await? != plan.shadow_comment {
+            return Err(Error::Conflict);
+        }
+        let mut dropped = Vec::new();
+        for record in &plan.drops {
+            let comment = self
+                .table_comment(&b.raw_db, &record.archive)
+                .await?
+                .ok_or(Error::Conflict)?;
+            let retention = parse_backup_comment(&comment).ok_or(Error::Conflict)?;
+            if retention.table != b.raw_table
+                || retention.retain_until_ms != record.expiry_ms
+                || retention.retain_until_ms > now_ms()
+            {
+                return Err(Error::Conflict);
+            }
+            tracing::warn!(table = %plan.table, archive = %record.archive, expiry_ms = record.expiry_ms, reason = %record.reason, "audited backup drop starting");
+            self.exec(format!(
+                "DROP TABLE {}",
+                qualified(&b.raw_db, &record.archive)?
+            ))
+            .await?;
+            dropped.push(record.clone());
+            tracing::warn!(table = %plan.table, archive = %record.archive, "audited backup drop completed");
+        }
+        if let Some(name) = &plan.archive_name {
+            self.exec(format!(
+                "ALTER TABLE {} RENAME {}",
+                b.raw(RawTarget::Shadow)?,
+                crate::sql::identifier(name)?
+            ))
+            .await?;
+        }
+        Ok(dropped)
     }
 
     /// Drop the shadow unless it is a backup still inside its retention window.
@@ -409,7 +526,10 @@ mod tests {
             retain_until_ms: 9,
         };
         let c = backup_comment(&r);
-        assert_eq!(c, "dse:backup of=lot swapped_at_ms=5 retain_until_ms=9");
+        assert_eq!(
+            c,
+            "dse:backup=true table=lot swapped_at_ms=5 retain_until_ms=9"
+        );
         assert_eq!(parse_backup_comment(&c), Some(r));
         assert_eq!(parse_backup_comment("raw table"), None);
         assert_eq!(parse_backup_comment("dse:backup of=lot"), None);

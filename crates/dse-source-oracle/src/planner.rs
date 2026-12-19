@@ -57,6 +57,9 @@ pub struct PlanRequest {
     /// Optional user override forcing index chunking on a specific column.
     pub force_index_column: Option<String>,
     pub seed: u32,
+    /// Exact range count for pipeline snapshots; other callers retain oversplitting.
+    pub target_chunks: Option<usize>,
+    pub timeout: Option<std::time::Duration>,
 }
 
 impl PlanRequest {
@@ -70,6 +73,8 @@ impl PlanRequest {
             method: ChunkMethod::SampleBlock,
             force_index_column: None,
             seed: 7,
+            target_chunks: None,
+            timeout: None,
         }
     }
 }
@@ -389,7 +394,7 @@ pub fn plan_chunks(
     let mut next_id: u64 = 1;
 
     // Partitioned tables: plan each partition independently (design 7.2)
-    if meta.partitioned && !meta.partitions.is_empty() {
+    if req.target_chunks.is_none() && meta.partitioned && !meta.partitions.is_empty() {
         let mut all_splits = Vec::new();
         for part in &meta.partitions {
             let part_splits = plan_single_unit(
@@ -430,7 +435,10 @@ fn plan_single_unit(
     est_rows: Option<u64>,
     next_split_id: &mut u64,
 ) -> Result<Vec<Split>> {
-    let target_chunks = target_chunk_count(req.method, req.reader_count, req.oversplit_factor);
+    let target_chunks = req
+        .target_chunks
+        .unwrap_or_else(|| target_chunk_count(req.method, req.reader_count, req.oversplit_factor))
+        .max(1);
     let part_owned = partition.map(str::to_string);
 
     match (axis, req.method) {
@@ -569,7 +577,7 @@ fn plan_single_unit(
             }
             keys.sort();
             keys.dedup();
-            build_index_splits(
+            let mut splits = build_index_splits(
                 req.job_id,
                 &req.table_label,
                 part_owned,
@@ -577,7 +585,11 @@ fn plan_single_unit(
                 &keys,
                 est_rows,
                 next_split_id,
-            )
+            )?;
+            if req.target_chunks.is_some() && meta.column(column).is_some_and(|c| !c.nullable) {
+                splits.retain(|s| !matches!(s.payload, SplitPayload::Null { .. }));
+            }
+            Ok(splits)
         }
     }
 }

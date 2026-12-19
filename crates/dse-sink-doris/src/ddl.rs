@@ -379,7 +379,6 @@ impl TableDdl {
     /// Existing objects are never altered.
     pub async fn ensure(&self, doris: &Doris) -> Result<DdlReport> {
         let b = &self.binding;
-        let mut conn = doris.sql.get_conn().await.map_err(err)?;
         let mut diffs = Vec::new();
         let state = |db: &str, t: &str| {
             let (db, t) = (db.to_string(), t.to_string());
@@ -388,6 +387,7 @@ impl TableDdl {
         let log_state = state(&b.log_db, &b.log_table).await?;
         let raw_state = state(&b.raw_db, &b.raw_table).await?;
         let view_state = state(&self.raw_v_db, &b.raw_table).await?;
+        let mut conn = doris.sql.get_conn().await.map_err(err)?;
         if log_state == ObjectState::Created {
             conn.query_drop(self.log_sql()?).await.map_err(err)?;
         }
@@ -397,6 +397,7 @@ impl TableDdl {
         if view_state == ObjectState::Created {
             conn.query_drop(self.raw_v_sql()?).await.map_err(err)?;
         }
+        drop(conn); // Metadata helpers acquire from the same bounded pool.
         let actual = |db: &str, t: &str| {
             let (db, t) = (db.to_string(), t.to_string());
             async move { columns(doris, &db, &t).await }
@@ -429,6 +430,7 @@ impl TableDdl {
                 actual: view_cols.join(","),
             });
         }
+        let mut conn = doris.sql.get_conn().await.map_err(err)?;
         let create: Option<(String, String)> = conn
             .query_first(format!("SHOW CREATE TABLE {}", b.raw(RawTarget::Live)?))
             .await

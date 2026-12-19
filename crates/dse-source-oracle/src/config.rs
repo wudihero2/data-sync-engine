@@ -98,6 +98,8 @@ pub fn session_init_statements(tz: Tz) -> Vec<String> {
 
 /// Apply `session_init_statements` on an established Oracle connection.
 pub fn init_session(conn: &oracle::Connection, tz: Tz) -> Result<()> {
+    conn.set_call_timeout(None)
+        .map_err(|e| Error::Backend(e.to_string()))?;
     for stmt in session_init_statements(tz) {
         conn.execute(&stmt, &[])
             .map_err(|e| Error::Backend(format!("Oracle session init failed ({stmt}): {e}")))?;
@@ -135,12 +137,16 @@ pub fn quote_ident(raw: &str) -> Result<String> {
     Ok(format!("\"{}\"", validate_ident(raw)?))
 }
 
+type SharedPool = Arc<std::sync::Mutex<Option<(String, oracle::pool::Pool)>>>;
+
 /// Connector combining `OracleConfig` and a `SecretProvider`.
 #[derive(Clone)]
 pub struct OracleConnector {
     config: OracleConfig,
     secrets: Arc<dyn SecretProvider>,
     tz: Tz,
+    pool: Option<SharedPool>,
+    pool_limit: u32,
 }
 
 impl OracleConnector {
@@ -150,7 +156,68 @@ impl OracleConnector {
             config,
             secrets,
             tz,
+            pool: None,
+            pool_limit: 1,
         })
+    }
+
+    /// Enable a bounded pool using the worker Oracle concurrency limit.
+    pub fn with_pool(mut self, limit: usize) -> Result<Self> {
+        self.pool_limit = u32::try_from(limit).map_err(|_| Error::Overflow)?;
+        if self.pool_limit == 0 {
+            return Err(Error::InvalidInput("pool size must be positive".into()));
+        }
+        self.pool = Some(Arc::new(std::sync::Mutex::new(None)));
+        Ok(self)
+    }
+
+    /// Checkout for an operation. Unfinished or failed operations discard their session.
+    pub async fn checkout(&self) -> Result<OracleCheckout> {
+        let Some(state) = self.pool.clone() else {
+            return Ok(OracleCheckout {
+                conn: Arc::new(self.connect().await?),
+                reusable: false,
+                _pool: None,
+                tz: self.tz,
+            });
+        };
+        let password = self.secrets.resolve(&self.config.secret_ref).await?;
+        let user = self.config.username.clone();
+        let dsn = self.config.dsn.clone();
+        let limit = self.pool_limit;
+        let tz = self.tz;
+        tokio::task::spawn_blocking(move || {
+            let pool = {
+                let mut slot = state
+                    .lock()
+                    .map_err(|_| Error::Backend("Oracle pool lock poisoned".into()))?;
+                if slot.as_ref().is_none_or(|(old, _)| old != &password) {
+                    let mut builder = oracle::pool::PoolBuilder::new(&user, &password, &dsn);
+                    builder
+                        .min_connections(0)
+                        .max_connections(limit)
+                        .connection_increment(1)
+                        .get_mode(oracle::pool::GetMode::Wait);
+                    builder
+                        .ping_interval(Some(std::time::Duration::from_secs(30)))
+                        .map_err(|e| Error::Backend(e.to_string()))?;
+                    let pool = builder.build().map_err(|e| Error::Backend(e.to_string()))?;
+                    *slot = Some((password, pool));
+                }
+                slot.as_ref().expect("pool initialized").1.clone()
+            };
+            let conn = pool.get().map_err(|e| Error::Backend(e.to_string()))?;
+            let checkout = OracleCheckout {
+                conn: Arc::new(conn),
+                reusable: false,
+                _pool: Some(pool),
+                tz,
+            };
+            init_session(&checkout.conn, tz)?;
+            Ok(checkout)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("Oracle checkout task: {e}")))?
     }
 
     pub fn config(&self) -> &OracleConfig {
@@ -252,5 +319,106 @@ mod tests {
         cfg.fetch_array_size = 5000;
         cfg.timezone = "+08:00".into();
         assert!(cfg.validate().is_err());
+    }
+}
+
+/// A connection is reusable only after an explicitly successful operation and cleanup.
+pub struct OracleCheckout {
+    conn: Arc<oracle::Connection>,
+    reusable: bool,
+    _pool: Option<oracle::pool::Pool>,
+    tz: Tz,
+}
+impl OracleCheckout {
+    /// Interrupt and join an expired operation before the caller starts a fallback.
+    pub async fn run_timed<T: Send + 'static>(
+        self,
+        timeout: std::time::Duration,
+        operation: impl FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let breaker = Arc::clone(&self.conn);
+        let mut task = self.spawn(move |conn| {
+            conn.set_call_timeout(Some(timeout))
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            operation(conn)
+        });
+        match tokio::time::timeout(timeout, &mut task).await {
+            Ok(result) => result.map_err(|e| Error::Backend(format!("planner task: {e}")))?,
+            Err(_) => {
+                let _ = tokio::task::spawn_blocking(move || breaker.break_execution()).await;
+                let _ = task.await;
+                Err(Error::Backend("snapshot planning deadline exceeded".into()))
+            }
+        }
+    }
+
+    pub fn spawn<T: Send + 'static>(
+        self,
+        operation: impl FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Result<T>> {
+        tokio::task::spawn_blocking(move || self.run(operation))
+    }
+
+    pub fn run<T>(mut self, operation: impl FnOnce(&oracle::Connection) -> Result<T>) -> Result<T> {
+        let result = operation(&self.conn);
+        self.reusable = reusable_after(
+            result.is_ok(),
+            || self.conn.rollback().is_ok(),
+            || init_session(&self.conn, self.tz).is_ok(),
+        );
+        result
+    }
+}
+impl Drop for OracleCheckout {
+    fn drop(&mut self) {
+        if self._pool.is_some() && !self.reusable {
+            let _ = self.conn.close_with_mode(oracle::conn::CloseMode::Drop);
+        }
+    }
+}
+
+fn reusable_after(
+    success: bool,
+    rollback: impl FnOnce() -> bool,
+    reset: impl FnOnce() -> bool,
+) -> bool {
+    success && rollback() && reset()
+}
+#[cfg(test)]
+mod pool_return_tests {
+    use super::reusable_after;
+    #[test]
+    fn operation_error_discards_without_returning() {
+        assert!(!reusable_after(
+            false,
+            || panic!("must discard"),
+            || panic!("must discard")
+        ));
+    }
+    #[test]
+    fn cleanup_failure_discards() {
+        assert!(!reusable_after(
+            true,
+            || false,
+            || panic!("rollback failed")
+        ));
+        assert!(!reusable_after(true, || true, || false));
+    }
+    #[test]
+    fn successful_cleanup_returns_in_order() {
+        let order = std::cell::Cell::new(0);
+        assert!(reusable_after(
+            true,
+            || {
+                order.set(1);
+                true
+            },
+            || {
+                assert_eq!(order.get(), 1);
+                order.set(2);
+                true
+            }
+        ));
+        assert_eq!(order.get(), 2);
     }
 }

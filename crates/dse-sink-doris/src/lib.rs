@@ -12,7 +12,7 @@ use dse_core::{
     batching::{Aimd, OomAction},
     traits::{Encoder, EncoderCapabilities},
 };
-use mysql_async::{OptsBuilder, Pool, Row, prelude::Queryable};
+use mysql_async::{OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, prelude::Queryable};
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -116,6 +116,7 @@ pub struct LoadResult {
 #[derive(Clone)]
 pub struct Doris {
     http: reqwest::Client,
+    http_permits: Arc<tokio::sync::Semaphore>,
     pub sql: Pool,
     user: String,
     password: String,
@@ -132,14 +133,43 @@ impl Doris {
         connect: Duration,
         read: Duration,
     ) -> Result<Self> {
+        let limit = std::env::var("DSE_WORKER_DORIS_CONCURRENCY_LIMIT")
+            .unwrap_or_else(|_| "32".into())
+            .parse::<usize>()
+            .map_err(|_| Error::InvalidInput("invalid Doris concurrency limit".into()))?;
+        Self::with_connection_limit(host, port, user, password, connect, read, limit)
+    }
+
+    /// Bound shared SQL sessions and concurrent HTTP requests independently to `limit`.
+    pub fn with_connection_limit(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        connect: Duration,
+        read: Duration,
+        limit: usize,
+    ) -> Result<Self> {
+        if limit == 0 {
+            return Err(Error::InvalidInput(
+                "Doris connection limit must be positive".into(),
+            ));
+        }
+        // Hundreds of table tasks share this pool. The driver default permits each worker
+        // to consume the FE per-user connection budget, starving its peers and visibility reads.
+        let pool_opts = PoolOpts::default()
+            .with_constraints(PoolConstraints::new(0, limit).expect("valid pool bounds"));
         let opts = OptsBuilder::default()
+            .pool_opts(pool_opts)
             .prefer_socket(false)
             .ip_or_hostname(host)
             .tcp_port(port)
             .user(Some(user))
             .pass(Some(password));
         Ok(Self {
+            http_permits: Arc::new(tokio::sync::Semaphore::new(limit)),
             http: reqwest::Client::builder()
+                .pool_max_idle_per_host(0)
                 .connect_timeout(connect)
                 .read_timeout(read)
                 .timeout(read)
@@ -224,6 +254,7 @@ impl Doris {
         let label = format!("{table}_{batch}_{}", uuid::Uuid::new_v4().simple());
         let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::DorisGateWait);
         let _guard = self.gate(db, table).await.read_owned().await;
+        let _http_permit = self.http_permits.acquire().await.map_err(err)?;
         drop(timer);
         let endpoint = self.endpoint().await?;
         let mut request = self
@@ -279,6 +310,7 @@ impl Doris {
         })
     }
     pub async fn finish_transaction(&self, db: &str, transaction: u64, commit: bool) -> Result<()> {
+        let _http_permit = self.http_permits.acquire().await.map_err(err)?;
         if db.is_empty() || !db.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(Error::InvalidInput("unsafe database".into()));
         }

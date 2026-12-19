@@ -304,3 +304,45 @@ async fn replay_modes_and_purge_guard() {
     h.drain(&s).await;
     assert_eq!(h.raw_v(), h.oracle.rows(T));
 }
+
+#[tokio::test]
+async fn replay_compares_serial_purge_bounds_only_in_its_epoch() {
+    let h = harness();
+    for i in 0..20 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&stream).await;
+    let record = |epoch| {
+        dse_purge_doris::record_purge_bound_in_epoch(
+            &**h.ctx.control.config(),
+            T,
+            dse_purge_doris::DorisPurgeLayer::Log,
+            dse_purge_doris::LayerPurgeBound {
+                purged_before_serial: Some(900),
+                ..Default::default()
+            },
+            Some(epoch),
+        )
+    };
+    record(1).await.unwrap();
+    let params = ReplayParams {
+        from_serial: Some(3),
+        ..Default::default()
+    };
+    let ctx = h.ctx.clone();
+    let request = params.clone();
+    stepping(
+        &stream,
+        async move { run_replay(&ctx, T, &request, 6).await },
+    )
+    .await
+    .unwrap();
+    h.drain(&stream).await;
+    assert_eq!(h.raw_v(), h.oracle.rows(T));
+    record(0).await.unwrap();
+    assert!(run_replay(&h.ctx, T, &params, 7).await.is_err());
+    stream.shutdown(&h.ctx).await.unwrap();
+}

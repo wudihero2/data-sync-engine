@@ -1260,6 +1260,7 @@ dependencies = [
  "dse-core",
  "dse-engine",
  "dse-jobs",
+ "dse-purge-doris",
  "dse-reconcile",
  "dse-sink-doris",
  "dse-source-oracle",
@@ -1361,8 +1362,10 @@ dependencies = [
  "dse-engine",
  "mysql_async",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
  "zstd",
 ]

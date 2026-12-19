@@ -104,31 +104,33 @@ impl DorisPurgeGuardCallback {
     }
 }
 
-#[async_trait]
-impl PurgeGuard for DorisPurgeGuardCallback {
-    async fn bounds(&self, table: &str) -> Result<PurgedBounds> {
+impl DorisPurgeGuardCallback {
+    async fn scoped_bounds(&self, table: &str, epoch: Option<u32>) -> Result<PurgedBounds> {
         let Some(guard) = load_purge_guard(&*self.config_store, table).await? else {
             return Ok(PurgedBounds::default());
         };
-        let mut max_time_ms: Option<i64> = None;
-        let mut max_serial: Option<u64> = None;
-        for layer in [guard.log.as_ref(), guard.raw.as_ref()]
+        let log_time_ms = [guard.log.as_ref(), guard.raw.as_ref()]
             .into_iter()
             .flatten()
-        {
-            if let Some(t) = layer.purged_before_time {
-                let ms = t.timestamp_millis();
-                max_time_ms = Some(max_time_ms.map_or(ms, |prev| prev.max(ms)));
-            }
-            if let Some(s) = layer.purged_before_serial {
-                max_serial = Some(max_serial.map_or(s, |prev| prev.max(s)));
-            }
-        }
+            .filter_map(|b| b.purged_before_time.map(|t| t.timestamp_millis()))
+            .max();
+        let cdc_serial = guard
+            .log_serial_bound(epoch)
+            .max(guard.raw.and_then(|b| b.purged_before_serial));
         Ok(PurgedBounds {
             log_batch_id: None,
-            log_time_ms: max_time_ms,
-            cdc_serial: max_serial,
+            log_time_ms,
+            cdc_serial,
         })
+    }
+}
+#[async_trait]
+impl PurgeGuard for DorisPurgeGuardCallback {
+    async fn bounds_for_epoch(&self, table: &str, epoch: u32) -> Result<PurgedBounds> {
+        self.scoped_bounds(table, Some(epoch)).await
+    }
+    async fn bounds(&self, table: &str) -> Result<PurgedBounds> {
+        self.scoped_bounds(table, None).await
     }
 }
 
@@ -320,13 +322,18 @@ impl Source for BoundedSource {
 /// simultaneous Oracle operations (connections) across all tables sharing the worker.
 #[derive(Clone)]
 struct BoundedEngineSource {
+    observed_max: Arc<std::sync::Mutex<HashMap<String, Option<u64>>>>,
     inner: OracleEngineSource,
     permits: Arc<Semaphore>,
 }
 
 impl BoundedEngineSource {
     fn new(inner: OracleEngineSource, permits: Arc<Semaphore>) -> Self {
-        Self { inner, permits }
+        Self {
+            inner,
+            permits,
+            observed_max: Arc::default(),
+        }
     }
 }
 
@@ -344,7 +351,9 @@ impl EngineSource for BoundedEngineSource {
             .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
         drop(timer);
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        self.inner.read_split_all(split).await
+        let batches = self.inner.read_split_all(split).await?;
+        crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
+        Ok(batches)
     }
 
     fn source_name(&self) -> &str {
@@ -367,7 +376,14 @@ impl EngineSource for BoundedEngineSource {
             .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
         drop(timer);
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        self.inner.max_serial_id(table).await
+        let max = self.inner.max_serial_id(table).await?;
+        let unchanged = self
+            .observed_max
+            .lock()
+            .map(|mut seen| seen.insert(table.to_owned(), max) == Some(max))
+            .unwrap_or(false);
+        crate::metrics::record_oracle_max(unchanged);
+        Ok(max)
     }
 
     async fn binary_search_serial_by_time(
@@ -456,6 +472,7 @@ pub struct DynamicPipelineLoader {
     ddl_options: DdlOptions,
     sources: Arc<Mutex<HashMap<String, OracleEngineSource>>>,
     oracle_permits: Arc<Semaphore>,
+    oracle_pool_limit: usize,
 }
 
 impl DynamicPipelineLoader {
@@ -478,12 +495,14 @@ impl DynamicPipelineLoader {
             ddl_options,
             sources: Arc::new(Mutex::new(HashMap::new())),
             oracle_permits: Arc::new(Semaphore::new(32)),
+            oracle_pool_limit: 32,
         }
     }
 
     /// Cap simultaneous Oracle operations across all dynamically loaded tables in this worker.
     pub fn with_oracle_concurrency(mut self, max_concurrent: usize) -> Self {
         self.oracle_permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
+        self.oracle_pool_limit = max_concurrent.max(1);
         self
     }
 
@@ -507,7 +526,8 @@ impl DynamicPipelineLoader {
             &src.secret_ref,
             &src.timezone,
         );
-        let connector = OracleConnector::new(ora_cfg, Arc::clone(&self.secrets))?;
+        let connector = OracleConnector::new(ora_cfg, Arc::clone(&self.secrets))?
+            .with_pool(self.oracle_pool_limit)?;
         let ora_source = OracleEngineSource::new(OracleClient::new(connector));
         let mut guard = self.sources.lock().await;
         let cached = guard.entry(src.name.clone()).or_insert(ora_source).clone();
@@ -608,7 +628,16 @@ impl DynamicPipelineLoader {
                             cdc_arg.clone(),
                             &SourceSchemaOptions::default(),
                         )
-                        .await?;
+                        .await
+                        .map_err(|error| {
+                            dse_pipeline::bootstrap::mirror_schema_error(
+                                error,
+                                table_name,
+                                mirror_owner,
+                                &source_table,
+                                &mname,
+                            )
+                        })?;
                     mirror_ora.register(
                         table_name,
                         ms.clone(),
@@ -808,11 +837,25 @@ fn outcome_row_count(detail: &serde_json::Value) -> u64 {
         .unwrap_or(0)
 }
 
+async fn verify_pipeline_approval(store: &dyn ConfigStore, spec: &JobSpec) -> Result<()> {
+    if matches!(
+        spec.action,
+        JobAction::DataInit(_)
+            | JobAction::SwitchSource(_)
+            | JobAction::Replay(_)
+            | JobAction::RenameMetaColumns(_)
+    ) {
+        dse_jobs::verify_approved_job(store, spec).await?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl JobExecutor for PipelineJobExecutor {
     async fn execute_split(&self, split: &Split) -> Result<u64> {
         if let Some(decoded) = JobSpec::from_split(split) {
             let spec = decoded?;
+            verify_pipeline_approval(&**self.ctx.control.config(), &spec).await?;
             match &spec.action {
                 JobAction::Dq(_) => {
                     if let Some(ref dq) = self.dq {
@@ -933,6 +976,48 @@ mod tests {
     use dse_core::meta_columns::MetaColumn;
     use dse_purge_doris::{DorisPurgeLayer, LayerPurgeBound, record_purge_bound};
     use dse_server::{LocalMetaRevisionStore, SyncTableConfig};
+
+    #[tokio::test]
+    async fn purge_guard_serials_are_epoch_scoped() {
+        let local = Arc::new(Local::default());
+        dse_purge_doris::record_purge_bound_in_epoch(
+            &*local,
+            "t",
+            DorisPurgeLayer::Log,
+            LayerPurgeBound {
+                purged_before_serial: Some(900),
+                ..Default::default()
+            },
+            Some(1),
+        )
+        .await
+        .unwrap();
+        let cb = DorisPurgeGuardCallback::new(local);
+        assert_eq!(
+            cb.bounds_for_epoch("t", 1).await.unwrap().cdc_serial,
+            Some(900)
+        );
+        assert_eq!(cb.bounds_for_epoch("t", 2).await.unwrap().cdc_serial, None);
+        assert_eq!(cb.bounds("t").await.unwrap().cdc_serial, Some(900));
+    }
+
+    #[tokio::test]
+    async fn pipeline_operations_reject_unrecorded_approvals() {
+        let local = Local::default();
+        for action in [
+            JobAction::DataInit(Default::default()),
+            JobAction::SwitchSource(Default::default()),
+            JobAction::Replay(Default::default()),
+            JobAction::RenameMetaColumns(dse_jobs::RenameMetaColumnsParams {
+                expected_version: 1,
+                target: dse_jobs::MetaRenameTarget::Names(MetaColumnNames::default()),
+            }),
+        ] {
+            let spec = JobSpec::new("lot_hist", action).with_approval_id(42);
+            let error = verify_pipeline_approval(&local, &spec).await.unwrap_err();
+            assert!(error.to_string().contains("no approval record"));
+        }
+    }
 
     #[tokio::test]
     async fn purge_guard_callback_reads_dse_purge_doris_bounds() {

@@ -93,8 +93,8 @@ impl OracleEngineSource {
         &self,
         f: impl FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let conn = self.client.connector().connect().await?;
-        tokio::task::spawn_blocking(move || f(&conn))
+        let conn = self.client.connector().checkout().await?;
+        conn.spawn(f)
             .await
             .map_err(|e| err(format!("Oracle task join error: {e}")))?
     }
@@ -255,8 +255,31 @@ impl EngineSource for OracleEngineSource {
             .client
             .table_metadata(&t.schema.owner, &t.schema.table)
             .await?;
-        let req = PlanRequest::new(job_id, table, target_splits.max(1));
-        let mut splits = self.client.plan_chunks(&meta, &req).await?;
+        let started = std::time::Instant::now();
+        let seconds = std::env::var("DSE_PIPELINE_SNAPSHOT_PLAN_TIMEOUT_SECS")
+            .unwrap_or_else(|_| "120".into())
+            .parse::<u64>()
+            .map_err(|_| Error::InvalidInput("invalid snapshot planning timeout".into()))?;
+        if seconds == 0 {
+            return Err(Error::InvalidInput(
+                "snapshot planning timeout must be positive".into(),
+            ));
+        }
+        let sampled = PlanRequest::new(job_id, table, target_splits.max(1));
+        let mut exact = sampled.clone();
+        exact.method = dse_source_oracle::ChunkMethod::IndexFfs;
+        exact.target_chunks = Some(target_splits.max(1));
+        exact.timeout = Some(std::time::Duration::from_secs(seconds));
+        let mut splits = exact_or_sampled(table, self.client.plan_chunks(&meta, &exact), || {
+            self.client.plan_chunks(&meta, &sampled)
+        })
+        .await?;
+        tracing::info!(
+            table,
+            planning_seconds = started.elapsed().as_secs_f64(),
+            splits = splits.len(),
+            "snapshot planning complete"
+        );
         for s in &mut splits {
             s.table = table.to_string();
         }
@@ -335,5 +358,60 @@ mod tests {
             upper: None,
         });
         assert_eq!(translate(&serial).unwrap(), serial);
+    }
+}
+
+/// The exact (index) snapshot plan, or the sampled plan when the exact one fails or misses its
+/// deadline.
+async fn exact_or_sampled<E, S, SF>(table: &str, exact: E, sampled: S) -> Result<Vec<Split>>
+where
+    E: std::future::Future<Output = Result<Vec<Split>>>,
+    S: FnOnce() -> SF,
+    SF: std::future::Future<Output = Result<Vec<Split>>>,
+{
+    match exact.await {
+        Ok(splits) => Ok(splits),
+        Err(error) => {
+            tracing::warn!(table, %error, "index snapshot planning failed; falling back to sampled plan");
+            sampled().await
+        }
+    }
+}
+
+#[cfg(test)]
+mod plan_fallback_tests {
+    use super::*;
+
+    fn split(id: u64) -> Split {
+        Split {
+            id,
+            job_id: 1,
+            table: "t".into(),
+            partition: None,
+            payload: SplitPayload::Serial {
+                lower: None,
+                upper: None,
+            },
+            estimated_rows: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn sampled_plan_is_used_only_when_the_exact_plan_fails() {
+        let got = exact_or_sampled(
+            "t",
+            async { Err(Error::Backend("snapshot planning deadline exceeded".into())) },
+            || async { Ok(vec![split(7)]) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.iter().map(|s| s.id).collect::<Vec<_>>(), vec![7]);
+
+        let got = exact_or_sampled("t", async { Ok(vec![split(1), split(2)]) }, || async {
+            panic!("sampled plan must not run when the exact plan succeeds")
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.len(), 2);
     }
 }
