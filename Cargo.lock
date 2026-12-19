@@ -1487,6 +1487,7 @@ dependencies = [
  "dse-state-doris",
  "dse-state-pg",
  "dse-state-s3",
+ "dse-store-sqlite",
  "kube",
  "mysql_async",
  "opendal",

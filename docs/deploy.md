@@ -268,6 +268,17 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 
 ---
 
+### 4.3 單機 SQLite（不用 Helm）
+
+同一台主機各啟動一個 server 和 worker，兩個行程都設定下列環境變數。先建立目錄，並授權兩個行程讀寫該目錄及 WAL 輔助檔。
+
+```sh
+export DSE_COORD_MODE=local
+export DSE_SQLITE_PATH=/var/lib/dse/dse.sqlite
+```
+
+協調、設定、稽核與 checkpoint 預設共用這個 SQLite 檔。可明確指定 `DSE_META_STORE_MODE=sqlite`、`DSE_AUDIT_STORE_MODE=sqlite`、`DSE_STATE_STORE_MODE=sqlite`。請使用本機磁碟和相同的絕對路徑，禁止使用網路檔案系統或多副本。未指定路徑時，預設使用行程內記憶體，僅供開發與測試，兩個行程無法互相看到資料。驗證方式見[儲存矩陣](bench/matrix-2026-12-20.md)。
+
 ## 5. Prometheus `/metrics` 與 KEDA 自動擴縮
 
 ### 5.1 `dse-server` `/metrics` 端點
@@ -446,4 +457,4 @@ worker 的 `/metrics`（預設 `127.0.0.1:8081`，與 `/healthz`、`/readyz` 同
 
 CDC 將來源輪詢時間 `coverage_ms` 與 checkpoint 一起寫入，切換來源時仍會讀取舊版控制記錄的同一 epoch 進度。一般控制輪詢每個 worker 在 `control_poll` 期間共用一次版本查詢，強制讀取與操作認領直接查詢後端。
 
-Kubernetes 模式使用共用 StateStore 時，以保留鍵 `.dse-leader-snapshot` 保存 leader 快照，使用選舉 term 作為 fencing token。首次讀取會在新鍵不存在時回讀舊 ConfigStore 快照。升級時請一起更新所有 worker，舊版無法看到新鍵的更新。遷移 StateStore 時也要搬移此鍵。若 StateStore 僅在程序記憶體內，快照仍使用共用 ConfigStore，此模式仍會觸發設定快取失效。
+Kubernetes 模式在 metaStore 的 checkpoint 儲存區以保留鍵 `.dse-meta-leader-snapshot` 保存 leader 快照，使用選舉 term 作為 fencing token。S3 使用 `DSE_S3_META_PREFIX` 下的 `checkpoints/`。新鍵不存在時依序讀取舊 StateStore 的 `.dse-leader-snapshot`、舊 ConfigStore 的 `coord:leader_snapshot`。升級時請一起更新所有 worker，並保留原儲存處直到新任期成功寫入。切換 metaStore 時須一併搬移快照。

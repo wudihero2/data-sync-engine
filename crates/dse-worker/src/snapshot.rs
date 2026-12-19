@@ -1,22 +1,29 @@
 //! K8s leader state changes independently of configuration. Use a reserved
-//! non-SQL identifier in the shared state store and fence by election term.
+//! non-SQL identifier on the metadata backend and fence by election term.
 use async_trait::async_trait;
 use dse_coord_k8s::{ConfigSnapshotStore, LeaderSnapshot, LeaderSnapshotStore};
 use dse_core::traits::{Checkpoint, ConfigStore, StateStore};
 use dse_core::{Error, Result};
 use std::sync::Arc;
 
-const KEY: &str = ".dse-leader-snapshot";
+const KEY: &str = ".dse-meta-leader-snapshot";
+const OLD_KEY: &str = ".dse-leader-snapshot";
 
 pub(crate) struct StateSnapshots {
     state: Arc<dyn StateStore>,
+    old_state: Arc<dyn StateStore>,
     legacy: ConfigSnapshotStore,
 }
 
 impl StateSnapshots {
-    pub(crate) fn new(state: Arc<dyn StateStore>, config: Arc<dyn ConfigStore>) -> Self {
+    pub(crate) fn new(
+        state: Arc<dyn StateStore>,
+        old_state: Arc<dyn StateStore>,
+        config: Arc<dyn ConfigStore>,
+    ) -> Self {
         Self {
             state,
+            old_state,
             legacy: ConfigSnapshotStore::new(config),
         }
     }
@@ -25,8 +32,12 @@ impl StateSnapshots {
 #[async_trait]
 impl LeaderSnapshotStore for StateSnapshots {
     async fn load(&self) -> Result<Option<LeaderSnapshot>> {
-        let Some(cp) = self.state.load(KEY).await? else {
-            return self.legacy.load().await;
+        let cp = match self.state.load(KEY).await? {
+            Some(cp) => cp,
+            None => match self.old_state.load(OLD_KEY).await? {
+                Some(cp) => cp,
+                None => return self.legacy.load().await,
+            },
         };
         let snapshot: LeaderSnapshot = serde_json::from_value(cp.state)
             .map_err(|e| Error::Backend(format!("decode leader snapshot: {e}")))?;
@@ -65,12 +76,23 @@ mod tests {
     #[tokio::test]
     async fn migrates_without_invalidating_config_and_rejects_old_leader() {
         let db = Arc::new(dse_coord_local::Local::default());
-        let store = StateSnapshots::new(db.clone(), db.clone());
+        let previous = Arc::new(dse_coord_local::Local::default());
+        let store = StateSnapshots::new(db.clone(), previous.clone(), db.clone());
         let old = LeaderSnapshot::empty(2, chrono::Utc::now());
         store.legacy.save(&old).await.unwrap();
         assert_eq!(store.load().await.unwrap(), Some(old.clone()));
+        let prior = LeaderSnapshot::empty(3, chrono::Utc::now());
+        previous
+            .save_batch(&[Checkpoint {
+                table: OLD_KEY.into(),
+                token: prior.term,
+                state: serde_json::to_value(&prior).unwrap(),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(store.load().await.unwrap(), Some(prior));
         let version = db.config_version().await.unwrap();
-        let new = LeaderSnapshot::empty(3, chrono::Utc::now());
+        let new = LeaderSnapshot::empty(4, chrono::Utc::now());
         store.save(&new).await.unwrap();
         assert!(matches!(store.save(&old).await, Err(Error::StaleToken)));
         assert_eq!(store.load().await.unwrap(), Some(new));

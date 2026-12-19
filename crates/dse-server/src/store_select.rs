@@ -5,10 +5,10 @@
 //!
 //! Environment (CLI flags override some of them, see `main.rs`):
 //! - `DSE_COORD_MODE` (or the older `DSE_STORE_MODE`): `local` | `pg` | `k8s`;
-//! - `DSE_META_STORE_MODE`: default `local` with local coordination, `pg` with pg, `doris`
-//!   with k8s;
+//! - `DSE_META_STORE_MODE`: local coordination defaults to SQLite with `DSE_SQLITE_PATH`,
+//!   otherwise memory. PG defaults to PG and k8s to Doris.
 //! - `DSE_AUDIT_STORE_MODE`: default the metaStore mode;
-//! - `DSE_STATE_STORE_MODE`: default `local` / `pg` / `doris` likewise;
+//! - `DSE_STATE_STORE_MODE`: same defaults as metadata, independently selectable.
 //! - `DSE_PG_URL` for every role on `pg`; `DSE_DORIS_*` for `doris`; `DSE_S3_*` plus
 //!   `DSE_S3_META_PREFIX` (default `dse-meta/`) for `s3`; `DSE_SQLITE_PATH` for `sqlite`.
 //!
@@ -133,6 +133,17 @@ impl Default for MetaSelection {
 }
 
 impl MetaSelection {
+    /// A local file switches the default from process-private to shared metadata.
+    pub fn effective_mode(&self, coord: StoreMode) -> MetaStoreMode {
+        self.meta.unwrap_or_else(|| {
+            if coord == StoreMode::Local && self.sqlite_path.is_some() {
+                MetaStoreMode::Sqlite
+            } else {
+                MetaStoreMode::default_for(coord)
+            }
+        })
+    }
+
     /// `DSE_META_STORE_MODE`, `DSE_AUDIT_STORE_MODE`, `DSE_SQLITE_PATH`, `DSE_S3_META_PREFIX`.
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let get = |k: &str| get(k).filter(|v| !v.trim().is_empty());
@@ -430,6 +441,8 @@ impl Backends<'_> {
 /// The metaStore and auditStore of one process, for callers outside the server (the worker,
 /// whose k8s leader applies the routed meta writes).
 pub struct MetaBackends {
+    /// Term-fenced storage on the metadata backend, independent of configuration changes.
+    pub snapshots: Option<Arc<dyn StateStore>>,
     pub config: Arc<dyn ConfigStore>,
     pub console: dse_coord_k8s::ConsoleBackends,
     /// Native meta-column revision store, when the backend has one.
@@ -541,10 +554,7 @@ pub async fn open_meta_stores(
         sqlite: None,
         s3_meta: None,
     };
-    let meta_mode = cfg
-        .meta
-        .meta
-        .unwrap_or(MetaStoreMode::default_for(cfg.mode));
+    let meta_mode = cfg.meta.effective_mode(cfg.mode);
     let audit_mode = cfg.meta.audit.unwrap_or(meta_mode);
     let meta = b
         .meta(meta_mode)
@@ -554,7 +564,30 @@ pub async fn open_meta_stores(
         .audit(audit_mode)
         .await
         .map_err(|e| unreachable("auditStore", audit_mode.as_str(), e))?;
+    // Reuse the backend's token ordering for election terms. S3 snapshots live
+    // under the deployment's metadata prefix, separate from table checkpoints.
+    let snapshots: Option<Arc<dyn StateStore>> = if cfg.mode == StoreMode::K8s {
+        Some(match meta_mode {
+            MetaStoreMode::Pg => {
+                Arc::new(PgStateStore::new(b.pg("leader snapshots").await?).await?)
+            }
+            MetaStoreMode::Doris => Arc::new(
+                dse_state_doris::DorisStateStore::new(b.doris().await?, b.doris_opts()).await?,
+            ),
+            MetaStoreMode::S3 => Arc::new(dse_state_s3::S3StateStore::new(
+                s3_operator(&cfg.state.s3, b.secrets.as_ref(), Some(&cfg.meta.s3_prefix)).await?,
+            )),
+            MetaStoreMode::Local | MetaStoreMode::Sqlite => {
+                return Err(Error::InvalidInput(
+                    "leader snapshots require shared metadata".into(),
+                ));
+            }
+        })
+    } else {
+        None
+    };
     Ok(MetaBackends {
+        snapshots,
         config: meta.config,
         console: dse_coord_k8s::ConsoleBackends {
             audit,
@@ -571,7 +604,7 @@ pub async fn open_meta_stores(
 /// Reject combinations that cannot work before opening anything.
 pub fn validate_selection(cfg: &StoreConfig) -> Result<()> {
     let coord = cfg.mode;
-    let meta = cfg.meta.meta.unwrap_or(MetaStoreMode::default_for(coord));
+    let meta = cfg.meta.effective_mode(coord);
     let audit = cfg.meta.audit.unwrap_or(meta);
     for (role, m) in [("metaStore", meta), ("auditStore", audit)] {
         if m == MetaStoreMode::Local && coord != StoreMode::Local {
@@ -579,15 +612,15 @@ pub fn validate_selection(cfg: &StoreConfig) -> Result<()> {
                 "{role} 'local' is in-memory and only works with coordination 'local'"
             )));
         }
-        if m == MetaStoreMode::Sqlite && coord == StoreMode::K8s {
+        if m == MetaStoreMode::Sqlite && coord != StoreMode::Local {
             return Err(Error::InvalidInput(format!(
-                "{role} 'sqlite' is single-node and does not work with k8s coordination"
+                "{role} 'sqlite' is single-node and requires local coordination"
             )));
         }
     }
-    if cfg.state.mode == StateStoreMode::Sqlite && coord == StoreMode::K8s {
+    if cfg.state.mode == StateStoreMode::Sqlite && coord != StoreMode::Local {
         return Err(Error::InvalidInput(
-            "stateStore 'sqlite' is single-node and does not work with k8s coordination".into(),
+            "stateStore 'sqlite' is single-node and requires local coordination".into(),
         ));
     }
     Ok(())
@@ -610,14 +643,21 @@ impl StoreBundle {
             sqlite: None,
             s3_meta: None,
         };
-        let meta_mode = cfg
-            .meta
-            .meta
-            .unwrap_or(MetaStoreMode::default_for(cfg.mode));
+        let meta_mode = cfg.meta.effective_mode(cfg.mode);
         let audit_mode = cfg.meta.audit.unwrap_or(meta_mode);
 
         // stateStore first: the k8s node is built with it.
-        let state_store: Arc<dyn StateStore> = match (cfg.state.mode, cfg.mode) {
+        let sqlite_local = cfg.mode == StoreMode::Local && cfg.meta.sqlite_path.is_some();
+        let state_mode = if sqlite_local
+            && matches!(
+                cfg.state.mode,
+                StateStoreMode::SameAsStore | StateStoreMode::Local
+            ) {
+            StateStoreMode::Sqlite
+        } else {
+            cfg.state.mode
+        };
+        let state_store: Arc<dyn StateStore> = match (state_mode, cfg.mode) {
             (StateStoreMode::Sqlite, _) => Arc::new(
                 b.sqlite()
                     .await
@@ -670,6 +710,23 @@ impl StoreBundle {
             approval: meta.approval,
         };
         let coord = match cfg.mode {
+            StoreMode::Local if sqlite_local => {
+                let c = Arc::new(b.sqlite().await?.coord());
+                let (meta_single, audit_single) =
+                    (b.single_writer(meta_mode), b.single_writer(audit_mode));
+                if meta_single || audit_single {
+                    let lock = MetaWriteLock::new(c.clone(), &meta_lock_owner("dse-server"));
+                    (config_store, console) =
+                        lock_single_writer(config_store, console, &lock, meta_single, audit_single);
+                }
+                Coord {
+                    lease: c.clone(),
+                    election: c.clone(),
+                    queue: c.clone(),
+                    registry: c.clone(),
+                    inspector: c,
+                }
+            }
             StoreMode::Local => {
                 let l = b.local();
                 Coord {

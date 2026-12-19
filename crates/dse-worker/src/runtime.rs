@@ -638,18 +638,13 @@ impl RunningWorker {
         // k8s: a new leader restores the work queue from the snapshot, worker resubmissions
         // and the ConfigStore instead of starting empty.
         if let Some(handle) = stores.k8s_handle.as_ref() {
-            let snapshots: Arc<dyn dse_coord_k8s::LeaderSnapshotStore> =
-                if cfg.state_store.mode == crate::config::StateStoreMode::Local {
-                    // An in-memory checkpoint cannot be read by a successor pod.
-                    Arc::new(dse_coord_k8s::ConfigSnapshotStore::new(Arc::clone(
-                        &stores.config_store,
-                    )))
-                } else {
-                    Arc::new(crate::snapshot::StateSnapshots::new(
-                        Arc::clone(&stores.state_store),
-                        Arc::clone(&stores.config_store),
-                    ))
-                };
+            let snapshots = Arc::new(crate::snapshot::StateSnapshots::new(
+                stores.snapshot_store.clone().ok_or_else(|| {
+                    dse_core::Error::InvalidInput("missing leader snapshot backend".into())
+                })?,
+                stores.state_store.clone(),
+                stores.config_store.clone(),
+            ));
             let settings =
                 dse_coord_k8s::TakeoverSettings::for_work_lease_ttl(snapshots, cfg.lease_ttl())
                     .with_snapshot_interval(k8s_snapshot_interval())

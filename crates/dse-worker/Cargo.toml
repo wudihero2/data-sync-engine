@@ -30,6 +30,7 @@ dse-state-pg = { path = "../dse-state-pg" }
 dse-state-doris = { path = "../dse-state-doris" }
 dse-state-s3 = { path = "../dse-state-s3" }
 dse-ops = { path = "../dse-ops" }
+dse-store-sqlite = { path = "../dse-store-sqlite" }
 dse-server = { path = "../dse-server" }
 async-trait.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

@@ -50,6 +50,7 @@ pub enum StateStoreMode {
     Pg,
     Doris,
     S3,
+    Sqlite,
 }
 
 impl StateStoreMode {
@@ -57,10 +58,11 @@ impl StateStoreMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "local" => Ok(Self::Local),
             "pg" | "postgres" | "postgresql" => Ok(Self::Pg),
+            "sqlite" => Ok(Self::Sqlite),
             "doris" => Ok(Self::Doris),
             "s3" | "minio" => Ok(Self::S3),
             other => Err(Error::InvalidInput(format!(
-                "unsupported state store mode '{other}' (expected local, pg, doris, or s3)"
+                "unsupported state store mode '{other}' (expected local, pg, doris, s3 or sqlite)"
             ))),
         }
     }
@@ -69,6 +71,7 @@ impl StateStoreMode {
         match self {
             Self::Local => "local",
             Self::Pg => "pg",
+            Self::Sqlite => "sqlite",
             Self::Doris => "doris",
             Self::S3 => "s3",
         }
@@ -524,6 +527,12 @@ impl WorkerConfig {
         if let Some(v) = get("DSE_STATE_STORE_MODE") {
             self.state_store.mode = StateStoreMode::parse(&v)?;
         }
+        if self.coordination.mode == CoordMode::Local
+            && self.meta_store.sqlite_path.is_some()
+            && self.state_store.mode == StateStoreMode::Local
+        {
+            self.state_store.mode = StateStoreMode::Sqlite;
+        }
         if let Some(v) = get("DSE_DORIS_MYSQL_HOST") {
             self.state_store.doris.host = v;
         }
@@ -727,11 +736,31 @@ impl WorkerConfig {
             .into_iter()
             .flatten()
         {
-            dse_server::store_select::MetaStoreMode::parse(m)?;
+            if dse_server::store_select::MetaStoreMode::parse(m)?
+                == dse_server::store_select::MetaStoreMode::Sqlite
+                && self.coordination.mode != CoordMode::Local
+            {
+                return Err(Error::InvalidInput(
+                    "sqlite requires local coordination".into(),
+                ));
+            }
         }
 
         match self.state_store.mode {
             StateStoreMode::Local => {}
+            StateStoreMode::Sqlite => {
+                if self.coordination.mode != CoordMode::Local
+                    || self
+                        .meta_store
+                        .sqlite_path
+                        .as_deref()
+                        .is_none_or(|p| p.trim().is_empty())
+                {
+                    return Err(Error::InvalidInput(
+                        "sqlite state requires local coordination and DSE_SQLITE_PATH".into(),
+                    ));
+                }
+            }
             StateStoreMode::Pg => {
                 validate_secret_ref(&self.state_store.pg_url_secret_ref)?;
             }
@@ -961,6 +990,21 @@ fn default_true() -> bool {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn sqlite_state_requires_local_coordination_and_a_path() {
+        let mut cfg = WorkerConfig::default();
+        cfg.apply_env_with(|k| (k == "DSE_SQLITE_PATH").then(|| "dse.db".into()))
+            .unwrap();
+        assert_eq!(cfg.state_store.mode, StateStoreMode::Sqlite);
+        cfg.validate().unwrap();
+        cfg.coordination.mode = CoordMode::Pg;
+        assert!(cfg.validate().is_err());
+        cfg.coordination.mode = CoordMode::Local;
+        cfg.meta_store.sqlite_path = None;
+        assert!(cfg.validate().is_err());
+        assert_eq!(StateStoreMode::parse("sqlite").unwrap().as_str(), "sqlite");
+    }
 
     #[test]
     fn parses_yaml_and_applies_env_overrides() {

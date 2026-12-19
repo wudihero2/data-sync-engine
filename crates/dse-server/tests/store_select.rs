@@ -90,6 +90,7 @@ async fn local_coordination_with_sqlite_meta_audit_and_state_share_one_file() {
 async fn audit_can_live_in_a_different_store_than_meta() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = StoreConfig::default();
+    cfg.meta.meta = Some(MetaStoreMode::Local);
     cfg.meta.audit = Some(MetaStoreMode::Sqlite);
     cfg.meta.sqlite_path = Some(dir.path().join("audit.sqlite").display().to_string());
     let b = StoreBundle::from_config_with(&cfg, deps()).await.unwrap();

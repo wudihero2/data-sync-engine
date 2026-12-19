@@ -98,7 +98,7 @@ Source ──RecordBatch──▶ Transform × n ──RecordBatch──▶ Enco
 
 | 面向 | 共用資料庫型（PG，**預設**） | leader 記憶體型（K8s Lease） |
 |---|---|---|
-| 狀態放哪 | PG，每個動作都是一筆交易，隨時持久化 | leader 記憶體，每 N 秒（預設 5）存一份完整快照到 meta store（經 leader 轉送的 ConfigStore，目前是 Doris `dse_meta`），見 5.3 |
+| 狀態放哪 | PG，每個動作都是一筆交易，隨時持久化 | leader 記憶體，每 N 秒（預設 5）存一份完整快照到 meta store（使用 metaStore 後端的 checkpoint 介面），見 5.3 |
 | pod 關係 | 對等，各自找 PG（`FOR UPDATE SKIP LOCKED`） | 主從，worker 透過內部 API 向 leader 領工作 |
 | leader 做什麼 | 只負責重新平衡（掛掉時系統照常運作） | 佇列、lease、排程都在 leader |
 | leader 掛掉 | 不影響 | 選出新 leader 前（約 10～15 秒）協調停擺；新 leader 讀快照，再等一段寬限期（預設：工作 lease TTL + 5 秒）讓 worker 回報手上的工作，期間不分派新工作，然後對照 ConfigStore 補齊 cdc_stream，才恢復分派。已經在跑的照跑 |
@@ -123,7 +123,7 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 
 實作在 `dse-coord-k8s` 的 `takeover.rs`、`leader_state.rs`，worker 端在 `dse-worker` 的 `runtime.rs`。
 
-1. **快照**：leader 每 N 秒（`DSE_K8S_SNAPSHOT_INTERVAL_SECS`，預設 5）和正常卸任時，把記憶體狀態（工作項目、存活中的 lease、併發槽、排程觸發紀錄）存成一份快照，標上自己的任期（term），寫到 ConfigStore 的 `coord:leader_snapshot`。已存的快照任期比較新時拒絕寫入，舊 leader 寫不進去。新 leader 一接手就先用自己的任期寫一次，把舊的擋掉。快照存放處暫時連不上時只是暫停快照，不影響協調。
+1. **快照**：leader 每 N 秒（`DSE_K8S_SNAPSHOT_INTERVAL_SECS`，預設 5）和正常卸任時，把記憶體狀態（工作項目、存活中的 lease、併發槽、排程觸發紀錄）存成一份快照，標上自己的任期（term），寫到 metaStore 後端的 `.dse-meta-leader-snapshot`，不增加設定版本。以任期作為 fencing token，Doris 和 S3 讀取時以較新的任期為準。新 leader 一接手就先用自己的任期寫一次，把舊的擋掉。快照存放處暫時連不上時只是暫停快照，不影響協調。
 2. **接手**：新 leader 讀最新快照，補回工作項目、觸發紀錄、併發槽；快照裡的 lease 由新 leader 收養，持有者照舊用原本的 token 續約。接著在寬限期內（預設：工作 lease TTL + 5 秒）不分派新工作；排程照常觸發、照常入列，只是先不派出去。worker 續約時發現 lease 是舊任期發的，就改用內部 API `/internal/v1/work/resubmit` 回報手上的項目和 token。回報的優先於快照；同一個項目有兩個回報時，token 大的贏；新 leader 自己發出的 lease 一定贏。
 3. **對帳**：寬限期過後，若有前一任 leader 的狀態要接（讀到快照，或快照讀不到），就對照 ConfigStore：每張啟用的 CDC 表（`cdc` 模式、未暫停、有未暫停的 `cdc_stream` 排程）都要剛好一個未完成的 cdc_stream 項目，缺的補上（id 依排程名與任期決定，重跑不會重複）。這可以撿回兩次快照之間新增、又沒人持有的項目。全新叢集沒有東西要接，不對帳。
 4. **一表一流**：設定了對帳後，leader 拒絕替已有未完成 cdc_stream 的表再入列第二個（回 `Conflict`，排程器視為已入列）。回報的項目若和另一個沒人持有的同表項目衝突，回報的勝出，另一個標成完成；若另一個有人持有，回報的被拒。
@@ -168,7 +168,7 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
   | `pg` + meta `pg` | 各 pod 直接寫，靠 row lock 與 `version` 樂觀鎖 | 可以 |
   | `pg` + meta `s3`（支援 `If-Match` / `If-None-Match`） | 各 pod 直接寫，靠條件寫入 | 可以 |
   | `pg` + meta `doris`，或不支援條件寫入的 `s3` | 沒有 leader，用 PG 當鎖：每筆寫入先取得 `ConcurrencyLimiter` 範圍 `meta:write` 的唯一名額（短 TTL 的 PG 租約），讀取、檢查、寫入後釋放；取不到就失敗，不會無鎖寫入（`dse_core::meta_lock`） | 可以 |
-  | `local` | 單一行程，SQLite | 不適用 |
+  | `local` | 設定 `DSE_SQLITE_PATH` 時，同機的 server 與 worker 以 SQLite WAL 共用選主、租約、佇列、觸發去重、並行名額、worker 註冊與預設的三種儲存。每次寫入使用 `BEGIN IMMEDIATE` 交易。未設定路徑時預設為行程內記憶體 | 限單機各一個行程，僅限本機磁碟 |
 
   **已知限制：Doris 的寫入無法 fencing。** 不論 leader 的 Lease 還是 `meta:write` 的 PG 租約，都只決定「誰該寫」，Doris（與不支援條件寫入的 S3）不會拒絕過期持有者的寫入。一個寫入者若在檢查之後、寫入之前被凍結（GC 停頓、VM 暫停、網路分割）超過租約或鎖的 TTL，醒來時仍可能落下**一筆**遲到的寫入，而新的持有者已經在寫。兩種協調模式都有這個可能。讀取端依賴版本檢查：設定的每筆寫入帶 `version`，下一次寫入會因版本不符而衝突，`config_version` 遞增讓各 pod 重新載入；稽核的 id 可能因此重複一筆。PG（row lock）與支援條件寫入的 S3（`If-Match`）沒有這個問題，需要嚴格保證時請選它們。
 

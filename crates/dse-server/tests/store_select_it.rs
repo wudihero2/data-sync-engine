@@ -8,7 +8,7 @@
 use dse_coord_k8s::mock_k8s::FakeK8sLeaseServer;
 use dse_coord_k8s::{ElectionStep, K8sCoordConfig, K8sCoordNode, K8sSecretProvider, TrackedTables};
 use dse_coord_local::Local;
-use dse_core::traits::SecretProvider;
+use dse_core::traits::{Checkpoint, SecretProvider};
 use dse_server::store_select::{BuildDeps, K8sClientConfig, MetaStoreMode};
 use dse_server::{
     ApprovalRequest, ApprovalStatus, AuditEntry, DangerousAction, Role, StateStoreMode,
@@ -223,66 +223,112 @@ async fn k8s_coordination_with_each_meta_store_routes_config_through_the_leader(
     .await;
     let secret_ref = "k8s:default/dse-rpc-secret/token";
     for meta in [MetaStoreMode::Pg, MetaStoreMode::Doris, MetaStoreMode::S3] {
-        let lease = format!("dse-leader-{}", meta.as_str());
-        let cfg = live.config(StoreMode::K8s, meta);
-        // The worker leader applies routed writes to the same metaStore backend.
-        let leader_meta = dse_server::store_select::open_meta_stores(
-            &live.config(StoreMode::K8s, meta),
-            Arc::new(dse_ops::ChainSecretProvider::default_standard()),
-        )
-        .await
-        .unwrap();
-        let wcfg = K8sCoordConfig::for_local_test("worker-0", &lease, secret_ref);
-        let client = k8s.client_for_pod("worker-0", "default");
-        let secrets: Arc<dyn SecretProvider> =
-            Arc::new(K8sSecretProvider::new(client.clone(), "default"));
-        let (leader, _lh) = K8sCoordNode::start(
-            wcfg,
-            client,
-            Arc::new(Local::default()) as _,
-            Arc::new(TrackedTables::new(Vec::<String>::new())),
-            secrets,
-        )
-        .await
-        .unwrap();
-        let _ = leader.leader_routed_config_store(leader_meta.config).await;
-        let _ = leader
-            .leader_routed_console_stores(leader_meta.console)
-            .await;
-        assert!(matches!(
-            leader.step_election().await.unwrap(),
-            ElectionStep::Leader { .. }
-        ));
-
-        let server_client = k8s.client_for_pod("server-0", "default");
-        let mut cfg = cfg;
-        cfg.k8s = K8sClientConfig {
-            pod_id: "server-0".into(),
-            namespace: "default".into(),
-            lease_name: lease.clone(),
-            rpc_secret_ref: secret_ref.into(),
-        };
-        let deps = BuildDeps {
-            secrets: Some(Arc::new(
-                dse_ops::ChainSecretProvider::default_standard().with_prefix(
-                    "k8s:",
-                    Arc::new(K8sSecretProvider::new(server_client.clone(), "default")),
-                ),
-            )),
-            kube_client: Some(server_client),
-        };
-        let b = StoreBundle::from_config_with(&cfg, deps)
+        for (state, label) in [
+            (StateStoreMode::Pg, "pg"),
+            (StateStoreMode::Doris, "doris"),
+            (StateStoreMode::S3, "s3"),
+        ] {
+            let lease = format!("dse-leader-{}-{label}", meta.as_str());
+            let mut cfg = live.config(StoreMode::K8s, meta);
+            cfg.state.mode = state;
+            // The worker leader applies routed writes to the same metaStore backend.
+            let leader_meta = dse_server::store_select::open_meta_stores(
+                &cfg,
+                Arc::new(dse_ops::ChainSecretProvider::default_standard()),
+            )
             .await
-            .unwrap_or_else(|e| panic!("k8s + {}: {e}", meta.as_str()));
-        exercise(&b, &format!("k8s_{}", meta.as_str())).await;
-        leader.resign_leadership().await.unwrap();
-        // No leader: a config write from the server is refused, not applied locally.
-        assert!(
-            b.config_store
-                .put("it:no_leader", None, json!(1))
+            .unwrap();
+            let snapshots = leader_meta.snapshots.as_ref().unwrap();
+            let before = leader_meta.config.config_version().await.unwrap();
+            let key = format!("snapshot_{label}");
+            snapshots
+                .save_batch(&[Checkpoint {
+                    table: key.clone(),
+                    token: 5,
+                    state: json!(label),
+                }])
                 .await
-                .is_err()
-        );
+                .unwrap();
+            assert_eq!(snapshots.load(&key).await.unwrap().unwrap().token, 5);
+            assert_eq!(leader_meta.config.config_version().await.unwrap(), before);
+            let wcfg = K8sCoordConfig::for_local_test("worker-0", &lease, secret_ref);
+            let client = k8s.client_for_pod("worker-0", "default");
+            let secrets: Arc<dyn SecretProvider> =
+                Arc::new(K8sSecretProvider::new(client.clone(), "default"));
+            let (leader, _lh) = K8sCoordNode::start(
+                wcfg,
+                client,
+                Arc::new(Local::default()) as _,
+                Arc::new(TrackedTables::new(Vec::<String>::new())),
+                secrets,
+            )
+            .await
+            .unwrap();
+            let _ = leader.leader_routed_config_store(leader_meta.config).await;
+            let _ = leader
+                .leader_routed_console_stores(leader_meta.console)
+                .await;
+            assert!(matches!(
+                leader.step_election().await.unwrap(),
+                ElectionStep::Leader { .. }
+            ));
+
+            let server_client = k8s.client_for_pod("server-0", "default");
+            cfg.k8s = K8sClientConfig {
+                pod_id: "server-0".into(),
+                namespace: "default".into(),
+                lease_name: lease.clone(),
+                rpc_secret_ref: secret_ref.into(),
+            };
+            let deps = BuildDeps {
+                secrets: Some(Arc::new(
+                    dse_ops::ChainSecretProvider::default_standard().with_prefix(
+                        "k8s:",
+                        Arc::new(K8sSecretProvider::new(server_client.clone(), "default")),
+                    ),
+                )),
+                kube_client: Some(server_client),
+            };
+            let b = StoreBundle::from_config_with(&cfg, deps)
+                .await
+                .unwrap_or_else(|e| panic!("k8s + {}: {e}", meta.as_str()));
+            exercise(&b, &format!("k8s_{}_{label}", meta.as_str())).await;
+            let table = format!("{}_{}_{label}", live.pg_schema, meta.as_str());
+            b.state_store
+                .save_batch(&[Checkpoint {
+                    table: table.clone(),
+                    token: 7,
+                    state: json!(label),
+                }])
+                .await
+                .unwrap();
+            assert_eq!(
+                b.state_store.load(&table).await.unwrap().unwrap().state,
+                json!(label)
+            );
+            if state == StateStoreMode::S3 {
+                let op = dse_server::stores::s3_operator(
+                    &cfg.state.s3,
+                    &dse_ops::ChainSecretProvider::default_standard(),
+                    None,
+                )
+                .await
+                .unwrap();
+                op.delete_with(&format!("checkpoints/{table}/"))
+                    .recursive(true)
+                    .await
+                    .unwrap();
+            }
+            leader.resign_leadership().await.unwrap();
+            // No leader: a config write from the server is refused, not applied locally.
+            assert!(
+                b.config_store
+                    .put("it:no_leader", None, json!(1))
+                    .await
+                    .is_err()
+            );
+            eprintln!("PASS fake-k8s/{}/{label}", meta.as_str());
+        }
     }
     live.cleanup().await;
 }

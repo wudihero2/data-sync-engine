@@ -1,4 +1,4 @@
-//! Construction of coordination (`local`, `pg`, `k8s`) and state (`local`, `pg`, `doris`, `s3`)
+//! Construction of coordination (`local`, `pg`, `k8s`) and state (`local`, `pg`, `doris`, `s3`, `sqlite`)
 //! stores from [`WorkerConfig`], resolving all credentials exclusively through [`SecretProvider`].
 
 use crate::config::{CoordMode, StateStoreMode, WorkerConfig};
@@ -32,6 +32,7 @@ pub struct WorkerStores {
     pub worker_registry: Arc<dyn WorkerRegistry>,
     pub state_store: Arc<dyn StateStore>,
     pub inspector: Option<Arc<dyn RuntimeInspector>>,
+    pub(crate) snapshot_store: Option<Arc<dyn StateStore>>,
     pub k8s_handle: Option<NodeHandle>,
     pub pg_pool: Option<PgPool>,
     pub meta_revisions: Option<Arc<dyn MetaRevisionStore>>,
@@ -112,7 +113,7 @@ async fn meta_store_config(
             format!("{p}/")
         };
     }
-    let meta = sc.meta.meta.unwrap_or(MetaStoreMode::default_for(coord));
+    let meta = sc.meta.effective_mode(coord);
     let audit = sc.meta.audit.unwrap_or(meta);
     if meta == MetaStoreMode::Pg || audit == MetaStoreMode::Pg {
         sc.pg_url = Some(secrets.resolve(&cfg.coordination.pg_url_secret_ref).await?);
@@ -152,6 +153,7 @@ impl WorkerStores {
             worker_registry: Arc::clone(&local) as _,
             state_store: Arc::clone(&local) as _,
             inspector: Some(Arc::clone(&local) as _),
+            snapshot_store: None,
             k8s_handle: None,
             pg_pool: None,
             meta_revisions: Some(Arc::new(LocalMetaRevisionStore(local))),
@@ -172,6 +174,7 @@ impl WorkerStores {
             worker_registry: Arc::clone(&coord) as _,
             state_store: state,
             inspector: Some(Arc::clone(&coord) as _),
+            snapshot_store: None,
             k8s_handle: None,
             pg_pool: Some(pool),
             meta_revisions: Some(Arc::new(PgMetaRevisionStore((*coord).clone()))),
@@ -206,9 +209,17 @@ impl WorkerStores {
             pg_pool = Some((cfg.coordination.pg_url_secret_ref.clone(), pool));
         }
 
+        let sqlite = match (&cfg.coordination.mode, &cfg.meta_store.sqlite_path) {
+            (CoordMode::Local, Some(path)) => Some(dse_store_sqlite::SqliteDb::open(path).await?),
+            _ => None,
+        };
+
         // 1. Build StateStore
         let state_store: Arc<dyn StateStore> = match cfg.state_store.mode {
-            StateStoreMode::Local => Arc::clone(local_shared.as_ref().unwrap()) as _,
+            StateStoreMode::Local | StateStoreMode::Sqlite => match &sqlite {
+                Some(db) => Arc::new(db.state_store()),
+                None => Arc::clone(local_shared.as_ref().unwrap()) as _,
+            },
             StateStoreMode::Pg => {
                 let pool = match &pg_pool {
                     Some((sref, p))
@@ -282,21 +293,37 @@ impl WorkerStores {
         // 2. Build Coordination + ConfigStore
         match cfg.coordination.mode {
             CoordMode::Local => {
-                let local = Arc::clone(local_shared.as_ref().unwrap());
-                Ok(Self {
-                    config_store: Arc::clone(&local) as _,
-                    lease_store: Arc::clone(&local) as _,
-                    leader_election: Arc::clone(&local) as _,
-                    work_queue: Arc::clone(&local) as _,
-                    trigger_dedup: Arc::clone(&local) as _,
-                    concurrency_limiter: Arc::clone(&local) as _,
-                    worker_registry: Arc::clone(&local) as _,
-                    state_store,
-                    inspector: Some(Arc::clone(&local) as _),
-                    k8s_handle: None,
-                    pg_pool: shared_pg_pool,
-                    meta_revisions: Some(Arc::new(LocalMetaRevisionStore(local))),
-                })
+                let mut stores = Self::from_local(local_shared.unwrap());
+                stores.state_store = state_store;
+                stores.pg_pool = shared_pg_pool;
+                if let Some(db) = sqlite {
+                    let coord = Arc::new(db.coord());
+                    stores.lease_store = coord.clone();
+                    stores.leader_election = coord.clone();
+                    stores.work_queue = coord.clone();
+                    stores.trigger_dedup = coord.clone();
+                    stores.concurrency_limiter = coord.clone();
+                    stores.worker_registry = coord.clone();
+                    stores.inspector = Some(coord);
+                } else if cfg.meta_store.mode.is_none() && cfg.meta_store.audit_mode.is_none() {
+                    return Ok(stores);
+                }
+                let sc =
+                    meta_store_config(cfg, dse_server::StoreMode::Local, secrets.as_ref()).await?;
+                let lock = dse_core::meta_lock::MetaWriteLock::new(
+                    stores.concurrency_limiter.clone(),
+                    &dse_server::store_select::meta_lock_owner(&cfg.worker_id),
+                );
+                let meta = dse_server::store_select::open_meta_stores(&sc, secrets)
+                    .await?
+                    .serialize_single_writer(&lock);
+                stores.config_store = meta.config;
+                stores.meta_revisions = Some(meta.revisions.unwrap_or_else(|| {
+                    Arc::new(dse_server::ConfigMetaRevisionStore(
+                        stores.config_store.clone(),
+                    ))
+                }));
+                Ok(stores)
             }
             CoordMode::Pg => {
                 let (_, pool) = pg_pool.expect("pg_pool initialized for CoordMode::Pg");
@@ -349,6 +376,7 @@ impl WorkerStores {
                     worker_registry: Arc::clone(&coord) as _,
                     state_store,
                     inspector: Some(Arc::clone(&coord) as _),
+                    snapshot_store: None,
                     k8s_handle: None,
                     pg_pool: Some(pool),
                     meta_revisions: Some(meta_revisions),
@@ -410,6 +438,7 @@ impl WorkerStores {
                     worker_registry: Arc::clone(&node) as _,
                     state_store,
                     inspector: Some(node as _),
+                    snapshot_store: meta.snapshots,
                     k8s_handle: Some(handle),
                     pg_pool: shared_pg_pool,
                     meta_revisions: Some(meta_revisions),
