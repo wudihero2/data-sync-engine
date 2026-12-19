@@ -535,6 +535,16 @@ fn build_binaries() -> (PathBuf, PathBuf, PathBuf) {
     )
 }
 
+/// Send `sig` (e.g. `-TERM`) to `pid` through the shell's builtin `kill`: the rust slim runner
+/// image has no `/bin/kill` (procps), so `Command::new("kill")` silently fails there. `pid` is
+/// our own child's id. Returns whether the signal was delivered.
+fn send_signal(sig: &str, pid: u32) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("kill {sig} {pid}")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Child process that is killed when dropped (also on panic).
 struct ManagedChild {
     label: String,
@@ -546,17 +556,25 @@ impl ManagedChild {
         let Some(mut c) = self.child.take() else {
             return;
         };
-        let _ = Command::new("kill")
-            .args(["-TERM", &c.id().to_string()])
-            .status();
+        let pid = c.id();
+        if !send_signal("-TERM", pid) {
+            eprintln!(
+                "[quickstart] {}: SIGTERM to pid {pid} failed; using SIGKILL",
+                self.label
+            );
+        }
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            if let Ok(Some(_)) = c.try_wait() {
-                eprintln!("[quickstart] {} stopped", self.label);
+            if let Ok(Some(status)) = c.try_wait() {
+                eprintln!("[quickstart] {} stopped on SIGTERM ({status})", self.label);
                 return;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+        eprintln!(
+            "[quickstart] {} ignored SIGTERM for 15s; sent SIGKILL",
+            self.label
+        );
         let _ = c.kill();
         let _ = c.wait();
     }

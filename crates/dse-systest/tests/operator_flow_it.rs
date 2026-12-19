@@ -228,17 +228,34 @@ impl ManagedChild {
             return;
         };
         let pid = c.id();
-        let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status();
+        // The rust slim runner image has no `/bin/kill` (procps), so `Command::new("kill")`
+        // silently failed there and every graceful shutdown ended in SIGKILL; use the shell's
+        // builtin `kill` and log which path was taken.
+        let delivered = Command::new("sh")
+            .args(["-c", &format!("kill -TERM {pid}")])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !delivered {
+            eprintln!("[systest] SIGTERM to {} (pid={pid}) failed", self.label);
+        }
         let deadline = std::time::Instant::now() + timeout;
         loop {
             match c.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(status)) => {
+                    eprintln!(
+                        "[systest] {} (pid={pid}) stopped on SIGTERM ({status})",
+                        self.label
+                    );
+                    return;
+                }
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 _ => {
+                    eprintln!(
+                        "[systest] {} (pid={pid}) did not exit within {timeout:?} of SIGTERM; sending SIGKILL",
+                        self.label
+                    );
                     let _ = c.kill();
                     let _ = c.wait();
                     return;

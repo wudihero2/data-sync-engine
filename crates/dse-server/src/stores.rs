@@ -117,10 +117,31 @@ fn pg_err(e: sqlx::Error) -> Error {
     Error::Backend(e.to_string())
 }
 
+/// Longest a console store transaction may sit idle between statements before PostgreSQL ends
+/// it (`idle_in_transaction_session_timeout`).
+pub const PG_TX_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Begin a console store transaction. PostgreSQL ends it once it sits idle for
+/// [`PG_TX_IDLE_TIMEOUT`]: a pod frozen inside one (SIGSTOP, VM pause, long GC) would otherwise
+/// keep its locks (for example the console migration's advisory lock) and block every other pod
+/// until it resumes. Use it for every multi-statement transaction in the console stores.
+#[doc(hidden)]
+pub async fn begin_pg_tx(pool: &PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await.map_err(pg_err)?;
+    sqlx::query(&format!(
+        "SET LOCAL idle_in_transaction_session_timeout = {}",
+        PG_TX_IDLE_TIMEOUT.as_millis()
+    ))
+    .execute(&mut *tx)
+    .await
+    .map_err(pg_err)?;
+    Ok(tx)
+}
+
 /// Run idempotent console migrations (`dse_audit` append-only table + trigger, `dse_approval`,
 /// and `dse_session`) under a schema-scoped advisory transaction lock.
 pub async fn run_console_migrations(pool: &PgPool) -> Result<()> {
-    let mut tx = pool.begin().await.map_err(pg_err)?;
+    let mut tx = begin_pg_tx(pool).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || $1, 0))")
         .bind("dse-server-console-migration")
         .execute(&mut *tx)
