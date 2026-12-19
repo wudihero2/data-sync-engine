@@ -360,6 +360,19 @@ impl CdcStreamJob {
         self.saved_coverage_ms
     }
 
+    /// Buffered rows can become due before the next source poll.
+    pub fn pending_flush_delay(&self) -> Option<Duration> {
+        if self.pending_buffer.is_empty() {
+            return None;
+        }
+        let interval = self
+            .cfg
+            .trigger
+            .max_wait
+            .max(self.log_sink.flush_interval_hint());
+        Some(interval.saturating_sub(self.clock.now().saturating_sub(self.last_flush_at)))
+    }
+
     fn mark_covered(&mut self, step_start: Duration, max_serial: Option<u64>) {
         if self.pending_buffer.is_empty()
             && self.tracker.high_watermark() >= max_serial.unwrap_or(0)
@@ -660,13 +673,9 @@ impl CdcStreamJob {
             }
         }
 
-        // Visibility itself may exceed the next interval. Start the
-        // cooldown at completion so slow publication reduces transaction rate.
-        self.last_flush_at = if self.log_sink.flush_interval_hint().is_zero() {
-            now
-        } else {
-            self.clock.now()
-        };
+        // The interval is start-to-start. Queueing, commit and visibility
+        // already throttle this table and count toward the next flush.
+        self.last_flush_at = now;
         self.mark_covered(now, max_serial);
 
         // 4. Apply log -> raw (and dual-apply to shadow if DataInit active) under shared WriteGate.

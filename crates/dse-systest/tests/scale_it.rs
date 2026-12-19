@@ -2049,6 +2049,7 @@ async fn scale_300_tables_benchmark() {
         }
     }
 
+    let has_lag_samples = !buckets.overall_ms.is_empty();
     drop(buckets);
 
     // 12. Stop processes and clean up the isolated databases and schemas.
@@ -2077,9 +2078,6 @@ async fn scale_300_tables_benchmark() {
     // Assertions: fail only if setup itself failed when memory guard did NOT trip
     if guard_tripped.is_none() {
         assert_eq!(bootstrap_errors, 0, "expected zero table bootstrap errors");
-        assert!(
-            !buckets.overall_ms.is_empty(),
-            "expected non-empty end-to-end lag samples"
-        );
+        assert!(has_lag_samples, "expected non-empty end-to-end lag samples");
     }
 }

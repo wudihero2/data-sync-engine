@@ -540,10 +540,20 @@ impl CdcHandle {
                     alerted = false;
                 }
                 Ok(CdcStepOutcome::Shutdown) => break,
-                Ok(_) => {
+                Ok(outcome) => {
                     backoff = poll;
                     alerted = false;
-                    tokio::time::sleep(poll).await;
+                    let delay = if matches!(outcome, CdcStepOutcome::Idle) {
+                        self.job
+                            .lock()
+                            .await
+                            .as_ref()
+                            .and_then(|r| r.job.pending_flush_delay())
+                            .map_or(poll, |remaining| poll.min(remaining))
+                    } else {
+                        poll
+                    };
+                    tokio::time::sleep(delay).await;
                 }
                 Err(Error::StaleToken) => {
                     // A fenced WriteGate permit does not fence the enumerator.

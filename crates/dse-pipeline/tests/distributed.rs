@@ -437,6 +437,7 @@ mod pg {
 }
 
 struct WaitingLog {
+    hint: Duration,
     inner: Arc<dyn dse_engine::LogSink>,
     waiting: tokio::sync::Notify,
     visible: tokio::sync::Notify,
@@ -444,6 +445,9 @@ struct WaitingLog {
 
 #[async_trait::async_trait]
 impl dse_engine::LogSink for WaitingLog {
+    fn flush_interval_hint(&self) -> Duration {
+        self.hint
+    }
     async fn write_log(&self, batch: &dse_engine::LogBatch) -> Result<dse_engine::LogWriteReceipt> {
         let receipt = self.inner.write_log(batch).await?;
         self.waiting.notify_one();
@@ -474,6 +478,7 @@ async fn stream_renews_while_job_locked_beyond_ttl() {
     m.insert("pending", 1);
     let mut owner = c.worker("owner");
     let log = Arc::new(WaitingLog {
+        hint: Duration::ZERO,
         inner: owner.sinks.log.clone(),
         waiting: Default::default(),
         visible: Default::default(),
@@ -516,4 +521,50 @@ async fn stream_renews_while_job_locked_beyond_ttl() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn slow_publication_counts_toward_the_next_flush_interval() {
+    let clock = Arc::new(dse_engine::ManualClock::new(1_700_000_000_000));
+    let m = Mirror::on(clock.clone());
+    let c = Cluster::new(
+        clock.clone(),
+        CoordStores::local(clock.clone()),
+        vec![m.a.clone(), m.b.clone()],
+    );
+    let mut ctx = c.worker("owner");
+    let interval = Duration::from_secs(2);
+    let log = Arc::new(WaitingLog {
+        hint: interval,
+        inner: ctx.sinks.log.clone(),
+        waiting: Default::default(),
+        visible: Default::default(),
+    });
+    ctx.sinks.log = log.clone();
+    let h = CdcHandle::start(&ctx, T, Default::default(), 1)
+        .await
+        .unwrap();
+    m.insert("first", 1);
+    clock.advance(Duration::from_millis(1500));
+    assert!(matches!(h.step().await.unwrap(), CdcStepOutcome::Idle));
+    assert_eq!(
+        h.lock().await.as_ref().unwrap().pending_flush_delay(),
+        Some(Duration::from_millis(500))
+    );
+    clock.advance(Duration::from_millis(500));
+    let stream = h.clone();
+    let step = tokio::spawn(async move { stream.step().await });
+    tokio::time::timeout(Duration::from_secs(2), log.waiting.notified())
+        .await
+        .unwrap();
+    clock.advance(interval);
+    log.visible.notify_one();
+    step.await.unwrap().unwrap();
+    m.insert("second", 2);
+    log.visible.notify_one();
+    assert!(matches!(
+        h.step().await.unwrap(),
+        CdcStepOutcome::Processed { rows_logged: 1, .. }
+    ));
+    h.shutdown(&ctx).await.unwrap();
 }

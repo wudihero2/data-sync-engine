@@ -257,9 +257,13 @@ pub(crate) async fn load_2pc_guarded(
 }
 
 fn flush_hint(ms: usize) -> Duration {
-    // Ignore normal sub-second publishing jitter. Limit extra buffering
-    // to 15 seconds and recover automatically as publish times fall.
-    Duration::from_millis((ms.saturating_sub(500) * 4).min(15_000) as u64)
+    // Keep small batches at most one smoothed publish interval apart,
+    // bounded even when another table times out on the same client.
+    if ms <= 500 {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(ms.min(2_000) as u64)
+    }
 }
 
 /// A committed transaction is published asynchronously; the engine applies a batch right
@@ -411,7 +415,7 @@ mod tests {
         client.visibility_ms.store(2_000, Ordering::Relaxed);
         let adaptive = DorisLogSink::new(client.clone(), Bindings::default());
         let fixed = DorisLogSink::new(client.with_adaptive_flush(false), Bindings::default());
-        assert_eq!(adaptive.flush_interval_hint(), Duration::from_secs(6));
+        assert_eq!(adaptive.flush_interval_hint(), Duration::from_secs(2));
         assert_eq!(fixed.flush_interval_hint(), Duration::ZERO);
         let slots = adaptive.doris.transactions.try_acquire_many(2).unwrap();
         assert!(fixed.doris.transactions.try_acquire().is_err());
@@ -423,8 +427,8 @@ mod tests {
     #[test]
     fn publish_backoff_has_a_dead_zone_and_a_ceiling() {
         assert_eq!(flush_hint(400), Duration::ZERO);
-        assert_eq!(flush_hint(1500), Duration::from_secs(4));
-        assert_eq!(flush_hint(60_000), Duration::from_secs(15));
+        assert_eq!(flush_hint(1500), Duration::from_millis(1500));
+        assert_eq!(flush_hint(60_000), Duration::from_secs(2));
     }
 
     #[test]

@@ -421,11 +421,17 @@ dse --server https://dse.example.com token create --id-token-file ./id_token --n
 | `DSE_PIPELINE_POLL_INTERVAL_MS` | 未設定時沿用 `DSE_WORKER_POLL_INTERVAL_MS`（預設 200 ms） | CDC 串流沒有新資料時，兩次輪詢之間的間隔 | 調大可降低 Oracle 與 PG 負載，延遲會跟著增加 |
 | `DSE_PIPELINE_CONTROL_POLL_MS` | 200 ms | 串流擁有者多久讀一次該表的控制紀錄（暫停、DataInit、SwitchSource 等排隊操作） | 表很多時調大可降低 PG 讀取（`control_read`），操作開始執行會慢一點 |
 | `DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS` | 1 秒與 worker 租約 TTL 一半取小者（TTL 預設 15 s，所以是 1 s） | checkpoint 寫回 StateStore 的間隔 | 調大可降低 PG 寫入（`checkpoint_write`），重啟後要重讀的範圍會變大（log 允許重複，不會掉資料） |
-| `DSE_PIPELINE_ADAPTIVE_FLUSH` | `true` | 每個 worker 依共用 Doris client 的可見性等待時間調整各表的小批次寫入間隔 | 等待時間移動平均超過 500 ms 時，將超出部分乘以 4，上限 15 秒，與原設定取較大值。達到筆數或位元組門檻仍立即寫入。設為 `false` 可比較固定間隔，2PC 上限與租約續期不受影響。 |
+| `DSE_PIPELINE_ADAPTIVE_FLUSH` | `true` | 每個 worker 依共用 Doris client 的可見性等待時間調整各表的小批次寫入間隔 | 等待時間移動平均超過 500 ms 時，取該平均值（上限 2 秒）與原設定中較大者。從上次批次開始計時，包含載入、提交及等待可見的時間。達到筆數或位元組門檻仍立即寫入。設為 `false` 可比較固定間隔，2PC 上限與租約續期不受影響。 |
 | `DSE_PIPELINE_MAX_WAIT_MS` | 250 ms | CDC 小批次寫進 log 的基本等待時間 | 調大批次較大、Doris 交易較少，延遲增加 |
 | `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` | 8 | 每個 worker 同時進行的 Oracle 讀取數；拿不到名額的等待計入 `dse_stage_seconds{stage="oracle_permit_wait"}` | `oracle_permit_wait` 偏高時調大，前提是 Oracle 撐得住 |
 | `DSE_WORKER_DORIS_CONCURRENCY_LIMIT` | 32 | 每個 worker 的共用 Doris client 分別以此限制 SQL 連線、HTTP 請求及進行中的 2PC（從載入到可見或失敗） | Doris BE 負載低、`stream_load` 正常而寫入排隊時調大；BE 記憶體吃緊時調小 |
 | `DSE_PG_MAX_CONNECTIONS` | 32 | 每個 worker 的 PG 連線池上限。協調與狀態使用相同 URL secret ref 和 schema 時共用一池，另開的狀態池至少 4 條。 | 所有 worker 的各池上限總和，加上 server、CLI、監控及維運預留連線，須小於 PG 的 `max_connections`。例如 3 個 worker 各共用一池，預算為 3 × 32 = 96 條。 |
+
+**Doris FE 連線預算**
+
+同一帳號連到同一台 FE 時，請確保 `worker 數 × DSE_WORKER_DORIS_CONCURRENCY_LIMIT + 其他連線預算 < max_user_connections`。FE 每個使用者的上限預設為 100，可由管理員調整。用 `SHOW PROPERTY FOR '帳號'` 確認實際值。計算時請納入滾動升級期間同時存在的 worker、使用相同帳號的系統資料與 checkpoint 連線池，以及監控和維運連線。
+
+多 BE 叢集可從每個 worker 32～64 條開始壓測，先確認 FE 預算足夠。例如 3 個 worker 各 32 條就占 96 條，若還需 10 條其他連線，應先調高 FE 上限或降低每個 worker 的上限。正式值請在公司環境以實際負載驗證。
 
 ### 7.1 worker 的 `/metrics`
 
