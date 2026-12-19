@@ -6,7 +6,7 @@ Validate coordination and state store modes.
 {{- fail (printf "coordination.mode must be 'pg' or 'k8s', got '%s'" .Values.coordination.mode) -}}
 {{- end -}}
 {{- if and (ne .Values.stateStore.mode "pg") (ne .Values.stateStore.mode "doris") (ne .Values.stateStore.mode "s3") -}}
-{{- fail (printf "stateStore.mode must be 'pg', 'doris', or 's3', got '%s'" .Values.stateStore.mode) -}}
+{{- fail (printf "stateStore.mode must be 'pg', 'doris', or 's3', got '%s' (a local store is per process and cannot be shared by server and workers)" .Values.stateStore.mode) -}}
 {{- end -}}
 {{- if eq .Values.coordination.mode "k8s" -}}
 {{- if not .Values.coordination.k8s.rpcSecret.existingSecret -}}
@@ -16,12 +16,18 @@ Validate coordination and state store modes.
 {{- fail "coordination.k8s.renewDeadlineSeconds must be strictly less than leaseDurationSeconds" -}}
 {{- end -}}
 {{- end -}}
+{{- if and (eq .Values.coordination.mode "k8s") (eq .Values.stateStore.mode "pg") -}}
+{{- fail "stateStore.mode=pg needs coordination.mode=pg (only pg mode provides DSE_PG_URL); with coordination.mode=k8s use stateStore.mode=doris or s3" -}}
+{{- end -}}
 {{- if and (eq .Values.stateStore.mode "doris") (not .Values.secrets.doris.enabled) -}}
 {{- fail "secrets.doris.enabled is required when stateStore.mode=doris (server and workers read the Doris password from it)" -}}
 {{- end -}}
 {{- if eq .Values.stateStore.mode "s3" -}}
 {{- if not .Values.secrets.s3.existingSecret -}}
 {{- fail "secrets.s3.existingSecret is required when stateStore.mode=s3" -}}
+{{- end -}}
+{{- if or (not .Values.secrets.s3.endpoint) (not .Values.secrets.s3.bucket) -}}
+{{- fail "secrets.s3.endpoint and secrets.s3.bucket are required when stateStore.mode=s3" -}}
 {{- end -}}
 {{- end -}}
 {{- $cookieSecure := toString .Values.server.cookieSecure -}}

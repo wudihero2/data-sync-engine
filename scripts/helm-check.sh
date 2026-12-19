@@ -70,6 +70,27 @@ helm template dse-sso-cookie "${CHART_DIR}" -n dse \
     --set server.cookieSecure=false \
     > "${TMP_DIR}/cookie.yaml"
 # Misconfigurations must fail to render.
+# Unworkable coordination / stateStore combinations fail with a message naming the fix.
+expect_render_failure() {
+    local msg="$1"; shift
+    local out
+    if out="$(helm template x "${CHART_DIR}" -n dse "$@" 2>&1)"; then
+        echo "[helm-check] render must fail ($*)" >&2; exit 1
+    fi
+    grep -qF -- "${msg}" <<<"${out}" || {
+        echo "[helm-check] render of ($*) failed without '${msg}':" >&2; echo "${out}" >&2; exit 1
+    }
+}
+K8S_ARGS=(--set coordination.mode=k8s --set coordination.k8s.rpcSecret.existingSecret=dse-rpc-secret)
+expect_render_failure "stateStore.mode=pg needs coordination.mode=pg" "${K8S_ARGS[@]}" --set stateStore.mode=pg
+expect_render_failure "stateStore.mode must be 'pg', 'doris', or 's3', got 'local'" "${K8S_ARGS[@]}" --set stateStore.mode=local
+expect_render_failure "stateStore.mode must be 'pg', 'doris', or 's3', got 'local'" --set stateStore.mode=local
+expect_render_failure "secrets.doris.enabled is required when stateStore.mode=doris" --set stateStore.mode=doris --set secrets.doris.enabled=false
+expect_render_failure "secrets.s3.endpoint and secrets.s3.bucket are required" "${K8S_ARGS[@]}" --set stateStore.mode=s3
+expect_render_failure "secrets.s3.existingSecret is required" --set stateStore.mode=s3 --set secrets.s3.existingSecret= --set secrets.s3.endpoint=http://s3:9000
+# The workable ones still render.
+helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set stateStore.mode=doris >/dev/null
+helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set stateStore.mode=s3 --set secrets.s3.endpoint=http://s3:9000 >/dev/null
 if helm template x "${CHART_DIR}" --set server.oidc.enabled=true \
     --set server.oidc.issuerUrl=https://sso.example.com/realms/corp \
     --set server.oidc.clientSecret.existingSecret=s \

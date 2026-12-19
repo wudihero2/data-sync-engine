@@ -188,6 +188,8 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 
 **`dse-server` 也讀同一個 StateStore**：Console 的 checkpoint 畫面，以及 Replay、Purge 的防護檢查，都從 worker 使用的 StateStore 讀取。server 讀取的環境變數與 worker 相同：`DSE_STATE_STORE_MODE`（未設定時沿用 `DSE_STORE_MODE`）；`doris` 用 `DSE_DORIS_MYSQL_HOST`、`DSE_DORIS_MYSQL_PORT`、`DSE_DORIS_USER`、`DSE_DORIS_PASSWORD_SECRET_REF`、`DSE_DORIS_META_DB`；`s3` 用 `DSE_S3_ENDPOINT`、`DSE_S3_BUCKET`、`DSE_S3_REGION`、`DSE_S3_PATH_STYLE`、`DSE_S3_ACCESS_KEY_SECRET_REF`、`DSE_S3_SECRET_KEY_SECRET_REF`。secret 參照支援 `env:` 與 `file:`。StateStore 連不上時，server 仍會啟動；但需要 checkpoint 的 Replay 或 Purge 會被拒絕，錯誤訊息寫明是 StateStore 讀不到。`DSE_STATE_STORE_MODE=pg` 需要 `DSE_STORE_MODE=pg`，否則 server 不會啟動。Chart 會把 `stateStore` 的設定同時給 server 與 worker；`stateStore.mode=doris` 時兩者都從 `secrets.doris` 讀密碼，並使用 `stateStore.doris.metaDb`（預設 `dse_meta`）。
 
+Chart 會在 render 時拒絕無法運作的組合，並說明原因：`coordination.mode=k8s` 搭配 `stateStore.mode=pg`（只有 pg 協調模式會提供 `DSE_PG_URL`）；`stateStore.mode=local`；`doris` 卻沒有啟用 `secrets.doris`；`s3` 卻缺少 `secrets.s3.existingSecret`、`endpoint` 或 `bucket`。`scripts/helm-check.sh` 會逐一檢查這些情況。
+
 參考範例：[values-k8s-minio.example.yaml](../deploy/helm/dse/values-k8s-minio.example.yaml)
 
 ```yaml
