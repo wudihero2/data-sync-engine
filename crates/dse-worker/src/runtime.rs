@@ -718,6 +718,7 @@ impl RunningWorker {
 
                             metrics.inc_jobs_running();
                             let res = executor.execute_split(&item.split).await;
+                            let drained_on_shutdown = shutdown.is_shutdown();
                             metrics.dec_jobs_running();
 
                             renew_task.abort();
@@ -730,6 +731,11 @@ impl RunningWorker {
                             }
 
                             match res {
+                                Ok(_) if is_cdc_stream && drained_on_shutdown => {
+                                    if let Err(error) = stores.work_queue.fail(&item.lease, true).await {
+                                        warn!(worker_id = %worker_id, split_id = item.split.id, %error, "failed to requeue drained split");
+                                    }
+                                }
                                 Ok(_) => {
                                     let _ = stores.work_queue.complete(&item.lease).await;
                                     metrics.inc_splits_completed();

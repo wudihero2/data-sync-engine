@@ -34,7 +34,6 @@ const SCALE_WARMUP_SECS: u64 = 40;
 const SCALE_TAIL_SECS: u64 = 40;
 /// Scale-out: longest wait for the new workers to get tables, and for the takeover.
 const SCALE_REBALANCE_LIMIT_SECS: u64 = 120;
-const SCALE_TAKEOVER_LIMIT_SECS: u64 = 120;
 /// Scale-out: wait for an automatic takeover after SIGTERM (lease TTL is 6 s).
 const SCALE_AUTO_TAKEOVER_SECS: u64 = 30;
 const APPROVAL_JOB_ID_BASE: u64 = 1_000_000_000_000;
@@ -1154,60 +1153,16 @@ async fn scale_out(
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    if report.takeover_after.is_some() {
-        report.leases_after_stop = lease_counts(&table_leases(pg).await, workers);
-    } else {
-        // A drained cdc_stream job completes its work item, so nothing re-leases the table until
-        // the schedule fires again. Re-trigger the orphaned tables as an operator would, so the
-        // correctness checks can still run (the missing automatic takeover is reported).
-        let leases = table_leases(pg).await;
-        report.leases_after_stop = lease_counts(&leases, workers);
-        let orphaned: Vec<String> = (0..TABLES)
-            .map(lname)
-            .filter(|t| leases.get(t).is_none_or(|(o, _)| !live.contains(o)))
-            .collect();
-        eprintln!(
-            "[scale] NO automatic takeover within {SCALE_AUTO_TAKEOVER_SECS}s: {:?}; {} orphaned tables; re-running their cdc_stream schedules",
-            report.leases_after_stop,
-            orphaned.len()
-        );
-        report.orphaned_after_stop = orphaned.len();
-        let t_rerun = Instant::now();
-        for t in &orphaned {
-            cli(
-                ctx,
-                &ctx.admin_token,
-                &["schedules", "run-now", &format!("cdc_{t}")],
-                &[],
-            )
-            .await;
-        }
-        let deadline = t_rerun + Duration::from_secs(SCALE_TAKEOVER_LIMIT_SECS);
-        loop {
-            sample_leases(pg, report, &mut double).await;
-            let leases = table_leases(pg).await;
-            if all_live(&leases) {
-                report.takeover_after_rerun = Some(t_rerun.elapsed());
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the {} remaining workers did not take over all {TABLES} tables within {SCALE_TAKEOVER_LIMIT_SECS}s of run-now: {:?}",
-                live.len(),
-                lease_counts(&leases, workers)
-            );
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    }
+    report.leases_after_stop = lease_counts(&table_leases(pg).await, workers);
+    assert!(report.takeover_after.is_some(), "survivors must automatically take over all {TABLES} tables within {SCALE_AUTO_TAKEOVER_SECS}s: {:?}", report.leases_after_stop);
     for h in stops {
         let (id, took) = h.await.expect("stop worker");
         eprintln!("[scale] {id} exited {took:?} after SIGTERM");
     }
     eprintln!(
-        "[scale] after stopping 3: {:?}; automatic takeover after {:?}; after run-now {:?}",
+        "[scale] after stopping 3: {:?}; automatic takeover after {:?}",
         lease_counts(&table_leases(pg).await, workers),
-        report.takeover_after,
-        report.takeover_after_rerun
+        report.takeover_after
     );
     assert!(
         double.is_empty(),
@@ -1456,10 +1411,6 @@ struct Report {
     rebalance_after: Option<Duration>,
     /// Scale-out: time from SIGTERM to the 3 workers until the 2 left held every table.
     takeover_after: Option<Duration>,
-    /// Scale-out: tables nobody held after the automatic-takeover wait, and the time from
-    /// `schedules run-now` for them until the 2 left held every table.
-    orphaned_after_stop: usize,
-    takeover_after_rerun: Option<Duration>,
     /// Lease samples taken while checking that no table had two holders.
     lease_samples: u64,
     state_store: String,

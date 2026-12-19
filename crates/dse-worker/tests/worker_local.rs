@@ -393,3 +393,83 @@ async fn lease_loss_and_shutdown_timeout_emit_catalogue_alerts_via_dse_ops() {
         .await
         .unwrap();
 }
+
+#[derive(Default)]
+struct DrainExecutor {
+    started: AtomicBool,
+    stop: AtomicBool,
+}
+#[async_trait]
+impl JobExecutor for DrainExecutor {
+    async fn execute_split(&self, _: &Split) -> Result<u64> {
+        self.started.store(true, Ordering::SeqCst);
+        while !self.stop.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(0)
+    }
+    fn on_shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+async fn shutdown_completion_case(cdc: bool) {
+    let local = Arc::new(Local::default());
+    let executor = Arc::new(DrainExecutor::default());
+    let alerts = WorkerAlertRouter::new(
+        ConfigRepo::new(local.clone()),
+        vec![],
+        Arc::new(EnvSecretProvider::new()),
+    );
+    let worker = RunningWorker::start(
+        test_worker_config("draining", vec![]),
+        WorkerStores::from_local(local.clone()),
+        executor.clone(),
+        alerts,
+    )
+    .await
+    .unwrap();
+    let action = if cdc {
+        dse_jobs::JobAction::CdcStream(Default::default())
+    } else {
+        dse_jobs::JobAction::DataInit(Default::default())
+    };
+    let mut spec = dse_jobs::JobSpec::new("lot_hist", action);
+    // The fake executor tests dispatch completion only, not approval verification.
+    if !cdc {
+        spec.approval_id = Some(1);
+    }
+    local
+        .enqueue(spec.into_split(902, 1).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            executor.started.load(Ordering::SeqCst)
+        })
+        .await
+    );
+    assert!(worker.shutdown().await.unwrap());
+    let leased = local
+        .lease("survivor", 1, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(
+        leased.len(),
+        usize::from(cdc),
+        "only CDC drains may requeue"
+    );
+    if cdc {
+        assert_eq!(leased[0].split.id, 902);
+    }
+}
+
+#[tokio::test]
+async fn drained_cdc_is_immediately_leasable_after_shutdown() {
+    shutdown_completion_case(true).await;
+}
+
+#[tokio::test]
+async fn completed_datainit_during_shutdown_is_not_requeued() {
+    shutdown_completion_case(false).await;
+}
