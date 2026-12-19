@@ -13,6 +13,7 @@ idle
 set -a
 source dev/.env
 set +a
+export DSE_K8S_RPC_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 export DSE_IT_REQUIRED=1 DSE_IT_MATRIX=1
 export DSE_DORIS_MYSQL_HOST=127.0.0.1 DSE_DORIS_MYSQL_PORT="${DSE_DORIS_MYSQL_PORT:-9030}"
 export DSE_DORIS_USER="${DSE_DORIS_USER:-root}" DSE_DORIS_PASSWORD="${DSE_DORIS_PASSWORD-}"

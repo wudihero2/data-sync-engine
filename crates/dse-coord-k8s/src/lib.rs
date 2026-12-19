@@ -32,6 +32,7 @@ pub mod lease;
 pub mod mock_k8s;
 pub mod node;
 pub mod rpc;
+pub mod s3;
 pub mod secret;
 pub mod takeover;
 

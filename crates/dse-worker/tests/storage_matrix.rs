@@ -108,7 +108,7 @@ async fn sqlite_processes() {
 
 #[cfg(feature = "it")]
 #[tokio::test]
-async fn pg_matrix() {
+async fn shared_matrix() {
     use dse_server::{StateStoreConfig, StoreMode, store_select::MetaSelection};
     use mysql_async::prelude::Queryable;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -145,38 +145,84 @@ async fn pg_matrix() {
     let local = tokio::task::LocalSet::new();
     let child = local.spawn_local(async move {
         let mut id = 0;
-        for meta in ["pg", "doris", "s3"] {
-            for state in ["pg", "doris", "s3"] {
-                id += 1;
-                let tag = &run_tag;
-                let lookup = |k: &str| match k {
-                    "DSE_COORD_MODE" => Some("pg".into()),
-                    "DSE_PG_MAX_CONNECTIONS" => Some("4".into()),
-                    "DSE_PG_SCHEMA" | "DSE_DORIS_META_DB" => Some(tag.clone()),
-                    "DSE_META_STORE_MODE" => Some(meta.into()),
-                    "DSE_STATE_STORE_MODE" => Some(state.into()),
-                    "DSE_S3_META_PREFIX" => Some(format!("{tag}/")),
-                    "DSE_AUDIT_STORE_MODE" | "DSE_PG_URL_SECRET_REF" => None,
-                    _ => std::env::var(k).ok(),
-                };
-                let sc = StoreConfig {
-                    mode: StoreMode::Pg,
-                    pg_url: Some(url.clone()),
-                    pg_schema: Some(tag.clone()),
-                    pg_max_connections: 4,
-                    meta: MetaSelection::from_env_with(lookup).unwrap(),
-                    state: StateStoreConfig::from_env_with(lookup).unwrap(),
-                    ..Default::default()
-                };
-                let mut wc = WorkerConfig::default();
-                wc.apply_env_with(lookup).unwrap();
-                let table = format!("{tag}_{id}");
-                let server = StoreBundle::from_config(&sc).await.unwrap();
-                let worker = WorkerStores::build(&wc, secrets()).await.unwrap();
-                submit(&server, &table, id).await;
-                execute(&worker, &table, id).await;
-                verify(&server, &table, id).await;
-                eprintln!("PASS pg/{meta}/{state}");
+        let settings = StateStoreConfig::from_env_with(|k| std::env::var(k).ok()).unwrap();
+        for journal in [false, true] {
+            let prefix = format!("{run_tag}/failover-{journal}/");
+            let election =
+                dse_server::stores::s3_operator(&settings.s3, secrets().as_ref(), Some(&prefix))
+                    .await
+                    .unwrap();
+            failover(election, journal).await;
+        }
+        for coord in ["pg", "s3"] {
+            for meta in ["pg", "doris", "s3"] {
+                for state in ["pg", "doris", "s3"] {
+                    id += 1;
+                    let tag = &run_tag;
+                    let lookup = |k: &str| match k {
+                        "DSE_COORD_MODE" => Some(coord.into()),
+                        "DSE_K8S_RPC_BIND" => Some("127.0.0.1:0".into()),
+                        "DSE_PG_MAX_CONNECTIONS" => Some("4".into()),
+                        "DSE_PG_SCHEMA" | "DSE_DORIS_META_DB" => Some(tag.clone()),
+                        "DSE_META_STORE_MODE" => Some(meta.into()),
+                        "DSE_STATE_STORE_MODE" => Some(state.into()),
+                        "DSE_S3_META_PREFIX" => Some(format!("{tag}/")),
+                        "DSE_AUDIT_STORE_MODE" | "DSE_PG_URL_SECRET_REF" => None,
+                        _ => std::env::var(k).ok(),
+                    };
+                    let sc = StoreConfig {
+                        mode: StoreMode::parse(coord).unwrap(),
+                        pg_url: Some(url.clone()),
+                        pg_schema: Some(tag.clone()),
+                        pg_max_connections: 4,
+                        meta: MetaSelection::from_env_with(lookup).unwrap(),
+                        state: StateStoreConfig::from_env_with(lookup).unwrap(),
+                        ..Default::default()
+                    };
+                    let mut wc = WorkerConfig::default();
+                    wc.apply_env_with(lookup).unwrap();
+                    let table = format!("{tag}_{id}");
+                    let server = StoreBundle::from_config(&sc).await.unwrap();
+                    let mut worker = WorkerStores::build(&wc, secrets()).await.unwrap();
+                    if let Some(handle) = &worker.k8s_handle {
+                        tokio::time::timeout(Duration::from_secs(15), async {
+                            while !handle.node().is_leader().await {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                            }
+                        })
+                        .await
+                        .expect("S3 worker did not become leader");
+                    }
+                    if (coord, meta, state) == ("s3", "s3", "s3") {
+                        let first = worker.k8s_handle.take().unwrap();
+                        let term = first.node().observed_term();
+                        wc.worker_id = "replacement".into();
+                        let standby = WorkerStores::build(&wc, secrets()).await.unwrap();
+                        let next = standby.k8s_handle.as_ref().unwrap().node();
+                        assert!(!next.is_leader().await);
+                        first.crash_without_resign().await;
+                        tokio::time::timeout(Duration::from_secs(30), async {
+                            while !next.is_leader().await {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        })
+                        .await
+                        .expect("standby did not take over");
+                        assert!(next.observed_term() > term);
+                        eprintln!(
+                            "PASS S3 crash without resignation, term {term} -> {}",
+                            next.observed_term()
+                        );
+                        worker = standby;
+                    }
+                    submit(&server, &table, id).await;
+                    execute(&worker, &table, id).await;
+                    verify(&server, &table, id).await;
+                    if let Some(handle) = worker.k8s_handle.take() {
+                        handle.shutdown().await;
+                    }
+                    eprintln!("PASS {coord}/{meta}/{state}");
+                }
             }
         }
     });
@@ -192,11 +238,48 @@ async fn pg_matrix() {
         .recursive(true)
         .await
         .unwrap();
-    for id in [3, 6, 9] {
+    for id in [3, 6, 9, 12, 15, 18] {
         op.delete_with(&format!("checkpoints/{tag}_{id}/"))
             .recursive(true)
             .await
             .unwrap();
     }
     result.unwrap();
+}
+
+#[cfg(feature = "it")]
+async fn failover(op: opendal::Operator, journal: bool) {
+    use dse_coord_k8s::{K8sLeaseConfig, ManualClock, s3::S3Election};
+    use dse_core::traits::LeaderElection;
+    let clock = Arc::new(ManualClock::default());
+    if journal {
+        op.write("leader.json", "journal").await.unwrap();
+    }
+    let a = S3Election::new(op.clone(), K8sLeaseConfig::default(), clock.clone())
+        .await
+        .unwrap();
+    let b = S3Election::new(op, K8sLeaseConfig::default(), clock.clone())
+        .await
+        .unwrap();
+    assert_eq!(a.uses_if_match(), !journal);
+    dse_core::conformance::leader(|| a.clone(), |d| clock.advance(d)).await;
+    let ttl = Duration::from_secs(15);
+    let (x, y) = tokio::join!(a.campaign("a", ttl), b.campaign("b", ttl));
+    let (leader, other, lease) = match (x.unwrap(), y.unwrap()) {
+        (Some(l), None) => (a, b, l),
+        (None, Some(l)) => (b, a, l),
+        result => panic!("expected one winner: {result:?}"),
+    };
+    clock.advance(ttl);
+    let next = other.campaign("successor", ttl).await.unwrap().unwrap();
+    assert!(next.token > lease.token);
+    assert!(matches!(
+        leader.renew(&lease, ttl).await,
+        Err(dse_core::Error::StaleToken)
+    ));
+    assert_eq!(
+        leader.inspect_leader().await.unwrap().unwrap().token,
+        next.token
+    );
+    eprintln!("PASS S3 conformance and takeover journal={journal}");
 }

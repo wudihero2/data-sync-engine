@@ -38,6 +38,7 @@ pub enum StoreMode {
     Pg,
     /// Kubernetes coordination: the server is an RPC client of the elected worker leader.
     K8s,
+    S3,
 }
 
 impl StoreMode {
@@ -45,9 +46,10 @@ impl StoreMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "local" => Ok(Self::Local),
             "pg" | "postgres" | "postgresql" => Ok(Self::Pg),
+            "s3" => Ok(Self::S3),
             "k8s" | "kubernetes" => Ok(Self::K8s),
             other => Err(Error::InvalidInput(format!(
-                "unsupported coordination mode '{other}' (expected 'local', 'pg' or 'k8s')"
+                "unsupported coordination mode '{other}' (expected local, pg, s3 or k8s)"
             ))),
         }
     }
@@ -57,6 +59,7 @@ impl StoreMode {
             Self::Local => "local",
             Self::Pg => "pg",
             Self::K8s => "k8s",
+            Self::S3 => "s3",
         }
     }
 }
@@ -925,6 +928,11 @@ pub async fn select_state_store(
     secrets: &dyn SecretProvider,
 ) -> Result<Arc<dyn StateStore>> {
     match (cfg.mode, mode) {
+        (StateStoreMode::SameAsStore, StoreMode::S3) => s3_state_store(&cfg.s3, secrets).await,
+        (StateStoreMode::Pg, StoreMode::S3) => Ok(own),
+        (StateStoreMode::Local, StoreMode::S3) => Err(Error::InvalidInput(
+            "S3 coordination requires shared state".into(),
+        )),
         (StateStoreMode::SameAsStore, StoreMode::K8s) => {
             doris_state_store(&cfg.doris, secrets).await
         }

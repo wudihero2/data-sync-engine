@@ -1,7 +1,7 @@
 //! Binary entrypoint for `dse-server`.
 //!
 //! Binds `127.0.0.1:8080` by default, builds its stores from config (coordination
-//! `--store-mode local|pg|k8s` / `DSE_COORD_MODE` (or `DSE_STORE_MODE`), `--pg-url` /
+//! `--store-mode local|pg|k8s|s3` / `DSE_COORD_MODE` (or `DSE_STORE_MODE`), `--pg-url` /
 //! `DSE_PG_URL`, and the independent `DSE_META_STORE_MODE`, `DSE_AUDIT_STORE_MODE` and
 //! `DSE_STATE_STORE_MODE`, see `dse_server::store_select`), and supports first-admin bootstrap via CLI flags
 //! or environment variables (`--bootstrap-admin` / `DSE_BOOTSTRAP_ADMIN` and
@@ -98,10 +98,10 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok_or_else(|| "--bind requires an address value".to_string())?;
             }
             "--store-mode" => {
-                store_mode_str =
-                    Some(args.next().ok_or_else(|| {
-                        "--store-mode requires 'local', 'pg' or 'k8s'".to_string()
-                    })?);
+                store_mode_str = Some(
+                    args.next()
+                        .ok_or_else(|| "--store-mode requires local, pg, k8s or s3".to_string())?,
+                );
             }
             "--pg-url" => {
                 pg_url = Some(
@@ -169,7 +169,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: dse-server [--bind 127.0.0.1:8080] [--store-mode local|pg|k8s] \
+                    "Usage: dse-server [--bind 127.0.0.1:8080] [--store-mode local|pg|k8s|s3] \
                      [--pg-url URL] [--bootstrap-admin USER --bootstrap-admin-password PASS] \
                      [--session-secret SECRET] [--session-prune-interval-secs 600] \
                      [--session-prune-batch-limit 1000] [--approval-ttl-days 7]"

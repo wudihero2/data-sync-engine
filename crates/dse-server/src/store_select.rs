@@ -99,6 +99,7 @@ impl MetaStoreMode {
             StoreMode::Local => Self::Local,
             StoreMode::Pg => Self::Pg,
             StoreMode::K8s => Self::Doris,
+            StoreMode::S3 => Self::S3,
         }
     }
 }
@@ -566,26 +567,28 @@ pub async fn open_meta_stores(
         .map_err(|e| unreachable("auditStore", audit_mode.as_str(), e))?;
     // Reuse the backend's token ordering for election terms. S3 snapshots live
     // under the deployment's metadata prefix, separate from table checkpoints.
-    let snapshots: Option<Arc<dyn StateStore>> = if cfg.mode == StoreMode::K8s {
-        Some(match meta_mode {
-            MetaStoreMode::Pg => {
-                Arc::new(PgStateStore::new(b.pg("leader snapshots").await?).await?)
-            }
-            MetaStoreMode::Doris => Arc::new(
-                dse_state_doris::DorisStateStore::new(b.doris().await?, b.doris_opts()).await?,
-            ),
-            MetaStoreMode::S3 => Arc::new(dse_state_s3::S3StateStore::new(
-                s3_operator(&cfg.state.s3, b.secrets.as_ref(), Some(&cfg.meta.s3_prefix)).await?,
-            )),
-            MetaStoreMode::Local | MetaStoreMode::Sqlite => {
-                return Err(Error::InvalidInput(
-                    "leader snapshots require shared metadata".into(),
-                ));
-            }
-        })
-    } else {
-        None
-    };
+    let snapshots: Option<Arc<dyn StateStore>> =
+        if matches!(cfg.mode, StoreMode::K8s | StoreMode::S3) {
+            Some(match meta_mode {
+                MetaStoreMode::Pg => {
+                    Arc::new(PgStateStore::new(b.pg("leader snapshots").await?).await?)
+                }
+                MetaStoreMode::Doris => Arc::new(
+                    dse_state_doris::DorisStateStore::new(b.doris().await?, b.doris_opts()).await?,
+                ),
+                MetaStoreMode::S3 => Arc::new(dse_state_s3::S3StateStore::new(
+                    s3_operator(&cfg.state.s3, b.secrets.as_ref(), Some(&cfg.meta.s3_prefix))
+                        .await?,
+                )),
+                MetaStoreMode::Local | MetaStoreMode::Sqlite => {
+                    return Err(Error::InvalidInput(
+                        "leader snapshots require shared metadata".into(),
+                    ));
+                }
+            })
+        } else {
+            None
+        };
     Ok(MetaBackends {
         snapshots,
         config: meta.config,
@@ -759,15 +762,27 @@ impl StoreBundle {
                     inspector: c as _,
                 }
             }
-            StoreMode::K8s => {
-                let (node, handle) = start_leader_client(
-                    &cfg.k8s,
-                    deps.kube_client,
-                    Arc::clone(&state_store),
-                    secrets,
-                )
-                .await
-                .map_err(|e| unreachable("coordination", "k8s", e))?;
+            StoreMode::K8s | StoreMode::S3 => {
+                let (node, handle) = if cfg.mode == StoreMode::S3 {
+                    let op = election_operator(cfg, secrets.as_ref()).await?;
+                    K8sCoordNode::start_s3(
+                        client_config(&cfg.k8s),
+                        op,
+                        state_store.clone(),
+                        Arc::new(TrackedTables::new(Vec::<String>::new())),
+                        secrets,
+                    )
+                    .await
+                } else {
+                    start_leader_client(
+                        &cfg.k8s,
+                        deps.kube_client,
+                        Arc::clone(&state_store),
+                        secrets,
+                    )
+                    .await
+                }
+                .map_err(|e| unreachable("coordination", cfg.mode.as_str(), e))?;
                 config_store = Arc::new(node.leader_routed_config_store(config_store).await);
                 // Console writes too go through the leader, so the single-writer Doris (and
                 // non-CAS S3) console stores stay safe with several server replicas.
@@ -792,7 +807,7 @@ impl StoreBundle {
         let meta_revision_store = match (cfg.mode, meta.revisions) {
             // Revisions written through the leader-routed store stay consistent with the
             // workers' view in k8s mode.
-            (StoreMode::K8s, _) | (_, None) => {
+            (StoreMode::K8s | StoreMode::S3, _) | (_, None) => {
                 Arc::new(ConfigMetaRevisionStore(Arc::clone(&config_store))) as _
             }
             (_, Some(r)) => r,
@@ -827,6 +842,31 @@ fn state_label(mode: StateStoreMode) -> &'static str {
     }
 }
 
+/// Share an election prefix across all nodes, independently of the metadata backend.
+pub async fn election_operator(
+    cfg: &StoreConfig,
+    secrets: &dyn SecretProvider,
+) -> Result<opendal::Operator> {
+    let root = format!("{}coordination/", cfg.meta.s3_prefix);
+    s3_operator(&cfg.state.s3, secrets, Some(&root)).await
+}
+fn client_config(k: &K8sClientConfig) -> K8sCoordConfig {
+    K8sCoordConfig {
+        pod_id: k.pod_id.clone(),
+        bind_addr: "127.0.0.1:0".into(),
+        advertise_addr: None,
+        rpc_secret_ref: k.rpc_secret_ref.clone(),
+        lease: K8sLeaseConfig {
+            namespace: k.namespace.clone(),
+            lease_name: k.lease_name.clone(),
+            leader_addr: None,
+            lease_duration: Duration::from_secs(15),
+            renew_deadline: Duration::from_secs(10),
+            retry_period: Duration::from_secs(2),
+        },
+    }
+}
+
 /// Start the server's client-only coordination node: it binds its internal RPC to loopback
 /// (nothing calls a non-leader), never campaigns, and routes every operation to the leader it
 /// finds in the Lease.
@@ -842,20 +882,7 @@ pub async fn start_leader_client(
             .await
             .map_err(|e| Error::Backend(format!("failed to initialize Kubernetes client: {e}")))?,
     };
-    let cfg = K8sCoordConfig {
-        pod_id: k.pod_id.clone(),
-        bind_addr: "127.0.0.1:0".into(),
-        advertise_addr: None,
-        rpc_secret_ref: k.rpc_secret_ref.clone(),
-        lease: K8sLeaseConfig {
-            namespace: k.namespace.clone(),
-            lease_name: k.lease_name.clone(),
-            leader_addr: None,
-            lease_duration: Duration::from_secs(15),
-            renew_deadline: Duration::from_secs(10),
-            retry_period: Duration::from_secs(2),
-        },
-    };
+    let cfg = client_config(k);
     let tracked = Arc::new(TrackedTables::new(Vec::<String>::new()));
     K8sCoordNode::start(cfg, client, state_store, tracked, secrets).await
 }

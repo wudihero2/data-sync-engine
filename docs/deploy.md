@@ -279,6 +279,14 @@ export DSE_SQLITE_PATH=/var/lib/dse/dse.sqlite
 
 協調、設定、稽核與 checkpoint 預設共用這個 SQLite 檔。可明確指定 `DSE_META_STORE_MODE=sqlite`、`DSE_AUDIT_STORE_MODE=sqlite`、`DSE_STATE_STORE_MODE=sqlite`。請使用本機磁碟和相同的絕對路徑，禁止使用網路檔案系統或多副本。未指定路徑時，預設使用行程內記憶體，僅供開發與測試，兩個行程無法互相看到資料。驗證方式見[儲存矩陣](bench/matrix-2026-12-20.md)。
 
+### 4.4 S3 選主（Docker 或實體機）
+
+部分 S3 相容儲存（舊版 Ceph RGW、部分 NAS）會忽略條件寫入。部署前請用測試 bucket 執行 `scripts/s3-cas-check.sh`，確認重複建立與過期 ETag 被拒絕，同版本競爭只有一個成功。每個 server 和 worker 啟動時也會用隨機物件各做一次 20 路建立和更新競爭，並檢查內容。兩種條件都不可靠時啟動失敗，請改用 PG 或 K8s 協調，仍可選用 S3 儲存資料。
+
+在每個行程設定 `DSE_COORD_MODE=s3`、相同的 `DSE_S3_ENDPOINT`、`DSE_S3_BUCKET`、`DSE_S3_REGION` 和專屬的 `DSE_S3_META_PREFIX`（預設 `dse-meta/`）。用 secret 注入 `DSE_S3_ACCESS_KEY`、`DSE_S3_SECRET_KEY` 和所有節點共用的 `DSE_K8S_RPC_SECRET`。RPC 沿用 K8s 模式的變數名稱，無須 Kubernetes API。每個 worker 設定唯一的 `DSE_WORKER_ID`、`DSE_K8S_RPC_BIND`（如 `10.0.0.5:18081`）及其他節點可連到的 `DSE_K8S_RPC_ADVERTISE_ADDR`（如 `http://10.0.0.5:18081`）。限可信任的節點存取內網 RPC 和選主物件，使用同步時鐘。meta、audit、state 預設為 S3，也可分別選 PG、Doris 或 S3。各部署請使用獨立 bucket，因為表 checkpoint 不使用 meta 前綴。
+
+選主在 meta 前綴下的 `coordination/`，需有讀、寫及刪除測試物件的權限。首次啟動優先使用 `If-Match` 更新 `leader.json`。只有更新條件可靠、無法原子建立時，請在所有節點尚未啟動且前綴全新時預先建立內容為 JSON `null` 的 `leader.json`。只有 `If-None-Match: *` 可靠時，每次換任、續約和卸任均建立一個不可變的後繼物件，續約和接手競爭同一序號。此模式以預設兩秒一次續約計算，每天約新增 43,200 個物件。模式在首次建立時固定。儲存須強一致，禁止清除、覆蓋或套用到期政策到選主歷史，否則任期可能倒退。若端點不再支援既有模式，節點拒絕啟動。
+
 ## 5. Prometheus `/metrics` 與 KEDA 自動擴縮
 
 ### 5.1 `dse-server` `/metrics` 端點

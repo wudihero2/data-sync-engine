@@ -19,6 +19,8 @@ dse-coord-local = { path = "../dse-coord-local" }
 # Only for `ops_metrics` (the leader gauge the worker already renders on /metrics).
 dse-engine = { path = "../dse-engine" }
 async-trait = { workspace = true }
+opendal.workspace = true
+uuid = { version = "1", features = ["v4"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "query"] }
 bytes = "1"
 chrono = { workspace = true, features = ["serde"] }

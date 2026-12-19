@@ -23,6 +23,9 @@ imagePullSecrets: []
 #          audit) is applied by that leader, so the server can run several replicas on any
 #          metaStore.
 # "local" (single node, SQLite) is for one host with docker or bare metal, not for this chart.
+# Standalone DSE_COORD_MODE=s3 requires enforced conditional writes. Older Ceph RGW
+# and some NAS S3 endpoints may ignore them. Run scripts/s3-cas-check.sh first.
+# This chart supports pg and k8s coordination. Using S3 for state is independent.
 # metaStore, auditStore and stateStore below are chosen independently of this mode.
 coordination:
   mode: pg

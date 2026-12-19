@@ -382,13 +382,15 @@ impl WorkerStores {
                     meta_revisions: Some(meta_revisions),
                 })
             }
-            CoordMode::K8s => {
+            CoordMode::K8s | CoordMode::S3 => {
                 let k = &cfg.coordination.k8s;
-                let client = dse_coord_k8s::try_default_kube_client()
-                    .await
-                    .map_err(|e| {
-                        Error::Backend(format!("failed to initialize Kubernetes client: {e}"))
-                    })?;
+                let s3 = cfg.coordination.mode == CoordMode::S3;
+                let mode = if s3 {
+                    dse_server::StoreMode::S3
+                } else {
+                    dse_server::StoreMode::K8s
+                };
+                let sc = meta_store_config(cfg, mode, secrets.as_ref()).await?;
                 let k8s_cfg = K8sCoordConfig {
                     pod_id: cfg.worker_id.clone(),
                     bind_addr: k.rpc_bind.clone(),
@@ -404,21 +406,36 @@ impl WorkerStores {
                     },
                 };
                 let tracked = Arc::new(TrackedTables::new(cfg.tables.iter().cloned()));
-                let (node, mut handle) = K8sCoordNode::start(
-                    k8s_cfg,
-                    client,
-                    Arc::clone(&state_store),
-                    tracked,
-                    Arc::clone(&secrets),
-                )
-                .await?;
-                handle.start_election_loop();
+                let (node, mut handle) = if s3 {
+                    let op =
+                        dse_server::store_select::election_operator(&sc, secrets.as_ref()).await?;
+                    K8sCoordNode::start_s3(
+                        k8s_cfg,
+                        op,
+                        state_store.clone(),
+                        tracked,
+                        secrets.clone(),
+                    )
+                    .await?
+                } else {
+                    let client = dse_coord_k8s::try_default_kube_client()
+                        .await
+                        .map_err(|e| {
+                            Error::Backend(format!("failed to initialize Kubernetes client: {e}"))
+                        })?;
+                    K8sCoordNode::start(
+                        k8s_cfg,
+                        client,
+                        Arc::clone(&state_store),
+                        tracked,
+                        Arc::clone(&secrets),
+                    )
+                    .await?
+                };
 
                 // The metaStore (default doris) is opened here too: as leader this pod
                 // applies every routed config and console write (from other workers and from
                 // the server replicas) to it, so there is a single writer.
-                let sc =
-                    meta_store_config(cfg, dse_server::StoreMode::K8s, secrets.as_ref()).await?;
                 let meta =
                     dse_server::store_select::open_meta_stores(&sc, Arc::clone(&secrets)).await?;
                 let config_store: Arc<dyn ConfigStore> =
@@ -427,6 +444,7 @@ impl WorkerStores {
                 let meta_revisions: Arc<dyn MetaRevisionStore> = Arc::new(
                     dse_server::ConfigMetaRevisionStore(Arc::clone(&config_store)),
                 );
+                handle.start_election_loop();
                 let node = Arc::new(node);
                 Ok(Self {
                     config_store,

@@ -19,6 +19,7 @@ pub enum CoordMode {
     Local,
     Pg,
     K8s,
+    S3,
 }
 
 impl CoordMode {
@@ -26,9 +27,10 @@ impl CoordMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "local" => Ok(Self::Local),
             "pg" | "postgres" | "postgresql" => Ok(Self::Pg),
+            "s3" => Ok(Self::S3),
             "k8s" | "kubernetes" => Ok(Self::K8s),
             other => Err(Error::InvalidInput(format!(
-                "unsupported coordination mode '{other}' (expected local, pg, or k8s)"
+                "unsupported coordination mode '{other}' (expected local, pg, s3 or k8s)"
             ))),
         }
     }
@@ -38,6 +40,7 @@ impl CoordMode {
             Self::Local => "local",
             Self::Pg => "pg",
             Self::K8s => "k8s",
+            Self::S3 => "s3",
         }
     }
 }
@@ -533,6 +536,10 @@ impl WorkerConfig {
         {
             self.state_store.mode = StateStoreMode::Sqlite;
         }
+        if self.coordination.mode == CoordMode::S3 && self.state_store.mode == StateStoreMode::Local
+        {
+            self.state_store.mode = StateStoreMode::S3;
+        }
         if let Some(v) = get("DSE_DORIS_MYSQL_HOST") {
             self.state_store.doris.host = v;
         }
@@ -704,7 +711,7 @@ impl WorkerConfig {
                     ));
                 }
             }
-            CoordMode::K8s => {
+            CoordMode::K8s | CoordMode::S3 => {
                 let k = &self.coordination.k8s;
                 if k.namespace.trim().is_empty() || k.lease_name.trim().is_empty() {
                     return Err(Error::InvalidInput(

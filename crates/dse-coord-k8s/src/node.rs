@@ -109,10 +109,39 @@ struct CachedLeader {
     term: u64,
 }
 
+#[async_trait]
+pub trait Election: LeaderElection {
+    fn config(&self) -> &K8sLeaseConfig;
+    async fn inspect_leader(&self) -> Result<Option<LeaderRecord>>;
+}
+#[async_trait]
+impl Election for K8sLeaseElection {
+    fn config(&self) -> &K8sLeaseConfig {
+        self.config()
+    }
+    async fn inspect_leader(&self) -> Result<Option<LeaderRecord>> {
+        self.inspect_leader().await
+    }
+}
+#[async_trait]
+impl Election for crate::s3::S3Election {
+    fn config(&self) -> &K8sLeaseConfig {
+        self.config()
+    }
+    async fn inspect_leader(&self) -> Result<Option<LeaderRecord>> {
+        self.inspect_leader().await
+    }
+}
+enum Backend {
+    Kube(Client),
+    S3(opendal::Operator),
+}
+
 struct NodeInner {
     pod_id: String,
     listen_addr: String,
-    election: K8sLeaseElection,
+    election: Box<dyn Election>,
+    mode: &'static str,
     state_store: Arc<dyn StateStore>,
     table_lister: Arc<dyn CheckpointTableLister>,
     clock: Arc<dyn WallClock>,
@@ -205,7 +234,7 @@ impl NodeHandle {
             let _ = task.await;
         }
         let _ = self.node.resign_leadership().await;
-        dse_engine::ops_metrics::clear_leader(LEADER_METRIC_MODE, self.node.pod_id());
+        dse_engine::ops_metrics::clear_leader(self.node.inner.mode, self.node.pod_id());
         if let Some(tx) = self.http_shutdown.take() {
             let _ = tx.send(());
         }
@@ -224,7 +253,7 @@ impl NodeHandle {
         if let Some(st) = self.node.inner.leader_state.write().await.take() {
             st.mark_stepped_down();
         }
-        dse_engine::ops_metrics::clear_leader(LEADER_METRIC_MODE, self.node.pod_id());
+        dse_engine::ops_metrics::clear_leader(self.node.inner.mode, self.node.pod_id());
         if let Some(tx) = self.http_shutdown.take() {
             let _ = tx.send(());
         }
@@ -256,8 +285,45 @@ impl K8sCoordNode {
     /// Start a pod node with an injectable [`WallClock`] for deterministic tests, resolving the
     /// internal RPC shared secret from `secrets`.
     pub async fn start_with_clock(
-        mut cfg: K8sCoordConfig,
+        cfg: K8sCoordConfig,
         client: Client,
+        state_store: Arc<dyn StateStore>,
+        table_lister: Arc<dyn CheckpointTableLister>,
+        secrets: Arc<dyn SecretProvider>,
+        clock: Arc<dyn WallClock>,
+    ) -> Result<(Self, NodeHandle)> {
+        Self::start_backend(
+            cfg,
+            Backend::Kube(client),
+            state_store,
+            table_lister,
+            secrets,
+            clock,
+        )
+        .await
+    }
+
+    pub async fn start_s3(
+        cfg: K8sCoordConfig,
+        op: opendal::Operator,
+        state_store: Arc<dyn StateStore>,
+        table_lister: Arc<dyn CheckpointTableLister>,
+        secrets: Arc<dyn SecretProvider>,
+    ) -> Result<(Self, NodeHandle)> {
+        Self::start_backend(
+            cfg,
+            Backend::S3(op),
+            state_store,
+            table_lister,
+            secrets,
+            Arc::new(SystemWallClock::new()),
+        )
+        .await
+    }
+
+    async fn start_backend(
+        mut cfg: K8sCoordConfig,
+        backend: Backend,
         state_store: Arc<dyn StateStore>,
         table_lister: Arc<dyn CheckpointTableLister>,
         secrets: Arc<dyn SecretProvider>,
@@ -292,7 +358,21 @@ impl K8sCoordNode {
             .unwrap_or_else(|| format!("http://{bound_addr}"));
         cfg.lease.leader_addr = Some(listen_addr.clone());
 
-        let election = K8sLeaseElection::with_clock(client, cfg.lease.clone(), clock.clone())?;
+        let mode = if matches!(&backend, Backend::S3(_)) {
+            "s3"
+        } else {
+            LEADER_METRIC_MODE
+        };
+        let election: Box<dyn Election> = match backend {
+            Backend::Kube(client) => Box::new(K8sLeaseElection::with_clock(
+                client,
+                cfg.lease.clone(),
+                clock.clone(),
+            )?),
+            Backend::S3(op) => {
+                Box::new(crate::s3::S3Election::new(op, cfg.lease.clone(), clock.clone()).await?)
+            }
+        };
         let leader_state = Arc::new(RwLock::new(None));
         let config_target: ConfigTargetSlot = Arc::new(RwLock::new(None));
         let console_target: ConsoleTargetSlot = Arc::new(RwLock::new(None));
@@ -318,6 +398,7 @@ impl K8sCoordNode {
                 pod_id: cfg.pod_id,
                 listen_addr,
                 election,
+                mode,
                 state_store,
                 table_lister,
                 clock,
@@ -388,8 +469,8 @@ impl K8sCoordNode {
         &self.inner.listen_addr
     }
 
-    pub fn election(&self) -> &K8sLeaseElection {
-        &self.inner.election
+    pub fn election(&self) -> &dyn Election {
+        self.inner.election.as_ref()
     }
 
     /// Highest Kubernetes `Lease` transition number observed by this node.
@@ -456,7 +537,7 @@ impl K8sCoordNode {
 
     fn publish_leader_metric(&self, is_leader: bool) {
         dse_engine::ops_metrics::set_leader(
-            LEADER_METRIC_MODE,
+            self.inner.mode,
             &self.inner.pod_id,
             is_leader,
             self.observed_term(),
@@ -465,8 +546,17 @@ impl K8sCoordNode {
 
     async fn step_election_inner(&self) -> Result<ElectionStep> {
         let cfg = self.inner.election.config().clone();
+        // Do not extend local authority beyond the lease because an object
+        // store response or rebuilding checkpoint state was delayed.
+        let started = self.inner.clock.now_utc();
+        let too_late = || {
+            self.inner.clock.now_utc() - started
+                >= chrono::Duration::from_std(cfg.lease_duration - cfg.renew_deadline)
+                    .unwrap_or_default()
+        };
 
-        if let Some(current) = self.inner.leader_state.read().await.clone() {
+        let current = self.inner.leader_state.read().await.clone();
+        if let Some(current) = current {
             if !current.is_active().await {
                 debug!(pod_id = %self.inner.pod_id, "leader renew_deadline exceeded; stepping down");
                 self.step_down_local().await;
@@ -478,6 +568,10 @@ impl K8sCoordNode {
                 .renew(current.leader_lease(), cfg.lease_duration)
                 .await
             {
+                Ok(()) if too_late() => {
+                    self.step_down_local().await;
+                    return self.inspect_as_follower().await;
+                }
                 Ok(()) => {
                     current
                         .record_renewal(cfg.renew_deadline, cfg.lease_duration)
@@ -518,6 +612,9 @@ impl K8sCoordNode {
                 cfg.lease_duration,
             )
             .await?;
+            if too_late() {
+                return self.inspect_as_follower().await;
+            }
             if self.inner.takeover.read().await.is_some() {
                 rebuilt.hold_for_takeover().await;
             }

@@ -21,8 +21,8 @@ use dse_coord_k8s::{
 };
 use dse_coord_local::Local;
 use dse_core::traits::{
-    Checkpoint, ConcurrencyLimiter, LeaderElection, Lease, LeaseStore, RuntimeInspector,
-    SecretProvider, StateStore, WorkItemState, WorkQueue, WorkerInfo, WorkerRegistry,
+    Checkpoint, ConcurrencyLimiter, Lease, LeaseStore, RuntimeInspector, SecretProvider,
+    StateStore, WorkItemState, WorkQueue, WorkerInfo, WorkerRegistry,
 };
 use dse_core::{Error, Split, SplitPayload, conformance};
 use serde_json::json;

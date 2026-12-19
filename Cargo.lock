@@ -1121,6 +1121,7 @@ dependencies = [
  "http-body-util",
  "k8s-openapi",
  "kube",
+ "opendal",
  "reqwest 0.12.28",
  "rustls",
  "serde",
@@ -1130,6 +1131,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

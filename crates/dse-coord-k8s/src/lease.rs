@@ -85,7 +85,7 @@ impl K8sLeaseConfig {
 }
 
 /// Snapshot of the current Kubernetes `Lease` state used by followers and [`RuntimeInspector`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LeaderRecord {
     pub holder_identity: String,
     pub leader_addr: Option<String>,
