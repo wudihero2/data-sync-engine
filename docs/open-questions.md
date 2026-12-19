@@ -1030,3 +1030,11 @@ WHERE i.table_owner = :owner AND i.table_name = :tab;
 - **限制：** 選了 PG 的角色就要提供 PG 連線網址，跟協調模式無關。
 - **測試：** 所有存放處都跑同一套一致性測試；協調 × 系統資料 × checkpoint 的組合全部做端到端測試（含 SQLite 單節點組合），測試與腳本都留在 repo，報告放 `docs/bench/`。
 - 內嵌 Raft 評估：能用約 2～3 週、可上正式約 4～6 週，列為之後有需要再評估。
+
+### 2026-12-19 決策：加做 S3 協調（選配），並提示相容性
+- 協調模式加上 `s3`：用 S3 條件寫入選主、續約，term 當 fencing token；成為 leader 後跟 `k8s` 模式一樣，工作隊列在 leader 記憶體、其他 pod 透過內部 RPC 找它。這樣 Docker / 實體機沒有 PG 也能多節點、全部用 S3。
+- 實測（`scripts/s3-cas-check.sh`）：SeaweedFS 與 MinIO RELEASE.2026-12-14 都支援 `If-None-Match: *` 與 `If-Match`，20 個寫入者同時搶同一版本只有 1 個成功。
+- 優先用 `If-Match`；只支援 `If-None-Match` 時改用「每一任 leader 建一個新物件」；兩者都不支援就不能用 S3 協調（只靠 S3 無法安全選主，Iceberg、Delta Lake 早期也要外接 catalog 或 DynamoDB），改用 `pg` 或 `k8s`，系統資料與 checkpoint 仍可放 S3。
+- 程式啟動時先自我檢測條件寫入，不支援就直接報錯並說明原因，不在不安全的情況下執行。
+- 文件、Helm values 註解、`dse` 啟動訊息都要提示：部分 S3 相容儲存（例如較舊的 Ceph RGW、部分 NAS 內建 S3）可能不支援，上線前先跑 `scripts/s3-cas-check.sh`。
+- 排在「存放處各自選擇」之後做，一樣要過一致性測試、故障演練，並納入組合測試。
