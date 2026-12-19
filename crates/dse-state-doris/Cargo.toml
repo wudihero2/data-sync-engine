@@ -13,6 +13,7 @@ mysql_async = { version = "0.36", default-features = false, features = ["minimal
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+chrono.workspace = true
 tokio.workspace = true
 tracing = "0.1"
 

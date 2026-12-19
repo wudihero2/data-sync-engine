@@ -1393,6 +1393,7 @@ name = "dse-state-doris"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "dse-core",
  "mysql_async",
  "serde",
@@ -1418,11 +1419,13 @@ name = "dse-state-s3"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "dse-core",
  "opendal",
  "opendal-core",
  "proptest",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
 ]

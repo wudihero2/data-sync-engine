@@ -66,7 +66,7 @@ impl Role {
 }
 
 /// Persistent session storage record (keyed by SHA-256 `token_hash` only).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub token_hash: String,
     pub username: String,
@@ -113,7 +113,8 @@ pub trait AuditStore: Send + Sync {
 }
 
 /// Internal persisted record for an API token (hash only, never plaintext).
-#[derive(Debug, Clone)]
+/// Serialized only by the store backends; the API uses [`ApiTokenView`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiTokenRecord {
     pub id: u64,
     pub name: String,

@@ -16,7 +16,9 @@
 use dse_core::Error;
 use dse_core::conformance;
 use dse_core::traits::{Checkpoint, ConfigStore, StateStore};
-use dse_state_doris::{DorisConfigStore, DorisMetaOptions, DorisStateStore, doris_pool_opts};
+use dse_state_doris::{
+    DorisConfigStore, DorisConsoleStores, DorisMetaOptions, DorisStateStore, doris_pool_opts,
+};
 use mysql_async::Pool;
 use mysql_async::prelude::Queryable;
 use serde_json::json;
@@ -335,4 +337,40 @@ async fn delayed_equal_token_write_cannot_regress_and_legacy_tables_still_work()
     drop_temp_db(&pool, &db).await;
     let _ = pool.disconnect().await;
     run.expect("delayed write test panicked");
+}
+
+/// The four console stores pass the shared conformance suites on live Doris; each suite gets
+/// its own temporary database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn console_stores_conformance() {
+    let Some(env) = load_env() else { return };
+    let pool = make_pool(&env);
+    let mut dbs = Vec::new();
+    let mut stores = Vec::new();
+    for _ in 0..4 {
+        let db = unique_db_name();
+        create_temp_db(&pool, &db).await;
+        let opts = DorisMetaOptions::default().with_database(&db);
+        stores.push(
+            DorisConsoleStores::new(pool.clone(), &opts)
+                .await
+                .expect("create console tables"),
+        );
+        dbs.push(db);
+    }
+    let run = tokio::spawn({
+        let s = stores.clone();
+        async move {
+            conformance::audit_store(|| s[0].audit_store()).await;
+            conformance::session_store(|| s[1].session_store()).await;
+            conformance::api_token_store(|| s[2].api_token_store()).await;
+            conformance::approval_store(|| s[3].approval_store()).await;
+        }
+    })
+    .await;
+    for db in &dbs {
+        drop_temp_db(&pool, db).await;
+    }
+    let _ = pool.disconnect().await;
+    run.expect("console store conformance suites panicked");
 }

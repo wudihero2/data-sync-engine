@@ -23,6 +23,11 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+pub mod meta;
+pub use meta::{
+    S3ApiTokenStore, S3ApprovalStore, S3AuditStore, S3ConfigStore, S3MetaStore, S3SessionStore,
+};
+
 /// Idempotently install the workspace `rustls` `ring` CryptoProvider before building an OpenDAL
 /// S3 [`Operator`] with `http-transport-reqwest-rustls-no-provider`.
 pub fn install_rustls_crypto_provider() {

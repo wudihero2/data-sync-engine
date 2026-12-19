@@ -15,6 +15,8 @@ rustls.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 dse-core = { path = "../dse-core", features = ["conformance"] }

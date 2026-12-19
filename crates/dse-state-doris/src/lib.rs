@@ -26,6 +26,11 @@
 //! store in `dse_coord_k8s::LeaderRoutedConfigStore` (see `dse-worker` `stores.rs`), which
 //! keeps reads local and sends every `put` to the active leader over the term-fenced RPC.
 
+pub mod console;
+pub use console::{
+    DorisApiTokenStore, DorisApprovalStore, DorisAuditStore, DorisConsoleStores, DorisSessionStore,
+};
+
 use async_trait::async_trait;
 use dse_core::traits::{
     Checkpoint, ConfigEntry, ConfigStore, StateStore, StateStoreGuarantees, TableSaveResult,
