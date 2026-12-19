@@ -300,3 +300,32 @@ pgrep -f scale_it || scripts/systest.sh --scale --report docs/bench/scale-300-$(
 | Stage timing summary、snapshots | 各階段的次數、總秒數與平均；判讀方式見 1.4 的階段耗時表 |
 
 比較兩次結果時，以 `docs/bench/scale-300-oracle8-2026-12-18.md` 為目前基準（延遲 p50 約 18 s、p95 約 64 s，failover 接手約 40 s，worker 峰值 RSS 約 250 MiB）。
+
+## 6. 故障演練（chaos drill）
+
+`crates/dse-systest/tests/chaos_it.rs` 用真實的 `dse-server` 與 3 個 `dse-worker`（PG 協調，全部綁 127.0.0.1）同步 20 張 CDC 表，並持續寫入 Oracle（新增、更新含 UK 變更、刪除）。演練期間依隨機種子排程：
+
+- `SIGKILL` 後重啟 worker，第一次針對持有最多表租約的 worker；
+- 對一張表做 DataInit、對另一張表做 SwitchSource（MFGA → MFGB，light），兩者執行中各殺一個 worker；
+- 對一個 worker `SIGSTOP`，時間超過 lease TTL，確認它的表租約都被別人以新的 fencing token 接手後才 `SIGCONT`。
+
+最後停止寫入、等待收斂，逐表檢查：
+
+- `raw_v` 與 Oracle 完全一致（筆數加上每一列的雜湊）；
+- 沒有 SwitchSource hole 以外的未關閉 hole；
+- write gate 沒有被佔用（沒有有效的 swap 租約或寫入 slot）；
+- 沒有卡住的 work item（DataInit、SwitchSource 已完成；未完成的 `cdc_stream` 都由存活的 worker 持有）。
+
+每一輪都會印出 `[chaos] seed=...`，失敗時可用 `DSE_IT_CHAOS_SEEDS=<seed>` 重播。種子固定的是事件時間表與寫入內容；「持有最多租約的 worker」這類目標取決於當下的租約分布，重播時可能落在不同的 worker。沒有指定種子時會跑兩個隨機種子。不論成功或失敗，最後都會刪掉 PG schema、`dse_it_chaos_*` Doris database、Oracle 表與行程，Oracle 帳號由 `with-oracle-users.sh` 在結束時刪除。
+
+執行前先確認沒有 scale test 在跑（`pgrep -f scale_it` 沒有輸出）。環境準備和 `scripts/systest.sh` 的預設模式相同：載入 `dev/.env`；容器內的 `DSE_PG_URL` 改用 `host.docker.internal`；Doris 位址改用 `doris-fe:9030`。然後從 repository 根目錄執行：
+
+```sh
+DSE_IT_CHAOS=1 [DSE_IT_CHAOS_SEEDS=11,42] \
+crates/dse-source-oracle/it/with-oracle-users.sh \
+  crates/dse-pipeline/it/as-mfgb.sh \
+  crates/dse-source-oracle/it/with-oracle-users.sh \
+  dev/it/run-oracle-it.sh dse-systest -- --test chaos_it -- --nocapture
+```
+
+一輪約 5 分鐘（建置不計）：演練 240 秒，加上收斂與檢查。2026-12-19 的結果見 roadmap 階段 4、6。行程日誌寫在 `target/chaos/dse_it_chaos_*`（repository 的 target 目錄，容器內外都看得到），成功時刪除、失敗時保留。

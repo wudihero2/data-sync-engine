@@ -6,6 +6,10 @@ use dse_core::{Error, Result, Split, traits::*};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::time::Duration;
+
+/// Longest a coordination transaction may sit idle between statements before PostgreSQL ends it
+/// (`idle_in_transaction_session_timeout`).
+pub const COORD_TX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct PgCoord {
     pool: PgPool,
@@ -48,6 +52,22 @@ impl PgCoord {
         tx.commit().await.map_err(err)?;
         Ok(Self { pool })
     }
+    /// Begin a coordination transaction. PostgreSQL ends it once it sits idle for
+    /// [`COORD_TX_IDLE_TIMEOUT`]: a worker frozen inside one (SIGSTOP, VM pause, long GC) would
+    /// otherwise keep its row locks (`dse_scope ... FOR UPDATE`, lease and work rows) and block
+    /// every other worker on them until it resumes. Exposed for the frozen-holder test.
+    #[doc(hidden)]
+    pub async fn begin_tx(&self) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        sqlx::query(&format!(
+            "SET LOCAL idle_in_transaction_session_timeout = {}",
+            COORD_TX_IDLE_TIMEOUT.as_millis()
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
+        Ok(tx)
+    }
     async fn take(
         tx: &mut Transaction<'_, Postgres>,
         key: &str,
@@ -63,7 +83,7 @@ impl PgCoord {
         }))
     }
     async fn acquire_key(&self, key: &str, owner: &str, d: Duration) -> Result<Option<Lease>> {
-        let mut tx = self.pool.begin().await.map_err(err)?;
+        let mut tx = self.begin_tx().await?;
         let l = Self::take(&mut tx, key, owner, d).await?;
         tx.commit().await.map_err(err)?;
         Ok(l)
@@ -88,7 +108,7 @@ impl PgCoord {
     }
     async fn finish(&self, l: &Lease, retry: bool) -> Result<()> {
         let id = l.key.strip_prefix("work:").ok_or(Error::StaleToken)?;
-        let mut tx = self.pool.begin().await.map_err(err)?;
+        let mut tx = self.begin_tx().await?;
         sqlx::query("SELECT id FROM dse_work WHERE id=$1 FOR UPDATE")
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -146,7 +166,7 @@ impl WorkQueue for PgCoord {
     }
     async fn lease(&self, o: &str, n: usize, d: Duration) -> Result<Vec<LeasedSplit>> {
         ttl(d)?;
-        let mut tx = self.pool.begin().await.map_err(err)?;
+        let mut tx = self.begin_tx().await?;
         let mut out = Vec::new();
         while out.len() < n {
             let rows=sqlx::query("SELECT w.id,w.split FROM dse_work w WHERE NOT done AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) ORDER BY est_rows DESC,id LIMIT $1 FOR UPDATE OF w SKIP LOCKED")
@@ -197,7 +217,7 @@ impl ConcurrencyLimiter for PgCoord {
     async fn acquire(&self, s: &str, o: &str, n: usize, d: Duration) -> Result<Option<Lease>> {
         ttl(d)?;
         let n = i64::try_from(n).map_err(|_| Error::Overflow)?;
-        let mut tx = self.pool.begin().await.map_err(err)?;
+        let mut tx = self.begin_tx().await?;
         sqlx::query("INSERT INTO dse_scope VALUES($1,$2) ON CONFLICT DO NOTHING")
             .bind(s)
             .bind(n)
@@ -268,7 +288,7 @@ impl ConfigStore for PgCoord {
         )
     }
     async fn put(&self, k: &str, expected: Option<u64>, v: Value) -> Result<ConfigEntry> {
-        let mut tx = self.pool.begin().await.map_err(err)?;
+        let mut tx = self.begin_tx().await?;
         let row = if let Some(version) = expected {
             sqlx::query("UPDATE dse_config SET version=version+1,value=$3 WHERE key=$1 AND version=$2 RETURNING version")
                 .bind(k).bind(i64::try_from(version).map_err(|_|Error::Conflict)?).bind(&v).fetch_optional(&mut *tx).await.map_err(err)?

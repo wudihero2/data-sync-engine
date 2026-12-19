@@ -5,13 +5,18 @@
 //! the wall clock in microseconds, so it also grows across restarts. A higher token always wins,
 //! and a delayed write of the same holder (equal token, older sequence) is refused with
 //! `StaleToken` instead of regressing the checkpoint. Migration `002.sql` adds the column to
-//! existing tables (old rows read as sequence 0).
+//! existing tables (old rows read as sequence 0). Save transactions carry an idle timeout
+//! ([`CHECKPOINT_TX_IDLE_TIMEOUT`]) so a frozen holder cannot keep the checkpoint row locked.
 use async_trait::async_trait;
 use dse_core::{Error, Result, traits::*};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Longest a checkpoint save transaction may sit idle between statements before PostgreSQL ends
+/// it (`idle_in_transaction_session_timeout`).
+pub const CHECKPOINT_TX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct PgStateStore {
     pool: PgPool,
@@ -59,11 +64,28 @@ impl PgStateStore {
         *last
     }
 
+    /// Begin a checkpoint save transaction. PostgreSQL ends it once it sits idle for
+    /// [`CHECKPOINT_TX_IDLE_TIMEOUT`]: a holder frozen between its upsert and the commit (SIGSTOP,
+    /// VM pause, long GC) would otherwise keep the row lock, and the next lease holder's save
+    /// would block until the frozen process resumes. Exposed for the frozen-holder test.
+    #[doc(hidden)]
+    pub async fn begin_checkpoint_tx(&self) -> Result<Transaction<'static, Postgres>> {
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        sqlx::query(&format!(
+            "SET LOCAL idle_in_transaction_session_timeout = {}",
+            CHECKPOINT_TX_IDLE_TIMEOUT.as_millis()
+        ))
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
+        Ok(tx)
+    }
+
     /// Save `updates` in one transaction with the given write sequences (one per update).
     /// Exposed for integration tests that replay a delayed write; use [`StateStore::save_batch`].
     #[doc(hidden)]
     pub async fn save_batch_with_seqs(&self, updates: &[(Checkpoint, i64)]) -> Result<()> {
-        let mut tx = self.pool.begin().await.map_err(err)?;
+        let mut tx = self.begin_checkpoint_tx().await?;
         // Consistent lock order avoids deadlocks across overlapping batches.
         let mut ordered: Vec<_> = updates.iter().collect();
         ordered.sort_by(|a, b| a.0.table.cmp(&b.0.table));
