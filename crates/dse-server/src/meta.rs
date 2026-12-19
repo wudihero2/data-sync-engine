@@ -260,6 +260,51 @@ impl MetaRevisionStore for PgMetaRevisionStore {
     }
 }
 
+/// [`MetaRevisionStore`] on any [`ConfigStore`] (Doris, S3 and SQLite meta stores, and the
+/// leader-routed store in k8s mode): one key per table, `meta:column_revisions:<table>`, holding
+/// the revisions in order, appended with a compare-and-set retry.
+#[derive(Clone)]
+pub struct ConfigMetaRevisionStore(pub Arc<dyn dse_core::traits::ConfigStore>);
+
+const META_REVISIONS_PREFIX: &str = "meta:column_revisions:";
+const META_REVISION_CAS_RETRIES: usize = 16;
+
+#[async_trait]
+impl MetaRevisionStore for ConfigMetaRevisionStore {
+    async fn append(&self, rev: &MetaColumnNamesRevision) -> Result<()> {
+        let key = format!("{META_REVISIONS_PREFIX}{}", rev.table);
+        for _ in 0..META_REVISION_CAS_RETRIES {
+            let current = self.0.get(&key).await?;
+            let mut revs: Vec<MetaColumnNamesRevision> = match &current {
+                Some(e) => serde_json::from_value(e.value.clone())
+                    .map_err(|e| Error::Backend(format!("bad stored revisions: {e}")))?,
+                None => Vec::new(),
+            };
+            revs.push(rev.clone());
+            let value = serde_json::to_value(&revs)
+                .map_err(|e| Error::Backend(format!("encode revisions: {e}")))?;
+            match self.0.put(&key, current.map(|e| e.version), value).await {
+                Ok(_) => return Ok(()),
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    async fn list(&self, table: &str) -> Result<Vec<MetaColumnNamesRevision>> {
+        match self
+            .0
+            .get(&format!("{META_REVISIONS_PREFIX}{table}"))
+            .await?
+        {
+            Some(e) => serde_json::from_value(e.value)
+                .map_err(|e| Error::Backend(format!("bad stored revisions: {e}"))),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

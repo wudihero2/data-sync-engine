@@ -1,7 +1,9 @@
 //! Binary entrypoint for `dse-server`.
 //!
-//! Binds `127.0.0.1:8080` by default, builds its stores from config (`--store-mode local|pg` /
-//! `DSE_STORE_MODE`, `--pg-url` / `DSE_PG_URL`), and supports first-admin bootstrap via CLI flags
+//! Binds `127.0.0.1:8080` by default, builds its stores from config (coordination
+//! `--store-mode local|pg|k8s` / `DSE_COORD_MODE` (or `DSE_STORE_MODE`), `--pg-url` /
+//! `DSE_PG_URL`, and the independent `DSE_META_STORE_MODE`, `DSE_AUDIT_STORE_MODE` and
+//! `DSE_STATE_STORE_MODE`, see `dse_server::store_select`), and supports first-admin bootstrap via CLI flags
 //! or environment variables (`--bootstrap-admin` / `DSE_BOOTSTRAP_ADMIN` and
 //! `--bootstrap-admin-password` / `DSE_BOOTSTRAP_ADMIN_PASSWORD`). Never uses a default password
 //! and never prints secrets or connection URLs.
@@ -61,7 +63,11 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut pg_schema = env::var("DSE_PG_SCHEMA")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let mut store_mode_str = env::var("DSE_STORE_MODE").ok();
+    // DSE_COORD_MODE matches the worker's name; DSE_STORE_MODE is the older one.
+    let mut store_mode_str = env::var("DSE_COORD_MODE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("DSE_STORE_MODE").ok());
     let mut bootstrap_admin = env::var("DSE_BOOTSTRAP_ADMIN").ok();
     let mut bootstrap_admin_password = env::var("DSE_BOOTSTRAP_ADMIN_PASSWORD").ok();
     let mut session_secret = env::var("DSE_SESSION_SECRET").ok();
@@ -92,10 +98,10 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok_or_else(|| "--bind requires an address value".to_string())?;
             }
             "--store-mode" => {
-                store_mode_str = Some(
-                    args.next()
-                        .ok_or_else(|| "--store-mode requires 'local' or 'pg'".to_string())?,
-                );
+                store_mode_str =
+                    Some(args.next().ok_or_else(|| {
+                        "--store-mode requires 'local', 'pg' or 'k8s'".to_string()
+                    })?);
             }
             "--pg-url" => {
                 pg_url = Some(
@@ -163,7 +169,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "Usage: dse-server [--bind 127.0.0.1:8080] [--store-mode local|pg] \
+                    "Usage: dse-server [--bind 127.0.0.1:8080] [--store-mode local|pg|k8s] \
                      [--pg-url URL] [--bootstrap-admin USER --bootstrap-admin-password PASS] \
                      [--session-secret SECRET] [--session-prune-interval-secs 600] \
                      [--session-prune-batch-limit 1000] [--approval-ttl-days 7]"
@@ -265,6 +271,9 @@ fn parse_args() -> Result<CliArgs, String> {
             pg_max_connections: 10,
             state: StateStoreConfig::from_env_with(|k| env::var(k).ok())
                 .map_err(|e| e.to_string())?,
+            meta: dse_server::store_select::MetaSelection::from_env_with(|k| env::var(k).ok())
+                .map_err(|e| e.to_string())?,
+            k8s: dse_server::store_select::K8sClientConfig::from_env_with(|k| env::var(k).ok()),
         },
         session_prune: SessionPruneConfig {
             interval: Duration::from_secs(prune_interval_secs),
@@ -310,7 +319,7 @@ async fn main() {
         Ok(b) => b,
         Err(e) => {
             eprintln!(
-                "error: failed to initialize {} store: {e}",
+                "error: failed to initialize the stores (coordination '{}'): {e}",
                 cli.store.mode.as_str()
             );
             std::process::exit(1);

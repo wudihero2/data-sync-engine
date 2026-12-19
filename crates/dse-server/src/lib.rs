@@ -29,6 +29,7 @@ pub mod models;
 pub mod notify;
 pub mod oidc;
 pub mod purge_preview;
+pub mod store_select;
 pub mod stores;
 pub mod tokens;
 pub mod web;
@@ -55,9 +56,9 @@ pub use auth::{
 pub use bootstrap::{PipelineTableBootstrapper, TableBootstrapStatus, TableBootstrapper};
 pub use i18n::{Lang, Strings};
 pub use meta::{
-    LocalMetaRevisionStore, MetaColumnEntryView, MetaRenameChange, MetaRenamePreview,
-    MetaRevisionStore, PgMetaRevisionStore, apply_override_pairs, build_column_views,
-    creation_only_reason, format_overrides_lines, is_renamable_after_creation,
+    ConfigMetaRevisionStore, LocalMetaRevisionStore, MetaColumnEntryView, MetaRenameChange,
+    MetaRenamePreview, MetaRevisionStore, PgMetaRevisionStore, apply_override_pairs,
+    build_column_views, creation_only_reason, format_overrides_lines, is_renamable_after_creation,
     parse_overrides_text, validate_table_rename,
 };
 pub use metrics::Metrics;

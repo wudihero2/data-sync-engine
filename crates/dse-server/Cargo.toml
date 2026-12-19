@@ -20,6 +20,8 @@ dse-coord-pg = { path = "../dse-coord-pg" }
 dse-state-pg = { path = "../dse-state-pg" }
 dse-state-doris = { path = "../dse-state-doris" }
 dse-state-s3 = { path = "../dse-state-s3" }
+dse-store-sqlite = { path = "../dse-store-sqlite" }
+dse-coord-k8s = { path = "../dse-coord-k8s" }
 mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust"] }
 opendal.workspace = true
 sqlx.workspace = true
@@ -45,6 +47,8 @@ tracing = "0.1"
 
 [dev-dependencies]
 dse-core = { path = "../dse-core", features = ["conformance"] }
+dse-coord-k8s = { path = "../dse-coord-k8s", features = ["test-util"] }
+tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

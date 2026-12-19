@@ -36,6 +36,8 @@ pub mod takeover;
 
 pub use clock::{ManualClock, SystemWallClock, WallClock};
 pub use config_route::LeaderRoutedConfigStore;
+/// Re-exported so callers can pass a [`kube::Client`] without their own `kube` dependency.
+pub use kube;
 pub use leader_state::{
     CheckpointTableLister, InspectorTableLister, LeaderMemoryState, LeaderOpError, TakeoverPhase,
     TrackedTables,

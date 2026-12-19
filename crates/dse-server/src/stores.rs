@@ -1,5 +1,7 @@
-//! Store wiring (`local` vs `pg`) and PostgreSQL implementations of [`AuditStore`],
-//! [`ApprovalStore`], and [`SessionStore`].
+//! Store bundle types, the checkpoint-store settings, and the PostgreSQL implementations of
+//! [`AuditStore`], [`ApprovalStore`], [`SessionStore`] and [`ApiTokenStore`]. How the bundle is
+//! assembled from independently selected stores is in [`crate::store_select`]; the two fixed
+//! bundles below are the all-in-one shortcuts used by tests:
 //!
 //! - `local` mode uses [`dse_coord_local::Local`] directly for `ConfigStore`, `StateStore`,
 //!   `LeaseStore`, `LeaderElection`, `WorkQueue`, `WorkerRegistry`, and `RuntimeInspector`,
@@ -34,6 +36,8 @@ use std::sync::Arc;
 pub enum StoreMode {
     Local,
     Pg,
+    /// Kubernetes coordination: the server is an RPC client of the elected worker leader.
+    K8s,
 }
 
 impl StoreMode {
@@ -41,8 +45,9 @@ impl StoreMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "local" => Ok(Self::Local),
             "pg" | "postgres" | "postgresql" => Ok(Self::Pg),
+            "k8s" | "kubernetes" => Ok(Self::K8s),
             other => Err(Error::InvalidInput(format!(
-                "unsupported store mode '{other}' (expected 'local' or 'pg')"
+                "unsupported coordination mode '{other}' (expected 'local', 'pg' or 'k8s')"
             ))),
         }
     }
@@ -51,6 +56,7 @@ impl StoreMode {
         match self {
             Self::Local => "local",
             Self::Pg => "pg",
+            Self::K8s => "k8s",
         }
     }
 }
@@ -69,6 +75,10 @@ pub struct StoreConfig {
     /// Where the workers keep checkpoints (`DSE_STATE_STORE_MODE` and its settings); the
     /// console's checkpoint views and the Replay / Purge guards read them from there.
     pub state: StateStoreConfig,
+    /// metaStore / auditStore selection (`DSE_META_STORE_MODE`, `DSE_AUDIT_STORE_MODE`).
+    pub meta: crate::store_select::MetaSelection,
+    /// Leader lookup and RPC settings for `mode == StoreMode::K8s`.
+    pub k8s: crate::store_select::K8sClientConfig,
 }
 
 impl Default for StoreConfig {
@@ -79,6 +89,8 @@ impl Default for StoreConfig {
             pg_schema: None,
             pg_max_connections: 10,
             state: StateStoreConfig::default(),
+            meta: Default::default(),
+            k8s: Default::default(),
         }
     }
 }
@@ -91,6 +103,8 @@ impl std::fmt::Debug for StoreConfig {
             .field("pg_schema", &self.pg_schema)
             .field("pg_max_connections", &self.pg_max_connections)
             .field("state", &self.state)
+            .field("meta", &self.meta)
+            .field("k8s", &self.k8s)
             .finish()
     }
 }
@@ -654,13 +668,15 @@ impl ApiTokenStore for PgApiTokenStore {
 /// Checkpoint store mode (`DSE_STATE_STORE_MODE`, same values as the worker's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StateStoreMode {
-    /// Unset: the store of [`StoreMode`] (`local` or `pg`), as before.
+    /// Unset: `local` or `pg` with that coordination mode, `doris` with `k8s`.
     #[default]
     SameAsStore,
     Local,
     Pg,
     Doris,
     S3,
+    /// The single-node SQLite file (`DSE_SQLITE_PATH`).
+    Sqlite,
 }
 
 impl StateStoreMode {
@@ -671,8 +687,9 @@ impl StateStoreMode {
             "pg" | "postgres" | "postgresql" => Ok(Self::Pg),
             "doris" => Ok(Self::Doris),
             "s3" | "minio" => Ok(Self::S3),
+            "sqlite" => Ok(Self::Sqlite),
             other => Err(Error::InvalidInput(format!(
-                "unsupported state store mode '{other}' (expected local, pg, doris, or s3)"
+                "unsupported state store mode '{other}' (expected local, pg, doris, s3 or sqlite)"
             ))),
         }
     }
@@ -866,6 +883,21 @@ pub async fn s3_state_store(
             "DSE_STATE_STORE_MODE=s3 needs DSE_S3_ENDPOINT and DSE_S3_BUCKET".into(),
         ));
     }
+    let op = s3_operator(s, secrets, None).await?;
+    Ok(Arc::new(dse_state_s3::S3StateStore::new(op)))
+}
+
+/// An S3 operator for `s`, rooted at `root` (the bucket root when `None`).
+pub async fn s3_operator(
+    s: &S3StateSettings,
+    secrets: &dyn SecretProvider,
+    root: Option<&str>,
+) -> Result<opendal::Operator> {
+    if s.endpoint.trim().is_empty() || s.bucket.trim().is_empty() {
+        return Err(Error::InvalidInput(
+            "the S3 stores need DSE_S3_ENDPOINT and DSE_S3_BUCKET".into(),
+        ));
+    }
     let access_key = secrets.resolve(&s.access_key_secret_ref).await?;
     let secret_key = secrets.resolve(&s.secret_key_secret_ref).await?;
     let mut builder = opendal::services::S3::default()
@@ -874,13 +906,15 @@ pub async fn s3_state_store(
         .region(&s.region)
         .access_key_id(&access_key)
         .secret_access_key(&secret_key);
+    if let Some(root) = root {
+        builder = builder.root(root);
+    }
     if !s.path_style {
         builder = builder.enable_virtual_host_style();
     }
     dse_state_s3::install_rustls_crypto_provider();
-    let op = opendal::Operator::new(builder)
-        .map_err(|e| Error::Backend(format!("failed to init S3 operator: {e}")))?;
-    Ok(Arc::new(dse_state_s3::S3StateStore::new(op)))
+    opendal::Operator::new(builder)
+        .map_err(|e| Error::Backend(format!("failed to init S3 operator: {e}")))
 }
 
 /// The checkpoint store for `cfg`, given the bundle's own (`local` or `pg`) store.
@@ -891,6 +925,16 @@ pub async fn select_state_store(
     secrets: &dyn SecretProvider,
 ) -> Result<Arc<dyn StateStore>> {
     match (cfg.mode, mode) {
+        (StateStoreMode::SameAsStore, StoreMode::K8s) => {
+            doris_state_store(&cfg.doris, secrets).await
+        }
+        (StateStoreMode::Local, StoreMode::K8s) => Err(Error::InvalidInput(
+            "DSE_STATE_STORE_MODE=local does not work with k8s coordination".into(),
+        )),
+        (StateStoreMode::Pg, StoreMode::K8s) => Ok(own),
+        (StateStoreMode::Sqlite, _) => Err(Error::InvalidInput(
+            "DSE_STATE_STORE_MODE=sqlite is opened by the store selection (DSE_SQLITE_PATH)".into(),
+        )),
         (StateStoreMode::SameAsStore, _)
         | (StateStoreMode::Local, StoreMode::Local)
         | (StateStoreMode::Pg, StoreMode::Pg) => Ok(own),
@@ -927,6 +971,8 @@ pub struct StoreBundle {
     pub session_store: Arc<dyn SessionStore>,
     pub api_token_store: Arc<dyn ApiTokenStore>,
     pub meta_revision_store: Arc<dyn MetaRevisionStore>,
+    /// The server's leader-client node in k8s mode (kept alive with the bundle).
+    pub k8s_node: Option<Arc<dse_coord_k8s::NodeHandle>>,
 }
 
 impl StoreBundle {
@@ -952,6 +998,7 @@ impl StoreBundle {
             session_store: Arc::new(InMemorySessionStore::new()),
             api_token_store: Arc::new(InMemoryApiTokenStore::new()),
             meta_revision_store: meta_revs as Arc<dyn MetaRevisionStore>,
+            k8s_node: None,
         }
     }
 
@@ -981,59 +1028,52 @@ impl StoreBundle {
             session_store: session as Arc<dyn SessionStore>,
             api_token_store: api_token as Arc<dyn ApiTokenStore>,
             meta_revision_store: meta_revs as Arc<dyn MetaRevisionStore>,
+            k8s_node: None,
         })
     }
 
-    /// Build a [`StoreBundle`] from [`StoreConfig`] (`local` or `pg`).
+    /// Build a [`StoreBundle`] from [`StoreConfig`]: the coordination mode plus independently
+    /// selected meta, audit and state stores (see [`crate::store_select`]).
     pub async fn from_config(cfg: &StoreConfig) -> Result<Self> {
-        let mut bundle = Self::from_store_config(cfg).await?;
-        let secrets = dse_ops::ChainSecretProvider::default_standard();
-        bundle.state_store =
-            select_state_store(&cfg.state, bundle.mode, bundle.state_store, &secrets).await?;
-        Ok(bundle)
+        Self::from_config_with(cfg, crate::store_select::BuildDeps::default()).await
     }
+}
 
-    async fn from_store_config(cfg: &StoreConfig) -> Result<Self> {
-        match cfg.mode {
-            StoreMode::Local => Ok(Self::local()),
-            StoreMode::Pg => {
-                let url = cfg.pg_url.as_deref().ok_or_else(|| {
-                    Error::InvalidInput(
-                        "DSE_PG_URL (or --pg-url) is required when store mode is 'pg'".into(),
-                    )
-                })?;
-                if url.trim().is_empty() {
-                    return Err(Error::InvalidInput(
-                        "DSE_PG_URL (or --pg-url) must not be empty".into(),
-                    ));
-                }
-                let schema = cfg
-                    .pg_schema
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(validate_pg_schema)
-                    .transpose()?;
-                if let Some(schema_name) = schema.as_deref() {
-                    ensure_pg_schema(url, schema_name).await?;
-                }
-                let mut opts = PgPoolOptions::new().max_connections(cfg.pg_max_connections.max(1));
-                if let Some(schema_name) = schema {
-                    opts = opts.after_connect(move |conn, _meta| {
-                        let sql = format!("SET search_path TO \"{schema_name}\"");
-                        Box::pin(async move {
-                            sqlx::query(&sql).execute(conn).await?;
-                            Ok(())
-                        })
-                    });
-                }
-                let pool = opts
-                    .connect(url)
-                    .await
-                    .map_err(|e| Error::Backend(format!("connect PostgreSQL failed: {e}")))?;
-                Self::from_pg_pool(pool).await
-            }
-        }
+/// Connect the PostgreSQL pool for `cfg` (`DSE_PG_URL`, optional `DSE_PG_SCHEMA`).
+pub(crate) async fn connect_pg(cfg: &StoreConfig, role: &str) -> Result<PgPool> {
+    let url = cfg
+        .pg_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "DSE_PG_URL (or --pg-url) is required: {role} uses pg"
+            ))
+        })?;
+    let schema = cfg
+        .pg_schema
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(validate_pg_schema)
+        .transpose()?;
+    if let Some(schema_name) = schema.as_deref() {
+        ensure_pg_schema(url, schema_name).await?;
     }
+    let mut opts = PgPoolOptions::new().max_connections(cfg.pg_max_connections.max(1));
+    if let Some(schema_name) = schema {
+        opts = opts.after_connect(move |conn, _meta| {
+            let sql = format!("SET search_path TO \"{schema_name}\"");
+            Box::pin(async move {
+                sqlx::query(&sql).execute(conn).await?;
+                Ok(())
+            })
+        });
+    }
+    let pool = opts
+        .connect(url)
+        .await
+        .map_err(|e| Error::Backend(format!("connect PostgreSQL failed: {e}")))?;
+    Ok(pool)
 }
 
 /// Create the configured PostgreSQL schema if it does not exist yet. Checks `pg_namespace`
