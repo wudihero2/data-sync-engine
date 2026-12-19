@@ -118,6 +118,8 @@ pub struct CoordinationConfig {
     pub pg_url_secret_ref: String,
     #[serde(default)]
     pub pg_schema: Option<String>,
+    /// Budget workers × pools per worker × this limit below PG max_connections,
+    /// reserving connections for the server, CLI, monitoring and administration.
     #[serde(default = "default_pg_max_connections")]
     pub pg_max_connections: u32,
     #[serde(default)]
@@ -871,7 +873,7 @@ fn default_pg_url_secret_ref() -> String {
 }
 
 fn default_pg_max_connections() -> u32 {
-    10
+    32
 }
 
 fn default_k8s_namespace() -> String {

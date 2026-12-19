@@ -638,9 +638,18 @@ impl RunningWorker {
         // k8s: a new leader restores the work queue from the snapshot, worker resubmissions
         // and the ConfigStore instead of starting empty.
         if let Some(handle) = stores.k8s_handle.as_ref() {
-            let snapshots = Arc::new(dse_coord_k8s::ConfigSnapshotStore::new(Arc::clone(
-                &stores.config_store,
-            )));
+            let snapshots: Arc<dyn dse_coord_k8s::LeaderSnapshotStore> =
+                if cfg.state_store.mode == crate::config::StateStoreMode::Local {
+                    // An in-memory checkpoint cannot be read by a successor pod.
+                    Arc::new(dse_coord_k8s::ConfigSnapshotStore::new(Arc::clone(
+                        &stores.config_store,
+                    )))
+                } else {
+                    Arc::new(crate::snapshot::StateSnapshots::new(
+                        Arc::clone(&stores.state_store),
+                        Arc::clone(&stores.config_store),
+                    ))
+                };
             let settings =
                 dse_coord_k8s::TakeoverSettings::for_work_lease_ttl(snapshots, cfg.lease_ttl())
                     .with_snapshot_interval(k8s_snapshot_interval())
@@ -757,17 +766,24 @@ impl RunningWorker {
             let poll_interval = cfg.poll_interval();
             let config_repo = ConfigRepo::new(Arc::clone(&stores.config_store));
             Some(tokio::spawn(async move {
+                let mut discovered_version = None;
+                let mut discovered = Vec::<String>::new();
                 while !shutdown.is_shutdown() {
-                    // Discover tables from ConfigStore + static config
+                    // Keep the last good discovery on a transient read error.
+                    if let Ok(version) = config_repo.config_version().await
+                        && discovered_version != Some(version)
+                        && let Ok(rows) = config_repo.list_tables().await
+                    {
+                        discovered = rows
+                            .into_iter()
+                            .filter(|r| !r.item.paused)
+                            .map(|r| r.item.name)
+                            .collect();
+                        discovered_version = Some(version);
+                    }
                     let mut target_tables: BTreeSet<String> =
                         static_tables.iter().cloned().collect();
-                    if let Ok(rows) = config_repo.list_tables().await {
-                        for row in rows {
-                            if !row.item.paused {
-                                target_tables.insert(row.item.name);
-                            }
-                        }
-                    }
+                    target_tables.extend(discovered.iter().cloned());
 
                     // 4a. Check held leases for loss and run enumerator ticks
                     let mut lost_tables = Vec::new();

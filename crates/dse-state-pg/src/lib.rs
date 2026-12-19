@@ -17,9 +17,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Longest a checkpoint save transaction may sit idle between statements before PostgreSQL ends
 /// it (`idle_in_transaction_session_timeout`).
 pub const CHECKPOINT_TX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+struct Pending {
+    update: (Checkpoint, i64),
+    reply: tokio::sync::oneshot::Sender<Result<()>>,
+}
+
 #[derive(Clone)]
 pub struct PgStateStore {
     pool: PgPool,
+    pending: Arc<Mutex<Vec<Pending>>>,
     /// Last write sequence used per `(table, token)`.
     write_seqs: Arc<Mutex<BTreeMap<(String, u64), i64>>>,
 }
@@ -46,6 +52,7 @@ impl PgStateStore {
         tx.commit().await.map_err(err)?;
         Ok(Self {
             pool,
+            pending: Arc::default(),
             write_seqs: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
@@ -89,27 +96,87 @@ impl PgStateStore {
         // Consistent lock order avoids deadlocks across overlapping batches.
         let mut ordered: Vec<_> = updates.iter().collect();
         ordered.sort_by(|a, b| a.0.table.cmp(&b.0.table));
-        for (c, seq) in ordered {
-            let result = sqlx::query(
-                "INSERT INTO dse_checkpoint(table_name,token,write_seq,state) \
-                 VALUES($1,$2::text::numeric,$3,$4) \
-                 ON CONFLICT(table_name) DO UPDATE \
+        // PostgreSQL cannot update a row twice in one INSERT. Preserve input
+        // order for repeated tables and bound the number of bind parameters.
+        while !ordered.is_empty() {
+            let n = ordered[..ordered.len().min(1024)]
+                .windows(2)
+                .position(|w| w[0].0.table == w[1].0.table)
+                .map_or(ordered.len().min(1024), |i| i + 1);
+            let mut query = sqlx::QueryBuilder::<Postgres>::new(
+                "INSERT INTO dse_checkpoint(table_name,token,write_seq,state) ",
+            );
+            query.push_values(&ordered[..n], |mut row, (c, seq)| {
+                row.push_bind(&c.table)
+                    .push_bind(c.token.to_string())
+                    .push_unseparated("::text::numeric")
+                    .push_bind(*seq)
+                    .push_bind(&c.state);
+            });
+            query.push(
+                " ON CONFLICT(table_name) DO UPDATE \
                  SET token=EXCLUDED.token,write_seq=EXCLUDED.write_seq,state=EXCLUDED.state \
                  WHERE (dse_checkpoint.token,dse_checkpoint.write_seq) \
                     <= (EXCLUDED.token,EXCLUDED.write_seq)",
-            )
-            .bind(&c.table)
-            .bind(c.token.to_string())
-            .bind(seq)
-            .bind(&c.state)
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
-            if result.rows_affected() == 0 {
+            );
+            let result = query.build().execute(&mut *tx).await.map_err(err)?;
+            if result.rows_affected() != n as u64 {
                 return Err(Error::StaleToken);
             }
+            ordered.drain(..n);
         }
         tx.commit().await.map_err(err)
+    }
+
+    // Independent stream ticks arrive asynchronously. The first save opens
+    // a short collection window. The flush survives cancellation of that caller.
+    async fn enqueue(&self, update: (Checkpoint, i64)) -> Result<()> {
+        let (reply, wait) = tokio::sync::oneshot::channel();
+        let first = {
+            let mut pending = self.pending.lock().expect("checkpoint queue poisoned");
+            pending.push(Pending { update, reply });
+            pending.len() == 1
+        };
+        if first {
+            let store = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let pending =
+                    std::mem::take(&mut *store.pending.lock().expect("checkpoint queue poisoned"));
+                let (updates, replies): (Vec<_>, Vec<_>) =
+                    pending.into_iter().map(|p| (p.update, p.reply)).unzip();
+                match store.save_batch_with_seqs(&updates).await {
+                    Ok(()) => {
+                        for reply in replies {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Err(Error::StaleToken) if updates.len() > 1 => {
+                        // The transaction rolled back. Isolate the stale writer
+                        // without assigning newer sequences to delayed saves.
+                        for (update, reply) in updates.iter().zip(replies) {
+                            let _ = reply.send(
+                                store
+                                    .save_batch_with_seqs(std::slice::from_ref(update))
+                                    .await,
+                            );
+                        }
+                    }
+                    Err(Error::StaleToken) => {
+                        for reply in replies {
+                            let _ = reply.send(Err(Error::StaleToken));
+                        }
+                    }
+                    Err(e) => {
+                        for reply in replies {
+                            let _ = reply.send(Err(Error::Backend(e.to_string())));
+                        }
+                    }
+                }
+            });
+        }
+        wait.await
+            .map_err(|_| Error::Backend("checkpoint flush stopped".into()))?
     }
 
     /// Read-only helper listing all tables with a persisted checkpoint, sorted ascending.
@@ -141,6 +208,11 @@ impl StateStore for PgStateStore {
             .transpose()
     }
     async fn save_batch(&self, updates: &[Checkpoint]) -> Result<()> {
+        if let [cp] = updates {
+            return self
+                .enqueue((cp.clone(), self.next_write_seq(&cp.table, cp.token)))
+                .await;
+        }
         let stamped: Vec<(Checkpoint, i64)> = updates
             .iter()
             .map(|c| (c.clone(), self.next_write_seq(&c.table, c.token)))

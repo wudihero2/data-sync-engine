@@ -24,6 +24,9 @@ pub struct TableCheckpointState {
     pub holes: Vec<SavedHole>,
     pub last_batch_id: u64,
     pub applied_batch_id: u64,
+    /// Source poll time backed by this epoch's durable CDC state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_ms: Option<i64>,
     pub incr_watermark_ms: Option<i64>,
     /// Optional SwitchSource rewind barrier: defer `apply_log_to_raw` until `hw >= barrier`
     /// so the entire rewind window is applied atomically without transient time-travel regression.

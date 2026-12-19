@@ -605,16 +605,23 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
         let cp = state.state_store.load(&table).await.ok().flatten();
         let sum =
             CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
-        let control_lag = control_store
-            .load(&table)
-            .await
-            .ok()
-            .and_then(|ctl| ctl.coverage)
-            .filter(|cov| cov.poll_ms > 0)
-            .map(|cov| {
-                let diff_ms = now.timestamp_millis().saturating_sub(cov.poll_ms).max(0) as u64;
-                diff_ms / 1000
-            });
+        let control_lag = cp
+            .as_ref()
+            .and_then(|cp| cp.state.get("coverage_ms")?.as_i64());
+        let control_lag = match control_lag {
+            Some(ms) => Some(ms),
+            None => control_store
+                .load(&table)
+                .await
+                .ok()
+                .and_then(|ctl| ctl.coverage)
+                .map(|cov| cov.poll_ms),
+        }
+        .filter(|ms| *ms > 0)
+        .map(|ms| {
+            let diff_ms = now.timestamp_millis().saturating_sub(ms).max(0) as u64;
+            diff_ms / 1000
+        });
         let lag_seconds = match (sum.lag_seconds, control_lag) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),

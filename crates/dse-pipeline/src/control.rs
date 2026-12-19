@@ -22,6 +22,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct PollCache {
+    checked: Option<(Instant, u64)>,
+    tables: BTreeMap<String, Arc<tokio::sync::OnceCell<TableControl>>>,
+}
 
 /// `ConfigStore` key prefix of the control records.
 pub const CONTROL_KEY_PREFIX: &str = "dse-pipeline:table:";
@@ -198,11 +205,15 @@ impl TableControl {
 #[derive(Clone)]
 pub struct ControlStore {
     config: Arc<dyn ConfigStore>,
+    polls: Arc<tokio::sync::Mutex<PollCache>>,
 }
 
 impl ControlStore {
     pub fn new(config: Arc<dyn ConfigStore>) -> Self {
-        Self { config }
+        Self {
+            config,
+            polls: Arc::default(),
+        }
     }
 
     pub fn config(&self) -> &Arc<dyn ConfigStore> {
@@ -230,6 +241,28 @@ impl ControlStore {
         Ok(self.load_versioned(table).await?.1)
     }
 
+    /// One version probe per worker poll interval. Only background polls may
+    /// reuse values. Claims, forced reads and CAS updates always read directly.
+    pub(crate) async fn poll(&self, table: &str, interval: Duration) -> Result<TableControl> {
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::ControlRead);
+        let cell = {
+            let mut cache = self.polls.lock().await;
+            if cache.checked.is_none_or(|(at, _)| at.elapsed() >= interval) {
+                let now = Instant::now();
+                let version = self.config.config_version().await?;
+                if cache.checked.is_none_or(|(_, old)| old != version) {
+                    cache.tables.clear();
+                }
+                cache.checked = Some((now, version));
+            }
+            cache.tables.entry(table.to_owned()).or_default().clone()
+        };
+        // Independent cold reads can use the whole pool.
+        cell.get_or_try_init(|| async { Ok(self.load_versioned(table).await?.1) })
+            .await
+            .cloned()
+    }
+
     /// Read-modify-write with optimistic retries. `f` may run several times; returning an
     /// error aborts without writing. Nothing is written when `f` leaves the record unchanged.
     pub async fn update<R>(
@@ -248,7 +281,10 @@ impl ControlStore {
             let value = serde_json::to_value(&c)
                 .map_err(|e| Error::Backend(format!("serialize control record: {e}")))?;
             match self.config.put(&Self::key(table), version, value).await {
-                Ok(_) => return Ok((r, c)),
+                Ok(_) => {
+                    self.polls.lock().await.tables.remove(table);
+                    return Ok((r, c));
+                }
                 Err(Error::Conflict) => {
                     tokio::task::yield_now().await;
                 }
@@ -305,6 +341,28 @@ mod tests {
             t.await.unwrap();
         }
         assert_eq!(store.load("t").await.unwrap().epochs.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn polls_share_a_version_and_refresh_after_remote_changes() {
+        let config = Arc::new(Local::default());
+        let reader = ControlStore::new(config.clone());
+        let writer = ControlStore::new(config);
+        let tick = Duration::from_secs(30);
+        assert_eq!(reader.poll("t", tick).await.unwrap().meta_version, None);
+        writer
+            .update("t", |c| {
+                c.meta_version = Some(42);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(reader.poll("t", tick).await.unwrap().meta_version, None);
+        assert_eq!(reader.load("t").await.unwrap().meta_version, Some(42));
+        assert_eq!(
+            reader.poll("t", Duration::ZERO).await.unwrap().meta_version,
+            Some(42)
+        );
     }
 
     #[test]

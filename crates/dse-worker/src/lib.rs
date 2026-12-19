@@ -18,6 +18,7 @@ pub mod pipeline_executor;
 pub mod purge_executor;
 pub mod runtime;
 pub mod scheduler;
+mod snapshot;
 pub mod stores;
 
 pub use config::{

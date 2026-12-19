@@ -967,7 +967,7 @@ async fn scale_300_tables_benchmark() {
             .env("DSE_STATE_STORE_MODE", "pg")
             .env("DSE_PG_URL", &env.pg_url)
             .env("DSE_PG_SCHEMA", &pg_schema)
-            .env("DSE_PG_MAX_CONNECTIONS", "16")
+            .env_remove("DSE_PG_MAX_CONNECTIONS")
             .env(
                 "DSE_WORKER_READER_CONCURRENCY",
                 reader_concurrency.to_string(),

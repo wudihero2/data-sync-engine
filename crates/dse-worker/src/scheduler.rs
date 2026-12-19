@@ -53,6 +53,11 @@ pub struct SchedulerTickReport {
     pub skipped_misfires: usize,
 }
 
+type ScheduleSnapshot = (
+    u64,
+    Arc<Vec<dse_server::Versioned<dse_server::ScheduleConfig>>>,
+);
+
 /// Leaderless scheduler running inside every worker pod.
 #[derive(Clone)]
 pub struct LeaderlessScheduler {
@@ -60,6 +65,7 @@ pub struct LeaderlessScheduler {
     trigger_dedup: Arc<dyn TriggerDedup>,
     work_queue: Arc<dyn WorkQueue>,
     cfg: SchedulerConfig,
+    schedules: Arc<Mutex<Option<ScheduleSnapshot>>>,
     cursors: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
 }
 
@@ -75,6 +81,7 @@ impl LeaderlessScheduler {
             trigger_dedup,
             work_queue,
             cfg,
+            schedules: Arc::default(),
             cursors: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -103,7 +110,18 @@ impl LeaderlessScheduler {
     /// - `TriggerDedup::claim` + deterministic [`scheduled_job_id`] guarantee exactly-once enqueue
     ///   across arbitrary concurrent workers.
     pub async fn evaluate_at(&self, now: DateTime<Utc>) -> Result<SchedulerTickReport> {
-        let schedules = self.config_repo.list_schedules().await?;
+        let schedules = {
+            let mut snapshot = self.schedules.lock().await;
+            let version = self.config_repo.config_version().await?;
+            match snapshot.as_ref() {
+                Some((old, rows)) if *old == version => Arc::clone(rows),
+                _ => {
+                    let rows = Arc::new(self.config_repo.list_schedules().await?);
+                    *snapshot = Some((version, Arc::clone(&rows)));
+                    rows
+                }
+            }
+        };
         let mut report = SchedulerTickReport {
             evaluated_schedules: schedules.len(),
             ..SchedulerTickReport::default()
@@ -116,8 +134,8 @@ impl LeaderlessScheduler {
         let init_step = ChronoDuration::from_std(self.cfg.tick_interval)
             .unwrap_or_else(|_| ChronoDuration::seconds(1));
 
-        for entry in schedules {
-            let sch = entry.item;
+        for entry in schedules.iter() {
+            let sch = &entry.item;
 
             // Read & maintain monotonic per-schedule cursor
             let prev_cursor = {

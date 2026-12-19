@@ -250,6 +250,7 @@ pub async fn plan_switch(
         holes: Vec::new(),
         last_batch_id: current.last_batch_id,
         applied_batch_id: current.applied_batch_id,
+        coverage_ms: None,
         incr_watermark_ms: None,
         rewind_apply_barrier: (switch_max_serial > start_serial_hw).then_some(switch_max_serial),
         switch_hole,

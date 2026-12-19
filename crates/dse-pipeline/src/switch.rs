@@ -5,7 +5,7 @@
 //! ([`dse_engine::switch`]: `T0 = min(now, coverage) - rewind`, start at the predecessor of
 //! the first serial created at or after `T0`, apply barrier, rewind validated against
 //! `max_transaction_duration`). This module only supplies the inputs the engine cannot know
-//! across processes (the old stream's coverage point persisted in the control record, the
+//! across processes (the old stream's coverage point persisted in the checkpoint, the
 //! source group's policy, an operator's explicit start) and records the result (the new
 //! epoch's start serial and the coverage carried over).
 
@@ -127,9 +127,11 @@ pub async fn switch_checkpoint(
     let anchor = match start_time_ms {
         Some(t) => RewindAnchor::StartTime(t),
         None => RewindAnchor::Coverage(
-            ctl.coverage
-                .filter(|c| c.epoch == cp.epoch)
-                .map(|c| c.poll_ms),
+            cp.coverage_ms.max(
+                ctl.coverage
+                    .filter(|c| c.epoch == cp.epoch)
+                    .map(|c| c.poll_ms),
+            ),
         ),
     };
     let mut plan = plan_switch(&cp, schema, new_source, group, anchor, now_ms)

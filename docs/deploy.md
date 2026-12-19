@@ -424,7 +424,7 @@ dse --server https://dse.example.com token create --id-token-file ./id_token --n
 | `DSE_PIPELINE_MAX_WAIT_MS` | 250 ms | 一次 CDC 輪詢最多累積多久才寫進 log | 調大批次較大、Doris 交易較少，延遲增加 |
 | `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` | 8 | 每個 worker 同時進行的 Oracle 讀取數；拿不到名額的等待計入 `dse_stage_seconds{stage="oracle_permit_wait"}` | `oracle_permit_wait` 偏高時調大，前提是 Oracle 撐得住 |
 | `DSE_WORKER_DORIS_CONCURRENCY_LIMIT` | 8 | 每個 worker 同時寫 Doris（Stream Load、套用）的數量 | Doris BE 負載低、`stream_load` 正常而寫入排隊時調大；BE 記憶體吃緊時調小 |
-| `DSE_PG_MAX_CONNECTIONS` | 10 | worker 協調用 PG 連線池大小（StateStore 用 PG 時另開一個池，至少 4 條） | 出現取不到連線、`StaleToken` 或 `control_read` 變慢時調大；注意 PG 的 `max_connections` 要大於所有 worker 的總和 |
+| `DSE_PG_MAX_CONNECTIONS` | 32 | 每個 worker 的 PG 連線池上限。協調與狀態使用相同 URL secret ref 和 schema 時共用一池，另開的狀態池至少 4 條。 | 所有 worker 的各池上限總和，加上 server、CLI、監控及維運預留連線，須小於 PG 的 `max_connections`。例如 3 個 worker 各共用一池，預算為 3 × 32 = 96 條。 |
 
 ### 7.1 worker 的 `/metrics`
 
@@ -433,3 +433,10 @@ worker 的 `/metrics`（預設 `127.0.0.1:8081`，與 `/healthz`、`/readyz` 同
 ### 7.2 寫入閘門與協調層
 
 寫入閘門的名額存在協調層的 `ConcurrencyLimiter`（pg 模式就是 PG），持有期間每 TTL/3 續約一次。協調層長時間連不上時續約會失敗，正在寫的批次會以 `StaleToken` 結束（CDC 套用不送出、兩階段 Stream Load 在 commit 前 abort），恢復後下一輪自動重試，不需要人工處理。pg 模式下，PG 的延遲與連線數要預留給這些續約。
+
+
+### CDC 與 Kubernetes 快照升級注意事項
+
+CDC 將來源輪詢時間 `coverage_ms` 與 checkpoint 一起寫入，切換來源時仍會讀取舊版控制記錄的同一 epoch 進度。一般控制輪詢每個 worker 在 `control_poll` 期間共用一次版本查詢，強制讀取與操作認領直接查詢後端。
+
+Kubernetes 模式使用共用 StateStore 時，以保留鍵 `.dse-leader-snapshot` 保存 leader 快照，使用選舉 term 作為 fencing token。首次讀取會在新鍵不存在時回讀舊 ConfigStore 快照。升級時請一起更新所有 worker，舊版無法看到新鍵的更新。遷移 StateStore 時也要搬移此鍵。若 StateStore 僅在程序記憶體內，快照仍使用共用 ConfigStore，此模式仍會觸發設定快取失效。

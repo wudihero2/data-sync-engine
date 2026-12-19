@@ -93,3 +93,26 @@ async fn delayed_equal_token_write_cannot_regress_and_old_tables_migrate() {
     support::cleanup(admin, pool, schema).await;
     result.unwrap();
 }
+
+#[tokio::test]
+async fn concurrent_saves_isolate_stale_tables() {
+    use dse_core::traits::{Checkpoint, StateStore};
+    let Some((admin, pool, schema)) = support::setup().await else {
+        return;
+    };
+    let store = PgStateStore::new(pool.clone()).await.unwrap();
+    let cp = |table: &str, token| Checkpoint {
+        table: table.into(),
+        token,
+        state: serde_json::json!({"token": token}),
+    };
+    store.save_batch(&[cp("a", 2)]).await.unwrap();
+    let stale = [cp("a", 1)];
+    let valid = [cp("b", 1)];
+    let (a, b) = tokio::join!(store.save_batch(&stale), store.save_batch(&valid));
+    let saved = store.load("b").await.unwrap();
+    support::cleanup(admin, pool, schema).await;
+    assert!(matches!(a, Err(dse_core::Error::StaleToken)));
+    b.unwrap();
+    assert_eq!(saved, Some(cp("b", 1)));
+}

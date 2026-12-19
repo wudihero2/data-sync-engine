@@ -8,15 +8,14 @@
 //!   stream stopped or restarted ([`crate::ops`]),
 //!
 //! so runners in other processes never touch its memory. It also persists the job's
-//! **coverage point** ([`CdcStreamJob::saved_coverage_ms`]) in the control record with each
-//! checkpoint save, which SwitchSource anchors its rewind on from any process.
+//! **coverage point** ([`CdcStreamJob::saved_coverage_ms`]) in each checkpoint, which SwitchSource anchors its rewind on from any process.
 //!
 //! When the backlog is large the job splits it into serial ranges; they go to a queue private
 //! to this stream (no other job kind can lease them) and `backlog_readers` readers read them in
 //! parallel, then hand them to the job to log one at a time.
 
 use crate::context::{PipelineContext, TableEntry};
-use crate::control::{Coverage, OpState};
+use crate::control::OpState;
 use dse_coord_local::Local;
 use dse_core::traits::{Checkpoint, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split};
@@ -29,7 +28,7 @@ use dse_jobs::CdcStreamParams;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 
 /// Counters of a stream's run.
@@ -115,14 +114,6 @@ impl EngineSource for PrefetchSource {
     }
 }
 
-/// Coverage persisted for the running job (the point itself is tracked by the engine job).
-#[derive(Debug, Default, Clone, Copy)]
-struct CoverState {
-    epoch: u32,
-    /// Last coverage point written to the control record (clock epoch ms).
-    persisted: Option<i64>,
-}
-
 /// The running job and what belongs to it.
 struct Running {
     job: CdcStreamJob,
@@ -139,8 +130,7 @@ pub struct CdcHandle {
     params: CdcStreamParams,
     job: Arc<AsyncMutex<Option<Running>>>,
     dual_apply: Arc<Mutex<DualApplyState>>,
-    cover: Mutex<CoverState>,
-    last_control: Mutex<Option<Instant>>,
+    epoch: Mutex<u32>,
     stopped: AtomicBool,
     steps: AtomicU64,
     rows: AtomicU64,
@@ -179,8 +169,7 @@ impl CdcHandle {
             params,
             job: Arc::new(AsyncMutex::new(None)),
             dual_apply: Arc::new(Mutex::new(DualApplyState::default())),
-            cover: Mutex::new(CoverState::default()),
-            last_control: Mutex::new(None),
+            epoch: Mutex::new(0),
             stopped: AtomicBool::new(false),
             steps: AtomicU64::new(0),
             rows: AtomicU64::new(0),
@@ -256,13 +245,7 @@ impl CdcHandle {
         if let Ok(mut d) = self.dual_apply.lock() {
             *d = DualApplyState::default();
         }
-        if let Ok(mut c) = self.cover.lock() {
-            *c = CoverState {
-                epoch: job.epoch(),
-                persisted: None,
-            };
-        }
-        *self.last_control.lock().map_err(|_| poisoned())? = None;
+        *self.epoch.lock().map_err(|_| poisoned())? = job.epoch();
         Ok(Running {
             job,
             source: inner,
@@ -305,27 +288,21 @@ impl CdcHandle {
             Ok(CdcStepOutcome::Processed {
                 rows_logged,
                 batches_written,
-                checkpoint_saved,
                 ..
             }) => {
                 self.rows.fetch_add(*rows_logged, Ordering::Relaxed);
                 self.batches.fetch_add(*batches_written, Ordering::Relaxed);
-                if *checkpoint_saved {
-                    self.persist_coverage(r.job.epoch(), r.job.saved_coverage_ms())
-                        .await;
-                }
             }
             Ok(CdcStepOutcome::Idle) => {
                 // A quiet table saves no checkpoints: move the persisted coverage forward
                 // with an explicit save every `checkpoint_interval`.
-                let persisted = self.cover.lock().ok().and_then(|c| c.persisted);
+                let persisted = r.job.saved_coverage_ms();
                 let interval = ms(self.ctx.settings.checkpoint_interval);
                 let stale = r.job.coverage_ms().is_some_and(|c| {
                     persisted.is_none_or(|p| c.saturating_sub(p) >= interval.max(1))
                 });
-                if stale && r.job.save_checkpoint_now().await.is_ok() {
-                    self.persist_coverage(r.job.epoch(), r.job.saved_coverage_ms())
-                        .await;
+                if stale {
+                    let _ = r.job.save_checkpoint_now().await;
                 }
             }
             Ok(CdcStepOutcome::EnqueuedBacklogSplits(n)) => {
@@ -342,54 +319,25 @@ impl CdcHandle {
         out
     }
 
-    /// Persist a coverage point of `epoch` that the saved checkpoint backs.
-    async fn persist_coverage(&self, epoch: u32, poll_ms: Option<i64>) {
-        let Some(poll_ms) = poll_ms else {
-            return;
-        };
-        let res = self
-            .ctx
-            .control
-            .update(&self.table, |c| {
-                c.cover(Coverage { epoch, poll_ms });
-                Ok(())
-            })
-            .await;
-        match res {
-            Ok(_) => {
-                if let Ok(mut c) = self.cover.lock() {
-                    c.persisted = Some(poll_ms);
-                }
-            }
-            Err(e) => tracing::warn!(table = %self.table, error = %e, "saving coverage failed"),
-        }
-    }
-
-    /// Stop the job: save its checkpoint, persist the coverage it backs, release the lease.
+    /// Stop the job, saving coverage atomically with its checkpoint.
     async fn stop_job(&self, r: Running) -> Result<()> {
         let mut job = r.job;
-        let epoch = job.epoch();
-        let saved = job.save_checkpoint_now().await.is_ok();
-        let coverage = job.saved_coverage_ms();
-        job.graceful_shutdown().await?;
-        if saved {
-            self.persist_coverage(epoch, coverage).await;
-        }
-        Ok(())
+        let _ = job.save_checkpoint_now().await;
+        job.graceful_shutdown().await
     }
 
     /// Read the control record: mirror the dual-apply directive and run the next queued
     /// operation. `force` skips the `control_poll` throttle.
     pub(crate) async fn serve_control(&self, force: bool) -> Result<()> {
-        {
-            let mut last = self.last_control.lock().map_err(|_| poisoned())?;
-            if !force && last.is_some_and(|t| t.elapsed() < self.ctx.settings.control_poll) {
-                return Ok(());
-            }
-            *last = Some(Instant::now());
-        }
-        let ctl = self.ctx.control.load(&self.table).await?;
-        let epoch = self.cover.lock().map(|c| c.epoch).unwrap_or_default();
+        let ctl = if force {
+            self.ctx.control.load(&self.table).await?
+        } else {
+            self.ctx
+                .control
+                .poll(&self.table, self.ctx.settings.control_poll)
+                .await?
+        };
+        let epoch = *self.epoch.lock().map_err(|_| poisoned())?;
         if let Ok(mut d) = self.dual_apply.lock() {
             *d = match ctl.dual_apply {
                 Some(x) if x.epoch == epoch => DualApplyState {
