@@ -10,7 +10,7 @@ conformance = []
 [dependencies]
 async-trait.workspace = true
 tokio.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, features = ["serde"] }
 chrono-tz.workspace = true
 croner.workspace = true
 arrow.workspace = true

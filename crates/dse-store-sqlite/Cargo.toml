@@ -1,0 +1,20 @@
+[package]
+name = "dse-store-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dse-core = { path = "../dse-core" }
+sqlx = { workspace = true, features = ["sqlite"] }
+async-trait.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+dse-core = { path = "../dse-core", features = ["conformance"] }
+tempfile = "3"
+
+[lints]
+workspace = true

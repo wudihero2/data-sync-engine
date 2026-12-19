@@ -412,3 +412,372 @@ pub async fn runtime_inspector<T, S, F, Fut>(
             .is_none()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Console stores (metaStore / auditStore). Times use the wall clock because some
+// backends compare expiry with their own clock; whole milliseconds keep the
+// round-trip exact on every backend.
+// ---------------------------------------------------------------------------
+use crate::console::*;
+use chrono::{DateTime, TimeZone, Utc};
+
+fn ms_now(offset_secs: i64) -> DateTime<Utc> {
+    let ms = Utc::now().timestamp_millis() + offset_secs * 1000;
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .expect("valid timestamp")
+}
+
+fn fixed(n: u64) -> DateTime<Utc> {
+    Utc.timestamp_millis_opt(1_780_000_000_123 + n as i64 * 1000)
+        .single()
+        .expect("valid timestamp")
+}
+
+fn audit_entry(n: u64) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        timestamp: fixed(n),
+        actor: format!("actor{n}"),
+        role: if n.is_multiple_of(2) {
+            Role::Admin
+        } else {
+            Role::Operator
+        },
+        action: format!("action{n}"),
+        target: format!("target{n}"),
+        before: n.is_multiple_of(2).then(|| json!({"n": n, "s": "前"})),
+        after: Some(json!({"n": n + 1})),
+        result: "ok".into(),
+        emergency: n.is_multiple_of(3),
+        reason: (n % 2 == 1).then(|| format!("reason {n}")),
+    }
+}
+
+fn assert_audit_eq(got: &AuditEntry, want: &AuditEntry) {
+    assert_eq!(got.timestamp, want.timestamp);
+    assert_eq!(got.actor, want.actor);
+    assert_eq!(got.role, want.role);
+    assert_eq!(got.action, want.action);
+    assert_eq!(got.target, want.target);
+    assert_eq!(got.before, want.before);
+    assert_eq!(got.after, want.after);
+    assert_eq!(got.result, want.result);
+    assert_eq!(got.emergency, want.emergency);
+    assert_eq!(got.reason, want.reason);
+}
+
+/// Append-only audit: increasing ids, newest-first listing, limits, concurrent appends.
+pub async fn audit_store<T: AuditStore + 'static>(factory: impl Fn() -> T) {
+    let s = Arc::new(factory());
+    assert_eq!(s.count().await.unwrap(), 0);
+    assert!(s.list(0).await.unwrap().is_empty());
+    let mut ids = Vec::new();
+    for n in 1..=3 {
+        ids.push(s.append(audit_entry(n)).await.unwrap());
+    }
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids increase: {ids:?}");
+    assert_eq!(s.count().await.unwrap(), 3);
+    let all = s.list(0).await.unwrap();
+    assert_eq!(all.iter().map(|e| e.id).collect::<Vec<_>>(), {
+        let mut r = ids.clone();
+        r.reverse();
+        r
+    });
+    for (e, n) in all.iter().zip([3, 2, 1]) {
+        assert_audit_eq(e, &audit_entry(n));
+    }
+    let two = s.list(2).await.unwrap();
+    assert_eq!(two.len(), 2);
+    assert_eq!(two[0].id, ids[2]);
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 10..30 {
+        let s = s.clone();
+        tasks.spawn(async move { s.append(audit_entry(n)).await.unwrap() });
+    }
+    let mut new_ids = std::collections::BTreeSet::new();
+    while let Some(id) = tasks.join_next().await {
+        assert!(new_ids.insert(id.unwrap()), "audit ids are unique");
+    }
+    assert_eq!(new_ids.len(), 20);
+    assert!(new_ids.iter().all(|id| *id > ids[2]));
+    assert_eq!(s.count().await.unwrap(), 23);
+    assert_eq!(s.list(0).await.unwrap().len(), 23);
+}
+
+fn session(hash: &str, user: &str, offset_secs: i64) -> SessionRecord {
+    SessionRecord {
+        token_hash: hash.into(),
+        username: user.into(),
+        csrf_token: format!("csrf-{hash}"),
+        expires_at: ms_now(offset_secs),
+    }
+}
+
+fn assert_session_eq(got: Option<SessionRecord>, want: &SessionRecord) {
+    let got = got.expect("session exists");
+    assert_eq!(got.token_hash, want.token_hash);
+    assert_eq!(got.username, want.username);
+    assert_eq!(got.csrf_token, want.csrf_token);
+    assert_eq!(got.expires_at, want.expires_at);
+}
+
+/// Sessions: upsert, expiry hiding, delete, delete-for-user, bounded and concurrent prune.
+pub async fn session_store<T: SessionStore + 'static>(factory: impl Fn() -> T) {
+    let s = Arc::new(factory());
+    let a = session("ha", "alice", 3600);
+    s.put(a.clone()).await.unwrap();
+    assert_session_eq(s.get("ha").await.unwrap(), &a);
+    assert!(s.get("nope").await.unwrap().is_none());
+    let a2 = SessionRecord {
+        csrf_token: "rotated".into(),
+        ..a.clone()
+    };
+    s.put(a2.clone()).await.unwrap();
+    assert_session_eq(s.get("ha").await.unwrap(), &a2);
+    s.put(session("hx", "alice", -3600)).await.unwrap();
+    assert!(s.get("hx").await.unwrap().is_none(), "expired is hidden");
+    s.delete("ha").await.unwrap();
+    s.delete("ha").await.unwrap();
+    assert!(s.get("ha").await.unwrap().is_none());
+    for (h, u) in [("b1", "bob"), ("b2", "bob"), ("c1", "carol")] {
+        s.put(session(h, u, 3600)).await.unwrap();
+    }
+    s.delete_for_user("bob").await.unwrap();
+    assert!(s.get("b1").await.unwrap().is_none());
+    assert!(s.get("b2").await.unwrap().is_none());
+    assert!(s.get("c1").await.unwrap().is_some());
+    // A get may already have removed "hx"; drain it so the counts below are exact.
+    while s.prune_expired(100).await.unwrap() > 0 {}
+    for n in 0..4 {
+        s.put(session(&format!("e{n}"), "eve", -60 - n))
+            .await
+            .unwrap();
+    }
+    assert_eq!(s.prune_expired(0).await.unwrap(), 0);
+    assert_eq!(s.prune_expired(2).await.unwrap(), 2);
+    assert_eq!(s.prune_expired(100).await.unwrap(), 2);
+    assert_eq!(s.prune_expired(100).await.unwrap(), 0);
+    assert!(
+        s.get("c1").await.unwrap().is_some(),
+        "live sessions survive"
+    );
+    for n in 0..40 {
+        s.put(session(&format!("p{n}"), "pat", -120)).await.unwrap();
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..4 {
+        let s = s.clone();
+        tasks.spawn(async move {
+            let mut total = 0;
+            loop {
+                let n = s.prune_expired(7).await.unwrap();
+                if n == 0 {
+                    return total;
+                }
+                total += n;
+            }
+        });
+    }
+    let mut pruned = 0;
+    while let Some(n) = tasks.join_next().await {
+        pruned += n.unwrap();
+    }
+    assert_eq!(pruned, 40, "concurrent pruners delete each session once");
+}
+
+fn token(hash: &str, owner: &str) -> ApiTokenRecord {
+    ApiTokenRecord {
+        id: 0,
+        name: format!("name-{hash}"),
+        token_hash: hash.into(),
+        owner_user: owner.into(),
+        role: Role::Operator,
+        created_by: "admin".into(),
+        created_at: fixed(0),
+        expires_at: fixed(86_400),
+        last_used_at: None,
+        revoked_at: None,
+    }
+}
+
+fn assert_token_eq(got: &ApiTokenRecord, want: &ApiTokenRecord) {
+    assert_eq!(got.id, want.id);
+    assert_eq!(got.name, want.name);
+    assert_eq!(got.token_hash, want.token_hash);
+    assert_eq!(got.owner_user, want.owner_user);
+    assert_eq!(got.role, want.role);
+    assert_eq!(got.created_by, want.created_by);
+    assert_eq!(got.created_at, want.created_at);
+    assert_eq!(got.expires_at, want.expires_at);
+    assert_eq!(got.last_used_at, want.last_used_at);
+    assert_eq!(got.revoked_at, want.revoked_at);
+}
+
+/// API tokens: id assignment, lookups, last-used, idempotent revoke, newest-first list.
+pub async fn api_token_store<T: ApiTokenStore + 'static>(factory: impl Fn() -> T) {
+    let s = factory();
+    assert!(s.list().await.unwrap().is_empty());
+    let a = s.insert(token("hash-a", "alice")).await.unwrap();
+    let b = s.insert(token("hash-b", "bob")).await.unwrap();
+    assert!(a.id > 0 && b.id > a.id);
+    let want_a = ApiTokenRecord {
+        id: a.id,
+        ..token("hash-a", "alice")
+    };
+    assert_token_eq(&a, &want_a);
+    assert_token_eq(&s.get_by_id(a.id).await.unwrap().unwrap(), &want_a);
+    assert_token_eq(&s.get_by_hash("hash-a").await.unwrap().unwrap(), &want_a);
+    assert!(s.get_by_id(b.id + 100).await.unwrap().is_none());
+    assert!(s.get_by_hash("missing").await.unwrap().is_none());
+    assert_eq!(
+        s.list()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        vec![b.id, a.id]
+    );
+    let used = fixed(5);
+    s.touch_last_used(a.id, used).await.unwrap();
+    s.touch_last_used(b.id + 100, used).await.unwrap();
+    assert_eq!(
+        s.get_by_id(a.id).await.unwrap().unwrap().last_used_at,
+        Some(used)
+    );
+    let first = fixed(10);
+    let r = s.revoke(a.id, first).await.unwrap();
+    assert_eq!(r.revoked_at, Some(first));
+    let r = s.revoke(a.id, fixed(20)).await.unwrap();
+    assert_eq!(r.revoked_at, Some(first), "revoke keeps the first time");
+    assert_eq!(
+        s.get_by_hash("hash-a").await.unwrap().unwrap().revoked_at,
+        Some(first)
+    );
+    assert!(matches!(
+        s.revoke(b.id + 100, first).await,
+        Err(Error::NotFound)
+    ));
+    assert!(
+        s.get_by_id(b.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none(),
+        "other tokens are untouched"
+    );
+}
+
+fn approval(n: u64) -> ApprovalRequest {
+    ApprovalRequest {
+        id: 0,
+        action: [
+            DangerousAction::DataInit,
+            DangerousAction::Replay,
+            DangerousAction::Purge,
+        ][(n % 3) as usize],
+        target_table: format!("S.T{n}"),
+        params: json!({"n": n, "nested": {"k": [1, 2]}}),
+        reason: format!("reason {n}"),
+        requested_by: "alice".into(),
+        requested_at: fixed(n),
+        status: ApprovalStatus::Pending,
+        decided_by: None,
+        decided_at: None,
+        decision_note: None,
+        emergency: false,
+        execution_stub: None,
+    }
+}
+
+/// Approvals: insert ids, pages, pending count, compare-and-set transitions under contention.
+pub async fn approval_store<T: ApprovalStore + 'static>(factory: impl Fn() -> T) {
+    let s = Arc::new(factory());
+    assert!(s.list().await.unwrap().is_empty());
+    assert_eq!(s.pending_count().await.unwrap(), 0);
+    let mut ids = Vec::new();
+    for n in 1..=3 {
+        let r = s.insert(approval(n)).await.unwrap();
+        assert_eq!(r.target_table, format!("S.T{n}"));
+        ids.push(r.id);
+    }
+    assert!(ids.windows(2).all(|w| w[0] < w[1]), "ids increase: {ids:?}");
+    let got = s.get(ids[0]).await.unwrap().unwrap();
+    let want = approval(1);
+    assert_eq!(got.action, want.action);
+    assert_eq!(got.params, want.params);
+    assert_eq!(got.reason, want.reason);
+    assert_eq!(got.requested_by, want.requested_by);
+    assert_eq!(got.requested_at, want.requested_at);
+    assert_eq!(got.status, ApprovalStatus::Pending);
+    assert!(s.get(ids[2] + 100).await.unwrap().is_none());
+    let ids_of = |v: Vec<ApprovalRequest>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids_of(s.list().await.unwrap()),
+        vec![ids[2], ids[1], ids[0]]
+    );
+    assert_eq!(
+        ids_of(s.list_page(None, 2).await.unwrap()),
+        vec![ids[2], ids[1]]
+    );
+    assert_eq!(
+        ids_of(s.list_page(Some(ids[1]), 10).await.unwrap()),
+        vec![ids[0]]
+    );
+    assert_eq!(s.pending_count().await.unwrap(), 3);
+    let decided = ApprovalRequest {
+        status: ApprovalStatus::ApprovedExecuted,
+        decided_by: Some("bob".into()),
+        decided_at: Some(fixed(30)),
+        decision_note: Some("ok".into()),
+        execution_stub: Some("job-1".into()),
+        ..got.clone()
+    };
+    let r = s
+        .transition(ids[0], ApprovalStatus::Pending, decided.clone())
+        .await
+        .unwrap();
+    assert_eq!(r.status, ApprovalStatus::ApprovedExecuted);
+    assert_eq!(r.decided_by.as_deref(), Some("bob"));
+    assert_eq!(r.decided_at, decided.decided_at);
+    assert_eq!(r.decision_note.as_deref(), Some("ok"));
+    assert_eq!(r.execution_stub.as_deref(), Some("job-1"));
+    assert_eq!(
+        s.get(ids[0]).await.unwrap().unwrap().status,
+        ApprovalStatus::ApprovedExecuted
+    );
+    assert_eq!(s.pending_count().await.unwrap(), 2);
+    assert!(matches!(
+        s.transition(ids[0], ApprovalStatus::Pending, decided.clone())
+            .await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        s.transition(ids[2] + 100, ApprovalStatus::Pending, decided)
+            .await,
+        Err(Error::NotFound)
+    ));
+    let base = s.get(ids[1]).await.unwrap().unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for n in 0..8 {
+        let s = s.clone();
+        let upd = ApprovalRequest {
+            status: ApprovalStatus::Rejected,
+            decided_by: Some(format!("approver{n}")),
+            ..base.clone()
+        };
+        tasks.spawn(async move { s.transition(upd.id, ApprovalStatus::Pending, upd).await });
+    }
+    let (mut ok, mut conflict) = (0, 0);
+    while let Some(r) = tasks.join_next().await {
+        match r.unwrap() {
+            Ok(_) => ok += 1,
+            Err(Error::Conflict) => conflict += 1,
+            Err(e) => panic!("unexpected {e}"),
+        }
+    }
+    assert_eq!((ok, conflict), (1, 7), "exactly one transition wins");
+    assert_eq!(s.pending_count().await.unwrap(), 1);
+}

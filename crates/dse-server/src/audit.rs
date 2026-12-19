@@ -1,36 +1,10 @@
 //! Append-only audit store recording who, when, what, before/after values, and result.
 
-use crate::auth::Role;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use dse_core::Result;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+pub use dse_core::console::{AuditEntry, AuditStore};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuditEntry {
-    pub id: u64,
-    pub timestamp: DateTime<Utc>,
-    pub actor: String,
-    pub role: Role,
-    pub action: String,
-    pub target: String,
-    pub before: Option<Value>,
-    pub after: Option<Value>,
-    pub result: String,
-    pub emergency: bool,
-    pub reason: Option<String>,
-}
-
-/// Strictly append-only audit log contract (no update or delete operations).
-#[async_trait]
-pub trait AuditStore: Send + Sync {
-    async fn append(&self, entry: AuditEntry) -> Result<u64>;
-    async fn list(&self, limit: usize) -> Result<Vec<AuditEntry>>;
-    async fn count(&self) -> Result<u64>;
-}
 
 /// In-memory append-only implementation of [`AuditStore`].
 #[derive(Default, Clone)]

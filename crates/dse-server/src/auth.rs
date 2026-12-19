@@ -5,6 +5,7 @@ use argon2::password_hash::SaltString;
 use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+pub use dse_core::console::{Role, SessionRecord, SessionStore};
 use dse_core::traits::ConfigStore;
 use dse_core::{Error, Result};
 use hmac::{Hmac, Mac};
@@ -24,65 +25,6 @@ pub const CSRF_COOKIE_NAME: &str = "dse_csrf";
 pub const LANG_COOKIE_NAME: &str = "dse_lang";
 const USERS_INDEX_KEY: &str = "auth:users_index";
 const USER_KEY_PREFIX: &str = "auth:user:";
-
-/// Console RBAC roles (design section 14).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Viewer,
-    Operator,
-    Approver,
-    Admin,
-}
-
-impl Role {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "viewer" => Ok(Self::Viewer),
-            "operator" => Ok(Self::Operator),
-            "approver" => Ok(Self::Approver),
-            "admin" => Ok(Self::Admin),
-            other => Err(Error::InvalidInput(format!("unknown role '{other}'"))),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Viewer => "viewer",
-            Self::Operator => "operator",
-            Self::Approver => "approver",
-            Self::Admin => "admin",
-        }
-    }
-
-    pub const fn can_operate(self) -> bool {
-        matches!(self, Self::Operator | Self::Admin)
-    }
-
-    pub const fn can_approve(self) -> bool {
-        matches!(self, Self::Approver | Self::Admin)
-    }
-
-    pub const fn can_view_audit(self) -> bool {
-        matches!(self, Self::Approver | Self::Admin)
-    }
-
-    pub const fn can_admin(self) -> bool {
-        matches!(self, Self::Admin)
-    }
-
-    /// Return `true` if `self` has at least all permissions of `other`.
-    /// Prevents privilege escalation when minting or using scoped API tokens.
-    pub const fn dominates(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Admin, _)
-                | (Self::Approver, Self::Approver | Self::Viewer)
-                | (Self::Operator, Self::Operator | Self::Viewer)
-                | (Self::Viewer, Self::Viewer)
-        )
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserRecord {
@@ -227,30 +169,6 @@ pub struct Session {
     pub username: String,
     pub csrf_token: String,
     pub expires_at: DateTime<Utc>,
-}
-
-/// Persistent session storage record (keyed by SHA-256 `token_hash` only).
-#[derive(Debug, Clone)]
-pub struct SessionRecord {
-    pub token_hash: String,
-    pub username: String,
-    pub csrf_token: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-/// Session persistence contract (`InMemorySessionStore` in local mode, `PgSessionStore` in pg mode).
-#[async_trait]
-pub trait SessionStore: Send + Sync {
-    async fn put(&self, record: SessionRecord) -> Result<()>;
-    /// Return the session for `token_hash` only if it exists and is not expired.
-    async fn get(&self, token_hash: &str) -> Result<Option<SessionRecord>>;
-    /// Revoke a single session by its `token_hash` (logout).
-    async fn delete(&self, token_hash: &str) -> Result<()>;
-    /// Revoke all sessions belonging to `username` (user disable).
-    async fn delete_for_user(&self, username: &str) -> Result<()>;
-    /// Delete up to `batch_limit` expired sessions (`expires_at <= now()`).
-    /// Must be safe to invoke concurrently from multiple server pods.
-    async fn prune_expired(&self, batch_limit: usize) -> Result<u64>;
 }
 
 /// In-memory [`SessionStore`] used in `local` mode and unit tests.

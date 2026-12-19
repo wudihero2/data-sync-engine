@@ -1176,3 +1176,14 @@ async fn pg_notification_channels_and_test_alert_audit_persisted() {
         );
     });
 }
+
+#[tokio::test]
+async fn pg_console_stores_pass_the_conformance_suites() {
+    with_pg_schema!(pool, {
+        run_console_migrations(&pool).await.unwrap();
+        dse_core::conformance::audit_store(|| PgAuditStore::from_pool(pool.clone())).await;
+        dse_core::conformance::session_store(|| PgSessionStore::from_pool(pool.clone())).await;
+        dse_core::conformance::api_token_store(|| PgApiTokenStore::from_pool(pool.clone())).await;
+        dse_core::conformance::approval_store(|| PgApprovalStore::from_pool(pool.clone())).await;
+    });
+}

@@ -10,6 +10,7 @@ use crate::audit::{AuditEntry, AuditStore};
 use crate::auth::{Role, hash_session_token, random_hex};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+pub use dse_core::console::{ApiTokenRecord, ApiTokenStore, ApiTokenView};
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -36,84 +37,12 @@ impl Default for ApiTokenConfig {
     }
 }
 
-/// Internal persisted record for an API token (hash only, never plaintext).
-#[derive(Debug, Clone)]
-pub struct ApiTokenRecord {
-    pub id: u64,
-    pub name: String,
-    pub token_hash: String,
-    pub owner_user: String,
-    pub role: Role,
-    pub created_by: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
-}
-
-/// Public metadata view of an API token (never exposes plaintext or hash).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApiTokenView {
-    pub id: u64,
-    pub name: String,
-    pub owner_user: String,
-    pub role: Role,
-    pub created_by: String,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub status: String,
-}
-
-impl ApiTokenRecord {
-    /// True when the token was minted by its own owner (canonical username comparison).
-    /// Only self-minted tokens may submit or approve dangerous actions.
-    pub fn is_self_minted(&self) -> bool {
-        crate::approval::canonical_principal(&self.created_by)
-            == crate::approval::canonical_principal(&self.owner_user)
-    }
-
-    pub fn to_view(&self, now: DateTime<Utc>) -> ApiTokenView {
-        let status = if self.revoked_at.is_some() {
-            "revoked"
-        } else if self.expires_at <= now {
-            "expired"
-        } else {
-            "active"
-        };
-        ApiTokenView {
-            id: self.id,
-            name: self.name.clone(),
-            owner_user: self.owner_user.clone(),
-            role: self.role,
-            created_by: self.created_by.clone(),
-            created_at: self.created_at,
-            expires_at: self.expires_at,
-            last_used_at: self.last_used_at,
-            revoked_at: self.revoked_at,
-            status: status.to_string(),
-        }
-    }
-}
-
 /// Response returned ONCE upon creating a new API token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatedApiToken {
     pub token: ApiTokenView,
     /// Plaintext bearer token shown once at creation and never persisted.
     pub plaintext: String,
-}
-
-/// Persistence contract for API tokens (`InMemoryApiTokenStore` or `PgApiTokenStore`).
-#[async_trait]
-pub trait ApiTokenStore: Send + Sync {
-    async fn insert(&self, record: ApiTokenRecord) -> Result<ApiTokenRecord>;
-    async fn list(&self) -> Result<Vec<ApiTokenRecord>>;
-    async fn get_by_id(&self, id: u64) -> Result<Option<ApiTokenRecord>>;
-    async fn get_by_hash(&self, token_hash: &str) -> Result<Option<ApiTokenRecord>>;
-    async fn touch_last_used(&self, id: u64, used_at: DateTime<Utc>) -> Result<()>;
-    async fn revoke(&self, id: u64, revoked_at: DateTime<Utc>) -> Result<ApiTokenRecord>;
 }
 
 /// In-memory [`ApiTokenStore`] used in `local` mode and unit tests.

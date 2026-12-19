@@ -44,6 +44,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 tracing = "0.1"
 
 [dev-dependencies]
+dse-core = { path = "../dse-core", features = ["conformance"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 

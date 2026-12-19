@@ -4,6 +4,7 @@ pub mod cdc_holes;
 pub mod chunking;
 #[cfg(feature = "conformance")]
 pub mod conformance;
+pub mod console;
 pub mod meta_columns;
 pub mod schedule;
 pub mod seq;

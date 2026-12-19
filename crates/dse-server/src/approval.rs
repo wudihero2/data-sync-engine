@@ -14,6 +14,9 @@ use crate::purge_preview::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+pub use dse_core::console::{
+    ApprovalRequest, ApprovalStatus, ApprovalStore, DangerousAction, canonical_principal,
+};
 use dse_core::traits::{ConfigStore, StateStore, WorkQueue};
 use dse_core::{Error, Result};
 use dse_jobs::{
@@ -26,90 +29,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::RwLock;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DangerousAction {
-    DataInit,
-    SwitchSource,
-    Replay,
-    Purge,
-    RenameMetaColumns,
-}
-
-impl DangerousAction {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s.trim() {
-            "DataInit" | "datainit" => Ok(Self::DataInit),
-            "SwitchSource" | "switch_source" => Ok(Self::SwitchSource),
-            "Replay" | "replay" => Ok(Self::Replay),
-            "Purge" | "purge" => Ok(Self::Purge),
-            "RenameMetaColumns" | "rename_meta_columns" => Ok(Self::RenameMetaColumns),
-            other => Err(Error::InvalidInput(format!(
-                "unsupported dangerous action '{other}'"
-            ))),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DataInit => "DataInit",
-            Self::SwitchSource => "SwitchSource",
-            Self::Replay => "Replay",
-            Self::Purge => "Purge",
-            Self::RenameMetaColumns => "RenameMetaColumns",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ApprovalStatus {
-    Pending,
-    ApprovedExecuted,
-    Rejected,
-    EmergencyExecuted,
-    /// Still pending when the approval TTL ran out; it can no longer be approved.
-    Expired,
-}
-
-impl ApprovalStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::ApprovedExecuted => "approved_executed",
-            Self::Rejected => "rejected",
-            Self::EmergencyExecuted => "emergency_executed",
-            Self::Expired => "expired",
-        }
-    }
-
-    pub fn parse(s: &str) -> Result<Self> {
-        match s.trim() {
-            "pending" => Ok(Self::Pending),
-            "approved_executed" => Ok(Self::ApprovedExecuted),
-            "rejected" => Ok(Self::Rejected),
-            "emergency_executed" => Ok(Self::EmergencyExecuted),
-            "expired" => Ok(Self::Expired),
-            other => Err(Error::Backend(format!("unknown approval status '{other}'"))),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ApprovalRequest {
-    pub id: u64,
-    pub action: DangerousAction,
-    pub target_table: String,
-    pub params: Value,
-    pub reason: String,
-    pub requested_by: String,
-    pub requested_at: DateTime<Utc>,
-    pub status: ApprovalStatus,
-    pub decided_by: Option<String>,
-    pub decided_at: Option<DateTime<Utc>>,
-    pub decision_note: Option<String>,
-    pub emergency: bool,
-    pub execution_stub: Option<String>,
-}
 
 /// Pre-submission impact preview for a dangerous action (e.g., Replay, DataInit, SwitchSource, Purge).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,12 +54,6 @@ pub struct ApprovalPreview {
 
 /// Default time a request may stay pending before it can no longer be approved.
 pub const DEFAULT_APPROVAL_TTL_DAYS: i64 = 7;
-
-/// Canonical principal id used by the two-person rule: usernames are compared trimmed and
-/// ASCII case-insensitively, so `alice`, ` alice` and `ALICE` are one principal.
-pub fn canonical_principal(name: &str) -> String {
-    name.trim().to_ascii_lowercase()
-}
 
 /// Extract `from_time` / `from_serial` from Replay approval params and verify them against the
 /// recorded `dse-purge-doris` purge guard in [`ConfigStore`].
@@ -194,34 +107,6 @@ pub async fn load_checkpoint_for_guard(
              refuses: {e}"
         ))
     })
-}
-
-/// Persistent storage contract for two-person approval requests.
-#[async_trait]
-pub trait ApprovalStore: Send + Sync {
-    async fn list(&self) -> Result<Vec<ApprovalRequest>>;
-    /// Newest-first page of at most `limit` requests with `id < before` (all when `None`).
-    async fn list_page(&self, before: Option<u64>, limit: usize) -> Result<Vec<ApprovalRequest>> {
-        Ok(self
-            .list()
-            .await?
-            .into_iter()
-            .filter(|r| before.is_none_or(|b| r.id < b))
-            .take(limit)
-            .collect())
-    }
-    async fn get(&self, id: u64) -> Result<Option<ApprovalRequest>>;
-    async fn pending_count(&self) -> Result<usize>;
-    async fn insert(&self, req: ApprovalRequest) -> Result<ApprovalRequest>;
-    /// Atomically transition request `id` from `expected` to `updated.status`.
-    /// Must return `Error::NotFound` if `id` does not exist or `Error::Conflict` if its status
-    /// no longer matches `expected`.
-    async fn transition(
-        &self,
-        id: u64,
-        expected: ApprovalStatus,
-        updated: ApprovalRequest,
-    ) -> Result<ApprovalRequest>;
 }
 
 /// In-memory [`ApprovalStore`] used in `local` mode and unit tests.
