@@ -153,13 +153,56 @@ pub fn label_matches(label: &str, table: &str) -> bool {
 }
 
 /// Durable audit payload returned to the pipeline for retention-driven drops.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackupDrop {
     pub table: String,
     pub archive: String,
     pub expiry_ms: u64,
     pub reason: String,
 }
+/// What to do with a backup drop whose intent was recorded but whose receipt is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconcileAction {
+    /// The planned backup no longer exists (the name is free or held by another table):
+    /// record the receipt.
+    Gone,
+    /// The planned backup is still there and expired: drop it, then record the receipt.
+    Drop,
+    /// The planned backup is still there and not expired: leave the intent pending.
+    Keep,
+}
+
+/// Outcome of [`DorisSwapTarget::reconcile_backup_drop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileOutcome {
+    Gone,
+    Dropped,
+    Kept,
+}
+
+/// Decide a pending drop from the table's current COMMENT (`None`: no such table). Only the
+/// exact backup in the intent (same name, marker for `raw_table` and same expiry) is ever
+/// dropped; a table that merely reuses the name (a later shadow) means the planned one is gone.
+pub fn reconcile_action(
+    current_comment: Option<&str>,
+    raw_table: &str,
+    record: &BackupDrop,
+    now_ms: u64,
+) -> ReconcileAction {
+    let Some(retention) = current_comment.and_then(parse_backup_comment) else {
+        return ReconcileAction::Gone;
+    };
+    if retention.table != raw_table || retention.retain_until_ms != record.expiry_ms {
+        return ReconcileAction::Gone;
+    }
+    if retention.retain_until_ms <= now_ms {
+        ReconcileAction::Drop
+    } else {
+        ReconcileAction::Keep
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BackupRotation {
     pub table: String,
@@ -332,6 +375,27 @@ impl DorisSwapTarget {
             .await?;
         }
         Ok(dropped)
+    }
+
+    /// Reconcile one planned drop that has no receipt (a crash during
+    /// [`Self::execute_backup_rotation`]). Drops the table only when it is still exactly
+    /// the planned, expired backup; see [`reconcile_action`].
+    pub async fn reconcile_backup_drop(&self, record: &BackupDrop) -> Result<ReconcileOutcome> {
+        let b = self.bindings.get(&record.table)?;
+        let comment = self.table_comment(&b.raw_db, &record.archive).await?;
+        match reconcile_action(comment.as_deref(), &b.raw_table, record, now_ms()) {
+            ReconcileAction::Gone => Ok(ReconcileOutcome::Gone),
+            ReconcileAction::Keep => Ok(ReconcileOutcome::Kept),
+            ReconcileAction::Drop => {
+                tracing::warn!(table = %record.table, archive = %record.archive, expiry_ms = record.expiry_ms, reason = %record.reason, "reconciling interrupted backup drop");
+                self.exec(format!(
+                    "DROP TABLE IF EXISTS {}",
+                    qualified(&b.raw_db, &record.archive)?
+                ))
+                .await?;
+                Ok(ReconcileOutcome::Dropped)
+            }
+        }
     }
 
     /// Drop the shadow unless it is a backup still inside its retention window.
@@ -533,6 +597,53 @@ mod tests {
         assert_eq!(parse_backup_comment(&c), Some(r));
         assert_eq!(parse_backup_comment("raw table"), None);
         assert_eq!(parse_backup_comment("dse:backup of=lot"), None);
+    }
+
+    #[test]
+    fn reconcile_drops_only_the_planned_expired_backup() {
+        let record = BackupDrop {
+            table: "lot".into(),
+            archive: "lot__backup_x".into(),
+            expiry_ms: 9,
+            reason: "retention expired".into(),
+        };
+        let marker = |table: &str, until: u64| {
+            backup_comment(&BackupRetention {
+                table: table.into(),
+                swapped_at_ms: 1,
+                retain_until_ms: until,
+            })
+        };
+        use ReconcileAction::*;
+        assert_eq!(reconcile_action(None, "lot", &record, 10), Gone);
+        assert_eq!(
+            reconcile_action(Some(&marker("lot", 9)), "lot", &record, 10),
+            Drop
+        );
+        assert_eq!(
+            reconcile_action(Some(&marker("lot", 9)), "lot", &record, 9),
+            Drop
+        );
+        // Same backup, not expired (clock went backwards): never drop.
+        assert_eq!(
+            reconcile_action(Some(&marker("lot", 9)), "lot", &record, 8),
+            Keep
+        );
+        // The name now holds a different table: a newer backup, a backup of another
+        // table, or a plain shadow. The planned one is gone; nothing is dropped.
+        assert_eq!(
+            reconcile_action(Some(&marker("lot", 99)), "lot", &record, 10),
+            Gone
+        );
+        assert_eq!(
+            reconcile_action(Some(&marker("other", 9)), "lot", &record, 10),
+            Gone
+        );
+        assert_eq!(
+            reconcile_action(Some("raw lot table"), "lot", &record, 10),
+            Gone
+        );
+        assert_eq!(reconcile_action(Some(""), "lot", &record, 10), Gone);
     }
 
     #[test]

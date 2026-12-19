@@ -112,37 +112,145 @@ async fn same_epoch(
     Ok(cp)
 }
 
+fn drop_key(job_id: u64, table: &str, archive: &str) -> String {
+    format!("backup-drop:{job_id}:{table}:{archive}")
+}
+
+/// Per-table list of drop intents that have no receipt yet: `{"pending":[{"key","record"}]}`.
+/// The config store cannot list keys, so this is how the next rotation finds them.
+fn pending_key(table: &str) -> String {
+    format!("backup-drop-pending:{table}")
+}
+
+async fn put_value(
+    config: &dyn dse_core::traits::ConfigStore,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<()> {
+    let previous = config.get(key).await?;
+    config.put(key, previous.map(|e| e.version), value).await?;
+    Ok(())
+}
+
+/// Rewrite the pending list: drop entries whose key is in `done`, append `add`.
+async fn update_pending(
+    config: &dyn dse_core::traits::ConfigStore,
+    table: &str,
+    done: &[String],
+    add: Vec<serde_json::Value>,
+) -> Result<()> {
+    let key = pending_key(table);
+    let previous = config.get(&key).await?;
+    let mut pending: Vec<serde_json::Value> = previous
+        .as_ref()
+        .and_then(|e| e.value["pending"].as_array().cloned())
+        .unwrap_or_default();
+    pending.retain(|p| {
+        !p["key"]
+            .as_str()
+            .is_some_and(|k| done.iter().any(|d| d == k))
+    });
+    pending.extend(add);
+    config
+        .put(
+            &key,
+            previous.map(|e| e.version),
+            serde_json::json!({ "pending": pending }),
+        )
+        .await?;
+    Ok(())
+}
+
+/// Settle drop intents left without a receipt by an interrupted rotation: record the
+/// receipt when the backup is gone, drop it first when it is still the planned expired
+/// backup. Only tables named in an intent are ever considered.
+async fn reconcile_pending_drops(
+    admin: &dyn crate::context::SinkAdmin,
+    config: &dyn dse_core::traits::ConfigStore,
+    table: &str,
+) -> Result<()> {
+    let Some(entry) = config.get(&pending_key(table)).await? else {
+        return Ok(());
+    };
+    let pending = entry.value["pending"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut done = Vec::new();
+    for p in pending {
+        let (Some(key), Ok(record)) = (
+            p["key"].as_str(),
+            serde_json::from_value::<dse_sink_doris::swap::BackupDrop>(p["record"].clone()),
+        ) else {
+            tracing::warn!(table, entry = %p, "ignoring malformed backup drop intent");
+            continue;
+        };
+        let reconciled = match admin.reconcile_backup_drop(&record).await? {
+            dse_sink_doris::swap::ReconcileOutcome::Gone => "gone",
+            dse_sink_doris::swap::ReconcileOutcome::Dropped => "dropped",
+            dse_sink_doris::swap::ReconcileOutcome::Kept => {
+                tracing::warn!(table, archive = %record.archive, "backup drop intent still pending: backup not expired");
+                continue;
+            }
+        };
+        tracing::warn!(table, archive = %record.archive, reconciled, "backup drop receipt reconciled");
+        put_value(
+            config,
+            key,
+            serde_json::json!({"status":"completed","record":record,"reconciled":reconciled}),
+        )
+        .await?;
+        done.push(key.to_string());
+    }
+    update_pending(config, table, &done, Vec::new()).await
+}
+
 /// Persist intent before destructive IO, then persist receipts. An interrupted operation
-/// leaves a durable planned record for reconciliation, including partially completed drops.
+/// leaves durable planned records (listed under [`pending_key`]); the next rotation for the
+/// table reconciles them first.
 pub(crate) async fn rotate_backups(
     admin: &dyn crate::context::SinkAdmin,
     config: &dyn dse_core::traits::ConfigStore,
     table: &str,
     job_id: u64,
 ) -> Result<()> {
+    reconcile_pending_drops(admin, config, table).await?;
     let rotation = admin.plan_backup_rotation(table).await?;
-    for record in &rotation.drops {
-        let key = format!("backup-drop:{job_id}:{}:{}", table, record.archive);
-        let previous = config.get(&key).await?;
-        config
-            .put(
-                &key,
-                previous.map(|e| e.version),
+    if !rotation.drops.is_empty() {
+        // The list first: a crash after it but before a record leaves an entry that
+        // still carries its own record.
+        let add = rotation
+            .drops
+            .iter()
+            .map(|r| serde_json::json!({"key": drop_key(job_id, table, &r.archive), "record": r}))
+            .collect();
+        update_pending(config, table, &[], add).await?;
+        for record in &rotation.drops {
+            put_value(
+                config,
+                &drop_key(job_id, table, &record.archive),
                 serde_json::json!({"status":"planned","record":record}),
             )
             .await?;
+        }
     }
     let dropped = admin.execute_backup_rotation(&rotation).await?;
+    let mut done = Vec::new();
     for record in dropped {
-        let key = format!("backup-drop:{job_id}:{}:{}", table, record.archive);
-        let previous = config.get(&key).await?;
-        config
-            .put(
-                &key,
-                previous.map(|e| e.version),
-                serde_json::json!({"status":"completed","record":record}),
-            )
-            .await?;
+        let key = drop_key(job_id, table, &record.archive);
+        put_value(
+            config,
+            &key,
+            serde_json::json!({"status":"completed","record":record}),
+        )
+        .await?;
+        done.push(key);
+    }
+    if !done.is_empty() {
+        update_pending(config, table, &done, Vec::new()).await?;
     }
     Ok(())
 }
@@ -546,5 +654,182 @@ mod backup_audit_tests {
                 if fail { "planned" } else { "completed" }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod backup_reconcile_tests {
+    use super::*;
+    use crate::{SinkAdmin, WallClock};
+    use dse_coord_local::Local;
+    use dse_core::meta_columns::MetaColumnNames;
+    use dse_core::traits::ConfigStore;
+    use dse_engine::traits::BackupRetention;
+    use dse_sink_doris::ddl::TableDdl;
+    use dse_sink_doris::swap::{
+        BackupDrop, BackupRotation, ReconcileAction, ReconcileOutcome, backup_comment,
+        reconcile_action,
+    };
+    use std::collections::BTreeMap;
+
+    const NOW: u64 = 1_000;
+
+    /// Doris stand-in: backup tables by name with their retention deadline.
+    #[derive(Default)]
+    struct Archives {
+        tables: Mutex<BTreeMap<String, u64>>,
+        plan: Mutex<bool>,
+        fail_after: Mutex<Option<usize>>,
+        reconciled: Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl SinkAdmin for Archives {
+        fn bind(&self, _: &TableDdl) -> Result<()> {
+            Ok(())
+        }
+        async fn rename_meta_columns(
+            &self,
+            _: &TableDdl,
+            _: &MetaColumnNames,
+        ) -> Result<(TableDdl, String)> {
+            unreachable!()
+        }
+        async fn plan_backup_rotation(&self, table: &str) -> Result<BackupRotation> {
+            let drops = if *self.plan.lock().unwrap() {
+                self.tables
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, e)| **e <= NOW)
+                    .map(|(n, e)| BackupDrop {
+                        table: table.into(),
+                        archive: n.clone(),
+                        expiry_ms: *e,
+                        reason: "retention expired".into(),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Ok(BackupRotation {
+                table: table.into(),
+                drops,
+                ..Default::default()
+            })
+        }
+        async fn execute_backup_rotation(&self, plan: &BackupRotation) -> Result<Vec<BackupDrop>> {
+            let mut dropped = Vec::new();
+            for record in &plan.drops {
+                if self
+                    .fail_after
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|n| dropped.len() == n)
+                {
+                    return Err(Error::Backend("crash during drop".into()));
+                }
+                self.tables.lock().unwrap().remove(&record.archive);
+                dropped.push(record.clone());
+            }
+            Ok(dropped)
+        }
+        async fn reconcile_backup_drop(&self, record: &BackupDrop) -> Result<ReconcileOutcome> {
+            self.reconciled.lock().unwrap().push(record.archive.clone());
+            let comment = self.tables.lock().unwrap().get(&record.archive).map(|e| {
+                backup_comment(&BackupRetention {
+                    table: "lot".into(),
+                    swapped_at_ms: 0,
+                    retain_until_ms: *e,
+                })
+            });
+            Ok(
+                match reconcile_action(comment.as_deref(), "lot", record, NOW) {
+                    ReconcileAction::Gone => ReconcileOutcome::Gone,
+                    ReconcileAction::Keep => ReconcileOutcome::Kept,
+                    ReconcileAction::Drop => {
+                        self.tables.lock().unwrap().remove(&record.archive);
+                        ReconcileOutcome::Dropped
+                    }
+                },
+            )
+        }
+    }
+
+    async fn status(config: &Local, archive: &str) -> (String, Option<String>) {
+        let e = config
+            .get(&format!("backup-drop:7:lot:{archive}"))
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            e.value["status"].as_str().unwrap().to_string(),
+            e.value["reconciled"].as_str().map(str::to_string),
+        )
+    }
+
+    #[tokio::test]
+    async fn interrupted_drops_are_reconciled_on_the_next_rotation() {
+        let config = Local::new(Arc::new(WallClock));
+        let admin = Archives::default();
+        admin.tables.lock().unwrap().extend([
+            ("lot__backup_a1".to_string(), 1),
+            ("lot__backup_a2".to_string(), 2),
+            ("lot__backup_a3".to_string(), 3),
+            ("lot__shadow".to_string(), 4),
+        ]);
+        *admin.plan.lock().unwrap() = true;
+        *admin.fail_after.lock().unwrap() = Some(1);
+        // Crash after the first DROP: four intents, no receipts.
+        assert!(rotate_backups(&admin, &config, "lot", 7).await.is_err());
+        for a in [
+            "lot__backup_a1",
+            "lot__backup_a2",
+            "lot__backup_a3",
+            "lot__shadow",
+        ] {
+            assert_eq!(status(&config, a).await, ("planned".into(), None), "{a}");
+        }
+
+        // Meanwhile: a2 is dropped by hand, the shadow name is reused by a newer
+        // unexpired backup, and an expired backup appears that no intent mentions.
+        let mut t = admin.tables.lock().unwrap().clone();
+        t.remove("lot__backup_a2");
+        t.insert("lot__shadow".into(), 5_000);
+        t.insert("lot__backup_stray".into(), 1);
+        *admin.tables.lock().unwrap() = t;
+        *admin.plan.lock().unwrap() = false;
+        *admin.fail_after.lock().unwrap() = None;
+
+        rotate_backups(&admin, &config, "lot", 8).await.unwrap();
+        assert_eq!(
+            status(&config, "lot__backup_a1").await,
+            ("completed".into(), Some("gone".into()))
+        );
+        assert_eq!(
+            status(&config, "lot__backup_a2").await,
+            ("completed".into(), Some("gone".into()))
+        );
+        assert_eq!(
+            status(&config, "lot__backup_a3").await,
+            ("completed".into(), Some("dropped".into()))
+        );
+        assert_eq!(
+            status(&config, "lot__shadow").await,
+            ("completed".into(), Some("gone".into()))
+        );
+        let left = admin.tables.lock().unwrap().clone();
+        assert_eq!(
+            left.into_iter().collect::<Vec<_>>(),
+            vec![
+                ("lot__backup_stray".to_string(), 1),
+                ("lot__shadow".to_string(), 5_000)
+            ],
+            "only the planned expired backup is dropped"
+        );
+
+        // Receipts are final: the next rotation has nothing to reconcile.
+        let before = admin.reconciled.lock().unwrap().len();
+        rotate_backups(&admin, &config, "lot", 9).await.unwrap();
+        assert_eq!(admin.reconciled.lock().unwrap().len(), before);
     }
 }

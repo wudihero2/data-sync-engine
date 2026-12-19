@@ -11,7 +11,9 @@ use dse_engine::{
 use dse_sink_doris::{
     Doris, Format, LoadMode,
     apply::{Bindings, TableBinding},
-    swap::{Always, DorisSwapTarget, TxnDecision, parse_backup_comment},
+    swap::{
+        Always, BackupDrop, DorisSwapTarget, ReconcileOutcome, TxnDecision, parse_backup_comment,
+    },
 };
 use mysql_async::prelude::Queryable;
 use serde_json::{Map, Value, json};
@@ -370,6 +372,111 @@ async fn swap_under_write_gate_loses_no_rows() {
             after.iter().cloned().chain(["SEED".to_string()]).collect();
         assert_eq!(live, expect_live);
         assert_eq!(backup, before.iter().cloned().collect());
+    })
+    .await;
+}
+
+/// A crash during an audited archive drop leaves intents without receipts. Reconciliation
+/// drops only a table that is still exactly the planned expired backup.
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_backup_drop_reconciliation() {
+    with_db(|doris, db| async move {
+        let b = binding(lot_schema("lot_rec"), &db);
+        create_tables(&doris, &b).await;
+        let swap = target(&doris, &b, TxnDecision::Abort, Duration::from_secs(3600));
+        let live = b.raw(RawTarget::Live).unwrap();
+        let archive = |s: &str| format!("lot_rec__backup_{}", s.repeat(32));
+        let make = |name: String, comment: &'static str| {
+            let doris = doris.clone();
+            let db = db.clone();
+            let live = live.clone();
+            async move {
+                doris
+                    .query(&format!("CREATE TABLE `{db}`.`{name}` LIKE {live}"))
+                    .await
+                    .unwrap();
+                doris
+                    .query(&format!(
+                        "ALTER TABLE `{db}`.`{name}` MODIFY COMMENT '{comment}'"
+                    ))
+                    .await
+                    .unwrap();
+            }
+        };
+        let expired = "dse:backup=true table=lot_rec swapped_at_ms=1 retain_until_ms=2";
+        make(archive("a"), expired).await;
+        make(archive("b"), expired).await; // expired, but no intent names it
+        make(
+            b.shadow_table(),
+            "dse:backup=true table=lot_rec swapped_at_ms=1 retain_until_ms=99999999999999",
+        )
+        .await;
+        let record = |name: String, expiry_ms| BackupDrop {
+            table: "lot_rec".into(),
+            archive: name,
+            expiry_ms,
+            reason: "retention expired".into(),
+        };
+
+        // Still the planned expired backup: dropped.
+        assert_eq!(
+            swap.reconcile_backup_drop(&record(archive("a"), 2))
+                .await
+                .unwrap(),
+            ReconcileOutcome::Dropped
+        );
+        assert!(
+            swap.table_comment(&db, &archive("a"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // Already gone (the crash came after the DROP): receipt only.
+        assert_eq!(
+            swap.reconcile_backup_drop(&record(archive("a"), 2))
+                .await
+                .unwrap(),
+            ReconcileOutcome::Gone
+        );
+        assert_eq!(
+            swap.reconcile_backup_drop(&record(archive("c"), 2))
+                .await
+                .unwrap(),
+            ReconcileOutcome::Gone
+        );
+        // The planned expired shadow was replaced by a newer, retained backup: not dropped.
+        assert_eq!(
+            swap.reconcile_backup_drop(&record(b.shadow_table(), 2))
+                .await
+                .unwrap(),
+            ReconcileOutcome::Gone
+        );
+        assert!(
+            swap.table_comment(&db, &b.shadow_table())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // An intent for a backup that has not expired (clock skew) stays pending.
+        assert_eq!(
+            swap.reconcile_backup_drop(&record(b.shadow_table(), 99_999_999_999_999))
+                .await
+                .unwrap(),
+            ReconcileOutcome::Kept
+        );
+        assert!(
+            swap.table_comment(&db, &b.shadow_table())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The backup no intent names is untouched.
+        assert!(
+            swap.table_comment(&db, &archive("b"))
+                .await
+                .unwrap()
+                .is_some()
+        );
     })
     .await;
 }

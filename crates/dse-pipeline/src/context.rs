@@ -61,6 +61,13 @@ pub trait SinkAdmin: Send + Sync {
     ) -> Result<Vec<dse_sink_doris::swap::BackupDrop>> {
         Ok(Vec::new())
     }
+    /// Reconcile a planned backup drop that has no receipt. Sinks without backups keep it.
+    async fn reconcile_backup_drop(
+        &self,
+        _record: &dse_sink_doris::swap::BackupDrop,
+    ) -> Result<dse_sink_doris::swap::ReconcileOutcome> {
+        Ok(dse_sink_doris::swap::ReconcileOutcome::Kept)
+    }
 
     /// Make the sink use `ddl`'s binding (names and location) for its table.
     fn bind(&self, ddl: &TableDdl) -> Result<()>;
@@ -103,6 +110,12 @@ impl SinkAdmin for DorisAdmin {
         plan: &dse_sink_doris::swap::BackupRotation,
     ) -> Result<Vec<dse_sink_doris::swap::BackupDrop>> {
         self.swap.execute_backup_rotation(plan).await
+    }
+    async fn reconcile_backup_drop(
+        &self,
+        record: &dse_sink_doris::swap::BackupDrop,
+    ) -> Result<dse_sink_doris::swap::ReconcileOutcome> {
+        self.swap.reconcile_backup_drop(record).await
     }
 
     fn bind(&self, ddl: &TableDdl) -> Result<()> {
