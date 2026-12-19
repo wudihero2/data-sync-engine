@@ -283,3 +283,52 @@ async fn failover(op: opendal::Operator, journal: bool) {
     );
     eprintln!("PASS S3 conformance and takeover journal={journal}");
 }
+
+#[cfg(feature = "it")]
+#[tokio::test]
+async fn s3_journal_restart() {
+    use dse_coord_k8s::{ManualClock, s3::S3Election};
+    use dse_core::traits::LeaderElection;
+    if std::env::var("DSE_IT_MATRIX").as_deref() != Ok("1") {
+        return;
+    }
+    let cfg = dse_server::StateStoreConfig::from_env_with(|k| std::env::var(k).ok()).unwrap();
+    let prefix = format!(
+        "dse-journal-{}/",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let root = dse_server::stores::s3_operator(&cfg.s3, secrets().as_ref(), None)
+        .await
+        .unwrap();
+    let op = dse_server::stores::s3_operator(&cfg.s3, secrets().as_ref(), Some(&prefix))
+        .await
+        .unwrap();
+    let test = tokio::spawn(async move {
+        op.write("leader.json","journal").await.unwrap();
+        let clock = Arc::new(ManualClock::default());
+        let start = || S3Election::new(op.clone(), Default::default(), clock.clone());
+        let a = start().await.unwrap();
+        let ttl = Duration::from_secs(15);
+        let stale = a.campaign("old",ttl).await.unwrap().unwrap();
+        clock.advance(ttl);
+        let current = a.campaign("current",ttl).await.unwrap().unwrap();
+        for _ in 0..48 {
+            clock.advance(Duration::from_secs(1));
+            a.renew(&current,ttl).await.unwrap();
+        }
+        drop(a);
+        let count = op.list("terms/").await.unwrap().len();
+        assert!(count <= 32, "{count} journal slots after 50 writes");
+        assert!(!op.exists("terms/00000000000000000001.json").await.unwrap());
+        let b = start().await.unwrap();
+        assert_eq!(b.inspect_leader().await.unwrap().unwrap().token,current.token);
+        assert!(matches!(b.renew(&stale,ttl).await,Err(dse_core::Error::StaleToken)));
+        b.renew(&current,ttl).await.unwrap();
+        eprintln!("PASS create-only journal retained {count} slots after 50 writes, restarted, rejected stale renewal");
+    }).await;
+    root.delete_with(&prefix).recursive(true).await.unwrap();
+    test.unwrap();
+}

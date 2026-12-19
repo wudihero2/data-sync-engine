@@ -6,13 +6,7 @@ use dse_core::{
     traits::{LeaderElection, Lease},
 };
 use opendal::{ErrorKind, Operator};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::task::JoinSet;
 
 fn backend(e: impl std::fmt::Display) -> Error {
@@ -112,13 +106,13 @@ pub struct S3Election {
     cfg: K8sLeaseConfig,
     clock: Arc<dyn WallClock>,
     cas: bool,
-    last: Arc<AtomicU64>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Version {
     seq: u64,
     record: LeaderRecord,
 }
+const TAIL: u64 = 16;
 const HEAD: &str = "leader.json";
 impl S3Election {
     /// The operator must be rooted at a dedicated, shared election prefix.
@@ -182,9 +176,11 @@ impl S3Election {
             cfg,
             clock,
             cas: !journal,
-            last: Arc::default(),
         };
         this.read().await?;
+        if journal {
+            this.journal_tip(true).await?;
+        }
         Ok(this)
     }
     pub fn uses_if_match(&self) -> bool {
@@ -204,48 +200,61 @@ impl S3Election {
             }
             return Err(Error::Conflict);
         }
-        // Immutable slots form a contiguous sequence. Find the tip without
-        // listing the entire history on every heartbeat, even after a restart.
-        let mut lo = self.last.load(Ordering::Relaxed);
-        let mut step = 1u64;
-        let mut hi = loop {
-            let n = lo.checked_add(step).ok_or(Error::Overflow)?;
-            if !self
-                .op
-                .exists(&format!("terms/{n:020}.json"))
-                .await
-                .map_err(backend)?
-            {
-                break n;
+        for _ in 0..5 {
+            let Some(seq) = self.journal_tip(false).await? else {
+                return Ok((None, None));
+            };
+            let data = match self.op.read(&format!("terms/{seq:020}.json")).await {
+                Ok(data) => data,
+                // More than a tail of writes elapsed between LIST and GET.
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(backend(e)),
+            };
+            let v: Version = serde_json::from_slice(&data.to_vec()).map_err(backend)?;
+            if v.seq != seq {
+                return Err(backend("invalid election sequence"));
             }
-            lo = n;
-            step = step.checked_mul(2).ok_or(Error::Overflow)?;
-        };
-        while hi - lo > 1 {
-            let n = lo + (hi - lo) / 2;
-            if self
-                .op
-                .exists(&format!("terms/{n:020}.json"))
-                .await
-                .map_err(backend)?
-            {
-                lo = n;
-            } else {
-                hi = n;
+            return Ok((Some(v), None));
+        }
+        Err(Error::Conflict)
+    }
+
+    // Strong LIST supplies a durable high-water mark: the highest immutable
+    // slot is itself the marker. No mutable pointer can regress and no search
+    // depends on a contiguous prefix. Publish first, then delete only slots
+    // well behind that observed tip. Concurrent cleanups commute, and a crash
+    // anywhere in the batch leaves the same tip for the next opener.
+    async fn journal_tip(&self, prune: bool) -> Result<Option<u64>> {
+        let mut slots = Vec::new();
+        for entry in self.op.list("terms/").await.map_err(backend)? {
+            if entry.metadata().is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let seq = path
+                .strip_prefix("terms/")
+                .and_then(|s| s.strip_suffix(".json"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n != 0 && path == format!("terms/{n:020}.json"))
+                .ok_or_else(|| backend("invalid election slot name"))?;
+            slots.push(seq);
+        }
+        let tip = slots.iter().copied().max();
+        if let Some(high) = tip
+            && prune
+            && slots.iter().any(|&n| high - n >= 2 * TAIL)
+        {
+            let old = slots
+                .into_iter()
+                .filter(|&n| high - n >= TAIL)
+                .map(|n| format!("terms/{n:020}.json"));
+            if let Err(e) = self.op.delete_iter(old).await {
+                // The election write is already committed. Retry cleanup on
+                // the next write or restart without forfeiting this lease.
+                tracing::warn!(error = %e, "S3 election journal cleanup failed");
             }
         }
-        if lo == 0 {
-            return Ok((None, None));
-        }
-        let path = format!("terms/{lo:020}.json");
-        let v: Version =
-            serde_json::from_slice(&self.op.read(&path).await.map_err(backend)?.to_vec())
-                .map_err(backend)?;
-        if v.seq != lo {
-            return Err(backend("invalid election sequence"));
-        }
-        self.last.fetch_max(lo, Ordering::Relaxed);
-        Ok((Some(v), None))
+        Ok(tip)
     }
     async fn write(&self, v: Version, tag: Option<String>) -> Result<bool> {
         // In create-only mode a takeover and a renewal must race for the SAME
@@ -255,14 +264,17 @@ impl S3Election {
         } else {
             format!("terms/{:020}.json", v.seq)
         };
-        put(
+        let won = put(
             &self.op,
             &key,
             serde_json::to_vec(&v).map_err(backend)?,
             tag.as_deref(),
         )
         .await
-        .map_err(backend)
+        .map_err(backend)?;
+        // A delayed contender can recreate a deleted slot. Conditional
+        // creation alone no longer proves that this writer won the election.
+        Ok(won && (self.cas || self.journal_tip(true).await? == Some(v.seq)))
     }
     pub async fn inspect_leader(&self) -> Result<Option<LeaderRecord>> {
         let Some(v) = self.read().await?.0 else {
@@ -385,15 +397,63 @@ mod tests {
         assert!(!a.uses_if_match());
         let ttl = Duration::from_secs(15);
         let lease = a.campaign("first", ttl).await.unwrap().unwrap();
-        for _ in 0..32 {
+        // A contender read slot one and then paused before creating slot two.
+        let mut delayed = a.read().await.unwrap().0.unwrap();
+        delayed.seq = 2;
+        for _ in 0..(4 * TAIL) {
             clock.advance(Duration::from_secs(1));
             a.renew(&lease, ttl).await.unwrap();
         }
+        assert!(!op.exists("terms/00000000000000000001.json").await.unwrap());
+        assert!(op.list("terms/").await.unwrap().len() <= 2 * TAIL as usize);
+        assert!(!a.write(delayed, None).await.unwrap());
         let b = start().await.unwrap();
+        assert_eq!(
+            b.inspect_leader().await.unwrap().unwrap().token,
+            lease.token
+        );
         assert!(b.campaign("other", ttl).await.unwrap().is_none());
         clock.advance(ttl);
         let next = b.campaign("other", ttl).await.unwrap().unwrap();
         assert!(next.token > lease.token);
         assert!(matches!(a.renew(&lease, ttl).await, Err(Error::StaleToken)));
+    }
+
+    #[tokio::test]
+    async fn restart_after_interrupted_cleanup() {
+        let op = Operator::new(opendal::services::Memory::default()).unwrap();
+        let clock = Arc::new(ManualClock::default());
+        let start = || {
+            S3Election::open_checked(op.clone(), Default::default(), clock.clone(), [false, true])
+        };
+        let a = start().await.unwrap();
+        let ttl = Duration::from_secs(15);
+        let stale = a.campaign("old", ttl).await.unwrap().unwrap();
+        clock.advance(ttl);
+        let current = a.campaign("current", ttl).await.unwrap().unwrap();
+        let mut tip = a.read().await.unwrap().0.unwrap();
+        // Commit a tail without any deletes, then simulate a second crash
+        // partway through an unordered batch of deletes.
+        for seq in 3..=3 * TAIL {
+            tip.seq = seq;
+            op.write(
+                &format!("terms/{seq:020}.json"),
+                serde_json::to_vec(&tip).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        drop(a);
+        for seq in [1, 3, 6] {
+            op.delete(&format!("terms/{seq:020}.json")).await.unwrap();
+        }
+        let b = start().await.unwrap();
+        assert_eq!(op.list("terms/").await.unwrap().len(), TAIL as usize);
+        assert_eq!(
+            b.inspect_leader().await.unwrap().unwrap().token,
+            current.token
+        );
+        assert!(matches!(b.renew(&stale, ttl).await, Err(Error::StaleToken)));
+        b.renew(&current, ttl).await.unwrap();
     }
 }

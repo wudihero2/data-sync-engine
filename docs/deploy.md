@@ -285,7 +285,11 @@ export DSE_SQLITE_PATH=/var/lib/dse/dse.sqlite
 
 在每個行程設定 `DSE_COORD_MODE=s3`、相同的 `DSE_S3_ENDPOINT`、`DSE_S3_BUCKET`、`DSE_S3_REGION` 和專屬的 `DSE_S3_META_PREFIX`（預設 `dse-meta/`）。用 secret 注入 `DSE_S3_ACCESS_KEY`、`DSE_S3_SECRET_KEY` 和所有節點共用的 `DSE_K8S_RPC_SECRET`。RPC 沿用 K8s 模式的變數名稱，無須 Kubernetes API。每個 worker 設定唯一的 `DSE_WORKER_ID`、`DSE_K8S_RPC_BIND`（如 `10.0.0.5:18081`）及其他節點可連到的 `DSE_K8S_RPC_ADVERTISE_ADDR`（如 `http://10.0.0.5:18081`）。限可信任的節點存取內網 RPC 和選主物件，使用同步時鐘。meta、audit、state 預設為 S3，也可分別選 PG、Doris 或 S3。各部署請使用獨立 bucket，因為表 checkpoint 不使用 meta 前綴。
 
-選主在 meta 前綴下的 `coordination/`，需有讀、寫及刪除測試物件的權限。首次啟動優先使用 `If-Match` 更新 `leader.json`。只有更新條件可靠、無法原子建立時，請在所有節點尚未啟動且前綴全新時預先建立內容為 JSON `null` 的 `leader.json`。只有 `If-None-Match: *` 可靠時，每次換任、續約和卸任均建立一個不可變的後繼物件，續約和接手競爭同一序號。此模式以預設兩秒一次續約計算，每天約新增 43,200 個物件。模式在首次建立時固定。儲存須強一致，禁止清除、覆蓋或套用到期政策到選主歷史，否則任期可能倒退。若端點不再支援既有模式，節點拒絕啟動。
+選主在 meta 前綴下的 `coordination/`，需有讀、寫及刪除測試物件的權限。首次啟動優先使用 `If-Match` 更新 `leader.json`。只有更新條件可靠、無法原子建立時，請在所有節點尚未啟動且前綴全新時預先建立內容為 JSON `null` 的 `leader.json`。只有 `If-None-Match: *` 可靠時，每次換任、續約和卸任均建立一個不可變的後繼物件，續約和接手競爭同一序號。模式在首次建立時固定。若端點不再支援既有模式，節點拒絕啟動。
+
+僅能建立物件的模式要求 `terms/` 的 LIST 與 GET 都有強一致性，並允許列出與刪除舊物件。節點用 LIST 找出最大序號，再讀取該物件，不依賴從第一筆開始的連續紀錄。寫入後也會核對最大序號，避免延遲的舊請求重建已刪除的物件而誤認選主成功。正常情況累積到第 33 筆時保留最新 16 筆。清理中斷不會刪到最新紀錄，重啟或下次寫入會重新檢查。刪除失敗時會記錄警告，請檢查權限。啟用版本控制的儲存桶仍可能保留舊版本。
+
+**從未清理歷史的舊版升級時，請先停用所有舊版節點，再啟動新版。** 舊版從第一筆開始尋找，清理後不得混用或回退至舊版。禁止手動清除、覆蓋或套用到期政策到選主物件，否則任期可能倒退。
 
 ## 5. Prometheus `/metrics` 與 KEDA 自動擴縮
 
