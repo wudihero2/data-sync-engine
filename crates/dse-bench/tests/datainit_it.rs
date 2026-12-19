@@ -17,6 +17,7 @@
 //!    verifies the row count and checksums in raw_v.
 //!
 //! Environment:
+//! - `DSE_IT_DATAINIT_READ_ONLY=1`: compare both planners on one seed without loading Doris.
 //! - `DSE_ORACLE_DSN`, `DSE_ORACLE_USER` / `_PASSWORD`, `DSE_ORACLE_OWNER` / `_OWNER_PASSWORD`
 //! - `DSE_DORIS_MYSQL_HOST`, `DSE_DORIS_MYSQL_PORT`, `DSE_DORIS_USER`, `DSE_DORIS_PASSWORD`,
 //!   optional `DSE_DORIS_BE_HOST`
@@ -41,7 +42,9 @@ use dse_pipeline::{
 };
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::DdlOptions;
-use dse_source_oracle::{CdcColumnNames, OracleConfig, SourceSchemaOptions};
+use dse_source_oracle::{
+    CdcColumnNames, ChunkMethod, OracleConfig, PlanRequest, SourceSchemaOptions,
+};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -621,6 +624,56 @@ async fn datainit_large_table() {
     }
 }
 
+/// Pin each request to one strategy so an exact-plan error cannot become a sampled result.
+async fn compare_planners(env: &Env, source: &OracleEngineSource, t: &str, table: &str) -> String {
+    let schema = source
+        .client()
+        .source_schema(&env.owner, t, None, &SourceSchemaOptions::default())
+        .await
+        .unwrap();
+    source.register(table, schema, None);
+    let mut report = format!("# Streaming read of {} rows\n", env.rows);
+    for &n in &env.splits {
+        for method in [ChunkMethod::IndexFfs, ChunkMethod::SampleBlock] {
+            if let Some(reason) = guard_tripped(env) {
+                panic!("guard before planning: {reason}");
+            }
+            let start = Instant::now();
+            let meta = source.client().table_metadata(&env.owner, t).await.unwrap();
+            let mut request = PlanRequest::new(9, table, n);
+            if method == ChunkMethod::IndexFfs {
+                request.method = method;
+                request.target_chunks = Some(n);
+                request.timeout = Some(Duration::from_secs(120));
+            }
+            let mut splits = source.client().plan_chunks(&meta, &request).await.unwrap();
+            let planning = start.elapsed();
+            eprintln!(
+                "[datainit] {method:?} planned {} splits in {planning:.3?}",
+                splits.len()
+            );
+            let mut counts = Vec::new();
+            let start = Instant::now();
+            for split in &mut splits {
+                split.table = table.to_owned();
+                let mut reader = source.open_reader();
+                let mut rows = 0u64;
+                while let Some(batch) = reader.read(split).await.unwrap() {
+                    rows += batch.num_rows() as u64;
+                    if let Some(reason) = guard_tripped(env) {
+                        panic!("guard during streaming read: {reason}");
+                    }
+                }
+                counts.push(rows);
+            }
+            let read = start.elapsed();
+            assert_eq!(counts.iter().sum::<u64>(), env.rows);
+            writeln!(report, "\n{method:?} requested {n}, planned {} in {planning:.3?}, read in {read:.3?} ({:.0} rows/s), rows per split {counts:?}", counts.len(), env.rows as f64 / read.as_secs_f64()).unwrap();
+        }
+    }
+    report
+}
+
 async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> String {
     let total_start = Instant::now();
     let (e2, t2) = (env.clone(), t.clone());
@@ -635,12 +688,6 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
         panic!("memory guard tripped after seeding: {r}");
     }
 
-    for d in [db.clone(), format!("{db}_v")] {
-        doris
-            .query(&format!("CREATE DATABASE `{d}`"))
-            .await
-            .unwrap();
-    }
     let secrets = Arc::new(Secrets(HashMap::from([(
         "src".to_string(),
         env.password.clone(),
@@ -650,6 +697,16 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
         secrets.clone(),
     )
     .unwrap();
+    if std::env::var("DSE_IT_DATAINIT_READ_ONLY").as_deref() == Ok("1") {
+        return compare_planners(&env, &source, &t, &table).await;
+    }
+
+    for d in [db.clone(), format!("{db}_v")] {
+        doris
+            .query(&format!("CREATE DATABASE `{d}`"))
+            .await
+            .unwrap();
+    }
     let clock = Arc::new(WallClock);
     let settings = PipelineSettings {
         drain_timeout: Duration::from_secs(120),
