@@ -51,9 +51,9 @@ metaStore:
     prefix: dse-meta/
     # Whether the S3 store supports conditional writes (If-None-Match: * and If-Match). Some
     # S3-compatible stores (older Ceph RGW, some NAS built-in S3) do not: run
-    # scripts/s3-cas-check.sh against yours before going live. Without them only a single
-    # writer is safe, so with coordination.mode=pg the chart then requires one server and one
-    # worker replica; with k8s the leader is the single writer anyway.
+    # scripts/s3-cas-check.sh against yours before going live. Set false when they are missing
+    # (or accepted but ignored): writes then need one writer at a time, which k8s mode gets from
+    # the leader and pg mode from a short PostgreSQL lock per write (scope meta:write).
     conditionalWrites: true
 
 # auditStore: the append-only audit log. Empty: same as metaStore.mode.

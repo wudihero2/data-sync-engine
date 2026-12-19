@@ -96,17 +96,15 @@ expect_render_failure "secrets.s3.endpoint and secrets.s3.bucket are required" -
 expect_render_failure "secrets.s3.existingSecret is required" --set stateStore.mode=s3 --set secrets.s3.existingSecret= "${S3_ARGS[@]}"
 expect_render_failure "secrets.postgres.existingSecret is required" "${K8S_ARGS[@]}" --set stateStore.mode=pg --set secrets.postgres.existingSecret=
 expect_render_failure "secrets.postgres.existingSecret is required" --set secrets.postgres.existingSecret=
-# pg coordination has no leader: single-writer meta backends need exactly one server and one worker.
-SINGLE="allows only one writer and pg mode has no leader"
-expect_render_failure "metaStore.mode=doris with coordination.mode=pg ${SINGLE}" --set metaStore.mode=doris
-expect_render_failure "metaStore.mode=doris with coordination.mode=pg ${SINGLE}" --set metaStore.mode=doris --set server.replicas=1 --set worker.replicas=2
-expect_render_failure "metaStore.mode=doris with coordination.mode=pg ${SINGLE}" --set metaStore.mode=doris --set server.replicas=1 --set worker.replicas=1 --set keda.enabled=true
-expect_render_failure "auditStore.mode=doris with coordination.mode=pg ${SINGLE}" --set auditStore.mode=doris --set server.replicas=1
-expect_render_failure "metaStore.mode=s3 without conditional writes with coordination.mode=pg" --set metaStore.mode=s3 "${S3_ARGS[@]}" --set metaStore.s3.conditionalWrites=false
 # The workable ones render.
 helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set stateStore.mode=doris >/dev/null
 helm template x "${CHART_DIR}" -n dse --set stateStore.mode=s3 "${S3_ARGS[@]}" >/dev/null
-helm template x "${CHART_DIR}" -n dse --set metaStore.mode=doris --set server.replicas=1 --set worker.replicas=1 >/dev/null
+# pg coordination with single-writer meta (doris, s3 without CAS) and several replicas: PG
+# serializes their writes, so no replica limit.
+helm template x "${CHART_DIR}" -n dse --set metaStore.mode=doris --set server.replicas=3 --set worker.replicas=3 --set keda.enabled=true >/dev/null
+helm template x "${CHART_DIR}" -n dse --set metaStore.mode=s3 --set metaStore.s3.conditionalWrites=false "${S3_ARGS[@]}" \
+    --set server.replicas=2 --set worker.replicas=2 >/dev/null
+helm template x "${CHART_DIR}" -n dse --set auditStore.mode=doris --set server.replicas=2 >/dev/null
 helm template x "${CHART_DIR}" -n dse --set metaStore.mode=s3 "${S3_ARGS[@]}" --set server.replicas=3 >/dev/null
 helm template x "${CHART_DIR}" -n dse "${K8S_ARGS[@]}" --set metaStore.mode=s3 --set stateStore.mode=s3 \
     --set metaStore.s3.conditionalWrites=false "${S3_ARGS[@]}" --set server.replicas=3 >/dev/null
@@ -117,9 +115,11 @@ for want in 'name: DSE_PG_URL$' 'name: DSE_META_STORE_MODE' 'value: "pg"'; do
     [[ "$(grep -c -- "${want}" <<<"${K8S_PG}")" -ge 2 ]] || { echo "[helm-check] k8s+pg render lacks '${want}' on server and worker" >&2; exit 1; }
 done
 # pg coordination with doris meta: the server gets the Doris connection even with a pg stateStore.
-PG_DORIS="$(helm template x "${CHART_DIR}" -n dse --set metaStore.mode=doris --set server.replicas=1 --set worker.replicas=1 --show-only templates/deployment-server.yaml)"
+PG_DORIS="$(helm template x "${CHART_DIR}" -n dse --set metaStore.mode=doris --show-only templates/deployment-server.yaml)"
 grep -q 'name: dse-doris-secret' <<<"${PG_DORIS}" || { echo "[helm-check] server lacks the Doris secret with metaStore.mode=doris" >&2; exit 1; }
 grep -q 'value: "doris"' <<<"${PG_DORIS}" || { echo "[helm-check] server lacks DSE_META_STORE_MODE=doris" >&2; exit 1; }
+NOCAS="$(helm template x "${CHART_DIR}" -n dse --set metaStore.mode=s3 --set metaStore.s3.conditionalWrites=false "${S3_ARGS[@]}" --show-only templates/deployment-worker.yaml)"
+grep -A1 'name: DSE_S3_META_CONDITIONAL_WRITES' <<<"${NOCAS}" | grep -q 'value: "false"' || { echo "[helm-check] worker lacks DSE_S3_META_CONDITIONAL_WRITES=false" >&2; exit 1; }
 if helm template x "${CHART_DIR}" --set server.oidc.enabled=true \
     --set server.oidc.issuerUrl=https://sso.example.com/realms/corp \
     --set server.oidc.clientSecret.existingSecret=s \

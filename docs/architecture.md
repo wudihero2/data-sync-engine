@@ -167,8 +167,11 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
   | `k8s` | **leader**：config 走 leader 轉送的 `ConfigStore`，稽核、session、token、覆核也走同一條內部 RPC（`/internal/v1/console/op`，帶 term 防舊任期）；server 是只當 client 的節點 | 可以，任何 meta 後端都只有一個寫入者 |
   | `pg` + meta `pg` | 各 pod 直接寫，靠 row lock 與 `version` 樂觀鎖 | 可以 |
   | `pg` + meta `s3`（支援 `If-Match` / `If-None-Match`） | 各 pod 直接寫，靠條件寫入 | 可以 |
-  | `pg` + meta `doris`，或不支援條件寫入的 `s3` | 沒有 leader，只能單一寫入者 | 不行：Chart 要求 server 與 worker 都是 1 個 replica |
+  | `pg` + meta `doris`，或不支援條件寫入的 `s3` | 沒有 leader，用 PG 當鎖：每筆寫入先取得 `ConcurrencyLimiter` 範圍 `meta:write` 的唯一名額（短 TTL 的 PG 租約），讀取、檢查、寫入後釋放；取不到就失敗，不會無鎖寫入（`dse_core::meta_lock`） | 可以 |
   | `local` | 單一行程，SQLite | 不適用 |
+
+  **已知限制：Doris 的寫入無法 fencing。** 不論 leader 的 Lease 還是 `meta:write` 的 PG 租約，都只決定「誰該寫」，Doris（與不支援條件寫入的 S3）不會拒絕過期持有者的寫入。一個寫入者若在檢查之後、寫入之前被凍結（GC 停頓、VM 暫停、網路分割）超過租約或鎖的 TTL，醒來時仍可能落下**一筆**遲到的寫入，而新的持有者已經在寫。兩種協調模式都有這個可能。讀取端依賴版本檢查：設定的每筆寫入帶 `version`，下一次寫入會因版本不符而衝突，`config_version` 遞增讓各 pod 重新載入；稽核的 id 可能因此重複一筆。PG（row lock）與支援條件寫入的 S3（`If-Match`）沒有這個問題，需要嚴格保證時請選它們。
+
 
 - 兩種模式都提供 CLI（`dse config export / import` 與 `dse meta show / history / set-profile / rename`）匯出 / 匯入 YAML（包含全域 `meta_profile` 與各表凍結映射），方便備份、搬環境或做版本控管；既有表的 `meta_columns` 不可直接透過 `config import` 改寫，必須走 `dse meta rename` 的預覽與雙人覆核流程。
 

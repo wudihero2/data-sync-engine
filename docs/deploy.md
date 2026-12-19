@@ -192,19 +192,25 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 3. 企業內網 MinIO 多使用 path-style URL，請將 `secrets.s3.pathStyle` 維持為 `true`，並將 `secrets.s3.endpoint` 指向內部 HTTPS/HTTP 端點（若為自簽憑證，請透過信任憑證掛載至容器 CA 路徑）。
 
 4. 保留：每次寫入 checkpoint 成功後，worker 會刪掉最舊的物件，每張表最多保留 11 份（預設保留 10 份，加上剛寫入的 1 份）。
-5. **`metaStore.mode=s3` 需要條件寫入**：S3 metaStore 用 `If-None-Match: *` 建立、`If-Match` 取代來防止兩個寫入者互相覆蓋，物件放在 `metaStore.s3.prefix`（預設 `dse-meta/`）之下。有些 S3 相容儲存（較舊的 Ceph RGW、部分 NAS 內建的 S3）不支援，請先用 `scripts/s3-cas-check.sh` 檢查。不支援時把 `metaStore.s3.conditionalWrites` 設為 `false`：k8s 模式下 leader 本來就是唯一寫入者，不受影響；pg 協調模式沒有 leader，Chart 會要求 server 與 worker 都只有 1 個 replica。
+5. **`metaStore.mode=s3` 需要條件寫入**：S3 metaStore 用 `If-None-Match: *` 建立、`If-Match` 取代來防止兩個寫入者互相覆蓋，物件放在 `metaStore.s3.prefix`（預設 `dse-meta/`）之下。有些 S3 相容儲存（較舊的 Ceph RGW、部分 NAS 內建的 S3）不支援，請先用 `scripts/s3-cas-check.sh` 檢查。不支援時（或接受標頭卻不照做時）把 `metaStore.s3.conditionalWrites` 設為 `false`（環境變數 `DSE_S3_META_CONDITIONAL_WRITES=false`）：k8s 模式下寫入本來就經 leader；pg 協調模式下每筆寫入先取得 PG 的短期鎖（見 4.2）。兩種情況都可以多個 replica。
 
 **`dse-server` 也讀同一個 StateStore**：Console 的 checkpoint 畫面，以及 Replay、Purge 的防護檢查，都從 worker 使用的 StateStore 讀取。server 讀取的環境變數與 worker 相同：`DSE_STATE_STORE_MODE`（未設定時沿用 `DSE_STORE_MODE`）；`doris` 用 `DSE_DORIS_MYSQL_HOST`、`DSE_DORIS_MYSQL_PORT`、`DSE_DORIS_USER`、`DSE_DORIS_PASSWORD_SECRET_REF`、`DSE_DORIS_META_DB`；`s3` 用 `DSE_S3_ENDPOINT`、`DSE_S3_BUCKET`、`DSE_S3_REGION`、`DSE_S3_PATH_STYLE`、`DSE_S3_ACCESS_KEY_SECRET_REF`、`DSE_S3_SECRET_KEY_SECRET_REF`。secret 參照支援 `env:` 與 `file:`。StateStore 連不上時，server 仍會啟動；但需要 checkpoint 的 Replay 或 Purge 會被拒絕，錯誤訊息寫明是 StateStore 讀不到。任何角色用 `pg` 時都需要 `DSE_PG_URL`，不論協調模式。Chart 會把 `stateStore` 的設定同時給 server 與 worker；`stateStore.mode=doris` 時兩者都從 `secrets.doris` 讀密碼，並使用 `stateStore.doris.metaDb`（預設 `dse_meta`）。
 
 ### 4.2 各存放處的選擇與 Chart 的檢查
 
-`coordination.mode`（`pg` | `k8s`）、`metaStore.mode`、`auditStore.mode`、`stateStore.mode`（各為 `pg` | `doris` | `s3`）各自選擇。`metaStore.mode` 留空時，pg 協調用 `pg`，k8s 協調用 `doris`；`auditStore.mode` 留空時跟 `metaStore.mode` 相同。Chart 依各角色實際用到的後端，把 `DSE_PG_URL`（`secrets.postgres`）、Doris 連線（`secrets.doris`）與 S3 設定（`secrets.s3`）同時給 server 與 worker，並設定 `DSE_META_STORE_MODE`、`DSE_AUDIT_STORE_MODE`、`DSE_S3_META_PREFIX`。
+`coordination.mode`（`pg` | `k8s`）、`metaStore.mode`、`auditStore.mode`、`stateStore.mode`（各為 `pg` | `doris` | `s3`）各自選擇。`metaStore.mode` 留空時，pg 協調用 `pg`，k8s 協調用 `doris`；`auditStore.mode` 留空時跟 `metaStore.mode` 相同。Chart 依各角色實際用到的後端，把 `DSE_PG_URL`（`secrets.postgres`）、Doris 連線（`secrets.doris`）與 S3 設定（`secrets.s3`）同時給 server 與 worker，並設定 `DSE_META_STORE_MODE`、`DSE_AUDIT_STORE_MODE`、`DSE_S3_META_PREFIX`、`DSE_S3_META_CONDITIONAL_WRITES`。
+
+**單一寫入者的 meta 後端**（Doris，以及不支援條件寫入的 S3）本身無法在多個寫入者之間仲裁。兩種協調模式各自保證一次只有一個寫入：
+
+- k8s：所有 meta 與稽核寫入經 leader 執行（見第 4 節）。
+- pg：沒有 leader，改用 PG 當鎖服務。server 與 worker 的每一筆寫入（設定、session、API token、雙人覆核、稽核）先取得 `ConcurrencyLimiter` 範圍 `meta:write` 唯一的名額（PG 租約，TTL 10 秒），再做「讀取、檢查、寫入」，然後釋放。等不到名額 5 秒就回 busy（HTTP 503）；PG 連不上時拒絕寫入，不會在沒有鎖的情況下寫；寫入超過 TTL 的 80% 會被中止並回 busy，避免名額過期後還在寫。讀取不加鎖。每筆寫入多一次 PG 來回，meta 寫入量低，影響不大。
+
+因此 `server.replicas`、`worker.replicas` 與 KEDA 在所有支援的組合下都不受限制。
 
 Chart 會在 render 時拒絕無法運作的組合，並說明原因：
 
 - `sqlite` 或 `local`（任何角色，或 `coordination.mode=local`）：只適合單機，server 與 worker 在不同 pod，無法共用一個 SQLite 檔或行程記憶體。
 - 用到 `pg` 卻沒有 `secrets.postgres.existingSecret`；用到 `doris` 卻沒有啟用 `secrets.doris`；用到 `s3` 卻缺少 `secrets.s3.existingSecret`、`endpoint` 或 `bucket`。
-- **pg 協調 + 單一寫入者的 meta 後端**：`metaStore` 或 `auditStore` 是 `doris`，或是 `s3` 且 `metaStore.s3.conditionalWrites=false` 時，pg 協調模式沒有 leader 可以轉送寫入，Chart 要求 `server.replicas=1`、`worker.replicas=1` 且 `keda.enabled=false`。worker 也會寫設定（例如表的狀態），所以只限制 server 不夠；即使如此仍有 server 與 worker 兩個寫入者，只是寫的資料大致不重疊。要多個 replica，請改用 `coordination.mode=k8s`（寫入經 leader）、`metaStore.mode=pg`，或支援條件寫入的 S3。
 
 k8s+pg（PG 只當存放處）與 k8s+s3 都可以使用。`scripts/helm-check.sh` 會逐一檢查上述正反兩面的情況。
 

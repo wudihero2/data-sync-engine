@@ -1,6 +1,6 @@
 # Example values for PostgreSQL coordination + PostgreSQL meta and StateStore (default production mode).
-# metaStore.mode=doris (or s3 without conditional writes) would need server.replicas=1 and
-# worker.replicas=1 here: pg coordination has no leader to route meta writes through.
+# metaStore.mode=doris (or s3 without conditional writes) also works here with several
+# replicas: each of their writes takes a short PostgreSQL lock (scope meta:write) first.
 # All credentials are referenced via pre-created Kubernetes Secrets (`existingSecret`).
 
 image:

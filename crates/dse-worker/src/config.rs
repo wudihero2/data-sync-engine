@@ -325,7 +325,7 @@ pub struct WorkerConfig {
 }
 
 /// metaStore and auditStore selection (`DSE_META_STORE_MODE`, `DSE_AUDIT_STORE_MODE`,
-/// `DSE_SQLITE_PATH`, `DSE_S3_META_PREFIX`). Unset modes keep the coordination default: the
+/// `DSE_SQLITE_PATH`, `DSE_S3_META_PREFIX`, `DSE_S3_META_CONDITIONAL_WRITES`). Unset modes keep the coordination default: the
 /// coordination store itself with `local` and `pg`, `doris` with `k8s`. The server must use the
 /// same values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +338,9 @@ pub struct MetaStoreConfig {
     pub sqlite_path: Option<String>,
     #[serde(default)]
     pub s3_prefix: Option<String>,
+    /// `DSE_S3_META_CONDITIONAL_WRITES`: `false` treats the S3 metaStore as single-writer.
+    #[serde(default)]
+    pub s3_conditional_writes: Option<bool>,
 }
 
 impl Default for WorkerConfig {
@@ -498,6 +501,18 @@ impl WorkerConfig {
         }
         if let Some(v) = get("DSE_S3_META_PREFIX") {
             self.meta_store.s3_prefix = Some(v);
+        }
+        if let Some(v) = get("DSE_S3_META_CONDITIONAL_WRITES") {
+            self.meta_store.s3_conditional_writes =
+                Some(match v.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => true,
+                    "false" | "0" | "no" => false,
+                    other => {
+                        return Err(Error::InvalidInput(format!(
+                            "DSE_S3_META_CONDITIONAL_WRITES must be true or false, got '{other}'"
+                        )));
+                    }
+                });
         }
 
         // StateStore overrides

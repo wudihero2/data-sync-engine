@@ -101,6 +101,9 @@ async fn meta_store_config(
         .map(MetaStoreMode::parse)
         .transpose()?;
     sc.meta.sqlite_path = m.sqlite_path.clone();
+    if let Some(c) = m.s3_conditional_writes {
+        sc.meta.s3_conditional_writes = c;
+    }
     if let Some(p) = &m.s3_prefix {
         let p = p.trim().trim_start_matches('/');
         sc.meta.s3_prefix = if p.ends_with('/') {
@@ -317,9 +320,16 @@ impl WorkerStores {
                         let sc =
                             meta_store_config(cfg, dse_server::StoreMode::Pg, secrets.as_ref())
                                 .await?;
+                        // No leader in pg coordination: PG serializes the writes of a
+                        // single-writer metaStore (Doris, S3 without conditional writes).
+                        let lock = dse_core::meta_lock::MetaWriteLock::new(
+                            Arc::clone(&coord) as _,
+                            &dse_server::store_select::meta_lock_owner(&cfg.worker_id),
+                        );
                         let meta =
                             dse_server::store_select::open_meta_stores(&sc, Arc::clone(&secrets))
-                                .await?;
+                                .await?
+                                .serialize_single_writer(&lock);
                         let revs: Arc<dyn MetaRevisionStore> = match meta.revisions {
                             Some(r) => r,
                             None => Arc::new(dse_server::ConfigMetaRevisionStore(Arc::clone(

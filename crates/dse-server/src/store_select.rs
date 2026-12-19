@@ -12,6 +12,13 @@
 //! - `DSE_PG_URL` for every role on `pg`; `DSE_DORIS_*` for `doris`; `DSE_S3_*` plus
 //!   `DSE_S3_META_PREFIX` (default `dse-meta/`) for `s3`; `DSE_SQLITE_PATH` for `sqlite`.
 //!
+//! - `DSE_S3_META_CONDITIONAL_WRITES` (default `true`): `false` treats the S3 metaStore as
+//!   single-writer.
+//!
+//! Single-writer meta backends (Doris, and S3 without conditional writes) need one writer at a
+//! time. In pg coordination each of their writes takes the one slot of the `meta:write` PG
+//! limiter scope first ([`dse_core::meta_lock`]); in k8s coordination the leader applies them.
+//!
 //! In k8s mode the server never runs for leader. It starts a client-only coordination node
 //! (internal RPC bound to `127.0.0.1:0`, no election loop) that finds the leader from the
 //! Kubernetes Lease and forwards the work queue, run-now, worker and lease views to it, and it
@@ -36,6 +43,10 @@ use crate::tokens::{ApiTokenStore, InMemoryApiTokenStore};
 use dse_coord_k8s::{K8sCoordConfig, K8sCoordNode, K8sLeaseConfig, TrackedTables};
 use dse_coord_local::Local;
 use dse_coord_pg::PgCoord;
+use dse_core::meta_lock::{
+    LockedApiTokenStore, LockedApprovalStore, LockedAuditStore, LockedConfigStore,
+    LockedSessionStore, MetaWriteLock,
+};
 use dse_core::traits::{
     ConfigStore, LeaderElection, LeaseStore, RuntimeInspector, SecretProvider, StateStore,
     WorkQueue, WorkerRegistry,
@@ -103,6 +114,10 @@ pub struct MetaSelection {
     pub sqlite_path: Option<String>,
     /// Object prefix of the S3 metaStore and auditStore inside `DSE_S3_BUCKET`.
     pub s3_prefix: String,
+    /// `DSE_S3_META_CONDITIONAL_WRITES` (default true). `false` treats the S3 metaStore as
+    /// single-writer even when the client reports conditional-write support (an S3-compatible
+    /// store that accepts the headers but ignores them).
+    pub s3_conditional_writes: bool,
 }
 
 impl Default for MetaSelection {
@@ -112,6 +127,7 @@ impl Default for MetaSelection {
             audit: None,
             sqlite_path: None,
             s3_prefix: "dse-meta/".into(),
+            s3_conditional_writes: true,
         }
     }
 }
@@ -128,6 +144,17 @@ impl MetaSelection {
             s.audit = Some(MetaStoreMode::parse(&v)?);
         }
         s.sqlite_path = get("DSE_SQLITE_PATH");
+        if let Some(v) = get("DSE_S3_META_CONDITIONAL_WRITES") {
+            s.s3_conditional_writes = match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => true,
+                "false" | "0" | "no" => false,
+                other => {
+                    return Err(Error::InvalidInput(format!(
+                        "DSE_S3_META_CONDITIONAL_WRITES must be true or false, got '{other}'"
+                    )));
+                }
+            };
+        }
         if let Some(v) = get("DSE_S3_META_PREFIX") {
             let v = v.trim().trim_start_matches('/');
             s.s3_prefix = if v.ends_with('/') {
@@ -305,6 +332,22 @@ impl Backends<'_> {
         Ok(s)
     }
 
+    /// Whether `mode` (already opened) cannot arbitrate between several writers: Doris, and S3
+    /// without conditional writes.
+    fn single_writer(&self, mode: MetaStoreMode) -> bool {
+        match mode {
+            MetaStoreMode::Doris => true,
+            MetaStoreMode::S3 => {
+                !(self.cfg.meta.s3_conditional_writes
+                    && self
+                        .s3_meta
+                        .as_ref()
+                        .is_some_and(S3MetaStore::supports_conditional_writes))
+            }
+            _ => false,
+        }
+    }
+
     async fn meta(&mut self, mode: MetaStoreMode) -> Result<MetaStores> {
         Ok(match mode {
             MetaStoreMode::Local => {
@@ -391,6 +434,94 @@ pub struct MetaBackends {
     pub console: dse_coord_k8s::ConsoleBackends,
     /// Native meta-column revision store, when the backend has one.
     pub revisions: Option<Arc<dyn MetaRevisionStore>>,
+    /// The metaStore (config, sessions, tokens, approvals) cannot arbitrate between writers.
+    pub single_writer_meta: bool,
+    /// The auditStore cannot arbitrate between writers.
+    pub single_writer_audit: bool,
+}
+
+impl MetaBackends {
+    /// In coordination without a leader (pg), serialize the writes of the single-writer stores
+    /// through `lock` (a one-slot PG limiter scope). Multi-writer stores are returned as they are.
+    pub fn serialize_single_writer(self, lock: &MetaWriteLock) -> Self {
+        let (config, console) = lock_single_writer(
+            self.config,
+            self.console,
+            lock,
+            self.single_writer_meta,
+            self.single_writer_audit,
+        );
+        Self {
+            config,
+            console,
+            ..self
+        }
+    }
+}
+
+/// Wrap the single-writer stores' writes in `lock`.
+pub fn lock_single_writer(
+    config: Arc<dyn ConfigStore>,
+    console: dse_coord_k8s::ConsoleBackends,
+    lock: &MetaWriteLock,
+    meta: bool,
+    audit: bool,
+) -> (Arc<dyn ConfigStore>, dse_coord_k8s::ConsoleBackends) {
+    let l = || lock.clone();
+    let config: Arc<dyn ConfigStore> = if meta {
+        Arc::new(LockedConfigStore {
+            inner: config,
+            lock: l(),
+        })
+    } else {
+        config
+    };
+    let c = console;
+    let console = dse_coord_k8s::ConsoleBackends {
+        audit: if audit {
+            Arc::new(LockedAuditStore {
+                inner: c.audit,
+                lock: l(),
+            })
+        } else {
+            c.audit
+        },
+        session: if meta {
+            Arc::new(LockedSessionStore {
+                inner: c.session,
+                lock: l(),
+            })
+        } else {
+            c.session
+        },
+        api_token: if meta {
+            Arc::new(LockedApiTokenStore {
+                inner: c.api_token,
+                lock: l(),
+            })
+        } else {
+            c.api_token
+        },
+        approval: if meta {
+            Arc::new(LockedApprovalStore {
+                inner: c.approval,
+                lock: l(),
+            })
+        } else {
+            c.approval
+        },
+    };
+    (config, console)
+}
+
+/// The process-wide [`MetaWriteLock`] owner: the pod name (or host) plus the process id, so two
+/// processes never share an owner even with the default name.
+pub fn meta_lock_owner(default_name: &str) -> String {
+    let name = std::env::var("POD_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_name.to_string());
+    format!("{name}:{}", std::process::id())
 }
 
 /// Open the metaStore and auditStore selected by `cfg` (the coordination parts are not built).
@@ -432,6 +563,8 @@ pub async fn open_meta_stores(
             approval: meta.approval,
         },
         revisions: meta.revisions,
+        single_writer_meta: b.single_writer(meta_mode),
+        single_writer_audit: b.single_writer(audit_mode),
     })
 }
 
@@ -552,6 +685,15 @@ impl StoreBundle {
                     .pg_coord("coordination")
                     .await
                     .map_err(|e| unreachable("coordination", "pg", e))?;
+                // No leader to route through: PG serializes the single-writer stores' writes.
+                let (meta_single, audit_single) =
+                    (b.single_writer(meta_mode), b.single_writer(audit_mode));
+                if meta_single || audit_single {
+                    let lock =
+                        MetaWriteLock::new(Arc::clone(&c) as _, &meta_lock_owner("dse-server"));
+                    (config_store, console) =
+                        lock_single_writer(config_store, console, &lock, meta_single, audit_single);
+                }
                 Coord {
                     lease: Arc::clone(&c) as _,
                     election: Arc::clone(&c) as _,
@@ -720,6 +862,7 @@ mod tests {
                 "DSE_AUDIT_STORE_MODE" => Some("pg"),
                 "DSE_SQLITE_PATH" => Some("/data/dse.sqlite"),
                 "DSE_S3_META_PREFIX" => Some("/prod/meta"),
+                "DSE_S3_META_CONDITIONAL_WRITES" => Some("false"),
                 _ => None,
             }
             .map(str::to_string)
@@ -729,6 +872,14 @@ mod tests {
         assert_eq!(s.audit, Some(MetaStoreMode::Pg));
         assert_eq!(s.sqlite_path.as_deref(), Some("/data/dse.sqlite"));
         assert_eq!(s.s3_prefix, "prod/meta/");
+        assert!(!s.s3_conditional_writes);
+        assert!(MetaSelection::default().s3_conditional_writes);
+        assert!(
+            MetaSelection::from_env_with(|k| {
+                (k == "DSE_S3_META_CONDITIONAL_WRITES").then(|| "maybe".to_string())
+            })
+            .is_err()
+        );
         assert!(
             MetaSelection::from_env_with(|k| {
                 (k == "DSE_META_STORE_MODE").then(|| "cassandra".to_string())

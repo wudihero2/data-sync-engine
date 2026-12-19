@@ -56,16 +56,8 @@ Call with (dict "ctx" . "store" "pg").
 {{- fail "secrets.s3.endpoint and secrets.s3.bucket are required when a store uses s3" -}}
 {{- end -}}
 {{- end -}}
-{{- /* Single-writer meta backends: only k8s mode has a leader to route their writes through. */ -}}
-{{- if eq .Values.coordination.mode "pg" -}}
-{{- range $pair := list (list "metaStore" (include "dse.metaMode" .)) (list "auditStore" (include "dse.auditMode" .)) -}}
-{{- $role := index $pair 0 -}}{{- $m := index $pair 1 -}}
-{{- $single := or (eq $m "doris") (and (eq $m "s3") (not $.Values.metaStore.s3.conditionalWrites)) -}}
-{{- if and $single (or (ne (int $.Values.server.replicas) 1) (ne (int $.Values.worker.replicas) 1) $.Values.keda.enabled) -}}
-{{- fail (printf "%s.mode=%s%s with coordination.mode=pg allows only one writer and pg mode has no leader to route meta writes through, so server.replicas and worker.replicas must be 1 (and keda.enabled false); for several replicas use coordination.mode=k8s (writes go through the leader), metaStore.mode=pg, or s3 with conditional writes (scripts/s3-cas-check.sh)" $role $m (ternary " without conditional writes" "" (eq $m "s3"))) -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
+{{- /* Single-writer meta backends (doris, s3 without conditional writes) need no replica
+limit: k8s mode routes their writes through the leader, pg mode serializes them with a PG lock. */ -}}
 {{- $cookieSecure := toString .Values.server.cookieSecure -}}
 {{- if and (ne $cookieSecure "") (ne $cookieSecure "true") (ne $cookieSecure "false") -}}
 {{- fail (printf "server.cookieSecure must be empty, true or false, got '%s'" $cookieSecure) -}}
@@ -218,6 +210,8 @@ server and worker pods. All credentials come strictly from SecretKeyRef.
 {{- if or .Values.secrets.s3.enabled (include "dse.uses" (dict "ctx" . "store" "s3")) }}
 - name: DSE_S3_META_PREFIX
   value: {{ .Values.metaStore.s3.prefix | quote }}
+- name: DSE_S3_META_CONDITIONAL_WRITES
+  value: {{ .Values.metaStore.s3.conditionalWrites | toString | quote }}
 - name: DSE_S3_ENDPOINT
   value: {{ .Values.secrets.s3.endpoint | quote }}
 - name: DSE_S3_BUCKET
