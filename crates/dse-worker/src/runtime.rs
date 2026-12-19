@@ -334,6 +334,68 @@ async fn rebalance_tick(
     Ok(())
 }
 
+/// Interval of the k8s leader snapshot (`DSE_K8S_SNAPSHOT_INTERVAL_SECS`, default 5).
+fn k8s_snapshot_interval() -> Duration {
+    std::env::var("DSE_K8S_SNAPSHOT_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map_or(
+            dse_coord_k8s::takeover::DEFAULT_SNAPSHOT_INTERVAL,
+            Duration::from_secs,
+        )
+}
+
+/// k8s takeover reconcile: every enabled CDC table (a `cdc` sync table that is not paused and
+/// has a non-paused `cdc_stream` schedule) must have exactly one `cdc_stream` work item.
+pub struct CdcTableReconciler {
+    repo: ConfigRepo,
+}
+
+impl CdcTableReconciler {
+    pub fn new(repo: ConfigRepo) -> Self {
+        Self { repo }
+    }
+}
+
+#[async_trait]
+impl dse_coord_k8s::QueueReconciler for CdcTableReconciler {
+    fn slot(&self, split: &Split) -> Option<String> {
+        is_cdc_stream_split(split).then(|| split.table.clone())
+    }
+
+    async fn desired(&self, term: u64) -> Result<Vec<(String, Split)>> {
+        let enabled: BTreeSet<String> = self
+            .repo
+            .list_tables()
+            .await?
+            .into_iter()
+            .map(|v| v.item)
+            .filter(|t| t.mode.eq_ignore_ascii_case("cdc") && !t.paused)
+            .map(|t| t.name)
+            .collect();
+        let mut out: BTreeMap<String, Split> = BTreeMap::new();
+        let stamp = chrono::DateTime::from_timestamp(i64::try_from(term).unwrap_or(0), 0)
+            .unwrap_or_default();
+        for v in self.repo.list_schedules().await? {
+            let sch = v.item;
+            let kind = sch.job_kind.trim().to_ascii_lowercase();
+            if sch.paused || !(kind == "cdc_stream" || kind == "cdc") {
+                continue;
+            }
+            let table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
+            if !enabled.contains(&table) || out.contains_key(&table) {
+                continue;
+            }
+            let spec = sch.build_job_spec(&table, None)?;
+            // Deterministic per (schedule, term): repeated reconcile passes collide.
+            let id = dse_jobs::scheduled_job_id(&format!("{}#takeover", sch.name), stamp);
+            out.insert(table, spec.into_split(id, id)?);
+        }
+        Ok(out.into_iter().collect())
+    }
+}
+
 fn is_cdc_stream_split(split: &Split) -> bool {
     dse_jobs::JobSpec::from_split(split)
         .and_then(std::result::Result::ok)
@@ -573,6 +635,20 @@ impl RunningWorker {
         rebalance: RebalanceSettings,
     ) -> Result<Self> {
         cfg.validate()?;
+        // k8s: a new leader restores the work queue from the snapshot, worker resubmissions
+        // and the ConfigStore instead of starting empty.
+        if let Some(handle) = stores.k8s_handle.as_ref() {
+            let snapshots = Arc::new(dse_coord_k8s::ConfigSnapshotStore::new(Arc::clone(
+                &stores.config_store,
+            )));
+            let settings =
+                dse_coord_k8s::TakeoverSettings::for_work_lease_ttl(snapshots, cfg.lease_ttl())
+                    .with_snapshot_interval(k8s_snapshot_interval())
+                    .with_reconciler(Arc::new(CdcTableReconciler::new(ConfigRepo::new(
+                        Arc::clone(&stores.config_store),
+                    ))));
+            handle.node().configure_takeover(settings).await;
+        }
         let stores = Arc::new(stores);
         let metrics = Arc::new(WorkerMetrics::new(&cfg.worker_id));
         let shutdown = ShutdownSignal::new();
@@ -1009,6 +1085,9 @@ impl RunningWorker {
                                 let ora_l = ora_slot.clone();
                                 let dor_l = dor_slot.clone();
                                 let sd = shutdown.clone();
+                                let drain = Arc::clone(&executor);
+                                let split_table = item.split.table.clone();
+                                let wid = worker_id.clone();
                                 tokio::spawn(async move {
                                     let mut ticker = tokio::time::interval(renew_interval);
                                     ticker.set_missed_tick_behavior(
@@ -1026,12 +1105,30 @@ impl RunningWorker {
                                         if let Some(ref l) = dor_l {
                                             let _ = lim.renew(l, lease_ttl).await;
                                         }
-                                        if wq.renew(&split_lease, lease_ttl).await.is_err() {
-                                            if let Some(r) = lock_std(&streams).get_mut(&split_id)
-                                            {
-                                                r.lease_lost = true;
+                                        match wq.renew(&split_lease, lease_ttl).await {
+                                            Ok(()) => {}
+                                            // Fenced: someone else may own the item now.
+                                            Err(
+                                                e @ (Error::StaleToken
+                                                | Error::NotFound
+                                                | Error::InvalidInput(_)),
+                                            ) => {
+                                                let was_stream = lock_std(&streams)
+                                                    .get_mut(&split_id)
+                                                    .map(|r| r.lease_lost = true)
+                                                    .is_some();
+                                                warn!(worker_id = %wid, split_id, table = %split_table, error = %e, "work item lease fenced");
+                                                if was_stream {
+                                                    drain.request_drain(&split_table);
+                                                }
+                                                break;
                                             }
-                                            break;
+                                            // Transient (e.g. no leader during a k8s handover):
+                                            // keep the item and retry; a new leader adopts it
+                                            // when it is resubmitted.
+                                            Err(e) => {
+                                                warn!(worker_id = %wid, split_id, table = %split_table, error = %e, "work item lease renew failed; retrying");
+                                            }
                                         }
                                     }
                                 })

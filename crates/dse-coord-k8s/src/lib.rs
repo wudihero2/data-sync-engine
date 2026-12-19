@@ -32,11 +32,13 @@ pub mod mock_k8s;
 pub mod node;
 pub mod rpc;
 pub mod secret;
+pub mod takeover;
 
 pub use clock::{ManualClock, SystemWallClock, WallClock};
 pub use config_route::LeaderRoutedConfigStore;
 pub use leader_state::{
-    CheckpointTableLister, InspectorTableLister, LeaderMemoryState, LeaderOpError, TrackedTables,
+    CheckpointTableLister, InspectorTableLister, LeaderMemoryState, LeaderOpError, TakeoverPhase,
+    TrackedTables,
 };
 pub use lease::{
     ANNOTATION_FENCING_TOKEN, ANNOTATION_LEADER_ADDR, ANNOTATION_TTL_MS, K8sLeaseConfig,
@@ -45,6 +47,10 @@ pub use lease::{
 pub use node::{ElectionStep, K8sCoordConfig, K8sCoordNode, LEADER_METRIC_MODE, NodeHandle};
 pub use rpc::HEADER_LEADER_TERM;
 pub use secret::{K8sSecretProvider, SharedSecret};
+pub use takeover::{
+    ConfigSnapshotStore, LEADER_SNAPSHOT_KEY, LeaderSnapshot, LeaderSnapshotStore, QueueReconciler,
+    TakeoverSettings,
+};
 
 /// Idempotently install the process-level `rustls` `ring` CryptoProvider before building a
 /// [`kube::Client`] or opening TLS connections.

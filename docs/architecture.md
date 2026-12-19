@@ -98,10 +98,10 @@ Source ──RecordBatch──▶ Transform × n ──RecordBatch──▶ Enco
 
 | 面向 | 共用資料庫型（PG，**預設**） | leader 記憶體型（K8s Lease） |
 |---|---|---|
-| 狀態放哪 | PG，每個動作都是一筆交易，隨時持久化 | leader 記憶體，每 N 秒存增量快照到 StateStore |
+| 狀態放哪 | PG，每個動作都是一筆交易，隨時持久化 | leader 記憶體，每 N 秒（預設 5）存一份完整快照到 meta store（經 leader 轉送的 ConfigStore，目前是 Doris `dse_meta`），見 5.3 |
 | pod 關係 | 對等，各自找 PG（`FOR UPDATE SKIP LOCKED`） | 主從，worker 透過內部 API 向 leader 領工作 |
 | leader 做什麼 | 只負責重新平衡（掛掉時系統照常運作） | 佇列、lease、排程都在 leader |
-| leader 掛掉 | 不影響 | 約 10～15 秒內不分派新工作、不觸發排程；新 leader 讀快照，再請 worker 回報手上的工作 |
+| leader 掛掉 | 不影響 | 選出新 leader 前（約 10～15 秒）協調停擺；新 leader 讀快照，再等一段寬限期（預設：工作 lease TTL + 5 秒）讓 worker 回報手上的工作，期間不分派新工作，然後對照 ConfigStore 補齊 cdc_stream，才恢復分派。已經在跑的照跑 |
 | 外部依賴掛掉 | PG 掛掉 = 協調停擺 → PG 要做 HA（例如 Patroni） | K8s API 掛掉 = 選不了主 |
 | 腦裂 | 不存在（鎖由資料庫保證） | 要處理：所有寫入帶 fencing token，到期判斷預留時鐘誤差 |
 | 實作難度 | 低 | 高 |
@@ -118,6 +118,16 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 
 - Raft：等於自己做一個資料庫（StatefulSet、PV、至少 3 台、成員變更）。為了幾 KB 的狀態不值得，K8s 已經有 etcd。
 - RocksDB：適合大狀態；我們每張表只有幾 KB，而且用本機磁碟就要 PV，pod 就不再是無狀態。
+
+### 5.3 換 leader 不掉工作（K8s 模式）
+
+實作在 `dse-coord-k8s` 的 `takeover.rs`、`leader_state.rs`，worker 端在 `dse-worker` 的 `runtime.rs`。
+
+1. **快照**：leader 每 N 秒（`DSE_K8S_SNAPSHOT_INTERVAL_SECS`，預設 5）和正常卸任時，把記憶體狀態（工作項目、存活中的 lease、併發槽、排程觸發紀錄）存成一份快照，標上自己的任期（term），寫到 ConfigStore 的 `coord:leader_snapshot`。已存的快照任期比較新時拒絕寫入，舊 leader 寫不進去。新 leader 一接手就先用自己的任期寫一次，把舊的擋掉。快照存放處暫時連不上時只是暫停快照，不影響協調。
+2. **接手**：新 leader 讀最新快照，補回工作項目、觸發紀錄、併發槽；快照裡的 lease 由新 leader 收養，持有者照舊用原本的 token 續約。接著在寬限期內（預設：工作 lease TTL + 5 秒）不分派新工作；排程照常觸發、照常入列，只是先不派出去。worker 續約時發現 lease 是舊任期發的，就改用內部 API `/internal/v1/work/resubmit` 回報手上的項目和 token。回報的優先於快照；同一個項目有兩個回報時，token 大的贏；新 leader 自己發出的 lease 一定贏。
+3. **對帳**：寬限期過後，若有前一任 leader 的狀態要接（讀到快照，或快照讀不到），就對照 ConfigStore：每張啟用的 CDC 表（`cdc` 模式、未暫停、有未暫停的 `cdc_stream` 排程）都要剛好一個未完成的 cdc_stream 項目，缺的補上（id 依排程名與任期決定，重跑不會重複）。這可以撿回兩次快照之間新增、又沒人持有的項目。全新叢集沒有東西要接，不對帳。
+4. **一表一流**：設定了對帳後，leader 拒絕替已有未完成 cdc_stream 的表再入列第二個（回 `Conflict`，排程器視為已入列）。回報的項目若和另一個沒人持有的同表項目衝突，回報的勝出，另一個標成完成；若另一個有人持有，回報的被拒。
+5. **worker 端**：續約失敗若是暫時性的（例如換 leader 中途沒有 leader 可以轉送），worker 保留項目並繼續重試；只有被 fencing 擋下（`StaleToken`/`NotFound`）才算失去 lease，這時會請該表的 CDC 在下一個安全點收尾，避免和接手的 worker 同時跑。
 
 ## 6. StateStore 的三種實作（第一版都做）
 
@@ -142,7 +152,7 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 | 稽核紀錄（只能新增） | 低 | PG | `dse_meta`（DUPLICATE KEY 表，只新增） |
 | 工作歷史 `job_run`、DQ 結果 `dq_result` | 中 | PG | `dse_meta` |
 | checkpoint | 高 | StateStore（預設 PG，可選 Doris / MinIO） | StateStore（Doris 或 MinIO） |
-| 租約、split 佇列、排程觸發紀錄 | 高 | PG | **leader 記憶體** + 定期快照到 StateStore |
+| 租約、split 佇列、排程觸發紀錄 | 高 | PG | **leader 記憶體** + 定期快照到 meta store（5.3） |
 | 密碼 | — | 都不存，用 K8s Secret（`SecretProvider`） | 同左 |
 | 指標 | — | 各 pod 的 `/metrics`，由 Prometheus 收 | 同左 |
 

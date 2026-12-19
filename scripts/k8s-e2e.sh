@@ -45,11 +45,15 @@ LOAD_SECS="${K8S_LOAD_SECS:-150}"
 TAG="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 6 || true)"
 NS="dse-it-k8s-${TAG}"
 REL="dse"
-# The pods use a throwaway Doris user with a password: in doris state mode the chart always sets
-# DSE_DORIS_PASSWORD_SECRET_REF=env:DSE_DORIS_PASSWORD and an empty secret is rejected, while
-# the dev Doris root user has none.
+# The pods use a throwaway Doris user limited to this run's databases. By default it has no
+# password, which exercises the chart's env-allow-empty:DSE_DORIS_PASSWORD reference
+# (K8S_DORIS_PASSWORDLESS=0 gives it a random password instead).
 POD_DORIS_USER="dse_it_k8s_${TAG}"
-POD_DORIS_PW="P$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 23 || true)"
+if [[ ${K8S_DORIS_PASSWORDLESS:-1} == 1 ]]; then
+    POD_DORIS_PW=""
+else
+    POD_DORIS_PW="P$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 23 || true)"
+fi
 CHART="deploy/helm/dse"
 log() { echo "[k8s-e2e $(date -u +%H:%M:%S)] $*" >&2; }
 
@@ -147,7 +151,11 @@ grants="GRANT NODE_PRIV ON *.*.* TO '${POD_DORIS_USER}'@'%';"  # SHOW BACKENDS (
 for kind in log raw v meta; do
     grants+=" GRANT SELECT_PRIV,LOAD_PRIV,ALTER_PRIV,CREATE_PRIV,DROP_PRIV ON internal.dse_it_k8s_${TAG}_${kind}.* TO '${POD_DORIS_USER}'@'%';"
 done
-doris_root "CREATE USER '${POD_DORIS_USER}'@'%' IDENTIFIED BY '${POD_DORIS_PW}'; ${grants}"
+if [[ -n $POD_DORIS_PW ]]; then
+    doris_root "CREATE USER '${POD_DORIS_USER}'@'%' IDENTIFIED BY '${POD_DORIS_PW}'; ${grants}"
+else
+    doris_root "CREATE USER '${POD_DORIS_USER}'@'%'; ${grants}"
+fi
 
 kubectl create namespace "$NS" >/dev/null
 rand() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || true; }
@@ -221,6 +229,10 @@ log "new leader $h after $(( $(date +%s) - t0 ))s, term $old_term -> $new_term"
 kubectl -n "$NS" rollout status deployment/dse-worker --timeout=180s >/dev/null
 
 sleep 20
+# Takeover evidence: snapshot load, resubmission window, ConfigStore reconcile.
+kubectl -n "$NS" logs "$h" 2>/dev/null \
+    | grep -E 'loaded leader snapshot|holding dispatch|takeover reconcile|snapshot unavailable' \
+    | tail -n 5 >&2 || true
 # Worker failover (the current non-leader worker, mid-stream).
 victim="$(kubectl -n "$NS" get pods -l app.kubernetes.io/component=worker -o name | sed 's|pod/||' | grep -v "^$(lease holderIdentity)$" | head -1)"
 log "deleting worker pod $victim mid-stream"

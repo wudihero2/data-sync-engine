@@ -27,5 +27,6 @@ pub use notify::{
     compute_webhook_signature, verify_webhook_signature,
 };
 pub use secrets::{
-    ChainSecretProvider, EnvSecretProvider, FileSecretProvider, SecretString, validate_secret_ref,
+    ChainSecretProvider, ENV_ALLOW_EMPTY_PREFIX, EnvSecretProvider, FileSecretProvider,
+    SecretString, validate_secret_ref,
 };

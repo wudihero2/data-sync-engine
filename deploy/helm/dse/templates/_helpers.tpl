@@ -169,7 +169,8 @@ server and worker pods. All credentials come strictly from SecretKeyRef.
 - name: DSE_DORIS_META_DB
   value: {{ .metaDb | default "dse_meta" | quote }}
 - name: DSE_DORIS_PASSWORD_SECRET_REF
-  value: "env:DSE_DORIS_PASSWORD"
+  # Passwordless Doris users are allowed (empty secret value).
+  value: "env-allow-empty:DSE_DORIS_PASSWORD"
 {{- end }}
 {{- end }}
 {{- if or .Values.secrets.s3.enabled (eq .Values.stateStore.mode "s3") }}

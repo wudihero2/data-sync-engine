@@ -432,6 +432,93 @@ impl RuntimeInspector for Local {
     }
 }
 
+/// Coordination state of a [`Local`] (work items, live leases, trigger-dedup records, scope
+/// limits) for a leader snapshot. Lease deadlines are wall-clock instants.
+#[derive(Debug, Clone, Default)]
+pub struct CoordinationExport {
+    pub work: Vec<(Split, bool)>,
+    pub leases: Vec<(Lease, DateTime<Utc>)>,
+    pub fires: Vec<(String, DateTime<Utc>)>,
+    pub limits: Vec<(String, usize)>,
+}
+
+impl Local {
+    /// Export the coordination state (only leases that are still live).
+    pub async fn export_coordination(&self) -> CoordinationExport {
+        let now = self.clock.now();
+        let d = self.data.lock().await;
+        CoordinationExport {
+            work: d.work.values().cloned().collect(),
+            leases: d
+                .leases
+                .values()
+                .filter(|h| h.until > now)
+                .map(|h| (h.lease.clone(), self.wall_time(h.until)))
+                .collect(),
+            fires: d.fires.iter().cloned().collect(),
+            limits: d.limits.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        }
+    }
+
+    /// Restore work items, trigger-dedup records and scope limits that are missing; never
+    /// overrides existing entries.
+    pub async fn restore_coordination(
+        &self,
+        work: Vec<(Split, bool)>,
+        fires: Vec<(String, DateTime<Utc>)>,
+        limits: Vec<(String, usize)>,
+    ) {
+        let mut d = self.data.lock().await;
+        for (split, done) in work {
+            d.work.entry(split.id).or_insert((split, done));
+        }
+        d.fires.extend(fires);
+        for (scope, limit) in limits {
+            d.limits.entry(scope).or_insert(limit);
+        }
+    }
+
+    /// `Some(done)` if work item `id` exists.
+    pub async fn work_state(&self, id: u64) -> Option<bool> {
+        self.data.lock().await.work.get(&id).map(|(_, done)| *done)
+    }
+
+    /// Insert `split` if missing, or mark an existing item not done.
+    pub async fn reopen_work(&self, split: Split) {
+        let mut d = self.data.lock().await;
+        d.work
+            .entry(split.id)
+            .and_modify(|e| e.1 = false)
+            .or_insert((split, false));
+    }
+
+    /// Mark work item `id` done without a lease (superseded by another item).
+    pub async fn retire_work(&self, id: u64) {
+        if let Some(e) = self.data.lock().await.work.get_mut(&id) {
+            e.1 = true;
+        }
+    }
+
+    /// Take the raw lease key `key` (as found in [`Lease::key`], e.g. `work:7`) for `owner`
+    /// with a fresh token. If the key is held, it is taken only when the current holder is
+    /// exactly `replace`.
+    pub async fn adopt_lease(
+        &self,
+        key: &str,
+        owner: &str,
+        ttl: Duration,
+        replace: Option<&Lease>,
+    ) -> Result<Option<Lease>> {
+        let mut d = self.data.lock().await;
+        if let Some(r) = replace
+            && d.leases.get(key).is_some_and(|h| h.lease == *r)
+        {
+            d.leases.remove(key);
+        }
+        self.take(&mut d, key.to_string(), owner, ttl)
+    }
+}
+
 impl Local {
     /// Append one immutable [`MetaColumnNamesRevision`] row for a target table.
     /// Rejects duplicate or out-of-order versions with [`Error::Conflict`].

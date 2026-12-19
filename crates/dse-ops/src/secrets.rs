@@ -103,7 +103,12 @@ fn validate_env_name(name: &str) -> Result<&str> {
 
 type EnvLookupFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// Resolves secrets referenced as `env:<VAR_NAME>`.
+/// Prefix of an environment secret that may be set to an empty string (for example the
+/// password of a passwordless Doris user). `env:` rejects empty values.
+pub const ENV_ALLOW_EMPTY_PREFIX: &str = "env-allow-empty:";
+
+/// Resolves secrets referenced as `env:<VAR_NAME>` (must be non-empty) or
+/// `env-allow-empty:<VAR_NAME>` (may be empty). An unset variable is [`Error::NotFound`].
 #[derive(Clone)]
 pub struct EnvSecretProvider {
     lookup: EnvLookupFn,
@@ -142,14 +147,20 @@ impl EnvSecretProvider {
 
     pub async fn resolve_secret(&self, reference: &str) -> Result<SecretString> {
         let sref = validate_secret_ref(reference)?;
-        let raw_name = sref.strip_prefix("env:").ok_or_else(|| {
-            Error::InvalidInput(format!(
-                "env secret provider requires 'env:' prefix (got '{sref}')"
-            ))
-        })?;
+        let (raw_name, allow_empty) = match sref.strip_prefix(ENV_ALLOW_EMPTY_PREFIX) {
+            Some(name) => (name, true),
+            None => (
+                sref.strip_prefix("env:").ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "env secret provider requires 'env:' prefix (got '{sref}')"
+                    ))
+                })?,
+                false,
+            ),
+        };
         let var_name = validate_env_name(raw_name)?;
         match (self.lookup)(var_name) {
-            Some(v) if !v.is_empty() => Ok(SecretString::new(v)),
+            Some(v) if allow_empty || !v.is_empty() => Ok(SecretString::new(v)),
             Some(_) => Err(Error::InvalidInput(format!(
                 "environment secret '{var_name}' is empty"
             ))),
@@ -398,10 +409,12 @@ impl ChainSecretProvider {
         Self::default()
     }
 
-    /// Standard chain supporting `env:` and `file:` references.
+    /// Standard chain supporting `env:`, `env-allow-empty:` and `file:` references.
     pub fn default_standard() -> Self {
+        let env = Arc::new(EnvSecretProvider::new());
         Self::new()
-            .with_prefix("env:", Arc::new(EnvSecretProvider::new()))
+            .with_prefix("env:", Arc::clone(&env) as Arc<dyn SecretProvider>)
+            .with_prefix(ENV_ALLOW_EMPTY_PREFIX, env)
             .with_prefix("file:", Arc::new(FileSecretProvider::new()))
     }
 
@@ -412,8 +425,10 @@ impl ChainSecretProvider {
                 .with_base_dir(secrets_dir)
                 .with_allow_group_read(true),
         );
+        let env = Arc::new(EnvSecretProvider::new());
         Self::new()
-            .with_prefix("env:", Arc::new(EnvSecretProvider::new()))
+            .with_prefix("env:", Arc::clone(&env) as Arc<dyn SecretProvider>)
+            .with_prefix(ENV_ALLOW_EMPTY_PREFIX, env)
             .with_prefix("file:", Arc::clone(&file) as Arc<dyn SecretProvider>)
             .with_fallback(file)
     }
@@ -477,6 +492,67 @@ impl SecretProvider for ChainSecretProvider {
             )))
         } else {
             Err(Error::NotFound)
+        }
+    }
+}
+
+#[cfg(test)]
+mod allow_empty_tests {
+    use super::*;
+
+    fn provider() -> EnvSecretProvider {
+        EnvSecretProvider::with_lookup(|name| match name {
+            "DSE_DORIS_PASSWORD" => Some(String::new()),
+            "DSE_SET" => Some("s3cr3t".into()),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn passwordless_doris_user_is_accepted_only_with_allow_empty() {
+        let p = provider();
+        assert_eq!(
+            p.resolve("env-allow-empty:DSE_DORIS_PASSWORD")
+                .await
+                .unwrap(),
+            ""
+        );
+        assert!(matches!(
+            p.resolve("env:DSE_DORIS_PASSWORD").await,
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(
+            p.resolve("env-allow-empty:DSE_SET").await.unwrap(),
+            "s3cr3t"
+        );
+        assert!(matches!(
+            p.resolve("env-allow-empty:DSE_UNSET").await,
+            Err(Error::NotFound)
+        ));
+        // The worker's config validation accepts the reference.
+        validate_secret_ref("env-allow-empty:DSE_DORIS_PASSWORD").unwrap();
+    }
+
+    #[tokio::test]
+    async fn standard_chains_route_allow_empty_references() {
+        let chain = ChainSecretProvider::new()
+            .with_prefix("env:", Arc::new(provider()))
+            .with_prefix(ENV_ALLOW_EMPTY_PREFIX, Arc::new(provider()));
+        assert_eq!(
+            chain
+                .resolve("env-allow-empty:DSE_DORIS_PASSWORD")
+                .await
+                .unwrap(),
+            ""
+        );
+        for chain in [
+            ChainSecretProvider::default_standard(),
+            ChainSecretProvider::with_k8s_secrets_dir("/nonexistent"),
+        ] {
+            assert!(
+                format!("{chain:?}").contains(ENV_ALLOW_EMPTY_PREFIX),
+                "{chain:?}"
+            );
         }
     }
 }

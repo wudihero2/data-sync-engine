@@ -11,10 +11,11 @@ use crate::lease::{K8sLeaseConfig, K8sLeaseElection, LeaderRecord};
 use crate::rpc::{
     LeaseAcquireReq, LeaseOnlyReq, LeaseRenewReq, LimitAcquireReq, RpcClient, RpcServerState,
     TriggerClaimReq, TriggerClaimResp, WireLease, WireLeaseInfo, WireLeasedSplit, WireWorkItemInfo,
-    WireWorkerRecord, WorkEnqueueReq, WorkFailReq, WorkLeaseReq, WorkerDeregisterReq,
-    WorkerHeartbeatReq, WorkerRegisterReq, build_internal_router,
+    WireWorkerRecord, WorkEnqueueReq, WorkFailReq, WorkLeaseReq, WorkResubmitReq,
+    WorkerDeregisterReq, WorkerHeartbeatReq, WorkerRegisterReq, build_internal_router,
 };
 use crate::secret::SharedSecret;
+use crate::takeover::TakeoverSettings;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_core::traits::{
@@ -24,7 +25,7 @@ use dse_core::traits::{
 };
 use dse_core::{Error, FencingToken, Result, Split};
 use kube::Client;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,6 +118,21 @@ struct NodeInner {
     min_observed_term: AtomicU64,
     rpc: RpcClient,
     config_target: ConfigTargetSlot,
+    takeover: RwLock<Option<TakeoverSettings>>,
+    /// Work items this pod's worker holds, by lease key, so they can be resubmitted to a new
+    /// leader.
+    held: std::sync::Mutex<HashMap<String, HeldWork>>,
+}
+
+#[derive(Clone)]
+struct HeldWork {
+    split: Split,
+    /// Term whose leader last accepted a resubmission of this item (0 = never).
+    resubmitted_term: u64,
+}
+
+fn token_term(token: FencingToken) -> u64 {
+    token >> 32
 }
 
 /// Cloneable handle to a running leader-memory coordination pod.
@@ -143,6 +159,10 @@ pub struct NodeHandle {
 impl NodeHandle {
     pub fn bound_addr(&self) -> SocketAddr {
         self.bound_addr
+    }
+
+    pub fn node(&self) -> &K8sCoordNode {
+        &self.node
     }
 
     /// Spawn the background leader-election & renewal loop running every `lease.retry_period`.
@@ -300,6 +320,8 @@ impl K8sCoordNode {
                 min_observed_term: AtomicU64::new(0),
                 rpc: RpcClient::new(shared_secret),
                 config_target,
+                takeover: RwLock::new(None),
+                held: std::sync::Mutex::new(HashMap::new()),
             }),
         };
 
@@ -397,6 +419,9 @@ impl K8sCoordNode {
     /// pod still holds an active leadership).
     pub async fn step_election(&self) -> Result<ElectionStep> {
         let res = self.step_election_inner().await;
+        if matches!(res, Ok(ElectionStep::Leader { .. })) {
+            self.drive_takeover().await;
+        }
         let leader = match &res {
             Ok(ElectionStep::Leader { .. }) => true,
             Ok(_) => false,
@@ -470,6 +495,9 @@ impl K8sCoordNode {
                 cfg.lease_duration,
             )
             .await?;
+            if self.inner.takeover.read().await.is_some() {
+                rebuilt.hold_for_takeover().await;
+            }
             let term = rebuilt.leader_term();
             let token_offset = rebuilt.token_offset();
             self.record_term(term);
@@ -487,8 +515,92 @@ impl K8sCoordNode {
         self.inspect_as_follower().await
     }
 
+    /// Enable durable takeover: snapshots, the resubmission window and the ConfigStore
+    /// reconcile. Without it a new leader starts with an empty queue.
+    pub async fn configure_takeover(&self, settings: TakeoverSettings) {
+        *self.inner.takeover.write().await = Some(settings);
+        self.drive_takeover().await;
+    }
+
+    /// Current takeover phase of this pod's leadership, if it leads.
+    pub async fn takeover_phase(&self) -> Option<crate::leader_state::TakeoverPhase> {
+        let st = self.inner.leader_state.read().await.clone()?;
+        Some(st.phase().await)
+    }
+
+    async fn drive_takeover(&self) {
+        let Some(settings) = self.inner.takeover.read().await.clone() else {
+            return;
+        };
+        let Some(st) = self.inner.leader_state.read().await.clone() else {
+            return;
+        };
+        st.drive_takeover(&settings).await;
+    }
+
+    fn held_work(&self, key: &str) -> Option<HeldWork> {
+        self.inner.held.lock().ok()?.get(key).cloned()
+    }
+
+    fn forget_work(&self, key: &str) {
+        if let Ok(mut h) = self.inner.held.lock() {
+            h.remove(key);
+        }
+    }
+
+    /// Report a held item to the current leader (see [`LeaderMemoryState::work_resubmit`]).
+    async fn resubmit_work(&self, held: HeldWork, lease: &Lease, ttl: Duration) -> Result<()> {
+        let ms = ttl_ms(ttl)?;
+        let l = lease.clone();
+        let split = held.split.clone();
+        self.route_op(
+            |st| {
+                let l = l.clone();
+                let split = split.clone();
+                async move { st.work_resubmit(split, &l, ttl).await }
+            },
+            |rpc, addr, term| {
+                let l = l.clone();
+                let split = split.clone();
+                async move {
+                    let resp_term = rpc
+                        .post_void(
+                            &addr,
+                            "/internal/v1/work/resubmit",
+                            term,
+                            &WorkResubmitReq {
+                                split,
+                                lease: l.into(),
+                                ttl_ms: ms,
+                            },
+                        )
+                        .await?;
+                    Ok(((), resp_term))
+                }
+            },
+        )
+        .await?;
+        let term = self.observed_term();
+        if let Ok(mut h) = self.inner.held.lock()
+            && let Some(w) = h.get_mut(&lease.key)
+        {
+            w.resubmitted_term = term;
+        }
+        debug!(pod_id = %self.inner.pod_id, key = %lease.key, term, "resubmitted held work item");
+        Ok(())
+    }
+
     /// Explicitly resign leadership (used during graceful shutdown or controlled handover).
     pub async fn resign_leadership(&self) -> Result<()> {
+        // Clean step-down: leave a snapshot for the next leader.
+        let settings = self.inner.takeover.read().await.clone();
+        let current = self.inner.leader_state.read().await.clone();
+        if let (Some(settings), Some(current)) = (settings, current)
+            && current.is_active().await
+            && let Err(e) = current.save_snapshot(&settings).await
+        {
+            warn!(pod_id = %self.inner.pod_id, error = %e, "leader snapshot on step-down failed");
+        }
         let Some(current) = self.inner.leader_state.write().await.take() else {
             return Ok(());
         };
@@ -818,9 +930,54 @@ impl WorkQueue for K8sCoordNode {
             },
         )
         .await
+        .inspect(|items: &Vec<LeasedSplit>| {
+            if let Ok(mut h) = self.inner.held.lock() {
+                for it in items {
+                    h.insert(
+                        it.lease.key.clone(),
+                        HeldWork {
+                            split: it.split.clone(),
+                            resubmitted_term: 0,
+                        },
+                    );
+                }
+            }
+        })
     }
 
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()> {
+        // A lease from an older leader is resubmitted to the current one, which adopts it.
+        let held = self.held_work(&lease.key);
+        let lease_term = token_term(lease.token);
+        if let Some(h) = &held
+            && lease_term < self.observed_term()
+            && h.resubmitted_term < self.observed_term()
+        {
+            return self.resubmit_work(h.clone(), lease, ttl).await;
+        }
+        match self.renew_work_plain(lease, ttl).await {
+            Err(Error::StaleToken) if held.is_some() && lease_term < self.observed_term() => {
+                self.resubmit_work(held.expect("checked"), lease, ttl).await
+            }
+            r => r,
+        }
+    }
+
+    async fn complete(&self, lease: &Lease) -> Result<()> {
+        let r = self.complete_work(lease).await;
+        self.forget_work(&lease.key);
+        r
+    }
+
+    async fn fail(&self, lease: &Lease, retryable: bool) -> Result<()> {
+        let r = self.fail_work(lease, retryable).await;
+        self.forget_work(&lease.key);
+        r
+    }
+}
+
+impl K8sCoordNode {
+    async fn renew_work_plain(&self, lease: &Lease, ttl: Duration) -> Result<()> {
         let ms = ttl_ms(ttl)?;
         let l = lease.clone();
         self.route_op(
@@ -849,7 +1006,7 @@ impl WorkQueue for K8sCoordNode {
         .await
     }
 
-    async fn complete(&self, lease: &Lease) -> Result<()> {
+    async fn complete_work(&self, lease: &Lease) -> Result<()> {
         let l = lease.clone();
         self.route_op(
             |st| {
@@ -874,7 +1031,7 @@ impl WorkQueue for K8sCoordNode {
         .await
     }
 
-    async fn fail(&self, lease: &Lease, retryable: bool) -> Result<()> {
+    async fn fail_work(&self, lease: &Lease, retryable: bool) -> Result<()> {
         let l = lease.clone();
         self.route_op(
             |st| {

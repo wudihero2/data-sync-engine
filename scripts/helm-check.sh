@@ -193,9 +193,9 @@ def assert_common_invariants(label: str, docs: list[str]):
                         break
                     block.append(nxt)
                 block_text = "\n".join(block)
-                # `*_SECRET_REF` names a secret (`env:VAR` / `file:/path`) rather than holding one.
+                # `*_SECRET_REF` names a secret (`env:VAR` / `env-allow-empty:VAR` / `file:/path`) rather than holding one.
                 if env_name.endswith("_SECRET_REF") and re.search(
-                    r'value:\s*"?(env|file):', block_text
+                    r'value:\s*"?(env|env-allow-empty|file):', block_text
                 ):
                     continue
                 assert "secretKeyRef:" in block_text, (

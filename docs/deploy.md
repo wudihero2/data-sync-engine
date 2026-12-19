@@ -177,7 +177,7 @@ helm upgrade --install dse ./dist/dse-0.1.0.tgz \
 
 - k8s 模式下 worker 共用的 ConfigStore 存在 Doris meta database（`stateStore.doris.metaDb`），經 leader 轉送寫入，所以 `stateStore.mode` 必須是 `doris`；Chart 會拒絕 `coordination.mode=k8s` 搭配 `stateStore.mode=s3`（否則每個 pod 各自一份設定）。S3 StateStore 請搭配 `coordination.mode=pg`。
 - `dse-server` 尚無 k8s 協調：它只支援 local 與 pg store，在此模式下用自己行程內的 local store，Console 或 CLI 建立的設定、`tables bootstrap`、`schedules run-now` 都不會到達 worker。在 server 支援 k8s 之前，此模式只適合驗證 worker 端。
-- `stateStore.mode=doris` 一律設定 `DSE_DORIS_PASSWORD_SECRET_REF=env:DSE_DORIS_PASSWORD`，空密碼會被拒絕，Doris 帳號必須有密碼。
+- `stateStore.mode=doris` 一律設定 `DSE_DORIS_PASSWORD_SECRET_REF=env-allow-empty:DSE_DORIS_PASSWORD`：Doris 帳號沒有密碼時，Secret 裡放空字串即可。`env:` 開頭的參照仍然拒絕空值；`env-allow-empty:` 只接受空字串，變數沒設定一樣報錯。
 
 在此模式下，Chart 會自動建立：
 

@@ -12,6 +12,9 @@
 //! [`Error::StaleToken`].
 
 use crate::clock::WallClock;
+use crate::takeover::{
+    LeaderSnapshot, QueueReconciler, SnapshotFire, SnapshotLease, SnapshotWork, TakeoverSettings,
+};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use dse_coord_local::{Clock as LocalClock, Local};
@@ -25,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
+use tracing::{info, warn};
 
 /// Supplies table names whose checkpoints should be reloaded from [`StateStore`] on leader
 /// takeover and exposed via [`RuntimeInspector::list_checkpoint_tables`].
@@ -101,7 +105,49 @@ pub struct LeaderMemoryState {
     renew_deadline_at: Mutex<DateTime<Utc>>,
     lease_expires_at: Mutex<DateTime<Utc>>,
     stepped_down: AtomicBool,
+    phase: Mutex<TakeoverPhase>,
+    /// Leases granted by an older leader and adopted by this one (from the snapshot or a
+    /// resubmission), keyed by lease key. Holders keep presenting the old token.
+    adopted: Mutex<BTreeMap<String, Adopted>>,
+    settings: Mutex<Option<TakeoverSettings>>,
+    /// Enqueue/resubmit take it shared; the reconcile pass takes it exclusively.
+    reconcile_gate: RwLock<()>,
+    /// An earlier leader's state is being recovered (a snapshot was found, or could not be
+    /// read): reconcile after the grace window. A brand-new cluster has nothing to recover.
+    recovering: AtomicBool,
 }
+
+/// An older-term lease adopted by this leader.
+#[derive(Debug, Clone)]
+struct Adopted {
+    /// The lease as the holder presents it.
+    old: Lease,
+    /// The lease in this leader's `Local`.
+    local: Lease,
+}
+
+/// Where a leader is in the takeover sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakeoverPhase {
+    /// No takeover configured: dispatch immediately (legacy behaviour).
+    Open,
+    /// Loading the snapshot; dispatch held.
+    Loading { since: DateTime<Utc> },
+    /// Grace window: dispatch held while workers resubmit what they hold.
+    Holding { until: DateTime<Utc> },
+    /// Reconciled; dispatching; snapshots every interval.
+    Ready { next_snapshot: DateTime<Utc> },
+}
+
+impl TakeoverPhase {
+    pub fn holds_dispatch(&self) -> bool {
+        matches!(self, Self::Loading { .. } | Self::Holding { .. })
+    }
+}
+
+/// Trigger-dedup records older than this are not snapshotted (the scheduler never re-claims
+/// fires that old).
+const SNAPSHOT_FIRE_RETENTION_HOURS: i64 = 24;
 
 impl LeaderMemoryState {
     /// Rebuild in-memory coordination state on leadership takeover from [`StateStore`]
@@ -150,6 +196,11 @@ impl LeaderMemoryState {
             renew_deadline_at: Mutex::new(renew_at),
             lease_expires_at: Mutex::new(expires_at),
             stepped_down: AtomicBool::new(false),
+            phase: Mutex::new(TakeoverPhase::Open),
+            adopted: Mutex::new(BTreeMap::new()),
+            settings: Mutex::new(None),
+            reconcile_gate: RwLock::new(()),
+            recovering: AtomicBool::new(false),
         })
     }
 
@@ -216,8 +267,13 @@ impl LeaderMemoryState {
         Ok(lease)
     }
 
-    fn import_lease(&self, lease: &Lease) -> Result<Lease> {
+    async fn import_lease(&self, lease: &Lease) -> Result<Lease> {
         if lease.token <= self.token_offset {
+            if let Some(a) = self.adopted.lock().await.get(&lease.key)
+                && a.old == *lease
+            {
+                return Ok(a.local.clone());
+            }
             return Err(Error::StaleToken);
         }
         Ok(Lease {
@@ -249,14 +305,14 @@ impl LeaderMemoryState {
         ttl: Duration,
     ) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
-        let local_l = self.import_lease(lease)?;
+        let local_l = self.import_lease(lease).await?;
         LeaseStore::renew(&self.local, &local_l, ttl).await?;
         Ok(())
     }
 
     pub async fn lease_release(&self, lease: &Lease) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
-        let local_l = self.import_lease(lease)?;
+        let local_l = self.import_lease(lease).await?;
         LeaseStore::release(&self.local, &local_l).await?;
         Ok(())
     }
@@ -265,6 +321,11 @@ impl LeaderMemoryState {
 
     pub async fn work_enqueue(&self, split: Split) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
+        let _gate = self.reconcile_gate.read().await;
+        if self.slot_taken_by_other(&split).await? {
+            // A second item for a filled slot (e.g. a second cdc_stream for one table).
+            return Err(Error::Conflict.into());
+        }
         self.local.enqueue(split).await?;
         Ok(())
     }
@@ -276,6 +337,9 @@ impl LeaderMemoryState {
         ttl: Duration,
     ) -> std::result::Result<Vec<LeasedSplit>, LeaderOpError> {
         self.ensure_active().await?;
+        if self.phase.lock().await.holds_dispatch() {
+            return Ok(Vec::new());
+        }
         let items = self.local.lease(worker, n, ttl).await?;
         let mut out = Vec::with_capacity(items.len());
         for item in items {
@@ -293,14 +357,14 @@ impl LeaderMemoryState {
         ttl: Duration,
     ) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
-        let local_l = self.import_lease(lease)?;
+        let local_l = self.import_lease(lease).await?;
         WorkQueue::renew(&self.local, &local_l, ttl).await?;
         Ok(())
     }
 
     pub async fn work_complete(&self, lease: &Lease) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
-        let local_l = self.import_lease(lease)?;
+        let local_l = self.import_lease(lease).await?;
         self.local.complete(&local_l).await?;
         Ok(())
     }
@@ -311,7 +375,7 @@ impl LeaderMemoryState {
         retryable: bool,
     ) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
-        let local_l = self.import_lease(lease)?;
+        let local_l = self.import_lease(lease).await?;
         self.local.fail(&local_l, retryable).await?;
         Ok(())
     }
@@ -350,14 +414,14 @@ impl LeaderMemoryState {
         ttl: Duration,
     ) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
-        let local_l = self.import_lease(lease)?;
+        let local_l = self.import_lease(lease).await?;
         ConcurrencyLimiter::renew(&self.local, &local_l, ttl).await?;
         Ok(())
     }
 
     pub async fn limit_release(&self, lease: &Lease) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
-        let local_l = self.import_lease(lease)?;
+        let local_l = self.import_lease(lease).await?;
         ConcurrencyLimiter::release(&self.local, &local_l).await?;
         Ok(())
     }
@@ -440,5 +504,366 @@ impl LeaderMemoryState {
             }
         }
         Ok(names.into_iter().collect())
+    }
+}
+
+// ---- Takeover: snapshot, resubmission, reconcile ----
+
+fn std_to_chrono(d: Duration) -> chrono::Duration {
+    chrono::Duration::from_std(d).unwrap_or_else(|_| chrono::Duration::zero())
+}
+
+impl LeaderMemoryState {
+    pub async fn phase(&self) -> TakeoverPhase {
+        *self.phase.lock().await
+    }
+
+    /// Hold dispatch until [`Self::drive_takeover`] has loaded the snapshot and the grace
+    /// window has passed. Called before the state is published to RPC callers.
+    pub async fn hold_for_takeover(&self) {
+        *self.phase.lock().await = TakeoverPhase::Loading {
+            since: self.clock.now_utc(),
+        };
+    }
+
+    /// Current memory state as a snapshot stamped with this leader's term.
+    pub async fn export_snapshot(&self) -> Result<LeaderSnapshot> {
+        let taken_at = self.clock.now_utc();
+        let ex = self.local.export_coordination().await;
+        let adopted = self.adopted.lock().await;
+        let mut leases = Vec::with_capacity(ex.leases.len());
+        for (l, expires_at) in ex.leases {
+            let (owner, token) = match adopted.get(&l.key) {
+                Some(a) if a.local == l => (a.old.owner.clone(), a.old.token),
+                _ => (
+                    l.owner.clone(),
+                    self.token_offset
+                        .checked_add(l.token)
+                        .ok_or(Error::Overflow)?,
+                ),
+            };
+            leases.push(SnapshotLease {
+                key: l.key,
+                owner,
+                token,
+                expires_at,
+            });
+        }
+        let cutoff = taken_at - chrono::Duration::hours(SNAPSHOT_FIRE_RETENTION_HOURS);
+        let mut snap = LeaderSnapshot::empty(self.leader_term(), taken_at);
+        snap.work = ex
+            .work
+            .into_iter()
+            .map(|(split, done)| SnapshotWork { split, done })
+            .collect();
+        snap.leases = leases;
+        snap.fires = ex
+            .fires
+            .into_iter()
+            .filter(|(_, at)| *at >= cutoff)
+            .map(|(schedule, fire_at)| SnapshotFire { schedule, fire_at })
+            .collect();
+        snap.limits = ex.limits.into_iter().collect();
+        Ok(snap)
+    }
+
+    /// Merge an older term's snapshot: missing work items, fires and limits are added; its live
+    /// leases are adopted (holders keep their token) for at least `hold`. Existing state wins.
+    pub async fn restore_snapshot(&self, snap: &LeaderSnapshot, hold: Duration) -> Result<usize> {
+        if snap.term >= self.leader_term() {
+            return Err(Error::StaleToken);
+        }
+        self.local
+            .restore_coordination(
+                snap.work
+                    .iter()
+                    .map(|w| (w.split.clone(), w.done))
+                    .collect(),
+                snap.fires
+                    .iter()
+                    .map(|f| (f.schedule.clone(), f.fire_at))
+                    .collect(),
+                snap.limits.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            )
+            .await;
+        let now = self.clock.now_utc();
+        let mut adopted = self.adopted.lock().await;
+        let mut n = 0;
+        for sl in &snap.leases {
+            if sl.token > self.token_offset {
+                continue;
+            }
+            let remaining = (sl.expires_at - now).to_std().unwrap_or_default().max(hold);
+            if let Some(local) = self
+                .local
+                .adopt_lease(&sl.key, &sl.owner, remaining, None)
+                .await?
+            {
+                adopted.insert(
+                    sl.key.clone(),
+                    Adopted {
+                        old: Lease {
+                            key: sl.key.clone(),
+                            owner: sl.owner.clone(),
+                            token: sl.token,
+                        },
+                        local,
+                    },
+                );
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// A worker reports a work item it holds under a lease from an older leader. The holder
+    /// keeps its token. A resubmission wins over the snapshot and over a lower token for the
+    /// same item; it loses to a lease this leader granted.
+    pub async fn work_resubmit(
+        &self,
+        split: Split,
+        lease: &Lease,
+        ttl: Duration,
+    ) -> std::result::Result<(), LeaderOpError> {
+        self.ensure_active().await?;
+        if lease.token > self.token_offset {
+            return self.work_renew(lease, ttl).await;
+        }
+        if lease.key != format!("work:{}", split.id) {
+            return Err(Error::InvalidInput(format!(
+                "lease key {} does not match work item {}",
+                lease.key, split.id
+            ))
+            .into());
+        }
+        let _gate = self.reconcile_gate.read().await;
+        let mut adopted = self.adopted.lock().await;
+        let mut replace = None;
+        if let Some(a) = adopted.get(&lease.key) {
+            if a.old == *lease {
+                match WorkQueue::renew(&self.local, &a.local, ttl).await {
+                    Ok(()) => return Ok(()),
+                    // Expired: re-adopt below if nobody took it since.
+                    Err(Error::StaleToken) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            } else if a.old.token > lease.token {
+                return Err(Error::StaleToken.into());
+            } else {
+                replace = Some(a.local.clone());
+            }
+        }
+        match self.local.work_state(split.id).await {
+            Some(false) => {}
+            Some(true) | None => {
+                if !self.clear_slot_for(&split).await? {
+                    return Err(Error::StaleToken.into());
+                }
+                self.local.reopen_work(split).await;
+            }
+        }
+        let Some(local) = self
+            .local
+            .adopt_lease(&lease.key, &lease.owner, ttl, replace.as_ref())
+            .await?
+        else {
+            return Err(Error::StaleToken.into());
+        };
+        adopted.insert(
+            lease.key.clone(),
+            Adopted {
+                old: lease.clone(),
+                local,
+            },
+        );
+        Ok(())
+    }
+
+    /// Before (re)opening `split`: another not-done item in the same slot that nobody holds is
+    /// retired (the resubmitted one wins); one that is held makes the resubmission lose.
+    async fn clear_slot_for(&self, split: &Split) -> Result<bool> {
+        let reconciler = self
+            .settings
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.reconciler.clone());
+        let Some(r) = reconciler else {
+            return Ok(true);
+        };
+        let Some(slot) = r.slot(split) else {
+            return Ok(true);
+        };
+        for it in self.local.list_work_items(0).await? {
+            if it.split.id == split.id
+                || it.state == dse_core::traits::WorkItemState::Done
+                || r.slot(&it.split).as_deref() != Some(slot.as_str())
+            {
+                continue;
+            }
+            if it.state == dse_core::traits::WorkItemState::Leased {
+                return Ok(false);
+            }
+            self.local.retire_work(it.split.id).await;
+        }
+        Ok(true)
+    }
+
+    /// True if another not-done item fills `split`'s reconciler slot.
+    async fn slot_taken_by_other(&self, split: &Split) -> Result<bool> {
+        let reconciler = self
+            .settings
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.reconciler.clone());
+        let Some(r) = reconciler else {
+            return Ok(false);
+        };
+        let Some(slot) = r.slot(split) else {
+            return Ok(false);
+        };
+        Ok(self.local.list_work_items(0).await?.iter().any(|it| {
+            it.split.id != split.id
+                && it.state != dse_core::traits::WorkItemState::Done
+                && r.slot(&it.split).as_deref() == Some(slot.as_str())
+        }))
+    }
+
+    /// Enqueue one item for every desired slot that has no not-done item.
+    async fn reconcile(&self, r: &dyn QueueReconciler) -> Result<usize> {
+        let desired = r.desired(self.leader_term()).await?;
+        let _gate = self.reconcile_gate.write().await;
+        let mut filled: BTreeSet<String> = self
+            .local
+            .list_work_items(0)
+            .await?
+            .iter()
+            .filter(|it| it.state != dse_core::traits::WorkItemState::Done)
+            .filter_map(|it| r.slot(&it.split))
+            .collect();
+        let mut added = 0;
+        for (slot, split) in desired {
+            if !filled.insert(slot.clone()) {
+                continue;
+            }
+            match self.local.enqueue(split).await {
+                Ok(()) => {
+                    added += 1;
+                    info!(slot = %slot, "takeover reconcile: re-enqueued missing item");
+                }
+                Err(Error::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(added)
+    }
+
+    /// Write a snapshot unless loading is still in progress.
+    pub async fn save_snapshot(&self, settings: &TakeoverSettings) -> Result<()> {
+        if matches!(*self.phase.lock().await, TakeoverPhase::Loading { .. }) {
+            return Ok(());
+        }
+        self.ensure_active().await.map_err(|_| Error::StaleToken)?;
+        let snap = self.export_snapshot().await?;
+        settings.snapshots.save(&snap).await
+    }
+
+    /// Advance the takeover sequence; called after every election step while leader.
+    /// Snapshot store errors only pause snapshots.
+    pub async fn drive_takeover(&self, settings: &TakeoverSettings) {
+        if !self.is_active().await {
+            return;
+        }
+        *self.settings.lock().await = Some(settings.clone());
+        let now = self.clock.now_utc();
+        let phase = *self.phase.lock().await;
+        match phase {
+            TakeoverPhase::Open | TakeoverPhase::Loading { .. } => {
+                let since = match phase {
+                    TakeoverPhase::Loading { since } => since,
+                    _ => now,
+                };
+                let term = self.leader_term();
+                match settings.snapshots.load().await {
+                    Ok(Some(snap)) if snap.term < term => {
+                        self.recovering.store(true, Ordering::Release);
+                        match self.restore_snapshot(&snap, settings.grace).await {
+                            Ok(n) => info!(
+                                term,
+                                snapshot_term = snap.term,
+                                items = snap.work.len(),
+                                adopted_leases = n,
+                                "loaded leader snapshot"
+                            ),
+                            Err(e) => warn!(term, error = %e, "restoring leader snapshot failed"),
+                        }
+                    }
+                    Ok(Some(snap)) if snap.term > term => {
+                        warn!(
+                            term,
+                            snapshot_term = snap.term,
+                            "newer leader snapshot exists; this leader is stale"
+                        );
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        // Retry within the grace window; after it, go on with resubmission and
+                        // reconcile only.
+                        if now - since < std_to_chrono(settings.grace) {
+                            warn!(term, error = %e, "loading leader snapshot failed; retrying");
+                            *self.phase.lock().await = TakeoverPhase::Loading { since };
+                            return;
+                        }
+                        warn!(term, error = %e, "leader snapshot unavailable; recovering from worker resubmissions and the ConfigStore only");
+                        self.recovering.store(true, Ordering::Release);
+                    }
+                }
+                let until = now + std_to_chrono(settings.grace);
+                *self.phase.lock().await = TakeoverPhase::Holding { until };
+                info!(term, %until, "holding dispatch for worker resubmissions");
+                // Stamp the merged state with this term at once: fences older writers.
+                if let Err(e) = self.save_snapshot(settings).await {
+                    warn!(term, error = %e, "leader snapshot write failed");
+                }
+            }
+            TakeoverPhase::Holding { until } => {
+                if now < until {
+                    return;
+                }
+                if let Some(r) = &settings.reconciler
+                    && self.recovering.load(Ordering::Acquire)
+                {
+                    match self.reconcile(r.as_ref()).await {
+                        Ok(added) => {
+                            info!(term = self.leader_term(), added, "takeover reconcile done")
+                        }
+                        Err(e) => {
+                            // Keep holding and retry on the next step.
+                            warn!(error = %e, "takeover reconcile failed; retrying");
+                            return;
+                        }
+                    }
+                }
+                *self.phase.lock().await = TakeoverPhase::Ready {
+                    next_snapshot: now + std_to_chrono(settings.snapshot_interval),
+                };
+                if let Err(e) = self.save_snapshot(settings).await {
+                    warn!(error = %e, "leader snapshot write failed");
+                }
+            }
+            TakeoverPhase::Ready { next_snapshot } => {
+                if now < next_snapshot {
+                    return;
+                }
+                *self.phase.lock().await = TakeoverPhase::Ready {
+                    next_snapshot: now + std_to_chrono(settings.snapshot_interval),
+                };
+                if let Err(e) = self.save_snapshot(settings).await {
+                    warn!(error = %e, "leader snapshot write failed");
+                }
+            }
+        }
     }
 }

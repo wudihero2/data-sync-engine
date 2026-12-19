@@ -227,6 +227,14 @@ pub struct WorkEnqueueReq {
     pub split: Split,
 }
 
+/// A worker reports a work item it holds under a lease granted by an older leader.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkResubmitReq {
+    pub split: Split,
+    pub lease: WireLease,
+    pub ttl_ms: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WorkLeaseReq {
     pub worker: String,
@@ -495,6 +503,7 @@ pub fn build_internal_router(state: RpcServerState) -> Router {
         .route("/internal/v1/config/put", post(handle_config_put))
         .route("/internal/v1/work/lease", post(handle_work_lease))
         .route("/internal/v1/work/renew", post(handle_work_renew))
+        .route("/internal/v1/work/resubmit", post(handle_work_resubmit))
         .route("/internal/v1/work/complete", post(handle_work_complete))
         .route("/internal/v1/work/fail", post(handle_work_fail))
         .route("/internal/v1/trigger/claim", post(handle_trigger_claim))
@@ -689,6 +698,25 @@ async fn handle_work_renew(
     let lease: Lease = req.lease.into();
     match st
         .work_renew(&lease, Duration::from_millis(req.ttl_ms))
+        .await
+    {
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
+    }
+}
+
+async fn handle_work_resubmit(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+    Json(req): Json<WorkResubmitReq>,
+) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let lease: Lease = req.lease.into();
+    match st
+        .work_resubmit(req.split, &lease, Duration::from_millis(req.ttl_ms))
         .await
     {
         Ok(()) => ok_empty_term(term),
