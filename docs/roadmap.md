@@ -62,6 +62,7 @@ POC（ora2doris、oradq、cdc-console、pitr-console）只當參考，不直接�
 | 9 | 第二套實作 | `dse-coord-k8s`、`dse-state-doris`、`dse-state-s3`（MinIO） | 同一套一致性測試全過；情境 G、H 在 leader 型也通過 |
 | 10 | 上線準備 | Helm chart、KEDA、Grafana 範本、shell 打包檔（同 patroni bundle）、維運手冊、3,000 張表壓力測試 | 在公司測試環境跑一週 |
 
+- 階段 9 故障演練（2026-12-19，`DSE_IT_CHAOS_STATE`，見 runbook 第 6 節；協調仍用 PG）：**doris 通過**（種子 4242）：20 張表 `raw_v` 與 Oracle 一致，checkpoint 81 次取樣全部讀得到、token 與 `(epoch, hw)` 從未倒退；`dse_stale_token_total` 為 0（PG 為 6～13）。差別來自設計：`dse-state-doris`、`dse-state-s3` 宣告 `reject_stale_writes: false`，舊 token 的寫入被 sequence column 或「最大 token 勝」靜默吸收，不回 `StaleToken`，worker 靠租約續約失敗得知被接手。**s3 未完成**（種子 4242，跑 3 次）：dev 的 SeaweedFS（`dse-s3`，`mem_limit: 256m`）閒置時就用 207～221 MiB，負載下 anon 記憶體到 240～251 MiB，前兩次被 OOM kill，第三次沒死，但重啟的 worker 讀 S3 失敗，90 s 內沒有 ready。演練找到並修正一個問題：沒有任何呼叫端執行 `S3StateStore::gc`，checkpoint 物件會無限累積，每次存檔又要列出整個前綴；現在存檔成功後就依保留數（預設 10）刪掉最舊的物件，每張表最多 11 個（測試 `saves_alone_keep_the_object_count_bounded`）。是否調高容器記憶體上限另行決定，調整後再重跑 s3。
 - 第 1～3 階段先用單機做到正確，第 4 階段才做分散式。出錯時比較容易分辨是同步邏輯還是分散式的問題。
 - 主控台可以從第 4 階段開始，跟後面的階段一起做，每加一個功能就加一頁。
 - Keycloak SSO 原訂上線後再接；OIDC 已提前完成（見上方盤點），剩對真實 Keycloak 的驗證。

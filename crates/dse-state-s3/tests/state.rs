@@ -38,6 +38,29 @@ async fn concurrent_holders_and_collectors() {
     assert_eq!(winner.state, json!(4));
     assert_eq!(op.list("checkpoints/race/").await.unwrap().len(), 3);
 }
+/// Saves alone keep the object count bounded: no caller schedules `gc`, so without pruning on
+/// save every checkpoint stays forever and each save lists an ever longer prefix (chaos_it on
+/// SeaweedFS ran its 256 MiB container out of memory).
+#[tokio::test]
+async fn saves_alone_keep_the_object_count_bounded() {
+    let op = Operator::new(services::Memory::default()).unwrap();
+    let store = S3StateStore::new(op.clone()).with_retention(3).unwrap();
+    for (token, sequence) in (1..=4).flat_map(|t| (0..25).map(move |s| (t, s))) {
+        store
+            .save_batch(&[Checkpoint {
+                table: "busy".into(),
+                token,
+                state: json!(sequence),
+            }])
+            .await
+            .unwrap();
+        let n = op.list("checkpoints/busy/").await.unwrap().len();
+        assert!(n <= 4, "{n} objects after token {token} save {sequence}");
+    }
+    let last = store.load("busy").await.unwrap().unwrap();
+    assert_eq!((last.token, last.state), (4, json!(24)));
+}
+
 #[tokio::test]
 async fn memory_conformance() {
     conformance::state_store(memory).await;

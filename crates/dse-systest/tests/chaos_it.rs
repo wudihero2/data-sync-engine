@@ -16,6 +16,14 @@
 //! write slot), and no work item is stuck (DataInit / SwitchSource done; every unfinished
 //! `cdc_stream` item is leased by a live worker).
 //!
+//! `DSE_IT_CHAOS_STATE=pg|doris|s3` (default `pg`) picks where the workers keep checkpoints;
+//! coordination stays on PG. `doris` uses a random `dse_it_chaos_state_*` meta database, `s3`
+//! the dev bucket (`DSE_S3_*`) with run-unique table names, so every checkpoint path
+//! `checkpoints/<table>/` is new; it is read and removed through the SeaweedFS filer
+//! (`DSE_IT_CHAOS_S3_FILER`, default: the S3 endpoint with port 19001). A sampler reads every
+//! checkpoint from the chosen store every few seconds; at the end every table's checkpoint must be
+//! readable and no checkpoint may have gone backwards (fencing token, or `(epoch, hw)`).
+//!
 //! The seed of each round is printed (`[chaos] seed=...`); replay a failure with
 //! `DSE_IT_CHAOS_SEEDS=<seed>` (the seed fixes the event schedule and the load; targets such as
 //! "the worker with the most leases" depend on the lease layout at that moment). Without it two
@@ -56,6 +64,8 @@ const SEED_ROWS: i64 = 200;
 const LOAD_THREADS: usize = 4;
 const LEASE_TTL_SECS: u64 = 6;
 const CHAOS_SECS: u64 = 240;
+/// Worker default S3 checkpoint retention (`state_store.s3.retention`).
+const S3_RETENTION: usize = 10;
 const APPROVAL_JOB_ID_BASE: u64 = 1_000_000_000_000;
 
 // ---------------------------------------------------------------------------------------------
@@ -94,8 +104,35 @@ struct OraUser {
     owner_password: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StateMode {
+    Pg,
+    Doris,
+    S3,
+}
+
+#[derive(Clone, Debug)]
+struct S3Env {
+    endpoint: String,
+    bucket: String,
+    /// SeaweedFS filer HTTP base URL (no auth), used to read and delete checkpoint objects.
+    filer: String,
+}
+
+/// Default filer URL: the S3 endpoint with the dev filer port.
+fn default_filer(endpoint: &str) -> String {
+    match endpoint.trim_end_matches('/').rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{host}:19001")
+        }
+        _ => panic!("cannot derive the filer URL from {endpoint}; set DSE_IT_CHAOS_S3_FILER"),
+    }
+}
+
 #[derive(Clone)]
 struct ChaosEnv {
+    state: StateMode,
+    s3: Option<S3Env>,
     dsn: String,
     mfga: OraUser,
     mfgb: OraUser,
@@ -120,7 +157,29 @@ fn load_env() -> Option<ChaosEnv> {
         return None;
     }
     let opt = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let state = match opt("DSE_IT_CHAOS_STATE").as_deref().unwrap_or("pg") {
+        "pg" => StateMode::Pg,
+        "doris" => StateMode::Doris,
+        "s3" => StateMode::S3,
+        other => panic!("DSE_IT_CHAOS_STATE must be pg, doris or s3, not {other:?}"),
+    };
+    let s3 = (state == StateMode::S3).then(|| {
+        // The workers resolve the keys themselves (env:DSE_S3_ACCESS_KEY / _SECRET_KEY).
+        must("DSE_S3_ACCESS_KEY");
+        must("DSE_S3_SECRET_KEY");
+        let endpoint = must("DSE_S3_ENDPOINT");
+        S3Env {
+            filer: opt("DSE_IT_CHAOS_S3_FILER")
+                .unwrap_or_else(|| default_filer(&endpoint))
+                .trim_end_matches('/')
+                .to_string(),
+            bucket: must("DSE_S3_BUCKET"),
+            endpoint,
+        }
+    });
     Some(ChaosEnv {
+        state,
+        s3,
         dsn: must("DSE_ORACLE_DSN"),
         mfga: OraUser {
             user: must("DSE_ORACLE_USER"),
@@ -217,8 +276,15 @@ fn binaries() -> (PathBuf, PathBuf, PathBuf) {
         .clone()
 }
 
+/// Suffix of every DSE table name in this round: empty, except with the S3 state store, where
+/// the checkpoint paths (`checkpoints/<table>/`) in the shared dev bucket must be run-unique.
+static TABLE_SUFFIX: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 fn lname(i: usize) -> String {
-    format!("ch_t{i:02}")
+    format!(
+        "ch_t{i:02}{}",
+        TABLE_SUFFIX.lock().unwrap_or_else(|e| e.into_inner())
+    )
 }
 
 fn oname(i: usize) -> String {
@@ -573,6 +639,7 @@ struct Worker {
 
 struct Ctx {
     env: ChaosEnv,
+    state: StateBackend,
     tag: String,
     schema: String,
     log_db: String,
@@ -621,7 +688,6 @@ fn spawn_worker(ctx: &Ctx, id: &str, port: u16) -> Proc {
         .env("DSE_WORKER_HOST", "127.0.0.1")
         .env("DSE_WORKER_HEALTH_BIND", format!("127.0.0.1:{port}"))
         .env("DSE_COORD_MODE", "pg")
-        .env("DSE_STATE_STORE_MODE", "pg")
         .env("DSE_PG_URL_SECRET_REF", "env:DSE_PG_URL")
         .env("DSE_PG_SCHEMA", &ctx.schema)
         .env("DSE_PG_MAX_CONNECTIONS", "12")
@@ -637,9 +703,225 @@ fn spawn_worker(ctx: &Ctx, id: &str, port: u16) -> Proc {
         .env("RUST_LOG", "info,dse_worker=info,dse_pipeline=info")
         .stdout(out)
         .stderr(err);
+    match &ctx.state {
+        StateBackend::Pg => {
+            cmd.env("DSE_STATE_STORE_MODE", "pg");
+        }
+        StateBackend::Doris { db } => {
+            cmd.env("DSE_STATE_STORE_MODE", "doris")
+                .env("DSE_DORIS_META_DB", db);
+            if !ctx.env.doris_password.is_empty() {
+                cmd.env("DSE_DORIS_PASSWORD_SECRET_REF", "env:DSE_DORIS_PASSWORD");
+            }
+        }
+        StateBackend::S3 { s3 } => {
+            cmd.env("DSE_STATE_STORE_MODE", "s3")
+                .env("DSE_S3_ENDPOINT", &s3.endpoint)
+                .env("DSE_S3_BUCKET", &s3.bucket)
+                .env("DSE_S3_PATH_STYLE", "true")
+                .env("DSE_S3_ACCESS_KEY_SECRET_REF", "env:DSE_S3_ACCESS_KEY")
+                .env("DSE_S3_SECRET_KEY_SECRET_REF", "env:DSE_S3_SECRET_KEY");
+        }
+    }
     Proc {
         label: id.to_string(),
         child: Some(cmd.spawn().expect("spawn dse-worker")),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checkpoints in the chosen StateStore
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum StateBackend {
+    Pg,
+    Doris { db: String },
+    S3 { s3: S3Env },
+}
+
+/// table -> (fencing token, state).
+type Checkpoints = BTreeMap<String, (u64, Value)>;
+
+/// Reads every table's current checkpoint straight from the store the workers write to.
+#[derive(Clone)]
+struct StateReader {
+    backend: StateBackend,
+    pg: PgPool,
+    doris: DorisPool,
+    http: reqwest::Client,
+}
+
+impl StateReader {
+    /// Checkpoint object names (`<token:020>-<seq:020>.json`) in one filer directory; a missing
+    /// directory is empty.
+    async fn filer_list(&self, dir: &str) -> Result<Vec<String>, String> {
+        // Small pages: the filer sizes its buffers by `limit`, and a large one every few seconds
+        // drove the 256 MiB SeaweedFS container out of memory.
+        const PAGE: usize = 100;
+        let mut names = Vec::new();
+        let mut last = String::new();
+        loop {
+            let resp = self
+                .http
+                .get(format!("{dir}?limit={PAGE}&lastFileName={last}"))
+                .header("Accept", "application/json")
+                .send()
+                .await
+                .map_err(|e| format!("filer list {dir}: {e}"))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(names);
+            }
+            let listing: Value = resp
+                .error_for_status()
+                .map_err(|e| format!("filer list {dir}: {e}"))?
+                .json()
+                .await
+                .map_err(|e| format!("filer list {dir}: {e}"))?;
+            let page: Vec<String> = listing["Entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["FullPath"].as_str())
+                .filter_map(|p| p.rsplit('/').next())
+                .map(str::to_string)
+                .collect();
+            let done = page.len() < PAGE;
+            if let Some(l) = page.last() {
+                last.clone_from(l);
+            }
+            names.extend(
+                page.into_iter()
+                    .filter(|n| n.len() == 46 && n.ends_with(".json")),
+            );
+            if done {
+                return Ok(names);
+            }
+        }
+    }
+
+    /// S3 only: checkpoint objects per table under this round's prefixes.
+    async fn s3_object_counts(&self) -> Result<BTreeMap<String, usize>, String> {
+        let StateBackend::S3 { s3 } = &self.backend else {
+            return Ok(BTreeMap::new());
+        };
+        let mut out = BTreeMap::new();
+        for i in 0..TABLES {
+            let table = lname(i);
+            let dir = format!("{}/buckets/{}/checkpoints/{table}/", s3.filer, s3.bucket);
+            out.insert(table, self.filer_list(&dir).await?.len());
+        }
+        Ok(out)
+    }
+
+    /// [`Self::read`] with a few retries for transient store errors.
+    async fn read_retrying(&self) -> Result<Checkpoints, String> {
+        let mut last = String::new();
+        for _ in 0..5 {
+            match self.read().await {
+                Ok(c) => return Ok(c),
+                Err(e) => last = e,
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Err(last)
+    }
+
+    async fn read(&self) -> Result<Checkpoints, String> {
+        let mut out = Checkpoints::new();
+        match &self.backend {
+            StateBackend::Pg => {
+                let rows = sqlx::query(
+                    "SELECT table_name, token::text AS token, state FROM dse_checkpoint",
+                )
+                .fetch_all(&self.pg)
+                .await
+                .map_err(|e| format!("PG: {e}"))?;
+                for r in rows {
+                    let token: String = r.get("token");
+                    let token = token
+                        .parse()
+                        .map_err(|e| format!("PG token {token}: {e}"))?;
+                    out.insert(r.get("table_name"), (token, r.get("state")));
+                }
+            }
+            StateBackend::Doris { db } => {
+                let mut c = self
+                    .doris
+                    .get_conn()
+                    .await
+                    .map_err(|e| format!("Doris: {e}"))?;
+                let rows: Vec<(String, String, String)> = c
+                    .query(format!(
+                        "SELECT table_name, CAST(token AS STRING), state FROM `{db}`.`dse_checkpoint`"
+                    ))
+                    .await
+                    .map_err(|e| format!("Doris: {e}"))?;
+                for (table, token, state) in rows {
+                    let token = token
+                        .parse()
+                        .map_err(|e| format!("Doris token {token}: {e}"))?;
+                    let state = serde_json::from_str(&state)
+                        .map_err(|e| format!("Doris state of {table}: {e}"))?;
+                    out.insert(table, (token, state));
+                }
+            }
+            StateBackend::S3 { s3 } => {
+                for i in 0..TABLES {
+                    let table = lname(i);
+                    let dir = format!("{}/buckets/{}/checkpoints/{table}/", s3.filer, s3.bucket);
+                    // `<token:020>-<seq:020>.json`: the greatest name is the current checkpoint.
+                    let Some(newest) = self.filer_list(&dir).await?.into_iter().max() else {
+                        continue;
+                    };
+                    let v: Value = self
+                        .http
+                        .get(format!("{dir}{newest}"))
+                        .send()
+                        .await
+                        .and_then(reqwest::Response::error_for_status)
+                        .map_err(|e| format!("filer read {dir}{newest}: {e}"))?
+                        .json()
+                        .await
+                        .map_err(|e| format!("checkpoint {dir}{newest}: {e}"))?;
+                    let token = v["token"]
+                        .as_u64()
+                        .filter(|_| v["table"] == table.as_str())
+                        .ok_or_else(|| format!("checkpoint {dir}{newest}: bad metadata {v}"))?;
+                    out.insert(table, (token, v["state"].clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Per-table progress samples: the fencing token never decreases, nor does `(epoch, hw)`.
+#[derive(Default)]
+struct CheckpointMonitor {
+    last: BTreeMap<String, (u64, u64, u64)>,
+    regressions: Vec<String>,
+    samples: u64,
+    read_errors: u64,
+}
+
+impl CheckpointMonitor {
+    fn observe(&mut self, cps: &Checkpoints) {
+        self.samples += 1;
+        for (table, (token, state)) in cps {
+            let epoch = state["epoch"].as_u64().unwrap_or(0);
+            let hw = state["hw"].as_u64().unwrap_or(0);
+            if let Some(&(pt, pe, ph)) = self.last.get(table)
+                && (*token < pt || (epoch, hw) < (pe, ph))
+            {
+                let msg = format!(
+                    "{table}: (token {pt}, epoch {pe}, hw {ph}) -> (token {token}, epoch {epoch}, hw {hw})"
+                );
+                eprintln!("[chaos] checkpoint went backwards: {msg}");
+                self.regressions.push(msg);
+            }
+            self.last.insert(table.clone(), (*token, epoch, hw));
+        }
     }
 }
 
@@ -760,15 +1042,16 @@ async fn write_gate_holders(pg: &PgPool) -> BTreeMap<String, Vec<String>> {
 }
 
 /// Open holes outside a SwitchSource hole, per table.
-async fn non_switch_holes(pg: &PgPool) -> BTreeMap<String, Vec<(u64, u64)>> {
-    let rows = sqlx::query("SELECT table_name, state FROM dse_checkpoint")
-        .fetch_all(pg)
-        .await
-        .unwrap_or_default();
+async fn non_switch_holes(reader: &StateReader) -> BTreeMap<String, Vec<(u64, u64)>> {
     let mut out = BTreeMap::new();
-    for r in rows {
-        let table: String = r.get("table_name");
-        let state: Value = r.get("state");
+    let cps = match reader.read().await {
+        Ok(c) => c,
+        Err(e) => {
+            out.insert(format!("<read error: {e}>"), Vec::new());
+            return out;
+        }
+    };
+    for (table, (_, state)) in cps {
         let sw = state.get("switch_hole").filter(|v| !v.is_null()).map(|h| {
             (
                 h["start"].as_u64().unwrap_or(0),
@@ -864,6 +1147,8 @@ struct Cleanup {
     env: ChaosEnv,
     schema: String,
     dbs: Vec<String>,
+    /// Filer URLs of this round's S3 checkpoint directories.
+    s3_dirs: Vec<String>,
 }
 
 impl Drop for Cleanup {
@@ -871,6 +1156,7 @@ impl Drop for Cleanup {
         let env = self.env.clone();
         let schema = self.schema.clone();
         let dbs = self.dbs.clone();
+        let s3_dirs = self.s3_dirs.clone();
         assert!(schema.starts_with("dse_it_chaos_"));
         let _ = std::thread::spawn(move || {
             let all: Vec<usize> = (0..TABLES).collect();
@@ -903,6 +1189,17 @@ impl Drop for Cleanup {
                     }
                 }
                 let _ = pool.disconnect().await;
+                let http = reqwest::Client::new();
+                for dir in &s3_dirs {
+                    // Only this round's run-unique `checkpoints/ch_tNN_<tag>/` directories.
+                    assert!(dir.contains("/checkpoints/ch_t") && dir.ends_with('/'));
+                    let r = http
+                        .delete(format!("{dir}?recursive=true&ignoreRecursiveError=true"))
+                        .send()
+                        .await
+                        .map(|r| r.status());
+                    eprintln!("[chaos] delete S3 checkpoints {dir}: {r:?}");
+                }
             });
         })
         .join();
@@ -953,6 +1250,11 @@ struct Report {
     switch_owner: Option<String>,
     fenced: Vec<String>,
     stale_token_after_resume: f64,
+    state_store: String,
+    checkpoint_samples: u64,
+    checkpoint_read_errors: u64,
+    /// S3 only: checkpoint objects under this round's prefixes at the end.
+    s3_objects: usize,
 }
 
 fn metric_sum(body: &str, name: &str) -> f64 {
@@ -992,11 +1294,43 @@ async fn run_round(env: &ChaosEnv, seed: u64) -> Report {
         format!("{schema}_raw"),
         format!("{schema}_v"),
     );
+    *TABLE_SUFFIX.lock().unwrap_or_else(|e| e.into_inner()) = match env.state {
+        StateMode::S3 => format!("_{tag}"),
+        StateMode::Pg | StateMode::Doris => String::new(),
+    };
+    let state = match env.state {
+        StateMode::Pg => StateBackend::Pg,
+        StateMode::Doris => StateBackend::Doris {
+            db: format!("dse_it_chaos_state_{tag}"),
+        },
+        StateMode::S3 => StateBackend::S3 {
+            s3: env.s3.clone().expect("S3 env"),
+        },
+    };
+    let mut dbs = vec![v_db.clone(), raw_db.clone(), log_db.clone()];
+    if let StateBackend::Doris { db } = &state {
+        dbs.push(db.clone());
+    }
+    let s3_dirs = match &state {
+        StateBackend::S3 { s3 } => (0..TABLES)
+            .map(|i| {
+                format!(
+                    "{}/buckets/{}/checkpoints/{}/",
+                    s3.filer,
+                    s3.bucket,
+                    lname(i)
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let _cleanup = Cleanup {
         env: env.clone(),
         schema: schema.clone(),
-        dbs: vec![v_db.clone(), raw_db.clone(), log_db.clone()],
+        dbs: dbs.clone(),
+        s3_dirs,
     };
+    eprintln!("[chaos] state store: {state:?}");
     // Under the (mounted, git-ignored) target dir so the logs survive the runner container.
     let log_dir = workspace_root().join("target").join("chaos").join(&schema);
     std::fs::create_dir_all(&log_dir).expect("log dir");
@@ -1009,7 +1343,7 @@ async fn run_round(env: &ChaosEnv, seed: u64) -> Report {
     let doris = DorisPool::new(doris_opts(env));
     {
         let mut c = doris.get_conn().await.expect("connect Doris");
-        for db in [&log_db, &raw_db, &v_db] {
+        for db in &dbs {
             c.query_drop(format!("CREATE DATABASE `{db}`"))
                 .await
                 .expect("create Doris db");
@@ -1064,6 +1398,7 @@ async fn run_round(env: &ChaosEnv, seed: u64) -> Report {
     .await;
 
     let mut ctx = Ctx {
+        state: state.clone(),
         env: env.clone(),
         tag: tag.clone(),
         schema: schema.clone(),
@@ -1253,6 +1588,39 @@ async fn run_round(env: &ChaosEnv, seed: u64) -> Report {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     eprintln!("[chaos] all {TABLES} streams running; starting load and chaos");
+
+    // Checkpoint sampler on the chosen StateStore.
+    let reader = StateReader {
+        backend: state.clone(),
+        pg: pg.clone(),
+        doris: doris.clone(),
+        http: http.clone(),
+    };
+    let monitor = Arc::new(std::sync::Mutex::new(CheckpointMonitor::default()));
+    let stop_sampler = Arc::new(AtomicBool::new(false));
+    let _stop_sampler_on_panic = StopOnDrop(Arc::clone(&stop_sampler));
+    let sampler = {
+        let (r, m, s) = (
+            reader.clone(),
+            Arc::clone(&monitor),
+            Arc::clone(&stop_sampler),
+        );
+        tokio::spawn(async move {
+            while !s.load(Ordering::SeqCst) {
+                match r.read().await {
+                    Ok(cps) => m.lock().unwrap().observe(&cps),
+                    Err(e) => {
+                        let mut g = m.lock().unwrap();
+                        g.read_errors += 1;
+                        if g.read_errors <= 5 {
+                            eprintln!("[chaos] checkpoint read failed: {e}");
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        })
+    };
 
     // Load.
     let stop = Arc::new(AtomicBool::new(false));
@@ -1489,7 +1857,7 @@ async fn run_round(env: &ChaosEnv, seed: u64) -> Report {
     // No open hole outside a SwitchSource hole.
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        let holes = non_switch_holes(&pg).await;
+        let holes = non_switch_holes(&reader).await;
         if holes.is_empty() {
             break;
         }
@@ -1533,6 +1901,63 @@ async fn run_round(env: &ChaosEnv, seed: u64) -> Report {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     eprintln!("[chaos] holes, write gate and work queue clean");
+
+    // Every table's checkpoint is readable from the chosen store; none went backwards.
+    stop_sampler.store(true, Ordering::SeqCst);
+    sampler.await.expect("checkpoint sampler");
+    let cps = reader
+        .read_retrying()
+        .await
+        .unwrap_or_else(|e| panic!("final checkpoint read from {state:?} failed: {e}"));
+    {
+        let mut m = monitor.lock().unwrap();
+        m.observe(&cps);
+        let missing: Vec<String> = (0..TABLES)
+            .map(lname)
+            .filter(|t| {
+                cps.get(t).is_none_or(|(_, st)| {
+                    st["epoch"].as_u64().is_none() || st["hw"].as_u64().is_none()
+                })
+            })
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "no readable checkpoint in {state:?} for {missing:?}"
+        );
+        assert!(
+            m.regressions.is_empty(),
+            "checkpoints went backwards in {state:?}: {:?}",
+            m.regressions
+        );
+        report.state_store = format!("{:?}", env.state);
+        report.checkpoint_samples = m.samples;
+        report.checkpoint_read_errors = m.read_errors;
+    }
+    eprintln!(
+        "[chaos] all {TABLES} checkpoints readable from {:?}; {} samples, none went backwards ({} read errors)",
+        env.state, report.checkpoint_samples, report.checkpoint_read_errors
+    );
+    if env.state == StateMode::S3 {
+        let counts = reader
+            .s3_object_counts()
+            .await
+            .unwrap_or_else(|e| panic!("counting S3 checkpoint objects failed: {e}"));
+        report.s3_objects = counts.values().sum();
+        let over: BTreeMap<&String, &usize> = counts
+            .iter()
+            .filter(|(_, n)| **n > S3_RETENTION + 1)
+            .collect();
+        eprintln!(
+            "[chaos] {} S3 checkpoint objects under this round's prefixes (max per table {:?})",
+            report.s3_objects,
+            counts.values().max()
+        );
+        assert!(
+            over.is_empty(),
+            "S3 checkpoint objects above retention + 1 = {}: {over:?}",
+            S3_RETENTION + 1
+        );
+    }
 
     for w in workers.iter_mut() {
         w.proc.stop_graceful();

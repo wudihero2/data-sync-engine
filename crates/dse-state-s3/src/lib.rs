@@ -108,12 +108,11 @@ impl S3StateStore {
     async fn save_one(&self, c: &Checkpoint) -> Result<()> {
         let p = prefix(&c.table)?;
         let mut sequences = self.sequences.lock().await;
-        let disk = self
-            .objects(&c.table)
-            .await?
-            .into_iter()
+        let snapshot = self.objects(&c.table).await?;
+        let disk = snapshot
+            .iter()
             .filter(|(t, _, _)| *t == c.token)
-            .map(|(_, s, _)| s)
+            .map(|(_, s, _)| *s)
             .max()
             .unwrap_or(0);
         let seq = sequences
@@ -134,10 +133,24 @@ impl S3StateStore {
         }))
         .map_err(backend)?;
         if self.op.info().capability().write_with_if_not_exists() {
-            self.create_new(&path, bytes, &write_id).await
+            self.create_new(&path, bytes, &write_id).await?;
         } else {
             self.op.write(&path, bytes).await.map_err(backend)?;
-            Ok(())
+        }
+        self.prune(snapshot).await;
+        Ok(())
+    }
+    /// Retention on save, since no caller schedules [`Self::gc`]: once this save landed, delete
+    /// the oldest objects of the pre-write listing so that `keep` of them remain (at most
+    /// `keep + 1` objects with the new one). Same safety argument as `gc`: only keys below the
+    /// snapshot's retained suffix go, never its maximum, and `load` re-lists on `NotFound`. A failed
+    /// delete leaves an extra object for the next save and does not fail this one.
+    async fn prune(&self, snapshot: Vec<(u64, u64, String)>) {
+        let count = snapshot.len().saturating_sub(self.keep);
+        for (_, _, path) in snapshot.into_iter().take(count) {
+            if self.op.delete(&path).await.is_err() {
+                break;
+            }
         }
     }
     /// Conditionally create `path`. `ConditionNotMatch` is success when the existing object is
