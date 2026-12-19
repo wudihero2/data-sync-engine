@@ -1,0 +1,82 @@
+rule_files: [rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: healthy tables, workers, server, leader and stages
+    interval: 1m
+    input_series:
+      - {series: 'dse_table_lag_seconds{table="orders"}', values: '30x65'}
+      - {series: 'dse_table_suspect_holes{table="orders"}', values: '0x65'}
+      - {series: 'dse_switch_hole_open_seconds{table="orders"}', values: '120x65'}
+      - {series: 'dse_worker_heartbeat_age_seconds{worker="w1"}', values: '3x65'}
+      - {series: 'dse_worker_heartbeat_age_seconds{worker="w2"}', values: '5x65'}
+      - {series: 'dse_worker_splits_total{worker="w1",outcome="failed"}', values: '5x65'}
+      - {series: 'dse_worker_lease_lost_total{worker="w1"}', values: '7x65'}
+      - {series: 'dse_write_guard_lost_total', values: '4x65'}
+      - {series: 'dse_stale_token_total', values: '3x65'}
+      - {series: 'dse_work_queue_backlog', values: '0x65'}
+      - {series: 'dse_leader{mode="k8s"}', values: '1x65'}
+      - {series: 'dse_dq_status{table="orders",check="count"}', values: '1x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="30"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="60"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="+Inf"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="5"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="30"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="+Inf"}', values: '0+10x65'}
+    promql_expr_test:
+      - expr: ALERTS
+        eval_time: 65m
+        exp_samples: []
+
+  # A single stale worker and no backlog metric exercise both missing-series alerts.
+  - name: persistent failures after every lookback and hold period
+    interval: 1m
+    input_series:
+      - {series: 'dse_table_lag_seconds{table="orders"}', values: '4200x65'}
+      - {series: 'dse_table_suspect_holes{table="orders"}', values: '2x65'}
+      - {series: 'dse_switch_hole_open_seconds{table="orders"}', values: '4800x65'}
+      - {series: 'dse_worker_heartbeat_age_seconds{worker="w1"}', values: '90x65'}
+      - {series: 'dse_worker_splits_total{worker="w1",outcome="failed"}', values: '0+1x65'}
+      - {series: 'dse_worker_lease_lost_total{worker="w1"}', values: '0+1x65'}
+      - {series: 'dse_write_guard_lost_total', values: '0+1x65'}
+      - {series: 'dse_stale_token_total', values: '0x65'}
+      - {series: 'dse_leader{mode="k8s"}', values: '1x65'}
+      - {series: 'dse_dq_status{table="orders",check="count"}', values: '2x65'}
+      - {series: 'dse_dq_status{table="orders",check="checksum"}', values: '4x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="30"}', values: '0x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="60"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="+Inf"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="5"}', values: '0x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="30"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="+Inf"}', values: '0+10x65'}
+    promql_expr_test:
+      - expr: ALERTS{alertstate="firing"}
+        eval_time: 65m
+        exp_samples:
+          - labels: 'ALERTS{alertname="DseTableLagHigh",alertstate="firing",severity="warning",dse_code="DSE-003",table="orders"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseTableStuck",alertstate="firing",severity="critical",table="orders"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseSuspectHoles",alertstate="firing",severity="warning",dse_code="DSE-002",table="orders"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseSplitFailures",alertstate="firing",severity="warning",worker="w1"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseEnumeratorLeaseLost",alertstate="firing",severity="warning",dse_code="DSE-006"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseWorkerHeartbeatStale",alertstate="firing",severity="critical",worker="w1"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseWorkerMissing",alertstate="firing",severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseServerMetricsAbsent",alertstate="firing",severity="critical"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseSwitchHoleNotClosed",alertstate="firing",severity="warning",table="orders"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseWriteGuardLost",alertstate="firing",severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseDqDiff",alertstate="firing",severity="critical",dse_code="DSE-001",table="orders",check="count"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseDqInconclusive",alertstate="firing",severity="warning",dse_code="DSE-011",table="orders",check="checksum"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseOraclePermitWaitHigh",alertstate="firing",severity="warning"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseDorisWaitVisibleHigh",alertstate="firing",severity="warning"}'
+            value: 1

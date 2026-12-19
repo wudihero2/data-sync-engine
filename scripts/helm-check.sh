@@ -346,3 +346,4 @@ for label, path in [("pg", pg_path), ("k8s", k8s_path), ("keda", keda_path), ("m
 
 print("[helm-check] ALL CHECKS PASSED (pg, k8s, keda, ingress + TLS + OIDC).")
 PY
+"${REPO_DIR}/scripts/alerts-check.sh"

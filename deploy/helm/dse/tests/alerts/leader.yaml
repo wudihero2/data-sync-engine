@@ -1,0 +1,19 @@
+rule_files: [rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: leader election grace period and recovery
+    interval: 1m
+    input_series:
+      - {series: 'dse_leader{mode="k8s",worker="w1"}', values: '0 0 0 1'}
+    promql_expr_test:
+      - expr: ALERTS{alertname="DseLeaderMissing",alertstate="firing"}
+        eval_time: 1m
+        exp_samples: []
+      - expr: ALERTS{alertname="DseLeaderMissing",alertstate="firing"}
+        eval_time: 2m
+        exp_samples:
+          - labels: 'ALERTS{alertname="DseLeaderMissing",alertstate="firing",severity="critical"}'
+            value: 1
+      - expr: ALERTS{alertname="DseLeaderMissing"}
+        eval_time: 3m
+        exp_samples: []
