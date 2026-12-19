@@ -328,6 +328,8 @@ crates/dse-source-oracle/it/with-oracle-users.sh \
   dev/it/run-oracle-it.sh dse-systest -- --test chaos_it -- --nocapture
 ```
 
+擴縮演練（情境 I）是 `crates/dse-systest/tests/scale_out_it.rs`，和 chaos_it 共用 `tests/drill/drill.rs`：同樣 20 張表加持續寫入，worker 從 2 個擴到 5 個再縮回 2 個（對持有最多表的 3 個送 SIGTERM），每秒取樣 `dse_lease`，確認沒有一張表同時有兩個持有者，最後做與 chaos_it 相同的檢查。執行方式同上，但改用 `DSE_IT_SCALE_OUT=1` 與 `--test scale_out_it`。
+
 `DSE_IT_CHAOS_STATE=pg|doris|s3`（預設 `pg`）決定 worker 的 checkpoint 存在哪裡（協調仍用 PG）：`doris` 用隨機的 `dse_it_chaos_state_*` meta database，`s3` 用 dev bucket 並讓表名帶本輪標記，經 SeaweedFS filer（`DSE_IT_CHAOS_S3_FILER`，預設為 S3 endpoint 換成 19001 埠）讀取與刪除；演練中每 3 秒取樣，結束時要求每張表的 checkpoint 都讀得到、且 fencing token 與 `(epoch, hw)` 從未倒退。
 
 一輪約 5 分鐘（建置不計）：演練 240 秒，加上收斂與檢查。2026-12-19 的結果見 roadmap 階段 4、6。行程日誌寫在 `target/chaos/dse_it_chaos_*`（repository 的 target 目錄，容器內外都看得到），成功時刪除、失敗時保留。
