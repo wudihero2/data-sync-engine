@@ -185,3 +185,91 @@ async fn two_processes_share_one_database() {
     assert_eq!(e.value, json!(150), "no lost update across three processes");
     assert_eq!(e.version, 150);
 }
+
+/// A fresh coordination store; `advance` moves the clock of every clone of it.
+fn coord(dir: &Path) -> dse_store_sqlite::SqliteCoord {
+    fresh(dir).coord()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_coordination_passes_the_conformance_suites() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    macro_rules! suite {
+        ($f:ident) => {{
+            let c = coord(d);
+            let adv = c.clone();
+            conformance::$f(|| c.clone(), move |t| adv.advance_clock(t)).await;
+        }};
+    }
+    suite!(lease_store);
+    suite!(leader);
+    suite!(work_queue);
+    suite!(concurrency_limiter);
+    suite!(worker_registry);
+    conformance::trigger_dedup(|| coord(d)).await;
+    let db = fresh(d);
+    let c = db.coord();
+    let adv = c.clone();
+    conformance::runtime_inspector(
+        || c.clone(),
+        || db.state_store(),
+        |coord, ttl| async move {
+            use dse_core::traits::LeaderElection;
+            coord.campaign("leader-1", ttl).await.unwrap().unwrap()
+        },
+        move |t| adv.advance_clock(t),
+    )
+    .await;
+}
+
+/// The server and a worker are separate processes on one host: two pools on one file stand in
+/// for them. One leader at a time, and every queued split is leased exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_pools_share_leadership_and_the_work_queue() {
+    use dse_core::traits::{LeaderElection, WorkQueue};
+    use dse_core::{Split, SplitPayload};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coord.sqlite");
+    let a = SqliteDb::open(&path).await.unwrap().coord();
+    let b = SqliteDb::open(&path).await.unwrap().coord();
+    let ttl = Duration::from_secs(30);
+    let la = a.campaign("server", ttl).await.unwrap();
+    let lb = b.campaign("worker", ttl).await.unwrap();
+    assert!(la.is_some() ^ lb.is_some(), "exactly one leader");
+    for id in 1..=40u64 {
+        a.enqueue(Split {
+            id,
+            job_id: 1,
+            table: "t".into(),
+            partition: None,
+            payload: SplitPayload::Holes(vec![id]),
+            estimated_rows: Some(id),
+        })
+        .await
+        .unwrap();
+    }
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, c) in [a.clone(), b.clone(), a, b].into_iter().enumerate() {
+        tasks.spawn(async move {
+            let mut got = Vec::new();
+            loop {
+                let l = c.lease(&format!("w{i}"), 3, ttl).await.unwrap();
+                if l.is_empty() {
+                    break got;
+                }
+                for s in l {
+                    got.push(s.split.id);
+                    c.complete(&s.lease).await.unwrap();
+                }
+            }
+        });
+    }
+    let mut all = Vec::new();
+    while let Some(r) = tasks.join_next().await {
+        all.extend(r.unwrap());
+    }
+    all.sort_unstable();
+    assert_eq!(all, (1..=40).collect::<Vec<_>>());
+}

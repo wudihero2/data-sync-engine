@@ -10,6 +10,9 @@
 //!   `SQLITE_BUSY` without waiting).
 //!
 //! The file must be on a local disk: SQLite locking is not reliable on network file systems.
+pub mod coord;
+pub use coord::SqliteCoord;
+
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use dse_core::console::*;
@@ -190,6 +193,10 @@ impl SqliteDb {
         let db = Self { pool };
         let mut tx = db.begin_write().await?;
         sqlx::raw_sql(SCHEMA).execute(&mut *tx).await.map_err(err)?;
+        sqlx::raw_sql(coord::COORD_SCHEMA)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
         tx.commit().await.map_err(err)?;
         Ok(db)
     }
