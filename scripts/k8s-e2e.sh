@@ -1,31 +1,20 @@
 #!/usr/bin/env bash
-# Local k8s end-to-end test of coordination.mode=k8s on colima's k3s (see
-# docs/bench/k8s-local-e2e-2026-12-19.md).
-#
-#   scripts/k8s-e2e.sh [doris|s3]          (default doris)
-#
-# Steps: build dse-server:local / dse-worker:local (skip with SKIP_BUILD=1), create a random
-# dse-it-k8s-<tag> namespace with secrets from dev/.env, seed Oracle tables + the Doris meta
-# ConfigStore (crates/dse-worker/tests/k8s_e2e_it.rs, run in the dse-oracle-it:dev runner),
-# helm install 1 server + 2 workers, let the one-shot cdc_stream schedules fire, run a write
-# load, delete the leader pod and then a worker pod, and require raw_v == Oracle row for row.
-#
-# s3: the chart rejects coordination.mode=k8s with stateStore.mode=s3 (workers would each get a
-# private in-process ConfigStore); the script shows that rejection and exits.
-#
-# dse-server has no k8s coordination yet (it runs a private local store in this chart mode), so
-# config is seeded straight into the workers' Doris ConfigStore instead of through the CLI.
-#
-# Cleanup on any exit: helm uninstall, namespace, Doris dse_it_k8s_<tag>_* databases; the Oracle
-# DSE_IT_* users are dropped by with-oracle-users.sh. No PG schema or S3 prefix is created.
-#
-# Reachability from pods (colima): Oracle and Doris publish on the VM (node IP 192.168.5.1);
-# Doris BE redirects are mapped with DSE_DORIS_BE_HOST. Override with K8S_HOST_IP.
+# One real Colima k3s CDC/failover cell: scripts/k8s-e2e.sh STATE META.
+# scripts/matrix.sh --k8s builds once and runs all nine cells serially.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 STATE="${1:-doris}"
+META="${2:-doris}"
+for mode in "$STATE" "$META"; do
+    case "$mode" in pg|s3|doris) ;; *) echo "expected pg, doris or s3" >&2; exit 2;; esac
+done
+[[ "$(kubectl config current-context)" == colima ]] || exit 1
+if pgrep -f run-oracle-it || pgrep -x cargo; then exit 1; fi
+if [[ -z ${K8S_MATRIX_DIR:-} ]]; then
+    exec scripts/matrix.sh --k8s "$STATE" "$META"
+fi
 
 if [[ -z ${DSE_ORACLE_OWNER:-} ]]; then
     exec crates/dse-source-oracle/it/with-oracle-users.sh "$0" "$@"
@@ -57,19 +46,12 @@ fi
 CHART="deploy/helm/dse"
 log() { echo "[k8s-e2e $(date -u +%H:%M:%S)] $*" >&2; }
 
-if [[ $STATE == s3 ]]; then
-    log "stateStore.mode=s3 with coordination.mode=k8s (expected: rejected by the chart)"
-    if helm template x "$CHART" --set coordination.mode=k8s --set stateStore.mode=s3 \
-        --set secrets.s3.enabled=true --set secrets.s3.endpoint=http://s3:9000 >/dev/null 2>"/tmp/k8s-e2e-s3.$$"; then
-        log "FAIL: chart accepted k8s + s3"
-        exit 1
-    fi
-    grep -o 'stateStore.mode=s3.*' "/tmp/k8s-e2e-s3.$$" >&2 || cat "/tmp/k8s-e2e-s3.$$" >&2
-    rm -f "/tmp/k8s-e2e-s3.$$"
-    exit 0
-fi
-[[ $STATE == doris ]] || { echo "usage: $0 [doris|s3]" >&2; exit 2; }
-
+export DSE_PG_SCHEMA="dse_it_k8s_${TAG}" DSE_S3_META_PREFIX="dse_it_k8s_${TAG}_meta/"
+export PG_HOST="$(docker inspect -f '{{(index .NetworkSettings.Networks "dse_dse-net").IPAddress}}' dse-postgres)"
+S3_HOST="$(docker inspect -f '{{(index .NetworkSettings.Networks "dse_dse-net").IPAddress}}' dse-s3)"
+export DSE_S3_ENDPOINT="http://$S3_HOST:8333"
+export DSE_PG_URL
+DSE_PG_URL="$(python3 -c 'import os,urllib.parse as u; e=os.environ; print("postgresql://"+u.quote(e["POSTGRES_USER"],safe="")+":"+u.quote(e["POSTGRES_PASSWORD"],safe="")+"@"+e["PG_HOST"]+":5432/"+u.quote(e["POSTGRES_DB"],safe=""))')"
 PIDS=()
 diag() {
     kubectl -n "$NS" get pods -o wide >&2
@@ -92,7 +74,7 @@ cleanup() {
     if [[ ${KEEP_NS:-0} != 1 ]]; then
         log "cleanup: helm uninstall + namespace $NS"
         helm uninstall "$REL" -n "$NS" --wait --timeout 120s >/dev/null 2>&1
-        kubectl delete namespace "$NS" --wait=true --timeout=120s >/dev/null 2>&1
+        kubectl delete namespace "$NS" --ignore-not-found --wait=true --timeout=120s >/dev/null || rc=1
     else
         log "KEEP_NS=1: leaving namespace $NS"
     fi
@@ -103,26 +85,20 @@ cleanup() {
         docker exec -e MYSQL_PWD="$DORIS_PW" doris-fe mysql -h127.0.0.1 -P9030 -u"$DORIS_USER" \
             -e "DROP DATABASE IF EXISTS dse_it_k8s_${TAG}_${kind} FORCE" >/dev/null 2>&1
     done
+    if [[ $META == pg || $STATE == pg ]]; then
+        docker exec dse-postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -c "DROP SCHEMA IF EXISTS $DSE_PG_SCHEMA CASCADE" >/dev/null || rc=1
+    fi
+    if [[ $META == s3 || $STATE == s3 ]]; then runner cleanup || rc=1; fi
     exit "$rc"
 }
 trap cleanup EXIT
 
-if [[ ${SKIP_BUILD:-0} != 1 ]]; then
-    log "building binaries in dse-oracle-it:dev and the local images"
-    mkdir -p target/k8s-bin
-    docker run --rm --memory 4g -e CARGO_BUILD_JOBS=3 -v "$REPO":/src -v dse-it-target:/tmp/dse-it-target \
-        -v dse-cargo-registry:/usr/local/cargo/registry -e CARGO_TARGET_DIR=/tmp/dse-it-target -w /src \
-        dse-oracle-it:dev sh -c 'cargo build -q --bin dse-server --bin dse-worker --bin dse &&
-            cp /tmp/dse-it-target/debug/dse-server /tmp/dse-it-target/debug/dse-worker /tmp/dse-it-target/debug/dse target/k8s-bin/'
-    docker build -q -f deploy/docker/Dockerfile.local -t dse-server:local target/k8s-bin >/dev/null
-    docker tag dse-server:local dse-worker:local
-fi
-
-# Host-side step (seed | load | check) in the runner container on the Doris/Oracle network.
 runner() {
-    docker run --rm --memory 2g -e CARGO_BUILD_JOBS=3 -v "$REPO":/src -v dse-it-target:/tmp/dse-it-target \
-        -v dse-cargo-registry:/usr/local/cargo/registry -e CARGO_TARGET_DIR=/tmp/dse-it-target \
-        -e LD_LIBRARY_PATH=/opt/oracle/ic23 --network test_doris_pipeline_pipeline -w /src \
+    docker run --rm --memory 2g -v "$K8S_MATRIX_DIR":/stage:ro \
+        -e LD_LIBRARY_PATH=/opt/oracle/ic23 --network test_doris_pipeline_pipeline --network dse_dse-net \
+        -e DSE_PG_URL -e DSE_PG_SCHEMA -e DSE_S3_META_PREFIX -e DSE_S3_ENDPOINT \
+        -e DSE_S3_BUCKET -e DSE_S3_ACCESS_KEY -e DSE_S3_SECRET_KEY \
+        -e DSE_DORIS_META_DB="dse_it_k8s_${TAG}_meta" -e DSE_META_STORE_MODE="$META" -e DSE_STATE_STORE_MODE="$STATE" \
         -e DSE_K8S_E2E_STEP="$1" -e DSE_K8S_TAG="$TAG" -e DSE_K8S_TABLES="$TABLES" \
         -e DSE_K8S_LOAD_SECS="$LOAD_SECS" -e DSE_K8S_CHECK_SECS="${K8S_CHECK_SECS:-300}" \
         -e DSE_K8S_STATE="$STATE" -e DSE_K8S_FIRE_AT="${FIRE_AT:-}" \
@@ -131,14 +107,14 @@ runner() {
         -e DSE_DORIS_USER="$DORIS_USER" -e DSE_DORIS_PASSWORD="$DORIS_PW" \
         -e DSE_ORACLE_DSN -e DSE_ORACLE_USER -e DSE_ORACLE_PASSWORD \
         -e DSE_ORACLE_OWNER -e DSE_ORACLE_OWNER_PASSWORD \
-        dse-oracle-it:dev cargo test -q -p dse-worker --test k8s_e2e_it -- --nocapture 2>&1 \
-        | grep -A4 -E '\[k8s-e2e\]|panicked|error' >&2
+        dse-oracle-it:dev /stage/runner --nocapture 2>&1 \
+        | cat >&2
     return "${PIPESTATUS[0]}"
 }
 
 # One-shot cdc_stream schedules fire a few minutes from now, after the pods are up (the worker
-# scheduler only fires times after its start; misfire policy skip).
-FIRE_EPOCH=$(( $(date -u +%s) + ${K8S_FIRE_DELAY_SECS:-300} ))
+# scheduler only fires times after its start; misfire policy run_once).
+FIRE_EPOCH=$(( $(date -u +%s) + ${K8S_FIRE_DELAY_SECS:-60} + 59 ))
 FIRE_AT="$(date -u -r "$FIRE_EPOCH" '+%M %H' 2>/dev/null || date -u -d "@$FIRE_EPOCH" '+%M %H')"
 FIRE_EPOCH=$(( FIRE_EPOCH - FIRE_EPOCH % 60 ))
 log "tag $TAG, namespace $NS, $TABLES tables, cdc_stream fires at $FIRE_AT UTC"
@@ -158,6 +134,12 @@ else
 fi
 
 kubectl create namespace "$NS" >/dev/null
+if [[ $META == pg || $STATE == pg ]]; then
+    printf 'pg_url=%s\n' "${DSE_PG_URL/@$PG_HOST:5432/@10.42.0.1:25432}" | kubectl -n "$NS" create secret generic dse-postgres-secret --from-env-file=/dev/stdin >/dev/null
+fi
+if [[ $META == s3 || $STATE == s3 ]]; then
+    printf 'access_key=%s\nsecret_key=%s\n' "$DSE_S3_ACCESS_KEY" "$DSE_S3_SECRET_KEY" | kubectl -n "$NS" create secret generic dse-s3-secret --from-env-file=/dev/stdin >/dev/null
+fi
 rand() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || true; }
 kubectl -n "$NS" create secret generic dse-rpc-secret --from-literal=token="$(rand)" >/dev/null
 kubectl -n "$NS" create secret generic dse-session-secret --from-literal=session_secret="$(rand)" >/dev/null
@@ -174,13 +156,16 @@ kubectl -n "$NS" create secret generic dse-doris-secret \
     --from-literal=DSE_DORIS_RAW_DB="dse_it_k8s_${TAG}_raw" \
     --from-literal=DSE_DORIS_RAW_V_DB="dse_it_k8s_${TAG}_v" \
     --from-literal=DSE_DORIS_REPLICATION_NUM=1 \
+    --from-literal=DSE_PG_SCHEMA="$DSE_PG_SCHEMA" \
     --from-literal=RUST_LOG=info >/dev/null
 
-log "helm install ($STATE state store, 1 server, 2 workers)"
+log "helm install ($META metadata, $STATE state store, 1 server, 2 workers)"
 helm install "$REL" "$CHART" -n "$NS" \
-    --set image.repository=dse-server --set image.tag=local --set image.pullPolicy=Never \
+    --set image.repository="${K8S_MATRIX_IMAGE%:*}" --set image.tag="${K8S_MATRIX_IMAGE##*:}" --set image.pullPolicy=Never \
     --set coordination.mode=k8s \
-    --set stateStore.mode=doris --set stateStore.doris.host="$HOST_IP" \
+    --set metaStore.mode="$META" --set metaStore.s3.prefix="$DSE_S3_META_PREFIX" \
+    --set secrets.s3.endpoint=http://10.42.0.1:29000 --set secrets.s3.bucket="$DSE_S3_BUCKET" \
+    --set stateStore.mode="$STATE" --set stateStore.doris.host="$HOST_IP" \
     --set stateStore.doris.port=9030 --set stateStore.doris.user="$POD_DORIS_USER" \
     --set stateStore.doris.metaDb="dse_it_k8s_${TAG}_meta" \
     --set server.replicas=1 --set worker.replicas=2 \
@@ -197,7 +182,8 @@ fi
 kubectl -n "$NS" get pods -o wide >&2
 
 lease() { kubectl -n "$NS" get lease dse-leader -o jsonpath="{.spec.$1}" 2>/dev/null; }
-until [[ -n "$(lease holderIdentity)" ]]; do sleep 2; done
+deadline=$((SECONDS+120))
+until [[ -n "$(lease holderIdentity)" ]]; do (( SECONDS < deadline )) || exit 1; sleep 2; done
 log "leader $(lease holderIdentity), term (leaseTransitions) $(lease leaseTransitions)"
 
 now=$(date -u +%s)
@@ -210,7 +196,7 @@ log "initial CDC load converged; starting a ${LOAD_SECS}s write load"
 
 runner load & PIDS+=($!)
 LOAD_PID=$!
-sleep 30
+sleep 10
 
 # Leader failover.
 old_leader="$(lease holderIdentity)"; old_term="$(lease leaseTransitions)"
@@ -228,7 +214,7 @@ log "new leader $h after $(( $(date +%s) - t0 ))s, term $old_term -> $new_term"
 (( new_term > old_term )) || { log "FAIL: term did not rise"; exit 1; }
 kubectl -n "$NS" rollout status deployment/dse-worker --timeout=180s >/dev/null
 
-sleep 20
+sleep 10
 # Takeover evidence: snapshot load, resubmission window, ConfigStore reconcile.
 kubectl -n "$NS" logs "$h" 2>/dev/null \
     | grep -E 'loaded leader snapshot|holding dispatch|takeover reconcile|snapshot unavailable' \
@@ -246,4 +232,4 @@ kubectl -n "$NS" get pods -o wide >&2
 for p in $(kubectl -n "$NS" get pods -o name); do
     log "restarts/errors $p: $(kubectl -n "$NS" logs "$p" 2>/dev/null | grep -cE ' (ERROR|WARN) ') warn/error lines"
 done
-log "PASSED"
+log "PASSED k8s/$META/$STATE"

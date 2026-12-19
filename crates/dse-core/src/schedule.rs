@@ -1,6 +1,6 @@
 //! Pure scheduling decisions. Persist scheduled UTC instants for trigger dedup.
 use crate::{Error, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use chrono_tz::Tz;
 use croner::Cron;
 
@@ -11,6 +11,11 @@ pub fn next_fire(expression: &str, timezone: &str, after: DateTime<Utc>) -> Resu
     let tz: Tz = timezone
         .parse()
         .map_err(|e| Error::InvalidInput(format!("{e}")))?;
+    // Cron has second precision. Croner otherwise carries the tick fraction into the
+    // next second, which can skip a fire or give workers distinct dedup keys.
+    let after = after
+        .with_nanosecond(0)
+        .expect("zero is a valid nanosecond");
     cron.find_next_occurrence(&after.with_timezone(&tz), false)
         .map(|t| t.with_timezone(&Utc))
         .map_err(|e| Error::InvalidInput(format!("{e}")))
@@ -57,6 +62,17 @@ mod tests {
     use super::*;
     fn utc(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
+    }
+    #[test]
+    fn workers_with_different_tick_phases_share_the_same_fire() {
+        let due = utc("2026-12-19T18:00:00Z");
+        for cursor in ["2026-12-19T17:59:59.130Z", "2026-12-19T17:59:59.957Z"] {
+            assert_eq!(next_fire("0 18 * * *", "UTC", utc(cursor)).unwrap(), due);
+        }
+        assert_eq!(
+            next_fire("0 18 * * *", "UTC", due).unwrap(),
+            utc("2026-12-20T18:00:00Z")
+        );
     }
     #[test]
     fn spring_gap() {

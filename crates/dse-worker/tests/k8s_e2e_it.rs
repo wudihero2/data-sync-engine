@@ -3,8 +3,7 @@
 //! `DSE_K8S_E2E_STEP` is set:
 //!
 //! - `seed`: create the Doris databases and the Oracle tables, write sources, tables and one-shot
-//!   `cdc_stream` schedules straight into the Doris meta `ConfigStore` the k8s workers share
-//!   (`dse-server` has no k8s mode yet, so the CLI cannot reach it), and bootstrap the Doris
+//!   `cdc_stream` schedules into the selected metadata backend before startup, and bootstrap the Doris
 //!   `log`/`raw`/`raw_v` tables as `dse tables bootstrap` would. Run before `helm install`:
 //!   `DorisConfigStore` CAS is only safe inside one process, and the workers route writes through
 //!   their leader.
@@ -15,12 +14,11 @@
 //! Environment (set by the script): `DSE_DORIS_MYSQL_HOST`, `DSE_DORIS_MYSQL_PORT`,
 //! `DSE_DORIS_USER`, `DSE_DORIS_PASSWORD`, `DSE_K8S_TAG`, `DSE_K8S_TABLES`, `DSE_K8S_POD_DSN`
 //! (the Oracle DSN the pods use), `DSE_K8S_FIRE_AT` (`<minute> <hour>` UTC of the one-shot
-//! schedule), `DSE_K8S_STATE` (`doris`|`s3`), and the `with-oracle-users.sh` variables.
+//! schedule), `DSE_K8S_STATE` (`pg`|`doris`|`s3`), and the `with-oracle-users.sh` variables.
 
-use dse_core::traits::ConfigStore;
 use dse_server::models::{ScheduleConfig, SourceConfig, SyncTableConfig};
 use dse_server::{ConfigRepo, PipelineTableBootstrapper, TableBootstrapper};
-use dse_state_doris::{DorisConfigStore, DorisMetaOptions, doris_pool_opts};
+use dse_state_doris::doris_pool_opts;
 use mysql_async::prelude::Queryable;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -128,6 +126,42 @@ fn create_oracle_tables(n: &Names) {
     }
 }
 
+// Open the selected backends directly in the fixture runner, without joining the election.
+async fn bundle() -> dse_server::StoreBundle {
+    let get = |k: &str| std::env::var(k).ok();
+    let cfg = dse_server::StoreConfig {
+        mode: dse_server::StoreMode::Local,
+        pg_url: get("DSE_PG_URL"),
+        pg_schema: get("DSE_PG_SCHEMA"),
+        meta: dse_server::store_select::MetaSelection::from_env_with(get).unwrap(),
+        state: dse_server::StateStoreConfig::from_env_with(get).unwrap(),
+        ..Default::default()
+    };
+    dse_server::StoreBundle::from_config(&cfg).await.unwrap()
+}
+
+async fn cleanup_s3(n: &Names) {
+    assert!(n.tag.len() == 6 && n.tag.bytes().all(|c| c.is_ascii_alphanumeric()));
+    let s = dse_server::StateStoreConfig::from_env_with(|k| std::env::var(k).ok()).unwrap();
+    let op = dse_server::stores::s3_operator(
+        &s.s3,
+        &dse_ops::ChainSecretProvider::default_standard(),
+        None,
+    )
+    .await
+    .unwrap();
+    op.delete_with(&format!("{}/", n.db("meta")))
+        .recursive(true)
+        .await
+        .unwrap();
+    for i in 0..n.tables {
+        op.delete_with(&format!("checkpoints/{}/", n.lname(i)))
+            .recursive(true)
+            .await
+            .unwrap();
+    }
+}
+
 async fn seed(n: &Names) {
     let pool = doris_pool();
     {
@@ -146,15 +180,7 @@ async fn seed(n: &Names) {
         .await
         .expect("Oracle fixture");
 
-    let store = DorisConfigStore::new(
-        pool.clone(),
-        DorisMetaOptions::default()
-            .with_database(n.db("meta"))
-            .with_replication_num(1),
-    )
-    .await
-    .expect("DorisConfigStore");
-    let repo = ConfigRepo::new(Arc::new(store) as Arc<dyn ConfigStore>);
+    let repo = ConfigRepo::new(bundle().await.config_store);
     let owner = env("DSE_ORACLE_OWNER");
     let source = |dsn: &str| -> SourceConfig {
         serde_json::from_value(json!({
@@ -350,21 +376,19 @@ async fn check(n: &Names, secs: u64) {
         n.tables,
         started.elapsed()
     );
-    if env("DSE_K8S_STATE") == "doris" {
-        let mut c = pool.get_conn().await.expect("connect Doris");
-        let cps: Vec<(String, String)> = c
-            .query(format!(
-                "SELECT table_name, CAST(token AS STRING) FROM `{}`.`dse_checkpoint`",
-                n.db("meta")
-            ))
+    let state = bundle().await.state_store;
+    for i in 0..n.tables {
+        let table = n.lname(i);
+        let cp = state
+            .load(&table)
             .await
-            .expect("read checkpoints");
-        let ours: Vec<_> = cps
-            .into_iter()
-            .filter(|(t, _)| t.ends_with(&n.tag))
-            .collect();
-        eprintln!("[k8s-e2e] checkpoints (table, token): {ours:?}");
-        assert_eq!(ours.len(), n.tables, "every table has a checkpoint");
+            .unwrap()
+            .expect("missing checkpoint");
+        eprintln!(
+            "[k8s-e2e] {} checkpoint {table} token {}",
+            env("DSE_STATE_STORE_MODE"),
+            cp.token
+        );
     }
 }
 
@@ -377,6 +401,7 @@ async fn k8s_e2e_step() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let n = Names::from_env();
     match step.as_str() {
+        "cleanup" => cleanup_s3(&n).await,
         "seed" => seed(&n).await,
         "load" => {
             let secs = env("DSE_K8S_LOAD_SECS").parse().expect("DSE_K8S_LOAD_SECS");
