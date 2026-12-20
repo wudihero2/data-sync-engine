@@ -129,7 +129,9 @@ fn writers(rows: &Arc<Rows>, limiters: Option<[Arc<dyn ConcurrencyLimiter>; 2]>)
             Some(l) => {
                 let lock = MetaWriteLock::new(l, pod).with_timing(
                     Duration::from_secs(5),
-                    Duration::from_secs(10),
+                    // Twenty competing appends queue multiple PG round trips each.
+                    // This race checks serialization. The held-slot test checks Busy.
+                    Duration::from_secs(60),
                     Duration::from_millis(5),
                 );
                 Writer {

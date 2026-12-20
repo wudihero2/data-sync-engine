@@ -103,3 +103,35 @@ Times overlap inside each binary. These figures exclude live fixtures and compil
 | systest | 490.82 | Both builds succeeded. Colima stopped during scenario 1 at 07:35 local time. |
 
 The run stopped on VM loss. The remaining chunks and the 15-minute warm budget are unverified. These partial timings include cold links and cannot establish a full-suite speedup. The final offline recheck covers the PG conformance and purge fixture edits. Live validation of the changed purge fixture is still pending.
+
+### Follow-up on a76ce91, 20 December 2026
+
+| Chunk | Wall seconds | Result |
+|---|---:|---|
+| worker-all | 1086.48 | Six passed. The Oracle purge fixture supplied an approval ID without a matching record. The fixture now stores the record and awaits a live retry. Linking and compilation took 16 min 53 s. |
+| coord-pg | 122.43 | All 12 passed, including slots |
+| state-pg | 17.30 | All 4 passed |
+| state-s3 | 58.54 | All 11 passed |
+| state-doris | 69.82 | All 6 passed |
+| purge-doris | 15.46 | Passed |
+| sink-doris | 350.12 | All 16 passed |
+| server | 188.41 | 18 passed. `two_writers_serialize_through_the_postgres_lock` returned `Busy` at `meta_write_lock.rs:176`. |
+
+Colima stopped during `storage-matrix` at about 08:25 local time. Journal restart, both S3 election protocols, `pg/pg/pg` and `pg/pg/doris` passed. The next cell lost its PG connection during work leasing. Check for leftover `dse_it_matrix_*` schemas, Doris databases and S3 prefixes before retrying. The remaining Oracle chunks, pipeline, chaos, scale-out and the single final systest attempt did not run in this pass. This VM loss happened before systest started.
+
+### Serial retry with 10 GiB Colima
+
+Removed the interrupted matrix's PG schema, Doris database and three S3 objects. Both S3 prefixes were empty on recheck. The isolated PG lock race reproduced `Busy` in 14.68 s with a 10 s acquisition timeout. Twenty concurrent appends contend for one slot and each attempt needs multiple PG round trips. Extending only the test's acquisition timeout to 60 s let all four lock tests pass in 22.06 s. The 5 s lease, write budget, poll interval, exact audit IDs, CAS assertions and explicit fail-closed checks are unchanged. Production lock settings are unchanged.
+
+| Chunk | Wall seconds including build | Result |
+|---|---:|---|
+| server lock tests | 28.13 | 4 passed |
+| storage-matrix | 674.58 | 3 passed, including all 18 shared combinations and journal restart |
+| oracle-dq | 126.84 | 5 passed, 85 s build |
+| oracle-reconcile | 20.45 | 10 passed, 4.52 s build |
+| oracle-bench | 190.68 | 4 passed, 117 s build |
+| worker-all | 207.15 | 7 passed, including the corrected Oracle purge fixture, 142 s build |
+| pipeline | 309.49 | 11 passed, 93 s build |
+| chaos | 195.17 | Docker exited 125 during compilation, before test execution |
+
+Colima stopped at 09:10:07 local time, about 34 minutes after service startup. The Docker OOM event stream ended with unexpected EOF and recorded no OOM kills. The five services had zero restarts at the last check. Oracle cleanup failed for `DSE_IT_4C2JNT_*` and `DSE_IT_DV0621_*` (MFG, RD and DBA). Check for fixtures under `dse_it_chaos_42_2a66` after restart. Scale-out and systest did not start. The matrix and pipeline test binaries alone took 874.72 s, leaving only 25.28 s of the Tier 1 budget for all other suites.

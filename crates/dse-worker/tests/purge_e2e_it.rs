@@ -488,6 +488,18 @@ async fn live_worker_oracle_cdc_purge_executes_and_emits_dse_009() {
             }),
         )
         .with_approval_id(902);
+        record_approval(
+            &*local,
+            &ApprovalRecord::for_job(
+                &ora_job,
+                ApprovalRecordStatus::ApprovedExecuted,
+                "appr1",
+                Utc::now(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
         local
             .enqueue(ora_job.into_split(9003, 9003).unwrap())
             .await
