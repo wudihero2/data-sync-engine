@@ -240,15 +240,20 @@ fn sql(tpl: &str, t: &str) -> String {
 }
 
 fn seed(conns: &[&oracle::Connection], t: &str, prefix: &str, n: usize, seed: u64) {
-    let mut rng = StdRng::seed_from_u64(seed);
-    for i in 0..n {
-        let (q, s, u) = upsert_values(&mut rng);
-        let id = format!("{prefix}{i:05}");
-        for c in conns {
-            c.execute(&sql(INS, t), &[&id, &1_i64, &q, &s, &u]).unwrap();
-        }
-    }
+    // Array DML keeps the same per-row triggers and one commit per mirror.
+    let insert = sql(INS, t);
     for c in conns {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut batch = c.batch(&insert, 250).build().unwrap();
+        batch
+            .set_type(4, &oracle::sql_type::OracleType::Varchar2(16))
+            .unwrap();
+        for i in 0..n {
+            let (q, s, u) = upsert_values(&mut rng);
+            let id = format!("{prefix}{i:05}");
+            batch.append_row(&[&id, &1_i64, &q, &s, &u]).unwrap();
+        }
+        batch.execute().unwrap();
         c.commit().unwrap();
     }
 }
@@ -271,7 +276,7 @@ fn writer(
     // Keep producing through the tested operation even on a fast database.
     // A minimum workload also covers cases which join immediately.
     for op in 0..ops {
-        if short && op >= 250 && stop.load(Ordering::Relaxed) {
+        if short && op >= 100 && stop.load(Ordering::Relaxed) {
             break;
         }
         let pick = rng.random_range(0..10);
@@ -606,6 +611,7 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let Some(env) = env() else { return };
+    let started = std::time::Instant::now();
     let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
     let t = format!("PL_{suffix}");
     let table = t.to_lowercase();
@@ -737,6 +743,7 @@ where
         settings,
     });
     let fx2 = Arc::clone(&fx);
+    eprintln!("[{name}] setup {:?}", started.elapsed());
     let result = tokio::spawn(async move {
         let rep = bootstrap_into(
             &fx2.ctx,
@@ -779,6 +786,7 @@ where
         drop_cdc_table(&owner_conn(&e2, &e2.b), &t2);
     })
     .await;
+    eprintln!("[{name}] total {:?}", started.elapsed());
     if let Err(e) = result {
         std::panic::resume_unwind(e.into_panic());
     }

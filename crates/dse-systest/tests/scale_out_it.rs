@@ -1,13 +1,13 @@
 #![cfg(feature = "it")]
 //! Scenario I (roadmap stage 4): scale the workers 2 -> 5 -> 2 under load. Real `dse-server`
-//! and `dse-worker` processes on 127.0.0.1 with PG coordination, 20 CDC tables under a steady
+//! and `dse-worker` processes on 127.0.0.1 with PG coordination, 10 (short) or 20 CDC tables under a steady
 //! Oracle write load, as in `chaos_it.rs` (shared code in `drill/drill.rs`).
 //!
-//! 1. Start 2 workers; once all 20 streams run, load for `SCALE_WARMUP_SECS`.
-//! 2. Start 3 more; cooperative rebalance (incumbents above `ceil(20 / 5) + 1` streams hand
+//! 1. Start 2 workers; once all streams run, load for `SCALE_WARMUP_SECS`.
+//! 2. Start 3 more; cooperative rebalance (incumbents above `ceil(tables / 5) + 1` streams hand
 //!    one off per renew interval at a safe point) must give each new worker at least one table
 //!    lease within `SCALE_REBALANCE_LIMIT_SECS` (`rebalance_after`, asserted and reported).
-//! 3. SIGTERM (sh builtin) the 3 workers holding the most tables; the 2 left must hold all 20
+//! 3. SIGTERM (sh builtin) the 3 workers holding the most tables; the 2 left must hold all
 //!    within `SCALE_TAKEOVER_LIMIT_SECS` (`takeover_after`, asserted).
 //!
 //! `dse_lease` is sampled every second throughout: no table may have two holders. The end checks

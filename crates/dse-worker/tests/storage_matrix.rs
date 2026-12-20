@@ -154,9 +154,12 @@ async fn shared_matrix() {
                     .unwrap();
             failover(election, journal).await;
         }
+        let short = std::env::var("DSE_IT_SHORT").as_deref() == Ok("1");
         for coord in ["pg", "s3"] {
             for meta in ["pg", "doris", "s3"] {
+                let mut row_server: Option<StoreBundle> = None;
                 for state in ["pg", "doris", "s3"] {
+                    let started = std::time::Instant::now();
                     id += 1;
                     let tag = &run_tag;
                     let lookup = |k: &str| match k {
@@ -182,7 +185,23 @@ async fn shared_matrix() {
                     let mut wc = WorkerConfig::default();
                     wc.apply_env_with(lookup).unwrap();
                     let table = format!("{tag}_{id}");
-                    let server = StoreBundle::from_config(&sc).await.unwrap();
+                    // A server only routes to the worker leader. Its checkpoint
+                    // reader is independent of the row's metadata and RPC client.
+                    // Keep a fresh worker (and thus a fresh leader) in every cell.
+                    let server = if let Some(base) = &row_server {
+                        let mut server = base.clone();
+                        server.state_store = dse_server::stores::select_state_store(
+                            &sc.state, sc.mode, base.state_store.clone(), secrets().as_ref(),
+                        ).await.unwrap();
+                        server
+                    } else {
+                        let server = StoreBundle::from_config(&sc).await.unwrap();
+                        if short {
+                            row_server = Some(server.clone());
+                        }
+                        server
+                    };
+                    let server_time = started.elapsed();
                     let mut worker = WorkerStores::build(&wc, secrets()).await.unwrap();
                     if let Some(handle) = &worker.k8s_handle {
                         tokio::time::timeout(Duration::from_secs(15), async {
@@ -215,13 +234,14 @@ async fn shared_matrix() {
                         );
                         worker = standby;
                     }
+                    let ready = started.elapsed();
                     submit(&server, &table, id).await;
                     execute(&worker, &table, id).await;
                     verify(&server, &table, id).await;
                     if let Some(handle) = worker.k8s_handle.take() {
                         handle.shutdown().await;
                     }
-                    eprintln!("PASS {coord}/{meta}/{state}");
+                    eprintln!("PASS {coord}/{meta}/{state} server={server_time:?} worker_and_election={:?} operations_and_shutdown={:?}", ready-server_time, started.elapsed()-ready);
                 }
             }
         }

@@ -1,6 +1,6 @@
 #![cfg(feature = "it")]
 //! Failure drill (roadmap stages 4 and 6): real `dse-server` and three real `dse-worker`
-//! processes on 127.0.0.1 with PG coordination, 20 CDC tables under a steady Oracle write load
+//! processes on 127.0.0.1 with PG coordination, 10 (short) or 20 CDC tables under a steady Oracle write load
 //! (inserts, updates including unique-key changes, deletes), and a seeded random schedule of:
 //!
 //! - SIGKILL + restart of workers, the first one aimed at the worker holding the most table

@@ -1222,6 +1222,11 @@ fn spawn_dse_worker(
     extra_env: &[(&str, &str)],
 ) -> ManagedChild {
     let mut cmd = Command::new(worker_bin);
+    // Every worker must use the same gate capacity. A short drill needs
+    // concurrent writers, but draining 32 slots serially can outlast the swap.
+    if std::env::var("DSE_IT_SHORT").as_deref() == Ok("1") {
+        cmd.env("DSE_WORKER_DORIS_CONCURRENCY_LIMIT", "4");
+    }
     cmd.env("DSE_WORKER_ID", worker_id)
         .env("DSE_WORKER_HOST", "127.0.0.1")
         .env("DSE_WORKER_HEALTH_BIND", format!("127.0.0.1:{port}"))

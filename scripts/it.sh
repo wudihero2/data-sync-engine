@@ -15,6 +15,7 @@ if [[ ${1:-} == --chunk ]]; then
     chunk=$2
     shift 2
 fi
+started_at=$SECONDS
 RESULT_SECONDS=()
 RESULT_NAMES=()
 RESULT_CODES=()
@@ -42,6 +43,7 @@ summary() {
     for ((i=0; i<${#RESULT_NAMES[@]}; i++)); do
         printf '%-32s exit=%s seconds=%s\n' "${RESULT_NAMES[$i]}" "${RESULT_CODES[$i]}" "${RESULT_SECONDS[$i]:--}"
     done
+    printf 'Total wall seconds=%s\n' "$((SECONDS-started_at))"
     if [[ $status -ne 0 || $FAILED -ne 0 ]]; then echo 'Integration run FAILED'; else echo 'Integration run PASSED'; fi
 }
 trap summary EXIT
@@ -49,6 +51,7 @@ trap summary EXIT
 set -a
 source dev/.env
 set +a
+export DSE_IT_SHORT="${DSE_IT_SHORT:-1}"
 export DSE_IT_REQUIRED=1
 export DSE_PG_URL
 if [[ -z ${DSE_PG_URL:-} ]]; then
@@ -134,7 +137,6 @@ else
         export DSE_S3_ENDPOINT="${DSE_S3_ENDPOINT/127.0.0.1/host.docker.internal}"
         export DSE_PG_URL
         DSE_PG_URL="$(python3 -c 'import os; print(os.environ["DSE_PG_URL"].replace("@127.0.0.1:","@host.docker.internal:"))')"
-        export DSE_IT_SHORT="${DSE_IT_SHORT:-1}"
         if [[ $DSE_IT_SHORT == 1 ]]; then
             export DSE_IT_BENCH_ROWS="${DSE_IT_BENCH_ROWS:-5000}" DSE_IT_BENCH_TABLES="${DSE_IT_BENCH_TABLES:-3}"
         fi
@@ -144,11 +146,11 @@ else
         run_step worker-all "$oracle_users" dev/it/run-oracle-it.sh dse-worker -- -j1 \
             --test dq_e2e_it --test pipeline_cdc_it --test purge_e2e_it --test scheduler --test worker_pg_it --no-fail-fast -- --test-threads=1
         two_sources=("$oracle_users" crates/dse-pipeline/it/as-mfgb.sh "$oracle_users" dev/it/run-oracle-it.sh)
-        run_step pipeline "${two_sources[@]}" dse-pipeline -- -j1 --test distributed --test e2e_it --no-fail-fast -- --test-threads=1
-        run_step systest "${two_sources[@]}" dse-systest -- -j1 --test operator_flow_it -- --test-threads=1
+        run_step pipeline "${two_sources[@]}" dse-pipeline -- -j1 --test distributed --test e2e_it --no-fail-fast -- --test-threads=1 --nocapture
         export DSE_IT_CHAOS_SEEDS="${DSE_IT_CHAOS_SEEDS:-42}"
         run_step chaos env DSE_IT_CHAOS=1 "${two_sources[@]}" dse-systest -- -j1 --test chaos_it -- --test-threads=1 --nocapture
         run_step scale-out env DSE_IT_SCALE_OUT=1 "${two_sources[@]}" dse-systest -- -j1 --test scale_out_it -- --test-threads=1 --nocapture
+        run_step systest "${two_sources[@]}" dse-systest -- -j1 --test operator_flow_it -- --test-threads=1
     fi
 fi
 if [[ -n $chunk && ${#RESULT_NAMES[@]} == 0 ]]; then echo "Unknown suite: $chunk" >&2; exit 2; fi

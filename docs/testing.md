@@ -16,7 +16,7 @@ Use `scripts/it.sh --chunk coord-pg` to run just the PostgreSQL coordination che
 * `storage-matrix` runs the worker matrix with SQLite, PG and S3 coordination. `s3-cas` checks status codes, stale writes, and the winning object in a 20-writer race. `helm-and-alerts` runs Helm and promtool without a cluster.
 * Oracle runner chunks are `oracle-source`, `oracle-dq`, `oracle-reconcile`, `oracle-bench`, `worker-all`, `pipeline`, `systest`, `chaos` and `scale-out`. Each receives fresh Oracle accounts.
 
-The short pipeline workload stops extra writes after at least 250 operations per writer once the scenario reaches its join point. Both switch directions, deliberate stalls, rollback, the long transaction and final comparisons remain. Short chaos halves the planned event offsets, keeps all six injections, and allows 135 seconds plus convergence. Scale-out still uses 2 → 5 → 2 workers with 12 seconds each for warmup and tail. Real lease TTLs and takeover bounds are unchanged.
+The short storage matrix starts a server per coordination and metadata pair, opens the selected checkpoint reader for each cell and boots a fresh worker each time. Set `DSE_IT_SHORT=0` to rebuild both bundles per cell. The short pipeline workload stops extra writes after at least 100 operations per writer once the scenario reaches its join point. Both switch directions, deliberate stalls, rollback, the long transaction and final comparisons remain. Short chaos and scale-out use ten tables, including both fault targets. Full runs use twenty. Short system tests use four Doris writer slots per worker. Short chaos halves the planned event offsets, keeps all six injections, and allows 135 seconds plus convergence. Scale-out still uses 2 → 5 → 2 workers with 12 seconds each for warmup and tail. Real lease TTLs and takeover bounds are unchanged.
 
 ## Tier 2 and coverage
 
@@ -135,3 +135,23 @@ Removed the interrupted matrix's PG schema, Doris database and three S3 objects.
 | chaos | 195.17 | Docker exited 125 during compilation, before test execution |
 
 Colima stopped at 09:10:07 local time, about 34 minutes after service startup. The Docker OOM event stream ended with unexpected EOF and recorded no OOM kills. The five services had zero restarts at the last check. Oracle cleanup failed for `DSE_IT_4C2JNT_*` and `DSE_IT_DV0621_*` (MFG, RD and DBA). Check for fixtures under `dse_it_chaos_42_2a66` after restart. Scale-out and systest did not start. The matrix and pipeline test binaries alone took 874.72 s, leaving only 25.28 s of the Tier 1 budget for all other suites.
+
+### Final three chunks before the VM migration
+
+The old Oracle accounts were removed. No matching PG, Doris or S3 resources remained. The interrupted build had left a zero-byte CLI executable and its hard link in the Cargo volume. The first chaos attempt failed to launch it. Removing just those two paths let Cargo relink the CLI in 21.21 s. No container OOM event was recorded and all five services survived the following runs.
+
+| Chunk | Wall seconds | Test binary seconds | Outcome |
+|---|---:|---:|---|
+| chaos, seed 42 | 426.21 | 390.75 | All six events ran. All 20 tables converged and 51 checkpoint samples showed no regression. |
+| scale-out | 443.18 | 348.68 | All five workers received work. After three stopped, the survivors took over in 23.07 s and held 9 and 11 tables. All tables converged. |
+| systest, one attempt | 515.24 | 485.21 | Scenario 2 passed. Scenario 1 exceeded the 120 s DataInit deadline. |
+
+The scenario 1 planner took 0.205 s. The write gate drained 31 of 32 slots in 50.96 s and returned Busy. The retry logged a successful swap of 2,842 rows at 01:45:08 UTC, 127 s after the first plan. A permanent stale holder is unlikely. Gate drain takes one PG acquisition per slot while renewing the leases already held. The short fixture now uses four slots on every worker. Production capacity, lease TTLs, timeout and the cross-worker ownership assertion remain unchanged.
+
+### Tier 1 budget analysis
+
+The latest pre-optimization wall times for 20 distinct chunks sum to **3,926.93 s**. This combines separate runs including builds and the failed server and systest chunks. It excludes extra retries and is unsuitable as a warm passing total. Even the last three test binaries alone took 1,224.64 s, including nested builds. A new full total requires live validation after the VM migration.
+
+* The matrix took 671.64 s inside the test binary. The 18 cells previously opened 18 server and 18 worker bundles. Nine S3 cells each ran the election checks on both sides. Short mode now opens six servers and still starts 18 workers. The matrix prints setup, election and operation timings for each cell. The original logs did not separate those costs.
+* Pipeline took 31.53 s for distributed tests and 171.55 s for the six Oracle scenarios. Seeding sent 16,000 single-row inserts across both mirrors. Array DML now sends 64 batches of 250 with the same trigger, values and transaction boundaries. Both six-second stalls remain because the reverse switch asserts at least five seconds of coverage lag. Each scenario reports fixture setup and total time.
+* The two drills each issued 40 sequential bootstrap and schedule commands before waiting for stream leases. Ten tables cut that to 20 commands per short drill and keep all fault injections, ownership checks, checkpoint checks and per-table comparisons. The scale-out limit remains 30 s.

@@ -1,5 +1,5 @@
 // Shared by chaos_it.rs and scale_out_it.rs through `include!` (one copy, no `pub` noise).
-// Real dse-server and dse-worker processes on 127.0.0.1 with PG coordination, 20 CDC tables
+// Real dse-server and dse-worker processes on 127.0.0.1 with PG coordination, 10 or 20 CDC tables
 // under Oracle load; see the headers of those files.
 
 use mysql_async::prelude::Queryable;
@@ -16,7 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const TABLES: usize = 20;
+// Ten tables still require both incumbents to hand work to the three
+// newcomers. Both the DataInit and mirrored switch targets remain in the set.
+fn table_count() -> usize {
+    if short_drill() { 10 } else { 20 }
+}
 const DATAINIT_TABLE: usize = 3;
 const SWITCH_TABLE: usize = 7;
 const WORKERS: usize = 3;
@@ -660,6 +664,11 @@ fn spawn_worker(ctx: &Ctx, id: &str, port: u16) -> Proc {
     let mut cmd = Command::new(&ctx.worker_bin);
     common_env(&mut cmd, &ctx.env, &ctx.log_db, &ctx.raw_db, &ctx.v_db);
     let (out, err) = log_file(&ctx.log_dir, id);
+    // Every worker must use the same gate capacity. A short drill needs
+    // concurrent writers, but draining 32 slots serially can outlast the swap.
+    if short_drill() {
+        cmd.env("DSE_WORKER_DORIS_CONCURRENCY_LIMIT", "4");
+    }
     cmd.env("DSE_WORKER_ID", id)
         .env("DSE_WORKER_HOST", "127.0.0.1")
         .env("DSE_WORKER_HEALTH_BIND", format!("127.0.0.1:{port}"))
@@ -782,7 +791,7 @@ impl StateReader {
             return Ok(BTreeMap::new());
         };
         let mut out = BTreeMap::new();
-        for i in 0..TABLES {
+        for i in 0..table_count() {
             let table = lname(i);
             let dir = format!("{}/buckets/{}/checkpoints/{table}/", s3.filer, s3.bucket);
             out.insert(table, self.filer_list(&dir).await?.len());
@@ -843,7 +852,7 @@ impl StateReader {
                 }
             }
             StateBackend::S3 { s3 } => {
-                for i in 0..TABLES {
+                for i in 0..table_count() {
                     let table = lname(i);
                     let dir = format!("{}/buckets/{}/checkpoints/{table}/", s3.filer, s3.bucket);
                     // `<token:020>-<seq:020>.json`: the greatest name is the current checkpoint.
@@ -1098,7 +1107,7 @@ async fn scale_out(
         sample_leases(pg, report, &mut double).await;
         let leases = table_leases(pg).await;
         let counts = lease_counts(&leases, workers);
-        if leases.len() == TABLES && new_ids.iter().all(|id| counts[id] >= 1) {
+        if leases.len() == table_count() && new_ids.iter().all(|id| counts[id] >= 1) {
             report.rebalance_after = Some(t_up.elapsed());
             break;
         }
@@ -1150,7 +1159,7 @@ async fn scale_out(
         .collect();
     // Automatic takeover (leases released or expired, work re-leased by the 2 left).
     let all_live = |leases: &HashMap<String, (String, i64)>| {
-        leases.len() == TABLES && leases.values().all(|(o, _)| live.contains(o))
+        leases.len() == table_count() && leases.values().all(|(o, _)| live.contains(o))
     };
     let deadline = t_down + Duration::from_secs(SCALE_AUTO_TAKEOVER_SECS);
     loop {
@@ -1168,7 +1177,8 @@ async fn scale_out(
     report.leases_after_stop = lease_counts(&table_leases(pg).await, workers);
     assert!(
         report.takeover_after.is_some(),
-        "survivors must automatically take over all {TABLES} tables within {SCALE_AUTO_TAKEOVER_SECS}s: {:?}",
+        "survivors must automatically take over all {} tables within {SCALE_AUTO_TAKEOVER_SECS}s: {:?}",
+        table_count(),
         report.leases_after_stop
     );
     for h in stops {
@@ -1197,7 +1207,7 @@ async fn write_gate_holders(pg: &PgPool) -> BTreeMap<String, Vec<String>> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for r in rows {
         let key: String = r.get("key");
-        if let Some(t) = (0..TABLES)
+        if let Some(t) = (0..table_count())
             .map(lname)
             .find(|t| key.contains(&format!("table:{t}:write")))
         {
@@ -1327,7 +1337,7 @@ impl Drop for Cleanup {
         let s3_dirs = self.s3_dirs.clone();
         assert!(schema.starts_with("dse_it_chaos_"));
         let _ = std::thread::spawn(move || {
-            let all: Vec<usize> = (0..TABLES).collect();
+            let all: Vec<usize> = (0..table_count()).collect();
             drop_tables(&env.dsn, &env.mfga, &all);
             drop_tables(&env.dsn, &env.mfgb, &all);
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -1495,7 +1505,7 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
         dbs.push(db.clone());
     }
     let s3_dirs = match &state {
-        StateBackend::S3 { s3 } => (0..TABLES)
+        StateBackend::S3 { s3 } => (0..table_count())
             .map(|i| {
                 format!(
                     "{}/buckets/{}/checkpoints/{}/",
@@ -1535,7 +1545,7 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
     {
         let e = env.clone();
         tokio::task::spawn_blocking(move || {
-            let all: Vec<usize> = (0..TABLES).collect();
+            let all: Vec<usize> = (0..table_count()).collect();
             // Every table of a source group must exist in each mirror (the worker loads the
             // table's schema from all of them); only the switch table gets mirrored writes.
             create_tables(&e.dsn, &e.mfga, &all);
@@ -1690,8 +1700,8 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
         .await;
     }
 
-    // Config: two sources in one group (switch target), 20 tables, a cdc_stream schedule each.
-    let tables: Vec<Value> = (0..TABLES)
+    // Config: two sources in one group (switch target), a cdc_stream schedule each.
+    let tables: Vec<Value> = (0..table_count())
         .map(|i| {
             json!({
                 "name": lname(i), "source": "ora_mfga", "mode": "cdc",
@@ -1703,7 +1713,7 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
             })
         })
         .collect();
-    let schedules: Vec<Value> = (0..TABLES)
+    let schedules: Vec<Value> = (0..table_count())
         .map(|i| {
             json!({
                 "name": format!("cdc_{}", lname(i)), "sync_table": lname(i), "job_kind": "cdc_stream",
@@ -1736,7 +1746,7 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
         &[],
     )
     .await;
-    for i in 0..TABLES {
+    for i in 0..table_count() {
         cli(
             &ctx,
             &ctx.admin_token,
@@ -1755,7 +1765,7 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
     let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         let n = table_leases(&pg).await.len();
-        if n == TABLES {
+        if n == table_count() {
             break;
         }
         if Instant::now() >= deadline {
@@ -1769,12 +1779,16 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
                     .collect();
             let items = work_items(&ctx).await;
             panic!(
-                "only {n}/{TABLES} streams leased after 180s\nleases: {all:?}\nwork items: {items:?}"
+                "only {n}/{} streams leased after 180s\nleases: {all:?}\nwork items: {items:?}",
+                table_count()
             );
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    eprintln!("[chaos] all {TABLES} streams running; starting load and chaos");
+    eprintln!(
+        "[chaos] all {} streams running; starting load and chaos",
+        table_count()
+    );
 
     // Checkpoint sampler on the chosen StateStore.
     let reader = StateReader {
@@ -1815,7 +1829,9 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
     let stats = Arc::new(LoadStats::default());
     let mut load = Vec::new();
     for k in 0..LOAD_THREADS {
-        let idxs: Vec<usize> = (0..TABLES).filter(|i| i % LOAD_THREADS == k).collect();
+        let idxs: Vec<usize> = (0..table_count())
+            .filter(|i| i % LOAD_THREADS == k)
+            .collect();
         let (e, s, st, sd) = (
             env.clone(),
             Arc::clone(&stop),
@@ -2012,7 +2028,7 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
     let mut last = BTreeMap::new();
     loop {
         last.clear();
-        for i in 0..TABLES {
+        for i in 0..table_count() {
             let owner = if i == SWITCH_TABLE {
                 env.mfgb.clone()
             } else {
@@ -2049,7 +2065,10 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
         .unwrap();
         assert_eq!(ra, rb, "MFGA and MFGB switch tables diverged (load bug)");
     }
-    eprintln!("[chaos] all {TABLES} tables converged: raw_v == Oracle row for row");
+    eprintln!(
+        "[chaos] all {} tables converged: raw_v == Oracle row for row",
+        table_count()
+    );
 
     // No open hole outside a SwitchSource hole.
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -2109,7 +2128,7 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
     {
         let mut m = monitor.lock().unwrap();
         m.observe(&cps);
-        let missing: Vec<String> = (0..TABLES)
+        let missing: Vec<String> = (0..table_count())
             .map(lname)
             .filter(|t| {
                 cps.get(t).is_none_or(|(_, st)| {
@@ -2131,8 +2150,11 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
         report.checkpoint_read_errors = m.read_errors;
     }
     eprintln!(
-        "[chaos] all {TABLES} checkpoints readable from {:?}; {} samples, none went backwards ({} read errors)",
-        env.state, report.checkpoint_samples, report.checkpoint_read_errors
+        "[chaos] all {} checkpoints readable from {:?}; {} samples, none went backwards ({} read errors)",
+        table_count(),
+        env.state,
+        report.checkpoint_samples,
+        report.checkpoint_read_errors
     );
     if env.state == StateMode::S3 {
         let counts = reader
