@@ -247,3 +247,50 @@ async fn config_bulk_matches_single_reads() {
     support::cleanup(admin, pool, schema).await;
     result.unwrap();
 }
+
+#[tokio::test]
+async fn drain_claims_only_free_slots_and_fences_previous_owner() {
+    let Some((admin, pool, schema)) = support::setup().await else {
+        return;
+    };
+    let coord = PgCoord::new(pool.clone()).await.unwrap();
+    let result = tokio::spawn(async move {
+        let scope = "table:orders:write";
+        let ttl = Duration::from_secs(60);
+        let writer = ConcurrencyLimiter::acquire(&coord, scope, "writer", 32, ttl)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut slots = Vec::new();
+        coord
+            .acquire_available(scope, "swap", 32, ttl, 32, &mut |l| slots.push(l))
+            .await
+            .unwrap();
+        assert_eq!(slots.len(), 31);
+        assert!(slots.iter().all(|l| l.key != writer.key));
+        ConcurrencyLimiter::release(&coord, &writer).await.unwrap();
+        coord
+            .acquire_available(scope, "swap", 32, ttl, 1, &mut |l| slots.push(l))
+            .await
+            .unwrap();
+        assert_eq!(slots.len(), 32);
+        assert_eq!(slots[31].key, writer.key);
+        assert!(slots[31].token > writer.token);
+        assert!(matches!(
+            ConcurrencyLimiter::release(&coord, &writer).await,
+            Err(dse_core::Error::StaleToken)
+        ));
+        assert!(
+            ConcurrencyLimiter::acquire(&coord, scope, "remote", 32, ttl)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for lease in slots {
+            ConcurrencyLimiter::release(&coord, &lease).await.unwrap();
+        }
+    })
+    .await;
+    support::cleanup(admin, pool, schema).await;
+    result.unwrap();
+}

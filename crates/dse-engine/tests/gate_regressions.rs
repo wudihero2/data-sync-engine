@@ -189,3 +189,130 @@ async fn cancelled_drain_does_not_leave_local_gate_closed() {
         .await
         .unwrap();
 }
+
+// Each RPC takes one second of virtual time. Concurrent calls share that second.
+struct SlowSlots {
+    local: Arc<Local>,
+    clock: Arc<dse_engine::ManualClock>,
+    origin: tokio::time::Instant,
+}
+
+#[async_trait]
+impl ConcurrencyLimiter for SlowSlots {
+    async fn acquire(
+        &self,
+        scope: &str,
+        owner: &str,
+        limit: usize,
+        ttl: Duration,
+    ) -> Result<Option<Lease>> {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        self.clock.advance(
+            self.origin
+                .elapsed()
+                .saturating_sub(Duration::from_millis(self.clock.now_ms())),
+        );
+        self.local.acquire(scope, owner, limit, ttl).await
+    }
+    async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()> {
+        self.local.renew(lease, ttl).await
+    }
+    async fn release(&self, lease: &Lease) -> Result<()> {
+        self.local.release(lease).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_32_slots_waits_for_holders_together() {
+    let clock = Arc::new(dse_engine::ManualClock::new(0));
+    let local = Arc::new(Local::new(clock.clone()));
+    let ttl = Duration::from_secs(120);
+    let scope = "table:t:write";
+    let mut writers = Vec::new();
+    for _ in 0..8 {
+        writers.push(
+            local
+                .acquire(scope, "writer", 32, ttl)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let limiter = Arc::new(SlowSlots {
+        local: local.clone(),
+        clock: clock.clone(),
+        origin: tokio::time::Instant::now(),
+    });
+    let gate = WriteGate::new(
+        limiter,
+        local.clone(),
+        Arc::new(MemoryNotifier::new()),
+        clock.clone(),
+        32,
+        ttl,
+    );
+    let drain = gate.acquire_exclusive(
+        "t",
+        "swap",
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+    );
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        for writer in writers {
+            local.release(&writer).await.unwrap();
+        }
+    };
+    let (permit, ()) = tokio::join!(drain, release);
+    let permit = permit.unwrap();
+    assert!(
+        (2000..3000).contains(&clock.now_ms()),
+        "drain took {}ms",
+        clock.now_ms()
+    );
+    assert!(
+        local
+            .acquire(scope, "remote", 32, ttl)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    permit.release().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_deadline_cancels_slow_round_and_releases_partial_grants() {
+    let clock = Arc::new(dse_engine::ManualClock::new(0));
+    let local = Arc::new(Local::new(clock.clone()));
+    let ttl = Duration::from_secs(120);
+    let scope = "table:t:write";
+    let writer = local
+        .acquire(scope, "writer", 32, ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    let limiter = Arc::new(SlowSlots {
+        local: local.clone(),
+        clock: clock.clone(),
+        origin: start,
+    });
+    let alerts = Arc::new(MemoryNotifier::new());
+    let gate = WriteGate::new(limiter, local.clone(), alerts.clone(), clock, 32, ttl);
+    // Round one grants 31 slots. The remaining request is still in flight
+    // when the same deadline expires halfway through round two.
+    let budget = Duration::from_millis(1500);
+    assert!(matches!(
+        gate.acquire_exclusive("t", "swap", budget, Duration::from_millis(20))
+            .await,
+        Err(Error::Busy)
+    ));
+    assert_eq!(start.elapsed(), budget);
+    assert_eq!(alerts.alerts().len(), 1);
+    local.release(&writer).await.unwrap();
+    let permit = gate
+        .acquire_exclusive("t", "retry", Duration::from_secs(2), Duration::ZERO)
+        .await
+        .unwrap();
+    permit.release().await.unwrap();
+}

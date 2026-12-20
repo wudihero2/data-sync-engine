@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 dse-core = { path = "../dse-core" }
 dse-coord-local = { path = "../dse-coord-local" }
 arrow = { workspace = true }

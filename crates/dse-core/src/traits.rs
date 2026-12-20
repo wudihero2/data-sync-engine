@@ -105,6 +105,34 @@ pub trait ConcurrencyLimiter: Send + Sync {
         limit: usize,
         ttl: Duration,
     ) -> Result<Option<Lease>>;
+    /// One non-waiting drain round. Report each grant immediately so the caller
+    /// can renew it and clean up partial progress even if another request stalls.
+    /// Backends with a scope lock should claim free slots in one transaction.
+    async fn acquire_available(
+        &self,
+        scope: &str,
+        owner: &str,
+        limit: usize,
+        ttl: Duration,
+        remaining: usize,
+        grant: &mut (dyn FnMut(Lease) + Send),
+    ) -> Result<()> {
+        use futures_util::stream::{FuturesUnordered, StreamExt};
+        let mut requests = (0..remaining)
+            .map(|_| self.acquire(scope, owner, limit, ttl))
+            .collect::<FuturesUnordered<_>>();
+        let mut error = None;
+        while let Some(result) = requests.next().await {
+            match result {
+                Ok(Some(lease)) => grant(lease),
+                Ok(None) => {}
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()>;
     async fn release(&self, lease: &Lease) -> Result<()>;
 }

@@ -141,6 +141,14 @@ impl Drop for ClosingTable {
     }
 }
 
+// Attempt every release before reopening the swap lease, including on partial failure.
+async fn release_slots(limiter: &dyn ConcurrencyLimiter, slots: &[Lease]) -> Result<()> {
+    futures_util::future::join_all(slots.iter().map(|lease| limiter.release(lease)))
+        .await
+        .into_iter()
+        .collect()
+}
+
 /// Exclusive write-gate guard held across an atomic shadow swap.
 /// Guarantees zero active writers on `table:{name}:write`.
 pub struct ExclusiveWritePermit {
@@ -163,14 +171,9 @@ impl ExclusiveWritePermit {
     /// Release all `max_writers` slots and re-open the write gate.
     pub async fn release(mut self) -> Result<()> {
         self.renewals.clear();
-        let mut first_err = None;
-        for lease in self.slot_leases.drain(..) {
-            if let Err(e) = self.limiter.release(&lease).await
-                && first_err.is_none()
-            {
-                first_err = Some(e);
-            }
-        }
+        let mut first_err = release_slots(self.limiter.as_ref(), &self.slot_leases)
+            .await
+            .err();
         if let Some(swap_lease) = self.swap_lease.take()
             && let Err(e) = self.leases.release(&swap_lease).await
             && first_err.is_none()
@@ -287,6 +290,13 @@ impl WriteGate {
 
         let scope = write_gate_scope(table);
         let start = self.clock.now();
+        let wall_start = tokio::time::Instant::now();
+        let elapsed = || {
+            self.clock
+                .now()
+                .saturating_sub(start)
+                .max(wall_start.elapsed())
+        };
         let mut acquired = Vec::with_capacity(self.max_writers);
         let guard = WriteGuard::default();
         let mut renewals = vec![renew_swap(
@@ -296,67 +306,82 @@ impl WriteGate {
             guard.clone(),
         )];
 
-        while acquired.len() < self.max_writers {
-            let result = if guard.is_lost() {
-                Err(Error::StaleToken)
-            } else {
+        // One deadline for all rounds, including slow requests. The injected
+        // clock can advance independently of Tokio in simulations. Zero means
+        // a single non-blocking probe, with no wait for occupied slots.
+        let drain = async {
+            loop {
+                guard.check()?;
+                let remaining = self.max_writers - acquired.len();
+                let mut duplicate = false;
                 self.limiter
-                    .acquire(&scope, owner, self.max_writers, self.slot_ttl)
-                    .await
-            };
-            match result {
-                Ok(Some(lease)) => {
-                    renewals.push(renew_slot(
-                        self.limiter.clone(),
-                        lease.clone(),
+                    .acquire_available(
+                        &scope,
+                        owner,
+                        self.max_writers,
                         self.slot_ttl,
-                        guard.clone(),
-                    ));
-                    acquired.push(lease);
-                    continue;
+                        remaining,
+                        &mut |lease| {
+                            // A slot expiring and being reclaimed cannot count twice.
+                            duplicate |= acquired.iter().any(|held: &Lease| held.key == lease.key);
+                            renewals.push(renew_slot(
+                                self.limiter.clone(),
+                                lease.clone(),
+                                self.slot_ttl,
+                                guard.clone(),
+                            ));
+                            acquired.push(lease);
+                        },
+                    )
+                    .await?;
+                guard.check()?;
+                if duplicate || acquired.len() > self.max_writers {
+                    return Err(Error::StaleToken);
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    renewals.clear();
-                    for lease in acquired.drain(..) {
-                        let _ = self.limiter.release(&lease).await;
-                    }
-                    let _ = self.leases.release(&swap_lease).await;
-                    return Err(e);
+                let spent = elapsed();
+                if !drain_timeout.is_zero() && spent >= drain_timeout {
+                    return Ok(false);
+                }
+                if acquired.len() == self.max_writers {
+                    return Ok(true);
+                }
+                if drain_timeout.is_zero() {
+                    return Ok(false);
+                }
+                if poll_step.is_zero() {
+                    tokio::task::yield_now().await;
+                } else {
+                    tokio::time::sleep(poll_step.min(drain_timeout - spent)).await;
+                }
+                if elapsed() >= drain_timeout {
+                    return Ok(false);
                 }
             }
-
-            let elapsed = self.clock.now().saturating_sub(start);
-            if elapsed >= drain_timeout {
-                tracing::warn!(
-                    table,
-                    owner,
-                    ?elapsed,
-                    held = acquired.len(),
-                    required = self.max_writers,
-                    "write gate drain timed out"
-                );
-                renewals.clear();
-                // Drain timed out: release every partial slot, re-open gate, alert, and abort!
-                for lease in acquired.drain(..) {
-                    let _ = self.limiter.release(&lease).await;
-                }
-                let _ = self.leases.release(&swap_lease).await;
-                let subject = format!("WriteGate drain timeout for table {table}");
-                let message = format!(
-                    "Aborted shadow swap for '{table}' after draining {:?} (owner={owner}); \
-                     writers still active on scope '{scope}'.",
-                    drain_timeout
-                );
-                let _ = self.notifier.notify(&subject, &message).await;
-                return Err(Error::Busy);
-            }
-
-            if poll_step.is_zero() {
-                tokio::task::yield_now().await;
-            } else {
-                tokio::time::sleep(poll_step).await;
-            }
+        };
+        let result = if drain_timeout.is_zero() {
+            drain.await
+        } else {
+            tokio::time::timeout_at(wall_start + drain_timeout, drain)
+                .await
+                .unwrap_or(Ok(false))
+        };
+        if !matches!(result, Ok(true)) {
+            let spent = elapsed();
+            renewals.clear();
+            let _ = release_slots(self.limiter.as_ref(), &acquired).await;
+            let _ = self.leases.release(&swap_lease).await;
+            result?;
+            tracing::warn!(
+                table, owner, elapsed = ?spent,
+                held = acquired.len(), required = self.max_writers, "write gate drain timed out"
+            );
+            let subject = format!("WriteGate drain timeout for table {table}");
+            let message = format!(
+                "Aborted shadow swap for '{table}' after draining {drain_timeout:?} (owner={owner}); \
+                 writers still active on scope '{scope}'."
+            );
+            let _ = self.notifier.notify(&subject, &message).await;
+            return Err(Error::Busy);
         }
 
         Ok(ExclusiveWritePermit {

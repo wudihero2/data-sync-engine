@@ -68,6 +68,25 @@ impl PgCoord {
         .map_err(err)?;
         Ok(tx)
     }
+    async fn lock_scope(&self, s: &str, n: usize) -> Result<Transaction<'static, Postgres>> {
+        let n = i64::try_from(n).map_err(|_| Error::Overflow)?;
+        let mut tx = self.begin_tx().await?;
+        sqlx::query("INSERT INTO dse_scope VALUES($1,$2) ON CONFLICT DO NOTHING")
+            .bind(s)
+            .bind(n)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        let old: i64 = sqlx::query_scalar("SELECT slots FROM dse_scope WHERE scope=$1 FOR UPDATE")
+            .bind(s)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(err)?;
+        if old != n {
+            return Err(Error::Conflict);
+        }
+        Ok(tx)
+    }
     async fn take(
         tx: &mut Transaction<'_, Postgres>,
         key: &str,
@@ -216,22 +235,7 @@ impl TriggerDedup for PgCoord {
 impl ConcurrencyLimiter for PgCoord {
     async fn acquire(&self, s: &str, o: &str, n: usize, d: Duration) -> Result<Option<Lease>> {
         ttl(d)?;
-        let n = i64::try_from(n).map_err(|_| Error::Overflow)?;
-        let mut tx = self.begin_tx().await?;
-        sqlx::query("INSERT INTO dse_scope VALUES($1,$2) ON CONFLICT DO NOTHING")
-            .bind(s)
-            .bind(n)
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
-        let old: i64 = sqlx::query_scalar("SELECT slots FROM dse_scope WHERE scope=$1 FOR UPDATE")
-            .bind(s)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(err)?;
-        if old != n {
-            return Err(Error::Conflict);
-        }
+        let mut tx = self.lock_scope(s, n).await?;
         let mut found = None;
         for slot in 0..n {
             if let Some(l) =
@@ -243,6 +247,51 @@ impl ConcurrencyLimiter for PgCoord {
         }
         tx.commit().await.map_err(err)?;
         Ok(found)
+    }
+    async fn acquire_available(
+        &self,
+        scope: &str,
+        owner: &str,
+        limit: usize,
+        duration: Duration,
+        remaining: usize,
+        grant: &mut (dyn FnMut(Lease) + Send),
+    ) -> Result<()> {
+        let seconds = ttl(duration)?;
+        let mut tx = self.lock_scope(scope, limit).await?;
+        // Same key space and scope lock as ordinary writers. Start the TTL
+        // after the scope lock wait. Never replace an unexpired holder.
+        let rows = sqlx::query(
+            "INSERT INTO dse_lease(key, owner, token, expires)
+             SELECT $1 || i::text, $2, nextval('dse_fence'),
+                    statement_timestamp() + $3 * interval '1 second'
+             FROM generate_series(0::bigint, $4::bigint - 1) AS slots(i)
+             WHERE NOT EXISTS (SELECT 1 FROM dse_lease
+                               WHERE key = $1 || i::text AND expires > statement_timestamp())
+             ON CONFLICT(key) DO UPDATE SET owner = EXCLUDED.owner,
+                 token = EXCLUDED.token, expires = EXCLUDED.expires
+             WHERE dse_lease.expires <= statement_timestamp()
+             RETURNING key, token",
+        )
+        .bind(format!("slot:{}:{scope}:", scope.len()))
+        .bind(owner)
+        .bind(seconds)
+        .bind(i64::try_from(limit).map_err(|_| Error::Overflow)?)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(err)?;
+        if rows.len() > remaining {
+            return Err(Error::StaleToken);
+        }
+        tx.commit().await.map_err(err)?;
+        for row in rows {
+            grant(Lease {
+                key: row.get("key"),
+                owner: owner.into(),
+                token: row.get::<i64, _>("token") as u64,
+            });
+        }
+        Ok(())
     }
     async fn renew(&self, l: &Lease, d: Duration) -> Result<()> {
         self.renew_key(l, d).await
