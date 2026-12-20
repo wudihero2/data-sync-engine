@@ -141,7 +141,13 @@ else
             export DSE_IT_BENCH_ROWS="${DSE_IT_BENCH_ROWS:-5000}" DSE_IT_BENCH_TABLES="${DSE_IT_BENCH_TABLES:-3}"
         fi
         for package in source-oracle dq reconcile bench; do
-            run_step "oracle-${package%-oracle}" "$oracle_users" dev/it/run-oracle-it.sh "dse-$package" -- --test '*' --no-fail-fast -- --test-threads=1
+            # Tier 0 runs this source guard on the host. Its directory scan can
+            # block in qemu's 9p filesystem when repeated inside the container.
+            skip=()
+            if [[ $package == reconcile ]]; then
+                skip=(--skip no_physical_metadata_name_in_sources)
+            fi
+            run_step "oracle-${package%-oracle}" "$oracle_users" dev/it/run-oracle-it.sh "dse-$package" -- --test '*' --no-fail-fast -- --test-threads=1 ${skip[@]+"${skip[@]}"}
         done
         run_step worker-all "$oracle_users" dev/it/run-oracle-it.sh dse-worker -- -j1 \
             --test dq_e2e_it --test pipeline_cdc_it --test purge_e2e_it --test scheduler --test worker_pg_it --no-fail-fast -- --test-threads=1

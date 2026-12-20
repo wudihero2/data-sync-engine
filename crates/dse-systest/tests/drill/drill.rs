@@ -664,11 +664,6 @@ fn spawn_worker(ctx: &Ctx, id: &str, port: u16) -> Proc {
     let mut cmd = Command::new(&ctx.worker_bin);
     common_env(&mut cmd, &ctx.env, &ctx.log_db, &ctx.raw_db, &ctx.v_db);
     let (out, err) = log_file(&ctx.log_dir, id);
-    // Every worker must use the same gate capacity. A short drill needs
-    // concurrent writers, but draining 32 slots serially can outlast the swap.
-    if short_drill() {
-        cmd.env("DSE_WORKER_DORIS_CONCURRENCY_LIMIT", "4");
-    }
     cmd.env("DSE_WORKER_ID", id)
         .env("DSE_WORKER_HOST", "127.0.0.1")
         .env("DSE_WORKER_HEALTH_BIND", format!("127.0.0.1:{port}"))

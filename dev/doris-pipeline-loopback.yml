@@ -1,0 +1,10 @@
+# Apply from test_doris_pipeline with docker-compose -f docker-compose.yml
+# -f ../doris-sync-engine/dev/doris-pipeline-loopback.yml up -d oracle doris-fe doris-be
+# Replace published ports so only local clients can reach the dev services.
+services:
+  oracle:
+    ports: !override ["127.0.0.1:1521:1521"]
+  doris-fe:
+    ports: !override ["127.0.0.1:8030:8030", "127.0.0.1:9030:9030"]
+  doris-be:
+    ports: !override ["127.0.0.1:8040:8040"]

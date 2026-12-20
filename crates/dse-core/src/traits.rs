@@ -108,6 +108,9 @@ pub trait ConcurrencyLimiter: Send + Sync {
     /// One non-waiting drain round. Report each grant immediately so the caller
     /// can renew it and clean up partial progress even if another request stalls.
     /// Backends with a scope lock should claim free slots in one transaction.
+    /// Cancellation may race with a backend commit. A committed grant whose
+    /// callback has not run remains occupied until `ttl` expires. Callers must
+    /// treat an incomplete round as failure and never assume exclusive ownership.
     async fn acquire_available(
         &self,
         scope: &str,

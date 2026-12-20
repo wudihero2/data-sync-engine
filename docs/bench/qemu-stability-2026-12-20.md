@@ -13,7 +13,7 @@ Timings include Docker and client startup. No comparable vz baseline was availab
 
 ## Startup and recovery
 
-* The old default VM remained stopped. The pipeline Compose file publishes on all interfaces. The temporary override in `target/qemu-loopback.yml` replaces its port lists with loopback bindings for 1521, 8030, 9030 and 8040. Reuse that override when recreating the containers. PG and S3 already use loopback.
+* The old default VM remained stopped. The pipeline Compose file publishes on all interfaces. The override in `dev/doris-pipeline-loopback.yml` replaces its port lists with loopback bindings for 1521, 8030, 9030 and 8040. Reuse that override when recreating the containers. PG and S3 already use loopback.
 * FE exited immediately with an empty entrypoint and 136 empty JARs. Removing only the stopped qemu FE container and its image, keeping volumes, and pulling the same 4.1.5 tag restored the entrypoint and all 647 JARs. The BE image passed inspection. BE timed out waiting for FE during setup and registered automatically after one manual start. No manual registration was needed.
 * Guest swap was off. The qemu guest now persists `vm.max_map_count=2000000` in `/etc/sysctl.d/99-dse-doris.conf`. No host settings changed.
 * The watchdog defaults to the default profile. For qemu it reads the instance PID file, verifies the process name, records RSS every 30 seconds, saves the selected Lima log tail on failure and restarts only that profile and its Docker services. The running watchdog logs to `/tmp/colima-watchdog.log`. The worktree diff is available via `git diff -- dev/colima-watchdog.sh` and saved in `target/qemu-watchdog.diff`. Probe samples are in `target/qemu-soak.log`.

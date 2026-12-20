@@ -309,6 +309,10 @@ impl WriteGate {
         // One deadline for all rounds, including slow requests. The injected
         // clock can advance independently of Tokio in simulations. Zero means
         // a single non-blocking probe, with no wait for occupied slots.
+        // A PG commit can win a race with timeout cancellation before reporting
+        // its grants. Such slots are never renewed and expire within slot_ttl.
+        // Abort the swap and release every reported grant. A retry may wait for
+        // those unreported slots, but cannot proceed with incomplete ownership.
         let drain = async {
             loop {
                 guard.check()?;
