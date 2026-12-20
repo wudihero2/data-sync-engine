@@ -112,7 +112,17 @@ impl EnumeratorLease {
         ttl: Duration,
     ) -> Result<Option<Self>> {
         let key = enumerator_lease_key(table);
-        let Some(lease) = leases.acquire(&key, owner, ttl).await? else {
+        Self::acquire_key(leases, &key, owner, ttl).await
+    }
+
+    /// Acquire a renewable lease for a caller-defined coordination key.
+    pub async fn acquire_key(
+        leases: Arc<dyn LeaseStore>,
+        key: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> Result<Option<Self>> {
+        let Some(lease) = leases.acquire(key, owner, ttl).await? else {
             return Ok(None);
         };
         Ok(Some(Self {

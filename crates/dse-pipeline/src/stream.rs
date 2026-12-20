@@ -3,7 +3,7 @@
 //! A [`CdcHandle`] is the **stream owner**: between two CDC steps it reads the table's control
 //! record ([`crate::control`]) and
 //!
-//! - mirrors the configured pause flag and the DataInit dual-apply directive into the job,
+//! - mirrors the configured pause flag into the job,
 //! - runs queued operations (SwitchSource, rewind, re-read serials, rename) that need the
 //!   stream stopped or restarted ([`crate::ops`]),
 //!
@@ -17,7 +17,7 @@
 use crate::context::{PipelineContext, TableEntry};
 use crate::control::{OpState, PendingOomPause, TableControl};
 use dse_coord_local::Local;
-use dse_core::traits::{Checkpoint, WorkQueue};
+use dse_core::traits::{Checkpoint, LeaseStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split};
 use dse_engine::{
     CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState, EngineSource, EnumeratorLease,
@@ -130,8 +130,6 @@ pub struct CdcHandle {
     job_id: u64,
     params: CdcStreamParams,
     job: Arc<AsyncMutex<Option<Running>>>,
-    dual_apply: Arc<Mutex<DualApplyState>>,
-    epoch: Mutex<u32>,
     stopped: AtomicBool,
     steps: AtomicU64,
     rows: AtomicU64,
@@ -169,8 +167,6 @@ impl CdcHandle {
             job_id,
             params,
             job: Arc::new(AsyncMutex::new(None)),
-            dual_apply: Arc::new(Mutex::new(DualApplyState::default())),
-            epoch: Mutex::new(0),
             stopped: AtomicBool::new(false),
             steps: AtomicU64::new(0),
             rows: AtomicU64::new(0),
@@ -239,7 +235,7 @@ impl CdcHandle {
             ctx.pause.clone(),
             ctx.shutdown.clone(),
             Arc::clone(&ctx.clock),
-            Arc::clone(&self.dual_apply),
+            Arc::new(Mutex::new(DualApplyState::default())),
         )
         .await?
         .ok_or(Error::Busy)?;
@@ -247,10 +243,6 @@ impl CdcHandle {
         // The first step on a newly acquired lease must see the persisted pause even if
         // this context cached a poll before taking ownership.
         ctx.control.invalidate_poll(&self.table).await;
-        if let Ok(mut d) = self.dual_apply.lock() {
-            *d = DualApplyState::default();
-        }
-        *self.epoch.lock().map_err(|_| poisoned())? = job.epoch();
         Ok(Running {
             job,
             source: inner,
@@ -375,19 +367,8 @@ impl CdcHandle {
         job.graceful_shutdown().await
     }
 
-    /// Mirror the dual-apply directive and run the next queued operation.
+    /// Run the next queued operation.
     async fn serve_control(&self, ctl: &TableControl) -> Result<()> {
-        let epoch = *self.epoch.lock().map_err(|_| poisoned())?;
-        if let Ok(mut d) = self.dual_apply.lock() {
-            *d = match ctl.dual_apply {
-                Some(x) if x.epoch == epoch => DualApplyState {
-                    active: true,
-                    epoch: x.epoch,
-                    min_serial_exclusive: x.min_serial_exclusive,
-                },
-                _ => DualApplyState::default(),
-            };
-        }
         let stale_before = ms(self.ctx.clock.now()) - ms(self.ctx.settings.lease_ttl * 2);
         let Some(op) = ctl.next_runnable(stale_before).cloned() else {
             return Ok(());
@@ -396,23 +377,24 @@ impl CdcHandle {
             return Ok(());
         }
         self.ops_run.fetch_add(1, Ordering::Relaxed);
-        let res = self.run_op_as_owner(&op.id, &op.request).await;
-        crate::ops::finish(&self.ctx, &self.table, &op.id, res).await
+        self.run_op_as_owner(&op.id, &op.request).await
     }
 
     /// Stop the job (checkpoint and coverage saved), run `req` under the enumerator lease and
     /// start the job again from the result.
-    async fn run_op_as_owner(
-        &self,
-        id: &str,
-        req: &crate::control::OpRequest,
-    ) -> Result<serde_json::Value> {
+    async fn run_op_as_owner(&self, id: &str, req: &crate::control::OpRequest) -> Result<()> {
         let mut g = self.job.lock().await;
         if let Some(r) = g.take() {
             self.stop_job(r).await?;
         }
-        let lease = acquire_lease(&self.ctx, &self.table).await?;
+        let mut lease = acquire_lease(&self.ctx, &self.table).await?;
+        lease.start_background_renewal(self.ctx.settings.lease_ttl / 3);
         let res = crate::ops::execute(&self.ctx, &self.table, id, req, &lease).await;
+        let recorded = async {
+            lease.renew_now().await?;
+            crate::ops::finish(&self.ctx, &self.table, id, res).await
+        }
+        .await;
         let _ = lease.release().await;
         match self
             .start_job(&self.ctx.refresh_table(&self.table).await?)
@@ -425,7 +407,7 @@ impl CdcHandle {
                 tracing::warn!(table = %self.table, error = %e, "restarting the stream failed");
             }
         }
-        res
+        recorded
     }
 
     /// Read the job's backlog splits with `backlog_readers` readers in parallel; each split is
@@ -661,6 +643,21 @@ impl JobGuard<'_> {
 
 fn poisoned() -> Error {
     Error::Backend("stream state poisoned".into())
+}
+
+/// Serialize table rebuilds, destructive purges and stream reconfiguration across workers.
+pub async fn acquire_table_maintenance(
+    leases: Arc<dyn LeaseStore>,
+    table: &str,
+    owner: &str,
+    ttl: Duration,
+) -> Result<EnumeratorLease> {
+    let key = format!("table:{table}:maintenance");
+    let mut lease = EnumeratorLease::acquire_key(leases, &key, owner, ttl)
+        .await?
+        .ok_or(Error::Busy)?;
+    lease.start_background_renewal(ttl / 3);
+    Ok(lease)
 }
 
 /// Acquire the table's enumerator lease, retrying briefly (an owner hands it over).

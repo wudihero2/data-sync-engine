@@ -12,8 +12,8 @@
 
 use crate::context::{PipelineContext, SyncMode, TableEntry};
 use crate::control::OpRequest;
-use crate::ops::run_op;
-use crate::stream::{CdcHandle, StreamStats, load_checkpoint};
+use crate::ops::{job_op_id, run_job_op, run_op};
+use crate::stream::{CdcHandle, StreamStats, acquire_table_maintenance, load_checkpoint};
 use crate::switch::SwitchRecord;
 use chrono::{DateTime, Utc};
 use dse_core::snowflake::Snowflake;
@@ -412,6 +412,24 @@ pub async fn run_full(
     params: &FullParams,
     job_id: u64,
 ) -> Result<FullOutcome> {
+    let lease = acquire_table_maintenance(
+        ctx.leases.clone(),
+        table,
+        &ctx.worker_id,
+        ctx.settings.lease_ttl,
+    )
+    .await?;
+    let result = run_full_with_lease(ctx, table, params, job_id).await;
+    let _ = lease.release().await;
+    result
+}
+
+async fn run_full_with_lease(
+    ctx: &PipelineContext,
+    table: &str,
+    params: &FullParams,
+    job_id: u64,
+) -> Result<FullOutcome> {
     let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
     let cfg = full_config(
@@ -468,6 +486,25 @@ pub async fn run_data_init(
     params: &DataInitParams,
     job_id: u64,
 ) -> Result<DataInitOutcome> {
+    let lease = acquire_table_maintenance(
+        ctx.leases.clone(),
+        table,
+        &ctx.worker_id,
+        ctx.settings.lease_ttl,
+    )
+    .await?;
+    let result = run_data_init_with_lease(ctx, table, params, job_id, &lease).await;
+    let _ = lease.release().await;
+    result
+}
+
+async fn run_data_init_with_lease(
+    ctx: &PipelineContext,
+    table: &str,
+    params: &DataInitParams,
+    job_id: u64,
+    lease: &dse_engine::EnumeratorLease,
+) -> Result<DataInitOutcome> {
     let entry = ctx.refresh_table(table).await?;
     let source = ctx.source(&entry.source)?;
     let retention = params
@@ -522,7 +559,7 @@ pub async fn run_data_init(
             let splits = params
                 .parallelism
                 .map_or(ctx.settings.target_splits, |p| p as usize);
-            crate::datainit::run_cdc(ctx, &entry, source, splits, retention, job_id).await
+            crate::datainit::run_cdc(ctx, &entry, source, splits, retention, job_id, lease).await
         }
     }
 }
@@ -558,7 +595,7 @@ pub async fn run_switch_source(
     ctx: &PipelineContext,
     table: &str,
     params: &SwitchSourceParams,
-    _job_id: u64,
+    job_id: u64,
 ) -> Result<SwitchSourceOutcome> {
     if let Some(mode) = &params.mode
         && mode != "light"
@@ -573,9 +610,20 @@ pub async fn run_switch_source(
         .ok_or_else(|| Error::InvalidInput("SwitchSource needs target_source".into()))?;
     let entry = ctx.refresh_table(table).await?;
     if entry.source == target {
-        return Err(Error::InvalidInput(format!(
-            "{table} already reads {target}"
-        )));
+        let id = job_op_id("switch", job_id);
+        let control = ctx.control.load(table).await?;
+        let current_epoch = ctx.checkpoint(table).await?.epoch;
+        if control.op(&id).is_none()
+            && control
+                .epochs
+                .get(&current_epoch)
+                .and_then(|e| e.op.as_deref())
+                != Some(id.as_str())
+        {
+            return Err(Error::InvalidInput(format!(
+                "{table} already reads {target}"
+            )));
+        }
     }
     ctx.source(&target)?;
     // `extra.rewind_seconds` (finer than minutes) wins over `rewind_minutes`.
@@ -586,9 +634,10 @@ pub async fn run_switch_source(
     let group = ctx.settings.switch.for_source(&target).with_rewind(rewind);
     group.validate()?;
     let start_time_ms = params.extra.get("start_time_ms").map(ms_of).transpose()?;
-    let v = run_op(
+    let v = run_job_op(
         ctx,
         table,
+        job_id,
         OpRequest::Switch {
             target,
             rewind_ms: rewind.map(|r| u64::try_from(r.as_millis()).unwrap_or(u64::MAX)),
@@ -665,8 +714,31 @@ pub async fn run_replay(
     params: &ReplayParams,
     job_id: u64,
 ) -> Result<ReplayOutcome> {
-    let entry = ctx.refresh_table(table).await?;
     let mode = ReplayMode::of(params)?;
+    // Oracle CDC Replay queues a control operation whose executor takes this same lease.
+    if mode == ReplayMode::OracleCdc {
+        return run_replay_inner(ctx, table, params, job_id, mode).await;
+    }
+    let lease = acquire_table_maintenance(
+        ctx.leases.clone(),
+        table,
+        &ctx.worker_id,
+        ctx.settings.lease_ttl,
+    )
+    .await?;
+    let result = run_replay_inner(ctx, table, params, job_id, mode).await;
+    let _ = lease.release().await;
+    result
+}
+
+async fn run_replay_inner(
+    ctx: &PipelineContext,
+    table: &str,
+    params: &ReplayParams,
+    job_id: u64,
+    mode: ReplayMode,
+) -> Result<ReplayOutcome> {
+    let entry = ctx.refresh_table(table).await?;
     let serial_epoch = cdc_position(ctx, &entry).await?.0;
     let bounds = ctx
         .hooks
@@ -768,7 +840,16 @@ pub async fn run_replay(
             {
                 return Err(refuse("replay", start, b));
             }
-            let v = run_op(ctx, table, OpRequest::Rewind { start }).await?;
+            let v = run_op(
+                ctx,
+                table,
+                OpRequest::Rewind {
+                    start,
+                    epoch: Some(serial_epoch),
+                    from_time: params.from_time,
+                },
+            )
+            .await?;
             let max = v.get("max").and_then(Value::as_u64).unwrap_or(0);
             Ok(ReplayOutcome {
                 mode,
@@ -866,24 +947,33 @@ pub async fn run_reconcile(
         .ok_or_else(|| Error::InvalidInput("no reconcile sides configured".into()))?;
     let entry = ctx.refresh_table(table).await?;
     let source = ctx.source(&entry.source)?;
-    let bounds = ctx.hooks.purge.bounds(table).await?;
     let (epoch, hw, holes) = cdc_position(ctx, &entry).await?;
+    let bounds = ctx.hooks.purge.bounds_for_epoch(table, epoch).await?;
     let floor = entry.epoch_start_serial.unwrap_or(1).max(1);
-    let from = match params.window_minutes {
-        Some(m) => {
-            let at = source
-                .current_time_ms()
-                .saturating_sub(i64::try_from(m.saturating_mul(60_000)).unwrap_or(i64::MAX));
+    let requested_time = params.window_minutes.map(|m| {
+        source
+            .current_time_ms()
+            .saturating_sub(i64::try_from(m.saturating_mul(60_000)).unwrap_or(i64::MAX))
+    });
+    if let (Some(start), Some(bound)) = (requested_time, bounds.log_time_ms)
+        && start < bound
+    {
+        return Err(refuse("reconcile window", start, bound));
+    }
+    let from_time_ms = requested_time.or(bounds.log_time_ms);
+    let from = match from_time_ms {
+        Some(at) => {
             let s = source
                 .binary_search_serial_by_time(table, at)
                 .await?
                 .unwrap_or(hw + 1);
-            if let Some(b) = bounds.cdc_serial
+            if requested_time.is_some()
+                && let Some(b) = bounds.cdc_serial
                 && s < b
             {
                 return Err(refuse("reconcile window", s, b));
             }
-            s.max(floor)
+            s.max(floor).max(bounds.cdc_serial.unwrap_or(1))
         }
         None => bounds.cdc_serial.unwrap_or(1).max(floor),
     };
@@ -919,6 +1009,8 @@ pub async fn run_reconcile(
             table,
             OpRequest::AddHoles {
                 serials: serials.iter().copied().collect(),
+                epoch: Some(epoch),
+                from_time: from_time_ms.and_then(DateTime::<Utc>::from_timestamp_millis),
             },
         )
         .await?;
@@ -959,25 +1051,15 @@ pub async fn run_rename_meta_columns(
     ctx: &PipelineContext,
     table: &str,
     params: &RenameMetaColumnsParams,
-    _job_id: u64,
+    job_id: u64,
 ) -> Result<RenameOutcome> {
     let entry = ctx.refresh_table(table).await?;
     // Optimistic concurrency: the request names the version it was made against (a table
     // without a recorded version is at 1). The stream owner checks again under the gate.
     let current_version = entry.meta_version.unwrap_or(1);
     let next = params.next_names(&entry.schema().meta)?;
-    if params.expected_version != current_version {
-        // A retry of a rename that was already applied (an earlier attempt renamed, but the job
-        // failed before reporting it): the table is at the target version with exactly the
-        // requested names. Anything else is a stale request.
-        if current_version == params.to_version() && next == entry.schema().meta {
-            return Ok(RenameOutcome {
-                summary: format!("already applied (version {current_version})"),
-                renamed: Vec::new(),
-                version: Some(current_version),
-                stream_restarted: false,
-            });
-        }
+    let already_applied = current_version == params.to_version() && next == entry.schema().meta;
+    if params.expected_version != current_version && !already_applied {
         tracing::warn!(
             table,
             expected_version = params.expected_version,
@@ -987,9 +1069,10 @@ pub async fn run_rename_meta_columns(
         return Err(Error::Conflict);
     }
     let stream_running = crate::ops::owner_exists(ctx, table).await?;
-    let v = run_op(
+    let v = run_job_op(
         ctx,
         table,
+        job_id,
         OpRequest::Rename {
             next,
             from_version: Some(params.expected_version),
@@ -998,6 +1081,14 @@ pub async fn run_rename_meta_columns(
     )
     .await?;
     ctx.refresh_table(table).await?;
+    if already_applied {
+        return Ok(RenameOutcome {
+            summary: format!("already applied (version {current_version})"),
+            renamed: Vec::new(),
+            version: Some(current_version),
+            stream_restarted: false,
+        });
+    }
     let renamed = v
         .get("renamed")
         .cloned()

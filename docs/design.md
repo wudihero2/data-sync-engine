@@ -237,8 +237,8 @@ SELECT MIN(k) FROM (
 1. 開始抓快照「之前」記下 P = 低水位（最小缺號 − 1；沒有缺號就是 hw）
 2. CdcStream 從頭到尾不中斷：持續寫 log，也持續套用到現在的 raw
 3. 整表寫進 shadow（__seq 順序值 = 0）
-4. 追趕：log 裡 SERIAL_ID > P 的變更套用到 shadow；之後每一批新的 log 同時套用到 raw 和 shadow
-5. 交換：**寫入閘門**（見 8.4）擋下並等完所有寫入 raw.X 的動作 → 原子交換（swap = true）→ 打開閘門，之後只套用到新的 raw
+4. 追趕：DataInit 將 log 裡 SERIAL_ID > P 的變更套用到 shadow
+5. 交換：**寫入閘門**（見 8.4）擋下並等完所有寫入 raw.X 的動作 → DataInit 最後追趕 shadow → 原子交換（swap = true）→ 打開閘門，CDC 繼續套用到新的 raw
 6. 倒退重播：把交換前 N 分鐘（預設 30 分鐘，可設定，Q48）的 log 批次再套用一次到新的 raw
 7. 舊表（交換後的 X__shadow）保留 N 小時，可一鍵換回
 ```
@@ -251,7 +251,7 @@ SELECT MIN(k) FROM (
 - 寫入閘門保證交換當下沒有任何寫入在進行；第 6 步的倒退重播是第二道保險（套用是冪等的）。
 - **這些由測試保證，不在執行時做對帳**（見 [roadmap.md](roadmap.md) 的情境測試與隨機測試）。
 
-DataInit（CDC）期間 Doris 的套用量會變成兩倍，同時進行 DataInit 的表數量由並行上限控制（預設 2 張，Q45）。
+DataInit（CDC）期間 Doris 另行套用 shadow 追趕批次。同一張表的重建、清除和串流重新設定由表級維護租約序列化，同時進行 DataInit 的表數量由並行上限控制（預設 2 張，Q45）。
 
 ### 8.2 目標是批次增量
 
@@ -287,7 +287,7 @@ DataInit（CDC）期間 Doris 的套用量會變成兩倍，同時進行 DataIni
 
 - 名額有 TTL。持有共享名額、獨佔名額或交換租約（`table:{name}:write:swap`）的期間，背景每 TTL/3 續約一次，排空等待中也照樣續約；放掉名額時續約跟著停。
 - 續約失敗代表名額可能已經過期、被別人拿走，這時把該名額的 `WriteGuard` 標成失效（lost）。之後的寫入一律以 `StaleToken` 結束，不再送出任何 SQL。
-- log → raw 套用（CDC）：每一句套用 SQL（live，以及 DataInit 期間的 shadow 雙寫）送出前都先檢查 guard；失效就不套用，`applied_batch_id` 不前進，下一輪重新拿名額再套。
+- log → raw 套用（CDC）：送出套用 SQL 前先檢查 guard；失效就不套用，`applied_batch_id` 不前進，下一輪重新拿名額再套。
 - 直接寫 raw（BatchIncr、Replay、Full、DataInit 快照）走兩階段 Stream Load：先 load，**commit 前**再檢查一次 guard，失效就 abort 這個交易（`SHOW TRANSACTION` 會是 `ABORTED`），資料不會出現。這條路徑有 Doris 整合測試（`crates/dse-sink-doris/tests/guard_it.rs`）在 load 進行中讓續約失敗，確認交易被 abort、沒有任何列可見。
 - 限制：檢查發生在送出 commit 之前，送出之後才失去名額的情況擋不住；已經在 Doris 執行中的 SQL 也不會被中斷。這兩種情況靠 CDC 倒退重播與增量重疊區間補救。
 
@@ -311,7 +311,7 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 - 關閉時寫一筆稽核紀錄 `SwitchHoleAudit`：表名、來源、世代、範圍、關閉前還開著的區段、最後一次讀到並寫進 log 的筆數、切換時間、關閉時間。最近 16 筆存在 checkpoint 的 `switch_hole_audit`，同時送一則通知（主旨 `SwitchSource hole closed: {table}`）並寫進 log（tracing）。
 - 最後一次讀取或寫 log 失敗就不關，保留 hole，下一輪再試；錯誤原因可從 job 上查到。
 - 只有 `switch_hole` 範圍內的 hole 適用；一般 CDC 的 hole 規則不變（永不放棄、逾時只標成可疑）。
-- 目前狀態：規則實作在引擎的 `CdcStreamJob`（`crates/dse-engine`）。dse-pipeline 的串流執行器有自己的 CDC 迴圈，接上這條規則前，那條路徑上的 `switch_hole` 只會被保存、不會被關閉。
+- 串流執行器透過引擎的 `CdcStreamJob` 關閉範圍，換手後仍以 checkpoint 內的原切換時間計算截止時間。
 
 ## 10. Replay
 

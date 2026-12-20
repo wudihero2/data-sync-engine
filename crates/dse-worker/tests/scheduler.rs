@@ -9,13 +9,15 @@ use chrono::{DateTime, Utc};
 use dse_coord_k8s::QueueReconciler;
 use dse_coord_local::Local;
 use dse_core::schedule::MisfirePolicy;
-use dse_core::traits::RuntimeInspector;
+use dse_core::traits::{Lease, LeasedSplit, RuntimeInspector, WorkQueue};
+use dse_core::{Error, Result, Split};
 use dse_jobs::JobSpec;
 use dse_server::{ConfigRepo, ScheduleConfig};
 use dse_worker::runtime::CdcTableReconciler;
 use dse_worker::{LeaderlessScheduler, SchedulerConfig};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 fn utc(s: &str) -> DateTime<Utc> {
@@ -41,6 +43,97 @@ fn make_schedule(
         paused,
         params: None,
     }
+}
+
+struct InterruptedEnqueue {
+    local: Arc<Local>,
+    fail: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl WorkQueue for InterruptedEnqueue {
+    async fn enqueue(&self, split: Split) -> Result<()> {
+        if self.fail.swap(false, Ordering::SeqCst) {
+            return Err(Error::Backend("injected enqueue interruption".into()));
+        }
+        self.local.enqueue(split).await
+    }
+
+    async fn lease(&self, worker: &str, n: usize, ttl: Duration) -> Result<Vec<LeasedSplit>> {
+        self.local.lease(worker, n, ttl).await
+    }
+
+    async fn renew(&self, l: &Lease, ttl: Duration) -> Result<()> {
+        WorkQueue::renew(self.local.as_ref(), l, ttl).await
+    }
+
+    async fn complete(&self, l: &Lease) -> Result<()> {
+        self.local.complete(l).await
+    }
+
+    async fn fail(&self, l: &Lease, retryable: bool) -> Result<()> {
+        self.local.fail(l, retryable).await
+    }
+}
+
+#[tokio::test]
+async fn restart_catches_up_after_an_unfinished_enqueue_once() {
+    let local = Arc::new(Local::default());
+    let repo = ConfigRepo::new(local.clone());
+    repo.put_schedule(
+        make_schedule("lots", "lot_hist", "*/5 * * * *", "UTC", "run_once", false),
+        None,
+    )
+    .await
+    .unwrap();
+    let failed_queue = Arc::new(InterruptedEnqueue {
+        local: local.clone(),
+        fail: AtomicBool::new(true),
+    });
+    let first = LeaderlessScheduler::new(
+        repo.clone(),
+        local.clone(),
+        failed_queue,
+        SchedulerConfig::default(),
+    );
+    first
+        .evaluate_at(utc("2026-03-08T00:04:59Z"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        first.evaluate_at(utc("2026-03-08T00:05:00Z")).await,
+        Err(Error::Backend(_))
+    ));
+    drop(first);
+
+    let restart = || {
+        LeaderlessScheduler::new(
+            repo.clone(),
+            local.clone(),
+            local.clone(),
+            SchedulerConfig::default(),
+        )
+    };
+    let now = utc("2026-03-08T00:06:00Z");
+    let fired = restart().evaluate_at(now).await.unwrap();
+    assert_eq!(fired.claimed_fires.len(), 1);
+    assert_eq!(fired.claimed_fires[0].1, utc("2026-03-08T00:05:00Z"));
+    assert!(
+        restart()
+            .evaluate_at(now)
+            .await
+            .unwrap()
+            .claimed_fires
+            .is_empty()
+    );
+    assert_eq!(
+        local
+            .lease("worker", 10, Duration::from_secs(10))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test]

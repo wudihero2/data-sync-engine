@@ -1204,7 +1204,7 @@ mod tests {
     use crate::runtime::MemoryNotifier;
     use crate::traits::ApplyReceipt;
     use async_trait::async_trait;
-    use dse_coord_local::{Local, SystemClock};
+    use dse_coord_local::Local;
     use dse_core::traits::{ConcurrencyLimiter, Lease};
 
     /// Limiter whose renewals always fail (the slot was lost, e.g. it expired in PG).
@@ -1248,7 +1248,8 @@ mod tests {
     }
 
     fn gate(renew_fails: bool) -> WriteGate {
-        let clock = Arc::new(SystemClock::default());
+        // These tests advance Tokio time, so host scheduling must not expire the fake lease.
+        let clock = Arc::new(crate::ManualClock::new(0));
         let local = Arc::new(Local::new(clock.clone()));
         let limiter: Arc<dyn ConcurrencyLimiter> = if renew_fails {
             Arc::new(RenewFails(Arc::clone(&local)))

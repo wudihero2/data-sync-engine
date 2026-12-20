@@ -202,7 +202,12 @@ async fn build_executor(
         PurgeJobExecutor::new(Some(purge_client), Arc::clone(&stores.config_store), alerts)
             .with_default_dbs(&d.log_db, &d.raw_db)
             .with_config_repo(config_repo)
-            .with_state_store(Arc::clone(&stores.state_store)),
+            .with_state_store(Arc::clone(&stores.state_store))
+            .with_maintenance_leases(
+                Arc::clone(&stores.lease_store),
+                cfg.worker_id.clone(),
+                cfg.lease_ttl(),
+            ),
     );
 
     info!(

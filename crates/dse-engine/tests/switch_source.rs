@@ -744,6 +744,13 @@ async fn switch_hole_closes_after_max_transaction_duration_with_a_final_read() {
     assert_eq!(job.open_holes(), vec![(70_006, 70_006), (70_008, 70_008)]);
     assert!(job.switch_hole().is_some());
     assert!(job.switch_hole_audit().is_empty());
+    job.graceful_shutdown().await.unwrap();
+    let mut job = e.start(&m.b).await;
+    assert_eq!(job.switch_hole().unwrap().switched_at_ms, switched_at);
+    assert_eq!(
+        job.switch_hole().unwrap().close_at_ms(),
+        switched_at + 45_000
+    );
 
     // LONG commits just before the deadline, and the stream does not poll in between: the
     // final pass reads and applies it.

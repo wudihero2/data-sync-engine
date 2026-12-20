@@ -10,8 +10,8 @@
 //!   checkpoint; an epoch start is looked up by the checkpoint's epoch, so a crash between
 //!   writing this record and the checkpoint never pairs a start with the wrong epoch.
 //! - **Directives** the stream owner (the worker holding the table's enumerator lease) polls
-//!   between CDC steps: dual-apply on/off for DataInit ([`DualApplyDirective`]) and queued
-//!   operations ([`ControlOp`]: SwitchSource, rewind, re-read serials, rename) that need the
+//!   between CDC steps: queued operations ([`ControlOp`]: SwitchSource, rewind, re-read serials,
+//!   rename) that need the
 //!   stream stopped or restarted. With no stream owner, the requester takes the enumerator
 //!   lease and executes the operation itself.
 
@@ -73,7 +73,7 @@ pub struct Coverage {
     pub poll_ms: i64,
 }
 
-/// DataInit asks the stream owner to apply every log batch to Shadow as well.
+/// Legacy rebuild directive retained for compatibility with saved control records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DualApplyDirective {
     pub epoch: u32,
@@ -96,9 +96,21 @@ pub enum OpRequest {
         start_time_ms: Option<i64>,
     },
     /// Re-read the stream from `start` (Replay from Oracle CDC).
-    Rewind { start: u64 },
+    Rewind {
+        start: u64,
+        #[serde(default)]
+        epoch: Option<u32>,
+        #[serde(default)]
+        from_time: Option<chrono::DateTime<chrono::Utc>>,
+    },
     /// Re-read single serials through the hole re-read (Reconcile).
-    AddHoles { serials: Vec<u64> },
+    AddHoles {
+        serials: Vec<u64>,
+        #[serde(default)]
+        epoch: Option<u32>,
+        #[serde(default)]
+        from_time: Option<chrono::DateTime<chrono::Utc>>,
+    },
     /// Rename the metadata columns under the exclusive write gate.
     Rename {
         next: MetaColumnNames,
@@ -559,7 +571,11 @@ mod tests {
         for i in 0..40 {
             c.ops.push(ControlOp {
                 id: format!("{i}"),
-                request: OpRequest::AddHoles { serials: vec![] },
+                request: OpRequest::AddHoles {
+                    serials: vec![],
+                    epoch: None,
+                    from_time: None,
+                },
                 state: OpState::Done,
                 by: None,
                 claimed_ms: None,
@@ -569,7 +585,11 @@ mod tests {
         }
         c.ops.push(ControlOp {
             id: "run".into(),
-            request: OpRequest::Rewind { start: 1 },
+            request: OpRequest::Rewind {
+                start: 1,
+                epoch: None,
+                from_time: None,
+            },
             state: OpState::Running,
             by: Some("w".into()),
             claimed_ms: Some(100),
@@ -586,7 +606,11 @@ mod tests {
     fn a_freshly_claimed_running_op_is_not_runnable() {
         let op = |state, claimed_ms| ControlOp {
             id: "x".into(),
-            request: OpRequest::Rewind { start: 1 },
+            request: OpRequest::Rewind {
+                start: 1,
+                epoch: None,
+                from_time: None,
+            },
             state,
             by: None,
             claimed_ms,

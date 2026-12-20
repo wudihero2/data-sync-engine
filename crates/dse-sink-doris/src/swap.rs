@@ -10,9 +10,8 @@
 //!   [`TxnResolver`] (commit or abort); the swap then waits until no transaction for those
 //!   tables is still preparing, precommitted or committed-but-unpublished. Stage 0 spike 3
 //!   showed that a load in flight across a swap is silently lost.
-//! * After the swap the old live table (now `X__shadow`) is marked as a backup with a table
-//!   COMMENT `dse:backup of=<X> swapped_at_ms=<ms> retain_until_ms=<ms>`, and the new live
-//!   table gets the old live table's comment back.
+//! * Before the swap, copy the live comment to the new table and mark the old table for
+//!   retention. Both comments travel with their physical tables across the atomic swap.
 //! * `drop_shadow` drops the shadow unless it is a backup whose retention has not expired.
 //!
 //! Transactions are matched to a table by the Stream Load label `{table}_{batch}_{uuid}` that
@@ -42,6 +41,7 @@ fn now_ms() -> u64 {
 }
 
 const BACKUP_TAG: &str = "dse:backup";
+const PREPARED_SWAP: &str = " dse_swap_prepared=true";
 
 /// The backup marker COMMENT for a swapped-out table.
 pub fn backup_comment(r: &BackupRetention) -> String {
@@ -68,6 +68,22 @@ pub fn parse_backup_comment(comment: &str) -> Option<BackupRetention> {
         swapped_at_ms: swapped?,
         retain_until_ms: retain?,
     })
+}
+
+fn interrupted_swap_comment<'a>(
+    live: &str,
+    shadow: Option<&'a str>,
+    table: &str,
+) -> Result<Option<&'a str>> {
+    if !live.ends_with(PREPARED_SWAP) {
+        return Ok(None);
+    }
+    if parse_backup_comment(live).is_some_and(|r| r.table == table)
+        && let Some(comment) = shadow.filter(|c| parse_backup_comment(c).is_none())
+    {
+        return Ok(Some(comment));
+    }
+    Err(Error::Conflict)
 }
 
 fn literal(s: &str) -> String {
@@ -341,6 +357,7 @@ impl DorisSwapTarget {
 
     pub async fn execute_backup_rotation(&self, plan: &BackupRotation) -> Result<Vec<BackupDrop>> {
         let b = self.bindings.get(&plan.table)?;
+        self.recover_live_comment(&b).await?;
         if self.table_comment(&b.raw_db, &b.shadow_table()).await? != plan.shadow_comment {
             return Err(Error::Conflict);
         }
@@ -400,6 +417,7 @@ impl DorisSwapTarget {
 
     /// Drop the shadow unless it is a backup still inside its retention window.
     async fn drop_unretained(&self, b: &TableBinding) -> Result<()> {
+        self.recover_live_comment(b).await?;
         let Some(comment) = self.table_comment(&b.raw_db, &b.shadow_table()).await? else {
             return Ok(());
         };
@@ -418,6 +436,25 @@ impl DorisSwapTarget {
             b.raw(RawTarget::Shadow)?
         ))
         .await
+    }
+
+    /// A marker still on Live means the swap did not happen. Recover the original
+    /// comment from the prepared shadow before replacing or dropping that shadow.
+    async fn recover_live_comment(&self, b: &TableBinding) -> Result<()> {
+        let live = self
+            .table_comment(&b.raw_db, &b.raw_table)
+            .await?
+            .ok_or(Error::NotFound)?;
+        if live.ends_with(PREPARED_SWAP) {
+            let shadow = self.table_comment(&b.raw_db, &b.shadow_table()).await?;
+            if let Some(original) =
+                interrupted_swap_comment(&live, shadow.as_deref(), &b.raw_table)?
+            {
+                self.exec(comment_sql(b, RawTarget::Live, original)?)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Transactions on `tables` in `db` that are not finished yet.
@@ -503,35 +540,37 @@ impl SwapTarget for DorisSwapTarget {
     async fn swap_shadow(&self, table: &str) -> Result<SwapReceipt> {
         let b = self.bindings.get(table)?;
         let shadow = b.shadow_table();
-        if self.table_comment(&b.raw_db, &shadow).await?.is_none() {
-            return Err(Error::NotFound);
-        }
-        let live_comment = self
-            .table_comment(&b.raw_db, &b.raw_table)
-            .await?
-            .ok_or(Error::NotFound)?;
         // Lock order: live name sorts before `{live}__shadow`.
         let _live = self.doris.drain_table(&b.raw_db, &b.raw_table).await;
         let _shadow = self.doris.drain_table(&b.raw_db, &shadow).await;
         self.settle_transactions(&b.raw_db, &[b.raw_table.clone(), shadow.clone()])
             .await?;
-        self.exec(swap_sql(&b)?).await?;
+        self.recover_live_comment(&b).await?;
+        let shadow_comment = self
+            .table_comment(&b.raw_db, &shadow)
+            .await?
+            .ok_or(Error::NotFound)?;
+        if parse_backup_comment(&shadow_comment).is_some() {
+            return Err(Error::Conflict);
+        }
+        let live_comment = self
+            .table_comment(&b.raw_db, &b.raw_table)
+            .await?
+            .ok_or(Error::NotFound)?;
         let swapped_at_ms = now_ms();
         let retention = BackupRetention {
             table: b.raw_table.clone(),
             swapped_at_ms,
             retain_until_ms: swapped_at_ms + self.retention.as_millis() as u64,
         };
-        self.exec(comment_sql(
-            &b,
-            RawTarget::Shadow,
-            &backup_comment(&retention),
-        )?)
-        .await?;
-        if parse_backup_comment(&live_comment).is_none() {
-            self.exec(comment_sql(&b, RawTarget::Live, &live_comment)?)
-                .await?;
-        }
+        self.exec(comment_sql(&b, RawTarget::Shadow, &live_comment)?)
+            .await?;
+        let staged = format!("{}{PREPARED_SWAP}", backup_comment(&retention));
+        self.exec(comment_sql(&b, RawTarget::Live, &staged)?)
+            .await?;
+        // A failed call may have committed. Leave the comments in place so recovery
+        // can distinguish the two physical layouts by where the marker ended up.
+        self.exec(swap_sql(&b)?).await?;
         Ok(SwapReceipt {
             table: table.to_string(),
             live_rows_after_swap: self.count_rows(table, RawTarget::Live).await?,
@@ -597,6 +636,30 @@ mod tests {
         assert_eq!(parse_backup_comment(&c), Some(r));
         assert_eq!(parse_backup_comment("raw table"), None);
         assert_eq!(parse_backup_comment("dse:backup of=lot"), None);
+    }
+
+    #[test]
+    fn backup_marker_distinguishes_both_sides_of_an_interrupted_swap() {
+        let retention = BackupRetention {
+            table: "lot".into(),
+            swapped_at_ms: 5,
+            retain_until_ms: 9,
+        };
+        let marked = format!("{}{PREPARED_SWAP}", backup_comment(&retention));
+        let original = "live table comment";
+        assert_eq!(
+            interrupted_swap_comment(&marked, Some(original), "lot").unwrap(),
+            Some(original)
+        );
+        assert!(matches!(
+            interrupted_swap_comment(&marked, None, "lot"),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(
+            interrupted_swap_comment(original, Some(&marked), "lot").unwrap(),
+            None
+        );
+        assert_eq!(parse_backup_comment(&marked), Some(retention));
     }
 
     #[test]

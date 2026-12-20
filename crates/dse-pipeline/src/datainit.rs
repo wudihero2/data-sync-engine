@@ -12,13 +12,11 @@
 //!    which the unique-key raw table merges (at-least-once, no duplicates after apply).
 //! 3. Catch up once the log holds every serial up to the snapshot's `MAX(SERIAL_ID)`
 //!    (`log.max_serial_for_epoch`, or the saved high watermark) and no SwitchSource barrier is
-//!    pending: apply the epoch's log batches with serial `> P` to Shadow, then ask the stream
-//!    owner to dual-apply through the control record.
+//!    pending: apply the epoch's log batches with serial `> P` to Shadow.
 //! 4. Take the exclusive write gate (shared stores: the owner's applies drain), apply every log
-//!    batch to Shadow once more, swap, withdraw the dual-apply directive, release. Batches the
-//!    owner logged but had not applied yet go to the new Live after the gate opens, so the
-//!    dual-apply directive only keeps the final catch-up small; correctness does not wait on
-//!    the owner seeing it.
+//!    batch to Shadow once more, swap, and release. Batches the owner logged but had not
+//!    applied yet go to the new Live after the gate opens. Shadow writes belong to the
+//!    rebuild, so a crashed rebuild cannot leave the stream writing to a retained backup.
 //! 5. Re-apply the last `rewind_window` of log batches to the new Live.
 //!
 //! The epoch must not change meanwhile (a SwitchSource aborts the DataInit).
@@ -32,8 +30,8 @@ use dse_core::{Error, Result, Split, seq};
 use dse_engine::payload::RawMeta;
 use dse_engine::traits::retention_deadline_ms;
 use dse_engine::{
-    ApplyRequest, EngineSource, RawTarget, RawWriteBatch, TableCheckpointState, TableSchema,
-    worker_no,
+    ApplyRequest, EngineSource, EnumeratorLease, RawTarget, RawWriteBatch, TableCheckpointState,
+    TableSchema, worker_no,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -66,6 +64,7 @@ pub(crate) async fn run_cdc(
     target_splits: usize,
     retention: Duration,
     job_id: u64,
+    lease: &EnumeratorLease,
 ) -> Result<DataInitOutcome> {
     let table = entry.ddl.binding.schema.table.clone();
     if !owner_exists(ctx, &table).await? {
@@ -75,7 +74,7 @@ pub(crate) async fn run_cdc(
     }
     let cp = ctx.checkpoint(&table).await?;
     let (epoch, p) = (cp.epoch, low_watermark(&cp));
-    let res = steps(
+    steps(
         ctx,
         entry,
         source,
@@ -84,20 +83,9 @@ pub(crate) async fn run_cdc(
         job_id,
         epoch,
         p,
+        lease,
     )
-    .await;
-    if res.is_err() {
-        let _ = ctx
-            .control
-            .update(&table, |c| {
-                if c.dual_apply.is_some_and(|d| d.job_id == job_id) {
-                    c.dual_apply = None;
-                }
-                Ok(())
-            })
-            .await;
-    }
-    res
+    .await
 }
 
 async fn same_epoch(
@@ -265,6 +253,7 @@ async fn steps(
     job_id: u64,
     epoch: u32,
     p: u64,
+    lease: &EnumeratorLease,
 ) -> Result<DataInitOutcome> {
     let table = entry.ddl.binding.schema.table.as_str();
     let schema = entry.schema();
@@ -336,17 +325,6 @@ async fn steps(
     if latest > 0 {
         applier.apply_log_to_raw(&shadow(latest)).await?;
     }
-    ctx.control
-        .update(table, |c| {
-            c.dual_apply = Some(crate::control::DualApplyDirective {
-                epoch,
-                min_serial_exclusive: p,
-                job_id,
-            });
-            Ok(())
-        })
-        .await?;
-
     // 4. Swap under the exclusive gate.
     let permit = ctx
         .write_gate
@@ -358,24 +336,19 @@ async fn steps(
         )
         .await?;
     let swapped = async {
+        lease.renew_now().await?;
         same_epoch(ctx, table, epoch).await?;
         let latest = log.max_batch_id(table).await?;
         if latest > 0 {
             applier.apply_log_to_raw(&shadow(latest)).await?;
         }
+        lease.renew_now().await?;
+        permit.guard().check()?;
         swap.swap_shadow(table).await
     }
     .await;
-    let withdraw = ctx
-        .control
-        .update(table, |c| {
-            c.dual_apply = None;
-            Ok(())
-        })
-        .await;
     let _ = permit.release().await;
     let receipt = swapped?;
-    withdraw?;
     let swap_ms = source.current_time_ms();
     let now_ms = ctx.now_ms();
 

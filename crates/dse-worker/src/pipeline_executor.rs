@@ -195,21 +195,36 @@ impl MetaNamesStore for ConfigStoreMetaNamesStore {
         let mut effective_version = version.unwrap_or(1);
 
         // Update SyncTableConfig in ConfigStore if this table is registered there.
+        let mut updated_table = false;
         for _ in 0..8 {
             let Some(cur) = self.config_repo.get_table(table).await? else {
+                updated_table = true;
                 break;
             };
             let mut updated = cur.item.clone();
             let next_ver =
                 version.unwrap_or_else(|| updated.meta_columns_version.saturating_add(1));
             effective_version = next_ver;
+            if updated.meta_columns_version >= next_ver {
+                if updated.meta_columns_version != next_ver || updated.meta_columns != *names {
+                    return Err(Error::Conflict);
+                }
+                updated_table = true;
+                break;
+            }
             updated.meta_columns = names.clone();
             updated.meta_columns_version = next_ver;
             match self.config_repo.put_table(updated, Some(cur.version)).await {
-                Ok(_) => break,
+                Ok(_) => {
+                    updated_table = true;
+                    break;
+                }
                 Err(Error::Conflict) => continue,
                 Err(e) => return Err(e),
             }
+        }
+        if !updated_table {
+            return Err(Error::Conflict);
         }
 
         let rev = MetaColumnNamesRevision {

@@ -5,12 +5,14 @@ mod support;
 
 use dse_core::Result;
 use dse_engine::testkit::lot_schema;
-use dse_engine::{FakeDoris, FakeOracle, Row, RowKey};
+use dse_engine::{FakeDoris, FakeOracle, RawTarget, Row, RowKey, SwapTarget};
 use dse_jobs::{
-    CdcStreamParams, DataInitParams, ReconcileParams, ReplayParams, SwitchSourceParams,
+    CdcStreamParams, DataInitParams, FullParams, ReconcileParams, ReplayParams, SwitchSourceParams,
 };
 use dse_pipeline::hooks::StaticPurgeBounds;
-use dse_pipeline::runners::{run_data_init, run_reconcile, run_replay, run_switch_source};
+use dse_pipeline::runners::{
+    run_data_init, run_full, run_reconcile, run_replay, run_switch_source,
+};
 use dse_pipeline::{CdcHandle, Hooks, PipelineContext, ReconcileSides, TableEntry, WallClock};
 use dse_reconcile::KeySide;
 use std::collections::BTreeMap;
@@ -73,6 +75,35 @@ impl H {
     async fn drain(&self, h: &CdcHandle) {
         support::drain(h).await;
     }
+}
+
+#[tokio::test]
+async fn another_worker_cannot_replace_an_active_rebuilds_shadow() {
+    let h = harness();
+    let lease = dse_pipeline::stream::acquire_table_maintenance(
+        h.ctx.leases.clone(),
+        T,
+        "rebuilding-worker",
+        h.ctx.settings.lease_ttl,
+    )
+    .await
+    .unwrap();
+    h.doris.prepare_shadow(T).await.unwrap();
+    assert!(matches!(
+        run_data_init(&h.ctx, T, &DataInitParams::default(), 7).await,
+        Err(dse_core::Error::Busy)
+    ));
+    assert!(matches!(
+        run_full(&h.ctx, T, &FullParams::default(), 8).await,
+        Err(dse_core::Error::Busy)
+    ));
+    assert_eq!(h.doris.count_rows(T, RawTarget::Shadow).await.unwrap(), 0);
+    lease.release().await.unwrap();
+    h.oracle.insert(T, "new_live", 1).unwrap();
+    let out = run_full(&h.ctx, T, &FullParams::default(), 8)
+        .await
+        .unwrap();
+    assert_eq!(out.live_rows, 1);
 }
 
 /// Run `f` (a runner) while the stream owner keeps stepping.
@@ -141,7 +172,33 @@ async fn cdc_stream_then_data_init_under_writes() {
     }
     h.drain(&s).await;
     assert_eq!(h.raw_v(), h.oracle.rows(T));
+    let retained = h.doris.count_rows(T, RawTarget::Shadow).await.unwrap();
+    // A pre-upgrade worker died after the swap, before clearing this directive.
+    h.ctx
+        .control
+        .update(T, |c| {
+            c.dual_apply = Some(dse_pipeline::control::DualApplyDirective {
+                epoch: 0,
+                min_serial_exclusive: 0,
+                job_id: 7,
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
     s.shutdown(&h.ctx).await.unwrap();
+    let replacement = h._cluster.worker("replacement");
+    let s = CdcHandle::start(&replacement, T, CdcStreamParams::default(), 8)
+        .await
+        .unwrap();
+    h.oracle.insert(T, "post_swap", 100).unwrap();
+    h.drain(&s).await;
+    assert_eq!(h.raw_v(), h.oracle.rows(T));
+    assert_eq!(
+        h.doris.count_rows(T, RawTarget::Shadow).await.unwrap(),
+        retained
+    );
+    s.shutdown(&replacement).await.unwrap();
     assert!(h.ctx.stream(T).is_none());
 }
 
@@ -181,6 +238,37 @@ async fn switch_source_with_rewind() {
     .unwrap();
     assert_eq!((out.old_epoch, out.new_epoch), (0, 1));
     assert_eq!(h.ctx.table(T).unwrap().source, "MFGB");
+    // WorkQueue redelivers the same job after the stream saved the switch checkpoint
+    // and before the control operation recorded its result.
+    h.ctx
+        .control
+        .update(T, |c| {
+            let op = c.op_mut("switch-job-2").unwrap();
+            op.state = dse_pipeline::control::OpState::Running;
+            op.claimed_ms = Some(0);
+            op.result = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let ctx = h.ctx.clone();
+    let retried = stepping(&s, async move {
+        run_switch_source(
+            &ctx,
+            T,
+            &SwitchSourceParams {
+                target_source: Some("MFGB".into()),
+                rewind_minutes: Some(90),
+                ..Default::default()
+            },
+            2,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!((retried.old_epoch, retried.new_epoch), (0, 1));
+    assert_eq!(h.ctx.checkpoint(T).await.unwrap().epoch, 1);
     h.oracle.insert(T, "AFTER", 1).unwrap();
     h.drain(&s).await;
     assert_eq!(h.raw_v(), mfgb.rows(T));
@@ -260,6 +348,25 @@ async fn replay_modes_and_purge_guard() {
             ..Default::default()
         },
     );
+    // A request that was valid at submission is checked again by the owner.
+    for (epoch, message) in [(Some(1), "source epoch changed"), (Some(0), "purged bound")] {
+        let ctx = h.ctx.clone();
+        let err = stepping(&s, async move {
+            dse_pipeline::ops::run_op(
+                &ctx,
+                T,
+                dse_pipeline::control::OpRequest::Rewind {
+                    start: 9,
+                    epoch,
+                    from_time: None,
+                },
+            )
+            .await
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
     for p in [
         ReplayParams {
             from_batch: Some(1),

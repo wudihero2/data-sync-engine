@@ -1,9 +1,9 @@
 //! Leaderless multi-worker cron scheduler backed by `dse-core::schedule` (cron + IANA timezone)
 //! and `dse-core::traits::TriggerDedup`.
 //!
-//! Every worker evaluates active schedules independently; `TriggerDedup::claim(schedule, fire_at)`
-//! guarantees atomically that at most one worker enqueues each scheduled fire into `WorkQueue`
-//! using a deterministic [`dse_jobs::scheduled_job_id`].
+//! Each worker can enqueue a fire by its deterministic [`dse_jobs::scheduled_job_id`].
+//! The queue rejects duplicate IDs. Record the dedup claim only after enqueue, then advance
+//! the durable evaluation cursor. An interrupted enqueue can be retried with the same ID.
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dse_core::schedule::{MisfirePolicy, next_fire};
@@ -11,6 +11,7 @@ use dse_core::traits::{TriggerDedup, WorkQueue};
 use dse_core::{Error, Result};
 use dse_jobs::scheduled_job_id;
 use dse_server::ConfigRepo;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +59,12 @@ type ScheduleSnapshot = (
     Arc<Vec<dse_server::Versioned<dse_server::ScheduleConfig>>>,
 );
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct ScheduleProgress {
+    schedule_version: u64,
+    through: DateTime<Utc>,
+}
+
 /// Leaderless scheduler running inside every worker pod.
 #[derive(Clone)]
 pub struct LeaderlessScheduler {
@@ -66,7 +73,7 @@ pub struct LeaderlessScheduler {
     work_queue: Arc<dyn WorkQueue>,
     cfg: SchedulerConfig,
     schedules: Arc<Mutex<Option<ScheduleSnapshot>>>,
-    cursors: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
+    cursors: Arc<Mutex<HashMap<String, ScheduleProgress>>>,
 }
 
 impl LeaderlessScheduler {
@@ -93,10 +100,93 @@ impl LeaderlessScheduler {
     /// Explicitly seed the evaluation cursor for a schedule (useful for deterministic tests
     /// simulating restarts, clock jumps, and DST transitions).
     pub async fn seed_cursor(&self, schedule_name: &str, cursor: DateTime<Utc>) {
-        self.cursors
-            .lock()
-            .await
-            .insert(schedule_name.to_string(), cursor);
+        self.cursors.lock().await.insert(
+            schedule_name.to_string(),
+            ScheduleProgress {
+                schedule_version: 0,
+                through: cursor,
+            },
+        );
+    }
+
+    async fn save_progress(
+        &self,
+        schedule: &str,
+        progress: ScheduleProgress,
+    ) -> Result<ScheduleProgress> {
+        let key = format!("schedule-progress:{schedule}");
+        let store = self.config_repo.raw_store();
+        let value = serde_json::to_value(progress).map_err(|e| Error::Backend(e.to_string()))?;
+        for _ in 0..8 {
+            let previous = store.get(&key).await?;
+            if let Some(ref row) = previous {
+                let saved = decode_progress(row.value.clone())?;
+                if (saved.schedule_version, saved.through)
+                    >= (progress.schedule_version, progress.through)
+                {
+                    return Ok(saved);
+                }
+            }
+            match store
+                .put(&key, previous.map(|row| row.version), value.clone())
+                .await
+            {
+                Ok(_) => return Ok(progress),
+                Err(Error::Conflict) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    async fn cursor(
+        &self,
+        schedule: &str,
+        version: u64,
+        now: DateTime<Utc>,
+        init_step: ChronoDuration,
+    ) -> Result<ScheduleProgress> {
+        if let Some(progress) = self.cursors.lock().await.get(schedule).copied()
+            && (progress.schedule_version == version || progress.schedule_version == 0)
+        {
+            return Ok(ScheduleProgress {
+                schedule_version: version,
+                ..progress
+            });
+        }
+        let key = format!("schedule-progress:{schedule}");
+        let saved = self
+            .config_repo
+            .raw_store()
+            .get(&key)
+            .await?
+            .map(|row| decode_progress(row.value))
+            .transpose()?;
+        match saved {
+            Some(progress) if progress.schedule_version >= version => Ok(progress),
+            // A configuration revision starts a new evaluation window. This also excludes
+            // the paused interval when the scheduler was down during pause and resume.
+            Some(_) => {
+                self.save_progress(
+                    schedule,
+                    ScheduleProgress {
+                        schedule_version: version,
+                        through: now,
+                    },
+                )
+                .await
+            }
+            None => {
+                self.save_progress(
+                    schedule,
+                    ScheduleProgress {
+                        schedule_version: version,
+                        through: now - init_step,
+                    },
+                )
+                .await
+            }
+        }
     }
 
     /// Evaluate every schedule in `ConfigStore` at wall-clock instant `now`.
@@ -107,8 +197,7 @@ impl LeaderlessScheduler {
     /// - Backward clock jumps (`now < cursor`) never rewind the cursor or re-fire past instants.
     /// - Forward clock jumps honour `misfire_policy` (`skip` drops missed fires older than
     ///   `misfire_grace`; `run_once` coalesces missed fires into a single catch-up fire).
-    /// - `TriggerDedup::claim` + deterministic [`scheduled_job_id`] guarantee exactly-once enqueue
-    ///   across arbitrary concurrent workers.
+    /// - Every retry uses the same queue ID, with `TriggerDedup` recording one claimed fire.
     pub async fn evaluate_at(&self, now: DateTime<Utc>) -> Result<SchedulerTickReport> {
         let schedules = {
             let mut snapshot = self.schedules.lock().await;
@@ -137,19 +226,17 @@ impl LeaderlessScheduler {
         for entry in schedules.iter() {
             let sch = &entry.item;
 
-            // Read & maintain monotonic per-schedule cursor
-            let prev_cursor = {
-                let mut guard = self.cursors.lock().await;
-                *guard
-                    .entry(sch.name.clone())
-                    .or_insert_with(|| now - init_step)
-            };
+            let progress = self
+                .cursor(&sch.name, entry.version, now, init_step)
+                .await?;
+            if progress.schedule_version != entry.version {
+                continue;
+            }
+            let prev_cursor = progress.through;
 
             if sch.paused {
                 report.skipped_paused += 1;
-                if now > prev_cursor {
-                    self.cursors.lock().await.insert(sch.name.clone(), now);
-                }
+                self.cursors.lock().await.insert(sch.name.clone(), progress);
                 continue;
             }
 
@@ -181,10 +268,13 @@ impl LeaderlessScheduler {
                 }
             }
 
-            // Advance cursor monotonically to `now` before/after claiming
-            self.cursors.lock().await.insert(sch.name.clone(), now);
+            let advanced = ScheduleProgress {
+                through: now,
+                ..progress
+            };
 
             if due_fires.is_empty() {
+                self.cursors.lock().await.insert(sch.name.clone(), advanced);
                 continue;
             }
 
@@ -232,34 +322,38 @@ impl LeaderlessScheduler {
             let target_table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
 
             for fire_at in selected {
-                let claimed = self.trigger_dedup.claim(&sch.name, fire_at).await?;
-                if !claimed {
-                    continue;
-                }
                 let spec = sch.build_job_spec(&target_table, Some(fire_at))?;
                 let job_id = scheduled_job_id(&sch.name, fire_at);
                 let split = spec.into_split(job_id, job_id)?;
                 match self.work_queue.enqueue(split).await {
-                    Ok(()) | Err(Error::Conflict) => {
-                        info!(
-                            schedule = %sch.name,
-                            table = %target_table,
-                            job_kind = spec.kind_name(),
-                            job_id,
-                            fire_at = %fire_at,
-                            "scheduled job enqueued"
-                        );
-                        report
-                            .claimed_fires
-                            .push((sch.name.clone(), fire_at, job_id));
-                    }
+                    Ok(()) | Err(Error::Conflict) => {}
                     Err(e) => return Err(e),
                 }
+                if self.trigger_dedup.claim(&sch.name, fire_at).await? {
+                    info!(
+                        schedule = %sch.name,
+                        table = %target_table,
+                        job_kind = spec.kind_name(),
+                        job_id,
+                        fire_at = %fire_at,
+                        "scheduled job enqueued"
+                    );
+                    report
+                        .claimed_fires
+                        .push((sch.name.clone(), fire_at, job_id));
+                }
             }
+            let saved = self.save_progress(&sch.name, advanced).await?;
+            self.cursors.lock().await.insert(sch.name.clone(), saved);
         }
 
         Ok(report)
     }
+}
+
+fn decode_progress(value: serde_json::Value) -> Result<ScheduleProgress> {
+    serde_json::from_value(value)
+        .map_err(|e| Error::Backend(format!("invalid schedule progress: {e}")))
 }
 
 fn parse_misfire_policy(raw: &str, default_policy: MisfirePolicy) -> MisfirePolicy {

@@ -13,11 +13,12 @@ use crate::runtime::{JobExecutor, StubJobExecutor, WorkerAlertRouter};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dse_core::meta_columns::MetaColumnNames;
-use dse_core::traits::{ConfigStore, StateStore};
+use dse_core::traits::{ConfigStore, LeaseStore, StateStore};
 use dse_core::{Error, Result, Split};
 use dse_jobs::{JobAction, JobSpec, PurgeParams, PurgeTarget};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
 use dse_pipeline::ControlStore;
+use dse_pipeline::stream::acquire_table_maintenance;
 use dse_purge_doris::{
     DorisPurgeClient, DorisPurgeLayer, DorisPurgeRequest, DorisPurgeRequestInput, LogApplyCoverage,
     PurgeCutoff, build_doris_purge_request, is_dynamic_partition_ttl,
@@ -68,8 +69,8 @@ pub trait OraclePurgeGuardsProvider: Send + Sync {
     async fn fresh_guards(&self, logical_table: &str) -> Result<PurgeGuards>;
 }
 
-/// Reads `hw` and `holes` from [`StateStore`] checkpoint JSON and combines with active job
-/// low watermarks (defaults to empty when no active DataInit/Replay jobs are tracked).
+/// Reads purge bounds reported in the checkpoint. Missing active-job coverage leaves
+/// Oracle CDC purge disabled until the caller supplies an authoritative provider.
 pub struct StateStoreOracleGuardsProvider {
     state_store: Arc<dyn StateStore>,
 }
@@ -92,31 +93,25 @@ impl OraclePurgeGuardsProvider for StateStoreOracleGuardsProvider {
             .state
             .get("holes")
             .and_then(serde_json::Value::as_array)
-            .map(|arr| {
+            .and_then(|arr| {
                 arr.iter()
-                    .filter_map(|v| {
+                    .map(|v| {
                         v.as_u64()
                             .or_else(|| v.get("id").and_then(serde_json::Value::as_u64))
                             .or_else(|| v.get("start").and_then(serde_json::Value::as_u64))
                     })
-                    .collect::<Vec<u64>>()
-            })
-            .or_else(|| hw.map(|_| Vec::new()));
+                    .collect::<Option<Vec<u64>>>()
+            });
         let active_jobs = cp
             .state
             .get("active_job_low_watermarks")
             .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(serde_json::Value::as_u64)
-                    .collect::<Vec<u64>>()
-            })
-            .unwrap_or_default();
+            .and_then(|arr| arr.iter().map(serde_json::Value::as_u64).collect());
 
         Ok(PurgeGuards {
             applied_high_watermark: hw,
             open_hole_starts: holes,
-            active_job_low_watermarks: Some(active_jobs),
+            active_job_low_watermarks: active_jobs,
         })
     }
 }
@@ -145,6 +140,13 @@ pub struct PurgeJobExecutor {
     alert_lang: AlertLang,
     /// Checkpoints (applied batch, high watermark, holes) used to clamp log purges.
     state_store: Option<Arc<dyn StateStore>>,
+    maintenance: Option<MaintenanceLeases>,
+}
+
+struct MaintenanceLeases {
+    store: Arc<dyn LeaseStore>,
+    owner: String,
+    ttl: Duration,
 }
 
 impl PurgeJobExecutor {
@@ -165,6 +167,7 @@ impl PurgeJobExecutor {
             fallback: Arc::new(StubJobExecutor),
             alert_lang: AlertLang::ZhTw,
             state_store: None,
+            maintenance: None,
         }
     }
 
@@ -172,6 +175,16 @@ impl PurgeJobExecutor {
     /// checkpoint for the table) every log purge is refused.
     pub fn with_state_store(mut self, state_store: Arc<dyn StateStore>) -> Self {
         self.state_store = Some(state_store);
+        self
+    }
+
+    pub fn with_maintenance_leases(
+        mut self,
+        store: Arc<dyn LeaseStore>,
+        owner: String,
+        ttl: Duration,
+    ) -> Self {
+        self.maintenance = Some(MaintenanceLeases { store, owner, ttl });
         self
     }
 
@@ -535,7 +548,19 @@ impl JobExecutor for PurgeJobExecutor {
             if let JobAction::Purge(ref params) = spec.action {
                 // Re-check the approval the job claims before touching anything.
                 dse_jobs::verify_approved_job(&*self.config_store, &spec).await?;
-                return match params.target {
+                let maintenance = match &self.maintenance {
+                    Some(m) => Some(
+                        acquire_table_maintenance(
+                            Arc::clone(&m.store),
+                            &spec.table,
+                            &m.owner,
+                            m.ttl,
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                let result = match params.target {
                     PurgeTarget::Log => {
                         self.run_doris_layer_purge(&spec, params, DorisPurgeLayer::Log)
                             .await
@@ -547,6 +572,10 @@ impl JobExecutor for PurgeJobExecutor {
                     PurgeTarget::Backup => self.run_backup_cleanup(&spec, params).await,
                     PurgeTarget::OracleCdc => self.run_oracle_cdc_purge(&spec, params).await,
                 };
+                if let Some(lease) = maintenance {
+                    let _ = lease.release().await;
+                }
+                return result;
             }
         }
         self.fallback.execute_split(split).await
@@ -563,6 +592,30 @@ mod tests {
     use dse_coord_local::Local;
     use dse_ops::EnvSecretProvider;
     use dse_purge_doris::{DorisPurgeMethod, PartitionPurgeOp};
+
+    #[tokio::test]
+    async fn oracle_purge_refuses_unreported_active_job_watermarks() {
+        let local = Arc::new(Local::default());
+        local
+            .save_batch(&[dse_core::traits::Checkpoint {
+                table: "t".into(),
+                token: 1,
+                state: serde_json::json!({"hw": 42, "holes": []}),
+            }])
+            .await
+            .unwrap();
+        let provider = StateStoreOracleGuardsProvider::new(local);
+        let guards = provider.fresh_guards("t").await.unwrap();
+        assert_eq!(guards.applied_high_watermark, Some(42));
+        assert_eq!(guards.open_hole_starts, Some(vec![]));
+        assert!(
+            guards
+                .safe_bound()
+                .unwrap_err()
+                .to_string()
+                .contains("active DataInit / Replay")
+        );
+    }
 
     fn executor(local: &Arc<Local>) -> PurgeJobExecutor {
         let repo = ConfigRepo::new(Arc::clone(local) as _);

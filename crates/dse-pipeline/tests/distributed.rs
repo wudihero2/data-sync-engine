@@ -228,7 +228,17 @@ async fn scenario(stores: CoordStores) {
     }
     assert!(renamed, "the owner restarted the stream with the new names");
     // A retry of the same job after the rename was applied (the first attempt applied it but
-    // its result was lost, e.g. the split failed afterwards) succeeds without renaming again.
+    // the final hook failed) repairs the publication without running the DDL again.
+    w2.control
+        .update(T, |c| {
+            let op = c.op_mut("rename-job-9").unwrap();
+            op.state = dse_pipeline::control::OpState::Failed;
+            op.result = None;
+            op.error = Some("injected config publication failure".into());
+            Ok(())
+        })
+        .await
+        .unwrap();
     let retry = run_rename_meta_columns(
         &w2,
         T,
@@ -246,6 +256,7 @@ async fn scenario(stores: CoordStores) {
     assert_eq!(retry.version, Some(2));
     assert!(retry.renamed.is_empty());
     assert_eq!(c.admin.renames.lock().unwrap().len(), 1);
+    assert_eq!(c.names.saved().len(), 2);
     // A stale version is refused (the table is at 2 now), and nothing is renamed.
     let stale = run_rename_meta_columns(
         &w2,

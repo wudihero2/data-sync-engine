@@ -10,10 +10,11 @@
 use crate::context::PipelineContext;
 use crate::control::{ControlOp, OpRequest, OpState};
 use crate::runners::add_holes;
-use crate::stream::{acquire_lease, edit_checkpoint_with};
+use crate::stream::{acquire_lease, acquire_table_maintenance, edit_checkpoint_with};
 use crate::switch::switch_checkpoint;
 use dse_core::{Error, Result};
 use dse_engine::{EnumeratorLease, TableCheckpointState};
+use dse_purge_doris::GuardCheckRequest;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -111,33 +112,36 @@ pub async fn run_op(ctx: &PipelineContext, table: &str, req: OpRequest) -> Resul
         now_ms(ctx),
         NEXT_OP.fetch_add(1, Ordering::Relaxed)
     );
-    // No stream owner: run it here, recorded in the control record like a queued one.
-    if let Some(lease) = EnumeratorLease::acquire(
-        Arc::clone(&ctx.leases),
-        table,
-        &ctx.worker_id,
-        ctx.settings.lease_ttl,
-    )
-    .await?
-    {
-        let res = async {
-            push(ctx, table, &id, &req, OpState::Running).await?;
-            let r = execute(ctx, table, &id, &req, &lease).await;
-            finish(ctx, table, &id, clone_res(&r)).await?;
-            r
-        }
-        .await;
-        let _ = lease.release().await;
-        return res;
-    }
-    push(ctx, table, &id, &req, OpState::Pending).await?;
+    run_op_with_id(ctx, table, id, req).await
+}
+
+pub(crate) async fn run_job_op(
+    ctx: &PipelineContext,
+    table: &str,
+    job_id: u64,
+    req: OpRequest,
+) -> Result<Value> {
+    let id = job_op_id(req.name(), job_id);
+    run_op_with_id(ctx, table, id, req).await
+}
+
+pub(crate) fn job_op_id(kind: &str, job_id: u64) -> String {
+    format!("{kind}-job-{job_id}")
+}
+
+async fn run_op_with_id(
+    ctx: &PipelineContext,
+    table: &str,
+    id: String,
+    req: OpRequest,
+) -> Result<Value> {
+    push(ctx, table, &id, &req).await?;
     let deadline = tokio::time::Instant::now() + ctx.settings.op_timeout;
     let poll = ctx
         .settings
         .control_poll
         .clamp(Duration::from_millis(5), Duration::from_millis(500));
     loop {
-        tokio::time::sleep(poll).await;
         let c = ctx.control.load(table).await?;
         let Some(op) = c.op(&id) else {
             return Err(Error::Backend(format!("operation {id} vanished")));
@@ -153,7 +157,7 @@ pub async fn run_op(ctx: &PipelineContext, table: &str, req: OpRequest) -> Resul
                 // the owner briefly frees the lease, and grabbing it there fails the operation
                 // with Busy and leaves the stream stopped.
                 if op.is_runnable(stale_before(ctx))
-                    && let Some(lease) = EnumeratorLease::acquire(
+                    && let Some(mut lease) = EnumeratorLease::acquire(
                         Arc::clone(&ctx.leases),
                         table,
                         &ctx.worker_id,
@@ -161,11 +165,13 @@ pub async fn run_op(ctx: &PipelineContext, table: &str, req: OpRequest) -> Resul
                     )
                     .await?
                 {
+                    lease.start_background_renewal(ctx.settings.lease_ttl / 3);
                     let res = async {
                         if !claim(ctx, table, &id, stale_before(ctx)).await? {
                             return Ok(None);
                         }
                         let r = execute(ctx, table, &id, &req, &lease).await;
+                        lease.renew_now().await?;
                         finish(ctx, table, &id, clone_res(&r)).await?;
                         r.map(Some)
                     }
@@ -196,6 +202,7 @@ pub async fn run_op(ctx: &PipelineContext, table: &str, req: OpRequest) -> Resul
                 return Err(Error::Busy);
             }
         }
+        tokio::time::sleep(poll).await;
     }
 }
 
@@ -206,23 +213,36 @@ fn clone_res(r: &Result<Value>) -> Result<Value> {
     }
 }
 
-async fn push(
-    ctx: &PipelineContext,
-    table: &str,
-    id: &str,
-    req: &OpRequest,
-    state: OpState,
-) -> Result<()> {
-    let me = ctx.worker_id.clone();
-    let at = now_ms(ctx);
+async fn push(ctx: &PipelineContext, table: &str, id: &str, req: &OpRequest) -> Result<()> {
     ctx.control
         .update(table, |c| {
+            if let Some(existing) = c.op_mut(id) {
+                if existing.request != *req {
+                    return Err(Error::InvalidInput(format!(
+                        "operation {id} already has a different request"
+                    )));
+                }
+                if existing.state == OpState::Failed
+                    && existing.error.as_deref().is_some_and(|text| {
+                        matches!(
+                            error_from_text(text),
+                            Error::Backend(_) | Error::Busy | Error::Conflict
+                        )
+                    })
+                {
+                    existing.state = OpState::Pending;
+                    existing.by = None;
+                    existing.claimed_ms = None;
+                    existing.error = None;
+                }
+                return Ok(());
+            }
             c.ops.push(ControlOp {
                 id: id.to_string(),
                 request: req.clone(),
-                state,
-                by: (state == OpState::Running).then(|| me.clone()),
-                claimed_ms: (state == OpState::Running).then_some(at),
+                state: OpState::Pending,
+                by: None,
+                claimed_ms: None,
                 result: None,
                 error: None,
             });
@@ -234,6 +254,25 @@ async fn push(
 
 /// Run `req` while holding the table's enumerator `lease` (no job runs).
 pub(crate) async fn execute(
+    ctx: &PipelineContext,
+    table: &str,
+    id: &str,
+    req: &OpRequest,
+    lease: &EnumeratorLease,
+) -> Result<Value> {
+    let maintenance = acquire_table_maintenance(
+        Arc::clone(&ctx.leases),
+        table,
+        &ctx.worker_id,
+        ctx.settings.lease_ttl,
+    )
+    .await?;
+    let result = execute_with_lease(ctx, table, id, req, lease).await;
+    let _ = maintenance.release().await;
+    result
+}
+
+async fn execute_with_lease(
     ctx: &PipelineContext,
     table: &str,
     id: &str,
@@ -268,8 +307,19 @@ pub(crate) async fn execute(
             ctx.refresh_table(table).await?;
             serde_json::to_value(plan).map_err(|e| Error::Backend(e.to_string()))
         }
-        OpRequest::Rewind { start } => {
+        OpRequest::Rewind {
+            start,
+            epoch,
+            from_time,
+        } => {
             let start = (*start).max(1);
+            check_repair_range(
+                ctx,
+                table,
+                *epoch,
+                GuardCheckRequest::replay(*from_time, Some(start)),
+            )
+            .await?;
             let source = ctx.source(&entry.source)?;
             let max = source.max_serial_id(table).await?.unwrap_or(0);
             let s = edit_checkpoint_with(ctx, table, &entry.source, lease, |s| {
@@ -279,8 +329,19 @@ pub(crate) async fn execute(
             .await?;
             Ok(json!({"start": start, "max": max, "hw": s.hw, "barrier": s.rewind_apply_barrier}))
         }
-        OpRequest::AddHoles { serials } => {
+        OpRequest::AddHoles {
+            serials,
+            epoch,
+            from_time,
+        } => {
             let set: BTreeSet<u64> = serials.iter().copied().collect();
+            check_repair_range(
+                ctx,
+                table,
+                *epoch,
+                GuardCheckRequest::reconcile(*from_time, set.first().copied()),
+            )
+            .await?;
             let now = ctx.now_ms();
             let s = edit_checkpoint_with(ctx, table, &entry.source, lease, |s| {
                 add_holes(s, &set, now);
@@ -301,6 +362,7 @@ pub(crate) async fn execute(
                 // Already applied by an earlier attempt of the same request.
                 if to_version.is_some_and(|v| v == current_version) && entry.schema().meta == *next
                 {
+                    ctx.hooks.names.save(table, *to_version, next).await?;
                     return Ok(json!({
                         "summary": format!("already applied (version {current_version})"),
                         "renamed": Vec::<(String, String, String)>::new(),
@@ -336,7 +398,6 @@ pub(crate) async fn execute(
                     .admin
                     .rename_meta_columns(&entry.ddl, next)
                     .await?;
-                ctx.hooks.names.save(table, *to_version, next).await?;
                 let (n, v) = (next.clone(), *to_version);
                 ctx.control
                     .update(table, |c| {
@@ -347,6 +408,7 @@ pub(crate) async fn execute(
                         Ok(())
                     })
                     .await?;
+                ctx.hooks.names.save(table, *to_version, next).await?;
                 ctx.update_table(table, |e| {
                     e.ddl = ddl;
                     if to_version.is_some() {
@@ -361,6 +423,34 @@ pub(crate) async fn execute(
             Ok(json!({"summary": summary, "renamed": renamed, "version": to_version}))
         }
     }
+}
+
+async fn check_repair_range(
+    ctx: &PipelineContext,
+    table: &str,
+    expected_epoch: Option<u32>,
+    request: GuardCheckRequest,
+) -> Result<()> {
+    let epoch = ctx.checkpoint(table).await?.epoch;
+    if expected_epoch.is_some_and(|expected| expected != epoch) {
+        return Err(Error::InvalidInput(format!(
+            "{table}: source epoch changed while the re-read was queued"
+        )));
+    }
+    let bounds = ctx.hooks.purge.bounds_for_epoch(table, epoch).await?;
+    if let (Some(start), Some(bound)) = (request.from_serial, bounds.cdc_serial)
+        && start < bound
+    {
+        return Err(Error::InvalidInput(format!(
+            "{table}: queued re-read starts at {start}, before the purged bound {bound}"
+        )));
+    }
+    dse_purge_doris::ensure_replay_or_reconcile_allowed(
+        ctx.control.config().as_ref(),
+        table,
+        &request.with_serial_epoch(epoch),
+    )
+    .await
 }
 
 /// Re-read from `start`: lower the high watermark, drop holes at or above it and defer applies
