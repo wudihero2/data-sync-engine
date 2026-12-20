@@ -310,13 +310,33 @@ impl K8sCoordNode {
         table_lister: Arc<dyn CheckpointTableLister>,
         secrets: Arc<dyn SecretProvider>,
     ) -> Result<(Self, NodeHandle)> {
+        Self::start_s3_with_clock(
+            cfg,
+            op,
+            state_store,
+            table_lister,
+            secrets,
+            Arc::new(SystemWallClock::new()),
+        )
+        .await
+    }
+
+    /// Start with S3 election and an injected clock for deterministic takeover tests.
+    pub async fn start_s3_with_clock(
+        cfg: K8sCoordConfig,
+        op: opendal::Operator,
+        state_store: Arc<dyn StateStore>,
+        table_lister: Arc<dyn CheckpointTableLister>,
+        secrets: Arc<dyn SecretProvider>,
+        clock: Arc<dyn WallClock>,
+    ) -> Result<(Self, NodeHandle)> {
         Self::start_backend(
             cfg,
             Backend::S3(op),
             state_store,
             table_lister,
             secrets,
-            Arc::new(SystemWallClock::new()),
+            clock,
         )
         .await
     }
@@ -635,8 +655,8 @@ impl K8sCoordNode {
         self.inspect_as_follower().await
     }
 
-    /// Enable durable takeover: snapshots, the resubmission window and the ConfigStore
-    /// reconcile. Without it a new leader starts with an empty queue.
+    /// Configure durable queue admission and takeover before starting the election loop.
+    /// A node without these settings provides only process-local coordination.
     pub async fn configure_takeover(&self, settings: TakeoverSettings) {
         *self.inner.takeover.write().await = Some(settings);
         self.drive_takeover().await;

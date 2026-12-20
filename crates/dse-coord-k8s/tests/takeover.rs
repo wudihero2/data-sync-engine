@@ -11,10 +11,13 @@ use dse_coord_k8s::{
     QueueReconciler, TakeoverSettings,
 };
 use dse_coord_local::Local;
-use dse_core::traits::{ConfigStore, RuntimeInspector, SecretProvider, WorkItemState, WorkQueue};
+use dse_core::traits::{
+    ConfigStore, RuntimeInspector, SecretProvider, TriggerDedup, WorkItemState, WorkQueue,
+};
 use dse_core::{Error, Result, Split, SplitPayload};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const SECRET_REF: &str = "k8s:default/dse-rpc-secret/token";
@@ -61,10 +64,39 @@ struct Cluster {
     meta: Arc<Local>,
     nodes: Vec<K8sCoordNode>,
     handles: Vec<Option<NodeHandle>>,
+    fail_save: Arc<AtomicBool>,
+    fail_load: Arc<AtomicBool>,
+}
+
+struct TestSnapshots {
+    inner: ConfigSnapshotStore,
+    fail_save: Arc<AtomicBool>,
+    fail_load: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl LeaderSnapshotStore for TestSnapshots {
+    async fn load(&self) -> Result<Option<LeaderSnapshot>> {
+        if self.fail_load.load(Ordering::SeqCst) {
+            return Err(Error::Backend("injected snapshot read failure".into()));
+        }
+        self.inner.load().await
+    }
+
+    async fn save(&self, snapshot: &LeaderSnapshot) -> Result<()> {
+        if self.fail_save.load(Ordering::SeqCst) {
+            return Err(Error::Conflict);
+        }
+        self.inner.save(snapshot).await
+    }
 }
 
 impl Cluster {
     async fn start(lease_name: &str, tables: &[&str]) -> Self {
+        Self::start_with_election(lease_name, tables, false).await
+    }
+
+    async fn start_with_election(lease_name: &str, tables: &[&str], s3: bool) -> Self {
         let k8s = FakeK8sLeaseServer::new();
         k8s.put_secret(
             "default",
@@ -83,6 +115,9 @@ impl Cluster {
         });
         let mut nodes = Vec::new();
         let mut handles = Vec::new();
+        let fail_save = Arc::new(AtomicBool::new(false));
+        let fail_load = Arc::new(AtomicBool::new(false));
+        let s3 = s3.then(|| opendal::Operator::new(opendal::services::Memory::default()).unwrap());
         for i in 1..=3 {
             let pod = format!("pod-{i}");
             let mut cfg = K8sCoordConfig::for_local_test(&pod, lease_name, SECRET_REF);
@@ -90,19 +125,33 @@ impl Cluster {
             let client = k8s.client_for_pod(&pod, &cfg.lease.namespace);
             let secrets: Arc<dyn SecretProvider> =
                 Arc::new(K8sSecretProvider::new(client.clone(), "default"));
-            let (node, handle) = K8sCoordNode::start_with_clock(
-                cfg,
-                client,
-                Arc::clone(&state_store) as _,
-                Arc::clone(&lister) as _,
-                secrets,
-                clock.clone(),
-            )
-            .await
+            let (node, handle) = if let Some(op) = &s3 {
+                K8sCoordNode::start_s3_with_clock(
+                    cfg,
+                    op.clone(),
+                    state_store.clone(),
+                    lister.clone(),
+                    secrets,
+                    clock.clone(),
+                )
+                .await
+            } else {
+                K8sCoordNode::start_with_clock(
+                    cfg,
+                    client,
+                    state_store.clone(),
+                    lister.clone(),
+                    secrets,
+                    clock.clone(),
+                )
+                .await
+            }
             .unwrap();
-            let snapshots: Arc<dyn LeaderSnapshotStore> = Arc::new(ConfigSnapshotStore::new(
-                Arc::clone(&meta) as Arc<dyn ConfigStore>,
-            ));
+            let snapshots = Arc::new(TestSnapshots {
+                inner: ConfigSnapshotStore::new(meta.clone()),
+                fail_save: fail_save.clone(),
+                fail_load: fail_load.clone(),
+            });
             node.configure_takeover(
                 TakeoverSettings::new(snapshots, GRACE)
                     .with_reconciler(Arc::clone(&reconciler) as _)
@@ -117,6 +166,8 @@ impl Cluster {
             meta,
             nodes,
             handles,
+            fail_save,
+            fail_load,
         }
     }
 
@@ -202,9 +253,8 @@ async fn leader_crash_keeps_every_cdc_stream_item_exactly_once() {
             .is_some()
     );
 
-    // After the last snapshot: one more item enqueued (lost with the leader, only the
-    // reconcile can bring it back) and one more lease taken (only the holder's resubmission
-    // can bring it back).
+    // After the last periodic snapshot, the enqueue is durable before it returns. The
+    // subsequent lease still relies on holder resubmission.
     pod2.enqueue(cdc_split(104, "t4")).await.unwrap();
     let held_after = pod3.lease("worker-3", 1, WORK_TTL).await.unwrap();
     assert_eq!(held_after.len(), 1);
@@ -281,6 +331,110 @@ async fn leader_crash_keeps_every_cdc_stream_item_exactly_once() {
             .map(Vec::len)
             .sum::<usize>(),
         5
+    );
+    c.shutdown().await;
+}
+
+async fn acknowledged_changes_survive_crash(s3: bool) {
+    let mut c = Cluster::start_with_election("acknowledged", &[], s3).await;
+    assert_eq!(c.step_all().await, Some(0));
+    c.run_for(GRACE + Duration::from_secs(1)).await;
+    let client = c.nodes[1].clone();
+    let holder = c.nodes[2].clone();
+    client.enqueue(cdc_split(100, "completed")).await.unwrap();
+    let work = holder
+        .lease("worker-3", 1, WORK_TTL)
+        .await
+        .unwrap()
+        .remove(0);
+    // Complete from a different node so holder still has a delayed resubmission.
+    client.complete(&work.lease).await.unwrap();
+    client.enqueue(cdc_split(101, "pending")).await.unwrap();
+    let fire_at = Utc::now() - chrono::Duration::days(2);
+    assert!(client.claim("one-shot", fire_at).await.unwrap());
+
+    // No clock advance or election step between these acknowledgements and the crash.
+    c.crash(0).await;
+    c.run_for(Duration::from_secs(16)).await;
+    assert!(matches!(
+        WorkQueue::renew(&holder, &work.lease, WORK_TTL).await,
+        Err(Error::StaleToken)
+    ));
+    c.run_for(GRACE + Duration::from_secs(1)).await;
+    assert!(!client.claim("one-shot", fire_at).await.unwrap());
+    assert!(matches!(
+        client.enqueue(cdc_split(100, "completed")).await,
+        Err(Error::Conflict)
+    ));
+    let leased = client.lease("worker-2", 10, WORK_TTL).await.unwrap();
+    assert_eq!(
+        leased.iter().map(|work| work.split.id).collect::<Vec<_>>(),
+        [101]
+    );
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn k8s_acknowledged_changes_survive_crash_before_periodic_snapshot() {
+    acknowledged_changes_survive_crash(false).await;
+}
+
+#[tokio::test]
+async fn s3_acknowledged_changes_survive_crash_before_periodic_snapshot() {
+    acknowledged_changes_survive_crash(true).await;
+}
+
+#[tokio::test]
+async fn snapshot_failure_is_not_an_ack_or_a_duplicate_conflict() {
+    let mut c = Cluster::start("failed-admission", &[]).await;
+    assert_eq!(c.step_all().await, Some(0));
+    c.run_for(GRACE + Duration::from_secs(1)).await;
+    c.fail_save.store(true, Ordering::SeqCst);
+    let client = c.nodes[1].clone();
+    let split = cdc_split(100, "never-admitted");
+    assert!(matches!(
+        client.enqueue(split.clone()).await,
+        Err(Error::Backend(_))
+    ));
+    assert!(!c.nodes[0].is_leader().await);
+    c.crash(0).await;
+    c.fail_save.store(false, Ordering::SeqCst);
+    c.run_for(Duration::from_secs(16) + GRACE + Duration::from_secs(1))
+        .await;
+    client.enqueue(split).await.unwrap();
+    assert_eq!(client.lease("worker", 10, WORK_TTL).await.unwrap().len(), 1);
+    c.shutdown().await;
+}
+
+#[tokio::test]
+async fn unreadable_snapshot_keeps_admission_and_dispatch_closed() {
+    let mut c = Cluster::start("failed-restore", &[]).await;
+    assert_eq!(c.step_all().await, Some(0));
+    c.run_for(GRACE + Duration::from_secs(1)).await;
+    let client = c.nodes[1].clone();
+    client.enqueue(cdc_split(100, "admitted")).await.unwrap();
+    c.crash(0).await;
+    c.fail_load.store(true, Ordering::SeqCst);
+    c.run_for(Duration::from_secs(16) + GRACE + Duration::from_secs(1))
+        .await;
+    assert!(matches!(
+        client.enqueue(cdc_split(101, "new")).await,
+        Err(Error::Backend(_))
+    ));
+    assert!(
+        client
+            .lease("worker", 10, WORK_TTL)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    c.fail_load.store(false, Ordering::SeqCst);
+    c.run_for(GRACE + Duration::from_secs(2)).await;
+    assert_eq!(
+        client.lease("worker", 10, WORK_TTL).await.unwrap()[0]
+            .split
+            .id,
+        100
     );
     c.shutdown().await;
 }

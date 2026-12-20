@@ -1,11 +1,11 @@
 //! Leader takeover without losing the work queue (docs/open-questions.md, discussion 8):
 //!
-//! 1. The leader snapshots its memory state (work items, live leases, scope limits,
-//!    trigger-dedup records) every `snapshot_interval` and on clean step-down, stamped with its
-//!    term. A write from an older term is refused.
+//! 1. The leader persists enqueue, completion, failure, and new trigger claims before it
+//!    acknowledges them. The term-fenced snapshot is also refreshed every `snapshot_interval`
+//!    and on clean step-down for changes to live leases and scope limits.
 //! 2. A new leader loads the latest snapshot, then holds dispatch for a grace window (default:
 //!    work lease TTL plus a margin). Workers resubmit the items they hold with their lease token;
-//!    a resubmission wins over the snapshot.
+//!    a resubmission can recover a pending lease but cannot reopen finished work.
 //! 3. After the window the leader reconciles with the ConfigStore through a
 //!    [`QueueReconciler`]: every desired slot (an enabled CDC table) gets exactly one item.
 

@@ -335,7 +335,7 @@ async fn rebalance_tick(
 }
 
 /// Interval of the k8s leader snapshot (`DSE_K8S_SNAPSHOT_INTERVAL_SECS`, default 5).
-fn k8s_snapshot_interval() -> Duration {
+pub(crate) fn k8s_snapshot_interval() -> Duration {
     std::env::var("DSE_K8S_SNAPSHOT_INTERVAL_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -635,24 +635,6 @@ impl RunningWorker {
         rebalance: RebalanceSettings,
     ) -> Result<Self> {
         cfg.validate()?;
-        // k8s: a new leader restores the work queue from the snapshot, worker resubmissions
-        // and the ConfigStore instead of starting empty.
-        if let Some(handle) = stores.k8s_handle.as_ref() {
-            let snapshots = Arc::new(crate::snapshot::StateSnapshots::new(
-                stores.snapshot_store.clone().ok_or_else(|| {
-                    dse_core::Error::InvalidInput("missing leader snapshot backend".into())
-                })?,
-                stores.state_store.clone(),
-                stores.config_store.clone(),
-            ));
-            let settings =
-                dse_coord_k8s::TakeoverSettings::for_work_lease_ttl(snapshots, cfg.lease_ttl())
-                    .with_snapshot_interval(k8s_snapshot_interval())
-                    .with_reconciler(Arc::new(CdcTableReconciler::new(ConfigRepo::new(
-                        Arc::clone(&stores.config_store),
-                    ))));
-            handle.node().configure_takeover(settings).await;
-        }
         let stores = Arc::new(stores);
         let metrics = Arc::new(WorkerMetrics::new(&cfg.worker_id));
         let shutdown = ShutdownSignal::new();

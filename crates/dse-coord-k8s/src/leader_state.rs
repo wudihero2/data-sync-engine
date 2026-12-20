@@ -110,8 +110,8 @@ pub struct LeaderMemoryState {
     /// resubmission), keyed by lease key. Holders keep presenting the old token.
     adopted: Mutex<BTreeMap<String, Adopted>>,
     settings: Mutex<Option<TakeoverSettings>>,
-    /// Enqueue/resubmit take it shared; the reconcile pass takes it exclusively.
-    reconcile_gate: RwLock<()>,
+    /// Serializes queue changes, dispatch, recovery, and snapshot publication.
+    queue: Mutex<()>,
     /// An earlier leader's state is being recovered (a snapshot was found, or could not be
     /// read): reconcile after the grace window. A brand-new cluster has nothing to recover.
     recovering: AtomicBool,
@@ -145,9 +145,17 @@ impl TakeoverPhase {
     }
 }
 
-/// Trigger-dedup records older than this are not snapshotted (the scheduler never re-claims
-/// fires that old).
-const SNAPSHOT_FIRE_RETENTION_HOURS: i64 = 24;
+/// If a save fails or is cancelled, it may still land on the backend. Close the term before
+/// accepting further queue operations so that delayed writes cannot regress a later ack.
+struct SnapshotWrite<'a>(&'a LeaderMemoryState, bool);
+
+impl Drop for SnapshotWrite<'_> {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.mark_stepped_down();
+        }
+    }
+}
 
 impl LeaderMemoryState {
     /// Rebuild in-memory coordination state on leadership takeover from [`StateStore`]
@@ -199,7 +207,7 @@ impl LeaderMemoryState {
             phase: Mutex::new(TakeoverPhase::Open),
             adopted: Mutex::new(BTreeMap::new()),
             settings: Mutex::new(None),
-            reconcile_gate: RwLock::new(()),
+            queue: Mutex::new(()),
             recovering: AtomicBool::new(false),
         })
     }
@@ -320,13 +328,14 @@ impl LeaderMemoryState {
     // ---- WorkQueue ----
 
     pub async fn work_enqueue(&self, split: Split) -> std::result::Result<(), LeaderOpError> {
-        self.ensure_active().await?;
-        let _gate = self.reconcile_gate.read().await;
+        let _queue = self.queue.lock().await;
+        let settings = self.queue_settings().await?;
         if self.slot_taken_by_other(&split).await? {
             // A second item for a filled slot (e.g. a second cdc_stream for one table).
             return Err(Error::Conflict.into());
         }
         self.local.enqueue(split).await?;
+        self.persist_queue(settings.as_ref()).await?;
         Ok(())
     }
 
@@ -336,6 +345,7 @@ impl LeaderMemoryState {
         n: usize,
         ttl: Duration,
     ) -> std::result::Result<Vec<LeasedSplit>, LeaderOpError> {
+        let _queue = self.queue.lock().await;
         self.ensure_active().await?;
         if self.phase.lock().await.holds_dispatch() {
             return Ok(Vec::new());
@@ -363,9 +373,11 @@ impl LeaderMemoryState {
     }
 
     pub async fn work_complete(&self, lease: &Lease) -> std::result::Result<(), LeaderOpError> {
-        self.ensure_active().await?;
+        let _queue = self.queue.lock().await;
+        let settings = self.queue_settings().await?;
         let local_l = self.import_lease(lease).await?;
         self.local.complete(&local_l).await?;
+        self.persist_queue(settings.as_ref()).await?;
         Ok(())
     }
 
@@ -374,9 +386,11 @@ impl LeaderMemoryState {
         lease: &Lease,
         retryable: bool,
     ) -> std::result::Result<(), LeaderOpError> {
-        self.ensure_active().await?;
+        let _queue = self.queue.lock().await;
+        let settings = self.queue_settings().await?;
         let local_l = self.import_lease(lease).await?;
         self.local.fail(&local_l, retryable).await?;
+        self.persist_queue(settings.as_ref()).await?;
         Ok(())
     }
 
@@ -387,8 +401,30 @@ impl LeaderMemoryState {
         schedule: &str,
         fire_at: DateTime<Utc>,
     ) -> std::result::Result<bool, LeaderOpError> {
+        let _queue = self.queue.lock().await;
+        let settings = self.queue_settings().await?;
+        let claimed = self.local.claim(schedule, fire_at).await?;
+        if claimed {
+            self.persist_queue(settings.as_ref()).await?;
+        }
+        Ok(claimed)
+    }
+
+    /// Must be called under the queue lock. During recovery we cannot distinguish missing
+    /// work from acknowledged work that is temporarily unreadable.
+    async fn queue_settings(&self) -> std::result::Result<Option<TakeoverSettings>, LeaderOpError> {
         self.ensure_active().await?;
-        Ok(self.local.claim(schedule, fire_at).await?)
+        if matches!(*self.phase.lock().await, TakeoverPhase::Loading { .. }) {
+            return Err(Error::Backend("leader queue snapshot is still loading".into()).into());
+        }
+        Ok(self.settings.lock().await.clone())
+    }
+
+    async fn persist_queue(&self, settings: Option<&TakeoverSettings>) -> Result<()> {
+        if let Some(settings) = settings {
+            self.write_snapshot(settings).await?;
+        }
+        Ok(())
     }
 
     // ---- ConcurrencyLimiter ----
@@ -549,7 +585,6 @@ impl LeaderMemoryState {
                 expires_at,
             });
         }
-        let cutoff = taken_at - chrono::Duration::hours(SNAPSHOT_FIRE_RETENTION_HOURS);
         let mut snap = LeaderSnapshot::empty(self.leader_term(), taken_at);
         snap.work = ex
             .work
@@ -560,7 +595,6 @@ impl LeaderMemoryState {
         snap.fires = ex
             .fires
             .into_iter()
-            .filter(|(_, at)| *at >= cutoff)
             .map(|(schedule, fire_at)| SnapshotFire { schedule, fire_at })
             .collect();
         snap.limits = ex.limits.into_iter().collect();
@@ -617,8 +651,8 @@ impl LeaderMemoryState {
     }
 
     /// A worker reports a work item it holds under a lease from an older leader. The holder
-    /// keeps its token. A resubmission wins over the snapshot and over a lower token for the
-    /// same item; it loses to a lease this leader granted.
+    /// keeps its token. A resubmission wins over an older pending lease for the same item.
+    /// It loses to finished work or a lease this leader granted.
     pub async fn work_resubmit(
         &self,
         split: Split,
@@ -636,7 +670,8 @@ impl LeaderMemoryState {
             ))
             .into());
         }
-        let _gate = self.reconcile_gate.read().await;
+        let _queue = self.queue.lock().await;
+        let settings = self.queue_settings().await?;
         let mut adopted = self.adopted.lock().await;
         let mut replace = None;
         if let Some(a) = adopted.get(&lease.key) {
@@ -655,7 +690,8 @@ impl LeaderMemoryState {
         }
         match self.local.work_state(split.id).await {
             Some(false) => {}
-            Some(true) | None => {
+            Some(true) => return Err(Error::StaleToken.into()),
+            None => {
                 if !self.clear_slot_for(&split).await? {
                     return Err(Error::StaleToken.into());
                 }
@@ -676,6 +712,8 @@ impl LeaderMemoryState {
                 local,
             },
         );
+        drop(adopted);
+        self.persist_queue(settings.as_ref()).await?;
         Ok(())
     }
 
@@ -694,6 +732,7 @@ impl LeaderMemoryState {
         let Some(slot) = r.slot(split) else {
             return Ok(true);
         };
+        let mut superseded = Vec::new();
         for it in self.local.list_work_items(0).await? {
             if it.split.id == split.id
                 || it.state == dse_core::traits::WorkItemState::Done
@@ -704,7 +743,10 @@ impl LeaderMemoryState {
             if it.state == dse_core::traits::WorkItemState::Leased {
                 return Ok(false);
             }
-            self.local.retire_work(it.split.id).await;
+            superseded.push(it.split.id);
+        }
+        for id in superseded {
+            self.local.retire_work(id).await;
         }
         Ok(true)
     }
@@ -733,7 +775,6 @@ impl LeaderMemoryState {
     /// Enqueue one item for every desired slot that has no not-done item.
     async fn reconcile(&self, r: &dyn QueueReconciler) -> Result<usize> {
         let desired = r.desired(self.leader_term()).await?;
-        let _gate = self.reconcile_gate.write().await;
         let mut filled: BTreeSet<String> = self
             .local
             .list_work_items(0)
@@ -761,17 +802,35 @@ impl LeaderMemoryState {
 
     /// Write a snapshot unless loading is still in progress.
     pub async fn save_snapshot(&self, settings: &TakeoverSettings) -> Result<()> {
+        let _queue = self.queue.lock().await;
         if matches!(*self.phase.lock().await, TakeoverPhase::Loading { .. }) {
             return Ok(());
         }
+        self.write_snapshot(settings).await
+    }
+
+    /// All writers of a term publish snapshots under the same lock. A backend Conflict
+    /// here is an I/O error, distinct from a duplicate enqueue.
+    async fn write_snapshot(&self, settings: &TakeoverSettings) -> Result<()> {
+        let mut write = SnapshotWrite(self, false);
         self.ensure_active().await.map_err(|_| Error::StaleToken)?;
         let snap = self.export_snapshot().await?;
-        settings.snapshots.save(&snap).await
+        settings.snapshots.save(&snap).await.map_err(|e| match e {
+            Error::StaleToken => Error::StaleToken,
+            other => Error::Backend(format!("persist leader snapshot: {other}")),
+        })?;
+        self.ensure_active().await.map_err(|_| Error::StaleToken)?;
+        write.1 = true;
+        Ok(())
     }
 
     /// Advance the takeover sequence; called after every election step while leader.
-    /// Snapshot store errors only pause snapshots.
+    /// An unreadable snapshot keeps queue admission and dispatch closed.
     pub async fn drive_takeover(&self, settings: &TakeoverSettings) {
+        // Do not hold up a lease renewal waiting for an RPC's durable publication.
+        let Ok(_queue) = self.queue.try_lock() else {
+            return;
+        };
         if !self.is_active().await {
             return;
         }
@@ -784,6 +843,7 @@ impl LeaderMemoryState {
                     TakeoverPhase::Loading { since } => since,
                     _ => now,
                 };
+                *self.phase.lock().await = TakeoverPhase::Loading { since };
                 let term = self.leader_term();
                 match settings.snapshots.load().await {
                     Ok(Some(snap)) if snap.term < term => {
@@ -796,37 +856,35 @@ impl LeaderMemoryState {
                                 adopted_leases = n,
                                 "loaded leader snapshot"
                             ),
-                            Err(e) => warn!(term, error = %e, "restoring leader snapshot failed"),
+                            Err(e) => {
+                                warn!(term, error = %e, "restoring leader snapshot failed");
+                                return;
+                            }
                         }
                     }
-                    Ok(Some(snap)) if snap.term > term => {
+                    Ok(Some(snap)) => {
                         warn!(
                             term,
                             snapshot_term = snap.term,
                             "newer leader snapshot exists; this leader is stale"
                         );
+                        self.mark_stepped_down();
                         return;
                     }
-                    Ok(_) => {}
+                    Ok(None) => {}
                     Err(e) => {
-                        // Retry within the grace window; after it, go on with resubmission and
-                        // reconcile only.
-                        if now - since < std_to_chrono(settings.grace) {
-                            warn!(term, error = %e, "loading leader snapshot failed; retrying");
-                            *self.phase.lock().await = TakeoverPhase::Loading { since };
-                            return;
-                        }
-                        warn!(term, error = %e, "leader snapshot unavailable; recovering from worker resubmissions and the ConfigStore only");
-                        self.recovering.store(true, Ordering::Release);
+                        warn!(term, error = %e, "loading leader snapshot failed; retrying");
+                        return;
                     }
                 }
                 let until = now + std_to_chrono(settings.grace);
+                // Stamp the merged state with this term at once: fences older writers.
+                if let Err(e) = self.write_snapshot(settings).await {
+                    warn!(term, error = %e, "leader snapshot write failed");
+                    return;
+                }
                 *self.phase.lock().await = TakeoverPhase::Holding { until };
                 info!(term, %until, "holding dispatch for worker resubmissions");
-                // Stamp the merged state with this term at once: fences older writers.
-                if let Err(e) = self.save_snapshot(settings).await {
-                    warn!(term, error = %e, "leader snapshot write failed");
-                }
             }
             TakeoverPhase::Holding { until } => {
                 if now < until {
@@ -846,12 +904,13 @@ impl LeaderMemoryState {
                         }
                     }
                 }
+                if let Err(e) = self.write_snapshot(settings).await {
+                    warn!(error = %e, "leader snapshot write failed");
+                    return;
+                }
                 *self.phase.lock().await = TakeoverPhase::Ready {
                     next_snapshot: now + std_to_chrono(settings.snapshot_interval),
                 };
-                if let Err(e) = self.save_snapshot(settings).await {
-                    warn!(error = %e, "leader snapshot write failed");
-                }
             }
             TakeoverPhase::Ready { next_snapshot } => {
                 if now < next_snapshot {
@@ -860,7 +919,7 @@ impl LeaderMemoryState {
                 *self.phase.lock().await = TakeoverPhase::Ready {
                     next_snapshot: now + std_to_chrono(settings.snapshot_interval),
                 };
-                if let Err(e) = self.save_snapshot(settings).await {
+                if let Err(e) = self.write_snapshot(settings).await {
                     warn!(error = %e, "leader snapshot write failed");
                 }
             }

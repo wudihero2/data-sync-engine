@@ -32,7 +32,6 @@ pub struct WorkerStores {
     pub worker_registry: Arc<dyn WorkerRegistry>,
     pub state_store: Arc<dyn StateStore>,
     pub inspector: Option<Arc<dyn RuntimeInspector>>,
-    pub(crate) snapshot_store: Option<Arc<dyn StateStore>>,
     pub k8s_handle: Option<NodeHandle>,
     pub pg_pool: Option<PgPool>,
     pub meta_revisions: Option<Arc<dyn MetaRevisionStore>>,
@@ -153,7 +152,6 @@ impl WorkerStores {
             worker_registry: Arc::clone(&local) as _,
             state_store: Arc::clone(&local) as _,
             inspector: Some(Arc::clone(&local) as _),
-            snapshot_store: None,
             k8s_handle: None,
             pg_pool: None,
             meta_revisions: Some(Arc::new(LocalMetaRevisionStore(local))),
@@ -174,7 +172,6 @@ impl WorkerStores {
             worker_registry: Arc::clone(&coord) as _,
             state_store: state,
             inspector: Some(Arc::clone(&coord) as _),
-            snapshot_store: None,
             k8s_handle: None,
             pg_pool: Some(pool),
             meta_revisions: Some(Arc::new(PgMetaRevisionStore((*coord).clone()))),
@@ -376,7 +373,6 @@ impl WorkerStores {
                     worker_registry: Arc::clone(&coord) as _,
                     state_store,
                     inspector: Some(Arc::clone(&coord) as _),
-                    snapshot_store: None,
                     k8s_handle: None,
                     pg_pool: Some(pool),
                     meta_revisions: Some(meta_revisions),
@@ -444,6 +440,21 @@ impl WorkerStores {
                 let meta_revisions: Arc<dyn MetaRevisionStore> = Arc::new(
                     dse_server::ConfigMetaRevisionStore(Arc::clone(&config_store)),
                 );
+                let snapshots = Arc::new(crate::snapshot::StateSnapshots::new(
+                    meta.snapshots.ok_or_else(|| {
+                        Error::InvalidInput("missing leader snapshot backend".into())
+                    })?,
+                    Arc::clone(&state_store),
+                    Arc::clone(&config_store),
+                ));
+                let settings =
+                    dse_coord_k8s::TakeoverSettings::for_work_lease_ttl(snapshots, cfg.lease_ttl())
+                        .with_snapshot_interval(crate::runtime::k8s_snapshot_interval())
+                        .with_reconciler(Arc::new(crate::runtime::CdcTableReconciler::new(
+                            dse_server::ConfigRepo::new(Arc::clone(&config_store)),
+                        )));
+                // Install persistence before the pod can become leader and acknowledge work.
+                node.configure_takeover(settings).await;
                 handle.start_election_loop();
                 let node = Arc::new(node);
                 Ok(Self {
@@ -456,7 +467,6 @@ impl WorkerStores {
                     worker_registry: Arc::clone(&node) as _,
                     state_store,
                     inspector: Some(node as _),
-                    snapshot_store: meta.snapshots,
                     k8s_handle: Some(handle),
                     pg_pool: shared_pg_pool,
                     meta_revisions: Some(meta_revisions),

@@ -52,19 +52,26 @@ impl LeaderSnapshotStore for StateSnapshots {
         if self.load().await?.is_some_and(|s| s.term > term) {
             return Err(Error::StaleToken);
         }
+        let state = serde_json::to_value(snapshot)
+            .map_err(|e| Error::Backend(format!("encode leader snapshot: {e}")))?;
         self.state
             .save_batch(&[Checkpoint {
                 table: KEY.into(),
                 token: term,
-                state: serde_json::to_value(snapshot)
-                    .map_err(|e| Error::Backend(format!("encode leader snapshot: {e}")))?,
+                state: state.clone(),
             }])
             .await?;
         // Read-fenced stores can acknowledge an invisible stale write.
-        if !self.state.guarantees().reject_stale_writes
-            && self.state.load(KEY).await?.is_some_and(|c| c.token > term)
-        {
-            return Err(Error::StaleToken);
+        if !self.state.guarantees().reject_stale_writes {
+            match self.state.load(KEY).await? {
+                Some(cp) if cp.token > term => return Err(Error::StaleToken),
+                Some(cp) if cp.token == term && cp.state == state => {}
+                _ => {
+                    return Err(Error::Backend(
+                        "saved leader snapshot is not readable".into(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
