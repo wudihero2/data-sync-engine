@@ -1,7 +1,7 @@
 //! Scenario Q: Deterministic chaos simulation + property-based verification.
 //!
-//! Runs 200 deterministic seeds (seeds `1..=200`, 180 interleaved steps per seed = 36,000 events)
-//! PLUS a `proptest` shrinking suite. Each run randomly interleaves:
+//! Runs 200 deterministic seeds (seeds `1..=200`, 180 interleaved steps per seed = 36,000 events),
+//! a fixed regression seed, and a `proptest` shrinking suite. Each run randomly interleaves:
 //! - Oracle INSERT, UPDATE, UK-changing UPDATE (`B` + `U` sharing `SERIAL_ID`), DELETE
 //! - Long transactions held across arbitrary steps before commit (out-of-order `SERIAL_ID`s)
 //! - Explicit rollbacks (permanent sequence holes)
@@ -22,9 +22,9 @@ use dse_coord_local::Local;
 use dse_core::Error;
 use dse_engine::testkit::{lot_raw_v, lot_schema, lot_schema_with_meta, renamed_meta};
 use dse_engine::{
-    CdcStreamConfig, CdcStreamJob, DataInitCdcConfig, DataInitCdcSession, DualApplyState,
-    FakeDoris, FakeOracle, ManualClock, MemoryNotifier, PauseController, RewindPolicy, Row, RowKey,
-    ShutdownSignal, WriteGate, switch_source_light,
+    CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DataInitCdcConfig, DataInitCdcSession,
+    DualApplyState, FakeDoris, FakeOracle, ManualClock, MemoryNotifier, PauseController,
+    RewindPolicy, Row, RowKey, ShutdownSignal, WriteGate, switch_source_light,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -65,6 +65,18 @@ struct SimStats {
     post_switch_datainits: usize,
     switches_completed: usize,
     ooms_injected: usize,
+}
+
+async fn step_with_operator_resume(
+    cdc: &mut CdcStreamJob,
+    pause: &PauseController,
+    table: &str,
+) -> CdcStepOutcome {
+    // Injected OOMs are transient. Model the operator resuming a table after the fault clears.
+    if pause.is_paused(table) {
+        pause.resume(table);
+    }
+    cdc.step_once(false).await.unwrap()
 }
 
 async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
@@ -388,10 +400,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
 
         // Advance CDC engine step regularly and check global monotonic non-regression on raw_v!
         if step % 2 == 0 || active_di.is_some() {
-            if pause.is_paused(table) {
-                pause.resume(table);
-            }
-            cdc.step_once(false).await.unwrap();
+            step_with_operator_resume(&mut cdc, &pause, table).await;
         }
         for (k, r) in &lot_raw_v(&doris, table) {
             if let Some(&prev_max) = high_water_live_ver.get(k) {
@@ -462,13 +471,10 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
             active_oracle.rollback_tx(tx).unwrap();
         }
     }
-    if pause.is_paused(table) {
-        pause.resume(table);
-    }
     if let Some((mut di, pre_versions)) = active_di.take() {
         while !di.is_done() {
             clock.advance(Duration::from_secs(1));
-            cdc.step_once(false).await.unwrap();
+            step_with_operator_resume(&mut cdc, &pause, table).await;
             di.advance_step(
                 &cdc,
                 active_oracle.as_ref(),
@@ -502,10 +508,8 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
 
     for _ in 0..80 {
         clock.advance(Duration::from_secs(1));
-        if matches!(
-            cdc.step_once(false).await.unwrap(),
-            dse_engine::CdcStepOutcome::Idle
-        ) {
+        let outcome = step_with_operator_resume(&mut cdc, &pause, table).await;
+        if outcome == CdcStepOutcome::Idle {
             break;
         }
     }
@@ -593,6 +597,14 @@ async fn scenario_q_deterministic_simulation_200_seeds() {
     })
     .await
     .expect("200-seed simulation timed out after 60s");
+}
+
+#[tokio::test]
+async fn scenario_q_regression_seed_17192() {
+    // The final OOM injection pauses the stream at the AIMD floor during quiescence.
+    tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(17192, 120))
+        .await
+        .expect("seed 17192 timed out after 10s");
 }
 
 proptest! {
