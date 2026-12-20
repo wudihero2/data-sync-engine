@@ -6,11 +6,13 @@
 //! - DST spring-forward gap (`America/Los_Angeles`, 2026-03-08 02:30 -> 10:00Z)
 
 use chrono::{DateTime, Utc};
+use dse_coord_k8s::QueueReconciler;
 use dse_coord_local::Local;
 use dse_core::schedule::MisfirePolicy;
 use dse_core::traits::RuntimeInspector;
 use dse_jobs::JobSpec;
 use dse_server::{ConfigRepo, ScheduleConfig};
+use dse_worker::runtime::CdcTableReconciler;
 use dse_worker::{LeaderlessScheduler, SchedulerConfig};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -39,6 +41,43 @@ fn make_schedule(
         paused,
         params: None,
     }
+}
+
+#[tokio::test]
+async fn leader_takeover_restores_a_paused_cdc_stream_with_an_enabled_schedule() {
+    let repo = ConfigRepo::new(Arc::new(Local::default()));
+    repo.put_table(
+        serde_json::from_value(serde_json::json!({
+            "name": "lot_hist",
+            "source": "mfga",
+            "mode": "cdc",
+            "src_table": "MFGA.LOT_HIST",
+            "cdc_table": "MFGA.LOT_HIST_CDC",
+            "uk_cols": ["LOT_ID"],
+            "group_commit": "off",
+            "two_phase_commit": false,
+            "paused": true
+        }))
+        .unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut schedule = make_schedule("lots", "lot_hist", "*/5 * * * *", "UTC", "skip", false);
+    schedule.job_kind = "cdc_stream".into();
+    let mut schedule = repo.put_schedule(schedule, None).await.unwrap();
+    let reconciler = CdcTableReconciler::new(repo.clone());
+
+    let desired = reconciler.desired(1).await.unwrap();
+    assert_eq!(desired.len(), 1);
+    assert_eq!(desired[0].0, "lot_hist");
+    assert_eq!(reconciler.slot(&desired[0].1).as_deref(), Some("lot_hist"));
+
+    schedule.item.paused = true;
+    repo.put_schedule(schedule.item, Some(schedule.version))
+        .await
+        .unwrap();
+    assert!(reconciler.desired(2).await.unwrap().is_empty());
 }
 
 async fn run_concurrent_eval(

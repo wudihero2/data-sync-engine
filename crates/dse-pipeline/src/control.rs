@@ -16,7 +16,7 @@
 //!   lease and executes the operation itself.
 
 use dse_core::meta_columns::MetaColumnNames;
-use dse_core::traits::ConfigStore;
+use dse_core::traits::{ConfigEntry, ConfigStore};
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -27,7 +27,23 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 struct PollCache {
     checked: Option<(Instant, u64)>,
-    tables: BTreeMap<String, Arc<tokio::sync::OnceCell<TableControl>>>,
+    tables: BTreeMap<String, Arc<tokio::sync::OnceCell<PolledControl>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PolledControl {
+    pub(crate) control: TableControl,
+    pub(crate) paused: Option<bool>,
+}
+
+#[derive(Default)]
+pub(crate) struct PendingOomPause {
+    attempted_version: Option<u64>,
+}
+
+/// Key of the table configuration edited by the server and read by its CDC owner.
+pub fn sync_table_config_key(table: &str) -> String {
+    format!("sync_table:{table}")
 }
 
 /// `ConfigStore` key prefix of the control records.
@@ -225,15 +241,7 @@ impl ControlStore {
     }
 
     async fn load_versioned(&self, table: &str) -> Result<(Option<u64>, TableControl)> {
-        match self.config.get(&Self::key(table)).await? {
-            Some(e) => {
-                let c = serde_json::from_value(e.value).map_err(|err| {
-                    Error::Backend(format!("invalid control record of {table}: {err}"))
-                })?;
-                Ok((Some(e.version), c))
-            }
-            None => Ok((None, TableControl::default())),
-        }
+        decode_control(table, self.config.get(&Self::key(table)).await?)
     }
 
     pub async fn load(&self, table: &str) -> Result<TableControl> {
@@ -243,7 +251,7 @@ impl ControlStore {
 
     /// One version probe per worker poll interval. Only background polls may
     /// reuse values. Claims, forced reads and CAS updates always read directly.
-    pub(crate) async fn poll(&self, table: &str, interval: Duration) -> Result<TableControl> {
+    pub(crate) async fn poll(&self, table: &str, interval: Duration) -> Result<PolledControl> {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::ControlRead);
         let cell = {
             let mut cache = self.polls.lock().await;
@@ -258,9 +266,71 @@ impl ControlStore {
             cache.tables.entry(table.to_owned()).or_default().clone()
         };
         // Independent cold reads can use the whole pool.
-        cell.get_or_try_init(|| async { Ok(self.load_versioned(table).await?.1) })
-            .await
-            .cloned()
+        cell.get_or_try_init(|| async {
+            let mut entries = self
+                .config
+                .get_many(&[Self::key(table), sync_table_config_key(table)])
+                .await?
+                .into_iter();
+            let (_, control) = decode_control(table, entries.next().flatten())?;
+            let paused = entries
+                .next()
+                .flatten()
+                .map(|entry| decode_paused(table, &entry.value))
+                .transpose()?;
+            Ok(PolledControl { control, paused })
+        })
+        .await
+        .cloned()
+    }
+
+    pub(crate) async fn invalidate_poll(&self, table: &str) {
+        self.polls.lock().await.tables.remove(table);
+    }
+
+    /// Persist the same pause flag the console edits. Preserve all other table fields and use
+    /// the version of the record read for each attempt. Unregistered standalone tables use
+    /// their local PauseController.
+    pub(crate) async fn pause_after_oom(
+        &self,
+        table: &str,
+        pending: &mut PendingOomPause,
+    ) -> Result<()> {
+        let key = sync_table_config_key(table);
+        for _ in 0..8 {
+            let Some(mut entry) = self.config.get(&key).await? else {
+                return Ok(());
+            };
+            // A write that returned a backend error may already have committed. If a later
+            // edit has advanced the version, let it stand rather than re-pausing after resume.
+            let superseded = pending
+                .attempted_version
+                .is_some_and(|v| v != entry.version);
+            if decode_paused(table, &entry.value)? || superseded {
+                self.invalidate_poll(table).await;
+                return Ok(());
+            }
+            entry.value["paused"] = Value::Bool(true);
+            let is_retry = pending.attempted_version.is_some();
+            pending.attempted_version = Some(entry.version);
+            match self
+                .config
+                .put(&key, Some(entry.version), entry.value)
+                .await
+            {
+                Ok(_) => {
+                    self.invalidate_poll(table).await;
+                    return Ok(());
+                }
+                Err(Error::Conflict) => {
+                    if !is_retry {
+                        pending.attempted_version = None;
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Conflict)
     }
 
     /// Read-modify-write with optimistic retries. `f` may run several times; returning an
@@ -282,7 +352,7 @@ impl ControlStore {
                 .map_err(|e| Error::Backend(format!("serialize control record: {e}")))?;
             match self.config.put(&Self::key(table), version, value).await {
                 Ok(_) => {
-                    self.polls.lock().await.tables.remove(table);
+                    self.invalidate_poll(table).await;
                     return Ok((r, c));
                 }
                 Err(Error::Conflict) => {
@@ -297,10 +367,92 @@ impl ControlStore {
     }
 }
 
+fn decode_control(table: &str, entry: Option<ConfigEntry>) -> Result<(Option<u64>, TableControl)> {
+    match entry {
+        Some(e) => {
+            let control = serde_json::from_value(e.value).map_err(|err| {
+                Error::Backend(format!("invalid control record of {table}: {err}"))
+            })?;
+            Ok((Some(e.version), control))
+        }
+        None => Ok((None, TableControl::default())),
+    }
+}
+
+fn decode_paused(table: &str, value: &Value) -> Result<bool> {
+    value.get("paused").and_then(Value::as_bool).ok_or_else(|| {
+        Error::Backend(format!(
+            "invalid paused flag in table configuration of {table}"
+        ))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dse_coord_local::Local;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct LostConfigWriteResponse {
+        inner: Local,
+        fail: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ConfigStore for LostConfigWriteResponse {
+        async fn get(&self, key: &str) -> Result<Option<ConfigEntry>> {
+            self.inner.get(key).await
+        }
+
+        async fn put(&self, key: &str, expected: Option<u64>, value: Value) -> Result<ConfigEntry> {
+            let stored = self.inner.put(key, expected, value).await?;
+            if self.fail.swap(false, Ordering::SeqCst) {
+                return Err(Error::Backend("injected loss of write response".into()));
+            }
+            Ok(stored)
+        }
+
+        async fn config_version(&self) -> Result<u64> {
+            self.inner.config_version().await
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_of_oom_pause_respects_a_later_resume() {
+        let config = Arc::new(LostConfigWriteResponse::default());
+        let key = sync_table_config_key("t");
+        config
+            .put(&key, None, serde_json::json!({"paused": false}))
+            .await
+            .unwrap();
+        let control = ControlStore::new(config.clone());
+        let mut pending = PendingOomPause::default();
+        config.fail.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            control.pause_after_oom("t", &mut pending).await,
+            Err(Error::Backend(_))
+        ));
+        let paused = config.get(&key).await.unwrap().unwrap();
+        assert_eq!(paused.value["paused"], true);
+        let resumed = config
+            .put(
+                &key,
+                Some(paused.version),
+                serde_json::json!({"paused": false}),
+            )
+            .await
+            .unwrap();
+        control.pause_after_oom("t", &mut pending).await.unwrap();
+        assert_eq!(
+            config.get(&key).await.unwrap().unwrap().version,
+            resumed.version
+        );
+        assert_eq!(
+            control.poll("t", Duration::ZERO).await.unwrap().paused,
+            Some(false)
+        );
+    }
 
     #[tokio::test]
     async fn update_is_optimistic_and_skips_noops() {
@@ -349,7 +501,10 @@ mod tests {
         let reader = ControlStore::new(config.clone());
         let writer = ControlStore::new(config);
         let tick = Duration::from_secs(30);
-        assert_eq!(reader.poll("t", tick).await.unwrap().meta_version, None);
+        assert_eq!(
+            reader.poll("t", tick).await.unwrap().control.meta_version,
+            None
+        );
         writer
             .update("t", |c| {
                 c.meta_version = Some(42);
@@ -357,10 +512,18 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(reader.poll("t", tick).await.unwrap().meta_version, None);
+        assert_eq!(
+            reader.poll("t", tick).await.unwrap().control.meta_version,
+            None
+        );
         assert_eq!(reader.load("t").await.unwrap().meta_version, Some(42));
         assert_eq!(
-            reader.poll("t", Duration::ZERO).await.unwrap().meta_version,
+            reader
+                .poll("t", Duration::ZERO)
+                .await
+                .unwrap()
+                .control
+                .meta_version,
             Some(42)
         );
     }

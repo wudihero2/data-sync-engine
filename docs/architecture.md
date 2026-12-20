@@ -125,7 +125,7 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 
 1. **快照**：leader 每 N 秒（`DSE_K8S_SNAPSHOT_INTERVAL_SECS`，預設 5）和正常卸任時，把記憶體狀態（工作項目、存活中的 lease、併發槽、排程觸發紀錄）存成一份快照，標上自己的任期（term），寫到 metaStore 後端的 `.dse-meta-leader-snapshot`，不增加設定版本。以任期作為 fencing token，Doris 和 S3 讀取時以較新的任期為準。新 leader 一接手就先用自己的任期寫一次，把舊的擋掉。快照存放處暫時連不上時只是暫停快照，不影響協調。
 2. **接手**：新 leader 讀最新快照，補回工作項目、觸發紀錄、併發槽；快照裡的 lease 由新 leader 收養，持有者照舊用原本的 token 續約。接著在寬限期內（預設：工作 lease TTL + 5 秒）不分派新工作；排程照常觸發、照常入列，只是先不派出去。worker 續約時發現 lease 是舊任期發的，就改用內部 API `/internal/v1/work/resubmit` 回報手上的項目和 token。回報的優先於快照；同一個項目有兩個回報時，token 大的贏；新 leader 自己發出的 lease 一定贏。
-3. **對帳**：寬限期過後，若有前一任 leader 的狀態要接（讀到快照，或快照讀不到），就對照 ConfigStore：每張啟用的 CDC 表（`cdc` 模式、未暫停、有未暫停的 `cdc_stream` 排程）都要剛好一個未完成的 cdc_stream 項目，缺的補上（id 依排程名與任期決定，重跑不會重複）。這可以撿回兩次快照之間新增、又沒人持有的項目。全新叢集沒有東西要接，不對帳。
+3. **對帳**：寬限期過後，若有前一任 leader 的狀態要接（讀到快照，或快照讀不到），就對照 ConfigStore：每張有未暫停的 `cdc_stream` 排程的 CDC 表都要剛好一個未完成的 cdc_stream 項目，缺的補上（id 依排程名與任期決定，重跑不會重複）。暫停的表仍需要 worker 持有租約並等待恢復。這可以撿回兩次快照之間新增、又沒人持有的項目。全新叢集沒有東西要接，不對帳。
 4. **一表一流**：設定了對帳後，leader 拒絕替已有未完成 cdc_stream 的表再入列第二個（回 `Conflict`，排程器視為已入列）。回報的項目若和另一個沒人持有的同表項目衝突，回報的勝出，另一個標成完成；若另一個有人持有，回報的被拒。
 5. **worker 端**：續約失敗若是暫時性的（例如換 leader 中途沒有 leader 可以轉送），worker 保留項目並繼續重試；只有被 fencing 擋下（`StaleToken`/`NotFound`）才算失去 lease，這時會請該表的 CDC 在下一個安全點收尾，避免和接手的 worker 同時跑。
 

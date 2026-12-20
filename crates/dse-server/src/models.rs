@@ -461,7 +461,8 @@ impl ConfigRepo {
     }
 
     pub async fn get_table(&self, name: &str) -> Result<Option<Versioned<SyncTableConfig>>> {
-        let Some(entry) = self.store.get(&format!("sync_table:{name}")).await? else {
+        let key = dse_pipeline::control::sync_table_config_key(name);
+        let Some(entry) = self.store.get(&key).await? else {
             return Ok(None);
         };
         let item: SyncTableConfig =
@@ -481,7 +482,11 @@ impl ConfigRepo {
         let val = serde_json::to_value(&item).map_err(|e| Error::Backend(e.to_string()))?;
         let entry = self
             .store
-            .put(&format!("sync_table:{}", item.name), expected, val)
+            .put(
+                &dse_pipeline::control::sync_table_config_key(&item.name),
+                expected,
+                val,
+            )
             .await?;
         self.add_index(TABLES_INDEX, &item.name).await?;
         Ok(Versioned {

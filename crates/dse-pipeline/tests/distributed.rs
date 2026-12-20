@@ -18,11 +18,12 @@ mod support;
 use dse_coord_local::Clock;
 use dse_core::meta_columns::MetaColumn;
 use dse_core::{Error, Result, Split};
-use dse_engine::{CdcStepOutcome, EngineSource, FakeOracle};
+use dse_engine::{CdcStepOutcome, EngineSource, FakeOracle, ManualClock};
 use dse_jobs::{
     CdcStreamParams, DataInitParams, MetaColumnRename, MetaRenameTarget, RenameMetaColumnsParams,
     SwitchSourceParams,
 };
+use dse_pipeline::control::sync_table_config_key;
 use dse_pipeline::runners::{
     run_cdc_stream, run_data_init, run_rename_meta_columns, run_switch_source,
 };
@@ -275,6 +276,159 @@ async fn scenario(stores: CoordStores) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workers_share_only_stores_local() {
     scenario(CoordStores::local(Arc::new(WallClock))).await;
+}
+
+#[tokio::test]
+async fn owner_observes_operator_pause_and_resume() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let oracle = FakeOracle::new("MFGA", clock.clone());
+    let c = Cluster::new(
+        clock.clone(),
+        CoordStores::local(clock.clone()),
+        vec![oracle.clone()],
+    );
+    let key = sync_table_config_key(T);
+    let configured = c
+        .stores
+        .config
+        .put(&key, None, json!({"paused": false}))
+        .await
+        .unwrap();
+    let ctx = c.worker("owner");
+    let stream = CdcHandle::start(&ctx, T, Default::default(), 1)
+        .await
+        .unwrap();
+    assert_eq!(stream.step().await.unwrap(), CdcStepOutcome::Idle);
+
+    let paused = c
+        .stores
+        .config
+        .put(&key, Some(configured.version), json!({"paused": true}))
+        .await
+        .unwrap();
+    oracle.insert(T, "held", 42).unwrap();
+    assert_eq!(stream.step().await.unwrap(), CdcStepOutcome::Paused);
+    assert!(ctx.pause.is_paused(T));
+    assert!(c.raw_v().is_empty());
+    assert_eq!(stream.lock().await.as_ref().unwrap().high_watermark(), 0);
+    assert!(matches!(
+        CdcHandle::start(&c.worker("other"), T, Default::default(), 2).await,
+        Err(Error::Busy)
+    ));
+
+    c.stores
+        .config
+        .put(&key, Some(paused.version), json!({"paused": false}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.step().await.unwrap(),
+        CdcStepOutcome::Processed { rows_logged: 1, .. }
+    ));
+    assert!(!ctx.pause.is_paused(T));
+    assert_eq!(c.raw_v(), oracle.rows(T));
+    stream.shutdown(&ctx).await.unwrap();
+}
+
+#[tokio::test]
+async fn oom_pause_survives_takeover_and_resume_rereads_tail_and_holes() {
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let oracle = FakeOracle::new("MFGA", clock.clone());
+    let mut c = Cluster::new(
+        clock.clone(),
+        CoordStores::local(clock.clone()),
+        vec![oracle.clone()],
+    );
+    c.settings.batch_rows = 1;
+    let key = sync_table_config_key(T);
+    c.stores
+        .config
+        .put(&key, None, json!({"paused": false, "source": "MFGA"}))
+        .await
+        .unwrap();
+    let owner = c.worker("owner");
+    let stream = CdcHandle::start(&owner, T, Default::default(), 1)
+        .await
+        .unwrap();
+    oracle.insert(T, "first", 1).unwrap();
+    let tx = oracle.begin_tx(T);
+    let late_serial = oracle.tx_insert(tx, "late", 2).unwrap();
+    let saved_serial = oracle.insert(T, "third", 3).unwrap();
+    assert!(matches!(
+        stream.step().await.unwrap(),
+        CdcStepOutcome::Processed {
+            checkpoint_saved: true,
+            ..
+        }
+    ));
+    let saved = c.stores.state.load(T).await.unwrap().unwrap();
+    assert_eq!(
+        stream.lock().await.as_ref().unwrap().high_watermark(),
+        saved_serial
+    );
+    assert_eq!(
+        stream.lock().await.as_ref().unwrap().open_holes(),
+        vec![(late_serial, late_serial)]
+    );
+
+    oracle.commit_tx(tx).unwrap();
+    oracle.insert(T, "tail", 4).unwrap();
+    c.doris.inject_oom_failures(1);
+    assert_eq!(stream.step().await.unwrap(), CdcStepOutcome::PausedOnOom);
+    assert!(owner.pause.is_paused(T));
+    let buffered = stream.lock().await.as_ref().unwrap().pending_flush_delay();
+    assert!(buffered.is_some());
+    let paused = c.stores.config.get(&key).await.unwrap().unwrap();
+    assert_eq!(paused.value, json!({"paused": true, "source": "MFGA"}));
+    assert_eq!(
+        c.stores.state.load(T).await.unwrap().unwrap().state,
+        saved.state
+    );
+
+    stream.abandon().await;
+    clock.advance(c.settings.lease_ttl + Duration::from_secs(1));
+    let replacement = c.worker("replacement");
+    let stream = CdcHandle::start(&replacement, T, Default::default(), 2)
+        .await
+        .unwrap();
+    assert!(!replacement.pause.is_paused(T));
+    assert_eq!(stream.step().await.unwrap(), CdcStepOutcome::Paused);
+    assert!(replacement.pause.is_paused(T));
+    assert_eq!(
+        stream.lock().await.as_ref().unwrap().pending_flush_delay(),
+        None
+    );
+    assert_eq!(c.raw_v().len(), 2);
+    assert_eq!(
+        c.stores.state.load(T).await.unwrap().unwrap().state,
+        saved.state
+    );
+
+    c.stores
+        .config
+        .put(
+            &key,
+            Some(paused.version),
+            json!({"paused": false, "source": "MFGA"}),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.step().await.unwrap(),
+        CdcStepOutcome::Processed { rows_logged: 2, .. }
+    ));
+    assert!(!replacement.pause.is_paused(T));
+    assert_eq!(c.raw_v(), oracle.rows(T));
+    assert!(
+        stream
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .open_holes()
+            .is_empty()
+    );
+    stream.shutdown(&replacement).await.unwrap();
 }
 
 /// Source whose split reads take `delay` (backlog reads in parallel are visible in time).

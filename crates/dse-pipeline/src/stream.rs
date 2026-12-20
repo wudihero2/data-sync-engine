@@ -3,7 +3,7 @@
 //! A [`CdcHandle`] is the **stream owner**: between two CDC steps it reads the table's control
 //! record ([`crate::control`]) and
 //!
-//! - mirrors the DataInit dual-apply directive into the job,
+//! - mirrors the configured pause flag and the DataInit dual-apply directive into the job,
 //! - runs queued operations (SwitchSource, rewind, re-read serials, rename) that need the
 //!   stream stopped or restarted ([`crate::ops`]),
 //!
@@ -15,7 +15,7 @@
 //! parallel, then hand them to the job to log one at a time.
 
 use crate::context::{PipelineContext, TableEntry};
-use crate::control::OpState;
+use crate::control::{OpState, PendingOomPause, TableControl};
 use dse_coord_local::Local;
 use dse_core::traits::{Checkpoint, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split};
@@ -120,6 +120,7 @@ struct Running {
     source: Arc<dyn EngineSource>,
     queue: Arc<Local>,
     cache: Prefetched,
+    oom_pause_pending: Option<PendingOomPause>,
 }
 
 /// One table's CDC stream (see the module docs).
@@ -243,6 +244,9 @@ impl CdcHandle {
         .await?
         .ok_or(Error::Busy)?;
         job.start_background_renewal();
+        // The first step on a newly acquired lease must see the persisted pause even if
+        // this context cached a poll before taking ownership.
+        ctx.control.invalidate_poll(&self.table).await;
         if let Ok(mut d) = self.dual_apply.lock() {
             *d = DualApplyState::default();
         }
@@ -252,6 +256,7 @@ impl CdcHandle {
             source: inner,
             queue,
             cache,
+            oom_pause_pending: None,
         })
     }
 
@@ -264,35 +269,59 @@ impl CdcHandle {
     /// Serve the control record (throttled), then run one CDC step and keep the coverage
     /// point. Returns `Idle` while the job is down (another worker owns the lease).
     pub async fn step(&self) -> Result<CdcStepOutcome> {
-        let owns = {
-            let guard = self.job.lock().await;
-            if guard.as_ref().is_some_and(|r| r.job.is_lease_lost()) {
+        {
+            let mut guard = self.job.lock().await;
+            if guard.is_none() {
+                if self.is_stopped() {
+                    return Ok(CdcStepOutcome::Shutdown);
+                }
+                // Take the stream back after an operation or when the old owner died.
+                match self
+                    .start_job(&self.ctx.refresh_table(&self.table).await?)
+                    .await
+                {
+                    Ok(r) => *guard = Some(r),
+                    Err(Error::Busy) => return Ok(CdcStepOutcome::Idle),
+                    Err(e) => return Err(e),
+                }
+            }
+            let r = guard.as_mut().ok_or(Error::Busy)?;
+            if r.job.is_lease_lost() {
                 return Err(Error::StaleToken);
             }
-            guard.is_some()
-        };
-        if owns && let Err(e) = self.serve_control(false).await {
+            if r.oom_pause_pending.is_some() {
+                self.persist_oom_pause(r).await?;
+                return Ok(CdcStepOutcome::Paused);
+            }
+        }
+        let snapshot = self
+            .ctx
+            .control
+            .poll(&self.table, self.ctx.settings.control_poll)
+            .await?;
+        if let Err(e) = self.serve_control(&snapshot.control).await {
             tracing::warn!(table = %self.table, error = %e, "serving the control record failed");
         }
         let mut g = self.job.lock().await;
-        if g.is_none() {
-            if self.is_stopped() {
-                return Ok(CdcStepOutcome::Shutdown);
-            }
-            // Take the stream back (after an operation or when the old owner died).
-            match self
-                .start_job(&self.ctx.refresh_table(&self.table).await?)
-                .await
-            {
-                Ok(r) => *g = Some(r),
-                Err(Error::Busy) => return Ok(CdcStepOutcome::Idle),
-                Err(e) => return Err(e),
+        let Some(r) = g.as_mut() else {
+            return Ok(CdcStepOutcome::Idle);
+        };
+        if let Some(paused) = snapshot.paused
+            && paused != self.ctx.pause.is_paused(&self.table)
+        {
+            if paused {
+                self.ctx.pause.pause(&self.table);
+            } else {
+                self.ctx.pause.resume(&self.table);
             }
         }
-        let r = g.as_mut().ok_or(Error::Busy)?;
         let out = r.job.step_once(false).await;
         self.steps.fetch_add(1, Ordering::Relaxed);
         match &out {
+            Ok(CdcStepOutcome::PausedOnOom) => {
+                r.oom_pause_pending = Some(PendingOomPause::default());
+                self.persist_oom_pause(r).await?;
+            }
             Ok(CdcStepOutcome::Processed {
                 rows_logged,
                 batches_written,
@@ -327,6 +356,18 @@ impl CdcHandle {
         out
     }
 
+    async fn persist_oom_pause(&self, running: &mut Running) -> Result<()> {
+        running.job.renew_lease().await?;
+        if let Some(pending) = &mut running.oom_pause_pending {
+            self.ctx
+                .control
+                .pause_after_oom(&self.table, pending)
+                .await?;
+            running.oom_pause_pending = None;
+        }
+        Ok(())
+    }
+
     /// Stop the job, saving coverage atomically with its checkpoint.
     async fn stop_job(&self, r: Running) -> Result<()> {
         let mut job = r.job;
@@ -334,17 +375,8 @@ impl CdcHandle {
         job.graceful_shutdown().await
     }
 
-    /// Read the control record: mirror the dual-apply directive and run the next queued
-    /// operation. `force` skips the `control_poll` throttle.
-    pub(crate) async fn serve_control(&self, force: bool) -> Result<()> {
-        let ctl = if force {
-            self.ctx.control.load(&self.table).await?
-        } else {
-            self.ctx
-                .control
-                .poll(&self.table, self.ctx.settings.control_poll)
-                .await?
-        };
+    /// Mirror the dual-apply directive and run the next queued operation.
+    async fn serve_control(&self, ctl: &TableControl) -> Result<()> {
         let epoch = *self.epoch.lock().map_err(|_| poisoned())?;
         if let Ok(mut d) = self.dual_apply.lock() {
             *d = match ctl.dual_apply {

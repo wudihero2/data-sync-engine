@@ -346,8 +346,8 @@ fn k8s_snapshot_interval() -> Duration {
         )
 }
 
-/// k8s takeover reconcile: every enabled CDC table (a `cdc` sync table that is not paused and
-/// has a non-paused `cdc_stream` schedule) must have exactly one `cdc_stream` work item.
+/// Leader takeover must restore one work item per CDC table with a non-paused stream schedule.
+/// A paused stream still needs an owner to observe resume and re-read its source checkpoint.
 pub struct CdcTableReconciler {
     repo: ConfigRepo,
 }
@@ -371,7 +371,7 @@ impl dse_coord_k8s::QueueReconciler for CdcTableReconciler {
             .await?
             .into_iter()
             .map(|v| v.item)
-            .filter(|t| t.mode.eq_ignore_ascii_case("cdc") && !t.paused)
+            .filter(|t| t.mode.eq_ignore_ascii_case("cdc"))
             .map(|t| t.name)
             .collect();
         let mut out: BTreeMap<String, Split> = BTreeMap::new();
