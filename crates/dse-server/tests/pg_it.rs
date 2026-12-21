@@ -780,7 +780,23 @@ async fn pg_session_pruning_bounded_batches_multi_pod_concurrent_and_background_
             interval: Duration::from_millis(30),
             batch_limit: 2,
         });
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        // Observe completion instead of assuming two PG round trips fit in
+        // 180 ms under a loaded VM. Keep the exact row and active-session checks.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dse_session")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if remaining == 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "background pruner did not finish: {remaining} sessions remain"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
         pruner.shutdown().await;
 
         let remaining_after_bg: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dse_session")

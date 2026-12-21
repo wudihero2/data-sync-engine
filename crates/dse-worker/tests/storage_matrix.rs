@@ -8,6 +8,26 @@ use std::{sync::Arc, time::Duration};
 fn secrets() -> Arc<dyn dse_core::traits::SecretProvider> {
     Arc::new(dse_ops::ChainSecretProvider::default_standard())
 }
+#[cfg(feature = "it")]
+async fn wait_for_dispatch(node: &dse_coord_k8s::K8sCoordNode) {
+    // A campaign publishes leadership before snapshot loading and the
+    // resubmission grace finish. Dispatch is deliberately held in that window.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if node.is_leader().await
+                && node
+                    .takeover_phase()
+                    .await
+                    .is_some_and(|phase| !phase.holds_dispatch())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("S3 leader did not become ready to dispatch after takeover");
+}
 async fn submit(server: &StoreBundle, table: &str, id: u64) {
     server
         .config_store
@@ -204,13 +224,7 @@ async fn shared_matrix() {
                     let server_time = started.elapsed();
                     let mut worker = WorkerStores::build(&wc, secrets()).await.unwrap();
                     if let Some(handle) = &worker.k8s_handle {
-                        tokio::time::timeout(Duration::from_secs(15), async {
-                            while !handle.node().is_leader().await {
-                                tokio::time::sleep(Duration::from_millis(50)).await;
-                            }
-                        })
-                        .await
-                        .expect("S3 worker did not become leader");
+                        wait_for_dispatch(handle.node()).await;
                     }
                     if (coord, meta, state) == ("s3", "s3", "s3") {
                         let first = worker.k8s_handle.take().unwrap();
@@ -220,13 +234,7 @@ async fn shared_matrix() {
                         let next = standby.k8s_handle.as_ref().unwrap().node();
                         assert!(!next.is_leader().await);
                         first.crash_without_resign().await;
-                        tokio::time::timeout(Duration::from_secs(30), async {
-                            while !next.is_leader().await {
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                            }
-                        })
-                        .await
-                        .expect("standby did not take over");
+                        wait_for_dispatch(next).await;
                         assert!(next.observed_term() > term);
                         eprintln!(
                             "PASS S3 crash without resignation, term {term} -> {}",

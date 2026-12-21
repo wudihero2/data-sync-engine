@@ -297,14 +297,14 @@ async fn live_schedule_fire_to_dq_worker_to_stored_result_and_diff_alert() {
         shutdown_deadline_secs: 10,
         ..Default::default()
     };
-    let worker = RunningWorker::start(
-        worker_cfg,
-        WorkerStores::from_local(Arc::clone(&local)),
-        executor,
-        alerts,
-    )
-    .await
-    .unwrap();
+    // Only the explicit scheduler below drives this synthetic historical clock.
+    // The worker's real-time scheduler must not fire the same schedule as well.
+    // Queue, dedup and results remain shared with the explicit scheduler.
+    let mut worker_stores = WorkerStores::from_local(Arc::clone(&local));
+    worker_stores.config_store = Arc::new(Local::default());
+    let worker = RunningWorker::start(worker_cfg, worker_stores, executor, alerts)
+        .await
+        .unwrap();
 
     // 5. Fire schedule tick 1 -> worker executes live Oracle vs Doris DQ -> stored status = Pass
     let scheduler = LeaderlessScheduler::new(
@@ -326,7 +326,17 @@ async fn live_schedule_fire_to_dq_worker_to_stored_result_and_diff_alert() {
         rows.len() == 1 && rows[0].status == DqStatus::Pass
     })
     .await;
-    assert!(got_pass, "scheduled live DQ run must store Pass report");
+    assert!(
+        got_pass,
+        "scheduled live DQ run must store Pass report; observed {:?}",
+        dq_sink
+            .list_recent(Some(77), 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.id, r.status))
+            .collect::<Vec<_>>()
+    );
     assert!(rec_alerts.events.lock().await.is_empty());
 
     // 6. Insert an extra row in Doris -> fire schedule tick 2 -> stored status = Diff + DSE-001 alert!
@@ -348,7 +358,17 @@ async fn live_schedule_fire_to_dq_worker_to_stored_result_and_diff_alert() {
         rows.len() == 2 && rows[0].status == DqStatus::Diff
     })
     .await;
-    assert!(got_diff, "second scheduled DQ run must store Diff report");
+    assert!(
+        got_diff,
+        "second scheduled DQ run must store Diff report; observed {:?}",
+        dq_sink
+            .list_recent(Some(77), 10)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.id, r.status))
+            .collect::<Vec<_>>()
+    );
 
     let got_alert = wait_until(Duration::from_secs(5), || async {
         rec_alerts

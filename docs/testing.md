@@ -165,3 +165,74 @@ Systest ran once and passed both scenarios. Runner wall time was **1,142.09 s**.
 On resuming at 16:12 local, Docker's qemu socket was unavailable and the watchdog process was absent. Its last sample at 16:11:35 recorded qemu PID 32024 up with RSS 5,747,616 KiB. The coordinator confirmed both qemu and its watchdog were killed at 16:11:56 by the coordinator session restart. They have since been detached from that session, with the watchdog under launchd. No full Tier 1 run had started. The new total against the 900 s budget remains pending service availability. Oracle cleanup completed after systest, and no OOM event was recorded during that run.
 
 A drain deadline can cancel PG while commit is in flight. If commit wins before the grant callback, the unreported slots stay occupied for at most the slot TTL because no renewal starts. The swap fails closed and releases every reported grant. This bounded leak is documented in the limiter contract and gate implementation. The callback and cancellation behavior was left intact.
+
+
+### Full serial qemu run on 6b560bb
+
+The run completed in **4,838.79 seconds (80 min 38.79 s)**, **5.38 times** the 900 s budget. It returned nonzero and collected all chunk outcomes. The run began with populated host and VM Cargo caches, but several package selections still rebuilt dependencies and test binaries. This is the actual repeat-run wall time, not evidence of a fully warm build meeting its budget. Earlier mount hangs and diagnostic retries are excluded because this was a new uninterrupted invocation.
+
+| Chunk | Seconds | Result |
+|---|---:|---|
+| postgres-s3-health | 3 | Passed |
+| coord-pg | 182 | Passed |
+| state-pg | 31 | Passed |
+| state-s3 | 47 | Passed |
+| state-doris | 71 | Passed |
+| purge-doris | 18 | Passed |
+| server | 375 | Failed, exit 101 |
+| sink-doris | 552 | Passed |
+| storage-matrix | 141 | Failed, exit 101 |
+| s3-cas | 2 | Passed |
+| helm-and-alerts | 97 | Passed |
+| oracle-source | 100 | Passed |
+| oracle-dq | 65 | Passed |
+| oracle-reconcile | 45 | Passed |
+| oracle-bench | 297 | Passed |
+| worker-all | 1505 | Failed, exit 101 |
+| pipeline | 381 | Passed |
+| chaos | 476 | Passed |
+| scale-out | 152 | Passed |
+| systest | 285 | Passed |
+
+Systest passed both scenarios with 32 writer slots. Chaos passed all ten tables and 48 checkpoint samples without regression. Scale-out passed. The reconcile source scan was skipped inside the container and remains in host Tier 0. All five services remained running with zero restart and OOM flags after the full run.
+
+The first actionable failures were:
+
+* Server `pg_session_pruning_bounded_batches_multi_pod_concurrent_and_background_task`, `pg_it.rs:790`, expected two remaining rows and observed four.
+* Worker `shared_matrix`, `storage_matrix.rs:40`, leased zero work items after enqueue where one was expected, at the first S3 coordination cell after all nine PG cells passed.
+* Worker `live_schedule_fire_to_dq_worker_to_stored_result_and_diff_alert`, `dq_e2e_it.rs:351`, did not store a Diff report for the second scheduled run.
+
+These failures need isolated triage. The full log is `target/tier/qemu-warm-6b560bb/full`. The earlier interrupted sequence at 17:35:07 lost Docker during systest scenario 2 and did not provide a complete total.
+
+### Isolated failure triage, 21 December
+
+The full-run log reports 2,261.54 s of Cargo builds, including 262.74 s of builds launched inside the system tests. Subtracting those nested builds and the duplicated SQLite child measurement from test binary times leaves 2,331.74 s of test execution. Setup, Docker clients, alert tooling and other runner overhead account for the remaining 245.51 s of the 4,838.79 s run. These are serial log measurements, with nested time counted once. Test execution alone is 2.59 times the 900 s budget.
+
+The worker chunk took 1,505 s, including a 1,372 s build and 101.40 s of tests. Build time is material across the suite at 46.7 percent of total wall time. It does not account for the entire budget miss.
+
+| Build-time experiment | Expected mechanism | Constraint |
+|---|---|---|
+| Build all selected targets with one feature set before dispatch | Avoid repeated package feature changes and linking during live phases | Run builds with two jobs and keep the measured build phase separate |
+| Stage a pinned source tree into the VM's native volume | Remove 9p source reads from compilation and file-scanning guards | Record the exact revision and include copy time |
+| Consolidate integration targets per crate | Share one link and common fixture setup | Keep every existing assertion and independent failure reporting |
+| Increase build parallelism | Overlap independent compilation | Measure memory first. A 2 GiB runner and serial links already saw pressure. |
+
+The pruning test reproduced in isolation with four remaining rows rather than two. Its fixed 180 ms sleep allowed only one of two required PG batches to finish. Polling for exactly two rows under a ten-second bound passed all original assertions in 12.00 s of total test execution. The test predates d98e41a and 6b560bb. Validation used a pinned committed tree because another worker was editing the shared coordination types during the first retest.
+
+The first isolated DQ attempt failed before its assertions because Doris FE was OOM-killed at 02:31:19 local (exit 137, Docker OOMKilled=true). The guest was briefly unresponsive during linking but recovered without a VM restart. The run took 1,040.85 s including the build and only 4.07 s inside the test. The wrapper completed Oracle account cleanup. This attempt does not diagnose the scheduled Diff failure.
+
+### Resolution of the three isolated failures
+
+All three fixes affect fixtures and preserve their correctness assertions. Reproductions used committed tree `1fe3a34` copied under `target/tier/isolate/tree`, with only the relevant fixture changes applied. This avoided compiling incomplete edits from the other worker in the shared tree.
+
+| Failure | Reproduction and cause | Fix and validation |
+|---|---|---|
+| PG session pruning | Reproduced exactly, four sessions rather than two. The background task completed one two-row batch before the fixture stopped it after 180 ms. This test predates d98e41a and 6b560bb. | Poll for exactly two rows under ten seconds before stopping the task. Original batch bounds, concurrent-pruner checks and active-session checks remain. Passed in 12.00 test seconds. |
+| Scheduled DQ | The historical manual scheduler shared configuration with RunningWorker's real-time scheduler. The second claim assertion had passed, ruling out a skipped or deduplicated second fire at that point. A pinned reproduction failed even the first exact-result assertion. Persisted historical progress lets the real-time scheduler enqueue catch-up work into that same queue. | Give the worker's automatic scheduler an empty configuration store while preserving the shared queue and dedup stores driven by the explicit scheduler. The two exact result counts, Pass/Diff statuses and diff alert assertions remain. Added result IDs and statuses to assertion diagnostics. Passed in 10.99 test seconds. |
+| First S3 matrix lease | Reproduced exactly, zero leased items. The instrumented node reported `TakeoverPhase::Loading` immediately before enqueue. Leadership publication precedes dispatch readiness. | Wait for active leadership and a phase allowing dispatch, both on initial startup and after crash takeover. Keep the exact single-item, ID, checkpoint and completion assertions. All 18 shared combinations and crash takeover passed in 401.99 test seconds (405.16 s wall including build). |
+
+The DQ fixture already mixed clocks before d98e41a. Persisted scheduler progress makes that mistake affect catch-up behavior, while the scheduler correctly enqueues the reported second fire. Commit 6b560bb did not change that scheduling code. For S3, 6b560bb did not change the matrix readiness check or queue implementation. The existing API intentionally held dispatch during takeover, and 8d32d2a subsequently moved durable takeover configuration into WorkerStores construction. The isolated current-tree failure demonstrates the fixture's missing readiness condition. The earlier full run used a shared worktree, so its log cannot establish a single introducing commit for every concurrently edited coordination path.
+
+The later S3 validation included the real takeover grace. It adds roughly 25–29 s of worker readiness per S3 cell. This wait is required for correctness and the 900 s full-suite budget remains unmet. No new full-suite total is claimed after these fixture fixes.
+
+After isolated validation, one leftover PG schema and one Doris database were removed. No Oracle fixture users or matching S3 objects remained. Doris FE had been restarted after the recorded OOM kill, and no VM restart was performed.
