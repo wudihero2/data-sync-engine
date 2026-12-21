@@ -1769,11 +1769,9 @@ async fn tables_set_paused(
         return (StatusCode::NOT_FOUND, "table not found").into_response();
     };
     let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
-    let mut updated = existing.item;
-    updated.paused = paused;
     match state
         .config_repo
-        .put_table(updated, Some(form.expected_version))
+        .set_table_paused(existing.item, form.expected_version, paused)
         .await
     {
         Ok(saved) => {

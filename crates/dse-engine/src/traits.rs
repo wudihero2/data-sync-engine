@@ -200,6 +200,16 @@ pub struct SwapReceipt {
     pub backup_rows_in_shadow: u64,
 }
 
+/// Backup marker found on `Shadow` (system guide 5.2). The swap writes it on the old `Live`
+/// just before `REPLACE WITH TABLE`; the comment travels with the physical table, so the marker
+/// on `X__shadow` is the evidence that the swap committed. `prepared` is the
+/// `dse_swap_prepared=true` flag of a marker written by [`SwapTarget::swap_shadow_at`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShadowMarker {
+    pub retention: BackupRetention,
+    pub prepared: bool,
+}
+
 /// Shadow table lifecycle and atomic swap contract (design 7.1, 8.1–8.4).
 #[async_trait]
 pub trait SwapTarget: Send + Sync {
@@ -211,6 +221,13 @@ pub trait SwapTarget: Send + Sync {
 
     /// Atomically swap `Live` and `Shadow` (caller MUST hold exclusive [`crate::WriteGate`]).
     async fn swap_shadow(&self, table: &str) -> Result<SwapReceipt>;
+
+    /// [`Self::swap_shadow`] with the caller's `swapped_at_ms` in the backup marker, so a
+    /// durable intent written before the swap can be matched with the marker afterwards.
+    async fn swap_shadow_at(&self, table: &str, swapped_at_ms: u64) -> Result<SwapReceipt>;
+
+    /// The backup marker on `Shadow` for `table`, if `Shadow` exists and carries one.
+    async fn shadow_marker(&self, table: &str) -> Result<Option<ShadowMarker>>;
 
     /// Drop the shadow backup table after retention expires.
     async fn drop_shadow(&self, table: &str) -> Result<()>;

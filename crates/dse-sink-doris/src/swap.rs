@@ -23,7 +23,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use dse_core::{Error, Result, meta_columns::MetaColumn};
-use dse_engine::traits::{BackupRetention, RawTarget, SwapReceipt, SwapTarget};
+use dse_engine::traits::{BackupRetention, RawTarget, ShadowMarker, SwapReceipt, SwapTarget};
 use mysql_async::{Row, prelude::Queryable};
 use std::{
     sync::Arc,
@@ -67,6 +67,16 @@ pub fn parse_backup_comment(comment: &str) -> Option<BackupRetention> {
         table: table?,
         swapped_at_ms: swapped?,
         retain_until_ms: retain?,
+    })
+}
+
+/// The backup marker in a Shadow COMMENT that belongs to `table`, with its
+/// `dse_swap_prepared=true` flag. A marker of another table is not evidence for this one.
+pub fn shadow_marker_of(comment: &str, table: &str) -> Option<ShadowMarker> {
+    let retention = parse_backup_comment(comment).filter(|r| r.table == table)?;
+    Some(ShadowMarker {
+        retention,
+        prepared: comment.ends_with(PREPARED_SWAP),
     })
 }
 
@@ -538,6 +548,18 @@ impl SwapTarget for DorisSwapTarget {
     }
 
     async fn swap_shadow(&self, table: &str) -> Result<SwapReceipt> {
+        self.swap_shadow_at(table, now_ms()).await
+    }
+
+    async fn shadow_marker(&self, table: &str) -> Result<Option<ShadowMarker>> {
+        let b = self.bindings.get(table)?;
+        Ok(self
+            .table_comment(&b.raw_db, &b.shadow_table())
+            .await?
+            .and_then(|c| shadow_marker_of(&c, &b.raw_table)))
+    }
+
+    async fn swap_shadow_at(&self, table: &str, swapped_at_ms: u64) -> Result<SwapReceipt> {
         let b = self.bindings.get(table)?;
         let shadow = b.shadow_table();
         // Lock order: live name sorts before `{live}__shadow`.
@@ -557,7 +579,6 @@ impl SwapTarget for DorisSwapTarget {
             .table_comment(&b.raw_db, &b.raw_table)
             .await?
             .ok_or(Error::NotFound)?;
-        let swapped_at_ms = now_ms();
         let retention = BackupRetention {
             table: b.raw_table.clone(),
             swapped_at_ms,
@@ -659,7 +680,21 @@ mod tests {
             interrupted_swap_comment(original, Some(&marked), "lot").unwrap(),
             None
         );
-        assert_eq!(parse_backup_comment(&marked), Some(retention));
+        assert_eq!(parse_backup_comment(&marked), Some(retention.clone()));
+        assert_eq!(
+            shadow_marker_of(&marked, "lot"),
+            Some(ShadowMarker {
+                retention: retention.clone(),
+                prepared: true
+            })
+        );
+        let plain = backup_comment(&retention);
+        assert_eq!(
+            shadow_marker_of(&plain, "lot").map(|m| m.prepared),
+            Some(false)
+        );
+        assert_eq!(shadow_marker_of(&marked, "other"), None);
+        assert_eq!(shadow_marker_of(original, "lot"), None);
     }
 
     #[test]

@@ -218,6 +218,21 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 | leader 掛掉 | PG 型：不影響，只是暫停重新平衡；leader 型：見第 5 節 |
 | 優雅停機（`SIGTERM`） | 停止領新工作，做完手上的批次再放掉租約 |
 
+### 8.2 CDC 遇到 Doris 記憶體限額
+
+收到 `MEM_LIMIT_EXCEEDED` 時，AIMD 先逐次把批次減半。到最小批次後預設再試 3 次，第一次退避 2 秒，之後每次加倍（預設 2、4、8 秒），每次最多等 30 秒。退避期間保留未寫入的批次，且不向來源讀取新資料。所有重試都失敗才暫停表，工作續租但不再讀取 CDC，checkpoint 停在已持久化的位置。若 worker 換手，尚未寫入的資料從來源 CDC 依 checkpoint 和 holes 重新讀取。
+
+OOM 暫停的次數與下次恢復時間跟 `paused` 一起存於 `sync_table`。目前持有租約的 worker 在期限到了之後，先用版本檢查確認仍是 OOM 暫停，再從最小批次恢復。預設冷卻為 10、20、40 分鐘，第 4 次發 critical 告警並等待人工恢復。自動冷卻的告警依序為 info、warning、critical，後續維持 critical。告警包含次數與下次嘗試時間。任何成功的 CDC log 寫入會清除連續失敗次數。由操作員暫停的表沒有恢復期限，原本在冷卻中的表也可以用暫停操作取消自動恢復。
+
+Worker 的 `doris_pipeline` 設定與環境變數：
+
+| 設定 | 環境變數 | 預設 |
+|---|---|---|
+| `aimd_floor_retries` | `DSE_PIPELINE_AIMD_FLOOR_RETRIES` | 3 |
+| `aimd_floor_backoff_secs` | `DSE_PIPELINE_AIMD_FLOOR_BACKOFF_SECS` | 2 |
+| `oom_cooldown_secs` | `DSE_PIPELINE_OOM_COOLDOWN_SECS` | 600 |
+| `oom_max_pauses` | `DSE_PIPELINE_OOM_MAX_PAUSES` | 4（達門檻的那次須手動恢復） |
+
 ## 9. 不需要 shuffle
 
 shuffle（依 key 把資料重新分到各節點）是 join、聚合才需要的。我們每個 split 都是「來源一段 → 目的地」各自獨立：

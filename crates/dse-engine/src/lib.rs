@@ -61,8 +61,8 @@ pub use switch::{
 };
 pub use traits::{
     ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, EngineSource, LogBatch, LogSink,
-    LogWriteReceipt, OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, SwapReceipt,
-    SwapTarget, is_oom_error,
+    LogWriteReceipt, OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, ShadowMarker,
+    SwapReceipt, SwapTarget, is_oom_error,
 };
 pub use write_gate::{
     DEFAULT_WRITE_GATE_SLOTS, ExclusiveWritePermit, SharedWritePermit, WriteGate, write_gate_scope,

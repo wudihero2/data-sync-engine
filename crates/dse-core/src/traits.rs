@@ -240,6 +240,24 @@ pub trait SecretProvider: Send + Sync {
 #[async_trait]
 pub trait Notifier: Send + Sync {
     async fn notify(&self, subject: &str, message: &str) -> Result<()>;
+
+    async fn notify_oom_pause(
+        &self,
+        table: &str,
+        pause: crate::batching::OomPauseState,
+    ) -> Result<()> {
+        let recovery = pause.resume_at_ms.map_or_else(
+            || "Manual resume required.".to_owned(),
+            |ms| format!("Automatic retry at Unix timestamp {ms} ms."),
+        );
+        self.notify(
+            &format!("CDC OOM pause {} for {table}", pause.count),
+            &format!(
+                "Doris returned MEM_LIMIT_EXCEEDED after retrying at the AIMD floor. {recovery}"
+            ),
+        )
+        .await
+    }
 }
 
 /// Static metadata advertised by a worker pod when registering in [`WorkerRegistry`].

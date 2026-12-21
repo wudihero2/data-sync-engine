@@ -4,6 +4,18 @@
 //! Each worker can enqueue a fire by its deterministic [`dse_jobs::scheduled_job_id`].
 //! The queue rejects duplicate IDs. Record the dedup claim only after enqueue, then advance
 //! the durable evaluation cursor. An interrupted enqueue can be retried with the same ID.
+//!
+//! The durable cursor (`schedule-progress:{name}`) is written only when a tick had due fires,
+//! and then only up to the last of them; ticks with nothing due advance the cursor in memory
+//! only. Every ConfigStore put bumps the global config version, which makes every worker
+//! flush its config caches, so a write per tick per schedule is not acceptable.
+//!
+//! Losing the in-memory part on a restart is safe. The window between the durable cursor and
+//! the lost in-memory cursor held no due fire (a due fire would have been persisted), so
+//! re-evaluating it finds nothing new. A fire that is found again (an enqueue that was
+//! interrupted before the cursor write) is enqueued under the same deterministic
+//! [`dse_jobs::scheduled_job_id`], which the queue rejects as a duplicate, and its
+//! `TriggerDedup` claim succeeds only once.
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dse_core::schedule::{MisfirePolicy, next_fire};
@@ -282,6 +294,7 @@ impl LeaderlessScheduler {
                 continue;
             }
 
+            let last_due = due_fires[due_fires.len() - 1];
             let misfire_cutoff = now - grace;
             let mut misfired = Vec::new();
             let mut on_time = Vec::new();
@@ -347,8 +360,22 @@ impl LeaderlessScheduler {
                         .push((sch.name.clone(), fire_at, job_id));
                 }
             }
-            let saved = self.save_progress(&sch.name, advanced).await?;
-            self.cursors.lock().await.insert(sch.name.clone(), saved);
+            // Persist only through the last due fire, not `now`: every worker that handled the
+            // same fires writes the same value, so after the first write the others see an
+            // equal cursor and skip theirs (one write per fire cluster-wide, not per worker).
+            let durable = ScheduleProgress {
+                through: last_due,
+                ..progress
+            };
+            let saved = self.save_progress(&sch.name, durable).await?;
+            let cursor = if saved.schedule_version == advanced.schedule_version
+                && saved.through < advanced.through
+            {
+                advanced
+            } else {
+                saved
+            };
+            self.cursors.lock().await.insert(sch.name.clone(), cursor);
         }
 
         Ok(report)

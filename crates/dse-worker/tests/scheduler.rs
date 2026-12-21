@@ -428,3 +428,157 @@ async fn multi_worker_pg_scheduler_dedups_across_workers_clock_jumps_and_dst_gap
         .expect("drop random scheduler IT schema");
     admin.close().await;
 }
+
+/// ConfigStore that counts `put` calls.
+struct CountingConfig {
+    inner: Arc<Local>,
+    puts: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl dse_core::traits::ConfigStore for CountingConfig {
+    async fn get(&self, key: &str) -> Result<Option<dse_core::traits::ConfigEntry>> {
+        dse_core::traits::ConfigStore::get(self.inner.as_ref(), key).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        expected: Option<u64>,
+        value: serde_json::Value,
+    ) -> Result<dse_core::traits::ConfigEntry> {
+        self.puts.fetch_add(1, Ordering::SeqCst);
+        dse_core::traits::ConfigStore::put(self.inner.as_ref(), key, expected, value).await
+    }
+    async fn config_version(&self) -> Result<u64> {
+        dse_core::traits::ConfigStore::config_version(self.inner.as_ref()).await
+    }
+}
+
+/// Ticks with nothing due keep the cursor in memory: config writes (and the global config
+/// version every worker watches) stay bounded instead of growing once per tick per schedule.
+#[tokio::test]
+async fn idle_ticks_do_not_write_the_config_store() {
+    use dse_core::traits::ConfigStore;
+    let local = Arc::new(Local::default());
+    let config = Arc::new(CountingConfig {
+        inner: local.clone(),
+        puts: Default::default(),
+    });
+    let repo = ConfigRepo::new(config.clone());
+    for (name, cron, paused) in [
+        ("hourly", "0 * * * *", false),
+        ("daily", "30 4 * * *", false),
+        ("paused", "* * * * *", true),
+    ] {
+        repo.put_schedule(
+            make_schedule(name, "lot_hist", cron, "UTC", "run_once", paused),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let scheduler = LeaderlessScheduler::new(
+        repo.clone(),
+        local.clone(),
+        local.clone(),
+        SchedulerConfig::default(),
+    );
+    let start = utc("2026-03-08T00:01:00Z");
+    let puts_before = config.puts.load(Ordering::SeqCst);
+    let version_before = config.config_version().await.unwrap();
+    let ticks = 3_000;
+    for i in 0..ticks {
+        let report = scheduler
+            .evaluate_at(start + chrono::Duration::seconds(i))
+            .await
+            .unwrap();
+        assert!(
+            report.claimed_fires.is_empty(),
+            "nothing is due before 00:51"
+        );
+    }
+    let puts = config.puts.load(Ordering::SeqCst) - puts_before;
+    let bumps = config.config_version().await.unwrap() - version_before;
+    // One initial cursor per schedule plus at most one coarse checkpoint per schedule per
+    // minute; far below one write per tick per schedule (9,000).
+    let bound = 3 * (1 + ticks as usize / 60);
+    assert!(puts <= bound, "{puts} config writes in {ticks} idle ticks");
+    assert!(bumps as usize <= bound, "{bumps} config version bumps");
+
+    // The hourly fire at 01:00 is still enqueued exactly once, and is persisted.
+    let report = scheduler
+        .evaluate_at(utc("2026-03-08T01:00:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(report.claimed_fires.len(), 1);
+    assert_eq!(report.claimed_fires[0].1, utc("2026-03-08T01:00:00Z"));
+    let restarted = LeaderlessScheduler::new(
+        repo.clone(),
+        local.clone(),
+        local.clone(),
+        SchedulerConfig::default(),
+    );
+    assert!(
+        restarted
+            .evaluate_at(utc("2026-03-08T01:00:01Z"))
+            .await
+            .unwrap()
+            .claimed_fires
+            .is_empty()
+    );
+}
+
+/// Two workers on a schedule that fires every minute: progress is persisted once per fire
+/// for the whole cluster, and every fire is enqueued exactly once.
+#[tokio::test]
+async fn frequent_fires_persist_progress_once_per_fire_across_workers() {
+    let local = Arc::new(Local::default());
+    let config = Arc::new(CountingConfig {
+        inner: local.clone(),
+        puts: Default::default(),
+    });
+    let repo = ConfigRepo::new(config.clone());
+    repo.put_schedule(
+        make_schedule(
+            "minutely",
+            "lot_hist",
+            "* * * * *",
+            "UTC",
+            "run_once",
+            false,
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let worker = || {
+        LeaderlessScheduler::new(
+            repo.clone(),
+            local.clone(),
+            local.clone(),
+            SchedulerConfig::default(),
+        )
+    };
+    let (a, b) = (worker(), worker());
+    let start = utc("2026-03-08T00:00:30Z");
+    let puts_before = config.puts.load(Ordering::SeqCst);
+    let ticks = 600;
+    let mut fires = BTreeSet::new();
+    for i in 0..ticks {
+        let now = start + chrono::Duration::seconds(i);
+        // Workers tick at slightly different instants, as real pods do.
+        for (w, when) in [(&a, now), (&b, now + chrono::Duration::milliseconds(400))] {
+            for (_, at, _) in w.evaluate_at(when).await.unwrap().claimed_fires {
+                assert!(fires.insert(at), "fire {at} claimed twice");
+            }
+        }
+    }
+    assert_eq!(fires.len(), 10);
+    let puts = config.puts.load(Ordering::SeqCst) - puts_before;
+    // Initial cursors (one per worker at most) plus one write per fire.
+    assert!(
+        puts <= 2 + fires.len(),
+        "{puts} config writes for {} fires",
+        fires.len()
+    );
+}

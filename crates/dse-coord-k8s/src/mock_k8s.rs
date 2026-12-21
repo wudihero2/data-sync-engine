@@ -37,6 +37,36 @@ struct LeaseStoreInner {
     secrets: RwLock<BTreeMap<(String, String), K8sSecret>>,
     rv_seq: AtomicU64,
     partitioned_pods: RwLock<BTreeSet<String>>,
+    counts: RequestCounters,
+}
+
+/// Per-method request counters for load-budget tests ("Backend load budgets" in
+/// `docs/testing.md`).
+#[derive(Default)]
+struct RequestCounters {
+    get: AtomicU64,
+    put: AtomicU64,
+    post: AtomicU64,
+    other: AtomicU64,
+    partitioned: AtomicU64,
+}
+
+/// Requests the fake API server received, by HTTP method. `partitioned` counts attempts from
+/// partitioned pods, which never reach the server and are not in the other fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct K8sRequestCounts {
+    pub get: u64,
+    pub put: u64,
+    pub post: u64,
+    pub other: u64,
+    pub partitioned: u64,
+}
+
+impl K8sRequestCounts {
+    /// Requests that reached the API server.
+    pub fn served(&self) -> u64 {
+        self.get + self.put + self.post + self.other
+    }
 }
 
 /// Fake Kubernetes `coordination.k8s.io/v1 Lease` API server with `resourceVersion` CAS and
@@ -69,6 +99,26 @@ impl BoundFakeK8sServer {
 impl FakeK8sLeaseServer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Requests received so far from clients built by [`Self::client_for_pod`].
+    pub fn request_counts(&self) -> K8sRequestCounts {
+        let c = &self.inner.counts;
+        K8sRequestCounts {
+            get: c.get.load(Ordering::Relaxed),
+            put: c.put.load(Ordering::Relaxed),
+            post: c.post.load(Ordering::Relaxed),
+            other: c.other.load(Ordering::Relaxed),
+            partitioned: c.partitioned.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reset the request counters.
+    pub fn reset_request_counts(&self) {
+        let c = &self.inner.counts;
+        for n in [&c.get, &c.put, &c.post, &c.other, &c.partitioned] {
+            n.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Isolate `pod_id` from the Kubernetes API server (all API calls from that pod's client
@@ -121,11 +171,19 @@ impl FakeK8sLeaseServer {
             let pod = pod.clone();
             async move {
                 if inner.partitioned_pods.read().await.contains(&pod) {
+                    inner.counts.partitioned.fetch_add(1, Ordering::Relaxed);
                     return Err::<Response<AxumBody>, std::io::Error>(std::io::Error::new(
                         std::io::ErrorKind::ConnectionReset,
                         format!("simulated network partition: pod '{pod}' cannot reach K8s API"),
                     ));
                 }
+                let counter = match *req.method() {
+                    http::Method::GET => &inner.counts.get,
+                    http::Method::PUT => &inner.counts.put,
+                    http::Method::POST => &inner.counts.post,
+                    _ => &inner.counts.other,
+                };
+                counter.fetch_add(1, Ordering::Relaxed);
                 let (parts, body) = req.into_parts();
                 let bytes = body
                     .collect()

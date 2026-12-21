@@ -11,17 +11,27 @@ use crate::sqlgen::{
 use crate::types::{CdcBucketCount, SegmentFingerprint, TableDqSpec};
 use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Pool, Row, Value as MySqlValue};
+use mysql_async::{Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, Value as MySqlValue};
+
+/// Maximum MySQL connections held by one worker's DQ Doris client pool.
+/// Contributes `+4` per worker to the cluster cap formula:
+/// `W * (L_sink + L_state + 4_dq + 4_reconcile + 4_purge) + S * (8_meta + 8_state + 4_purge)`.
+pub const DEFAULT_DQ_POOL_MAX_CONNS: usize = 4;
 
 /// Build `mysql_async::OptsBuilder` for Apache Doris FE MySQL protocol.
-/// Sets `prefer_socket(false)` because Doris FE rejects `SELECT @@socket`.
+/// Sets `prefer_socket(false)` because Doris FE rejects `SELECT @@socket`, and bounds the pool
+/// to [`DEFAULT_DQ_POOL_MAX_CONNS`].
 pub fn doris_pool_opts(
     host: impl Into<String>,
     port: u16,
     user: impl Into<String>,
     password: Option<String>,
 ) -> OptsBuilder {
+    let pool_opts = PoolOpts::default().with_constraints(
+        PoolConstraints::new(0, DEFAULT_DQ_POOL_MAX_CONNS).expect("valid pool bounds"),
+    );
     let mut builder = OptsBuilder::default()
+        .pool_opts(pool_opts)
         .ip_or_hostname(host.into())
         .tcp_port(port)
         .user(Some(user.into()))
@@ -206,5 +216,19 @@ impl DorisDqClient {
                 distinct_count,
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doris_pool_opts_sets_bounded_pool_constraints() {
+        let opts = mysql_async::Opts::from(doris_pool_opts("127.0.0.1", 9030, "root", None));
+        assert_eq!(
+            opts.pool_opts().constraints().max(),
+            DEFAULT_DQ_POOL_MAX_CONNS
+        );
     }
 }

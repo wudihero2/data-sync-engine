@@ -922,6 +922,19 @@ async fn scenario_n_oom_aimd_halving_recovery_and_floor_pause() {
 
         h.doris.set_oom_row_threshold(0);
         h.oracle.insert("lot_hist", "K_FLOOR", 999).unwrap();
+        for secs in [2, 4, 8] {
+            assert_eq!(
+                cdc.step_once(false).await.unwrap(),
+                CdcStepOutcome::RetryingOnOom
+            );
+            assert_eq!(cdc.oom_retry_delay(), Some(Duration::from_secs(secs)));
+            assert!(!h.pause.is_paused("lot_hist"));
+            assert_eq!(
+                cdc.step_once(false).await.unwrap(),
+                CdcStepOutcome::RetryingOnOom
+            );
+            h.clock.advance(Duration::from_secs(secs));
+        }
         let paused = cdc.step_once(false).await.unwrap();
         assert_eq!(paused, CdcStepOutcome::PausedOnOom);
         assert!(h.pause.is_paused("lot_hist"));

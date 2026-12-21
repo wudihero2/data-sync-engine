@@ -430,6 +430,14 @@ async fn run_full_with_lease(
     params: &FullParams,
     job_id: u64,
 ) -> Result<FullOutcome> {
+    if let Some(done) = recover_swap(ctx, table, job_id).await? {
+        return Ok(FullOutcome {
+            splits: 0,
+            rows_written: 0,
+            live_rows: done.receipt().live_rows_after_swap,
+            backup_retain_until_ms: done.retain_until_ms,
+        });
+    }
     let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
     let cfg = full_config(
@@ -442,11 +450,12 @@ async fn run_full_with_lease(
     );
     let source = ctx.source(&entry.source)?;
     let (queue, reader) = ctx.private_reader(&entry.source);
+    let swap = receipt_swap(ctx, job_id, cfg.backup_retention, Value::Null);
     let r = FullJob::run_to_completion(
         &cfg,
         source,
         Arc::clone(&ctx.sinks.writer),
-        Arc::clone(&ctx.sinks.swap),
+        swap,
         queue,
         &reader,
         &ctx.write_gate,
@@ -458,6 +467,88 @@ async fn run_full_with_lease(
         rows_written: r.rows_written_to_shadow,
         live_rows: r.swap_receipt.live_rows_after_swap,
         backup_retain_until_ms: r.retention.retain_until_ms,
+    })
+}
+
+/// The swap this job already made, if its receipt was lost (see [`crate::swap_receipt`]).
+async fn recover_swap(
+    ctx: &PipelineContext,
+    table: &str,
+    job_id: u64,
+) -> Result<Option<crate::swap_receipt::SwapRecord>> {
+    crate::swap_receipt::recover(
+        ctx.control.config().as_ref(),
+        ctx.sinks.swap.as_ref(),
+        table,
+        job_id,
+    )
+    .await
+}
+
+/// The table's swap target, recording this job's swap intent and receipt.
+fn receipt_swap(
+    ctx: &PipelineContext,
+    job_id: u64,
+    retention: Duration,
+    resume: Value,
+) -> Arc<dyn dse_engine::SwapTarget> {
+    Arc::new(
+        crate::swap_receipt::ReceiptSwap::new(
+            Arc::clone(&ctx.sinks.swap),
+            Arc::clone(ctx.control.config()),
+            Arc::clone(&ctx.clock),
+            job_id,
+            retention,
+        )
+        .with_resume(resume),
+    )
+}
+
+/// Finish an incremental DataInit whose swap already committed: point the checkpoint
+/// watermark at the recorded `W - overlap`, as the job does after its swap.
+async fn finish_swapped_incr(
+    ctx: &PipelineContext,
+    table: &str,
+    source_name: &str,
+    done: &crate::swap_receipt::SwapRecord,
+) -> Result<DataInitOutcome> {
+    let watermark = done.resume["watermark_ms"].as_i64().ok_or_else(|| {
+        Error::Backend(format!("swap receipt of {table} has no resume watermark"))
+    })?;
+    let Some(lease) = dse_engine::EnumeratorLease::acquire(
+        Arc::clone(&ctx.leases),
+        table,
+        &ctx.worker_id,
+        ctx.settings.lease_ttl,
+    )
+    .await?
+    else {
+        // The receipt stays; the next attempt recovers again.
+        return Err(Error::Busy);
+    };
+    let res = async {
+        let mut saved = load_checkpoint(ctx, table, source_name).await?;
+        saved.incr_watermark_ms = Some(watermark);
+        saved.source_name = source_name.to_string();
+        ctx.state
+            .save_batch(&[dse_core::traits::Checkpoint {
+                table: table.to_string(),
+                token: lease.fencing_token(),
+                state: saved.to_json()?,
+            }])
+            .await
+    }
+    .await;
+    let _ = lease.release().await;
+    res?;
+    let receipt = done.receipt();
+    Ok(DataInitOutcome {
+        target: "incremental",
+        captured_serial: None,
+        live_rows: receipt.live_rows_after_swap,
+        backup_rows: receipt.backup_rows_in_shadow,
+        rewind_batches: 0,
+        backup_retain_until_ms: done.retain_until_ms,
     })
 }
 
@@ -514,6 +605,9 @@ async fn run_data_init_with_lease(
         });
     match &entry.mode {
         SyncMode::Incremental { .. } => {
+            if let Some(done) = recover_swap(ctx, table, job_id).await? {
+                return finish_swapped_incr(ctx, table, &entry.source, &done).await;
+            }
             let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
             let incr = incr_config(ctx, &entry, &BatchIncrParams::default(), job_id, epoch)?;
             let full = full_config(
@@ -531,6 +625,16 @@ async fn run_data_init_with_lease(
                 job_id,
             )
             .await?;
+            // The job reads W itself a moment later, so this one is never larger: resuming
+            // from it re-reads at least the job's catch-up window.
+            let w = source.max_watermark(table).await?.unwrap_or(0);
+            let overlap = i64::try_from(incr.overlap.as_millis()).unwrap_or(0);
+            let swap = receipt_swap(
+                ctx,
+                job_id,
+                full.backup_retention,
+                serde_json::json!({ "watermark_ms": w.saturating_sub(overlap) }),
+            );
             let (queue, reader) = ctx.private_reader(&entry.source);
             let (receipt, ret) = DataInitIncrJob::run(
                 &incr,
@@ -538,7 +642,7 @@ async fn run_data_init_with_lease(
                 Arc::clone(&ctx.leases),
                 source,
                 Arc::clone(&ctx.sinks.writer),
-                Arc::clone(&ctx.sinks.swap),
+                swap,
                 Arc::clone(&ctx.state),
                 queue,
                 &reader,

@@ -15,6 +15,7 @@
 //!   stream stopped or restarted. With no stream owner, the requester takes the enumerator
 //!   lease and executes the operation itself.
 
+use dse_core::batching::OomPauseState;
 use dse_core::meta_columns::MetaColumnNames;
 use dse_core::traits::{ConfigEntry, ConfigStore};
 use dse_core::{Error, Result};
@@ -34,12 +35,57 @@ struct PollCache {
 pub(crate) struct PolledControl {
     pub(crate) control: TableControl,
     pub(crate) paused: Option<bool>,
+    pub(crate) oom_pause: Option<OomPauseState>,
 }
 
 #[derive(Default)]
 pub(crate) struct PendingOomPause {
     attempted_version: Option<u64>,
+    attempted_pause: Option<OomPauseState>,
+    after_success: bool,
 }
+
+impl PendingOomPause {
+    pub(crate) fn new(after_success: bool) -> Self {
+        Self {
+            after_success,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct OomRecovery {
+    pub cooldown: Duration,
+    /// The pause at this count stays paused until an operator resumes it.
+    pub max_pauses: u64,
+}
+
+impl Default for OomRecovery {
+    fn default() -> Self {
+        Self {
+            cooldown: Duration::from_secs(600),
+            max_pauses: 4,
+        }
+    }
+}
+
+impl OomRecovery {
+    fn pause(self, previous_count: u64, now_ms: u64) -> OomPauseState {
+        let count = previous_count.saturating_add(1);
+        let base = u64::try_from(self.cooldown.as_millis()).unwrap_or(u64::MAX);
+        let factor = 1u64
+            .checked_shl((count - 1).min(64) as u32)
+            .unwrap_or(u64::MAX);
+        OomPauseState {
+            count,
+            resume_at_ms: (count < self.max_pauses)
+                .then(|| now_ms.saturating_add(base.saturating_mul(factor))),
+        }
+    }
+}
+
+pub const OOM_PAUSE_FIELD: &str = "oom_pause";
 
 /// Key of the table configuration edited by the server and read by its CDC owner.
 pub fn sync_table_config_key(table: &str) -> String {
@@ -285,12 +331,19 @@ impl ControlStore {
                 .await?
                 .into_iter();
             let (_, control) = decode_control(table, entries.next().flatten())?;
-            let paused = entries
-                .next()
-                .flatten()
-                .map(|entry| decode_paused(table, &entry.value))
-                .transpose()?;
-            Ok(PolledControl { control, paused })
+            let entry = entries.next().flatten();
+            let (paused, oom_pause) = match entry {
+                Some(entry) => (
+                    Some(decode_paused(table, &entry.value)?),
+                    decode_oom_pause(&entry.value)?,
+                ),
+                None => (None, None),
+            };
+            Ok(PolledControl {
+                control,
+                paused,
+                oom_pause,
+            })
         })
         .await
         .cloned()
@@ -307,24 +360,39 @@ impl ControlStore {
         &self,
         table: &str,
         pending: &mut PendingOomPause,
-    ) -> Result<()> {
+        policy: OomRecovery,
+        now_ms: u64,
+    ) -> Result<Option<OomPauseState>> {
         let key = sync_table_config_key(table);
         for _ in 0..8 {
             let Some(mut entry) = self.config.get(&key).await? else {
-                return Ok(());
+                return Ok(Some(OomPauseState {
+                    count: 1,
+                    resume_at_ms: None,
+                }));
             };
             // A write that returned a backend error may already have committed. If a later
             // edit has advanced the version, let it stand rather than re-pausing after resume.
             let superseded = pending
                 .attempted_version
                 .is_some_and(|v| v != entry.version);
-            if decode_paused(table, &entry.value)? || superseded {
+            let old = decode_oom_pause(&entry.value)?;
+            let paused = decode_paused(table, &entry.value)?;
+            if paused || superseded {
                 self.invalidate_poll(table).await;
-                return Ok(());
+                return Ok(old.filter(|state| paused && Some(*state) == pending.attempted_pause));
             }
+            let previous_count = old
+                .filter(|_| !pending.after_success)
+                .map_or(0, |old| old.count);
+            let next = pending
+                .attempted_pause
+                .unwrap_or_else(|| policy.pause(previous_count, now_ms));
             entry.value["paused"] = Value::Bool(true);
+            entry.value[OOM_PAUSE_FIELD] = serde_json::json!(next);
             let is_retry = pending.attempted_version.is_some();
             pending.attempted_version = Some(entry.version);
+            pending.attempted_pause = Some(next);
             match self
                 .config
                 .put(&key, Some(entry.version), entry.value)
@@ -332,14 +400,75 @@ impl ControlStore {
             {
                 Ok(_) => {
                     self.invalidate_poll(table).await;
-                    return Ok(());
+                    return Ok(Some(next));
                 }
                 Err(Error::Conflict) => {
                     if !is_retry {
                         pending.attempted_version = None;
+                        pending.attempted_pause = None;
                     }
                 }
                 Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    /// Recheck the current config under CAS before clearing a due OOM pause. A console pause
+    /// clears the deadline and therefore wins even if our cached poll still shows it.
+    pub(crate) async fn resume_after_oom(&self, table: &str, now_ms: u64) -> Result<bool> {
+        self.update_oom_config(table, |value, paused, oom| {
+            if !paused
+                || oom
+                    .and_then(|state| state.resume_at_ms)
+                    .is_none_or(|at| now_ms < at)
+            {
+                return false;
+            }
+            value["paused"] = Value::Bool(false);
+            value[OOM_PAUSE_FIELD]["resume_at_ms"] = Value::Null;
+            true
+        })
+        .await
+    }
+
+    pub(crate) async fn reset_oom_count(&self, table: &str) -> Result<()> {
+        self.update_oom_config(table, |value, _, oom| {
+            oom.is_some_and(|state| state.resume_at_ms.is_none())
+                && value
+                    .as_object_mut()
+                    .is_some_and(|fields| fields.remove(OOM_PAUSE_FIELD).is_some())
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn update_oom_config(
+        &self,
+        table: &str,
+        mutate: impl Fn(&mut Value, bool, Option<OomPauseState>) -> bool,
+    ) -> Result<bool> {
+        let key = sync_table_config_key(table);
+        for _ in 0..8 {
+            let Some(mut entry) = self.config.get(&key).await? else {
+                return Ok(false);
+            };
+            let paused = decode_paused(table, &entry.value)?;
+            let oom = decode_oom_pause(&entry.value)?;
+            if !mutate(&mut entry.value, paused, oom) {
+                return Ok(false);
+            }
+            match self
+                .config
+                .put(&key, Some(entry.version), entry.value)
+                .await
+            {
+                Ok(_) => {
+                    self.invalidate_poll(table).await;
+                    return Ok(true);
+                }
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
             }
         }
         Err(Error::Conflict)
@@ -399,6 +528,15 @@ fn decode_paused(table: &str, value: &Value) -> Result<bool> {
     })
 }
 
+fn decode_oom_pause(value: &Value) -> Result<Option<OomPauseState>> {
+    match value.get(OOM_PAUSE_FIELD) {
+        None | Some(Value::Null) => Ok(None),
+        Some(state) => serde_json::from_value(state.clone())
+            .map(Some)
+            .map_err(|err| Error::Backend(format!("invalid OOM pause state: {err}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,7 +580,9 @@ mod tests {
         let mut pending = PendingOomPause::default();
         config.fail.store(true, Ordering::SeqCst);
         assert!(matches!(
-            control.pause_after_oom("t", &mut pending).await,
+            control
+                .pause_after_oom("t", &mut pending, OomRecovery::default(), 0)
+                .await,
             Err(Error::Backend(_))
         ));
         let paused = config.get(&key).await.unwrap().unwrap();
@@ -455,7 +595,10 @@ mod tests {
             )
             .await
             .unwrap();
-        control.pause_after_oom("t", &mut pending).await.unwrap();
+        control
+            .pause_after_oom("t", &mut pending, OomRecovery::default(), 0)
+            .await
+            .unwrap();
         assert_eq!(
             config.get(&key).await.unwrap().unwrap().version,
             resumed.version
@@ -463,6 +606,66 @@ mod tests {
         assert_eq!(
             control.poll("t", Duration::ZERO).await.unwrap().paused,
             Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn cooldown_doubles_and_stops_at_the_cap_until_success() {
+        let config = Arc::new(Local::default());
+        let key = sync_table_config_key("t");
+        config
+            .put(&key, None, serde_json::json!({"paused": false}))
+            .await
+            .unwrap();
+        let policy = OomRecovery::default();
+        let owner = ControlStore::new(config.clone());
+        for (i, delay) in [600_000, 1_200_000, 2_400_000].into_iter().enumerate() {
+            let state = owner
+                .pause_after_oom("t", &mut PendingOomPause::default(), policy, 100)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(state.count, i as u64 + 1);
+            assert_eq!(state.resume_at_ms, Some(100 + delay));
+            assert!(!owner.resume_after_oom("t", 99 + delay).await.unwrap());
+            assert!(owner.resume_after_oom("t", 100 + delay).await.unwrap());
+        }
+        let capped = owner
+            .pause_after_oom("t", &mut PendingOomPause::default(), policy, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            capped,
+            OomPauseState {
+                count: 4,
+                resume_at_ms: None
+            }
+        );
+        assert!(!owner.resume_after_oom("t", u64::MAX).await.unwrap());
+        let mut entry = config.get(&key).await.unwrap().unwrap();
+        entry.value["paused"] = Value::Bool(false);
+        config
+            .put(&key, Some(entry.version), entry.value)
+            .await
+            .unwrap();
+        owner.reset_oom_count("t").await.unwrap();
+        let state = owner
+            .pause_after_oom("t", &mut PendingOomPause::default(), policy, 100)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.count, 1);
+        let mut entry = config.get(&key).await.unwrap().unwrap();
+        entry.value[OOM_PAUSE_FIELD]["resume_at_ms"] = Value::Null;
+        config
+            .put(&key, Some(entry.version), entry.value)
+            .await
+            .unwrap();
+        assert!(!owner.resume_after_oom("t", u64::MAX).await.unwrap());
+        assert_eq!(
+            owner.poll("t", Duration::ZERO).await.unwrap().paused,
+            Some(true)
         );
     }
 

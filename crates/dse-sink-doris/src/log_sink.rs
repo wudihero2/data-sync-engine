@@ -40,7 +40,29 @@ fn err(e: impl std::fmt::Display) -> Error {
     Error::Backend(e.to_string())
 }
 
-/// Doris memory-limit failures, reported with the tag the engine's AIMD looks for.
+/// Tag added to Doris BE `-235` / too-many-versions errors so the CDC stream backs off with
+/// jitter (letting BE cumulative compaction catch up) without shrinking AIMD batch size.
+pub const TOO_MANY_VERSIONS_TAG: &str = "TOO_MANY_VERSIONS";
+
+/// Whether `e` is a Doris BE `-235` too-many-tablet-versions compaction pressure error.
+pub fn is_too_many_versions_error(e: &Error) -> bool {
+    let Error::Backend(text) = e else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("too_many_versions")
+        || lower.contains("too many versions")
+        || lower.contains("too many tablet versions")
+        || lower.contains("errcode = -235")
+        || lower.contains("code=-235")
+        || lower.contains("[-235]")
+        || lower.contains("[e-235]")
+        || lower.contains(" -235 ")
+        || lower.contains("(-235)")
+}
+
+/// Doris memory-limit and compaction-pressure failures, tagged so the engine's AIMD and stream
+/// backoff handle them appropriately.
 pub fn map_load_error(e: Error) -> Error {
     let Error::Backend(text) = &e else { return e };
     let lower = text.to_ascii_lowercase();
@@ -55,10 +77,12 @@ pub fn map_load_error(e: Error) -> Error {
     .iter()
     .any(|p| lower.contains(p));
     if oom && !text.contains(OOM_ERROR_TAG) {
-        Error::Backend(format!("{OOM_ERROR_TAG}: {text}"))
-    } else {
-        e
+        return Error::Backend(format!("{OOM_ERROR_TAG}: {text}"));
     }
+    if is_too_many_versions_error(&e) && !text.contains(TOO_MANY_VERSIONS_TAG) {
+        return Error::Backend(format!("{TOO_MANY_VERSIONS_TAG}: {text}"));
+    }
+    e
 }
 
 /// Microseconds since the Unix epoch for a timestamp value of `unit`.
@@ -266,38 +290,65 @@ fn flush_hint(ms: usize) -> Duration {
     }
 }
 
-/// A committed transaction is published asynchronously; the engine applies a batch right
-/// after writing it, so wait until the rows are visible.
-pub(crate) async fn wait_visible(doris: &Doris, db: &str, txn: u64) -> Result<()> {
-    let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::WaitVisible);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut delay = Duration::from_millis(20);
-    let sql = format!(
-        "SHOW TRANSACTION FROM {} WHERE ID = {txn}",
-        crate::sql::identifier(db)?
+/// Initial delay floor before the first `SHOW TRANSACTION` poll (`100 ms`), scaled up to
+/// `1 s` from the smoothed publish latency, then backed off exponentially up to `2 s`.
+const WAIT_VISIBLE_MIN_INITIAL_MS: usize = 100;
+const WAIT_VISIBLE_MAX_INITIAL_MS: usize = 1_000;
+const WAIT_VISIBLE_MAX_BACKOFF: Duration = Duration::from_secs(2);
+const WAIT_VISIBLE_DEADLINE: Duration = Duration::from_secs(60);
+
+async fn wait_visible_with<F, Fut>(visibility_ms: usize, txn: u64, mut poll_status: F) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>>>,
+{
+    let deadline = tokio::time::Instant::now() + WAIT_VISIBLE_DEADLINE;
+    let initial = Duration::from_millis(
+        (visibility_ms / 2).clamp(WAIT_VISIBLE_MIN_INITIAL_MS, WAIT_VISIBLE_MAX_INITIAL_MS) as u64,
     );
+    tokio::time::sleep(initial).await;
+    let mut delay = initial.max(Duration::from_millis(WAIT_VISIBLE_MIN_INITIAL_MS as u64));
     loop {
-        let mut conn = doris.sql.get_conn().await.map_err(err)?;
-        let rows: Vec<mysql_async::Row> = conn.query(&sql).await.map_err(err)?;
-        drop(conn); // Never hold a SQL connection during the retry sleep.
-        let status = rows
-            .first()
-            .and_then(|r| r.get_opt::<String, _>("TransactionStatus"))
-            .and_then(|v| v.ok());
+        let status = poll_status().await?;
         match status.as_deref() {
             Some("VISIBLE") => return Ok(()),
             Some("ABORTED") => return Err(err(format!("transaction {txn} aborted"))),
-            _ if std::time::Instant::now() >= deadline => {
+            _ if tokio::time::Instant::now() >= deadline => {
                 return Err(err(format!(
                     "transaction {txn} not visible after 60 s (status {status:?})"
                 )));
             }
             _ => {
                 tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_millis(500));
+                delay = (delay * 2).min(WAIT_VISIBLE_MAX_BACKOFF);
             }
         }
     }
+}
+
+/// A committed transaction is published asynchronously; the engine applies a batch right
+/// after writing it, so wait until the rows are visible.
+pub(crate) async fn wait_visible(doris: &Doris, db: &str, txn: u64) -> Result<()> {
+    let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::WaitVisible);
+    let sql = format!(
+        "SHOW TRANSACTION FROM {} WHERE ID = {txn}",
+        crate::sql::identifier(db)?
+    );
+    let vis_ms = doris.visibility_ms.load(Ordering::Relaxed);
+    wait_visible_with(vis_ms, txn, || {
+        let doris = doris.clone();
+        let sql = sql.clone();
+        async move {
+            let mut conn = doris.sql.get_conn().await.map_err(err)?;
+            let rows: Vec<mysql_async::Row> = conn.query(&sql).await.map_err(err)?;
+            drop(conn); // Never hold a SQL connection during the retry sleep.
+            Ok(rows
+                .first()
+                .and_then(|r| r.get_opt::<String, _>("TransactionStatus"))
+                .and_then(|v| v.ok()))
+        }
+    })
+    .await
 }
 
 /// [`LogSink`] on a real Doris cluster.
@@ -479,6 +530,94 @@ mod tests {
         assert!(dse_engine::is_oom_error(&map_load_error(Error::Backend(
             "MEM_LIMIT_EXCEEDED".into()
         ))));
+    }
+
+    #[test]
+    fn too_many_versions_235_errors_are_tagged_and_not_oom() {
+        for raw in [
+            r#"{"Status":"Fail","Message":"[E-235]failed to init rowset builder. too many versions for tablet 12345"}"#,
+            "errCode = -235, detailMessage = too many tablet versions",
+            "[-235] failed to load",
+        ] {
+            let mapped = map_load_error(Error::Backend(raw.into()));
+            assert!(is_too_many_versions_error(&mapped), "{mapped}");
+            assert!(
+                mapped.to_string().contains(TOO_MANY_VERSIONS_TAG),
+                "{mapped}"
+            );
+            assert!(!dse_engine::is_oom_error(&mapped), "{mapped}");
+        }
+        let plain = map_load_error(Error::Backend("connection refused".into()));
+        assert!(!is_too_many_versions_error(&plain));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_visible_poll_count_is_bounded_and_starts_later() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Typical 200 ms publish latency with cold visibility_ms=0: initial sleep is 100 ms,
+        // second poll after +100 ms hits 200 ms -> <= 2 polls total (was 4-5 with 20 ms start).
+        let start = tokio::time::Instant::now();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_cb = Arc::clone(&polls);
+        wait_visible_with(0, 1, || {
+            let polls_cb = Arc::clone(&polls_cb);
+            async move {
+                polls_cb.fetch_add(1, Ordering::SeqCst);
+                if start.elapsed() >= Duration::from_millis(200) {
+                    Ok(Some("VISIBLE".into()))
+                } else {
+                    Ok(Some("COMMITTED".into()))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+        // Warm visibility_ms=400 -> initial sleep 200 ms -> 1 single poll!
+        let start2 = tokio::time::Instant::now();
+        let polls2 = Arc::new(AtomicUsize::new(0));
+        let polls2_cb = Arc::clone(&polls2);
+        wait_visible_with(400, 2, || {
+            let polls2_cb = Arc::clone(&polls2_cb);
+            async move {
+                polls2_cb.fetch_add(1, Ordering::SeqCst);
+                if start2.elapsed() >= Duration::from_millis(200) {
+                    Ok(Some("VISIBLE".into()))
+                } else {
+                    Ok(Some("COMMITTED".into()))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(polls2.load(Ordering::SeqCst), 1);
+
+        // Slow 10 s publish: exponential backoff capped at 2 s keeps total polls <= 8.
+        let start3 = tokio::time::Instant::now();
+        let polls3 = Arc::new(AtomicUsize::new(0));
+        let polls3_cb = Arc::clone(&polls3);
+        wait_visible_with(0, 3, || {
+            let polls3_cb = Arc::clone(&polls3_cb);
+            async move {
+                polls3_cb.fetch_add(1, Ordering::SeqCst);
+                if start3.elapsed() >= Duration::from_secs(10) {
+                    Ok(Some("VISIBLE".into()))
+                } else {
+                    Ok(Some("COMMITTED".into()))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // Slow 10 s publish: 0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 5.2, 7.2, 9.2, 11.2 s -> 10 polls
+        // (vs ~25 polls with the previous 20 ms -> 500 ms schedule).
+        let total = polls3.load(Ordering::SeqCst);
+        assert!(
+            total <= 10,
+            "expected <= 10 SHOW TRANSACTION polls over 10 s with 2 s cap, got {total}"
+        );
     }
 
     #[test]

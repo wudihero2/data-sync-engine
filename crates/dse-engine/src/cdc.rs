@@ -23,7 +23,10 @@ use crate::traits::{
 use crate::write_gate::{WriteGate, WriteGuard};
 use arrow::array::ArrayRef;
 use dse_coord_local::Clock;
-use dse_core::batching::{Aimd, OomAction, TriggerPolicy};
+use dse_core::batching::{
+    Aimd, DEFAULT_OOM_FLOOR_BACKOFF, DEFAULT_OOM_FLOOR_RETRIES, OomAction, OomPauseState,
+    TriggerPolicy,
+};
 use dse_core::cdc_holes::{Hole, QueryPlan, Tracker, batch_ends};
 use dse_core::seq;
 use dse_core::snowflake::Snowflake;
@@ -65,6 +68,10 @@ pub struct CdcStreamConfig {
     pub aimd_floor: u64,
     pub aimd_ceiling: u64,
     pub aimd_successes_to_grow: u64,
+    pub aimd_floor_retries: u64,
+    pub aimd_floor_backoff: Duration,
+    /// The distributed stream emits the alert after saving the pause and its recovery state.
+    pub notify_oom_pause: bool,
 }
 
 impl CdcStreamConfig {
@@ -92,6 +99,9 @@ impl CdcStreamConfig {
             aimd_floor: 1,
             aimd_ceiling: 50_000,
             aimd_successes_to_grow: 3,
+            aimd_floor_retries: DEFAULT_OOM_FLOOR_RETRIES,
+            aimd_floor_backoff: DEFAULT_OOM_FLOOR_BACKOFF,
+            notify_oom_pause: true,
         }
     }
 }
@@ -172,6 +182,7 @@ pub enum CdcStepOutcome {
     Shutdown,
     Paused,
     PausedOnOom,
+    RetryingOnOom,
     Idle,
     /// Emitted parallel serial-range splits into `WorkQueue` for readers.
     EnqueuedBacklogSplits(usize),
@@ -202,6 +213,8 @@ pub struct CdcStreamJob {
 
     tracker: Tracker,
     aimd: Aimd,
+    aimd_retry_at: Option<Duration>,
+    log_write_succeeded: bool,
     snowflake: Snowflake,
     epoch: u32,
     last_batch_id: u64,
@@ -264,7 +277,8 @@ impl CdcStreamJob {
             cfg.aimd_floor,
             cfg.aimd_ceiling,
             cfg.aimd_successes_to_grow,
-        )?;
+        )?
+        .with_floor_retry_policy(cfg.aimd_floor_retries, cfg.aimd_floor_backoff);
         let snowflake = Snowflake::new(cfg.worker_no)?;
         let now = clock.now();
         let scope = TableMetricsScope(cfg.table.clone());
@@ -289,6 +303,8 @@ impl CdcStreamJob {
             dual_apply,
             tracker,
             aimd,
+            aimd_retry_at: None,
+            log_write_succeeded: false,
             snowflake,
             epoch: saved.epoch,
             last_batch_id: saved.last_batch_id,
@@ -418,6 +434,19 @@ impl CdcStreamJob {
         self.aimd.size()
     }
 
+    pub fn probe_at_aimd_floor(&mut self) {
+        self.aimd.probe_at_floor();
+    }
+
+    pub fn take_log_write_success(&mut self) -> bool {
+        std::mem::take(&mut self.log_write_succeeded)
+    }
+
+    pub fn oom_retry_delay(&self) -> Option<Duration> {
+        self.aimd_retry_at
+            .map(|at| at.saturating_sub(self.clock.now()))
+    }
+
     pub fn open_holes(&self) -> Vec<(u64, u64)> {
         self.tracker
             .holes()
@@ -523,14 +552,23 @@ impl CdcStreamJob {
         }
 
         let now = self.clock.now();
+        if self.aimd_retry_at.is_some_and(|at| now < at) {
+            return Ok(CdcStepOutcome::RetryingOnOom);
+        }
+        let retrying = self.aimd_retry_at.take().is_some();
 
         // 0. Q56: close the SwitchSource hole once `max_transaction_duration` has passed.
-        if self.close_switch_hole_if_due(now).await?.is_some() && !skip_checkpoint_save {
+        if !retrying && self.close_switch_hole_if_due(now).await?.is_some() && !skip_checkpoint_save
+        {
             self.save_checkpoint_now().await?;
         }
 
         // 1. Check for large backlog -> split into parallel serial ranges via WorkQueue
-        let max_serial = self.source.max_serial_id(&self.cfg.table).await?;
+        let max_serial = if retrying {
+            None
+        } else {
+            self.source.max_serial_id(&self.cfg.table).await?
+        };
         if let Some(max_id) = max_serial {
             let hw = self.tracker.high_watermark();
             if max_id > hw && (max_id - hw) > self.cfg.parallel_split_threshold {
@@ -560,8 +598,10 @@ impl CdcStreamJob {
         }
 
         // 2. Poll open holes + new tail from source
-        let polled_rows = self.poll_holes_and_tail(max_serial).await?;
-        self.pending_buffer.append(polled_rows);
+        if !retrying {
+            let polled_rows = self.poll_holes_and_tail(max_serial).await?;
+            self.pending_buffer.append(polled_rows);
+        }
 
         // If we have unapplied batches from an earlier step (e.g. WriteGate was busy), retry apply!
         if self.pending_buffer.is_empty() && self.applied_batch_id == self.last_batch_id {
@@ -581,7 +621,8 @@ impl CdcStreamJob {
         let elapsed = now.saturating_sub(self.last_flush_at);
         let mut trigger = self.cfg.trigger.clone();
         trigger.max_wait = trigger.max_wait.max(self.log_sink.flush_interval_hint());
-        let ready = self.pending_buffer.is_empty()
+        let ready = retrying
+            || self.pending_buffer.is_empty()
             || trigger.ready(buf_rows, buf_bytes, elapsed)
             || buf_rows >= self.aimd.size();
         if !ready {
@@ -628,6 +669,7 @@ impl CdcStreamJob {
             match result {
                 Ok(receipt) => {
                     self.aimd.success();
+                    self.log_write_succeeded = true;
                     self.last_batch_id = next_batch_id;
                     rows_logged += receipt.rows_written;
                     batches_written += 1;
@@ -644,22 +686,29 @@ impl CdcStreamJob {
                             // Re-slice from same `offset` with halved AIMD batch size!
                             continue;
                         }
+                        OomAction::RetryAfter(delay) => {
+                            to_flush.rows.drain(..offset);
+                            self.pending_buffer = to_flush;
+                            self.aimd_retry_at = Some(self.clock.now().saturating_add(delay));
+                            return Ok(CdcStepOutcome::RetryingOnOom);
+                        }
                         OomAction::PauseTable => {
                             // Preserve unprocessed rows in pending_buffer, pause table, alert!
                             to_flush.rows.drain(..offset);
                             self.pending_buffer = to_flush;
                             self.pause.pause(&self.cfg.table);
-                            let _ = self
-                                .notifier
-                                .notify(
-                                    &format!("CDC OOM pause: {}", self.cfg.table),
-                                    &format!(
-                                        "Table '{}' hit AIMD floor ({}) after MEM_LIMIT_EXCEEDED and was paused.",
-                                        self.cfg.table,
-                                        self.aimd.size()
-                                    ),
-                                )
-                                .await;
+                            if self.cfg.notify_oom_pause {
+                                let _ = self
+                                    .notifier
+                                    .notify_oom_pause(
+                                        &self.cfg.table,
+                                        OomPauseState {
+                                            count: 1,
+                                            resume_at_ms: None,
+                                        },
+                                    )
+                                    .await;
+                            }
                             return Ok(CdcStepOutcome::PausedOnOom);
                         }
                     }
@@ -676,7 +725,9 @@ impl CdcStreamJob {
         // The interval is start-to-start. Queueing, commit and visibility
         // already throttle this table and count toward the next flush.
         self.last_flush_at = now;
-        self.mark_covered(now, max_serial);
+        if !retrying {
+            self.mark_covered(now, max_serial);
+        }
 
         // 4. Apply log -> raw (and dual-apply to shadow if DataInit active) under shared WriteGate.
         //    If a SwitchSource rewind barrier is active, wait until `hw >= barrier` so the full
@@ -858,6 +909,7 @@ impl CdcStreamJob {
         self.check_owner()?;
         let receipt = self.log_sink.write_log(&log_batch).await?;
         self.check_owner()?;
+        self.log_write_succeeded = true;
         self.last_batch_id = batch_id;
         let ids: Vec<u64> = rows.rows.iter().map(|r| r.serial).collect();
         self.tracker.observe(&ids, now);
@@ -994,6 +1046,7 @@ impl CdcStreamJob {
         self.check_owner()?;
         let receipt = self.log_sink.write_log(&log_batch).await?;
         self.check_owner()?;
+        self.log_write_succeeded = true;
         self.last_batch_id = next_batch_id;
         self.tracker.observe(&ids, now);
         self.checkpoint_dirty = true;

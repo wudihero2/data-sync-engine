@@ -27,6 +27,13 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - Stream Load 的頻率與並行數有上限，避免版本數過多觸發 compaction 壓力（-235）。
 - 不高頻輪詢 `SHOW TRANSACTION`、`information_schema`；DDL 不頻繁。
 
+### Doris 負載預算（公式與上限）
+
+- **MySQL 連線池上限**：所有 Doris MySQL 連線池都明確設 `PoolConstraints`，不得沿用 driver 預設的 100。叢集總連線上限公式為 `W × (L_sink + L_state + 4_dq + 4_reconcile + 4_purge) + S × (8_meta + 8_state + 4_purge)`（預設 `L_sink = 32`；5 worker + 2 server 且 stateStore 非 Doris 時約 `<= 260`，全 Doris 時約 `<= 420`，遠低於 FE `qe_max_connection = 1024`）。
+- **HTTP Stream Load 連線重用**：buffered `Content-Length` 請求啟用 keep-alive（`pool_max_idle_per_host(limit)`、`pool_idle_timeout = 30 s`），避免高頻開關 TCP socket 造成 `TIME_WAIT` 耗盡。
+- **`SHOW TRANSACTION` 輪詢**：提交後首次等待 `clamp(visibility_ms / 2, 100 ms, 1 s)`，之後 2× 指數退避上限 `2 s`（60 s 逾時），正常 200 ms publish 延遲下每批約 1～2 次輪詢。
+- **錯誤退避與 `-235`**：Doris BE `-235`（`TOO_MANY_VERSIONS`）與一般非 OOM 錯誤（FE 不可用、連線拒絕）都在串流迴圈內做帶 ±25% jitter 的指數退避（`-235` 為 `2 s → 60 s` 且**不縮小** AIMD 批次大小，讓累積壓縮追上；一般非 OOM 為 `max(poll, 500 ms) → 30 s`，60 秒中斷內每表重試 `<= 9` 次）。
+
 ## PG／SQLite
 
 - 每個 worker 的查詢頻率有上限；`FOR UPDATE SKIP LOCKED` 等鎖定查詢很短。

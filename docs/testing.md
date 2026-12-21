@@ -14,7 +14,7 @@ Use `scripts/it.sh --chunk coord-pg` to run just the PostgreSQL coordination che
 
 * Host chunks are `postgres-s3-health`, `coord-pg`, `state-pg`, `state-s3`, `state-doris`, `purge-doris`, `server` and `sink-doris`. The server suite includes the simulated Kubernetes matrix.
 * `storage-matrix` runs the worker matrix with SQLite, PG and S3 coordination. `s3-cas` checks status codes, stale writes, and the winning object in a 20-writer race. `helm-and-alerts` runs Helm and promtool without a cluster.
-* Oracle runner chunks are `oracle-source`, `oracle-dq`, `oracle-reconcile`, `oracle-bench`, `worker-all`, `pipeline`, `systest`, `chaos` and `scale-out`. Each receives fresh Oracle accounts.
+* Oracle runner chunks are `oracle-source`, `oracle-dq`, `oracle-reconcile`, `oracle-bench`, `worker-all`, `pipeline`, `systest`, `chaos` and `scale-out`. Each receives fresh Oracle accounts. The `oracle-source` chunk includes a cursor-reuse test that reads up to 2,049 CDC holes and varies snapshot split counts. It checks SQL IDs and loads in `V$SQL` and measures session hard parses using `V$MYSTAT` with the disposable catalog reader.
 
 The short storage matrix starts a server per coordination and metadata pair, opens the selected checkpoint reader for each cell and boots a fresh worker each time. Set `DSE_IT_SHORT=0` to rebuild both bundles per cell. The short pipeline workload stops extra writes after at least 100 operations per writer once the scenario reaches its join point. Both switch directions, deliberate stalls, rollback, the long transaction and final comparisons remain. Short chaos and scale-out use ten tables, including both fault targets. Full runs use twenty. Short system tests use the production default of 32 Doris writer slots per worker. Short chaos halves the planned event offsets, keeps all six injections, and allows 135 seconds plus convergence. Scale-out still uses 2 → 5 → 2 workers with 12 seconds each for warmup and tail. Real lease TTLs and takeover bounds are unchanged.
 
@@ -28,6 +28,46 @@ The short storage matrix starts a server per coordination and metadata pair, ope
 ### Reachability audit
 
 All 71 top-level Rust integration files under `crates/*/tests` are Cargo targets. Seven nested Rust files supply helpers through modules or includes. Tier 0 runs the workspace with all features and compiles the gated targets. Of the 41 files with an explicit `it` feature check, the live host packages are selected by their gate. Oracle source, DQ, reconcile and bench run in the Oracle container. Worker and pipeline select their live targets explicitly. System tests cover operator flow, chaos and scale-out. Tier 2 activates the extra environment gates for quickstart, scale, DataInit and the worker Kubernetes fixture. No existing test file was found without a tier. When adding a live worker, pipeline or system target, add its invocation to `scripts/it.sh` or document the Tier 2 command here.
+
+### Swap receipts (Tier 0)
+
+`crates/dse-pipeline/tests/swap_receipt.rs` runs offline with FakeOracle and FakeDoris under `cargo test`. It was added after the audit above and is not in its count. It covers a DataInit whose swap commits but whose acknowledgement is lost: the retry completes with no second rebuild and the same backup count. A crash before the swap makes the retry rebuild and swap exactly once. An older backup on `X__shadow` is never taken as this job's swap. A Full with a lost acknowledgement also completes on retry. The unit tests in `crates/dse-pipeline/src/swap_receipt.rs` check the match rule and the per-table bound, and `crates/dse-sink-doris/src/swap.rs` checks the marker parsing.
+
+### Doris chunked metadata payloads (Tier 0 & Tier 1)
+
+`crates/dse-state-doris/src/lib.rs` unit tests run offline under `cargo test -p dse-state-doris --offline` and verify that >4 MiB `LeaderSnapshot` JSON payloads split into bounded `dse_blob_chunk` `INSERT`s (< 1 MiB each, well under `max_allowed_packet`), round-trip exactly, preserve MOW `(token, write_seq)` fencing, and fail closed on missing or corrupt chunks. The live Doris check `state_store_and_config_store_large_payload_round_trip` in `crates/dse-state-doris/tests/doris_it.rs` is gated behind `--features it` and runs as part of `scripts/it.sh --chunk state-doris` (or directly with `DSE_DORIS_MYSQL_HOST=127.0.0.1 DSE_DORIS_USER=root cargo test -p dse-state-doris --features it --test doris_it state_store_and_config_store_large_payload_round_trip`).
+
+## Backend load budgets
+
+The [load-safety checklist](load-safety.md) asks for each backend's request rate as a formula in tables `T` and workers `W`, with no `T × W` growth and no retry storms. These Tier 0 tests enforce the budgets for PG, SQLite, the Kubernetes API and S3/MinIO. They use counting fakes and Tokio virtual time (`start_paused`), never real sleeps. All three files finish in under 6 seconds of wall time on a warm build.
+
+```sh
+cargo test --offline -p dse-state-s3 --test load_budget
+cargo test --offline -p dse-coord-k8s --test load_budget
+cargo test --offline -p dse-worker --test load_budget -- --nocapture   # prints measured rates
+```
+
+| Backend | Path | Budget | Test |
+|---|---|---|---|
+| Coordination store (PG transactions, SQLite `BEGIN IMMEDIATE`, routed k8s/s3 leader calls) | heartbeat, idle work-queue poll, work-item renewals, rebalance, scheduler | `1.1·W·(1/5 + 1/0.2 + 1/1 + 2/5) + 1.1·T/5 + 2` calls/s. Measured with 3 workers: 29.0 calls/s for 50 tables, 39.2 calls/s for 100. Doubling `T` adds only the `T/5` renewals. | `dse-worker` `cluster_coordination_rate_stays_within_budget_and_is_linear_in_tables` |
+| Coordination store | 15 s outage | attempted calls during the outage ≤ 1.1 × the healthy rate (fixed intervals, no amplification); every stream keeps an owner | `coordination_outage_does_not_amplify_requests` |
+| Coordination store | stream handed back by a full or cooling worker | ≤ 1 `fail` per two poll intervals | `full_worker_hands_streams_back_at_most_once_per_two_polls` |
+| Coordination store | built-in enumerator loop (executors without their own leases) | per worker per renew interval: one lease listing, one checkpoint read per held table, acquire attempts only for free tables; startup ≤ `W·T` attempts | `enumerator_loop_lease_calls_track_tables_not_tables_times_workers` |
+| Kubernetes API | election | `2·W / retry_period` requests/s (leader GET + PUT, follower 2 × GET), independent of `T` | `dse-coord-k8s` `election_traffic_is_per_pod_and_independent_of_tables` |
+| Kubernetes API, S3 election | leader rediscovery for routed calls during a handover | ≤ 1 leader-record read per pod per `LEADER_REFRESH_FLOOR` (500 ms) | `handover_leader_lookups_are_rate_limited_per_pod` |
+| S3/MinIO | S3 election | per step ≤ 3 reads per pod, plus ≤ 2 requests for the leader; no LIST in `If-Match` mode | `s3_election_requests_per_step_are_bounded` |
+| S3/MinIO | checkpoints | save = LIST + PUT + ≤ 1 DELETE, load = LIST + GET: `≤ 0.6·T` requests/s at the 5 s checkpoint interval, linear in `T` | `dse-state-s3` `checkpoint_requests_stay_within_per_table_budget_and_scale_linearly` |
+| S3/MinIO | metaStore `config_version` poll | one GET per poll, no LIST | `config_version_poll_is_one_get_per_interval` |
+| S3/MinIO | 60 s outage | ≤ 4 attempts per request (backoff 1 s, 2 s, 4 s) with jitter; outage rate below the healthy rate | `outage_retries_back_off_with_jitter_and_stay_below_healthy_rate` |
+
+Helpers for new tests: `dse_state_s3::counting::CountingLayer` is an OpenDAL layer that counts S3 requests by kind, records their virtual-time instants and can fail every request. Put it on the raw operator so the store's own retry layer sits above it. `FakeK8sLeaseServer::request_counts()` counts Kubernetes API requests by method. `crates/dse-worker/tests/load_budget.rs` wraps `dse-coord-local::Local` in a counting, fault-injecting store that implements every coordination trait.
+
+Notes for writing more of these tests:
+
+* One trait call corresponds to one PG transaction or SQLite write transaction. The per-call PG statement counts are listed in the audit report (`target/load-budget/report.md` when it has been generated).
+* Paused Tokio time costs about 1 ms of wall time per timer wake-up on the development Mac, so simulated runs last about a minute and fakes wait on `Notify` rather than polling.
+* The worker runtime measures the rebalance cooldown with `std::time::Instant`, which does not advance under virtual time. The cluster test therefore uses a zero cooldown.
+* SQLite's 10 s busy timeout runs on real time inside SQLite, so busy behaviour is covered by the audit, not by a Tier 0 test.
 
 ## Measurements on the development Mac
 
@@ -236,3 +276,14 @@ The DQ fixture already mixed clocks before d98e41a. Persisted scheduler progress
 The later S3 validation included the real takeover grace. It adds roughly 25–29 s of worker readiness per S3 cell. This wait is required for correctness and the 900 s full-suite budget remains unmet. No new full-suite total is claimed after these fixture fixes.
 
 After isolated validation, one leftover PG schema and one Doris database were removed. No Oracle fixture users or matching S3 objects remained. Doris FE had been restarted after the recorded OOM kill, and no VM restart was performed.
+
+
+### Shared build preparation and PG coordination simulation
+
+A full `scripts/it.sh` invocation now builds its selected host integration targets as one feature union. It then builds the Linux integration targets and the real server, worker and CLI before opening any live fixture. Cargo's JSON artifact output supplies the exact executable paths. The serial test phase executes those binaries directly, preserving each package's target selection, filters and libtest options. System tests use `DSE_IT_BIN_DIR` for the prepared processes. Each build and test prints its duration separately. Per-chunk and ad-hoc runs retain their existing Cargo path.
+
+The host orchestrator parses JSON and generates temporary shell command files for the Oracle runner. These files contain paths and arguments, with credentials forwarded through the existing environment. The container image needs no additional interpreter. Tier 0 includes the launcher selection and failure-propagation tests under `scripts/tests`.
+
+Run `scripts/coordination-sim.sh` manually for the Tier 2 PG-only simulation. It defaults to 3,000 logical tables and four fake executors, using the production PG work queue and renewal operations. Each table has one small fake record and one sink cell. It reports initial dispatch duration, distribution, lease changes, renewal errors, takeover time after aborting the largest owner, and stale write rejection. Fixture setup is outside the measurement. `DSE_SIM_TABLES` can reduce the table count for a smoke check and is capped at 3,000.
+
+The query metric counts SQLx query-completion events in the client and divides by measured elapsed time. It does not rely on `pg_stat_statements` or mislabel API calls or transaction counts as server QPS. Protocol-only operations without a SQLx query event are outside that metric. The simulation uses no Oracle or Doris connections and drops its private PG schema on completion.

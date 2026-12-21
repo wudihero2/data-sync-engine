@@ -745,7 +745,15 @@ impl RunningWorker {
             Some(tokio::spawn(async move {
                 let mut discovered_version = None;
                 let mut discovered = Vec::<String>::new();
+                // Acquire attempts for unowned tables and checkpoint metric reads run at most
+                // once per renew interval, not every poll: every worker used to try every
+                // table held by a peer each poll, `T × (W - 1) / poll` lease calls per second.
+                let mut next_round = tokio::time::Instant::now();
                 while !shutdown.is_shutdown() {
+                    let round = tokio::time::Instant::now() >= next_round;
+                    if round {
+                        next_round = tokio::time::Instant::now() + renew_interval;
+                    }
                     // Keep the last good discovery on a transient read error.
                     if let Ok(version) = config_repo.config_version().await
                         && discovered_version != Some(version)
@@ -792,8 +800,31 @@ impl RunningWorker {
                             .await;
                     }
 
-                    // 4b. Try acquiring leases for unowned target tables
-                    for tbl in &target_tables {
+                    // 4b. Try acquiring leases for unowned target tables. One lease listing per
+                    // round skips tables a live peer holds, so the attempts track free tables,
+                    // not `T × W`. Without an inspector (or on a read error) try them all.
+                    let held_elsewhere: BTreeSet<String> = match (round, stores.inspector.as_ref())
+                    {
+                        (true, Some(inspector)) => inspector
+                            .list_leases(0)
+                            .await
+                            .map(|leases| {
+                                leases
+                                    .into_iter()
+                                    .filter(|l| l.active && l.owner != worker_id)
+                                    // Every backend stores `LeaseStore` keys as `lease:{key}`.
+                                    .map(|l| match l.key.strip_prefix("lease:") {
+                                        Some(k) => k.to_string(),
+                                        None => l.key,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        _ => BTreeSet::new(),
+                    };
+                    for tbl in target_tables.iter().filter(|t| {
+                        round && !held_elsewhere.contains(&dse_engine::enumerator_lease_key(t))
+                    }) {
                         if shutdown.is_shutdown() {
                             break;
                         }
@@ -843,7 +874,7 @@ impl RunningWorker {
                             Ok(Some(batch_size)) => {
                                 metrics.set_aimd_batch_size(&tbl, batch_size);
                             }
-                            Ok(None) => {
+                            Ok(None) if round => {
                                 // Also reflect checkpoint `batch_size_now` if persisted in StateStore
                                 if let Ok(Some(cp)) = stores.state_store.load(&tbl).await
                                     && let Some(bs) =
@@ -852,6 +883,7 @@ impl RunningWorker {
                                     metrics.set_aimd_batch_size(&tbl, bs);
                                 }
                             }
+                            Ok(None) => {}
                             Err(Error::StaleToken) => {
                                 let removed = {
                                     let mut guard = held.lock().await;
@@ -898,7 +930,13 @@ impl RunningWorker {
         let running_streams: RunningStreams = Arc::default();
         let recent_handoffs: RecentHandoffs = Arc::default();
         let accept_hint: AcceptHint = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // Set when a leased `cdc_stream` is handed straight back (cooling or full). The
+        // dispatcher then waits one poll interval before leasing again; otherwise it re-leased
+        // the same item in a tight loop (one lease + one fail per round trip, and in k8s/s3
+        // mode one leader snapshot write per fail) until another worker took it.
+        let bounced = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader_tasks = {
+            let dispatch_bounced = Arc::clone(&bounced);
             let dispatch_streams = Arc::clone(&running_streams);
             let dispatch_handoffs = Arc::clone(&recent_handoffs);
             let dispatch_accept = Arc::clone(&accept_hint);
@@ -927,6 +965,10 @@ impl RunningWorker {
 
                 while !shutdown.is_shutdown() {
                     while active.try_join_next().is_some() {}
+                    if dispatch_bounced.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        tokio::time::sleep(poll_interval).await;
+                        continue;
+                    }
 
                     let first_permit = match tokio::time::timeout(
                         poll_interval,
@@ -983,6 +1025,7 @@ impl RunningWorker {
                         let running_streams = Arc::clone(&dispatch_streams);
                         let recent_handoffs = Arc::clone(&dispatch_handoffs);
                         let accept_hint = Arc::clone(&dispatch_accept);
+                        let bounced = Arc::clone(&dispatch_bounced);
                         active.spawn(async move {
                             let _permit = permit;
                             // Long-running CdcStream splits bound their own per-operation
@@ -1004,6 +1047,7 @@ impl RunningWorker {
                                     !accept_hint.load(std::sync::atomic::Ordering::Relaxed);
                                 if cooling || full {
                                     let _ = stores.work_queue.fail(&item.lease, true).await;
+                                    bounced.store(true, std::sync::atomic::Ordering::Relaxed);
                                     return;
                                 }
                             }
@@ -1325,10 +1369,12 @@ impl RunningWorker {
                 let _ = t.await;
                 enum_task = None;
             }
-            for t in reader_tasks.iter_mut() {
+            // Drop each handle once awaited: after a timeout the abort loop below must not
+            // poll a finished JoinHandle again (that panics and skips the lease release).
+            while let Some(t) = reader_tasks.first_mut() {
                 let _ = t.await;
+                reader_tasks.remove(0);
             }
-            reader_tasks.clear();
         })
         .await
         .is_ok();

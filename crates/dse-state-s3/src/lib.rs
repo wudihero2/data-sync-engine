@@ -23,6 +23,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+pub mod counting;
 pub mod meta;
 pub use meta::{
     S3ApiTokenStore, S3ApprovalStore, S3AuditStore, S3ConfigStore, S3MetaStore, S3SessionStore,
@@ -33,6 +34,13 @@ pub use meta::{
 pub fn install_rustls_crypto_provider() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// Retries per request: OpenDAL's exponential backoff (1 s, 2 s, 4 s; at most 3 retries, so 4
+/// attempts) with jitter, so many tables or pods failing together during an outage do not
+/// retry in lockstep. See "Backend load budgets" in `docs/testing.md`.
+pub(crate) fn retry_layer() -> RetryLayer {
+    RetryLayer::new().with_jitter()
 }
 
 #[derive(Clone)]
@@ -77,7 +85,7 @@ impl S3StateStore {
         Self {
             op: op
                 .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(30)))
-                .layer(RetryLayer::new()),
+                .layer(retry_layer()),
             sequences: Arc::new(Mutex::new(BTreeMap::new())),
             keep: 10,
         }

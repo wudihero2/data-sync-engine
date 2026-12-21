@@ -20,6 +20,9 @@
 //! 5. Re-apply the last `rewind_window` of log batches to the new Live.
 //!
 //! The epoch must not change meanwhile (a SwitchSource aborts the DataInit).
+//!
+//! The swap records a per-job receipt ([`crate::swap_receipt`]). A retry of a job whose swap
+//! already committed skips steps 1 to 4 and only re-runs step 5.
 
 use crate::context::{PipelineContext, TableEntry};
 use crate::ops::owner_exists;
@@ -30,8 +33,8 @@ use dse_core::{Error, Result, Split, seq};
 use dse_engine::payload::RawMeta;
 use dse_engine::traits::retention_deadline_ms;
 use dse_engine::{
-    ApplyRequest, EngineSource, EnumeratorLease, RawTarget, RawWriteBatch, TableCheckpointState,
-    TableSchema, worker_no,
+    ApplyRequest, EngineSource, EnumeratorLease, RawTarget, RawWriteBatch, SwapTarget,
+    TableCheckpointState, TableSchema, worker_no,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -67,6 +70,16 @@ pub(crate) async fn run_cdc(
     lease: &EnumeratorLease,
 ) -> Result<DataInitOutcome> {
     let table = entry.ddl.binding.schema.table.clone();
+    if let Some(done) = crate::swap_receipt::recover(
+        ctx.control.config().as_ref(),
+        ctx.sinks.swap.as_ref(),
+        &table,
+        job_id,
+    )
+    .await?
+    {
+        return finish_swapped(ctx, &table, &done, job_id).await;
+    }
     if !owner_exists(ctx, &table).await? {
         return Err(Error::InvalidInput(format!(
             "DataInit of {table} needs its CdcStream running (in any worker)"
@@ -86,6 +99,77 @@ pub(crate) async fn run_cdc(
         lease,
     )
     .await
+}
+
+/// Facts step 5 needs, recorded with the swap intent.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CdcResume {
+    epoch: u32,
+    p: u64,
+    swap_source_ms: i64,
+}
+
+/// Finish a job whose swap already committed (its receipt was lost): step 5 only.
+async fn finish_swapped(
+    ctx: &PipelineContext,
+    table: &str,
+    done: &crate::swap_receipt::SwapRecord,
+    job_id: u64,
+) -> Result<DataInitOutcome> {
+    let resume: CdcResume = serde_json::from_value(done.resume.clone())
+        .map_err(|e| Error::Backend(format!("swap receipt of {table}: {e}")))?;
+    let rewind_batches = rewind_live(
+        ctx,
+        table,
+        resume.epoch,
+        resume.p,
+        resume.swap_source_ms,
+        job_id,
+    )
+    .await?;
+    let receipt = done.receipt();
+    Ok(DataInitOutcome {
+        target: "cdc",
+        captured_serial: Some(resume.p),
+        live_rows: receipt.live_rows_after_swap,
+        backup_rows: receipt.backup_rows_in_shadow,
+        rewind_batches,
+        backup_retain_until_ms: done.retain_until_ms,
+    })
+}
+
+/// Step 5: re-apply the log of the `rewind_window` before the swap to the new Live.
+async fn rewind_live(
+    ctx: &PipelineContext,
+    table: &str,
+    epoch: u32,
+    p: u64,
+    swap_ms: i64,
+    job_id: u64,
+) -> Result<usize> {
+    let since =
+        swap_ms.saturating_sub(i64::try_from(ctx.settings.rewind_window.as_millis()).unwrap_or(0));
+    let batch_ids = ctx.sinks.log.batch_ids_since(table, since).await?;
+    let (Some(&lo), Some(&hi)) = (batch_ids.first(), batch_ids.last()) else {
+        return Ok(0);
+    };
+    let permit = ctx.write_gate.acquire_shared(table, &ctx.worker_id).await?;
+    let r = ctx
+        .sinks
+        .applier
+        .apply_log_to_raw(&ApplyRequest {
+            table: table.to_string(),
+            target: RawTarget::Live,
+            batch_id_from: lo,
+            batch_id_to: hi,
+            epoch_filter: Some(epoch),
+            min_serial_exclusive: Some(p),
+            job_id,
+        })
+        .await;
+    let _ = permit.release().await;
+    r?;
+    Ok(batch_ids.len())
 }
 
 async fn same_epoch(
@@ -344,7 +428,21 @@ async fn steps(
         }
         lease.renew_now().await?;
         permit.guard().check()?;
-        swap.swap_shadow(table).await
+        let resume = CdcResume {
+            epoch,
+            p,
+            swap_source_ms: source.current_time_ms(),
+        };
+        crate::swap_receipt::ReceiptSwap::new(
+            Arc::clone(swap),
+            Arc::clone(ctx.control.config()),
+            Arc::clone(&ctx.clock),
+            job_id,
+            retention,
+        )
+        .with_resume(serde_json::to_value(&resume).map_err(|e| Error::Backend(e.to_string()))?)
+        .swap_shadow(table)
+        .await
     }
     .await;
     let _ = permit.release().await;
@@ -353,27 +451,7 @@ async fn steps(
     let now_ms = ctx.now_ms();
 
     // 5. Re-apply the recent log to the new Live.
-    let since =
-        swap_ms.saturating_sub(i64::try_from(ctx.settings.rewind_window.as_millis()).unwrap_or(0));
-    let batch_ids = log.batch_ids_since(table, since).await?;
-    let mut rewind_batches = 0;
-    if let (Some(&lo), Some(&hi)) = (batch_ids.first(), batch_ids.last()) {
-        let permit = ctx.write_gate.acquire_shared(table, &ctx.worker_id).await?;
-        let r = applier
-            .apply_log_to_raw(&ApplyRequest {
-                table: table.to_string(),
-                target: RawTarget::Live,
-                batch_id_from: lo,
-                batch_id_to: hi,
-                epoch_filter: Some(epoch),
-                min_serial_exclusive: Some(p),
-                job_id,
-            })
-            .await;
-        let _ = permit.release().await;
-        r?;
-        rewind_batches = batch_ids.len();
-    }
+    let rewind_batches = rewind_live(ctx, table, epoch, p, swap_ms, job_id).await?;
     Ok(DataInitOutcome {
         target: "cdc",
         captured_serial: Some(p),

@@ -175,8 +175,11 @@ impl Doris {
             transactions: Arc::new(tokio::sync::Semaphore::new(limit)),
             visibility_ms: Arc::default(),
             adaptive_flush: true,
+            // Reuse keep-alive connections across buffered Content-Length Stream Load requests,
+            // bounded to `limit` idle sockets per BE host and evicted after 30 s.
             http: reqwest::Client::builder()
-                .pool_max_idle_per_host(0)
+                .pool_max_idle_per_host(limit)
+                .pool_idle_timeout(Duration::from_secs(30))
                 .connect_timeout(connect)
                 .read_timeout(read)
                 .timeout(read)
@@ -415,9 +418,80 @@ mod tests {
             apply_oom(&err("MEM_LIMIT_EXCEEDED"), &mut a),
             Some(OomAction::Retry)
         );
+        for secs in [2, 4, 8] {
+            assert_eq!(
+                apply_oom(&err("MEM_LIMIT_EXCEEDED"), &mut a),
+                Some(OomAction::RetryAfter(std::time::Duration::from_secs(secs)))
+            );
+        }
         assert_eq!(
             apply_oom(&err("MEM_LIMIT_EXCEEDED"), &mut a),
             Some(OomAction::PauseTable)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_load_reuses_http_keep_alive_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let body = r#"{"Status":"Success","TxnId":1}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            4,
+        )
+        .unwrap();
+        *client.backends.write().await = vec![format!("http://{addr}")];
+
+        for batch in 1..=10 {
+            client
+                .load(
+                    "log",
+                    "t",
+                    batch,
+                    Format::JsonLines,
+                    LoadMode::TwoPhase,
+                    b"{\"a\":1}\n".to_vec(),
+                )
+                .await
+                .unwrap();
+        }
+        server.abort();
+        let opened = accepts.load(Ordering::SeqCst);
+        assert!(
+            opened <= 2,
+            "expected HTTP keep-alive reuse (<= 2 TCP accepts for 10 loads), got {opened}"
         );
     }
 }

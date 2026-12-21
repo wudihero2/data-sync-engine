@@ -32,10 +32,7 @@ use chrono::{DateTime, Utc};
 use dse_core::console::*;
 use dse_core::traits::{ConfigEntry, ConfigStore};
 use dse_core::{Error, Result};
-use opendal::{
-    ErrorKind, Operator,
-    layers::{RetryLayer, TimeoutLayer},
-};
+use opendal::{ErrorKind, Operator, layers::TimeoutLayer};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -81,7 +78,7 @@ impl Obj {
     fn new(op: Operator) -> Self {
         let op = op
             .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(30)))
-            .layer(RetryLayer::new());
+            .layer(crate::retry_layer());
         let cap = op.info().capability();
         Self {
             if_not_exists: cap.write_with_if_not_exists(),

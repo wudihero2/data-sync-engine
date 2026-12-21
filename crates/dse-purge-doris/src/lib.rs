@@ -35,19 +35,29 @@ use dse_core::meta_columns::MetaColumn;
 use dse_core::traits::ConfigStore;
 use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Pool, Row, Value as MySqlValue};
+use mysql_async::{Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, Value as MySqlValue};
 use std::collections::{BTreeMap, HashSet};
 use tracing::info;
 
+/// Maximum MySQL connections held by one `DorisPurgeClient` pool (worker or server preview).
+/// Contributes `+4` per worker and `+4` per server to the cluster cap formula:
+/// `W * (L_sink + L_state + 4_dq + 4_reconcile + 4_purge) + S * (8_meta + 8_state + 4_purge)`.
+pub const DEFAULT_PURGE_POOL_MAX_CONNS: usize = 4;
+
 /// Build `mysql_async::OptsBuilder` for Apache Doris FE MySQL protocol.
-/// Sets `prefer_socket(false)` because Doris FE rejects `SELECT @@socket`.
+/// Sets `prefer_socket(false)` because Doris FE rejects `SELECT @@socket`, and bounds the pool
+/// to [`DEFAULT_PURGE_POOL_MAX_CONNS`].
 pub fn doris_pool_opts(
     host: impl Into<String>,
     port: u16,
     user: impl Into<String>,
     password: Option<String>,
 ) -> OptsBuilder {
+    let pool_opts = PoolOpts::default().with_constraints(
+        PoolConstraints::new(0, DEFAULT_PURGE_POOL_MAX_CONNS).expect("valid pool bounds"),
+    );
     let mut builder = OptsBuilder::default()
+        .pool_opts(pool_opts)
         .ip_or_hostname(host.into())
         .tcp_port(port)
         .user(Some(user.into()))
@@ -989,6 +999,15 @@ mod tests {
     /// A purge can fail after it already dropped some partitions (the loop stops at the first
     /// failing DDL). The replay guard must already cover the cutoff then, or a Replay could start
     /// inside the purged range and read a log with holes.
+    #[test]
+    fn doris_pool_opts_sets_bounded_pool_constraints() {
+        let opts = mysql_async::Opts::from(doris_pool_opts("127.0.0.1", 9030, "root", None));
+        assert_eq!(
+            opts.pool_opts().constraints().max(),
+            DEFAULT_PURGE_POOL_MAX_CONNS
+        );
+    }
+
     #[tokio::test]
     async fn failed_execution_still_records_the_replay_guard() {
         let store = Local::default();

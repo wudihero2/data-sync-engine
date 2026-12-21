@@ -137,6 +137,18 @@ async fn build_executor(
     if let Some(ms) = d.control_poll_ms {
         settings.control_poll = Duration::from_millis(ms.max(1));
     }
+    if let Some(retries) = d.aimd_floor_retries {
+        settings.aimd_floor_retries = retries;
+    }
+    if let Some(secs) = d.aimd_floor_backoff_secs {
+        settings.aimd_floor_backoff = Duration::from_secs(secs);
+    }
+    if let Some(secs) = d.oom_cooldown_secs {
+        settings.oom_recovery.cooldown = Duration::from_secs(secs);
+    }
+    if let Some(cap) = d.oom_max_pauses {
+        settings.oom_recovery.max_pauses = cap;
+    }
     if let Some(cap) = d.max_poll_serials {
         settings.max_poll_serials = Some(cap.max(1));
     }

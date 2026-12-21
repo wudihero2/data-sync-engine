@@ -478,16 +478,45 @@ impl ConfigRepo {
         item: SyncTableConfig,
         expected: Option<u64>,
     ) -> Result<Versioned<SyncTableConfig>> {
+        self.put_table_inner(item, expected, false).await
+    }
+
+    /// An explicit pause (including an already paused table) revokes automatic resume.
+    pub(crate) async fn set_table_paused(
+        &self,
+        mut item: SyncTableConfig,
+        expected: u64,
+        paused: bool,
+    ) -> Result<Versioned<SyncTableConfig>> {
+        item.paused = paused;
+        self.put_table_inner(item, Some(expected), true).await
+    }
+
+    async fn put_table_inner(
+        &self,
+        item: SyncTableConfig,
+        expected: Option<u64>,
+        operator_action: bool,
+    ) -> Result<Versioned<SyncTableConfig>> {
         item.validate()?;
-        let val = serde_json::to_value(&item).map_err(|e| Error::Backend(e.to_string()))?;
-        let entry = self
-            .store
-            .put(
-                &dse_pipeline::control::sync_table_config_key(&item.name),
-                expected,
-                val,
-            )
-            .await?;
+        let key = dse_pipeline::control::sync_table_config_key(&item.name);
+        let mut val = serde_json::to_value(&item).map_err(|e| Error::Backend(e.to_string()))?;
+        if let Some(version) = expected {
+            let current = self
+                .store
+                .get(&key)
+                .await?
+                .filter(|row| row.version == version)
+                .ok_or(Error::Conflict)?;
+            let field = dse_pipeline::control::OOM_PAUSE_FIELD;
+            if let Some(runtime) = current.value.get(field).filter(|v| v.is_object()) {
+                val[field] = runtime.clone();
+                if operator_action || current.value["paused"] != val["paused"] {
+                    val[field]["resume_at_ms"] = Value::Null;
+                }
+            }
+        }
+        let entry = self.store.put(&key, expected, val).await?;
         self.add_index(TABLES_INDEX, &item.name).await?;
         Ok(Versioned {
             item,
@@ -1003,6 +1032,44 @@ impl CheckpointSummary {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[tokio::test]
+    async fn table_edit_preserves_oom_state_but_explicit_pause_revokes_auto_resume() {
+        let store = Arc::new(dse_coord_local::Local::default());
+        let repo = ConfigRepo::new(store.clone());
+        let table: SyncTableConfig = serde_json::from_value(serde_json::json!({
+            "name": "t", "source": "ora", "mode": "batch_full",
+            "src_table": "T", "uk_cols": ["ID"], "group_commit": "off",
+            "two_phase_commit": false, "paused": true
+        }))
+        .unwrap();
+        let key = dse_pipeline::control::sync_table_config_key("t");
+        let saved = repo.put_table(table.clone(), None).await.unwrap();
+        let mut original = serde_json::to_value(&table).unwrap();
+        original["oom_pause"] = serde_json::json!({"count": 2, "resume_at_ms": 10});
+        let oom = store
+            .put(&key, Some(saved.version), original)
+            .await
+            .unwrap();
+
+        let edited = repo
+            .put_table(table.clone(), Some(oom.version))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(&key).await.unwrap().unwrap().value["oom_pause"]["resume_at_ms"],
+            10
+        );
+        let paused = repo
+            .set_table_paused(table, edited.version, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(&key).await.unwrap().unwrap().value["oom_pause"],
+            serde_json::json!({"count": 2, "resume_at_ms": null})
+        );
+        assert!(paused.item.paused);
+    }
 
     #[test]
     fn sync_table_validation_enforces_mode_and_group_commit_rules() {

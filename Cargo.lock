@@ -1118,6 +1118,7 @@ dependencies = [
  "dse-core",
  "dse-engine",
  "dse-jobs",
+ "dse-state-s3",
  "http",
  "http-body-util",
  "k8s-openapi",
@@ -1157,6 +1158,8 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

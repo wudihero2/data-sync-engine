@@ -24,6 +24,7 @@ pub mod runners;
 pub mod schema;
 pub mod source;
 pub mod stream;
+pub mod swap_receipt;
 pub mod switch;
 
 pub use bootstrap::{BootstrapReport, TableSpec, bootstrap_table};

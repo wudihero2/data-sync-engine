@@ -103,6 +103,12 @@ pub enum ElectionStep {
     NoLeader,
 }
 
+/// Minimum gap between leader-record reads (a Kubernetes `GET Lease`, or an S3 read of the
+/// election object) made to route coordination calls. Without it, every routed call during a
+/// leader handover read the record, so the API load grew with tables × renewals. The
+/// election loop's own reads (one per `retry_period`) are separate and refresh the cache.
+pub const LEADER_REFRESH_FLOOR: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone)]
 struct CachedLeader {
     addr: String,
@@ -147,6 +153,9 @@ struct NodeInner {
     clock: Arc<dyn WallClock>,
     leader_state: Arc<RwLock<Option<Arc<LeaderMemoryState>>>>,
     cached_leader: RwLock<Option<CachedLeader>>,
+    /// Single-flight guard and wall-clock time of the last routing refresh
+    /// ([`LEADER_REFRESH_FLOOR`]), on the same clock as lease expiry.
+    leader_refresh: tokio::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     min_observed_term: AtomicU64,
     rpc: RpcClient,
     config_target: ConfigTargetSlot,
@@ -424,6 +433,7 @@ impl K8sCoordNode {
                 clock,
                 leader_state,
                 cached_leader: RwLock::new(None),
+                leader_refresh: tokio::sync::Mutex::new(None),
                 min_observed_term: AtomicU64::new(0),
                 rpc: RpcClient::new(shared_secret),
                 config_target,
@@ -778,7 +788,33 @@ impl K8sCoordNode {
         })
     }
 
+    /// Re-read the leader record for routing, at most once per [`LEADER_REFRESH_FLOOR`] per
+    /// pod. Concurrent callers wait for one read and share its result; callers inside the
+    /// floor with no usable cached leader fail fast with a retryable backend error.
     async fn refresh_leader(&self) -> Result<CachedLeader> {
+        let mut last = self.inner.leader_refresh.lock().await;
+        let now = self.inner.clock.now_utc();
+        // A clock that stepped backwards counts as elapsed.
+        let recent = last.is_some_and(|at| {
+            now >= at && (now - at).to_std().is_ok_and(|d| d < LEADER_REFRESH_FLOOR)
+        });
+        if recent {
+            if let Some(cached) = self.inner.cached_leader.read().await.clone()
+                && cached.addr != self.inner.listen_addr
+                && cached.term >= self.observed_term()
+            {
+                // Another caller refreshed while this one waited.
+                return Ok(cached);
+            }
+            return Err(Error::Backend(
+                "no active leader available (leader record re-read recently)".into(),
+            ));
+        }
+        *last = Some(now);
+        self.read_leader_record().await
+    }
+
+    async fn read_leader_record(&self) -> Result<CachedLeader> {
         let rec = self
             .inner
             .election

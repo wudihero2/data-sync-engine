@@ -351,6 +351,7 @@ async fn oom_pause_survives_takeover_and_resume_rereads_tail_and_holes() {
         vec![oracle.clone()],
     );
     c.settings.batch_rows = 1;
+    c.settings.oom_recovery.cooldown = Duration::from_secs(60);
     let key = sync_table_config_key(T);
     c.stores
         .config
@@ -384,13 +385,22 @@ async fn oom_pause_survives_takeover_and_resume_rereads_tail_and_holes() {
 
     oracle.commit_tx(tx).unwrap();
     oracle.insert(T, "tail", 4).unwrap();
-    c.doris.inject_oom_failures(1);
+    c.doris.inject_oom_failures(4);
+    for secs in [2, 4, 8] {
+        assert_eq!(stream.step().await.unwrap(), CdcStepOutcome::RetryingOnOom);
+        clock.advance(Duration::from_secs(secs));
+    }
     assert_eq!(stream.step().await.unwrap(), CdcStepOutcome::PausedOnOom);
     assert!(owner.pause.is_paused(T));
     let buffered = stream.lock().await.as_ref().unwrap().pending_flush_delay();
     assert!(buffered.is_some());
     let paused = c.stores.config.get(&key).await.unwrap().unwrap();
-    assert_eq!(paused.value, json!({"paused": true, "source": "MFGA"}));
+    assert_eq!(paused.value["paused"], true);
+    assert_eq!(paused.value["source"], "MFGA");
+    assert_eq!(
+        paused.value["oom_pause"],
+        json!({"count": 1, "resume_at_ms": clock.now_ms() + 60_000})
+    );
     assert_eq!(
         c.stores.state.load(T).await.unwrap().unwrap().state,
         saved.state
@@ -415,20 +425,17 @@ async fn oom_pause_survives_takeover_and_resume_rereads_tail_and_holes() {
         saved.state
     );
 
-    c.stores
-        .config
-        .put(
-            &key,
-            Some(paused.version),
-            json!({"paused": false, "source": "MFGA"}),
-        )
-        .await
-        .unwrap();
+    let remaining = paused.value["oom_pause"]["resume_at_ms"].as_u64().unwrap() - clock.now_ms();
+    clock.advance(Duration::from_millis(remaining - 1));
+    assert_eq!(stream.step().await.unwrap(), CdcStepOutcome::Paused);
+    clock.advance(Duration::from_millis(1));
     assert!(matches!(
         stream.step().await.unwrap(),
         CdcStepOutcome::Processed { rows_logged: 2, .. }
     ));
     assert!(!replacement.pause.is_paused(T));
+    let resumed = c.stores.config.get(&key).await.unwrap().unwrap();
+    assert_eq!(resumed.value, json!({"paused": false, "source": "MFGA"}));
     assert_eq!(c.raw_v(), oracle.rows(T));
     assert!(
         stream

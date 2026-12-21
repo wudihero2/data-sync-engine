@@ -275,6 +275,14 @@ pub struct DorisPipelineConfig {
     /// Optional max batch wait in ms (`DSE_PIPELINE_MAX_WAIT_MS`).
     #[serde(default)]
     pub max_wait_ms: Option<u64>,
+    #[serde(default)]
+    pub aimd_floor_retries: Option<u64>,
+    #[serde(default)]
+    pub aimd_floor_backoff_secs: Option<u64>,
+    #[serde(default)]
+    pub oom_cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub oom_max_pauses: Option<u64>,
     /// Extend small CDC flush intervals under Doris publish pressure.
     #[serde(default = "default_true")]
     pub adaptive_flush: bool,
@@ -597,6 +605,10 @@ impl WorkerConfig {
                     control_poll_ms: None,
                     checkpoint_interval_secs: None,
                     max_wait_ms: None,
+                    aimd_floor_retries: None,
+                    aimd_floor_backoff_secs: None,
+                    oom_cooldown_secs: None,
+                    oom_max_pauses: None,
                     adaptive_flush: true,
                 });
             entry.mysql_host = host;
@@ -658,6 +670,19 @@ impl WorkerConfig {
             if let Some(v) = get("DSE_PIPELINE_MAX_WAIT_MS") {
                 entry.max_wait_ms = Some(parse_u64("DSE_PIPELINE_MAX_WAIT_MS", &v)?);
             }
+            if let Some(v) = get("DSE_PIPELINE_AIMD_FLOOR_RETRIES") {
+                entry.aimd_floor_retries = Some(parse_u64("DSE_PIPELINE_AIMD_FLOOR_RETRIES", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_AIMD_FLOOR_BACKOFF_SECS") {
+                entry.aimd_floor_backoff_secs =
+                    Some(parse_u64("DSE_PIPELINE_AIMD_FLOOR_BACKOFF_SECS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_OOM_COOLDOWN_SECS") {
+                entry.oom_cooldown_secs = Some(parse_u64("DSE_PIPELINE_OOM_COOLDOWN_SECS", &v)?);
+            }
+            if let Some(v) = get("DSE_PIPELINE_OOM_MAX_PAUSES") {
+                entry.oom_max_pauses = Some(parse_u64("DSE_PIPELINE_OOM_MAX_PAUSES", &v)?);
+            }
         }
 
         Ok(())
@@ -692,8 +717,10 @@ impl WorkerConfig {
                     .into(),
             ));
         }
-        if self.poll_interval_ms == 0 {
-            return Err(Error::InvalidInput("poll_interval_ms must be > 0".into()));
+        if self.poll_interval_ms < MIN_POLL_INTERVAL_MS {
+            return Err(Error::InvalidInput(format!(
+                "poll_interval_ms must be at least {MIN_POLL_INTERVAL_MS}"
+            )));
         }
         if self.oracle_concurrency_limit == 0 || self.doris_concurrency_limit == 0 {
             return Err(Error::InvalidInput(
@@ -885,6 +912,12 @@ fn default_lease_renew_interval_secs() -> u64 {
     5
 }
 
+/// Floor for `poll_interval_ms`. The idle work-queue poll runs once per interval per worker
+/// (`W / interval` coordination requests per second), so a typo such as `1` must not turn into
+/// a 1000 QPS poll against PG, SQLite or the k8s/s3 leader. See "Backend load budgets" in
+/// `docs/testing.md`.
+pub const MIN_POLL_INTERVAL_MS: u64 = 10;
+
 fn default_poll_interval_ms() -> u64 {
     200
 }
@@ -1062,6 +1095,10 @@ tables:
             ("DSE_PIPELINE_CONTROL_POLL_MS", "3000"),
             ("DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS", "5"),
             ("DSE_PIPELINE_MAX_WAIT_MS", "1500"),
+            ("DSE_PIPELINE_AIMD_FLOOR_RETRIES", "5"),
+            ("DSE_PIPELINE_AIMD_FLOOR_BACKOFF_SECS", "7"),
+            ("DSE_PIPELINE_OOM_COOLDOWN_SECS", "90"),
+            ("DSE_PIPELINE_OOM_MAX_PAUSES", "7"),
             ("DSE_PIPELINE_ADAPTIVE_FLUSH", "false"),
         ]);
         cfg.apply_env_with(|k| env.get(k).map(|s| (*s).to_string()))
@@ -1080,6 +1117,10 @@ tables:
         assert_eq!(dp.control_poll_ms, Some(3000));
         assert_eq!(dp.checkpoint_interval_secs, Some(5));
         assert_eq!(dp.max_wait_ms, Some(1500));
+        assert_eq!(dp.aimd_floor_retries, Some(5));
+        assert_eq!(dp.aimd_floor_backoff_secs, Some(7));
+        assert_eq!(dp.oom_cooldown_secs, Some(90));
+        assert_eq!(dp.oom_max_pauses, Some(7));
         assert!(!dp.adaptive_flush);
         cfg.validate().unwrap();
     }

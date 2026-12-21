@@ -58,6 +58,53 @@ impl WorkerNotifierBridge {
 
 #[async_trait]
 impl Notifier for WorkerNotifierBridge {
+    async fn notify_oom_pause(
+        &self,
+        table: &str,
+        pause: dse_core::batching::OomPauseState,
+    ) -> Result<()> {
+        let kind = AlertKind::AimdFloorPause;
+        let (severity, recovery) = match pause.resume_at_ms {
+            None => (
+                AlertSeverity::Critical,
+                "Manual resume required.".to_string(),
+            ),
+            Some(ms) => {
+                let severity = match pause.count {
+                    1 => AlertSeverity::Info,
+                    2 => AlertSeverity::Warning,
+                    _ => AlertSeverity::Critical,
+                };
+                let deadline = i64::try_from(ms)
+                    .ok()
+                    .and_then(chrono::DateTime::<Utc>::from_timestamp_millis)
+                    .map_or_else(|| format!("Unix timestamp {ms} ms"), |at| at.to_rfc3339());
+                (severity, format!("Automatic retry at {deadline}."))
+            }
+        };
+        let now = Utc::now();
+        let event = AlertEvent {
+            code: kind.code().to_string(),
+            kind: Some(kind),
+            severity,
+            subject: format!("CDC OOM pause {} for {table}", pause.count),
+            message: format!(
+                "Doris returned MEM_LIMIT_EXCEEDED after retrying at the AIMD floor. {recovery}"
+            ),
+            table: Some(table.to_owned()),
+            metadata: BTreeMap::new(),
+            occurred_at: now,
+            dedup_key: format!(
+                "pipeline:{}:{table}:{}:{}",
+                kind.code(),
+                pause.count,
+                now.timestamp_millis()
+            ),
+        };
+        self.alerts.emit(&event).await;
+        Ok(())
+    }
+
     async fn notify(&self, subject: &str, message: &str) -> Result<()> {
         let lower = subject.to_ascii_lowercase();
         let (kind, severity) = if lower.contains("datainit") && lower.contains("fail") {

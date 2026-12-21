@@ -37,7 +37,7 @@ use dse_core::traits::{
 };
 use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Pool};
+use mysql_async::{Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
@@ -70,17 +70,31 @@ const CHUNKED_BLOB_KEY: &str = "__dse_chunked_blob_v1";
 const MAX_KEY_LEN: usize = 256;
 const GLOBAL_META_KEY: &str = "global";
 
+/// Default upper bound on connections per `dse-state-doris` MySQL pool (used by `dse-server`
+/// metaStore/auditStore and stateStore reader pools; `dse-worker` overrides its stateStore pool
+/// with `doris_concurrency_limit`).
+///
+/// Cluster connection budget formula across `W` workers and `S` servers:
+/// `W * (L_sink + L_state + 4_dq + 4_reconcile + 4_purge) + S * (8_meta + 8_state + 4_purge)`.
+pub const DEFAULT_META_POOL_MAX_CONNS: usize = 8;
+
 /// Build `mysql_async::OptsBuilder` configured for Apache Doris FE's MySQL protocol.
 ///
 /// Sets `prefer_socket(false)` because Doris FE rejects `mysql_async`'s default
-/// localhost `SELECT @@socket` probe (`Unsupported system variable: socket`).
+/// localhost `SELECT @@socket` probe (`Unsupported system variable: socket`), and bounds the
+/// pool to [`DEFAULT_META_POOL_MAX_CONNS`] so callers never inherit the driver's 100-connection
+/// default.
 pub fn doris_pool_opts(
     host: impl Into<String>,
     port: u16,
     user: impl Into<String>,
     password: Option<String>,
 ) -> OptsBuilder {
+    let pool_opts = PoolOpts::default().with_constraints(
+        PoolConstraints::new(0, DEFAULT_META_POOL_MAX_CONNS).expect("valid pool bounds"),
+    );
     let mut builder = OptsBuilder::default()
+        .pool_opts(pool_opts)
         .ip_or_hostname(host.into())
         .tcp_port(port)
         .user(Some(user.into()))
@@ -967,6 +981,15 @@ mod tests {
             .checkpoint_insert_sql(&c(7, json!(2)), Some(newer))
             .unwrap();
         assert!(sql.contains(&format!(", {newer}, ")), "{sql}");
+    }
+
+    #[test]
+    fn doris_pool_opts_sets_bounded_pool_constraints() {
+        let opts = mysql_async::Opts::from(doris_pool_opts("127.0.0.1", 9030, "root", None));
+        assert_eq!(
+            opts.pool_opts().constraints().max(),
+            DEFAULT_META_POOL_MAX_CONNS
+        );
     }
 
     #[test]

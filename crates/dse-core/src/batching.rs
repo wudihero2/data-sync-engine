@@ -1,5 +1,6 @@
 //! Caller supplies elapsed time since the last flush, including idle time.
 use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,14 +18,32 @@ impl TriggerPolicy {
 #[derive(Debug, PartialEq, Eq)]
 pub enum OomAction {
     Retry,
+    RetryAfter(Duration),
     PauseTable,
 }
+
+pub const DEFAULT_OOM_FLOOR_RETRIES: u64 = 3;
+pub const DEFAULT_OOM_FLOOR_BACKOFF: Duration = Duration::from_secs(2);
+const MAX_OOM_FLOOR_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Runtime state stored alongside the configured pause flag. A deadline is present only
+/// for an OOM pause that the stream owner is allowed to clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OomPauseState {
+    pub count: u64,
+    pub resume_at_ms: Option<u64>,
+}
+
 pub struct Aimd {
     size: u64,
     floor: u64,
     ceiling: u64,
     successes: u64,
     threshold: u64,
+    floor_retries: u64,
+    floor_failures: u64,
+    floor_backoff: Duration,
+    next_floor_backoff: Duration,
 }
 impl Aimd {
     pub fn new(initial: u64, floor: u64, ceiling: u64, successes: u64) -> Result<Self> {
@@ -39,7 +58,26 @@ impl Aimd {
             ceiling,
             successes: 0,
             threshold: successes,
+            floor_retries: DEFAULT_OOM_FLOOR_RETRIES,
+            floor_failures: 0,
+            floor_backoff: DEFAULT_OOM_FLOOR_BACKOFF,
+            next_floor_backoff: DEFAULT_OOM_FLOOR_BACKOFF,
         })
+    }
+    pub fn with_floor_retry_policy(mut self, retries: u64, backoff: Duration) -> Self {
+        self.floor_retries = retries;
+        self.floor_backoff = backoff.min(MAX_OOM_FLOOR_BACKOFF);
+        self.reset_floor_retries();
+        self
+    }
+    fn reset_floor_retries(&mut self) {
+        self.floor_failures = 0;
+        self.next_floor_backoff = self.floor_backoff;
+    }
+    pub fn probe_at_floor(&mut self) {
+        self.size = self.floor;
+        self.reset_floor_retries();
+        self.successes = 0;
     }
     pub fn size(&self) -> u64 {
         self.size
@@ -47,12 +85,20 @@ impl Aimd {
     pub fn oom(&mut self) -> OomAction {
         self.successes = 0;
         if self.size == self.floor {
-            return OomAction::PauseTable;
+            if self.floor_failures >= self.floor_retries {
+                self.reset_floor_retries();
+                return OomAction::PauseTable;
+            }
+            let delay = self.next_floor_backoff;
+            self.next_floor_backoff = delay.saturating_mul(2).min(MAX_OOM_FLOOR_BACKOFF);
+            self.floor_failures += 1;
+            return OomAction::RetryAfter(delay);
         }
         self.size = (self.size / 2).max(self.floor);
         OomAction::Retry
     }
     pub fn success(&mut self) {
+        self.reset_floor_retries();
         self.successes += 1;
         if self.successes == self.threshold {
             self.size = self
@@ -97,11 +143,38 @@ mod tests {
         assert_eq!(a.size(), 27);
         a.oom();
         assert_eq!(a.size(), 25);
+        for secs in [2, 4, 8] {
+            assert_eq!(a.oom(), OomAction::RetryAfter(Duration::from_secs(secs)));
+        }
         assert_eq!(a.oom(), OomAction::PauseTable);
         a.success();
         assert_eq!(a.size(), 25);
         a.success();
         assert_eq!(a.size(), 27);
+    }
+    #[test]
+    fn a_success_replenishes_the_floor_retry_budget() {
+        let base = Duration::from_secs(3);
+        let mut a = Aimd::new(1, 1, 1, 3)
+            .unwrap()
+            .with_floor_retry_policy(1, base);
+        assert_eq!(a.oom(), OomAction::RetryAfter(base));
+        a.success();
+        assert_eq!(a.oom(), OomAction::RetryAfter(base));
+        assert_eq!(a.oom(), OomAction::PauseTable);
+    }
+    #[test]
+    fn configured_floor_backoff_doubles_up_to_the_cap() {
+        let mut a = Aimd::new(1, 1, 1, 3)
+            .unwrap()
+            .with_floor_retry_policy(4, Duration::from_secs(10));
+        for secs in [10, 20, 30, 30] {
+            assert_eq!(a.oom(), OomAction::RetryAfter(Duration::from_secs(secs)));
+        }
+        assert_eq!(a.oom(), OomAction::PauseTable);
+        assert_eq!(a.oom(), OomAction::RetryAfter(Duration::from_secs(10)));
+        let mut a = a.with_floor_retry_policy(1, Duration::MAX);
+        assert_eq!(a.oom(), OomAction::RetryAfter(MAX_OOM_FLOOR_BACKOFF));
     }
     proptest! { #[test] fn bounds(ops in proptest::collection::vec(any::<bool>(),0..1000)) {
         let mut a=Aimd::new(100,3,1000,3).unwrap();

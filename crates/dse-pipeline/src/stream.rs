@@ -66,6 +66,8 @@ pub fn cdc_config(
     cfg.trigger.max_wait = s.max_wait;
     cfg.aimd_initial = rows;
     cfg.aimd_ceiling = rows.saturating_mul(5).max(rows);
+    cfg.aimd_floor_retries = s.aimd_floor_retries;
+    cfg.aimd_floor_backoff = s.aimd_floor_backoff;
     cfg
 }
 
@@ -121,6 +123,7 @@ struct Running {
     queue: Arc<Local>,
     cache: Prefetched,
     oom_pause_pending: Option<PendingOomPause>,
+    oom_reset_pending: bool,
 }
 
 /// One table's CDC stream (see the module docs).
@@ -222,8 +225,10 @@ impl CdcHandle {
         });
         // Backlog splits go to a queue of this job only (split ids restart at 1 per job).
         let queue = Arc::new(Local::new(Arc::clone(&ctx.clock)));
+        let mut cfg = cdc_config(ctx, entry.schema(), &self.params, self.job_id);
+        cfg.notify_oom_pause = false;
         let mut job = CdcStreamJob::start(
-            cdc_config(ctx, entry.schema(), &self.params, self.job_id),
+            cfg,
             Arc::clone(&ctx.leases),
             source,
             Arc::clone(&ctx.sinks.log),
@@ -249,6 +254,7 @@ impl CdcHandle {
             queue,
             cache,
             oom_pause_pending: None,
+            oom_reset_pending: false,
         })
     }
 
@@ -285,6 +291,7 @@ impl CdcHandle {
                 self.persist_oom_pause(r).await?;
                 return Ok(CdcStepOutcome::Paused);
             }
+            self.persist_oom_reset(r).await?;
         }
         let snapshot = self
             .ctx
@@ -298,7 +305,32 @@ impl CdcHandle {
         let Some(r) = g.as_mut() else {
             return Ok(CdcStepOutcome::Idle);
         };
-        if let Some(paused) = snapshot.paused
+        let mut paused = snapshot.paused;
+        let now_ms = u64::try_from(self.ctx.clock.now().as_millis()).unwrap_or(u64::MAX);
+        if paused == Some(true)
+            && snapshot
+                .oom_pause
+                .and_then(|state| state.resume_at_ms)
+                .is_some_and(|at| now_ms >= at)
+        {
+            r.job.renew_lease().await?;
+            if self
+                .ctx
+                .control
+                .resume_after_oom(&self.table, now_ms)
+                .await?
+            {
+                r.job.probe_at_aimd_floor();
+            }
+            self.ctx.control.invalidate_poll(&self.table).await;
+            paused = self
+                .ctx
+                .control
+                .poll(&self.table, self.ctx.settings.control_poll)
+                .await?
+                .paused;
+        }
+        if let Some(paused) = paused
             && paused != self.ctx.pause.is_paused(&self.table)
         {
             if paused {
@@ -308,10 +340,16 @@ impl CdcHandle {
             }
         }
         let out = r.job.step_once(false).await;
+        let logged = r.job.take_log_write_success();
         self.steps.fetch_add(1, Ordering::Relaxed);
+        if !matches!(out, Ok(CdcStepOutcome::PausedOnOom)) && logged && snapshot.oom_pause.is_some()
+        {
+            r.oom_reset_pending = true;
+            self.persist_oom_reset(r).await?;
+        }
         match &out {
             Ok(CdcStepOutcome::PausedOnOom) => {
-                r.oom_pause_pending = Some(PendingOomPause::default());
+                r.oom_pause_pending = Some(PendingOomPause::new(logged));
                 self.persist_oom_pause(r).await?;
             }
             Ok(CdcStepOutcome::Processed {
@@ -337,7 +375,15 @@ impl CdcHandle {
             Ok(CdcStepOutcome::EnqueuedBacklogSplits(n)) => {
                 let n = *n;
                 drop(g);
-                self.drain_backlog(n).await?;
+                let backlog = self.drain_backlog(n).await;
+                if let Some(r) = self.job.lock().await.as_mut()
+                    && r.job.take_log_write_success()
+                    && snapshot.oom_pause.is_some()
+                {
+                    r.oom_reset_pending = true;
+                    self.persist_oom_reset(r).await?;
+                }
+                backlog?;
                 return out;
             }
             Err(_) => {
@@ -351,11 +397,25 @@ impl CdcHandle {
     async fn persist_oom_pause(&self, running: &mut Running) -> Result<()> {
         running.job.renew_lease().await?;
         if let Some(pending) = &mut running.oom_pause_pending {
-            self.ctx
+            let now_ms = u64::try_from(self.ctx.clock.now().as_millis()).unwrap_or(u64::MAX);
+            let state = self
+                .ctx
                 .control
-                .pause_after_oom(&self.table, pending)
+                .pause_after_oom(&self.table, pending, self.ctx.settings.oom_recovery, now_ms)
                 .await?;
             running.oom_pause_pending = None;
+            if let Some(state) = state {
+                let _ = self.ctx.notifier.notify_oom_pause(&self.table, state).await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_oom_reset(&self, running: &mut Running) -> Result<()> {
+        if running.oom_reset_pending {
+            running.job.renew_lease().await?;
+            self.ctx.control.reset_oom_count(&self.table).await?;
+            running.oom_reset_pending = false;
         }
         Ok(())
     }
@@ -542,22 +602,31 @@ impl CdcHandle {
     }
 
     /// Step until [`Self::stop`], context shutdown or lease loss. Transient errors are reported
-    /// through the notifier and retried with backoff (polled rows are kept by the job).
+    /// through the notifier and retried with jittered exponential backoff (polled rows are kept
+    /// by the job). Doris BE `-235` (too many versions) uses a higher backoff floor (`2 s -> 60 s`)
+    /// so cumulative compaction can catch up without shrinking AIMD batch size.
     pub async fn run(&self, ctx: &PipelineContext) -> Result<StreamStats> {
         let poll = self.poll_interval();
-        let mut backoff = poll;
+        let mut backoff = RetryBackoff::new(&self.table, poll);
         let mut alerted = false;
         while !self.is_stopped() && !ctx.shutdown.is_shutdown() {
             match self.step().await {
                 Ok(CdcStepOutcome::Processed { .. } | CdcStepOutcome::EnqueuedBacklogSplits(_)) => {
-                    backoff = poll;
+                    backoff.reset();
                     alerted = false;
                 }
                 Ok(CdcStepOutcome::Shutdown) => break,
                 Ok(outcome) => {
-                    backoff = poll;
+                    backoff.reset();
                     alerted = false;
-                    let delay = if matches!(outcome, CdcStepOutcome::Idle) {
+                    let delay = if matches!(outcome, CdcStepOutcome::RetryingOnOom) {
+                        self.job
+                            .lock()
+                            .await
+                            .as_ref()
+                            .and_then(|r| r.job.oom_retry_delay())
+                            .map_or(poll, |remaining| poll.min(remaining))
+                    } else if matches!(outcome, CdcStepOutcome::Idle) {
                         self.job
                             .lock()
                             .await
@@ -585,11 +654,17 @@ impl CdcHandle {
                     if lost {
                         tracing::warn!(table = %self.table, "stream lease lost");
                     }
-                    tokio::time::sleep(backoff.max(ctx.settings.lease_ttl / 10)).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    let delay = backoff.next_non_oom().max(ctx.settings.lease_ttl / 10);
+                    tokio::time::sleep(delay).await;
                 }
                 Err(e) => {
-                    tracing::warn!(table = %self.table, error = %e, "CDC step failed");
+                    let too_many_versions = is_too_many_versions(&e);
+                    tracing::warn!(
+                        table = %self.table,
+                        too_many_versions,
+                        error = %e,
+                        "CDC step failed"
+                    );
                     if !alerted {
                         alerted = true;
                         let _ = ctx
@@ -597,8 +672,8 @@ impl CdcHandle {
                             .notify(&format!("CDC error: {}", self.table), &e.to_string())
                             .await;
                     }
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    let delay = backoff.next_for(&e);
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
@@ -742,4 +817,164 @@ pub async fn load_checkpoint(
 /// Is an operation finished? (used by tests and waiting runners).
 pub fn op_finished(state: OpState) -> bool {
     matches!(state, OpState::Done | OpState::Failed)
+}
+
+const NON_OOM_MIN_BACKOFF: Duration = Duration::from_millis(500);
+const NON_OOM_MAX_BACKOFF: Duration = Duration::from_secs(30);
+const TOO_MANY_VERSIONS_MIN_BACKOFF: Duration = Duration::from_secs(2);
+const TOO_MANY_VERSIONS_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Detect Doris BE `-235` / too-many-tablet-versions errors (including tagged errors from
+/// `dse-sink-doris::log_sink::map_load_error`).
+pub(crate) fn is_too_many_versions(e: &Error) -> bool {
+    let Error::Backend(text) = e else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("too_many_versions")
+        || lower.contains("too many versions")
+        || lower.contains("too many tablet versions")
+        || lower.contains("errcode = -235")
+        || lower.contains("code=-235")
+        || lower.contains("[-235]")
+        || lower.contains("[e-235]")
+        || lower.contains(" -235 ")
+        || lower.contains("(-235)")
+}
+
+/// Exponential backoff with deterministic per-table +/-25% jitter (`[0.75x, 1.25x]`) and separate
+/// floors/caps for general non-OOM errors (`500 ms -> 30 s`) vs Doris `-235` compaction pressure
+/// (`2 s -> 60 s`).
+pub(crate) struct RetryBackoff {
+    table_seed: u64,
+    non_oom_base: Duration,
+    non_oom_cur: Duration,
+    tmv_cur: Duration,
+    attempt: u64,
+}
+
+impl RetryBackoff {
+    pub(crate) fn new(table: &str, poll: Duration) -> Self {
+        // FNV-1a 64-bit hash of the table name so sibling tables jitter independently.
+        let mut seed: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in table.as_bytes() {
+            seed ^= u64::from(*b);
+            seed = seed.wrapping_mul(0x0100_0000_01b3);
+        }
+        let non_oom_base = poll.max(NON_OOM_MIN_BACKOFF);
+        Self {
+            table_seed: seed,
+            non_oom_base,
+            non_oom_cur: non_oom_base,
+            tmv_cur: TOO_MANY_VERSIONS_MIN_BACKOFF,
+            attempt: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.non_oom_cur = self.non_oom_base;
+        self.tmv_cur = TOO_MANY_VERSIONS_MIN_BACKOFF;
+        self.attempt = 0;
+    }
+
+    fn jitter(&mut self, base: Duration, cap: Duration) -> Duration {
+        self.attempt = self.attempt.saturating_add(1);
+        // SplitMix64 mixing of (table_seed, attempt) -> permille in [750, 1250].
+        let mut z = self
+            .table_seed
+            .wrapping_add(self.attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        let permille = 750 + (z % 501); // 0.75x ..= 1.25x
+        let ms = base.as_millis() as u64;
+        let jittered = ms.saturating_mul(permille) / 1000;
+        Duration::from_millis(jittered.max(1)).min(cap)
+    }
+
+    pub(crate) fn next_non_oom(&mut self) -> Duration {
+        let base = self.non_oom_cur;
+        self.non_oom_cur = (base * 2).min(NON_OOM_MAX_BACKOFF);
+        self.jitter(base, NON_OOM_MAX_BACKOFF)
+    }
+
+    pub(crate) fn next_too_many_versions(&mut self) -> Duration {
+        let base = self.tmv_cur;
+        self.tmv_cur = (base * 2).min(TOO_MANY_VERSIONS_MAX_BACKOFF);
+        self.jitter(base, TOO_MANY_VERSIONS_MAX_BACKOFF)
+    }
+
+    pub(crate) fn next_for(&mut self, e: &Error) -> Duration {
+        if is_too_many_versions(e) {
+            self.next_too_many_versions()
+        } else {
+            self.next_non_oom()
+        }
+    }
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn too_many_versions_backs_off_with_jitter_and_drops_load_rate() {
+        let err =
+            Error::Backend("TOO_MANY_VERSIONS: [E-235] too many versions for tablet 42".into());
+        assert!(is_too_many_versions(&err));
+
+        let mut b_a = RetryBackoff::new("table_a", Duration::from_millis(200));
+        let mut b_b = RetryBackoff::new("table_b", Duration::from_millis(200));
+        // Distinct tables receive different jittered delays (no thundering herd).
+        let d_a1 = b_a.next_for(&err);
+        let d_b1 = b_b.next_for(&err);
+        assert!(d_a1 >= Duration::from_millis(1500) && d_a1 <= Duration::from_millis(2500));
+        assert!(d_b1 >= Duration::from_millis(1500) && d_b1 <= Duration::from_millis(2500));
+        assert_ne!(d_a1, d_b1, "jitter should spread sibling tables");
+
+        // Over 60 virtual seconds of continuous -235 errors, attempts stay <= 6 (vs ~300 at 200 ms).
+        let mut b = RetryBackoff::new("lot_hist", Duration::from_millis(200));
+        let start = tokio::time::Instant::now();
+        let mut attempts = 0usize;
+        while start.elapsed() < Duration::from_secs(60) {
+            attempts += 1;
+            let delay = b.next_for(&err);
+            assert!(delay <= TOO_MANY_VERSIONS_MAX_BACKOFF);
+            tokio::time::sleep(delay).await;
+        }
+        assert!(
+            attempts <= 6,
+            "expected <= 6 attempts in 60 s under -235 backoff, got {attempts}"
+        );
+        b.reset();
+        let after_reset = b.next_for(&err);
+        assert!(after_reset <= Duration::from_millis(2500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_oom_doris_outage_backs_off_bounded_over_60s() {
+        let err = Error::Backend("FE unavailable: connection refused".into());
+        assert!(!is_too_many_versions(&err));
+
+        let mut b = RetryBackoff::new("mfg__lot_hist", Duration::from_millis(100));
+        let start = tokio::time::Instant::now();
+        let mut attempts = 0usize;
+        let mut max_delay = Duration::ZERO;
+        while start.elapsed() < Duration::from_secs(60) {
+            attempts += 1;
+            let delay = b.next_for(&err);
+            assert!(delay <= NON_OOM_MAX_BACKOFF);
+            max_delay = max_delay.max(delay);
+            tokio::time::sleep(delay).await;
+        }
+        // 500ms -> 1s -> 2s -> 4s -> 8s -> 16s -> 30s -> ~7-9 attempts over 60 s (vs 600 at 100ms).
+        assert!(
+            attempts <= 9,
+            "expected <= 9 attempts in 60 s FE outage, got {attempts}"
+        );
+        assert!(
+            max_delay >= Duration::from_secs(12),
+            "backoff should escalate toward 30 s cap, max seen {max_delay:?}"
+        );
+    }
 }

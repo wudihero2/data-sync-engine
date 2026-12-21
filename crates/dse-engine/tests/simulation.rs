@@ -67,22 +67,32 @@ struct SimStats {
     ooms_injected: usize,
 }
 
-async fn step_with_operator_resume(
+async fn step_with_oom_cooldown(
     cdc: &mut CdcStreamJob,
     pause: &PauseController,
     table: &str,
+    clock: &ManualClock,
+    resume_at: &mut Option<u64>,
 ) -> CdcStepOutcome {
-    // Injected OOMs are transient. Model the operator resuming a table after the fault clears.
-    if pause.is_paused(table) {
+    // The engine-only simulation models the owner's cooldown with an accelerated clock.
+    // Cross-owner CAS and the cap are exercised against the real pipeline in its tests.
+    if resume_at.is_some_and(|at| clock.now_ms() >= at) {
+        *resume_at = None;
         pause.resume(table);
+        cdc.probe_at_aimd_floor();
     }
-    cdc.step_once(false).await.unwrap()
+    let outcome = cdc.step_once(false).await.unwrap();
+    if outcome == CdcStepOutcome::PausedOnOom {
+        *resume_at = Some(clock.now_ms() + 1_000);
+    }
+    outcome
 }
 
 async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     let mut rng = Rng::new(seed);
     let table = "sim_tbl";
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let mut oom_resume_at = None;
     let coord = Arc::new(Local::new(Arc::clone(&clock) as _));
     // Alternate overlapping / inverted serial spaces between MFGA and MFGB across seeds:
     // - even seeds: MFGA starts high (500_000+), MFGB starts low (10+) -> exposes epoch_filter bugs!
@@ -400,7 +410,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
 
         // Advance CDC engine step regularly and check global monotonic non-regression on raw_v!
         if step % 2 == 0 || active_di.is_some() {
-            step_with_operator_resume(&mut cdc, &pause, table).await;
+            step_with_oom_cooldown(&mut cdc, &pause, table, &clock, &mut oom_resume_at).await;
         }
         for (k, r) in &lot_raw_v(&doris, table) {
             if let Some(&prev_max) = high_water_live_ver.get(k) {
@@ -474,7 +484,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     if let Some((mut di, pre_versions)) = active_di.take() {
         while !di.is_done() {
             clock.advance(Duration::from_secs(1));
-            step_with_operator_resume(&mut cdc, &pause, table).await;
+            step_with_oom_cooldown(&mut cdc, &pause, table, &clock, &mut oom_resume_at).await;
             di.advance_step(
                 &cdc,
                 active_oracle.as_ref(),
@@ -507,8 +517,10 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     }
 
     for _ in 0..80 {
-        clock.advance(Duration::from_secs(1));
-        let outcome = step_with_operator_resume(&mut cdc, &pause, table).await;
+        let tick = Duration::from_secs(1);
+        clock.advance(cdc.oom_retry_delay().map_or(tick, |retry| retry.max(tick)));
+        let outcome =
+            step_with_oom_cooldown(&mut cdc, &pause, table, &clock, &mut oom_resume_at).await;
         if outcome == CdcStepOutcome::Idle {
             break;
         }
@@ -601,7 +613,7 @@ async fn scenario_q_deterministic_simulation_200_seeds() {
 
 #[tokio::test]
 async fn scenario_q_regression_seed_17192() {
-    // The final OOM injection pauses the stream at the AIMD floor during quiescence.
+    // The final OOM injection exercises a floor retry during quiescence.
     tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(17192, 120))
         .await
         .expect("seed 17192 timed out after 10s");

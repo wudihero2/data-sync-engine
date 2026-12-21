@@ -19,9 +19,11 @@
 use crate::payload::{TableSchema, meta_datum};
 use crate::row::{Datum, Row, RowKey, datum_at, datum_epoch_ms, datums_to_array, sortable_key};
 use crate::testkit::{LotView, lot_key, lot_row, lot_schema, lot_view};
+use crate::traits::BackupRetention;
 use crate::traits::{
     ApplyReceipt, ApplyRequest, CdcOp, EngineSource, LogBatch, LogSink, LogWriteReceipt,
-    OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, SwapReceipt, SwapTarget,
+    OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, ShadowMarker, SwapReceipt,
+    SwapTarget,
 };
 use arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
 use async_trait::async_trait;
@@ -877,6 +879,9 @@ struct DorisTableState {
     batch_id_collisions: usize,
     live: BTreeMap<RowKey, FakeRawRow>,
     shadow: Option<BTreeMap<RowKey, FakeRawRow>>,
+    /// Backup marker on Shadow: set by a swap (it travels with the old Live), cleared when a
+    /// new Shadow is prepared or the Shadow is dropped.
+    shadow_marker: Option<ShadowMarker>,
 }
 
 impl DorisTableState {
@@ -915,7 +920,12 @@ pub struct FakeDoris {
     oom_row_threshold: AtomicU64,
     inject_oom_remaining: AtomicUsize,
     write_barrier: Mutex<Option<Arc<InFlightWriteBarrier>>>,
+    shadows_prepared: AtomicUsize,
+    swaps_committed: AtomicUsize,
 }
+
+/// Retention the fake writes into its backup markers (it never drops backups itself).
+pub const FAKE_BACKUP_RETENTION_MS: u64 = 72 * 3_600_000;
 
 impl Default for FakeDoris {
     fn default() -> Self {
@@ -1050,6 +1060,8 @@ impl FakeDoris {
             oom_row_threshold: AtomicU64::new(u64::MAX),
             inject_oom_remaining: AtomicUsize::new(0),
             write_barrier: Mutex::new(None),
+            shadows_prepared: AtomicUsize::new(0),
+            swaps_committed: AtomicUsize::new(0),
         }
     }
 
@@ -1070,6 +1082,22 @@ impl FakeDoris {
     /// Reject the next `count` `write_log` calls with `MEM_LIMIT_EXCEEDED`.
     pub fn inject_oom_failures(&self, count: usize) {
         self.inject_oom_remaining.store(count, Ordering::SeqCst);
+    }
+
+    /// `prepare_shadow` calls so far (one per rebuild).
+    pub fn shadows_prepared(&self) -> usize {
+        self.shadows_prepared.load(Ordering::SeqCst)
+    }
+
+    /// Swaps that committed so far; each one leaves a backup behind.
+    pub fn swaps_committed(&self) -> usize {
+        self.swaps_committed.load(Ordering::SeqCst)
+    }
+
+    /// Put a backup marker on `table`'s Shadow, as an older swap would have left it.
+    pub fn set_shadow_marker(&self, table: &str, marker: Option<ShadowMarker>) {
+        let mut g = self.tables.lock().unwrap();
+        g.entry(table.to_string()).or_default().shadow_marker = marker;
     }
 
     pub fn unsynchronized_swaps(&self) -> usize {
@@ -1416,6 +1444,8 @@ impl SwapTarget for FakeDoris {
         let mut g = self.tables.lock().unwrap();
         let tbl = g.entry(table.to_string()).or_default();
         tbl.shadow = Some(BTreeMap::new());
+        tbl.shadow_marker = None;
+        self.shadows_prepared.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1432,6 +1462,13 @@ impl SwapTarget for FakeDoris {
     }
 
     async fn swap_shadow(&self, table: &str) -> Result<SwapReceipt> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.swap_shadow_at(table, now).await
+    }
+
+    async fn swap_shadow_at(&self, table: &str, swapped_at_ms: u64) -> Result<SwapReceipt> {
         if self.in_flight_live_writes.load(Ordering::SeqCst) > 0 {
             self.unsynchronized_swaps.fetch_add(1, Ordering::SeqCst);
         }
@@ -1446,6 +1483,15 @@ impl SwapTarget for FakeDoris {
         let live_rows = tbl.live.values().filter(|r| !r.is_deleted).count() as u64;
         let backup_rows = shadow_map.values().filter(|r| !r.is_deleted).count() as u64;
         tbl.shadow = Some(shadow_map);
+        tbl.shadow_marker = Some(ShadowMarker {
+            retention: BackupRetention {
+                table: table.to_string(),
+                swapped_at_ms,
+                retain_until_ms: swapped_at_ms.saturating_add(FAKE_BACKUP_RETENTION_MS),
+            },
+            prepared: true,
+        });
+        self.swaps_committed.fetch_add(1, Ordering::SeqCst);
         Ok(SwapReceipt {
             table: table.to_string(),
             live_rows_after_swap: live_rows,
@@ -1457,7 +1503,15 @@ impl SwapTarget for FakeDoris {
         let mut g = self.tables.lock().unwrap();
         if let Some(tbl) = g.get_mut(table) {
             tbl.shadow = None;
+            tbl.shadow_marker = None;
         }
         Ok(())
+    }
+
+    async fn shadow_marker(&self, table: &str) -> Result<Option<ShadowMarker>> {
+        let g = self.tables.lock().unwrap();
+        Ok(g.get(table)
+            .filter(|t| t.shadow.is_some())
+            .and_then(|t| t.shadow_marker.clone()))
     }
 }
