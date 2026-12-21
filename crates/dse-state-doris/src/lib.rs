@@ -1141,7 +1141,10 @@ mod tests {
             parse_manifest(&serde_json::from_str(winning_json).unwrap()).unwrap();
         assert_eq!(winning_manifest.blob_id, newer_id);
         let rows = blobs.get(&winning_manifest.blob_id).unwrap().clone();
-        assert_eq!(reassemble_chunks(&winning_manifest, rows).unwrap(), newer_val);
+        assert_eq!(
+            reassemble_chunks(&winning_manifest, rows).unwrap(),
+            newer_val
+        );
 
         // GC respects grace period before retiring superseded blobs.
         let mut gc = BlobGc::default();
@@ -1165,9 +1168,7 @@ mod tests {
         // Missing chunk
         assert!(reassemble_chunks(&m, vec![(0, "{\"a\":".into())]).is_err());
         // Wrong chunk index
-        assert!(
-            reassemble_chunks(&m, vec![(0, "{\"a\":".into()), (2, "1234}".into())]).is_err()
-        );
+        assert!(reassemble_chunks(&m, vec![(0, "{\"a\":".into()), (2, "1234}".into())]).is_err());
         // Wrong byte length
         assert!(reassemble_chunks(&m, vec![(0, "{\"a\":".into()), (1, "1}".into())]).is_err());
         // Valid reassembly

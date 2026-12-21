@@ -437,10 +437,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             .await
             .expect("stale save acknowledged by MOW");
         assert_eq!(
-            state_store
-                .load(".dse-meta-leader-snapshot")
-                .await
-                .unwrap(),
+            state_store.load(".dse-meta-leader-snapshot").await.unwrap(),
             Some(cp)
         );
 
@@ -469,7 +466,12 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             .expect("cas update to inline value");
         assert_eq!(v2.version, 2);
         assert_eq!(
-            config_store.get("large:snapshot").await.unwrap().unwrap().value,
+            config_store
+                .get("large:snapshot")
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
             json!({"compact": true})
         );
     })
