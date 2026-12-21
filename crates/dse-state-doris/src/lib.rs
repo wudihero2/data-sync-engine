@@ -38,18 +38,35 @@ use dse_core::traits::{
 use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, OptsBuilder, Pool};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
 pub const DEFAULT_DATABASE: &str = "dse_meta";
 pub const DEFAULT_CHECKPOINT_TABLE: &str = "dse_checkpoint";
 pub const DEFAULT_CONFIG_TABLE: &str = "dse_config";
 pub const DEFAULT_CONFIG_META_TABLE: &str = "dse_config_meta";
+pub const DEFAULT_BLOB_CHUNK_TABLE: &str = "dse_blob_chunk";
 pub const DEFAULT_REPLICATION_NUM: u32 = 1;
 
+/// Serialized JSON payloads up to this byte size are stored inline in `dse_checkpoint` /
+/// `dse_config`; larger payloads are split across `dse_blob_chunk` rows so no single MySQL
+/// statement approaches Doris FE's `max_allowed_packet` (16 MiB default, 1 MiB in older versions).
+pub const INLINE_THRESHOLD_BYTES: usize = 256 * 1024;
+
+/// Maximum unescaped UTF-8 byte length of one `dse_blob_chunk.data` row. Even under worst-case
+/// SQL escaping (2×), one `INSERT` statement stays under 513 KiB (< 1 MiB).
+pub const BLOB_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Grace period before best-effort deletion of a superseded blob's chunks, so concurrent readers
+/// that observed the previous manifest can finish reading its chunks.
+const BLOB_GC_GRACE: Duration = Duration::from_secs(60);
+
+const CHUNKED_BLOB_KEY: &str = "__dse_chunked_blob_v1";
 const MAX_KEY_LEN: usize = 256;
 const GLOBAL_META_KEY: &str = "global";
 
@@ -81,6 +98,7 @@ pub struct DorisMetaOptions {
     pub checkpoint_table: String,
     pub config_table: String,
     pub config_meta_table: String,
+    pub blob_chunk_table: String,
     pub replication_num: u32,
 }
 
@@ -91,6 +109,7 @@ impl Default for DorisMetaOptions {
             checkpoint_table: DEFAULT_CHECKPOINT_TABLE.to_string(),
             config_table: DEFAULT_CONFIG_TABLE.to_string(),
             config_meta_table: DEFAULT_CONFIG_META_TABLE.to_string(),
+            blob_chunk_table: DEFAULT_BLOB_CHUNK_TABLE.to_string(),
             replication_num: DEFAULT_REPLICATION_NUM,
         }
     }
@@ -112,6 +131,7 @@ impl DorisMetaOptions {
         validate_ident(&self.checkpoint_table)?;
         validate_ident(&self.config_table)?;
         validate_ident(&self.config_meta_table)?;
+        validate_ident(&self.blob_chunk_table)?;
         if self.replication_num == 0 {
             return Err(Error::InvalidInput(
                 "replication_num must be positive".into(),
@@ -183,6 +203,28 @@ impl DorisMetaOptions {
             self.database, self.config_meta_table, self.replication_num
         ))
     }
+
+    /// DDL for the chunked-blob table storing large `dse_checkpoint` / `dse_config` payloads
+    /// (such as k8s/s3 `LeaderSnapshot`) in bounded rows so no single `INSERT` exceeds
+    /// `max_allowed_packet`.
+    pub fn blob_chunk_table_ddl(&self) -> Result<String> {
+        self.validate()?;
+        Ok(format!(
+            "CREATE TABLE IF NOT EXISTS `{}`.`{}` (\
+                `blob_id` VARCHAR(128) NOT NULL, \
+                `chunk_idx` INT NOT NULL, \
+                `data` STRING NOT NULL, \
+                `created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
+             ) \
+             UNIQUE KEY (`blob_id`, `chunk_idx`) \
+             DISTRIBUTED BY HASH (`blob_id`) BUCKETS 4 \
+             PROPERTIES (\
+                \"replication_num\" = \"{}\", \
+                \"enable_unique_key_merge_on_write\" = \"true\"\
+             )",
+            self.database, self.blob_chunk_table, self.replication_num
+        ))
+    }
 }
 
 fn backend_err(e: impl std::fmt::Display) -> Error {
@@ -241,6 +283,229 @@ pub fn quote_sql_string(s: &str) -> String {
     out
 }
 
+/// Manifest stored in `dse_checkpoint.state` or `dse_config.value` when a serialized JSON
+/// payload exceeds [`INLINE_THRESHOLD_BYTES`]. Chunks are always written to `dse_blob_chunk`
+/// under a unique `blob_id` *before* this manifest is inserted, so:
+/// - a crash mid-write leaves the previous manifest/inline value intact;
+/// - stale writers with lower `(token, write_seq)` or CAS versions write under distinct
+///   `blob_id`s and cannot corrupt the winning payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BlobManifest {
+    blob_id: String,
+    chunks: u32,
+    total_bytes: usize,
+}
+
+fn new_blob_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "b-{}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Split `s` into valid UTF-8 chunks, each at most `max_bytes` bytes long.
+fn split_utf8_chunks(s: &str, max_bytes: usize) -> Vec<&str> {
+    let limit = max_bytes.max(4);
+    let mut out = Vec::with_capacity(s.len().div_ceil(limit).max(1));
+    let mut start = 0;
+    while start < s.len() {
+        let mut end = (start + limit).min(s.len());
+        while end > start && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push(&s[start..end]);
+        start = end;
+    }
+    out
+}
+
+fn blob_chunk_insert_sql(
+    db: &str,
+    chunk_table: &str,
+    blob_id: &str,
+    chunk_idx: u32,
+    data: &str,
+) -> String {
+    format!(
+        "INSERT INTO `{db}`.`{chunk_table}` (`blob_id`, `chunk_idx`, `data`) \
+         VALUES ({}, {chunk_idx}, {})",
+        quote_sql_string(blob_id),
+        quote_sql_string(data)
+    )
+}
+
+fn encode_manifest_json(m: &BlobManifest) -> Result<String> {
+    let mut obj = serde_json::Map::with_capacity(1);
+    obj.insert(
+        CHUNKED_BLOB_KEY.to_string(),
+        serde_json::to_value(m).map_err(backend_err)?,
+    );
+    serde_json::to_string(&Value::Object(obj)).map_err(backend_err)
+}
+
+fn parse_manifest(v: &Value) -> Option<BlobManifest> {
+    let obj = v.as_object()?;
+    if obj.len() != 1 {
+        return None;
+    }
+    let inner = obj.get(CHUNKED_BLOB_KEY)?;
+    serde_json::from_value(inner.clone()).ok()
+}
+
+fn reassemble_chunks(manifest: &BlobManifest, rows: Vec<(u32, String)>) -> Result<Value> {
+    let expected = manifest.chunks as usize;
+    if rows.len() != expected {
+        return Err(Error::Backend(format!(
+            "incomplete chunked blob '{}': expected {expected} chunks, got {}",
+            manifest.blob_id,
+            rows.len()
+        )));
+    }
+    let mut assembled = String::with_capacity(manifest.total_bytes);
+    for (idx, (chunk_idx, data)) in rows.into_iter().enumerate() {
+        if chunk_idx as usize != idx {
+            return Err(Error::Backend(format!(
+                "corrupt chunked blob '{}': expected chunk {idx}, got {chunk_idx}",
+                manifest.blob_id
+            )));
+        }
+        assembled.push_str(&data);
+    }
+    if assembled.len() != manifest.total_bytes {
+        return Err(Error::Backend(format!(
+            "corrupt chunked blob '{}': expected {} bytes, got {}",
+            manifest.blob_id,
+            manifest.total_bytes,
+            assembled.len()
+        )));
+    }
+    serde_json::from_str(&assembled).map_err(backend_err)
+}
+
+/// Tracks recently superseded `blob_id`s per logical key for delayed best-effort cleanup.
+#[derive(Default)]
+struct BlobGc {
+    latest_by_key: BTreeMap<String, String>,
+    retired: VecDeque<(String, Instant)>,
+}
+
+impl BlobGc {
+    fn record(&mut self, key: &str, new_blob_id: Option<String>, now: Instant) {
+        let prev = match new_blob_id {
+            Some(id) => self.latest_by_key.insert(key.to_string(), id),
+            None => self.latest_by_key.remove(key),
+        };
+        if let Some(old_id) = prev {
+            self.retired.push_back((old_id, now));
+        }
+    }
+
+    fn drain_due(&mut self, now: Instant) -> Vec<String> {
+        let mut due = Vec::new();
+        while let Some((_, retired_at)) = self.retired.front() {
+            if now.saturating_duration_since(*retired_at) >= BLOB_GC_GRACE {
+                if let Some((id, _)) = self.retired.pop_front() {
+                    due.push(id);
+                }
+            } else {
+                break;
+            }
+        }
+        due
+    }
+}
+
+async fn ensure_blob_table(
+    conn: &mut Conn,
+    opts: &DorisMetaOptions,
+    ready: &AtomicBool,
+) -> Result<()> {
+    if !ready.load(Ordering::Acquire) {
+        let ddl = opts.blob_chunk_table_ddl()?;
+        conn.query_drop(ddl).await.map_err(backend_err)?;
+        ready.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Prepare `payload_json` for storage: return it inline when `<= INLINE_THRESHOLD_BYTES`, or
+/// write bounded chunks into `dse_blob_chunk` and return the compact manifest JSON plus the
+/// allocated `blob_id`.
+async fn store_payload_json(
+    conn: &mut Conn,
+    opts: &DorisMetaOptions,
+    blob_table_ready: &AtomicBool,
+    payload_json: String,
+) -> Result<(String, Option<String>)> {
+    if payload_json.len() <= INLINE_THRESHOLD_BYTES {
+        return Ok((payload_json, None));
+    }
+    ensure_blob_table(conn, opts, blob_table_ready).await?;
+    let blob_id = new_blob_id();
+    let chunks = split_utf8_chunks(&payload_json, BLOB_CHUNK_BYTES);
+    let chunk_count = u32::try_from(chunks.len()).map_err(|_| Error::Overflow)?;
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let sql = blob_chunk_insert_sql(
+            &opts.database,
+            &opts.blob_chunk_table,
+            &blob_id,
+            idx as u32,
+            chunk,
+        );
+        conn.query_drop(sql).await.map_err(backend_err)?;
+    }
+    let manifest = BlobManifest {
+        blob_id: blob_id.clone(),
+        chunks: chunk_count,
+        total_bytes: payload_json.len(),
+    };
+    let manifest_json = encode_manifest_json(&manifest)?;
+    Ok((manifest_json, Some(blob_id)))
+}
+
+async fn resolve_stored_json(
+    conn: &mut Conn,
+    opts: &DorisMetaOptions,
+    raw_json: &str,
+) -> Result<Value> {
+    let val: Value = serde_json::from_str(raw_json).map_err(backend_err)?;
+    let Some(manifest) = parse_manifest(&val) else {
+        return Ok(val);
+    };
+    let sql = format!(
+        "SELECT `chunk_idx`, `data` FROM `{}`.`{}` WHERE `blob_id` = {} ORDER BY `chunk_idx` ASC",
+        opts.database,
+        opts.blob_chunk_table,
+        quote_sql_string(&manifest.blob_id)
+    );
+    let rows: Vec<(u32, String)> = conn.query(sql).await.map_err(backend_err)?;
+    reassemble_chunks(&manifest, rows)
+}
+
+async fn gc_retired_blobs(conn: &mut Conn, opts: &DorisMetaOptions, gc: &std::sync::Mutex<BlobGc>) {
+    let due = gc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain_due(Instant::now());
+    for blob_id in due {
+        let sql = format!(
+            "DELETE FROM `{}`.`{}` WHERE `blob_id` = {}",
+            opts.database,
+            opts.blob_chunk_table,
+            quote_sql_string(&blob_id)
+        );
+        if let Err(e) = conn.query_drop(sql).await {
+            tracing::debug!(blob_id = %blob_id, error = %e, "best-effort blob chunk cleanup failed");
+        }
+    }
+}
+
 /// Largest per-holder write sequence (63 bits, so `token << 63 | seq` fits a positive `LARGEINT`).
 const MAX_HOLDER_SEQ: u64 = (1 << 63) - 1;
 
@@ -259,14 +524,18 @@ pub struct DorisStateStore {
     sequenced: bool,
     /// Last holder sequence used per `(table, token)`.
     holder_seqs: Arc<std::sync::Mutex<BTreeMap<(String, u64), u64>>>,
+    blob_table_ready: Arc<AtomicBool>,
+    blob_gc: Arc<std::sync::Mutex<BlobGc>>,
 }
 
 impl DorisStateStore {
-    /// Ensure the checkpoint table exists in `opts.database` and return the store.
+    /// Ensure the checkpoint and blob-chunk tables exist in `opts.database` and return the store.
     pub async fn new(pool: Pool, opts: DorisMetaOptions) -> Result<Self> {
         let ddl = opts.checkpoint_table_ddl()?;
+        let blob_ddl = opts.blob_chunk_table_ddl()?;
         let mut conn = pool.get_conn().await.map_err(backend_err)?;
         conn.query_drop(ddl).await.map_err(backend_err)?;
+        conn.query_drop(blob_ddl).await.map_err(backend_err)?;
         let found: Option<u64> = conn
             .query_first(format!(
                 "SELECT COUNT(*) FROM information_schema.columns \
@@ -285,21 +554,23 @@ impl DorisStateStore {
                  regress a checkpoint; recreate the table to enable the per-holder sequence"
             );
         }
-        Ok(Self::build(pool, opts, sequenced))
+        Ok(Self::build(pool, opts, sequenced, true))
     }
 
     /// Construct without running DDL (assumes the table already exists with `write_seq`).
     pub fn from_existing(pool: Pool, opts: DorisMetaOptions) -> Result<Self> {
         opts.validate()?;
-        Ok(Self::build(pool, opts, true))
+        Ok(Self::build(pool, opts, true, false))
     }
 
-    fn build(pool: Pool, opts: DorisMetaOptions, sequenced: bool) -> Self {
+    fn build(pool: Pool, opts: DorisMetaOptions, sequenced: bool, blob_ready: bool) -> Self {
         Self {
             pool,
             opts,
             sequenced,
             holder_seqs: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            blob_table_ready: Arc::new(AtomicBool::new(blob_ready)),
+            blob_gc: Arc::new(std::sync::Mutex::new(BlobGc::default())),
         }
     }
 
@@ -317,28 +588,37 @@ impl DorisStateStore {
         write_seq(token, *last)
     }
 
+    fn checkpoint_insert_raw_sql(
+        &self,
+        table: &str,
+        token: u64,
+        state_json: &str,
+        write_seq: Option<i128>,
+    ) -> Result<String> {
+        validate_key("table", table)?;
+        let db = &self.opts.database;
+        let tbl = &self.opts.checkpoint_table;
+        let table = quote_sql_string(table);
+        let state = quote_sql_string(state_json);
+        Ok(match write_seq {
+            Some(seq) => format!(
+                "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `write_seq`, `state`) \
+                 VALUES ({table}, {token}, {seq}, {state})"
+            ),
+            None => format!(
+                "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `state`) \
+                 VALUES ({table}, {token}, {state})"
+            ),
+        })
+    }
+
     /// The `INSERT` for one checkpoint carrying `write_seq` (`None` for a table without the
     /// column). Exposed for integration tests that replay a delayed write.
     #[doc(hidden)]
     pub fn checkpoint_insert_sql(&self, c: &Checkpoint, write_seq: Option<i128>) -> Result<String> {
         validate_key("table", &c.table)?;
         let state_json = serde_json::to_string(&c.state).map_err(backend_err)?;
-        let db = &self.opts.database;
-        let tbl = &self.opts.checkpoint_table;
-        let table = quote_sql_string(&c.table);
-        let state = quote_sql_string(&state_json);
-        Ok(match write_seq {
-            Some(seq) => format!(
-                "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `write_seq`, `state`) \
-                 VALUES ({table}, {}, {seq}, {state})",
-                c.token
-            ),
-            None => format!(
-                "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `state`) \
-                 VALUES ({table}, {}, {state})",
-                c.token
-            ),
-        })
+        self.checkpoint_insert_raw_sql(&c.table, c.token, &state_json, write_seq)
     }
 
     /// The `write_seq` the next save of `c` would carry, if the table has the column. Exposed for
@@ -355,9 +635,18 @@ impl DorisStateStore {
 
     async fn save_one(&self, c: &Checkpoint) -> Result<()> {
         validate_key("table", &c.table)?;
-        let sql = self.checkpoint_insert_sql(c, self.next_write_seq_for(c))?;
+        let state_json = serde_json::to_string(&c.state).map_err(backend_err)?;
+        let seq = self.next_write_seq_for(c);
         let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
+        let (stored_json, blob_id) =
+            store_payload_json(&mut conn, &self.opts, &self.blob_table_ready, state_json).await?;
+        let sql = self.checkpoint_insert_raw_sql(&c.table, c.token, &stored_json, seq)?;
         conn.query_drop(sql).await.map_err(backend_err)?;
+        self.blob_gc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(&c.table, blob_id, Instant::now());
+        gc_retired_blobs(&mut conn, &self.opts, &self.blob_gc).await;
         Ok(())
     }
 }
@@ -386,7 +675,7 @@ impl StateStore for DorisStateStore {
         match row {
             Some((token_str, state_str)) => {
                 let token: u64 = token_str.trim().parse().map_err(|_| Error::Overflow)?;
-                let state: Value = serde_json::from_str(&state_str).map_err(backend_err)?;
+                let state = resolve_stored_json(&mut conn, &self.opts, &state_str).await?;
                 Ok(Some(Checkpoint {
                     table: table.to_string(),
                     token,
@@ -430,20 +719,27 @@ pub struct DorisConfigStore {
     pool: Pool,
     opts: DorisMetaOptions,
     write_lock: Arc<Mutex<()>>,
+    blob_table_ready: Arc<AtomicBool>,
+    blob_gc: Arc<std::sync::Mutex<BlobGc>>,
 }
 
 impl DorisConfigStore {
-    /// Ensure both `dse_config` and `dse_config_meta` tables exist in `opts.database`.
+    /// Ensure `dse_config`, `dse_config_meta`, and `dse_blob_chunk` tables exist in
+    /// `opts.database`.
     pub async fn new(pool: Pool, opts: DorisMetaOptions) -> Result<Self> {
         let cfg_ddl = opts.config_table_ddl()?;
         let meta_ddl = opts.config_meta_table_ddl()?;
+        let blob_ddl = opts.blob_chunk_table_ddl()?;
         let mut conn = pool.get_conn().await.map_err(backend_err)?;
         conn.query_drop(cfg_ddl).await.map_err(backend_err)?;
         conn.query_drop(meta_ddl).await.map_err(backend_err)?;
+        conn.query_drop(blob_ddl).await.map_err(backend_err)?;
         Ok(Self {
             pool,
             opts,
             write_lock: Arc::new(Mutex::new(())),
+            blob_table_ready: Arc::new(AtomicBool::new(true)),
+            blob_gc: Arc::new(std::sync::Mutex::new(BlobGc::default())),
         })
     }
 
@@ -454,6 +750,8 @@ impl DorisConfigStore {
             pool,
             opts,
             write_lock: Arc::new(Mutex::new(())),
+            blob_table_ready: Arc::new(AtomicBool::new(false)),
+            blob_gc: Arc::new(std::sync::Mutex::new(BlobGc::default())),
         })
     }
 
@@ -472,7 +770,7 @@ impl DorisConfigStore {
         match row {
             Some((ver_str, val_str)) => {
                 let version: u64 = ver_str.trim().parse().map_err(|_| Error::Overflow)?;
-                let value: Value = serde_json::from_str(&val_str).map_err(backend_err)?;
+                let value = resolve_stored_json(conn, &self.opts, &val_str).await?;
                 Ok(Some(ConfigEntry { version, value }))
             }
             None => Ok(None),
@@ -520,6 +818,8 @@ impl ConfigStore for DorisConfigStore {
         let cur_global = self.config_version_on_conn(&mut conn).await?;
         let next_global = cur_global.checked_add(1).ok_or(Error::Overflow)?;
         let value_json = serde_json::to_string(&value).map_err(backend_err)?;
+        let (stored_json, blob_id) =
+            store_payload_json(&mut conn, &self.opts, &self.blob_table_ready, value_json).await?;
 
         let insert_entry = format!(
             "INSERT INTO `{}`.`{}` (`config_key`, `version`, `value`) VALUES ({}, {}, {})",
@@ -527,7 +827,7 @@ impl ConfigStore for DorisConfigStore {
             self.opts.config_table,
             quote_sql_string(key),
             next_version,
-            quote_sql_string(&value_json)
+            quote_sql_string(&stored_json)
         );
         conn.query_drop(insert_entry).await.map_err(backend_err)?;
 
@@ -539,6 +839,12 @@ impl ConfigStore for DorisConfigStore {
             next_global
         );
         conn.query_drop(insert_meta).await.map_err(backend_err)?;
+
+        self.blob_gc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(key, blob_id, Instant::now());
+        gc_retired_blobs(&mut conn, &self.opts, &self.blob_gc).await;
 
         Ok(ConfigEntry {
             version: next_version,
@@ -661,5 +967,196 @@ mod tests {
             .checkpoint_insert_sql(&c(7, json!(2)), Some(newer))
             .unwrap();
         assert!(sql.contains(&format!(", {newer}, ")), "{sql}");
+    }
+
+    #[test]
+    fn blob_chunk_table_ddl_is_unique_key_mow() {
+        let opts = DorisMetaOptions::default()
+            .with_database("dse_it_state_abc")
+            .with_replication_num(3);
+        let ddl = opts.blob_chunk_table_ddl().unwrap();
+        assert!(ddl.contains("`dse_it_state_abc`.`dse_blob_chunk`"));
+        assert!(ddl.contains("UNIQUE KEY (`blob_id`, `chunk_idx`)"));
+        assert!(ddl.contains("\"enable_unique_key_merge_on_write\" = \"true\""));
+        assert!(ddl.contains("\"replication_num\" = \"3\""));
+    }
+
+    /// Build a multi-MiB `LeaderSnapshot`-shaped JSON containing quotes, backslashes, newlines,
+    /// and multi-byte UTF-8 characters.
+    fn synthetic_large_snapshot(entries: usize) -> Value {
+        let work: Vec<Value> = (0..entries)
+            .map(|i| {
+                json!({
+                    "split": {
+                        "id": i,
+                        "table": format!("mfg__lot_hist_{}", i % 50),
+                        "payload": format!("entry-{i}-quote'and\\slash\n中文-{}", "x".repeat(220))
+                    },
+                    "done": i % 3 == 0,
+                    "finished_at": "2026-12-22T00:00:00Z"
+                })
+            })
+            .collect();
+        json!({
+            "format": 1,
+            "term": 42,
+            "taken_at": "2026-12-22T06:00:00Z",
+            "work": work,
+            "leases": [],
+            "fires": [],
+            "limits": {}
+        })
+    }
+
+    #[test]
+    fn large_leader_snapshot_round_trips_under_packet_limit() {
+        let pool = Pool::new(mysql_async::Opts::default());
+        let opts = DorisMetaOptions::default();
+        let store = DorisStateStore::from_existing(pool, opts.clone()).unwrap();
+
+        // ~4.5 MiB serialized JSON (> 4 MiB, well above INLINE_THRESHOLD_BYTES).
+        let payload = synthetic_large_snapshot(14_000);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(
+            serialized.len() > 4 * 1024 * 1024,
+            "expected > 4 MiB payload, got {} bytes",
+            serialized.len()
+        );
+
+        let blob_id = new_blob_id();
+        let chunks = split_utf8_chunks(&serialized, BLOB_CHUNK_BYTES);
+        assert!(chunks.len() > 16);
+
+        // Simulate writing every chunk to `dse_blob_chunk` and verify every SQL statement stays
+        // far below Doris's 16 MiB (and even legacy 1 MiB) `max_allowed_packet`.
+        let mut stored_chunks: Vec<(u32, String)> = Vec::with_capacity(chunks.len());
+        for (idx, chunk) in chunks.iter().enumerate() {
+            assert!(chunk.len() <= BLOB_CHUNK_BYTES);
+            let sql = blob_chunk_insert_sql(
+                &opts.database,
+                &opts.blob_chunk_table,
+                &blob_id,
+                idx as u32,
+                chunk,
+            );
+            assert!(
+                sql.len() < 1024 * 1024,
+                "chunk {idx} INSERT SQL was {} bytes (must stay < 1 MiB)",
+                sql.len()
+            );
+            stored_chunks.push((idx as u32, (*chunk).to_string()));
+        }
+
+        let manifest = BlobManifest {
+            blob_id: blob_id.clone(),
+            chunks: chunks.len() as u32,
+            total_bytes: serialized.len(),
+        };
+        let manifest_json = encode_manifest_json(&manifest).unwrap();
+        let cp_sql = store
+            .checkpoint_insert_raw_sql(
+                ".dse-meta-leader-snapshot",
+                42,
+                &manifest_json,
+                Some(write_seq(42, 1)),
+            )
+            .unwrap();
+        assert!(
+            cp_sql.len() < 1024,
+            "manifest INSERT should be tiny, got {} bytes",
+            cp_sql.len()
+        );
+
+        let parsed_manifest =
+            parse_manifest(&serde_json::from_str(&manifest_json).unwrap()).unwrap();
+        assert_eq!(parsed_manifest, manifest);
+
+        let restored = reassemble_chunks(&parsed_manifest, stored_chunks).unwrap();
+        assert_eq!(restored, payload);
+    }
+
+    #[test]
+    fn chunked_writes_preserve_mow_fencing_and_gc_grace() {
+        let mut blobs: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+        let mut mow_row: Option<(i128, String)> = None;
+
+        let mut save_sim = |seq: i128, val: &Value| -> String {
+            let s = serde_json::to_string(val).unwrap();
+            let id = new_blob_id();
+            let chunks = split_utf8_chunks(&s, BLOB_CHUNK_BYTES);
+            blobs.insert(
+                id.clone(),
+                chunks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| (i as u32, (*c).to_string()))
+                    .collect(),
+            );
+            let m = BlobManifest {
+                blob_id: id.clone(),
+                chunks: chunks.len() as u32,
+                total_bytes: s.len(),
+            };
+            let m_json = encode_manifest_json(&m).unwrap();
+            if mow_row.as_ref().is_none_or(|(cur, _)| seq >= *cur) {
+                mow_row = Some((seq, m_json));
+            }
+            id
+        };
+
+        let newer_val = synthetic_large_snapshot(9_000); // ~3 MiB
+        let stale_val = synthetic_large_snapshot(9_001); // ~3 MiB, different content
+        let newer_id = save_sim(write_seq(10, 200), &newer_val);
+        let stale_id = save_sim(write_seq(10, 100), &stale_val); // delayed equal-token write
+        let lower_tok_id = save_sim(write_seq(9, 999), &stale_val); // stale lower-token write
+        assert_ne!(newer_id, stale_id);
+        assert_ne!(newer_id, lower_tok_id);
+
+        // Winning manifest must still be `newer_id` and reassemble to `newer_val`.
+        let winning_json = &mow_row.as_ref().unwrap().1;
+        let winning_manifest =
+            parse_manifest(&serde_json::from_str(winning_json).unwrap()).unwrap();
+        assert_eq!(winning_manifest.blob_id, newer_id);
+        let rows = blobs.get(&winning_manifest.blob_id).unwrap().clone();
+        assert_eq!(reassemble_chunks(&winning_manifest, rows).unwrap(), newer_val);
+
+        // GC respects grace period before retiring superseded blobs.
+        let mut gc = BlobGc::default();
+        let t0 = Instant::now();
+        gc.record("k", Some("b1".into()), t0);
+        gc.record("k", Some("b2".into()), t0 + Duration::from_secs(5));
+        assert!(gc.drain_due(t0 + Duration::from_secs(30)).is_empty());
+        assert_eq!(
+            gc.drain_due(t0 + Duration::from_secs(66)),
+            vec!["b1".to_string()]
+        );
+    }
+
+    #[test]
+    fn chunked_reassembly_fails_closed_on_missing_or_corrupt_chunks() {
+        let m = BlobManifest {
+            blob_id: "b-test".into(),
+            chunks: 2,
+            total_bytes: 10,
+        };
+        // Missing chunk
+        assert!(reassemble_chunks(&m, vec![(0, "{\"a\":".into())]).is_err());
+        // Wrong chunk index
+        assert!(
+            reassemble_chunks(&m, vec![(0, "{\"a\":".into()), (2, "1234}".into())]).is_err()
+        );
+        // Wrong byte length
+        assert!(reassemble_chunks(&m, vec![(0, "{\"a\":".into()), (1, "1}".into())]).is_err());
+        // Valid reassembly
+        assert_eq!(
+            reassemble_chunks(&m, vec![(0, "{\"a\":".into()), (1, "1234}".into())]).unwrap(),
+            json!({"a": 1234})
+        );
+        // Normal user JSON is never mistaken for a manifest.
+        assert!(parse_manifest(&json!({"hw": 1})).is_none());
+        assert!(
+            parse_manifest(&json!({CHUNKED_BLOB_KEY: {"blob_id": "x", "chunks": 1, "total_bytes": 2}, "extra": 1}))
+                .is_none()
+        );
     }
 }

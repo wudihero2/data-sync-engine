@@ -374,3 +374,108 @@ async fn console_stores_conformance() {
     let _ = pool.disconnect().await;
     run.expect("console store conformance suites panicked");
 }
+
+/// Values larger than several MiB (e.g., a k8s/s3 `LeaderSnapshot`) round-trip through chunked
+/// rows in `dse_blob_chunk` while preserving MOW fencing (`token`, `write_seq`) and ConfigStore
+/// version CAS semantics.
+#[tokio::test]
+async fn state_store_and_config_store_large_payload_round_trip() {
+    let Some(env) = load_env() else { return };
+    let pool = make_pool(&env);
+    let db = unique_db_name();
+    create_temp_db(&pool, &db).await;
+
+    let opts = DorisMetaOptions::default().with_database(&db);
+    let state_store = DorisStateStore::new(pool.clone(), opts.clone())
+        .await
+        .expect("init DorisStateStore");
+    let config_store = DorisConfigStore::new(pool.clone(), opts)
+        .await
+        .expect("init DorisConfigStore");
+
+    let run = tokio::spawn(async move {
+        let work: Vec<_> = (0..14_000)
+            .map(|i| {
+                json!({
+                    "split": {
+                        "id": i,
+                        "table": format!("mfg__lot_hist_{}", i % 50),
+                        "payload": format!("entry-{i}-quote'and\\slash\n中文-{}", "x".repeat(220))
+                    },
+                    "done": i % 3 == 0
+                })
+            })
+            .collect();
+        let big_snapshot = json!({
+            "format": 1,
+            "term": 7,
+            "work": work,
+        });
+        assert!(
+            serde_json::to_string(&big_snapshot).unwrap().len() > 4 * 1024 * 1024,
+            "test payload must exceed 4 MiB"
+        );
+
+        let cp = Checkpoint {
+            table: ".dse-meta-leader-snapshot".into(),
+            token: 7,
+            state: big_snapshot.clone(),
+        };
+        state_store
+            .save_batch(std::slice::from_ref(&cp))
+            .await
+            .expect("save 4+ MiB checkpoint");
+
+        // Lower-token stale write must not overwrite the large chunked checkpoint.
+        let stale = Checkpoint {
+            table: ".dse-meta-leader-snapshot".into(),
+            token: 6,
+            state: json!({"term": 6}),
+        };
+        state_store
+            .save_batch(&[stale])
+            .await
+            .expect("stale save acknowledged by MOW");
+        assert_eq!(
+            state_store
+                .load(".dse-meta-leader-snapshot")
+                .await
+                .unwrap(),
+            Some(cp)
+        );
+
+        // Large ConfigStore entry round-trips and enforces CAS version checks.
+        let v1 = config_store
+            .put("large:snapshot", None, big_snapshot.clone())
+            .await
+            .expect("put 4+ MiB config value");
+        assert_eq!(v1.version, 1);
+        assert!(matches!(
+            config_store.put("large:snapshot", None, json!(1)).await,
+            Err(Error::Conflict)
+        ));
+        let loaded = config_store
+            .get("large:snapshot")
+            .await
+            .unwrap()
+            .expect("large config present");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.value, big_snapshot);
+
+        // Transition back to an inline value under CAS.
+        let v2 = config_store
+            .put("large:snapshot", Some(1), json!({"compact": true}))
+            .await
+            .expect("cas update to inline value");
+        assert_eq!(v2.version, 2);
+        assert_eq!(
+            config_store.get("large:snapshot").await.unwrap().unwrap().value,
+            json!({"compact": true})
+        );
+    })
+    .await;
+
+    drop_temp_db(&pool, &db).await;
+    let _ = pool.disconnect().await;
+    run.expect("large payload round-trip test panicked");
+}
