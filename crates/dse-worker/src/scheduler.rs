@@ -19,6 +19,10 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 const MAX_FIRES_PER_EVAL: usize = 10_000;
+// Keep a full hour between the widest scheduler scan and the leader's durable
+// retirement fence, including retries and normal inter-node clock skew.
+const MAX_LOOKBACK: Duration =
+    dse_coord_k8s::takeover::QUEUE_RETENTION.saturating_sub(Duration::from_secs(3600));
 
 /// Configuration for [`LeaderlessScheduler`].
 #[derive(Debug, Clone)]
@@ -218,7 +222,7 @@ impl LeaderlessScheduler {
 
         let grace = ChronoDuration::from_std(self.cfg.misfire_grace)
             .unwrap_or_else(|_| ChronoDuration::seconds(5));
-        let lookback = ChronoDuration::from_std(self.cfg.lookback_window)
+        let lookback = ChronoDuration::from_std(self.cfg.lookback_window.min(MAX_LOOKBACK))
             .unwrap_or_else(|_| ChronoDuration::hours(1));
         let init_step = ChronoDuration::from_std(self.cfg.tick_interval)
             .unwrap_or_else(|_| ChronoDuration::seconds(1));

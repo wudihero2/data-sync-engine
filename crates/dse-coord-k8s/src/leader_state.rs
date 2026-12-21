@@ -13,7 +13,8 @@
 
 use crate::clock::WallClock;
 use crate::takeover::{
-    LeaderSnapshot, QueueReconciler, SnapshotFire, SnapshotLease, SnapshotWork, TakeoverSettings,
+    LeaderSnapshot, QUEUE_RETENTION, QueueReconciler, SnapshotFire, SnapshotLease, SnapshotWork,
+    TakeoverSettings,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -24,8 +25,8 @@ use dse_core::traits::{
 };
 use dse_core::{Error, FencingToken, Result, Split};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 use tracing::{info, warn};
@@ -112,9 +113,27 @@ pub struct LeaderMemoryState {
     settings: Mutex<Option<TakeoverSettings>>,
     /// Serializes queue changes, dispatch, recovery, and snapshot publication.
     queue: Mutex<()>,
+    retention: StdMutex<QueueRetention>,
     /// An earlier leader's state is being recovered (a snapshot was found, or could not be
     /// read): reconcile after the grace window. A brand-new cluster has nothing to recover.
     recovering: AtomicBool,
+}
+
+#[derive(Default)]
+struct QueueRetention {
+    retired_through: Option<DateTime<Utc>>,
+    finished: BTreeMap<u64, DateTime<Utc>>,
+}
+
+const ARCHIVE_PER_SNAPSHOT: usize = 128;
+
+/// Only deterministic cron IDs may be retired by time. Manual and approved
+/// work can be submitted again without a canonical timestamp.
+fn cron_fire(split: &Split) -> Option<DateTime<Utc>> {
+    let spec = dse_jobs::JobSpec::from_split(split)?.ok()?;
+    let fire_at = spec.scheduled_fire_at?;
+    let schedule = spec.schedule_name?;
+    (split.id == dse_jobs::scheduled_job_id(&schedule, fire_at)).then_some(fire_at)
 }
 
 /// An older-term lease adopted by this leader.
@@ -208,6 +227,7 @@ impl LeaderMemoryState {
             adopted: Mutex::new(BTreeMap::new()),
             settings: Mutex::new(None),
             queue: Mutex::new(()),
+            retention: StdMutex::default(),
             recovering: AtomicBool::new(false),
         })
     }
@@ -330,6 +350,11 @@ impl LeaderMemoryState {
     pub async fn work_enqueue(&self, split: Split) -> std::result::Result<(), LeaderOpError> {
         let _queue = self.queue.lock().await;
         let settings = self.queue_settings().await?;
+        if self.local.work_state(split.id).await.is_some()
+            || self.retired_work(&split, settings.as_ref()).await?
+        {
+            return Err(Error::Conflict.into());
+        }
         if self.slot_taken_by_other(&split).await? {
             // A second item for a filled slot (e.g. a second cdc_stream for one table).
             return Err(Error::Conflict.into());
@@ -377,6 +402,7 @@ impl LeaderMemoryState {
         let settings = self.queue_settings().await?;
         let local_l = self.import_lease(lease).await?;
         self.local.complete(&local_l).await?;
+        self.note_finished(&local_l.key);
         self.persist_queue(settings.as_ref()).await?;
         Ok(())
     }
@@ -390,6 +416,9 @@ impl LeaderMemoryState {
         let settings = self.queue_settings().await?;
         let local_l = self.import_lease(lease).await?;
         self.local.fail(&local_l, retryable).await?;
+        if !retryable {
+            self.note_finished(&local_l.key);
+        }
         self.persist_queue(settings.as_ref()).await?;
         Ok(())
     }
@@ -403,6 +432,12 @@ impl LeaderMemoryState {
     ) -> std::result::Result<bool, LeaderOpError> {
         let _queue = self.queue.lock().await;
         let settings = self.queue_settings().await?;
+        if self
+            .retired_through()
+            .is_some_and(|cutoff| fire_at <= cutoff)
+        {
+            return Ok(false);
+        }
         let claimed = self.local.claim(schedule, fire_at).await?;
         if claimed {
             self.persist_queue(settings.as_ref()).await?;
@@ -425,6 +460,45 @@ impl LeaderMemoryState {
             self.write_snapshot(settings).await?;
         }
         Ok(())
+    }
+
+    fn retired_through(&self) -> Option<DateTime<Utc>> {
+        self.retention
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retired_through
+    }
+
+    fn note_finished(&self, key: &str) {
+        if let Some(id) = key.strip_prefix("work:").and_then(|id| id.parse().ok()) {
+            self.record_finished(id);
+        }
+    }
+
+    fn record_finished(&self, id: u64) {
+        self.retention
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finished
+            .insert(id, self.clock.now_utc());
+    }
+
+    async fn retired_work(
+        &self,
+        split: &Split,
+        settings: Option<&TakeoverSettings>,
+    ) -> Result<bool> {
+        if let Some(at) = cron_fire(split) {
+            return Ok(self.retired_through().is_some_and(|cutoff| at <= cutoff));
+        }
+        if let Some(settings) = settings {
+            return settings
+                .snapshots
+                .is_archived(split.id)
+                .await
+                .map_err(snapshot_backend_error);
+        }
+        Ok(false)
     }
 
     // ---- ConcurrencyLimiter ----
@@ -586,10 +660,21 @@ impl LeaderMemoryState {
             });
         }
         let mut snap = LeaderSnapshot::empty(self.leader_term(), taken_at);
+        let retention = self.retention.lock().unwrap_or_else(|e| e.into_inner());
         snap.work = ex
             .work
             .into_iter()
-            .map(|(split, done)| SnapshotWork { split, done })
+            .map(|(split, done)| SnapshotWork {
+                finished_at: done.then(|| {
+                    retention
+                        .finished
+                        .get(&split.id)
+                        .copied()
+                        .unwrap_or(taken_at)
+                }),
+                split,
+                done,
+            })
             .collect();
         snap.leases = leases;
         snap.fires = ex
@@ -598,6 +683,7 @@ impl LeaderMemoryState {
             .map(|(schedule, fire_at)| SnapshotFire { schedule, fire_at })
             .collect();
         snap.limits = ex.limits.into_iter().collect();
+        snap.retired_through = retention.retired_through;
         Ok(snap)
     }
 
@@ -620,6 +706,16 @@ impl LeaderMemoryState {
                 snap.limits.iter().map(|(k, v)| (k.clone(), *v)).collect(),
             )
             .await;
+        {
+            let mut retention = self.retention.lock().unwrap_or_else(|e| e.into_inner());
+            retention.retired_through = retention.retired_through.max(snap.retired_through);
+            for item in snap.work.iter().filter(|item| item.done) {
+                retention
+                    .finished
+                    .entry(item.split.id)
+                    .or_insert(item.finished_at.unwrap_or(snap.taken_at));
+            }
+        }
         let now = self.clock.now_utc();
         let mut adopted = self.adopted.lock().await;
         let mut n = 0;
@@ -672,6 +768,10 @@ impl LeaderMemoryState {
         }
         let _queue = self.queue.lock().await;
         let settings = self.queue_settings().await?;
+        let state = self.local.work_state(split.id).await;
+        if state.is_none() && self.retired_work(&split, settings.as_ref()).await? {
+            return Err(Error::StaleToken.into());
+        }
         let mut adopted = self.adopted.lock().await;
         let mut replace = None;
         if let Some(a) = adopted.get(&lease.key) {
@@ -688,11 +788,16 @@ impl LeaderMemoryState {
                 replace = Some(a.local.clone());
             }
         }
-        match self.local.work_state(split.id).await {
+        let mut replacing = None;
+        match state {
             Some(false) => {}
             Some(true) => return Err(Error::StaleToken.into()),
             None => {
+                replacing = settings.as_ref().map(|_| SnapshotWrite(self, false));
                 if !self.clear_slot_for(&split).await? {
+                    if let Some(write) = replacing.as_mut() {
+                        write.1 = true;
+                    }
                     return Err(Error::StaleToken.into());
                 }
                 self.local.reopen_work(split).await;
@@ -714,6 +819,9 @@ impl LeaderMemoryState {
         );
         drop(adopted);
         self.persist_queue(settings.as_ref()).await?;
+        if let Some(write) = replacing.as_mut() {
+            write.1 = true;
+        }
         Ok(())
     }
 
@@ -747,6 +855,7 @@ impl LeaderMemoryState {
         }
         for id in superseded {
             self.local.retire_work(id).await;
+            self.record_finished(id);
         }
         Ok(true)
     }
@@ -814,12 +923,60 @@ impl LeaderMemoryState {
     async fn write_snapshot(&self, settings: &TakeoverSettings) -> Result<()> {
         let mut write = SnapshotWrite(self, false);
         self.ensure_active().await.map_err(|_| Error::StaleToken)?;
-        let snap = self.export_snapshot().await?;
-        settings.snapshots.save(&snap).await.map_err(|e| match e {
-            Error::StaleToken => Error::StaleToken,
-            other => Error::Backend(format!("persist leader snapshot: {other}")),
-        })?;
+        let mut snap = self.export_snapshot().await?;
+        let cutoff = (snap.taken_at - std_to_chrono(QUEUE_RETENTION))
+            .max(snap.retired_through.unwrap_or(DateTime::<Utc>::MIN_UTC));
+        let mut expired = BTreeSet::new();
+        let mut archive = Vec::new();
+        for item in snap
+            .work
+            .iter()
+            .filter(|item| item.done && item.finished_at.is_some_and(|at| at <= cutoff))
+        {
+            match cron_fire(&item.split) {
+                Some(at) if at <= cutoff => {
+                    expired.insert(item.split.id);
+                }
+                None if archive.len() < ARCHIVE_PER_SNAPSHOT => {
+                    archive.push(item.split.id);
+                }
+                _ => {}
+            }
+        }
+        if !archive.is_empty()
+            && settings
+                .snapshots
+                .archive_finished(snap.term, &archive)
+                .await
+                .map_err(snapshot_backend_error)?
+        {
+            expired.extend(archive);
+        }
+        snap.work.retain(|item| !expired.contains(&item.split.id));
+        snap.fires.retain(|fire| fire.fire_at > cutoff);
+        snap.retired_through = Some(cutoff);
+        settings
+            .snapshots
+            .save(&snap)
+            .await
+            .map_err(snapshot_backend_error)?;
         self.ensure_active().await.map_err(|_| Error::StaleToken)?;
+        self.local
+            .prune_finished(&expired.iter().copied().collect::<Vec<_>>(), cutoff)
+            .await;
+        if !expired.is_empty() {
+            let mut adopted = self.adopted.lock().await;
+            for id in &expired {
+                adopted.remove(&format!("work:{id}"));
+            }
+        }
+        {
+            let mut retention = self.retention.lock().unwrap_or_else(|e| e.into_inner());
+            retention.retired_through = Some(cutoff);
+            for id in expired {
+                retention.finished.remove(&id);
+            }
+        }
         write.1 = true;
         Ok(())
     }
@@ -924,5 +1081,12 @@ impl LeaderMemoryState {
                 }
             }
         }
+    }
+}
+
+fn snapshot_backend_error(error: Error) -> Error {
+    match error {
+        Error::StaleToken => Error::StaleToken,
+        other => Error::Backend(format!("leader snapshot: {other}")),
     }
 }

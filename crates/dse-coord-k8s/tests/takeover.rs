@@ -5,6 +5,7 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use dse_coord_k8s::mock_k8s::FakeK8sLeaseServer;
+use dse_coord_k8s::takeover::QUEUE_RETENTION;
 use dse_coord_k8s::{
     ConfigSnapshotStore, ElectionStep, InspectorTableLister, K8sCoordConfig, K8sCoordNode,
     K8sSecretProvider, LeaderSnapshot, LeaderSnapshotStore, ManualClock, NodeHandle,
@@ -88,6 +89,14 @@ impl LeaderSnapshotStore for TestSnapshots {
             return Err(Error::Conflict);
         }
         self.inner.save(snapshot).await
+    }
+
+    async fn archive_finished(&self, term: u64, ids: &[u64]) -> Result<bool> {
+        self.inner.archive_finished(term, ids).await
+    }
+
+    async fn is_archived(&self, id: u64) -> Result<bool> {
+        self.inner.is_archived(id).await
     }
 }
 
@@ -350,7 +359,7 @@ async fn acknowledged_changes_survive_crash(s3: bool) {
     // Complete from a different node so holder still has a delayed resubmission.
     client.complete(&work.lease).await.unwrap();
     client.enqueue(cdc_split(101, "pending")).await.unwrap();
-    let fire_at = Utc::now() - chrono::Duration::days(2);
+    let fire_at = Utc::now();
     assert!(client.claim("one-shot", fire_at).await.unwrap());
 
     // No clock advance or election step between these acknowledgements and the crash.
@@ -382,6 +391,68 @@ async fn k8s_acknowledged_changes_survive_crash_before_periodic_snapshot() {
 #[tokio::test]
 async fn s3_acknowledged_changes_survive_crash_before_periodic_snapshot() {
     acknowledged_changes_survive_crash(true).await;
+}
+
+#[tokio::test]
+async fn retention_compacts_finished_jobs_and_fires_without_reopening_them() {
+    let mut c = Cluster::start("queue-retention", &[]).await;
+    assert_eq!(c.step_all().await, Some(0));
+    c.run_for(GRACE + Duration::from_secs(1)).await;
+    let origin = c.nodes[1].clone();
+    let holder = c.nodes[2].clone();
+    let fire_at = Utc::now();
+    let cron_id = dse_jobs::scheduled_job_id("cron", fire_at);
+    let cron = dse_jobs::JobSpec::new("cron-table", dse_jobs::JobAction::Dq(Default::default()))
+        .with_schedule("cron", Some(fire_at))
+        .into_split(cron_id, cron_id)
+        .unwrap();
+    let manual = cdc_split(7, "manual");
+    for split in [cron.clone(), manual.clone()] {
+        origin.enqueue(split).await.unwrap();
+    }
+    assert!(origin.claim("cron", fire_at).await.unwrap());
+    let held = holder.lease("holder", 2, WORK_TTL).await.unwrap();
+    assert_eq!(held.len(), 2);
+    for item in &held {
+        origin.complete(&item.lease).await.unwrap();
+    }
+    origin.enqueue(cdc_split(8, "pending")).await.unwrap();
+
+    c.crash(0).await;
+    c.clock.advance(QUEUE_RETENTION + Duration::from_secs(1));
+    assert!(c.step_all().await.is_some());
+    let store = ConfigSnapshotStore::new(c.meta.clone());
+    let compacted = store.load().await.unwrap().unwrap();
+    assert!(compacted.retired_through.unwrap() >= fire_at);
+    assert!(compacted.fires.is_empty());
+    assert_eq!(
+        compacted
+            .work
+            .iter()
+            .map(|item| item.split.id)
+            .collect::<Vec<_>>(),
+        [8]
+    );
+    assert!(store.is_archived(7).await.unwrap());
+    assert!(!store.is_archived(cron_id).await.unwrap());
+    assert!(!origin.claim("cron", fire_at).await.unwrap());
+    for split in [cron, manual] {
+        assert!(matches!(origin.enqueue(split).await, Err(Error::Conflict)));
+    }
+    for item in held {
+        assert!(matches!(
+            holder.renew(&item.lease, WORK_TTL).await,
+            Err(Error::StaleToken)
+        ));
+    }
+    c.run_for(GRACE + Duration::from_secs(1)).await;
+    assert_eq!(
+        origin.lease("next", 10, WORK_TTL).await.unwrap()[0]
+            .split
+            .id,
+        8
+    );
+    c.shutdown().await;
 }
 
 #[tokio::test]

@@ -544,23 +544,29 @@ impl K8sCoordNode {
     pub async fn step_election(&self) -> Result<ElectionStep> {
         let res = self.step_election_inner().await;
         if matches!(res, Ok(ElectionStep::Leader { .. })) {
+            self.publish_leader_metric(true).await;
             self.drive_takeover().await;
         }
         let leader = match &res {
-            Ok(ElectionStep::Leader { .. }) => true,
+            Ok(ElectionStep::Leader { .. }) | Err(_) => self.is_leader().await,
             Ok(_) => false,
-            Err(_) => self.is_leader().await,
         };
-        self.publish_leader_metric(leader);
+        self.publish_leader_metric(leader).await;
         res
     }
 
-    fn publish_leader_metric(&self, is_leader: bool) {
-        dse_engine::ops_metrics::set_leader(
+    async fn publish_leader_metric(&self, is_leader: bool) {
+        let snapshot_loading = is_leader
+            && matches!(
+                self.takeover_phase().await,
+                Some(crate::leader_state::TakeoverPhase::Loading { .. })
+            );
+        dse_engine::ops_metrics::set_leader_with_snapshot_loading(
             self.inner.mode,
             &self.inner.pod_id,
             is_leader,
             self.observed_term(),
+            snapshot_loading,
         );
     }
 
@@ -744,7 +750,7 @@ impl K8sCoordNode {
         let Some(current) = self.inner.leader_state.write().await.take() else {
             return Ok(());
         };
-        self.publish_leader_metric(false);
+        self.publish_leader_metric(false).await;
         current.mark_stepped_down();
         *self.inner.cached_leader.write().await = None;
         self.inner.election.resign(current.leader_lease()).await

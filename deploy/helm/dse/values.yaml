@@ -357,6 +357,8 @@ monitoring:
       # coordination.mode=k8s only: no worker reports dse_leader{mode="k8s"} 1 for this long
       # (an election normally finishes within one lease duration, 15 s).
       leaderMissingFor: 2m
+      # Time a K8s or S3 leader may stay in snapshot recovery before alerting.
+      leaderSnapshotLoadingFor: 2m
   grafanaDashboard:
     enabled: false
     # Label the Grafana sidecar watches for dashboards.

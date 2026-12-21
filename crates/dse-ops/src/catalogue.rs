@@ -533,9 +533,10 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_switch_hole_open_seconds",
     "dse_switch_hole_close_failures_total",
     "dse_dq_status",
-    // dse-coord-k8s through dse-engine ops_metrics (k8s coordination mode only)
+    // dse-coord-k8s through dse-engine ops_metrics (k8s and s3 coordination modes)
     "dse_leader",
     "dse_leader_term",
+    "dse_leader_snapshot_loading",
 ];
 
 /// One Prometheus alert shipped in the Helm chart (`deploy/helm/dse/templates/prometheusrule.yaml`).
@@ -612,6 +613,12 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         kind: None,
         severity: AlertSeverity::Warning,
         metrics: &["dse_write_guard_lost_total", "dse_stale_token_total"],
+    },
+    PrometheusAlert {
+        name: "DseLeaderSnapshotLoading",
+        kind: None,
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_leader_snapshot_loading"],
     },
     PrometheusAlert {
         name: "DseLeaderMissing",

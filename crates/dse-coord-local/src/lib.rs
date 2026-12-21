@@ -483,6 +483,19 @@ impl Local {
         self.data.lock().await.work.get(&id).map(|(_, done)| *done)
     }
 
+    /// Drop only terminal queue entries and retired fire keys after the caller published
+    /// their durable replacement.
+    pub async fn prune_finished(&self, ids: &[u64], retired_through: DateTime<Utc>) {
+        let mut d = self.data.lock().await;
+        for id in ids {
+            if d.work.get(id).is_some_and(|(_, done)| *done) {
+                d.work.remove(id);
+                d.leases.remove(&format!("work:{id}"));
+            }
+        }
+        d.fires.retain(|(_, fire_at)| *fire_at > retired_through);
+    }
+
     /// Insert `split` if missing, or mark an existing item not done.
     pub async fn reopen_work(&self, split: Split) {
         let mut d = self.data.lock().await;

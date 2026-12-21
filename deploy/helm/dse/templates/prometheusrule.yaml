@@ -103,6 +103,14 @@ spec:
           annotations:
             summary: {{`"{{ $value | humanize }} writes refused or aborted for lost fencing in 15 min"`}}
             description: "Write-gate permits failed to renew or writes hit StaleToken (sites guarded_write, cdc_apply, checkpoint_save). Writes are retried; check PG latency and DSE_PG_MAX_CONNECTIONS (runbook 4.2)."
+        - alert: DseLeaderSnapshotLoading
+          expr: max by (mode) (dse_leader_snapshot_loading) > 0
+          for: {{ $t.leaderSnapshotLoadingFor }}
+          labels:
+            severity: critical
+          annotations:
+            summary: {{`"The {{ $labels.mode }} leader is still loading its queue snapshot"`}}
+            description: "Queue admission and dispatch are closed. Restore access to the metadata snapshot and verify recovery (runbook 3.1)."
         {{- if eq .Values.coordination.mode "k8s" }}
         - alert: DseLeaderMissing
           expr: (sum(dse_leader{mode="k8s"}) or vector(0)) == 0

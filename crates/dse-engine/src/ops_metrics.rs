@@ -49,17 +49,37 @@ struct SwitchHoleState {
 
 static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTreeMap::new());
 static DQ_STATUS: Mutex<BTreeMap<(String, String), u8>> = Mutex::new(BTreeMap::new());
-/// `(mode, node id) -> (is_leader, observed term)`; one node per worker in production, several
+/// `(mode, node id) -> (is_leader, observed term, snapshot loading)`; one node per worker in production, several
 /// in tests that run many nodes in one process.
-static LEADER: Mutex<BTreeMap<(String, String), (bool, u64)>> = Mutex::new(BTreeMap::new());
+static LEADER: Mutex<BTreeMap<(String, String), LeaderStatus>> = Mutex::new(BTreeMap::new());
+
+struct LeaderStatus {
+    is_leader: bool,
+    term: u64,
+    snapshot_loading: bool,
+}
 
 /// Record whether coordination node `node` (mode `mode`, e.g. `k8s`) is leader and the highest
 /// term it has observed.
 pub fn set_leader(mode: &str, node: &str, is_leader: bool, term: u64) {
-    LEADER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert((mode.to_string(), node.to_string()), (is_leader, term));
+    set_leader_with_snapshot_loading(mode, node, is_leader, term, false);
+}
+
+pub fn set_leader_with_snapshot_loading(
+    mode: &str,
+    node: &str,
+    is_leader: bool,
+    term: u64,
+    snapshot_loading: bool,
+) {
+    LEADER.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        (mode.to_string(), node.to_string()),
+        LeaderStatus {
+            is_leader,
+            term,
+            snapshot_loading,
+        },
+    );
 }
 
 /// Forget a node that shut down (it no longer reports leadership).
@@ -73,10 +93,18 @@ pub fn clear_leader(mode: &str, node: &str) {
 /// Per mode: `(any node in this process is leader, highest observed term)`.
 pub fn leader_by_mode() -> BTreeMap<String, (bool, u64)> {
     let mut out: BTreeMap<String, (bool, u64)> = BTreeMap::new();
-    for ((mode, _), (leader, term)) in LEADER.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for ((mode, _), status) in LEADER.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         let e = out.entry(mode.clone()).or_default();
-        e.0 |= *leader;
-        e.1 = e.1.max(*term);
+        e.0 |= status.is_leader;
+        e.1 = e.1.max(status.term);
+    }
+    out
+}
+
+fn snapshot_loading_by_mode() -> BTreeMap<String, bool> {
+    let mut out: BTreeMap<String, bool> = BTreeMap::new();
+    for ((mode, _), status) in LEADER.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        *out.entry(mode.clone()).or_default() |= status.is_leader && status.snapshot_loading;
     }
     out
 }
@@ -257,6 +285,15 @@ pub fn render_prometheus() -> String {
                 escape_label(mode)
             ));
         }
+        out.push_str("# HELP dse_leader_snapshot_loading Whether the leader is blocked loading its durable snapshot (1/0).\n");
+        out.push_str("# TYPE dse_leader_snapshot_loading gauge\n");
+        for (mode, loading) in snapshot_loading_by_mode() {
+            out.push_str(&format!(
+                "dse_leader_snapshot_loading{{mode=\"{}\"}} {}\n",
+                escape_label(&mode),
+                u8::from(loading),
+            ));
+        }
     }
     out
 }
@@ -269,6 +306,20 @@ mod tests {
         text.lines()
             .find_map(|l| l.strip_prefix(prefix))
             .and_then(|v| v.trim().parse().ok())
+    }
+
+    #[test]
+    fn snapshot_loading_is_only_reported_by_an_active_leader() {
+        let mode = "snapshot_test";
+        let metric = "dse_leader_snapshot_loading{mode=\"snapshot_test\"} ";
+        set_leader_with_snapshot_loading(mode, "worker", true, 1, true);
+        assert_eq!(line_value(&render_prometheus(), metric), Some(1.0));
+        set_leader_with_snapshot_loading(mode, "worker", true, 1, false);
+        assert_eq!(line_value(&render_prometheus(), metric), Some(0.0));
+        set_leader_with_snapshot_loading(mode, "worker", false, 1, true);
+        assert_eq!(line_value(&render_prometheus(), metric), Some(0.0));
+        clear_leader(mode, "worker");
+        assert_eq!(line_value(&render_prometheus(), metric), None);
     }
 
     #[test]

@@ -200,7 +200,14 @@
 
 `dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。目前只有引擎的 `CdcStreamJob` 會回報 switch hole；dse-pipeline 串流執行器接上 Q56 之前，經由它切換的表不會出現這兩個指標，`DseSwitchHoleNotClosed` 也不會對它們觸發。
 
-`dse_leader{mode="k8s"}`（此 worker 是否為 leader，0/1）與 `dse_leader_term{mode="k8s"}`（此 worker 看到的最高 term）由 `dse-coord-k8s` 在每次選主步驟後寫入 `dse-engine` 的 ops_metrics，隨 worker 的 `/metrics` 輸出；PG 模式不輸出這兩個指標。dse-server 不參與選主，所以 server 的 `/metrics` 沒有它們。
+`dse_leader`、`dse_leader_term` 與 `dse_leader_snapshot_loading` 隨 worker 的 `/metrics` 輸出，含 `mode="k8s"` 或 `mode="s3"`。最後一個指標為 1 表示已選出 leader，但仍在讀取佇列快照。正常的派工寬限期不會觸發此指標。
+
+**DseLeaderSnapshotLoading（預設持續 2 分鐘）**
+
+1. 確認告警的協調模式及 leader worker。查該 worker 日誌中的 `loading leader snapshot failed` 或 `restoring leader snapshot failed`，保留錯誤與任期資訊。
+2. 驗證 metaStore 的連線、憑證、權限和儲存空間。依 [部署指南](deploy.md) 確認實際後端以及 `.dse-meta-leader-snapshot` 所在位置，尤其是 S3 的 metadata prefix。升級後若此紀錄尚未建立，leader 會查詢舊版 StateStore 的 `.dse-leader-snapshot` 或 ConfigStore 的 `coord:leader_snapshot`。恢復存取後 leader 會自動重試。
+3. 若快照確實損毀，先保留原紀錄並停止協調端的寫入，從最近的可信備份還原快照及同一套 metaStore 的已完成工作封存紀錄。還原舊快照可能漏掉已確認的工作或完成紀錄，需用核准、稽核和工作歷程釐清這段差異，再恢復派工。刪除快照或任意重設 Lease 會破壞這些證據。
+4. 等待 leader 載入快照並通過寬限期。確認指標回到 0、待辦工作重新分派，且已完成的單次工作未再次執行。
 
 Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `grafana_dashboard: "1"` 標籤的 ConfigMap（`dse-overview.json`），內容包括各表 lag 與缺號、各階段 p95 與平均、吞吐量、失敗（含寫入閘門 guard 失效、StaleToken、SwitchSource hole 開啟時間與關閉失敗）、資料品質（各表各檢查最近一次的 `dse_dq_status`）、K8s 選主（leader 數、term 與各 pod 是否為 leader）、PG 協調（以 `control_read`、`checkpoint_write`、`doris_gate_wait` 代表，另有需要 postgres_exporter 的面板）、worker 資源（cAdvisor 的 `container_*` 指標）。
 

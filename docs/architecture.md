@@ -129,6 +129,8 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 4. **一表一流**：設定了對帳後，leader 拒絕替已有未完成 cdc_stream 的表再入列第二個（回 `Conflict`，排程器視為已入列）。回報的項目若和另一個沒人持有的同表項目衝突，回報的勝出，另一個標成完成；若另一個有人持有，回報的被拒。
 5. **worker 端**：續約失敗若是暫時性的（例如換 leader 中途沒有 leader 可以轉送），worker 保留項目並繼續重試；只有被 fencing 擋下（`StaleToken`/`NotFound`）才算失去 lease，這時會請該表的 CDC 在下一個安全點收尾，避免和接手的 worker 同時跑。
 
+佇列快照保留最近 24 小時的 cron 觸發和已完成工作，未完成工作不受此期限影響。持久化的截止時間只前進，即使換 leader 或時鐘倒退，過期的 cron 工作也不能再入列，觸發也不能再被取得。排程回看上限為 23 小時，預設 1 小時。手動和核准工作沒有可用來拒絕重送的 cron 時間，快照移除它們時會把已完成的 ID 單獨封存於 metaStore，因此重送仍會被拒絕。快照讀取卡住時告警 `DseLeaderSnapshotLoading`，處理方式見 [runbook 3.1](runbook.md#31-prometheus-告警helm-monitoringprometheusrule)。
+
 ## 6. StateStore 的三種實作（第一版都做）
 
 | 實作 | 存放方式 | fencing |

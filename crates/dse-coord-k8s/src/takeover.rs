@@ -26,6 +26,8 @@ pub const DEFAULT_GRACE_MARGIN: Duration = Duration::from_secs(5);
 
 /// Default snapshot interval.
 pub const DEFAULT_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
+/// Cron submissions at or before the durable cutoff are retired, even after a clock rollback.
+pub const QUEUE_RETENTION: Duration = Duration::from_secs(24 * 3600);
 
 /// Snapshot format version.
 pub const SNAPSHOT_FORMAT: u32 = 1;
@@ -34,6 +36,8 @@ pub const SNAPSHOT_FORMAT: u32 = 1;
 pub struct SnapshotWork {
     pub split: Split,
     pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<DateTime<Utc>>,
 }
 
 /// A live lease as its holder sees it (the token the holder presents).
@@ -61,6 +65,9 @@ pub struct LeaderSnapshot {
     pub leases: Vec<SnapshotLease>,
     pub fires: Vec<SnapshotFire>,
     pub limits: BTreeMap<String, usize>,
+    /// Monotonic time fence covering retired scheduled work and trigger keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_through: Option<DateTime<Utc>>,
 }
 
 impl LeaderSnapshot {
@@ -73,6 +80,7 @@ impl LeaderSnapshot {
             leases: Vec::new(),
             fires: Vec::new(),
             limits: BTreeMap::new(),
+            retired_through: None,
         }
     }
 }
@@ -83,6 +91,14 @@ pub trait LeaderSnapshotStore: Send + Sync {
     async fn load(&self) -> Result<Option<LeaderSnapshot>>;
     /// Must refuse with [`Error::StaleToken`] when the stored snapshot has a newer term.
     async fn save(&self, snapshot: &LeaderSnapshot) -> Result<()>;
+    /// Store permanent IDs of finished work without a cron timestamp. Return false when
+    /// the store has no archive, so the caller keeps those records in the snapshot.
+    async fn archive_finished(&self, _term: u64, _ids: &[u64]) -> Result<bool> {
+        Ok(false)
+    }
+    async fn is_archived(&self, _id: u64) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// [`LeaderSnapshotStore`] on a [`ConfigStore`] key. In k8s mode the ConfigStore is the
@@ -102,6 +118,10 @@ impl ConfigSnapshotStore {
             store,
             key: key.into(),
         }
+    }
+
+    fn finished_key(&self, id: u64) -> String {
+        format!("{}:finished:{id}", self.key)
     }
 }
 
@@ -145,6 +165,24 @@ impl LeaderSnapshotStore for ConfigSnapshotStore {
             }
         }
         Err(Error::Conflict)
+    }
+
+    async fn archive_finished(&self, _term: u64, ids: &[u64]) -> Result<bool> {
+        for &id in ids {
+            match self
+                .store
+                .put(&self.finished_key(id), None, serde_json::Value::Bool(true))
+                .await
+            {
+                Ok(_) | Err(Error::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
+    }
+
+    async fn is_archived(&self, id: u64) -> Result<bool> {
+        Ok(self.store.get(&self.finished_key(id)).await?.is_some())
     }
 }
 

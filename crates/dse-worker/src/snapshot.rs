@@ -9,6 +9,10 @@ use std::sync::Arc;
 const KEY: &str = ".dse-meta-leader-snapshot";
 const OLD_KEY: &str = ".dse-leader-snapshot";
 
+fn finished_key(id: u64) -> String {
+    format!(".dse-meta-finished-work-{id}")
+}
+
 pub(crate) struct StateSnapshots {
     state: Arc<dyn StateStore>,
     old_state: Arc<dyn StateStore>,
@@ -74,6 +78,23 @@ impl LeaderSnapshotStore for StateSnapshots {
             }
         }
         Ok(())
+    }
+
+    async fn archive_finished(&self, term: u64, ids: &[u64]) -> Result<bool> {
+        let records: Vec<_> = ids
+            .iter()
+            .map(|&id| Checkpoint {
+                table: finished_key(id),
+                token: term,
+                state: serde_json::Value::Bool(true),
+            })
+            .collect();
+        self.state.save_batch(&records).await?;
+        Ok(true)
+    }
+
+    async fn is_archived(&self, id: u64) -> Result<bool> {
+        Ok(self.state.load(&finished_key(id)).await?.is_some())
     }
 }
 
