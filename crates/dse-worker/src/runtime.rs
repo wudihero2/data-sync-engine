@@ -285,7 +285,7 @@ async fn rebalance_tick(
         heartbeat_interval,
     );
     let items: Vec<(String, Option<String>)> = inspector
-        .list_work_items(0)
+        .list_active_work_items(0)
         .await?
         .into_iter()
         .filter(|w| w.state != dse_core::traits::WorkItemState::Done)
