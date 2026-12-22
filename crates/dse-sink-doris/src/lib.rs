@@ -200,8 +200,11 @@ impl Doris {
     ) -> mysql_async::Opts {
         // Hundreds of table tasks share this pool. The driver default permits each worker
         // to consume the FE per-user connection budget, starving its peers and visibility reads.
+        // Keep idle connections warm for 30 s so pooled sessions are actually reused while still
+        // shrinking back to 0 when idle.
         let pool_opts = PoolOpts::default()
-            .with_constraints(PoolConstraints::new(0, limit).expect("valid pool bounds"));
+            .with_constraints(PoolConstraints::new(0, limit).expect("valid pool bounds"))
+            .with_inactive_connection_ttl(Duration::from_secs(30));
         OptsBuilder::default()
             .pool_opts(pool_opts)
             .prefer_socket(false)
@@ -209,7 +212,10 @@ impl Doris {
             .tcp_port(port)
             .user(Some(user))
             .pass(Some(password))
-            .init(vec!["SET enable_insert_strict = true".to_string()])
+            // Use `setup` (not `init`) because `PoolOpts::reset_connection` defaults to true:
+            // `COM_RESET_CONNECTION` clears session variables on pool return, and mysql_async
+            // re-runs only `setup` commands on reuse.
+            .setup(vec!["SET enable_insert_strict = true".to_string()])
             .into()
     }
 

@@ -409,8 +409,8 @@ impl DorisRawApplier {
             worker_no: self.worker_no,
             write_ms: self.reserve(candidates)?,
         };
-        // `SET enable_insert_strict = true` runs once per physical connection via
-        // `OptsBuilder::init` in `Doris::with_connection_limit`, never per apply batch.
+        // `SET enable_insert_strict = true` runs via `OptsBuilder::setup` in
+        // `Doris::build_sql_opts` (re-applied after `COM_RESET_CONNECTION`), never per apply batch.
         let rows_applied = exec.exec_apply(apply_sql(&b, req, &stamp)?).await?;
         Ok(ApplyReceipt { rows_applied })
     }
@@ -585,13 +585,18 @@ mod tests {
             );
         }
 
-        // Pool init configures `SET enable_insert_strict = true` once per physical connection.
+        // Pool setup configures `SET enable_insert_strict = true` so it survives
+        // `COM_RESET_CONNECTION` on connection reuse (unlike `OptsBuilder::init`).
         let opts = Doris::build_sql_opts("127.0.0.1", 9030, "root", "", 4);
         assert!(
-            opts.init()
+            opts.setup()
                 .iter()
                 .any(|s| s == "SET enable_insert_strict = true"),
-            "Doris SQL pool must set enable_insert_strict in OptsBuilder::init"
+            "Doris SQL pool must set enable_insert_strict in OptsBuilder::setup"
+        );
+        assert!(
+            opts.init().is_empty(),
+            "enable_insert_strict must be in setup, not init (reset_connection clears init vars)"
         );
         let doris = Doris::with_connection_limit(
             "127.0.0.1",
