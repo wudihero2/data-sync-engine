@@ -11,7 +11,16 @@ use dse_source_oracle::config::quote_ident as quote_oracle;
 
 /// Leaves room below Doris FE's default expression-depth limit even for a
 /// left-deep OR tree and the epoch filter.
-const DORIS_KEY_RANGES_PER_QUERY: usize = 256;
+pub(crate) const DORIS_KEY_RANGES_PER_QUERY: usize = 256;
+
+/// Maximum `UNION ALL` branches in one Doris digest query (bounded <= 16 for FE parse load).
+pub const DORIS_DIGEST_MAX_PROBES: usize = 8;
+
+/// Maximum probes in one Oracle digest query (`padded_batches` buckets `&[1, 4, 8]`).
+pub const ORACLE_DIGEST_MAX_PROBES: usize = 8;
+
+/// Maximum ranges in one Oracle key query (`RANGE_BIND_BUCKETS` `&[1, 4, 16]`).
+pub const ORACLE_KEY_MAX_RANGES: usize = 16;
 
 /// A table holding `(serial, op)` keys, with quoted names and an optional extra filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,11 +91,10 @@ impl KeyTable {
 
     /// One query: per probe and sub-bucket, `COUNT` and checksum over the distinct keys.
     /// Columns: probe number, bucket number, key count, checksum.
-    pub(crate) fn doris_digest_sql(&self, probes: &[Probe]) -> String {
-        let branches: Vec<String> = probes
+    fn doris_digest_batch_sql(&self, batch: &[(usize, Probe)]) -> String {
+        let branches: Vec<String> = batch
             .iter()
-            .enumerate()
-            .map(|(i, p)| {
+            .map(|&(i, p)| {
                 let a = p.range.start;
                 let w = p.width.max(1);
                 let bucket = format!("(ks - {a}) DIV {w}");
@@ -107,6 +115,16 @@ impl KeyTable {
             })
             .collect();
         branches.join(" UNION ALL ")
+    }
+
+    /// Batched Doris digest queries, each with at most [`DORIS_DIGEST_MAX_PROBES`] `UNION ALL`
+    /// branches, preserving each probe's original index as `probe_no`.
+    pub fn doris_digest_queries(&self, probes: &[Probe]) -> Vec<String> {
+        let numbered: Vec<(usize, Probe)> = probes.iter().copied().enumerate().collect();
+        numbered
+            .chunks(DORIS_DIGEST_MAX_PROBES)
+            .map(|chunk| self.doris_digest_batch_sql(chunk))
+            .collect()
     }
 
     /// One query: distinct `(serial, op)` keys in the ranges.
@@ -169,6 +187,14 @@ pub(crate) fn oracle_key_queries(
     table: &KeyTable,
     ranges: &[SerialRange],
 ) -> Vec<dse_source_oracle::sql::SqlQuery<u64>> {
+    oracle_key_queries_limited(table, ranges, None)
+}
+
+pub(crate) fn oracle_key_queries_limited(
+    table: &KeyTable,
+    ranges: &[SerialRange],
+    max_keys: Option<u64>,
+) -> Vec<dse_source_oracle::sql::SqlQuery<u64>> {
     dse_source_oracle::sql::padded_batches(ranges, dse_source_oracle::sql::RANGE_BIND_BUCKETS)
         .map(|batch| {
             let s = &table.serial;
@@ -176,14 +202,23 @@ pub(crate) fn oracle_key_queries(
                 .map(|i| format!("({s} >= :{} AND {s} < :{})", 2 * i + 1, 2 * i + 2))
                 .collect::<Vec<_>>()
                 .join(" OR ");
-            let sql = format!(
-                "SELECT DISTINCT {s}, {} FROM {} WHERE {predicates}",
-                table.op, table.table
-            );
-            (
-                sql,
-                batch.into_iter().flat_map(|r| [r.start, r.end]).collect(),
-            )
+            let mut binds: Vec<u64> = batch.iter().flat_map(|r| [r.start, r.end]).collect();
+            let sql = match max_keys {
+                Some(limit) => {
+                    let limit_bind = binds.len() + 1;
+                    binds.push(limit);
+                    format!(
+                        "SELECT DISTINCT {s}, {} FROM {} WHERE {predicates} \
+                         ORDER BY {s}, {} FETCH FIRST :{limit_bind} ROWS ONLY",
+                        table.op, table.table, table.op
+                    )
+                }
+                None => format!(
+                    "SELECT DISTINCT {s}, {} FROM {} WHERE {predicates}",
+                    table.op, table.table
+                ),
+            };
+            (sql, binds)
         })
         .collect()
 }
@@ -281,15 +316,35 @@ mod tests {
         }
         assert_eq!(digests.len(), 3);
         assert_eq!(keys.len(), 3);
+
+        let mut limited_keys = std::collections::BTreeSet::new();
+        for (i, count) in (1..=200).enumerate() {
+            let ranges: Vec<_> = (90_000..90_000 + count)
+                .map(|n| SerialRange::new(n * 10, n * 10 + 3))
+                .collect();
+            let limit = 500 + i as u64;
+            for (sql, binds) in oracle_key_queries_limited(&table, &ranges, Some(limit)) {
+                assert!(binds.len() <= 33);
+                assert_eq!(binds.len(), sql.matches(':').count());
+                assert!(sql.contains("FETCH FIRST :"));
+                assert_eq!(binds.last(), Some(&limit));
+                assert!(!sql.contains("900000"));
+                assert!(!sql.contains(&limit.to_string()));
+                limited_keys.insert(sql);
+            }
+        }
+        assert_eq!(limited_keys.len(), 3);
     }
 
     #[test]
     fn doris_sql_uses_meta_names_and_epoch() {
         let t = KeyTable::doris(&binding()).unwrap();
-        let sql = t.doris_digest_sql(&[Probe {
+        let queries = t.doris_digest_queries(&[Probe {
             range: SerialRange::new(0, 1000),
             width: 100,
         }]);
+        assert_eq!(queries.len(), 1);
+        let sql = &queries[0];
         assert!(sql.contains(
             "SELECT DISTINCT `chg_serial` AS ks, `chg_op` AS ko FROM `log`.`mfg__lot_hist`"
         ));
@@ -299,6 +354,27 @@ mod tests {
         assert!(
             keys.ends_with("WHERE ((`chg_serial` >= 7 AND `chg_serial` < 8)) AND `chg_epoch` = 2")
         );
+    }
+
+    #[test]
+    fn doris_digest_queries_batch_union_all_branches() {
+        let t = KeyTable::doris(&binding()).unwrap();
+        let probes: Vec<_> = (0..64)
+            .map(|i| Probe {
+                range: SerialRange::new(i * 100, (i + 1) * 100),
+                width: 10,
+            })
+            .collect();
+        let queries = t.doris_digest_queries(&probes);
+        assert_eq!(queries.len(), 64usize.div_ceil(DORIS_DIGEST_MAX_PROBES));
+        for (batch_idx, sql) in queries.iter().enumerate() {
+            let branches = sql.matches(" UNION ALL ").count() + 1;
+            assert!(branches <= DORIS_DIGEST_MAX_PROBES);
+            assert!(branches <= 16);
+            let first_probe = batch_idx * DORIS_DIGEST_MAX_PROBES;
+            assert!(sql.contains(&format!("SELECT {first_probe} AS probe_no")));
+        }
+        assert!(t.doris_digest_queries(&[]).is_empty());
     }
 
     #[test]

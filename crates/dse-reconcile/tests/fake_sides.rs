@@ -339,3 +339,210 @@ proptest! {
         }
     }
 }
+
+/// Fast guard test (WP-10): 64 differing buckets + 1M missing serials with `max_keys = Some(500)`.
+/// Verifies:
+/// - Actual Oracle SQL calls <= `max_queries / 2` even when `max_probes_per_query = 64`.
+/// - `doris_digest_queries` produces <= 16 `UNION ALL` branches per query.
+/// - `keys_limited` materializes <= 500 keys (never 1M) and flags `truncated == true`.
+/// - Truncated report is never `is_clean()` and says `truncated/inconclusive`.
+#[tokio::test]
+async fn reconcile_respects_actual_sql_budget_and_max_keys() {
+    use dse_core::Result;
+    use dse_core::meta_columns::MetaColumnNames;
+    use dse_reconcile::sql::{DORIS_DIGEST_MAX_PROBES, KeyTable, ORACLE_DIGEST_MAX_PROBES};
+    use dse_reconcile::{BucketDigest, KeySide, Probe, ReconcileBinding, key_checksum};
+    use dse_source_oracle::CdcColumnNames;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    /// Synthetic O(1)-memory side with 1,000,000 keys `[1, 1_000_001)` (Oracle) or empty/partial (Log),
+    /// counting actual underlying SQL statements (8 probes/digest, 16 ranges/key query).
+    struct CountingRangeSide {
+        /// Serials present: `present(s)` is true if `s` is in `[1, total_end)` and not missing.
+        total_end: u64,
+        /// If true, every serial in `[1, total_end)` is present; if false, only serials where `s % 10 != 0`
+        /// in `[1, 640_001)` are present and `[640_001, total_end)` is completely missing.
+        is_oracle: bool,
+        sql_calls: AtomicU32,
+        max_keys_materialized: AtomicUsize,
+    }
+
+    impl CountingRangeSide {
+        fn present(&self, s: u64) -> bool {
+            if s < 1 || s >= self.total_end {
+                return false;
+            }
+            if self.is_oracle {
+                true
+            } else {
+                // First 64 buckets of width 10_000: each bucket differs (one missing serial at bucket start).
+                // Remaining [640_001, 1_640_001): 1,000,000 missing serials.
+                s < 640_001 && !(s - 1).is_multiple_of(10_000)
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl KeySide for CountingRangeSide {
+        async fn digests(&self, probes: &[Probe]) -> Result<Vec<BucketDigest>> {
+            let stmts = u32::try_from(probes.len().div_ceil(ORACLE_DIGEST_MAX_PROBES)).unwrap();
+            self.sql_calls.fetch_add(stmts, Ordering::Relaxed);
+            let mut out = Vec::new();
+            for (i, p) in probes.iter().enumerate() {
+                for b in 0..p.buckets() {
+                    let r = p.bucket_range(b);
+                    let lo = r.start.max(1);
+                    let hi = r.end.min(self.total_end);
+                    if lo >= hi {
+                        continue;
+                    }
+                    let count = if self.is_oracle {
+                        hi - lo
+                    } else {
+                        let log_hi = hi.min(640_001);
+                        if lo >= log_hi {
+                            0
+                        } else {
+                            let mut c = log_hi - lo;
+                            // Subtract serials where (s - 1) % 10_000 == 0 in [lo, log_hi).
+                            let first_miss = ((lo - 1).div_ceil(10_000)) * 10_000 + 1;
+                            if first_miss < log_hi {
+                                c -= (log_hi - 1 - first_miss) / 10_000 + 1;
+                            }
+                            c
+                        }
+                    };
+                    if count > 0 {
+                        // Deterministic checksum distinguishing differing buckets.
+                        let checksum = count.wrapping_mul(key_checksum(Key {
+                            serial: lo,
+                            op: 'I',
+                        }));
+                        out.push(BucketDigest {
+                            probe: i,
+                            bucket: b,
+                            count,
+                            checksum,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        async fn keys(&self, ranges: &[SerialRange]) -> Result<Vec<Key>> {
+            let (ks, _) = self.keys_limited(ranges, None).await?;
+            Ok(ks)
+        }
+
+        async fn keys_limited(
+            &self,
+            ranges: &[SerialRange],
+            max_keys: Option<usize>,
+        ) -> Result<(Vec<Key>, bool)> {
+            let stmts = u32::try_from(ranges.len().div_ceil(16)).unwrap();
+            self.sql_calls.fetch_add(stmts, Ordering::Relaxed);
+            let mut out = Vec::new();
+            let mut truncated = false;
+            'outer: for r in ranges {
+                let lo = r.start.max(1);
+                let hi = r.end.min(self.total_end);
+                for s in lo..hi {
+                    if self.present(s) {
+                        if let Some(limit) = max_keys
+                            && out.len() >= limit
+                        {
+                            truncated = true;
+                            break 'outer;
+                        }
+                        out.push(Key { serial: s, op: 'I' });
+                    }
+                }
+            }
+            self.max_keys_materialized
+                .fetch_max(out.len(), Ordering::Relaxed);
+            Ok((out, truncated))
+        }
+    }
+
+    let total_end = 1_640_001u64;
+    let oracle = CountingRangeSide {
+        total_end,
+        is_oracle: true,
+        sql_calls: AtomicU32::new(0),
+        max_keys_materialized: AtomicUsize::new(0),
+    };
+    let log = CountingRangeSide {
+        total_end,
+        is_oracle: false,
+        sql_calls: AtomicU32::new(0),
+        max_keys_materialized: AtomicUsize::new(0),
+    };
+
+    // Even if caller sets max_probes_per_query = 64, actual Oracle SQL calls must stay <= max_queries / 2.
+    let mut req = ReconcileRequest::new(SerialRange::new(1, total_end), 10_000, total_end - 1);
+    req.limits.max_queries = 10;
+    req.limits.max_probes_per_query = 64;
+
+    let mut rep = reconcile(&oracle, &log, &req).await.unwrap();
+    let oracle_sql_during_reconcile = oracle.sql_calls.load(Ordering::Relaxed);
+    assert!(
+        oracle_sql_during_reconcile <= req.limits.max_queries / 2,
+        "actual Oracle SQL calls {oracle_sql_during_reconcile} exceeded max_queries/2 = {}",
+        req.limits.max_queries / 2
+    );
+    assert_eq!(rep.oracle_queries, oracle_sql_during_reconcile);
+    assert!(rep.budget_exhausted);
+    assert!(!rep.is_clean());
+
+    // Bounded key fetch over 1M+ missing serials with max_keys = Some(500).
+    let whole: Vec<SerialRange> = rep
+        .missing_ranges
+        .iter()
+        .chain(&rep.unresolved)
+        .map(|r| r.range)
+        .collect();
+    assert!(!whole.is_empty());
+    let (keys, truncated) = oracle.keys_limited(&whole, Some(500)).await.unwrap();
+    assert!(truncated);
+    assert_eq!(keys.len(), 500);
+    assert!(oracle.max_keys_materialized.load(Ordering::Relaxed) <= 500);
+
+    rep.keys_truncated = truncated;
+    assert!(!rep.is_clean());
+    assert!(
+        rep.summary().contains("truncated/inconclusive"),
+        "summary must report truncated/inconclusive: {}",
+        rep.summary()
+    );
+
+    // Doris digest SQL must batch 64 probes to <= 16 UNION ALL branches per query.
+    let binding = ReconcileBinding {
+        oracle_owner: "MFG".into(),
+        oracle_cdc_table: "LOT_CDC".into(),
+        cdc_columns: CdcColumnNames::default(),
+        doris_db: "dse".into(),
+        doris_log_table: "lot_log".into(),
+        meta_names: MetaColumnNames::default(),
+        log_epoch: Some(1),
+    };
+    let doris_table = KeyTable::doris(&binding).unwrap();
+    let probes_64: Vec<Probe> = (0..64)
+        .map(|i| Probe {
+            range: SerialRange::new(i * 10_000 + 1, (i + 1) * 10_000 + 1),
+            width: 1_000,
+        })
+        .collect();
+    let doris_queries = doris_table.doris_digest_queries(&probes_64);
+    assert_eq!(
+        doris_queries.len(),
+        64usize.div_ceil(DORIS_DIGEST_MAX_PROBES)
+    );
+    for sql in &doris_queries {
+        let branches = sql.matches(" UNION ALL ").count() + 1;
+        assert!(
+            branches <= 16,
+            "doris_digest_queries had {branches} UNION ALL branches (limit <= 16)"
+        );
+    }
+}
