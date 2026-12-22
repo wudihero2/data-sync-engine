@@ -10,9 +10,11 @@ pub mod meta_lock;
 pub mod schedule;
 pub mod seq;
 pub mod snowflake;
+pub mod time_capture;
 pub mod traits;
 pub mod types;
 pub use arrow::record_batch::RecordBatch;
+pub use time_capture::CdcCaptureMode;
 pub use types::*;
 
 #[derive(Debug, thiserror::Error)]
