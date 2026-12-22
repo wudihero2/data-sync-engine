@@ -123,15 +123,43 @@ struct QueueRetention {
     retired_through: Option<DateTime<Utc>>,
     /// Durable per-schedule fences (see [`LeaderSnapshot::cron_watermarks`]).
     cron_watermarks: BTreeMap<String, DateTime<Utc>>,
+    /// Earliest pending or leased fire per schedule. `retired_through` never covers it or
+    /// anything after it: a cron job may stay leased for longer than [`QUEUE_RETENTION`].
+    /// Derived from the work items whenever retention advances or a snapshot is restored.
+    live_caps: BTreeMap<String, DateTime<Utc>>,
     finished: BTreeMap<u64, DateTime<Utc>>,
 }
 
 impl QueueRetention {
+    /// Retired by the global time fence: at or before `retired_through` and before the
+    /// schedule's earliest live fire.
+    fn retires_by_time(&self, schedule: &str, at: DateTime<Utc>) -> bool {
+        self.retired_through.is_some_and(|cutoff| at <= cutoff)
+            && self.live_caps.get(schedule).is_none_or(|cap| at < *cap)
+    }
+
     /// A cron fire of `schedule` at `at` was compacted or retired by time.
     fn retires(&self, schedule: &str, at: DateTime<Utc>) -> bool {
-        self.retired_through.is_some_and(|cutoff| at <= cutoff)
+        self.retires_by_time(schedule, at)
             || self.cron_watermarks.get(schedule).is_some_and(|w| at <= *w)
     }
+}
+
+/// Earliest not-done cron fire per schedule.
+fn earliest_live_fires<'a>(
+    work: impl Iterator<Item = (&'a Split, bool)>,
+) -> BTreeMap<String, DateTime<Utc>> {
+    let mut out: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+    for (split, done) in work {
+        if done {
+            continue;
+        }
+        if let Some((schedule, at)) = cron_fire(split) {
+            let e = out.entry(schedule).or_insert(at);
+            *e = (*e).min(at);
+        }
+    }
+    out
 }
 
 const ARCHIVE_PER_SNAPSHOT: usize = 128;
@@ -736,6 +764,12 @@ impl LeaderMemoryState {
         {
             let mut retention = self.retention.lock().unwrap_or_else(|e| e.into_inner());
             retention.retired_through = retention.retired_through.max(snap.retired_through);
+            // Restored live items must stay outside the time fence before anything checks it.
+            for (schedule, at) in earliest_live_fires(snap.work.iter().map(|w| (&w.split, w.done)))
+            {
+                let cap = retention.live_caps.entry(schedule).or_insert(at);
+                *cap = (*cap).min(at);
+            }
             for (schedule, at) in &snap.cron_watermarks {
                 let w = retention
                     .cron_watermarks
@@ -968,13 +1002,7 @@ impl LeaderMemoryState {
         // resubmission of that work after a takeover must still be accepted.
         let compact_before = snap.taken_at - std_to_chrono(CRON_COMPACT_AFTER);
         let mut marks = std::mem::take(&mut snap.cron_watermarks);
-        let mut earliest_live: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
-        for item in snap.work.iter().filter(|item| !item.done) {
-            if let Some((schedule, at)) = cron_fire(&item.split) {
-                let e = earliest_live.entry(schedule).or_insert(at);
-                *e = (*e).min(at);
-            }
-        }
+        let earliest_live = earliest_live_fires(snap.work.iter().map(|w| (&w.split, w.done)));
         let mut finished_cron = Vec::new();
         for item in snap.work.iter().filter(|item| item.done) {
             if let Some((schedule, at)) = cron_fire(&item.split) {
@@ -988,12 +1016,26 @@ impl LeaderMemoryState {
                 finished_cron.push((item.split.id, schedule, at, aged));
             }
         }
+        // A watermark is always below its schedule's earliest live fire, so the (capped)
+        // time fence covers it once it is at or before the cutoff.
         marks.retain(|_, w| *w > cutoff);
+        let next = QueueRetention {
+            retired_through: Some(cutoff),
+            cron_watermarks: marks,
+            live_caps: earliest_live,
+            finished: BTreeMap::new(),
+        };
         for (id, schedule, at, aged) in finished_cron {
-            if (aged && at <= cutoff) || marks.get(&schedule).is_some_and(|w| at <= *w) {
+            if (aged && next.retires_by_time(&schedule, at))
+                || next
+                    .cron_watermarks
+                    .get(&schedule)
+                    .is_some_and(|w| at <= *w)
+            {
                 expired.insert(id);
             }
         }
+        // Archive markers are permanent "never run again" records: finished items only.
         for item in snap
             .work
             .iter()
@@ -1013,11 +1055,10 @@ impl LeaderMemoryState {
             expired.extend(archive);
         }
         snap.work.retain(|item| !expired.contains(&item.split.id));
-        snap.fires.retain(|fire| {
-            fire.fire_at > cutoff && marks.get(&fire.schedule).is_none_or(|w| fire.fire_at > *w)
-        });
+        snap.fires
+            .retain(|fire| !next.retires(&fire.schedule, fire.fire_at));
         snap.retired_through = Some(cutoff);
-        snap.cron_watermarks = marks;
+        snap.cron_watermarks = next.cron_watermarks.clone();
         settings
             .snapshots
             .save(&snap)
@@ -1027,8 +1068,7 @@ impl LeaderMemoryState {
         self.local
             .prune_finished(
                 &expired.iter().copied().collect::<Vec<_>>(),
-                cutoff,
-                &snap.cron_watermarks,
+                |schedule, at| next.retires(schedule, at),
             )
             .await;
         if !expired.is_empty() {
@@ -1039,8 +1079,9 @@ impl LeaderMemoryState {
         }
         {
             let mut retention = self.retention.lock().unwrap_or_else(|e| e.into_inner());
-            retention.retired_through = Some(cutoff);
-            retention.cron_watermarks = snap.cron_watermarks;
+            retention.retired_through = next.retired_through;
+            retention.cron_watermarks = next.cron_watermarks;
+            retention.live_caps = next.live_caps;
             for id in expired {
                 retention.finished.remove(&id);
             }

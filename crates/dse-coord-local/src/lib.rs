@@ -497,15 +497,9 @@ impl Local {
         self.data.lock().await.work.get(&id).map(|(_, done)| *done)
     }
 
-    /// Drop only terminal queue entries and retired fire keys after the caller published
-    /// their durable replacement: fires at or before `retired_through`, and fires of a
-    /// schedule at or before that schedule's entry in `watermarks`.
-    pub async fn prune_finished(
-        &self,
-        ids: &[u64],
-        retired_through: DateTime<Utc>,
-        watermarks: &BTreeMap<String, DateTime<Utc>>,
-    ) {
+    /// Drop only terminal queue entries and the fire keys `retired` selects, after the
+    /// caller published their durable replacement.
+    pub async fn prune_finished(&self, ids: &[u64], retired: impl Fn(&str, DateTime<Utc>) -> bool) {
         let mut d = self.data.lock().await;
         for id in ids {
             if d.work.get(id).is_some_and(|(_, done)| *done) {
@@ -513,9 +507,8 @@ impl Local {
                 d.leases.remove(&format!("work:{id}"));
             }
         }
-        d.fires.retain(|(schedule, fire_at)| {
-            *fire_at > retired_through && watermarks.get(schedule).is_none_or(|w| fire_at > w)
-        });
+        d.fires
+            .retain(|(schedule, fire_at)| !retired(schedule, *fire_at));
     }
 
     /// Insert `split` if missing, or mark an existing item not done.
