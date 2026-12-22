@@ -26,11 +26,41 @@ struct Pending {
 pub struct PgStateStore {
     pool: PgPool,
     pending: Arc<Mutex<Vec<Pending>>>,
-    /// Last write sequence used per `(table, token)`.
-    write_seqs: Arc<Mutex<BTreeMap<(String, u64), i64>>>,
+    /// Last `(token, write_seq)` used per table; overwriting on higher token prevents
+    /// unbounded map growth across lease handovers.
+    write_seqs: Arc<Mutex<BTreeMap<String, (u64, i64)>>>,
 }
 fn err(e: sqlx::Error) -> Error {
     Error::Backend(e.to_string())
+}
+
+fn next_seq_in_map(
+    seqs: &mut BTreeMap<String, (u64, i64)>,
+    table: &str,
+    token: u64,
+    now: i64,
+) -> i64 {
+    match seqs.get_mut(table) {
+        Some((prev_token, prev_seq)) if token == *prev_token => {
+            *prev_seq = prev_seq.saturating_add(1).max(now);
+            *prev_seq
+        }
+        Some((prev_token, prev_seq)) if token > *prev_token => {
+            let next = now.max(1);
+            *prev_token = token;
+            *prev_seq = next;
+            next
+        }
+        Some(_) => {
+            // Stale token: do not overwrite the newer holder's tracked `(token, write_seq)`.
+            now.max(1)
+        }
+        None => {
+            let next = now.max(1);
+            seqs.insert(table.to_string(), (token, next));
+            next
+        }
+    }
 }
 impl PgStateStore {
     pub async fn new(pool: PgPool) -> Result<Self> {
@@ -66,9 +96,7 @@ impl PgStateStore {
             .map(|d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
             .unwrap_or(0);
         let mut seqs = self.write_seqs.lock().unwrap_or_else(|e| e.into_inner());
-        let last = seqs.entry((table.to_string(), token)).or_insert(0);
-        *last = last.saturating_add(1).max(now);
-        *last
+        next_seq_in_map(&mut seqs, table, token, now)
     }
 
     /// Begin a checkpoint save transaction. PostgreSQL ends it once it sits idle for
@@ -218,5 +246,35 @@ impl StateStore for PgStateStore {
             .map(|c| (c.clone(), self.next_write_seq(&c.table, c.token)))
             .collect();
         self.save_batch_with_seqs(&stamped).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_state_store_write_seqs_bounded_across_token_turnover() {
+        let mut seqs = BTreeMap::new();
+        for token in 1..=1_000u64 {
+            let s1 = next_seq_in_map(&mut seqs, "lot", token, 100);
+            let s2 = next_seq_in_map(&mut seqs, "lot", token, 100);
+            assert!(
+                s2 > s1,
+                "same-token write_seq must be strictly increasing ({s1} -> {s2})"
+            );
+        }
+        assert_eq!(
+            seqs.len(),
+            1,
+            "write_seqs must hold at most one entry per table across 1,000 token handovers"
+        );
+        assert_eq!(seqs.get("lot").map(|(t, _)| *t), Some(1_000));
+
+        // A delayed call from an older token must not overwrite the newer holder's entry.
+        let before = seqs["lot"];
+        let _ = next_seq_in_map(&mut seqs, "lot", 500, 200);
+        assert_eq!(seqs["lot"], before);
+        assert_eq!(seqs.len(), 1);
     }
 }
