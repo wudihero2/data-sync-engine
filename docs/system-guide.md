@@ -1,6 +1,6 @@
 # 系統流程指南：每個功能用到哪些儲存
 
-這份文件從主控台的功能出發，說明每個操作背後讀寫哪些持久儲存，以及儲存掛掉或 worker 換手時會發生什麼事。設計理由見 [architecture.md](architecture.md) 和 [design.md](design.md)，部署設定見 [deploy.md](deploy.md)。內容以 2026-12-22 的程式（`e5e36a0`）為準。
+這份文件從主控台的功能出發，說明每個操作背後讀寫哪些持久儲存，以及儲存掛掉或 worker 換手時會發生什麼事。設計理由見 [architecture.md](architecture.md) 和 [design.md](design.md)，部署設定見 [deploy.md](deploy.md)。內容以 2026-12-23 的程式（`acaaa3a`）為準。
 
 ## 0. 先看全貌：三類儲存 + 資料本身
 
@@ -83,8 +83,8 @@ metaStore 是 key-value 加版本號（`version`）的樂觀鎖，加上四張�
 
 | 後端 | 位置 |
 |---|---|
-| PG | `dse_config`（key, value JSON, version）、`dse_config_version`（全域設定版本號）、`dse_meta_column_revision`（只新增 trigger），以及主控台表 `dse_audit`（只新增 trigger）、`dse_approval`、`dse_session`、`dse_api_token` |
-| Doris | `dse_meta` database 的 `dse_config`、`dse_config_meta`，以及 `dse_audit`、`dse_approval`、`dse_session`、`dse_api_token` |
+| PG | `dse_config`（key, value JSON, version）、`dse_config_version`（全域設定版本號）、`dse_meta_column_revision`（只新增 trigger），以及主控台表 `dse_audit`（只新增 trigger，同時擋下 `UPDATE`／`DELETE`／`TRUNCATE`）、`dse_approval`、`dse_session`、`dse_api_token` |
+| Doris | `dse_meta` database 的 `dse_config`、`dse_config_meta`、`dse_blob_chunk`，以及 `dse_audit`、`dse_approval`、`dse_session`、`dse_api_token`。其中 6 張點查詢 MOW 表（`dse_checkpoint`、`dse_config`、`dse_config_meta`、`dse_approval`、`dse_session`、`dse_api_token`）建表時啟用 `"store_row_column" = "true"`，搭配 prepared `exec_first` 走 Doris FE `SHORT-CIRCUIT` 路徑（既有舊表於啟動時透過 `SHOW CREATE TABLE` 冪等檢查並 `ALTER TABLE ... SET ("store_row_column" = "true")` 升級） |
 | S3 | `DSE_S3_META_PREFIX`（預設 `dse-meta/`）下：`config/e/<key>.json`、`config/version.json`，以及主控台前綴 `approvals/`、`audit/`、`sessions/`、`tokens/` |
 | SQLite | `dse_config`、`dse_config_version`、`dse_audit`（只新增 trigger）、`dse_approval`、`dse_session`、`dse_api_token` |
 
@@ -143,7 +143,7 @@ metaStore 是 key-value 加版本號（`version`）的樂觀鎖，加上四張�
 | 後端 | 存法 | fencing（擋舊持有者與遲到寫入） |
 |---|---|---|
 | PG | `dse_checkpoint`，一張表一列；5ms 收集視窗批次寫入，交易閒置逾時 5 秒 | `WHERE (token, write_seq) <= (EXCLUDED.token, EXCLUDED.write_seq)`（同一個持有者的遲到寫入也會被 `write_seq` 擋掉） |
-| Doris | `dse_meta.dse_checkpoint` UNIQUE KEY MOW 表，一張表一列 | `write_seq`（LARGEINT：高 64 位為 `token`、低 63 位為單調寫入序號）當 `sequence_col`，大的才生效（舊版以 `token` 為 `sequence_col` 的表仍相容並記警告） |
+| Doris | `dse_meta.dse_checkpoint` UNIQUE KEY MOW 表（啟用 `"store_row_column" = "true"` 供點查詢走 `SHORT-CIRCUIT`），一張表一列；寫入以 200 ms 視窗批次合併（每條 `<= 64` 列、`<= 256 KiB`） | `write_seq`（LARGEINT：高 64 位為 `token`、低 63 位為單調寫入序號）當 `sequence_col`，大的才生效（舊版以 `token` 為 `sequence_col` 的表仍相容並記警告） |
 | S3 | 只新增：`checkpoints/{表}/{token:020}-{序號:020}.json`，讀最大的那個；每次寫入時順手清舊的，預設保留 10 份 | 讀取時決定，舊 token 寫了也讀不到 |
 | SQLite | `dse_checkpoint` | 交易內比對 `(token, write_seq)` |
 
@@ -162,7 +162,7 @@ checkpoint 多筆一起寫（批次寫入），落後不會錯，只是重啟時
 | 登出 | `POST /logout` | 刪除 `dse_session` 紀錄，寫稽核 |
 | 切換語言 | `/lang/{lang}` | 只寫 cookie，不碰儲存 |
 
-API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token` 並更新 `last_used_at`（在 k8s/s3 模式下該更新經 leader 寫入）。
+API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token` 並更新 `last_used_at`（在 k8s/s3 模式下該更新經 leader 寫入）。`dse-cli` 預設停用 HTTP redirect（`redirect(Policy::none())`），避免 bearer token 隨轉址外洩；API 500 `Backend` 錯誤回應會遮罩 URL 帳密與 `password`/`secret`/`token`/`api_key` 值（完整訊息只寫入伺服器日誌）。
 
 ### 4.2 總覽、叢集、工作
 
@@ -204,8 +204,9 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 | 看全域命名：`GET /meta`、`GET /api/v1/meta/profile` | 讀 `meta_columns:global_profile` |
 | 改全域命名：`POST /meta/profile`、`POST /api/v1/meta/profile` | 寫 `meta_columns:global_profile`、稽核。只影響之後新建的表 |
 | 看表命名與歷史：`GET /tables/{name}/meta`、`GET /api/v1/meta/tables/{name}`、`/history` | 讀 `sync_table:{名稱}` 與修訂歷史 |
-| 預覽改名：`POST /tables/{name}/meta/preview`、`POST /api/v1/meta/tables/{name}/rename/preview` | 讀設定、檢查來源欄位撞名與 `cdc_date`（分區欄位僅建表時可改名，其餘 20 個欄位可改名） |
+| 預覽改名：`POST /tables/{name}/meta/preview`、`POST /api/v1/meta/tables/{name}/rename/preview` | 讀設定、檢查來源欄位撞名與 `cdc_date`（分區欄位僅建表時可改名，其餘欄位可改名） |
 | 送出改名：`POST /tables/{name}/meta/rename`、`POST /api/v1/meta/tables/{name}/rename` | 建立雙人覆核申請（`dse_approval`）。核准後才排入 `RenameMetaColumns` 工作 |
+| 補齊選用 log 欄位：`POST /api/v1/meta/tables/{name}/add-missing`、`dse meta add-missing` | 送出 `RenameMetaColumns`（`target = "add_missing"`），經雙人覆核與表獨佔寫入閘門，以 Doris light schema change 冪等補上舊 `log` 表缺少的選用欄位（例如 `cdc_rowid`），不異動 `raw` 與 `raw_v`；若舊表缺 `cdc_rowid`，寫入前置檢查會拒絕並指引執行此作業 |
 
 改名工作的流程：拿表獨佔寫入閘門 → Doris 改欄位名（`log`、`raw`、`shadow`）、重建 `raw_v` → 更新 `sync_table:{名稱}`、`dse-pipeline:table:{名稱}` 與修訂歷史（`meta_columns:revisions:{名稱}` 及 `meta_revisions`）。DDL 和設定更新無法在同一個交易裡，所以中斷後重試會用同一個工作 id，並檢查新舊名稱，不會重做 DDL。
 
@@ -233,7 +234,7 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 - 測試：`POST /notifications/{name}/test`、`POST /api/v1/notifications/{name}/test` 直接發一則，不寫設定（只寫稽核）。
 - 告警送出的紀錄、去重和退避都在 worker 記憶體裡。重啟可能重複發一次，不影響資料正確性。
 
-另外，Prometheus 告警規則（`deploy/helm/dse`）讀各 pod 的 `/metrics`，跟 DSE 的儲存無關。告警目錄見 `/api/v1/alerts/catalogue`。
+另外，Prometheus 告警規則與儀表板同時提供於 Helm chart（`deploy/helm/dse`）與獨立設定檔（`deploy/monitoring/prometheus-rules.yaml` 涵蓋 `DSE-001`～`DSE-012` 與 worker／階段健康告警、`deploy/monitoring/grafana-dashboard.json` 含來源群組與表篩選面板），皆讀各 pod 的 `/metrics`，跟 DSE 的儲存無關；`scripts/tests/test_monitoring_metrics.py`（隨 `scripts/check.sh` 執行）會驗證規則／儀表板引用的指標名稱與 Rust `# TYPE` 註冊一致。告警目錄見 `/api/v1/alerts/catalogue`。
 
 ### 4.8 雙人覆核（`/approvals`）
 
@@ -258,7 +259,7 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 
 ### 4.10 稽核（`/audit`、`/api/v1/audit`）
 
-只讀 auditStore。所有會改東西的操作都寫一筆。在 Doris 和不支援條件寫入的 S3 上，極少數情況（寫入者凍結超過鎖的 TTL）可能多一筆重複 id，見下方 6.1 與 architecture.md 6.1 的已知限制。
+只讀 auditStore。所有會改東西的操作都寫一筆；若寫入 auditStore 失敗，server 會以 `tracing::error!` 記錄（不再靜默吞錯）。PG 的 `dse_audit` 透過 trigger 同時禁止 `UPDATE`、`DELETE` 與 `TRUNCATE`。在 Doris 和不支援條件寫入的 S3 上，極少數情況（寫入者凍結超過鎖的 TTL）可能多一筆重複 id，見下方 6.1 與 architecture.md 6.1 的已知限制。
 
 ### 4.11 設定匯出匯入（`/api/v1/config/export`、`/import`）
 
@@ -270,7 +271,7 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 
 - `/healthz`（server 與 worker）：程序活著就回 OK，不碰儲存。
 - `/readyz`（worker）：確認未在關機、就緒旗標為真，並探測 `config_store.config_version()` 與 `state_store.load("__dse_readyz_probe")`。
-- `/metrics`（server 與 worker）：Prometheus 格式，不碰儲存。
+- `/metrics`（server 與 worker）：Prometheus 格式，不碰資料表；server 端的運行指標快取（15 秒）僅呼叫 `list_active_work_items(0)`，不再載入無上限的已完成／失敗工作歷史。
 
 ## 5. 背景工作 → 背後的儲存
 
@@ -279,16 +280,16 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 | 工作 | 讀 | 寫 | 中斷後 |
 |---|---|---|---|
 | **CdcStream**（每張 CDC 表一個，一直存在） | checkpoint、`sync_table` 的暫停旗標、`dse-pipeline:table:{表}` 控制指令、Oracle | Doris log、checkpoint（`hw`、`holes`、`last_batch_id`、`coverage_ms`）、必要時寫 OOM 暫停到 `sync_table:{表}` | 租約到期，別的 worker 接手，從 checkpoint 繼續；重複寫 log 沒關係 |
-| **Apply**（CdcStream 內部） | Doris log、checkpoint | Doris raw（冪等）、`applied_batch_id` | 從 `applied_batch_id` 之後重套 |
+| **Apply**（CdcStream 內部） | Doris log、checkpoint | Doris raw（冪等）、`applied_batch_id`。若該 `(table, batch_id)` 由本行程 `write_log` 首次無重試寫入成功，直接沿用記憶體有界快取（上限 4,096 筆）的 `rows_written` 預留雪花 `write_id` 並省略 `SELECT COUNT(*)`（每批 Doris SQL 由 2 條降為 1 條）；任何重試／失敗／重複寫入、多批次範圍或重啟後一律回退執行 `COUNT(*)` | 從 `applied_batch_id` 之後重套 |
 | **BatchIncr**（排程） | checkpoint 的 `incr_watermark_ms`、Oracle | Doris（兩階段 Stream Load）、checkpoint | 用同一個 id 重跑，重疊區間冪等 |
 | **Full**（排程或手動） | Oracle、表級維護鎖、寫入閘門 | 在該 worker 行程內切分 chunk 寫入 Doris shadow，完成後換表（僅外層 Full 工作在共用佇列） | 從頭重做，換表有中斷保護（見下） |
 | **DataInit**（覆核） | Oracle、Doris log、表級維護鎖、寫入閘門 | shadow、換表、備份標記、`backup-drop:*` | 重建從頭開始；換表中斷會被辨識並復原 |
 | **SwitchSource**（覆核） | checkpoint、`dse-pipeline:table:{表}`、Oracle 兩邊 | checkpoint（epoch +1、`switch_hole`、`rewind_apply_barrier`）、`dse-pipeline:table:{表}`（新 epoch 起始與操作紀錄） | 用原本的工作 id 重試，不會被當成新請求 |
 | **Replay**（覆核） | Doris log 或 Oracle、`purge_guard:{表}`、表級維護鎖、寫入閘門 | Doris raw | 重新開始，冪等 |
 | **RenameMetaColumns**（覆核） | 見 4.5 | Doris DDL、修訂歷史、`sync_table:{表}`、`dse-pipeline:table:{表}` | 見 4.5 |
-| **Reconcile**（排程） | Oracle CDC 表、Doris log、checkpoint、`purge_guard:{表}`、`dse-pipeline:table:{表}` | 透過 `dse-pipeline:table:{表}` 送 `AddHoles` 指令讓串流補讀遺漏序號 | 下次再跑 |
+| **Reconcile**（排程） | Oracle CDC 表、Doris log、checkpoint、`purge_guard:{表}`、`dse-pipeline:table:{表}` | 透過 `dse-pipeline:table:{表}` 送 `AddHoles` 指令讓串流補讀遺漏序號；另已實作 `time` 模式對帳（`dse-reconcile::time_mode`，依來源本地時間桶與 `cdc_date` 分區裁剪比對，含查詢預算與 `max_rowids_per_bucket` 截斷保護） | 下次再跑 |
 | **DQ**（排程） | Oracle、Doris、checkpoint | DQ 結果（目前只有 PG 的 `dq_result` 表，其他後端用記憶體版）、差異告警 | 下次再跑 |
-| **Purge**（排程或覆核） | `purge_guard:{表}`、checkpoint、表級維護鎖 | Doris `log`／`raw`（`raw` 預設關閉）清理前先寫 `purge_guard:{表}` 到 metaStore；亦支援 DataInit 過期備份清理與 Oracle CDC 表清理 | 保護資料缺失或格式錯誤時拒絕刪除 |
+| **Purge**（排程或覆核） | `purge_guard:{表}`、checkpoint、表級維護鎖 | Doris `log`／`raw`（`raw` 預設關閉）清理前先寫 `purge_guard:{表}` 到 metaStore；亦支援 DataInit 過期備份清理與 Oracle CDC 表清理（含 `time` 模式安全下界 `min(hw_ts - settle_window, reconciled_through)` 的分批 `DELETE` 與分區刪除） | 保護資料缺失或格式錯誤時拒絕刪除 |
 
 ### 5.1 寫入閘門、並行上限和表級維護鎖
 
@@ -304,6 +305,12 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 4. 原子交換。COMMENT 跟著實體表走：交換後舊表（現在叫 `X__shadow`）帶著備份標記，新的 live 帶著原本的 COMMENT。
 
 中斷時看標記在哪一邊就知道交換有沒有發生：標記還在 live 上 → 沒換，從 shadow 把原本的 COMMENT 搬回來。備份在保留期內不會被刪；刪除前先把意圖寫進 `backup-drop:{job_id}:{表}:{archive}`。
+
+### 5.3 免 Sequence 時間窗 CDC（`time` 模式，建置中）
+
+針對 Oracle RAC 上 `ORDER` sequence 跨節點協調成本過高的場景，DSE 正在導入以 `CDC_CREATED_AT`＋`ROWID` 取代 sequence 的 `time` 抓取模式，設計見 [cdc-time-capture.md](cdc-time-capture.md)，交給 DBA 建表與建 trigger 的實作手冊見 [oracle-cdc-trigger.md](oracle-cdc-trigger.md)（含已於 Oracle 實測的範本 `dev/spikes/cdc-time-capture/templates/`）。
+
+目前本分支已併入的基礎元件包括：`dse-core` 純邏輯時間窗與帳本、`dse-source-oracle` 的 `time` 模式讀取器與清理（`purge`）、`dse-sink-doris` 的 `cdc_rowid` 欄位與 `log_rowids_in_range` 查詢（含 4.5 節的 `add_missing` 舊表升級流程）、`dse-reconcile::time_mode` 對帳，以及 Tier 2 時間窗浸泡與混沌驗證工具（`crates/dse-systest/tests/tc_soak_it.rs`，透過 `scripts/systest.sh --tc-soak` 搭配 `DSE_IT_TC_SOAK=1` 執行）。**CDC 引擎主迴圈的 `time` 模式串接仍在進行中**，尚未啟用於正式串流執行路徑。
 
 ## 6. 換手和故障：哪些狀態救得回來
 
@@ -324,3 +331,9 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 - **k8s 和 s3 的 leader 快照**：每次佇列操作都寫整份快照（效能之後再調）。排程觸發紀錄和已完成工作保留 24 小時（這條時間界線在每個排程最早一筆未完成觸發之前停住，不會讓還在跑的工作被當成已退役），但已完成超過 10 分鐘的排程（cron）工作和它的觸發紀錄會收成每個排程一個 watermark（`cron_watermarks`，排程名 → 最大已收觸發時間），watermark 只推進到該排程最早一筆未完成觸發之前，以前的觸發不會再入列或再認領；還沒完成的工作永遠逐筆保留；更舊的手動或覆核工作只留一個不可變的 id 紀錄，防止遲到的重試再跑一次，這些 id 紀錄會慢慢累積。快照載入超過 2 分鐘會觸發 `DseLeaderSnapshotLoading` 告警，處理步驟見 runbook。
 - **換表成功但回報遺失**：會重建一次，可能撞到備份數量上限。
 - **DQ 結果**只有 PG 後端。
+
+## 7. 負載預算與測試分層守門
+
+- **Doris 語句數與點查詢預算**（見 [load-safety.md](load-safety.md)）：Tier 0 測試驗證閒置 CDC 輪詢對 Doris 為 `0` 寫入（`dse-pipeline/tests/cdc_idle_budget.rs`）、單批 `apply` 為 `<= 1` 條 SQL（重試或未知批次安全回退為 `<= 2` 條，`dse-sink-doris/src/apply.rs`）、300 表 checkpoint 批次寫入為 `<= 5` 條 `INSERT`（`dse-state-doris/src/lib.rs`）；Tier 1（`dse-state-doris/tests/doris_it.rs`）以 `EXPLAIN` 驗證 6 張點查詢表走 `SHORT-CIRCUIT` 與舊表冪等升級。
+- **自動化測試分層守門**：`scripts/tier-guard.py`（隨 `scripts/check.sh` 執行，並由 `scripts/tests/test_tier_guard.py` 測試）檢查所有 `crates/*/tests/*.rs`、`[[test]]` 與 live-gated 測試皆明確歸屬 Tier 0／1／2，並檢查 `scripts/it.sh` 與 `scripts/it-artifacts.py` 無漂移（見 [testing.md](testing.md)）。
+- **時間窗浸泡測試（Tier 2）**：`crates/dse-systest/tests/tc_soak_it.rs`（`scripts/systest.sh --tc-soak`）以無 sequence 的 U-only 與條件式 B+U trigger 驅動併發 Oracle 負載（長交易、rollback、PK 變更、突發流量），對照 Doris `raw_v` 做分塊 key+hash 驗證，並提供可選混沌掛鉤（worker 重啟、Oracle session 中斷、`doris-be` 短暫暫停）。
