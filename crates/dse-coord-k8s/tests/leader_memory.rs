@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dse_coord_k8s::takeover::CRON_COMPACT_AFTER;
+use dse_coord_k8s::takeover::{CRON_COMPACT_AFTER, QUEUE_RETENTION};
 use dse_coord_k8s::{
     ElectionStep, InspectorTableLister, K8sCoordConfig, K8sCoordNode, LeaderMemoryState,
     LeaderSnapshot, LeaderSnapshotStore, ManualClock, SharedSecret, TakeoverPhase,
@@ -53,6 +53,7 @@ impl StateStore for CountingState {
 struct MemSnapshots {
     current: Mutex<Option<LeaderSnapshot>>,
     sizes: Mutex<Vec<usize>>,
+    archived: Mutex<std::collections::BTreeSet<u64>>,
 }
 
 impl MemSnapshots {
@@ -80,6 +81,13 @@ impl LeaderSnapshotStore for MemSnapshots {
             .push(serde_json::to_vec(snapshot).unwrap().len());
         *cur = Some(snapshot.clone());
         Ok(())
+    }
+    async fn archive_finished(&self, _term: u64, ids: &[u64]) -> Result<bool> {
+        self.archived.lock().unwrap().extend(ids);
+        Ok(true)
+    }
+    async fn is_archived(&self, id: u64) -> Result<bool> {
+        Ok(self.archived.lock().unwrap().contains(&id))
     }
 }
 
@@ -374,6 +382,135 @@ async fn finished_cron_work_folds_into_watermark_only_after_delay_and_survives_t
     st2.work_resubmit(held[4].split.clone(), &held[4].lease, LONG)
         .await
         .unwrap();
+}
+
+/// The 24 h time fence (`retired_through`) never covers live work. A cron job leased for
+/// longer than [`QUEUE_RETENTION`] keeps its schedule's fence below its fire: across a
+/// takeover it can still be claimed late, resubmitted and completed, and finished later
+/// fires of that schedule stay listed until it finishes. Archive markers for non-cron work
+/// are written for finished items only; an old pending manual item is still dispatched.
+#[tokio::test(start_paused = true)]
+async fn cron_job_leased_past_retention_is_resubmitted_and_claimed_across_takeover() {
+    const DAY_AND_MORE: Duration = Duration::from_secs(48 * 3600);
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state = Arc::new(CountingState {
+        inner: Local::new(clock.clone()),
+        loads: AtomicUsize::new(0),
+    });
+    let lister = TrackedTables::default();
+    let snapshots = Arc::new(MemSnapshots::default());
+    let settings = TakeoverSettings::new(snapshots.clone(), Duration::from_secs(1));
+    let st = leader(1, &clock, &state, &lister).await;
+    take_over(&st, &settings, &clock).await;
+
+    let t0 = clock.now_utc();
+    let (f0, f1, f2) = (
+        t0 - chrono::Duration::minutes(1),
+        t0,
+        t0 + chrono::Duration::minutes(1),
+    );
+    let done_manual = cdc_split(501, "manual_done".into());
+    let pending_manual = cdc_split(502, "manual_pending".into());
+    for split in [
+        cron_split("s", f0),
+        cron_split("s", f1),
+        cron_split("s", f2),
+        done_manual.clone(),
+    ] {
+        st.work_enqueue(split).await.unwrap();
+    }
+    // F1's trigger claim is late (the scheduler claims after enqueueing).
+    assert!(st.trigger_claim("s", f0).await.unwrap());
+    assert!(st.trigger_claim("s", f2).await.unwrap());
+    let held = st.work_lease("w", 10, DAY_AND_MORE).await.unwrap();
+    let lease_of = |id: u64| held.iter().find(|l| l.split.id == id).unwrap().clone();
+    let l1 = lease_of(cron_split("s", f1).id);
+    for id in [
+        cron_split("s", f0).id,
+        cron_split("s", f2).id,
+        done_manual.id,
+    ] {
+        st.work_complete(&lease_of(id).lease).await.unwrap();
+    }
+    st.work_enqueue(pending_manual.clone()).await.unwrap();
+
+    // A day and an hour later F1 is still leased: the fence passes all three fires.
+    clock.advance(QUEUE_RETENTION + Duration::from_secs(3600));
+    st.record_renewal(LONG, LONG).await;
+    st.save_snapshot(&settings).await.unwrap();
+    let snap = snapshots.last();
+    assert!(snap.retired_through.unwrap() > f2);
+    let mut kept: Vec<_> = snap.work.iter().map(|w| (w.split.id, w.done)).collect();
+    kept.sort();
+    let mut want = vec![
+        (cron_split("s", f1).id, false),
+        (cron_split("s", f2).id, true),
+        (pending_manual.id, false),
+    ];
+    want.sort();
+    assert_eq!(
+        kept, want,
+        "F0 and the finished manual item retire; F1 holds F2 back"
+    );
+    assert_eq!(
+        snap.fires
+            .iter()
+            .map(|f| (f.schedule.as_str(), f.fire_at))
+            .collect::<Vec<_>>(),
+        [("s", f2)]
+    );
+    assert_eq!(
+        *snapshots.archived.lock().unwrap(),
+        [done_manual.id].into_iter().collect(),
+        "archive markers only for finished items"
+    );
+
+    // Takeover while `w` still holds F1.
+    st.mark_stepped_down();
+    let st2 = leader(2, &clock, &state, &lister).await;
+    take_over(&st2, &settings, &clock).await;
+    assert!(
+        st2.trigger_claim("s", f1).await.unwrap(),
+        "late claim of F1"
+    );
+    st2.work_resubmit(l1.split.clone(), &l1.lease, DAY_AND_MORE)
+        .await
+        .unwrap();
+    st2.work_complete(&l1.lease).await.unwrap();
+    for f in [f0, f1, f2] {
+        assert!(matches!(
+            st2.work_enqueue(cron_split("s", f)).await,
+            Err(dse_coord_k8s::LeaderOpError::Core(Error::Conflict))
+        ));
+        assert!(!st2.trigger_claim("s", f).await.unwrap());
+    }
+    assert!(matches!(
+        st2.work_enqueue(done_manual.clone()).await,
+        Err(dse_coord_k8s::LeaderOpError::Core(Error::Conflict))
+    ));
+    let leased = st2.work_lease("w2", 10, LONG).await.unwrap();
+    assert_eq!(
+        leased.iter().map(|l| l.split.id).collect::<Vec<_>>(),
+        [pending_manual.id]
+    );
+
+    // With F1 finished the cap is gone: F2 retires by time, F1 stays until it ages.
+    clock.advance(Duration::from_secs(60));
+    st2.record_renewal(LONG, LONG).await;
+    st2.save_snapshot(&settings).await.unwrap();
+    let snap = snapshots.last();
+    let ids: Vec<_> = snap.work.iter().map(|w| w.split.id).collect();
+    assert!(!ids.contains(&cron_split("s", f2).id));
+    assert!(ids.contains(&cron_split("s", f1).id));
+    assert!(snap.fires.iter().all(|f| f.fire_at > f2));
+    for f in [f0, f2] {
+        assert!(matches!(
+            st2.work_enqueue(cron_split("s", f)).await,
+            Err(dse_coord_k8s::LeaderOpError::Core(Error::Conflict))
+        ));
+        assert!(!st2.trigger_claim("s", f).await.unwrap());
+    }
+    assert!(!st2.trigger_claim("s", f1).await.unwrap());
 }
 
 const SECRET: &str = "leader-memory-shared-rpc-secret-0123456789";
