@@ -17,10 +17,11 @@ pub mod reader;
 pub mod schema;
 pub mod session;
 pub mod sql;
+pub mod sql_guard;
 pub mod types;
 pub mod tz;
 
-pub use config::{OracleCheckout, OracleConfig, OracleConnector};
+pub use config::{OracleCheckout, OracleConfig, OracleConn, OracleConnector};
 pub use dict::{DictLevel, DictResolver, DictView};
 pub use metadata::{ColumnMeta, IndexMeta, PartitionMeta, TableMeta, TableStats};
 pub use planner::{ChunkAxis, ChunkMethod, PlanRequest};

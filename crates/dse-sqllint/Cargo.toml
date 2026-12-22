@@ -1,0 +1,19 @@
+[package]
+name = "dse-sqllint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Test-only static lint: every SQL sent to Oracle uses binds and has a bounded set of texts."
+
+# Nothing depends on this crate. Its only content is `tests/`, run by
+# `cargo test --workspace` (Tier 0).
+[dependencies]
+
+[dev-dependencies]
+syn = { version = "2.0.119", features = ["full", "visit"] }
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+quote = "1.0.47"
+
+[lints]
+workspace = true

@@ -94,12 +94,16 @@ fn insert(
     conn: &oracle::Connection,
     table: &str,
     serials: std::ops::RangeInclusive<i64>,
-    created: &str,
+    created: Option<&str>,
 ) {
+    // `created` is bound; None means now (UTC).
     for s in serials {
         conn.execute(
-            &format!("INSERT INTO {table} VALUES (:1, 'v', :2, {created}, 'I')"),
-            &[&s, &s],
+            &format!(
+                "INSERT INTO {table} VALUES (:1, 'v', :2, \
+                 NVL(TO_TIMESTAMP(:3, 'YYYY-MM-DD HH24:MI:SS'), SYS_EXTRACT_UTC(SYSTIMESTAMP)), 'I')"
+            ),
+            &[&s, &s, &created],
         )
         .unwrap();
     }
@@ -125,43 +129,37 @@ async fn partition_purge_respects_holes_jobs_and_fresh_guards() {
     let Some(e) = env() else { return };
     let owner_conn = oracle::Connection::connect(&e.owner, &e.owner_pw, &e.dsn).unwrap();
     setup_tables(&owner_conn, &e.reader);
-    let ts = |d: &str| format!("TIMESTAMP '{d}'");
     insert(
         &owner_conn,
         "DSE_PURGE_CDC",
         1..=5,
-        &ts("2025-12-31 10:00:00"),
+        Some("2025-12-31 10:00:00"),
     );
     insert(
         &owner_conn,
         "DSE_PURGE_CDC",
         6..=15,
-        &ts("2026-01-01 10:00:00"),
+        Some("2026-01-01 10:00:00"),
     );
     insert(
         &owner_conn,
         "DSE_PURGE_CDC",
         16..=17,
-        &ts("2026-01-02 10:00:00"),
+        Some("2026-01-02 10:00:00"),
     );
     insert(
         &owner_conn,
         "DSE_PURGE_CDC",
         19..=25,
-        &ts("2026-01-02 11:00:00"),
+        Some("2026-01-02 11:00:00"),
     );
     insert(
         &owner_conn,
         "DSE_PURGE_CDC",
         26..=30,
-        &ts("2026-01-03 10:00:00"),
+        Some("2026-01-03 10:00:00"),
     );
-    insert(
-        &owner_conn,
-        "DSE_PURGE_CDC",
-        31..=31,
-        "SYS_EXTRACT_UTC(SYSTIMESTAMP)",
-    );
+    insert(&owner_conn, "DSE_PURGE_CDC", 31..=31, None);
     owner_conn.commit().unwrap();
     // Serial 18 is an open transaction: the hole tracker reports it as a hole.
     let open_tx = oracle::Connection::connect(&e.owner, &e.owner_pw, &e.dsn).unwrap();
@@ -169,7 +167,7 @@ async fn partition_purge_respects_holes_jobs_and_fresh_guards() {
         &open_tx,
         "DSE_PURGE_CDC",
         18..=18,
-        &ts("2026-01-02 10:30:00"),
+        Some("2026-01-02 10:30:00"),
     );
 
     let reader = client(&e.dsn, &e.reader, &e.reader_pw);
@@ -312,14 +310,9 @@ async fn batched_delete_stops_at_hole_and_retention() {
         &owner_conn,
         "DSE_PURGE_HEAP_CDC",
         1..=20,
-        "TIMESTAMP '2026-01-01 00:00:00'",
+        Some("2026-01-01 00:00:00"),
     );
-    insert(
-        &owner_conn,
-        "DSE_PURGE_HEAP_CDC",
-        21..=25,
-        "SYS_EXTRACT_UTC(SYSTIMESTAMP)",
-    );
+    insert(&owner_conn, "DSE_PURGE_HEAP_CDC", 21..=25, None);
     owner_conn.commit().unwrap();
 
     let reader = client(&e.dsn, &e.reader, &e.reader_pw);

@@ -67,7 +67,7 @@ impl OracleCdcSide {
             let mut out = Vec::new();
             for (sql, values) in queries {
                 let binds: Vec<&dyn ToSql> = values.iter().map(|v| v as &dyn ToSql).collect();
-                let mut stmt = conn
+                let mut stmt = dse_source_oracle::OracleConn::new(&conn)
                     .statement(&sql)
                     .fetch_array_size(fetch_array_size)
                     .prefetch_rows(prefetch_rows)
@@ -142,7 +142,7 @@ impl KeySide for OracleCdcSide {
             let mut truncated = false;
             for (sql, values) in queries {
                 let binds: Vec<&dyn ToSql> = values.iter().map(|v| v as &dyn ToSql).collect();
-                let mut stmt = conn
+                let mut stmt = dse_source_oracle::OracleConn::new(&conn)
                     .statement(&sql)
                     .fetch_array_size(fetch_array_size)
                     .prefetch_rows(prefetch_rows)

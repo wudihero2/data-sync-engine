@@ -47,7 +47,7 @@ impl OracleDqClient {
 
     async fn run_blocking<F, T>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+        F: FnOnce(&dse_source_oracle::OracleConn<'_>) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
         self.connector

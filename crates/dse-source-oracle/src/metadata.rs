@@ -128,7 +128,7 @@ fn opt_i64_to_u64(v: Option<i64>) -> Option<u64> {
 /// Introspect complete metadata for an Oracle table or view using `DictResolver`
 /// (`DBA_` -> `ALL_` -> `USER_`).
 pub fn fetch_table_metadata(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     owner: &str,
     table_name: &str,
@@ -279,7 +279,7 @@ fn populate_table_row(
 }
 
 fn fetch_columns(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     owner: &str,
     table_name: &str,
@@ -334,7 +334,7 @@ fn fetch_columns(
 type ConstraintsInfo = (Vec<String>, Vec<Vec<String>>, Option<String>);
 
 fn fetch_constraints(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     owner: &str,
     table_name: &str,
@@ -396,7 +396,7 @@ fn fetch_constraints(
 }
 
 fn fetch_indexes(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     owner: &str,
     table_name: &str,
@@ -461,7 +461,7 @@ fn fetch_indexes(
 }
 
 fn fetch_partitions(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     owner: &str,
     table_name: &str,
@@ -506,7 +506,7 @@ fn fetch_partitions(
 const EXTENT_FETCH_ROWS: u32 = 2000;
 
 fn query_wide(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     sql: &str,
     params: &[&dyn oracle::sql_type::ToSql],
 ) -> oracle::Result<oracle::ResultSet<'static, oracle::Row>> {
@@ -541,7 +541,7 @@ fn query_wide(
 
 /// Fetch ordered extent rows from `DBA_EXTENTS` (or `USER_EXTENTS` for self-owned tables).
 pub fn fetch_extents(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     owner: &str,
     table_name: &str,
@@ -641,7 +641,7 @@ pub fn fetch_extents(
 
 /// Fetch histogram endpoints for a column from `DBA_TAB_HISTOGRAMS` / `ALL_TAB_HISTOGRAMS` / `USER_TAB_HISTOGRAMS`.
 pub fn fetch_histogram_endpoints(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     owner: &str,
     table_name: &str,

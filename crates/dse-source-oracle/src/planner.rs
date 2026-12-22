@@ -522,7 +522,7 @@ pub fn build_index_splits(
 /// proportionally to partition row counts (never `oversplit * P`); unpartitioned
 /// tables are planned as a single unit.
 pub fn plan_chunks(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     meta: &TableMeta,
     req: &PlanRequest,
@@ -570,7 +570,7 @@ pub fn plan_chunks(
 
 #[allow(clippy::too_many_arguments)]
 fn plan_single_unit(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     meta: &TableMeta,
     req: &PlanRequest,
@@ -773,7 +773,7 @@ fn plan_single_unit(
 }
 
 fn fetch_index_boundaries(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     sql: &str,
     target_chunks: usize,
     oracle_type: &OracleColumnType,

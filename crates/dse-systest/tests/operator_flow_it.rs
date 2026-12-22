@@ -553,8 +553,10 @@ fn create_rich_oracle_cdc_fixture(
 
     if let Some(days) = backdate_seed_days {
         conn.execute(
-            &format!("UPDATE {base}_CDC SET CDC_CREATED_AT = SYSTIMESTAMP - INTERVAL '{days}' DAY"),
-            &[],
+            &format!(
+                "UPDATE {base}_CDC SET CDC_CREATED_AT = SYSTIMESTAMP - NUMTODSINTERVAL(:1, 'DAY')"
+            ),
+            &[&i64::from(days)],
         )
         .expect("backdate historical seed CDC timestamps");
         conn.commit().expect("commit backdated CDC timestamps");

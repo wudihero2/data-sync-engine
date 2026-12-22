@@ -1,0 +1,73 @@
+# Exceptions to the Oracle SQL bind lint (crates/dse-sqllint).
+#
+# Each entry needs file, function and reason. `contains` narrows the entry to
+# findings whose message contains that text. Unused entries fail the lint.
+
+# DQ canonical hash expressions. The text is fixed per configured column type,
+# precision, scale and NormOptions (float scale, source time zone); no row
+# value ever appears in it. See docs/oracle-sql-audit.md priority 4.
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "decimal_oracle_fmt"
+reason = "number format mask built from the column's declared precision and scale (fixed per column)"
+
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "oracle_col_field_sql"
+contains = "value `fmt` formatted inside a quoted SQL literal"
+reason = "TO_CHAR mask from decimal_oracle_fmt: fixed per column precision and scale"
+
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "oracle_col_field_sql"
+contains = "interpolates `k`"
+reason = "ROUND scale is NormOptions.float_scale, fixed per DQ configuration"
+
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "oracle_col_field_sql"
+contains = "oracle_sql_lit"
+reason = "FROM_TZ zone is the configured source time zone (one value per source); oracle_sql_lit escapes quotes"
+
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "oracle_segment_fingerprints_sql"
+contains = "interpolates `i`"
+reason = "segment numbers 0..n in the CASE are fixed by the padded bind bucket (16/64/256): one text per bucket"
+
+# Session initialization: one text per configured time zone, once per
+# physical session (pool tag).
+[[allow]]
+file = "crates/dse-source-oracle/src/config.rs"
+function = "session_init_statements"
+contains = "value `tz` formatted inside a quoted SQL literal"
+reason = "ALTER SESSION SET TIME_ZONE takes a literal; tz is the validated chrono_tz source zone"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/config.rs"
+function = "session_init_block"
+reason = "wraps session_init_statements in EXECUTE IMMEDIATE quotes; the statements are checked there"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/sql.rs"
+function = "select_item"
+contains = "scale.min(9)"
+reason = "TIMESTAMP(n) precision from the column's declared scale, 0..=9 (fixed per column)"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/sql.rs"
+function = "build_sample_block_ntile_sql"
+contains = "interpolates `pct`"
+reason = "Oracle requires a literal SAMPLE BLOCK percentage; pct is one of 16 fixed rates in the source"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/sql.rs"
+function = "build_sample_block_ntile_sql"
+contains = "interpolates `seed`"
+reason = "Oracle requires a literal SEED; planner and DQ callers pass a constant seed"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/config.rs"
+function = "init_session"
+contains = "bypasses the runtime literal guard"
+reason = "runs the session init PL/SQL block from the pool acquire hook, before a checkout exists; the guard skips PL/SQL anyway"
