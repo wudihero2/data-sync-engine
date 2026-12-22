@@ -13,8 +13,8 @@
 
 use crate::clock::WallClock;
 use crate::takeover::{
-    LeaderSnapshot, QUEUE_RETENTION, QueueReconciler, SnapshotFire, SnapshotLease, SnapshotWork,
-    TakeoverSettings,
+    CRON_COMPACT_AFTER, LeaderSnapshot, QUEUE_RETENTION, QueueReconciler, SnapshotFire,
+    SnapshotLease, SnapshotWork, TakeoverSettings,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -102,7 +102,6 @@ pub struct LeaderMemoryState {
     clock: Arc<dyn WallClock>,
     state_store: Arc<dyn StateStore>,
     table_lister: Arc<dyn CheckpointTableLister>,
-    recovered_checkpoints: BTreeMap<String, Checkpoint>,
     renew_deadline_at: Mutex<DateTime<Utc>>,
     lease_expires_at: Mutex<DateTime<Utc>>,
     stepped_down: AtomicBool,
@@ -122,18 +121,28 @@ pub struct LeaderMemoryState {
 #[derive(Default)]
 struct QueueRetention {
     retired_through: Option<DateTime<Utc>>,
+    /// Durable per-schedule fences (see [`LeaderSnapshot::cron_watermarks`]).
+    cron_watermarks: BTreeMap<String, DateTime<Utc>>,
     finished: BTreeMap<u64, DateTime<Utc>>,
+}
+
+impl QueueRetention {
+    /// A cron fire of `schedule` at `at` was compacted or retired by time.
+    fn retires(&self, schedule: &str, at: DateTime<Utc>) -> bool {
+        self.retired_through.is_some_and(|cutoff| at <= cutoff)
+            || self.cron_watermarks.get(schedule).is_some_and(|w| at <= *w)
+    }
 }
 
 const ARCHIVE_PER_SNAPSHOT: usize = 128;
 
 /// Only deterministic cron IDs may be retired by time. Manual and approved
 /// work can be submitted again without a canonical timestamp.
-fn cron_fire(split: &Split) -> Option<DateTime<Utc>> {
+fn cron_fire(split: &Split) -> Option<(String, DateTime<Utc>)> {
     let spec = dse_jobs::JobSpec::from_split(split)?.ok()?;
     let fire_at = spec.scheduled_fire_at?;
     let schedule = spec.schedule_name?;
-    (split.id == dse_jobs::scheduled_job_id(&schedule, fire_at)).then_some(fire_at)
+    (split.id == dse_jobs::scheduled_job_id(&schedule, fire_at)).then_some((schedule, fire_at))
 }
 
 /// An older-term lease adopted by this leader.
@@ -188,13 +197,13 @@ impl LeaderMemoryState {
         lease_duration: Duration,
     ) -> Result<Self> {
         let tables = table_lister.list_tables().await?;
-        let mut recovered = BTreeMap::new();
         let mut max_cp_token: FencingToken = 0;
 
+        // Only the maximum token is needed. The checkpoints themselves are not kept: with
+        // thousands of tables they would pin every table's state for the whole term.
         for table in tables {
             if let Some(cp) = state_store.load(&table).await? {
                 max_cp_token = max_cp_token.max(cp.token);
-                recovered.insert(table, cp);
             }
         }
 
@@ -219,7 +228,6 @@ impl LeaderMemoryState {
             clock,
             state_store,
             table_lister,
-            recovered_checkpoints: recovered,
             renew_deadline_at: Mutex::new(renew_at),
             lease_expires_at: Mutex::new(expires_at),
             stepped_down: AtomicBool::new(false),
@@ -245,8 +253,16 @@ impl LeaderMemoryState {
         self.token_offset
     }
 
-    pub fn recovered_checkpoints(&self) -> &BTreeMap<String, Checkpoint> {
-        &self.recovered_checkpoints
+    /// Current checkpoints of the tracked tables, read from [`StateStore`] on demand
+    /// (the leader keeps none in memory after [`Self::rebuild`]).
+    pub async fn recovered_checkpoints(&self) -> Result<BTreeMap<String, Checkpoint>> {
+        let mut out = BTreeMap::new();
+        for table in self.table_lister.list_tables().await? {
+            if let Some(cp) = self.state_store.load(&table).await? {
+                out.insert(table, cp);
+            }
+        }
+        Ok(out)
     }
 
     /// Mark this leader instance as stepped down so all further local or RPC operations fail
@@ -432,10 +448,7 @@ impl LeaderMemoryState {
     ) -> std::result::Result<bool, LeaderOpError> {
         let _queue = self.queue.lock().await;
         let settings = self.queue_settings().await?;
-        if self
-            .retired_through()
-            .is_some_and(|cutoff| fire_at <= cutoff)
-        {
+        if self.retention().retires(schedule, fire_at) {
             return Ok(false);
         }
         let claimed = self.local.claim(schedule, fire_at).await?;
@@ -462,11 +475,8 @@ impl LeaderMemoryState {
         Ok(())
     }
 
-    fn retired_through(&self) -> Option<DateTime<Utc>> {
-        self.retention
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retired_through
+    fn retention(&self) -> std::sync::MutexGuard<'_, QueueRetention> {
+        self.retention.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn note_finished(&self, key: &str) {
@@ -488,8 +498,8 @@ impl LeaderMemoryState {
         split: &Split,
         settings: Option<&TakeoverSettings>,
     ) -> Result<bool> {
-        if let Some(at) = cron_fire(split) {
-            return Ok(self.retired_through().is_some_and(|cutoff| at <= cutoff));
+        if let Some((schedule, at)) = cron_fire(split) {
+            return Ok(self.retention().retires(&schedule, at));
         }
         if let Some(settings) = settings {
             return settings
@@ -588,6 +598,22 @@ impl LeaderMemoryState {
         Ok(items)
     }
 
+    /// Like [`Self::inspect_work_items`] but only pending and leased items: the finished
+    /// history is neither cloned nor sent over RPC.
+    pub async fn inspect_active_work_items(
+        &self,
+        limit: usize,
+    ) -> std::result::Result<Vec<WorkItemInfo>, LeaderOpError> {
+        self.ensure_active().await?;
+        let mut items = self.local.list_active_work_items(limit).await?;
+        for item in &mut items {
+            if let Some(tok) = item.token {
+                item.token = Some(self.token_offset.checked_add(tok).ok_or(Error::Overflow)?);
+            }
+        }
+        Ok(items)
+    }
+
     pub async fn inspect_leases(
         &self,
         limit: usize,
@@ -607,7 +633,7 @@ impl LeaderMemoryState {
         &self,
     ) -> std::result::Result<Vec<String>, LeaderOpError> {
         self.ensure_active().await?;
-        let mut names: BTreeSet<String> = self.recovered_checkpoints.keys().cloned().collect();
+        let mut names = BTreeSet::new();
         for t in self.table_lister.list_tables().await? {
             if self.state_store.load(&t).await?.is_some() {
                 names.insert(t);
@@ -684,6 +710,7 @@ impl LeaderMemoryState {
             .collect();
         snap.limits = ex.limits.into_iter().collect();
         snap.retired_through = retention.retired_through;
+        snap.cron_watermarks = retention.cron_watermarks.clone();
         Ok(snap)
     }
 
@@ -709,6 +736,13 @@ impl LeaderMemoryState {
         {
             let mut retention = self.retention.lock().unwrap_or_else(|e| e.into_inner());
             retention.retired_through = retention.retired_through.max(snap.retired_through);
+            for (schedule, at) in &snap.cron_watermarks {
+                let w = retention
+                    .cron_watermarks
+                    .entry(schedule.clone())
+                    .or_insert(*at);
+                *w = (*w).max(*at);
+            }
             for item in snap.work.iter().filter(|item| item.done) {
                 retention
                     .finished
@@ -928,19 +962,35 @@ impl LeaderMemoryState {
             .max(snap.retired_through.unwrap_or(DateTime::<Utc>::MIN_UTC));
         let mut expired = BTreeSet::new();
         let mut archive = Vec::new();
+        // Fold finished cron work into per-schedule watermarks. Only finished items move a
+        // watermark; pending and leased items are never compacted and stay listed even when
+        // they lie below it.
+        let compact_before = snap.taken_at - std_to_chrono(CRON_COMPACT_AFTER);
+        let mut marks = std::mem::take(&mut snap.cron_watermarks);
+        let mut finished_cron = Vec::new();
+        for item in snap.work.iter().filter(|item| item.done) {
+            if let Some((schedule, at)) = cron_fire(&item.split) {
+                if item.finished_at.is_some_and(|f| f <= compact_before) {
+                    let w = marks.entry(schedule.clone()).or_insert(at);
+                    *w = (*w).max(at);
+                }
+                let aged = item.finished_at.is_some_and(|f| f <= cutoff);
+                finished_cron.push((item.split.id, schedule, at, aged));
+            }
+        }
+        marks.retain(|_, w| *w > cutoff);
+        for (id, schedule, at, aged) in finished_cron {
+            if (aged && at <= cutoff) || marks.get(&schedule).is_some_and(|w| at <= *w) {
+                expired.insert(id);
+            }
+        }
         for item in snap
             .work
             .iter()
             .filter(|item| item.done && item.finished_at.is_some_and(|at| at <= cutoff))
         {
-            match cron_fire(&item.split) {
-                Some(at) if at <= cutoff => {
-                    expired.insert(item.split.id);
-                }
-                None if archive.len() < ARCHIVE_PER_SNAPSHOT => {
-                    archive.push(item.split.id);
-                }
-                _ => {}
+            if cron_fire(&item.split).is_none() && archive.len() < ARCHIVE_PER_SNAPSHOT {
+                archive.push(item.split.id);
             }
         }
         if !archive.is_empty()
@@ -953,8 +1003,11 @@ impl LeaderMemoryState {
             expired.extend(archive);
         }
         snap.work.retain(|item| !expired.contains(&item.split.id));
-        snap.fires.retain(|fire| fire.fire_at > cutoff);
+        snap.fires.retain(|fire| {
+            fire.fire_at > cutoff && marks.get(&fire.schedule).is_none_or(|w| fire.fire_at > *w)
+        });
         snap.retired_through = Some(cutoff);
+        snap.cron_watermarks = marks;
         settings
             .snapshots
             .save(&snap)
@@ -962,7 +1015,11 @@ impl LeaderMemoryState {
             .map_err(snapshot_backend_error)?;
         self.ensure_active().await.map_err(|_| Error::StaleToken)?;
         self.local
-            .prune_finished(&expired.iter().copied().collect::<Vec<_>>(), cutoff)
+            .prune_finished(
+                &expired.iter().copied().collect::<Vec<_>>(),
+                cutoff,
+                &snap.cron_watermarks,
+            )
             .await;
         if !expired.is_empty() {
             let mut adopted = self.adopted.lock().await;
@@ -973,6 +1030,7 @@ impl LeaderMemoryState {
         {
             let mut retention = self.retention.lock().unwrap_or_else(|e| e.into_inner());
             retention.retired_through = Some(cutoff);
+            retention.cron_watermarks = snap.cron_watermarks;
             for id in expired {
                 retention.finished.remove(&id);
             }

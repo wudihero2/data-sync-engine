@@ -1,0 +1,455 @@
+//! Tier 0 guards for leader memory and snapshot size (audit backlog WP-08, `self-resource`
+//! S-05 and S-09). Counting fakes and a manual clock; nothing sleeps in real time.
+//!
+//! - The leader keeps no per-table checkpoints after takeover; they are read on demand.
+//! - Finished cron work and trigger keys fold into one watermark per schedule after
+//!   [`CRON_COMPACT_AFTER`], so a day of fires does not bloat memory and every snapshot.
+//!   Compacted fires stay retired; pending and leased work is never compacted.
+//! - `list_active_work_items` returns and ships only pending and leased items.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use dse_coord_k8s::takeover::CRON_COMPACT_AFTER;
+use dse_coord_k8s::{
+    ElectionStep, InspectorTableLister, K8sCoordConfig, K8sCoordNode, LeaderMemoryState,
+    LeaderSnapshot, LeaderSnapshotStore, ManualClock, SharedSecret, TakeoverPhase,
+    TakeoverSettings, TrackedTables, WallClock, mock_k8s::FakeK8sLeaseServer, rpc::RpcClient,
+    takeover::SnapshotFire, takeover::SnapshotWork,
+};
+use dse_coord_local::Local;
+use dse_core::traits::{
+    Checkpoint, Lease, RuntimeInspector, SecretProvider, StateStore, WorkItemState, WorkQueue,
+};
+use dse_core::{Error, Result, Split, SplitPayload};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const TABLES: usize = 3_000;
+const SCHEDULES: usize = 50;
+const FIRES_PER_SCHEDULE: usize = 1_000;
+const SNAPSHOT_BUDGET: usize = 5 * 1024 * 1024;
+const LONG: Duration = Duration::from_secs(3600);
+
+/// Counts checkpoint reads.
+struct CountingState {
+    inner: Local,
+    loads: AtomicUsize,
+}
+
+#[async_trait]
+impl StateStore for CountingState {
+    async fn load(&self, table: &str) -> Result<Option<Checkpoint>> {
+        self.loads.fetch_add(1, Ordering::Relaxed);
+        self.inner.load(table).await
+    }
+    async fn save_batch(&self, updates: &[Checkpoint]) -> Result<()> {
+        self.inner.save_batch(updates).await
+    }
+}
+
+/// In-memory snapshot store that records the encoded size of every save.
+#[derive(Default)]
+struct MemSnapshots {
+    current: Mutex<Option<LeaderSnapshot>>,
+    sizes: Mutex<Vec<usize>>,
+}
+
+impl MemSnapshots {
+    fn last(&self) -> LeaderSnapshot {
+        self.current.lock().unwrap().clone().unwrap()
+    }
+    fn last_size(&self) -> usize {
+        *self.sizes.lock().unwrap().last().unwrap()
+    }
+}
+
+#[async_trait]
+impl LeaderSnapshotStore for MemSnapshots {
+    async fn load(&self) -> Result<Option<LeaderSnapshot>> {
+        Ok(self.current.lock().unwrap().clone())
+    }
+    async fn save(&self, snapshot: &LeaderSnapshot) -> Result<()> {
+        let mut cur = self.current.lock().unwrap();
+        if cur.as_ref().is_some_and(|c| c.term > snapshot.term) {
+            return Err(Error::StaleToken);
+        }
+        self.sizes
+            .lock()
+            .unwrap()
+            .push(serde_json::to_vec(snapshot).unwrap().len());
+        *cur = Some(snapshot.clone());
+        Ok(())
+    }
+}
+
+fn table(i: usize) -> String {
+    format!("schema_{:02}.table_{i:05}", i % 40)
+}
+
+fn cdc_split(id: u64, table: String) -> Split {
+    Split {
+        id,
+        job_id: id,
+        table,
+        partition: None,
+        payload: SplitPayload::Serial {
+            lower: None,
+            upper: None,
+        },
+        estimated_rows: Some(1),
+    }
+}
+
+fn cron_split(schedule: &str, fire_at: DateTime<Utc>) -> Split {
+    let id = dse_jobs::scheduled_job_id(schedule, fire_at);
+    dse_jobs::JobSpec::new(
+        format!("{schedule}_target"),
+        dse_jobs::JobAction::Dq(Default::default()),
+    )
+    .with_schedule(schedule, Some(fire_at))
+    .into_split(id, id)
+    .unwrap()
+}
+
+fn schedule(i: usize) -> String {
+    format!("dq_hourly_{i:03}")
+}
+
+async fn leader(
+    term: u64,
+    clock: &Arc<ManualClock>,
+    state: &Arc<CountingState>,
+    lister: &TrackedTables,
+) -> LeaderMemoryState {
+    LeaderMemoryState::rebuild(
+        Lease {
+            key: "leader".into(),
+            owner: format!("pod-{term}"),
+            token: term << 32,
+        },
+        clock.clone() as Arc<dyn WallClock>,
+        state.clone() as _,
+        Arc::new(lister.clone()),
+        LONG,
+        LONG,
+    )
+    .await
+    .unwrap()
+}
+
+/// Steps the takeover through the (short) grace window to `Ready`.
+async fn take_over(st: &LeaderMemoryState, settings: &TakeoverSettings, clock: &ManualClock) {
+    st.hold_for_takeover().await;
+    st.drive_takeover(settings).await;
+    assert!(matches!(st.phase().await, TakeoverPhase::Holding { .. }));
+    clock.advance(settings.grace + Duration::from_millis(1));
+    st.drive_takeover(settings).await;
+    assert!(matches!(st.phase().await, TakeoverPhase::Ready { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state = Arc::new(CountingState {
+        inner: Local::new(clock.clone()),
+        loads: AtomicUsize::new(0),
+    });
+    let tables: Vec<String> = (0..TABLES).map(table).collect();
+    let checkpoints: Vec<_> = tables
+        .iter()
+        .map(|t| Checkpoint {
+            table: t.clone(),
+            token: 7,
+            state: serde_json::json!({"hw": 123_456_789, "holes": [1, 2, 3]}),
+        })
+        .collect();
+    state.save_batch(&checkpoints).await.unwrap();
+    let lister = TrackedTables::new(tables.clone());
+
+    // A term-1 snapshot holding a day of hourly-ish fires: 50 schedules × 1,000 finished
+    // cron items (finished an hour ago) plus their trigger keys, and one CDC item per table.
+    let now = clock.now_utc();
+    let first_fire = now - chrono::Duration::hours(20);
+    let fire = |k: usize| first_fire + chrono::Duration::minutes(k as i64);
+    let mut old = LeaderSnapshot::empty(1, now);
+    for (i, t) in tables.iter().enumerate() {
+        old.work.push(SnapshotWork {
+            split: cdc_split(1 + i as u64, t.clone()),
+            done: false,
+            finished_at: None,
+        });
+    }
+    for s in 0..SCHEDULES {
+        for k in 0..FIRES_PER_SCHEDULE {
+            old.work.push(SnapshotWork {
+                split: cron_split(&schedule(s), fire(k)),
+                done: true,
+                finished_at: Some(now - chrono::Duration::hours(1)),
+            });
+            old.fires.push(SnapshotFire {
+                schedule: schedule(s),
+                fire_at: fire(k),
+            });
+        }
+    }
+    // Below schedule 0's watermark but never finished: must survive and stay leasable.
+    let stuck = cron_split(&schedule(0), fire(10));
+    old.work.retain(|w| w.split.id != stuck.id);
+    old.work.push(SnapshotWork {
+        split: stuck.clone(),
+        done: false,
+        finished_at: None,
+    });
+    // Finished a minute ago, above schedule 1's watermark: kept until it ages.
+    let recent = cron_split(&schedule(1), fire(FIRES_PER_SCHEDULE));
+    old.work.push(SnapshotWork {
+        split: recent.clone(),
+        done: true,
+        finished_at: Some(now - chrono::Duration::minutes(1)),
+    });
+    // Encoding all 50k records takes seconds in a debug build: size one record and its key.
+    let record = serde_json::to_vec(&old.work[TABLES]).unwrap().len()
+        + serde_json::to_vec(&old.fires[0]).unwrap().len();
+    let bloated = record * SCHEDULES * FIRES_PER_SCHEDULE;
+    assert!(
+        bloated > 4 * SNAPSHOT_BUDGET,
+        "fixture must exceed the budget by far, got {bloated} bytes"
+    );
+    let snapshots = Arc::new(MemSnapshots::default());
+    *snapshots.current.lock().unwrap() = Some(old);
+
+    // Takeover: the token offset still covers every checkpoint token...
+    let st = leader(2, &clock, &state, &lister).await;
+    assert_eq!(state.loads.load(Ordering::Relaxed), TABLES);
+    assert_eq!(st.token_offset(), (2u64 << 32).max(7));
+    let settings = TakeoverSettings::new(snapshots.clone(), Duration::from_secs(1));
+    take_over(&st, &settings, &clock).await;
+
+    // ...and checkpoints are read on demand instead of being kept for the term.
+    let before = state.loads.load(Ordering::Relaxed);
+    let recovered = st.recovered_checkpoints().await.unwrap();
+    assert_eq!(recovered.len(), TABLES);
+    assert_eq!(state.loads.load(Ordering::Relaxed) - before, TABLES);
+    drop(recovered);
+
+    let snap = snapshots.last();
+    let size = snapshots.last_size();
+    eprintln!("leader snapshot: {size} bytes after compaction, ~{bloated} bytes before");
+    assert!(
+        size <= SNAPSHOT_BUDGET,
+        "compacted snapshot is {size} bytes (from {bloated}), budget {SNAPSHOT_BUDGET}"
+    );
+    assert_eq!(snap.term, 2);
+    assert_eq!(snap.cron_watermarks.len(), SCHEDULES);
+    assert_eq!(
+        snap.cron_watermarks[&schedule(0)],
+        fire(FIRES_PER_SCHEDULE - 1)
+    );
+    assert_eq!(snap.work.len(), TABLES + 2, "CDC items + stuck + recent");
+    assert!(snap.work.iter().any(|w| w.split.id == stuck.id && !w.done));
+    assert!(snap.work.iter().any(|w| w.split.id == recent.id && w.done));
+    assert!(snap.fires.is_empty());
+
+    // Compacted fires stay retired: no second run, no second claim.
+    for (s, k) in [(0, 0), (7, 500), (SCHEDULES - 1, FIRES_PER_SCHEDULE - 1)] {
+        assert!(matches!(
+            st.work_enqueue(cron_split(&schedule(s), fire(k))).await,
+            Err(dse_coord_k8s::LeaderOpError::Core(Error::Conflict))
+        ));
+        assert!(!st.trigger_claim(&schedule(s), fire(k)).await.unwrap());
+    }
+    // The next fire is new.
+    let next = fire(FIRES_PER_SCHEDULE + 1);
+    st.work_enqueue(cron_split(&schedule(3), next))
+        .await
+        .unwrap();
+    assert!(st.trigger_claim(&schedule(3), next).await.unwrap());
+
+    // Active-only listing: every CDC item, the stuck item and the new fire; nothing done.
+    let active = st.inspect_active_work_items(0).await.unwrap();
+    assert_eq!(active.len(), TABLES + 2);
+    assert!(active.iter().all(|w| w.state != WorkItemState::Done));
+    let all = st.inspect_work_items(0).await.unwrap();
+    assert_eq!(all.len() - active.len(), 1, "only `recent` is done");
+
+    // Nothing was dropped: every not-done item is still dispatched.
+    let leased = st.work_lease("w", TABLES + 10, LONG).await.unwrap();
+    assert_eq!(leased.len(), TABLES + 2);
+    assert!(leased.iter().any(|l| l.split.id == stuck.id));
+}
+
+#[tokio::test(start_paused = true)]
+async fn finished_cron_work_folds_into_watermark_only_after_delay_and_survives_takeover() {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state = Arc::new(CountingState {
+        inner: Local::new(clock.clone()),
+        loads: AtomicUsize::new(0),
+    });
+    let lister = TrackedTables::default();
+    let snapshots = Arc::new(MemSnapshots::default());
+    let settings = TakeoverSettings::new(snapshots.clone(), Duration::from_secs(1));
+    let st = leader(1, &clock, &state, &lister).await;
+    take_over(&st, &settings, &clock).await;
+
+    let t0 = clock.now_utc();
+    let fire = |k: i64| t0 + chrono::Duration::minutes(k);
+    for k in 1..=5 {
+        st.work_enqueue(cron_split("s", fire(k))).await.unwrap();
+        assert!(st.trigger_claim("s", fire(k)).await.unwrap());
+    }
+    let mut held = st.work_lease("w", 10, LONG).await.unwrap();
+    held.sort_by_key(|l| {
+        dse_jobs::JobSpec::from_split(&l.split)
+            .unwrap()
+            .unwrap()
+            .scheduled_fire_at
+    });
+    // Finish 2..=4; 1 (below the coming watermark) and 5 stay leased.
+    for l in &held[1..4] {
+        st.work_complete(&l.lease).await.unwrap();
+    }
+    assert_eq!(
+        snapshots.last().work.len(),
+        5,
+        "not compacted before the delay"
+    );
+    assert!(snapshots.last().cron_watermarks.is_empty());
+
+    clock.advance(CRON_COMPACT_AFTER + Duration::from_secs(1));
+    st.record_renewal(LONG, LONG).await;
+    st.save_snapshot(&settings).await.unwrap();
+    let snap = snapshots.last();
+    assert_eq!(snap.cron_watermarks["s"], fire(4));
+    let mut kept: Vec<_> = snap.work.iter().map(|w| (w.split.id, w.done)).collect();
+    kept.sort();
+    let mut want = vec![
+        (cron_split("s", fire(1)).id, false),
+        (cron_split("s", fire(5)).id, false),
+    ];
+    want.sort();
+    assert_eq!(kept, want);
+    assert_eq!(
+        snap.fires.len(),
+        1,
+        "only fire 5's key is above the watermark"
+    );
+
+    // The leased item below the watermark is untouched: renew and complete still work.
+    st.work_renew(&held[0].lease, LONG).await.unwrap();
+    st.work_complete(&held[0].lease).await.unwrap();
+    for k in [1, 2, 3, 4] {
+        assert!(matches!(
+            st.work_enqueue(cron_split("s", fire(k))).await,
+            Err(dse_coord_k8s::LeaderOpError::Core(Error::Conflict))
+        ));
+        assert!(!st.trigger_claim("s", fire(k)).await.unwrap());
+    }
+    // Another schedule is not affected by s's watermark.
+    st.work_enqueue(cron_split("other", fire(2))).await.unwrap();
+
+    // A new leader restores the watermark and keeps rejecting compacted fires.
+    st.mark_stepped_down();
+    let st2 = leader(2, &clock, &state, &lister).await;
+    take_over(&st2, &settings, &clock).await;
+    assert_eq!(snapshots.last().cron_watermarks["s"], fire(4));
+    for k in [1, 3] {
+        assert!(matches!(
+            st2.work_enqueue(cron_split("s", fire(k))).await,
+            Err(dse_coord_k8s::LeaderOpError::Core(Error::Conflict))
+        ));
+    }
+    assert!(!st2.trigger_claim("s", fire(2)).await.unwrap());
+    st2.work_enqueue(cron_split("s", fire(6))).await.unwrap();
+    // Fire 5 is still leased by `w` from the old term and is resubmitted, not lost.
+    st2.work_resubmit(held[4].split.clone(), &held[4].lease, LONG)
+        .await
+        .unwrap();
+}
+
+const SECRET: &str = "leader-memory-shared-rpc-secret-0123456789";
+
+struct StaticSecret;
+
+#[async_trait]
+impl SecretProvider for StaticSecret {
+    async fn resolve(&self, _reference: &str) -> Result<String> {
+        Ok(SECRET.into())
+    }
+}
+
+/// A follower's `list_active_work_items` goes over the internal RPC and returns only pending
+/// and leased items, so the rebalance tick does not pull the finished history every tick.
+#[tokio::test]
+async fn follower_lists_only_active_work_items_over_rpc() {
+    const DONE: u64 = 200;
+    let k8s = FakeK8sLeaseServer::new();
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state = Arc::new(Local::new(clock.clone()));
+    let lister = Arc::new(InspectorTableLister(Arc::clone(&state) as _));
+    let mut nodes = Vec::new();
+    let mut handles = Vec::new();
+    for pod in ["pod-a", "pod-b"] {
+        let cfg = K8sCoordConfig::for_local_test(pod, "leader-memory", "static");
+        let client = k8s.client_for_pod(pod, &cfg.lease.namespace);
+        let (node, handle) = K8sCoordNode::start_with_clock(
+            cfg,
+            client,
+            state.clone() as _,
+            lister.clone() as _,
+            Arc::new(StaticSecret),
+            clock.clone() as Arc<dyn WallClock>,
+        )
+        .await
+        .unwrap();
+        nodes.push(node);
+        handles.push(handle);
+    }
+    assert!(matches!(
+        nodes[0].step_election().await.unwrap(),
+        ElectionStep::Leader { .. }
+    ));
+    assert!(matches!(
+        nodes[1].step_election().await.unwrap(),
+        ElectionStep::Follower { .. }
+    ));
+    let follower = &nodes[1];
+    for id in 1..=DONE + 3 {
+        follower
+            .enqueue(cdc_split(id, format!("t{id}")))
+            .await
+            .unwrap();
+    }
+    let leased = follower.lease("w", DONE as usize + 1, LONG).await.unwrap();
+    for l in &leased[..DONE as usize] {
+        follower.complete(&l.lease).await.unwrap();
+    }
+    let all = follower.list_work_items(0).await.unwrap();
+    assert_eq!(all.len() as u64, DONE + 3);
+    let active = follower.list_active_work_items(0).await.unwrap();
+    assert_eq!(active.len(), 3);
+    assert_eq!(
+        active
+            .iter()
+            .filter(|w| w.state == WorkItemState::Leased)
+            .count(),
+        1
+    );
+    assert!(active.iter().all(|w| w.state != WorkItemState::Done));
+    assert_eq!(follower.list_active_work_items(2).await.unwrap().len(), 2);
+    // What the leader actually ships for `active=true` (the client also filters, for
+    // older leaders that ignore the flag).
+    let rpc = RpcClient::new(SharedSecret::new(SECRET.into()).unwrap());
+    let (wire, _): (Vec<serde_json::Value>, u64) = rpc
+        .get_json(
+            &format!("http://{}", handles[0].bound_addr()),
+            "/internal/v1/inspect/work?limit=0&active=true",
+            follower.observed_term(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wire.len(), 3, "leader shipped finished items");
+    for h in handles {
+        h.shutdown().await;
+    }
+}

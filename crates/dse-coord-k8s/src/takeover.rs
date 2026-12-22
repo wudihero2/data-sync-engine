@@ -28,6 +28,11 @@ pub const DEFAULT_GRACE_MARGIN: Duration = Duration::from_secs(5);
 pub const DEFAULT_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
 /// Cron submissions at or before the durable cutoff are retired, even after a clock rollback.
 pub const QUEUE_RETENTION: Duration = Duration::from_secs(24 * 3600);
+/// Finished cron work older than this is folded into its schedule's watermark
+/// ([`LeaderSnapshot::cron_watermarks`]) instead of being kept for [`QUEUE_RETENTION`].
+/// Schedulers enqueue a schedule's fires in ascending order, so a lagging pod can only
+/// re-submit a fire that is already covered; the delay leaves a wide margin for clock skew.
+pub const CRON_COMPACT_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Snapshot format version.
 pub const SNAPSHOT_FORMAT: u32 = 1;
@@ -68,6 +73,11 @@ pub struct LeaderSnapshot {
     /// Monotonic time fence covering retired scheduled work and trigger keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_through: Option<DateTime<Utc>>,
+    /// Per-schedule fence newer than `retired_through`: finished cron work and trigger keys
+    /// of a schedule at or before its watermark were compacted away and stay retired.
+    /// One entry per schedule replaces up to a day of individual records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cron_watermarks: BTreeMap<String, DateTime<Utc>>,
 }
 
 impl LeaderSnapshot {
@@ -81,6 +91,7 @@ impl LeaderSnapshot {
             fires: Vec::new(),
             limits: BTreeMap::new(),
             retired_through: None,
+            cron_watermarks: BTreeMap::new(),
         }
     }
 }
@@ -143,8 +154,13 @@ impl LeaderSnapshotStore for ConfigSnapshotStore {
     }
 
     async fn save(&self, snapshot: &LeaderSnapshot) -> Result<()> {
-        let value = serde_json::to_value(snapshot)
-            .map_err(|e| Error::Backend(format!("encode leader snapshot: {e}")))?;
+        let encode = || {
+            serde_json::to_value(snapshot)
+                .map_err(|e| Error::Backend(format!("encode leader snapshot: {e}")))
+        };
+        // `ConfigStore::put` takes a JSON value, so one tree is unavoidable; build it once
+        // and move it into the write instead of cloning a second copy per attempt.
+        let mut value = Some(encode()?);
         // CAS on the entry version so a concurrent writer is detected, and the term check
         // fences a deposed leader that still writes.
         for _ in 0..3 {
@@ -154,11 +170,12 @@ impl LeaderSnapshotStore for ConfigSnapshotStore {
             {
                 return Err(Error::StaleToken);
             }
-            match self
-                .store
-                .put(&self.key, current.map(|c| c.version), value.clone())
-                .await
-            {
+            let version = current.map(|c| c.version);
+            let value = match value.take() {
+                Some(v) => v,
+                None => encode()?,
+            };
+            match self.store.put(&self.key, version, value).await {
                 Ok(_) => return Ok(()),
                 Err(Error::Conflict) => continue,
                 Err(e) => return Err(e),
