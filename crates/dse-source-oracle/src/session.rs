@@ -313,14 +313,23 @@ pub fn on_acquire(tag_found: bool, io: &impl SessionIo) -> Result<()> {
 }
 
 /// Decide whether the session may return to the pool. `op_error` is the
-/// operation's error text, if any. Only connection-fatal errors, a failed
-/// rollback (read-write operations only) or a failed local reset discard it.
+/// operation's error text, if any.
+///
+/// - connection-fatal error → discard;
+/// - read-only operation (SELECT only, declared by the caller) → no rollback
+///   and no re-init, just a local call-timeout reset;
+/// - any other operation may have left a transaction or altered session state,
+///   so it rolls back and re-applies the init block (as before WP-01); a
+///   failure of either discards the session.
 pub fn on_release(io: &impl SessionIo, op_error: Option<&str>, read_only: bool) -> bool {
     if op_error.is_some_and(is_connection_fatal) {
         return false;
     }
-    if !read_only && !io.rollback() {
-        return false;
+    if !read_only {
+        let cleaned = io.rollback() && io.init().is_ok();
+        if !cleaned {
+            return false;
+        }
     }
     io.reset_call_timeout()
 }
@@ -552,9 +561,11 @@ mod tests {
         }
         assert!(c.init.load(Ordering::SeqCst) <= pool_limit);
         assert_eq!(c.rollback.load(Ordering::SeqCst), 0);
-        // Read-write operations still roll back.
+        // Operations not declared read-only still roll back and re-init.
+        let init_before = c.init.load(Ordering::SeqCst);
         assert!(on_release(&Io(&c), None, false));
         assert_eq!(c.rollback.load(Ordering::SeqCst), 1);
+        assert_eq!(c.init.load(Ordering::SeqCst), init_before + 1);
     }
 
     #[test]

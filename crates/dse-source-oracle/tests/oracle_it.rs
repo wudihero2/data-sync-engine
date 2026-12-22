@@ -21,8 +21,9 @@ use dse_core::cdc_holes::Tracker;
 use dse_core::traits::{SecretProvider, Source};
 use dse_core::{Error, Result};
 use dse_source_oracle::{
-    CdcColumnNames, ChangeProbeTarget, ChunkMethod, DictLevel, DictView, OracleClient,
-    OracleConfig, OracleConnector, OracleSource, PlanRequest, SourceSchema, SourceSchemaOptions,
+    CdcColumnNames, ChangeProbeTarget, ChunkMethod, DictLevel, DictView, OracleCheckout,
+    OracleClient, OracleConfig, OracleConnector, OracleSource, PlanRequest, SourceSchema,
+    SourceSchemaOptions,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -864,7 +865,9 @@ async fn pooled_session_resets_and_discards_errors() {
                 .query_row_as("SELECT DBMS_SESSION.UNIQUE_SESSION_ID FROM DUAL", &[])
                 .map_err(|e| Error::Backend(e.to_string()))?;
             assert_eq!(id, next);
-            Err::<(), _>(Error::Backend("force discard".into()))
+            Err::<(), _>(Error::Backend(
+                "ORA-03113: simulated connection loss".into(),
+            ))
         })
     })
     .await
@@ -887,6 +890,51 @@ async fn pooled_session_resets_and_discards_errors() {
     .await
     .unwrap()
     .unwrap();
+}
+
+/// WP-01: read-only checkouts reuse the tagged session (init once, no rollback)
+/// and an ordinary SQL error does not discard it.
+#[tokio::test]
+async fn pooled_read_only_reuses_tagged_session_and_sql_error_keeps_it() {
+    let Some(env) = load_env() else { return };
+    let client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 100);
+    let sid = |c: OracleCheckout| {
+        tokio::task::spawn_blocking(move || {
+            c.read_only().run(|conn| {
+                let id: String = conn
+                    .query_row_as("SELECT DBMS_SESSION.UNIQUE_SESSION_ID FROM DUAL", &[])
+                    .map_err(|e| Error::Backend(e.to_string()))?;
+                let fmt: String = conn
+                    .query_row_as(
+                        "SELECT VALUE FROM NLS_SESSION_PARAMETERS WHERE PARAMETER = 'NLS_DATE_FORMAT'",
+                        &[],
+                    )
+                    .map_err(|e| Error::Backend(e.to_string()))?;
+                assert_eq!(fmt, "YYYY-MM-DD HH24:MI:SS");
+                Ok(id)
+            })
+        })
+    };
+    let first = sid(client.connector().checkout().await.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let second_checkout = client.connector().checkout().await.unwrap();
+    let err = tokio::task::spawn_blocking(move || {
+        second_checkout.read_only().run(|conn| {
+            conn.query_row_as::<i64>("SELECT 1 FROM DSE_NO_SUCH_TABLE_WP01", &[])
+                .map_err(|e| Error::Backend(format!("query: {e}")))
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.to_string().contains("ORA-00942"), "{err}");
+    let third = sid(client.connector().checkout().await.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, third, "SQL error must not drop the pooled session");
 }
 
 #[tokio::test]

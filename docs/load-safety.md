@@ -23,8 +23,8 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 
 ### Oracle session 生命週期與熔斷（WP-01）
 
-- **Session 初始化只做一次**：五條 `ALTER SESSION`（NLS 日期／時間戳／數字、`TIME_ZONE`）合併成一個匿名 PL/SQL 區塊（一次往返），只在**實體 session 建立時**執行：連線池取出時帶 pool tag（`DSE_SESSION=v1;TZ=…`），tag 已存在就跳過，歸還時 `Retag`。`run()` 結束不再重跑初始化，只在本機重設 call timeout（無往返）。100 次 checkout 的初始化次數 ≤ 池上限。
-- **唯讀不 rollback**：`OracleCheckout::read_only()`（`dse-source-oracle` 的 reader 全部使用）跳過結尾 `rollback()`；其他呼叫端（DQ、pipeline `source.rs`、purge）預設仍 rollback，因為它們可能有 DML。
+- **Session 初始化只做一次**：五條 `ALTER SESSION`（NLS 日期／時間戳／數字、`TIME_ZONE`）合併成一個匿名 PL/SQL 區塊（一次往返），只在**實體 session 建立時**執行：連線池取出時帶 pool tag（`DSE_SESSION=v1;TZ=…`），tag 已存在就跳過，歸還時 `Retag`。唯讀操作結束時只在本機重設 call timeout（無往返），不再重跑初始化；未宣告唯讀的操作（可能有 DML 或改過 session 狀態）結束時仍 rollback 並重跑初始化區塊。100 次唯讀 checkout 的初始化次數 ≤ 池上限。
+- **唯讀不 rollback**：`OracleCheckout::read_only()`（`dse-source-oracle` 的 reader 全部使用）跳過結尾 `rollback()` 與重新初始化；其他呼叫端（DQ、pipeline `source.rs`、purge）預設仍 rollback＋重新初始化，因為它們可能有 DML；之後要改成唯讀只需加 `.read_only()`。
 - **只有連線致命錯誤才丟棄 session**：`ORA-03113/03114/03135/03106`、`ORA-12537/12571`、`ORA-00028/00031`、`ORA-01012`、`DPI-1010/1080`、call timeout／取消／逾時（`DPI-1067`、`ORA-03156`、`ORA-01013`）、rollback 失敗。一般 SQL 錯誤（`ORA-01555`、`ORA-00942`…）保留 session，不會因 snapshot-too-old 造成重連風暴。
 - **每個來源一個熔斷器**（`OracleConnector` 的所有 clone 共用）：連續 3 次 `ORA-00018/00020/12516/12519/12520/24459/12170/12541` 或逾時就打開；冷卻 `1 s → 60 s`（指數、equal jitter），冷卻後同時只放行**一個** half-open 探測，成功即關閉。打開期間 `connect()`／`checkout()` 立刻回 `Backend` 錯誤（不碰 Oracle）；呼叫端（CDC 串流、worker）沿用既有的錯誤退避，高水位不前進，因此不會掉 CDC 進度，也不產生缺號（at-least-once 不變）。`ORA-00018/00020` 不在 connector 內重試；listener 忙碌（`12516/12519/12520`）最多重試 5 次，退避 `200 ms` 倍增上限 `5 s`、full jitter，每次嘗試都過熔斷器。120 秒內 200 個併發呼叫在 `ORA-00018` 下最多約 15 次實際嘗試（測試上限 20）。
 - **連線池**：`wait_timeout = 10 s`（`GetMode::TimedWait`，逾時視為熔斷錯誤）、閒置 `timeout = 300 s`、`stmt_cache_size` 可設定（`OracleConfig.stmt_cache_size`，預設 64，驗證 `1..=500`）。
