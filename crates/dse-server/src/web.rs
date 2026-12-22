@@ -511,14 +511,15 @@ struct AuditParams<'a> {
 }
 
 async fn record_audit(state: &AppState, params: AuditParams<'_>) {
-    let _ = state
+    let action = params.action.to_string();
+    if let Err(e) = state
         .audit
         .append(AuditEntry {
             id: 0,
             timestamp: Utc::now(),
             actor: params.actor.to_string(),
             role: params.role,
-            action: params.action.to_string(),
+            action: action.clone(),
             target: params.target.to_string(),
             before: params.before,
             after: params.after,
@@ -526,7 +527,10 @@ async fn record_audit(state: &AppState, params: AuditParams<'_>) {
             emergency: false,
             reason: None,
         })
-        .await;
+        .await
+    {
+        tracing::error!(%action, error = %e, "audit append failed");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +567,11 @@ async fn metrics_endpoint(State(state): State<AppState>) -> Response {
 
 async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
     let audit_entries = state.audit.count().await.unwrap_or(0);
-    let work_items = state.inspector.list_work_items(0).await.unwrap_or_default();
+    let work_items = state
+        .inspector
+        .list_active_work_items(0)
+        .await
+        .unwrap_or_default();
 
     let mut work_queue_pending = 0u64;
     let mut work_queue_leased = 0u64;

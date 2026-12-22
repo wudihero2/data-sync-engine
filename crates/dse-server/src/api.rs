@@ -154,7 +154,81 @@ fn map_core_error(err: Error) -> Response {
         Error::StaleToken => api_error(StatusCode::CONFLICT, "stale_token", "stale fencing token"),
         Error::Busy => api_error(StatusCode::CONFLICT, "busy", "resource busy"),
         Error::Overflow => api_error(StatusCode::BAD_REQUEST, "overflow", "numeric overflow"),
-        Error::Backend(msg) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "backend_error", msg),
+        Error::Backend(msg) => {
+            tracing::error!(error = %msg, "backend error in API request");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "backend_error",
+                redact_backend_message(&msg),
+            )
+        }
+    }
+}
+
+/// Mask credentials in backend error text before it reaches an API client:
+/// `scheme://user:pass@host` userinfo and `password=`/`secret=`/`token=` values.
+pub(crate) fn redact_backend_message(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    for (i, word) in msg.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&redact_word(word));
+    }
+    out
+}
+
+fn redact_word(word: &str) -> String {
+    if let Some(scheme_end) = word.find("://") {
+        let rest = &word[scheme_end + 3..];
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..host_end].rfind('@') {
+            return format!("{}://***@{}", &word[..scheme_end], &rest[at + 1..]);
+        }
+    }
+    let lower = word.to_ascii_lowercase();
+    for key in [
+        "password", "passwd", "pwd", "secret", "token", "apikey", "api_key",
+    ] {
+        if let Some(pos) = lower.find(key) {
+            let after = &word[pos + key.len()..];
+            if let Some(sep) = after.find(['=', ':'])
+                && after[..sep].chars().all(|c| c == '"' || c == '\'')
+            {
+                let cut = pos + key.len() + sep + 1;
+                return format!("{}***", &word[..cut]);
+            }
+        }
+    }
+    word.to_string()
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_backend_message as r;
+
+    #[test]
+    fn masks_url_userinfo() {
+        let out = r("connect mysql://root:hunter2@db.local:9030/x failed");
+        assert!(!out.contains("hunter2") && !out.contains("root"));
+        assert!(out.contains("db.local:9030"));
+    }
+
+    #[test]
+    fn masks_key_values() {
+        for s in [
+            "password=hunter2",
+            "PASSWORD:hunter2",
+            "token=abc123",
+            "api_key=zzz",
+        ] {
+            let out = r(&format!("bad {s} here"));
+            assert!(
+                !out.contains("hunter2") && !out.contains("abc123") && !out.contains("zzz"),
+                "{out}"
+            );
+        }
+        assert_eq!(r("table not found"), "table not found");
     }
 }
 
@@ -272,7 +346,7 @@ async fn write_audit(
     after: Option<Value>,
     result: &str,
 ) {
-    let _ = audit
+    if let Err(e) = audit
         .append(AuditEntry {
             id: 0,
             timestamp: Utc::now(),
@@ -286,7 +360,10 @@ async fn write_audit(
             emergency: false,
             reason: None,
         })
-        .await;
+        .await
+    {
+        tracing::error!(%action, error = %e, "audit append failed");
+    }
 }
 
 // ---------------------------------------------------------------------------
