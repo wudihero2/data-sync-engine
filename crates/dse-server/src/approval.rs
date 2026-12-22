@@ -643,6 +643,14 @@ impl ApprovalService {
                 });
                 summary_text
             }
+            DangerousAction::RenameMetaColumns
+                if params.get("target").and_then(Value::as_str) == Some("add_missing") =>
+            {
+                format!(
+                    "Add the missing optional log metadata columns (cdc_rowid) on {} under exclusive write gate (light-schema-change ALTER TABLE ADD COLUMN NULL, no data rewrite; raw and raw_v untouched; append revision, version +1); params={}",
+                    target, params
+                )
+            }
             DangerousAction::RenameMetaColumns => format!(
                 "Rename metadata columns on {} under exclusive write gate (ALTER TABLE RENAME COLUMN + recreate raw_v + append revision); params={}",
                 target, params

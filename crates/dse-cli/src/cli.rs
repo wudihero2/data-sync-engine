@@ -427,6 +427,15 @@ pub enum MetaAction {
         #[arg(long)]
         replace: bool,
     },
+    /// Submit a two-person approval request to add the optional log metadata columns
+    /// (`cdc_rowid`) that a table created before they existed lacks (needed before time capture).
+    AddMissing {
+        /// Sync table name.
+        table: String,
+        /// Mandatory operational reason.
+        #[arg(long)]
+        reason: String,
+    },
     /// Preview or submit a two-person approval request to rename metadata columns on an existing table.
     Rename {
         /// Sync table name.

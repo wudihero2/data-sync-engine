@@ -286,3 +286,101 @@ async fn rename_with_data_is_rerunnable_and_writes_continue() {
     })
     .await;
 }
+
+/// A log table created before `cdc_rowid` existed: the preflight refuses with a pointer to the
+/// operation, rowid writes are refused, the operation (the rename path with no renames) adds
+/// the column as a light schema change without touching raw or raw_v, a second run changes
+/// nothing, and rowids then load and read back.
+#[tokio::test(flavor = "multi_thread")]
+async fn add_missing_log_column_is_light_idempotent_and_enables_rowid_writes() {
+    use dse_engine::{LogSink, testkit::lot_log_batch_with_rowids};
+    use dse_sink_doris::log_sink::DorisLogSink;
+    with_db(|doris, db| async move {
+        let table = "lot_addcol";
+        let b = binding(lot_schema_with_meta(table, renamed_meta()), &db);
+        let ddl = table_ddl(&b);
+        let legacy_sql = ddl.log_sql().unwrap().replace(
+            ",\n    `chg_rowid` VARCHAR(32) NULL COMMENT 'dse:meta=cdc_rowid'",
+            "",
+        );
+        assert_ne!(legacy_sql, ddl.log_sql().unwrap());
+        doris.query(&legacy_sql).await.unwrap();
+        doris.query(&ddl.raw_sql().unwrap()).await.unwrap();
+        doris.query(&ddl.raw_v_sql().unwrap()).await.unwrap();
+
+        let sink = DorisLogSink::new(doris.clone(), bindings(&b));
+        let day = 86_400_000_000i64;
+        let t = (base_us() / day) * day + 1_000_000;
+        let rows = [(1, t, Some("AAAxAA")), (2, t + 1, Some("AAAxBB"))];
+        // Before: preflight and write both refuse and point at the operation.
+        let e = ddl.require_optional_log_columns(&doris).await.unwrap_err();
+        assert!(
+            e.to_string().contains("add-missing") && e.to_string().contains("chg_rowid"),
+            "{e}"
+        );
+        let e = sink
+            .write_log(&lot_log_batch_with_rowids(&b.schema, 1, &rows))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("add-missing"), "{e}");
+
+        let raw_before = columns(&doris, &db, &b.raw_table).await.unwrap();
+        let view_before = columns(&doris, &format!("{db}_v"), &b.raw_table)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let report = rename_meta_columns(&doris, &ddl, &b.schema.meta)
+            .await
+            .unwrap();
+        eprintln!("add column took {:?}", started.elapsed());
+        assert!(report.steps.is_empty(), "no renames: {:?}", report.steps);
+        assert_eq!(report.added, [format!("{db}.{}.chg_rowid", b.log_table)]);
+        // Light schema change: no data rewrite, so no alter job is left running.
+        let jobs: Vec<mysql_async::Row> = doris
+            .sql
+            .get_conn()
+            .await
+            .unwrap()
+            .query(format!(
+                "SHOW ALTER TABLE COLUMN FROM `{db}` WHERE TableName = '{}'",
+                b.log_table
+            ))
+            .await
+            .unwrap();
+        for j in &jobs {
+            let state: String = j.get("State").unwrap();
+            assert_eq!(state, "FINISHED", "alter job still running");
+        }
+        // Exactly the expected layout now, and raw/raw_v are untouched.
+        let clean = ddl.ensure(&doris).await.unwrap();
+        assert!(clean.is_clean(), "{:?}", clean.diffs);
+        ddl.require_optional_log_columns(&doris).await.unwrap();
+        assert_eq!(
+            columns(&doris, &db, &b.raw_table).await.unwrap(),
+            raw_before
+        );
+        assert_eq!(
+            columns(&doris, &format!("{db}_v"), &b.raw_table)
+                .await
+                .unwrap(),
+            view_before
+        );
+        // Idempotent: a retry (crash after the ALTER, or a repeated approval) adds nothing.
+        let again = rename_meta_columns(&doris, &ddl, &b.schema.meta)
+            .await
+            .unwrap();
+        assert!(again.added.is_empty() && again.steps.is_empty());
+
+        // Rowids now load and read back.
+        sink.write_log(&lot_log_batch_with_rowids(&b.schema, 1, &rows))
+            .await
+            .unwrap();
+        assert_eq!(
+            sink.log_rowids_in_range(table, t - 1, t + 1, 10)
+                .await
+                .unwrap(),
+            ["AAAxAA", "AAAxBB"]
+        );
+    })
+    .await;
+}

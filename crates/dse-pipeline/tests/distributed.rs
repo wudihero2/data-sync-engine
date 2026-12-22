@@ -272,13 +272,31 @@ async fn scenario(stores: CoordStores) {
     assert!(matches!(stale, Err(Error::Conflict)), "{stale:?}");
     assert_eq!(c.admin.renames.lock().unwrap().len(), 1);
 
+    // Adding the missing optional log columns is the same gated operation without renames:
+    // names stay, the version advances (a revision is appended), and a repeat of the same
+    // request is recognised as applied and does not touch the sink again.
+    let add = RenameMetaColumnsParams {
+        expected_version: 2,
+        target: MetaRenameTarget::AddMissing,
+    };
+    let added = run_rename_meta_columns(&w2, T, &add, 11).await.unwrap();
+    assert_eq!(added.version, Some(3));
+    assert!(added.renamed.is_empty());
+    assert_eq!(c.admin.renames.lock().unwrap().len(), 2);
+    assert_eq!(c.names.saved().len(), 3);
+    let repeat = run_rename_meta_columns(&w2, T, &add, 12).await.unwrap();
+    assert_eq!(repeat.version, Some(3));
+    assert_eq!(c.admin.renames.lock().unwrap().len(), 2, "no second ALTER");
+    // Like a retried rename it re-publishes the (idempotent, same-version) names revision.
+    assert_eq!(c.names.saved().len(), 4);
+
     // w3 crashes too; w4 rebuilds everything from the shared state.
     h3.abandon().await;
     owner3.abort();
     let w4 = c.worker("w4");
     let e = w4.refresh_table(T).await.unwrap();
     assert_eq!(e.source, "MFGB");
-    assert_eq!(e.meta_version, Some(2));
+    assert_eq!(e.meta_version, Some(3));
     assert_eq!(e.schema().meta.name(MetaColumn::Seq), "chg_seq");
     assert_eq!(e.epoch_start_serial, Some(sw.start_serial_hw + 1));
     assert_eq!(w4.checkpoint(T).await.unwrap().epoch, 1);
@@ -635,6 +653,15 @@ impl dse_engine::LogSink for WaitingLog {
     }
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>> {
         self.inner.batch_ids_since(table, since_ms).await
+    }
+    async fn log_rowids_in_range(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.inner.log_rowids_in_range(table, lo, hi, limit).await
     }
 }
 

@@ -156,6 +156,15 @@
    - 另一位覆核人核准後，系統於獨佔寫入閘門下執行 `ALTER TABLE ... RENAME COLUMN`、帶上 `COMMENT 'dse:meta=<key>'`、重建 `raw_v`、遞增 `meta_columns_version`，並將新版本寫入不可變的 `dse_meta_column_revision`。
    - 執行 `dse meta show {table}` 與 `dse meta history {table}` 確認版次與實體欄位名已生效，並確認 `raw_v` 查詢不含中繼資料欄位。
 
+#### 2.5.1 補上缺少的 log 欄位（`cdc_rowid`）
+
+**適用情境**：log 表建立於 `cdc_rowid` 欄位出現之前，要改用 `time` 抓取模式。log 表缺欄位時，切換 `time` 模式的前置檢查（`TableDdl::require_optional_log_columns`）與寫入都會拒絕，錯誤訊息會指到這個作業；系統**不會**自動改表。
+
+1. 送審：`dse meta add-missing {table} --reason "{原因}"`（API：`POST /api/v1/meta/tables/{name}/add-missing`，body 為 `{"overrides":{},"reason":"…"}`）。這是同一個 `RenameMetaColumns` 作業，參數 `target = "add_missing"`，走同一套雙人覆核。
+2. 另一位覆核人核准後，系統在該表的獨佔寫入閘門下，對 log 表執行 `ALTER TABLE … ADD COLUMN <cdc_rowid> VARCHAR(32) NULL COMMENT 'dse:meta=cdc_rowid'`。執行前先確認 log 表是 light schema change（`SHOW CREATE TABLE` 有 `"light_schema_change" = "true"`），否則拒絕執行，避免改寫資料。然後遞增 `meta_columns_version` 並寫入 `dse_meta_column_revision`（名稱不變）。`raw` 與 `raw_v` 不動。
+3. 可重複執行：欄位已存在就什麼都不做；當機後重送同一個申請，會辨識為已套用，只補發佈修訂。
+4. 驗證：`dse meta history {table}` 看到新版次；`TableDdl::ensure` 回報乾淨（沒有 `missing column`）。
+
 ---
 
 ## 3. 告警代碼對照表（`DSE-001` ~ `DSE-011`）
