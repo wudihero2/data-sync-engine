@@ -31,3 +31,9 @@ Follow-up to `2026-12-19-security-server-cli.md`. Method: read every route and i
 - CLI does not check token file permissions.
 - Scheduled purge jobs carry no cutoff and always error, which is safe.
 - SyncTableConfig identifiers are validated later in the SQL builders (open since the 2026-12-19 review).
+
+## Follow-up (sec-follow)
+- #6 fixed: identity-level table fields (everything except `group_commit`, `two_phase_commit`, `paused`, `max_wait_ms`, `source_columns`) cannot be edited by one operator. The console edit files an `UpdateTableIdentity` approval; config import returns 409 `identity_change_requires_approval`. The approved change is applied with the stored optimistic version (stale requests go back to Pending). Hook for new setters (for example `cdc-capture`): `dse_server::requires_approval(field)`, `identity_changes(old, new)` and `ApprovalService::request_identity_change`. Unknown fields count as identity-level.
+- #2 closed: `dse_audit_append_failures_total` counts every failed append (`CountingAuditStore`). Approval request, approve and emergency paths audit first and fail closed (request withdrawn, approval back to Pending, nothing enqueued or applied). Low-impact console and API writes stay best-effort (logged and counted).
+- #4 now has a dedicated test (`metrics_snapshot_reads_active_work_items_only`).
+- Still open: #7 (per-request token audit/touch), and user/token/role admin operations are still best-effort on audit failure (only approval-gated operations fail closed).

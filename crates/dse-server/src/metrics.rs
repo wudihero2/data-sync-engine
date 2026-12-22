@@ -32,6 +32,7 @@ pub struct Metrics {
     http_requests: RwLock<BTreeMap<(String, String, u16), u64>>,
     login_failures: AtomicU64,
     emergency_approvals: AtomicU64,
+    audit_append_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -53,6 +54,14 @@ impl Metrics {
 
     pub fn inc_emergency_approval(&self) {
         self.emergency_approvals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_audit_append_failure(&self) {
+        self.audit_append_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn audit_append_failures(&self) -> u64 {
+        self.audit_append_failures.load(Ordering::Relaxed)
     }
 
     /// Render counters in Prometheus text exposition format 0.0.4.
@@ -93,6 +102,14 @@ impl Metrics {
         out.push_str(&format!(
             "dse_approvals_emergency_total {}\n",
             self.emergency_approvals.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP dse_audit_append_failures_total Audit appends that failed (high-impact operations fail closed).\n",
+        );
+        out.push_str("# TYPE dse_audit_append_failures_total counter\n");
+        out.push_str(&format!(
+            "dse_audit_append_failures_total {}\n",
+            self.audit_append_failures.load(Ordering::Relaxed)
         ));
         out.push_str("# HELP dse_audit_entries_total Total append-only audit log entries.\n");
         out.push_str("# TYPE dse_audit_entries_total counter\n");
