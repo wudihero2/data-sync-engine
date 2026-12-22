@@ -667,4 +667,79 @@ mod tests {
         let _ = p_a.release().await;
         p_b.release().await.unwrap();
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_wheel_renews_write_running_3x_ttl_and_isolates_failed_guard() {
+        let ttl = Duration::from_secs(15);
+        let clock = Arc::new(ManualClock::new(1_000));
+        let local = Arc::new(Local::new(clock.clone()));
+        let limiter = Arc::new(SelectiveFailLimiter {
+            inner: local.clone(),
+            fail_key: Mutex::new(None),
+            renew_calls: AtomicUsize::new(0),
+        });
+        let gate = WriteGate::new(
+            limiter.clone(),
+            local.clone(),
+            Arc::new(MemoryNotifier::new()),
+            clock.clone(),
+            2,
+            ttl,
+        );
+
+        // Acquire a shared permit (starts like any short write) and hold it for 3x TTL (45 s),
+        // advancing both Tokio virtual time and ManualClock together in 1 s steps.
+        let long_permit = gate.acquire_shared("t_long_3x", "w_long").await.unwrap();
+        for _ in 0..45 {
+            clock.advance(Duration::from_secs(1));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(
+                !long_permit.is_lost(),
+                "long write must remain renewed throughout 3x TTL"
+            );
+            long_permit
+                .guard()
+                .check()
+                .expect("guard check must stay Ok throughout 3x TTL");
+        }
+        // Renewed every ttl/3 = 5 s -> at least 8 renewals over 45 s.
+        assert!(
+            limiter.renew_calls.load(Ordering::SeqCst) >= 8,
+            "expected >= 8 renewals over 3x TTL, got {}",
+            limiter.renew_calls.load(Ordering::SeqCst)
+        );
+        // Prove the lease is genuinely still active in the backing limiter at t = 3x TTL:
+        // an exclusive drain probe with timeout=0 must return Busy, never steal the slot.
+        assert!(matches!(
+            gate.acquire_exclusive("t_long_3x", "swapper", Duration::ZERO, Duration::ZERO)
+                .await,
+            Err(Error::Busy)
+        ));
+
+        // Now acquire a second permit on the same table and fail ONLY the second permit's renewal.
+        let doomed_permit = gate.acquire_shared("t_long_3x", "w_doomed").await.unwrap();
+        let doomed_key = doomed_permit.lease.as_ref().unwrap().key.clone();
+        *limiter.fail_key.lock().unwrap() = Some(doomed_key);
+
+        for _ in 0..6 {
+            clock.advance(Duration::from_secs(1));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert!(
+            doomed_permit.is_lost(),
+            "failed renewal must mark doomed permit lost"
+        );
+        assert!(
+            matches!(doomed_permit.guard().check(), Err(Error::StaleToken)),
+            "next write check on failed permit must return StaleToken"
+        );
+        assert!(
+            !long_permit.is_lost(),
+            "healthy sibling permit must not be marked lost when another permit fails"
+        );
+        assert!(long_permit.guard().check().is_ok());
+
+        let _ = doomed_permit.release().await;
+        long_permit.release().await.unwrap();
+    }
 }

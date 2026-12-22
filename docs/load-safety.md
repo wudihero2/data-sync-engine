@@ -51,7 +51,7 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 
 - **通用**：
   - 單一 worker 的 `work_queue` 續約、`EnumeratorLease` 續約與 `WriteGate` 續約皆合併為共享背景迴圈（不再每張表／每次寫入各 spawn 一條 task），續約失敗時仍立即標記對應租約或 `WriteGuard` 失效。
-  - 非 CDC split 失敗採指數退避加 ±25% jitter 並設重試上限（預設 5 次），避免後端故障形成無限重試風暴；rebalance 穩態輪詢採 15–30 秒帶 jitter 間隔。
+  - 非 CDC split 遇到可重試錯誤時採指數退避加 ±25% jitter（`1 s → 60 s` 上限）持續重試（因 `WorkQueue` 無獨立 `Failed` 狀態，不以 `fail(_, false)` 靜默標成 `Done` 丟棄工作）；rebalance 穩態輪詢改用 `list_active_work_items` 並採 15–30 秒帶 jitter 間隔。
   - `ControlStore::poll` 以 single-flight 執行 `config_version()` 探測且不跨 `.await` 持有快取鎖；`PgStateStore::write_seqs` 僅保留每張表最新 `(token, write_seq)`，不隨租約換手無限成長。
 
 ## PG／SQLite

@@ -1,10 +1,11 @@
 //! Fast Tier 0 regression guards for WP-09:
 //! - Batched worker-level `work_queue` and `EnumeratorLease` renewal loops (`O(1)` tasks for 300 streams)
-//! - Exponential retry backoff + `NON_CDC_MAX_ATTEMPTS` cap for failing non-CDC splits
+//! - Capped exponential retry backoff (`1s -> 60s` with ±25% jitter) for failing non-CDC splits
+//!   without silently dropping retryable jobs as `Done`
 
 use async_trait::async_trait;
 use dse_coord_local::Local;
-use dse_core::traits::{LeaseStore, WorkQueue};
+use dse_core::traits::{LeaseStore, RuntimeInspector, WorkItemState, WorkQueue};
 use dse_core::{Error, Result, Split, SplitPayload};
 use dse_engine::EnumeratorLease;
 use dse_engine::runtime::active_enumerator_renewal_tasks;
@@ -12,7 +13,7 @@ use dse_ops::EnvSecretProvider;
 use dse_server::ConfigRepo;
 use dse_worker::{
     JobExecutor, RebalanceSettings, RunningWorker, WorkerAlertRouter, WorkerConfig, WorkerStores,
-    runtime::{NON_CDC_MAX_ATTEMPTS, active_work_lease_renewal_tasks},
+    runtime::active_work_lease_renewal_tasks,
 };
 use std::sync::{
     Arc, Mutex,
@@ -156,6 +157,7 @@ async fn batched_lease_renewals_bound_tasks_and_rpcs() {
 
 struct FailingNonCdcExecutor {
     attempts: Mutex<Vec<tokio::time::Instant>>,
+    should_fail: AtomicBool,
 }
 
 #[async_trait]
@@ -165,7 +167,11 @@ impl JobExecutor for FailingNonCdcExecutor {
             .lock()
             .unwrap()
             .push(tokio::time::Instant::now());
-        Err(Error::Backend("simulated transient Oracle error".into()))
+        if self.should_fail.load(Ordering::SeqCst) {
+            Err(Error::Backend("simulated transient Oracle error".into()))
+        } else {
+            Ok(10)
+        }
     }
 
     fn manages_enumerator_leases(&self) -> bool {
@@ -174,7 +180,7 @@ impl JobExecutor for FailingNonCdcExecutor {
 }
 
 #[tokio::test(start_paused = true)]
-async fn non_cdc_split_failure_backs_off_and_caps_retries() {
+async fn non_cdc_split_failure_backs_off_with_capped_exponential_delay_and_recovers() {
     let local = Arc::new(Local::default());
     let split = Split {
         id: 4242,
@@ -191,6 +197,7 @@ async fn non_cdc_split_failure_backs_off_and_caps_retries() {
 
     let exec = Arc::new(FailingNonCdcExecutor {
         attempts: Mutex::new(Vec::new()),
+        should_fail: AtomicBool::new(true),
     });
     let cfg = WorkerConfig {
         worker_id: "w-retry-1".into(),
@@ -222,31 +229,45 @@ async fn non_cdc_split_failure_backs_off_and_caps_retries() {
     .await
     .unwrap();
 
-    // Advance 180s of virtual time — well beyond the sum of all 4 retry delays (~1+2+4+8 = 15s).
+    // During a 180 s outage, capped exponential backoff (1s -> 60s with ±25% jitter) bounds
+    // retries to <= 10 attempts (instead of thousands) without silently marking the job Done.
     tokio::time::sleep(Duration::from_secs(180)).await;
 
     let attempts = exec.attempts.lock().unwrap().clone();
-    assert_eq!(
-        attempts.len(),
-        NON_CDC_MAX_ATTEMPTS as usize,
-        "failing non-CDC split must stop after NON_CDC_MAX_ATTEMPTS ({NON_CDC_MAX_ATTEMPTS}), got {}",
+    assert!(
+        (6..=10).contains(&attempts.len()),
+        "expected 6..=10 backed-off attempts over 180 s outage, got {}",
         attempts.len()
+    );
+    let items = local.list_work_items(0).await.unwrap();
+    assert_ne!(
+        items[0].state,
+        WorkItemState::Done,
+        "retryable non-CDC split must not be silently marked Done during an outage"
     );
 
     let gaps: Vec<Duration> = attempts
         .windows(2)
         .map(|w| w[1].saturating_duration_since(w[0]))
         .collect();
-    assert_eq!(gaps.len(), (NON_CDC_MAX_ATTEMPTS - 1) as usize);
-    // Exponential backoff with ±25% jitter: attempt 1 -> ~1s, attempt 4 -> ~8s.
     assert!(
         gaps[0] >= Duration::from_millis(700),
         "first retry must back off (got {:?})",
         gaps[0]
     );
     assert!(
-        gaps[gaps.len() - 1] > gaps[0] * 3,
-        "retry delays must grow exponentially: gaps = {gaps:?}"
+        gaps[gaps.len() - 1] >= Duration::from_secs(30),
+        "backoff must grow toward the 60 s cap: gaps = {gaps:?}"
+    );
+
+    // Once the backend recovers, the split completes cleanly.
+    exec.should_fail.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(90)).await;
+    let items = local.list_work_items(0).await.unwrap();
+    assert_eq!(
+        items[0].state,
+        WorkItemState::Done,
+        "split must complete once transient backend error clears"
     );
 
     worker.shutdown().await.unwrap();

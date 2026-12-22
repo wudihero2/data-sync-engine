@@ -31,10 +31,13 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-/// Default retry cap for failing non-CDC splits (`BatchIncr`, `Full`, `DQ`, `Reconcile`, etc.).
-pub const NON_CDC_MAX_ATTEMPTS: u32 = 5;
-const NON_CDC_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
-const NON_CDC_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Exponential backoff bounds for retryable non-CDC split failures (`BatchIncr`, `Full`,
+/// `DataInit`, `DQ`, `Reconcile`, etc.). `WorkQueue` has no distinct `Failed` state (`fail(_,
+/// false)` marks `done = true`), so retryable errors keep retrying with capped exponential
+/// backoff rather than silently dropping the job.
+pub const NON_CDC_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+pub const NON_CDC_MAX_BACKOFF: Duration = Duration::from_secs(60);
+const MAX_TRACKED_NON_CDC_FAILURES: usize = 10_000;
 
 static ACTIVE_WORK_LEASE_RENEWAL_TASKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1410,7 +1413,7 @@ impl RunningWorker {
                                     metrics.inc_splits_completed();
                                 }
                                 Err(e) => {
-                                    let mut retryable = matches!(
+                                    let retryable = matches!(
                                         e,
                                         Error::Backend(_)
                                             | Error::Busy
@@ -1422,31 +1425,21 @@ impl RunningWorker {
                                         if retryable {
                                             let attempts = {
                                                 let mut map = lock_std(&non_cdc_failures);
+                                                if map.len() >= MAX_TRACKED_NON_CDC_FAILURES
+                                                    && !map.contains_key(&item.split.id)
+                                                    && let Some(oldest) =
+                                                        map.keys().next().copied()
+                                                {
+                                                    map.remove(&oldest);
+                                                }
                                                 let count = map.entry(item.split.id).or_insert(0);
                                                 *count = count.saturating_add(1);
-                                                let attempts = *count;
-                                                if attempts >= NON_CDC_MAX_ATTEMPTS {
-                                                    map.remove(&item.split.id);
-                                                }
-                                                attempts
+                                                *count
                                             };
-                                            if attempts >= NON_CDC_MAX_ATTEMPTS {
-                                                retryable = false;
-                                                warn!(
-                                                    worker_id = %worker_id,
-                                                    split_id = item.split.id,
-                                                    table = %item.split.table,
-                                                    attempts,
-                                                    max_attempts = NON_CDC_MAX_ATTEMPTS,
-                                                    error = %e,
-                                                    "non-CDC split exhausted retry attempts; failing permanently"
-                                                );
-                                            } else {
-                                                backoff_delay = Some(non_cdc_retry_delay(
-                                                    item.split.id,
-                                                    attempts,
-                                                ));
-                                            }
+                                            backoff_delay = Some(non_cdc_retry_delay(
+                                                item.split.id,
+                                                attempts,
+                                            ));
                                         } else {
                                             lock_std(&non_cdc_failures).remove(&item.split.id);
                                         }
