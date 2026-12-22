@@ -21,6 +21,19 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - fetch／prefetch 大小合理。
 - **Worker／Server 共用連線池與並行上限**：Pipeline、`DynamicDqExecutor`、`DynamicReconcileSides`、`PurgeJobExecutor` 共用 `DynamicPipelineLoader` 每個來源唯一一個 `OracleClient` 連線池，並同時受 worker semaphore 與叢集級 `ConcurrencyLimiter`（`oracle:{source}`）限制；`BoundedSource` 從第一批 `read()` 持有 permit 至 EOF／錯誤／`Drop`（不於批次間提前釋放）；`dse-server` `PipelineTableBootstrapper` 每來源上限 `2` 條連線；`bootstrap_table` 檢查 `SERIAL_ID`／`watermark_column` 是否有前導索引並發出告警，且一般載入延遲 mirror `source_schema` 內省直到 `SwitchSource` 才執行。
 
+### Oracle session 生命週期與熔斷（WP-01）
+
+- **Session 初始化只做一次**：五條 `ALTER SESSION`（NLS 日期／時間戳／數字、`TIME_ZONE`）合併成一個匿名 PL/SQL 區塊（一次往返），只在**實體 session 建立時**執行：連線池取出時帶 pool tag（`DSE_SESSION=v1;TZ=…`），tag 已存在就跳過，歸還時 `Retag`。唯讀操作結束時只在本機重設 call timeout（無往返），不再重跑初始化；未宣告唯讀的操作（可能有 DML 或改過 session 狀態）結束時仍 rollback 並重跑初始化區塊。100 次唯讀 checkout 的初始化次數 ≤ 池上限。
+- **唯讀不 rollback**：`OracleCheckout::read_only()`（`dse-source-oracle` 的 reader 全部使用）跳過結尾 `rollback()` 與重新初始化；其他呼叫端（DQ、pipeline `source.rs`、purge）預設仍 rollback＋重新初始化，因為它們可能有 DML；之後要改成唯讀只需加 `.read_only()`。
+- **只有連線致命錯誤才丟棄 session**：`ORA-03113/03114/03135/03106`、`ORA-12537/12571`、`ORA-00028/00031`、`ORA-01012`、`DPI-1010/1080`、call timeout／取消／逾時（`DPI-1067`、`ORA-03156`、`ORA-01013`）、rollback 失敗。一般 SQL 錯誤（`ORA-01555`、`ORA-00942`…）保留 session，不會因 snapshot-too-old 造成重連風暴。
+- **每個來源一個熔斷器**（`OracleConnector` 的所有 clone 共用）：連續 3 次 `ORA-00018/00020/12516/12519/12520/24459/12170/12541` 或逾時就打開；冷卻 `1 s → 60 s`（指數、equal jitter），冷卻後同時只放行**一個** half-open 探測，成功即關閉。打開期間 `connect()`／`checkout()` 立刻回 `Backend` 錯誤（不碰 Oracle）；呼叫端（CDC 串流、worker）沿用既有的錯誤退避，高水位不前進，因此不會掉 CDC 進度，也不產生缺號（at-least-once 不變）。`ORA-00018/00020` 不在 connector 內重試；listener 忙碌（`12516/12519/12520`）最多重試 5 次，退避 `200 ms` 倍增上限 `5 s`、full jitter，每次嘗試都過熔斷器。120 秒內 200 個併發呼叫在 `ORA-00018` 下最多約 15 次實際嘗試（測試上限 20）。
+- **連線池**：`wait_timeout = 10 s`（`GetMode::TimedWait`，逾時視為熔斷錯誤）、閒置 `timeout = 300 s`、`stmt_cache_size` 可設定（`OracleConfig.stmt_cache_size`，預設 64，驗證 `1..=500`）。
+- **Fetch 大小**：`effective_fetch_array_size(configured, columns)` 讓單次 fetch buffer ≤ 16 MiB，夾在 `min(100, configured)..=configured`；套用於 snapshot、CDC tail／holes／serial range、incremental、explicit holes 與 `fetch_extents`（窄 5 欄，固定 2,000 列）。100 欄 `VARCHAR2(4000)` → 100 列；窄表維持 5,000。
+- **`TableMeta` 快取**：`OracleClient::table_metadata` 以 15 分鐘 TTL、single-flight 快取（50 個併發查詢 → 1 次字典查詢；失敗由當時等待者共享、不快取），**只給熱的非定義 schema 路徑**（snapshot 規劃 `dse-pipeline` `source.rs`、bench）。定義 schema 的路徑一律讀字典：`OracleClient::source_schema` 與 `dse-pipeline` bootstrap 使用 `table_metadata_fresh`（不看 TTL，並用結果更新快取項目），所以 DDL 後重新 bootstrap／重載 schema 不會用到過期欄位。snapshot／CDC／incremental／規劃讀取若回 `ORA-00904`／`ORA-00942`／`ORA-01007`，自動失效對應表（含 CDC 表）的快取項目，下次規劃重讀字典。
+- **Session 不帶狀態**：pool tag 只代表「已跑過初始化」；未宣告 `read_only()` 的 checkout 結束時一律 `rollback()` ＋ 重跑初始化區塊（即使是一般 SQL 錯誤），任一失敗就丟棄 session，所以呼叫端的 `ALTER SESSION` 或未提交交易不會帶到下一次 checkout。只有明確宣告唯讀的 checkout 才跳過。
+- 測試（Tier 0，`cargo test -p dse-source-oracle --lib session`）：`pooled_checkout_inits_session_once_and_skips_read_rollback`、`oracle_circuit_breaker_prevents_00018_retry_storm`、`table_meta_cache_deduplicates_concurrent_lookups`、`effective_fetch_array_size_clamps_wide_rows` 等，全部使用計數假物件與 `start_paused`，合計 < 1 s。
+- 新增的 SQL 只有 session 初始化區塊（每個時區一種文字，無 bind 值）；`fetch_extents` 的 SQL 文字不變。
+
 ### Oracle CDC 負載預算（公式與上限）
 
 - **閒置輪詢**：`poll_interval`／`poll_interval_ms` 下限 200 ms（預設 500 ms）。連續 Idle 的串流把睡眠時間從 `poll_interval` 加倍到 5 秒（±25% jitter），處理到資料就重設。每張閒置表每分鐘約 15 次 `MAX(SERIAL_ID)`，100 張表約 1,500 次（不退避時 12,000 次）；新資料最多晚一次退避（≤ 6.25 秒）才讀到。
