@@ -18,7 +18,7 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use std::collections::BTreeSet;
 use std::time::Duration;
-use support::{Cluster, CoordStores, Mirror, MirrorTx, T, diff, drain};
+use support::{Cluster, CoordStores, Mirror, MirrorTx, T, diff, drain, drain_covered};
 
 const START_MS: u64 = 1_766_000_000_000;
 
@@ -386,7 +386,7 @@ async fn simulate(seed: u64) -> (Vec<String>, usize) {
         m.commit(o.tx);
     }
     m.tick(Duration::from_secs(1));
-    drain(&h).await;
+    drain_covered(&h, &m).await;
     assert_eq!(m.a.rows(T), m.b.rows(T), "seed {seed}: sources diverged");
     assert_eq!(
         h.lock().await.as_ref().map(|j| j.epoch()),
