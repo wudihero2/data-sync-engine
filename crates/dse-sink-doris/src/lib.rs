@@ -113,12 +113,57 @@ pub struct LoadResult {
     pub transaction: Option<u64>,
     pub response: Value,
 }
+/// Default worker-wide in-flight Stream Load JSON body byte budget (384 MiB).
+pub const DEFAULT_STREAM_LOAD_BYTE_BUDGET: usize = 384 * 1024 * 1024;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct EncodeTracker {
+    pub active_bodies: AtomicUsize,
+    pub peak_bodies: AtomicUsize,
+    pub active_bytes: AtomicUsize,
+    pub peak_bytes: AtomicUsize,
+}
+
+#[cfg(test)]
+pub(crate) struct EncodeTrackGuard {
+    tracker: Arc<EncodeTracker>,
+    bytes: usize,
+}
+
+#[cfg(test)]
+impl EncodeTracker {
+    pub(crate) fn record_body(self: &Arc<Self>, bytes: usize) -> EncodeTrackGuard {
+        let bodies = self.active_bodies.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak_bodies.fetch_max(bodies, Ordering::SeqCst);
+        let total = self.active_bytes.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.peak_bytes.fetch_max(total, Ordering::SeqCst);
+        EncodeTrackGuard {
+            tracker: Arc::clone(self),
+            bytes,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EncodeTrackGuard {
+    fn drop(&mut self) {
+        self.tracker.active_bodies.fetch_sub(1, Ordering::SeqCst);
+        self.tracker
+            .active_bytes
+            .fetch_sub(self.bytes, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct Doris {
     http: reqwest::Client,
     http_permits: Arc<tokio::sync::Semaphore>,
     // Independent of request permits so a full queue can still commit.
     transactions: Arc<tokio::sync::Semaphore>,
+    // Worker-wide byte budget for encoded Stream Load bodies held in RAM concurrently.
+    stream_load_bytes: Arc<tokio::sync::Semaphore>,
+    stream_load_byte_budget: usize,
     visibility_ms: Arc<AtomicUsize>,
     adaptive_flush: bool,
     pub sql: Pool,
@@ -127,6 +172,8 @@ pub struct Doris {
     backends: Arc<RwLock<Vec<String>>>,
     next: Arc<AtomicUsize>,
     gates: Arc<Mutex<BTreeMap<String, Arc<RwLock<()>>>>>,
+    #[cfg(test)]
+    pub(crate) encode_tracker: Option<Arc<EncodeTracker>>,
 }
 impl Doris {
     pub fn new(
@@ -144,6 +191,34 @@ impl Doris {
         Self::with_connection_limit(host, port, user, password, connect, read, limit)
     }
 
+    pub(crate) fn build_sql_opts(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        limit: usize,
+    ) -> mysql_async::Opts {
+        // Hundreds of table tasks share this pool. The driver default permits each worker
+        // to consume the FE per-user connection budget, starving its peers and visibility reads.
+        // Keep idle connections warm for 30 s so pooled sessions are actually reused while still
+        // shrinking back to 0 when idle.
+        let pool_opts = PoolOpts::default()
+            .with_constraints(PoolConstraints::new(0, limit).expect("valid pool bounds"))
+            .with_inactive_connection_ttl(Duration::from_secs(30));
+        OptsBuilder::default()
+            .pool_opts(pool_opts)
+            .prefer_socket(false)
+            .ip_or_hostname(host)
+            .tcp_port(port)
+            .user(Some(user))
+            .pass(Some(password))
+            // Use `setup` (not `init`) because `PoolOpts::reset_connection` defaults to true:
+            // `COM_RESET_CONNECTION` clears session variables on pool return, and mysql_async
+            // re-runs only `setup` commands on reuse.
+            .setup(vec!["SET enable_insert_strict = true".to_string()])
+            .into()
+    }
+
     /// Bound shared SQL sessions and concurrent HTTP requests independently to `limit`.
     pub fn with_connection_limit(
         host: &str,
@@ -159,20 +234,14 @@ impl Doris {
                 "Doris connection limit must be positive".into(),
             ));
         }
-        // Hundreds of table tasks share this pool. The driver default permits each worker
-        // to consume the FE per-user connection budget, starving its peers and visibility reads.
-        let pool_opts = PoolOpts::default()
-            .with_constraints(PoolConstraints::new(0, limit).expect("valid pool bounds"));
-        let opts = OptsBuilder::default()
-            .pool_opts(pool_opts)
-            .prefer_socket(false)
-            .ip_or_hostname(host)
-            .tcp_port(port)
-            .user(Some(user))
-            .pass(Some(password));
+        let opts = Self::build_sql_opts(host, port, user, password, limit);
         Ok(Self {
             http_permits: Arc::new(tokio::sync::Semaphore::new(limit)),
             transactions: Arc::new(tokio::sync::Semaphore::new(limit)),
+            stream_load_bytes: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_STREAM_LOAD_BYTE_BUDGET,
+            )),
+            stream_load_byte_budget: DEFAULT_STREAM_LOAD_BYTE_BUDGET,
             visibility_ms: Arc::default(),
             adaptive_flush: true,
             // Reuse keep-alive connections across buffered Content-Length Stream Load requests,
@@ -192,7 +261,21 @@ impl Doris {
             backends: Arc::new(RwLock::new(Vec::new())),
             next: Arc::new(AtomicUsize::new(0)),
             gates: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(test)]
+            encode_tracker: None,
         })
+    }
+    /// Override the worker-wide in-flight Stream Load JSON body byte budget.
+    pub fn with_stream_load_byte_budget(mut self, bytes: usize) -> Result<Self> {
+        if bytes == 0 {
+            return Err(Error::InvalidInput(
+                "Doris stream load byte budget must be positive".into(),
+            ));
+        }
+        let budget = bytes.min(u32::MAX as usize);
+        self.stream_load_bytes = Arc::new(tokio::sync::Semaphore::new(budget));
+        self.stream_load_byte_budget = budget;
+        Ok(self)
     }
     /// Toggle CDC flush pacing without changing the transaction or request limits.
     pub fn with_adaptive_flush(mut self, enabled: bool) -> Self {

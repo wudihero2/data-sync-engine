@@ -9,7 +9,7 @@
 use crate::{
     Doris,
     apply::Bindings,
-    log_sink::{encode_flat, load_2pc_guarded},
+    log_sink::{encode_flat_async, estimate_json_bytes, load_2pc_encoded},
 };
 use async_trait::async_trait;
 use dse_core::{Error, Result};
@@ -58,14 +58,17 @@ impl DorisRawWriter {
             return Ok(0);
         }
         let table = b.target_table(batch.target);
+        let data = batch.data.clone();
+        let est = estimate_json_bytes(&data);
         // The batch id only feeds the label; raw writes have none, so use the row count.
-        load_2pc_guarded(
+        load_2pc_encoded(
             &self.doris,
             &b.raw_db,
             &table,
             batch.num_rows() as u64,
-            encode_flat(&batch.data)?,
+            est,
             guard,
+            move || encode_flat_async(data),
         )
         .await?;
         Ok(batch.num_rows() as u64)

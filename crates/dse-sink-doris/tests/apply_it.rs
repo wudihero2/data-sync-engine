@@ -248,6 +248,87 @@ async fn shadow_apply_without_shadow_is_not_found() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn pooled_connection_keeps_enable_insert_strict_after_reuse() {
+    let Ok(host) = std::env::var("DSE_DORIS_MYSQL_HOST") else {
+        assert!(
+            std::env::var("DSE_IT_REQUIRED").as_deref() != Ok("1"),
+            "Doris environment required"
+        );
+        return;
+    };
+    let port = std::env::var("DSE_DORIS_MYSQL_PORT")
+        .unwrap_or_else(|_| "9030".into())
+        .parse()
+        .unwrap();
+    let user = std::env::var("DSE_DORIS_USER").unwrap_or_else(|_| "root".into());
+    let password = std::env::var("DSE_DORIS_PASSWORD").unwrap_or_default();
+
+    // Pool limit = 1 guarantees the second and third checkouts reuse the same physical
+    // connection after `COM_RESET_CONNECTION`.
+    let doris = Doris::with_connection_limit(
+        &host,
+        port,
+        &user,
+        &password,
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
+        1,
+    )
+    .unwrap();
+
+    let first_id = {
+        let mut conn = doris.sql.get_conn().await.unwrap();
+        let strict: Option<u64> = conn
+            .query_first("SELECT @@enable_insert_strict")
+            .await
+            .unwrap();
+        assert_eq!(
+            strict,
+            Some(1),
+            "fresh pooled connection must have strict=1"
+        );
+        conn.query_drop("SET enable_insert_strict = false")
+            .await
+            .unwrap();
+        conn.id()
+    };
+    // Give mysql_async's Drop handler a moment to return the connection to the idle pool.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Second checkout reuses the connection; COM_RESET_CONNECTION + OptsBuilder::setup must
+    // restore enable_insert_strict = 1.
+    {
+        let mut conn = doris.sql.get_conn().await.unwrap();
+        assert_eq!(conn.id(), first_id, "expected pooled connection reuse");
+        let strict: Option<u64> = conn
+            .query_first("SELECT @@enable_insert_strict")
+            .await
+            .unwrap();
+        assert_eq!(
+            strict,
+            Some(1),
+            "reused pooled connection must still have enable_insert_strict = 1"
+        );
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Third checkout without any explicit SET must also remain strict = 1.
+    {
+        let mut conn = doris.sql.get_conn().await.unwrap();
+        assert_eq!(conn.id(), first_id, "expected pooled connection reuse");
+        let strict: Option<u64> = conn
+            .query_first("SELECT @@enable_insert_strict")
+            .await
+            .unwrap();
+        assert_eq!(
+            strict,
+            Some(1),
+            "subsequent reused pooled connection must have enable_insert_strict = 1"
+        );
+    }
+}
+
 /// Random CDC history: inserts, deletes, same-key updates, key-changing updates, stale-epoch
 /// rows and resent batches, applied in random ranges and orders on both sides.
 #[tokio::test(flavor = "multi_thread")]

@@ -241,14 +241,9 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
     let payload = b.meta(MetaColumn::JsonPayload)?;
     let op = b.meta(MetaColumn::Op)?;
     let src_alias = |i: usize| format!("`__dse_c{i}`");
-    let (e, s, bt, li) = (
-        b.meta(MetaColumn::Epoch)?,
-        b.meta(MetaColumn::SerialId)?,
-        b.meta(MetaColumn::BatchId)?,
-        b.meta(MetaColumn::LogId)?,
-    );
 
-    // Projection of one log row: casts of the source values plus carried metadata.
+    // Scan `log` and project `json_payload` once in a shared `base` CTE instead of repeating
+    // the casts across the winners, before-image (`B`) and after-image (`U`) subqueries.
     let mut proj = Vec::new();
     for (i, c) in schema.columns.iter().enumerate() {
         proj.push(format!(
@@ -265,13 +260,10 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         "l.{} AS `{EXTRACTED_ALIAS}`",
         b.meta(MetaColumn::ExtractedAt)?
     ));
-    let proj = proj.join(", ");
-    let rows = |ops: &str, order: &str| {
-        format!(
-            "SELECT {proj}, ROW_NUMBER() OVER (PARTITION BY l.{e}, l.{s} ORDER BY l.{bt} {order}, l.{li} {order}) AS `__dse_dup` \
-             FROM {log} l WHERE {filter} AND l.{op} IN ({ops})"
-        )
-    };
+    let base_cte = format!(
+        "WITH base AS (SELECT {} FROM {log} l WHERE {filter} AND l.{op} IN ('I', 'U', 'D', 'B'))",
+        proj.join(", ")
+    );
 
     let all_aliases: Vec<String> = (0..schema.columns.len())
         .map(src_alias)
@@ -291,14 +283,13 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
     let winners = format!(
         "SELECT {}, IF(w.`__dse_op` = 'D', 1, 0) AS `__dse_del` FROM (\
          SELECT x.*, ROW_NUMBER() OVER (PARTITION BY {} ORDER BY x.`__dse_seq` DESC, x.`__dse_batch` DESC, x.`__dse_log_id` DESC) AS `__dse_win` \
-         FROM ({}) x) w WHERE w.`__dse_win` = 1",
+         FROM base x WHERE x.`__dse_op` IN ('I', 'U', 'D')) w WHERE w.`__dse_win` = 1",
         pick("w"),
         key_aliases
             .iter()
             .map(|a| format!("x.{a}"))
             .collect::<Vec<_>>()
             .join(", "),
-        rows("'I', 'U', 'D'", "DESC"),
     );
     // B rows whose key differs from the paired U row: tombstone the old key.
     let same_key = key_aliases
@@ -306,13 +297,20 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         .map(|a| format!("bb.{a} <=> uu.{a}"))
         .collect::<Vec<_>>()
         .join(" AND ");
+    let dedup = |alias: &str, op_val: &str| {
+        format!(
+            "SELECT {alias}.*, ROW_NUMBER() OVER (PARTITION BY {alias}.`__dse_epoch`, {alias}.`__dse_serial` \
+             ORDER BY {alias}.`__dse_batch` ASC, {alias}.`__dse_log_id` ASC) AS `__dse_dup` \
+             FROM base {alias} WHERE {alias}.`__dse_op` = '{op_val}'"
+        )
+    };
     let tombstones = format!(
         "SELECT {}, 1 AS `__dse_del` FROM ({}) bb JOIN ({}) uu \
          ON bb.`__dse_epoch` = uu.`__dse_epoch` AND bb.`__dse_serial` = uu.`__dse_serial` AND uu.`__dse_dup` = 1 \
          WHERE bb.`__dse_dup` = 1 AND NOT ({same_key})",
         pick("bb"),
-        rows("'B'", "ASC"),
-        rows("'U'", "ASC"),
+        dedup("b", "B"),
+        dedup("u", "U"),
     );
 
     let mut columns: Vec<String> = schema
@@ -349,7 +347,7 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         });
     }
     Ok(format!(
-        "INSERT INTO {} ({}) SELECT {} FROM (SELECT u.*, ROW_NUMBER() OVER (ORDER BY u.`__dse_seq`, u.`__dse_del`) - 1 AS `__dse_rn` \
+        "INSERT INTO {} ({}) {base_cte} SELECT {} FROM (SELECT u.*, ROW_NUMBER() OVER (ORDER BY u.`__dse_seq`, u.`__dse_del`) - 1 AS `__dse_rn` \
          FROM ({winners} UNION ALL {tombstones}) u) c",
         b.raw(req.target)?,
         columns.join(", "),
@@ -396,6 +394,45 @@ impl DorisRawApplier {
         *next = start + reserved_ms(rows);
         Ok(start)
     }
+    async fn apply_with_exec<E: ApplyExec>(
+        &self,
+        req: &ApplyRequest,
+        exec: &mut E,
+    ) -> Result<ApplyReceipt> {
+        let b = self.bindings.get(&req.table)?;
+        let candidates = exec.query_count(count_sql(&b, req)?).await?;
+        if candidates == 0 {
+            return Ok(ApplyReceipt { rows_applied: 0 });
+        }
+        let stamp = ApplyStamp {
+            worker: self.worker.clone(),
+            worker_no: self.worker_no,
+            write_ms: self.reserve(candidates)?,
+        };
+        // `SET enable_insert_strict = true` runs via `OptsBuilder::setup` in
+        // `Doris::build_sql_opts` (re-applied after `COM_RESET_CONNECTION`), never per apply batch.
+        let rows_applied = exec.exec_apply(apply_sql(&b, req, &stamp)?).await?;
+        Ok(ApplyReceipt { rows_applied })
+    }
+}
+
+#[async_trait]
+trait ApplyExec: Send {
+    async fn query_count(&mut self, sql: String) -> Result<u64>;
+    async fn exec_apply(&mut self, sql: String) -> Result<u64>;
+}
+
+#[async_trait]
+impl ApplyExec for mysql_async::Conn {
+    async fn query_count(&mut self, sql: String) -> Result<u64> {
+        let count: Option<u64> = self.query_first(sql).await.map_err(map_missing)?;
+        Ok(count.unwrap_or(0))
+    }
+
+    async fn exec_apply(&mut self, sql: String) -> Result<u64> {
+        self.query_drop(sql).await.map_err(map_missing)?;
+        Ok(self.affected_rows())
+    }
 }
 
 pub(crate) fn map_missing(e: mysql_async::Error) -> Error {
@@ -411,30 +448,8 @@ pub(crate) fn map_missing(e: mysql_async::Error) -> Error {
 impl RawApplier for DorisRawApplier {
     async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::ApplySql);
-        let b = self.bindings.get(&req.table)?;
         let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
-        let candidates: Option<u64> = conn
-            .query_first(count_sql(&b, req)?)
-            .await
-            .map_err(map_missing)?;
-        let candidates = candidates.unwrap_or(0);
-        if candidates == 0 {
-            return Ok(ApplyReceipt { rows_applied: 0 });
-        }
-        let stamp = ApplyStamp {
-            worker: self.worker.clone(),
-            worker_no: self.worker_no,
-            write_ms: self.reserve(candidates)?,
-        };
-        conn.query_drop("SET enable_insert_strict = true")
-            .await
-            .map_err(err)?;
-        conn.query_drop(apply_sql(&b, req, &stamp)?)
-            .await
-            .map_err(map_missing)?;
-        Ok(ApplyReceipt {
-            rows_applied: conn.affected_rows(),
-        })
+        self.apply_with_exec(req, &mut conn).await
     }
 }
 
@@ -542,5 +557,90 @@ mod tests {
         );
         assert!(doris_type(&DataType::Decimal128(40, 2)).is_err());
         assert!(doris_type(&DataType::Binary).is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_sql_uses_single_base_cte_and_no_per_batch_set() {
+        let schema = lot_schema("lot");
+        let b = TableBinding::new(Arc::clone(&schema), "log", "raw");
+        let sql = apply_sql(&b, &req(), &stamp()).unwrap();
+
+        assert_eq!(
+            sql.matches("WITH base AS (").count(),
+            1,
+            "apply_sql must define a single `base` CTE: {sql}"
+        );
+        assert_eq!(
+            sql.matches("FROM `log`.`lot`").count(),
+            1,
+            "apply_sql must scan the log table once: {sql}"
+        );
+        for col in &schema.columns {
+            let needle = format!("`json_payload`['{}']", col.name);
+            assert_eq!(
+                sql.matches(&needle).count(),
+                1,
+                "column {} must be projected from json_payload once (not 3x): {sql}",
+                col.name
+            );
+        }
+
+        // Pool setup configures `SET enable_insert_strict = true` so it survives
+        // `COM_RESET_CONNECTION` on connection reuse (unlike `OptsBuilder::init`).
+        let opts = Doris::build_sql_opts("127.0.0.1", 9030, "root", "", 4);
+        assert!(
+            opts.setup()
+                .iter()
+                .any(|s| s == "SET enable_insert_strict = true"),
+            "Doris SQL pool must set enable_insert_strict in OptsBuilder::setup"
+        );
+        assert!(
+            opts.init().is_empty(),
+            "enable_insert_strict must be in setup, not init (reset_connection clears init vars)"
+        );
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+
+        // Per-batch apply issues only COUNT(*) and INSERT ... WITH base AS, never SET.
+        struct RecordingExec {
+            statements: Vec<String>,
+        }
+        #[async_trait]
+        impl ApplyExec for RecordingExec {
+            async fn query_count(&mut self, sql: String) -> Result<u64> {
+                self.statements.push(sql);
+                Ok(5)
+            }
+            async fn exec_apply(&mut self, sql: String) -> Result<u64> {
+                self.statements.push(sql);
+                Ok(5)
+            }
+        }
+
+        let bindings = Bindings::default();
+        bindings.insert(b).unwrap();
+        let applier = DorisRawApplier::new(doris, bindings, "w1", 3).unwrap();
+        let mut exec = RecordingExec {
+            statements: Vec::new(),
+        };
+        let receipt = applier.apply_with_exec(&req(), &mut exec).await.unwrap();
+        assert_eq!(receipt.rows_applied, 5);
+        assert_eq!(exec.statements.len(), 2);
+        assert!(
+            exec.statements
+                .iter()
+                .all(|s| !s.to_ascii_uppercase().contains("SET ENABLE_INSERT_STRICT")),
+            "SET enable_insert_strict must not be sent per apply batch: {:?}",
+            exec.statements
+        );
+        assert!(exec.statements[1].contains("WITH base AS ("));
     }
 }

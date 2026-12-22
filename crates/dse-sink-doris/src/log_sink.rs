@@ -19,20 +19,27 @@ use crate::{
     apply::{Bindings, TableBinding},
 };
 use arrow::{
-    array::{Array, Float32Array, Float64Array},
-    datatypes::{DataType, TimeUnit},
+    array::{
+        Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
+        Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray, StringArray,
+        TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+        TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    },
+    datatypes::{DataType, FieldRef, TimeUnit},
     record_batch::RecordBatch,
 };
 use async_trait::async_trait;
 use chrono::DateTime;
 use dse_core::{Error, Result, meta_columns::MetaColumn};
 use dse_engine::{
-    Datum, TableSchema,
-    row::datum_at,
+    TableSchema,
     traits::{LogBatch, LogSink, LogWriteReceipt, OOM_ERROR_TAG},
 };
 use mysql_async::prelude::Queryable;
-use serde_json::{Map, Number, Value};
+use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde_json::{Number, Value};
+use std::cell::Cell;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -118,57 +125,162 @@ pub fn decimal_text(value: i128, scale: i8) -> String {
     )
 }
 
-/// One cell in the payload contract.
-pub fn cell_json(array: &dyn Array, i: usize) -> Result<Value> {
-    if array.is_null(i) {
-        return Ok(Value::Null);
+/// UTC date text `YYYY-MM-DD` for an Arrow `Date32` (days since Unix epoch).
+fn date_text(days: i32) -> Result<String> {
+    let micros = i64::from(days) * 86_400_000_000;
+    Ok(DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| Error::InvalidInput(format!("timestamp {micros} us out of range")))?
+        .format("%Y-%m-%d")
+        .to_string())
+}
+
+/// Borrowed/minimal cell representation for direct streaming JSON serialization.
+enum CellRef<'a> {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Str(&'a str),
+    OwnedStr(String),
+}
+
+impl Serialize for CellRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            CellRef::Null => serializer.serialize_unit(),
+            CellRef::Bool(b) => serializer.serialize_bool(*b),
+            CellRef::Int(v) => serializer.serialize_i64(*v),
+            CellRef::UInt(v) => serializer.serialize_u64(*v),
+            CellRef::Float(v) => serializer.serialize_f64(*v),
+            CellRef::Str(s) => serializer.serialize_str(s),
+            CellRef::OwnedStr(s) => serializer.serialize_str(s),
+        }
     }
-    let float = |f: f64| {
-        Number::from_f64(f)
-            .map(Value::Number)
-            .ok_or_else(|| Error::InvalidInput(format!("non-finite float {f} in payload")))
+}
+
+macro_rules! downcast_arr {
+    ($arr:expr, $ty:ty) => {
+        $arr.as_any()
+            .downcast_ref::<$ty>()
+            .ok_or_else(|| err(stringify!($ty)))?
     };
+}
+
+/// Read cell `i` of `array` without allocating a `serde_json::Value` tree.
+fn cell_ref(array: &dyn Array, i: usize) -> Result<CellRef<'_>> {
+    if array.is_null(i) {
+        return Ok(CellRef::Null);
+    }
     match array.data_type() {
+        DataType::Boolean => Ok(CellRef::Bool(downcast_arr!(array, BooleanArray).value(i))),
+        DataType::Int8 => Ok(CellRef::Int(
+            downcast_arr!(array, Int8Array).value(i).into(),
+        )),
+        DataType::Int16 => Ok(CellRef::Int(
+            downcast_arr!(array, Int16Array).value(i).into(),
+        )),
+        DataType::Int32 => Ok(CellRef::Int(
+            downcast_arr!(array, Int32Array).value(i).into(),
+        )),
+        DataType::Int64 => Ok(CellRef::Int(downcast_arr!(array, Int64Array).value(i))),
+        DataType::UInt8 => Ok(CellRef::Int(
+            downcast_arr!(array, UInt8Array).value(i).into(),
+        )),
+        DataType::UInt16 => Ok(CellRef::Int(
+            downcast_arr!(array, UInt16Array).value(i).into(),
+        )),
+        DataType::UInt32 => Ok(CellRef::Int(
+            downcast_arr!(array, UInt32Array).value(i).into(),
+        )),
+        DataType::UInt64 => Ok(CellRef::UInt(downcast_arr!(array, UInt64Array).value(i))),
         DataType::Float32 => {
-            return float(f64::from(
-                array
-                    .as_any()
-                    .downcast_ref::<Float32Array>()
-                    .ok_or_else(|| err("float32"))?
-                    .value(i),
-            ));
+            let f = f64::from(downcast_arr!(array, Float32Array).value(i));
+            if !f.is_finite() {
+                return Err(Error::InvalidInput(format!(
+                    "non-finite float {f} in payload"
+                )));
+            }
+            Ok(CellRef::Float(f))
         }
         DataType::Float64 => {
-            return float(
-                array
-                    .as_any()
-                    .downcast_ref::<Float64Array>()
-                    .ok_or_else(|| err("float64"))?
-                    .value(i),
-            );
+            let f = downcast_arr!(array, Float64Array).value(i);
+            if !f.is_finite() {
+                return Err(Error::InvalidInput(format!(
+                    "non-finite float {f} in payload"
+                )));
+            }
+            Ok(CellRef::Float(f))
         }
-        _ => {}
-    }
-    Ok(match datum_at(array, i)? {
-        Datum::Null => Value::Null,
-        Datum::Bool(b) => Value::Bool(b),
-        Datum::Int(v) => Value::from(v),
-        Datum::UInt(v) => Value::from(v),
-        Datum::Str(s) => Value::String(s),
-        Datum::Decimal { value, scale } => Value::String(decimal_text(value, scale)),
-        Datum::Timestamp(v) => {
-            let DataType::Timestamp(unit, _) = array.data_type() else {
-                return Err(err("timestamp datum from a non-timestamp column"));
+        DataType::Utf8 => Ok(CellRef::Str(downcast_arr!(array, StringArray).value(i))),
+        DataType::LargeUtf8 => Ok(CellRef::Str(
+            downcast_arr!(array, LargeStringArray).value(i),
+        )),
+        DataType::Decimal128(_, scale) => Ok(CellRef::OwnedStr(decimal_text(
+            downcast_arr!(array, Decimal128Array).value(i),
+            *scale,
+        ))),
+        DataType::Timestamp(unit, _) => {
+            let v = match unit {
+                TimeUnit::Second => downcast_arr!(array, TimestampSecondArray).value(i),
+                TimeUnit::Millisecond => downcast_arr!(array, TimestampMillisecondArray).value(i),
+                TimeUnit::Microsecond => downcast_arr!(array, TimestampMicrosecondArray).value(i),
+                TimeUnit::Nanosecond => downcast_arr!(array, TimestampNanosecondArray).value(i),
             };
-            Value::String(timestamp_text(to_micros(v, unit))?)
+            Ok(CellRef::OwnedStr(timestamp_text(to_micros(v, unit))?))
         }
-        Datum::Date(d) => {
-            Value::String(timestamp_text(i64::from(d) * 86_400_000_000)?[..10].to_string())
-        }
+        DataType::Date32 => Ok(CellRef::OwnedStr(date_text(
+            downcast_arr!(array, Date32Array).value(i),
+        )?)),
+        other => Err(Error::InvalidInput(format!(
+            "unsupported Arrow type {other} in payload"
+        ))),
+    }
+}
+
+/// One cell in the payload contract.
+pub fn cell_json(array: &dyn Array, i: usize) -> Result<Value> {
+    Ok(match cell_ref(array, i)? {
+        CellRef::Null => Value::Null,
+        CellRef::Bool(b) => Value::Bool(b),
+        CellRef::Int(v) => Value::from(v),
+        CellRef::UInt(v) => Value::from(v),
+        CellRef::Float(f) => Number::from_f64(f)
+            .map(Value::Number)
+            .ok_or_else(|| Error::InvalidInput(format!("non-finite float {f} in payload")))?,
+        CellRef::Str(s) => Value::String(s.to_string()),
+        CellRef::OwnedStr(s) => Value::String(s),
     })
 }
 
+/// Streaming serializer for the nested `json_payload` object of a log row.
+struct PayloadRow<'a> {
+    fields: &'a [FieldRef],
+    cols: &'a [ArrayRef],
+    row: usize,
+    err: &'a Cell<Option<Error>>,
+}
+
+impl Serialize for PayloadRow<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.fields.len()))?;
+        for (field, col) in self.fields.iter().zip(self.cols) {
+            match cell_ref(col.as_ref(), self.row) {
+                Ok(v) => map.serialize_entry(field.name().as_str(), &v)?,
+                Err(e) => {
+                    self.err.set(Some(e));
+                    return Err(serde::ser::Error::custom("cell error"));
+                }
+            }
+        }
+        map.end()
+    }
+}
+
 /// JSON lines for a log batch: metadata on top, source values under `json_payload`.
+///
+/// Streams directly through `serde_json::Serializer` with zero `serde_json::Map` or
+/// `Value::Object` allocations.
 pub fn encode_log(schema: &TableSchema, data: &RecordBatch) -> Result<Vec<u8>> {
     let expected = schema.log_arrow_schema();
     if data.schema().fields() != expected.fields() {
@@ -178,68 +290,152 @@ pub fn encode_log(schema: &TableSchema, data: &RecordBatch) -> Result<Vec<u8>> {
         )));
     }
     let n_source = schema.columns.len();
-    let payload_name = schema.meta_name(MetaColumn::JsonPayload).to_string();
-    let fields = data.schema();
+    let payload_name = schema.meta_name(MetaColumn::JsonPayload);
+    let arrow_schema = data.schema();
+    let all_fields = arrow_schema.fields();
+    let all_cols = data.columns();
+    let src_fields = &all_fields[..n_source];
+    let src_cols = &all_cols[..n_source];
+    let meta_fields = &all_fields[n_source..];
+    let meta_cols = &all_cols[n_source..];
+
     let mut out = Vec::with_capacity(data.num_rows() * 256);
+    let cell_err = Cell::new(None);
     for i in 0..data.num_rows() {
-        let mut payload = Map::new();
-        let mut top = Map::new();
-        for (j, (field, col)) in fields.fields().iter().zip(data.columns()).enumerate() {
-            let v = cell_json(col.as_ref(), i)?;
-            if j < n_source {
-                payload.insert(field.name().clone(), v);
-            } else {
-                top.insert(field.name().clone(), v);
-            }
+        let mut ser = serde_json::Serializer::new(&mut out);
+        let mut top = ser
+            .serialize_map(Some(meta_fields.len() + 1))
+            .map_err(err)?;
+        for (field, col) in meta_fields.iter().zip(meta_cols) {
+            let v = cell_ref(col.as_ref(), i)?;
+            top.serialize_entry(field.name().as_str(), &v)
+                .map_err(err)?;
         }
-        top.insert(payload_name.clone(), Value::Object(payload));
-        serde_json::to_writer(&mut out, &Value::Object(top)).map_err(err)?;
+        let payload = PayloadRow {
+            fields: src_fields,
+            cols: src_cols,
+            row: i,
+            err: &cell_err,
+        };
+        if let Err(ser_err) = top.serialize_entry(payload_name, &payload) {
+            if let Some(e) = cell_err.take() {
+                return Err(e);
+            }
+            return Err(err(ser_err));
+        }
+        top.end().map_err(err)?;
         out.push(b'\n');
     }
     Ok(out)
 }
 
 /// JSON lines with one top-level key per column (raw writes).
+///
+/// Streams directly through `serde_json::Serializer` with zero `serde_json::Map` or
+/// `Value::Object` allocations.
 pub fn encode_flat(data: &RecordBatch) -> Result<Vec<u8>> {
-    let fields = data.schema();
+    let arrow_schema = data.schema();
+    let fields = arrow_schema.fields();
+    let cols = data.columns();
     let mut out = Vec::with_capacity(data.num_rows() * 256);
     for i in 0..data.num_rows() {
-        let mut top = Map::new();
-        for (field, col) in fields.fields().iter().zip(data.columns()) {
-            top.insert(field.name().clone(), cell_json(col.as_ref(), i)?);
+        let mut ser = serde_json::Serializer::new(&mut out);
+        let mut top = ser.serialize_map(Some(fields.len())).map_err(err)?;
+        for (field, col) in fields.iter().zip(cols) {
+            let v = cell_ref(col.as_ref(), i)?;
+            top.serialize_entry(field.name().as_str(), &v)
+                .map_err(err)?;
         }
-        serde_json::to_writer(&mut out, &Value::Object(top)).map_err(err)?;
+        top.end().map_err(err)?;
         out.push(b'\n');
     }
     Ok(out)
 }
 
-/// Stream Load into a table with two-phase commit; aborts the transaction if the commit fails.
-pub(crate) async fn load_2pc(
-    doris: &Doris,
-    db: &str,
-    table: &str,
-    batch_id: u64,
-    body: Vec<u8>,
-) -> Result<()> {
-    load_2pc_guarded(doris, db, table, batch_id, body, None).await
+/// Batches larger than this row count are encoded on Tokio's blocking thread pool so
+/// synchronous JSON serialization never stalls async lease renewals or heartbeats.
+pub(crate) const ENCODE_OFFLOAD_ROWS: usize = 1_000;
+
+pub(crate) async fn encode_log_async(
+    schema: Arc<TableSchema>,
+    data: RecordBatch,
+) -> Result<Vec<u8>> {
+    if data.num_rows() > ENCODE_OFFLOAD_ROWS {
+        tokio::task::spawn_blocking(move || encode_log(&schema, &data))
+            .await
+            .map_err(err)?
+    } else {
+        encode_log(&schema, &data)
+    }
 }
 
-pub(crate) async fn load_2pc_guarded(
+pub(crate) async fn encode_flat_async(data: RecordBatch) -> Result<Vec<u8>> {
+    if data.num_rows() > ENCODE_OFFLOAD_ROWS {
+        tokio::task::spawn_blocking(move || encode_flat(&data))
+            .await
+            .map_err(err)?
+    } else {
+        encode_flat(&data)
+    }
+}
+
+/// Conservative upper-bound estimate of the JSON-lines body size for byte-budget reservation
+/// before encoding.
+pub(crate) fn estimate_json_bytes(data: &RecordBatch) -> usize {
+    let rows = data.num_rows();
+    if rows == 0 {
+        return 0;
+    }
+    let key_overhead: usize = data
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().len() + 6)
+        .sum();
+    data.get_array_memory_size()
+        .saturating_add(rows.saturating_mul(key_overhead.saturating_add(32)))
+        .max(1)
+}
+
+/// Acquire `doris.transactions` and the worker-wide `stream_load_bytes` budget **before**
+/// encoding, then Stream Load into a table with two-phase commit; aborts the transaction if
+/// the commit fails.
+pub(crate) async fn load_2pc_encoded<F, Fut>(
     doris: &Doris,
     db: &str,
     table: &str,
     batch_id: u64,
-    body: Vec<u8>,
+    estimated_bytes: usize,
     guard: Option<&dse_engine::write_gate::WriteGuard>,
-) -> Result<()> {
+    encode: F,
+) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
     let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::DorisGateWait);
-    // Keep a slot from before precommit through visibility or terminal error.
+    // Keep a slot from before encoding through visibility or terminal error so at most
+    // `doris_concurrency_limit` JSON bodies exist in RAM concurrently.
     let _slot = doris.transactions.acquire().await.map_err(err)?;
-    drop(timer);
     if let Some(guard) = guard {
         guard.check()?;
     }
+    // Clamp a single oversized batch to the total budget so it runs solo instead of deadlocking.
+    let budget_permits = estimated_bytes.clamp(1, doris.stream_load_byte_budget) as u32;
+    let byte_permit = doris
+        .stream_load_bytes
+        .acquire_many(budget_permits)
+        .await
+        .map_err(err)?;
+    drop(timer);
+
+    let body = encode().await?;
+    #[cfg(test)]
+    let _track = doris
+        .encode_tracker
+        .as_ref()
+        .map(|t| t.record_body(body.len()));
+
     let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::StreamLoad);
     let res = doris
         .load(
@@ -252,6 +448,9 @@ pub(crate) async fn load_2pc_guarded(
         )
         .await
         .map_err(map_load_error)?;
+    #[cfg(test)]
+    drop(_track);
+    drop(byte_permit);
     drop(timer);
     let txn = res
         .transaction
@@ -415,8 +614,19 @@ impl LogSink for DorisLogSink {
     async fn write_log(&self, batch: &LogBatch) -> Result<LogWriteReceipt> {
         let b = self.bindings.get(&batch.table)?;
         if batch.num_rows() > 0 {
-            let body = encode_log(&batch.schema, &batch.data)?;
-            load_2pc(&self.doris, &b.log_db, &b.log_table, batch.batch_id, body).await?;
+            let schema = Arc::clone(&batch.schema);
+            let data = batch.data.clone();
+            let est = estimate_json_bytes(&data);
+            load_2pc_encoded(
+                &self.doris,
+                &b.log_db,
+                &b.log_table,
+                batch.batch_id,
+                est,
+                None,
+                move || encode_log_async(schema, data),
+            )
+            .await?;
         }
         Ok(LogWriteReceipt {
             batch_id: batch.batch_id,
@@ -680,5 +890,435 @@ mod tests {
         assert!(line.get("LOT_ID").is_none());
         let wrong = Arc::new(TableSchema::clone(&lot_schema("lot")));
         assert!(encode_log(&wrong, &data).is_err());
+    }
+
+    #[tokio::test]
+    async fn streaming_encode_matches_payload_contract_and_offloads_large_batches() {
+        use arrow::{
+            array::{
+                BooleanArray, Float32Array, Int8Array, Int16Array, Int32Array, LargeStringArray,
+                TimestampMillisecondArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
+                UInt32Array, UInt64Array,
+            },
+            datatypes::{Field, Schema},
+        };
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Boolean, true),
+            Field::new("i8", DataType::Int8, true),
+            Field::new("i16", DataType::Int16, true),
+            Field::new("i32", DataType::Int32, true),
+            Field::new("i64", DataType::Int64, true),
+            Field::new("u8", DataType::UInt8, true),
+            Field::new("u16", DataType::UInt16, true),
+            Field::new("u32", DataType::UInt32, true),
+            Field::new("u64", DataType::UInt64, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+            Field::new("s", DataType::Utf8, true),
+            Field::new("ls", DataType::LargeUtf8, true),
+            Field::new("dec", DataType::Decimal128(18, 3), true),
+            Field::new("ts_s", DataType::Timestamp(TimeUnit::Second, None), true),
+            Field::new(
+                "ts_ms",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+            Field::new(
+                "ts_us",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new(
+                "ts_ns",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            ),
+            Field::new("dt", DataType::Date32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![
+                Arc::new(BooleanArray::from(vec![Some(true), None])),
+                Arc::new(Int8Array::from(vec![Some(-7), None])),
+                Arc::new(Int16Array::from(vec![Some(300), None])),
+                Arc::new(Int32Array::from(vec![Some(-90_000), None])),
+                Arc::new(Int64Array::from(vec![Some(i64::MAX), None])),
+                Arc::new(UInt8Array::from(vec![Some(250), None])),
+                Arc::new(UInt16Array::from(vec![Some(60_000), None])),
+                Arc::new(UInt32Array::from(vec![Some(3_000_000_000), None])),
+                Arc::new(UInt64Array::from(vec![Some(u64::MAX), None])),
+                Arc::new(Float32Array::from(vec![Some(1.5), None])),
+                Arc::new(Float64Array::from(vec![Some(-2.25), None])),
+                Arc::new(StringArray::from(vec![Some("a\"b\\c\nd"), None])),
+                Arc::new(LargeStringArray::from(vec![Some("large\ttext"), None])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(-1_005), None])
+                        .with_precision_and_scale(18, 3)
+                        .unwrap(),
+                ),
+                Arc::new(TimestampSecondArray::from(vec![Some(86_400), None])),
+                Arc::new(TimestampMillisecondArray::from(vec![
+                    Some(86_400_123),
+                    None,
+                ])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![Some(1_766_000_000_123_456), None])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(86_400_000_000_999),
+                    None,
+                ])),
+                Arc::new(Date32Array::from(vec![Some(1), None])),
+            ],
+        )
+        .unwrap();
+
+        let encoded = encode_flat(&batch).unwrap();
+        let lines: Vec<Value> = encoded
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        // Every cell must match `cell_json` exactly.
+        for (row_idx, obj) in lines.iter().enumerate() {
+            for (field, col) in batch.schema().fields().iter().zip(batch.columns()) {
+                assert_eq!(
+                    &obj[field.name()],
+                    &cell_json(col.as_ref(), row_idx).unwrap(),
+                    "column {} row {row_idx}",
+                    field.name()
+                );
+            }
+        }
+
+        // Large batch (> ENCODE_OFFLOAD_ROWS) offloads to `spawn_blocking` cleanly.
+        let n = ENCODE_OFFLOAD_ROWS + 200;
+        let schema = lot_schema("lot");
+        let rows: Vec<_> = (0..n)
+            .map(|i| {
+                dse_engine::testkit::lot_row(
+                    &format!("L{i}"),
+                    i as i64,
+                    1_766_000_000_000,
+                    i as u64 + 1,
+                )
+            })
+            .collect();
+        let src = dse_engine::testkit::rows_to_batch(&schema, &rows).unwrap();
+        let serials: Vec<u64> = (1..=n as u64).collect();
+        let ops = vec![dse_engine::CdcOp::Insert; n];
+        let created = vec![1_766_000_000_000_000i64; n];
+        let seqs: Vec<i128> = serials
+            .iter()
+            .map(|&s| dse_core::seq::encode(1, s, 1).unwrap())
+            .collect();
+        let log_ids: Vec<u64> = (1..=n as u64).collect();
+        let log_batch = schema
+            .build_log_batch(
+                src.columns().to_vec(),
+                &dse_engine::payload::LogMeta {
+                    serial_ids: &serials,
+                    ops: &ops,
+                    created_us: &created,
+                    seqs: &seqs,
+                    log_ids: &log_ids,
+                    src: "MFGA",
+                    epoch: 1,
+                    batch_id: 1,
+                    split_id: None,
+                    job_id: 1,
+                    worker: "w",
+                    label: "l",
+                    extracted_at_us: 0,
+                },
+            )
+            .unwrap();
+        let out = encode_log_async(Arc::clone(&schema), log_batch)
+            .await
+            .unwrap();
+        let count = out.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count();
+        assert_eq!(count, n);
+    }
+
+    #[tokio::test]
+    async fn stream_load_encodes_only_after_acquiring_txn_permit() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Barrier;
+
+        let limit = 8usize;
+        let total_calls = 200usize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let barrier = Arc::new(Barrier::new(limit));
+        let wave_seen = Arc::new(AtomicUsize::new(0));
+        let barrier_srv = Arc::clone(&barrier);
+        let wave_srv = Arc::clone(&wave_seen);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let barrier_conn = Arc::clone(&barrier_srv);
+                let wave_conn = Arc::clone(&wave_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        let n = match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        // Drain remaining HTTP body if split across reads.
+                        let header_end = buf[..n].windows(4).position(|w| w == b"\r\n\r\n");
+                        if let Some(end) = header_end {
+                            let headers = String::from_utf8_lossy(&buf[..end]);
+                            let content_len: usize = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            let mut have = n - (end + 4);
+                            while have < content_len {
+                                match sock.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(m) => have += m,
+                                }
+                            }
+                        }
+                        // Hold the first `limit` concurrent requests together so all 192
+                        // remaining tasks queue up on `doris.transactions` before any finishes.
+                        if wave_conn.fetch_add(1, Ordering::SeqCst) < limit {
+                            barrier_conn.wait().await;
+                        }
+                        let body = r#"{"Status":"Fail","Message":"test-barrier-stop"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let schema = lot_schema("lot");
+        let rows = vec![dse_engine::testkit::lot_row("A", 4, 1_766_000_000_000, 1)];
+        let src = dse_engine::testkit::rows_to_batch(&schema, &rows).unwrap();
+        let data = schema
+            .build_log_batch(
+                src.columns().to_vec(),
+                &dse_engine::payload::LogMeta {
+                    serial_ids: &[7],
+                    ops: &[dse_engine::CdcOp::Insert],
+                    created_us: &[1_766_000_000_000_000],
+                    seqs: &[dse_core::seq::encode(1, 7, 1).unwrap()],
+                    log_ids: &[9],
+                    src: "MFGA",
+                    epoch: 1,
+                    batch_id: 5,
+                    split_id: None,
+                    job_id: 2,
+                    worker: "w",
+                    label: "l",
+                    extracted_at_us: 0,
+                },
+            )
+            .unwrap();
+        let one_body_len = encode_log(&schema, &data).unwrap().len();
+        let one_est = estimate_json_bytes(&data);
+        let byte_budget = one_est * limit;
+
+        let tracker = Arc::new(crate::EncodeTracker::default());
+        let mut client = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            limit,
+        )
+        .unwrap()
+        .with_stream_load_byte_budget(byte_budget)
+        .unwrap();
+        client.encode_tracker = Some(Arc::clone(&tracker));
+        *client.backends.write().await = vec![format!("http://{addr}")];
+
+        let bindings = Bindings::default();
+        bindings
+            .insert(TableBinding::new(Arc::clone(&schema), "log", "raw"))
+            .unwrap();
+        let sink = Arc::new(DorisLogSink::new(client.clone(), bindings));
+
+        let mut handles = Vec::with_capacity(total_calls);
+        for batch_id in 1..=(total_calls as u64) {
+            let sink = Arc::clone(&sink);
+            let schema = Arc::clone(&schema);
+            let data = data.clone();
+            let bytes_len = data.get_array_memory_size() as u64;
+            handles.push(tokio::spawn(async move {
+                let _ = sink
+                    .write_log(&LogBatch {
+                        table: "lot".into(),
+                        schema,
+                        batch_id,
+                        label: format!("lot_{batch_id}"),
+                        bytes_len,
+                        data,
+                    })
+                    .await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        server.abort();
+
+        let peak_bodies = tracker.peak_bodies.load(Ordering::SeqCst);
+        let peak_bytes = tracker.peak_bytes.load(Ordering::SeqCst);
+        assert!(
+            peak_bodies >= 1 && peak_bodies <= limit,
+            "expected peak concurrent encoded bodies in 1..={limit}, got {peak_bodies}"
+        );
+        assert!(
+            peak_bytes <= byte_budget && peak_bytes <= one_body_len * limit,
+            "expected peak buffered bytes <= min({byte_budget}, {}), got {peak_bytes}",
+            one_body_len * limit
+        );
+        assert_eq!(tracker.active_bodies.load(Ordering::SeqCst), 0);
+        assert_eq!(tracker.active_bytes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_load_byte_budget_caps_concurrency_below_txn_limit_and_never_deadlocks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..end]);
+                            let content_len: usize = headers
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            let mut have = n - (end + 4);
+                            while have < content_len {
+                                match sock.read(&mut buf).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(m) => have += m,
+                                }
+                            }
+                        }
+                        let body = r#"{"Status":"Fail","Message":"test-budget-stop"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let schema = lot_schema("lot");
+        let rows = vec![dse_engine::testkit::lot_row("A", 4, 1_766_000_000_000, 1)];
+        let src = dse_engine::testkit::rows_to_batch(&schema, &rows).unwrap();
+        let data = schema
+            .build_log_batch(
+                src.columns().to_vec(),
+                &dse_engine::payload::LogMeta {
+                    serial_ids: &[7],
+                    ops: &[dse_engine::CdcOp::Insert],
+                    created_us: &[1_766_000_000_000_000],
+                    seqs: &[dse_core::seq::encode(1, 7, 1).unwrap()],
+                    log_ids: &[9],
+                    src: "MFGA",
+                    epoch: 1,
+                    batch_id: 5,
+                    split_id: None,
+                    job_id: 2,
+                    worker: "w",
+                    label: "l",
+                    extracted_at_us: 0,
+                },
+            )
+            .unwrap();
+        let one_est = estimate_json_bytes(&data);
+
+        // Budget smaller than a single batch must still make progress (clamped to budget -> 1 at a time).
+        let tracker = Arc::new(crate::EncodeTracker::default());
+        let mut client = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            8,
+        )
+        .unwrap()
+        .with_stream_load_byte_budget((one_est / 2).max(1))
+        .unwrap();
+        client.encode_tracker = Some(Arc::clone(&tracker));
+        *client.backends.write().await = vec![format!("http://{addr}")];
+
+        let bindings = Bindings::default();
+        bindings
+            .insert(TableBinding::new(Arc::clone(&schema), "log", "raw"))
+            .unwrap();
+        let sink = Arc::new(DorisLogSink::new(client, bindings));
+
+        let mut handles = Vec::new();
+        for batch_id in 1..=16u64 {
+            let sink = Arc::clone(&sink);
+            let schema = Arc::clone(&schema);
+            let data = data.clone();
+            let bytes_len = data.get_array_memory_size() as u64;
+            handles.push(tokio::spawn(async move {
+                let _ = sink
+                    .write_log(&LogBatch {
+                        table: "lot".into(),
+                        schema,
+                        batch_id,
+                        label: format!("lot_{batch_id}"),
+                        bytes_len,
+                        data,
+                    })
+                    .await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        server.abort();
+        assert_eq!(
+            tracker.peak_bodies.load(Ordering::SeqCst),
+            1,
+            "oversized batch relative to budget must run serially without deadlocking"
+        );
     }
 }
