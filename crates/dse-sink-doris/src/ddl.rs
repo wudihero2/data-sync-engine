@@ -157,7 +157,7 @@ const RAW_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 18] = [
     ),
 ];
 
-const LOG_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 16] = [
+const LOG_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 17] = [
     (MetaColumn::CdcDate, "DATE", false, None),
     (MetaColumn::SerialId, "BIGINT", false, None),
     (MetaColumn::Op, "CHAR(1)", false, None),
@@ -179,6 +179,10 @@ const LOG_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 16] = [
         Some("CURRENT_TIMESTAMP(6)"),
     ),
     (MetaColumn::JsonPayload, "VARIANT", false, None),
+    // Last on purpose: a log table created before this column existed is missing exactly
+    // this trailing column, so `ensure` reports one "missing column" diff and nothing else
+    // (an `ALTER TABLE ... ADD COLUMN` at the end then makes the layout match).
+    (MetaColumn::CdcRowid, "VARCHAR(32)", true, None),
 ];
 
 impl TableDdl {
@@ -677,7 +681,13 @@ mod tests {
             meta.iter()
                 .all(|c| c.comment.as_deref().unwrap().starts_with("dse:meta="))
         );
-        assert_eq!(d.log_columns().len(), 16);
+        assert_eq!(d.log_columns().len(), 17);
+        let last = d.log_columns().pop().unwrap();
+        assert_eq!(
+            (last.name.as_str(), last.sql_type.as_str(), last.nullable),
+            ("__cdc_rowid", "VARCHAR(32)", true)
+        );
+        assert_eq!(last.comment.as_deref(), Some("dse:meta=cdc_rowid"));
         assert!(
             d.raw_v_columns()
                 .unwrap()

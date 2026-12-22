@@ -412,3 +412,158 @@ async fn raw_writer_merges_by_seq_like_fake() {
     })
     .await;
 }
+
+/// `log_rowids_in_range` on the real log (two days, a duplicate rowid, a NULL rowid, a renamed
+/// `cdc_rowid` column) equals `FakeDoris`, prunes partitions, errors instead of cutting at the
+/// limit, and a log table created before the column existed still takes serial-mode batches
+/// while refusing rowids it could not store.
+#[tokio::test(flavor = "multi_thread")]
+async fn log_rowids_in_range_matches_fake_and_tolerates_legacy_log() {
+    use dse_engine::testkit::lot_log_batch_with_rowids as batch;
+    use dse_engine::{MAX_ROWID_RANGE_LIMIT, is_rowid_range_truncated};
+    with_db(|doris, db| async move {
+        let table = "lot_rowid";
+        let schema = lot_schema_with_meta(table, renamed_meta());
+        let b = binding(schema.clone(), &db);
+        create_tables(&doris, &b).await;
+        let bindings = Bindings::default();
+        bindings.insert(b.clone()).unwrap();
+        let sink = DorisLogSink::new(doris.clone(), bindings.clone());
+        let fake = FakeDoris::new();
+
+        // Day boundary three days back: rows on two daily partitions.
+        let day = 86_400_000_000i64;
+        let d1 = (base_us() / day - 3) * day;
+        let d2 = d1 + day;
+        let rows = [
+            (1, d1 + day - 2_000_000, Some("AAA1")),
+            (2, d1 + day - 1_000_000, Some("AAA2")),
+            (3, d2 + 1_000_000, Some("BBB1")),
+            (4, d2 + 1_000_000, Some("BBB1")), // same queue row, second image
+            (5, d2 + 2_000_000, None),         // serial-mode row
+            (6, d2 + 3_000_000, Some("BBB2")),
+        ];
+        let first = batch(&schema, 1, &rows[..3]);
+        let second = batch(&schema, 2, &rows[3..]);
+        for w in [&first, &second] {
+            sink.write_log(w).await.unwrap();
+            fake.write_log(w).await.unwrap();
+        }
+        // The column is stored under its renamed physical name.
+        let mut conn = doris.sql.get_conn().await.unwrap();
+        let stored: Vec<Option<String>> = conn
+            .query(format!(
+                "SELECT `chg_rowid` FROM {} ORDER BY `chg_serial`",
+                b.log().unwrap()
+            ))
+            .await
+            .unwrap();
+        let expected: Vec<Option<String>> =
+            rows.iter().map(|r| r.2.map(str::to_string)).collect();
+        assert_eq!(stored, expected);
+
+        for (lo, hi) in [
+            (d1, d2 + day),                 // everything
+            (d1 + day - 2_000_000, d2 + 1_000_000), // lo exclusive, hi inclusive
+            (d2, d2 + 3_000_000),           // one day
+            (d2 + 3_000_000, d2 + day),     // nothing after
+            (d2 + 9, d2 + 9),               // empty
+        ] {
+            assert_eq!(
+                sink.log_rowids_in_range(table, lo, hi, 100).await.unwrap(),
+                fake.log_rowids_in_range(table, lo, hi, 100).await.unwrap(),
+                "range ({lo}, {hi}]"
+            );
+        }
+        assert_eq!(
+            sink.log_rowids_in_range(table, d1, d2 + day, 100).await.unwrap(),
+            ["AAA1", "AAA2", "BBB1", "BBB2"]
+        );
+
+        // Truncation: exactly the limit is fine, one more is an error on both sides.
+        assert_eq!(
+            sink.log_rowids_in_range(table, d1, d2 + day, 4).await.unwrap().len(),
+            4
+        );
+        let e = sink.log_rowids_in_range(table, d1, d2 + day, 3).await.unwrap_err();
+        assert!(is_rowid_range_truncated(&e), "{e}");
+        assert!(
+            is_rowid_range_truncated(
+                &fake.log_rowids_in_range(table, d1, d2 + day, 3).await.unwrap_err()
+            )
+        );
+        assert!(sink.log_rowids_in_range(table, d1, d2, 0).await.is_err());
+        assert!(
+            sink.log_rowids_in_range(table, d1, d2, MAX_ROWID_RANGE_LIMIT + 1)
+                .await
+                .is_err()
+        );
+
+        // A one-day range scans one daily partition.
+        let sql = dse_sink_doris::log_sink::log_rowids_in_range_sql(&b, d2, d2 + day, 10).unwrap();
+        let plan: Vec<String> = conn.query(format!("EXPLAIN {sql}")).await.unwrap();
+        let plan = plan.join("\n");
+        assert!(plan.contains("partitions=1/2"), "no partition pruning:\n{plan}");
+
+        // Legacy log table: created without the column.
+        let lt = "lot_legacy_rowid";
+        let lb = binding(lot_schema(lt), &db);
+        let ddl = table_ddl(&lb);
+        let with_col = ddl.log_sql().unwrap();
+        let legacy_sql = with_col.replace(
+            ",\n    `__cdc_rowid` VARCHAR(32) NULL COMMENT 'dse:meta=cdc_rowid'",
+            "",
+        );
+        assert_ne!(with_col, legacy_sql);
+        doris.query(&legacy_sql).await.unwrap();
+        doris.query(&ddl.raw_sql().unwrap()).await.unwrap();
+        doris.query(&ddl.raw_v_sql().unwrap()).await.unwrap();
+        let report = ddl.ensure(&doris).await.unwrap();
+        let kinds: Vec<(String, String)> = report
+            .diffs
+            .iter()
+            .map(|d| (d.column.clone().unwrap_or_default(), d.what.clone()))
+            .collect();
+        assert_eq!(kinds, [("__cdc_rowid".to_string(), "missing column".to_string())]);
+        let lbind = Bindings::default();
+        lbind.insert(lb.clone()).unwrap();
+        let lsink = DorisLogSink::new(doris.clone(), lbind);
+        let lschema = lot_schema(lt);
+        // Serial mode (NULL rowids) loads; reading reports no rowids.
+        lsink
+            .write_log(&batch(&lschema, 1, &[(1, d2 + 1, None), (2, d2 + 2, None)]))
+            .await
+            .unwrap();
+        assert!(lsink.log_rowids_in_range(lt, d2, d2 + day, 10).await.unwrap().is_empty());
+        // A rowid it cannot store is refused, not dropped.
+        let e = lsink
+            .write_log(&batch(&lschema, 2, &[(3, d2 + 3, Some("ZZZ"))]))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("ADD COLUMN"), "{e}");
+        // After the operator adds the column, rowids flow.
+        doris
+            .query(&format!(
+                "ALTER TABLE {} ADD COLUMN `__cdc_rowid` VARCHAR(32) NULL COMMENT 'dse:meta=cdc_rowid'",
+                lb.log().unwrap()
+            ))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if ddl.ensure(&doris).await.unwrap().is_clean() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ddl.ensure(&doris).await.unwrap().is_clean());
+        lsink
+            .write_log(&batch(&lschema, 3, &[(3, d2 + 3, Some("ZZZ"))]))
+            .await
+            .unwrap();
+        assert_eq!(
+            lsink.log_rowids_in_range(lt, d2, d2 + day, 10).await.unwrap(),
+            ["ZZZ"]
+        );
+    })
+    .await;
+}

@@ -35,7 +35,7 @@ use std::sync::Arc;
 pub const FIELD_META_KEY: &str = "dse:meta";
 
 /// Metadata columns of a [`crate::LogBatch`], in order.
-pub const LOG_META: [MetaColumn; 14] = [
+pub const LOG_META: [MetaColumn; 15] = [
     MetaColumn::CdcDate,
     MetaColumn::SerialId,
     MetaColumn::Op,
@@ -50,6 +50,7 @@ pub const LOG_META: [MetaColumn; 14] = [
     MetaColumn::Label,
     MetaColumn::LogId,
     MetaColumn::ExtractedAt,
+    MetaColumn::CdcRowid,
 ];
 
 /// Metadata columns of a [`crate::RawWriteBatch`], in order (docs/schema.md section 3).
@@ -96,6 +97,8 @@ pub fn meta_type(col: MetaColumn, raw: bool) -> (DataType, bool) {
         DeletedAt => (utc_us(), true),
         IsDeleted => (DataType::Int8, false),
         JsonPayload => (DataType::Utf8, false),
+        // `ROWIDTOCHAR` text; NULL for serial-mode tables.
+        CdcRowid => (DataType::Utf8, true),
     }
 }
 
@@ -387,6 +390,9 @@ pub struct LogMeta<'a> {
     pub worker: &'a str,
     pub label: &'a str,
     pub extracted_at_us: i64,
+    /// `ROWIDTOCHAR(ROWID)` of each queue-table row (time-capture mode); `None` (serial mode)
+    /// writes NULL for every row. When present it has one entry per row.
+    pub cdc_rowids: Option<&'a [Option<String>]>,
 }
 
 /// Per-row values the engine stamps on a direct raw write.
@@ -451,6 +457,9 @@ impl TableSchema {
                 m.log_ids.len(),
             ],
         )?;
+        if let Some(r) = m.cdc_rowids {
+            check_len(n, &[r.len()])?;
+        }
         let mut cols = source;
         for col in LOG_META {
             let a: ArrayRef = match col {
@@ -497,6 +506,10 @@ impl TableSchema {
                         .collect::<Result<Vec<_>>>()?,
                 )),
                 MetaColumn::ExtractedAt => rep_ts(m.extracted_at_us, n),
+                MetaColumn::CdcRowid => match m.cdc_rowids {
+                    Some(r) => Arc::new(StringArray::from_iter(r.iter().map(|v| v.as_deref()))),
+                    None => Arc::new(StringArray::from(vec![None::<&str>; n])),
+                },
                 other => {
                     return Err(Error::InvalidInput(format!(
                         "{} is not a log column",

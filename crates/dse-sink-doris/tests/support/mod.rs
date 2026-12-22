@@ -241,6 +241,7 @@ impl LogWriter<'_> {
                 worker: "it",
                 label: &label,
                 extracted_at_us: base_us(),
+                cdc_rowids: None,
             };
             let make = |s: &Arc<TableSchema>, cols: Vec<arrow::array::ArrayRef>| LogBatch {
                 table: s.table.clone(),

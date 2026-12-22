@@ -1123,6 +1123,7 @@ impl CdcStreamJob {
                 extracted_at_us: i64::try_from(now_ms)
                     .unwrap_or(i64::MAX / 1000)
                     .saturating_mul(1000),
+                cdc_rowids: None,
             },
         )?;
         Ok(LogBatch {

@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS `log`.`mfg__lot` (
     `chg_log_id` BIGINT NOT NULL COMMENT 'dse:meta=log_id',
     `__extracted_at` DATETIME(6) NOT NULL COMMENT 'dse:meta=extracted_at',
     `__ingested_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT 'dse:meta=ingested_at',
-    `json_payload` VARIANT NOT NULL COMMENT 'dse:meta=json_payload'
+    `json_payload` VARIANT NOT NULL COMMENT 'dse:meta=json_payload',
+    `chg_rowid` VARCHAR(32) NULL COMMENT 'dse:meta=cdc_rowid'
 )
 DUPLICATE KEY(`__cdc_date`, `chg_serial`)
 AUTO PARTITION BY RANGE (date_trunc(`__cdc_date`, 'day')) ()
