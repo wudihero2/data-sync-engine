@@ -192,6 +192,9 @@ impl TimeRun {
     }
 }
 
+/// A database clock moving back by more than this between two probes is logged.
+const CLOCK_STEP_WARN_MICROS: i64 = 1_000_000;
+
 fn ms_of(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
@@ -242,11 +245,21 @@ impl CdcStreamJob {
         let now_ms = ms_of(now);
         if !retrying {
             let probe = self.source.time_probe(&self.cfg.table).await?;
+            if let Some(prev) = run.last_probe
+                && prev.db_now_micros > probe.db_now_micros + CLOCK_STEP_WARN_MICROS
+            {
+                // The sweep recovers rows stamped below `hw_ts`, but without `CDC_SCN` two
+                // changes of one key straddling the step can be ordered wrongly.
+                tracing::warn!(
+                    table = %self.cfg.table,
+                    step_back_ms = (prev.db_now_micros - probe.db_now_micros) / 1000,
+                    scn_ordered = self.cfg.schema.cdc.scn.is_some(),
+                    "database clock stepped back (time capture)"
+                );
+            }
             run.last_probe = Some(probe);
             if run.state.is_none() {
-                let hw = probe
-                    .db_now_micros
-                    .saturating_sub(run.cfg.settle_micros());
+                let hw = probe.db_now_micros.saturating_sub(run.cfg.settle_micros());
                 run.state = Some(TimeCaptureState::new(hw));
                 self.checkpoint_dirty = true;
             }
@@ -312,17 +325,23 @@ impl CdcStreamJob {
     async fn time_read(&mut self, run: &mut TimeRun, probe: TimeProbe) -> Result<()> {
         let state = run.state.as_ref().expect("initialized");
         let from = run.ranges.last().map_or(state.hw_ts_micros, |(r, _)| r.1);
-        let Some((lo, hi)) = tc::next_fast_range(
-            &TimeCaptureState::new(from),
-            probe.db_now_micros,
-            &run.cfg,
-        ) else {
+        let Some((lo, mut hi)) =
+            tc::next_fast_range(&TimeCaptureState::new(from), probe.db_now_micros, &run.cfg)
+        else {
             return Ok(());
         };
         let mut counts = BTreeMap::new();
-        // No row above `lo` existed when the probe ran: the range is empty. A row committed
-        // since then with `CDC_CREATED_AT <= hi` is found by the sweep, like any late commit.
-        if probe.max_created_micros.is_some_and(|m| m > lo) {
+        if probe.max_created_micros.is_none_or(|m| m <= lo) {
+            // No row above `lo` existed when the probe ran, so everything up to the safety
+            // lag is empty: take it in one range without reading (a fresh table or a quiet
+            // one catches up in one step). A row committed since the probe with
+            // `CDC_CREATED_AT <= hi` is found by the sweep, like any late commit.
+            hi = hi.max(
+                probe
+                    .db_now_micros
+                    .saturating_sub(i64::try_from(run.cfg.safety_lag.as_micros()).unwrap_or(0)),
+            );
+        } else {
             let per = self.cfg.parallel_split_size.max(1);
             let cap = per.saturating_mul(MAX_SPLITS as u64);
             let table = self.cfg.table.clone();
@@ -332,8 +351,7 @@ impl CdcStreamJob {
                 let first = run.pending.len();
                 for (a, b) in tc::split_range(lo, hi, est, per) {
                     for batch in self.source.read_time_range(&table, a, b).await? {
-                        run.pending
-                            .absorb(&schema, &batch, |c| c > a && c <= b)?;
+                        run.pending.absorb(&schema, &batch, |c| c > a && c <= b)?;
                     }
                 }
                 for r in &run.pending.rows[first..] {
@@ -590,11 +608,7 @@ impl CdcStreamJob {
         })
     }
 
-    async fn alert_rows_deleted(
-        &self,
-        reason: &tc::PauseReason,
-        deleted: &[(i64, u64, u64)],
-    ) {
+    async fn alert_rows_deleted(&self, reason: &tc::PauseReason, deleted: &[(i64, u64, u64)]) {
         let tc::PauseReason::RowsDeleted {
             bucket,
             oracle,
@@ -610,10 +624,7 @@ impl CdcStreamJob {
         let _ = self
             .notifier
             .notify(
-                &format!(
-                    "[DSE-013] time capture rows deleted: {}",
-                    self.cfg.table
-                ),
+                &format!("[DSE-013] time capture rows deleted: {}", self.cfg.table),
                 &format!(
                     "Table '{}' on {}: the CDC queue table has fewer rows than were shipped in \
                      {} bucket(s) inside the settle window (first: bucket starting at {} us, \
@@ -659,6 +670,18 @@ impl CdcStreamJob {
         };
         let res = async {
             let probe = self.source.time_probe(&self.cfg.table).await?;
+            if let Some(prev) = run.last_probe
+                && prev.db_now_micros > probe.db_now_micros + CLOCK_STEP_WARN_MICROS
+            {
+                // The sweep recovers rows stamped below `hw_ts`, but without `CDC_SCN` two
+                // changes of one key straddling the step can be ordered wrongly.
+                tracing::warn!(
+                    table = %self.cfg.table,
+                    step_back_ms = (prev.db_now_micros - probe.db_now_micros) / 1000,
+                    scn_ordered = self.cfg.schema.cdc.scn.is_some(),
+                    "database clock stepped back (time capture)"
+                );
+            }
             run.last_probe = Some(probe);
             let Some(state) = run.state.as_mut() else {
                 return Ok(());

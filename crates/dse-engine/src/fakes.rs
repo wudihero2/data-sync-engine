@@ -245,6 +245,15 @@ impl FakeOracle {
             .insert(schema.table.clone(), OracleTableState::new(schema, start));
     }
 
+    /// Replace the schema of an existing table and keep its rows (e.g. the queue table moved
+    /// to the time-capture trigger).
+    pub fn set_schema(&self, schema: Arc<TableSchema>) {
+        let mut g = self.inner.lock().unwrap();
+        let t = g.table(&schema.table.clone());
+        t.key_idx = schema.key_indices();
+        t.schema = schema;
+    }
+
     /// Create a standby replica (e.g. `MFGB`) containing an identical copy of current source
     /// rows and an independent CDC sequence starting at `standby_start_serial`, and attach
     /// it as a live mirror for subsequent commits.
@@ -1123,15 +1132,23 @@ struct DorisTableState {
 }
 
 impl DorisTableState {
-    /// The table binding is fixed by the first batch; later batches must use the same schema.
+    /// The table binding is fixed by the first batch; later batches must use the same Doris
+    /// layout. The queue-side settings (CDC source column names, capture mode) do not shape the
+    /// Doris tables, so a table may switch them (serial → time rebaseline); the latest wins.
     fn bind(&mut self, schema: &Arc<TableSchema>) -> Result<()> {
+        fn same_layout(a: &TableSchema, b: &TableSchema) -> bool {
+            a.table == b.table
+                && a.columns == b.columns
+                && a.unique_key == b.unique_key
+                && a.meta == b.meta
+                && a.watermark_column == b.watermark_column
+        }
         match &self.schema {
-            Some(s) if s.as_ref() != schema.as_ref() => Err(Error::InvalidInput(format!(
+            Some(s) if !same_layout(s, schema) => Err(Error::InvalidInput(format!(
                 "table {} written with a different schema or metadata names",
                 schema.table
             ))),
-            Some(_) => Ok(()),
-            None => {
+            _ => {
                 self.schema = Some(Arc::clone(schema));
                 Ok(())
             }

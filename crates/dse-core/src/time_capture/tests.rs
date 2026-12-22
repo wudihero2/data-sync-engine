@@ -935,8 +935,8 @@ fn capture_spec_defaults_and_validation() {
     assert_eq!(c.settle_window, Duration::from_secs(600));
     assert_eq!(c.safety_lag, Duration::from_millis(500));
     for bad in [
-        r#"{"settle_window_secs":90}"#,  // not a multiple of the 60 s bucket
-        r#"{"settle_window_secs":60}"#,  // nothing left after bucket + sweep + safety
+        r#"{"settle_window_secs":90}"#, // not a multiple of the 60 s bucket
+        r#"{"settle_window_secs":60}"#, // nothing left after bucket + sweep + safety
         r#"{"max_span_secs":0}"#,
         r#"{"sweep_interval_secs":0}"#,
         r#"{"max_span_secs":7201}"#,

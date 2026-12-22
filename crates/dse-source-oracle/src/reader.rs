@@ -21,8 +21,8 @@ use crate::sql::{
     build_change_probe_queries, build_incremental_query, build_serial_minmax_query,
     build_serial_probe_query, build_snapshot_query, build_time_cdc_bucket_count_query,
     build_time_cdc_change_probe_queries, build_time_cdc_fetch_by_rowid_queries,
-    build_time_cdc_range_estimate_query, build_time_cdc_range_query,
-    build_time_cdc_probe_query, build_time_cdc_rowid_list_query,
+    build_time_cdc_probe_query, build_time_cdc_range_estimate_query, build_time_cdc_range_query,
+    build_time_cdc_rowid_list_query,
 };
 use crate::types::OracleColumnType;
 use crate::tz::{DstAmbiguityWarning, oracle_timestamp_to_utc, utc_to_source_naive};
@@ -1147,7 +1147,11 @@ impl OracleClient {
                 // SYS_EXTRACT_UTC returns a plain TIMESTAMP holding UTC.
                 let (now_utc, _) = oracle_timestamp_to_utc(&now, true, tz)?;
                 let max = match max {
-                    Some(ts) => Some(oracle_timestamp_to_utc(&ts, has_tz, tz)?.0.timestamp_micros()),
+                    Some(ts) => Some(
+                        oracle_timestamp_to_utc(&ts, has_tz, tz)?
+                            .0
+                            .timestamp_micros(),
+                    ),
                     None => None,
                 };
                 Ok((now_utc.timestamp_micros(), max))

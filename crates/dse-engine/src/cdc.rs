@@ -29,8 +29,8 @@ use dse_core::batching::{
 };
 use dse_core::cdc_holes::{Hole, QueryPlan, Tracker, batch_ends, plan_spans};
 use dse_core::seq;
-use dse_core::time_capture::{TimeCaptureConfig, TimeCaptureState};
 use dse_core::snowflake::Snowflake;
+use dse_core::time_capture::{TimeCaptureConfig, TimeCaptureState};
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
 use std::collections::{BTreeMap, BTreeSet};

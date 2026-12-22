@@ -182,10 +182,13 @@ pub fn record_switch_hole_close_failure(table: &str) {
 /// Time-capture lag of `table`: seconds behind `MAX(CDC_CREATED_AT)`, ledger buckets not yet
 /// settled, and whether settlement is paused.
 pub fn set_time_capture(table: &str, lag_seconds: f64, unsettled_buckets: u64, paused: bool) {
-    TIME_CAPTURE.lock().unwrap_or_else(|e| e.into_inner()).insert(
-        table.to_string(),
-        (lag_seconds.max(0.0), unsettled_buckets, paused),
-    );
+    TIME_CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            table.to_string(),
+            (lag_seconds.max(0.0), unsettled_buckets, paused),
+        );
 }
 
 /// `(lag seconds, unsettled buckets, paused)` reported for `table`, if any.
@@ -304,7 +307,10 @@ pub fn render_prometheus() -> String {
                     1 => buckets.to_string(),
                     _ => u8::from(*paused).to_string(),
                 };
-                out.push_str(&format!("{name}{{table=\"{}\"}} {v}\n", escape_label(table)));
+                out.push_str(&format!(
+                    "{name}{{table=\"{}\"}} {v}\n",
+                    escape_label(table)
+                ));
             }
         }
     }

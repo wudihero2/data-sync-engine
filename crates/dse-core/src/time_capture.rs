@@ -103,7 +103,9 @@ impl CdcCaptureSpec {
             settle_window: self
                 .settle_window_secs
                 .map_or(d.settle_window, Duration::from_secs),
-            safety_lag: self.safety_lag_ms.map_or(d.safety_lag, Duration::from_millis),
+            safety_lag: self
+                .safety_lag_ms
+                .map_or(d.safety_lag, Duration::from_millis),
             max_span: self.max_span_secs.map_or(d.max_span, Duration::from_secs),
             sweep_interval: self
                 .sweep_interval_secs

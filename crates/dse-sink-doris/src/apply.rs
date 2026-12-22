@@ -555,8 +555,12 @@ mod tests {
         assert!(sql.contains("IF(w.`__dse_op` IN ('D', 'B'), 1, 0)"));
         assert_eq!(sql.matches("`__dse_rowid` IS NULL").count(), 2, "{sql}");
         // serial tables keep the golden statement byte for byte
-        let serial = apply_sql(&TableBinding::new(lot_schema("lot"), "log", "raw"), &req(), &stamp())
-            .unwrap();
+        let serial = apply_sql(
+            &TableBinding::new(lot_schema("lot"), "log", "raw"),
+            &req(),
+            &stamp(),
+        )
+        .unwrap();
         assert!(!serial.contains("__dse_rowid"));
     }
 
