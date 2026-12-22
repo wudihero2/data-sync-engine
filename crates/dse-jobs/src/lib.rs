@@ -275,6 +275,7 @@ pub struct PurgeParams {
 /// ```json
 /// {"expected_version": 1, "target": {"changes": [{"logical_key": "serial_id", "new_name": "dse_sid"}]}}
 /// {"expected_version": 1, "target": {"names": {"serial_id": "dse_sid", "seq": "chg_seq"}}}
+/// {"expected_version": 1, "target": "add_missing"}
 /// ```
 ///
 /// Unknown fields, unknown metadata columns and unknown target kinds are rejected.
@@ -296,6 +297,10 @@ pub enum MetaRenameTarget {
     Changes(Vec<MetaColumnRename>),
     /// The complete set of names afterwards (columns not listed use their default name).
     Names(MetaColumnNames),
+    /// No rename: add the optional metadata columns (`cdc_rowid`) that the table's log is
+    /// missing (a log created before the column existed), under the same gate, approval and
+    /// revision rules as a rename. Names stay as they are; the version still advances.
+    AddMissing,
 }
 
 /// One column to rename.
@@ -316,6 +321,7 @@ impl RenameMetaColumnsParams {
     pub fn next_names(&self, current: &MetaColumnNames) -> Result<MetaColumnNames> {
         let mut names = match &self.target {
             MetaRenameTarget::Names(n) => n.overrides().clone(),
+            MetaRenameTarget::AddMissing => current.overrides().clone(),
             MetaRenameTarget::Changes(changes) => {
                 if changes.is_empty() {
                     return Err(Error::InvalidInput("no metadata column to rename".into()));
@@ -689,6 +695,20 @@ impl<'a> ApprovalParams<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn add_missing_keeps_names_and_round_trips() {
+        let p: RenameMetaColumnsParams =
+            serde_json::from_str(r#"{"expected_version":3,"target":"add_missing"}"#).unwrap();
+        assert_eq!(p.target, MetaRenameTarget::AddMissing);
+        assert_eq!(p.to_version(), 4);
+        let cur = MetaColumnNames::with_overrides([(MetaColumn::Seq, "my_seq")]).unwrap();
+        assert_eq!(p.next_names(&cur).unwrap(), cur);
+        assert_eq!(
+            serde_json::to_value(&p).unwrap(),
+            serde_json::json!({"expected_version":3,"target":"add_missing"})
+        );
+    }
+
     use super::*;
     use serde_json::json;
 

@@ -685,13 +685,11 @@ impl LogSink for DorisLogSink {
                 .meta_column(&batch.data, MetaColumn::CdcRowid)?;
             if rowids.null_count() < rowids.len() && !self.has_rowid_column(&b).await? {
                 return Err(Error::InvalidInput(format!(
-                    "log table {} has no {} column; add it with ALTER TABLE {} ADD COLUMN {} \
-                     VARCHAR(32) NULL COMMENT '{}' before capturing in time mode",
+                    "log table {} has no {} column; add it with the approved RenameMetaColumns \
+                     job (target add_missing): `dse meta add-missing {} --reason ...`",
                     b.log()?,
                     b.schema.meta_name(MetaColumn::CdcRowid),
-                    b.log()?,
-                    b.schema.meta_name(MetaColumn::CdcRowid),
-                    MetaColumn::CdcRowid.comment_tag()
+                    b.schema.table,
                 )));
             }
             let schema = Arc::clone(&batch.schema);

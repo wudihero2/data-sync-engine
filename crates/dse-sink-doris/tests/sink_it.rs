@@ -540,7 +540,7 @@ async fn log_rowids_in_range_matches_fake_and_tolerates_legacy_log() {
             .write_log(&batch(&lschema, 2, &[(3, d2 + 3, Some("ZZZ"))]))
             .await
             .unwrap_err();
-        assert!(e.to_string().contains("ADD COLUMN"), "{e}");
+        assert!(e.to_string().contains("add-missing"), "{e}");
         // After the operator adds the column, rowids flow.
         doris
             .query(&format!(

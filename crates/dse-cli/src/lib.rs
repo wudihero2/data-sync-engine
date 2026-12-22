@@ -1580,6 +1580,23 @@ async fn execute(
                     write_meta_columns_table(out, &resp.columns).map_err(io_err)?;
                 }
             }
+            MetaAction::AddMissing { table, reason } => {
+                let seg = validate_path_segment("table name", &table)?;
+                let payload = json!({"overrides": {}, "reason": reason});
+                let req: ApprovalItem = api
+                    .post_json(&format!("/api/v1/meta/tables/{seg}/add-missing"), &payload)
+                    .await?;
+                if cli.json {
+                    write_json(out, &req).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "submitted approval #{} ({} on {}, status={})",
+                        req.id, req.action, req.target_table, req.status
+                    )
+                    .map_err(io_err)?;
+                }
+            }
             MetaAction::Rename {
                 table,
                 overrides,
@@ -1812,6 +1829,22 @@ mod tests {
             c6.command,
             Command::Tokens {
                 action: TokensAction::Revoke { id: 7 }
+            }
+        ));
+
+        let c7a = Cli::try_parse_from([
+            "dse",
+            "meta",
+            "add-missing",
+            "lot_hist",
+            "--reason",
+            "time capture",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c7a.command,
+            Command::Meta {
+                action: MetaAction::AddMissing { .. }
             }
         ));
 
