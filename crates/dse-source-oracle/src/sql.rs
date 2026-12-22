@@ -320,7 +320,7 @@ pub fn build_cdc_holes_queries(
 
 /// Build a batch-incremental watermark query (`col > :1 AND col <= :2`).
 ///
-/// Omits `ORDER BY` to avoid Oracle TEMP sorts; Doris MOW merges rows by `__seq`
+/// Omits `ORDER BY` to avoid Oracle TEMP sorts; Doris MOW merges rows by the sequence meta column
 /// and `BatchIncrJob` only advances the watermark after every split in the window
 /// has been written.
 pub fn build_incremental_query(
