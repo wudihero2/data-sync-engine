@@ -215,6 +215,17 @@ pub struct ConfigEntry {
     pub version: u64,
     pub value: Value,
 }
+/// Key prefix of scheduler progress cursors. Writes to these keys are `ConfigStore` entries (own
+/// entry version, compare-and-swap, durable) but do **not** bump the global `config_version`:
+/// progress is written once per cron fire, and a bump would make every worker reload its whole
+/// config cache each time. Nothing derives configuration from them.
+pub const PROGRESS_KEY_PREFIX: &str = "schedule-progress:";
+
+/// Whether a successful `put` of `key` increments the global `config_version`.
+pub fn bumps_config_version(key: &str) -> bool {
+    !key.starts_with(PROGRESS_KEY_PREFIX)
+}
+
 #[async_trait]
 pub trait ConfigStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<ConfigEntry>>;
@@ -229,7 +240,8 @@ pub trait ConfigStore: Send + Sync {
     }
 
     /// None means create-only. Each success increments both the entry version
-    /// and global config_version; conflicts must not change either version.
+    /// and global config_version (except keys under [`PROGRESS_KEY_PREFIX`], which leave the
+    /// global version alone); conflicts must not change either version.
     async fn put(&self, key: &str, expected: Option<u64>, value: Value) -> Result<ConfigEntry>;
     async fn config_version(&self) -> Result<u64>;
     /// Poll until the global version differs. Cancellation drops the future;

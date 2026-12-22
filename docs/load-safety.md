@@ -117,3 +117,10 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - `S3StateStore::save_one` 以前每次存檔先 LIST 該表前綴（算下一個 seq、取保留清單）。現在每張表在記憶體保留一份物件清單：第一次存檔（或重啟後、或 Conflict 後）LIST 一次，之後由自己的存檔與保留刪除更新，每 `256` 次存檔再 LIST 一次，讓其他寫入者（換手時的舊／新 owner）建立的物件納入保留。1000 次存檔約 1 + 3 次 LIST，PUT 仍是每次一個。
 - 正確性不變：寫入仍是條件式建立（`if_not_exists`），快取的 seq 若過期（同 token 的另一個寫入者已寫入該 key）會得到 `Conflict`，此時丟棄快取，下次存檔重新 LIST。不支援條件式建立的後端維持每次存檔 LIST。保留只刪除自己清單中較舊的物件，不會刪除清單最大者，也不會刪除快取沒看過的物件（例如新 owner 的較高 token）；`load` 與 `gc` 仍各 LIST 一次，重啟後讀到最新 checkpoint。
 - 測試：`thousand_saves_issue_few_lists_and_restart_recovers_latest`（`load_budget`）。
+
+### 排程進度不再使全域設定版本變動
+
+- 量測（4 個 worker × 100 次觸發，計數 fake）：以前每次觸發的 `schedule-progress:*` 寫入都讓全域 `config_version` +1（100 次觸發 → 版本 +100），每個 worker 的 `ControlStore` 輪詢與排程器的 schedule 快取都因此重載，約 4 × 100 次完整重載。
+- 現在 `schedule-progress:` 開頭的 key 仍是有自己項目版本的 CAS 項目（耐久、先寫進度再 ack、換手讀到最新值不變），但 `put` 不遞增全域 `config_version`（pg、sqlite、doris、s3、local 都一樣；`dse_core::traits::bumps_config_version`）。因為 key 與舊版相同，既有進度不需遷移。同樣的 4×100 測試 `progress_writes_do_not_invalidate_config_caches` 顯示版本變動為 0。
+- 閒置 tick 仍只更新記憶體，不寫 `ConfigStore`；`TriggerDedup` 的一次性認領不受影響。
+- 測試：`dse-core` conformance `config_store`（所有後端共用）新增進度 key 檢查；`dse-worker` `tests/scheduler.rs`。

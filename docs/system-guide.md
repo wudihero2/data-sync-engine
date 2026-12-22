@@ -97,7 +97,7 @@ metaStore 是 key-value 加版本號（`version`）的樂觀鎖，加上四張�
 | `sync_table:{名稱}` | 同步表：綁定的來源、模式（`cdc` / `batch_incr` / `batch_full`）、凍結的中繼資料欄位命名、暫停旗標與 `oom_pause`（次數與自動恢復時間） | 主控台「同步表」頁、API、OOM 暫停與自動恢復、改名流程 | 持有該表的 worker（輪詢暫停旗標與設定）、主控台 |
 | `table_bootstrap:{名稱}` | 新表或手動 bootstrap 的 Doris 初始化與漂移檢查結果 | 主控台建表、`POST /api/v1/tables/{name}/bootstrap` | 主控台「同步表」頁、API |
 | `schedule:{名稱}` | 排程：cron、時區、misfire 和 overlap 規則、暫停 | 主控台「排程」頁、API | 每個 worker 的排程迴圈、`CdcTableReconciler` |
-| `schedule-progress:{名稱}` | 排程評估到哪裡、對應的排程版本 | 排程迴圈 | 排程迴圈（重啟後接續） |
+| `schedule-progress:{名稱}` | 排程評估到哪裡、對應的排程版本。一般 CAS 項目，但寫入**不遞增**全域 `config_version`（`PROGRESS_KEY_PREFIX`），所以每次觸發的進度寫入不會讓各 worker 重載設定快取；key 與舊版相同，無需遷移 | 排程迴圈 | 排程迴圈（重啟後接續） |
 | `notify_channel:{名稱}` | 通知管道（Email、Teams、Webhook）設定 | 主控台「通知」頁、API | Notifier |
 | `meta_columns:global_profile` | 全域中繼資料欄位命名 | 主控台「中繼資料」頁、API | 新建的表 |
 | `meta:column_revisions:{表}`、`meta_columns:revisions:{表}` | 每張表中繼資料欄位改名的歷史（只新增）。PG 另存於 `dse_meta_column_revision` 表；Doris/S3/SQLite 存在 `meta:column_revisions:{表}`；worker 執行改名時也會寫 `meta_columns:revisions:{表}` | 建表、改名流程 | 主控台、worker |

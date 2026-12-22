@@ -7,8 +7,10 @@
 //!
 //! The durable cursor (`schedule-progress:{name}`) is written only when a tick had due fires,
 //! and then only up to the last of them; ticks with nothing due advance the cursor in memory
-//! only. Every ConfigStore put bumps the global config version, which makes every worker
-//! flush its config caches, so a write per tick per schedule is not acceptable.
+//! only. Progress keys do not bump the global config version (see
+//! [`dse_core::traits::PROGRESS_KEY_PREFIX`]), so a write per fire never makes a worker reload
+//! its config caches; they stay normal CAS entries at the same key as before, so stored
+//! progress needs no migration. A write per tick per schedule is still avoided (store load).
 //!
 //! Losing the in-memory part on a restart is safe. The window between the durable cursor and
 //! the lost in-memory cursor held no due fire (a due fire would have been persisted), so
@@ -130,7 +132,7 @@ impl LeaderlessScheduler {
         schedule: &str,
         progress: ScheduleProgress,
     ) -> Result<ScheduleProgress> {
-        let key = format!("schedule-progress:{schedule}");
+        let key = format!("{}{schedule}", dse_core::traits::PROGRESS_KEY_PREFIX);
         let store = self.config_repo.raw_store();
         let value = serde_json::to_value(progress).map_err(|e| Error::Backend(e.to_string()))?;
         for _ in 0..8 {
@@ -170,7 +172,7 @@ impl LeaderlessScheduler {
                 ..progress
             });
         }
-        let key = format!("schedule-progress:{schedule}");
+        let key = format!("{}{schedule}", dse_core::traits::PROGRESS_KEY_PREFIX);
         let saved = self
             .config_repo
             .raw_store()

@@ -1362,14 +1362,16 @@ impl ConfigStore for DorisConfigStore {
         );
         self.backend.query_drop(insert_entry).await?;
 
-        let insert_meta = format!(
-            "INSERT INTO `{}`.`{}` (`meta_key`, `config_version`) VALUES ({}, {})",
-            self.opts.database,
-            self.opts.config_meta_table,
-            quote_sql_string(GLOBAL_META_KEY),
-            next_global
-        );
-        self.backend.query_drop(insert_meta).await?;
+        if dse_core::traits::bumps_config_version(key) {
+            let insert_meta = format!(
+                "INSERT INTO `{}`.`{}` (`meta_key`, `config_version`) VALUES ({}, {})",
+                self.opts.database,
+                self.opts.config_meta_table,
+                quote_sql_string(GLOBAL_META_KEY),
+                next_global
+            );
+            self.backend.query_drop(insert_meta).await?;
+        }
 
         self.blob_gc
             .lock()

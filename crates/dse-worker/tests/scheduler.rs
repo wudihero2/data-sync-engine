@@ -582,3 +582,65 @@ async fn frequent_fires_persist_progress_once_per_fire_across_workers() {
         fires.len()
     );
 }
+
+/// 4 workers x 100 fires: progress writes (one per fire) must cause no global config version
+/// change, hence no config reload on any worker. Before the progress keys were excluded from
+/// the version, each fire bumped it, i.e. up to 4 workers x 100 full reloads.
+#[tokio::test]
+async fn progress_writes_do_not_invalidate_config_caches() {
+    use dse_core::traits::ConfigStore;
+    let local = Arc::new(Local::default());
+    let config = Arc::new(CountingConfig {
+        inner: local.clone(),
+        puts: Default::default(),
+    });
+    let repo = ConfigRepo::new(config.clone());
+    repo.put_schedule(
+        make_schedule(
+            "minutely",
+            "lot_hist",
+            "* * * * *",
+            "UTC",
+            "run_once",
+            false,
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    let workers: Vec<_> = (0..4)
+        .map(|_| {
+            LeaderlessScheduler::new(
+                repo.clone(),
+                local.clone(),
+                local.clone(),
+                SchedulerConfig::default(),
+            )
+        })
+        .collect();
+    let start = utc("2026-03-08T00:00:30Z");
+    // Warm up: every worker has loaded the schedule and written its first cursor.
+    for w in &workers {
+        w.evaluate_at(start).await.unwrap();
+    }
+    let version = local.config_version().await.unwrap();
+    let puts_before = config.puts.load(Ordering::SeqCst);
+    let mut fires = BTreeSet::new();
+    for minute in 1..=100 {
+        for (i, w) in workers.iter().enumerate() {
+            let now = start
+                + chrono::Duration::minutes(minute)
+                + chrono::Duration::milliseconds(100 * i as i64);
+            for (_, at, _) in w.evaluate_at(now).await.unwrap().claimed_fires {
+                assert!(fires.insert(at), "fire {at} claimed twice");
+            }
+        }
+    }
+    assert_eq!(fires.len(), 100, "every fire claimed exactly once");
+    assert!(config.puts.load(Ordering::SeqCst) - puts_before >= 100);
+    assert_eq!(
+        local.config_version().await.unwrap(),
+        version,
+        "progress writes must not bump the global config version"
+    );
+}
