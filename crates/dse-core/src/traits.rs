@@ -336,6 +336,21 @@ pub struct LeaseInfo {
 pub trait RuntimeInspector: Send + Sync {
     /// List queued, leased, and completed work items (`limit == 0` means backend default / all).
     async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>>;
+    /// List only queued and leased work items, never `Done` ones (`limit == 0` means all).
+    /// Hot paths such as the rebalance tick use this so the finished-work history is not
+    /// copied and shipped on every call. Backends should override the filtering default.
+    async fn list_active_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        let mut items: Vec<WorkItemInfo> = self
+            .list_work_items(0)
+            .await?
+            .into_iter()
+            .filter(|w| w.state != WorkItemState::Done)
+            .collect();
+        if limit > 0 {
+            items.truncate(limit);
+        }
+        Ok(items)
+    }
     /// List leases ordered with active leases first (`limit == 0` means backend default / all).
     async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>>;
     /// Return the currently active leader / rebalancer lease, if one is elected.
