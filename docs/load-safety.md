@@ -49,6 +49,11 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
   - `DorisConfigStore::get_many` 採固定桶大小（`16`、`64`、`256`，不足槽位以重複 key 補齊）的 prepared `WHERE config_key IN (?, ..., ?)` bind 查詢，將 SQL 文字種類鎖在 `<= 3` 種並消除重載設定時的 $W \times T$ N+1 風暴。
   - 高 QPS 點查詢（`load`、`get`、`config_version`、`session::get`、`token::get_by_*`、`approval::get`）走 prepared `exec_first`；`session::delete_for_user` 採單條 `DELETE ... WHERE username = ...`；`api_token::touch_last_used` 每張 token 至少間隔 `60 s` 才寫回一次。
 
+- **通用**：
+  - 單一 worker 的 `work_queue` 續約、`EnumeratorLease` 續約與 `WriteGate` 續約皆合併為共享背景迴圈（不再每張表／每次寫入各 spawn 一條 task），續約失敗時仍立即標記對應租約或 `WriteGuard` 失效。
+  - 非 CDC split 失敗採指數退避加 ±25% jitter 並設重試上限（預設 5 次），避免後端故障形成無限重試風暴；rebalance 穩態輪詢採 15–30 秒帶 jitter 間隔。
+  - `ControlStore::poll` 以 single-flight 執行 `config_version()` 探測且不跨 `.await` 持有快取鎖；`PgStateStore::write_seqs` 僅保留每張表最新 `(token, write_seq)`，不隨租約換手無限成長。
+
 ## PG／SQLite
 
 - 每個 worker 的查詢頻率有上限；`FOR UPDATE SKIP LOCKED` 等鎖定查詢很短。
