@@ -26,7 +26,8 @@ pub use metadata::{ColumnMeta, IndexMeta, PartitionMeta, TableMeta, TableStats};
 pub use planner::{ChunkAxis, ChunkMethod, PlanRequest};
 pub use purge::{
     BoundLimit, PartitionAction, PurgeGuards, PurgeMethod, PurgePlan, PurgeReport, PurgeRequest,
-    SafeBound,
+    SafeBound, TimeBoundLimit, TimePurgeBound, TimePurgePlan, TimePurgeReport, TimePurgeRequest,
+    TimeSafeBound,
 };
 pub use reader::{
     CdcBatch, OracleClient, OracleSource, TimeCdcBatch, TimeCdcRowIdPage, read_cdc_serial_range,
