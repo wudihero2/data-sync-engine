@@ -1,5 +1,6 @@
 //! Oracle source connection configuration, session initialization, and identifier validation.
 
+use crate::session::{CircuitBreaker, SessionIo, acquire_with_retry, on_acquire, on_release};
 use crate::tz::parse_iana_tz;
 use chrono_tz::Tz;
 use dse_core::traits::SecretProvider;
@@ -10,6 +11,8 @@ use std::sync::Arc;
 pub const DEFAULT_FETCH_ARRAY_SIZE: u32 = 5000;
 pub const DEFAULT_PREFETCH_ROWS: u32 = 1000;
 pub const DEFAULT_BATCH_SIZE: usize = 5000;
+pub const DEFAULT_STMT_CACHE_SIZE: u32 = 64;
+pub const MAX_STMT_CACHE_SIZE: u32 = 500;
 
 /// Configuration for connecting to an Oracle source instance (`MFGA`, `MFGB`, `MES`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,8 +30,14 @@ pub struct OracleConfig {
     pub prefetch_rows: u32,
     #[serde(default = "default_batch_size")]
     pub batch_size: usize,
+    /// Per-session statement cache size (`1..=500`, default 64).
+    #[serde(default = "default_stmt_cache_size")]
+    pub stmt_cache_size: u32,
 }
 
+const fn default_stmt_cache_size() -> u32 {
+    DEFAULT_STMT_CACHE_SIZE
+}
 const fn default_fetch_array_size() -> u32 {
     DEFAULT_FETCH_ARRAY_SIZE
 }
@@ -56,6 +65,7 @@ impl OracleConfig {
             fetch_array_size: DEFAULT_FETCH_ARRAY_SIZE,
             prefetch_rows: DEFAULT_PREFETCH_ROWS,
             batch_size: DEFAULT_BATCH_SIZE,
+            stmt_cache_size: DEFAULT_STMT_CACHE_SIZE,
         }
     }
 
@@ -80,6 +90,11 @@ impl OracleConfig {
         if self.batch_size == 0 {
             return Err(Error::InvalidInput("batch_size must be positive".into()));
         }
+        if !(1..=MAX_STMT_CACHE_SIZE).contains(&self.stmt_cache_size) {
+            return Err(Error::InvalidInput(format!(
+                "stmt_cache_size must be in 1..={MAX_STMT_CACHE_SIZE}"
+            )));
+        }
         self.parsed_timezone()
     }
 }
@@ -96,14 +111,26 @@ pub fn session_init_statements(tz: Tz) -> Vec<String> {
     ]
 }
 
-/// Apply `session_init_statements` on an established Oracle connection.
+/// The five session statements as ONE anonymous PL/SQL block: one round trip
+/// (and one parse) per physical session instead of five.
+pub fn session_init_block(tz: Tz) -> String {
+    let mut out = String::from("BEGIN\n");
+    for stmt in session_init_statements(tz) {
+        out.push_str("  EXECUTE IMMEDIATE '");
+        out.push_str(&stmt.replace('\'', "''"));
+        out.push_str("';\n");
+    }
+    out.push_str("END;");
+    out
+}
+
+/// Apply the session init block on an established Oracle connection. Call
+/// once per physical session (pool tag), not per checkout.
 pub fn init_session(conn: &oracle::Connection, tz: Tz) -> Result<()> {
     conn.set_call_timeout(None)
         .map_err(|e| Error::Backend(e.to_string()))?;
-    for stmt in session_init_statements(tz) {
-        conn.execute(&stmt, &[])
-            .map_err(|e| Error::Backend(format!("Oracle session init failed ({stmt}): {e}")))?;
-    }
+    conn.execute(&session_init_block(tz), &[])
+        .map_err(|e| Error::Backend(format!("Oracle session init failed: {e}")))?;
     Ok(())
 }
 
@@ -139,6 +166,18 @@ pub fn quote_ident(raw: &str) -> Result<String> {
 
 type SharedPool = Arc<std::sync::Mutex<Option<(String, oracle::pool::Pool)>>>;
 
+/// Pool session tag: sessions carrying it already ran [`init_session`].
+fn session_tag(tz: Tz) -> String {
+    format!("DSE_SESSION=v1;TZ={tz}")
+}
+
+/// Pool wait for a free session; beyond it the caller fails (and feeds the breaker).
+const POOL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Idle pooled sessions above `min_connections` are closed after this long.
+const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// Listener-busy retries (full-jitter backoff, 200 ms doubling, 5 s cap).
+const CONNECT_RETRIES: u32 = 5;
+
 /// Connector combining `OracleConfig` and a `SecretProvider`.
 #[derive(Clone)]
 pub struct OracleConnector {
@@ -147,6 +186,8 @@ pub struct OracleConnector {
     tz: Tz,
     pool: Option<SharedPool>,
     pool_limit: u32,
+    /// Shared by every clone: one breaker per source connector.
+    breaker: Arc<CircuitBreaker>,
 }
 
 impl OracleConnector {
@@ -158,7 +199,13 @@ impl OracleConnector {
             tz,
             pool: None,
             pool_limit: 1,
+            breaker: CircuitBreaker::standard(),
         })
+    }
+
+    /// The per-source circuit breaker (for diagnostics and tests).
+    pub fn breaker(&self) -> &Arc<CircuitBreaker> {
+        &self.breaker
     }
 
     /// Enable a bounded pool using the worker Oracle concurrency limit.
@@ -171,54 +218,34 @@ impl OracleConnector {
         Ok(self)
     }
 
-    /// Checkout for an operation. Unfinished or failed operations discard their session.
+    /// Checkout for an operation. Failed-fatal operations discard their session;
+    /// session init runs once per physical pooled session (pool tag).
     pub async fn checkout(&self) -> Result<OracleCheckout> {
         let Some(state) = self.pool.clone() else {
-            return Ok(OracleCheckout {
-                conn: Arc::new(self.connect().await?),
-                reusable: false,
-                _pool: None,
-                tz: self.tz,
-            });
+            return Ok(OracleCheckout::new(
+                Arc::new(self.connect().await?),
+                None,
+                self.tz,
+            ));
         };
         let password = self.secrets.resolve(&self.config.secret_ref).await?;
         let user = self.config.username.clone();
         let dsn = self.config.dsn.clone();
         let limit = self.pool_limit;
+        let stmt_cache = self.config.stmt_cache_size;
         let tz = self.tz;
-        tokio::task::spawn_blocking(move || {
-            let pool = {
-                let mut slot = state
-                    .lock()
-                    .map_err(|_| Error::Backend("Oracle pool lock poisoned".into()))?;
-                if slot.as_ref().is_none_or(|(old, _)| old != &password) {
-                    let mut builder = oracle::pool::PoolBuilder::new(&user, &password, &dsn);
-                    builder
-                        .stmt_cache_size(64)
-                        .min_connections(0)
-                        .max_connections(limit)
-                        .connection_increment(1)
-                        .get_mode(oracle::pool::GetMode::Wait);
-                    builder
-                        .ping_interval(Some(std::time::Duration::from_secs(30)))
-                        .map_err(|e| Error::Backend(e.to_string()))?;
-                    let pool = builder.build().map_err(|e| Error::Backend(e.to_string()))?;
-                    *slot = Some((password, pool));
-                }
-                slot.as_ref().expect("pool initialized").1.clone()
-            };
-            let conn = pool.get().map_err(|e| Error::Backend(e.to_string()))?;
-            let checkout = OracleCheckout {
-                conn: Arc::new(conn),
-                reusable: false,
-                _pool: Some(pool),
-                tz,
-            };
-            init_session(&checkout.conn, tz)?;
-            Ok(checkout)
+        acquire_with_retry(&self.breaker, "pooled checkout", CONNECT_RETRIES, || {
+            let (state, password, user, dsn) =
+                (state.clone(), password.clone(), user.clone(), dsn.clone());
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    pool_get(&state, &password, &user, &dsn, limit, stmt_cache, tz)
+                })
+                .await
+                .map_err(|e| format!("Oracle checkout task: {e}"))?
+            }
         })
         .await
-        .map_err(|e| Error::Backend(format!("Oracle checkout task: {e}")))?
     }
 
     pub fn config(&self) -> &OracleConfig {
@@ -230,111 +257,133 @@ impl OracleConnector {
     }
 
     /// Resolve password via `SecretProvider`, connect to Oracle on a blocking thread,
-    /// and apply session NLS + timezone settings.
+    /// and apply session NLS + timezone settings. Goes through the circuit breaker.
     pub async fn connect(&self) -> Result<oracle::Connection> {
         let password = self.secrets.resolve(&self.config.secret_ref).await?;
         let user = self.config.username.clone();
         let dsn = self.config.dsn.clone();
+        let stmt_cache = self.config.stmt_cache_size;
         let tz = self.tz;
-
-        let mut attempt = 0u32;
-        loop {
+        let what = format!("connect to '{dsn}'");
+        acquire_with_retry(&self.breaker, &what, CONNECT_RETRIES, || {
             let (u, p, d) = (user.clone(), password.clone(), dsn.clone());
-            let res = tokio::task::spawn_blocking(move || {
-                oracle::Connector::new(&u, &p, &d)
-                    .stmt_cache_size(64)
-                    .connect()
-            })
-            .await
-            .map_err(|e| Error::Backend(format!("Oracle connect task join error: {e}")))?;
-            match res {
-                Ok(conn) => {
-                    return tokio::task::spawn_blocking(move || {
-                        init_session(&conn, tz)?;
-                        Ok(conn)
-                    })
-                    .await
-                    .map_err(|e| Error::Backend(format!("Oracle session init join error: {e}")))?;
-                }
-                Err(e) if attempt < CONNECT_RETRIES && is_transient_listener_error(&e) => {
-                    attempt += 1;
-                    tracing::warn!(dsn = %dsn, attempt, error = %e, "Oracle listener busy; retrying connect");
-                    tokio::time::sleep(std::time::Duration::from_millis(200 << attempt)).await;
-                }
-                Err(e) => {
-                    return Err(Error::Backend(format!(
-                        "Oracle connect to '{dsn}' failed: {e}"
-                    )));
-                }
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let conn = oracle::Connector::new(&u, &p, &d)
+                        .stmt_cache_size(stmt_cache)
+                        .connect()
+                        .map_err(|e| e.to_string())?;
+                    init_session(&conn, tz).map_err(|e| e.to_string())?;
+                    Ok(conn)
+                })
+                .await
+                .map_err(|e| format!("Oracle connect task join error: {e}"))?
             }
+        })
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pool_get(
+    state: &SharedPool,
+    password: &str,
+    user: &str,
+    dsn: &str,
+    limit: u32,
+    stmt_cache: u32,
+    tz: Tz,
+) -> std::result::Result<OracleCheckout, String> {
+    let pool = {
+        let mut slot = state
+            .lock()
+            .map_err(|_| "Oracle pool lock poisoned".to_string())?;
+        if slot.as_ref().is_none_or(|(old, _)| old != password) {
+            let mut builder = oracle::pool::PoolBuilder::new(user, password, dsn);
+            builder
+                .stmt_cache_size(stmt_cache)
+                .min_connections(0)
+                .max_connections(limit)
+                .connection_increment(1)
+                .get_mode(oracle::pool::GetMode::TimedWait(POOL_WAIT_TIMEOUT));
+            builder
+                .timeout(POOL_IDLE_TIMEOUT)
+                .map_err(|e| e.to_string())?;
+            builder
+                .ping_interval(Some(std::time::Duration::from_secs(30)))
+                .map_err(|e| e.to_string())?;
+            let pool = builder.build().map_err(|e| e.to_string())?;
+            *slot = Some((password.to_string(), pool));
         }
+        slot.as_ref().expect("pool initialized").1.clone()
+    };
+    let tag = session_tag(tz);
+    let conn = pool
+        .get_with_options(&oracle::pool::PoolOptions::new().tag(tag.clone()))
+        .map_err(|e| e.to_string())?;
+    let found = conn.tag_found();
+    let checkout = OracleCheckout::new(Arc::new(conn), Some(pool), tz).with_tag(tag);
+    if let Err(e) = on_acquire(found, &checkout.session_io()) {
+        // Never hand out (or pool) a half-initialised session.
+        let _ = checkout.conn.close_with_mode(oracle::conn::CloseMode::Drop);
+        return Err(e.to_string());
     }
+    Ok(checkout)
 }
 
-/// Connect retries for transient listener refusals (about 12 s in total).
-const CONNECT_RETRIES: u32 = 5;
-
-/// ORA-12516 / ORA-12519 / ORA-12520: the listener has no handler ready right
-/// now (connection bursts, dedicated server spawn rate). Safe to retry.
-fn is_transient_listener_error(e: &oracle::Error) -> bool {
-    e.db_error()
-        .is_some_and(|d| matches!(d.code(), 12516 | 12519 | 12520))
-        || ["ORA-12516", "ORA-12519", "ORA-12520"]
-            .iter()
-            .any(|c| e.to_string().contains(c))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn session_init_includes_nls_and_timezone() {
-        let tz = parse_iana_tz("America/Los_Angeles").unwrap();
-        let stmts = session_init_statements(tz);
-        assert_eq!(stmts.len(), 5);
-        assert!(
-            stmts
-                .iter()
-                .any(|s| s.contains("NLS_NUMERIC_CHARACTERS = '.,'"))
-        );
-        assert!(
-            stmts
-                .iter()
-                .any(|s| s.contains("TIME_ZONE = 'America/Los_Angeles'"))
-        );
-    }
-
-    #[test]
-    fn validates_and_quotes_identifiers() {
-        assert_eq!(quote_ident("lot_hist").unwrap(), "\"LOT_HIST\"");
-        assert_eq!(quote_ident("MFG$1_#A").unwrap(), "\"MFG$1_#A\"");
-        assert!(validate_ident("").is_err());
-        assert!(validate_ident("1BAD").is_err());
-        assert!(validate_ident("LOT_HIST; DROP TABLE X").is_err());
-        assert!(validate_ident("LOT\"HIST").is_err());
-    }
-
-    #[test]
-    fn rejects_invalid_config() {
-        let mut cfg = OracleConfig::new("MFGA", "127.0.0.1:11521/MFGA", "DSE", "pw", "Asia/Taipei");
-        assert!(cfg.validate().is_ok());
-        cfg.fetch_array_size = 0;
-        assert!(cfg.validate().is_err());
-        cfg.fetch_array_size = 5000;
-        cfg.timezone = "+08:00".into();
-        assert!(cfg.validate().is_err());
-    }
-}
-
-/// A connection is reusable only after an explicitly successful operation and cleanup.
+/// A pooled session is returned for reuse unless the operation hit a
+/// connection-fatal error (see `session::is_connection_fatal`) or cleanup failed.
 pub struct OracleCheckout {
     conn: Arc<oracle::Connection>,
     reusable: bool,
-    _pool: Option<oracle::pool::Pool>,
+    pooled: Option<oracle::pool::Pool>,
+    tag: Option<String>,
+    read_only: bool,
     tz: Tz,
 }
+
+struct ConnIo<'a>(&'a oracle::Connection, Tz);
+impl SessionIo for ConnIo<'_> {
+    fn init(&self) -> Result<()> {
+        init_session(self.0, self.1)
+    }
+    fn rollback(&self) -> bool {
+        self.0.rollback().is_ok()
+    }
+    fn reset_call_timeout(&self) -> bool {
+        self.0.set_call_timeout(None).is_ok()
+    }
+}
+
 impl OracleCheckout {
+    fn new(conn: Arc<oracle::Connection>, pooled: Option<oracle::pool::Pool>, tz: Tz) -> Self {
+        Self {
+            conn,
+            reusable: false,
+            pooled,
+            tag: None,
+            read_only: false,
+            tz,
+        }
+    }
+
+    fn with_tag(mut self, tag: String) -> Self {
+        self.tag = Some(tag);
+        self
+    }
+
+    fn session_io(&self) -> impl SessionIo + '_ {
+        ConnIo(&self.conn, self.tz)
+    }
+
+    /// Mark the operation as read-only (SELECT only): the end-of-operation
+    /// `rollback()` round trip is skipped. Never use for DML.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
     /// Interrupt and join an expired operation before the caller starts a fallback.
     pub async fn run_timed<T: Send + 'static>(
         self,
@@ -366,64 +415,77 @@ impl OracleCheckout {
 
     pub fn run<T>(mut self, operation: impl FnOnce(&oracle::Connection) -> Result<T>) -> Result<T> {
         let result = operation(&self.conn);
-        self.reusable = reusable_after(
-            result.is_ok(),
-            || self.conn.rollback().is_ok(),
-            || init_session(&self.conn, self.tz).is_ok(),
-        );
+        let err = result.as_ref().err().map(ToString::to_string);
+        let reusable = on_release(&self.session_io(), err.as_deref(), self.read_only);
+        self.reusable = reusable;
         result
     }
 }
 impl Drop for OracleCheckout {
     fn drop(&mut self) {
-        if self._pool.is_some() && !self.reusable {
-            let _ = self.conn.close_with_mode(oracle::conn::CloseMode::Drop);
+        if self.pooled.is_none() {
+            return;
         }
+        let mode = match (&self.tag, self.reusable) {
+            (_, false) => oracle::conn::CloseMode::Drop,
+            (Some(tag), true) => oracle::conn::CloseMode::Retag(tag),
+            (None, true) => oracle::conn::CloseMode::Default,
+        };
+        let _ = self.conn.close_with_mode(mode);
     }
 }
 
-fn reusable_after(
-    success: bool,
-    rollback: impl FnOnce() -> bool,
-    reset: impl FnOnce() -> bool,
-) -> bool {
-    success && rollback() && reset()
-}
 #[cfg(test)]
-mod pool_return_tests {
-    use super::reusable_after;
+mod tests {
+    use super::*;
+
     #[test]
-    fn operation_error_discards_without_returning() {
-        assert!(!reusable_after(
-            false,
-            || panic!("must discard"),
-            || panic!("must discard")
-        ));
+    fn session_init_includes_nls_and_timezone() {
+        let tz = parse_iana_tz("America/Los_Angeles").unwrap();
+        let stmts = session_init_statements(tz);
+        assert_eq!(stmts.len(), 5);
+        let block = session_init_block(tz);
+        assert!(block.starts_with("BEGIN") && block.ends_with("END;"));
+        assert_eq!(block.matches("EXECUTE IMMEDIATE").count(), 5);
+        assert!(block.contains("NLS_DATE_FORMAT = ''YYYY-MM-DD HH24:MI:SS''"));
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("NLS_NUMERIC_CHARACTERS = '.,'"))
+        );
+        assert!(
+            stmts
+                .iter()
+                .any(|s| s.contains("TIME_ZONE = 'America/Los_Angeles'"))
+        );
     }
+
     #[test]
-    fn cleanup_failure_discards() {
-        assert!(!reusable_after(
-            true,
-            || false,
-            || panic!("rollback failed")
-        ));
-        assert!(!reusable_after(true, || true, || false));
+    fn validates_and_quotes_identifiers() {
+        assert_eq!(quote_ident("lot_hist").unwrap(), "\"LOT_HIST\"");
+        assert_eq!(quote_ident("MFG$1_#A").unwrap(), "\"MFG$1_#A\"");
+        assert!(validate_ident("").is_err());
+        assert!(validate_ident("1BAD").is_err());
+        assert!(validate_ident("LOT_HIST; DROP TABLE X").is_err());
+        assert!(validate_ident("LOT\"HIST").is_err());
     }
+
     #[test]
-    fn successful_cleanup_returns_in_order() {
-        let order = std::cell::Cell::new(0);
-        assert!(reusable_after(
-            true,
-            || {
-                order.set(1);
-                true
-            },
-            || {
-                assert_eq!(order.get(), 1);
-                order.set(2);
-                true
-            }
-        ));
-        assert_eq!(order.get(), 2);
+    fn rejects_invalid_config() {
+        let mut cfg = OracleConfig::new("MFGA", "127.0.0.1:11521/MFGA", "DSE", "pw", "Asia/Taipei");
+        assert!(cfg.validate().is_ok());
+        cfg.fetch_array_size = 0;
+        assert!(cfg.validate().is_err());
+        cfg.fetch_array_size = 5000;
+        for bad in [0, 501] {
+            cfg.stmt_cache_size = bad;
+            assert!(cfg.validate().is_err(), "{bad}");
+        }
+        for ok in [1, 64, 500] {
+            cfg.stmt_cache_size = ok;
+            assert!(cfg.validate().is_ok(), "{ok}");
+        }
+        cfg.timezone = "+08:00".into();
+        assert!(cfg.validate().is_err());
     }
 }

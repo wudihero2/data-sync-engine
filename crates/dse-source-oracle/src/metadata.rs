@@ -502,6 +502,43 @@ fn fetch_partitions(
     Ok(parts)
 }
 
+/// Rows per round trip for the narrow (5-column) extent query.
+const EXTENT_FETCH_ROWS: u32 = 2000;
+
+fn query_wide(
+    conn: &oracle::Connection,
+    sql: &str,
+    params: &[&dyn oracle::sql_type::ToSql],
+) -> oracle::Result<oracle::ResultSet<'static, oracle::Row>> {
+    let rows = crate::session::effective_fetch_array_size(
+        EXTENT_FETCH_ROWS,
+        [
+            OracleColumnType::Varchar2 { byte_len: 18 },
+            OracleColumnType::Number {
+                precision: None,
+                scale: None,
+            },
+            OracleColumnType::Number {
+                precision: None,
+                scale: None,
+            },
+            OracleColumnType::Number {
+                precision: None,
+                scale: None,
+            },
+            OracleColumnType::Number {
+                precision: None,
+                scale: None,
+            },
+        ]
+        .iter(),
+    );
+    conn.statement(sql)
+        .fetch_array_size(rows)
+        .build()?
+        .into_result_set(params)
+}
+
 /// Fetch ordered extent rows from `DBA_EXTENTS` (or `USER_EXTENTS` for self-owned tables).
 pub fn fetch_extents(
     conn: &oracle::Connection,
@@ -533,7 +570,7 @@ pub fn fetch_extents(
                  WHERE e.owner = :1 AND e.segment_name = :2 AND e.partition_name = :3 \
                  ORDER BY o.data_object_id, e.relative_fno, e.block_id"
             );
-            conn.query(&sql, &[&owner, &table_name, &part])
+            query_wide(conn, &sql, &[&owner, &table_name, &part])
         }
         (DictLevel::Dba, None) => {
             let sql = format!(
@@ -548,7 +585,7 @@ pub fn fetch_extents(
                    AND e.segment_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION') \
                  ORDER BY o.data_object_id, e.relative_fno, e.block_id"
             );
-            conn.query(&sql, &[&owner, &table_name])
+            query_wide(conn, &sql, &[&owner, &table_name])
         }
         (DictLevel::User, Some(part)) => {
             let part = validate_ident(part)?;
@@ -561,7 +598,7 @@ pub fn fetch_extents(
                  WHERE e.segment_name = :1 AND e.partition_name = :2 \
                  ORDER BY o.data_object_id, e.relative_fno, e.block_id"
             );
-            conn.query(&sql, &[&table_name, &part])
+            query_wide(conn, &sql, &[&table_name, &part])
         }
         (DictLevel::User, None) => {
             let sql = format!(
@@ -574,7 +611,7 @@ pub fn fetch_extents(
                  WHERE e.segment_name = :1 \
                  ORDER BY o.data_object_id, e.relative_fno, e.block_id"
             );
-            conn.query(&sql, &[&table_name])
+            query_wide(conn, &sql, &[&table_name])
         }
         (DictLevel::All, _) => {
             return Err(Error::InvalidInput(

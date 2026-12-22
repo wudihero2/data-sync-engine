@@ -11,6 +11,9 @@ use crate::config::{OracleConnector, validate_ident};
 use crate::dict::DictResolver;
 use crate::metadata::{TableMeta, fetch_table_metadata};
 use crate::schema::{CdcColumnNames, SourceSchema, SourceSchemaOptions};
+use crate::session::{
+    MetaCache, TABLE_META_TTL, TableMetaCache, effective_fetch_array_size, table_meta_key,
+};
 use crate::sql::{
     BindValue, ChangeProbeTarget, build_cdc_exact_serial_query, build_cdc_holes_queries,
     build_cdc_serial_range_query, build_cdc_tail_query, build_change_probe_queries,
@@ -47,6 +50,7 @@ pub struct CdcBatch {
 pub struct OracleClient {
     connector: OracleConnector,
     resolver: Arc<DictResolver>,
+    meta_cache: Arc<TableMetaCache>,
 }
 
 impl OracleClient {
@@ -54,7 +58,25 @@ impl OracleClient {
         Self {
             connector,
             resolver: Arc::new(DictResolver::new()),
+            meta_cache: Arc::new(MetaCache::new(TABLE_META_TTL)),
         }
+    }
+
+    /// Override the `TableMeta` cache TTL (tests, or `0` to disable caching).
+    #[must_use]
+    pub fn with_meta_ttl(mut self, ttl: Duration) -> Self {
+        self.meta_cache = Arc::new(MetaCache::new(ttl));
+        self
+    }
+
+    /// Drop the cached metadata of one table (call after DDL / schema drift).
+    pub fn invalidate_table_metadata(&self, owner: &str, table: &str) {
+        self.meta_cache.invalidate(&table_meta_key(owner, table));
+    }
+
+    /// Drop all cached table metadata.
+    pub fn invalidate_all_table_metadata(&self) {
+        self.meta_cache.invalidate_all();
     }
 
     pub fn connector(&self) -> &OracleConnector {
@@ -66,8 +88,25 @@ impl OracleClient {
     }
 
     /// Introspect table metadata (columns, PK/UK, indexes, partitions, stats, IOT).
+    /// Cached for 15 minutes per table and single-flight: concurrent callers
+    /// share one dictionary fetch. Use [`Self::table_metadata_fresh`] after DDL.
     pub async fn table_metadata(&self, owner: &str, table: &str) -> Result<TableMeta> {
-        let conn = self.connector.checkout().await?;
+        let key = table_meta_key(owner, table);
+        self.meta_cache
+            .get_or_fetch(&key, || self.fetch_table_metadata_uncached(owner, table))
+            .await
+    }
+
+    /// Bypass the cache, fetch from the dictionary and refresh the cache.
+    pub async fn table_metadata_fresh(&self, owner: &str, table: &str) -> Result<TableMeta> {
+        let key = table_meta_key(owner, table);
+        self.meta_cache
+            .refresh(&key, || self.fetch_table_metadata_uncached(owner, table))
+            .await
+    }
+
+    async fn fetch_table_metadata_uncached(&self, owner: &str, table: &str) -> Result<TableMeta> {
+        let conn = self.connector.checkout().await?.read_only();
         let resolver = self.resolver.clone();
         let owner = owner.to_string();
         let table = table.to_string();
@@ -103,7 +142,7 @@ impl OracleClient {
         meta: &TableMeta,
         req: &crate::planner::PlanRequest,
     ) -> Result<Vec<Split>> {
-        let conn = self.connector.checkout().await?;
+        let conn = self.connector.checkout().await?.read_only();
         let resolver = self.resolver.clone();
         let meta = meta.clone();
         let req = req.clone();
@@ -172,12 +211,16 @@ impl OracleClient {
         T: Send + 'static,
         F: FnMut(Option<RecordBatch>, bool) -> Result<Option<T>> + Send + 'static,
     {
-        let conn = self.connector.checkout().await?;
+        let conn = self.connector.checkout().await?.read_only();
         let schema = schema.clone();
         let split = split.clone();
         let cfg = self.connector.config().clone();
 
         conn.spawn(move |conn| {
+            let fetch_rows = effective_fetch_array_size(
+                cfg.fetch_array_size,
+                schema.columns.iter().map(|c| &c.oracle_type),
+            );
             let (sql, binds) = build_snapshot_query(
                 &schema.owner,
                 &schema.table,
@@ -187,7 +230,7 @@ impl OracleClient {
             )?;
             let mut stmt = conn
                 .statement(&sql)
-                .fetch_array_size(cfg.fetch_array_size)
+                .fetch_array_size(fetch_rows)
                 .prefetch_rows(cfg.prefetch_rows)
                 .build()
                 .map_err(|e| Error::Backend(format!("prepare snapshot query: {e}")))?;
@@ -239,7 +282,7 @@ impl OracleClient {
             return Err(Error::InvalidInput("max_rows must be positive".into()));
         }
         let plan = CdcPlan::new(source)?;
-        let conn = self.connector.checkout().await?;
+        let conn = self.connector.checkout().await?.read_only();
         let cfg = self.connector.config().clone();
         let tz = source.timezone;
 
@@ -252,11 +295,15 @@ impl OracleClient {
                 schema,
                 serial_idx,
             } = plan;
+            let fetch_rows = effective_fetch_array_size(
+                cfg.fetch_array_size,
+                read_cols.iter().map(|c| &c.oracle_type),
+            );
             let sql = build_cdc_tail_query(&owner, &table, &read_cols, &names)?;
 
             let mut stmt = conn
                 .statement(&sql)
-                .fetch_array_size(cfg.fetch_array_size)
+                .fetch_array_size(fetch_rows)
                 .prefetch_rows(cfg.prefetch_rows)
                 .build()
                 .map_err(|e| Error::Backend(format!("prepare CDC tail query: {e}")))?;
@@ -360,12 +407,16 @@ impl OracleClient {
             .map(|(&start, h)| (start, h.end))
             .collect();
         let cdc = CdcPlan::new(source)?;
-        let conn = self.connector.checkout().await?;
+        let conn = self.connector.checkout().await?.read_only();
         let cfg = self.connector.config().clone();
         let tz = source.timezone;
 
         conn.spawn(move |conn| {
             let serial_idx = cdc.serial_idx;
+            let fetch_rows = effective_fetch_array_size(
+                cfg.fetch_array_size,
+                cdc.read_cols.iter().map(|c| &c.oracle_type),
+            );
             let queries =
                 build_cdc_holes_queries(&cdc.owner, &cdc.table, &cdc.read_cols, &cdc.names, &plan)?;
 
@@ -377,7 +428,7 @@ impl OracleClient {
             for (sql, bind_u64s) in queries {
                 let mut stmt = conn
                     .statement(&sql)
-                    .fetch_array_size(cfg.fetch_array_size)
+                    .fetch_array_size(fetch_rows)
                     .prefetch_rows(cfg.prefetch_rows)
                     .build()
                     .map_err(|e| Error::Backend(format!("prepare CDC holes query: {e}")))?;
@@ -450,12 +501,16 @@ impl OracleClient {
                 wm.oracle_type
             )));
         }
-        let conn = self.connector.checkout().await?;
+        let conn = self.connector.checkout().await?.read_only();
         let schema = schema.clone();
         let cfg = self.connector.config().clone();
         let tz = schema.timezone;
 
         conn.spawn(move |conn| {
+            let fetch_rows = effective_fetch_array_size(
+                cfg.fetch_array_size,
+                schema.columns.iter().map(|c| &c.oracle_type),
+            );
             let now_utc = match oracle_now_utc {
                 Some(t) => t,
                 None => {
@@ -484,7 +539,7 @@ impl OracleClient {
 
             let mut stmt = conn
                 .statement(&sql)
-                .fetch_array_size(cfg.fetch_array_size)
+                .fetch_array_size(fetch_rows)
                 .prefetch_rows(cfg.prefetch_rows)
                 .build()
                 .map_err(|e| Error::Backend(format!("prepare incremental query: {e}")))?;
@@ -537,7 +592,7 @@ impl OracleClient {
         let probe_sql =
             build_serial_probe_query(&cdc.owner, &cdc.table, &cdc.columns, &cdc.created_at_type)?;
         let has_tz = cdc.created_at_type.has_explicit_tz();
-        let conn = self.connector.checkout().await?;
+        let conn = self.connector.checkout().await?.read_only();
         let tz = source.timezone;
 
         conn.spawn(move |conn| {
@@ -614,7 +669,7 @@ impl OracleClient {
         if queries.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let conn = self.connector.checkout().await?;
+        let conn = self.connector.checkout().await?.read_only();
 
         conn.spawn(move |conn| {
             let mut out = BTreeMap::new();
@@ -791,12 +846,16 @@ pub async fn read_cdc_serial_range(
     upper: Option<u64>,
 ) -> Result<Vec<CdcBatch>> {
     let cdc = CdcPlan::new(source)?;
-    let conn = client.connector().checkout().await?;
+    let conn = client.connector().checkout().await?.read_only();
     let cfg = client.connector().config().clone();
     let tz = source.timezone;
 
     conn.spawn(move |conn| {
         let serial_idx = cdc.serial_idx;
+        let fetch_rows = effective_fetch_array_size(
+            cfg.fetch_array_size,
+            cdc.read_cols.iter().map(|c| &c.oracle_type),
+        );
         let (sql, binds) = build_cdc_serial_range_query(
             &cdc.owner,
             &cdc.table,
@@ -807,7 +866,7 @@ pub async fn read_cdc_serial_range(
         )?;
         let mut stmt = conn
             .statement(&sql)
-            .fetch_array_size(cfg.fetch_array_size)
+            .fetch_array_size(fetch_rows)
             .prefetch_rows(cfg.prefetch_rows)
             .build()
             .map_err(|e| Error::Backend(format!("prepare serial range query: {e}")))?;
@@ -852,12 +911,16 @@ async fn read_explicit_holes(
     };
     let plan = QueryPlan::In(unique_ids);
     let cdc = CdcPlan::new(source)?;
-    let conn = client.connector().checkout().await?;
+    let conn = client.connector().checkout().await?.read_only();
     let cfg = client.connector().config().clone();
     let tz = source.timezone;
 
     conn.spawn(move |conn| {
         let serial_idx = cdc.serial_idx;
+        let fetch_rows = effective_fetch_array_size(
+            cfg.fetch_array_size,
+            cdc.read_cols.iter().map(|c| &c.oracle_type),
+        );
         let queries =
             build_cdc_holes_queries(&cdc.owner, &cdc.table, &cdc.read_cols, &cdc.names, &plan)?;
 
@@ -869,8 +932,14 @@ async fn read_explicit_holes(
                 .map(|&v| i64::try_from(v).map_err(|_| Error::Overflow))
                 .collect::<Result<_>>()?;
             let refs: Vec<&dyn ToSql> = bind_i64s.iter().map(|v| v as &dyn ToSql).collect();
-            let rows = conn
-                .query(&sql, &refs)
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(fetch_rows)
+                .prefetch_rows(cfg.prefetch_rows)
+                .build()
+                .map_err(|e| Error::Backend(format!("prepare explicit holes query: {e}")))?;
+            let rows = stmt
+                .query(&refs)
                 .map_err(|e| Error::Backend(format!("execute explicit holes query: {e}")))?;
             for r in rows {
                 let r = r.map_err(|e| Error::Backend(e.to_string()))?;
