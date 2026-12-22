@@ -33,6 +33,8 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - **HTTP Stream Load 連線重用**：buffered `Content-Length` 請求啟用 keep-alive（`pool_max_idle_per_host(limit)`、`pool_idle_timeout = 30 s`），避免高頻開關 TCP socket 造成 `TIME_WAIT` 耗盡。
 - **`SHOW TRANSACTION` 輪詢**：提交後首次等待 `clamp(visibility_ms / 2, 100 ms, 1 s)`，之後 2× 指數退避上限 `2 s`（60 s 逾時），正常 200 ms publish 延遲下每批約 1～2 次輪詢。
 - **錯誤退避與 `-235`**：Doris BE `-235`（`TOO_MANY_VERSIONS`）與一般非 OOM 錯誤（FE 不可用、連線拒絕）都在串流迴圈內做帶 ±25% jitter 的指數退避（`-235` 為 `2 s → 60 s` 且**不縮小** AIMD 批次大小，讓累積壓縮追上；一般非 OOM 為 `max(poll, 500 ms) → 30 s`，60 秒中斷內每表重試 `<= 9` 次）。
+- **Stream Load 記憶體與編碼上限**：`DorisLogSink` 與 `DorisRawWriter` 一律先取得 `transactions` 交易名額與 worker 級 `stream_load_bytes` 預算（預設 384 MiB；單批超過預算時夾限至預算上限以單獨執行、避免死鎖）後才編碼 JSON body；`encode_log`／`encode_flat` 直接以 `serde_json::Serializer` 串流輸出（零 `serde_json::Map`／`Value::Object` 配置），超過 1,000 列的批次移至 `spawn_blocking`。
+- **`apply_sql` 單次掃描與連線初始化**：`apply_sql` 以單一 `WITH base AS (...)` CTE 掃描 `log` 並對每個來源欄位只做一次 `json_payload` `CAST`（不再重複 3 次）；`SET enable_insert_strict = true` 移至 MySQL 連線池 `OptsBuilder::init`，不在每次 apply 額外送出 `SET`。
 
 ## PG／SQLite
 
