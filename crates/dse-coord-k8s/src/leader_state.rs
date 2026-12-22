@@ -962,15 +962,25 @@ impl LeaderMemoryState {
             .max(snap.retired_through.unwrap_or(DateTime::<Utc>::MIN_UTC));
         let mut expired = BTreeSet::new();
         let mut archive = Vec::new();
-        // Fold finished cron work into per-schedule watermarks. Only finished items move a
-        // watermark; pending and leased items are never compacted and stay listed even when
-        // they lie below it.
+        // Fold finished cron work into per-schedule watermarks. A watermark advances only
+        // through finished fires that precede the schedule's earliest pending or leased fire
+        // (a contiguous finished prefix), so it never covers live work: a late claim or a
+        // resubmission of that work after a takeover must still be accepted.
         let compact_before = snap.taken_at - std_to_chrono(CRON_COMPACT_AFTER);
         let mut marks = std::mem::take(&mut snap.cron_watermarks);
+        let mut earliest_live: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+        for item in snap.work.iter().filter(|item| !item.done) {
+            if let Some((schedule, at)) = cron_fire(&item.split) {
+                let e = earliest_live.entry(schedule).or_insert(at);
+                *e = (*e).min(at);
+            }
+        }
         let mut finished_cron = Vec::new();
         for item in snap.work.iter().filter(|item| item.done) {
             if let Some((schedule, at)) = cron_fire(&item.split) {
-                if item.finished_at.is_some_and(|f| f <= compact_before) {
+                if item.finished_at.is_some_and(|f| f <= compact_before)
+                    && earliest_live.get(&schedule).is_none_or(|live| at < *live)
+                {
                     let w = marks.entry(schedule.clone()).or_insert(at);
                     *w = (*w).max(at);
                 }

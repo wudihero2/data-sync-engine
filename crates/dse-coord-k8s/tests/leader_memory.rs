@@ -193,7 +193,7 @@ async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
             });
         }
     }
-    // Below schedule 0's watermark but never finished: must survive and stay leasable.
+    // Never finished: must survive, stay leasable, and cap schedule 0's watermark.
     let stuck = cron_split(&schedule(0), fire(10));
     old.work.retain(|w| w.split.id != stuck.id);
     old.work.push(SnapshotWork {
@@ -246,14 +246,23 @@ async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
     );
     assert_eq!(snap.term, 2);
     assert_eq!(snap.cron_watermarks.len(), SCHEDULES);
+    // The pending fire 10 caps schedule 0's watermark at fire 9; its later finished fires
+    // stay listed until fire 10 finishes. Other schedules fold completely.
+    assert_eq!(snap.cron_watermarks[&schedule(0)], fire(9));
     assert_eq!(
-        snap.cron_watermarks[&schedule(0)],
+        snap.cron_watermarks[&schedule(2)],
         fire(FIRES_PER_SCHEDULE - 1)
     );
-    assert_eq!(snap.work.len(), TABLES + 2, "CDC items + stuck + recent");
+    let held_back = FIRES_PER_SCHEDULE - 11;
+    assert_eq!(
+        snap.work.len(),
+        TABLES + 2 + held_back,
+        "CDC items + stuck + recent + schedule 0 above the cap"
+    );
     assert!(snap.work.iter().any(|w| w.split.id == stuck.id && !w.done));
     assert!(snap.work.iter().any(|w| w.split.id == recent.id && w.done));
-    assert!(snap.fires.is_empty());
+    assert_eq!(snap.fires.len(), held_back + 1);
+    assert!(snap.fires.iter().all(|f| f.schedule == schedule(0)));
 
     // Compacted fires stay retired: no second run, no second claim.
     for (s, k) in [(0, 0), (7, 500), (SCHEDULES - 1, FIRES_PER_SCHEDULE - 1)] {
@@ -275,7 +284,11 @@ async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
     assert_eq!(active.len(), TABLES + 2);
     assert!(active.iter().all(|w| w.state != WorkItemState::Done));
     let all = st.inspect_work_items(0).await.unwrap();
-    assert_eq!(all.len() - active.len(), 1, "only `recent` is done");
+    assert_eq!(
+        all.len() - active.len(),
+        1 + FIRES_PER_SCHEDULE - 11,
+        "done: `recent` and schedule 0 above the cap"
+    );
 
     // Nothing was dropped: every not-done item is still dispatched.
     let leased = st.work_lease("w", TABLES + 10, LONG).await.unwrap();
@@ -309,8 +322,8 @@ async fn finished_cron_work_folds_into_watermark_only_after_delay_and_survives_t
             .unwrap()
             .scheduled_fire_at
     });
-    // Finish 2..=4; 1 (below the coming watermark) and 5 stay leased.
-    for l in &held[1..4] {
+    // Finish 1..=4; 5 stays leased.
+    for l in &held[..4] {
         st.work_complete(&l.lease).await.unwrap();
     }
     assert_eq!(
@@ -327,21 +340,13 @@ async fn finished_cron_work_folds_into_watermark_only_after_delay_and_survives_t
     assert_eq!(snap.cron_watermarks["s"], fire(4));
     let mut kept: Vec<_> = snap.work.iter().map(|w| (w.split.id, w.done)).collect();
     kept.sort();
-    let mut want = vec![
-        (cron_split("s", fire(1)).id, false),
-        (cron_split("s", fire(5)).id, false),
-    ];
-    want.sort();
-    assert_eq!(kept, want);
+    assert_eq!(kept, [(cron_split("s", fire(5)).id, false)]);
     assert_eq!(
         snap.fires.len(),
         1,
         "only fire 5's key is above the watermark"
     );
 
-    // The leased item below the watermark is untouched: renew and complete still work.
-    st.work_renew(&held[0].lease, LONG).await.unwrap();
-    st.work_complete(&held[0].lease).await.unwrap();
     for k in [1, 2, 3, 4] {
         assert!(matches!(
             st.work_enqueue(cron_split("s", fire(k))).await,
@@ -372,6 +377,96 @@ async fn finished_cron_work_folds_into_watermark_only_after_delay_and_survives_t
 }
 
 const SECRET: &str = "leader-memory-shared-rpc-secret-0123456789";
+
+/// A live (pending or leased) fire caps its schedule's watermark: the watermark only covers
+/// a contiguous finished prefix, so the live fire can still be claimed late, resubmitted and
+/// completed across a takeover, while finished fires stay retired.
+#[tokio::test(start_paused = true)]
+async fn live_cron_fire_caps_watermark_and_is_resubmitted_across_takeover() {
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state = Arc::new(CountingState {
+        inner: Local::new(clock.clone()),
+        loads: AtomicUsize::new(0),
+    });
+    let lister = TrackedTables::default();
+    let snapshots = Arc::new(MemSnapshots::default());
+    let settings = TakeoverSettings::new(snapshots.clone(), Duration::from_secs(1));
+    let st = leader(1, &clock, &state, &lister).await;
+    take_over(&st, &settings, &clock).await;
+
+    let t0 = clock.now_utc();
+    let fire = |k: i64| t0 + chrono::Duration::minutes(k);
+    let (f0, f1, f2) = (fire(0), fire(1), fire(2));
+    for f in [f0, f1, f2] {
+        st.work_enqueue(cron_split("s", f)).await.unwrap();
+    }
+    // F1's trigger claim is late (the scheduler claims after enqueueing).
+    assert!(st.trigger_claim("s", f0).await.unwrap());
+    assert!(st.trigger_claim("s", f2).await.unwrap());
+    let held = st.work_lease("w", 10, LONG).await.unwrap();
+    let lease_of = |f| {
+        held.iter()
+            .find(|l| l.split.id == cron_split("s", f).id)
+            .unwrap()
+            .clone()
+    };
+    let l1 = lease_of(f1);
+    st.work_complete(&lease_of(f0).lease).await.unwrap();
+    st.work_complete(&lease_of(f2).lease).await.unwrap();
+
+    clock.advance(CRON_COMPACT_AFTER + Duration::from_secs(1));
+    st.record_renewal(LONG, LONG).await;
+    st.save_snapshot(&settings).await.unwrap();
+    let snap = snapshots.last();
+    assert_eq!(
+        snap.cron_watermarks["s"], f0,
+        "watermark must stop below the leased F1"
+    );
+    let mut kept: Vec<_> = snap.work.iter().map(|w| (w.split.id, w.done)).collect();
+    kept.sort();
+    let mut want = vec![
+        (cron_split("s", f1).id, false),
+        (cron_split("s", f2).id, true),
+    ];
+    want.sort();
+    assert_eq!(kept, want, "F0 compacted, F1 live, F2 kept above the cap");
+
+    // Takeover while `w` still holds F1.
+    st.mark_stepped_down();
+    let st2 = leader(2, &clock, &state, &lister).await;
+    take_over(&st2, &settings, &clock).await;
+    assert!(
+        st2.trigger_claim("s", f1).await.unwrap(),
+        "late claim of F1"
+    );
+    st2.work_resubmit(l1.split.clone(), &l1.lease, LONG)
+        .await
+        .unwrap();
+    st2.work_complete(&l1.lease).await.unwrap();
+    for f in [f0, f1, f2] {
+        assert!(matches!(
+            st2.work_enqueue(cron_split("s", f)).await,
+            Err(dse_coord_k8s::LeaderOpError::Core(Error::Conflict))
+        ));
+        assert!(!st2.trigger_claim("s", f).await.unwrap());
+    }
+
+    // With F1 finished the prefix is contiguous again and folds through F2.
+    clock.advance(CRON_COMPACT_AFTER + Duration::from_secs(1));
+    st2.record_renewal(LONG, LONG).await;
+    st2.save_snapshot(&settings).await.unwrap();
+    let snap = snapshots.last();
+    assert_eq!(snap.cron_watermarks["s"], f2);
+    assert!(snap.work.is_empty());
+    assert!(snap.fires.is_empty());
+    for f in [f1, f2] {
+        assert!(matches!(
+            st2.work_enqueue(cron_split("s", f)).await,
+            Err(dse_coord_k8s::LeaderOpError::Core(Error::Conflict))
+        ));
+        assert!(!st2.trigger_claim("s", f).await.unwrap());
+    }
+}
 
 struct StaticSecret;
 
