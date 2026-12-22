@@ -2,7 +2,7 @@
 //! and change-probe queries (unit-testable without an Oracle instance).
 
 use crate::config::{quote_ident, validate_ident};
-use crate::schema::{CdcColumnNames, ReadColumn};
+use crate::schema::{CDC_ROWID_ALIAS, CdcColumnNames, ReadColumn};
 use crate::types::OracleColumnType;
 use chrono::NaiveDateTime;
 use dse_core::cdc_holes::QueryPlan;
@@ -40,6 +40,24 @@ pub fn placeholders(count: usize) -> String {
         .map(|i| format!(":{i}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Same fixed-bucket padding as [`padded_batches`], for `Clone` types such as `String`.
+pub fn padded_batches_cloned<'a, T: Clone>(
+    values: &'a [T],
+    buckets: &'static [usize],
+) -> impl Iterator<Item = Vec<T>> + 'a {
+    values
+        .chunks(*buckets.last().expect("nonempty bucket sizes"))
+        .map(|chunk| {
+            let size = *buckets
+                .iter()
+                .find(|&&n| n >= chunk.len())
+                .expect("fitting bucket");
+            let mut binds = chunk.to_vec();
+            binds.resize(size, chunk[chunk.len() - 1].clone());
+            binds
+        })
 }
 
 /// Typed SQL bind parameter.
@@ -500,6 +518,266 @@ pub fn build_change_probe_queries(
         .collect()
 }
 
+/// Supported bucket width in seconds for time-capture settlement counts.
+///
+/// Restricted to 60 s (`TRUNC(..., 'MI')`) so bucket truncation is exact and
+/// guaranteed index-only for `DATE`, `TIMESTAMP`, and `TIMESTAMP WITH [LOCAL] TIME ZONE`.
+pub const TIME_CDC_BUCKET_SECS: u64 = 60;
+
+/// Format the SELECT list for time-mode CDC reads, mapping [`CDC_ROWID_ALIAS`]
+/// to `ROWIDTOCHAR(ROWID) AS "CDC_ROWID"` and all other columns via [`select_item`].
+pub fn format_time_cdc_select_list(columns: &[ReadColumn]) -> Result<String> {
+    if columns.is_empty() {
+        return Err(Error::InvalidInput("column list must not be empty".into()));
+    }
+    let items: Vec<String> = columns
+        .iter()
+        .map(|col| {
+            if col.name.eq_ignore_ascii_case(CDC_ROWID_ALIAS) {
+                Ok(format!("ROWIDTOCHAR(ROWID) AS \"{CDC_ROWID_ALIAS}\""))
+            } else {
+                select_item(col)
+            }
+        })
+        .collect::<Result<_>>()?;
+    Ok(items.join(", "))
+}
+
+/// Indexed predicate expression and bind wrapper for a time-mode `created_at` column.
+///
+/// - `TIMESTAMP WITH TIME ZONE`: Oracle indexes the hidden `SYS_EXTRACT_UTC(col)`
+///   virtual column, so predicates use `SYS_EXTRACT_UTC("COL") > :1` with plain UTC binds.
+/// - `TIMESTAMP WITH LOCAL TIME ZONE`: Oracle indexes `"COL"` directly, so predicates
+///   use `"COL" > FROM_TZ(:1, 'UTC')` with plain UTC binds (session-TZ independent).
+/// - `TIMESTAMP` / `DATE`: predicates use `"COL" > :1` with source-TZ naive binds.
+fn time_cdc_range_predicate(
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+) -> Result<String> {
+    let q = quote_ident(created_col)?;
+    match created_at_type {
+        OracleColumnType::TimestampTz { .. } => Ok(format!(
+            "SYS_EXTRACT_UTC({q}) > :1 AND SYS_EXTRACT_UTC({q}) <= :2"
+        )),
+        OracleColumnType::TimestampLtz { .. } => Ok(format!(
+            "{q} > FROM_TZ(:1, 'UTC') AND {q} <= FROM_TZ(:2, 'UTC')"
+        )),
+        OracleColumnType::Timestamp { .. } | OracleColumnType::Date => {
+            Ok(format!("{q} > :1 AND {q} <= :2"))
+        }
+        other => Err(Error::InvalidInput(format!(
+            "time-mode created_at column {created_col} must be DATE or TIMESTAMP, found {other:?}"
+        ))),
+    }
+}
+
+/// Index-only 60 s bucket expression for `created_at`.
+///
+/// - `TIMESTAMP WITH [LOCAL] TIME ZONE`: `TRUNC(SYS_EXTRACT_UTC("COL"), 'MI')`
+/// - `TIMESTAMP` / `DATE`: `TRUNC("COL", 'MI')`
+fn time_cdc_bucket_expr(
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+    bucket_secs: u64,
+) -> Result<String> {
+    if bucket_secs != TIME_CDC_BUCKET_SECS {
+        return Err(Error::InvalidInput(format!(
+            "time-mode bucket_secs must be {TIME_CDC_BUCKET_SECS} (got {bucket_secs})"
+        )));
+    }
+    let q = quote_ident(created_col)?;
+    match created_at_type {
+        OracleColumnType::TimestampTz { .. } | OracleColumnType::TimestampLtz { .. } => {
+            Ok(format!("TRUNC(SYS_EXTRACT_UTC({q}), 'MI')"))
+        }
+        OracleColumnType::Timestamp { .. } | OracleColumnType::Date => {
+            Ok(format!("TRUNC({q}, 'MI')"))
+        }
+        other => Err(Error::InvalidInput(format!(
+            "time-mode created_at column {created_col} must be DATE or TIMESTAMP, found {other:?}"
+        ))),
+    }
+}
+
+/// Index-only `MAX(...)` expression for time-mode change probes.
+fn time_cdc_max_expr(created_col: &str, created_at_type: &OracleColumnType) -> Result<String> {
+    let q = quote_ident(created_col)?;
+    match created_at_type {
+        OracleColumnType::TimestampTz { .. } => Ok(format!("MAX(SYS_EXTRACT_UTC({q}))")),
+        OracleColumnType::TimestampLtz { scale } => Ok(format!(
+            "SYS_EXTRACT_UTC(CAST(MAX({q}) AS TIMESTAMP({}) WITH TIME ZONE))",
+            (*scale).min(9)
+        )),
+        OracleColumnType::Timestamp { .. } | OracleColumnType::Date => Ok(format!("MAX({q})")),
+        other => Err(Error::InvalidInput(format!(
+            "time-mode created_at column {created_col} must be DATE or TIMESTAMP, found {other:?}"
+        ))),
+    }
+}
+
+/// Build the fast-path time-mode CDC range read query:
+/// `SELECT ROWIDTOCHAR(ROWID) AS "CDC_ROWID", ... FROM owner.cdc WHERE created > :1 AND created <= :2`
+/// (no `ORDER BY`; 2 binds: `:1` = lo, `:2` = hi).
+pub fn build_time_cdc_range_query(
+    owner: &str,
+    cdc_table: &str,
+    columns: &[ReadColumn],
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+) -> Result<String> {
+    let select_cols = format_time_cdc_select_list(columns)?;
+    let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let pred = time_cdc_range_predicate(created_col, created_at_type)?;
+    Ok(format!("SELECT {select_cols} FROM {from_ref} WHERE {pred}"))
+}
+
+/// Build the index-only bucket-count settlement query over `(:1, :2]` (2 binds).
+pub fn build_time_cdc_bucket_count_query(
+    owner: &str,
+    cdc_table: &str,
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+    bucket_secs: u64,
+) -> Result<String> {
+    let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let pred = time_cdc_range_predicate(created_col, created_at_type)?;
+    let bucket = time_cdc_bucket_expr(created_col, created_at_type, bucket_secs)?;
+    Ok(format!(
+        "SELECT {bucket} AS bucket_ts, COUNT(*) AS row_cnt \
+         FROM {from_ref} \
+         WHERE {pred} \
+         GROUP BY {bucket}"
+    ))
+}
+
+/// Build the index-only ROWID list query over `(:1, :2]` capped by `ROWNUM <= :3` (3 binds).
+///
+/// Callers pass `limit + 1` as `:3` to detect truncation without a second query.
+pub fn build_time_cdc_rowid_list_query(
+    owner: &str,
+    cdc_table: &str,
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+) -> Result<String> {
+    let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let pred = time_cdc_range_predicate(created_col, created_at_type)?;
+    Ok(format!(
+        "SELECT ROWIDTOCHAR(ROWID) \
+         FROM {from_ref} \
+         WHERE {pred} AND ROWNUM <= :3"
+    ))
+}
+
+/// Build bounded backfill queries fetching rows by `ROWID IN (CHARTOROWID(:1), ...)`
+/// padded to [`IN_BIND_BUCKETS`] (16 / 64 / 256).
+pub fn build_time_cdc_fetch_by_rowid_queries(
+    owner: &str,
+    cdc_table: &str,
+    columns: &[ReadColumn],
+    rowids: &[String],
+) -> Result<Vec<SqlQuery<String>>> {
+    if rowids.is_empty() {
+        return Ok(Vec::new());
+    }
+    for rid in rowids {
+        if rid.is_empty() || rid.len() > 64 || rid.contains('\0') {
+            return Err(Error::InvalidInput(format!(
+                "invalid Oracle ROWID: '{rid}'"
+            )));
+        }
+    }
+    let select_cols = format_time_cdc_select_list(columns)?;
+    let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let mut out = Vec::new();
+    for binds in padded_batches_cloned(rowids, IN_BIND_BUCKETS) {
+        let in_list = (1..=binds.len())
+            .map(|i| format!("CHARTOROWID(:{i})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("SELECT {select_cols} FROM {from_ref} WHERE ROWID IN ({in_list})");
+        out.push((sql, binds));
+    }
+    Ok(out)
+}
+
+/// Build a capped index-only row count estimate over `(:1, :2]` for range splitting
+/// (`ROWNUM <= :3`; 3 binds).
+pub fn build_time_cdc_range_estimate_query(
+    owner: &str,
+    cdc_table: &str,
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+) -> Result<String> {
+    let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let pred = time_cdc_range_predicate(created_col, created_at_type)?;
+    Ok(format!(
+        "SELECT COUNT(*) FROM {from_ref} WHERE {pred} AND ROWNUM <= :3"
+    ))
+}
+
+/// Target CDC table descriptor for time-mode `MAX(created_at)` change-probe queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeChangeProbeTarget {
+    pub tag: String,
+    pub owner: String,
+    pub cdc_table: String,
+    pub created_at_column: String,
+    pub created_at_type: OracleColumnType,
+}
+
+impl TimeChangeProbeTarget {
+    pub fn new(
+        tag: impl Into<String>,
+        owner: impl Into<String>,
+        cdc_table: impl Into<String>,
+        created_at_column: impl Into<String>,
+        created_at_type: OracleColumnType,
+    ) -> Self {
+        Self {
+            tag: tag.into(),
+            owner: owner.into(),
+            cdc_table: cdc_table.into(),
+            created_at_column: created_at_column.into(),
+            created_at_type,
+        }
+    }
+}
+
+/// Build bounded grouped `UNION ALL` change-probe queries for time-mode CDC tables.
+///
+/// Each branch uses an index-only `MAX` expression (`MAX(SYS_EXTRACT_UTC(col))` for
+/// `TIMESTAMP WITH TIME ZONE`) and binds the tag as `:i`.
+pub fn build_time_cdc_change_probe_queries(
+    targets: &[TimeChangeProbeTarget],
+    group_size: usize,
+) -> Result<Vec<SqlQuery<String>>> {
+    if group_size == 0 {
+        return Err(Error::InvalidInput(
+            "change probe group_size must be positive".into(),
+        ));
+    }
+    targets
+        .chunks(group_size.min(32))
+        .map(|group| {
+            let mut branches = Vec::with_capacity(group.len());
+            let mut tags = Vec::with_capacity(group.len());
+            for t in group {
+                if t.tag.is_empty() || t.tag.len() > 4000 || t.tag.contains('\0') {
+                    return Err(Error::InvalidInput("invalid change-probe tag".into()));
+                }
+                let table_ref = format_table_ref(&t.owner, &t.cdc_table, None)?;
+                let max_expr = time_cdc_max_expr(&t.created_at_column, &t.created_at_type)?;
+                tags.push(t.tag.clone());
+                branches.push(format!(
+                    "SELECT :{} AS tbl_tag, {max_expr} AS max_created_at FROM {table_ref}",
+                    tags.len()
+                ));
+            }
+            Ok((branches.join(" UNION ALL "), tags))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -862,6 +1140,173 @@ mod tests {
             ffs,
             build_index_ffs_ntile_sql("mfg", "work_order", None, "PK_WORK_ORDER", "ORDER_ID", 1700)
                 .unwrap()
+        );
+    }
+
+    fn time_cdc_cols(created_ty: OracleColumnType, with_scn: bool) -> Vec<ReadColumn> {
+        let mut cols = vec![
+            ReadColumn {
+                name: CDC_ROWID_ALIAS.into(),
+                oracle_type: OracleColumnType::Varchar2 { byte_len: 32 },
+                arrow_type: DataType::Utf8,
+            },
+            ReadColumn {
+                name: "OP_TYPE".into(),
+                oracle_type: OracleColumnType::Char { byte_len: 1 },
+                arrow_type: DataType::Utf8,
+            },
+            ReadColumn {
+                name: "CDC_CREATED_AT".into(),
+                oracle_type: created_ty,
+                arrow_type: DataType::Timestamp(
+                    arrow::datatypes::TimeUnit::Microsecond,
+                    Some("UTC".into()),
+                ),
+            },
+        ];
+        if with_scn {
+            cols.push(ReadColumn {
+                name: "CDC_SCN".into(),
+                oracle_type: OracleColumnType::Number {
+                    precision: Some(19),
+                    scale: Some(0),
+                },
+                arrow_type: DataType::Int64,
+            });
+        }
+        cols.extend(rc(&["ORDER_ID", "STATUS"]));
+        cols
+    }
+
+    #[test]
+    fn time_cdc_range_and_bucket_queries_exact_text_and_binds() {
+        let ts = OracleColumnType::Timestamp { scale: 6 };
+        let tstz = OracleColumnType::TimestampTz { scale: 6 };
+        let tsltz = OracleColumnType::TimestampLtz { scale: 6 };
+
+        // 2a. Fast range read (no ORDER BY, 2 binds)
+        let q_ts = build_time_cdc_range_query(
+            "mfg",
+            "wo_cdc",
+            &time_cdc_cols(ts.clone(), false),
+            "CDC_CREATED_AT",
+            &ts,
+        )
+        .unwrap();
+        assert_eq!(
+            q_ts,
+            "SELECT ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", \"CDC_CREATED_AT\", \"ORDER_ID\", \"STATUS\" \
+             FROM \"MFG\".\"WO_CDC\" \
+             WHERE \"CDC_CREATED_AT\" > :1 AND \"CDC_CREATED_AT\" <= :2"
+        );
+        assert!(!q_ts.contains("ORDER BY"));
+
+        let q_tstz = build_time_cdc_range_query(
+            "mfg",
+            "wo_cdc",
+            &time_cdc_cols(tstz.clone(), true),
+            "CDC_CREATED_AT",
+            &tstz,
+        )
+        .unwrap();
+        assert_eq!(
+            q_tstz,
+            "SELECT ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") AS \"CDC_CREATED_AT\", \"CDC_SCN\", \"ORDER_ID\", \"STATUS\" \
+             FROM \"MFG\".\"WO_CDC\" \
+             WHERE SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") > :1 AND SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") <= :2"
+        );
+
+        let q_tsltz = build_time_cdc_range_query(
+            "mfg",
+            "wo_cdc",
+            &time_cdc_cols(tsltz.clone(), false),
+            "CDC_CREATED_AT",
+            &tsltz,
+        )
+        .unwrap();
+        assert_eq!(
+            q_tsltz,
+            "SELECT ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", SYS_EXTRACT_UTC(CAST(\"CDC_CREATED_AT\" AS TIMESTAMP(6) WITH TIME ZONE)) AS \"CDC_CREATED_AT\", \"ORDER_ID\", \"STATUS\" \
+             FROM \"MFG\".\"WO_CDC\" \
+             WHERE \"CDC_CREATED_AT\" > FROM_TZ(:1, 'UTC') AND \"CDC_CREATED_AT\" <= FROM_TZ(:2, 'UTC')"
+        );
+
+        // 2b. Bucket count (60s only, 2 binds)
+        assert_eq!(
+            build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ts, 60).unwrap(),
+            "SELECT TRUNC(\"CDC_CREATED_AT\", 'MI') AS bucket_ts, COUNT(*) AS row_cnt \
+             FROM \"MFG\".\"WO_CDC\" \
+             WHERE \"CDC_CREATED_AT\" > :1 AND \"CDC_CREATED_AT\" <= :2 \
+             GROUP BY TRUNC(\"CDC_CREATED_AT\", 'MI')"
+        );
+        assert_eq!(
+            build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &tstz, 60)
+                .unwrap(),
+            "SELECT TRUNC(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\"), 'MI') AS bucket_ts, COUNT(*) AS row_cnt \
+             FROM \"MFG\".\"WO_CDC\" \
+             WHERE SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") > :1 AND SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") <= :2 \
+             GROUP BY TRUNC(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\"), 'MI')"
+        );
+        assert!(
+            build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ts, 300).is_err()
+        );
+    }
+
+    #[test]
+    fn time_cdc_rowid_list_fetch_estimate_and_change_probe_shapes() {
+        let ts = OracleColumnType::Timestamp { scale: 6 };
+        let tstz = OracleColumnType::TimestampTz { scale: 6 };
+        let tsltz = OracleColumnType::TimestampLtz { scale: 6 };
+
+        // 2c. ROWID list (3 binds)
+        assert_eq!(
+            build_time_cdc_rowid_list_query("mfg", "wo_cdc", "CDC_CREATED_AT", &tstz).unwrap(),
+            "SELECT ROWIDTOCHAR(ROWID) \
+             FROM \"MFG\".\"WO_CDC\" \
+             WHERE SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") > :1 AND SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") <= :2 AND ROWNUM <= :3"
+        );
+
+        // 2d. Fetch by ROWID with 16/64/256 padding
+        let cols = time_cdc_cols(ts.clone(), false);
+        let rids: Vec<String> = (1..=3).map(|i| format!("AAARid000000000{i:03}")).collect();
+        let queries = build_time_cdc_fetch_by_rowid_queries("mfg", "wo_cdc", &cols, &rids).unwrap();
+        assert_eq!(queries.len(), 1);
+        assert_eq!(queries[0].1.len(), 16);
+        assert_eq!(queries[0].1[15], rids[2]);
+        assert!(
+            queries[0]
+                .0
+                .contains("WHERE ROWID IN (CHARTOROWID(:1), CHARTOROWID(:2),")
+        );
+        assert!(queries[0].0.ends_with("CHARTOROWID(:16))"));
+
+        let many: Vec<String> = (1..=260).map(|i| format!("AAARid000000{i:06}")).collect();
+        let multi = build_time_cdc_fetch_by_rowid_queries("mfg", "wo_cdc", &cols, &many).unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].1.len(), 256);
+        assert_eq!(multi[1].1.len(), 16);
+
+        // 2e. Range estimate (3 binds) & change probe (index-only MAX)
+        assert_eq!(
+            build_time_cdc_range_estimate_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ts).unwrap(),
+            "SELECT COUNT(*) FROM \"MFG\".\"WO_CDC\" WHERE \"CDC_CREATED_AT\" > :1 AND \"CDC_CREATED_AT\" <= :2 AND ROWNUM <= :3"
+        );
+
+        let targets = vec![
+            TimeChangeProbeTarget::new("t1", "mfg", "q_ts", "CDC_CREATED_AT", ts),
+            TimeChangeProbeTarget::new("t2", "mfg", "q_tstz", "CDC_CREATED_AT", tstz),
+            TimeChangeProbeTarget::new("t3", "mfg", "q_tsltz", "CDC_CREATED_AT", tsltz),
+        ];
+        let probes = build_time_cdc_change_probe_queries(&targets, 32).unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].1, vec!["t1", "t2", "t3"]);
+        assert_eq!(
+            probes[0].0,
+            "SELECT :1 AS tbl_tag, MAX(\"CDC_CREATED_AT\") AS max_created_at FROM \"MFG\".\"Q_TS\" \
+             UNION ALL \
+             SELECT :2 AS tbl_tag, MAX(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\")) AS max_created_at FROM \"MFG\".\"Q_TSTZ\" \
+             UNION ALL \
+             SELECT :3 AS tbl_tag, SYS_EXTRACT_UTC(CAST(MAX(\"CDC_CREATED_AT\") AS TIMESTAMP(6) WITH TIME ZONE)) AS max_created_at FROM \"MFG\".\"Q_TSLTZ\""
         );
     }
 }
