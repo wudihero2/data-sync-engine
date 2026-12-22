@@ -8,11 +8,11 @@
 use async_trait::async_trait;
 use dse_core::traits::{ConcurrencyLimiter, Lease, LeaseStore, Notifier, WorkQueue};
 use dse_core::{Error, Result, Split};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use futures_util::StreamExt;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::task::JoinHandle;
 
 /// Shared graceful-shutdown signal: stop claiming new work, finish in-flight batch, release leases.
 #[derive(Debug, Default, Clone)]
@@ -94,13 +94,149 @@ pub fn enumerator_lease_key(table: &str) -> String {
     format!("enum:{table}")
 }
 
+struct EnumRenewalEntry {
+    leases: Arc<dyn LeaseStore>,
+    lease: Lease,
+    ttl: Duration,
+    interval: Duration,
+    next_due: tokio::time::Instant,
+    lost: Arc<AtomicBool>,
+}
+
+struct EnumRenewalHub {
+    runtime_id: tokio::runtime::Id,
+    entries: Mutex<HashMap<u64, EnumRenewalEntry>>,
+    notify: tokio::sync::Notify,
+}
+
+static ENUM_RENEWAL_HUBS: OnceLock<Mutex<HashMap<tokio::runtime::Id, Arc<EnumRenewalHub>>>> =
+    OnceLock::new();
+static NEXT_ENUM_RENEWAL_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_ENUM_RENEWAL_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of active shared `EnumeratorLease` renewal hub tasks across Tokio runtimes.
+#[doc(hidden)]
+pub fn active_enumerator_renewal_tasks() -> usize {
+    ACTIVE_ENUM_RENEWAL_TASKS.load(Ordering::SeqCst)
+}
+
+fn enum_hubs_map() -> &'static Mutex<HashMap<tokio::runtime::Id, Arc<EnumRenewalHub>>> {
+    ENUM_RENEWAL_HUBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct EnumHubTaskGuard;
+impl Drop for EnumHubTaskGuard {
+    fn drop(&mut self) {
+        ACTIVE_ENUM_RENEWAL_TASKS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn run_enum_renewal_hub(hub: Arc<EnumRenewalHub>) {
+    ACTIVE_ENUM_RENEWAL_TASKS.fetch_add(1, Ordering::SeqCst);
+    let _task_guard = EnumHubTaskGuard;
+    loop {
+        let now = tokio::time::Instant::now();
+        let (due, earliest) = {
+            let mut entries = hub.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|_, e| !e.lost.load(Ordering::SeqCst));
+            if entries.is_empty() {
+                drop(entries);
+                let mut map = enum_hubs_map().lock().unwrap_or_else(|e| e.into_inner());
+                let still_empty = hub
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if still_empty {
+                    if map
+                        .get(&hub.runtime_id)
+                        .is_some_and(|h| Arc::ptr_eq(h, &hub))
+                    {
+                        map.remove(&hub.runtime_id);
+                    }
+                    break;
+                }
+                continue;
+            }
+            let mut due = Vec::new();
+            let mut earliest: Option<tokio::time::Instant> = None;
+            for (&id, entry) in entries.iter() {
+                if entry.next_due <= now {
+                    due.push((
+                        id,
+                        Arc::clone(&entry.leases),
+                        entry.lease.clone(),
+                        entry.ttl,
+                        entry.interval,
+                        Arc::clone(&entry.lost),
+                    ));
+                } else {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(entry.next_due),
+                        None => entry.next_due,
+                    });
+                }
+            }
+            (due, earliest)
+        };
+
+        if !due.is_empty() {
+            let hub_ref = &hub;
+            futures_util::stream::iter(due)
+                .for_each_concurrent(16, |(id, leases, lease, ttl, interval, lost)| async move {
+                    if lost.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let res = leases.renew(&lease, ttl).await;
+                    let mut entries = hub_ref.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    match res {
+                        Ok(()) => {
+                            if let Some(entry) = entries.get_mut(&id) {
+                                entry.next_due = tokio::time::Instant::now() + interval;
+                            }
+                        }
+                        Err(_) => {
+                            lost.store(true, Ordering::SeqCst);
+                            entries.remove(&id);
+                        }
+                    }
+                })
+                .await;
+            continue;
+        }
+
+        if let Some(when) = earliest {
+            tokio::select! {
+                _ = tokio::time::sleep_until(when) => {}
+                _ = hub.notify.notified() => {}
+            }
+        }
+    }
+}
+
+struct EnumRenewalReg {
+    hub: Arc<EnumRenewalHub>,
+    id: u64,
+}
+
+impl Drop for EnumRenewalReg {
+    fn drop(&mut self) {
+        self.hub
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+        self.hub.notify.notify_one();
+    }
+}
+
 /// Sticky Enumerator lease guard with fencing token tracking and optional background renewal.
 pub struct EnumeratorLease {
     leases: Arc<dyn LeaseStore>,
     lease: Option<Lease>,
     ttl: Duration,
     lost: Arc<AtomicBool>,
-    renew_task: Option<JoinHandle<()>>,
+    renew_reg: Option<EnumRenewalReg>,
 }
 
 impl EnumeratorLease {
@@ -130,33 +266,58 @@ impl EnumeratorLease {
             lease: Some(lease),
             ttl,
             lost: Arc::new(AtomicBool::new(false)),
-            renew_task: None,
+            renew_reg: None,
         }))
     }
 
-    /// Spawn a background renewal loop that marks the lease lost immediately on `StaleToken`.
+    /// Register this lease in the shared worker-level renewal loop that marks the lease lost
+    /// immediately on renewal failure (consolidating all per-table leases into one task).
     pub fn start_background_renewal(&mut self, interval: Duration) {
-        if self.renew_task.is_some() {
+        if self.renew_reg.is_some() {
             return;
         }
         let Some(lease) = self.lease.clone() else {
             return;
         };
-        let leases = Arc::clone(&self.leases);
-        let ttl = self.ttl;
-        let lost = Arc::clone(&self.lost);
-        self.renew_task = Some(tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(interval).await;
-                if lost.load(Ordering::SeqCst) {
-                    break;
-                }
-                if leases.renew(&lease, ttl).await.is_err() {
-                    lost.store(true, Ordering::SeqCst);
-                    break;
-                }
+        let interval = interval.max(Duration::from_nanos(1));
+        let entry = EnumRenewalEntry {
+            leases: Arc::clone(&self.leases),
+            lease,
+            ttl: self.ttl,
+            interval,
+            next_due: tokio::time::Instant::now() + interval,
+            lost: Arc::clone(&self.lost),
+        };
+        let id = NEXT_ENUM_RENEWAL_ID.fetch_add(1, Ordering::Relaxed);
+        let handle = tokio::runtime::Handle::current();
+        let runtime_id = handle.id();
+        let (hub, spawn) = {
+            let mut map = enum_hubs_map().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&runtime_id).cloned() {
+                existing
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, entry);
+                (existing, false)
+            } else {
+                let mut entries = HashMap::new();
+                entries.insert(id, entry);
+                let hub = Arc::new(EnumRenewalHub {
+                    runtime_id,
+                    entries: Mutex::new(entries),
+                    notify: tokio::sync::Notify::new(),
+                });
+                map.insert(runtime_id, Arc::clone(&hub));
+                (hub, true)
             }
-        }));
+        };
+        if spawn {
+            handle.spawn(run_enum_renewal_hub(Arc::clone(&hub)));
+        } else {
+            hub.notify.notify_one();
+        }
+        self.renew_reg = Some(EnumRenewalReg { hub, id });
     }
 
     pub fn fencing_token(&self) -> u64 {
@@ -190,9 +351,7 @@ impl EnumeratorLease {
 
     /// Gracefully stop background renewal and release the lease.
     pub async fn release(mut self) -> Result<()> {
-        if let Some(handle) = self.renew_task.take() {
-            handle.abort();
-        }
+        self.renew_reg.take();
         if let Some(lease) = self.lease.take() {
             // Ignore StaleToken on graceful release if lease already expired.
             match self.leases.release(&lease).await {
@@ -207,9 +366,7 @@ impl EnumeratorLease {
 
 impl Drop for EnumeratorLease {
     fn drop(&mut self) {
-        if let Some(handle) = self.renew_task.take() {
-            handle.abort();
-        }
+        self.renew_reg.take();
     }
 }
 

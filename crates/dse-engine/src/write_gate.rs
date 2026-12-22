@@ -12,10 +12,11 @@
 use dse_coord_local::Clock;
 use dse_core::traits::{ConcurrencyLimiter, Lease, LeaseStore, Notifier};
 use dse_core::{Error, Result};
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -50,52 +51,224 @@ impl WriteGuard {
         }
     }
 }
-struct Renewal {
-    task: tokio::task::JoinHandle<()>,
+#[derive(Clone)]
+enum RenewTarget {
+    Slot(Arc<dyn ConcurrencyLimiter>, Lease),
+    Swap(Arc<dyn LeaseStore>, Lease),
+}
+
+struct WheelEntry {
+    target: RenewTarget,
+    ttl: Duration,
+    interval: Duration,
+    next_due: tokio::time::Instant,
     guard: WriteGuard,
 }
-impl Drop for Renewal {
+
+struct WriteGateWheel {
+    runtime_id: tokio::runtime::Id,
+    entries: Mutex<HashMap<u64, WheelEntry>>,
+    notify: tokio::sync::Notify,
+}
+
+static WRITE_GATE_WHEELS: OnceLock<Mutex<HashMap<tokio::runtime::Id, Arc<WriteGateWheel>>>> =
+    OnceLock::new();
+static NEXT_WHEEL_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_WRITE_GATE_WHEEL_TASKS: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of active shared `WriteGate` renewal wheel tasks across Tokio runtimes.
+#[doc(hidden)]
+pub fn active_write_gate_renewal_tasks() -> usize {
+    ACTIVE_WRITE_GATE_WHEEL_TASKS.load(Ordering::SeqCst)
+}
+
+fn wheels_map() -> &'static Mutex<HashMap<tokio::runtime::Id, Arc<WriteGateWheel>>> {
+    WRITE_GATE_WHEELS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct WheelTaskGuard;
+impl Drop for WheelTaskGuard {
     fn drop(&mut self) {
-        self.task.abort();
+        ACTIVE_WRITE_GATE_WHEEL_TASKS.fetch_sub(1, Ordering::SeqCst);
     }
 }
+
+async fn run_write_gate_wheel(wheel: Arc<WriteGateWheel>) {
+    ACTIVE_WRITE_GATE_WHEEL_TASKS.fetch_add(1, Ordering::SeqCst);
+    let _task_guard = WheelTaskGuard;
+    loop {
+        let now = tokio::time::Instant::now();
+        let (due, earliest) = {
+            let mut entries = wheel.entries.lock().unwrap_or_else(|e| e.into_inner());
+            entries.retain(|_, e| !e.guard.is_lost());
+            if entries.is_empty() {
+                drop(entries);
+                let mut map = wheels_map().lock().unwrap_or_else(|e| e.into_inner());
+                let still_empty = wheel
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if still_empty {
+                    if map
+                        .get(&wheel.runtime_id)
+                        .is_some_and(|w| Arc::ptr_eq(w, &wheel))
+                    {
+                        map.remove(&wheel.runtime_id);
+                    }
+                    break;
+                }
+                continue;
+            }
+            let mut due = Vec::new();
+            let mut earliest: Option<tokio::time::Instant> = None;
+            for (&id, entry) in entries.iter() {
+                if entry.next_due <= now {
+                    due.push((
+                        id,
+                        entry.target.clone(),
+                        entry.ttl,
+                        entry.interval,
+                        entry.guard.clone(),
+                    ));
+                } else {
+                    earliest = Some(match earliest {
+                        Some(cur) => cur.min(entry.next_due),
+                        None => entry.next_due,
+                    });
+                }
+            }
+            (due, earliest)
+        };
+
+        if !due.is_empty() {
+            let wheel_ref = &wheel;
+            futures_util::stream::iter(due)
+                .for_each_concurrent(16, |(id, target, ttl, interval, guard)| async move {
+                    if guard.is_lost() {
+                        return;
+                    }
+                    let res = match target {
+                        RenewTarget::Slot(limiter, lease) => limiter.renew(&lease, ttl).await,
+                        RenewTarget::Swap(store, lease) => store.renew(&lease, ttl).await,
+                    };
+                    let mut entries = wheel_ref.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    match res {
+                        Ok(()) => {
+                            if let Some(entry) = entries.get_mut(&id) {
+                                entry.next_due = tokio::time::Instant::now() + interval;
+                            }
+                        }
+                        Err(_) => {
+                            guard.0.store(true, Ordering::SeqCst);
+                            crate::ops_metrics::record_write_guard_lost();
+                            entries.remove(&id);
+                        }
+                    }
+                })
+                .await;
+            continue;
+        }
+
+        if let Some(when) = earliest {
+            tokio::select! {
+                _ = tokio::time::sleep_until(when) => {}
+                _ = wheel.notify.notified() => {}
+            }
+        }
+    }
+}
+
+struct Renewal {
+    wheel: Arc<WriteGateWheel>,
+    id: u64,
+    cancelled: bool,
+    guard: WriteGuard,
+}
+
+impl Renewal {
+    fn register(target: RenewTarget, ttl: Duration, guard: WriteGuard) -> Self {
+        let interval = (ttl / 3).max(Duration::from_nanos(1));
+        let next_due = tokio::time::Instant::now() + interval;
+        let id = NEXT_WHEEL_ENTRY_ID.fetch_add(1, Ordering::Relaxed);
+        let handle = tokio::runtime::Handle::current();
+        let runtime_id = handle.id();
+        let entry = WheelEntry {
+            target,
+            ttl,
+            interval,
+            next_due,
+            guard: guard.clone(),
+        };
+        let (wheel, spawn) = {
+            let mut map = wheels_map().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&runtime_id).cloned() {
+                existing
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, entry);
+                (existing, false)
+            } else {
+                let mut entries = HashMap::new();
+                entries.insert(id, entry);
+                let wheel = Arc::new(WriteGateWheel {
+                    runtime_id,
+                    entries: Mutex::new(entries),
+                    notify: tokio::sync::Notify::new(),
+                });
+                map.insert(runtime_id, Arc::clone(&wheel));
+                (wheel, true)
+            }
+        };
+        if spawn {
+            handle.spawn(run_write_gate_wheel(Arc::clone(&wheel)));
+        } else {
+            wheel.notify.notify_one();
+        }
+        Self {
+            wheel,
+            id,
+            cancelled: false,
+            guard,
+        }
+    }
+
+    fn cancel(&mut self) {
+        if !self.cancelled {
+            self.cancelled = true;
+            self.wheel
+                .entries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+            self.wheel.notify.notify_one();
+        }
+    }
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 fn renew_slot(
     limiter: Arc<dyn ConcurrencyLimiter>,
     lease: Lease,
     ttl: Duration,
     guard: WriteGuard,
 ) -> Renewal {
-    let health = guard.clone();
-    let task = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep((ttl / 3).max(Duration::from_nanos(1))).await;
-            if limiter.renew(&lease, ttl).await.is_err() {
-                health.0.store(true, Ordering::SeqCst);
-                crate::ops_metrics::record_write_guard_lost();
-                break;
-            }
-        }
-    });
-    Renewal { task, guard }
+    Renewal::register(RenewTarget::Slot(limiter, lease), ttl, guard)
 }
+
 fn renew_swap(
     store: Arc<dyn LeaseStore>,
     lease: Lease,
     ttl: Duration,
     guard: WriteGuard,
 ) -> Renewal {
-    let health = guard.clone();
-    let task = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep((ttl / 3).max(Duration::from_nanos(1))).await;
-            if store.renew(&lease, ttl).await.is_err() {
-                health.0.store(true, Ordering::SeqCst);
-                crate::ops_metrics::record_write_guard_lost();
-                break;
-            }
-        }
-    });
-    Renewal { task, guard }
+    Renewal::register(RenewTarget::Swap(store, lease), ttl, guard)
 }
 
 /// Shared write-gate guard held by a writer while mutating `raw.{table}`.
@@ -114,7 +287,7 @@ impl SharedWritePermit {
     }
     /// Explicitly release the shared write slot back to the limiter.
     pub async fn release(mut self) -> Result<()> {
-        self.renewal.task.abort();
+        self.renewal.cancel();
         if let Some(lease) = self.lease.take() {
             self.limiter.release(&lease).await?;
         }
@@ -397,5 +570,101 @@ impl WriteGate {
             slot_leases: acquired,
             swap_lease: Some(swap_lease),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ManualClock, MemoryNotifier};
+    use dse_coord_local::Local;
+
+    struct SelectiveFailLimiter {
+        inner: Arc<Local>,
+        fail_key: Mutex<Option<String>>,
+        renew_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ConcurrencyLimiter for SelectiveFailLimiter {
+        async fn acquire(
+            &self,
+            scope: &str,
+            owner: &str,
+            limit: usize,
+            ttl: Duration,
+        ) -> Result<Option<Lease>> {
+            ConcurrencyLimiter::acquire(&*self.inner, scope, owner, limit, ttl).await
+        }
+        async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()> {
+            self.renew_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .fail_key
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|k| k == lease.key)
+            {
+                return Err(Error::StaleToken);
+            }
+            ConcurrencyLimiter::renew(&*self.inner, lease, ttl).await
+        }
+        async fn release(&self, lease: &Lease) -> Result<()> {
+            ConcurrencyLimiter::release(&*self.inner, lease).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_wheel_skips_short_writes_and_marks_only_failed_guard_lost() {
+        let clock = Arc::new(ManualClock::new(1_000));
+        let local = Arc::new(Local::new(clock.clone()));
+        let limiter = Arc::new(SelectiveFailLimiter {
+            inner: local.clone(),
+            fail_key: Mutex::new(None),
+            renew_calls: AtomicUsize::new(0),
+        });
+        let gate = WriteGate::new(
+            limiter.clone(),
+            local.clone(),
+            Arc::new(MemoryNotifier::new()),
+            clock,
+            128,
+            Duration::from_secs(15),
+        );
+
+        // 100 short writes (< ttl/3 = 5s) must trigger 0 renew RPCs and at most 1 wheel task.
+        for i in 0..100 {
+            let p = gate
+                .acquire_shared("t_short", &format!("w{i}"))
+                .await
+                .unwrap();
+            assert!(!p.is_lost());
+            p.release().await.unwrap();
+        }
+        assert_eq!(limiter.renew_calls.load(Ordering::SeqCst), 0);
+
+        // 2 long permits held past ttl/3: fail only permit A's renewal and verify A is marked
+        // lost while B stays healthy.
+        let p_a = gate.acquire_shared("t_long", "a").await.unwrap();
+        let p_b = gate.acquire_shared("t_long", "b").await.unwrap();
+        let key_a = p_a.lease.as_ref().unwrap().key.clone();
+        *limiter.fail_key.lock().unwrap() = Some(key_a);
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert!(
+            p_a.is_lost(),
+            "failed renewal in shared wheel must mark affected WriteGuard lost"
+        );
+        assert!(matches!(p_a.guard().check(), Err(Error::StaleToken)));
+        assert!(
+            !p_b.is_lost(),
+            "healthy sibling permit must remain valid when another permit fails"
+        );
+        assert!(limiter.renew_calls.load(Ordering::SeqCst) >= 2);
+        let _ = p_a.release().await;
+        p_b.release().await.unwrap();
     }
 }
