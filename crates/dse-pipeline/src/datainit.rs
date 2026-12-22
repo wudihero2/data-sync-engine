@@ -70,6 +70,14 @@ pub(crate) async fn run_cdc(
     lease: &EnumeratorLease,
 ) -> Result<DataInitOutcome> {
     let table = entry.ddl.binding.schema.table.clone();
+    if entry.ddl.binding.schema.is_time_mode() {
+        // DataInit catches the snapshot up from a SERIAL_ID low watermark; a time-capture queue
+        // has none. A time table is (re)baselined by its stream instead (docs/cdc-time-capture.md).
+        return Err(Error::InvalidInput(format!(
+            "DataInit of {table} is not supported in time-capture mode (the queue table has no \
+             SERIAL_ID); switch the table to serial capture with a serial queue table first"
+        )));
+    }
     if let Some(done) = crate::swap_receipt::recover(
         ctx.control.config().as_ref(),
         ctx.sinks.swap.as_ref(),

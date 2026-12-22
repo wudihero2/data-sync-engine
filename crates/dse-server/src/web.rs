@@ -1574,6 +1574,7 @@ async fn tables_create(
         meta_columns: effective_meta,
         meta_columns_version: 1,
         max_wait_ms,
+        cdc_capture: Default::default(),
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
@@ -1727,6 +1728,8 @@ async fn tables_edit(
         meta_columns: existing.item.meta_columns,
         meta_columns_version: existing.item.meta_columns_version,
         max_wait_ms,
+        // Changed only through the preflighted cdc-capture setter.
+        cdc_capture: existing.item.cdc_capture,
     };
     match state
         .config_repo

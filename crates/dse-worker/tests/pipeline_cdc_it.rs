@@ -273,6 +273,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            cdc_capture: Default::default(),
         };
         let bs_status = bootstrapper
             .bootstrap(&tbl_cfg, Some(&src_cfg))
@@ -344,6 +345,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
                 replication_num: Some(1),
             },
             max_wait_ms: None,
+            cdc_capture: Default::default(),
         };
         let rep = bootstrap_table(&ora_src, &doris, &spec)
             .await

@@ -810,6 +810,37 @@ async fn execute(
                     .map_err(io_err)?;
                 }
             }
+            TablesAction::CdcCapture(args) => {
+                let seg = validate_path_segment("table name", &args.name)?;
+                let mut payload = json!({ "mode": args.mode });
+                for (k, v) in [
+                    ("settle_window_secs", args.settle_window_secs),
+                    ("sweep_interval_secs", args.sweep_interval_secs),
+                    ("safety_lag_ms", args.safety_lag_ms),
+                    ("max_span_secs", args.max_span_secs),
+                ] {
+                    if let Some(v) = v {
+                        payload[k] = json!(v);
+                    }
+                }
+                if let Some(scn) = &args.scn_column {
+                    payload["scn_column"] = json!(scn);
+                }
+                let item: TableItem = api
+                    .post_json(&format!("/api/v1/tables/{seg}/cdc-capture"), &payload)
+                    .await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "table '{}' cdc capture set to {} (version={}); restart its CDC stream \
+                         to apply",
+                        item.name, args.mode, item.version
+                    )
+                    .map_err(io_err)?;
+                }
+            }
             TablesAction::Bootstrap { name } => {
                 let seg = validate_path_segment("table name", &name)?;
                 let status: BootstrapStatusItem = api

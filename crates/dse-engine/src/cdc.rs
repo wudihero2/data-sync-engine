@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-mod time_mode;
+pub mod time_mode;
 
 /// Shared dual-apply directive toggled by [`crate::jobs::DataInitCdcSession`] during DataInit (design 8.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -726,6 +726,7 @@ where
             replication_num: Some(1),
         },
         max_wait_ms: None,
+        cdc_capture: Default::default(),
     };
     let fx = Arc::new(Fx {
         env: env.clone(),

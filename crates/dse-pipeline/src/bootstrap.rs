@@ -5,10 +5,13 @@ use crate::schema::{DorisLocation, engine_schema, table_ddl};
 use crate::source::OracleEngineSource;
 use dse_core::Result;
 use dse_core::meta_columns::MetaColumnNames;
+use dse_core::{CdcCaptureMode, CdcCaptureSpec};
 use dse_engine::TableSchema;
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::{DdlOptions, DdlReport, TableDdl};
-use dse_source_oracle::{CdcColumnNames, SourceSchema, SourceSchemaOptions, TableMeta};
+use dse_source_oracle::{
+    CdcColumnNames, CdcTimeColumnNames, SourceSchema, SourceSchemaOptions, TableMeta,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::warn;
@@ -31,6 +34,24 @@ pub struct TableSpec {
     pub ddl_options: DdlOptions,
     /// Optional per-table CDC flush `max_wait` override in milliseconds (200..=60000).
     pub max_wait_ms: Option<u64>,
+    /// How the CDC queue table is captured (serial `SERIAL_ID` or time capture) and the
+    /// time-capture knobs.
+    pub cdc_capture: CdcCaptureSpec,
+}
+
+impl TableSpec {
+    pub fn is_time_capture(&self) -> bool {
+        self.cdc_capture.mode == CdcCaptureMode::Time
+    }
+
+    /// `cdc_table` as a time-capture queue description (op, created-at, optional SCN).
+    fn time_names(&self, cols: &CdcColumnNames) -> CdcTimeColumnNames {
+        CdcTimeColumnNames {
+            op_type: cols.op_type.clone(),
+            created_at: cols.created_at.clone(),
+            scn: self.cdc_capture.scn_column.clone(),
+        }
+    }
 }
 
 /// What [`bootstrap_table`] found and did.
@@ -68,6 +89,8 @@ pub fn check_leading_indexes(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     match &spec.mode {
+        // Time capture refuses a queue table without a created-at index (`with_time_cdc_table`).
+        SyncMode::Cdc if spec.is_time_capture() => {}
         SyncMode::Cdc => {
             if let (Some(cdc_m), Some((_, cols))) = (cdc_meta, &spec.cdc_table)
                 && !has_leading_index(cdc_m, &cols.serial_id)
@@ -120,7 +143,12 @@ pub async fn bootstrap_table(
             .client()
             .table_metadata_fresh(&spec.owner, cdc_table)
             .await?;
-        source_schema = source_schema.with_cdc_table(&cm, cols)?;
+        source_schema = if spec.is_time_capture() {
+            let names = spec.time_names(&cols);
+            source_schema.with_time_cdc_table(&cm, names)?
+        } else {
+            source_schema.with_cdc_table(&cm, cols)?
+        };
         Some(cm)
     } else {
         None
@@ -152,6 +180,11 @@ pub async fn bootstrap_table(
         spec.ddl_options.clone(),
     );
     let report = ddl.ensure(doris).await?;
+    if spec.is_time_capture() {
+        // Time capture writes `cdc_rowid`; a log created before that column existed must get
+        // it through the gated add-missing operation first (checked, never altered here).
+        ddl.require_optional_log_columns(doris).await?;
+    }
     Ok(BootstrapReport {
         source_schema,
         schema,
@@ -179,6 +212,7 @@ impl BootstrapReport {
             meta_version: spec.meta_version,
             epoch_start_serial: None,
             max_wait_ms: spec.max_wait_ms,
+            cdc_capture: spec.cdc_capture.clone(),
         }
     }
 }
@@ -196,23 +230,34 @@ pub async fn bootstrap_into(
     let rep = bootstrap_table(source, doris, spec).await?;
     let mut entry = rep.entry(spec, dse_engine::EngineSource::source_name(source));
     for (m, owner) in mirrors {
-        let cdc = spec
-            .cdc_table
-            .as_ref()
-            .map(|(t, c)| (t.as_str(), c.clone()));
-        let ms = m
-            .client()
-            .source_schema(owner, &spec.source_table, cdc, &spec.schema_options)
-            .await
-            .map_err(|error| {
-                mirror_schema_error(
-                    error,
-                    &spec.table,
-                    owner,
-                    &spec.source_table,
-                    dse_engine::EngineSource::source_name(*m),
-                )
-            })?;
+        let ms = match &spec.cdc_table {
+            Some((t, c)) if spec.is_time_capture() => {
+                m.client()
+                    .source_schema_time_cdc(
+                        owner,
+                        &spec.source_table,
+                        t,
+                        spec.time_names(c),
+                        &spec.schema_options,
+                    )
+                    .await
+            }
+            cdc => {
+                let cdc = cdc.as_ref().map(|(t, c)| (t.as_str(), c.clone()));
+                m.client()
+                    .source_schema(owner, &spec.source_table, cdc, &spec.schema_options)
+                    .await
+            }
+        }
+        .map_err(|error| {
+            mirror_schema_error(
+                error,
+                &spec.table,
+                owner,
+                &spec.source_table,
+                dse_engine::EngineSource::source_name(*m),
+            )
+        })?;
         let mirror_schema = engine_schema(&ms, &spec.table, spec.meta.clone(), None)?;
         if mirror_schema.columns != rep.schema.columns
             || mirror_schema.unique_key != rep.schema.unique_key
@@ -314,6 +359,7 @@ mod mirror_error_tests {
             },
             ddl_options: DdlOptions::default(),
             max_wait_ms: None,
+            cdc_capture: CdcCaptureSpec::default(),
         };
 
         // CDC without leading SERIAL_ID index -> warns (even if SERIAL_ID is 2nd column).

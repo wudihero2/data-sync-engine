@@ -165,6 +165,8 @@ else
             --test dq_e2e_it --test pipeline_cdc_it --test purge_e2e_it --test scheduler --test worker_pg_it --no-fail-fast -- --test-threads=1
         two_sources=("$oracle_users" crates/dse-pipeline/it/as-mfgb.sh "$oracle_users" dev/it/run-oracle-it.sh)
         run_step pipeline "${two_sources[@]}" dse-pipeline -- -j1 --test distributed --test e2e_it --no-fail-fast -- --test-threads=1 --nocapture
+        # CDC time capture (no sequence): U-only, B+U with key changes, a late commit. ~90 s.
+        run_step pipeline-time "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test time_capture_it -- --test-threads=1 --nocapture
         export DSE_IT_CHAOS_SEEDS="${DSE_IT_CHAOS_SEEDS:-42}"
         run_step chaos env DSE_IT_CHAOS=1 "${two_sources[@]}" dse-systest -- -j1 --test chaos_it -- --test-threads=1 --nocapture
         run_step scale-out env DSE_IT_SCALE_OUT=1 "${two_sources[@]}" dse-systest -- -j1 --test scale_out_it -- --test-threads=1 --nocapture

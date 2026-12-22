@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
+use dse_core::CdcCaptureSpec;
 use dse_core::meta_columns::MetaColumnNames;
 use dse_core::schedule::next_fire;
 use dse_core::traits::{Checkpoint, ConfigStore};
@@ -121,9 +122,18 @@ pub struct SyncTableConfig {
     /// When `None`, falls back to worker global `DSE_PIPELINE_MAX_WAIT_MS` or default (`2000` ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// CDC capture mode (`serial` default, or `time` for queue tables without a sequence) and
+    /// the time-capture knobs. Switching an existing table to time capture goes through
+    /// `POST /api/v1/tables/{name}/cdc-capture`, which runs the preflight first.
+    #[serde(default, skip_serializing_if = "CdcCaptureSpec::is_default")]
+    pub cdc_capture: CdcCaptureSpec,
 }
 
 impl SyncTableConfig {
+    pub fn is_time_capture(&self) -> bool {
+        self.cdc_capture.mode == dse_core::CdcCaptureMode::Time
+    }
+
     /// Deduplicated list of all known source columns (`uk_cols`, `seq_column`, and
     /// `source_columns`) used to validate metadata column name collisions.
     pub fn all_source_columns(&self) -> Vec<String> {
@@ -212,6 +222,12 @@ impl SyncTableConfig {
         }
         if let Some(ms) = self.max_wait_ms {
             dse_core::batching::validate_max_wait_ms(ms)?;
+        }
+        self.cdc_capture.validate()?;
+        if self.is_time_capture() && self.mode != "cdc" {
+            return Err(Error::InvalidInput(
+                "cdc_capture mode 'time' needs mode 'cdc'".into(),
+            ));
         }
         let src_cols = self.all_source_columns();
         let src_refs: Vec<&str> = src_cols.iter().map(String::as_str).collect();
@@ -1095,6 +1111,7 @@ mod tests {
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            cdc_capture: Default::default(),
         };
         assert!(base.validate().is_err());
 
@@ -1128,6 +1145,24 @@ mod tests {
         mw.max_wait_ms = Some(60_000);
         assert!(mw.validate().is_ok());
         mw.max_wait_ms = Some(2_000);
+        mw.validate().unwrap();
+        // Time capture: knobs validated, CDC mode only.
+        let mut tc = mw.clone();
+        tc.mode = "cdc".into();
+        tc.cdc_table = Some("MFGA.LOT_HIST_CDC".into());
+        tc.cdc_capture = CdcCaptureSpec::time();
+        tc.validate().unwrap();
+        tc.cdc_capture.settle_window_secs = Some(90);
+        assert!(tc.validate().is_err());
+        tc.cdc_capture = CdcCaptureSpec::time();
+        tc.mode = "batch_incr".into();
+        tc.seq_column = Some("UPDATED_AT".into());
+        assert!(tc.validate().is_err());
+        let json = serde_json::to_value(&mw).unwrap();
+        assert!(
+            json.get("cdc_capture").is_none(),
+            "serial tables keep the old JSON"
+        );
         assert!(mw.validate().is_ok());
     }
 

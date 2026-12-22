@@ -325,6 +325,7 @@ mod tests {
             meta_columns: MetaColumnNames::with_overrides([(MetaColumn::Seq, "dse_seq")]).unwrap(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            cdc_capture: Default::default(),
         }
     }
 

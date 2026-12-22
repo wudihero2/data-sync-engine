@@ -80,11 +80,12 @@ pub enum AlertKind {
     ApprovalPending,
     DqInconclusive,
     WorkItemFailed,
+    TimeCaptureRowsDeleted,
 }
 
 impl AlertKind {
     /// Complete catalogue of all system alerts in stable code order.
-    pub const ALL: [AlertKind; 12] = [
+    pub const ALL: [AlertKind; 13] = [
         Self::DqDiff,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -97,6 +98,7 @@ impl AlertKind {
         Self::ApprovalPending,
         Self::DqInconclusive,
         Self::WorkItemFailed,
+        Self::TimeCaptureRowsDeleted,
     ];
 
     /// Stable, immutable alert code (referenced in `docs/runbook.md` and webhook/SMTP headers).
@@ -114,6 +116,7 @@ impl AlertKind {
             Self::ApprovalPending => "DSE-010",
             Self::DqInconclusive => "DSE-011",
             Self::WorkItemFailed => "DSE-012",
+            Self::TimeCaptureRowsDeleted => "DSE-013",
         }
     }
 
@@ -127,7 +130,8 @@ impl AlertKind {
             Self::DqDiff
             | Self::WriteGateDrainTimeout
             | Self::DataInitFailure
-            | Self::WorkItemFailed => AlertSeverity::Critical,
+            | Self::WorkItemFailed
+            | Self::TimeCaptureRowsDeleted => AlertSeverity::Critical,
             Self::SuspectHole
             | Self::LagOverThreshold
             | Self::AimdFloorPause
@@ -165,6 +169,10 @@ impl AlertKind {
             (Self::DqInconclusive, AlertLang::En) => "Data Quality Check Inconclusive",
             (Self::WorkItemFailed, AlertLang::ZhTw) => "工作項目永久失敗（Failed）",
             (Self::WorkItemFailed, AlertLang::En) => "Work Item Terminally Failed",
+            (Self::TimeCaptureRowsDeleted, AlertLang::ZhTw) => "時間擷取佇列列被刪除（已暫停）",
+            (Self::TimeCaptureRowsDeleted, AlertLang::En) => {
+                "Time Capture Queue Rows Deleted (Paused)"
+            }
         }
     }
 
@@ -309,6 +317,18 @@ impl AlertKind {
                 format!("[{}] Work Item Failed: {} ({})", self.code(), table, action),
                 format!(
                     "Work item {action} for table {table} (worker {actor}) failed terminally and is marked Failed (will not auto-retry). Reason: {detail}. Fix the underlying cause and rerun explicitly from /jobs or the API."
+                ),
+            ),
+            (Self::TimeCaptureRowsDeleted, AlertLang::ZhTw) => (
+                format!("[{}] 時間擷取佇列列被刪除: {}", self.code(), table),
+                format!(
+                    "表 {table}（來源 {source}）的 CDC 佇列表在結算窗口內的列數少於已寫入 log 的列數，代表佇列列被刪除或搬移（MOVE/SHRINK 會改變 ROWID）。時間擷取已暫停，這些時間桶不會結算。詳情：{detail}。請排查後依 runbook 重新建立基準（rebaseline）。"
+                ),
+            ),
+            (Self::TimeCaptureRowsDeleted, AlertLang::En) => (
+                format!("[{}] Time Capture Rows Deleted on {}", self.code(), table),
+                format!(
+                    "The CDC queue table of {table} (source {source}) holds fewer rows than were shipped inside the settle window: rows were deleted or moved (MOVE/SHRINK changes ROWIDs). Time capture is paused and will not settle those buckets. Details: {detail}. Investigate, then re-baseline per runbook."
                 ),
             ),
             (Self::ApprovalPending, AlertLang::ZhTw) => (
@@ -709,7 +729,7 @@ mod tests {
             assert!(!en.message.is_empty());
             assert_ne!(zh.subject, en.subject);
         }
-        assert_eq!(codes.len(), 12);
+        assert_eq!(codes.len(), 13);
     }
 
     #[test]

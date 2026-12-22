@@ -56,6 +56,10 @@ pub fn api_router() -> Router<AppState> {
             post(api_tables_bootstrap),
         )
         .route(
+            "/api/v1/tables/{name}/cdc-capture",
+            post(api_tables_cdc_capture),
+        )
+        .route(
             "/api/v1/schedules",
             get(api_schedules_list).post(api_schedules_create),
         )
@@ -2625,6 +2629,112 @@ async fn api_tables_bootstrap(
     }
 }
 
+/// Why a capture-mode change of `current` to `next` is refused, if it is.
+pub fn cdc_capture_change_error(
+    current: &SyncTableConfig,
+    next: &dse_core::CdcCaptureSpec,
+) -> Option<String> {
+    use dse_core::CdcCaptureMode;
+    if current.mode != "cdc" {
+        return Some(format!(
+            "table '{}' is mode '{}'; a capture mode applies to cdc tables only",
+            current.name, current.mode
+        ));
+    }
+    if let Err(e) = next.validate() {
+        return Some(e.to_string());
+    }
+    if current.cdc_capture.mode == CdcCaptureMode::Time && next.mode == CdcCaptureMode::Serial {
+        return Some(format!(
+            "table '{}' cannot switch from time capture back to serial; run DataInit with a \
+             serial queue table instead",
+            current.name
+        ));
+    }
+    None
+}
+
+/// Set a CDC table's capture mode and time-capture knobs. Switching to time capture runs the
+/// bootstrap preflight with the new settings first (the queue table has a created-at index,
+/// the Doris log has `cdc_rowid`; a log without it must get the gated add-missing first) and
+/// refuses on failure. The running CDC stream picks the change up when it is restarted
+/// (serial to time = rebaseline, see docs/cdc-time-capture.md).
+async fn api_tables_cdc_capture(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<dse_core::CdcCaptureSpec>,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/tables/{name}/cdc-capture",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let (version, table) = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => (v.version, v.item),
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    if let Some(msg) = cdc_capture_change_error(&table, &body) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_input", msg);
+    }
+    let mut next = table.clone();
+    next.cdc_capture = body;
+    if next.is_time_capture() {
+        let Some(ref bootstrapper) = state.bootstrapper else {
+            return api_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "bootstrap_unconfigured",
+                "time capture needs the bootstrap preflight; the table bootstrapper is not \
+                 configured on this server",
+            );
+        };
+        let source = match state.config_repo.get_source(&next.source).await {
+            Ok(opt) => opt.map(|v| v.item),
+            Err(e) => return map_core_error(e),
+        };
+        if let Err(e) = bootstrapper.bootstrap(&next, source.as_ref()).await {
+            return api_error(
+                StatusCode::CONFLICT,
+                "preflight_failed",
+                format!("time capture preflight failed for '{name}': {e}"),
+            );
+        }
+    }
+    match state.config_repo.put_table(next, Some(version)).await {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "table.cdc_capture",
+                &saved.item.name,
+                serde_json::to_value(&table.cdc_capture).ok(),
+                serde_json::to_value(&saved.item.cdc_capture).ok(),
+                "ok",
+            )
+            .await;
+            let item = build_api_table(&state, saved.version, saved.item, Utc::now()).await;
+            (StatusCode::OK, Json(item)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
 async fn api_schedules_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2757,5 +2867,61 @@ mod add_missing_tests {
         let p: dse_jobs::RenameMetaColumnsParams = serde_json::from_value(v).unwrap();
         assert_eq!(p.to_version(), 4);
         assert_eq!(p.target, dse_jobs::MetaRenameTarget::AddMissing);
+    }
+}
+
+#[cfg(test)]
+mod cdc_capture_tests {
+    use super::cdc_capture_change_error;
+    use crate::models::SyncTableConfig;
+    use dse_core::CdcCaptureSpec;
+    use dse_core::meta_columns::MetaColumnNames;
+
+    fn table(mode: &str) -> SyncTableConfig {
+        SyncTableConfig {
+            name: "lot_hist".into(),
+            source: "ora_mfga".into(),
+            mode: mode.into(),
+            src_table: "MFGA.LOT_HIST".into(),
+            cdc_table: Some("MFGA.LOT_HIST_CDC".into()),
+            uk_cols: vec!["LOT_ID".into()],
+            seq_column: Some("UPDATED_AT".into()),
+            group_commit: "off".into(),
+            two_phase_commit: false,
+            paused: false,
+            source_columns: vec![],
+            meta_columns: MetaColumnNames::defaults(),
+            meta_columns_version: 1,
+            max_wait_ms: None,
+            cdc_capture: CdcCaptureSpec::default(),
+        }
+    }
+
+    #[test]
+    fn capture_change_rules() {
+        let serial = table("cdc");
+        assert_eq!(
+            cdc_capture_change_error(&serial, &CdcCaptureSpec::time()),
+            None
+        );
+        let mut bad = CdcCaptureSpec::time();
+        bad.settle_window_secs = Some(90);
+        assert!(cdc_capture_change_error(&serial, &bad).is_some());
+        let incr = table("batch_incr");
+        assert!(
+            cdc_capture_change_error(&incr, &CdcCaptureSpec::time())
+                .unwrap()
+                .contains("cdc tables only")
+        );
+        let mut time = table("cdc");
+        time.cdc_capture = CdcCaptureSpec::time();
+        let mut knobs = CdcCaptureSpec::time();
+        knobs.sweep_interval_secs = Some(30);
+        assert_eq!(cdc_capture_change_error(&time, &knobs), None);
+        assert!(
+            cdc_capture_change_error(&time, &CdcCaptureSpec::default())
+                .unwrap()
+                .contains("back to serial")
+        );
     }
 }

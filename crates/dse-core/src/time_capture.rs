@@ -80,6 +80,10 @@ pub struct CdcCaptureSpec {
     pub safety_lag_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_span_secs: Option<u64>,
+    /// Optional queue-table SCN column (e.g. `CDC_SCN`); when set, rows are ordered by SCN
+    /// instead of the created-at time (robust to RAC clock skew and clock steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scn_column: Option<String>,
 }
 
 impl CdcCaptureSpec {
@@ -118,6 +122,23 @@ impl CdcCaptureSpec {
     /// Validate the knobs (only meaningful in time mode, but always checked so a later switch
     /// to time mode cannot start with a bad config).
     pub fn validate(&self) -> Result<()> {
+        if let Some(scn) = &self.scn_column {
+            let ok = !scn.is_empty()
+                && scn.len() <= 128
+                && scn
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '#');
+            if !ok {
+                return Err(Error::InvalidInput(format!(
+                    "cdc capture scn_column {scn:?} is not a plain Oracle identifier"
+                )));
+            }
+            if self.mode != CdcCaptureMode::Time {
+                return Err(Error::InvalidInput(
+                    "cdc capture scn_column needs mode \"time\"".into(),
+                ));
+            }
+        }
         self.time_config().map(|_| ())
     }
 }

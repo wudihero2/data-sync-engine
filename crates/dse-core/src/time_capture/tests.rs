@@ -933,6 +933,9 @@ fn capture_spec_defaults_and_validation() {
     .unwrap();
     let c = custom.time_config().unwrap();
     assert_eq!(c.settle_window, Duration::from_secs(600));
+    let scn: CdcCaptureSpec =
+        serde_json::from_str(r#"{"mode":"time","scn_column":"CDC_SCN"}"#).unwrap();
+    scn.validate().unwrap();
     assert_eq!(c.safety_lag, Duration::from_millis(500));
     for bad in [
         r#"{"settle_window_secs":90}"#, // not a multiple of the 60 s bucket
@@ -940,6 +943,9 @@ fn capture_spec_defaults_and_validation() {
         r#"{"max_span_secs":0}"#,
         r#"{"sweep_interval_secs":0}"#,
         r#"{"max_span_secs":7201}"#,
+        r#"{"scn_column":"CDC_SCN"}"#, // SCN ordering is a time-mode setting
+        r#"{"mode":"time","scn_column":"CDC SCN"}"#,
+        r#"{"mode":"time","scn_column":""}"#,
     ] {
         let s: CdcCaptureSpec = serde_json::from_str(bad).unwrap();
         assert!(s.validate().is_err(), "{bad}");

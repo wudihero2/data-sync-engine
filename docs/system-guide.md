@@ -193,6 +193,14 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 
 註：CDC 表的 `cdc_stream` 工作由對應的排程（`schedule:{名稱}`）或 k8s/s3 換主時的 `CdcTableReconciler` 負責入列，建表／編輯本身不會直接入列工作。每張表可選擇設定 `max_wait_ms`（200 ms～60 秒），控制 CDC 小批次寫進 Doris 的最長等待時間；解析優先順序為單表 `max_wait_ms` > worker 全域環境變數 `DSE_PIPELINE_MAX_WAIT_MS` > 預設 2000 ms（2 秒）。
 
+**CDC 擷取模式（`cdc_capture`）**：CDC 表預設是 `serial` 模式（queue table 有 `SERIAL_ID` 序號，靠缺號追蹤保證不漏）。queue table 不能用 sequence 時，可以改用 `time` 模式（時間擷取）：
+
+- queue table 只需要 `CDC_CREATED_AT`（要有索引）、`OP_TYPE`，可選 `CDC_SCN`。trigger 範本在 `dev/spikes/cdc-time-capture/templates/`：PK 不會變的表用只記 `U` 的範本，PK 可能變的表用「改到 PK 才記 `B`」的範本。
+- 引擎每輪用一條語句讀 Oracle 時間和 `MAX(CDC_CREATED_AT)`，有新資料才依時間範圍讀取；每隔 `sweep_interval_secs` 做一次只讀索引的分鐘桶 `COUNT`，把晚 commit 的列用 ROWID 補抓回來。結算窗口（`settle_window_secs`，預設 2 小時）要大於最長的交易。
+- 結算窗口內**不能刪除或搬移**（`MOVE`／`SHRINK`）queue table 的列。發現筆數變少時，該表暫停並發出 `DSE-013` 告警。
+- 切換方式：`dse tables cdc-capture <表> --mode time`（或 `POST /api/v1/tables/{name}/cdc-capture`）。切換前會先檢查 queue table 的索引和 Doris log 的 `cdc_rowid` 欄位；缺欄位時請先跑 `dse meta add-missing`。切換後重新啟動該表的 CDC stream，serial → time 會自動重新建立基準（世代 +1，重抓一個結算窗口）。不能從 time 換回 serial。
+- time 表目前不支援 DataInit 和 SwitchSource，Reconcile／DQ／Purge 也還是號碼版。細節與限制見 [CDC 時間擷取](cdc-time-capture.md) 第 7 節。
+
 暫停不會放掉租約：持有這張表的 worker 輪詢暫停旗標，看到就停在安全點，checkpoint 不前進，資料留在 log。
 
 **OOM 暫停與自動恢復**：Doris 回 `MEM_LIMIT_EXCEEDED` 時，引擎把批次砍半（AIMD）。縮到最小值後會先退避重試 3 次（起始 2 秒、指數退避上限 30 秒）；仍失敗就把 `paused = true` 和 `oom_pause`（`count`、`resume_at_ms`）寫進 `sync_table:{名稱}` 並告警。暫停狀態存在 metaStore，所以換 worker 或換 leader 都還在。冷卻時間預設 10 分鐘（`600s`），連續失敗時冷卻加倍，到第 4 次（`max_pauses = 4`）不再設 `resume_at_ms`，停在手動恢復；自動恢復成功後會重設次數。人工暫停不帶 `resume_at_ms`，永遠不會自動恢復。

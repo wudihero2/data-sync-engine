@@ -1,0 +1,494 @@
+//! Live end-to-end test of CDC time capture (no sequence): Oracle -> engine -> Doris log ->
+//! raw. One random owner holds two tables with the no-sequence trigger templates of
+//! `dev/spikes/cdc-time-capture/templates/`:
+//!
+//! - `TU_*`: template A (U-only), inserts, updates and deletes;
+//! - `TB_*`: template B (B+U only on a key change), including primary key changes;
+//! - a transaction on `TU_*` that stays open past the fast path and commits late; the sweep
+//!   must backfill it, and its queue row reaches the log exactly once.
+//!
+//! Both streams run at once with test-sized knobs (settle 120 s, sweep 5 s). Budget: about
+//! 90 s, most of it waiting for the late row's minute bucket to complete. Run inside the
+//! Linux container (`scripts/it.sh --chunk pipeline-time`).
+//!
+//! Environment (DSE_IT_REQUIRED=1 makes a missing variable a failure): DSE_ORACLE_DSN,
+//! DSE_ORACLE_USER / _PASSWORD / _OWNER / _OWNER_PASSWORD, DSE_DORIS_MYSQL_HOST,
+//! DSE_DORIS_MYSQL_PORT, DSE_DORIS_USER, DSE_DORIS_PASSWORD, optional DSE_DORIS_BE_HOST.
+#![cfg(feature = "it")]
+
+use async_trait::async_trait;
+use dse_coord_local::Local;
+use dse_core::traits::SecretProvider;
+use dse_core::{CdcCaptureSpec, Error, Result};
+use dse_engine::MemoryNotifier;
+use dse_jobs::CdcStreamParams;
+use dse_pipeline::bootstrap::bootstrap_into;
+use dse_pipeline::schema::DorisLocation;
+use dse_pipeline::{
+    CdcHandle, OracleEngineSource, PipelineContext, PipelineSettings, Sinks, Stores, SyncMode,
+    TableSpec, WallClock,
+};
+use dse_sink_doris::Doris;
+use dse_sink_doris::ddl::DdlOptions;
+use dse_source_oracle::{CdcColumnNames, OracleConfig, SourceSchemaOptions};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct Env {
+    dsn: String,
+    user: String,
+    password: String,
+    owner: String,
+    owner_password: String,
+    doris_host: String,
+    doris_port: u16,
+    doris_user: String,
+    doris_password: String,
+    be_host: Option<String>,
+}
+
+fn env() -> Option<Env> {
+    let required = std::env::var("DSE_IT_REQUIRED").as_deref() == Ok("1");
+    let get = |k: &str| match std::env::var(k).ok().filter(|v| !v.is_empty()) {
+        Some(v) => Some(v),
+        None if required => panic!("DSE_IT_REQUIRED=1 but {k} is not set"),
+        None => {
+            eprintln!("skipping: {k} not set");
+            None
+        }
+    };
+    Some(Env {
+        dsn: get("DSE_ORACLE_DSN")?,
+        user: get("DSE_ORACLE_USER")?,
+        password: get("DSE_ORACLE_PASSWORD")?,
+        owner: get("DSE_ORACLE_OWNER")?,
+        owner_password: get("DSE_ORACLE_OWNER_PASSWORD")?,
+        doris_host: get("DSE_DORIS_MYSQL_HOST")?,
+        doris_port: std::env::var("DSE_DORIS_MYSQL_PORT")
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(9030),
+        doris_user: std::env::var("DSE_DORIS_USER").unwrap_or_else(|_| "root".into()),
+        doris_password: std::env::var("DSE_DORIS_PASSWORD").unwrap_or_default(),
+        be_host: std::env::var("DSE_DORIS_BE_HOST")
+            .ok()
+            .filter(|v| !v.is_empty()),
+    })
+}
+
+struct Secrets(HashMap<String, String>);
+#[async_trait]
+impl SecretProvider for Secrets {
+    async fn resolve(&self, r: &str) -> Result<String> {
+        self.0.get(r).cloned().ok_or(Error::NotFound)
+    }
+}
+
+fn owner_conn(env: &Env) -> oracle::Connection {
+    oracle::Connection::connect(&env.owner, &env.owner_password, &env.dsn).expect("owner connect")
+}
+
+/// IANA zone matching the Oracle server clock (`SYSTIMESTAMP` feeds CDC_CREATED_AT).
+fn server_tz(c: &oracle::Connection) -> String {
+    let (h, m): (i32, i32) = c
+        .query_row_as(
+            "SELECT EXTRACT(TIMEZONE_HOUR FROM SYSTIMESTAMP), \
+             EXTRACT(TIMEZONE_MINUTE FROM SYSTIMESTAMP) FROM DUAL",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(m, 0, "server offset with minutes is not supported here");
+    match h {
+        0 => "UTC".into(),
+        h if h > 0 => format!("Etc/GMT-{h}"),
+        h => format!("Etc/GMT+{}", -h),
+    }
+}
+
+const COLS: &str = "ORDER_ID NUMBER(19) NOT NULL, LOT_ID VARCHAR2(64), STATUS VARCHAR2(32), \
+                    QTY NUMBER(12, 2), UPDATED_AT TIMESTAMP(6)";
+const LIST: &str = "ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT";
+
+/// Source table, queue table (template 01 without partitioning) and the trigger: template A
+/// (U-only) or template B (B row only when ORDER_ID changes).
+fn create_time_table(c: &oracle::Connection, t: &str, reader: &str, b_rows: bool) {
+    let img = |p: &str| {
+        LIST.split(", ")
+            .map(|col| format!(":{p}.{col}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let ins = |p: &str, op: &str| {
+        format!(
+            "INSERT INTO {t}_CDC (CDC_CREATED_AT, OP_TYPE, {LIST}) VALUES (v_ts, '{op}', {});",
+            img(p)
+        )
+    };
+    let update = if b_rows {
+        format!(
+            "IF :OLD.ORDER_ID <> :NEW.ORDER_ID THEN {} END IF; {}",
+            ins("OLD", "B"),
+            ins("NEW", "U")
+        )
+    } else {
+        ins("NEW", "U")
+    };
+    for sql in [
+        format!("CREATE TABLE {t} ({COLS}, CONSTRAINT {t}_PK PRIMARY KEY (ORDER_ID))"),
+        format!(
+            "CREATE TABLE {t}_CDC (CDC_CREATED_AT TIMESTAMP(6) NOT NULL, OP_TYPE CHAR(1) NOT \
+             NULL, {COLS}, CONSTRAINT {t}_CK CHECK (OP_TYPE IN ('I', 'B', 'U', 'D')))"
+        ),
+        format!("CREATE INDEX {t}_CDC_TS ON {t}_CDC (CDC_CREATED_AT)"),
+        format!(
+            "CREATE OR REPLACE TRIGGER {t}_TRG AFTER INSERT OR UPDATE OR DELETE ON {t} \
+             FOR EACH ROW DECLARE v_ts TIMESTAMP(6) := SYSTIMESTAMP; BEGIN \
+             IF INSERTING THEN {} ELSIF UPDATING THEN {update} ELSIF DELETING THEN {} \
+             END IF; END;",
+            ins("NEW", "I"),
+            ins("OLD", "D"),
+        ),
+        format!("GRANT SELECT ON {t} TO {reader}"),
+        format!("GRANT SELECT ON {t}_CDC TO {reader}"),
+    ] {
+        c.execute(&sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+fn drop_time_table(c: &oracle::Connection, t: &str) {
+    for sql in [
+        format!("DROP TABLE {t} PURGE"),
+        format!("DROP TABLE {t}_CDC PURGE"),
+    ] {
+        let _ = c.execute(&sql, &[]);
+    }
+}
+
+/// ORDER_ID -> (STATUS, QTY in cents).
+type Rows = BTreeMap<i64, (Option<String>, Option<i64>)>;
+
+fn oracle_rows(c: &oracle::Connection, t: &str) -> Rows {
+    let sql = format!("SELECT ORDER_ID, STATUS, QTY * 100 FROM {t}");
+    c.query(&sql, &[])
+        .unwrap()
+        .map(|r| {
+            let r = r.unwrap();
+            (r.get(0).unwrap(), (r.get(1).unwrap(), r.get(2).unwrap()))
+        })
+        .collect()
+}
+
+async fn doris_rows(doris: &Doris, view: &str) -> Rows {
+    doris
+        .query(&format!(
+            "SELECT ORDER_ID, STATUS, CAST(QTY * 100 AS BIGINT) FROM {view}"
+        ))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.get::<i64, _>(0).unwrap(),
+                (
+                    r.get::<Option<String>, _>(1).unwrap(),
+                    r.get::<Option<i64>, _>(2).unwrap(),
+                ),
+            )
+        })
+        .collect()
+}
+
+const INS: &str = "INSERT INTO {t} (ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT) VALUES \
+                   (:1, :2, :3, :4 / 100, SYSTIMESTAMP)";
+const UPD: &str = "UPDATE {t} SET STATUS = :1, QTY = :2 / 100 WHERE ORDER_ID = :3";
+const REKEY: &str = "UPDATE {t} SET ORDER_ID = :1 WHERE ORDER_ID = :2";
+const DEL: &str = "DELETE FROM {t} WHERE ORDER_ID = :1";
+
+fn sql(tpl: &str, t: &str) -> String {
+    tpl.replace("{t}", t)
+}
+
+/// A deterministic workload: 40 inserts, 30 updates, 6 deletes and (with `rekey`) 8 primary
+/// key changes, committed in small transactions a little apart.
+fn workload(c: &oracle::Connection, t: &str, rekey: bool) {
+    for i in 0..40_i64 {
+        c.execute(&sql(INS, t), &[&i, &format!("LOT{i}"), &"NEW", &(i * 125)])
+            .unwrap();
+        if i % 5 == 4 {
+            c.commit().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    c.commit().unwrap();
+    for i in 0..30_i64 {
+        c.execute(&sql(UPD, t), &[&"RUN", &(i * 7 + 1), &(i % 20)])
+            .unwrap();
+    }
+    c.commit().unwrap();
+    if rekey {
+        for i in 20..28_i64 {
+            c.execute(&sql(REKEY, t), &[&(i + 1000), &i]).unwrap();
+            c.commit().unwrap();
+        }
+        // A key change followed by an update of the new key in the same transaction.
+        c.execute(&sql(UPD, t), &[&"HOLD", &99_i64, &1020_i64])
+            .unwrap();
+        c.commit().unwrap();
+    }
+    for i in 30..36_i64 {
+        c.execute(&sql(DEL, t), &[&i]).unwrap();
+    }
+    c.commit().unwrap();
+}
+
+fn capture() -> CdcCaptureSpec {
+    CdcCaptureSpec {
+        settle_window_secs: Some(120),
+        sweep_interval_secs: Some(5),
+        safety_lag_ms: Some(1_000),
+        max_span_secs: Some(30),
+        ..CdcCaptureSpec::time()
+    }
+}
+
+#[tokio::test]
+async fn time_capture_u_only_bu_and_late_commit_converge() {
+    let Some(env) = env() else { return };
+    let env = Arc::new(env);
+    let started = Instant::now();
+    let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
+    let (tu, tb) = (format!("TU_{suffix}"), format!("TB_{suffix}"));
+    let db = format!("dse_it_{}", uuid::Uuid::new_v4().simple());
+    eprintln!("Oracle tables {tu}, {tb}; Doris database {db}");
+
+    let (e2, tu2, tb2) = (Arc::clone(&env), tu.clone(), tb.clone());
+    let tz = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        create_time_table(&c, &tu2, &e2.user, false);
+        create_time_table(&c, &tb2, &e2.user, true);
+        server_tz(&c)
+    })
+    .await
+    .unwrap();
+
+    let doris = Doris::new(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        &env.doris_password,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+    )
+    .unwrap();
+    let be = env.be_host.clone();
+    doris
+        .discover(move |h, p| format!("http://{}:{p}", be.as_deref().unwrap_or(h)))
+        .await
+        .unwrap();
+    for d in [db.clone(), format!("{db}_v")] {
+        doris
+            .query(&format!("CREATE DATABASE `{d}`"))
+            .await
+            .unwrap();
+    }
+
+    let (env2, doris2, db2, tu2, tb2) = (
+        Arc::clone(&env),
+        doris.clone(),
+        db.clone(),
+        tu.clone(),
+        tb.clone(),
+    );
+    let result = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(150),
+            body(env2, doris2, db2, tz, tu2, tb2),
+        )
+        .await
+        .expect("test timed out");
+    })
+    .await;
+
+    for d in [format!("{db}_v"), db.clone()] {
+        let _ = doris
+            .query(&format!("DROP DATABASE IF EXISTS `{d}` FORCE"))
+            .await;
+    }
+    let e2 = Arc::clone(&env);
+    let _ = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        drop_time_table(&c, &tu);
+        drop_time_table(&c, &tb);
+    })
+    .await;
+    eprintln!("total {:?}", started.elapsed());
+    if let Err(e) = result {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, tb: String) {
+    let secrets = Arc::new(Secrets(HashMap::from([(
+        "mfga".to_string(),
+        env.password.clone(),
+    )])));
+    let src = OracleEngineSource::connect(
+        OracleConfig::new("MFGA", &env.dsn, &env.user, "mfga", &tz),
+        secrets.clone(),
+    )
+    .unwrap();
+    let settings = PipelineSettings {
+        poll_interval: Duration::from_millis(200),
+        max_wait: Duration::from_millis(300),
+        ..PipelineSettings::default()
+    };
+    let clock = Arc::new(WallClock);
+    let local = Arc::new(Local::new(clock.clone()));
+    let (sinks, _) =
+        Sinks::doris(doris.clone(), "it-worker", settings.backup_retention, None).unwrap();
+    let notifier = Arc::new(MemoryNotifier::new());
+    let ctx = PipelineContext::new(
+        "it-worker",
+        Stores {
+            leases: local.clone(),
+            state: local.clone(),
+            limiter: local.clone(),
+        },
+        notifier.clone(),
+        clock,
+        secrets,
+        sinks,
+        settings,
+    )
+    .with_config_store(local.clone());
+    ctx.add_source(Arc::new(src.clone())).unwrap();
+
+    let mut handles = Vec::new();
+    for t in [&tu, &tb] {
+        let table = t.to_lowercase();
+        let spec = TableSpec {
+            table: table.clone(),
+            owner: env.owner.clone(),
+            source_table: t.clone(),
+            cdc_table: Some((format!("{t}_CDC"), CdcColumnNames::default())),
+            mode: SyncMode::Cdc,
+            meta: Default::default(),
+            meta_version: Some(1),
+            schema_options: SourceSchemaOptions::default(),
+            doris: DorisLocation::new(&table, &db, &db, &format!("{db}_v")),
+            ddl_options: DdlOptions {
+                buckets: Some(1),
+                replication_num: Some(1),
+            },
+            max_wait_ms: None,
+            cdc_capture: capture(),
+        };
+        let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)
+            .await
+            .unwrap();
+        assert!(rep.report.is_clean(), "{:?}", rep.report.diffs);
+        assert!(rep.schema.is_time_mode());
+        let h = CdcHandle::start(&ctx, &table, CdcStreamParams::default(), 1)
+            .await
+            .unwrap();
+        let (h2, ctx2) = (Arc::clone(&h), ctx.clone());
+        let task = tokio::spawn(async move { h2.run(&ctx2).await });
+        handles.push((table, h, task));
+    }
+    eprintln!("streams started at {:?}", Instant::now());
+
+    // The late transaction opens first and commits after the fast path has passed its rows.
+    let (e2, tu2) = (Arc::clone(&env), tu.clone());
+    let late = std::thread::spawn(move || {
+        let c = owner_conn(&e2);
+        c.execute(&sql(INS, &tu2), &[&9_001_i64, &"LATE", &"LATE", &4_200_i64])
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(8));
+        c.commit().unwrap();
+    });
+    let (e2, tu2, tb2) = (Arc::clone(&env), tu.clone(), tb.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        workload(&c, &tu2, false);
+        workload(&c, &tb2, true);
+    })
+    .await
+    .unwrap();
+    tokio::task::spawn_blocking(move || late.join().unwrap())
+        .await
+        .unwrap();
+
+    // Converge: raw_v equals the source for both tables (the late row needs a sweep after
+    // its minute bucket completes, so allow up to 100 s).
+    let start = Instant::now();
+    for t in [&tu, &tb] {
+        let view = format!("`{db}_v`.`{}`", t.to_lowercase());
+        loop {
+            let (e2, t2) = (Arc::clone(&env), t.clone());
+            let want = tokio::task::spawn_blocking(move || oracle_rows(&owner_conn(&e2), &t2))
+                .await
+                .unwrap();
+            let got = doris_rows(&doris, &view).await;
+            if want == got {
+                eprintln!(
+                    "{t}: converged on {} rows after {:?}",
+                    want.len(),
+                    start.elapsed()
+                );
+                break;
+            }
+            if start.elapsed() > Duration::from_secs(100) {
+                panic!(
+                    "{t} did not converge: oracle {} rows, doris {} rows; alerts {:?}",
+                    want.len(),
+                    got.len(),
+                    notifier.alerts()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let tu_rows = doris_rows(&doris, &format!("`{db}_v`.`{}`", tu.to_lowercase())).await;
+    assert!(tu_rows.contains_key(&9_001), "late row in raw_v");
+    let tb_rows = doris_rows(&doris, &format!("`{db}_v`.`{}`", tb.to_lowercase())).await;
+    assert!(
+        tb_rows.contains_key(&1_020) && !tb_rows.contains_key(&20),
+        "key change applied"
+    );
+
+    // Every queue row reached the log exactly once (no crash in this run).
+    for t in [&tu, &tb] {
+        let (e2, t2) = (Arc::clone(&env), t.clone());
+        let queued: i64 = tokio::task::spawn_blocking(move || {
+            owner_conn(&e2)
+                .query_row_as(&format!("SELECT COUNT(*) FROM {t2}_CDC"), &[])
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let r = doris
+            .query(&format!(
+                "SELECT COUNT(*), COUNT(DISTINCT __cdc_rowid) FROM `{db}`.`{}_log`",
+                t.to_lowercase()
+            ))
+            .await
+            .unwrap();
+        let (n, distinct): (i64, i64) = (r[0].get(0).unwrap(), r[0].get(1).unwrap());
+        assert_eq!(distinct, queued, "{t}: every queue row is in the log");
+        assert_eq!(n, distinct, "{t}: no queue row was logged twice");
+    }
+    assert!(
+        !notifier.alerts().iter().any(|a| a.0.contains("DSE-013")),
+        "no deletion alert: {:?}",
+        notifier.alerts()
+    );
+
+    for (table, h, task) in handles {
+        h.stop();
+        let stats = task.await.unwrap().unwrap();
+        eprintln!("{table} stream stats: {stats:?}");
+        h.shutdown(&ctx).await.unwrap();
+    }
+}

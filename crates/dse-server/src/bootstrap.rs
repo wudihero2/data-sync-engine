@@ -310,6 +310,7 @@ impl TableBootstrapper for PipelineTableBootstrapper {
             },
             ddl_options: self.ddl_options.clone(),
             max_wait_ms: table.max_wait_ms,
+            cdc_capture: table.cdc_capture.clone(),
         };
 
         let ddl_lease = if let Some(ref lim) = self.ddl_limiter {

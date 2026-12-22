@@ -231,6 +231,8 @@ pub struct TableEntry {
     pub epoch_start_serial: Option<u64>,
     /// Optional per-table CDC flush `max_wait` override in milliseconds (200..=60000).
     pub max_wait_ms: Option<u64>,
+    /// CDC capture mode and time-capture knobs.
+    pub cdc_capture: dse_core::CdcCaptureSpec,
 }
 
 impl TableEntry {
