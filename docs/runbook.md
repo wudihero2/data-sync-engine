@@ -158,7 +158,7 @@
 
 ---
 
-## 3. 告警代碼對照表（`DSE-001` ~ `DSE-011`）
+## 3. 告警代碼對照表（`DSE-001` ~ `DSE-012`）
 
 所有系統告警皆定義於 `dse-ops` 的統一目錄，可於主控台 `/notifications` 或 `GET /api/v1/alerts/catalogue` 查閱，並透過 Webhook（帶 `X-Dse-Signature` HMAC-SHA256 簽章與 `X-Dse-Alert-Code` / `X-Dse-Severity` 標頭）或 SMTP（STARTTLS）送出。設定新通道後請務必點擊「發送測試告警（Send Test Alert）」（免覆核、會寫入 `notification.test` 稽核）驗證端對端連通。
 
@@ -175,6 +175,7 @@
 | `DSE-009` | `info` | Purge 資料清理完成 | 排程或手動 Purge 作業完成 | 定期保留窗口清理 | 留存紀錄，必要時檢視清理筆數與磁碟水位 |
 | `DSE-010` | `warning` | 高風險作業待雙人覆核（Approval Pending） | 有新的 `DataInit` / `SwitchSource` / `Replay` / `Purge` / `RenameMetaColumns` 申請單進入 `Pending` | 操作員於主控台或 CLI 送出高風險變更 | 另一位 `approver` / `admin` 登入 `/approvals` 檢視影響預覽並核准或駁回 |
 | `DSE-011` | `warning` | 資料品質比對無法判定（DQ Inconclusive） | DQ 檢查回報 `inconclusive`：沒有比對到任何資料（例如 `cdc_vs_log` 時 CDC 表是空的），所以不算通過 | CDC 表映射錯誤或來源已清空、比對窗口內沒有資料、指紋設定不符 | 看告警詳情的 `summary` 原因；依第 4.3 節確認 CDC 表映射與指紋設定後重跑檢查，確認來源真的沒有資料時才可忽略 |
+| `DSE-012` | `warning` | 工作項目執行失敗（Work Item Failed） | Worker 上報 `dse_worker_work_items_failed_total` 增加 | 單一作業執行失敗（Oracle/Doris 錯誤、權限不足或參數無效） | 依第 1.2 節於 `/jobs` 檢視失敗項目與錯誤詳情，排除原因後重新送審或重試 |
 
 ### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
 
@@ -210,6 +211,22 @@
 4. 等待 leader 載入快照並通過寬限期。確認指標回到 0、待辦工作重新分派，且已完成的單次工作未再次執行。
 
 Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `grafana_dashboard: "1"` 標籤的 ConfigMap（`dse-overview.json`），內容包括各表 lag 與缺號、各階段 p95 與平均、吞吐量、失敗（含寫入閘門 guard 失效、StaleToken、SwitchSource hole 開啟時間與關閉失敗）、資料品質（各表各檢查最近一次的 `dse_dq_status`）、K8s 選主（leader 數、term 與各 pod 是否為 leader）、PG 協調（以 `control_read`、`checkpoint_write`、`doris_gate_wait` 代表，另有需要 postgres_exporter 的面板）、worker 資源（cAdvisor 的 `container_*` 指標）。
+
+### 3.2 獨立監控資產對應（`deploy/monitoring/`）
+
+非 Helm 環境可直接套用 [prometheus-rules.yaml](../deploy/monitoring/prometheus-rules.yaml) 與 [grafana-dashboard.json](../deploy/monitoring/grafana-dashboard.json)（Tier 0 單元測試 `scripts/tests/test_monitoring_metrics.py` 會在 `scripts/check.sh` 驗證所有指標名稱與程式碼匯出一致）。各告警對應的既有處置章節如下：
+
+| 告警名稱 | 代碼 | 對應處置章節 |
+|---|---|---|
+| `DseDqDiff` / `DseDqInconclusive` | `DSE-001` / `DSE-011` | 第 4.3 節（DQ / Reconcile 差異排查） |
+| `DseSuspectHoles` | `DSE-002` | 第 4.4 節（Oracle CDC 缺號 / 未結算桶排查） |
+| `DseTableLagHigh` / `DseTableStuck` | `DSE-003` | 第 1.4 節（階段耗時）與第 3.1 節（佇列與卡住排查） |
+| `DseWriteGateStall` / `DseWriteGuardLost` | `DSE-004` | 第 4.2 節（Write Gate 卡住與 fencing 排查） |
+| `DseAimdBackoffFloor` / `DseDorisWaitVisibleHigh` / `DseSplitFailures` | `DSE-005` | 第 3 節（`DSE-005` Doris compaction / `max_wait_ms` 調整）與第 3.1 節 |
+| `DseEnumeratorLeaseLost` / `DseWorkerHeartbeatStale` / `DseWorkerMissing` / `DseWorkerShutdownTimeout` / `DseLeaderMissing` / `DseLeaderSnapshotLoading` | `DSE-006` | 第 3.1 節（選主與快照還原）與第 4.1 節（Pod 當機 / OOM 復原） |
+| `DseWorkItemsFailed` | `DSE-012` | 第 1.2 節（`/jobs` 工作頁失敗排查） |
+| `DseSwitchHoleNotClosed` | — | 第 2.2 節（SwitchSource hole 關閉重試） |
+| `DseOraclePermitWaitHigh` / `DseServerMetricsAbsent` | — | 第 3.1 節（Oracle 併發名額與 server 指標抓取排查） |
 
 ---
 
