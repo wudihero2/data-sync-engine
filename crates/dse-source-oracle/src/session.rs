@@ -64,6 +64,11 @@ fn is_timeout_msg(msg: &str) -> bool {
         || l.contains("deadline exceeded")
 }
 
+/// Errors meaning the table definition changed under cached metadata.
+pub fn is_stale_schema_error(msg: &str) -> bool {
+    has_code(msg, &["ORA-00904", "ORA-00942", "ORA-01007"])
+}
+
 /// Errors after which the physical session must not be returned to the pool.
 /// Ordinary SQL errors (`ORA-01555`, `ORA-00942`, ...) are *not* in this list.
 pub fn is_connection_fatal(msg: &str) -> bool {
@@ -568,6 +573,46 @@ mod tests {
         assert_eq!(c.init.load(Ordering::SeqCst), init_before + 1);
     }
 
+    /// A tagged pooled session must never carry caller-changed state or an open
+    /// transaction to the next checkout: anything not declared read-only is
+    /// rolled back and re-initialised (even after an ordinary SQL error), and a
+    /// failed cleanup discards the session.
+    #[test]
+    fn non_read_only_release_always_rolls_back_and_reinitialises() {
+        let c = Counters::default();
+        for err in [None, Some("ORA-01555: snapshot too old")] {
+            assert!(on_release(&Io(&c), err, false));
+        }
+        assert_eq!(c.rollback.load(Ordering::SeqCst), 2);
+        assert_eq!(c.init.load(Ordering::SeqCst), 2);
+
+        struct Failing(bool, bool);
+        impl SessionIo for Failing {
+            fn init(&self) -> Result<()> {
+                if self.1 {
+                    Err(Error::Backend("init".into()))
+                } else {
+                    Ok(())
+                }
+            }
+            fn rollback(&self) -> bool {
+                !self.0
+            }
+            fn reset_call_timeout(&self) -> bool {
+                true
+            }
+        }
+        assert!(
+            !on_release(&Failing(true, false), None, false),
+            "rollback failed"
+        );
+        assert!(
+            !on_release(&Failing(false, true), None, false),
+            "re-init failed"
+        );
+        assert!(on_release(&Failing(false, false), None, false));
+    }
+
     #[test]
     fn only_connection_fatal_errors_drop_the_session() {
         let c = Counters::default();
@@ -666,7 +711,7 @@ mod tests {
     fn cancelled_probe_does_not_wedge_breaker() {
         let breaker = CircuitBreaker::new(1, Duration::from_millis(1), Duration::from_millis(2));
         breaker.admit().ok().unwrap().failure(true);
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(60));
         // Probe admitted, then dropped without verdict (cancelled future).
         drop(breaker.admit().ok().unwrap());
         assert!(breaker.admit().is_ok());

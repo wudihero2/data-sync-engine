@@ -110,13 +110,13 @@ pub async fn bootstrap_table(
     let tz = source.client().connector().timezone();
     let src_meta = source
         .client()
-        .table_metadata(&spec.owner, &spec.source_table)
+        .table_metadata_fresh(&spec.owner, &spec.source_table)
         .await?;
     let mut source_schema = SourceSchema::from_table_meta(&src_meta, tz, &spec.schema_options)?;
     let cdc_meta = if let Some((cdc_table, cols)) = cdc {
         let cm = source
             .client()
-            .table_metadata(&spec.owner, cdc_table)
+            .table_metadata_fresh(&spec.owner, cdc_table)
             .await?;
         source_schema = source_schema.with_cdc_table(&cm, cols)?;
         Some(cm)

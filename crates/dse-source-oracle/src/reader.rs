@@ -12,7 +12,8 @@ use crate::dict::DictResolver;
 use crate::metadata::{TableMeta, fetch_table_metadata};
 use crate::schema::{CdcColumnNames, SourceSchema, SourceSchemaOptions};
 use crate::session::{
-    MetaCache, TABLE_META_TTL, TableMetaCache, effective_fetch_array_size, table_meta_key,
+    MetaCache, TABLE_META_TTL, TableMetaCache, effective_fetch_array_size, is_stale_schema_error,
+    table_meta_key,
 };
 use crate::sql::{
     BindValue, ChangeProbeTarget, build_cdc_exact_serial_query, build_cdc_holes_queries,
@@ -74,6 +75,24 @@ impl OracleClient {
         self.meta_cache.invalidate(&table_meta_key(owner, table));
     }
 
+    /// If `r` failed with `ORA-00904`/`00942`/`01007` (the table changed under
+    /// cached metadata), drop the cache entries of `tables` so the next planning
+    /// call re-reads the dictionary. The error itself is returned unchanged.
+    fn invalidate_on_schema_error<T>(
+        &self,
+        tables: &[(String, String)],
+        r: Result<T>,
+    ) -> Result<T> {
+        if let Err(e) = &r
+            && is_stale_schema_error(&e.to_string())
+        {
+            for (o, t) in tables {
+                self.invalidate_table_metadata(o, t);
+            }
+        }
+        r
+    }
+
     /// Drop all cached table metadata.
     pub fn invalidate_all_table_metadata(&self) {
         self.meta_cache.invalidate_all();
@@ -89,27 +108,51 @@ impl OracleClient {
 
     /// Introspect table metadata (columns, PK/UK, indexes, partitions, stats, IOT).
     /// Cached for 15 minutes per table and single-flight: concurrent callers
-    /// share one dictionary fetch. Use [`Self::table_metadata_fresh`] after DDL.
+    /// share one dictionary fetch. For hot, non-schema-defining paths only
+    /// (snapshot planning, bench). Schema-defining paths (`source_schema`,
+    /// bootstrap) must use [`Self::table_metadata_fresh`].
     pub async fn table_metadata(&self, owner: &str, table: &str) -> Result<TableMeta> {
-        let key = table_meta_key(owner, table);
-        self.meta_cache
-            .get_or_fetch(&key, || self.fetch_table_metadata_uncached(owner, table))
-            .await
+        self.cached_meta(owner, table, |o, t| {
+            self.fetch_table_metadata_uncached(o, t)
+        })
+        .await
     }
 
-    /// Bypass the cache, fetch from the dictionary and refresh the cache.
+    /// Bypass the cache, fetch from the dictionary and refresh the cache entry.
     pub async fn table_metadata_fresh(&self, owner: &str, table: &str) -> Result<TableMeta> {
-        let key = table_meta_key(owner, table);
-        self.meta_cache
-            .refresh(&key, || self.fetch_table_metadata_uncached(owner, table))
-            .await
+        self.fresh_meta(owner, table, |o, t| {
+            self.fetch_table_metadata_uncached(o, t)
+        })
+        .await
     }
 
-    async fn fetch_table_metadata_uncached(&self, owner: &str, table: &str) -> Result<TableMeta> {
+    async fn cached_meta<F, Fut>(&self, owner: &str, table: &str, fetch: F) -> Result<TableMeta>
+    where
+        F: FnOnce(String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<TableMeta>>,
+    {
+        let key = table_meta_key(owner, table);
+        let (o, t) = (owner.to_string(), table.to_string());
+        self.meta_cache.get_or_fetch(&key, || fetch(o, t)).await
+    }
+
+    async fn fresh_meta<F, Fut>(&self, owner: &str, table: &str, fetch: F) -> Result<TableMeta>
+    where
+        F: FnOnce(String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<TableMeta>>,
+    {
+        let key = table_meta_key(owner, table);
+        let (o, t) = (owner.to_string(), table.to_string());
+        self.meta_cache.refresh(&key, || fetch(o, t)).await
+    }
+
+    async fn fetch_table_metadata_uncached(
+        &self,
+        owner: String,
+        table: String,
+    ) -> Result<TableMeta> {
         let conn = self.connector.checkout().await?.read_only();
         let resolver = self.resolver.clone();
-        let owner = owner.to_string();
-        let table = table.to_string();
         let tz = self.connector.timezone();
         conn.spawn(move |conn| fetch_table_metadata(conn, &resolver, &owner, &table, tz))
             .await
@@ -117,7 +160,9 @@ impl OracleClient {
     }
 
     /// Build the source description for `owner.table` (and its CDC table when
-    /// `cdc_table` is given) with the client's source timezone.
+    /// `cdc_table` is given) with the client's source timezone. Always reads
+    /// the dictionary (and refreshes the cache): it defines the Doris schema,
+    /// so metadata up to 15 minutes old after a DDL is not acceptable.
     pub async fn source_schema(
         &self,
         owner: &str,
@@ -125,11 +170,29 @@ impl OracleClient {
         cdc_table: Option<(&str, CdcColumnNames)>,
         opts: &SourceSchemaOptions,
     ) -> Result<SourceSchema> {
-        let meta = self.table_metadata(owner, table).await?;
+        self.source_schema_with(owner, table, cdc_table, opts, |o, t| {
+            self.fetch_table_metadata_uncached(o, t)
+        })
+        .await
+    }
+
+    async fn source_schema_with<F, Fut>(
+        &self,
+        owner: &str,
+        table: &str,
+        cdc_table: Option<(&str, CdcColumnNames)>,
+        opts: &SourceSchemaOptions,
+        fetch: F,
+    ) -> Result<SourceSchema>
+    where
+        F: Fn(String, String) -> Fut,
+        Fut: std::future::Future<Output = Result<TableMeta>>,
+    {
+        let meta = self.fresh_meta(owner, table, &fetch).await?;
         let schema = SourceSchema::from_table_meta(&meta, self.connector.timezone(), opts)?;
         match cdc_table {
             Some((cdc, names)) => {
-                let cdc_meta = self.table_metadata(owner, cdc).await?;
+                let cdc_meta = self.fresh_meta(owner, cdc, &fetch).await?;
                 schema.with_cdc_table(&cdc_meta, names)
             }
             None => Ok(schema),
@@ -146,16 +209,18 @@ impl OracleClient {
         let resolver = self.resolver.clone();
         let meta = meta.clone();
         let req = req.clone();
-        if let Some(timeout) = req.timeout {
-            return conn
-                .run_timed(timeout, move |conn| {
-                    crate::planner::plan_chunks(conn, &resolver, &meta, &req)
-                })
-                .await;
-        }
-        conn.spawn(move |conn| crate::planner::plan_chunks(conn, &resolver, &meta, &req))
+        let tables = vec![(meta.owner.clone(), meta.table_name.clone())];
+        let r = if let Some(timeout) = req.timeout {
+            conn.run_timed(timeout, move |conn| {
+                crate::planner::plan_chunks(conn, &resolver, &meta, &req)
+            })
             .await
-            .map_err(|e| Error::Backend(format!("chunk planner task join error: {e}")))?
+        } else {
+            conn.spawn(move |conn| crate::planner::plan_chunks(conn, &resolver, &meta, &req))
+                .await
+                .map_err(|e| Error::Backend(format!("chunk planner task join error: {e}")))?
+        };
+        self.invalidate_on_schema_error(&tables, r)
     }
 
     /// Read all Arrow `RecordBatch`es for a snapshot split (`RowId`, `Index`, or
@@ -212,61 +277,64 @@ impl OracleClient {
         F: FnMut(Option<RecordBatch>, bool) -> Result<Option<T>> + Send + 'static,
     {
         let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(schema);
         let schema = schema.clone();
         let split = split.clone();
         let cfg = self.connector.config().clone();
 
-        conn.spawn(move |conn| {
-            let fetch_rows = effective_fetch_array_size(
-                cfg.fetch_array_size,
-                schema.columns.iter().map(|c| &c.oracle_type),
-            );
-            let (sql, binds) = build_snapshot_query(
-                &schema.owner,
-                &schema.table,
-                &schema.read_columns(),
-                split.partition.as_deref(),
-                &split.payload,
-            )?;
-            let mut stmt = conn
-                .statement(&sql)
-                .fetch_array_size(fetch_rows)
-                .prefetch_rows(cfg.prefetch_rows)
-                .build()
-                .map_err(|e| Error::Backend(format!("prepare snapshot query: {e}")))?;
+        let r = conn
+            .spawn(move |conn| {
+                let fetch_rows = effective_fetch_array_size(
+                    cfg.fetch_array_size,
+                    schema.columns.iter().map(|c| &c.oracle_type),
+                );
+                let (sql, binds) = build_snapshot_query(
+                    &schema.owner,
+                    &schema.table,
+                    &schema.read_columns(),
+                    split.partition.as_deref(),
+                    &split.payload,
+                )?;
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(fetch_rows)
+                    .prefetch_rows(cfg.prefetch_rows)
+                    .build()
+                    .map_err(|e| Error::Backend(format!("prepare snapshot query: {e}")))?;
 
-            let bind_refs = bind_values_to_sql(&binds);
-            let rows = stmt
-                .query(&bind_refs)
-                .map_err(|e| Error::Backend(format!("execute snapshot query: {e}")))?;
+                let bind_refs = bind_values_to_sql(&binds);
+                let rows = stmt
+                    .query(&bind_refs)
+                    .map_err(|e| Error::Backend(format!("execute snapshot query: {e}")))?;
 
-            let mut builder = RecordBatchBuilder::new(
-                schema.read_columns(),
-                schema.arrow_schema(),
-                schema.timezone,
-                cfg.batch_size,
-            )?;
-            let mut warnings = Vec::new();
+                let mut builder = RecordBatchBuilder::new(
+                    schema.read_columns(),
+                    schema.arrow_schema(),
+                    schema.timezone,
+                    cfg.batch_size,
+                )?;
+                let mut warnings = Vec::new();
 
-            for r in rows {
-                let r = r.map_err(|e| Error::Backend(format!("fetch snapshot row: {e}")))?;
-                builder.append_row(&r)?;
-                if builder.len() >= cfg.batch_size {
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(format!("fetch snapshot row: {e}")))?;
+                    builder.append_row(&r)?;
+                    if builder.len() >= cfg.batch_size {
+                        let (b, w) = builder.finish()?;
+                        warnings.extend(w);
+                        sink(Some(b), false)?;
+                    }
+                }
+                if !builder.is_empty() {
                     let (b, w) = builder.finish()?;
                     warnings.extend(w);
                     sink(Some(b), false)?;
                 }
-            }
-            if !builder.is_empty() {
-                let (b, w) = builder.finish()?;
-                warnings.extend(w);
-                sink(Some(b), false)?;
-            }
-            let out = sink(None, true)?;
-            Ok((out, warnings))
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("snapshot reader task join error: {e}")))?
+                let out = sink(None, true)?;
+                Ok((out, warnings))
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("snapshot reader task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
     }
 
     /// Read CDC rows with `SERIAL_ID > hw` up to `max_rows`, extending past `max_rows`
@@ -283,101 +351,107 @@ impl OracleClient {
         }
         let plan = CdcPlan::new(source)?;
         let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(source);
         let cfg = self.connector.config().clone();
         let tz = source.timezone;
 
-        conn.spawn(move |conn| {
-            let CdcPlan {
-                owner,
-                table,
-                names,
-                read_cols,
-                schema,
-                serial_idx,
-            } = plan;
-            let fetch_rows = effective_fetch_array_size(
-                cfg.fetch_array_size,
-                read_cols.iter().map(|c| &c.oracle_type),
-            );
-            let sql = build_cdc_tail_query(&owner, &table, &read_cols, &names)?;
+        let r = conn
+            .spawn(move |conn| {
+                let CdcPlan {
+                    owner,
+                    table,
+                    names,
+                    read_cols,
+                    schema,
+                    serial_idx,
+                } = plan;
+                let fetch_rows = effective_fetch_array_size(
+                    cfg.fetch_array_size,
+                    read_cols.iter().map(|c| &c.oracle_type),
+                );
+                let sql = build_cdc_tail_query(&owner, &table, &read_cols, &names)?;
 
-            let mut stmt = conn
-                .statement(&sql)
-                .fetch_array_size(fetch_rows)
-                .prefetch_rows(cfg.prefetch_rows)
-                .build()
-                .map_err(|e| Error::Backend(format!("prepare CDC tail query: {e}")))?;
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(fetch_rows)
+                    .prefetch_rows(cfg.prefetch_rows)
+                    .build()
+                    .map_err(|e| Error::Backend(format!("prepare CDC tail query: {e}")))?;
 
-            let hw_i64 = i64::try_from(hw).map_err(|_| Error::Overflow)?;
-            let limit_i64 = i64::try_from(max_rows).map_err(|_| Error::Overflow)?;
-            let rows = stmt
-                .query(&[&hw_i64, &limit_i64])
-                .map_err(|e| Error::Backend(format!("execute CDC tail query: {e}")))?;
+                let hw_i64 = i64::try_from(hw).map_err(|_| Error::Overflow)?;
+                let limit_i64 = i64::try_from(max_rows).map_err(|_| Error::Overflow)?;
+                let rows = stmt
+                    .query(&[&hw_i64, &limit_i64])
+                    .map_err(|e| Error::Backend(format!("execute CDC tail query: {e}")))?;
 
-            let mut raw_serials = Vec::new();
-            let mut builder = RecordBatchBuilder::new(
-                read_cols.clone(),
-                schema.clone(),
-                tz,
-                max_rows.min(cfg.batch_size),
-            )?;
-            for r in rows {
-                let r = r.map_err(|e| Error::Backend(format!("fetch CDC row: {e}")))?;
-                let sid: i64 = r
-                    .get(serial_idx)
-                    .map_err(|e| Error::Backend(format!("read serial id: {e}")))?;
-                let sid_u64 = u64::try_from(sid).map_err(|_| Error::Overflow)?;
-                raw_serials.push(sid_u64);
-                builder.append_row(&r)?;
-            }
-
-            if raw_serials.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            let (mut combined_batch, mut warnings) = builder.finish()?;
-
-            // If we hit the exact row limit, the last SERIAL_ID group (e.g. B without U)
-            // may have been cut in half by FETCH FIRST :2 ROWS ONLY. Fetch the complete
-            // trailing SERIAL_ID group and replace any partial tail rows.
-            if raw_serials.len() == max_rows
-                && let Some(&last_sid) = raw_serials.last()
-            {
-                let prefix_len = raw_serials
-                    .iter()
-                    .rposition(|&id| id != last_sid)
-                    .map_or(0, |idx| idx + 1);
-                let exact_sql = build_cdc_exact_serial_query(&owner, &table, &read_cols, &names)?;
-                let last_sid_i64 = i64::try_from(last_sid).map_err(|_| Error::Overflow)?;
-                let tail_rows = conn.query(&exact_sql, &[&last_sid_i64]).map_err(|e| {
-                    Error::Backend(format!("fetch boundary SERIAL_ID {last_sid}: {e}"))
-                })?;
-
-                let mut tail_builder =
-                    RecordBatchBuilder::new(read_cols.clone(), schema.clone(), tz, 4)?;
-                let mut tail_sids = Vec::new();
-                for r in tail_rows {
-                    let r = r.map_err(|e| Error::Backend(e.to_string()))?;
-                    tail_sids.push(last_sid);
-                    tail_builder.append_row(&r)?;
+                let mut raw_serials = Vec::new();
+                let mut builder = RecordBatchBuilder::new(
+                    read_cols.clone(),
+                    schema.clone(),
+                    tz,
+                    max_rows.min(cfg.batch_size),
+                )?;
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(format!("fetch CDC row: {e}")))?;
+                    let sid: i64 = r
+                        .get(serial_idx)
+                        .map_err(|e| Error::Backend(format!("read serial id: {e}")))?;
+                    let sid_u64 = u64::try_from(sid).map_err(|_| Error::Overflow)?;
+                    raw_serials.push(sid_u64);
+                    builder.append_row(&r)?;
                 }
 
-                if tail_sids.len() > raw_serials.len() - prefix_len {
-                    let (tail_batch, tail_warns) = tail_builder.finish()?;
-                    warnings.extend(tail_warns);
-                    let prefix_batch = combined_batch.slice(0, prefix_len);
-                    combined_batch =
-                        arrow::compute::concat_batches(&schema, &[prefix_batch, tail_batch])
-                            .map_err(|e| Error::Backend(format!("concat CDC tail batch: {e}")))?;
-                    raw_serials.truncate(prefix_len);
-                    raw_serials.extend(tail_sids);
+                if raw_serials.is_empty() {
+                    return Ok(Vec::new());
                 }
-            }
 
-            slice_into_cdc_batches(combined_batch, &raw_serials, warnings, cfg.batch_size)
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("CDC tail reader task join error: {e}")))?
+                let (mut combined_batch, mut warnings) = builder.finish()?;
+
+                // If we hit the exact row limit, the last SERIAL_ID group (e.g. B without U)
+                // may have been cut in half by FETCH FIRST :2 ROWS ONLY. Fetch the complete
+                // trailing SERIAL_ID group and replace any partial tail rows.
+                if raw_serials.len() == max_rows
+                    && let Some(&last_sid) = raw_serials.last()
+                {
+                    let prefix_len = raw_serials
+                        .iter()
+                        .rposition(|&id| id != last_sid)
+                        .map_or(0, |idx| idx + 1);
+                    let exact_sql =
+                        build_cdc_exact_serial_query(&owner, &table, &read_cols, &names)?;
+                    let last_sid_i64 = i64::try_from(last_sid).map_err(|_| Error::Overflow)?;
+                    let tail_rows = conn.query(&exact_sql, &[&last_sid_i64]).map_err(|e| {
+                        Error::Backend(format!("fetch boundary SERIAL_ID {last_sid}: {e}"))
+                    })?;
+
+                    let mut tail_builder =
+                        RecordBatchBuilder::new(read_cols.clone(), schema.clone(), tz, 4)?;
+                    let mut tail_sids = Vec::new();
+                    for r in tail_rows {
+                        let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                        tail_sids.push(last_sid);
+                        tail_builder.append_row(&r)?;
+                    }
+
+                    if tail_sids.len() > raw_serials.len() - prefix_len {
+                        let (tail_batch, tail_warns) = tail_builder.finish()?;
+                        warnings.extend(tail_warns);
+                        let prefix_batch = combined_batch.slice(0, prefix_len);
+                        combined_batch =
+                            arrow::compute::concat_batches(&schema, &[prefix_batch, tail_batch])
+                                .map_err(|e| {
+                                    Error::Backend(format!("concat CDC tail batch: {e}"))
+                                })?;
+                        raw_serials.truncate(prefix_len);
+                        raw_serials.extend(tail_sids);
+                    }
+                }
+
+                slice_into_cdc_batches(combined_batch, &raw_serials, warnings, cfg.batch_size)
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("CDC tail reader task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
     }
 
     /// Re-poll missing CDC `SERIAL_ID` holes using `dse_core::cdc_holes::Tracker::query_plan`.
@@ -408,60 +482,68 @@ impl OracleClient {
             .collect();
         let cdc = CdcPlan::new(source)?;
         let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(source);
         let cfg = self.connector.config().clone();
         let tz = source.timezone;
 
-        conn.spawn(move |conn| {
-            let serial_idx = cdc.serial_idx;
-            let fetch_rows = effective_fetch_array_size(
-                cfg.fetch_array_size,
-                cdc.read_cols.iter().map(|c| &c.oracle_type),
-            );
-            let queries =
-                build_cdc_holes_queries(&cdc.owner, &cdc.table, &cdc.read_cols, &cdc.names, &plan)?;
+        let r = conn
+            .spawn(move |conn| {
+                let serial_idx = cdc.serial_idx;
+                let fetch_rows = effective_fetch_array_size(
+                    cfg.fetch_array_size,
+                    cdc.read_cols.iter().map(|c| &c.oracle_type),
+                );
+                let queries = build_cdc_holes_queries(
+                    &cdc.owner,
+                    &cdc.table,
+                    &cdc.read_cols,
+                    &cdc.names,
+                    &plan,
+                )?;
 
-            let mut builder =
-                RecordBatchBuilder::new(cdc.read_cols, cdc.schema, tz, cfg.batch_size)?;
-            let mut serials = Vec::new();
-            let filter_needed = matches!(plan, QueryPlan::Between(_));
+                let mut builder =
+                    RecordBatchBuilder::new(cdc.read_cols, cdc.schema, tz, cfg.batch_size)?;
+                let mut serials = Vec::new();
+                let filter_needed = matches!(plan, QueryPlan::Between(_));
 
-            for (sql, bind_u64s) in queries {
-                let mut stmt = conn
-                    .statement(&sql)
-                    .fetch_array_size(fetch_rows)
-                    .prefetch_rows(cfg.prefetch_rows)
-                    .build()
-                    .map_err(|e| Error::Backend(format!("prepare CDC holes query: {e}")))?;
-                let bind_i64s: Vec<i64> = bind_u64s
-                    .iter()
-                    .map(|&v| i64::try_from(v).map_err(|_| Error::Overflow))
-                    .collect::<Result<_>>()?;
-                let refs: Vec<&dyn ToSql> = bind_i64s.iter().map(|v| v as &dyn ToSql).collect();
-                let rows = stmt
-                    .query(&refs)
-                    .map_err(|e| Error::Backend(format!("execute CDC holes query: {e}")))?;
-                for r in rows {
-                    let r = r.map_err(|e| Error::Backend(e.to_string()))?;
-                    let sid: i64 = r
-                        .get(serial_idx)
-                        .map_err(|e| Error::Backend(format!("read serial id: {e}")))?;
-                    let sid_u64 = u64::try_from(sid).map_err(|_| Error::Overflow)?;
-                    if filter_needed && !is_in_hole_ranges(sid_u64, &hole_ranges) {
-                        continue;
+                for (sql, bind_u64s) in queries {
+                    let mut stmt = conn
+                        .statement(&sql)
+                        .fetch_array_size(fetch_rows)
+                        .prefetch_rows(cfg.prefetch_rows)
+                        .build()
+                        .map_err(|e| Error::Backend(format!("prepare CDC holes query: {e}")))?;
+                    let bind_i64s: Vec<i64> = bind_u64s
+                        .iter()
+                        .map(|&v| i64::try_from(v).map_err(|_| Error::Overflow))
+                        .collect::<Result<_>>()?;
+                    let refs: Vec<&dyn ToSql> = bind_i64s.iter().map(|v| v as &dyn ToSql).collect();
+                    let rows = stmt
+                        .query(&refs)
+                        .map_err(|e| Error::Backend(format!("execute CDC holes query: {e}")))?;
+                    for r in rows {
+                        let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                        let sid: i64 = r
+                            .get(serial_idx)
+                            .map_err(|e| Error::Backend(format!("read serial id: {e}")))?;
+                        let sid_u64 = u64::try_from(sid).map_err(|_| Error::Overflow)?;
+                        if filter_needed && !is_in_hole_ranges(sid_u64, &hole_ranges) {
+                            continue;
+                        }
+                        serials.push(sid_u64);
+                        builder.append_row(&r)?;
                     }
-                    serials.push(sid_u64);
-                    builder.append_row(&r)?;
                 }
-            }
 
-            if serials.is_empty() {
-                return Ok(Vec::new());
-            }
-            let (batch, warnings) = builder.finish()?;
-            slice_into_cdc_batches(batch, &serials, warnings, cfg.batch_size)
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("CDC holes reader task join error: {e}")))?
+                if serials.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let (batch, warnings) = builder.finish()?;
+                slice_into_cdc_batches(batch, &serials, warnings, cfg.batch_size)
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("CDC holes reader task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
     }
 
     /// Read a batch-incremental window: `col > watermark - overlap AND col <= now - safety_buffer`
@@ -502,78 +584,81 @@ impl OracleClient {
             )));
         }
         let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(schema);
         let schema = schema.clone();
         let cfg = self.connector.config().clone();
         let tz = schema.timezone;
 
-        conn.spawn(move |conn| {
-            let fetch_rows = effective_fetch_array_size(
-                cfg.fetch_array_size,
-                schema.columns.iter().map(|c| &c.oracle_type),
-            );
-            let now_utc = match oracle_now_utc {
-                Some(t) => t,
-                None => {
-                    let ts: oracle::sql_type::Timestamp = conn
-                        .query_row_as("SELECT SYSTIMESTAMP FROM DUAL", &[])
-                        .map_err(|e| Error::Backend(format!("query SYSTIMESTAMP: {e}")))?;
-                    oracle_timestamp_to_utc(&ts, true, tz)?.0
+        let r = conn
+            .spawn(move |conn| {
+                let fetch_rows = effective_fetch_array_size(
+                    cfg.fetch_array_size,
+                    schema.columns.iter().map(|c| &c.oracle_type),
+                );
+                let now_utc = match oracle_now_utc {
+                    Some(t) => t,
+                    None => {
+                        let ts: oracle::sql_type::Timestamp = conn
+                            .query_row_as("SELECT SYSTIMESTAMP FROM DUAL", &[])
+                            .map_err(|e| Error::Backend(format!("query SYSTIMESTAMP: {e}")))?;
+                        oracle_timestamp_to_utc(&ts, true, tz)?.0
+                    }
+                };
+
+                let lo_utc = watermark_utc - overlap_c;
+                let hi_utc = now_utc - safety_c;
+                if hi_utc <= lo_utc {
+                    return Ok((Vec::new(), hi_utc, Vec::new()));
                 }
-            };
 
-            let lo_utc = watermark_utc - overlap_c;
-            let hi_utc = now_utc - safety_c;
-            if hi_utc <= lo_utc {
-                return Ok((Vec::new(), hi_utc, Vec::new()));
-            }
+                let lo_naive = utc_to_source_naive(lo_utc, tz);
+                let hi_naive = utc_to_source_naive(hi_utc, tz);
 
-            let lo_naive = utc_to_source_naive(lo_utc, tz);
-            let hi_naive = utc_to_source_naive(hi_utc, tz);
+                let sql = build_incremental_query(
+                    &schema.owner,
+                    &schema.table,
+                    &schema.read_columns(),
+                    &watermark_col,
+                )?;
 
-            let sql = build_incremental_query(
-                &schema.owner,
-                &schema.table,
-                &schema.read_columns(),
-                &watermark_col,
-            )?;
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(fetch_rows)
+                    .prefetch_rows(cfg.prefetch_rows)
+                    .build()
+                    .map_err(|e| Error::Backend(format!("prepare incremental query: {e}")))?;
+                let rows = stmt
+                    .query(&[&lo_naive, &hi_naive])
+                    .map_err(|e| Error::Backend(format!("execute incremental query: {e}")))?;
 
-            let mut stmt = conn
-                .statement(&sql)
-                .fetch_array_size(fetch_rows)
-                .prefetch_rows(cfg.prefetch_rows)
-                .build()
-                .map_err(|e| Error::Backend(format!("prepare incremental query: {e}")))?;
-            let rows = stmt
-                .query(&[&lo_naive, &hi_naive])
-                .map_err(|e| Error::Backend(format!("execute incremental query: {e}")))?;
+                let mut builder = RecordBatchBuilder::new(
+                    schema.read_columns(),
+                    schema.arrow_schema(),
+                    tz,
+                    cfg.batch_size,
+                )?;
+                let mut batches = Vec::new();
+                let mut warnings = Vec::new();
 
-            let mut builder = RecordBatchBuilder::new(
-                schema.read_columns(),
-                schema.arrow_schema(),
-                tz,
-                cfg.batch_size,
-            )?;
-            let mut batches = Vec::new();
-            let mut warnings = Vec::new();
-
-            for r in rows {
-                let r = r.map_err(|e| Error::Backend(format!("fetch incremental row: {e}")))?;
-                builder.append_row(&r)?;
-                if builder.len() >= cfg.batch_size {
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(format!("fetch incremental row: {e}")))?;
+                    builder.append_row(&r)?;
+                    if builder.len() >= cfg.batch_size {
+                        let (b, w) = builder.finish()?;
+                        batches.push(b);
+                        warnings.extend(w);
+                    }
+                }
+                if !builder.is_empty() {
                     let (b, w) = builder.finish()?;
                     batches.push(b);
                     warnings.extend(w);
                 }
-            }
-            if !builder.is_empty() {
-                let (b, w) = builder.finish()?;
-                batches.push(b);
-                warnings.extend(w);
-            }
-            Ok((batches, hi_utc, warnings))
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("incremental reader task join error: {e}")))?
+                Ok((batches, hi_utc, warnings))
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("incremental reader task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
     }
 
     /// Binary search on the `SERIAL_ID` index to find the smallest `SERIAL_ID`
@@ -1015,6 +1100,15 @@ impl CdcPlan {
     }
 }
 
+/// Source (and CDC) table keys a read depends on.
+fn schema_tables(s: &SourceSchema) -> Vec<(String, String)> {
+    let mut v = vec![(s.owner.clone(), s.table.clone())];
+    if let Ok(c) = s.cdc_table() {
+        v.push((c.owner.clone(), c.table.clone()));
+    }
+    v
+}
+
 fn is_in_hole_ranges(id: u64, ranges: &[(u64, u64)]) -> bool {
     ranges
         .binary_search_by(|&(lo, hi)| {
@@ -1065,5 +1159,131 @@ mod tests {
         assert!(!is_in_hole_ranges(19, &ranges));
         assert!(is_in_hole_ranges(22, &ranges));
         assert!(!is_in_hole_ranges(26, &ranges));
+    }
+}
+
+#[cfg(test)]
+mod meta_cache_tests {
+    use super::*;
+    use crate::config::OracleConfig;
+    use crate::metadata::{ColumnMeta, TableStats};
+    use dse_core::traits::SecretProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NoSecrets;
+    #[async_trait]
+    impl SecretProvider for NoSecrets {
+        async fn resolve(&self, _: &str) -> Result<String> {
+            Ok("x".into())
+        }
+    }
+
+    fn client() -> OracleClient {
+        let cfg = OracleConfig::new("S", "127.0.0.1:1/X", "U", "ref", "UTC");
+        OracleClient::new(OracleConnector::new(cfg, Arc::new(NoSecrets)).unwrap())
+    }
+
+    fn meta(owner: &str, table: &str, ncols: u32) -> TableMeta {
+        let columns = (1..=ncols)
+            .map(|i| ColumnMeta {
+                name: if i == 1 { "ID".into() } else { format!("C{i}") },
+                oracle_type: OracleColumnType::Varchar2 { byte_len: 10 },
+                nullable: i != 1,
+                column_id: i,
+            })
+            .collect();
+        TableMeta {
+            owner: owner.into(),
+            table_name: table.into(),
+            is_view: false,
+            is_iot: false,
+            partitioned: false,
+            columns,
+            primary_key: vec!["ID".into()],
+            unique_keys: vec![],
+            indexes: vec![],
+            partitions: vec![],
+            stats: TableStats::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn source_schema_always_fetches_while_planning_uses_cache() {
+        let c = client();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let ncols = Arc::new(AtomicUsize::new(2));
+        let fetch = {
+            let (f, n) = (fetches.clone(), ncols.clone());
+            move |o: String, t: String| {
+                let (f, n) = (f.clone(), n.clone());
+                async move {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    Ok(meta(
+                        &o,
+                        &t,
+                        u32::try_from(n.load(Ordering::SeqCst)).unwrap(),
+                    ))
+                }
+            }
+        };
+        let opts = SourceSchemaOptions::default();
+        // Planning path: 20 calls within TTL → 1 fetch.
+        for _ in 0..20 {
+            c.cached_meta("MFG", "T", &fetch).await.unwrap();
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        // DDL adds a column; source_schema must see it immediately (TTL not elapsed).
+        ncols.store(3, Ordering::SeqCst);
+        let s = c
+            .source_schema_with("MFG", "T", None, &opts, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        assert_eq!(s.columns.len(), 3);
+        // Every source_schema call fetches again...
+        c.source_schema_with("MFG", "T", None, &opts, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+        // ...and refreshed the cache, so planning now sees the new column cheaply.
+        let m = c.cached_meta("MFG", "T", &fetch).await.unwrap();
+        assert_eq!(m.columns.len(), 3);
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn schema_errors_invalidate_cached_metadata() {
+        let c = client();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetch = {
+            let f = fetches.clone();
+            move |o: String, t: String| {
+                let f = f.clone();
+                async move {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    Ok(meta(&o, &t, 2))
+                }
+            }
+        };
+        let tables = vec![("MFG".to_string(), "T".to_string())];
+        c.cached_meta("MFG", "T", &fetch).await.unwrap();
+        // Ordinary errors keep the entry.
+        let r: Result<()> = c.invalidate_on_schema_error(
+            &tables,
+            Err(Error::Backend("ORA-01555: snapshot too old".into())),
+        );
+        assert!(r.is_err());
+        c.cached_meta("MFG", "T", &fetch).await.unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        for code in ["ORA-00904", "ORA-00942", "ORA-01007"] {
+            let r: Result<()> = c.invalidate_on_schema_error(
+                &tables,
+                Err(Error::Backend(format!("execute snapshot query: {code}: x"))),
+            );
+            assert!(r.is_err(), "error is returned unchanged");
+            let before = fetches.load(Ordering::SeqCst);
+            c.cached_meta("MFG", "T", &fetch).await.unwrap();
+            assert_eq!(fetches.load(Ordering::SeqCst), before + 1, "{code}");
+        }
     }
 }
