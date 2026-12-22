@@ -291,6 +291,15 @@ struct LimitQuery {
     limit: usize,
 }
 
+#[derive(Debug, Deserialize)]
+struct WorkQuery {
+    #[serde(default)]
+    limit: usize,
+    /// Only pending and leased items. Older leaders ignore it and return everything.
+    #[serde(default)]
+    active: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Server router
 // ---------------------------------------------------------------------------
@@ -927,13 +936,18 @@ async fn handle_worker_list(State(state): State<RpcServerState>, headers: Header
 async fn handle_inspect_work(
     State(state): State<RpcServerState>,
     headers: HeaderMap,
-    Query(q): Query<LimitQuery>,
+    Query(q): Query<WorkQuery>,
 ) -> Response {
     let (st, term) = match state.authorize_leader_call(&headers).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    match st.inspect_work_items(q.limit).await {
+    let items = if q.active {
+        st.inspect_active_work_items(q.limit).await
+    } else {
+        st.inspect_work_items(q.limit).await
+    };
+    match items {
         Ok(v) => ok_json_term(
             term,
             v.into_iter()

@@ -524,11 +524,11 @@ impl K8sCoordNode {
         self.active_local_leader().await.map(|s| s.token_offset())
     }
 
-    /// Return the checkpoints recovered from [`StateStore`] when this pod became leader.
+    /// Current checkpoints of the tracked tables, read from [`StateStore`] on demand when
+    /// this pod is leader (the leader no longer keeps the ones it saw at takeover).
     pub async fn recovered_checkpoints(&self) -> Option<BTreeMap<String, Checkpoint>> {
-        self.active_local_leader()
-            .await
-            .map(|s| s.recovered_checkpoints().clone())
+        let leader = self.active_local_leader().await?;
+        leader.recovered_checkpoints().await.ok()
     }
 
     async fn active_local_leader(&self) -> Option<Arc<LeaderMemoryState>> {
@@ -1485,6 +1485,29 @@ impl RuntimeInspector for K8sCoordNode {
             },
         )
         .await
+    }
+
+    async fn list_active_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        let items = self
+            .route_op(
+                |st| async move { st.inspect_active_work_items(limit).await },
+                |rpc, addr, term| async move {
+                    let (res, resp_term): (Vec<WireWorkItemInfo>, u64) = rpc
+                        .get_json(
+                            &addr,
+                            &format!("/internal/v1/inspect/work?limit={limit}&active=true"),
+                            term,
+                        )
+                        .await?;
+                    Ok((res.into_iter().map(WorkItemInfo::from).collect(), resp_term))
+                },
+            )
+            .await?;
+        // An older leader ignores `active` and returns finished items too.
+        Ok(items
+            .into_iter()
+            .filter(|w| w.state != dse_core::traits::WorkItemState::Done)
+            .collect())
     }
 
     async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>> {

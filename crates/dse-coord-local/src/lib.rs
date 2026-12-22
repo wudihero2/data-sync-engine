@@ -356,39 +356,10 @@ impl WorkerRegistry for Local {
 #[async_trait]
 impl RuntimeInspector for Local {
     async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
-        let now = self.clock.now();
-        let d = self.data.lock().await;
-        let mut items: Vec<&(Split, bool)> = d.work.values().collect();
-        items.sort_by_key(|(s, done)| {
-            (
-                *done,
-                std::cmp::Reverse(s.estimated_rows.unwrap_or(0)),
-                s.id,
-            )
-        });
-        let take_n = if limit == 0 { items.len() } else { limit };
-        Ok(items
-            .into_iter()
-            .take(take_n)
-            .map(|(split, done)| {
-                let lease_key = format!("work:{}", split.id);
-                let active_lease = d.leases.get(&lease_key).filter(|h| h.until > now);
-                let state = if *done {
-                    WorkItemState::Done
-                } else if active_lease.is_some() {
-                    WorkItemState::Leased
-                } else {
-                    WorkItemState::Pending
-                };
-                WorkItemInfo {
-                    split: split.clone(),
-                    state,
-                    owner: active_lease.map(|h| h.lease.owner.clone()),
-                    token: active_lease.map(|h| h.lease.token),
-                    expires_at: active_lease.map(|h| self.wall_time(h.until)),
-                }
-            })
-            .collect())
+        self.work_items(limit, false).await
+    }
+    async fn list_active_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        self.work_items(limit, true).await
     }
     async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>> {
         let now = self.clock.now();
@@ -429,6 +400,49 @@ impl RuntimeInspector for Local {
     }
     async fn list_checkpoint_tables(&self) -> Result<Vec<String>> {
         Ok(self.data.lock().await.checkpoints.keys().cloned().collect())
+    }
+}
+
+impl Local {
+    /// Work items, not-done first; `active_only` skips `Done` items before cloning.
+    async fn work_items(&self, limit: usize, active_only: bool) -> Result<Vec<WorkItemInfo>> {
+        let now = self.clock.now();
+        let d = self.data.lock().await;
+        let mut items: Vec<&(Split, bool)> = d
+            .work
+            .values()
+            .filter(|(_, done)| !(active_only && *done))
+            .collect();
+        items.sort_by_key(|(s, done)| {
+            (
+                *done,
+                std::cmp::Reverse(s.estimated_rows.unwrap_or(0)),
+                s.id,
+            )
+        });
+        let take_n = if limit == 0 { items.len() } else { limit };
+        Ok(items
+            .into_iter()
+            .take(take_n)
+            .map(|(split, done)| {
+                let lease_key = format!("work:{}", split.id);
+                let active_lease = d.leases.get(&lease_key).filter(|h| h.until > now);
+                let state = if *done {
+                    WorkItemState::Done
+                } else if active_lease.is_some() {
+                    WorkItemState::Leased
+                } else {
+                    WorkItemState::Pending
+                };
+                WorkItemInfo {
+                    split: split.clone(),
+                    state,
+                    owner: active_lease.map(|h| h.lease.owner.clone()),
+                    token: active_lease.map(|h| h.lease.token),
+                    expires_at: active_lease.map(|h| self.wall_time(h.until)),
+                }
+            })
+            .collect())
     }
 }
 
@@ -484,8 +498,14 @@ impl Local {
     }
 
     /// Drop only terminal queue entries and retired fire keys after the caller published
-    /// their durable replacement.
-    pub async fn prune_finished(&self, ids: &[u64], retired_through: DateTime<Utc>) {
+    /// their durable replacement: fires at or before `retired_through`, and fires of a
+    /// schedule at or before that schedule's entry in `watermarks`.
+    pub async fn prune_finished(
+        &self,
+        ids: &[u64],
+        retired_through: DateTime<Utc>,
+        watermarks: &BTreeMap<String, DateTime<Utc>>,
+    ) {
         let mut d = self.data.lock().await;
         for id in ids {
             if d.work.get(id).is_some_and(|(_, done)| *done) {
@@ -493,7 +513,9 @@ impl Local {
                 d.leases.remove(&format!("work:{id}"));
             }
         }
-        d.fires.retain(|(_, fire_at)| *fire_at > retired_through);
+        d.fires.retain(|(schedule, fire_at)| {
+            *fire_at > retired_through && watermarks.get(schedule).is_none_or(|w| fire_at > w)
+        });
     }
 
     /// Insert `split` if missing, or mark an existing item not done.
