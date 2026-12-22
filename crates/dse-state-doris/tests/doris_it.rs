@@ -583,3 +583,182 @@ async fn coalesced_concurrent_saves_higher_token_wins_and_get_many_binds() {
     let _ = pool.disconnect().await;
     run.expect("coalesced concurrent saves / get_many test panicked");
 }
+
+#[tokio::test]
+async fn short_circuit_point_lookups_and_existing_table_upgrade() {
+    let Some(env) = load_env() else { return };
+    let pool = make_pool(&env);
+    let db = unique_db_name();
+    create_temp_db(&pool, &db).await;
+
+    let opts = DorisMetaOptions::default().with_database(&db);
+    let run = tokio::spawn({
+        let pool = pool.clone();
+        let db = db.clone();
+        let opts = opts.clone();
+        async move {
+            let _state = DorisStateStore::new(pool.clone(), opts.clone())
+                .await
+                .expect("init DorisStateStore");
+            let _cfg = DorisConfigStore::new(pool.clone(), opts.clone())
+                .await
+                .expect("init DorisConfigStore");
+            let _console = DorisConsoleStores::new(pool.clone(), &opts)
+                .await
+                .expect("init DorisConsoleStores");
+
+            let mut conn = pool.get_conn().await.expect("connect");
+
+            // 1. All 6 hot point-lookup queries on newly created MOW tables must use SHORT-CIRCUIT.
+            let queries = [
+                (
+                    "dse_checkpoint",
+                    format!(
+                        "EXPLAIN SELECT CAST(`token` AS CHAR), `state` FROM `{db}`.`dse_checkpoint` WHERE `table_name` = 't1'"
+                    ),
+                ),
+                (
+                    "dse_config",
+                    format!(
+                        "EXPLAIN SELECT CAST(`version` AS CHAR), `value` FROM `{db}`.`dse_config` WHERE `config_key` = 'k1'"
+                    ),
+                ),
+                (
+                    "dse_config_meta",
+                    format!(
+                        "EXPLAIN SELECT CAST(`config_version` AS CHAR) FROM `{db}`.`dse_config_meta` WHERE `meta_key` = 'global'"
+                    ),
+                ),
+                (
+                    "dse_approval",
+                    format!(
+                        "EXPLAIN SELECT `id`, `action` FROM `{db}`.`dse_approval` WHERE `id` = 1"
+                    ),
+                ),
+                (
+                    "dse_session",
+                    format!(
+                        "EXPLAIN SELECT `token_hash`, `username` FROM `{db}`.`dse_session` WHERE `token_hash` = 'abc'"
+                    ),
+                ),
+                (
+                    "dse_api_token",
+                    format!(
+                        "EXPLAIN SELECT `id`, `name` FROM `{db}`.`dse_api_token` WHERE `id` = 1"
+                    ),
+                ),
+            ];
+            for (name, sql) in queries {
+                let rows: Vec<String> = conn.query(&sql).await.expect("EXPLAIN");
+                let has_sc = rows.iter().any(|l| l.to_ascii_uppercase().contains("SHORT-CIRCUIT"));
+                assert!(
+                    has_sc,
+                    "expected SHORT-CIRCUIT plan for {name}, got:\n{}",
+                    rows.join("\n")
+                );
+            }
+
+            // 2. Existing legacy checkpoint table without store_row_column is idempotently upgraded
+            //    at bootstrap while preserving existing rows and write_seq fencing semantics.
+            let legacy_tbl = "dse_checkpoint_legacy";
+            conn.query_drop(format!(
+                "CREATE TABLE `{db}`.`{legacy_tbl}` (\
+                    `table_name` VARCHAR(256) NOT NULL, \
+                    `token` LARGEINT NOT NULL, \
+                    `write_seq` LARGEINT NOT NULL, \
+                    `state` STRING NOT NULL, \
+                    `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)\
+                 ) UNIQUE KEY (`table_name`) \
+                 DISTRIBUTED BY HASH (`table_name`) BUCKETS 4 \
+                 PROPERTIES (\
+                    \"replication_num\" = \"1\", \
+                    \"enable_unique_key_merge_on_write\" = \"true\", \
+                    \"function_column.sequence_col\" = \"write_seq\"\
+                 )"
+            ))
+            .await
+            .expect("create legacy checkpoint table");
+
+            let seed_write_seq: u128 = (5u128 << 64) | 1;
+            conn.query_drop(format!(
+                "INSERT INTO `{db}`.`{legacy_tbl}` (`table_name`, `token`, `write_seq`, `state`) \
+                 VALUES ('legacy_t', 5, {seed_write_seq}, '{{\"hw\":50}}')"
+            ))
+            .await
+            .expect("seed legacy row");
+
+            let before_ex: Vec<String> = conn
+                .query(format!(
+                    "EXPLAIN SELECT CAST(`token` AS CHAR), `state` FROM `{db}`.`{legacy_tbl}` WHERE `table_name` = 'legacy_t'"
+                ))
+                .await
+                .expect("EXPLAIN before upgrade");
+            assert!(
+                !before_ex
+                    .iter()
+                    .any(|l| l.to_ascii_uppercase().contains("SHORT-CIRCUIT")),
+                "legacy table without store_row_column should not use SHORT-CIRCUIT yet"
+            );
+
+            let mut legacy_opts = opts.clone();
+            legacy_opts.checkpoint_table = legacy_tbl.to_string();
+            let upgraded = DorisStateStore::new(pool.clone(), legacy_opts.clone())
+                .await
+                .expect("upgrade legacy DorisStateStore");
+
+            // Wait briefly for Doris async SCHEMA_CHANGE to finish (typically < 1 s).
+            let mut is_sc = false;
+            for _ in 0..30 {
+                let after_ex: Vec<String> = conn
+                    .query(format!(
+                        "EXPLAIN SELECT CAST(`token` AS CHAR), `state` FROM `{db}`.`{legacy_tbl}` WHERE `table_name` = 'legacy_t'"
+                    ))
+                    .await
+                    .expect("EXPLAIN after upgrade");
+                if after_ex
+                    .iter()
+                    .any(|l| l.to_ascii_uppercase().contains("SHORT-CIRCUIT"))
+                {
+                    is_sc = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            assert!(
+                is_sc,
+                "upgraded legacy table did not switch to SHORT-CIRCUIT within 7.5 s"
+            );
+
+            // Existing row is readable and write_seq fencing still rejects stale tokens.
+            let loaded = upgraded
+                .load("legacy_t")
+                .await
+                .expect("load legacy_t")
+                .expect("legacy_t present");
+            assert_eq!(loaded.token, 5);
+            assert_eq!(loaded.state, json!({"hw": 50}));
+
+            let stale = Checkpoint {
+                table: "legacy_t".into(),
+                token: 4,
+                state: json!({"hw": 10}),
+            };
+            let _ = upgraded.save_batch(&[stale]).await;
+            assert_eq!(
+                upgraded.load("legacy_t").await.unwrap().unwrap().token,
+                5,
+                "stale token must not overwrite existing checkpoint after rowstore upgrade"
+            );
+
+            // Second bootstrap is an idempotent no-op.
+            let _second = DorisStateStore::new(pool.clone(), legacy_opts)
+                .await
+                .expect("idempotent second DorisStateStore::new");
+        }
+    })
+    .await;
+
+    drop_temp_db(&pool, &db).await;
+    let _ = pool.disconnect().await;
+    run.expect("short_circuit_point_lookups_and_existing_table_upgrade panicked");
+}
