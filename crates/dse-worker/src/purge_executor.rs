@@ -32,6 +32,8 @@ use dse_source_oracle::OracleClient;
 use dse_source_oracle::purge::{
     DEFAULT_DELETE_BATCH_ROWS as ORACLE_DEFAULT_BATCH_ROWS, PurgeGuards,
     PurgeMethod as OracleMethod, PurgePlan as OraclePurgePlan, PurgeRequest as OraclePurgeRequest,
+    TimePurgeBound, TimePurgePlan as OracleTimePurgePlan,
+    TimePurgeRequest as OracleTimePurgeRequest,
 };
 use dse_source_oracle::schema::SourceSchema;
 use std::collections::HashMap;
@@ -508,53 +510,64 @@ impl PurgeJobExecutor {
         };
         let client: &OracleClient = shared_client.as_ref().unwrap_or(&target.client);
 
+        if target.schema.cdc_table().is_ok_and(|c| c.is_time_mode()) {
+            let bound = self.load_time_purge_bound(&spec.table, params).await?;
+            let plan = if let Some(plan_val) = params.extra.get("oracle_time_plan") {
+                serde_json::from_value::<OracleTimePurgePlan>(plan_val.clone()).map_err(|e| {
+                    Error::InvalidInput(format!("invalid oracle_time_plan JSON: {e}"))
+                })?
+            } else {
+                let method = parse_oracle_purge_method(params.method.as_deref())?;
+                let retention = resolve_oracle_purge_retention(spec, params)?;
+                let mut req = OracleTimePurgeRequest::new(method, retention, bound.clone());
+                if let Some(batch) = params.batch_rows {
+                    req.delete_batch_rows = u32::try_from(batch)
+                        .unwrap_or(ORACLE_DEFAULT_BATCH_ROWS)
+                        .max(1);
+                }
+                if let Some(max) = params.max_batches {
+                    req.max_delete_batches = Some(max);
+                }
+                client.time_purge_preview(&target.schema, &req).await?
+            };
+            info!(
+                table = %spec.table,
+                source = %target.source_name,
+                plan = %plan.summary(),
+                "Oracle time-mode CDC purge preview computed"
+            );
+            let fresh_bound = self.load_time_purge_bound(&spec.table, params).await?;
+            let report = client
+                .time_purge_execute(&target.schema, &plan, &fresh_bound)
+                .await;
+            if let Some(slot) = oracle_slot {
+                slot.release().await;
+            }
+            let report = report?;
+            self.emit_purge_done(
+                &spec.table,
+                &target.source_name,
+                format!(
+                    "oracle_cdc time-purge cutoff_micros={} rows_deleted={} batches={} truncated={} dropped={} skipped={}",
+                    report.effective_cutoff_micros,
+                    report.rows_deleted,
+                    report.batches,
+                    report.truncated.len(),
+                    report.dropped.len(),
+                    report.skipped.len()
+                ),
+            )
+            .await;
+            return Ok(report.rows_deleted);
+        }
+
         let guards = target.guards.fresh_guards(&spec.table).await?;
         let plan = if let Some(plan_val) = params.extra.get("oracle_plan") {
             serde_json::from_value::<OraclePurgePlan>(plan_val.clone())
                 .map_err(|e| Error::InvalidInput(format!("invalid oracle_plan JSON: {e}")))?
         } else {
-            let method = match params
-                .method
-                .as_deref()
-                .unwrap_or("auto")
-                .trim()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "auto" => OracleMethod::Auto,
-                "delete" | "lightweight_delete" => OracleMethod::Delete,
-                "truncate_partition" | "truncate" => OracleMethod::TruncatePartition,
-                "drop_partition" | "drop" => OracleMethod::DropPartition,
-                other => {
-                    return Err(Error::InvalidInput(format!(
-                        "unsupported Oracle CDC purge method '{other}'"
-                    )));
-                }
-            };
-            // A fixed before_time (set at approval) wins over retention_days, which would
-            // otherwise move the cutoff forward to the execution time.
-            let retention = if let Some(before) = params.before_time {
-                let delta = Utc::now().signed_duration_since(before);
-                delta.to_std().unwrap_or(Duration::ZERO)
-            } else if spec.approval_id.is_some() {
-                return Err(Error::InvalidInput(format!(
-                    "approved oracle_cdc purge of '{}' has no fixed before_time; re-approve it so the cutoff is fixed at approval time",
-                    spec.table
-                )));
-            } else if let Some(days) = params.retention_days {
-                Duration::from_secs(u64::from(days) * 86_400)
-            } else if let Some(secs) = params
-                .extra
-                .get("retention_secs")
-                .and_then(serde_json::Value::as_u64)
-            {
-                Duration::from_secs(secs)
-            } else {
-                return Err(Error::InvalidInput(
-                    "oracle_cdc purge requires retention_days, before_time, or retention_secs"
-                        .into(),
-                ));
-            };
+            let method = parse_oracle_purge_method(params.method.as_deref())?;
+            let retention = resolve_oracle_purge_retention(spec, params)?;
             let mut req = OraclePurgeRequest::new(method, retention, guards.clone());
             if let Some(batch) = params.batch_rows {
                 req.delete_batch_rows = u32::try_from(batch)
@@ -597,6 +610,78 @@ impl PurgeJobExecutor {
         )
         .await;
         Ok(report.rows_deleted)
+    }
+
+    async fn load_time_purge_bound(
+        &self,
+        logical_table: &str,
+        params: &PurgeParams,
+    ) -> Result<TimePurgeBound> {
+        if let Some(val) = params.extra.get("time_bound") {
+            return serde_json::from_value::<TimePurgeBound>(val.clone())
+                .map_err(|e| Error::InvalidInput(format!("invalid time_bound JSON: {e}")));
+        }
+        let Some(store) = &self.state_store else {
+            return Ok(TimePurgeBound::default());
+        };
+        let Some(cp) = store.load(logical_table).await? else {
+            return Ok(TimePurgeBound::default());
+        };
+        let hw_ts_micros_min = cp
+            .state
+            .get("hw_ts_micros_min")
+            .or_else(|| cp.state.get("hw_ts_micros"))
+            .and_then(serde_json::Value::as_i64);
+        let settle_window = cp
+            .state
+            .get("settle_window_secs")
+            .and_then(serde_json::Value::as_u64)
+            .map(Duration::from_secs);
+        let reconciled_through_micros = cp
+            .state
+            .get("reconciled_through_micros")
+            .and_then(serde_json::Value::as_i64);
+        Ok(TimePurgeBound {
+            hw_ts_micros_min,
+            settle_window,
+            reconciled_through_micros,
+        })
+    }
+}
+
+fn parse_oracle_purge_method(raw: Option<&str>) -> Result<OracleMethod> {
+    match raw.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(OracleMethod::Auto),
+        "delete" | "lightweight_delete" => Ok(OracleMethod::Delete),
+        "truncate_partition" | "truncate" => Ok(OracleMethod::TruncatePartition),
+        "drop_partition" | "drop" => Ok(OracleMethod::DropPartition),
+        other => Err(Error::InvalidInput(format!(
+            "unsupported Oracle CDC purge method '{other}'"
+        ))),
+    }
+}
+
+fn resolve_oracle_purge_retention(spec: &JobSpec, params: &PurgeParams) -> Result<Duration> {
+    if let Some(before) = params.before_time {
+        let delta = Utc::now().signed_duration_since(before);
+        Ok(delta.to_std().unwrap_or(Duration::ZERO))
+    } else if spec.approval_id.is_some() {
+        Err(Error::InvalidInput(format!(
+            "approved oracle_cdc purge of '{}' has no fixed before_time; re-approve it so the cutoff is fixed at approval time",
+            spec.table
+        )))
+    } else if let Some(days) = params.retention_days {
+        Ok(Duration::from_secs(u64::from(days) * 86_400))
+    } else if let Some(secs) = params
+        .extra
+        .get("retention_secs")
+        .and_then(serde_json::Value::as_u64)
+    {
+        Ok(Duration::from_secs(secs))
+    } else {
+        Err(Error::InvalidInput(
+            "oracle_cdc purge requires retention_days, before_time, or retention_secs".into(),
+        ))
     }
 }
 

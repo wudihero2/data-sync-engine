@@ -25,10 +25,16 @@ pub mod engine;
 pub mod oracle_side;
 pub mod sql;
 pub mod testing;
+pub mod time_mode;
 
 pub use doris::DorisLogSide;
 pub use engine::reconcile;
 pub use oracle_side::OracleCdcSide;
+pub use time_mode::{
+    DorisTimeLogSide, FakeTimeSide, OracleTimeCdcSide, TimeBucketCount, TimeBucketMismatch,
+    TimeKeySide, TimeRange, TimeReconcileBinding, TimeReconcileLimits, TimeReconcileReport,
+    TimeReconcileRequest, TimeRepairBucket, reconcile_time,
+};
 
 use async_trait::async_trait;
 use dse_core::cdc_holes::Tracker;

@@ -599,8 +599,11 @@ fn time_cdc_bucket_expr(
     }
 }
 
-/// Index-only `MAX(...)` expression for time-mode change probes.
-fn time_cdc_max_expr(created_col: &str, created_at_type: &OracleColumnType) -> Result<String> {
+/// Index-only `MAX(...)` expression for time-mode change probes and purge partition stats.
+pub(crate) fn time_cdc_max_expr(
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+) -> Result<String> {
     let q = quote_ident(created_col)?;
     match created_at_type {
         OracleColumnType::TimestampTz { .. } => Ok(format!("MAX(SYS_EXTRACT_UTC({q}))")),
@@ -609,6 +612,24 @@ fn time_cdc_max_expr(created_col: &str, created_at_type: &OracleColumnType) -> R
             (*scale).min(9)
         )),
         OracleColumnType::Timestamp { .. } | OracleColumnType::Date => Ok(format!("MAX({q})")),
+        other => Err(Error::InvalidInput(format!(
+            "time-mode created_at column {created_col} must be DATE or TIMESTAMP, found {other:?}"
+        ))),
+    }
+}
+
+/// Indexed `< :bind` predicate for time-mode purge (`SYS_EXTRACT_UTC` for `TIMESTAMP WITH TIME ZONE`,
+/// `FROM_TZ(:bind, 'UTC')` for `TIMESTAMP WITH LOCAL TIME ZONE`, direct column otherwise).
+pub(crate) fn time_cdc_created_lt_predicate(
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+    bind: usize,
+) -> Result<String> {
+    let q = quote_ident(created_col)?;
+    match created_at_type {
+        OracleColumnType::TimestampTz { .. } => Ok(format!("SYS_EXTRACT_UTC({q}) < :{bind}")),
+        OracleColumnType::TimestampLtz { .. } => Ok(format!("{q} < FROM_TZ(:{bind}, 'UTC')")),
+        OracleColumnType::Timestamp { .. } | OracleColumnType::Date => Ok(format!("{q} < :{bind}")),
         other => Err(Error::InvalidInput(format!(
             "time-mode created_at column {created_col} must be DATE or TIMESTAMP, found {other:?}"
         ))),

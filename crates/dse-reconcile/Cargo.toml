@@ -12,6 +12,8 @@ it = []
 dse-core = { path = "../dse-core" }
 dse-source-oracle = { path = "../dse-source-oracle" }
 async-trait.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
 mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust"] }
 oracle = { version = "0.6", features = ["chrono"] }
 serde.workspace = true
