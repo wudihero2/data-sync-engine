@@ -34,8 +34,8 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - **`SHOW TRANSACTION` 輪詢**：提交後首次等待 `clamp(visibility_ms / 2, 100 ms, 1 s)`，之後 2× 指數退避上限 `2 s`（60 s 逾時），正常 200 ms publish 延遲下每批約 1～2 次輪詢。
 - **錯誤退避與 `-235`**：Doris BE `-235`（`TOO_MANY_VERSIONS`）與一般非 OOM 錯誤（FE 不可用、連線拒絕）都在串流迴圈內做帶 ±25% jitter 的指數退避（`-235` 為 `2 s → 60 s` 且**不縮小** AIMD 批次大小，讓累積壓縮追上；一般非 OOM 為 `max(poll, 500 ms) → 30 s`，60 秒中斷內每表重試 `<= 9` 次）。
 - **Metadata／StateStore（`dse-state-doris`）**：
-  - `DorisStateStore` 單表 checkpoint 寫入以 `200 ms` 視窗合併成多列 `INSERT`（單條 SQL 上限 `256 KiB`），避免 `dse_checkpoint` MOW 版本數隨表數暴增；保留前綴 `.`（如 `.dse-meta-leader-snapshot`）與超過 `64 KiB` 的大物件立即寫入，並切成 `120 KiB` 區塊進 `dse_blob_chunk`（單條 SQL 仍 `<= 256 KiB`，遠低於 FE `max_allowed_packet = 16 MiB`）。
-  - `DorisConfigStore::get_many` 以每批 `500` 筆 `WHERE config_key IN (...)` 批次查詢，消除重載設定時的 $W \times T$ N+1 風暴。
+  - `DorisStateStore` 單表 checkpoint 寫入以 `200 ms` 視窗合併成多列 `INSERT`（單條 SQL 上限 `64` 列且 `256 KiB`；因 `write_seq` 為 128-bit `LARGEINT` 且 Doris FE prepared statement 不用於多列 `INSERT`，改以轉義字面值搭配列數與位元組雙上限控制），避免 `dse_checkpoint` MOW 版本數隨表數暴增；保留前綴 `.`（如 `.dse-meta-leader-snapshot`）與超過 `64 KiB` 的大物件立即寫入，並切成 `120 KiB` 區塊進 `dse_blob_chunk`（單條 SQL 仍 `<= 256 KiB`，遠低於 FE `max_allowed_packet = 16 MiB`）。
+  - `DorisConfigStore::get_many` 採固定桶大小（`16`、`64`、`256`，不足槽位以重複 key 補齊）的 prepared `WHERE config_key IN (?, ..., ?)` bind 查詢，將 SQL 文字種類鎖在 `<= 3` 種並消除重載設定時的 $W \times T$ N+1 風暴。
   - 高 QPS 點查詢（`load`、`get`、`config_version`、`session::get`、`token::get_by_*`、`approval::get`）走 prepared `exec_first`；`session::delete_for_user` 採單條 `DELETE ... WHERE username = ...`；`api_token::touch_last_used` 每張 token 至少間隔 `60 s` 才寫回一次。
 
 ## PG／SQLite

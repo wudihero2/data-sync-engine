@@ -67,12 +67,25 @@ pub const BLOB_CHUNK_BYTES: usize = 120 * 1024;
 /// Maximum SQL byte length of a single `dse_checkpoint` multi-row `INSERT` statement.
 pub const MAX_CHECKPOINT_INSERT_BYTES: usize = 256 * 1024;
 
+/// Maximum rows per `dse_checkpoint` multi-row `INSERT` statement.
+pub const MAX_CHECKPOINT_INSERT_ROWS: usize = 64;
+
 /// Coalescing window for single-table `DorisStateStore` checkpoint saves on a worker,
 /// reducing `dse_checkpoint` MOW versions per second from `O(tables / tick)` to `O(1 / window)`.
 pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(200);
 
-/// Maximum keys per `WHERE config_key IN (...)` query in [`DorisConfigStore::get_many`].
-pub const CONFIG_GET_MANY_CHUNK: usize = 500;
+/// Fixed `IN (?, ..., ?)` bucket sizes for [`DorisConfigStore::get_many`].
+/// Unused slots are padded with a repeated key from the chunk so the number of distinct
+/// prepared SQL statement texts stays bounded (`<= CONFIG_GET_MANY_BUCKETS.len()`).
+pub const CONFIG_GET_MANY_BUCKETS: &[usize] = &[16, 64, 256];
+
+fn select_in_bucket(len: usize) -> usize {
+    CONFIG_GET_MANY_BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= len)
+        .unwrap_or(*CONFIG_GET_MANY_BUCKETS.last().expect("non-empty buckets"))
+}
 
 /// Grace period before best-effort deletion of a superseded blob's chunks, so concurrent readers
 /// that observed the previous manifest can finish reading its chunks.
@@ -460,7 +473,11 @@ trait SqlBackend: Send + Sync {
     ) -> Result<Option<(String, String)>>;
     async fn exec_first_string(&self, sql: String, param: String) -> Result<Option<String>>;
     async fn exec_blob_chunks(&self, sql: String, blob_id: String) -> Result<Vec<(u32, String)>>;
-    async fn query_three_strings(&self, sql: String) -> Result<Vec<(String, String, String)>>;
+    async fn exec_three_strings(
+        &self,
+        sql: String,
+        params: Vec<String>,
+    ) -> Result<Vec<(String, String, String)>>;
 }
 
 struct PoolSqlBackend {
@@ -493,9 +510,16 @@ impl SqlBackend for PoolSqlBackend {
         conn.exec(sql, (blob_id,)).await.map_err(backend_err)
     }
 
-    async fn query_three_strings(&self, sql: String) -> Result<Vec<(String, String, String)>> {
+    async fn exec_three_strings(
+        &self,
+        sql: String,
+        params: Vec<String>,
+    ) -> Result<Vec<(String, String, String)>> {
         let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
-        conn.query(sql).await.map_err(backend_err)
+        let params = mysql_async::Params::Positional(
+            params.into_iter().map(mysql_async::Value::from).collect(),
+        );
+        conn.exec(sql, params).await.map_err(backend_err)
     }
 }
 
@@ -790,7 +814,15 @@ impl DorisStateStore {
     }
 
     /// Pack deduplicated checkpoint rows into multi-row `INSERT` statements each bounded by
-    /// [`MAX_CHECKPOINT_INSERT_BYTES`]. Returns `(sql, indices_in_chunk)`.
+    /// [`MAX_CHECKPOINT_INSERT_BYTES`] and [`MAX_CHECKPOINT_INSERT_ROWS`].
+    ///
+    /// Escaped literals (rather than MySQL binary prepared DML) are used here because
+    /// `write_seq` is a 128-bit Doris `LARGEINT` (which `mysql_async::Value` has no native
+    /// binary bind variant for) and Doris FE prepared statements target point lookups rather
+    /// than multi-row `INSERT ... VALUES` batches. Capping both row count (`64`) and packet
+    /// size (`256 KiB`) keeps FE parse cost and `max_allowed_packet` headroom strictly bounded.
+    ///
+    /// Returns `(sql, indices_in_chunk)`.
     fn build_multi_row_inserts(&self, rows: &[CheckpointRow]) -> Vec<(String, Vec<usize>)> {
         let header = self.checkpoint_insert_header();
         let mut statements = Vec::new();
@@ -801,7 +833,8 @@ impl DorisStateStore {
             let tuple = Self::checkpoint_row_tuple(&row.table, row.token, &row.state_json, row.seq);
             let sep_len = if current_indices.is_empty() { 0 } else { 2 };
             if !current_indices.is_empty()
-                && current_sql.len() + sep_len + tuple.len() > MAX_CHECKPOINT_INSERT_BYTES
+                && (current_indices.len() >= MAX_CHECKPOINT_INSERT_ROWS
+                    || current_sql.len() + sep_len + tuple.len() > MAX_CHECKPOINT_INSERT_BYTES)
             {
                 statements.push((current_sql, std::mem::take(&mut current_indices)));
                 current_sql = header.clone();
@@ -1261,18 +1294,30 @@ impl ConfigStore for DorisConfigStore {
             }
         }
         let mut found: HashMap<String, ConfigEntry> = HashMap::with_capacity(unique.len());
-        for chunk in unique.chunks(CONFIG_GET_MANY_CHUNK) {
-            let list = chunk
-                .iter()
-                .map(|k| quote_sql_string(k))
-                .collect::<Vec<_>>()
-                .join(", ");
+        let max_bucket = *CONFIG_GET_MANY_BUCKETS.last().expect("non-empty buckets");
+        for chunk in unique.chunks(max_bucket) {
+            let bucket = select_in_bucket(chunk.len());
+            let mut placeholders = String::with_capacity(bucket * 3);
+            for i in 0..bucket {
+                if i > 0 {
+                    placeholders.push_str(", ");
+                }
+                placeholders.push('?');
+            }
             let sql = format!(
                 "SELECT `config_key`, CAST(`version` AS STRING), `value` \
-                 FROM `{}`.`{}` WHERE `config_key` IN ({list})",
+                 FROM `{}`.`{}` WHERE `config_key` IN ({placeholders})",
                 self.opts.database, self.opts.config_table
             );
-            let rows = self.backend.query_three_strings(sql).await?;
+            let pad = *chunk.last().expect("non-empty chunk");
+            let mut params = Vec::with_capacity(bucket);
+            for &k in chunk {
+                params.push(k.to_string());
+            }
+            while params.len() < bucket {
+                params.push(pad.to_string());
+            }
+            let rows = self.backend.exec_three_strings(sql, params).await?;
             for (key, ver_str, val_str) in rows {
                 let version: u64 = ver_str.trim().parse().map_err(|_| Error::Overflow)?;
                 let value = resolve_stored_json(&*self.backend, &self.opts, &val_str).await?;
@@ -1743,8 +1788,10 @@ mod tests {
         checkpoint_inserts: usize,
         blob_inserts: usize,
         get_many_queries: usize,
+        get_many_sqls: HashSet<String>,
         prepared_point_lookups: usize,
         max_sql_bytes: usize,
+        max_checkpoint_rows: usize,
         max_allowed_packet: usize,
     }
 
@@ -1793,7 +1840,9 @@ mod tests {
             let values_part = &sql[values_idx + " VALUES ".len()..];
             if sql.contains("`dse_checkpoint`") {
                 s.checkpoint_inserts += 1;
-                for tuple in parse_values_tuples(values_part) {
+                let tuples = parse_values_tuples(values_part);
+                s.max_checkpoint_rows = s.max_checkpoint_rows.max(tuples.len());
+                for tuple in tuples {
                     let table = unquote_sql_string(&tuple[0]);
                     let token: u64 = tuple[1].parse().unwrap();
                     let seq: i128 = tuple[2].parse().unwrap();
@@ -1880,16 +1929,38 @@ mod tests {
                 .unwrap_or_default())
         }
 
-        async fn query_three_strings(&self, sql: String) -> Result<Vec<(String, String, String)>> {
-            let mut s = self.state.lock().unwrap();
-            s.get_many_queries += 1;
-            s.max_sql_bytes = s.max_sql_bytes.max(sql.len());
+        async fn exec_three_strings(
+            &self,
+            sql: String,
+            params: Vec<String>,
+        ) -> Result<Vec<(String, String, String)>> {
             let in_idx = sql.find(" IN (").expect("IN clause");
             let list = &sql[in_idx + " IN (".len()..sql.len() - 1];
+            let placeholders: Vec<&str> = list.split(", ").collect();
+            assert!(
+                placeholders.iter().all(|&p| p == "?"),
+                "get_many must use bind placeholders only, got: {sql}"
+            );
+            assert!(
+                CONFIG_GET_MANY_BUCKETS.contains(&placeholders.len()),
+                "unexpected IN bucket size {}",
+                placeholders.len()
+            );
+            assert_eq!(
+                placeholders.len(),
+                params.len(),
+                "bind param count must match placeholder count"
+            );
+            let mut s = self.state.lock().unwrap();
+            s.get_many_queries += 1;
+            s.get_many_sqls.insert(sql.clone());
+            s.max_sql_bytes = s.max_sql_bytes.max(sql.len());
+            let mut seen = HashSet::new();
             let mut out = Vec::new();
-            for item in list.split(", ") {
-                let key = unquote_sql_string(item.trim());
-                if let Some((ver, val)) = s.configs.get(&key) {
+            for key in params {
+                if seen.insert(key.clone())
+                    && let Some((ver, val)) = s.configs.get(&key)
+                {
                     out.push((key, ver.to_string(), val.clone()));
                 }
             }
@@ -1935,6 +2006,26 @@ mod tests {
             max_sql <= MAX_CHECKPOINT_INSERT_BYTES,
             "max SQL packet {max_sql} exceeded {MAX_CHECKPOINT_INSERT_BYTES}"
         );
+        assert!(
+            backend.state.lock().unwrap().max_checkpoint_rows <= MAX_CHECKPOINT_INSERT_ROWS,
+            "multi-row INSERT exceeded MAX_CHECKPOINT_INSERT_ROWS"
+        );
+
+        // A 150-table batch splits at MAX_CHECKPOINT_INSERT_ROWS (64) -> 3 statements.
+        let many: Vec<Checkpoint> = (0..150u64)
+            .map(|i| Checkpoint {
+                table: format!("batch_cap_{i:03}"),
+                token: 1,
+                state: json!({"i": i}),
+            })
+            .collect();
+        let before_cap_inserts = backend.snapshot().0;
+        store.save_batch(&many).await.unwrap();
+        assert_eq!(
+            backend.snapshot().0 - before_cap_inserts,
+            150usize.div_ceil(MAX_CHECKPOINT_INSERT_ROWS)
+        );
+        assert!(backend.state.lock().unwrap().max_checkpoint_rows <= MAX_CHECKPOINT_INSERT_ROWS);
 
         // Verify final values readable via prepared `load` and MOW fencing still holds.
         let loaded = store.load("mfg__table_059").await.unwrap().unwrap();
@@ -2055,9 +2146,10 @@ mod tests {
         assert_eq!(loaded[2_999].as_ref().unwrap().value, large_val);
 
         let (_, _, get_many_queries, after_get_many_prepared, max_sql) = backend.snapshot();
+        let expected_batches = 3_000usize.div_ceil(*CONFIG_GET_MANY_BUCKETS.last().unwrap());
         assert!(
-            (1..=6).contains(&get_many_queries),
-            "3,000 config reloads must take 1..=6 batched IN queries, got {get_many_queries}"
+            (1..=expected_batches).contains(&get_many_queries),
+            "3,000 config reloads must take 1..={expected_batches} batched IN queries, got {get_many_queries}"
         );
         // Only the single >64 KiB chunked entry should issue an extra blob chunk lookup (no N+1).
         assert_eq!(
@@ -2066,6 +2158,19 @@ mod tests {
             "get_many must not fall back to N+1 point lookups"
         );
         assert!(max_sql <= MAX_CHECKPOINT_INSERT_BYTES);
+
+        // Many calls of varying sizes must only ever emit the fixed bucket SQL texts (binds only).
+        for size in [1usize, 2, 5, 16, 17, 40, 64, 65, 100, 256, 257, 300, 500] {
+            let got = store.get_many(&keys[..size]).await.unwrap();
+            assert_eq!(got.len(), size);
+            assert!(got.iter().all(Option::is_some));
+        }
+        let distinct_sqls = backend.state.lock().unwrap().get_many_sqls.len();
+        assert!(
+            distinct_sqls <= CONFIG_GET_MANY_BUCKETS.len(),
+            "expected at most {} distinct get_many SQL texts, got {distinct_sqls}",
+            CONFIG_GET_MANY_BUCKETS.len()
+        );
 
         // Order, duplicates, and missing keys are preserved.
         let mixed = store

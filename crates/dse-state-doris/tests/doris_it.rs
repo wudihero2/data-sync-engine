@@ -481,3 +481,105 @@ async fn state_store_and_config_store_large_payload_round_trip() {
     let _ = pool.disconnect().await;
     run.expect("large payload round-trip test panicked");
 }
+
+/// Concurrent single-table saves to the same table with different tokens coalesce within the
+/// batching window and the higher fencing token always wins; `ConfigStore::get_many` with
+/// fixed-bucket binds works across varied key counts on live Doris.
+#[tokio::test]
+async fn coalesced_concurrent_saves_higher_token_wins_and_get_many_binds() {
+    let Some(env) = load_env() else { return };
+    let pool = make_pool(&env);
+    let db = unique_db_name();
+    create_temp_db(&pool, &db).await;
+
+    let opts = DorisMetaOptions::default().with_database(&db);
+    let state_store = DorisStateStore::new(pool.clone(), opts.clone())
+        .await
+        .expect("init DorisStateStore");
+    let config_store = DorisConfigStore::new(pool.clone(), opts)
+        .await
+        .expect("init DorisConfigStore");
+
+    let run = tokio::spawn(async move {
+        // Two concurrent saves to the same table with different tokens (lower first, then higher).
+        let low = Checkpoint {
+            table: "mfg__coalesce_same".into(),
+            token: 5,
+            state: json!({"hw": 50}),
+        };
+        let high = Checkpoint {
+            table: "mfg__coalesce_same".into(),
+            token: 9,
+            state: json!({"hw": 90}),
+        };
+        let (r1, r2) = tokio::join!(
+            state_store.save_batch(std::slice::from_ref(&low)),
+            state_store.save_batch(std::slice::from_ref(&high)),
+        );
+        r1.expect("low token save");
+        r2.expect("high token save");
+        assert_eq!(
+            state_store.load("mfg__coalesce_same").await.unwrap(),
+            Some(high)
+        );
+
+        // Reverse arrival order (higher first, then lower): higher token must still win.
+        let newer = Checkpoint {
+            table: "mfg__coalesce_same".into(),
+            token: 12,
+            state: json!({"hw": 120}),
+        };
+        let stale = Checkpoint {
+            table: "mfg__coalesce_same".into(),
+            token: 10,
+            state: json!({"hw": 100}),
+        };
+        let (r3, r4) = tokio::join!(
+            state_store.save_batch(std::slice::from_ref(&newer)),
+            state_store.save_batch(std::slice::from_ref(&stale)),
+        );
+        r3.expect("newer token save");
+        r4.expect("stale token save");
+        assert_eq!(
+            state_store.load("mfg__coalesce_same").await.unwrap(),
+            Some(newer)
+        );
+
+        // Live `get_many` with fixed-bucket prepared binds across varied sizes (1, 17, 70).
+        let mut keys = Vec::with_capacity(70);
+        for i in 0..70usize {
+            let k = format!("sync_table:live_{i:03}");
+            config_store
+                .put(&k, None, json!({"idx": i}))
+                .await
+                .expect("put config");
+            keys.push(k);
+        }
+        for size in [1usize, 17, 70] {
+            let got = config_store
+                .get_many(&keys[..size])
+                .await
+                .expect("get_many");
+            assert_eq!(got.len(), size);
+            for (i, entry) in got.iter().enumerate() {
+                assert_eq!(entry.as_ref().unwrap().value, json!({"idx": i}));
+            }
+        }
+        let mixed = config_store
+            .get_many(&[
+                keys[0].clone(),
+                "sync_table:missing".into(),
+                keys[0].clone(),
+            ])
+            .await
+            .expect("get_many mixed");
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0], mixed[2]);
+        assert!(mixed[1].is_none());
+    })
+    .await;
+
+    drop_temp_db(&pool, &db).await;
+    let _ = pool.disconnect().await;
+    run.expect("coalesced concurrent saves / get_many test panicked");
+}
