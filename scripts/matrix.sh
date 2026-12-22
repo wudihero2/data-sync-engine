@@ -68,7 +68,12 @@ DSE_PG_URL="$(python3 -c 'import os,urllib.parse as u; e=os.environ; print("post
 args=(--features it -p dse-worker --test storage_matrix)
 # it.sh already ran the server matrix in the host suite.
 if [[ ${1:-} != --worker-only ]]; then args+=(-p dse-server --test store_select_it); fi
-cargo test "${args[@]}" --no-run
+if [[ ${DSE_IT_ARTIFACTS:-0} == 1 ]]; then
+    matrix_cargo() { python3 scripts/it-artifacts.py test host "$@"; }
+else
+    matrix_cargo() { cargo test "$@"; }
+fi
+matrix_cargo "${args[@]}" --no-run
 idle
-cargo test "${args[@]}" --no-fail-fast -- --skip pg_coordination_with_each_meta_store --test-threads=1 --nocapture
+matrix_cargo "${args[@]}" --no-fail-fast -- --skip pg_coordination_with_each_meta_store --test-threads=1 --nocapture
 echo "Local Kubernetes rows use a fake Lease API. Run scripts/matrix.sh --k8s separately for real Leases."

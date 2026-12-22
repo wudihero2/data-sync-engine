@@ -79,6 +79,22 @@ fn workspace_root() -> PathBuf {
 fn build_real_binaries_once() -> (PathBuf, PathBuf, PathBuf) {
     BUILT_BINARIES
         .get_or_init(|| {
+            if let Some(dir) = std::env::var_os("DSE_IT_BIN_DIR") {
+                let dir = PathBuf::from(dir);
+                let paths = (
+                    dir.join("dse-server"),
+                    dir.join("dse-worker"),
+                    dir.join("dse"),
+                );
+                for path in [&paths.0, &paths.1, &paths.2] {
+                    assert!(
+                        std::fs::metadata(path).is_ok_and(|m| m.len() > 0),
+                        "missing prepared executable {}",
+                        path.display()
+                    );
+                }
+                return paths;
+            }
             let root = workspace_root();
             eprintln!("[systest] building real binaries (dse-server, dse-worker, dse)...");
             let mut cmd = Command::new("cargo");

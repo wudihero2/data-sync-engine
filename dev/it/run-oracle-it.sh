@@ -97,6 +97,16 @@ else
     CARGO_CMD+=(-- --test-threads=1)
 fi
 
+ARTIFACT_FILE=
+if [[ -n ${DSE_IT_COMMAND_FILE:-} ]]; then
+    CARGO_CMD=(bash "$DSE_IT_COMMAND_FILE")
+elif [[ ${DSE_IT_ARTIFACTS:-0} == 1 ]]; then
+    mkdir -p "$REPO_DIR/target"
+    ARTIFACT_FILE="$(mktemp "$REPO_DIR/target/tier1-run.XXXXXXXX.sh")"
+    python3 "$REPO_DIR/scripts/it-artifacts.py" shell linux "${PKG_FLAGS[@]}" "${EXTRA_ARGS[@]}" >"$ARTIFACT_FILE"
+    CARGO_CMD=(bash "/src/target/$(basename "$ARTIFACT_FILE")")
+fi
+
 # Pass integration-test env vars by prefix without writing or printing any secret values.
 # Forwarded: DSE_ORACLE_* (except script-only DSE_ORACLE_IT_*), DSE_DORIS_*, DSE_S3_*,
 # DSE_IT_*, and DSE_PG_URL. Always enforces DSE_IT_REQUIRED=1.
@@ -138,7 +148,7 @@ until mkdir "${LOCK_DIR}" 2>/dev/null; do
     sleep 10
 done
 echo $$ > "${LOCK_DIR}/pid"
-trap 'rm -rf "${LOCK_DIR}"' EXIT INT TERM
+trap 'rm -rf "${LOCK_DIR}"; if [[ -n $ARTIFACT_FILE ]]; then rm -f "$ARTIFACT_FILE"; fi' EXIT INT TERM
 # Cap memory and build parallelism so IT builds cannot OOM-kill other containers in the 16 GiB VM.
 # No ports are published (nothing listens beyond the Docker network); the container is --rm.
 docker run --rm -i \

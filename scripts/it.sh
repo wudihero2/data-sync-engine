@@ -70,6 +70,20 @@ else
     export DSE_IT_ORACLE_HOST="${DSE_IT_ORACLE_HOST:-oracle}"
     export DSE_ORACLE_IT_NETWORK="${DSE_ORACLE_IT_NETWORK:-test_doris_pipeline_pipeline}"
 fi
+# A full run uses one feature union per platform and executes discovered
+# binaries directly. Per-chunk and ad-hoc runs keep their Cargo selection.
+if [[ -z $chunk && $# == 0 ]]; then
+    python3 scripts/it-artifacts.py prepare host
+    python3 scripts/it-artifacts.py prepare linux
+    export DSE_IT_ARTIFACTS=1 DSE_IT_BIN_DIR=/tmp/dse-it-target/debug
+fi
+it_cargo() {
+    if [[ ${DSE_IT_ARTIFACTS:-0} == 1 ]]; then
+        python3 scripts/it-artifacts.py test host "$@"
+    else
+        cargo test "$@"
+    fi
+}
 oracle_users=crates/dse-source-oracle/it/with-oracle-users.sh
 # Health checks only inspect existing services; they do not start containers.
 run_step postgres-s3-health dev/scripts/health.sh postgres s3
@@ -106,7 +120,7 @@ else
             fi
         done
         [[ ${#targets[@]} -gt 0 ]] || exit 1
-        run_step "$package" cargo test -p "dse-$package" --features it "${targets[@]}" --no-fail-fast -- --test-threads=1
+        run_step "$package" it_cargo -p "dse-$package" --features it "${targets[@]}" --no-fail-fast -- --test-threads=1
     done
     run_step storage-matrix scripts/matrix.sh --worker-only
     run_step s3-cas scripts/s3-cas-check.sh

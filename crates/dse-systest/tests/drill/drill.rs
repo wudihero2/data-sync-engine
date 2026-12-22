@@ -225,6 +225,22 @@ static BINARIES: OnceLock<(PathBuf, PathBuf, PathBuf)> = OnceLock::new();
 fn binaries() -> (PathBuf, PathBuf, PathBuf) {
     BINARIES
         .get_or_init(|| {
+            if let Some(dir) = std::env::var_os("DSE_IT_BIN_DIR") {
+                let dir = PathBuf::from(dir);
+                let paths = (
+                    dir.join("dse-server"),
+                    dir.join("dse-worker"),
+                    dir.join("dse"),
+                );
+                for path in [&paths.0, &paths.1, &paths.2] {
+                    assert!(
+                        std::fs::metadata(path).is_ok_and(|m| m.len() > 0),
+                        "missing prepared executable {}",
+                        path.display()
+                    );
+                }
+                return paths;
+            }
             let root = workspace_root();
             let status = Command::new("cargo")
                 .current_dir(&root)
