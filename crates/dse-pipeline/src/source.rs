@@ -74,6 +74,14 @@ impl OracleEngineSource {
         }
     }
 
+    /// Remove `table` from this source's local table registry (used on stream drain/handoff).
+    pub fn unregister(&self, table: &str) -> bool {
+        self.tables
+            .write()
+            .map(|mut g| g.remove(table).is_some())
+            .unwrap_or(false)
+    }
+
     pub fn table(&self, table: &str) -> Result<SourceTable> {
         self.tables
             .read()

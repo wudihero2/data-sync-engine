@@ -71,6 +71,10 @@ pub trait SinkAdmin: Send + Sync {
 
     /// Make the sink use `ddl`'s binding (names and location) for its table.
     fn bind(&self, ddl: &TableDdl) -> Result<()>;
+    /// Evict any cached binding and per-table gate state for `table` on stream handoff.
+    async fn unbind(&self, _table: &str) -> Result<()> {
+        Ok(())
+    }
     /// Rename the metadata columns of `ddl`'s table to `next`; returns the new DDL and a
     /// one-line summary. The caller holds the table's exclusive write gate.
     async fn rename_meta_columns(
@@ -120,6 +124,21 @@ impl SinkAdmin for DorisAdmin {
 
     fn bind(&self, ddl: &TableDdl) -> Result<()> {
         self.bindings.insert(ddl.binding.clone())
+    }
+
+    async fn unbind(&self, table: &str) -> Result<()> {
+        if let Some(binding) = self.bindings.remove(table)? {
+            self.doris
+                .evict_gate(&binding.log_db, &binding.log_table)
+                .await;
+            self.doris
+                .evict_gate(&binding.raw_db, &binding.raw_table)
+                .await;
+            self.doris
+                .evict_gate(&binding.raw_db, &binding.shadow_table())
+                .await;
+        }
+        Ok(())
     }
 
     async fn rename_meta_columns(
@@ -510,6 +529,19 @@ impl PipelineContext {
             .get(table)
             .cloned()
             .ok_or_else(|| Error::InvalidInput(format!("unknown table {table}")))
+    }
+
+    /// Evict `table` from the local table registry and its sink bindings/gates (used when a
+    /// stream is drained or handed off so idle workers do not retain per-table metadata).
+    pub async fn remove_table(&self, table: &str) -> Result<bool> {
+        let removed = self
+            .tables
+            .write()
+            .map_err(|_| poisoned())?
+            .remove(table)
+            .is_some();
+        self.sinks.admin.unbind(table).await?;
+        Ok(removed)
     }
 
     pub(crate) fn update_table(&self, table: &str, f: impl FnOnce(&mut TableEntry)) -> Result<()> {

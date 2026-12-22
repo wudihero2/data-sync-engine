@@ -215,7 +215,10 @@ impl Doris {
             // Use `setup` (not `init`) because `PoolOpts::reset_connection` defaults to true:
             // `COM_RESET_CONNECTION` clears session variables on pool return, and mysql_async
             // re-runs only `setup` commands on reuse.
-            .setup(vec!["SET enable_insert_strict = true".to_string()])
+            .setup(vec![
+                "SET enable_insert_strict = true".to_string(),
+                "SET time_zone = '+00:00'".to_string(),
+            ])
             .into()
     }
 
@@ -330,6 +333,18 @@ impl Doris {
             .entry(format!("{db}.{table}"))
             .or_insert_with(|| Arc::new(RwLock::new(())))
             .clone()
+    }
+    /// Evict a cached per-table gate entry when the table is handed off or unloaded.
+    pub async fn evict_gate(&self, db: &str, table: &str) -> bool {
+        self.gates
+            .lock()
+            .await
+            .remove(&format!("{db}.{table}"))
+            .is_some()
+    }
+    /// Number of currently cached per-table gate entries (diagnostics / tests).
+    pub async fn cached_gate_count(&self) -> usize {
+        self.gates.lock().await.len()
     }
     /// Hold the returned guard across a swap. It drains active HTTP loads and
     /// blocks new ones; the engine must also resolve precommitted transactions.
