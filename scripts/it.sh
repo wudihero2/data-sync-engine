@@ -159,11 +159,18 @@ else
             if [[ $package == reconcile ]]; then
                 skip=(--skip no_physical_metadata_name_in_sources)
             fi
-            # oracle-source ends with the V$SQL literal-variation check
-            # (docs/oracle-sql-audit.md, "Enforcement").
+            # oracle-source, oracle-dq and oracle-reconcile end with the V$SQL
+            # literal-variation check (docs/oracle-sql-audit.md, "Enforcement").
+            # The SQL_ID bound is per chunk, with headroom over the measured count.
             vsql=()
-            if [[ $package == source-oracle ]]; then
-                vsql=(env DSE_IT_VSQL_CHECK="${DSE_IT_VSQL_CHECK:-1}" DSE_IT_VSQL_MAX_SQL_IDS="${DSE_IT_VSQL_MAX_SQL_IDS:-120}")
+            case $package in
+                source-oracle) vsql_max=120 ;;
+                dq) vsql_max=40 ;;
+                reconcile) vsql_max=40 ;;
+                *) vsql_max= ;;
+            esac
+            if [[ -n $vsql_max ]]; then
+                vsql=(env DSE_IT_VSQL_CHECK="${DSE_IT_VSQL_CHECK:-1}" DSE_IT_VSQL_MAX_SQL_IDS="${DSE_IT_VSQL_MAX_SQL_IDS:-$vsql_max}")
             fi
             run_step "oracle-${package%-oracle}" ${vsql[@]+"${vsql[@]}"} "$oracle_users" dev/it/run-oracle-it.sh "dse-$package" -- --test '*' --no-fail-fast -- --test-threads=1 ${skip[@]+"${skip[@]}"}
         done

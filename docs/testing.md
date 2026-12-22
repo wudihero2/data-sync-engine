@@ -31,7 +31,7 @@ All 71 top-level Rust integration files under `crates/*/tests` are Cargo targets
 
 ### Oracle SQL bind lint (Tier 0 & Tier 1)
 
-`cargo test -p dse-sqllint --offline` (part of `cargo test --workspace`) parses every Rust file of the crates that depend on `oracle` and fails on SQL that formats a value into the text, embeds a non-allowlisted literal, or cannot be traced to a literal, constant or approved builder. It takes about 2 seconds in a debug build. `sql_guard` unit tests in `dse-source-oracle` cover the shared tokenizer and the debug-build runtime guard, which also runs during every live Oracle suite. The `oracle-source` chunk ends with a `V$SQL` literal-variation check in `with-oracle-users.sh`. See [Oracle SQL audit, Enforcement](oracle-sql-audit.md#enforcement).
+`cargo test -p dse-sqllint --offline` (part of `cargo test --workspace`) parses every Rust file of the crates that depend on `oracle` and fails on SQL that formats a value into the text, embeds a non-allowlisted literal, or cannot be traced to a literal, constant or approved builder. It takes about 2 seconds in a debug build. `sql_guard` unit tests in `dse-source-oracle` cover the shared tokenizer and the debug-build runtime guard, which also runs during every live Oracle suite. The `oracle-source`, `oracle-dq` and `oracle-reconcile` chunks end with a `V$SQL` literal-variation check in `with-oracle-users.sh`. See [Oracle SQL audit, Enforcement](oracle-sql-audit.md#enforcement).
 
 ### Swap receipts (Tier 0)
 
