@@ -467,7 +467,7 @@ fn plan_single_unit(
             )?;
             let mut raw_boundaries = Vec::new();
             let rows = conn
-                .query(&sql, &[])
+                .query(&sql, &[&target_chunks])
                 .map_err(|e| Error::Backend(format!("SAMPLE BLOCK ROWID query failed: {e}")))?;
             for r in rows {
                 let r = r.map_err(|e| Error::Backend(e.to_string()))?;
@@ -534,7 +534,7 @@ fn plan_single_unit(
                         column,
                         target_chunks,
                     )?;
-                    fetch_index_boundaries(conn, &sql, oracle_type)?
+                    fetch_index_boundaries(conn, &sql, target_chunks, oracle_type)?
                 }
                 ChunkMethod::SampleBlock => {
                     let pct = compute_sample_block_pct(est_rows, req.sample_target_rows);
@@ -549,7 +549,7 @@ fn plan_single_unit(
                         req.seed,
                         target_chunks,
                     )?;
-                    match fetch_index_boundaries(conn, &sql, oracle_type) {
+                    match fetch_index_boundaries(conn, &sql, target_chunks, oracle_type) {
                         Ok(k) => k,
                         Err(_) => {
                             let from_ref = crate::sql::format_table_ref(
@@ -560,11 +560,11 @@ fn plan_single_unit(
                             let fallback_sql = format!(
                                 "SELECT MIN(k) FROM (\
                                    SELECT {quoted_col} AS k, \
-                                          NTILE({target_chunks}) OVER (ORDER BY {quoted_col}) AS nt \
+                                          NTILE(:1) OVER (ORDER BY {quoted_col}) AS nt \
                                    FROM {from_ref} WHERE {quoted_col} IS NOT NULL\
                                  ) GROUP BY nt ORDER BY nt"
                             );
-                            fetch_index_boundaries(conn, &fallback_sql, oracle_type)?
+                            fetch_index_boundaries(conn, &fallback_sql, target_chunks, oracle_type)?
                         }
                     }
                 }
@@ -597,10 +597,11 @@ fn plan_single_unit(
 fn fetch_index_boundaries(
     conn: &oracle::Connection,
     sql: &str,
+    target_chunks: usize,
     oracle_type: &OracleColumnType,
 ) -> Result<Vec<OrderedKey>> {
     let rows = conn
-        .query(sql, &[])
+        .query(sql, &[&target_chunks])
         .map_err(|e| Error::Backend(format!("index boundary query failed: {e}")))?;
     let mut keys = Vec::new();
     for r in rows {

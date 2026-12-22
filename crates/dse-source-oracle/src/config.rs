@@ -194,6 +194,7 @@ impl OracleConnector {
                 if slot.as_ref().is_none_or(|(old, _)| old != &password) {
                     let mut builder = oracle::pool::PoolBuilder::new(&user, &password, &dsn);
                     builder
+                        .stmt_cache_size(64)
                         .min_connections(0)
                         .max_connections(limit)
                         .connection_increment(1)
@@ -239,9 +240,13 @@ impl OracleConnector {
         let mut attempt = 0u32;
         loop {
             let (u, p, d) = (user.clone(), password.clone(), dsn.clone());
-            let res = tokio::task::spawn_blocking(move || oracle::Connection::connect(&u, &p, &d))
-                .await
-                .map_err(|e| Error::Backend(format!("Oracle connect task join error: {e}")))?;
+            let res = tokio::task::spawn_blocking(move || {
+                oracle::Connector::new(&u, &p, &d)
+                    .stmt_cache_size(64)
+                    .connect()
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("Oracle connect task join error: {e}")))?;
             match res {
                 Ok(conn) => {
                     return tokio::task::spawn_blocking(move || {

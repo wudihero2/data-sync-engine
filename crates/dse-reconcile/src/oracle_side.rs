@@ -1,11 +1,14 @@
 //! Oracle CDC table side. Holds one connection for the run; queries run on the
 //! blocking pool.
 
-use crate::sql::{KeyTable, parse_op};
+use crate::sql::{KeyTable, oracle_digest_queries, oracle_key_queries, parse_op};
 use crate::{BucketDigest, Key, KeySide, Probe, ReconcileBinding, SerialRange};
 use async_trait::async_trait;
 use dse_core::{Error, Result};
 use dse_source_oracle::OracleConnector;
+use dse_source_oracle::sql::SqlQuery;
+use oracle::sql_type::ToSql;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 fn ora_err(e: impl std::fmt::Display) -> Error {
@@ -33,17 +36,19 @@ impl OracleCdcSide {
         })
     }
 
-    async fn rows<T, F>(&self, sql: String, map: F) -> Result<Vec<T>>
+    async fn rows<T, F>(&self, queries: Vec<SqlQuery<u64>>, map: F) -> Result<Vec<T>>
     where
         T: Send + 'static,
         F: Fn(&oracle::Row) -> Result<T> + Send + 'static,
     {
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let rows = conn.query(&sql, &[]).map_err(ora_err)?;
             let mut out = Vec::new();
-            for row in rows {
-                out.push(map(&row.map_err(ora_err)?)?);
+            for (sql, values) in queries {
+                let binds: Vec<&dyn ToSql> = values.iter().map(|v| v as &dyn ToSql).collect();
+                for row in conn.query(&sql, &binds).map_err(ora_err)? {
+                    out.push(map(&row.map_err(ora_err)?)?);
+                }
             }
             Ok(out)
         })
@@ -55,7 +60,7 @@ impl OracleCdcSide {
 #[async_trait]
 impl KeySide for OracleCdcSide {
     async fn digests(&self, probes: &[Probe]) -> Result<Vec<BucketDigest>> {
-        self.rows(self.table.digest_sql(probes), |r| {
+        self.rows(oracle_digest_queries(&self.table, probes), |r| {
             let probe: u64 = r.get(0).map_err(ora_err)?;
             Ok(BucketDigest {
                 probe: probe as usize,
@@ -68,13 +73,19 @@ impl KeySide for OracleCdcSide {
     }
 
     async fn keys(&self, ranges: &[SerialRange]) -> Result<Vec<Key>> {
-        self.rows(self.table.keys_sql(ranges), |r| {
-            let op: String = r.get(1).map_err(ora_err)?;
-            Ok(Key {
-                serial: r.get(0).map_err(ora_err)?,
-                op: parse_op(&op)?,
+        let keys = self
+            .rows(oracle_key_queries(&self.table, ranges), |r| {
+                let op: String = r.get(1).map_err(ora_err)?;
+                Ok(Key {
+                    serial: r.get(0).map_err(ora_err)?,
+                    op: parse_op(&op)?,
+                })
             })
-        })
-        .await
+            .await?;
+        Ok(keys
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
     }
 }

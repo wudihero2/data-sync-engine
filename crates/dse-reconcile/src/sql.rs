@@ -1,24 +1,21 @@
-//! SQL for both sides. Only numbers are inlined (serial bounds, widths, constants);
-//! identifiers are validated and quoted.
+//! SQL for both sides. Oracle binds range values; Doris inlines numeric bounds.
+//! Identifiers are validated and quoted.
 
 use crate::{
     CHECKSUM_HIGH_MUL, CHECKSUM_MOD, CHECKSUM_OP_MUL, CHECKSUM_SERIAL_MUL, Probe, ReconcileBinding,
-    SerialRange,
+    SerialRange, merge_ranges,
 };
 use dse_core::meta_columns::MetaColumn;
 use dse_core::{Error, Result};
 use dse_source_oracle::config::quote_ident as quote_oracle;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dialect {
-    Oracle,
-    Doris,
-}
+/// Leaves room below Doris FE's default expression-depth limit even for a
+/// left-deep OR tree and the epoch filter.
+const DORIS_KEY_RANGES_PER_QUERY: usize = 256;
 
 /// A table holding `(serial, op)` keys, with quoted names and an optional extra filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyTable {
-    pub dialect: Dialect,
     pub table: String,
     pub serial: String,
     pub op: String,
@@ -40,7 +37,6 @@ impl KeyTable {
     /// The Oracle CDC table of a binding.
     pub fn oracle(b: &ReconcileBinding) -> Result<Self> {
         Ok(Self {
-            dialect: Dialect::Oracle,
             table: format!(
                 "{}.{}",
                 quote_oracle(&b.oracle_owner)?,
@@ -62,7 +58,6 @@ impl KeyTable {
             None => None,
         };
         Ok(Self {
-            dialect: Dialect::Doris,
             table: format!(
                 "{}.{}",
                 quote_doris(&b.doris_db)?,
@@ -87,22 +82,16 @@ impl KeyTable {
 
     /// One query: per probe and sub-bucket, `COUNT` and checksum over the distinct keys.
     /// Columns: probe number, bucket number, key count, checksum.
-    pub fn digest_sql(&self, probes: &[Probe]) -> String {
+    pub(crate) fn doris_digest_sql(&self, probes: &[Probe]) -> String {
         let branches: Vec<String> = probes
             .iter()
             .enumerate()
             .map(|(i, p)| {
                 let a = p.range.start;
                 let w = p.width.max(1);
-                let bucket = match self.dialect {
-                    Dialect::Oracle => format!("TRUNC((ks - {a}) / {w})"),
-                    Dialect::Doris => format!("(ks - {a}) DIV {w}"),
-                };
+                let bucket = format!("(ks - {a}) DIV {w}");
                 let m = CHECKSUM_MOD;
-                let high = match self.dialect {
-                    Dialect::Oracle => format!("TRUNC(ks / {m})"),
-                    Dialect::Doris => format!("(ks DIV {m})"),
-                };
+                let high = format!("(ks DIV {m})");
                 format!(
                     "SELECT {i} AS probe_no, {bucket} AS bucket_no, COUNT(*) AS key_cnt, \
                      SUM(MOD(MOD(MOD(kx * kx, {m}) * MOD(kx * kx, {m}), {m}) * kx, {m})) AS key_sum \
@@ -121,7 +110,7 @@ impl KeyTable {
     }
 
     /// One query: distinct `(serial, op)` keys in the ranges.
-    pub fn keys_sql(&self, ranges: &[SerialRange]) -> String {
+    fn doris_keys_sql(&self, ranges: &[SerialRange]) -> String {
         let preds: Vec<String> = ranges
             .iter()
             .map(|r| format!("({})", self.range_pred(*r)))
@@ -135,6 +124,68 @@ impl KeyTable {
             extra = self.extra(),
         )
     }
+
+    pub(crate) fn doris_key_queries(&self, ranges: &[SerialRange]) -> Vec<String> {
+        merge_ranges(ranges.to_vec())
+            .chunks(DORIS_KEY_RANGES_PER_QUERY)
+            .map(|chunk| self.doris_keys_sql(chunk))
+            .collect()
+    }
+}
+
+/// The Oracle side batches probes into small, fixed statements with inactive
+/// padding ranges. Deduplication includes the probe number for overlapping probes.
+pub(crate) fn oracle_digest_queries(
+    table: &KeyTable,
+    probes: &[Probe],
+) -> Vec<dse_source_oracle::sql::SqlQuery<u64>> {
+    let numbered: Vec<_> = probes.iter().copied().enumerate().collect();
+    dse_source_oracle::sql::padded_batches(&numbered, &[1, 4, 8]).scan(0usize, |offset, batch| {
+        let mut binds = Vec::new();
+        let mut branches = Vec::new();
+        for (idx, (probe_no, probe)) in batch.into_iter().enumerate() {
+            let n = binds.len() + 1;
+            let hi = if *offset + idx < probes.len() { probe.range.end } else { probe.range.start };
+            binds.extend([probe_no as u64, probe.range.start, hi, probe.width.max(1)]);
+            branches.push(format!("SELECT :{n} AS probe_no, :{} AS lo, :{} AS hi, :{} AS width FROM dual", n+1, n+2, n+3));
+        }
+        *offset += branches.len();
+        let m = CHECKSUM_MOD;
+        let sql = format!(
+            "WITH probes AS ({}), \
+             key_rows AS (SELECT DISTINCT p.probe_no, p.lo, p.width, c.{s} AS ks, c.{o} AS ko \
+             FROM probes p JOIN {t} c ON c.{s} >= p.lo AND c.{s} < p.hi), \
+             hashes AS (SELECT probe_no, TRUNC((ks - lo) / width) AS bucket_no, \
+             MOD(MOD(ks, {m}) * {CHECKSUM_SERIAL_MUL} + MOD(TRUNC(ks / {m}), {m}) * {CHECKSUM_HIGH_MUL} + ASCII(ko) * {CHECKSUM_OP_MUL}, {m}) AS kx FROM key_rows) \
+             SELECT probe_no, bucket_no, COUNT(*), SUM(MOD(MOD(MOD(kx * kx, {m}) * MOD(kx * kx, {m}), {m}) * kx, {m})) \
+             FROM hashes GROUP BY probe_no, bucket_no",
+            branches.join(" UNION ALL "), s = table.serial, o = table.op, t = table.table,
+        );
+        Some((sql, binds))
+    }).collect()
+}
+
+pub(crate) fn oracle_key_queries(
+    table: &KeyTable,
+    ranges: &[SerialRange],
+) -> Vec<dse_source_oracle::sql::SqlQuery<u64>> {
+    dse_source_oracle::sql::padded_batches(ranges, dse_source_oracle::sql::RANGE_BIND_BUCKETS)
+        .map(|batch| {
+            let s = &table.serial;
+            let predicates = (0..batch.len())
+                .map(|i| format!("({s} >= :{} AND {s} < :{})", 2 * i + 1, 2 * i + 2))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            let sql = format!(
+                "SELECT DISTINCT {s}, {} FROM {} WHERE {predicates}",
+                table.op, table.table
+            );
+            (
+                sql,
+                batch.into_iter().flat_map(|r| [r.start, r.end]).collect(),
+            )
+        })
+        .collect()
 }
 
 /// First character of a trimmed op value.
@@ -185,27 +236,57 @@ mod tests {
                 width: 1,
             },
         ];
-        let sql = t.digest_sql(&probes);
-        assert!(sql.contains(
-            "FROM \"MFG\".\"LOT_HIST_CDC\" WHERE \"CHG_NO\" >= 100 AND \"CHG_NO\" < 200"
-        ));
-        assert!(sql.contains("SELECT DISTINCT \"CHG_NO\" AS ks, \"CHG_KIND\" AS ko"));
-        assert!(sql.contains("TRUNC((ks - 300) / 1)"));
+        let queries = oracle_digest_queries(&t, &probes);
+        assert_eq!(queries.len(), 1);
+        let (sql, binds) = &queries[0];
+        assert!(sql.contains("c.\"CHG_NO\" >= p.lo AND c.\"CHG_NO\" < p.hi"));
+        assert!(sql.contains("TRUNC((ks - lo) / width)"));
         assert!(sql.contains("MOD(TRUNC(ks / 2147483647), 2147483647)"));
-        assert_eq!(sql.matches(" UNION ALL ").count(), 1);
-        assert!(!sql.contains("chg_epoch"));
-        let keys = t.keys_sql(&[SerialRange::new(1, 5), SerialRange::new(9, 10)]);
         assert_eq!(
-            keys,
-            "SELECT DISTINCT \"CHG_NO\", \"CHG_KIND\" FROM \"MFG\".\"LOT_HIST_CDC\" WHERE \
-             ((\"CHG_NO\" >= 1 AND \"CHG_NO\" < 5) OR (\"CHG_NO\" >= 9 AND \"CHG_NO\" < 10))"
+            binds,
+            &[
+                0, 100, 200, 10, 1, 300, 305, 1, 1, 300, 300, 1, 1, 300, 300, 1
+            ]
         );
+        let keys = oracle_key_queries(&t, &[SerialRange::new(1, 5), SerialRange::new(9, 10)]);
+        assert!(keys[0].0.contains("\"CHG_NO\" >= :1 AND \"CHG_NO\" < :2"));
+        assert_eq!(keys[0].1, vec![1, 5, 9, 10, 9, 10, 9, 10]);
+    }
+
+    #[test]
+    fn oracle_reconciliation_has_bounded_query_shapes() {
+        let table = KeyTable::oracle(&binding()).unwrap();
+        let mut digests = std::collections::BTreeSet::new();
+        let mut keys = std::collections::BTreeSet::new();
+        for count in 1..=200 {
+            let ranges: Vec<_> = (90_000..90_000 + count)
+                .map(|n| SerialRange::new(n * 10, n * 10 + 3))
+                .collect();
+            let probes: Vec<_> = ranges
+                .iter()
+                .copied()
+                .map(|range| Probe { range, width: 2 })
+                .collect();
+            for (sql, binds) in oracle_digest_queries(&table, &probes) {
+                assert!(binds.len() <= 32);
+                assert_eq!(binds.len(), sql.matches(':').count());
+                assert!(!sql.contains("900000"));
+                digests.insert(sql);
+            }
+            for (sql, binds) in oracle_key_queries(&table, &ranges) {
+                assert!(binds.len() <= 32);
+                assert!(!sql.contains("900000"));
+                keys.insert(sql);
+            }
+        }
+        assert_eq!(digests.len(), 3);
+        assert_eq!(keys.len(), 3);
     }
 
     #[test]
     fn doris_sql_uses_meta_names_and_epoch() {
         let t = KeyTable::doris(&binding()).unwrap();
-        let sql = t.digest_sql(&[Probe {
+        let sql = t.doris_digest_sql(&[Probe {
             range: SerialRange::new(0, 1000),
             width: 100,
         }]);
@@ -214,10 +295,43 @@ mod tests {
         ));
         assert!(sql.contains("AND `chg_epoch` = 2) d0) e0 GROUP BY (ks - 0) DIV 100"));
         assert!(sql.contains("MOD((ks DIV 2147483647), 2147483647)"));
-        let keys = t.keys_sql(&[SerialRange::new(7, 8)]);
+        let keys = t.doris_keys_sql(&[SerialRange::new(7, 8)]);
         assert!(
             keys.ends_with("WHERE ((`chg_serial` >= 7 AND `chg_serial` < 8)) AND `chg_epoch` = 2")
         );
+    }
+
+    #[test]
+    fn doris_key_queries_bound_sparse_ranges_and_merge_touching_ranges() {
+        let table = KeyTable::doris(&binding()).unwrap();
+        let sparse: Vec<_> = (0..32_768)
+            .map(|i| SerialRange::new(i * 2, i * 2 + 1))
+            .collect();
+        let queries = table.doris_key_queries(&sparse);
+        assert_eq!(queries.len(), 128);
+        for (sql, chunk) in queries
+            .iter()
+            .zip(sparse.chunks(DORIS_KEY_RANGES_PER_QUERY))
+        {
+            assert_eq!(sql.matches(" OR ").count(), chunk.len() - 1);
+            assert!(sql.ends_with("AND `chg_epoch` = 2"));
+            for range in chunk {
+                assert!(sql.contains(&format!(
+                    "(`chg_serial` >= {} AND `chg_serial` < {})",
+                    range.start, range.end
+                )));
+            }
+        }
+
+        let touching: Vec<_> = (0..32_768)
+            .rev()
+            .map(|i| SerialRange::new(i, i + 1))
+            .collect();
+        let merged = table.doris_key_queries(&touching);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].contains("(`chg_serial` >= 0 AND `chg_serial` < 32768)"));
+        assert!(!merged[0].contains(" OR "));
+        assert!(table.doris_key_queries(&[]).is_empty());
     }
 
     #[test]

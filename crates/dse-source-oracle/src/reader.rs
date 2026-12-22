@@ -26,7 +26,7 @@ use dse_core::cdc_holes::{QueryPlan, Tracker, batch_ends};
 use dse_core::meta_columns::MetaColumn;
 use dse_core::traits::{Source, SourceCapabilities};
 use dse_core::{Error, Result, Split, SplitPayload};
-use oracle::sql_type::ToSql;
+use oracle::sql_type::{OracleType, ToSql};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -618,9 +618,12 @@ impl OracleClient {
 
         conn.spawn(move |conn| {
             let mut out = BTreeMap::new();
-            for sql in queries {
+            for (sql, tags) in queries {
+                let tag_type = OracleType::Varchar2(4000);
+                let typed: Vec<_> = tags.iter().map(|tag| (tag, &tag_type)).collect();
+                let binds: Vec<&dyn ToSql> = typed.iter().map(|tag| tag as &dyn ToSql).collect();
                 let rows = conn
-                    .query(&sql, &[])
+                    .query(&sql, &binds)
                     .map_err(|e| Error::Backend(format!("change probe query failed: {e}")))?;
                 for r in rows {
                     let r = r.map_err(|e| Error::Backend(e.to_string()))?;

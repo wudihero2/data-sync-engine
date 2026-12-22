@@ -922,3 +922,161 @@ async fn pooled_success_rolls_back_uncommitted_work() {
     .unwrap()
     .unwrap();
 }
+
+/// Use the normal hole reader and planner against an isolated real Oracle fixture.
+#[tokio::test]
+async fn hole_reads_and_planning_reuse_oracle_cursors() {
+    let Some(env) = load_env() else { return };
+    let suffix = env
+        .owner_user
+        .strip_prefix("DSE_IT_")
+        .and_then(|name| name.strip_suffix("_MFG"))
+        .filter(|s| {
+            s.len() == 6
+                && s.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        })
+        .expect("run cursor instrumentation under with-oracle-users.sh");
+    assert_eq!(env.dba_user, format!("DSE_IT_{suffix}_DBA"));
+    let owner = owner_connect(&env);
+    owner
+        .execute(
+            "CREATE TABLE PARSE_LOAD_BASE (ID NUMBER(18) NOT NULL PRIMARY KEY)",
+            &[],
+        )
+        .unwrap();
+    owner.execute(
+        "CREATE TABLE PARSE_LOAD_CDC (ID NUMBER(18) NOT NULL, SERIAL_ID NUMBER(18) NOT NULL PRIMARY KEY, \
+         OP_TYPE VARCHAR2(1) NOT NULL, CDC_CREATED_AT TIMESTAMP(6) NOT NULL)", &[],
+    ).unwrap();
+    owner
+        .execute(
+            "INSERT INTO PARSE_LOAD_BASE SELECT LEVEL FROM dual CONNECT BY LEVEL <= :1",
+            &[&4098],
+        )
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO PARSE_LOAD_CDC SELECT ID, ID, 'I', SYSTIMESTAMP FROM PARSE_LOAD_BASE",
+            &[],
+        )
+        .unwrap();
+    owner.commit().unwrap();
+    for table in ["PARSE_LOAD_BASE", "PARSE_LOAD_CDC"] {
+        owner
+            .execute(
+                "BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, :1); END;",
+                &[&table],
+            )
+            .unwrap();
+        let grantee = dse_source_oracle::config::quote_ident(&env.dba_user).unwrap();
+        owner
+            .execute(&format!("GRANT SELECT ON {table} TO {grantee}"), &[])
+            .unwrap();
+    }
+    let client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 1024);
+    let schema = client
+        .source_schema(
+            &env.owner_user,
+            "PARSE_LOAD_BASE",
+            Some(("PARSE_LOAD_CDC", CdcColumnNames::default())),
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+    let meta = client
+        .table_metadata(&env.owner_user, "PARSE_LOAD_BASE")
+        .await
+        .unwrap();
+
+    async fn hard_parses(client: &OracleClient) -> (u64, u64) {
+        client.connector().checkout().await.unwrap().spawn(|conn| {
+            conn.query_row_as(
+                "SELECT m.sid, m.value FROM v$mystat m JOIN v$statname s ON s.statistic# = m.statistic# \
+                 WHERE s.name = 'parse count (hard)'", &[],
+            ).map_err(|e| Error::Backend(e.to_string()))
+        }).await.unwrap().unwrap()
+    }
+
+    async fn exercise(
+        client: &OracleClient,
+        schema: &SourceSchema,
+        meta: &dse_source_oracle::TableMeta,
+        sizes: &[u64],
+        chunks: &[usize],
+        start: u64,
+    ) {
+        for &size in sizes {
+            let mut tracker = Tracker::new(start);
+            tracker.observe(
+                &(1..=size).map(|n| start + n * 2).collect::<Vec<_>>(),
+                Duration::ZERO,
+            );
+            for (in_limit, range_limit) in [(4096, 16), (0, 16)] {
+                let batches = client
+                    .read_cdc_holes(schema, &tracker, in_limit, range_limit)
+                    .await
+                    .unwrap();
+                let ids: Vec<_> = batches.into_iter().flat_map(|b| b.serial_ids).collect();
+                assert_eq!(
+                    ids,
+                    (0..size).map(|n| start + n * 2 + 1).collect::<Vec<_>>()
+                );
+            }
+        }
+        for &chunks in chunks {
+            let mut req = PlanRequest::new(chunks as u64, "parse_load", chunks);
+            req.target_chunks = Some(chunks);
+            req.method = ChunkMethod::IndexFfs;
+            let splits = client.plan_chunks(meta, &req).await.unwrap();
+            assert_eq!(splits.len(), chunks);
+        }
+    }
+
+    exercise(
+        &client,
+        &schema,
+        &meta,
+        &[1, 4, 5, 16, 17, 63, 64, 65, 256, 257, 1025, 2049],
+        &[2, 3, 5, 7],
+        0,
+    )
+    .await;
+    let before = hard_parses(&client).await;
+    exercise(
+        &client,
+        &schema,
+        &meta,
+        &[2, 3, 6, 15, 18, 62, 66, 255, 258, 1026, 2048],
+        &[11, 13, 17, 19, 23],
+        1,
+    )
+    .await;
+    let after = hard_parses(&client).await;
+    assert_eq!(before.0, after.0, "measure the same Oracle session");
+    let parses = after.1 - before.1;
+
+    let sql_pattern = format!("%\"{}\".\"PARSE_LOAD_%", env.owner_user);
+    let username = env.dba_user.clone();
+    let sql_rows: Vec<(String, u64, String)> = client
+        .connector().checkout().await.unwrap().spawn(move |conn| {
+            let rows = conn.query_as(
+                "SELECT sql_id, loads, sql_text FROM v$sql WHERE parsing_schema_name = :1 AND sql_text LIKE :2",
+                &[&username, &sql_pattern],
+            ).map_err(|e| Error::Backend(e.to_string()))?;
+            rows.map(|row| row.map_err(|e| Error::Backend(e.to_string()))).collect()
+        }).await.unwrap().unwrap();
+    let ids: std::collections::BTreeSet<_> =
+        sql_rows.iter().map(|(id, _, _)| id.as_str()).collect();
+    let texts = ids.len();
+    let loads = sql_rows.iter().map(|(_, loads, _)| loads).sum::<u64>();
+    eprintln!(
+        "Oracle cursor regression: {texts} SQL IDs, {loads} cursor loads, {parses} hard parses"
+    );
+    assert_eq!(
+        texts, 7,
+        "expected three IN shapes, three BETWEEN shapes and one NTILE shape: {sql_rows:?}"
+    );
+    assert!(loads <= 21, "unexpected shared-pool cursor loads: {loads}");
+    assert!(parses <= 4, "unexpected warm-session hard parses: {parses}");
+}

@@ -10,6 +10,7 @@ use dse_core::chunking::{Chunk, from_samples};
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::{Error, Result};
 use dse_source_oracle::config::quote_ident as quote_oracle_ident;
+use dse_source_oracle::sql::{IN_BIND_BUCKETS, SqlQuery, padded_batches, placeholders};
 
 /// Validate and backtick-quote a Doris SQL identifier.
 pub fn quote_doris_ident(ident: &str) -> Result<String> {
@@ -282,18 +283,31 @@ impl SegmentPlan {
         }
     }
 
-    /// SQL `CASE` expression mapping any row to its `0..num_segments()` segment index.
-    pub fn oracle_segment_id_sql(&self, spec: &TableDqSpec) -> Result<String> {
+    fn oracle_segment_key(&self, spec: &TableDqSpec) -> Result<String> {
         match self {
-            Self::NumericRange { column, chunks } => {
-                let q = quote_oracle_ident(column)?;
-                Ok(case_expr_i64(&q, chunks))
-            }
-            Self::HashBuckets { chunks } => {
-                let uk_payload = oracle_payload_sql(&spec.uk_columns, &spec.norm_opts)?;
-                let key_hash = oracle_md5_u32_sql(&uk_payload);
-                Ok(case_expr_u64(&key_hash, chunks))
-            }
+            Self::NumericRange { column, .. } => quote_oracle_ident(column),
+            Self::HashBuckets { .. } => Ok(oracle_md5_u32_sql(&oracle_payload_sql(
+                &spec.uk_columns,
+                &spec.norm_opts,
+            )?)),
+        }
+    }
+
+    fn oracle_upper_bounds(&self) -> Result<Vec<i64>> {
+        fn bounds<T: Copy + TryInto<i64>>(chunks: &[Chunk<T>]) -> Result<Vec<i64>> {
+            chunks
+                .iter()
+                .filter_map(|chunk| match chunk {
+                    Chunk::Range { upper: Some(v), .. } => {
+                        Some((*v).try_into().map_err(|_| Error::Overflow))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        match self {
+            Self::NumericRange { chunks, .. } => bounds(chunks),
+            Self::HashBuckets { chunks } => bounds(chunks),
         }
     }
 
@@ -316,22 +330,37 @@ impl SegmentPlan {
         &self,
         spec: &TableDqSpec,
         segment_id: usize,
-    ) -> Result<String> {
+    ) -> Result<SqlQuery<i64>> {
+        fn bound_chunk<T: Copy + TryInto<i64>>(
+            expr: &str,
+            chunk: &Chunk<T>,
+        ) -> Result<SqlQuery<i64>> {
+            let mut binds = Vec::new();
+            let mut predicates = Vec::new();
+            match chunk {
+                Chunk::Null => predicates.push(format!("{expr} IS NULL")),
+                Chunk::Range { lower, upper } => {
+                    for (value, op) in [(lower, ">="), (upper, "<")] {
+                        if let Some(v) = value {
+                            binds.push((*v).try_into().map_err(|_| Error::Overflow)?);
+                            predicates.push(format!("{expr} {op} :{}", binds.len()));
+                        }
+                    }
+                }
+            }
+            if predicates.is_empty() {
+                predicates.push("1 = 1".into());
+            }
+            Ok((predicates.join(" AND "), binds))
+        }
+        let expr = self.oracle_segment_key(spec)?;
+        let invalid = || Error::InvalidInput(format!("invalid segment_id {segment_id}"));
         match self {
-            Self::NumericRange { column, chunks } => {
-                let chunk = chunks.get(segment_id).ok_or_else(|| {
-                    Error::InvalidInput(format!("invalid segment_id {segment_id}"))
-                })?;
-                let q = quote_oracle_ident(column)?;
-                Ok(chunk_where_i64(&q, chunk))
+            Self::NumericRange { chunks, .. } => {
+                bound_chunk(&expr, chunks.get(segment_id).ok_or_else(invalid)?)
             }
             Self::HashBuckets { chunks } => {
-                let chunk = chunks.get(segment_id).ok_or_else(|| {
-                    Error::InvalidInput(format!("invalid segment_id {segment_id}"))
-                })?;
-                let uk_payload = oracle_payload_sql(&spec.uk_columns, &spec.norm_opts)?;
-                let key_hash = oracle_md5_u32_sql(&uk_payload);
-                Ok(chunk_where_u64(&key_hash, chunk))
+                bound_chunk(&expr, chunks.get(segment_id).ok_or_else(invalid)?)
             }
         }
     }
@@ -449,18 +478,44 @@ pub fn doris_max_serial_sql(db: &str, table: &str, meta: &MetaColumnNames) -> Re
     Ok(format!("SELECT MAX({sid}) FROM {fqn}"))
 }
 
+pub(crate) const MAX_ORACLE_SEGMENTS: usize = 256;
+
 /// Oracle per-segment `(seg_id, row_count, hash_sum_text)` fingerprint query.
-pub fn oracle_segment_fingerprints_sql(spec: &TableDqSpec, plan: &SegmentPlan) -> Result<String> {
+pub fn oracle_segment_fingerprints_sql(
+    spec: &TableDqSpec,
+    plan: &SegmentPlan,
+) -> Result<SqlQuery<i64>> {
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
-    let all_cols = spec.all_columns();
-    let payload = oracle_payload_sql(&all_cols, &spec.norm_opts)?;
+    let payload = oracle_payload_sql(&spec.all_columns(), &spec.norm_opts)?;
     let row_hash = oracle_md5_u64_sql(&payload);
-    let seg_expr = plan.oracle_segment_id_sql(spec)?;
-    Ok(format!(
-        "SELECT seg_id, COUNT(*) AS row_cnt, \
+    let key = plan.oracle_segment_key(spec)?;
+    let upper = plan.oracle_upper_bounds()?;
+    if plan.num_segments() > MAX_ORACLE_SEGMENTS {
+        return Err(Error::InvalidInput(format!(
+            "Oracle DQ supports up to {MAX_ORACLE_SEGMENTS} segments"
+        )));
+    }
+    let mut binds = padded_batches(&upper, IN_BIND_BUCKETS)
+        .next()
+        .unwrap_or_default();
+    let seg_expr = if binds.is_empty() {
+        "CAST(0 AS NUMBER)".to_owned()
+    } else {
+        let mut conditions = (0..binds.len())
+            .map(|i| format!(" WHEN seg_key < :{} THEN {i}", i + 1))
+            .collect::<String>();
+        binds.push(plan.num_segments().saturating_sub(1) as i64);
+        conditions.push_str(&format!(" ELSE :{} END", binds.len()));
+        format!("CASE{conditions}")
+    };
+    Ok((
+        format!(
+            "SELECT seg_id, COUNT(*) AS row_cnt, \
          TO_CHAR(NVL(SUM(row_hash), 0), 'FM99999999999999999999999999999999999990') AS hash_sum \
-         FROM (SELECT ({seg_expr}) AS seg_id, ({row_hash}) AS row_hash FROM {fqn}) t \
+         FROM (SELECT ({seg_expr}) AS seg_id, row_hash FROM (SELECT {key} AS seg_key, ({row_hash}) AS row_hash FROM {fqn})) \
          GROUP BY seg_id ORDER BY seg_id"
+        ),
+        binds,
     ))
 }
 
@@ -484,17 +539,20 @@ pub fn oracle_fetch_segment_sql(
     spec: &TableDqSpec,
     plan: &SegmentPlan,
     segment_id: usize,
-) -> Result<String> {
+) -> Result<SqlQuery<i64>> {
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
     let all_cols = spec.all_columns();
     let select_list: Result<Vec<String>> = all_cols
         .iter()
         .map(|c| oracle_col_field_sql(c, &spec.norm_opts))
         .collect();
-    let where_pred = plan.oracle_segment_where_sql(spec, segment_id)?;
-    Ok(format!(
-        "SELECT {} FROM {fqn} WHERE {where_pred}",
-        select_list?.join(", ")
+    let (where_pred, binds) = plan.oracle_segment_where_sql(spec, segment_id)?;
+    Ok((
+        format!(
+            "SELECT {} FROM {fqn} WHERE {where_pred}",
+            select_list?.join(", ")
+        ),
+        binds,
     ))
 }
 
@@ -518,24 +576,23 @@ pub fn doris_fetch_segment_sql(
     ))
 }
 
-/// Oracle `cdc_vs_log` bucketed `COUNT(DISTINCT SERIAL_ID || '|' || OP_TYPE)` query.
+/// Oracle `cdc_vs_log` count of distinct serials per bucket and operation.
 pub fn oracle_cdc_buckets_sql(
     owner: &str,
     cdc_table: &str,
     bucket_size: i64,
     from_serial: i64,
     to_serial: i64,
-) -> Result<String> {
+) -> Result<SqlQuery<i64>> {
     let fqn = oracle_fqn(owner, cdc_table)?;
-    let bsize = bucket_size.max(1);
-    Ok(format!(
-        "SELECT FLOOR(\"SERIAL_ID\" / {bsize}) AS bucket_id, \
-         \"OP_TYPE\" AS op_type, \
-         COUNT(DISTINCT TO_CHAR(\"SERIAL_ID\") || '|' || \"OP_TYPE\") AS distinct_cnt \
-         FROM {fqn} \
-         WHERE \"SERIAL_ID\" BETWEEN {from_serial} AND {to_serial} \
-         GROUP BY FLOOR(\"SERIAL_ID\" / {bsize}), \"OP_TYPE\" \
-         ORDER BY bucket_id, op_type"
+    Ok((
+        format!(
+            "SELECT bucket_id, op_type, COUNT(DISTINCT serial_id) AS distinct_cnt \
+         FROM (SELECT FLOOR(\"SERIAL_ID\" / :1) AS bucket_id, \"OP_TYPE\" AS op_type, \"SERIAL_ID\" AS serial_id \
+               FROM {fqn} WHERE \"SERIAL_ID\" BETWEEN :2 AND :3) \
+         GROUP BY bucket_id, op_type ORDER BY bucket_id, op_type"
+        ),
+        vec![bucket_size.max(1), from_serial, to_serial],
     ))
 }
 
@@ -564,72 +621,74 @@ pub fn doris_log_buckets_sql(
     ))
 }
 
-/// Query Oracle CDC table for distinct canonical UK tuples touched in the unapplied range
-/// (`SERIAL_ID > applied_hw` or `SERIAL_ID IN (open_holes)`), used for lag classification.
+/// The tail and each set of hole IDs are disjoint. This lets callers sum
+/// counts across bounded statements and union the sets of canonical keys.
+fn pending_cdc_queries(
+    select: &str,
+    fqn: &str,
+    applied_hw: Option<i64>,
+    open_holes: &[i64],
+) -> Vec<SqlQuery<i64>> {
+    let mut ids: Vec<_> = open_holes
+        .iter()
+        .copied()
+        .filter(|id| applied_hw.is_none_or(|hw| *id <= hw))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let tail = applied_hw.map(|hw| {
+        (
+            format!("SELECT {select} FROM {fqn} WHERE \"SERIAL_ID\" > :1"),
+            vec![hw],
+        )
+    });
+    tail.into_iter()
+        .chain(padded_batches(&ids, IN_BIND_BUCKETS).map(|binds| {
+            (
+                format!(
+                    "SELECT {select} FROM {fqn} WHERE \"SERIAL_ID\" IN ({})",
+                    placeholders(binds.len())
+                ),
+                binds,
+            )
+        }))
+        .collect()
+}
+
 pub fn oracle_pending_cdc_keys_sql(
     spec: &TableDqSpec,
     applied_hw: Option<i64>,
     open_holes: &[i64],
-) -> Result<Option<String>> {
+) -> Result<Vec<SqlQuery<i64>>> {
     let Some(cdc_table) = spec.oracle_cdc_table.as_deref() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let mut preds = Vec::new();
-    if let Some(hw) = applied_hw {
-        preds.push(format!("\"SERIAL_ID\" > {hw}"));
-    }
-    if !open_holes.is_empty() {
-        let list = open_holes
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        preds.push(format!("\"SERIAL_ID\" IN ({list})"));
-    }
-    if preds.is_empty() {
-        return Ok(None);
-    }
-    let fqn = oracle_fqn(&spec.oracle_owner, cdc_table)?;
-    let select_uk: Result<Vec<String>> = spec
+    let select = spec
         .uk_columns
         .iter()
         .map(|c| oracle_col_field_sql(c, &spec.norm_opts))
-        .collect();
-    Ok(Some(format!(
-        "SELECT DISTINCT {} FROM {fqn} WHERE {}",
-        select_uk?.join(", "),
-        preds.join(" OR ")
-    )))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    Ok(pending_cdc_queries(
+        &format!("DISTINCT {select}"),
+        &oracle_fqn(&spec.oracle_owner, cdc_table)?,
+        applied_hw,
+        open_holes,
+    ))
 }
 
-/// Query Oracle CDC table for the number of unapplied events (`SERIAL_ID > applied_hw` or in `open_holes`),
-/// used as an upper bound on row-count delta for `source_vs_raw_count` lag classification.
 pub fn oracle_pending_cdc_count_sql(
     owner: &str,
     cdc_table: &str,
     applied_hw: Option<i64>,
     open_holes: &[i64],
-) -> Result<Option<String>> {
-    let mut preds = Vec::new();
-    if let Some(hw) = applied_hw {
-        preds.push(format!("\"SERIAL_ID\" > {hw}"));
-    }
-    if !open_holes.is_empty() {
-        let list = open_holes
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        preds.push(format!("\"SERIAL_ID\" IN ({list})"));
-    }
-    if preds.is_empty() {
-        return Ok(None);
-    }
-    let fqn = oracle_fqn(owner, cdc_table)?;
-    Ok(Some(format!(
-        "SELECT COUNT(*) FROM {fqn} WHERE {}",
-        preds.join(" OR ")
-    )))
+) -> Result<Vec<SqlQuery<i64>>> {
+    Ok(pending_cdc_queries(
+        "COUNT(*)",
+        &oracle_fqn(owner, cdc_table)?,
+        applied_hw,
+        open_holes,
+    ))
 }
 
 #[cfg(test)]
@@ -680,7 +739,7 @@ mod tests {
         let plan = SegmentPlan::hash_buckets(4).unwrap();
         assert_eq!(plan.num_segments(), 4);
 
-        let ora = oracle_segment_fingerprints_sql(&spec, &plan).unwrap();
+        let (ora, _) = oracle_segment_fingerprints_sql(&spec, &plan).unwrap();
         assert!(ora.contains("STANDARD_HASH("));
         assert!(ora.contains("SYS_EXTRACT_UTC(FROM_TZ("));
         assert!(ora.contains("FM99999999999990.0000"));
@@ -700,11 +759,11 @@ mod tests {
         let spec = sample_spec();
         assert_eq!(
             plan.oracle_segment_where_sql(&spec, 0).unwrap(),
-            "\"ID\" < 100"
+            ("\"ID\" < :1".to_owned(), vec![100])
         );
         assert_eq!(
             plan.oracle_segment_where_sql(&spec, 1).unwrap(),
-            "\"ID\" >= 100 AND \"ID\" < 200"
+            ("\"ID\" >= :1 AND \"ID\" < :2".to_owned(), vec![100, 200])
         );
         assert_eq!(
             plan.doris_segment_where_sql(&spec, 3).unwrap(),
@@ -714,9 +773,11 @@ mod tests {
 
     #[test]
     fn cdc_vs_log_sql_uses_count_distinct_per_bucket_and_op_type() {
-        let ora = oracle_cdc_buckets_sql("MFGA", "LOT_HIST_CDC", 10_000, 1, 50_000).unwrap();
-        assert!(ora.contains("COUNT(DISTINCT TO_CHAR(\"SERIAL_ID\") || '|' || \"OP_TYPE\")"));
-        assert!(ora.contains("FLOOR(\"SERIAL_ID\" / 10000)"));
+        let (ora, binds) =
+            oracle_cdc_buckets_sql("MFGA", "LOT_HIST_CDC", 10_000, 1, 50_000).unwrap();
+        assert!(ora.contains("COUNT(DISTINCT serial_id)"));
+        assert!(ora.contains("FLOOR(\"SERIAL_ID\" / :1)"));
+        assert_eq!(binds, vec![10_000, 1, 50_000]);
 
         let dor = doris_log_buckets_sql(
             "log",
@@ -729,6 +790,30 @@ mod tests {
         .unwrap();
         assert!(dor.contains("COUNT(DISTINCT CONCAT(CAST(`__serial_id` AS STRING), '|', `__op`))"));
         assert!(dor.contains("FLOOR(`__serial_id` / 10000)"));
+    }
+
+    #[test]
+    fn pending_cdc_queries_bucket_binds_and_keep_tail_disjoint() {
+        let mut shapes = std::collections::BTreeSet::new();
+        for len in 1..=1200 {
+            let ids = (1000..1000 + len)
+                .chain([1000, 1001, 5000])
+                .collect::<Vec<_>>();
+            let (tail, holes) = oracle_pending_cdc_count_sql("MFG", "T", Some(3000), &ids)
+                .unwrap()
+                .split_first()
+                .map(|(t, h)| (t.clone(), h.to_vec()))
+                .unwrap();
+            assert_eq!(tail.1, vec![3000]);
+            for (sql, binds) in holes {
+                assert_eq!(sql.matches(':').count(), binds.len());
+                assert!(binds.len() <= 256);
+                assert!(binds.iter().all(|&n| n <= 3000));
+                assert!(!sql.contains("1000"));
+                shapes.insert(sql);
+            }
+        }
+        assert_eq!(shapes.len(), 3);
     }
 
     #[test]

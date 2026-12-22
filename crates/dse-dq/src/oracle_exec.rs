@@ -4,8 +4,9 @@
 use crate::diff::CanonicalRow;
 use crate::normalize::DqColumnType;
 use crate::sqlgen::{
-    SegmentPlan, oracle_cdc_buckets_sql, oracle_count_sql, oracle_fetch_segment_sql, oracle_fqn,
-    oracle_pending_cdc_count_sql, oracle_pending_cdc_keys_sql, oracle_segment_fingerprints_sql,
+    MAX_ORACLE_SEGMENTS, SegmentPlan, oracle_cdc_buckets_sql, oracle_count_sql,
+    oracle_fetch_segment_sql, oracle_fqn, oracle_pending_cdc_count_sql,
+    oracle_pending_cdc_keys_sql, oracle_segment_fingerprints_sql,
 };
 use crate::types::{CdcBucketCount, SegmentFingerprint, TableDqSpec};
 use dse_core::traits::SecretProvider;
@@ -13,6 +14,7 @@ use dse_core::{Error, Result};
 use dse_source_oracle::config::quote_ident as quote_oracle_ident;
 use dse_source_oracle::sql::build_sample_block_ntile_sql;
 use dse_source_oracle::{OracleConfig, OracleConnector};
+use oracle::sql_type::ToSql;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -30,7 +32,7 @@ pub struct OracleDqClient {
 impl OracleDqClient {
     pub fn new(config: OracleConfig, secrets: Arc<dyn SecretProvider>) -> Result<Self> {
         Ok(Self {
-            connector: Arc::new(OracleConnector::new(config, secrets)?),
+            connector: Arc::new(OracleConnector::new(config, secrets)?.with_pool(1)?),
         })
     }
 
@@ -43,8 +45,10 @@ impl OracleDqClient {
         F: FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let conn = self.connector.connect().await?;
-        tokio::task::spawn_blocking(move || f(&conn))
+        self.connector
+            .checkout()
+            .await?
+            .spawn(f)
             .await
             .map_err(|e| Error::Backend(format!("oracle dq blocking task failed: {e}")))?
     }
@@ -87,14 +91,17 @@ impl OracleDqClient {
         let Some(cdc_table) = spec.oracle_cdc_table.as_deref() else {
             return Ok(0);
         };
-        let Some(sql) =
-            oracle_pending_cdc_count_sql(&spec.oracle_owner, cdc_table, applied_hw, open_holes)?
-        else {
+        let queries =
+            oracle_pending_cdc_count_sql(&spec.oracle_owner, cdc_table, applied_hw, open_holes)?;
+        if queries.is_empty() {
             return Ok(0);
-        };
+        }
         self.run_blocking(move |conn| {
-            let cnt: i64 = conn.query_row_as(&sql, &[]).map_err(ora_err)?;
-            Ok(cnt.max(0) as u64)
+            queries.into_iter().try_fold(0u64, |total, (sql, values)| {
+                let binds = bind_refs(&values);
+                let cnt: u64 = conn.query_row_as(&sql, &binds).map_err(ora_err)?;
+                total.checked_add(cnt).ok_or(Error::Overflow)
+            })
         })
         .await
     }
@@ -106,21 +113,22 @@ impl OracleDqClient {
         applied_hw: Option<i64>,
         open_holes: &[i64],
     ) -> Result<HashSet<Vec<String>>> {
-        let Some(sql) = oracle_pending_cdc_keys_sql(spec, applied_hw, open_holes)? else {
+        let queries = oracle_pending_cdc_keys_sql(spec, applied_hw, open_holes)?;
+        if queries.is_empty() {
             return Ok(HashSet::new());
-        };
+        }
         let uk_len = spec.uk_columns.len();
         self.run_blocking(move |conn| {
-            let rows = conn.query(&sql, &[]).map_err(ora_err)?;
             let mut keys = HashSet::new();
-            for row_res in rows {
-                let row = row_res.map_err(ora_err)?;
-                let mut uk = Vec::with_capacity(uk_len);
-                for idx in 0..uk_len {
-                    let v: String = row.get(idx).map_err(ora_err)?;
-                    uk.push(v);
+            for (sql, values) in queries {
+                let rows = conn.query(&sql, &bind_refs(&values)).map_err(ora_err)?;
+                for row_res in rows {
+                    let row = row_res.map_err(ora_err)?;
+                    let key = (0..uk_len)
+                        .map(|idx| row.get(idx).map_err(ora_err))
+                        .collect::<Result<_>>()?;
+                    keys.insert(key);
                 }
-                keys.insert(uk);
             }
             Ok(keys)
         })
@@ -134,7 +142,7 @@ impl OracleDqClient {
     /// - For composite or non-integer UKs, splits the 32-bit MD5 key hash space uniformly via
     ///   `dse_core::chunking::from_samples`.
     pub async fn plan_segments(&self, spec: &TableDqSpec) -> Result<SegmentPlan> {
-        let num_segments = spec.segment_count.max(1);
+        let num_segments = spec.segment_count.clamp(1, MAX_ORACLE_SEGMENTS);
         if num_segments == 1 {
             return SegmentPlan::hash_buckets(1);
         }
@@ -157,9 +165,9 @@ impl OracleDqClient {
             )?;
             let exact_sql = format!(
                 "SELECT MAX(v) FROM (\
-                   SELECT {col} AS v, NTILE({num_segments}) OVER (ORDER BY {col}) AS b \
+                   SELECT {col} AS v, NTILE(:1) OVER (ORDER BY {col}) AS b \
                    FROM {fqn} WHERE {col} IS NOT NULL\
-                 ) WHERE b < {num_segments} GROUP BY b ORDER BY b",
+                 ) WHERE b < :2 GROUP BY b ORDER BY b",
                 col = quote_oracle_ident(&col_name)?,
                 fqn = oracle_fqn(&owner, &table)?,
             );
@@ -167,20 +175,24 @@ impl OracleDqClient {
             let bounds = self
                 .run_blocking(move |conn| {
                     let mut sampled: Vec<i64> = Vec::new();
-                    if let Ok(rows) = conn.query(&sample_sql, &[]) {
+                    if let Ok(rows) = conn.query(&sample_sql, &[&num_segments]) {
                         for r in rows.flatten() {
                             if let Ok(Some(v)) = r.get::<usize, Option<i64>>(0) {
                                 sampled.push(v);
                             }
                         }
                     }
-                    if !sampled.is_empty() {
-                        sampled.sort_unstable();
-                        sampled.dedup();
+                    sampled.sort_unstable();
+                    sampled.dedup();
+                    if sampled.len() > 1 {
+                        // The first bucket's minimum is not an internal split boundary.
+                        sampled.remove(0);
                         return Ok(sampled);
                     }
                     let mut exact: Vec<i64> = Vec::new();
-                    let rows = conn.query(&exact_sql, &[]).map_err(ora_err)?;
+                    let rows = conn
+                        .query(&exact_sql, &[&num_segments, &num_segments])
+                        .map_err(ora_err)?;
                     for r in rows {
                         let row = r.map_err(ora_err)?;
                         if let Some(v) = row.get::<usize, Option<i64>>(0).map_err(ora_err)? {
@@ -207,9 +219,9 @@ impl OracleDqClient {
         spec: &TableDqSpec,
         plan: &SegmentPlan,
     ) -> Result<Vec<SegmentFingerprint>> {
-        let sql = oracle_segment_fingerprints_sql(spec, plan)?;
+        let (sql, values) = oracle_segment_fingerprints_sql(spec, plan)?;
         self.run_blocking(move |conn| {
-            let rows = conn.query(&sql, &[]).map_err(ora_err)?;
+            let rows = conn.query(&sql, &bind_refs(&values)).map_err(ora_err)?;
             let mut out = Vec::new();
             for row_res in rows {
                 let row = row_res.map_err(ora_err)?;
@@ -239,11 +251,11 @@ impl OracleDqClient {
         plan: &SegmentPlan,
         segment_id: usize,
     ) -> Result<Vec<CanonicalRow>> {
-        let sql = oracle_fetch_segment_sql(spec, plan, segment_id)?;
+        let (sql, values) = oracle_fetch_segment_sql(spec, plan, segment_id)?;
         let uk_len = spec.uk_columns.len();
         let total_cols = uk_len + spec.value_columns.len();
         self.run_blocking(move |conn| {
-            let rows = conn.query(&sql, &[]).map_err(ora_err)?;
+            let rows = conn.query(&sql, &bind_refs(&values)).map_err(ora_err)?;
             let mut out = Vec::new();
             for row_res in rows {
                 let row = row_res.map_err(ora_err)?;
@@ -260,7 +272,7 @@ impl OracleDqClient {
         .await
     }
 
-    /// Compute bucketed `COUNT(DISTINCT SERIAL_ID || '|' || OP_TYPE)` from Oracle CDC table.
+    /// Count distinct serials per bucket and operation from the Oracle CDC table.
     pub async fn cdc_buckets(
         &self,
         spec: &TableDqSpec,
@@ -273,7 +285,7 @@ impl OracleDqClient {
                 spec.table_name
             )));
         };
-        let sql = oracle_cdc_buckets_sql(
+        let (sql, values) = oracle_cdc_buckets_sql(
             &spec.oracle_owner,
             cdc_table,
             spec.cdc_bucket_size,
@@ -281,7 +293,7 @@ impl OracleDqClient {
             to_serial,
         )?;
         self.run_blocking(move |conn| {
-            let rows = conn.query(&sql, &[]).map_err(ora_err)?;
+            let rows = conn.query(&sql, &bind_refs(&values)).map_err(ora_err)?;
             let mut out = Vec::new();
             for row_res in rows {
                 let row = row_res.map_err(ora_err)?;
@@ -298,4 +310,8 @@ impl OracleDqClient {
         })
         .await
     }
+}
+
+fn bind_refs(values: &[i64]) -> Vec<&dyn ToSql> {
+    values.iter().map(|value| value as &dyn ToSql).collect()
 }

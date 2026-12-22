@@ -5,15 +5,25 @@ use crate::{BucketDigest, Key, KeySide, Probe, ReconcileBinding, SerialRange};
 use async_trait::async_trait;
 use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
-use mysql_async::{OptsBuilder, Pool, Row, Value};
+use mysql_async::{OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, Value};
 
 fn doris_err(e: impl std::fmt::Display) -> Error {
     Error::Backend(format!("doris reconcile: {e}"))
 }
 
-/// Connection options for a Doris FE (`prefer_socket(false)`: the FE rejects `@@socket`).
+/// Maximum MySQL connections held by one worker's Reconcile Doris client pool.
+/// Contributes `+4` per worker to the cluster cap formula:
+/// `W * (L_sink + L_state + 4_dq + 4_reconcile + 4_purge) + S * (8_meta + 8_state + 4_purge)`.
+pub const DEFAULT_RECONCILE_POOL_MAX_CONNS: usize = 4;
+
+/// Connection options for a Doris FE (`prefer_socket(false)`: the FE rejects `@@socket`),
+/// bounded to [`DEFAULT_RECONCILE_POOL_MAX_CONNS`].
 pub fn doris_opts(host: &str, port: u16, user: &str, password: &str) -> OptsBuilder {
+    let pool_opts = PoolOpts::default().with_constraints(
+        PoolConstraints::new(0, DEFAULT_RECONCILE_POOL_MAX_CONNS).expect("valid pool bounds"),
+    );
     let b = OptsBuilder::default()
+        .pool_opts(pool_opts)
         .ip_or_hostname(host.to_string())
         .tcp_port(port)
         .user(Some(user.to_string()))
@@ -69,7 +79,7 @@ fn str_at(row: &Row, i: usize) -> Result<String> {
 #[async_trait]
 impl KeySide for DorisLogSide {
     async fn digests(&self, probes: &[Probe]) -> Result<Vec<BucketDigest>> {
-        self.rows(self.table.digest_sql(probes))
+        self.rows(self.table.doris_digest_sql(probes))
             .await?
             .iter()
             .map(|r| {
@@ -84,15 +94,35 @@ impl KeySide for DorisLogSide {
     }
 
     async fn keys(&self, ranges: &[SerialRange]) -> Result<Vec<Key>> {
-        self.rows(self.table.keys_sql(ranges))
-            .await?
-            .iter()
-            .map(|r| {
-                Ok(Key {
-                    serial: u64_at(r, 0)?,
-                    op: parse_op(&str_at(r, 1)?)?,
-                })
-            })
-            .collect()
+        let queries = self.table.doris_key_queries(ranges);
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.pool.get_conn().await.map_err(doris_err)?;
+        let mut keys = Vec::new();
+        for sql in queries {
+            let rows: Vec<Row> = conn.query(sql).await.map_err(doris_err)?;
+            for row in rows {
+                keys.push(Key {
+                    serial: u64_at(&row, 0)?,
+                    op: parse_op(&str_at(&row, 1)?)?,
+                });
+            }
+        }
+        Ok(keys)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doris_opts_sets_bounded_pool_constraints() {
+        let opts = mysql_async::Opts::from(doris_opts("127.0.0.1", 9030, "root", ""));
+        assert_eq!(
+            opts.pool_opts().constraints().max(),
+            DEFAULT_RECONCILE_POOL_MAX_CONNS
+        );
     }
 }

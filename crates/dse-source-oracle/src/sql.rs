@@ -12,6 +12,36 @@ use serde_json::Value;
 /// Maximum number of elements allowed in a single Oracle `IN (...)` list (`ORA-01795`).
 pub const ORACLE_MAX_IN_LIST: usize = 1000;
 
+pub type SqlQuery<T> = (String, Vec<T>);
+pub const IN_BIND_BUCKETS: &[usize] = &[16, 64, 256];
+pub const RANGE_BIND_BUCKETS: &[usize] = &[1, 4, 16];
+
+/// Repeating the final member is neutral in IN and OR predicates. Keep each
+/// chunk within the largest shape even when the caller supplies many values.
+pub fn padded_batches<'a, T: Copy>(
+    values: &'a [T],
+    buckets: &'static [usize],
+) -> impl Iterator<Item = Vec<T>> + 'a {
+    values
+        .chunks(*buckets.last().expect("nonempty bucket sizes"))
+        .map(|chunk| {
+            let size = *buckets
+                .iter()
+                .find(|&&n| n >= chunk.len())
+                .expect("fitting bucket");
+            let mut binds = chunk.to_vec();
+            binds.resize(size, chunk[chunk.len() - 1]);
+            binds
+        })
+}
+
+pub fn placeholders(count: usize) -> String {
+    (1..=count)
+        .map(|i| format!(":{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Typed SQL bind parameter.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindValue {
@@ -242,7 +272,7 @@ pub fn build_cdc_exact_serial_query(
 
 /// Build one or more hole re-poll queries from `dse_core::cdc_holes::QueryPlan`.
 ///
-/// Automatically chunks `IN` lists to at most `ORACLE_MAX_IN_LIST` (1000) bind variables.
+/// Uses fixed bind buckets and bounds the length of each IN or OR predicate. Tracker ranges are disjoint.
 pub fn build_cdc_holes_queries(
     owner: &str,
     cdc_table: &str,
@@ -260,38 +290,28 @@ pub fn build_cdc_holes_queries(
             if ids.is_empty() {
                 return Ok(out);
             }
-            for chunk in ids.chunks(ORACLE_MAX_IN_LIST) {
-                let placeholders: Vec<String> =
-                    (1..=chunk.len()).map(|i| format!(":{i}")).collect();
+            for binds in padded_batches(ids, IN_BIND_BUCKETS) {
                 let sql = format!(
-                    "SELECT {select_cols} FROM {from_ref} \
-                     WHERE {serial} IN ({}) \
-                     ORDER BY {serial}, {op}",
-                    placeholders.join(", ")
+                    "SELECT {select_cols} FROM {from_ref} WHERE {serial} IN ({}) ORDER BY {serial}, {op}",
+                    placeholders(binds.len())
                 );
-                out.push((sql, chunk.to_vec()));
+                out.push((sql, binds));
             }
         }
         QueryPlan::Between(ranges) => {
-            if ranges.is_empty() {
-                return Ok(out);
+            for batch in padded_batches(ranges, RANGE_BIND_BUCKETS) {
+                let preds = (0..batch.len())
+                    .map(|i| format!("({serial} BETWEEN :{} AND :{})", 2 * i + 1, 2 * i + 2))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                let sql = format!(
+                    "SELECT {select_cols} FROM {from_ref} WHERE {preds} ORDER BY {serial}, {op}"
+                );
+                out.push((
+                    sql,
+                    batch.into_iter().flat_map(|(lo, hi)| [lo, hi]).collect(),
+                ));
             }
-            let mut preds = Vec::with_capacity(ranges.len());
-            let mut binds = Vec::with_capacity(ranges.len() * 2);
-            for &(lo, hi) in ranges {
-                binds.push(lo);
-                let p_lo = binds.len();
-                binds.push(hi);
-                let p_hi = binds.len();
-                preds.push(format!("({serial} BETWEEN :{p_lo} AND :{p_hi})"));
-            }
-            let sql = format!(
-                "SELECT {select_cols} FROM {from_ref} \
-                 WHERE {} \
-                 ORDER BY {serial}, {op}",
-                preds.join(" OR ")
-            );
-            out.push((sql, binds));
         }
     }
 
@@ -329,7 +349,15 @@ pub fn build_sample_block_ntile_sql(
         return Err(Error::InvalidInput("num_chunks must be >= 2".into()));
     }
     let from_ref = format_table_ref(owner, table, partition)?;
-    let pct = sample_pct.clamp(0.001, 99.99);
+    // Oracle SAMPLE requires a literal percentage. Round up to a fixed shape so
+    // normal statistics changes reuse SQL and never reduce the requested sample.
+    let pct = [
+        0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0,
+        99.99,
+    ]
+    .into_iter()
+    .find(|&p| p >= sample_pct)
+    .unwrap_or(99.99);
     let select_min = if key_expr == "ROWID" {
         "ROWIDTOCHAR(MIN(k))"
     } else {
@@ -347,7 +375,7 @@ pub fn build_sample_block_ntile_sql(
     };
     Ok(format!(
         "SELECT {select_min} FROM (\
-           SELECT {key_expr} AS k, NTILE({num_chunks}) OVER (ORDER BY {key_expr}) AS nt \
+           SELECT {key_expr} AS k, NTILE(:1) OVER (ORDER BY {key_expr}) AS nt \
            FROM {from_ref} SAMPLE BLOCK ({pct:.4}) SEED ({seed}){inner_where}\
          ) GROUP BY nt ORDER BY nt"
     ))
@@ -371,7 +399,7 @@ pub fn build_index_ffs_ntile_sql(
     Ok(format!(
         "SELECT MIN(k) FROM (\
            SELECT /*+ INDEX_FFS(t {idx}) */ {col} AS k, \
-                  NTILE({num_chunks}) OVER (ORDER BY {col}) AS nt \
+                  NTILE(:1) OVER (ORDER BY {col}) AS nt \
            FROM {from_ref} t \
            WHERE {col} IS NOT NULL\
          ) GROUP BY nt ORDER BY nt"
@@ -437,36 +465,36 @@ impl ChangeProbeTarget {
     }
 }
 
-/// Build grouped `UNION ALL` change-probe queries (`SELECT '<tag>', MAX(SERIAL_ID) FROM ...`).
+/// Build bounded grouped change probes. Only table and column identifiers are interpolated.
 pub fn build_change_probe_queries(
     targets: &[ChangeProbeTarget],
     group_size: usize,
-) -> Result<Vec<String>> {
+) -> Result<Vec<SqlQuery<String>>> {
     if group_size == 0 {
         return Err(Error::InvalidInput(
             "change probe group_size must be positive".into(),
         ));
     }
-    let mut queries = Vec::new();
-    for group in targets.chunks(group_size) {
-        let mut branches = Vec::with_capacity(group.len());
-        for t in group {
-            if t.tag.is_empty() || t.tag.contains('\'') || t.tag.contains('\0') {
-                return Err(Error::InvalidInput(format!(
-                    "invalid change-probe tag: '{}'",
-                    t.tag
-                )));
+    targets
+        .chunks(group_size.min(32))
+        .map(|group| {
+            let mut branches = Vec::with_capacity(group.len());
+            let mut tags = Vec::with_capacity(group.len());
+            for t in group {
+                if t.tag.is_empty() || t.tag.len() > 4000 || t.tag.contains('\0') {
+                    return Err(Error::InvalidInput("invalid change-probe tag".into()));
+                }
+                let table_ref = format_table_ref(&t.owner, &t.cdc_table, None)?;
+                let serial = quote_ident(&t.serial_column)?;
+                tags.push(t.tag.clone());
+                branches.push(format!(
+                    "SELECT :{} AS tbl_tag, MAX({serial}) AS max_serial FROM {table_ref}",
+                    tags.len()
+                ));
             }
-            let table_ref = format_table_ref(&t.owner, &t.cdc_table, None)?;
-            let serial = quote_ident(&t.serial_column)?;
-            branches.push(format!(
-                "SELECT '{}' AS tbl_tag, MAX({serial}) AS max_serial FROM {table_ref}",
-                t.tag
-            ));
-        }
-        queries.push(branches.join(" UNION ALL "));
-    }
-    Ok(queries)
+            Ok((branches.join(" UNION ALL "), tags))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -574,9 +602,9 @@ mod tests {
         let in_qs =
             build_cdc_holes_queries("mfg", "lot_hist_cdc", &cols, &cdc, &QueryPlan::In(big_ids))
                 .unwrap();
-        assert_eq!(in_qs.len(), 2);
-        assert_eq!(in_qs[0].1.len(), 1000);
-        assert_eq!(in_qs[1].1.len(), 5);
+        assert_eq!(in_qs.len(), 4);
+        assert!(in_qs.iter().all(|q| q.1.len() == 256));
+        assert_eq!(in_qs.last().unwrap().1.last(), Some(&1005));
         assert!(in_qs[0].0.contains("\"SERIAL_ID\" IN (:1, :2"));
 
         let btw_qs = build_cdc_holes_queries(
@@ -593,7 +621,56 @@ mod tests {
                 .0
                 .contains("(\"SERIAL_ID\" BETWEEN :1 AND :2) OR (\"SERIAL_ID\" BETWEEN :3 AND :4)")
         );
-        assert_eq!(btw_qs[0].1, vec![10, 20, 50, 100]);
+        assert_eq!(btw_qs[0].1, vec![10, 20, 50, 100, 50, 100, 50, 100]);
+    }
+
+    #[test]
+    fn holes_and_planning_have_bounded_query_shapes() {
+        let mut in_sql = std::collections::BTreeSet::new();
+        let mut range_sql = std::collections::BTreeSet::new();
+        let mut planning_sql = std::collections::BTreeSet::new();
+        let columns = rc(&["SERIAL_ID", "OP_TYPE"]);
+        let cdc = CdcColumnNames::default();
+        for len in 1..=2049 {
+            let ids = (20_000..20_000 + len).collect::<Vec<_>>();
+            for (sql, binds) in
+                build_cdc_holes_queries("mfg", "cdc", &columns, &cdc, &QueryPlan::In(ids.clone()))
+                    .unwrap()
+            {
+                assert!(binds.len() <= ORACLE_MAX_IN_LIST);
+                assert_eq!(sql.matches(':').count(), binds.len());
+                assert!(!sql.contains("20000"));
+                in_sql.insert(sql);
+            }
+            for (sql, binds) in build_cdc_holes_queries(
+                "mfg",
+                "cdc",
+                &columns,
+                &cdc,
+                &QueryPlan::Between(ids.into_iter().map(|id| (id * 3, id * 3 + 1)).collect()),
+            )
+            .unwrap()
+            {
+                assert!(binds.len() <= 32);
+                assert_eq!(sql.matches(':').count(), binds.len());
+                range_sql.insert(sql);
+            }
+            planning_sql.insert(
+                build_sample_block_ntile_sql(
+                    "mfg",
+                    "t",
+                    None,
+                    "ROWID",
+                    len as f64 / 21.0,
+                    7,
+                    len as usize + 1,
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(in_sql.len(), 3);
+        assert_eq!(range_sql.len(), 3);
+        assert!(planning_sql.len() <= 16);
     }
 
     #[test]
@@ -607,14 +684,16 @@ mod tests {
         ];
         let qs = build_change_probe_queries(&targets, 2).unwrap();
         assert_eq!(qs.len(), 2);
-        assert!(qs[0].contains("UNION ALL"));
-        assert!(!qs[1].contains("UNION ALL"));
+        assert!(qs[0].0.contains("UNION ALL"));
+        assert!(!qs[1].0.contains("UNION ALL"));
         assert_eq!(
-            qs[1],
-            "SELECT 't3' AS tbl_tag, MAX(\"CHG_NO\") AS max_serial FROM \"MFG\".\"PROD_TXN_CDC\""
+            qs[1].0,
+            "SELECT :1 AS tbl_tag, MAX(\"CHG_NO\") AS max_serial FROM \"MFG\".\"PROD_TXN_CDC\""
         );
         let mut bad = ChangeProbeTarget::new("x'; DROP", "mfg", "t");
-        assert!(build_change_probe_queries(std::slice::from_ref(&bad), 1).is_err());
+        let quoted = build_change_probe_queries(std::slice::from_ref(&bad), 1).unwrap();
+        assert!(!quoted[0].0.contains(&bad.tag));
+        assert_eq!(quoted[0].1, vec![bad.tag.clone()]);
         bad.tag = "ok".into();
         bad.serial_column = "A\"B".into();
         assert!(build_change_probe_queries(&[bad], 1).is_err());
@@ -670,7 +749,7 @@ mod tests {
         assert!(!tail.contains("SERIAL_ID"));
         let holes =
             build_cdc_holes_queries("mfg", "x", &cols, &cdc, &QueryPlan::In(vec![1, 2])).unwrap();
-        assert!(holes[0].0.contains("\"CHG_NO\" IN (:1, :2)"));
+        assert!(holes[0].0.contains("\"CHG_NO\" IN (:1, :2,"));
         assert_eq!(
             build_serial_minmax_query("mfg", "x", &cdc).unwrap(),
             "SELECT MIN(\"CHG_NO\"), MAX(\"CHG_NO\") FROM \"MFG\".\"X\""
@@ -765,6 +844,11 @@ mod tests {
             build_index_ffs_ntile_sql("mfg", "work_order", None, "PK_WORK_ORDER", "ORDER_ID", 16)
                 .unwrap();
         assert!(ffs.contains("/*+ INDEX_FFS(t PK_WORK_ORDER) */"));
-        assert!(ffs.contains("NTILE(16)"));
+        assert!(ffs.contains("NTILE(:1)"));
+        assert_eq!(
+            ffs,
+            build_index_ffs_ntile_sql("mfg", "work_order", None, "PK_WORK_ORDER", "ORDER_ID", 1700)
+                .unwrap()
+        );
     }
 }
