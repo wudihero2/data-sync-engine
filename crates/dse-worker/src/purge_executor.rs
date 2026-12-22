@@ -9,11 +9,15 @@
 //! After every Doris `log`/`raw` purge, records the purged bound in [`ConfigStore`] so Replay
 //! and Reconcile refuse earlier starts. Emits `DSE-009` (`AlertKind::PurgeDone`) via `dse-ops`.
 
+use crate::pipeline_executor::{
+    ClusterSlotConfig, ClusterSlotGuard, DEFAULT_DORIS_JOB_CONCURRENCY, DORIS_DDL_SCOPE,
+    DynamicPipelineLoader,
+};
 use crate::runtime::{JobExecutor, StubJobExecutor, WorkerAlertRouter};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dse_core::meta_columns::MetaColumnNames;
-use dse_core::traits::{ConfigStore, LeaseStore, StateStore};
+use dse_core::traits::{ConcurrencyLimiter, ConfigStore, LeaseStore, StateStore};
 use dse_core::{Error, Result, Split};
 use dse_jobs::{JobAction, JobSpec, PurgeParams, PurgeTarget};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
@@ -141,6 +145,8 @@ pub struct PurgeJobExecutor {
     /// Checkpoints (applied batch, high watermark, holes) used to clamp log purges.
     state_store: Option<Arc<dyn StateStore>>,
     maintenance: Option<MaintenanceLeases>,
+    loader: Option<DynamicPipelineLoader>,
+    cluster_slots: Option<(ClusterSlotConfig, usize)>,
 }
 
 struct MaintenanceLeases {
@@ -168,7 +174,42 @@ impl PurgeJobExecutor {
             alert_lang: AlertLang::ZhTw,
             state_store: None,
             maintenance: None,
+            loader: None,
+            cluster_slots: None,
         }
+    }
+
+    /// Share [`DynamicPipelineLoader`]'s per-source Oracle pool and `"oracle:{source}"` permits
+    /// for Oracle CDC purge jobs.
+    pub fn with_pipeline_loader(mut self, loader: DynamicPipelineLoader) -> Self {
+        self.loader = Some(loader);
+        self
+    }
+
+    /// Gate Doris purge / backup DDL jobs with the cluster-wide `doris:ddl` [`ConcurrencyLimiter`].
+    pub fn with_concurrency_limiter(
+        mut self,
+        limiter: Arc<dyn ConcurrencyLimiter>,
+        owner: impl Into<String>,
+        ttl: Duration,
+    ) -> Self {
+        self.cluster_slots = Some((
+            ClusterSlotConfig {
+                limiter,
+                owner: owner.into(),
+                ttl,
+            },
+            DEFAULT_DORIS_JOB_CONCURRENCY,
+        ));
+        self
+    }
+
+    /// Override the `doris:ddl` concurrency cap (default [`DEFAULT_DORIS_JOB_CONCURRENCY`]).
+    pub fn with_doris_ddl_concurrency(mut self, limit: usize) -> Self {
+        if let Some((_, ref mut cap)) = self.cluster_slots {
+            *cap = limit.max(1);
+        }
+        self
     }
 
     /// Checkpoint store the log apply coverage is read from. Without it (or without a
@@ -453,6 +494,20 @@ impl PurgeJobExecutor {
             })
             .ok_or(Error::NotFound)?;
 
+        let oracle_slot = match &self.loader {
+            Some(loader) => Some(loader.acquire_oracle_slot(&target.source_name).await?),
+            None => None,
+        };
+        let shared_client = match &self.loader {
+            Some(loader) => loader
+                .get_or_load_source(&target.source_name)
+                .await
+                .ok()
+                .map(|s| s.client().clone()),
+            None => None,
+        };
+        let client: &OracleClient = shared_client.as_ref().unwrap_or(&target.client);
+
         let guards = target.guards.fresh_guards(&spec.table).await?;
         let plan = if let Some(plan_val) = params.extra.get("oracle_plan") {
             serde_json::from_value::<OraclePurgePlan>(plan_val.clone())
@@ -507,7 +562,7 @@ impl PurgeJobExecutor {
                     .max(1);
             }
             req.max_delete_batches = params.max_batches;
-            target.client.purge_preview(&target.schema, &req).await?
+            client.purge_preview(&target.schema, &req).await?
         };
 
         info!(
@@ -517,10 +572,13 @@ impl PurgeJobExecutor {
             "Oracle CDC purge preview computed"
         );
         let fresh_guards = target.guards.fresh_guards(&spec.table).await?;
-        let report = target
-            .client
+        let report = client
             .purge_execute(&target.schema, &plan, &fresh_guards)
-            .await?;
+            .await;
+        if let Some(slot) = oracle_slot {
+            slot.release().await;
+        }
+        let report = report?;
 
         self.emit_purge_done(
             &spec.table,
@@ -548,16 +606,32 @@ impl JobExecutor for PurgeJobExecutor {
             if let JobAction::Purge(ref params) = spec.action {
                 // Re-check the approval the job claims before touching anything.
                 dse_jobs::verify_approved_job(&*self.config_store, &spec).await?;
+                let ddl_slot = match (&params.target, &self.cluster_slots) {
+                    (
+                        PurgeTarget::Log | PurgeTarget::Raw | PurgeTarget::Backup,
+                        Some((cfg, limit)),
+                    ) => Some(ClusterSlotGuard::acquire(cfg, DORIS_DDL_SCOPE, *limit).await?),
+                    _ => None,
+                };
                 let maintenance = match &self.maintenance {
-                    Some(m) => Some(
-                        acquire_table_maintenance(
+                    Some(m) => {
+                        match acquire_table_maintenance(
                             Arc::clone(&m.store),
                             &spec.table,
                             &m.owner,
                             m.ttl,
                         )
-                        .await?,
-                    ),
+                        .await
+                        {
+                            Ok(lease) => Some(lease),
+                            Err(e) => {
+                                if let Some(s) = ddl_slot {
+                                    s.release().await;
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
                     None => None,
                 };
                 let result = match params.target {
@@ -574,6 +648,9 @@ impl JobExecutor for PurgeJobExecutor {
                 };
                 if let Some(lease) = maintenance {
                     let _ = lease.release().await;
+                }
+                if let Some(s) = ddl_slot {
+                    s.release().await;
                 }
                 return result;
             }

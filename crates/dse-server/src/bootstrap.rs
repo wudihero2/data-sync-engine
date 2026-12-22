@@ -5,7 +5,7 @@
 use crate::models::{SourceConfig, SyncTableConfig};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use dse_core::traits::SecretProvider;
+use dse_core::traits::{ConcurrencyLimiter, SecretProvider};
 use dse_core::{Error, Result};
 use dse_pipeline::schema::DorisLocation;
 use dse_pipeline::{BootstrapReport, OracleEngineSource, SyncMode, TableSpec, bootstrap_table};
@@ -15,7 +15,17 @@ use dse_source_oracle::{
     CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+/// Maximum Oracle connections pooled per source by `dse-server`'s [`PipelineTableBootstrapper`].
+pub const SERVER_BOOTSTRAP_POOL_MAX_CONNS: usize = 2;
+
+/// Cluster-wide `ConcurrencyLimiter` scope for Doris DDL operations (including table bootstrap).
+const DORIS_DDL_SCOPE: &str = "doris:ddl";
+const DEFAULT_DORIS_DDL_LIMIT: usize = 4;
 
 /// Persisted bootstrap & layout drift report stored in `ConfigStore` per table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +37,8 @@ pub struct TableBootstrapStatus {
     pub clean: bool,
     #[serde(default)]
     pub drift_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -43,6 +55,7 @@ impl TableBootstrapStatus {
             raw_v_state: object_state_str(ddl.raw_v).to_string(),
             clean: ddl.is_clean(),
             drift_items,
+            warnings: report.index_warnings.clone(),
             error: None,
         }
     }
@@ -56,6 +69,7 @@ impl TableBootstrapStatus {
             raw_v_state: "error".into(),
             clean: false,
             drift_items: Vec::new(),
+            warnings: Vec::new(),
             error: Some(err.into()),
         }
     }
@@ -113,8 +127,28 @@ pub trait TableBootstrapper: Send + Sync {
     ) -> Result<TableBootstrapStatus>;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CachedSourceKey {
+    name: String,
+    dsn: String,
+    username: String,
+    secret_ref: String,
+    timezone: String,
+}
+
+#[derive(Clone)]
+struct DdlLimiter {
+    limiter: Arc<dyn ConcurrencyLimiter>,
+    owner: String,
+    ttl: Duration,
+    limit: usize,
+}
+
 /// Production [`TableBootstrapper`] calling [`dse_pipeline::bootstrap_table`] against live
 /// Oracle and Doris to ensure `log`, `raw`, `raw_v` and collect any schema/layout drift.
+///
+/// Reuses one bounded Oracle connection pool ([`SERVER_BOOTSTRAP_POOL_MAX_CONNS`] = 2) per
+/// source instead of opening an unpooled session on every table creation.
 #[derive(Clone)]
 pub struct PipelineTableBootstrapper {
     doris: Doris,
@@ -123,6 +157,8 @@ pub struct PipelineTableBootstrapper {
     raw_db: String,
     raw_v_db: String,
     ddl_options: DdlOptions,
+    sources: Arc<Mutex<HashMap<String, (CachedSourceKey, OracleEngineSource)>>>,
+    ddl_limiter: Option<DdlLimiter>,
 }
 
 impl PipelineTableBootstrapper {
@@ -134,6 +170,8 @@ impl PipelineTableBootstrapper {
             raw_db: "raw".into(),
             raw_v_db: "raw_v".into(),
             ddl_options: DdlOptions::default(),
+            sources: Arc::new(Mutex::new(HashMap::new())),
+            ddl_limiter: None,
         }
     }
 
@@ -152,6 +190,55 @@ impl PipelineTableBootstrapper {
     pub fn with_ddl_options(mut self, opts: DdlOptions) -> Self {
         self.ddl_options = opts;
         self
+    }
+
+    /// Gate server-side table bootstrap DDL with the cluster-wide `doris:ddl` limiter.
+    pub fn with_concurrency_limiter(
+        mut self,
+        limiter: Arc<dyn ConcurrencyLimiter>,
+        owner: impl Into<String>,
+        ttl: Duration,
+    ) -> Self {
+        self.ddl_limiter = Some(DdlLimiter {
+            limiter,
+            owner: owner.into(),
+            ttl,
+            limit: DEFAULT_DORIS_DDL_LIMIT,
+        });
+        self
+    }
+
+    async fn oracle_source_for(&self, src: &SourceConfig) -> Result<OracleEngineSource> {
+        let key = CachedSourceKey {
+            name: src.name.clone(),
+            dsn: src.dsn.clone(),
+            username: src.username.clone(),
+            secret_ref: src.secret_ref.clone(),
+            timezone: src.timezone.clone(),
+        };
+        let mut guard = self.sources.lock().await;
+        if let Some((cached_key, cached_src)) = guard.get(&src.name)
+            && *cached_key == key
+        {
+            return Ok(cached_src.clone());
+        }
+        let ora_cfg = OracleConfig::new(
+            &src.name,
+            &src.dsn,
+            &src.username,
+            &src.secret_ref,
+            &src.timezone,
+        );
+        let connector = OracleConnector::new(ora_cfg, Arc::clone(&self.secrets))?
+            .with_pool(SERVER_BOOTSTRAP_POOL_MAX_CONNS)?;
+        let ora_source = OracleEngineSource::new(OracleClient::new(connector));
+        guard.insert(src.name.clone(), (key, ora_source.clone()));
+        Ok(ora_source)
+    }
+
+    /// Number of currently cached per-source pools (diagnostics / tests).
+    pub async fn cached_source_count(&self) -> usize {
+        self.sources.lock().await.len()
     }
 }
 
@@ -203,15 +290,7 @@ impl TableBootstrapper for PipelineTableBootstrapper {
             }
         };
 
-        let ora_cfg = OracleConfig::new(
-            &src.name,
-            &src.dsn,
-            &src.username,
-            &src.secret_ref,
-            &src.timezone,
-        );
-        let connector = OracleConnector::new(ora_cfg, Arc::clone(&self.secrets))?;
-        let ora_source = OracleEngineSource::new(OracleClient::new(connector));
+        let ora_source = self.oracle_source_for(src).await?;
 
         let spec = TableSpec {
             table: table.name.clone(),
@@ -232,7 +311,61 @@ impl TableBootstrapper for PipelineTableBootstrapper {
             ddl_options: self.ddl_options.clone(),
         };
 
-        let report = bootstrap_table(&ora_source, &self.doris, &spec).await?;
+        let ddl_lease = if let Some(ref lim) = self.ddl_limiter {
+            let mut backoff_ms = 50u64;
+            let lease = loop {
+                if let Some(l) = lim
+                    .limiter
+                    .acquire(DORIS_DDL_SCOPE, &lim.owner, lim.limit, lim.ttl)
+                    .await?
+                {
+                    break l;
+                }
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(500);
+            };
+            Some((Arc::clone(&lim.limiter), lease))
+        } else {
+            None
+        };
+        let res = bootstrap_table(&ora_source, &self.doris, &spec).await;
+        if let Some((limiter, lease)) = ddl_lease {
+            let _ = limiter.release(&lease).await;
+        }
+        let report = res?;
         Ok(TableBootstrapStatus::from_report(&report, Utc::now()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_ops::EnvSecretProvider;
+
+    #[tokio::test]
+    async fn server_bootstrapper_caches_bounded_oracle_pool_per_source() {
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let boot = PipelineTableBootstrapper::new(doris, Arc::new(EnvSecretProvider::new()));
+        let src: SourceConfig = serde_json::from_value(serde_json::json!({
+            "name": "ora_mfga", "kind": "oracle", "source_group": "mfg",
+            "dsn": "127.0.0.1:1521/FREEPDB1", "username": "DSE_READER",
+            "secret_ref": "env:DSE_TEST_PW", "timezone": "UTC",
+            "change_probe": false, "enabled": true, "default_owner": null,
+        }))
+        .unwrap();
+
+        let _s1 = boot.oracle_source_for(&src).await.unwrap();
+        let _s2 = boot.oracle_source_for(&src).await.unwrap();
+        assert_eq!(boot.cached_source_count().await, 1);
+        assert_eq!(SERVER_BOOTSTRAP_POOL_MAX_CONNS, 2);
     }
 }

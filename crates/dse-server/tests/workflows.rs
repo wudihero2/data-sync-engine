@@ -1352,6 +1352,7 @@ async fn table_create_runs_bootstrapper_and_displays_drift_on_tables_page_and_ap
                     "raw.{}.QTY: type mismatch (expected=DECIMAL(18,4), actual=DOUBLE)",
                     table.name
                 )],
+                warnings: Vec::new(),
                 error: None,
             })
         }

@@ -15,7 +15,9 @@ use crate::stores::WorkerStores;
 use async_trait::async_trait;
 use chrono::Utc;
 use dse_core::meta_columns::{MetaColumnNames, MetaColumnNamesRevision};
-use dse_core::traits::{ConfigStore, Notifier, SecretProvider, Source, SourceCapabilities};
+use dse_core::traits::{
+    ConcurrencyLimiter, ConfigStore, Lease, Notifier, SecretProvider, Source, SourceCapabilities,
+};
 use dse_core::{Error, RecordBatch, Result, Split};
 use dse_engine::EngineSource;
 use dse_jobs::{JobAction, JobSpec};
@@ -28,7 +30,9 @@ use dse_pipeline::{
     run_job,
 };
 use dse_purge_doris::load_purge_guard;
-use dse_reconcile::{DorisLogSide, KeySide, OracleCdcSide, ReconcileBinding};
+use dse_reconcile::{
+    BucketDigest, DorisLogSide, Key, KeySide, OracleCdcSide, Probe, ReconcileBinding, SerialRange,
+};
 use dse_server::{ConfigRepo, MetaRevisionStore};
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::DdlOptions;
@@ -38,10 +42,114 @@ use dse_source_oracle::{
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Semaphore};
+use std::time::Duration;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
 const META_REVISIONS_KEY_PREFIX: &str = "meta_columns:revisions:";
+
+/// Cluster-wide `ConcurrencyLimiter` scopes for Doris maintenance/verification jobs.
+pub const DORIS_DQ_SCOPE: &str = "doris:dq";
+pub const DORIS_RECONCILE_SCOPE: &str = "doris:reconcile";
+pub const DORIS_DDL_SCOPE: &str = "doris:ddl";
+/// Default cluster-wide concurrency cap for DQ, Reconcile, and DDL/Purge/Bootstrap jobs.
+pub const DEFAULT_DORIS_JOB_CONCURRENCY: usize = 4;
+
+/// Configuration for acquiring a distributed [`ConcurrencyLimiter`] slot.
+#[derive(Clone)]
+pub struct ClusterSlotConfig {
+    pub limiter: Arc<dyn ConcurrencyLimiter>,
+    pub owner: String,
+    pub ttl: Duration,
+}
+
+/// Held distributed [`ConcurrencyLimiter`] slot with background lease renewal and release-on-drop.
+pub struct ClusterSlotGuard {
+    limiter: Arc<dyn ConcurrencyLimiter>,
+    lease: Option<Lease>,
+    renew_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ClusterSlotGuard {
+    /// Acquire one slot on `scope` (bounded by `limit`), waiting with exponential backoff + jitter
+    /// when all slots are occupied. Renews the lease every `ttl / 3` until dropped or released.
+    pub async fn acquire(cfg: &ClusterSlotConfig, scope: &str, limit: usize) -> Result<Self> {
+        let limit = limit.max(1);
+        let ttl = cfg.ttl.max(Duration::from_millis(200));
+        let mut backoff_ms: u64 = 50;
+        let mut attempt: u64 = 0;
+        let lease = loop {
+            if let Some(lease) = cfg.limiter.acquire(scope, &cfg.owner, limit, ttl).await? {
+                break lease;
+            }
+            attempt = attempt.saturating_add(1);
+            // Deterministic lightweight jitter in [0.75, 1.25] of backoff_ms.
+            let jitter_num = 75 + ((attempt.wrapping_mul(37)) % 51);
+            let wait_ms = (backoff_ms * jitter_num / 100).max(10);
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(500);
+        };
+
+        let renew_limiter = Arc::clone(&cfg.limiter);
+        let renew_lease = lease.clone();
+        let renew_every = (ttl / 3).max(Duration::from_millis(50));
+        let renew_task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(renew_every).await;
+                if renew_limiter.renew(&renew_lease, ttl).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(Self {
+            limiter: Arc::clone(&cfg.limiter),
+            lease: Some(lease),
+            renew_task: Some(renew_task),
+        })
+    }
+
+    /// Deterministically release the slot and stop its renewal task.
+    pub async fn release(mut self) {
+        if let Some(task) = self.renew_task.take() {
+            task.abort();
+        }
+        if let Some(lease) = self.lease.take() {
+            let _ = self.limiter.release(&lease).await;
+        }
+    }
+}
+
+impl Drop for ClusterSlotGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.renew_task.take() {
+            task.abort();
+        }
+        if let Some(lease) = self.lease.take() {
+            let limiter = Arc::clone(&self.limiter);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = limiter.release(&lease).await;
+                });
+            }
+        }
+    }
+}
+
+/// Held local + optional distributed `"oracle:{source}"` concurrency slot.
+pub struct OracleSlotGuard {
+    _local: OwnedSemaphorePermit,
+    _cluster: Option<ClusterSlotGuard>,
+}
+
+impl OracleSlotGuard {
+    pub async fn release(mut self) {
+        if let Some(c) = self._cluster.take() {
+            c.release().await;
+        }
+        drop(self._local);
+    }
+}
 
 /// Adapts [`WorkerAlertRouter`] (which routes structured `dse-ops` alerts) to the engine's
 /// [`dse_core::traits::Notifier`] trait expected by [`PipelineContext`].
@@ -354,11 +462,35 @@ fn split_owner_table(raw: &str, default_owner: Option<&str>) -> Result<(String, 
     )))
 }
 
-/// [`Source`] wrapper that gates every `read()` call with a shared per-worker Oracle semaphore
-/// so hundreds of concurrent streaming tables cannot exhaust Oracle `processes` / `sessions`.
+/// [`Source`] wrapper that gates streaming reads with a shared per-worker Oracle semaphore
+/// (and optional cluster-wide `"oracle:{source}"` [`ConcurrencyLimiter`]) so hundreds of
+/// concurrent streaming tables cannot exhaust Oracle `processes` / `sessions`.
+///
+/// The permit is owned by this reader from the first `read()` of a split until EOF (`Ok(None)`),
+/// error, or `Drop` (never released between batches while the underlying Oracle cursor stays open).
+/// Field order ensures `inner` drops (closing the Oracle session) before permits are released.
 struct BoundedSource {
     inner: Box<dyn Source>,
     permits: Arc<Semaphore>,
+    cluster: Option<(ClusterSlotConfig, String, usize)>,
+    active_permit: Option<OwnedSemaphorePermit>,
+    active_cluster: Option<ClusterSlotGuard>,
+}
+
+impl BoundedSource {
+    fn new(
+        inner: Box<dyn Source>,
+        permits: Arc<Semaphore>,
+        cluster: Option<(ClusterSlotConfig, String, usize)>,
+    ) -> Self {
+        Self {
+            inner,
+            permits,
+            cluster,
+            active_permit: None,
+            active_cluster: None,
+        }
+    }
 }
 
 #[async_trait]
@@ -368,34 +500,86 @@ impl Source for BoundedSource {
     }
 
     async fn read(&mut self, split: &Split) -> Result<Option<RecordBatch>> {
-        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
-        drop(timer);
+        if self.active_permit.is_none() {
+            let timer =
+                dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
+            let permit = Arc::clone(&self.permits)
+                .acquire_owned()
+                .await
+                .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+            let cluster_guard = match &self.cluster {
+                Some((cfg, scope, limit)) => {
+                    Some(ClusterSlotGuard::acquire(cfg, scope, *limit).await?)
+                }
+                None => None,
+            };
+            drop(timer);
+            self.active_permit = Some(permit);
+            self.active_cluster = cluster_guard;
+        }
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        self.inner.read(split).await
+        let result = self.inner.read(split).await;
+        match &result {
+            Ok(Some(_)) => {
+                // Keep the permit held while the streaming cursor remains open for subsequent batches.
+            }
+            Ok(None) | Err(_) => {
+                if let Some(c) = self.active_cluster.take() {
+                    c.release().await;
+                }
+                self.active_permit = None;
+            }
+        }
+        result
     }
 }
 
-/// [`EngineSource`] wrapper around [`OracleEngineSource`] enforcing a per-worker cap on
-/// simultaneous Oracle operations (connections) across all tables sharing the worker.
+/// [`EngineSource`] wrapper around [`OracleEngineSource`] enforcing a per-worker (and optional
+/// cluster-wide `"oracle:{source}"`) cap on simultaneous Oracle operations across all tables.
 #[derive(Clone)]
 struct BoundedEngineSource {
     observed_max: Arc<std::sync::Mutex<HashMap<String, Option<u64>>>>,
     inner: OracleEngineSource,
     permits: Arc<Semaphore>,
+    cluster: Option<(ClusterSlotConfig, String, usize)>,
 }
 
 impl BoundedEngineSource {
-    fn new(inner: OracleEngineSource, permits: Arc<Semaphore>) -> Self {
+    fn new(
+        inner: OracleEngineSource,
+        permits: Arc<Semaphore>,
+        cluster: Option<(ClusterSlotConfig, String, usize)>,
+    ) -> Self {
         Self {
             inner,
             permits,
+            cluster,
             observed_max: Arc::default(),
         }
+    }
+
+    fn evict_observed_max(&self, table: &str) -> bool {
+        self.observed_max
+            .lock()
+            .map(|mut g| g.remove(table).is_some())
+            .unwrap_or(false)
+    }
+
+    async fn acquire_slot(&self) -> Result<OracleSlotGuard> {
+        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
+        let local = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        let cluster = match &self.cluster {
+            Some((cfg, scope, limit)) => Some(ClusterSlotGuard::acquire(cfg, scope, *limit).await?),
+            None => None,
+        };
+        drop(timer);
+        Ok(OracleSlotGuard {
+            _local: local,
+            _cluster: cluster,
+        })
     }
 }
 
@@ -405,15 +589,11 @@ impl EngineSource for BoundedEngineSource {
     // Keep its permit across the entire split, including draining buffered batches, rather
     // than releasing it after each batch and queueing again merely to observe EOF.
     async fn read_split_all(&self, split: &Split) -> Result<Vec<RecordBatch>> {
-        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
-        drop(timer);
+        let slot = self.acquire_slot().await?;
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        let batches = self.inner.read_split_all(split).await?;
+        let batches = self.inner.read_split_all(split).await;
+        slot.release().await;
+        let batches = batches?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
     }
@@ -423,22 +603,19 @@ impl EngineSource for BoundedEngineSource {
     }
 
     fn open_reader(&self) -> Box<dyn Source> {
-        Box::new(BoundedSource {
-            inner: self.inner.open_reader(),
-            permits: Arc::clone(&self.permits),
-        })
+        Box::new(BoundedSource::new(
+            self.inner.open_reader(),
+            Arc::clone(&self.permits),
+            self.cluster.clone(),
+        ))
     }
 
     async fn max_serial_id(&self, table: &str) -> Result<Option<u64>> {
-        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
-        drop(timer);
+        let slot = self.acquire_slot().await?;
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        let max = self.inner.max_serial_id(table).await?;
+        let res = self.inner.max_serial_id(table).await;
+        slot.release().await;
+        let max = res?;
         let unchanged = self
             .observed_max
             .lock()
@@ -453,29 +630,22 @@ impl EngineSource for BoundedEngineSource {
         table: &str,
         target_time_ms: i64,
     ) -> Result<Option<u64>> {
-        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
-        drop(timer);
+        let slot = self.acquire_slot().await?;
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        self.inner
+        let res = self
+            .inner
             .binary_search_serial_by_time(table, target_time_ms)
-            .await
+            .await;
+        slot.release().await;
+        res
     }
 
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
-        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
-        drop(timer);
+        let slot = self.acquire_slot().await?;
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        self.inner.max_watermark(table).await
+        let res = self.inner.max_watermark(table).await;
+        slot.release().await;
+        res
     }
 
     async fn plan_snapshot_splits(
@@ -484,17 +654,14 @@ impl EngineSource for BoundedEngineSource {
         table: &str,
         target_splits: usize,
     ) -> Result<Vec<Split>> {
-        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
-        drop(timer);
+        let slot = self.acquire_slot().await?;
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        self.inner
+        let res = self
+            .inner
             .plan_snapshot_splits(job_id, table, target_splits)
-            .await
+            .await;
+        slot.release().await;
+        res
     }
 
     async fn reconcile_cdc_distinct_count(
@@ -503,17 +670,14 @@ impl EngineSource for BoundedEngineSource {
         from_serial: u64,
         to_serial: u64,
     ) -> Result<u64> {
-        let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OraclePermitWait);
-        let _permit = self
-            .permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
-        drop(timer);
+        let slot = self.acquire_slot().await?;
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
-        self.inner
+        let res = self
+            .inner
             .reconcile_cdc_distinct_count(table, from_serial, to_serial)
-            .await
+            .await;
+        slot.release().await;
+        res
     }
 
     fn current_time_ms(&self) -> i64 {
@@ -533,8 +697,11 @@ pub struct DynamicPipelineLoader {
     raw_v_db: String,
     ddl_options: DdlOptions,
     sources: Arc<Mutex<HashMap<String, OracleEngineSource>>>,
+    bounded_sources: Arc<Mutex<HashMap<String, BoundedEngineSource>>>,
     oracle_permits: Arc<Semaphore>,
     oracle_pool_limit: usize,
+    cluster_slots: Option<ClusterSlotConfig>,
+    doris_job_limit: usize,
 }
 
 impl DynamicPipelineLoader {
@@ -556,8 +723,11 @@ impl DynamicPipelineLoader {
             raw_v_db: raw_v_db.into(),
             ddl_options,
             sources: Arc::new(Mutex::new(HashMap::new())),
+            bounded_sources: Arc::new(Mutex::new(HashMap::new())),
             oracle_permits: Arc::new(Semaphore::new(32)),
             oracle_pool_limit: 32,
+            cluster_slots: None,
+            doris_job_limit: DEFAULT_DORIS_JOB_CONCURRENCY,
         }
     }
 
@@ -566,6 +736,72 @@ impl DynamicPipelineLoader {
         self.oracle_permits = Arc::new(Semaphore::new(max_concurrent.max(1)));
         self.oracle_pool_limit = max_concurrent.max(1);
         self
+    }
+
+    /// Attach a cluster-wide [`ConcurrencyLimiter`] to gate `"oracle:{source}"`,
+    /// `"doris:ddl"`, and `"doris:reconcile"` scopes across workers.
+    pub fn with_concurrency_limiter(
+        mut self,
+        limiter: Arc<dyn ConcurrencyLimiter>,
+        owner: impl Into<String>,
+        ttl: Duration,
+    ) -> Self {
+        self.cluster_slots = Some(ClusterSlotConfig {
+            limiter,
+            owner: owner.into(),
+            ttl,
+        });
+        self
+    }
+
+    /// Override the cluster-wide concurrency cap for `doris:ddl` / `doris:reconcile` (default 4).
+    pub fn with_doris_job_concurrency(mut self, limit: usize) -> Self {
+        self.doris_job_limit = limit.max(1);
+        self
+    }
+
+    /// Acquire both the local worker Oracle semaphore permit and (if configured) a distributed
+    /// `"oracle:{source_name}"` [`ConcurrencyLimiter`] slot.
+    pub async fn acquire_oracle_slot(&self, source_name: &str) -> Result<OracleSlotGuard> {
+        let local = Arc::clone(&self.oracle_permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
+        let cluster = match &self.cluster_slots {
+            Some(cfg) => Some(
+                ClusterSlotGuard::acquire(
+                    cfg,
+                    &format!("oracle:{source_name}"),
+                    self.oracle_pool_limit,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        Ok(OracleSlotGuard {
+            _local: local,
+            _cluster: cluster,
+        })
+    }
+
+    /// Acquire a cluster-wide `"doris:ddl"` slot (if a limiter is configured).
+    pub async fn acquire_doris_ddl_slot(&self) -> Result<Option<ClusterSlotGuard>> {
+        match &self.cluster_slots {
+            Some(cfg) => Ok(Some(
+                ClusterSlotGuard::acquire(cfg, DORIS_DDL_SCOPE, self.doris_job_limit).await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Acquire a cluster-wide `"doris:reconcile"` slot (if a limiter is configured).
+    pub async fn acquire_doris_reconcile_slot(&self) -> Result<Option<ClusterSlotGuard>> {
+        match &self.cluster_slots {
+            Some(cfg) => Ok(Some(
+                ClusterSlotGuard::acquire(cfg, DORIS_RECONCILE_SCOPE, self.doris_job_limit).await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
@@ -603,15 +839,57 @@ impl DynamicPipelineLoader {
     ) -> Result<OracleEngineSource> {
         let cached = self.get_or_load_source(source_name).await?;
         if ctx.source(source_name).is_err() {
-            ctx.add_source(Arc::new(BoundedEngineSource::new(
-                cached.clone(),
-                Arc::clone(&self.oracle_permits),
-            )))?;
+            let cluster = self.cluster_slots.as_ref().map(|cfg| {
+                (
+                    cfg.clone(),
+                    format!("oracle:{source_name}"),
+                    self.oracle_pool_limit,
+                )
+            });
+            let bounded =
+                BoundedEngineSource::new(cached.clone(), Arc::clone(&self.oracle_permits), cluster);
+            self.bounded_sources
+                .lock()
+                .await
+                .insert(source_name.to_string(), bounded.clone());
+            ctx.add_source(Arc::new(bounded))?;
         }
         Ok(cached)
     }
 
+    /// Evict per-table cached state from `PipelineContext.tables`, `Bindings`, `Doris.gates`,
+    /// all cached `OracleEngineSource.tables`, and `BoundedEngineSource.observed_max` when a
+    /// stream is drained or handed off.
+    pub async fn evict_table(&self, ctx: &PipelineContext, table_name: &str) {
+        let _ = ctx.remove_table(table_name).await;
+        {
+            let sources = self.sources.lock().await;
+            for src in sources.values() {
+                src.unregister(table_name);
+            }
+        }
+        {
+            let bounded = self.bounded_sources.lock().await;
+            for src in bounded.values() {
+                src.evict_observed_max(table_name);
+            }
+        }
+    }
+
+    /// Ensure `table_name` and its active source are loaded into `ctx`.
+    /// Mirror `source_group` sources are deferred until `SwitchSource` runs
+    /// (`include_mirrors = true`), avoiding `M×` Oracle dictionary introspections on startup.
     pub async fn ensure_table_loaded(&self, ctx: &PipelineContext, table_name: &str) -> Result<()> {
+        self.ensure_table_loaded_with_mirrors(ctx, table_name, false)
+            .await
+    }
+
+    pub async fn ensure_table_loaded_with_mirrors(
+        &self,
+        ctx: &PipelineContext,
+        table_name: &str,
+        include_mirrors: bool,
+    ) -> Result<()> {
         let tbl = self
             .config_repo
             .get_table(table_name)
@@ -625,10 +903,11 @@ impl DynamicPipelineLoader {
             .ok_or_else(|| Error::InvalidInput(format!("unknown source '{}'", tbl.source)))?
             .item;
 
-        // Discover all enabled Oracle mirror sources in the same source_group (plus any active
-        // checkpoint source), so SwitchSource, failover, and Reconcile have every mirror bound.
+        // Only introspect active failover source from checkpoint during normal startup;
+        // defer full `source_group` mirror discovery until `SwitchSource` runs.
         let mut peer_sources: Vec<(String, Option<String>)> = Vec::new();
-        if let Some(ref grp) = primary_src.source_group
+        if include_mirrors
+            && let Some(ref grp) = primary_src.source_group
             && let Ok(all_sources) = self.config_repo.list_sources().await
         {
             for s in all_sources {
@@ -679,9 +958,7 @@ impl DynamicPipelineLoader {
                 if mirror_ora.table(table_name).is_err()
                     || !existing.cdc_tables.contains_key(&mname)
                 {
-                    let _permit = self.oracle_permits.acquire().await.map_err(|_| {
-                        Error::Backend("oracle concurrency semaphore closed".into())
-                    })?;
+                    let slot = self.acquire_oracle_slot(&mname).await?;
                     let ms = mirror_ora
                         .client()
                         .source_schema(
@@ -690,16 +967,17 @@ impl DynamicPipelineLoader {
                             cdc_arg.clone(),
                             &SourceSchemaOptions::default(),
                         )
-                        .await
-                        .map_err(|error| {
-                            dse_pipeline::bootstrap::mirror_schema_error(
-                                error,
-                                table_name,
-                                mirror_owner,
-                                &source_table,
-                                &mname,
-                            )
-                        })?;
+                        .await;
+                    slot.release().await;
+                    let ms = ms.map_err(|error| {
+                        dse_pipeline::bootstrap::mirror_schema_error(
+                            error,
+                            table_name,
+                            mirror_owner,
+                            &source_table,
+                            &mname,
+                        )
+                    })?;
                     mirror_ora.register(
                         table_name,
                         ms.clone(),
@@ -761,13 +1039,34 @@ impl DynamicPipelineLoader {
             .iter()
             .map(|(m, o)| (m, o.as_str()))
             .collect();
-        let _permit = self
-            .oracle_permits
-            .acquire()
-            .await
-            .map_err(|_| Error::Backend("oracle concurrency semaphore closed".into()))?;
-        let _report = bootstrap_into(ctx, &ora_source, &mirror_refs, &self.doris, &spec).await?;
+        let oracle_slot = self.acquire_oracle_slot(&tbl.source).await?;
+        let ddl_slot = self.acquire_doris_ddl_slot().await?;
+        let res = bootstrap_into(ctx, &ora_source, &mirror_refs, &self.doris, &spec).await;
+        if let Some(s) = ddl_slot {
+            s.release().await;
+        }
+        oracle_slot.release().await;
+        let _report = res?;
         Ok(())
+    }
+}
+
+/// [`KeySide`] wrapper that holds an [`OracleSlotGuard`] and optional `"doris:reconcile"`
+/// [`ClusterSlotGuard`] for the lifetime of a reconcile run.
+struct GuardedKeySide {
+    inner: Box<dyn KeySide>,
+    _oracle_slot: OracleSlotGuard,
+    _reconcile_slot: Option<ClusterSlotGuard>,
+}
+
+#[async_trait]
+impl KeySide for GuardedKeySide {
+    async fn digests(&self, probes: &[Probe]) -> Result<Vec<BucketDigest>> {
+        self.inner.digests(probes).await
+    }
+
+    async fn keys(&self, ranges: &[SerialRange]) -> Result<Vec<Key>> {
+        self.inner.keys(ranges).await
     }
 }
 
@@ -809,9 +1108,18 @@ impl ReconcileSides for DynamicReconcileSides {
             meta_names: b.schema.meta.clone(),
             log_epoch: Some(i64::from(epoch)),
         };
+        let reconcile_slot = self.loader.acquire_doris_reconcile_slot().await?;
+        let oracle_slot = self.loader.acquire_oracle_slot(&entry.source).await?;
         let oracle = OracleCdcSide::connect(source.client().connector(), &binding).await?;
         let log = DorisLogSide::new(self.doris.sql.clone(), &binding)?;
-        Ok((Box::new(oracle), Box::new(log)))
+        Ok((
+            Box::new(GuardedKeySide {
+                inner: Box::new(oracle),
+                _oracle_slot: oracle_slot,
+                _reconcile_slot: reconcile_slot,
+            }),
+            Box::new(log),
+        ))
     }
 }
 
@@ -950,7 +1258,11 @@ impl JobExecutor for PipelineJobExecutor {
                     if let Some(ref loader) = self.loader {
                         loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
                     }
-                    let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
+                    let outcome = run_job(&self.ctx, &spec, split.job_id).await;
+                    if let Some(ref loader) = self.loader {
+                        loader.evict_table(&self.ctx, &spec.table).await;
+                    }
+                    let outcome = outcome?;
                     info!(
                         job_id = split.job_id,
                         kind = outcome.kind,
@@ -962,7 +1274,9 @@ impl JobExecutor for PipelineJobExecutor {
                 }
                 JobAction::SwitchSource(params) => {
                     if let Some(ref loader) = self.loader {
-                        loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                        loader
+                            .ensure_table_loaded_with_mirrors(&self.ctx, &spec.table, true)
+                            .await?;
                         if let Some(ref target) = params.target_source {
                             loader.ensure_source_loaded(&self.ctx, target).await?;
                         }
@@ -978,10 +1292,17 @@ impl JobExecutor for PipelineJobExecutor {
                     return Ok(outcome_row_count(&outcome.detail));
                 }
                 JobAction::RenameMetaColumns(_) => {
-                    if let Some(ref loader) = self.loader {
+                    let ddl_slot = if let Some(ref loader) = self.loader {
                         loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                        loader.acquire_doris_ddl_slot().await?
+                    } else {
+                        None
+                    };
+                    let outcome = run_job(&self.ctx, &spec, split.job_id).await;
+                    if let Some(s) = ddl_slot {
+                        s.release().await;
                     }
-                    let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
+                    let outcome = outcome?;
                     info!(
                         job_id = split.job_id,
                         kind = outcome.kind,
@@ -1170,5 +1491,399 @@ mod tests {
         assert_eq!(revs.len(), 1);
         assert_eq!(revs[0].version, 2);
         assert_eq!(revs[0].names.name(MetaColumn::Seq), "dse_seq");
+    }
+
+    // -----------------------------------------------------------------------
+    // WP-05 Fast Tier 0 Guard Tests (counting fakes + Tokio virtual time)
+    // -----------------------------------------------------------------------
+
+    struct CountingMultiBatchSource {
+        remaining: usize,
+        session_open: bool,
+        active: Arc<std::sync::atomic::AtomicUsize>,
+        peak: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingMultiBatchSource {
+        fn new(
+            batches: usize,
+            active: Arc<std::sync::atomic::AtomicUsize>,
+            peak: Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
+            Self {
+                remaining: batches,
+                session_open: false,
+                active,
+                peak,
+            }
+        }
+
+        fn close_session(&mut self) {
+            if self.session_open {
+                self.session_open = false;
+                self.active
+                    .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl Drop for CountingMultiBatchSource {
+        fn drop(&mut self) {
+            self.close_session();
+        }
+    }
+
+    #[async_trait]
+    impl Source for CountingMultiBatchSource {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+
+        async fn read(&mut self, _split: &Split) -> Result<Option<RecordBatch>> {
+            if !self.session_open {
+                self.session_open = true;
+                let cur = self
+                    .active
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                self.peak
+                    .fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+            }
+            if self.remaining == 0 {
+                self.close_session();
+                return Ok(None);
+            }
+            self.remaining -= 1;
+            let meta = dse_source_oracle::TableMeta {
+                owner: "MFG".into(),
+                table_name: "T".into(),
+                is_view: false,
+                is_iot: false,
+                partitioned: false,
+                columns: Vec::new(),
+                primary_key: Vec::new(),
+                unique_keys: Vec::new(),
+                indexes: Vec::new(),
+                partitions: Vec::new(),
+                stats: Default::default(),
+            };
+            let batch = RecordBatch::new_empty(meta.arrow_schema().unwrap());
+            Ok(Some(batch))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unified_oracle_pool_and_bounded_source_cap_sessions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CAP: usize = 4;
+        let local = Arc::new(Local::default());
+        let permits = Arc::new(Semaphore::new(CAP));
+        let cluster_cfg = ClusterSlotConfig {
+            limiter: Arc::clone(&local) as _,
+            owner: "worker-1".into(),
+            ttl: Duration::from_secs(10),
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        // 20 DataInit-like multi-batch splits that pause mid-stream between batch 1 and batch 2.
+        // BoundedSource must retain its permit while the streaming cursor stays open!
+        let mut join = tokio::task::JoinSet::new();
+        for id in 0..20u64 {
+            let permits = Arc::clone(&permits);
+            let cluster = Some((cluster_cfg.clone(), "oracle:MFGA".to_string(), CAP));
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            join.spawn(async move {
+                let mut src = BoundedSource::new(
+                    Box::new(CountingMultiBatchSource::new(3, active, peak)),
+                    permits,
+                    cluster,
+                );
+                let split = Split {
+                    id,
+                    job_id: id,
+                    table: format!("mfg__t_{id:02}"),
+                    partition: None,
+                    payload: dse_core::SplitPayload::Serial {
+                        lower: Some(1),
+                        upper: Some(10),
+                    },
+                    estimated_rows: Some(3),
+                };
+                // Batch 1 opens the session; pause before reading remaining batches.
+                assert!(src.read(&split).await.unwrap().is_some());
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                while src.read(&split).await.unwrap().is_some() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+        }
+
+        // Simultaneously run 50 CDC + 4 DQ + 4 Reconcile Oracle operations sharing the same cap.
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let loader = DynamicPipelineLoader::new(
+            repo.clone(),
+            doris,
+            Arc::new(dse_ops::EnvSecretProvider::new()),
+            "log",
+            "raw",
+            "raw_v",
+            DdlOptions::default(),
+        )
+        .with_oracle_concurrency(CAP)
+        .with_concurrency_limiter(
+            Arc::clone(&local) as _,
+            "worker-1",
+            Duration::from_secs(10),
+        );
+        // Point loader's local semaphore to the same shared semaphore so DataInit + CDC + DQ +
+        // Reconcile contend on the exact same cap.
+        let mut loader = loader;
+        loader.oracle_permits = Arc::clone(&permits);
+
+        for _ in 0..(50 + 4 + 4) {
+            let loader = loader.clone();
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            join.spawn(async move {
+                let slot = loader.acquire_oracle_slot("MFGA").await.unwrap();
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                slot.release().await;
+            });
+        }
+
+        while let Some(res) = join.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(
+            peak.load(Ordering::SeqCst) <= CAP,
+            "peak active Oracle sessions {} exceeded cap {CAP}",
+            peak.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_handoff_evicts_table_caches() {
+        let local = Arc::new(Local::default());
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let secrets: Arc<dyn SecretProvider> = Arc::new(dse_ops::EnvSecretProvider::new());
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let (sinks, bindings) =
+            Sinks::doris(doris.clone(), "worker-1", Duration::from_secs(60), None).unwrap();
+        let stores = WorkerStores::from_local(Arc::clone(&local));
+        let alerts = WorkerAlertRouter::new(repo.clone(), vec![], Arc::clone(&secrets));
+        let ctx = build_pipeline_context(
+            "worker-1",
+            &stores,
+            Arc::clone(&secrets),
+            alerts,
+            sinks,
+            PipelineSettings::default(),
+            None,
+        );
+        let loader = DynamicPipelineLoader::new(
+            repo.clone(),
+            doris.clone(),
+            Arc::clone(&secrets),
+            "log",
+            "raw",
+            "raw_v",
+            DdlOptions::default(),
+        );
+
+        // Register a source and table across all 5 caches.
+        let ora_cfg = OracleConfig::new("MFGA", "127.0.0.1:1521/FREEPDB1", "U", "env:P", "UTC");
+        let ora_src = OracleEngineSource::new(OracleClient::new(
+            OracleConnector::new(ora_cfg, Arc::clone(&secrets)).unwrap(),
+        ));
+        let bounded =
+            BoundedEngineSource::new(ora_src.clone(), Arc::clone(&loader.oracle_permits), None);
+        bounded
+            .observed_max
+            .lock()
+            .unwrap()
+            .insert("mfg__lot_hist".into(), Some(42));
+        loader
+            .sources
+            .lock()
+            .await
+            .insert("MFGA".into(), ora_src.clone());
+        loader
+            .bounded_sources
+            .lock()
+            .await
+            .insert("MFGA".into(), bounded.clone());
+
+        let table_meta = dse_source_oracle::TableMeta {
+            owner: "MFG".into(),
+            table_name: "LOT_HIST".into(),
+            is_view: false,
+            is_iot: false,
+            partitioned: false,
+            columns: vec![dse_source_oracle::metadata::ColumnMeta {
+                name: "ID".into(),
+                column_id: 1,
+                oracle_type: dse_source_oracle::types::OracleColumnType::Number {
+                    precision: Some(18),
+                    scale: Some(0),
+                },
+                nullable: false,
+            }],
+            primary_key: vec!["ID".into()],
+            unique_keys: Vec::new(),
+            indexes: Vec::new(),
+            partitions: Vec::new(),
+            stats: Default::default(),
+        };
+        let src_schema = dse_source_oracle::SourceSchema::from_table_meta(
+            &table_meta,
+            ora_src.client().connector().timezone(),
+            &SourceSchemaOptions::default(),
+        )
+        .unwrap();
+        let schema = Arc::new(
+            dse_pipeline::schema::engine_schema(
+                &src_schema,
+                "mfg__lot_hist",
+                MetaColumnNames::defaults(),
+                None,
+            )
+            .unwrap(),
+        );
+        let ddl = dse_pipeline::schema::table_ddl(
+            &src_schema,
+            Arc::clone(&schema),
+            &DorisLocation {
+                log_db: "log".into(),
+                log_table: "mfg__lot_hist".into(),
+                raw_db: "raw".into(),
+                raw_table: "mfg__lot_hist".into(),
+                raw_v_db: "raw_v".into(),
+            },
+            DdlOptions::default(),
+        );
+        ctx.put_table(TableEntry {
+            ddl,
+            source: "MFGA".into(),
+            mode: SyncMode::Cdc,
+            cdc_tables: HashMap::new(),
+            meta_version: Some(1),
+            epoch_start_serial: None,
+        })
+        .unwrap();
+        ora_src.register("mfg__lot_hist", src_schema, None);
+        // Populate Doris.gates for log and raw.
+        let _g1 = doris.drain_table("log", "mfg__lot_hist").await;
+        drop(_g1);
+        let _g2 = doris.drain_table("raw", "mfg__lot_hist").await;
+        drop(_g2);
+        assert_eq!(doris.cached_gate_count().await, 2);
+        assert_eq!(bindings.len(), 1);
+
+        // Evict on stream handoff -> all 5 caches must drop the table entry.
+        loader.evict_table(&ctx, "mfg__lot_hist").await;
+        assert!(ctx.table("mfg__lot_hist").is_err());
+        assert!(bindings.get("mfg__lot_hist").is_err());
+        assert_eq!(doris.cached_gate_count().await, 0);
+        assert!(ora_src.table("mfg__lot_hist").is_err());
+        assert!(
+            !bounded
+                .observed_max
+                .lock()
+                .unwrap()
+                .contains_key("mfg__lot_hist")
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn midnight_purge_and_dq_burst_respects_cluster_caps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let local = Arc::new(Local::default());
+        let cfg = ClusterSlotConfig {
+            limiter: Arc::clone(&local) as _,
+            owner: "worker-1".into(),
+            ttl: Duration::from_secs(10),
+        };
+        let purge_active = Arc::new(AtomicUsize::new(0));
+        let purge_peak = Arc::new(AtomicUsize::new(0));
+        let dq_active = Arc::new(AtomicUsize::new(0));
+        let dq_peak = Arc::new(AtomicUsize::new(0));
+
+        // 200 simultaneous Purge (`doris:ddl`) + 200 simultaneous DQ (`doris:dq`) jobs.
+        let mut join = tokio::task::JoinSet::new();
+        for _ in 0..200 {
+            let cfg = cfg.clone();
+            let active = Arc::clone(&purge_active);
+            let peak = Arc::clone(&purge_peak);
+            join.spawn(async move {
+                let slot =
+                    ClusterSlotGuard::acquire(&cfg, DORIS_DDL_SCOPE, DEFAULT_DORIS_JOB_CONCURRENCY)
+                        .await
+                        .unwrap();
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                slot.release().await;
+            });
+        }
+        for _ in 0..200 {
+            let cfg = cfg.clone();
+            let active = Arc::clone(&dq_active);
+            let peak = Arc::clone(&dq_peak);
+            join.spawn(async move {
+                let slot =
+                    ClusterSlotGuard::acquire(&cfg, DORIS_DQ_SCOPE, DEFAULT_DORIS_JOB_CONCURRENCY)
+                        .await
+                        .unwrap();
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                slot.release().await;
+            });
+        }
+
+        while let Some(res) = join.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(purge_active.load(Ordering::SeqCst), 0);
+        assert_eq!(dq_active.load(Ordering::SeqCst), 0);
+        assert!(
+            purge_peak.load(Ordering::SeqCst) <= DEFAULT_DORIS_JOB_CONCURRENCY,
+            "purge peak {} exceeded {DEFAULT_DORIS_JOB_CONCURRENCY}",
+            purge_peak.load(Ordering::SeqCst)
+        );
+        assert!(
+            dq_peak.load(Ordering::SeqCst) <= DEFAULT_DORIS_JOB_CONCURRENCY,
+            "dq peak {} exceeded {DEFAULT_DORIS_JOB_CONCURRENCY}",
+            dq_peak.load(Ordering::SeqCst)
+        );
     }
 }
