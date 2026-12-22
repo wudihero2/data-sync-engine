@@ -20,13 +20,20 @@ BEGIN
             :NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY, :NEW.UPDATED_AT
         );
     ELSIF UPDATING THEN
-        INSERT INTO WORK_ORDER_CDC (
-            CDC_CREATED_AT, OP_TYPE, CDC_SCN,
-            ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT
-        ) VALUES (
-            v_ts, 'B', v_scn,
-            :OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY, :OLD.UPDATED_AT
-        );
+        -- Emits B only when a PK/UK column actually changes; ordinary updates emit U only.
+        -- For nullable UK columns, compare null-safely in PL/SQL (DECODE is SQL-only):
+        --   IF :OLD.c <> :NEW.c
+        --      OR (:OLD.c IS NULL AND :NEW.c IS NOT NULL)
+        --      OR (:OLD.c IS NOT NULL AND :NEW.c IS NULL) THEN
+        IF :OLD.ORDER_ID <> :NEW.ORDER_ID THEN
+            INSERT INTO WORK_ORDER_CDC (
+                CDC_CREATED_AT, OP_TYPE, CDC_SCN,
+                ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT
+            ) VALUES (
+                v_ts, 'B', v_scn,
+                :OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY, :OLD.UPDATED_AT
+            );
+        END IF;
         INSERT INTO WORK_ORDER_CDC (
             CDC_CREATED_AT, OP_TYPE, CDC_SCN,
             ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT

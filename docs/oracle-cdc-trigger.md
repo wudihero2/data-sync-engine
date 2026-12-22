@@ -9,7 +9,7 @@
 - **不使用 Sequence：** Oracle RAC 上 `ORDER` sequence 需要跨節點協調（`enq: SV`），會拖慢來源交易。新模式以 `CDC_CREATED_AT` 搭配列本身的 `ROWID` 追蹤變更，不再需要 sequence 或 `SERIAL_ID`。
 - **只有 PK/UK 可能被 `UPDATE` 修改的表才記 `B` 列：**
   - **PK/UK 不可變的表（預設）**：用 **範本 A（僅記 `U`）**。實測可減少約 35%～42% 的 `UPDATE` CPU 與約 40% 的 `UPDATE` redo，queue table 空間也減半。
-  - **PK/UK 可能變更的表**：用 **範本 B（`B` + `U`）**。同一次 trigger 呼叫、同一筆交易內先寫 `:OLD`（`B`）再寫 `:NEW`（`U`），並共用同一個區域變數 `v_ts TIMESTAMP(6) := SYSTIMESTAMP`，確保 `B` 與 `U` 落在同一個時間桶，由 DSE 以固定子順序（`B` 在 `U` 之前）套用。
+  - **PK/UK 可能變更的表**：用 **範本 B（條件式 `B` + `U`）**。只在 PK/UK 欄位**實際發生變更**時才先寫一筆 `:OLD`（`B`），其餘一般欄位更新只寫 `:NEW`（`U`），可大幅減少一般更新的 redo，DSE 本身會正確處理不帶 `B` 的 `U`。當 PK/UK 真的變更時，`B` 與 `U` 由同一次 trigger 呼叫、同一筆交易寫入，共用同一個區域變數 `v_ts TIMESTAMP(6) := SYSTIMESTAMP`，確保落在同一個時間桶並依固定子順序（`B` 在 `U` 之前）套用。
 
 ---
 
@@ -89,7 +89,15 @@ END;
 /
 ```
 
-### 範本 B：`B` + `U`（`UPDATE` 可能修改 PK/UK 欄位）
+### 範本 B：條件式 `B` + `U`（`UPDATE` 可能修改 PK/UK 欄位）
+
+只在 PK/UK 欄位真的變更時才寫 `B`，一般更新只寫 `U`（降低 redo；DSE 支援不帶 `B` 的 `U`）。若 UK 欄位允許 `NULL`，不可只寫 `<>`（`NULL <> 值` 會評估為 `UNKNOWN`），請用空值安全比較（注意：`DECODE` 僅能在 SQL 語句內使用，直接寫在 PL/SQL `IF` 會報 `PLS-00204`，因此 PL/SQL 內請用下方 `IS NULL` 寫法；若改在 SQL 子句內才可用 `DECODE(:OLD.c, :NEW.c, 0, 1) = 1`）：
+
+```sql
+IF :OLD.c <> :NEW.c
+   OR (:OLD.c IS NULL AND :NEW.c IS NOT NULL)
+   OR (:OLD.c IS NOT NULL AND :NEW.c IS NULL) THEN
+```
 
 對應範本：[03_trigger_bu.sql](../dev/spikes/cdc-time-capture/templates/03_trigger_bu.sql)
 
@@ -109,13 +117,15 @@ BEGIN
             :NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY, :NEW.UPDATED_AT
         );
     ELSIF UPDATING THEN
-        INSERT INTO WORK_ORDER_CDC (
-            CDC_CREATED_AT, OP_TYPE,
-            ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT
-        ) VALUES (
-            v_ts, 'B',
-            :OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY, :OLD.UPDATED_AT
-        );
+        IF :OLD.ORDER_ID <> :NEW.ORDER_ID THEN
+            INSERT INTO WORK_ORDER_CDC (
+                CDC_CREATED_AT, OP_TYPE,
+                ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT
+            ) VALUES (
+                v_ts, 'B',
+                :OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY, :OLD.UPDATED_AT
+            );
+        END IF;
         INSERT INTO WORK_ORDER_CDC (
             CDC_CREATED_AT, OP_TYPE,
             ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT
@@ -163,13 +173,15 @@ BEGIN
             :NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY, :NEW.UPDATED_AT
         );
     ELSIF UPDATING THEN
-        INSERT INTO WORK_ORDER_CDC (
-            CDC_CREATED_AT, OP_TYPE, CDC_SCN,
-            ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT
-        ) VALUES (
-            v_ts, 'B', v_scn,
-            :OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY, :OLD.UPDATED_AT
-        );
+        IF :OLD.ORDER_ID <> :NEW.ORDER_ID THEN
+            INSERT INTO WORK_ORDER_CDC (
+                CDC_CREATED_AT, OP_TYPE, CDC_SCN,
+                ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT
+            ) VALUES (
+                v_ts, 'B', v_scn,
+                :OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY, :OLD.UPDATED_AT
+            );
+        END IF;
         INSERT INTO WORK_ORDER_CDC (
             CDC_CREATED_AT, OP_TYPE, CDC_SCN,
             ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT
@@ -225,7 +237,7 @@ GRANT SELECT ON <owner>.<queue_table>    TO <dse_reader>;
 - [ ] Queue table 已建立 `CDC_CREATED_AT TIMESTAMP(6) NOT NULL`（若用 `WITH TIME ZONE` 已告知 DSE 團隊）、`OP_TYPE CHAR(1) NOT NULL` 與全部業務欄位。
 - [ ] 已在 `CDC_CREATED_AT` 建立索引（建議日分區 + `LOCAL` 索引）。
 - [ ] 若啟用 `CDC_SCN`，已執行**直接授權** `GRANT EXECUTE ON SYS.DBMS_FLASHBACK TO <schema_owner>`。
-- [ ] Trigger 已編譯通過（`USER_ERRORS` 無錯誤），且已測試一筆 `INSERT` / `UPDATE` / `DELETE` 確認 queue table 寫入正確。
+- [ ] Trigger 已編譯通過（`USER_ERRORS` 無錯誤），且已測試 `INSERT` / `UPDATE`（若使用範本 B，須分別驗證「未改 PK/UK 只寫 `U`」與「改 PK/UK 寫 `B`+`U` 且共用 `CDC_CREATED_AT`」，nullable UK 已用空值安全比較）/ `DELETE` 確認 queue table 寫入正確。
 - [ ] 已授予 `<dse_reader>` 對業務表與 queue table 的 `SELECT` 權限（若由 DSE 負責 purge，亦已授予對應清除權限）。
 - [ ] 已確認無既有排程會在 `settle_window`（預設 2 小時）內對 queue table 做 `DELETE` / `UPDATE` / `MOVE` / `SHRINK`。
 - [ ] 若來源存在超過 2 小時的長交易，已將最長交易時間通知 DSE 團隊調整 `settle_window`。
