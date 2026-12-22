@@ -62,6 +62,63 @@ pub const MAX_SPLITS: usize = 64;
 /// ROWID strings. Note: `padded_batches` could later delegate here.
 pub const ROWID_BIND_BUCKETS: &[usize] = &[16, 64, 256];
 const DAY_MICROS: i64 = 86_400_000_000;
+/// The Oracle reader groups the sweep counts by `TRUNC(..., 'MI')`, so the bucket is fixed.
+pub const TIME_CAPTURE_BUCKET: Duration = Duration::from_secs(60);
+
+/// Per-table capture settings as stored in the table config (ConfigStore, API, worker YAML).
+/// Absent knobs take the [`TimeCaptureConfig`] defaults; the knobs are ignored in serial mode.
+/// The bucket is not configurable ([`TIME_CAPTURE_BUCKET`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcCaptureSpec {
+    #[serde(default)]
+    pub mode: CdcCaptureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_window_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_lag_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_span_secs: Option<u64>,
+}
+
+impl CdcCaptureSpec {
+    /// Time mode with the default knobs.
+    pub fn time() -> Self {
+        Self {
+            mode: CdcCaptureMode::Time,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The validated time-capture config these settings describe.
+    pub fn time_config(&self) -> Result<TimeCaptureConfig> {
+        let d = TimeCaptureConfig::default();
+        let cfg = TimeCaptureConfig {
+            bucket: TIME_CAPTURE_BUCKET,
+            settle_window: self
+                .settle_window_secs
+                .map_or(d.settle_window, Duration::from_secs),
+            safety_lag: self.safety_lag_ms.map_or(d.safety_lag, Duration::from_millis),
+            max_span: self.max_span_secs.map_or(d.max_span, Duration::from_secs),
+            sweep_interval: self
+                .sweep_interval_secs
+                .map_or(d.sweep_interval, Duration::from_secs),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate the knobs (only meaningful in time mode, but always checked so a later switch
+    /// to time mode cannot start with a bad config).
+    pub fn validate(&self) -> Result<()> {
+        self.time_config().map(|_| ())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

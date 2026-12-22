@@ -14,7 +14,7 @@ pub mod time_capture;
 pub mod traits;
 pub mod types;
 pub use arrow::record_batch::RecordBatch;
-pub use time_capture::CdcCaptureMode;
+pub use time_capture::{CdcCaptureMode, CdcCaptureSpec};
 pub use types::*;
 
 #[derive(Debug, thiserror::Error)]

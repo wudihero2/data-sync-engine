@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use dse_core::traits::Source;
 use dse_core::{Error, RecordBatch, Result, Split};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -339,6 +340,81 @@ pub trait EngineSource: Send + Sync {
 
     /// Current source clock timestamp in epoch milliseconds.
     fn current_time_ms(&self) -> i64;
+
+    // ---- Time-capture mode (`docs/cdc-time-capture.md`). Times are UTC microseconds and
+    // ranges are `(lo_exclusive, hi_inclusive]` on the queue table's `CDC_CREATED_AT`. Sources
+    // without time-mode support keep the defaults, which refuse.
+
+    /// Oracle's clock and the queue table's `MAX(CDC_CREATED_AT)` (index-only), in one statement.
+    async fn time_probe(&self, table: &str) -> Result<TimeProbe> {
+        Err(time_mode_unsupported(self.source_name(), table))
+    }
+
+    /// Fast-path read of the committed queue rows in the range, in
+    /// [`TableSchema::time_cdc_arrow_schema`] layout (each row carries its ROWID).
+    async fn read_time_range(&self, table: &str, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
+        let _ = (lo, hi);
+        Err(time_mode_unsupported(self.source_name(), table))
+    }
+
+    /// Capped index-only row count of the range (`min(count, cap)`), used to split big ranges.
+    async fn estimate_time_range(&self, table: &str, lo: i64, hi: i64, cap: u64) -> Result<u64> {
+        let _ = (lo, hi, cap);
+        Err(time_mode_unsupported(self.source_name(), table))
+    }
+
+    /// Index-only per-minute `COUNT(*)` of the range, keyed by bucket start.
+    async fn time_bucket_counts(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<BTreeMap<i64, u64>> {
+        let _ = (lo, hi);
+        Err(time_mode_unsupported(self.source_name(), table))
+    }
+
+    /// Index-only ROWID list of the range, at most `limit` (with `truncated` set when there
+    /// were more).
+    async fn time_rowids(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+        limit: usize,
+    ) -> Result<TimeRowidPage> {
+        let _ = (lo, hi, limit);
+        Err(time_mode_unsupported(self.source_name(), table))
+    }
+
+    /// Read queue rows by ROWID (fixed 16/64/256 bind shapes), same layout as
+    /// [`Self::read_time_range`]. ROWIDs that no longer exist are skipped.
+    async fn read_time_rowids(&self, table: &str, rowids: &[String]) -> Result<Vec<RecordBatch>> {
+        let _ = rowids;
+        Err(time_mode_unsupported(self.source_name(), table))
+    }
+}
+
+/// Result of [`EngineSource::time_probe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeProbe {
+    /// Oracle's `SYSTIMESTAMP` in UTC microseconds.
+    pub db_now_micros: i64,
+    /// `MAX(CDC_CREATED_AT)` in UTC microseconds, `None` for an empty queue table.
+    pub max_created_micros: Option<i64>,
+}
+
+/// Result of [`EngineSource::time_rowids`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimeRowidPage {
+    pub rowids: Vec<String>,
+    pub truncated: bool,
+}
+
+fn time_mode_unsupported(source: &str, table: &str) -> Error {
+    Error::InvalidInput(format!(
+        "source {source} does not support time-capture CDC (table {table})"
+    ))
 }
 
 /// Helper computing `now + retention` in milliseconds.

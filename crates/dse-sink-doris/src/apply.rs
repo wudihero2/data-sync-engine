@@ -277,6 +277,17 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         "l.{} AS `{EXTRACTED_ALIAS}`",
         b.meta(MetaColumn::ExtractedAt)?
     ));
+    // Time-capture tables (docs/cdc-time-capture.md section 2): a `B` row carrying a
+    // `cdc_rowid` is a tombstone candidate of its own key at its own seq (a same-key `U` wins by
+    // sub-order), so it needs no `(epoch, serial_id)` pairing. Serial rows (NULL `cdc_rowid`)
+    // keep the pairing. Serial tables get exactly the statement they always had.
+    let time_mode = schema.is_time_mode();
+    if time_mode {
+        proj.push(format!(
+            "l.{} AS `__dse_rowid`",
+            b.meta(MetaColumn::CdcRowid)?
+        ));
+    }
     let base_cte = format!(
         "WITH base AS (SELECT {} FROM {log} l WHERE {filter} AND l.{op} IN ('I', 'U', 'D', 'B'))",
         proj.join(", ")
@@ -297,10 +308,18 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
     };
 
     // I / U / D: one winner per key by seq; duplicates resolved toward the latest write.
+    let (del_ops, win_ops) = if time_mode {
+        (
+            "IN ('D', 'B')",
+            "(x.`__dse_op` IN ('I', 'U', 'D') OR (x.`__dse_op` = 'B' AND x.`__dse_rowid` IS NOT NULL))",
+        )
+    } else {
+        ("= 'D'", "x.`__dse_op` IN ('I', 'U', 'D')")
+    };
     let winners = format!(
-        "SELECT {}, IF(w.`__dse_op` = 'D', 1, 0) AS `__dse_del` FROM (\
+        "SELECT {}, IF(w.`__dse_op` {del_ops}, 1, 0) AS `__dse_del` FROM (\
          SELECT x.*, ROW_NUMBER() OVER (PARTITION BY {} ORDER BY x.`__dse_seq` DESC, x.`__dse_batch` DESC, x.`__dse_log_id` DESC) AS `__dse_win` \
-         FROM base x WHERE x.`__dse_op` IN ('I', 'U', 'D')) w WHERE w.`__dse_win` = 1",
+         FROM base x WHERE {win_ops}) w WHERE w.`__dse_win` = 1",
         pick("w"),
         key_aliases
             .iter()
@@ -315,10 +334,15 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         .collect::<Vec<_>>()
         .join(" AND ");
     let dedup = |alias: &str, op_val: &str| {
+        let serial_only = if time_mode {
+            format!(" AND {alias}.`__dse_rowid` IS NULL")
+        } else {
+            String::new()
+        };
         format!(
             "SELECT {alias}.*, ROW_NUMBER() OVER (PARTITION BY {alias}.`__dse_epoch`, {alias}.`__dse_serial` \
              ORDER BY {alias}.`__dse_batch` ASC, {alias}.`__dse_log_id` ASC) AS `__dse_dup` \
-             FROM base {alias} WHERE {alias}.`__dse_op` = '{op_val}'"
+             FROM base {alias} WHERE {alias}.`__dse_op` = '{op_val}'{serial_only}"
         )
     };
     let tombstones = format!(
@@ -513,6 +537,27 @@ mod tests {
         let b = TableBinding::new(lot_schema("lot"), "log", "raw");
         let sql = apply_sql(&b, &req(), &stamp()).unwrap();
         golden("apply_default.sql", &sql);
+    }
+
+    #[test]
+    fn time_mode_b_rows_are_tombstone_candidates_and_skip_serial_pairing() {
+        let schema = std::sync::Arc::new(
+            (*lot_schema("lot"))
+                .clone()
+                .with_capture_mode(dse_core::CdcCaptureMode::Time),
+        );
+        let b = TableBinding::new(schema, "log", "raw");
+        let sql = apply_sql(&b, &req(), &stamp()).unwrap();
+        assert!(sql.contains("l.`__cdc_rowid` AS `__dse_rowid`"), "{sql}");
+        assert!(sql.contains(
+            "WHERE (x.`__dse_op` IN ('I', 'U', 'D') OR (x.`__dse_op` = 'B' AND x.`__dse_rowid` IS NOT NULL))"
+        ));
+        assert!(sql.contains("IF(w.`__dse_op` IN ('D', 'B'), 1, 0)"));
+        assert_eq!(sql.matches("`__dse_rowid` IS NULL").count(), 2, "{sql}");
+        // serial tables keep the golden statement byte for byte
+        let serial = apply_sql(&TableBinding::new(lot_schema("lot"), "log", "raw"), &req(), &stamp())
+            .unwrap();
+        assert!(!serial.contains("__dse_rowid"));
     }
 
     #[test]

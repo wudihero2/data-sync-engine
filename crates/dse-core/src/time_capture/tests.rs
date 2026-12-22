@@ -914,3 +914,34 @@ fn deletion_inside_the_window_pauses_and_never_settles() {
         "a paused bucket is never pruned"
     );
 }
+
+#[test]
+fn capture_spec_defaults_and_validation() {
+    let s = CdcCaptureSpec::default();
+    assert!(s.is_default());
+    assert_eq!(s.mode, CdcCaptureMode::Serial);
+    assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"mode":"serial"}"#);
+    let back: CdcCaptureSpec = serde_json::from_str("{}").unwrap();
+    assert_eq!(back, s);
+    let t = CdcCaptureSpec::time();
+    let c = t.time_config().unwrap();
+    assert_eq!(c.bucket, TIME_CAPTURE_BUCKET);
+    assert_eq!(c.settle_window, Duration::from_secs(7200));
+    let custom: CdcCaptureSpec = serde_json::from_str(
+        r#"{"mode":"time","settle_window_secs":600,"sweep_interval_secs":30,"safety_lag_ms":500,"max_span_secs":60}"#,
+    )
+    .unwrap();
+    let c = custom.time_config().unwrap();
+    assert_eq!(c.settle_window, Duration::from_secs(600));
+    assert_eq!(c.safety_lag, Duration::from_millis(500));
+    for bad in [
+        r#"{"settle_window_secs":90}"#,  // not a multiple of the 60 s bucket
+        r#"{"settle_window_secs":60}"#,  // nothing left after bucket + sweep + safety
+        r#"{"max_span_secs":0}"#,
+        r#"{"sweep_interval_secs":0}"#,
+        r#"{"max_span_secs":7201}"#,
+    ] {
+        let s: CdcCaptureSpec = serde_json::from_str(bad).unwrap();
+        assert!(s.validate().is_err(), "{bad}");
+    }
+}

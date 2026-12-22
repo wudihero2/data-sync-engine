@@ -218,6 +218,13 @@ pub async fn plan_switch(
 ) -> Result<SwitchPlan> {
     policy.validate()?;
     let table = schema.table.as_str();
+    if schema.is_time_mode() || current.time_capture.is_some() {
+        return Err(Error::InvalidInput(format!(
+            "{table}: SwitchSource is not supported for time-capture CDC tables yet \
+             (docs/cdc-time-capture.md); rebuild the table on the new source with DataInit \
+             in serial mode or keep the current source"
+        )));
+    }
     let (t0, coverage_ms) = match anchor {
         RewindAnchor::StartTime(t) => (t, None),
         RewindAnchor::Coverage(None) => {
@@ -255,6 +262,7 @@ pub async fn plan_switch(
         rewind_apply_barrier: (switch_max_serial > start_serial_hw).then_some(switch_max_serial),
         switch_hole,
         switch_hole_audit: current.switch_hole_audit.clone(),
+        time_capture: None,
     };
     Ok(SwitchPlan {
         old_source: current.source_name.clone(),
