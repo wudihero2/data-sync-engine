@@ -69,6 +69,7 @@ pub fn api_router() -> Router<AppState> {
             post(api_schedules_run_now),
         )
         .route("/api/v1/jobs", get(api_jobs_list))
+        .route("/api/v1/jobs/{id}/rerun", post(api_job_rerun))
         .route("/api/v1/cluster", get(api_cluster_show))
         .route("/api/v1/replay/preview", post(api_replay_preview))
         .route("/api/v1/replay/submit", post(api_replay_submit))
@@ -379,6 +380,8 @@ pub struct ApiWorkItem {
     pub owner: Option<String>,
     pub token: Option<u64>,
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 impl From<WorkItemInfo> for ApiWorkItem {
@@ -417,8 +420,15 @@ impl From<WorkItemInfo> for ApiWorkItem {
             owner: w.owner,
             token: w.token,
             expires_at: w.expires_at,
+            failure_reason: w.failure_reason,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiJobRerunResponse {
+    pub id: u64,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1005,6 +1015,43 @@ async fn api_jobs_list(
         }),
     )
         .into_response()
+}
+
+async fn api_job_rerun(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/jobs/{id}/rerun").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    match state.work_queue.rerun(id).await {
+        Ok(()) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "job.rerun",
+                &id.to_string(),
+                None,
+                Some(json!({ "split_id": id, "new_state": "pending" })),
+                "ok",
+            )
+            .await;
+            (
+                StatusCode::OK,
+                Json(ApiJobRerunResponse {
+                    id,
+                    state: "pending".to_string(),
+                }),
+            )
+                .into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
 }
 
 async fn api_cluster_show(State(state): State<AppState>, headers: HeaderMap) -> Response {

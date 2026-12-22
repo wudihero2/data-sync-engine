@@ -299,6 +299,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/schedules/{name}/toggle", post(schedules_toggle))
         .route("/schedules/{name}/run", post(schedules_run_now))
         .route("/jobs", get(jobs_page))
+        .route("/jobs/{id}/rerun", post(jobs_rerun))
         .route("/cluster", get(cluster_page))
         .route("/approvals", get(approvals_page))
         .route("/approvals/preview", post(approvals_preview))
@@ -581,7 +582,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
                 work_queue_leased += 1;
                 per_table_counts.entry(item.split.table).or_default().1 += 1;
             }
-            dse_core::traits::WorkItemState::Done => {}
+            dse_core::traits::WorkItemState::Done | dse_core::traits::WorkItemState::Failed => {}
         }
     }
 
@@ -2551,6 +2552,8 @@ struct WorkItemRowView {
     payload_kind: &'static str,
     estimated_rows: String,
     state: &'static str,
+    failure_reason: String,
+    can_rerun: bool,
     owner: String,
     token: String,
     expires_at: String,
@@ -2562,6 +2565,7 @@ impl From<WorkItemInfo> for WorkItemRowView {
             Some(Ok(spec)) => spec.kind_name(),
             _ => payload_kind_label(&w.split.payload),
         };
+        let can_rerun = w.state == dse_core::traits::WorkItemState::Failed;
         Self {
             id: w.split.id.to_string(),
             job_id: w.split.job_id,
@@ -2573,6 +2577,8 @@ impl From<WorkItemInfo> for WorkItemRowView {
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into()),
             state: w.state.as_str(),
+            failure_reason: w.failure_reason.unwrap_or_else(|| "-".into()),
+            can_rerun,
             owner: w.owner.unwrap_or_else(|| "-".into()),
             token: w.token.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
             expires_at: w.expires_at.map(fmt_utc).unwrap_or_else(|| "-".into()),
@@ -2640,17 +2646,21 @@ struct JobsTemplate {
     active: &'static str,
     flash_error: Option<String>,
     flash_ok: Option<String>,
+    can_operate: bool,
+    csrf_token: String,
     work_items: Vec<WorkItemRowView>,
     leases: Vec<LeaseRowView>,
 }
 
-async fn jobs_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let t = detect_lang(&headers).strings();
-    let auth = match require_auth(&state, &headers).await {
-        Ok(u) => u,
-        Err(resp) => return resp,
-    };
-    let nav = build_nav(&state, &auth).await;
+async fn render_jobs_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+) -> Response {
+    let nav = build_nav(state, auth).await;
     let work_items = state
         .inspector
         .list_work_items(200)
@@ -2671,12 +2681,68 @@ async fn jobs_page(State(state): State<AppState>, headers: HeaderMap) -> Respons
         t,
         nav: Some(nav),
         active: "jobs",
-        flash_error: None,
-        flash_ok: None,
+        flash_error,
+        flash_ok,
+        can_operate: auth.role.can_operate(),
+        csrf_token: auth.session.csrf_token.clone(),
         work_items,
         leases,
     };
-    render_template(StatusCode::OK, &tmpl)
+    render_template(status, &tmpl)
+}
+
+async fn jobs_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    render_jobs_page(&state, &auth, t, StatusCode::OK, None, None).await
+}
+
+async fn jobs_rerun(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    match state.work_queue.rerun(id).await {
+        Ok(()) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "job.rerun",
+                    target: &id.to_string(),
+                    before: None,
+                    after: Some(serde_json::json!({ "split_id": id, "new_state": "pending" })),
+                    result: "ok",
+                },
+            )
+            .await;
+            Redirect::to("/jobs").into_response()
+        }
+        Err(e) => {
+            let status = match e {
+                Error::NotFound => StatusCode::NOT_FOUND,
+                Error::Conflict => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            render_jobs_page(&state, &auth, t, status, Some(e.to_string()), None).await
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
