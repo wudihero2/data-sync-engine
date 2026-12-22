@@ -25,9 +25,31 @@ The short storage matrix starts a server per coordination and metadata pair, ope
 * `scripts/matrix.sh --k8s` exercises all nine real Kubernetes cells on a provisioned Colima cluster. See [the matrix report](bench/matrix-2026-12-20.md) before attempting this.
 * Run the live quickstart with the Oracle runner described in [quickstart](quickstart.md) and `DSE_IT_QUICKSTART=1`.
 
-### Reachability audit
+### Reachability audit & automated tier guard (`scripts/tier-guard.py`)
 
-All 71 top-level Rust integration files under `crates/*/tests` are Cargo targets. Seven nested Rust files supply helpers through modules or includes. Tier 0 runs the workspace with all features and compiles the gated targets. Of the 41 files with an explicit `it` feature check, the live host packages are selected by their gate. Oracle source, DQ, reconcile and bench run in the Oracle container. Worker and pipeline select their live targets explicitly. System tests cover operator flow, chaos and scale-out. Tier 2 activates the extra environment gates for quickstart, scale, DataInit and the worker Kubernetes fixture. No existing test file was found without a tier. When adding a live worker, pipeline or system target, add its invocation to `scripts/it.sh` or document the Tier 2 command here.
+Every Rust integration test target (`crates/*/tests/*.rs` and `[[test]]` entries in `crates/*/Cargo.toml`) and every live-gated or `#[ignore]` test function **must** belong to a tier. `scripts/check.sh` enforces this automatically via `python3 scripts/tier-guard.py` (with unit tests in `scripts/tests/test_tier_guard.py`):
+
+- **Tier 0 (`scripts/check.sh`)**: runs `cargo test --workspace --all-features --no-fail-fast` with no `--exclude` or `--skip`. Every offline integration test target and unit test runs here; unmapped `#[ignore]` tests fail the check unless listed in `EXCEPTIONS` in `scripts/tier-guard.py` with a reason.
+- **Tier 1 (`scripts/it.sh`, `scripts/matrix.sh`, `scripts/it-artifacts.py`)**: every live test target (`#[cfg(feature = "it")]` or live env-var gated) must be wired into a Tier 1 chunk or a Tier 2 runner, and `scripts/it.sh` and `scripts/it-artifacts.py` must agree on the exact set of Tier 1 targets.
+- **Tier 2 (`scripts/systest.sh`, `scripts/matrix.sh --k8s`, `scripts/coordination-sim.sh`, `docs/quickstart.md`)**: long-running, high-scale, or cluster-specific live tests.
+
+Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-23, all **85** top-level integration test targets are mapped with zero unmapped targets:
+
+| Tier | Count | Chunks / Entry Points |
+|---|---:|---|
+| Tier 0 (offline) | 40 | `scripts/check.sh` — all offline integration targets across `dse-cli`, `dse-coord-k8s`, `dse-coord-local`, `dse-engine` (including `rowid_range`), `dse-pipeline` (including `swap_receipt`), `dse-reconcile`, `dse-server`, `dse-source-oracle`, `dse-state-s3`, `dse-store-sqlite`, `dse-worker` |
+| Tier 1 (live) | 42 | Host chunks (`coord-pg` 4, `state-pg` 2, `state-s3` 2, `state-doris` 1, `purge-doris` 1, `server` 6, `sink-doris` 7, `storage-matrix` 1) + Oracle container chunks (`oracle-source` 4 including `time_capture_it` and time-mode `oracle_purge_it`, `oracle-dq` 1, `oracle-reconcile` 1 including time-mode reconcile, `oracle-bench` 2, `worker-all` 5, `pipeline` 2, `chaos` 1, `scale-out` 1, `systest` 1) |
+| Tier 2 (manual) | 3 | `dse-systest/scale_it` (`scripts/systest.sh --scale`), `dse-systest/quickstart_it` (`docs/quickstart.md`, `DSE_IT_QUICKSTART=1`), `dse-worker/k8s_e2e_it` (`scripts/matrix.sh --k8s`); plus `#[ignore]` `pg_3000_table_coordination` in `dse-coord-pg/coordination_scale` (`scripts/coordination-sim.sh`) |
+
+### Live suites exceeding the ~60 s per-target guideline (measured in `dse-wt/logs`)
+
+| Chunk / Target | Measured Test Binary | Measured Chunk Wall | Notes |
+|---|---:|---:|---|
+| `scale-out` (`dse-systest/scale_out_it`) | 433.7–461.1 s | 499–509 s | 2 -> 5 -> 2 multi-worker takeover drill |
+| `state-doris` (`dse-state-doris/doris_it`) | 175.1 s | 204 s | Live Doris DDL + large-payload chunking |
+| `coord-pg` (`dse-coord-pg/*`) | 108.4–129.1 s | 145–203 s | Real lease TTL / expiry / 100-contender slot tests |
+| `pipeline` (`dse-pipeline/distributed`, `e2e_it`) | 93.5–95.2 s | 368–377 s | Two-source switch + long-tx E2E |
+| `server` (`dse-server/*_it`) | 67.9 s | 273 s | Six live PG/Doris server integration binaries |
 
 ### Swap receipts (Tier 0)
 
