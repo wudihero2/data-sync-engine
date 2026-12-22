@@ -1668,3 +1668,61 @@ async fn e2e_approvals_list_pages() {
     );
     assert!(!err.contains("--before"), "{err}");
 }
+
+/// Security review 2026-12-23: a 3xx from the server must not be followed, so the
+/// bearer token is never replayed to another location.
+#[tokio::test]
+async fn cli_does_not_follow_redirects_with_bearer_token() {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::routing::get;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let leaked = Arc::new(AtomicUsize::new(0));
+    let (h, l) = (hits.clone(), leaked.clone());
+    let target = Router::new().route(
+        "/evil",
+        get(move |headers: HeaderMap| {
+            let (h, l) = (h.clone(), l.clone());
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                if headers.contains_key(header::AUTHORIZATION) {
+                    l.fetch_add(1, Ordering::SeqCst);
+                }
+                "{}"
+            }
+        }),
+    );
+    let tl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = tl.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(tl, target).await;
+    });
+    let location = format!("http://{target_addr}/evil");
+    let redirector = Router::new().route(
+        "/api/v1/whoami",
+        get(move || {
+            let location = location.clone();
+            async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }
+        }),
+    );
+    let rl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raddr = rl.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(rl, redirector).await;
+    });
+
+    let client =
+        dse_cli::client::ApiClient::new(&format!("http://{raddr}"), "dse_tok_secret".into())
+            .unwrap();
+    let res = client.get_json::<Value>("/api/v1/whoami").await;
+    assert!(res.is_err(), "302 must surface as an error, got {res:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 0, "redirect was followed");
+    assert_eq!(
+        leaked.load(Ordering::SeqCst),
+        0,
+        "token leaked via redirect"
+    );
+}

@@ -64,7 +64,8 @@ pub use meta::{
 pub use metrics::Metrics;
 pub use models::{
     CheckpointSummary, ConfigRepo, DEFAULT_HOLE_SUSPECT_AFTER_MS, NotificationChannelConfig,
-    ScheduleConfig, SourceConfig, SyncTableConfig, Versioned, redact_url_to_origin,
+    ScheduleConfig, SourceConfig, SyncTableConfig, Versioned, identity_changes,
+    redact_url_to_origin, requires_approval,
 };
 pub use notify::NotificationDispatcher;
 pub use oidc::{OidcClient, OidcConfig};

@@ -109,6 +109,43 @@ pub async fn load_checkpoint_for_guard(
     })
 }
 
+/// Parse `UpdateTableIdentity` params: `{"table": <full SyncTableConfig>, "expected_version": N,
+/// "changes": [field, ...]}`. The table must be named like the target and pass validation.
+pub fn parse_identity_params(target: &str, params: &Value) -> Result<(SyncTableConfig, u64)> {
+    let table: SyncTableConfig = serde_json::from_value(
+        params
+            .get("table")
+            .cloned()
+            .ok_or_else(|| Error::InvalidInput("params.table is required".into()))?,
+    )
+    .map_err(|e| Error::InvalidInput(format!("params.table is not a table config: {e}")))?;
+    if table.name != target {
+        return Err(Error::InvalidInput(format!(
+            "params.table.name '{}' does not match target '{target}'",
+            table.name
+        )));
+    }
+    table.validate()?;
+    let version = params
+        .get("expected_version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::InvalidInput("params.expected_version is required".into()))?;
+    Ok((table, version))
+}
+
+/// Check an approval's params up front so invalid ones never finalize an approval.
+fn validate_approval_params(
+    id: u64,
+    action: DangerousAction,
+    target: &str,
+    params: &Value,
+) -> Result<()> {
+    if action == DangerousAction::UpdateTableIdentity {
+        return parse_identity_params(target, params).map(|_| ());
+    }
+    JobSpec::from_approval(id, action.as_str(), target, params).map(|_| ())
+}
+
 /// In-memory [`ApprovalStore`] used in `local` mode and unit tests.
 #[derive(Default, Clone)]
 pub struct InMemoryApprovalStore {
@@ -424,6 +461,64 @@ impl ApprovalService {
             .map(|_| ())
     }
 
+    /// Submit an identity-level table edit for two-person approval. `current` is the stored
+    /// table (version = optimistic lock); `new` the proposed config. Returns `InvalidInput`
+    /// when nothing identity-level changes (the caller can then apply the edit directly).
+    pub async fn request_identity_change(
+        &self,
+        actor: &str,
+        role: Role,
+        current: &crate::models::Versioned<SyncTableConfig>,
+        new: SyncTableConfig,
+        reason: &str,
+    ) -> Result<ApprovalRequest> {
+        let changes = crate::models::identity_changes(&current.item, &new);
+        if changes.is_empty() {
+            return Err(Error::InvalidInput(
+                "no identity-level change; apply the edit directly".into(),
+            ));
+        }
+        let target = new.name.clone();
+        let params = json!({
+            "table": new,
+            "expected_version": current.version,
+            "changes": changes,
+            "before": current.item,
+        });
+        self.request(
+            actor,
+            role,
+            DangerousAction::UpdateTableIdentity,
+            &target,
+            params,
+            reason,
+        )
+        .await
+    }
+
+    /// Apply an approved `UpdateTableIdentity` request to the table config (optimistic: the
+    /// stored version must still be the one the request was made against).
+    async fn apply_identity_change(&self, req: &ApprovalRequest) -> Result<()> {
+        let store = self.config_store.as_ref().ok_or_else(|| {
+            Error::InvalidInput("approval service has no config store to apply the change".into())
+        })?;
+        let (table, expected) = parse_identity_params(&req.target_table, &req.params)?;
+        let repo = crate::models::ConfigRepo::new(Arc::clone(store));
+        let current = repo.get_table(&table.name).await?.ok_or(Error::NotFound)?;
+        if current.version != expected {
+            return Err(Error::Conflict);
+        }
+        if current.item.meta_columns != table.meta_columns
+            || current.item.meta_columns_version != table.meta_columns_version
+        {
+            return Err(Error::InvalidInput(
+                "meta column changes need the 'dse meta rename' workflow".into(),
+            ));
+        }
+        repo.put_table(table, Some(expected)).await?;
+        Ok(())
+    }
+
     pub fn replace_notifier(&mut self, notifier: NotificationDispatcher) {
         self.notifier = Some(notifier);
     }
@@ -651,6 +746,23 @@ impl ApprovalService {
                     target, params
                 )
             }
+            DangerousAction::UpdateTableIdentity => {
+                let changes = params
+                    .get("changes")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "Change identity fields [{changes}] of table {target} (current source={}, mode={}); applied to the table config on approval, takes effect on the next pipeline reload",
+                    bound_source.as_deref().unwrap_or("-"),
+                    sync_mode.as_deref().unwrap_or("-")
+                )
+            }
             DangerousAction::RenameMetaColumns => format!(
                 "Rename metadata columns on {} under exclusive write gate (ALTER TABLE RENAME COLUMN + recreate raw_v + append revision); params={}",
                 target, params
@@ -698,6 +810,9 @@ impl ApprovalService {
             return Err(Error::InvalidInput("reason is required".into()));
         }
 
+        if action == DangerousAction::UpdateTableIdentity {
+            parse_identity_params(target, &params)?;
+        }
         let params = self.attach_purge_preview(action, target, params).await?;
         let req = ApprovalRequest {
             id: 0,
@@ -717,7 +832,10 @@ impl ApprovalService {
         self.check_replay_guard(&req).await?;
         let saved = self.store.insert(req).await?;
 
-        self.audit
+        // Fail closed: a request whose audit row cannot be written is withdrawn, never left
+        // pending for someone to approve.
+        if let Err(e) = self
+            .audit
             .append(AuditEntry {
                 id: 0,
                 timestamp: Utc::now(),
@@ -731,7 +849,17 @@ impl ApprovalService {
                 emergency: false,
                 reason: Some(reason_clean.to_string()),
             })
-            .await?;
+            .await
+        {
+            let mut withdrawn = saved.clone();
+            withdrawn.status = ApprovalStatus::Rejected;
+            withdrawn.decision_note = Some("withdrawn: audit append failed".into());
+            let _ = self
+                .store
+                .transition(saved.id, ApprovalStatus::Pending, withdrawn)
+                .await;
+            return Err(e);
+        }
 
         if let Some(ref notifier) = self.notifier {
             let event = AlertKind::ApprovalPending.render(
@@ -818,9 +946,9 @@ impl ApprovalService {
 
         // Validate job contract before transitioning so invalid params never finalize approval.
         let job_id = approval_job_id(existing.id);
-        let _ = JobSpec::from_approval(
+        validate_approval_params(
             existing.id,
-            existing.action.as_str(),
+            existing.action,
             &existing.target_table,
             &existing.params,
         )?;
@@ -834,11 +962,18 @@ impl ApprovalService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        next.execution_stub = Some(format!(
-            "enqueued job_id={job_id} ({} for {}, approved by {actor})",
-            next.action.as_str(),
-            next.target_table
-        ));
+        next.execution_stub = Some(if next.action == DangerousAction::UpdateTableIdentity {
+            format!(
+                "applied table identity change for {} (approved by {actor})",
+                next.target_table
+            )
+        } else {
+            format!(
+                "enqueued job_id={job_id} ({} for {}, approved by {actor})",
+                next.action.as_str(),
+                next.target_table
+            )
+        });
 
         let pending = self.store.get(id).await?.ok_or(Error::NotFound)?;
         let updated = self
@@ -846,26 +981,16 @@ impl ApprovalService {
             .transition(id, ApprovalStatus::Pending, next)
             .await?;
 
-        // Idempotent on approval_id: deterministic job_id ensures WorkQueue enqueues at most once.
-        // If the job cannot be enqueued, put the request back to Pending so it can be approved
-        // again instead of staying approved without a job.
-        let enqueued_job_id = match self.enqueue_approved_job(&updated).await {
-            Ok(job_id) => job_id,
-            Err(e) => {
-                let rollback = self
-                    .store
-                    .transition(id, ApprovalStatus::ApprovedExecuted, pending)
-                    .await;
-                let result = match rollback {
-                    Ok(_) => "failed:enqueue:rolled_back_to_pending",
-                    Err(_) => "failed:enqueue:rollback_failed",
-                };
-                self.deny(actor, role, &updated, result, note).await?;
-                return Err(e);
-            }
+        // Audit first (fail closed): if the approval cannot be recorded, the request goes back
+        // to Pending and nothing runs.
+        let is_identity = updated.action == DangerousAction::UpdateTableIdentity;
+        let audit_job_id = if is_identity {
+            Value::Null
+        } else {
+            json!(job_id)
         };
-
-        self.audit
+        if let Err(e) = self
+            .audit
             .append(AuditEntry {
                 id: 0,
                 timestamp: now,
@@ -875,14 +1000,42 @@ impl ApprovalService {
                 target: format!("{}#{id}", updated.target_table),
                 before: Some(before),
                 after: Some(json!({
-                    "job_id": enqueued_job_id,
+                    "job_id": audit_job_id,
                     "request": updated,
                 })),
                 result: "ok".into(),
                 emergency: false,
                 reason: updated.decision_note.clone(),
             })
-            .await?;
+            .await
+        {
+            let _ = self
+                .store
+                .transition(id, ApprovalStatus::ApprovedExecuted, pending)
+                .await;
+            return Err(e);
+        }
+
+        // Idempotent on approval_id: deterministic job_id ensures WorkQueue enqueues at most once.
+        // If the job cannot be enqueued, put the request back to Pending so it can be approved
+        // again instead of staying approved without a job.
+        let executed = if is_identity {
+            self.apply_identity_change(&updated).await
+        } else {
+            self.enqueue_approved_job(&updated).await.map(|_| ())
+        };
+        if let Err(e) = executed {
+            let rollback = self
+                .store
+                .transition(id, ApprovalStatus::ApprovedExecuted, pending)
+                .await;
+            let result = match rollback {
+                Ok(_) => "failed:execute:rolled_back_to_pending",
+                Err(_) => "failed:execute:rollback_failed",
+            };
+            self.deny(actor, role, &updated, result, note).await?;
+            return Err(e);
+        }
         Ok(updated)
     }
 
@@ -962,7 +1115,7 @@ impl ApprovalService {
         }
 
         // Validate job contract up front before persisting emergency execution.
-        let _ = JobSpec::from_approval(1, action.as_str(), target, &params)?;
+        validate_approval_params(1, action, target, &params)?;
 
         let now = Utc::now();
         let req = ApprovalRequest {
@@ -986,10 +1139,16 @@ impl ApprovalService {
             )),
         };
         let saved = self.store.insert(req).await?;
-        let enqueued_job_id = self.enqueue_approved_job(&saved).await?;
+        let is_identity = action == DangerousAction::UpdateTableIdentity;
+        let job_id = if is_identity {
+            Value::Null
+        } else {
+            json!(approval_job_id(saved.id))
+        };
 
-        self.metrics.inc_emergency_approval();
-        self.audit
+        // Audit first (fail closed): without the audit row the emergency run is withdrawn.
+        if let Err(e) = self
+            .audit
             .append(AuditEntry {
                 id: 0,
                 timestamp: now,
@@ -999,7 +1158,7 @@ impl ApprovalService {
                 target: format!("{target}#{}", saved.id),
                 before: None,
                 after: Some(json!({
-                    "job_id": enqueued_job_id,
+                    "job_id": job_id,
                     "request": saved,
                     "emergency": true
                 })),
@@ -1007,7 +1166,24 @@ impl ApprovalService {
                 emergency: true,
                 reason: Some(reason_clean.to_string()),
             })
-            .await?;
+            .await
+        {
+            let mut withdrawn = saved.clone();
+            withdrawn.status = ApprovalStatus::Rejected;
+            withdrawn.decision_note = Some("withdrawn: audit append failed".into());
+            let _ = self
+                .store
+                .transition(saved.id, ApprovalStatus::EmergencyExecuted, withdrawn)
+                .await;
+            return Err(e);
+        }
+
+        if is_identity {
+            self.apply_identity_change(&saved).await?;
+        } else {
+            self.enqueue_approved_job(&saved).await?;
+        }
+        self.metrics.inc_emergency_approval();
 
         Ok(saved)
     }

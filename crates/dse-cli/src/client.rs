@@ -130,6 +130,8 @@ impl ApiClient {
         }
         let http = Client::builder()
             .no_proxy()
+            // Never follow redirects: a 3xx must not carry the bearer token elsewhere.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| CliError::server_error(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {

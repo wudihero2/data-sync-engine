@@ -441,7 +441,22 @@ impl DorisRawApplier {
         exec: &mut E,
     ) -> Result<ApplyReceipt> {
         let b = self.bindings.get(&req.table)?;
-        let candidates = exec.query_count(count_sql(&b, req)?).await?;
+        // When `DorisLogSink::write_log` committed this exact single batch in-process and no
+        // extra epoch/serial filter narrows it, `rows_written` is an exact upper bound on the
+        // candidate rows in `log` (each `I`/`U`/`D`/`B` is one row in `log`, and 2PC is atomic).
+        // Reusing it skips the redundant `SELECT COUNT(*)` round-trip (cutting per-batch Doris
+        // SQL statements from 2 to 1) without risking snowflake `write_id` overlap.
+        let candidates = if req.batch_id_from == req.batch_id_to
+            && req.epoch_filter.is_none()
+            && req.min_serial_exclusive.is_none()
+        {
+            match self.doris.known_batch_rows(&req.table, req.batch_id_from) {
+                Some(rows) => rows,
+                None => exec.query_count(count_sql(&b, req)?).await?,
+            }
+        } else {
+            exec.query_count(count_sql(&b, req)?).await?
+        };
         if candidates == 0 {
             return Ok(ApplyReceipt { rows_applied: 0 });
         }
@@ -708,5 +723,151 @@ mod tests {
             exec.statements
         );
         assert!(exec.statements[1].contains("WITH base AS ("));
+    }
+
+    #[tokio::test]
+    async fn apply_statement_count_budget_skips_count_sql_when_rows_known() {
+        let b = TableBinding::new(lot_schema("lot_hist"), "log", "raw");
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+
+        struct RecordingExec {
+            statements: Vec<String>,
+        }
+        #[async_trait]
+        impl ApplyExec for RecordingExec {
+            async fn query_count(&mut self, sql: String) -> Result<u64> {
+                self.statements.push(sql);
+                Ok(5)
+            }
+            async fn exec_apply(&mut self, sql: String) -> Result<u64> {
+                self.statements.push(sql);
+                Ok(5)
+            }
+        }
+
+        let bindings = Bindings::default();
+        bindings.insert(b).unwrap();
+        let applier = DorisRawApplier::new(doris.clone(), bindings, "w1", 3).unwrap();
+
+        // 1. Clean first-attempt single batch -> 1 SQL statement (no COUNT(*)).
+        let clean1 = doris.begin_batch_write("lot_hist", 42);
+        assert!(clean1);
+        doris.finish_batch_write("lot_hist", 42, 12, clean1);
+        let single_req = ApplyRequest {
+            table: "lot_hist".into(),
+            target: RawTarget::Live,
+            batch_id_from: 42,
+            batch_id_to: 42,
+            epoch_filter: None,
+            min_serial_exclusive: None,
+            job_id: 9,
+        };
+        let mut exec = RecordingExec {
+            statements: Vec::new(),
+        };
+        let receipt = applier
+            .apply_with_exec(&single_req, &mut exec)
+            .await
+            .unwrap();
+        assert_eq!(receipt.rows_applied, 5);
+        assert_eq!(
+            exec.statements.len(),
+            1,
+            "single-batch CDC apply with known rows_written must issue only 1 SQL statement: {:?}",
+            exec.statements
+        );
+        assert!(exec.statements[0].starts_with("INSERT INTO "));
+
+        // 2. Empty clean first-attempt batch (rows_written == 0) -> 0 SQL statements.
+        let clean0 = doris.begin_batch_write("lot_hist", 43);
+        assert!(clean0);
+        doris.finish_batch_write("lot_hist", 43, 0, clean0);
+        let empty_req = ApplyRequest {
+            batch_id_from: 43,
+            batch_id_to: 43,
+            ..single_req.clone()
+        };
+        let mut exec_empty = RecordingExec {
+            statements: Vec::new(),
+        };
+        let r0 = applier
+            .apply_with_exec(&empty_req, &mut exec_empty)
+            .await
+            .unwrap();
+        assert_eq!(r0.rows_applied, 0);
+        assert_eq!(exec_empty.statements.len(), 0);
+
+        // 3. Retried write after a failed/ambiguous attempt -> MUST fall back to COUNT(*) + INSERT (2 statements).
+        let a1 = doris.begin_batch_write("lot_hist", 44);
+        assert!(a1);
+        doris.mark_batch_ambiguous("lot_hist", 44);
+        let a2 = doris.begin_batch_write("lot_hist", 44);
+        assert!(
+            !a2,
+            "retry for same batch_id must not be treated as clean first attempt"
+        );
+        doris.finish_batch_write("lot_hist", 44, 10, a2);
+        assert_eq!(doris.known_batch_rows("lot_hist", 44), None);
+        let retried_req = ApplyRequest {
+            batch_id_from: 44,
+            batch_id_to: 44,
+            ..single_req.clone()
+        };
+        let mut exec_retried = RecordingExec {
+            statements: Vec::new(),
+        };
+        applier
+            .apply_with_exec(&retried_req, &mut exec_retried)
+            .await
+            .unwrap();
+        assert_eq!(
+            exec_retried.statements.len(),
+            2,
+            "retried batch_id must fall back to COUNT(*) + INSERT: {:?}",
+            exec_retried.statements
+        );
+        assert!(exec_retried.statements[0].starts_with("SELECT COUNT(*)"));
+        assert!(exec_retried.statements[1].starts_with("INSERT INTO "));
+
+        // 4. Duplicate write for a previously succeeded batch_id also poisons the cache -> falls back to COUNT(*).
+        let dup = doris.begin_batch_write("lot_hist", 42);
+        assert!(!dup);
+        doris.finish_batch_write("lot_hist", 42, 6, dup);
+        assert_eq!(doris.known_batch_rows("lot_hist", 42), None);
+        let mut exec_dup = RecordingExec {
+            statements: Vec::new(),
+        };
+        applier
+            .apply_with_exec(&single_req, &mut exec_dup)
+            .await
+            .unwrap();
+        assert_eq!(exec_dup.statements.len(), 2);
+        assert!(exec_dup.statements[0].starts_with("SELECT COUNT(*)"));
+
+        // 5. Unknown batch (e.g. after process restart) or multi-batch range -> falls back to COUNT(*) + INSERT (<= 2).
+        let unknown_req = ApplyRequest {
+            batch_id_from: 99,
+            batch_id_to: 99,
+            ..single_req
+        };
+        let mut exec_fb = RecordingExec {
+            statements: Vec::new(),
+        };
+        applier
+            .apply_with_exec(&unknown_req, &mut exec_fb)
+            .await
+            .unwrap();
+        assert_eq!(exec_fb.statements.len(), 2);
+        assert!(exec_fb.statements[0].starts_with("SELECT COUNT(*)"));
+        assert!(exec_fb.statements[1].starts_with("INSERT INTO "));
     }
 }

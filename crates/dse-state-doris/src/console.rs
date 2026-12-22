@@ -43,11 +43,20 @@ fn props(replication_num: u32) -> String {
     )
 }
 
+fn rowstore_props(replication_num: u32) -> String {
+    format!(
+        "PROPERTIES (\"replication_num\" = \"{replication_num}\", \
+         \"enable_unique_key_merge_on_write\" = \"true\", \
+         \"store_row_column\" = \"true\")"
+    )
+}
+
 /// DDL for the four console tables in `opts.database`.
 pub fn console_table_ddls(opts: &DorisMetaOptions) -> Result<Vec<String>> {
     opts.validate()?;
     let db = validate_ident(&opts.database)?;
     let p = props(opts.replication_num);
+    let rp = rowstore_props(opts.replication_num);
     Ok(vec![
         format!(
             "CREATE TABLE IF NOT EXISTS `{db}`.`{AUDIT_TABLE}` (\
@@ -64,13 +73,13 @@ pub fn console_table_ddls(opts: &DorisMetaOptions) -> Result<Vec<String>> {
              `requested_us` BIGINT NOT NULL, `status` STRING NOT NULL, \
              `decided_by` STRING NULL, `decided_us` BIGINT NULL, `decision_note` STRING NULL, \
              `emergency` BOOLEAN NOT NULL, `execution_stub` STRING NULL) \
-             UNIQUE KEY (`id`) DISTRIBUTED BY HASH (`id`) BUCKETS 1 {p}"
+             UNIQUE KEY (`id`) DISTRIBUTED BY HASH (`id`) BUCKETS 1 {rp}"
         ),
         format!(
             "CREATE TABLE IF NOT EXISTS `{db}`.`{SESSION_TABLE}` (\
              `token_hash` VARCHAR(256) NOT NULL, `username` STRING NOT NULL, \
              `csrf_token` STRING NOT NULL, `expires_us` BIGINT NOT NULL) \
-             UNIQUE KEY (`token_hash`) DISTRIBUTED BY HASH (`token_hash`) BUCKETS 1 {p}"
+             UNIQUE KEY (`token_hash`) DISTRIBUTED BY HASH (`token_hash`) BUCKETS 1 {rp}"
         ),
         format!(
             "CREATE TABLE IF NOT EXISTS `{db}`.`{API_TOKEN_TABLE}` (\
@@ -78,7 +87,7 @@ pub fn console_table_ddls(opts: &DorisMetaOptions) -> Result<Vec<String>> {
              `owner_user` STRING NOT NULL, `role` STRING NOT NULL, `created_by` STRING NOT NULL, \
              `created_us` BIGINT NOT NULL, `expires_us` BIGINT NOT NULL, \
              `last_used_us` BIGINT NULL, `revoked_us` BIGINT NULL) \
-             UNIQUE KEY (`id`) DISTRIBUTED BY HASH (`id`) BUCKETS 1 {p}"
+             UNIQUE KEY (`id`) DISTRIBUTED BY HASH (`id`) BUCKETS 1 {rp}"
         ),
     ])
 }
@@ -279,6 +288,9 @@ impl DorisConsoleStores {
         let mut conn = pool.get_conn().await.map_err(backend_err)?;
         for ddl in ddls {
             conn.query_drop(ddl).await.map_err(backend_err)?;
+        }
+        for tbl in [APPROVAL_TABLE, SESSION_TABLE, API_TOKEN_TABLE] {
+            crate::ensure_store_row_column(&mut conn, &opts.database, tbl).await;
         }
         drop(conn);
         Ok(Self {

@@ -677,7 +677,8 @@ impl LogSink for DorisLogSink {
 
     async fn write_log(&self, batch: &LogBatch) -> Result<LogWriteReceipt> {
         let b = self.bindings.get(&batch.table)?;
-        if batch.num_rows() > 0 {
+        let rows_written = batch.num_rows() as u64;
+        if rows_written > 0 {
             // Doris ignores JSON keys that are not table columns, so rowids sent to a log table
             // without the column would be dropped silently. Refuse instead.
             let rowids = batch
@@ -692,10 +693,13 @@ impl LogSink for DorisLogSink {
                     b.schema.table,
                 )));
             }
+        }
+        let clean_first_attempt = self.doris.begin_batch_write(&batch.table, batch.batch_id);
+        if rows_written > 0 {
             let schema = Arc::clone(&batch.schema);
             let data = batch.data.clone();
             let est = estimate_json_bytes(&data);
-            load_2pc_encoded(
+            if let Err(e) = load_2pc_encoded(
                 &self.doris,
                 &b.log_db,
                 &b.log_table,
@@ -704,11 +708,22 @@ impl LogSink for DorisLogSink {
                 None,
                 move || encode_log_async(schema, data),
             )
-            .await?;
+            .await
+            {
+                self.doris
+                    .mark_batch_ambiguous(&batch.table, batch.batch_id);
+                return Err(e);
+            }
         }
+        self.doris.finish_batch_write(
+            &batch.table,
+            batch.batch_id,
+            rows_written,
+            clean_first_attempt,
+        );
         Ok(LogWriteReceipt {
             batch_id: batch.batch_id,
-            rows_written: batch.num_rows() as u64,
+            rows_written,
         })
     }
 
