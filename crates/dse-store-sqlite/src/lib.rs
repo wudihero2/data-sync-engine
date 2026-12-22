@@ -298,10 +298,12 @@ impl ConfigStore for SqliteConfigStore {
         }
         .map_err(err)?;
         let row = row.ok_or(Error::Conflict)?;
-        sqlx::query("UPDATE dse_config_version SET version = version + 1 WHERE id = 1")
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
+        if dse_core::traits::bumps_config_version(key) {
+            sqlx::query("UPDATE dse_config_version SET version = version + 1 WHERE id = 1")
+                .execute(&mut *tx)
+                .await
+                .map_err(err)?;
+        }
         tx.commit().await.map_err(err)?;
         Ok(ConfigEntry {
             version: to_u64(row.get("version"))?,

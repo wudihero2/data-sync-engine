@@ -352,10 +352,12 @@ impl ConfigStore for PgCoord {
             .map_err(err)?
         };
         let row = row.ok_or(Error::Conflict)?;
-        sqlx::query("UPDATE dse_config_version SET version=version+1")
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
+        if dse_core::traits::bumps_config_version(k) {
+            sqlx::query("UPDATE dse_config_version SET version=version+1")
+                .execute(&mut *tx)
+                .await
+                .map_err(err)?;
+        }
         tx.commit().await.map_err(err)?;
         Ok(ConfigEntry {
             version: row.get::<i64, _>("version") as u64,

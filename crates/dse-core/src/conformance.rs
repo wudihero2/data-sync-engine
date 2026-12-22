@@ -162,6 +162,41 @@ pub async fn config_store<T: ConfigStore + 'static>(factory: impl Fn() -> T) {
             > version
     );
     assert_eq!(s.get("x").await.unwrap(), Some(b));
+    config_store_progress_keys(&*s).await;
+}
+
+/// Scheduler progress keys (`PROGRESS_KEY_PREFIX`) are ordinary durable CAS entries that leave
+/// the global `config_version` alone, so frequent progress writes never make workers reload
+/// their config caches; ordinary keys still bump it.
+async fn config_store_progress_keys<S: ConfigStore + ?Sized>(s: &S) {
+    let key = format!("{PROGRESS_KEY_PREFIX}conformance");
+    let before = s.config_version().await.unwrap();
+    let p1 = s.put(&key, None, json!({"through": 1})).await.unwrap();
+    let p2 = s
+        .put(&key, Some(p1.version), json!({"through": 2}))
+        .await
+        .unwrap();
+    assert!(p2.version > p1.version);
+    assert!(matches!(
+        s.put(&key, Some(p1.version), json!({"through": 3})).await,
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        s.put(&key, None, json!({"through": 3})).await,
+        Err(Error::Conflict)
+    ));
+    assert_eq!(s.get(&key).await.unwrap(), Some(p2.clone()));
+    assert_eq!(
+        s.get_many(std::slice::from_ref(&key)).await.unwrap(),
+        vec![Some(p2)]
+    );
+    assert_eq!(
+        s.config_version().await.unwrap(),
+        before,
+        "progress must not bump"
+    );
+    s.put("conformance-ordinary", None, json!(1)).await.unwrap();
+    assert!(s.config_version().await.unwrap() > before);
 }
 
 /// Common read-fencing and incremental persistence contract; additionally runs

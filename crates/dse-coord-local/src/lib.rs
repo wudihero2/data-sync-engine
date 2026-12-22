@@ -288,7 +288,9 @@ impl ConfigStore for Local {
                 .ok_or(Error::Overflow)?,
             value,
         };
-        d.version = d.version.checked_add(1).ok_or(Error::Overflow)?;
+        if dse_core::traits::bumps_config_version(key) {
+            d.version = d.version.checked_add(1).ok_or(Error::Overflow)?;
+        }
         d.configs.insert(key.into(), entry.clone());
         Ok(entry)
     }

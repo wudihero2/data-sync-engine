@@ -470,6 +470,9 @@ impl ConfigStore for S3ConfigStore {
         if !written {
             return Err(Error::Conflict);
         }
+        if !dse_core::traits::bumps_config_version(key) {
+            return Ok(ConfigEntry { version, value });
+        }
         for _ in 0..CAS_RETRIES {
             let ok = match self.obj.get_versioned(CONFIG_VERSION).await? {
                 None => {
