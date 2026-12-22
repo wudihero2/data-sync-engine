@@ -37,14 +37,14 @@ use dse_core::traits::{
 };
 use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts};
+use mysql_async::{OptsBuilder, Pool, PoolConstraints, PoolOpts};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 pub const DEFAULT_DATABASE: &str = "dse_meta";
 pub const DEFAULT_CHECKPOINT_TABLE: &str = "dse_checkpoint";
@@ -55,12 +55,24 @@ pub const DEFAULT_REPLICATION_NUM: u32 = 1;
 
 /// Serialized JSON payloads up to this byte size are stored inline in `dse_checkpoint` /
 /// `dse_config`; larger payloads are split across `dse_blob_chunk` rows so no single MySQL
-/// statement approaches Doris FE's `max_allowed_packet` (16 MiB default, 1 MiB in older versions).
-pub const INLINE_THRESHOLD_BYTES: usize = 256 * 1024;
+/// statement approaches Doris FE's `max_allowed_packet` (16 MiB default, 1 MiB in older versions)
+/// and every inline row fits comfortably inside [`MAX_CHECKPOINT_INSERT_BYTES`].
+pub const INLINE_THRESHOLD_BYTES: usize = 64 * 1024;
 
 /// Maximum unescaped UTF-8 byte length of one `dse_blob_chunk.data` row. Even under worst-case
-/// SQL escaping (2×), one `INSERT` statement stays under 513 KiB (< 1 MiB).
-pub const BLOB_CHUNK_BYTES: usize = 256 * 1024;
+/// SQL escaping (2×), one chunk `INSERT` statement stays under [`MAX_CHECKPOINT_INSERT_BYTES`]
+/// (256 KiB, far below Doris's 16 MiB `max_allowed_packet`).
+pub const BLOB_CHUNK_BYTES: usize = 120 * 1024;
+
+/// Maximum SQL byte length of a single `dse_checkpoint` multi-row `INSERT` statement.
+pub const MAX_CHECKPOINT_INSERT_BYTES: usize = 256 * 1024;
+
+/// Coalescing window for single-table `DorisStateStore` checkpoint saves on a worker,
+/// reducing `dse_checkpoint` MOW versions per second from `O(tables / tick)` to `O(1 / window)`.
+pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(200);
+
+/// Maximum keys per `WHERE config_key IN (...)` query in [`DorisConfigStore::get_many`].
+pub const CONFIG_GET_MANY_CHUNK: usize = 500;
 
 /// Grace period before best-effort deletion of a superseded blob's chunks, so concurrent readers
 /// that observed the previous manifest can finish reading its chunks.
@@ -435,14 +447,66 @@ impl BlobGc {
     }
 }
 
+/// Minimal SQL execution seam used by [`DorisStateStore`] and [`DorisConfigStore`] so
+/// production uses `mysql_async::Pool` (with prepared `exec_first`/`exec` for point lookups)
+/// while Tier 0 unit tests can drive the full store logic against a counting in-memory fake.
+#[async_trait]
+trait SqlBackend: Send + Sync {
+    async fn query_drop(&self, sql: String) -> Result<()>;
+    async fn exec_first_two_strings(
+        &self,
+        sql: String,
+        param: String,
+    ) -> Result<Option<(String, String)>>;
+    async fn exec_first_string(&self, sql: String, param: String) -> Result<Option<String>>;
+    async fn exec_blob_chunks(&self, sql: String, blob_id: String) -> Result<Vec<(u32, String)>>;
+    async fn query_three_strings(&self, sql: String) -> Result<Vec<(String, String, String)>>;
+}
+
+struct PoolSqlBackend {
+    pool: Pool,
+}
+
+#[async_trait]
+impl SqlBackend for PoolSqlBackend {
+    async fn query_drop(&self, sql: String) -> Result<()> {
+        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
+        conn.query_drop(sql).await.map_err(backend_err)
+    }
+
+    async fn exec_first_two_strings(
+        &self,
+        sql: String,
+        param: String,
+    ) -> Result<Option<(String, String)>> {
+        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
+        conn.exec_first(sql, (param,)).await.map_err(backend_err)
+    }
+
+    async fn exec_first_string(&self, sql: String, param: String) -> Result<Option<String>> {
+        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
+        conn.exec_first(sql, (param,)).await.map_err(backend_err)
+    }
+
+    async fn exec_blob_chunks(&self, sql: String, blob_id: String) -> Result<Vec<(u32, String)>> {
+        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
+        conn.exec(sql, (blob_id,)).await.map_err(backend_err)
+    }
+
+    async fn query_three_strings(&self, sql: String) -> Result<Vec<(String, String, String)>> {
+        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
+        conn.query(sql).await.map_err(backend_err)
+    }
+}
+
 async fn ensure_blob_table(
-    conn: &mut Conn,
+    backend: &dyn SqlBackend,
     opts: &DorisMetaOptions,
     ready: &AtomicBool,
 ) -> Result<()> {
     if !ready.load(Ordering::Acquire) {
         let ddl = opts.blob_chunk_table_ddl()?;
-        conn.query_drop(ddl).await.map_err(backend_err)?;
+        backend.query_drop(ddl).await?;
         ready.store(true, Ordering::Release);
     }
     Ok(())
@@ -452,7 +516,7 @@ async fn ensure_blob_table(
 /// write bounded chunks into `dse_blob_chunk` and return the compact manifest JSON plus the
 /// allocated `blob_id`.
 async fn store_payload_json(
-    conn: &mut Conn,
+    backend: &dyn SqlBackend,
     opts: &DorisMetaOptions,
     blob_table_ready: &AtomicBool,
     payload_json: String,
@@ -460,7 +524,7 @@ async fn store_payload_json(
     if payload_json.len() <= INLINE_THRESHOLD_BYTES {
         return Ok((payload_json, None));
     }
-    ensure_blob_table(conn, opts, blob_table_ready).await?;
+    ensure_blob_table(backend, opts, blob_table_ready).await?;
     let blob_id = new_blob_id();
     let chunks = split_utf8_chunks(&payload_json, BLOB_CHUNK_BYTES);
     let chunk_count = u32::try_from(chunks.len()).map_err(|_| Error::Overflow)?;
@@ -472,7 +536,7 @@ async fn store_payload_json(
             idx as u32,
             chunk,
         );
-        conn.query_drop(sql).await.map_err(backend_err)?;
+        backend.query_drop(sql).await?;
     }
     let manifest = BlobManifest {
         blob_id: blob_id.clone(),
@@ -484,7 +548,7 @@ async fn store_payload_json(
 }
 
 async fn resolve_stored_json(
-    conn: &mut Conn,
+    backend: &dyn SqlBackend,
     opts: &DorisMetaOptions,
     raw_json: &str,
 ) -> Result<Value> {
@@ -493,16 +557,20 @@ async fn resolve_stored_json(
         return Ok(val);
     };
     let sql = format!(
-        "SELECT `chunk_idx`, `data` FROM `{}`.`{}` WHERE `blob_id` = {} ORDER BY `chunk_idx` ASC",
-        opts.database,
-        opts.blob_chunk_table,
-        quote_sql_string(&manifest.blob_id)
+        "SELECT `chunk_idx`, `data` FROM `{}`.`{}` WHERE `blob_id` = ? ORDER BY `chunk_idx` ASC",
+        opts.database, opts.blob_chunk_table
     );
-    let rows: Vec<(u32, String)> = conn.query(sql).await.map_err(backend_err)?;
+    let rows = backend
+        .exec_blob_chunks(sql, manifest.blob_id.clone())
+        .await?;
     reassemble_chunks(&manifest, rows)
 }
 
-async fn gc_retired_blobs(conn: &mut Conn, opts: &DorisMetaOptions, gc: &std::sync::Mutex<BlobGc>) {
+async fn gc_retired_blobs(
+    backend: &dyn SqlBackend,
+    opts: &DorisMetaOptions,
+    gc: &std::sync::Mutex<BlobGc>,
+) {
     let due = gc
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -514,7 +582,7 @@ async fn gc_retired_blobs(conn: &mut Conn, opts: &DorisMetaOptions, gc: &std::sy
             opts.blob_chunk_table,
             quote_sql_string(&blob_id)
         );
-        if let Err(e) = conn.query_drop(sql).await {
+        if let Err(e) = backend.query_drop(sql).await {
             tracing::debug!(blob_id = %blob_id, error = %e, "best-effort blob chunk cleanup failed");
         }
     }
@@ -529,13 +597,38 @@ fn write_seq(token: u64, holder_seq: u64) -> i128 {
     (i128::from(token) << 63) | i128::from(holder_seq.min(MAX_HOLDER_SEQ))
 }
 
+type CheckpointReply = oneshot::Sender<Result<()>>;
+
+struct PendingCheckpoint {
+    table: String,
+    token: u64,
+    seq: Option<i128>,
+    state_json: String,
+    reply: CheckpointReply,
+}
+
+struct CoalescedCheckpoint {
+    row: CheckpointRow,
+    replies: Vec<CheckpointReply>,
+}
+
+struct CheckpointRow {
+    table: String,
+    token: u64,
+    seq: Option<i128>,
+    state_json: String,
+    blob_id: Option<String>,
+}
+
 /// Doris-backed [`StateStore`] using a UNIQUE KEY MOW table with `write_seq` as sequence column.
 #[derive(Clone)]
 pub struct DorisStateStore {
-    pool: Pool,
+    backend: Arc<dyn SqlBackend>,
     opts: DorisMetaOptions,
     /// Whether the table has the `write_seq` column (false for tables created by older versions).
     sequenced: bool,
+    coalesce_window: Duration,
+    pending: Arc<std::sync::Mutex<Vec<PendingCheckpoint>>>,
     /// Last holder sequence used per `(table, token)`.
     holder_seqs: Arc<std::sync::Mutex<BTreeMap<(String, u64), u64>>>,
     blob_table_ready: Arc<AtomicBool>,
@@ -568,20 +661,44 @@ impl DorisStateStore {
                  regress a checkpoint; recreate the table to enable the per-holder sequence"
             );
         }
-        Ok(Self::build(pool, opts, sequenced, true))
+        Ok(Self::build(
+            Arc::new(PoolSqlBackend { pool }),
+            opts,
+            sequenced,
+            true,
+        ))
     }
 
     /// Construct without running DDL (assumes the table already exists with `write_seq`).
     pub fn from_existing(pool: Pool, opts: DorisMetaOptions) -> Result<Self> {
         opts.validate()?;
-        Ok(Self::build(pool, opts, true, false))
+        Ok(Self::build(
+            Arc::new(PoolSqlBackend { pool }),
+            opts,
+            true,
+            false,
+        ))
     }
 
-    fn build(pool: Pool, opts: DorisMetaOptions, sequenced: bool, blob_ready: bool) -> Self {
+    /// Override the coalescing window for single-table checkpoint saves (default
+    /// [`DEFAULT_COALESCE_WINDOW`]; `Duration::ZERO` disables coalescing).
+    pub fn with_coalesce_window(mut self, window: Duration) -> Self {
+        self.coalesce_window = window;
+        self
+    }
+
+    fn build(
+        backend: Arc<dyn SqlBackend>,
+        opts: DorisMetaOptions,
+        sequenced: bool,
+        blob_ready: bool,
+    ) -> Self {
         Self {
-            pool,
+            backend,
             opts,
             sequenced,
+            coalesce_window: DEFAULT_COALESCE_WINDOW,
+            pending: Arc::new(std::sync::Mutex::new(Vec::new())),
             holder_seqs: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             blob_table_ready: Arc::new(AtomicBool::new(blob_ready)),
             blob_gc: Arc::new(std::sync::Mutex::new(BlobGc::default())),
@@ -602,6 +719,32 @@ impl DorisStateStore {
         write_seq(token, *last)
     }
 
+    fn checkpoint_insert_header(&self) -> String {
+        let db = &self.opts.database;
+        let tbl = &self.opts.checkpoint_table;
+        if self.sequenced {
+            format!(
+                "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `write_seq`, `state`) VALUES "
+            )
+        } else {
+            format!("INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `state`) VALUES ")
+        }
+    }
+
+    fn checkpoint_row_tuple(
+        table: &str,
+        token: u64,
+        state_json: &str,
+        write_seq: Option<i128>,
+    ) -> String {
+        let table = quote_sql_string(table);
+        let state = quote_sql_string(state_json);
+        match write_seq {
+            Some(seq) => format!("({table}, {token}, {seq}, {state})"),
+            None => format!("({table}, {token}, {state})"),
+        }
+    }
+
     fn checkpoint_insert_raw_sql(
         &self,
         table: &str,
@@ -612,16 +755,15 @@ impl DorisStateStore {
         validate_key("table", table)?;
         let db = &self.opts.database;
         let tbl = &self.opts.checkpoint_table;
-        let table = quote_sql_string(table);
-        let state = quote_sql_string(state_json);
+        let tuple = Self::checkpoint_row_tuple(table, token, state_json, write_seq);
         Ok(match write_seq {
-            Some(seq) => format!(
+            Some(_) => format!(
                 "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `write_seq`, `state`) \
-                 VALUES ({table}, {token}, {seq}, {state})"
+                 VALUES {tuple}"
             ),
             None => format!(
                 "INSERT INTO `{db}`.`{tbl}` (`table_name`, `token`, `state`) \
-                 VALUES ({table}, {token}, {state})"
+                 VALUES {tuple}"
             ),
         })
     }
@@ -647,28 +789,206 @@ impl DorisStateStore {
         &self.opts
     }
 
-    async fn save_one(&self, c: &Checkpoint) -> Result<()> {
-        validate_key("table", &c.table)?;
-        let state_json = serde_json::to_string(&c.state).map_err(backend_err)?;
-        let seq = self.next_write_seq_for(c);
-        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
-        let (stored_json, blob_id) =
-            store_payload_json(&mut conn, &self.opts, &self.blob_table_ready, state_json).await?;
-        let sql = self.checkpoint_insert_raw_sql(&c.table, c.token, &stored_json, seq)?;
-        conn.query_drop(sql).await.map_err(backend_err)?;
+    /// Pack deduplicated checkpoint rows into multi-row `INSERT` statements each bounded by
+    /// [`MAX_CHECKPOINT_INSERT_BYTES`]. Returns `(sql, indices_in_chunk)`.
+    fn build_multi_row_inserts(&self, rows: &[CheckpointRow]) -> Vec<(String, Vec<usize>)> {
+        let header = self.checkpoint_insert_header();
+        let mut statements = Vec::new();
+        let mut current_sql = header.clone();
+        let mut current_indices = Vec::new();
+
+        for (idx, row) in rows.iter().enumerate() {
+            let tuple = Self::checkpoint_row_tuple(&row.table, row.token, &row.state_json, row.seq);
+            let sep_len = if current_indices.is_empty() { 0 } else { 2 };
+            if !current_indices.is_empty()
+                && current_sql.len() + sep_len + tuple.len() > MAX_CHECKPOINT_INSERT_BYTES
+            {
+                statements.push((current_sql, std::mem::take(&mut current_indices)));
+                current_sql = header.clone();
+            }
+            if !current_indices.is_empty() {
+                current_sql.push_str(", ");
+            }
+            current_sql.push_str(&tuple);
+            current_indices.push(idx);
+        }
+
+        if !current_indices.is_empty() {
+            statements.push((current_sql, current_indices));
+        }
+        statements
+    }
+
+    fn supersedes(
+        new_seq: Option<i128>,
+        new_token: u64,
+        old_seq: Option<i128>,
+        old_token: u64,
+    ) -> bool {
+        match (new_seq, old_seq) {
+            (Some(ns), Some(os)) => ns >= os,
+            _ => new_token >= old_token,
+        }
+    }
+
+    async fn enqueue_single(
+        &self,
+        table: String,
+        token: u64,
+        seq: Option<i128>,
+        state_json: String,
+    ) -> Result<()> {
+        let (reply, wait) = oneshot::channel();
+        let first = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.push(PendingCheckpoint {
+                table,
+                token,
+                seq,
+                state_json,
+                reply,
+            });
+            pending.len() == 1
+        };
+        if first {
+            let store = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(store.coalesce_window).await;
+                store.flush_pending().await;
+            });
+        }
+        wait.await
+            .map_err(|_| Error::Backend("checkpoint flush stopped".into()))?
+    }
+
+    async fn flush_pending(&self) {
+        let pending = {
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        if pending.is_empty() {
+            return;
+        }
+
+        // Coalesce multiple updates for the same table in the window using Doris MOW order.
+        let mut by_table: BTreeMap<String, CoalescedCheckpoint> = BTreeMap::new();
+        for item in pending {
+            match by_table.get_mut(&item.table) {
+                Some(entry) => {
+                    if Self::supersedes(item.seq, item.token, entry.row.seq, entry.row.token) {
+                        entry.row.token = item.token;
+                        entry.row.seq = item.seq;
+                        entry.row.state_json = item.state_json;
+                    }
+                    entry.replies.push(item.reply);
+                }
+                None => {
+                    let table = item.table.clone();
+                    by_table.insert(
+                        table,
+                        CoalescedCheckpoint {
+                            row: CheckpointRow {
+                                table: item.table,
+                                token: item.token,
+                                seq: item.seq,
+                                state_json: item.state_json,
+                                blob_id: None,
+                            },
+                            replies: vec![item.reply],
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(by_table.len());
+        let mut reply_groups = Vec::with_capacity(by_table.len());
+        for (_, entry) in by_table {
+            rows.push(entry.row);
+            reply_groups.push(entry.replies);
+        }
+
+        let statements = self.build_multi_row_inserts(&rows);
+        let mut any_ok = false;
+        for (sql, indices) in statements {
+            match self.backend.query_drop(sql).await {
+                Ok(()) => {
+                    any_ok = true;
+                    let now = Instant::now();
+                    {
+                        let mut gc = self.blob_gc.lock().unwrap_or_else(|e| e.into_inner());
+                        for &idx in &indices {
+                            gc.record(&rows[idx].table, None, now);
+                        }
+                    }
+                    for idx in indices {
+                        for reply in std::mem::take(&mut reply_groups[idx]) {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for idx in indices {
+                        for reply in std::mem::take(&mut reply_groups[idx]) {
+                            let _ = reply.send(Err(Error::Backend(msg.clone())));
+                        }
+                    }
+                }
+            }
+        }
+        if any_ok {
+            gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc).await;
+        }
+    }
+
+    async fn save_one_immediate(
+        &self,
+        table: &str,
+        token: u64,
+        seq: Option<i128>,
+        state_json: String,
+    ) -> Result<()> {
+        let (stored_json, blob_id) = store_payload_json(
+            &*self.backend,
+            &self.opts,
+            &self.blob_table_ready,
+            state_json,
+        )
+        .await?;
+        let sql = self.checkpoint_insert_raw_sql(table, token, &stored_json, seq)?;
+        self.backend.query_drop(sql).await?;
         self.blob_gc
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record(&c.table, blob_id, Instant::now());
-        gc_retired_blobs(&mut conn, &self.opts, &self.blob_gc).await;
+            .record(table, blob_id, Instant::now());
+        gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc).await;
         Ok(())
+    }
+
+    async fn save_single(&self, c: &Checkpoint) -> Result<()> {
+        validate_key("table", &c.table)?;
+        let state_json = serde_json::to_string(&c.state).map_err(backend_err)?;
+        let seq = self.next_write_seq_for(c);
+        // Dot-prefixed reserved metadata keys (e.g., `.dse-meta-leader-snapshot`) and
+        // chunked oversized payloads flush immediately; normal table checkpoints coalesce.
+        if !c.table.starts_with('.')
+            && state_json.len() <= INLINE_THRESHOLD_BYTES
+            && !self.coalesce_window.is_zero()
+        {
+            return self
+                .enqueue_single(c.table.clone(), c.token, seq, state_json)
+                .await;
+        }
+        self.save_one_immediate(&c.table, c.token, seq, state_json)
+            .await
     }
 }
 
 #[async_trait]
 impl StateStore for DorisStateStore {
     /// Common guarantees only: Doris MOW sequence column silently discards lower-token
-    /// writes on merge (read fencing), and `save_batch` writes one table per INSERT.
+    /// writes on merge (read fencing), and `save_batch` writes bounded multi-row INSERTs.
     fn guarantees(&self) -> StateStoreGuarantees {
         StateStoreGuarantees {
             reject_stale_writes: false,
@@ -679,17 +999,17 @@ impl StateStore for DorisStateStore {
     async fn load(&self, table: &str) -> Result<Option<Checkpoint>> {
         validate_key("table", table)?;
         let sql = format!(
-            "SELECT CAST(`token` AS STRING), `state` FROM `{}`.`{}` WHERE `table_name` = {}",
-            self.opts.database,
-            self.opts.checkpoint_table,
-            quote_sql_string(table)
+            "SELECT CAST(`token` AS STRING), `state` FROM `{}`.`{}` WHERE `table_name` = ?",
+            self.opts.database, self.opts.checkpoint_table
         );
-        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
-        let row: Option<(String, String)> = conn.query_first(sql).await.map_err(backend_err)?;
+        let row = self
+            .backend
+            .exec_first_two_strings(sql, table.to_string())
+            .await?;
         match row {
             Some((token_str, state_str)) => {
                 let token: u64 = token_str.trim().parse().map_err(|_| Error::Overflow)?;
-                let state = resolve_stored_json(&mut conn, &self.opts, &state_str).await?;
+                let state = resolve_stored_json(&*self.backend, &self.opts, &state_str).await?;
                 Ok(Some(Checkpoint {
                     table: table.to_string(),
                     token,
@@ -701,6 +1021,9 @@ impl StateStore for DorisStateStore {
     }
 
     async fn save_batch(&self, updates: &[Checkpoint]) -> Result<()> {
+        if let [cp] = updates {
+            return self.save_single(cp).await;
+        }
         let report = self.save_batch_report(updates).await;
         for item in report {
             item.result?;
@@ -709,14 +1032,123 @@ impl StateStore for DorisStateStore {
     }
 
     async fn save_batch_report(&self, updates: &[Checkpoint]) -> Vec<TableSaveResult> {
-        let mut results = Vec::with_capacity(updates.len());
-        for c in updates {
-            results.push(TableSaveResult {
-                table: c.table.clone(),
-                result: self.save_one(c).await,
-            });
+        if updates.is_empty() {
+            return Vec::new();
         }
-        results
+        if let [cp] = updates {
+            return vec![TableSaveResult {
+                table: cp.table.clone(),
+                result: self.save_single(cp).await,
+            }];
+        }
+
+        let mut outcomes: Vec<Option<Result<()>>> = (0..updates.len()).map(|_| None).collect();
+        let mut by_table: BTreeMap<String, (CheckpointRow, Vec<usize>)> = BTreeMap::new();
+
+        for (idx, c) in updates.iter().enumerate() {
+            if let Err(e) = validate_key("table", &c.table) {
+                outcomes[idx] = Some(Err(e));
+                continue;
+            }
+            let state_json = match serde_json::to_string(&c.state).map_err(backend_err) {
+                Ok(s) => s,
+                Err(e) => {
+                    outcomes[idx] = Some(Err(e));
+                    continue;
+                }
+            };
+            let seq = self.next_write_seq_for(c);
+            let (stored_json, blob_id) = match store_payload_json(
+                &*self.backend,
+                &self.opts,
+                &self.blob_table_ready,
+                state_json,
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    outcomes[idx] = Some(Err(e));
+                    continue;
+                }
+            };
+
+            match by_table.get_mut(&c.table) {
+                Some((existing, orig_indices)) => {
+                    if Self::supersedes(seq, c.token, existing.seq, existing.token) {
+                        existing.token = c.token;
+                        existing.seq = seq;
+                        existing.state_json = stored_json;
+                        existing.blob_id = blob_id;
+                    }
+                    orig_indices.push(idx);
+                }
+                None => {
+                    by_table.insert(
+                        c.table.clone(),
+                        (
+                            CheckpointRow {
+                                table: c.table.clone(),
+                                token: c.token,
+                                seq,
+                                state_json: stored_json,
+                                blob_id,
+                            },
+                            vec![idx],
+                        ),
+                    );
+                }
+            }
+        }
+
+        let mut rows = Vec::with_capacity(by_table.len());
+        let mut orig_groups = Vec::with_capacity(by_table.len());
+        for (_, (row, orig_indices)) in by_table {
+            rows.push(row);
+            orig_groups.push(orig_indices);
+        }
+
+        let statements = self.build_multi_row_inserts(&rows);
+        let mut any_ok = false;
+        for (sql, indices) in statements {
+            match self.backend.query_drop(sql).await {
+                Ok(()) => {
+                    any_ok = true;
+                    let now = Instant::now();
+                    {
+                        let mut gc = self.blob_gc.lock().unwrap_or_else(|e| e.into_inner());
+                        for &idx in &indices {
+                            gc.record(&rows[idx].table, rows[idx].blob_id.clone(), now);
+                        }
+                    }
+                    for idx in indices {
+                        for &orig in &orig_groups[idx] {
+                            outcomes[orig] = Some(Ok(()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    for idx in indices {
+                        for &orig in &orig_groups[idx] {
+                            outcomes[orig] = Some(Err(Error::Backend(msg.clone())));
+                        }
+                    }
+                }
+            }
+        }
+        if any_ok {
+            gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc).await;
+        }
+
+        updates
+            .iter()
+            .zip(outcomes)
+            .map(|(c, res)| TableSaveResult {
+                table: c.table.clone(),
+                result: res.unwrap_or(Ok(())),
+            })
+            .collect()
     }
 }
 
@@ -727,10 +1159,11 @@ impl StateStore for DorisStateStore {
 /// Optimistic concurrency (`expected: Option<u64>`) is implemented via read-check-write
 /// serialized by an internal async mutex inside this store. In production, all config
 /// writes MUST be forwarded to the single active leader holding this store; followers
-/// read via [`ConfigStore::get`], [`ConfigStore::config_version`], and [`ConfigStore::watch`].
+/// read via [`ConfigStore::get`], [`ConfigStore::get_many`], [`ConfigStore::config_version`],
+/// and [`ConfigStore::watch`].
 #[derive(Clone)]
 pub struct DorisConfigStore {
-    pool: Pool,
+    backend: Arc<dyn SqlBackend>,
     opts: DorisMetaOptions,
     write_lock: Arc<Mutex<()>>,
     blob_table_ready: Arc<AtomicBool>,
@@ -748,57 +1181,57 @@ impl DorisConfigStore {
         conn.query_drop(cfg_ddl).await.map_err(backend_err)?;
         conn.query_drop(meta_ddl).await.map_err(backend_err)?;
         conn.query_drop(blob_ddl).await.map_err(backend_err)?;
-        Ok(Self {
-            pool,
-            opts,
-            write_lock: Arc::new(Mutex::new(())),
-            blob_table_ready: Arc::new(AtomicBool::new(true)),
-            blob_gc: Arc::new(std::sync::Mutex::new(BlobGc::default())),
-        })
+        Ok(Self::build(Arc::new(PoolSqlBackend { pool }), opts, true))
     }
 
     /// Construct without running DDL (assumes tables already exist).
     pub fn from_existing(pool: Pool, opts: DorisMetaOptions) -> Result<Self> {
         opts.validate()?;
-        Ok(Self {
-            pool,
+        Ok(Self::build(Arc::new(PoolSqlBackend { pool }), opts, false))
+    }
+
+    fn build(backend: Arc<dyn SqlBackend>, opts: DorisMetaOptions, blob_ready: bool) -> Self {
+        Self {
+            backend,
             opts,
             write_lock: Arc::new(Mutex::new(())),
-            blob_table_ready: Arc::new(AtomicBool::new(false)),
+            blob_table_ready: Arc::new(AtomicBool::new(blob_ready)),
             blob_gc: Arc::new(std::sync::Mutex::new(BlobGc::default())),
-        })
+        }
     }
 
     pub fn options(&self) -> &DorisMetaOptions {
         &self.opts
     }
 
-    async fn get_on_conn(&self, conn: &mut Conn, key: &str) -> Result<Option<ConfigEntry>> {
+    async fn get_entry(&self, key: &str) -> Result<Option<ConfigEntry>> {
         let sql = format!(
-            "SELECT CAST(`version` AS STRING), `value` FROM `{}`.`{}` WHERE `config_key` = {}",
-            self.opts.database,
-            self.opts.config_table,
-            quote_sql_string(key)
+            "SELECT CAST(`version` AS STRING), `value` FROM `{}`.`{}` WHERE `config_key` = ?",
+            self.opts.database, self.opts.config_table
         );
-        let row: Option<(String, String)> = conn.query_first(sql).await.map_err(backend_err)?;
+        let row = self
+            .backend
+            .exec_first_two_strings(sql, key.to_string())
+            .await?;
         match row {
             Some((ver_str, val_str)) => {
                 let version: u64 = ver_str.trim().parse().map_err(|_| Error::Overflow)?;
-                let value = resolve_stored_json(conn, &self.opts, &val_str).await?;
+                let value = resolve_stored_json(&*self.backend, &self.opts, &val_str).await?;
                 Ok(Some(ConfigEntry { version, value }))
             }
             None => Ok(None),
         }
     }
 
-    async fn config_version_on_conn(&self, conn: &mut Conn) -> Result<u64> {
+    async fn read_config_version(&self) -> Result<u64> {
         let sql = format!(
-            "SELECT CAST(`config_version` AS STRING) FROM `{}`.`{}` WHERE `meta_key` = {}",
-            self.opts.database,
-            self.opts.config_meta_table,
-            quote_sql_string(GLOBAL_META_KEY)
+            "SELECT CAST(`config_version` AS STRING) FROM `{}`.`{}` WHERE `meta_key` = ?",
+            self.opts.database, self.opts.config_meta_table
         );
-        let row: Option<String> = conn.query_first(sql).await.map_err(backend_err)?;
+        let row = self
+            .backend
+            .exec_first_string(sql, GLOBAL_META_KEY.to_string())
+            .await?;
         match row {
             Some(ver_str) => ver_str.trim().parse().map_err(|_| Error::Overflow),
             None => Ok(0),
@@ -810,16 +1243,50 @@ impl DorisConfigStore {
 impl ConfigStore for DorisConfigStore {
     async fn get(&self, key: &str) -> Result<Option<ConfigEntry>> {
         validate_key("config key", key)?;
-        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
-        self.get_on_conn(&mut conn, key).await
+        self.get_entry(key).await
+    }
+
+    async fn get_many(&self, keys: &[String]) -> Result<Vec<Option<ConfigEntry>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        for key in keys {
+            validate_key("config key", key)?;
+        }
+        let mut unique: Vec<&str> = Vec::with_capacity(keys.len());
+        let mut seen = HashSet::with_capacity(keys.len());
+        for key in keys {
+            if seen.insert(key.as_str()) {
+                unique.push(key.as_str());
+            }
+        }
+        let mut found: HashMap<String, ConfigEntry> = HashMap::with_capacity(unique.len());
+        for chunk in unique.chunks(CONFIG_GET_MANY_CHUNK) {
+            let list = chunk
+                .iter()
+                .map(|k| quote_sql_string(k))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT `config_key`, CAST(`version` AS STRING), `value` \
+                 FROM `{}`.`{}` WHERE `config_key` IN ({list})",
+                self.opts.database, self.opts.config_table
+            );
+            let rows = self.backend.query_three_strings(sql).await?;
+            for (key, ver_str, val_str) in rows {
+                let version: u64 = ver_str.trim().parse().map_err(|_| Error::Overflow)?;
+                let value = resolve_stored_json(&*self.backend, &self.opts, &val_str).await?;
+                found.insert(key, ConfigEntry { version, value });
+            }
+        }
+        Ok(keys.iter().map(|k| found.get(k).cloned()).collect())
     }
 
     async fn put(&self, key: &str, expected: Option<u64>, value: Value) -> Result<ConfigEntry> {
         validate_key("config key", key)?;
         let _guard = self.write_lock.lock().await;
-        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
 
-        let current = self.get_on_conn(&mut conn, key).await?;
+        let current = self.get_entry(key).await?;
         let next_version = match (expected, current) {
             (None, None) => 1u64,
             (None, Some(_)) => return Err(Error::Conflict),
@@ -829,11 +1296,16 @@ impl ConfigStore for DorisConfigStore {
             (Some(_), _) => return Err(Error::Conflict),
         };
 
-        let cur_global = self.config_version_on_conn(&mut conn).await?;
+        let cur_global = self.read_config_version().await?;
         let next_global = cur_global.checked_add(1).ok_or(Error::Overflow)?;
         let value_json = serde_json::to_string(&value).map_err(backend_err)?;
-        let (stored_json, blob_id) =
-            store_payload_json(&mut conn, &self.opts, &self.blob_table_ready, value_json).await?;
+        let (stored_json, blob_id) = store_payload_json(
+            &*self.backend,
+            &self.opts,
+            &self.blob_table_ready,
+            value_json,
+        )
+        .await?;
 
         let insert_entry = format!(
             "INSERT INTO `{}`.`{}` (`config_key`, `version`, `value`) VALUES ({}, {}, {})",
@@ -843,7 +1315,7 @@ impl ConfigStore for DorisConfigStore {
             next_version,
             quote_sql_string(&stored_json)
         );
-        conn.query_drop(insert_entry).await.map_err(backend_err)?;
+        self.backend.query_drop(insert_entry).await?;
 
         let insert_meta = format!(
             "INSERT INTO `{}`.`{}` (`meta_key`, `config_version`) VALUES ({}, {})",
@@ -852,13 +1324,13 @@ impl ConfigStore for DorisConfigStore {
             quote_sql_string(GLOBAL_META_KEY),
             next_global
         );
-        conn.query_drop(insert_meta).await.map_err(backend_err)?;
+        self.backend.query_drop(insert_meta).await?;
 
         self.blob_gc
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .record(key, blob_id, Instant::now());
-        gc_retired_blobs(&mut conn, &self.opts, &self.blob_gc).await;
+        gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc).await;
 
         Ok(ConfigEntry {
             version: next_version,
@@ -867,8 +1339,7 @@ impl ConfigStore for DorisConfigStore {
     }
 
     async fn config_version(&self) -> Result<u64> {
-        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
-        self.config_version_on_conn(&mut conn).await
+        self.read_config_version().await
     }
 }
 
@@ -1182,5 +1653,438 @@ mod tests {
             parse_manifest(&json!({CHUNKED_BLOB_KEY: {"blob_id": "x", "chunks": 1, "total_bytes": 2}, "extra": 1}))
                 .is_none()
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Tier 0 counting fake + virtual-time load-safety guard tests (WP-07)
+    // -----------------------------------------------------------------------
+
+    /// Unescape a SQL single-quoted literal produced by `quote_sql_string`.
+    fn unquote_sql_string(s: &str) -> String {
+        let inner = s
+            .strip_prefix('\'')
+            .and_then(|v| v.strip_suffix('\''))
+            .expect("quoted SQL literal");
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next().expect("escape char") {
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    '0' => out.push('\0'),
+                    'Z' => out.push('\x1a'),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Parse comma-separated SQL tuples `(...), (...)` from the `VALUES` tail of an `INSERT`.
+    fn parse_values_tuples(values_sql: &str) -> Vec<Vec<String>> {
+        let mut tuples = Vec::new();
+        let bytes = values_sql.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i] != b'(' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            i += 1; // skip '('
+            let mut fields = Vec::new();
+            let mut cur = String::new();
+            let mut in_str = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    cur.push(b as char);
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 1;
+                        cur.push(bytes[i] as char);
+                    } else if b == b'\'' {
+                        in_str = false;
+                    }
+                    i += 1;
+                } else if b == b'\'' {
+                    in_str = true;
+                    cur.push('\'');
+                    i += 1;
+                } else if b == b',' {
+                    fields.push(cur.trim().to_string());
+                    cur.clear();
+                    i += 1;
+                } else if b == b')' {
+                    fields.push(cur.trim().to_string());
+                    tuples.push(fields);
+                    i += 1;
+                    break;
+                } else {
+                    cur.push(b as char);
+                    i += 1;
+                }
+            }
+        }
+        tuples
+    }
+
+    #[derive(Default)]
+    struct FakeDorisState {
+        checkpoints: HashMap<String, (u64, i128, String)>,
+        blobs: HashMap<String, BTreeMap<u32, String>>,
+        configs: HashMap<String, (u64, String)>,
+        config_version: u64,
+        checkpoint_inserts: usize,
+        blob_inserts: usize,
+        get_many_queries: usize,
+        prepared_point_lookups: usize,
+        max_sql_bytes: usize,
+        max_allowed_packet: usize,
+    }
+
+    struct FakeSqlBackend {
+        state: std::sync::Mutex<FakeDorisState>,
+    }
+
+    impl FakeSqlBackend {
+        fn new(max_allowed_packet: usize) -> Arc<Self> {
+            Arc::new(Self {
+                state: std::sync::Mutex::new(FakeDorisState {
+                    max_allowed_packet,
+                    ..Default::default()
+                }),
+            })
+        }
+
+        fn snapshot(&self) -> (usize, usize, usize, usize, usize) {
+            let s = self.state.lock().unwrap();
+            (
+                s.checkpoint_inserts,
+                s.blob_inserts,
+                s.get_many_queries,
+                s.prepared_point_lookups,
+                s.max_sql_bytes,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl SqlBackend for FakeSqlBackend {
+        async fn query_drop(&self, sql: String) -> Result<()> {
+            let mut s = self.state.lock().unwrap();
+            s.max_sql_bytes = s.max_sql_bytes.max(sql.len());
+            if sql.len() > s.max_allowed_packet {
+                return Err(Error::Backend(format!(
+                    "SQL packet {} bytes exceeds max_allowed_packet {}",
+                    sql.len(),
+                    s.max_allowed_packet
+                )));
+            }
+            if sql.starts_with("CREATE TABLE") || sql.starts_with("DELETE FROM") {
+                return Ok(());
+            }
+            let values_idx = sql.find(" VALUES ").expect("INSERT VALUES");
+            let values_part = &sql[values_idx + " VALUES ".len()..];
+            if sql.contains("`dse_checkpoint`") {
+                s.checkpoint_inserts += 1;
+                for tuple in parse_values_tuples(values_part) {
+                    let table = unquote_sql_string(&tuple[0]);
+                    let token: u64 = tuple[1].parse().unwrap();
+                    let seq: i128 = tuple[2].parse().unwrap();
+                    let state = unquote_sql_string(&tuple[3]);
+                    let replace = s
+                        .checkpoints
+                        .get(&table)
+                        .is_none_or(|(_, cur_seq, _)| seq >= *cur_seq);
+                    if replace {
+                        s.checkpoints.insert(table, (token, seq, state));
+                    }
+                }
+            } else if sql.contains("`dse_blob_chunk`") {
+                s.blob_inserts += 1;
+                for tuple in parse_values_tuples(values_part) {
+                    let blob_id = unquote_sql_string(&tuple[0]);
+                    let idx: u32 = tuple[1].parse().unwrap();
+                    let data = unquote_sql_string(&tuple[2]);
+                    s.blobs.entry(blob_id).or_default().insert(idx, data);
+                }
+            } else if sql.contains("`dse_config_meta`") {
+                for tuple in parse_values_tuples(values_part) {
+                    let ver: u64 = tuple[1].parse().unwrap();
+                    if ver >= s.config_version {
+                        s.config_version = ver;
+                    }
+                }
+            } else if sql.contains("`dse_config`") {
+                for tuple in parse_values_tuples(values_part) {
+                    let key = unquote_sql_string(&tuple[0]);
+                    let ver: u64 = tuple[1].parse().unwrap();
+                    let val = unquote_sql_string(&tuple[2]);
+                    let replace = s
+                        .configs
+                        .get(&key)
+                        .is_none_or(|(cur_ver, _)| ver >= *cur_ver);
+                    if replace {
+                        s.configs.insert(key, (ver, val));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn exec_first_two_strings(
+            &self,
+            sql: String,
+            param: String,
+        ) -> Result<Option<(String, String)>> {
+            assert!(sql.contains("= ?"), "expected prepared placeholder: {sql}");
+            let mut s = self.state.lock().unwrap();
+            s.prepared_point_lookups += 1;
+            s.max_sql_bytes = s.max_sql_bytes.max(sql.len());
+            if sql.contains("`dse_checkpoint`") {
+                Ok(s.checkpoints
+                    .get(&param)
+                    .map(|(tok, _, st)| (tok.to_string(), st.clone())))
+            } else {
+                Ok(s.configs
+                    .get(&param)
+                    .map(|(ver, val)| (ver.to_string(), val.clone())))
+            }
+        }
+
+        async fn exec_first_string(&self, sql: String, _param: String) -> Result<Option<String>> {
+            assert!(sql.contains("= ?"), "expected prepared placeholder: {sql}");
+            let mut s = self.state.lock().unwrap();
+            s.prepared_point_lookups += 1;
+            s.max_sql_bytes = s.max_sql_bytes.max(sql.len());
+            Ok(Some(s.config_version.to_string()))
+        }
+
+        async fn exec_blob_chunks(
+            &self,
+            sql: String,
+            blob_id: String,
+        ) -> Result<Vec<(u32, String)>> {
+            assert!(sql.contains("= ?"), "expected prepared placeholder: {sql}");
+            let mut s = self.state.lock().unwrap();
+            s.prepared_point_lookups += 1;
+            Ok(s.blobs
+                .get(&blob_id)
+                .map(|m| m.iter().map(|(&k, v)| (k, v.clone())).collect())
+                .unwrap_or_default())
+        }
+
+        async fn query_three_strings(&self, sql: String) -> Result<Vec<(String, String, String)>> {
+            let mut s = self.state.lock().unwrap();
+            s.get_many_queries += 1;
+            s.max_sql_bytes = s.max_sql_bytes.max(sql.len());
+            let in_idx = sql.find(" IN (").expect("IN clause");
+            let list = &sql[in_idx + " IN (".len()..sql.len() - 1];
+            let mut out = Vec::new();
+            for item in list.split(", ") {
+                let key = unquote_sql_string(item.trim());
+                if let Some((ver, val)) = s.configs.get(&key) {
+                    out.push((key, ver.to_string(), val.clone()));
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn doris_checkpoint_batching_bounds_inserts_and_packet_size() {
+        let backend = FakeSqlBackend::new(16 * 1024 * 1024);
+        let store =
+            DorisStateStore::build(backend.clone(), DorisMetaOptions::default(), true, true);
+
+        // 3,000 checkpoint saves across 60 tables over 10s of virtual time (50 waves × 60 tables).
+        for wave in 0..50u64 {
+            let mut join = tokio::task::JoinSet::new();
+            for t in 0..60u64 {
+                let s = store.clone();
+                join.spawn(async move {
+                    s.save_batch(&[Checkpoint {
+                        table: format!("mfg__table_{t:03}"),
+                        token: 10,
+                        state: json!({"hw": wave * 100 + t, "holes": []}),
+                    }])
+                    .await
+                    .unwrap();
+                });
+            }
+            // Let all 60 saves enqueue in the same 200ms coalesce window, then advance time.
+            tokio::task::yield_now().await;
+            tokio::time::advance(DEFAULT_COALESCE_WINDOW).await;
+            while let Some(res) = join.join_next().await {
+                res.unwrap();
+            }
+        }
+
+        let (cp_inserts, _, _, _, max_sql) = backend.snapshot();
+        assert!(
+            cp_inserts <= 60,
+            "3,000 saves over 10s must coalesce to <= 60 INSERTs, got {cp_inserts}"
+        );
+        assert!(
+            max_sql <= MAX_CHECKPOINT_INSERT_BYTES,
+            "max SQL packet {max_sql} exceeded {MAX_CHECKPOINT_INSERT_BYTES}"
+        );
+
+        // Verify final values readable via prepared `load` and MOW fencing still holds.
+        let loaded = store.load("mfg__table_059").await.unwrap().unwrap();
+        assert_eq!(loaded.token, 10);
+        assert_eq!(loaded.state["hw"], json!(49 * 100 + 59));
+
+        // Stale lower-token write coalesced with a newer write must not regress state.
+        let cp_new = [Checkpoint {
+            table: "mfg__table_000".into(),
+            token: 11,
+            state: json!({"hw": 999_999}),
+        }];
+        let cp_stale = [Checkpoint {
+            table: "mfg__table_000".into(),
+            token: 9,
+            state: json!({"hw": 1}),
+        }];
+        let (r1, r2) = tokio::join!(store.save_batch(&cp_new), store.save_batch(&cp_stale));
+        r1.unwrap();
+        r2.unwrap();
+        let after_fence = store.load("mfg__table_000").await.unwrap().unwrap();
+        assert_eq!(after_fence.token, 11);
+        assert_eq!(after_fence.state["hw"], json!(999_999));
+
+        // 20 MiB `.dse-meta-leader-snapshot` routes through `dse_blob_chunk` immediately (no
+        // coalesce delay) with every SQL statement staying <= 256 KiB.
+        let big_payload = json!({
+            "format": 1,
+            "term": 77,
+            "blob": "A".repeat(20 * 1024 * 1024),
+        });
+        let t0 = tokio::time::Instant::now();
+        store
+            .save_batch(&[Checkpoint {
+                table: ".dse-meta-leader-snapshot".into(),
+                token: 77,
+                state: big_payload.clone(),
+            }])
+            .await
+            .unwrap();
+        assert_eq!(
+            t0.elapsed(),
+            Duration::ZERO,
+            "leader snapshot must flush immediately without waiting for coalesce window"
+        );
+        let (_, blob_inserts, _, _, max_sql_after_big) = backend.snapshot();
+        assert!(blob_inserts > 100, "20 MiB payload must be chunked");
+        assert!(
+            max_sql_after_big <= MAX_CHECKPOINT_INSERT_BYTES,
+            "20 MiB snapshot SQL packet {max_sql_after_big} exceeded {MAX_CHECKPOINT_INSERT_BYTES}"
+        );
+        let restored = store
+            .load(".dse-meta-leader-snapshot")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.token, 77);
+        assert_eq!(restored.state, big_payload);
+        assert!(backend.snapshot().3 >= 4);
+
+        // Multi-row save_batch_report isolates invalid keys while batching valid ones.
+        let report = store
+            .save_batch_report(&[
+                Checkpoint {
+                    table: "ok_a".into(),
+                    token: 1,
+                    state: json!(1),
+                },
+                Checkpoint {
+                    table: String::new(),
+                    token: 1,
+                    state: json!(2),
+                },
+                Checkpoint {
+                    table: "ok_b".into(),
+                    token: 1,
+                    state: json!(3),
+                },
+            ])
+            .await;
+        assert_eq!(report.len(), 3);
+        assert!(report[0].result.is_ok());
+        assert!(matches!(report[1].result, Err(Error::InvalidInput(_))));
+        assert!(report[2].result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn config_get_many_batches_3000_keys_and_uses_prepared_point_lookups() {
+        let backend = FakeSqlBackend::new(16 * 1024 * 1024);
+        let store = DorisConfigStore::build(backend.clone(), DorisMetaOptions::default(), true);
+
+        // Seed 3,000 table configs directly into the fake store (including one >64 KiB chunked entry).
+        let mut keys = Vec::with_capacity(3_000);
+        {
+            let mut s = backend.state.lock().unwrap();
+            for i in 0..2_999usize {
+                let k = format!("sync_table:t_{i:04}");
+                s.configs
+                    .insert(k.clone(), (1, format!(r#"{{"table":"t_{i:04}"}}"#)));
+                keys.push(k);
+            }
+        }
+        let large_key = "sync_table:t_2999".to_string();
+        let large_val = json!({"table": "t_2999", "extra": "Z".repeat(90 * 1024)});
+        store
+            .put(&large_key, None, large_val.clone())
+            .await
+            .unwrap();
+        keys.push(large_key.clone());
+
+        let before_get_many_prepared = backend.snapshot().3;
+        let loaded = store.get_many(&keys).await.unwrap();
+        assert_eq!(loaded.len(), 3_000);
+        assert_eq!(
+            loaded[0].as_ref().unwrap().value,
+            json!({"table": "t_0000"})
+        );
+        assert_eq!(loaded[2_999].as_ref().unwrap().value, large_val);
+
+        let (_, _, get_many_queries, after_get_many_prepared, max_sql) = backend.snapshot();
+        assert!(
+            (1..=6).contains(&get_many_queries),
+            "3,000 config reloads must take 1..=6 batched IN queries, got {get_many_queries}"
+        );
+        // Only the single >64 KiB chunked entry should issue an extra blob chunk lookup (no N+1).
+        assert_eq!(
+            after_get_many_prepared - before_get_many_prepared,
+            1,
+            "get_many must not fall back to N+1 point lookups"
+        );
+        assert!(max_sql <= MAX_CHECKPOINT_INSERT_BYTES);
+
+        // Order, duplicates, and missing keys are preserved.
+        let mixed = store
+            .get_many(&[
+                "sync_table:t_0001".into(),
+                "sync_table:missing".into(),
+                "sync_table:t_0001".into(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(mixed.len(), 3);
+        assert_eq!(mixed[0], mixed[2]);
+        assert!(mixed[1].is_none());
+
+        // Single-key `get` and `config_version` use prepared `exec_first`.
+        let before = backend.snapshot().3;
+        assert!(store.get("sync_table:t_0000").await.unwrap().is_some());
+        assert_eq!(store.config_version().await.unwrap(), 1);
+        let after = backend.snapshot().3;
+        assert_eq!(after - before, 2);
     }
 }
