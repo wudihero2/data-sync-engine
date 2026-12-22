@@ -240,8 +240,9 @@ async fn three_node_cluster_passes_all_dse_core_conformance_suites_including_run
     {
         let cluster = ThreeNodeCluster::start_unelected(
             "conf-inspector",
-            Duration::from_secs(10),
+            // Must equal the conformance suite's leader TTL: this fixture ignores `ttl`.
             Duration::from_secs(8),
+            Duration::from_secs(6),
         )
         .await;
         let pod1 = cluster.nodes[0].clone();
