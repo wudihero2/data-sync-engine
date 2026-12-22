@@ -18,7 +18,7 @@
 //! 2. Zero unsynchronized swaps / lost writes / misrouted applies (`WriteGate` holds).
 //! 3. After quiescing, `FakeDoris::raw_v` matches the active `FakeOracle` source table 100% identically.
 
-use dse_coord_local::Local;
+use dse_coord_local::{Clock, Local};
 use dse_core::Error;
 use dse_engine::testkit::{lot_raw_v, lot_schema, lot_schema_with_meta, renamed_meta};
 use dse_engine::{
@@ -426,6 +426,7 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
 
         // Advance active DataInit by 1 fine-grained step and verify NO user-visible regression!
         if let Some((ref mut di, ref pre_versions)) = active_di {
+            let phase_before = di.phase();
             di.advance_step(
                 &cdc,
                 active_oracle.as_ref(),
@@ -437,7 +438,9 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
                 clock.as_ref(),
             )
             .await
-            .unwrap();
+            .unwrap_or_else(|e| {
+                panic!("seed {seed} step {step}: DataInit step in {phase_before:?} failed: {e:?}")
+            });
 
             let live_now = lot_raw_v(&doris, table);
             for (k, r) in &live_now {
@@ -516,12 +519,16 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
         }
     }
 
-    for _ in 0..80 {
+    // Old holes are re-read less often (`hole_reread_interval`), so `Idle` alone does not
+    // mean caught up: wait until the coverage point passes the start of the quiesce (every
+    // change committed before it is in `log`; the quiesce commits happen at that instant).
+    let quiesce_start = i64::try_from(clock.now().as_millis()).unwrap();
+    for _ in 0..2000 {
         let tick = Duration::from_secs(1);
         clock.advance(cdc.oom_retry_delay().map_or(tick, |retry| retry.max(tick)));
         let outcome =
             step_with_oom_cooldown(&mut cdc, &pause, table, &clock, &mut oom_resume_at).await;
-        if outcome == CdcStepOutcome::Idle {
+        if outcome == CdcStepOutcome::Idle && cdc.coverage_ms().is_some_and(|c| c > quiesce_start) {
             break;
         }
     }

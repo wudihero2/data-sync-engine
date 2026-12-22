@@ -208,10 +208,12 @@ impl CdcHandle {
         }
     }
 
+    /// The configured poll interval, never below [`MIN_POLL_INTERVAL`].
     pub(crate) fn poll_interval(&self) -> Duration {
         self.params
             .poll_interval_ms
             .map_or(self.ctx.settings.poll_interval, Duration::from_millis)
+            .max(MIN_POLL_INTERVAL)
     }
 
     /// Start a job from the saved checkpoint with `entry` (the refreshed registry entry).
@@ -511,6 +513,7 @@ impl CdcHandle {
             );
             let rows = Arc::new(AtomicU64::new(0));
             let rows_out = Arc::clone(&rows);
+            let mut wait = spin_backoff(&reader_id);
             set.spawn(async move {
                 let mut idle = 0;
                 loop {
@@ -537,6 +540,7 @@ impl CdcHandle {
                     match out {
                         ReaderStepOutcome::Completed { .. } => {
                             idle = 0;
+                            wait.reset();
                             if let Ok(mut b) = backlog.lock() {
                                 *b.entry(reader_id.clone()).or_default() += 1;
                             }
@@ -563,12 +567,16 @@ impl CdcHandle {
                                     "backlog split {split_id} failed {n} times"
                                 )));
                             }
+                            // Do not re-read the source at once.
+                            tokio::time::sleep(wait.next()).await;
                         }
                         ReaderStepOutcome::ConcurrencySaturated => {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            // Each poll takes and releases limiter slots (coordination store).
+                            tokio::time::sleep(wait.next()).await;
                         }
                         ReaderStepOutcome::Idle => {
                             // Splits leased by the other readers may still come back on failure.
+                            // At most three idle polls per reader per drain, so a short wait.
                             idle += 1;
                             if idle > 2 {
                                 return Ok(rows_out.load(Ordering::Relaxed));
@@ -608,17 +616,22 @@ impl CdcHandle {
     pub async fn run(&self, ctx: &PipelineContext) -> Result<StreamStats> {
         let poll = self.poll_interval();
         let mut backoff = RetryBackoff::new(&self.table, poll);
+        let mut idle_backoff = idle_backoff(&self.table, poll);
         let mut alerted = false;
         while !self.is_stopped() && !ctx.shutdown.is_shutdown() {
             match self.step().await {
                 Ok(CdcStepOutcome::Processed { .. } | CdcStepOutcome::EnqueuedBacklogSplits(_)) => {
                     backoff.reset();
+                    idle_backoff.reset();
                     alerted = false;
                 }
                 Ok(CdcStepOutcome::Shutdown) => break,
                 Ok(outcome) => {
                     backoff.reset();
                     alerted = false;
+                    if !matches!(outcome, CdcStepOutcome::Idle) {
+                        idle_backoff.reset();
+                    }
                     let delay = if matches!(outcome, CdcStepOutcome::RetryingOnOom) {
                         self.job
                             .lock()
@@ -627,12 +640,15 @@ impl CdcHandle {
                             .and_then(|r| r.job.oom_retry_delay())
                             .map_or(poll, |remaining| poll.min(remaining))
                     } else if matches!(outcome, CdcStepOutcome::Idle) {
+                        // A quiet table backs off to `IDLE_MAX_BACKOFF`; buffered rows
+                        // still flush when due.
+                        let idle = idle_backoff.next();
                         self.job
                             .lock()
                             .await
                             .as_ref()
                             .and_then(|r| r.job.pending_flush_delay())
-                            .map_or(poll, |remaining| poll.min(remaining))
+                            .map_or(idle, |remaining| idle.min(remaining))
                     } else {
                         poll
                     };
@@ -819,6 +835,16 @@ pub fn op_finished(state: OpState) -> bool {
     matches!(state, OpState::Done | OpState::Failed)
 }
 
+/// Floor for a stream's poll interval (`poll_interval`, `poll_interval_ms`): every step
+/// queries the source at least once.
+pub(crate) const MIN_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// A stream that keeps finding nothing doubles its sleep from the poll interval up to this
+/// (or the poll interval, if larger), with +/-25% jitter; any processed step resets it.
+pub(crate) const IDLE_MAX_BACKOFF: Duration = Duration::from_secs(5);
+/// Backlog readers wait `50 ms -> 500 ms` (doubling, +/-25% jitter) after a failed split or
+/// when the concurrency slots are full.
+const SPIN_MIN_BACKOFF: Duration = Duration::from_millis(50);
+const SPIN_MAX_BACKOFF: Duration = Duration::from_millis(500);
 const NON_OOM_MIN_BACKOFF: Duration = Duration::from_millis(500);
 const NON_OOM_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const TOO_MANY_VERSIONS_MIN_BACKOFF: Duration = Duration::from_secs(2);
@@ -853,14 +879,75 @@ pub(crate) struct RetryBackoff {
     attempt: u64,
 }
 
+/// FNV-1a 64-bit hash of a name so sibling tables (or readers) jitter independently.
+fn jitter_seed(name: &str) -> u64 {
+    let mut seed: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        seed ^= u64::from(*b);
+        seed = seed.wrapping_mul(0x0100_0000_01b3);
+    }
+    seed
+}
+
+/// `base` scaled by a deterministic factor in `[0.75, 1.25]` from `(seed, attempt)`, capped.
+fn jittered(seed: u64, attempt: u64, base: Duration, cap: Duration) -> Duration {
+    // SplitMix64 mixing of (seed, attempt) -> permille in [750, 1250].
+    let mut z = seed.wrapping_add(attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let permille = 750 + (z % 501); // 0.75x ..= 1.25x
+    let ms = base.as_millis() as u64;
+    let jittered = ms.saturating_mul(permille) / 1000;
+    Duration::from_millis(jittered.max(1)).min(cap)
+}
+
+/// Doubling backoff from `min` to `max` with +/-25% jitter (the result never exceeds `max`).
+pub(crate) struct DoublingBackoff {
+    seed: u64,
+    min: Duration,
+    max: Duration,
+    cur: Duration,
+    attempt: u64,
+}
+
+impl DoublingBackoff {
+    fn with(name: &str, min: Duration, max: Duration) -> Self {
+        let max = max.max(min);
+        Self {
+            seed: jitter_seed(name),
+            min,
+            max,
+            cur: min,
+            attempt: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.cur = self.min;
+    }
+
+    pub(crate) fn next(&mut self) -> Duration {
+        let base = self.cur;
+        self.cur = (base * 2).min(self.max);
+        self.attempt = self.attempt.wrapping_add(1);
+        jittered(self.seed, self.attempt, base, self.max)
+    }
+}
+
+/// Idle backoff of a stream: `poll -> max(poll, IDLE_MAX_BACKOFF)`.
+pub(crate) fn idle_backoff(table: &str, poll: Duration) -> DoublingBackoff {
+    DoublingBackoff::with(table, poll, IDLE_MAX_BACKOFF)
+}
+
+/// Backlog reader wait: `SPIN_MIN_BACKOFF -> SPIN_MAX_BACKOFF`.
+pub(crate) fn spin_backoff(reader: &str) -> DoublingBackoff {
+    DoublingBackoff::with(reader, SPIN_MIN_BACKOFF, SPIN_MAX_BACKOFF)
+}
+
 impl RetryBackoff {
     pub(crate) fn new(table: &str, poll: Duration) -> Self {
-        // FNV-1a 64-bit hash of the table name so sibling tables jitter independently.
-        let mut seed: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in table.as_bytes() {
-            seed ^= u64::from(*b);
-            seed = seed.wrapping_mul(0x0100_0000_01b3);
-        }
+        let seed = jitter_seed(table);
         let non_oom_base = poll.max(NON_OOM_MIN_BACKOFF);
         Self {
             table_seed: seed,
@@ -879,17 +966,7 @@ impl RetryBackoff {
 
     fn jitter(&mut self, base: Duration, cap: Duration) -> Duration {
         self.attempt = self.attempt.saturating_add(1);
-        // SplitMix64 mixing of (table_seed, attempt) -> permille in [750, 1250].
-        let mut z = self
-            .table_seed
-            .wrapping_add(self.attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        let permille = 750 + (z % 501); // 0.75x ..= 1.25x
-        let ms = base.as_millis() as u64;
-        let jittered = ms.saturating_mul(permille) / 1000;
-        Duration::from_millis(jittered.max(1)).min(cap)
+        jittered(self.table_seed, self.attempt, base, cap)
     }
 
     pub(crate) fn next_non_oom(&mut self) -> Duration {
@@ -949,6 +1026,43 @@ mod backoff_tests {
         b.reset();
         let after_reset = b.next_for(&err);
         assert!(after_reset <= Duration::from_millis(2500));
+    }
+
+    /// A backlog reader facing full concurrency slots (each poll takes and releases limiter
+    /// slots in the coordination store) waits 50 ms -> 500 ms with jitter: <= 30 polls in
+    /// 10 s instead of 500 at the old fixed 20 ms.
+    #[tokio::test(start_paused = true)]
+    async fn backlog_reader_waits_back_off_with_jitter() {
+        let mut a = spin_backoff("w1-backlog-0");
+        let mut b = spin_backoff("w1-backlog-1");
+        let (da, db) = (a.next(), b.next());
+        assert!(da >= Duration::from_millis(37) && da <= Duration::from_millis(63));
+        assert_ne!(da, db, "sibling readers should not wait in lockstep");
+        let start = tokio::time::Instant::now();
+        let mut polls = 0;
+        while start.elapsed() < Duration::from_secs(10) {
+            polls += 1;
+            let d = a.next();
+            assert!(d <= SPIN_MAX_BACKOFF);
+            tokio::time::sleep(d).await;
+        }
+        assert!(polls <= 30, "{polls} saturated polls in 10 s");
+        a.reset();
+        assert!(a.next() <= Duration::from_millis(63));
+    }
+
+    #[test]
+    fn idle_backoff_doubles_to_five_seconds_and_resets() {
+        let mut b = idle_backoff("t", Duration::from_millis(500));
+        let delays: Vec<Duration> = (0..8).map(|_| b.next()).collect();
+        assert!(delays[0] <= Duration::from_millis(625));
+        assert!(delays.iter().all(|d| *d <= IDLE_MAX_BACKOFF));
+        assert!(delays[7] >= Duration::from_millis(3750));
+        b.reset();
+        assert!(b.next() <= Duration::from_millis(625));
+        // A poll interval above the cap is kept as is.
+        let mut slow = idle_backoff("t", Duration::from_secs(8));
+        assert!(slow.next() >= Duration::from_secs(6));
     }
 
     #[tokio::test(start_paused = true)]

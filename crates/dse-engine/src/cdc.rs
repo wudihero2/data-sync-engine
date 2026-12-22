@@ -27,7 +27,7 @@ use dse_core::batching::{
     Aimd, DEFAULT_OOM_FLOOR_BACKOFF, DEFAULT_OOM_FLOOR_RETRIES, OomAction, OomPauseState,
     TriggerPolicy,
 };
-use dse_core::cdc_holes::{Hole, QueryPlan, Tracker, batch_ends};
+use dse_core::cdc_holes::{Hole, QueryPlan, Tracker, batch_ends, plan_spans};
 use dse_core::seq;
 use dse_core::snowflake::Snowflake;
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
@@ -122,6 +122,9 @@ struct PendingRow {
 struct PendingRows {
     batches: Vec<Vec<ArrayRef>>,
     rows: Vec<PendingRow>,
+    /// Arrow memory held by `batches` (`get_array_memory_size`), the real buffer size the
+    /// byte trigger compares against `TriggerPolicy::max_bytes`.
+    bytes: u64,
 }
 
 impl PendingRows {
@@ -157,13 +160,20 @@ impl PendingRows {
             }
         }
         if any {
-            self.batches.push(schema.source_columns(batch)?);
+            let cols = schema.source_columns(batch)?;
+            self.bytes = self.bytes.saturating_add(
+                cols.iter()
+                    .map(|c| c.get_array_memory_size() as u64)
+                    .sum::<u64>(),
+            );
+            self.batches.push(cols);
         }
         Ok(())
     }
 
     fn append(&mut self, other: PendingRows) {
         let off = self.batches.len();
+        self.bytes = self.bytes.saturating_add(other.bytes);
         self.batches.extend(other.batches);
         self.rows.extend(other.rows.into_iter().map(|mut r| {
             r.batch += off;
@@ -173,6 +183,11 @@ impl PendingRows {
 
     fn sort(&mut self) {
         self.rows.sort_by_key(|r| (r.serial, r.op.seq_sub_order()));
+    }
+
+    /// Arrow memory held for the buffered rows.
+    fn bytes(&self) -> u64 {
+        self.bytes
     }
 }
 
@@ -225,6 +240,9 @@ pub struct CdcStreamJob {
     next_split_id: u64,
     attempt_counter: u64,
     pending_buffer: PendingRows,
+    /// Start of the last step that polled the tail; every serial from `hw + 1` up to the
+    /// rows buffered since was read at or after it (holes the flush creates count as read).
+    last_poll_at: Option<Duration>,
     rewind_apply_barrier: Option<u64>,
     /// Start (clock ms) of the last step after which every change committed before it on the
     /// source was in `log` (see [`Self::coverage_ms`]).
@@ -315,6 +333,7 @@ impl CdcStreamJob {
             next_split_id: 1,
             attempt_counter: 0,
             pending_buffer: PendingRows::default(),
+            last_poll_at: None,
             rewind_apply_barrier: saved.rewind_apply_barrier,
             coverage_ms: saved.coverage_ms,
             saved_coverage_ms: saved.coverage_ms,
@@ -389,11 +408,17 @@ impl CdcStreamJob {
         Some(interval.saturating_sub(self.clock.now().saturating_sub(self.last_flush_at)))
     }
 
+    /// Old holes are re-read less often (`hole_reread_interval`), so the point is the older
+    /// of `step_start` and the oldest hole read: a hole skipped by this step still counts
+    /// only from when it was last read.
     fn mark_covered(&mut self, step_start: Duration, max_serial: Option<u64>) {
+        let Some(holes_read) = self.tracker.holes_read_since() else {
+            return;
+        };
         if self.pending_buffer.is_empty()
             && self.tracker.high_watermark() >= max_serial.unwrap_or(0)
         {
-            let ms = i64::try_from(step_start.as_millis()).unwrap_or(i64::MAX);
+            let ms = i64::try_from(step_start.min(holes_read).as_millis()).unwrap_or(i64::MAX);
             self.coverage_ms = Some(self.coverage_ms.map_or(ms, |c| c.max(ms)));
         }
     }
@@ -599,7 +624,9 @@ impl CdcStreamJob {
 
         // 2. Poll open holes + new tail from source
         if !retrying {
-            let polled_rows = self.poll_holes_and_tail(max_serial).await?;
+            let (polled_rows, read_spans) = self.poll_holes_and_tail(max_serial, now).await?;
+            self.tracker.mark_read(&read_spans, now);
+            self.last_poll_at = Some(now);
             self.pending_buffer.append(polled_rows);
         }
 
@@ -617,7 +644,7 @@ impl CdcStreamJob {
 
         // 3. Check TriggerPolicy (rows / bytes / max_wait)
         let buf_rows = self.pending_buffer.len() as u64;
-        let buf_bytes = buf_rows * 128;
+        let buf_bytes = self.pending_buffer.bytes();
         let elapsed = now.saturating_sub(self.last_flush_at);
         let mut trigger = self.cfg.trigger.clone();
         trigger.max_wait = trigger.max_wait.max(self.log_sink.flush_interval_hint());
@@ -676,7 +703,10 @@ impl CdcStreamJob {
 
                     // Observe committed serial IDs ONLY after durable write to log!
                     let observed_ids: Vec<u64> = chunk.iter().map(|r| r.serial).collect();
-                    self.tracker.observe(&observed_ids, now);
+                    match self.last_poll_at {
+                        Some(at) => self.tracker.observe_read(&observed_ids, now, at),
+                        None => self.tracker.observe(&observed_ids, now),
+                    }
                     self.checkpoint_dirty = true;
                     offset += chunk_len;
                 }
@@ -1105,7 +1135,13 @@ impl CdcStreamJob {
         })
     }
 
-    async fn poll_holes_and_tail(&self, max_serial: Option<u64>) -> Result<PendingRows> {
+    /// Read the holes due under `hole_reread_interval` and the tail. Returns the rows and
+    /// the hole spans read (the caller marks them read at `now`).
+    async fn poll_holes_and_tail(
+        &self,
+        max_serial: Option<u64>,
+        now: Duration,
+    ) -> Result<(PendingRows, Vec<(u64, u64)>)> {
         let schema = Arc::clone(&self.cfg.schema);
         let mut out = PendingRows::default();
         // A deferred flush leaves the durable watermark unchanged. A later
@@ -1117,12 +1153,11 @@ impl CdcStreamJob {
             .map(|r| (r.serial, r.op.seq_sub_order()))
             .collect();
 
-        // 1. Re-poll open holes using Tracker::query_plan
-        if !self.tracker.holes().is_empty() {
-            match self
-                .tracker
-                .query_plan(self.cfg.hole_in_limit, self.cfg.hole_range_limit)?
-            {
+        // 1. Re-read the due holes (young holes every step, old ones less often; none is
+        //    ever skipped for good) with a bounded IN / BETWEEN plan.
+        let due = self.tracker.due_spans(now, self.cfg.hole_suspect_after);
+        if !due.is_empty() {
+            match plan_spans(&due, self.cfg.hole_in_limit, self.cfg.hole_range_limit)? {
                 QueryPlan::In(ids) if !ids.is_empty() => {
                     let split = Split {
                         id: 0,
@@ -1169,33 +1204,35 @@ impl CdcStreamJob {
             }
         }
 
-        // 2. Poll tail: SERIAL_ID > hw (optionally capped to `max_poll_serials` distinct
-        //    serial_ids per poll, mirroring `ORDER BY SERIAL_ID FETCH FIRST N ROWS ONLY` without
-        //    ever splitting a B/U pair on the same serial_id or stalling across sequence jumps).
+        // 2. Poll tail: SERIAL_ID > hw. With `max_poll_serials = N` the source reads only
+        //    `hw+1 ..= hw+N` (it never transfers more serials than are kept). If that window
+        //    holds no committed row (a sequence jump), read up to `max_id` once and keep the
+        //    first N distinct serials, so the tail never stalls. A B/U pair on one serial is
+        //    never split.
         let hw = self.tracker.high_watermark();
         if let Some(max_id) = max_serial
             && max_id > hw
         {
-            let split = Split {
-                id: 0,
-                job_id: self.cfg.job_id,
-                table: self.cfg.table.clone(),
-                partition: None,
-                payload: SplitPayload::Serial {
-                    lower: Some(hw + 1),
-                    upper: Some(max_id.saturating_add(1)),
-                },
-                estimated_rows: Some(max_id - hw),
-            };
+            let limit = self.cfg.max_poll_serials.filter(|&n| n > 0);
+            let capped_upper = limit.map(|n| hw.saturating_add(n).min(max_id));
             let mut tail = PendingRows::default();
-            for b in self.source.read_split_all(&split).await? {
-                tail.absorb(&schema, &b, |serial, op| {
-                    seen_pairs.insert((serial, op.seq_sub_order()))
-                })?;
+            let mut source_rows = 0usize;
+            if let Some(upper) = capped_upper {
+                for b in self.read_serial_range(hw + 1, upper).await? {
+                    source_rows += b.num_rows();
+                    tail.absorb(&schema, &b, |serial, op| {
+                        serial <= upper && seen_pairs.insert((serial, op.seq_sub_order()))
+                    })?;
+                }
             }
-            if let Some(limit) = self.cfg.max_poll_serials
-                && limit > 0
-            {
+            if capped_upper.is_none_or(|upper| source_rows == 0 && upper < max_id) {
+                for b in self.read_serial_range(hw + 1, max_id).await? {
+                    tail.absorb(&schema, &b, |serial, op| {
+                        seen_pairs.insert((serial, op.seq_sub_order()))
+                    })?;
+                }
+            }
+            if let Some(limit) = limit {
                 tail.sort();
                 let mut distinct_seen = 0u64;
                 let mut prev_serial: Option<u64> = None;
@@ -1215,7 +1252,23 @@ impl CdcStreamJob {
             out.append(tail);
         }
 
-        Ok(out)
+        Ok((out, due))
+    }
+
+    /// Read serials `lo ..= hi` from the source.
+    async fn read_serial_range(&self, lo: u64, hi: u64) -> Result<Vec<RecordBatch>> {
+        let split = Split {
+            id: 0,
+            job_id: self.cfg.job_id,
+            table: self.cfg.table.clone(),
+            partition: None,
+            payload: SplitPayload::Serial {
+                lower: Some(lo),
+                upper: Some(hi.saturating_add(1)),
+            },
+            estimated_rows: Some(hi.saturating_sub(lo).saturating_add(1)),
+        };
+        self.source.read_split_all(&split).await
     }
 }
 

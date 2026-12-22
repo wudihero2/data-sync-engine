@@ -193,6 +193,27 @@ pub async fn drain(h: &CdcHandle) {
     panic!("stream did not go idle");
 }
 
+/// Step until every change committed before the call is in `log`: old holes are re-read
+/// less often (by age), so a manual clock is ticked 1 s per step until a step is `Idle` and
+/// the coverage point passes the start.
+pub async fn drain_covered(h: &CdcHandle, m: &Mirror) {
+    let start = i64::try_from(m.now_ms()).unwrap();
+    for _ in 0..5_000 {
+        m.tick(Duration::from_secs(1));
+        let idle = h.step().await.unwrap() == CdcStepOutcome::Idle;
+        let covered = h
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|j| j.coverage_ms())
+            .is_some_and(|c| c > start);
+        if idle && covered {
+            return;
+        }
+    }
+    panic!("stream never covered the changes before the drain");
+}
+
 /// Two independent sources fed the same changes (each assigns its own `SERIAL_ID` and
 /// `CDC_CREATED_AT` at insert time, like two databases written by the same application).
 pub struct Mirror {
