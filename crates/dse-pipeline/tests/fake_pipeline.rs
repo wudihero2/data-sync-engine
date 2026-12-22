@@ -482,3 +482,110 @@ async fn deferred_flush_does_not_duplicate_buffered_rows() {
     assert_eq!(h.raw_v(), h.oracle.rows(T));
     stream.shutdown(&h.ctx).await.unwrap();
 }
+
+#[tokio::test]
+async fn reconcile_persists_last_reconciled_serial_and_marks_max_keys_truncated_inconclusive() {
+    use dse_reconcile::Key;
+    use dse_reconcile::testing::MemSide;
+    use std::sync::Mutex;
+
+    struct ConfigurableSides {
+        oracle: Mutex<Vec<Key>>,
+        log: Mutex<Vec<Key>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReconcileSides for ConfigurableSides {
+        async fn sides(
+            &self,
+            _: &TableEntry,
+            _: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            Ok((
+                Box::new(MemSide::new(self.oracle.lock().unwrap().clone())),
+                Box::new(MemSide::new(self.log.lock().unwrap().clone())),
+            ))
+        }
+    }
+
+    let h = harness();
+    for i in 1..=20 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&stream).await;
+    stream.shutdown(&h.ctx).await.unwrap();
+
+    let all_20: Vec<Key> = (1..=20).map(|s| Key { serial: s, op: 'I' }).collect();
+    let sides = Arc::new(ConfigurableSides {
+        oracle: Mutex::new(all_20.clone()),
+        log: Mutex::new(all_20.clone()),
+    });
+    let ctx = h.ctx.clone().with_reconcile(sides.clone());
+
+    // 1. First scheduled reconcile compares [1, 21), is clean, and persists last_reconciled_serial = 21.
+    let first = run_reconcile(&ctx, T, &ReconcileParams::default(), 10)
+        .await
+        .unwrap();
+    assert!(first.clean && !first.truncated, "{}", first.summary);
+    assert_eq!(first.compared, (1, 21));
+
+    // 2. Second scheduled reconcile with no new serials starts at 21 (empty range, does not re-scan [1, 21)).
+    let second = run_reconcile(&ctx, T, &ReconcileParams::default(), 11)
+        .await
+        .unwrap();
+    assert!(second.clean && !second.truncated, "{}", second.summary);
+    assert_eq!(second.compared, (21, 21));
+
+    // 3. New serials 21..=40 arrive, but log is missing all of 21..=40.
+    for i in 21..=40 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream2 = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 2)
+        .await
+        .unwrap();
+    h.drain(&stream2).await;
+    stream2.shutdown(&h.ctx).await.unwrap();
+
+    sides
+        .oracle
+        .lock()
+        .unwrap()
+        .extend((21..=40).map(|s| Key { serial: s, op: 'I' }));
+    // With max_keys = Some(5), reconcile starts at 21 (not 1), truncates at 5 keys,
+    // and MUST report truncated/inconclusive, never clean.
+    let trunc = run_reconcile(
+        &ctx,
+        T,
+        &ReconcileParams {
+            window_minutes: None,
+            max_keys: Some(5),
+        },
+        12,
+    )
+    .await
+    .unwrap();
+    assert_eq!(trunc.compared, (21, 41));
+    assert_eq!(trunc.reread_serials.len(), 5);
+    assert!(trunc.truncated, "{}", trunc.summary);
+    assert!(!trunc.clean, "truncated reconcile must never be clean");
+    assert!(
+        trunc.summary.contains("truncated/inconclusive"),
+        "{}",
+        trunc.summary
+    );
+
+    // 4. Watermark did not advance past the missing range: next scheduled run still starts at 21.
+    sides
+        .log
+        .lock()
+        .unwrap()
+        .extend((21..=40).map(|s| Key { serial: s, op: 'I' }));
+    let healed = run_reconcile(&ctx, T, &ReconcileParams::default(), 13)
+        .await
+        .unwrap();
+    assert_eq!(healed.compared, (21, 41));
+    assert!(healed.clean && !healed.truncated, "{}", healed.summary);
+}

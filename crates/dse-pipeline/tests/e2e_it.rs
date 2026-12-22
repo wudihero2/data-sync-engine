@@ -1171,9 +1171,19 @@ async fn reconcile_restores_deleted_log_row() {
         };
         assert_eq!(count().await, 0);
 
-        let found = run_reconcile(&fx.ctx, &fx.table, &ReconcileParams::default(), 6)
-            .await
-            .unwrap();
+        // Run 5 persisted `last_reconciled_serial` past `victim`, so re-checking an
+        // already-reconciled row after manual log deletion uses an explicit window.
+        let found = run_reconcile(
+            &fx.ctx,
+            &fx.table,
+            &ReconcileParams {
+                window_minutes: Some(60),
+                ..Default::default()
+            },
+            6,
+        )
+        .await
+        .unwrap();
         eprintln!("Reconcile: {}", found.summary);
         assert_eq!(found.missing_keys, 1, "{}", found.summary);
         assert_eq!(found.reread_serials, vec![u64::try_from(victim).unwrap()]);

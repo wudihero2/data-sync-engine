@@ -1,6 +1,6 @@
 //! Doris log side over the MySQL protocol.
 
-use crate::sql::{KeyTable, parse_op};
+use crate::sql::{DORIS_DIGEST_MAX_PROBES, DORIS_KEY_RANGES_PER_QUERY, KeyTable, parse_op};
 use crate::{BucketDigest, Key, KeySide, Probe, ReconcileBinding, SerialRange};
 use async_trait::async_trait;
 use dse_core::{Error, Result};
@@ -47,11 +47,6 @@ impl DorisLogSide {
             table: KeyTable::doris(binding)?,
         })
     }
-
-    async fn rows(&self, sql: String) -> Result<Vec<Row>> {
-        let mut conn = self.pool.get_conn().await.map_err(doris_err)?;
-        conn.query(sql).await.map_err(doris_err)
-    }
 }
 
 /// Numbers come back as ints or text (LARGEINT, DECIMAL) depending on the type.
@@ -79,18 +74,24 @@ fn str_at(row: &Row, i: usize) -> Result<String> {
 #[async_trait]
 impl KeySide for DorisLogSide {
     async fn digests(&self, probes: &[Probe]) -> Result<Vec<BucketDigest>> {
-        self.rows(self.table.doris_digest_sql(probes))
-            .await?
-            .iter()
-            .map(|r| {
-                Ok(BucketDigest {
+        let queries = self.table.doris_digest_queries(probes);
+        if queries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.pool.get_conn().await.map_err(doris_err)?;
+        let mut out = Vec::new();
+        for sql in queries {
+            let rows: Vec<Row> = conn.query(sql).await.map_err(doris_err)?;
+            for r in &rows {
+                out.push(BucketDigest {
                     probe: u64_at(r, 0)? as usize,
                     bucket: u64_at(r, 1)?,
                     count: u64_at(r, 2)?,
                     checksum: u64_at(r, 3)?,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        Ok(out)
     }
 
     async fn keys(&self, ranges: &[SerialRange]) -> Result<Vec<Key>> {
@@ -110,6 +111,14 @@ impl KeySide for DorisLogSide {
             }
         }
         Ok(keys)
+    }
+
+    fn max_probes_per_sql(&self) -> usize {
+        DORIS_DIGEST_MAX_PROBES
+    }
+
+    fn max_ranges_per_sql(&self) -> usize {
+        DORIS_KEY_RANGES_PER_QUERY
     }
 }
 

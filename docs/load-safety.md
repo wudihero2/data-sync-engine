@@ -68,6 +68,11 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
   - `DorisConfigStore::get_many` 採固定桶大小（`16`、`64`、`256`，不足槽位以重複 key 補齊）的 prepared `WHERE config_key IN (?, ..., ?)` bind 查詢，將 SQL 文字種類鎖在 `<= 3` 種並消除重載設定時的 $W \times T$ N+1 風暴。
   - 高 QPS 點查詢（`load`、`get`、`config_version`、`session::get`、`token::get_by_*`、`approval::get`）走 prepared `exec_first`；`session::delete_for_user` 採單條 `DELETE ... WHERE username = ...`；`api_token::touch_last_used` 每張 token 至少間隔 `60 s` 才寫回一次。
 - **叢集級維護作業上限與記憶體清理**：DQ、Reconcile、Purge／Rename／Bootstrap DDL 分別受叢集級 `ConcurrencyLimiter`（`doris:dq`、`doris:reconcile`、`doris:ddl`，預設各 `4` 個名額）節流；`dse-purge-doris` 將 `SET time_zone = '+00:00'` 移至 MySQL 連線池 `OptsBuilder::setup`；`StateStorePositionProvider::position_for` 將所有 span 展開後的 `open_holes` 總數上限設為 `10,000`；CDC 串流排空／換手時從 `PipelineContext.tables`、`OracleEngineSource.tables`、`Bindings`、`Doris.gates`、`observed_max` 清除該表快取。
+- **Reconcile 查詢預算、批次上限、水位續跑與 `max_keys` 截斷保護（WP-10）**：
+  - `ReconcileLimits::default().max_probes_per_query` 降為 `8`（對齊 Oracle `1/4/8` digest 批次上限）；`KeyTable::doris_digest_queries` 將 Doris digest 拆成每條 SQL 最多 `8` 個 `UNION ALL` 分支（`<= 16`）；`reconcile` 引擎依兩側實際 SQL 語句數（`probes.len().div_ceil(max_probes_per_sql)`、`ranges.len().div_ceil(max_ranges_per_sql)`）計入 `oracle_queries`／`log_queries` 並嚴格遵守 `max_queries`，避免 64-probe 批次少算 8× Oracle 查詢。
+  - 排程 Reconcile（`window_minutes == None`）改以 `ConfigStore` 持久化每表每 epoch 的 `last_reconciled_serial`（`dse-pipeline:reconcile:{table}`，記錄排他性 `reconciled_through`）續跑，不以預設時間視窗跳過未對帳區間；明確指定 `window_minutes` 時仍可重檢歷史視窗，若發現低於先前水位的缺口會將水位拉回缺口處。
+  - Reconcile 展開 `missing_ranges`／`unresolved` 時透過 `KeySide::keys_limited` 傳入 `max_keys`；`OracleCdcSide` 以 bind 參數 `FETCH FIRST :N ROWS ONLY`（固定 3 種 SQL 形狀）並設定 `fetch_array_size`/`prefetch_rows`（上限 `1,000`）讀取，達上限即提前中止且絕不在記憶體中展開百萬筆遺漏序號；當 `max_keys` 截斷時，`ReconcileReport.keys_truncated = true`、`ReconcileOutcome.truncated = true`、`is_clean() == false`，摘要一律標記 `truncated/inconclusive`。
+  - `DataInit::write_split` 重試改用 `RetryBackoff`（指數退避加 ±25% per-split jitter，並相容 Doris `-235` 退避）；`runners::shared_permit` 等待迴圈改用 `spin_backoff`（`50 ms → 500 ms` 加 ±25% jitter）。
 
 - **通用**：
   - 單一 worker 的 `work_queue` 續約、`EnumeratorLease` 續約與 `WriteGate` 續約皆合併為共享背景迴圈（不再每張表／每次寫入各 spawn 一條 task），續約失敗時仍立即標記對應租約或 `WriteGuard` 失效。

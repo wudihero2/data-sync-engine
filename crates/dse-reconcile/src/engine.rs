@@ -151,10 +151,33 @@ impl Run<'_> {
             .saturating_sub(self.rep.oracle_queries + self.rep.log_queries)
     }
 
+    fn digest_cost(&self, probe_count: usize) -> (u32, u32) {
+        if probe_count == 0 {
+            return (0, 0);
+        }
+        let o = u32::try_from(probe_count.div_ceil(self.oracle.max_probes_per_sql().max(1)))
+            .unwrap_or(u32::MAX);
+        let l = u32::try_from(probe_count.div_ceil(self.log.max_probes_per_sql().max(1)))
+            .unwrap_or(u32::MAX);
+        (o, l)
+    }
+
+    fn key_cost(&self, range_count: usize) -> (u32, u32) {
+        if range_count == 0 {
+            return (0, 0);
+        }
+        let o = u32::try_from(range_count.div_ceil(self.oracle.max_ranges_per_sql().max(1)))
+            .unwrap_or(u32::MAX);
+        let l = u32::try_from(range_count.div_ceil(self.log.max_ranges_per_sql().max(1)))
+            .unwrap_or(u32::MAX);
+        (o, l)
+    }
+
     async fn digest(&mut self, probes: &[Probe]) -> Result<Vec<Diff>> {
         let (o, l) = tokio::join!(self.oracle.digests(probes), self.log.digests(probes));
-        self.rep.oracle_queries += 1;
-        self.rep.log_queries += 1;
+        let (o_cost, l_cost) = self.digest_cost(probes.len());
+        self.rep.oracle_queries += o_cost;
+        self.rep.log_queries += l_cost;
         let index = |v: Vec<BucketDigest>| -> BTreeMap<(usize, u64), (u64, u64)> {
             let mut m = BTreeMap::new();
             for d in v {
@@ -214,11 +237,23 @@ impl Run<'_> {
                 narrow.push(d);
             }
         }
+        let max_ranges = self
+            .oracle
+            .max_ranges_per_sql()
+            .min(self.log.max_ranges_per_sql())
+            .max(1);
+        let max_probes = lim
+            .max_probes_per_query
+            .min(self.oracle.max_probes_per_sql())
+            .min(self.log.max_probes_per_sql())
+            .max(1);
         let mut batches = Vec::new();
         let mut cur: Vec<Diff> = Vec::new();
         let mut width = 0;
         for d in leaves {
-            if !cur.is_empty() && width + d.range.len() > lim.max_leaf_width_per_query {
+            if !cur.is_empty()
+                && (width + d.range.len() > lim.max_leaf_width_per_query || cur.len() >= max_ranges)
+            {
                 batches.push(Batch::Leaves(std::mem::take(&mut cur)));
                 width = 0;
             }
@@ -228,7 +263,7 @@ impl Run<'_> {
         if !cur.is_empty() {
             batches.push(Batch::Leaves(cur));
         }
-        for chunk in narrow.chunks(lim.max_probes_per_query) {
+        for chunk in narrow.chunks(max_probes) {
             batches.push(Batch::Narrow(chunk.to_vec()));
         }
         // Lowest ranges first so the reconciled point moves as far as the budget allows.
@@ -236,7 +271,11 @@ impl Run<'_> {
 
         let mut next = Vec::new();
         for b in batches {
-            if self.remaining() < 2 {
+            let (o_cost, l_cost) = match &b {
+                Batch::Leaves(ds) => self.key_cost(ds.len()),
+                Batch::Narrow(ds) => self.digest_cost(ds.len()),
+            };
+            if self.remaining() < o_cost.saturating_add(l_cost) {
                 self.rep.budget_exhausted = true;
                 self.rep
                     .unresolved
@@ -263,8 +302,9 @@ impl Run<'_> {
     async fn leaves(&mut self, ds: &[Diff]) -> Result<()> {
         let ranges: Vec<SerialRange> = ds.iter().map(|d| d.range).collect();
         let (o, l) = tokio::join!(self.oracle.keys(&ranges), self.log.keys(&ranges));
-        self.rep.oracle_queries += 1;
-        self.rep.log_queries += 1;
+        let (o_cost, l_cost) = self.key_cost(ranges.len());
+        self.rep.oracle_queries += o_cost;
+        self.rep.log_queries += l_cost;
         let inside = |k: &Key| ranges.iter().any(|r| r.contains(k.serial));
         let o: BTreeSet<Key> = o?.into_iter().filter(inside).collect();
         let l: BTreeSet<Key> = l?.into_iter().filter(inside).collect();

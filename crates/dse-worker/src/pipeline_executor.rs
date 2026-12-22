@@ -1072,6 +1072,22 @@ impl KeySide for GuardedKeySide {
     async fn keys(&self, ranges: &[SerialRange]) -> Result<Vec<Key>> {
         self.inner.keys(ranges).await
     }
+
+    async fn keys_limited(
+        &self,
+        ranges: &[SerialRange],
+        max_keys: Option<usize>,
+    ) -> Result<(Vec<Key>, bool)> {
+        self.inner.keys_limited(ranges, max_keys).await
+    }
+
+    fn max_probes_per_sql(&self) -> usize {
+        self.inner.max_probes_per_sql()
+    }
+
+    fn max_ranges_per_sql(&self) -> usize {
+        self.inner.max_ranges_per_sql()
+    }
 }
 
 /// [`dse_pipeline::ReconcileSides`] implementation backed by [`DynamicPipelineLoader`] so

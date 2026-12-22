@@ -69,4 +69,27 @@ impl KeySide for MemSide {
             .flat_map(|r| self.keys_in(*r).copied())
             .collect())
     }
+
+    async fn keys_limited(
+        &self,
+        ranges: &[SerialRange],
+        max_keys: Option<usize>,
+    ) -> Result<(Vec<Key>, bool)> {
+        let Some(limit) = max_keys else {
+            return Ok((self.keys(ranges).await?, false));
+        };
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        let mut seen = BTreeSet::new();
+        let mut truncated = false;
+        'outer: for r in ranges {
+            for k in self.keys_in(*r) {
+                seen.insert(*k);
+                if seen.len() > limit {
+                    truncated = true;
+                    break 'outer;
+                }
+            }
+        }
+        Ok((seen.into_iter().take(limit).collect(), truncated))
+    }
 }

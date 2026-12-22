@@ -118,13 +118,40 @@ pub fn key_checksum(key: Key) -> u64 {
     x4 * x % CHECKSUM_MOD
 }
 
-/// One side of the comparison (Oracle CDC table or Doris log). Each call is one query.
+/// One side of the comparison (Oracle CDC table or Doris log).
 #[async_trait]
 pub trait KeySide: Send + Sync {
     /// Distinct-key digest per non-empty sub-bucket of every probe.
     async fn digests(&self, probes: &[Probe]) -> Result<Vec<BucketDigest>>;
     /// Distinct keys inside the given ranges.
     async fn keys(&self, ranges: &[SerialRange]) -> Result<Vec<Key>>;
+    /// Distinct keys inside the given ranges, capped at `max_keys` if `Some`.
+    /// Returns `(keys, truncated)` where `truncated` is `true` when more keys exist
+    /// beyond `max_keys`.
+    async fn keys_limited(
+        &self,
+        ranges: &[SerialRange],
+        max_keys: Option<usize>,
+    ) -> Result<(Vec<Key>, bool)> {
+        let mut keys = self.keys(ranges).await?;
+        if let Some(limit) = max_keys {
+            keys.sort();
+            keys.dedup();
+            if keys.len() > limit {
+                keys.truncate(limit);
+                return Ok((keys, true));
+            }
+        }
+        Ok((keys, false))
+    }
+    /// Maximum probes executed in a single underlying SQL digest statement.
+    fn max_probes_per_sql(&self) -> usize {
+        crate::sql::ORACLE_DIGEST_MAX_PROBES
+    }
+    /// Maximum ranges executed in a single underlying SQL key statement.
+    fn max_ranges_per_sql(&self) -> usize {
+        crate::sql::ORACLE_KEY_MAX_RANGES
+    }
 }
 
 /// Where the rows live: the Oracle CDC table and the Doris log table of one source table.
@@ -163,7 +190,7 @@ impl Default for ReconcileLimits {
             max_queries: 24,
             fanout: 16,
             leaf_width: 1024,
-            max_probes_per_query: 64,
+            max_probes_per_query: crate::sql::ORACLE_DIGEST_MAX_PROBES,
             max_leaf_width_per_query: 32_768,
         }
     }
@@ -276,6 +303,9 @@ pub struct ReconcileReport {
     pub oracle_queries: u32,
     pub log_queries: u32,
     pub budget_exhausted: bool,
+    /// True when key materialization was capped by `max_keys` (report is truncated/inconclusive).
+    #[serde(default)]
+    pub keys_truncated: bool,
 }
 
 impl ReconcileReport {
@@ -283,22 +313,36 @@ impl ReconcileReport {
         self.oracle_queries + self.log_queries
     }
 
-    /// Nothing missing, pending or unresolved.
+    /// Nothing missing, pending, unresolved, budget-exhausted, or truncated.
     pub fn is_clean(&self) -> bool {
         self.missing_keys.is_empty()
             && self.missing_ranges.is_empty()
             && self.pending_keys.is_empty()
             && self.pending_ranges.is_empty()
             && self.unresolved.is_empty()
+            && !self.budget_exhausted
+            && !self.keys_truncated
     }
 
     /// One line for logs and the console.
     pub fn summary(&self) -> String {
         let sum = |v: &[RangeCount], f: fn(&RangeCount) -> u64| v.iter().map(f).sum::<u64>();
+        let mut notes = Vec::new();
+        if self.budget_exhausted {
+            notes.push("query budget exhausted");
+        }
+        if self.keys_truncated {
+            notes.push("truncated/inconclusive: max_keys reached");
+        }
+        let suffix = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", notes.join("; "))
+        };
         format!(
             "reconcile [{}, {}): {}/{} buckets matched; missing {} keys + {} in {} ranges; \
              pending {} keys + {} in {} ranges; extra {} keys + {} in {} ranges; \
-             {} unresolved ranges; reconciled through {}; {} queries{}",
+             {} unresolved ranges; reconciled through {}; {} queries{suffix}",
             self.compared.start,
             self.compared.end,
             self.matched_buckets,
@@ -315,11 +359,6 @@ impl ReconcileReport {
             self.unresolved.len(),
             self.reconciled_through,
             self.queries(),
-            if self.budget_exhausted {
-                " (query budget exhausted)"
-            } else {
-                ""
-            }
         )
     }
 }

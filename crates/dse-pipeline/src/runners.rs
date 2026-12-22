@@ -117,6 +117,7 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
 
 async fn shared_permit(ctx: &PipelineContext, table: &str) -> Result<SharedWritePermit> {
     let deadline = tokio::time::Instant::now() + ctx.settings.drain_timeout;
+    let mut wait = crate::stream::spin_backoff(&format!("{}:{table}", ctx.worker_id));
     loop {
         if let Some(p) = ctx
             .write_gate
@@ -125,10 +126,12 @@ async fn shared_permit(ctx: &PipelineContext, table: &str) -> Result<SharedWrite
         {
             return Ok(p);
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(Error::Busy);
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let delay = wait.next().min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -1022,6 +1025,83 @@ async fn run_replay_inner(
 // Reconcile
 // ---------------------------------------------------------------------------------------------
 
+const RECONCILE_WATERMARK_PREFIX: &str = "dse-pipeline:reconcile:";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ReconcileWatermark {
+    epoch: u32,
+    /// Exclusive: every serial `< reconciled_through` in `epoch` has been reconciled.
+    reconciled_through: u64,
+}
+
+fn reconcile_watermark_key(table: &str) -> String {
+    format!("{RECONCILE_WATERMARK_PREFIX}{table}")
+}
+
+async fn load_reconcile_watermark(
+    ctx: &PipelineContext,
+    table: &str,
+) -> Result<(Option<u64>, Option<ReconcileWatermark>)> {
+    let Some(entry) = ctx
+        .control
+        .config()
+        .get(&reconcile_watermark_key(table))
+        .await?
+    else {
+        return Ok((None, None));
+    };
+    let wm: ReconcileWatermark = serde_json::from_value(entry.value)
+        .map_err(|e| Error::Backend(format!("decode reconcile watermark for {table}: {e}")))?;
+    Ok((Some(entry.version), Some(wm)))
+}
+
+async fn save_reconcile_watermark(
+    ctx: &PipelineContext,
+    table: &str,
+    epoch: u32,
+    rep: &ReconcileReport,
+    explicit_window: bool,
+) -> Result<()> {
+    let key = reconcile_watermark_key(table);
+    for attempt in 0..2 {
+        let (version, existing) = load_reconcile_watermark(ctx, table).await?;
+        let next = match existing.filter(|wm| wm.epoch == epoch) {
+            None => {
+                if explicit_window || rep.compared.is_empty() {
+                    return Ok(());
+                }
+                ReconcileWatermark {
+                    epoch,
+                    reconciled_through: rep.reconciled_through,
+                }
+            }
+            Some(prev) => {
+                let contiguous_advance = rep.requested.start <= prev.reconciled_through
+                    && rep.reconciled_through > prev.reconciled_through;
+                let regression_found =
+                    !rep.is_clean() && rep.reconciled_through < prev.reconciled_through;
+                if contiguous_advance || regression_found {
+                    ReconcileWatermark {
+                        epoch,
+                        reconciled_through: rep.reconciled_through,
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+        };
+        let value = serde_json::to_value(next)
+            .map_err(|e| Error::Backend(format!("encode reconcile watermark for {table}: {e}")))?;
+        match ctx.control.config().put(&key, version, value).await {
+            Ok(_) => return Ok(()),
+            Err(Error::Conflict) if attempt == 0 => continue,
+            Err(Error::Conflict) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReconcileOutcome {
     pub summary: String,
@@ -1032,6 +1112,8 @@ pub struct ReconcileOutcome {
     /// Serials handed to the stream's hole re-read.
     pub reread_serials: Vec<u64>,
     pub clean: bool,
+    /// True when `max_keys` capped key materialization (result is truncated/inconclusive).
+    pub truncated: bool,
     #[serde(skip)]
     pub report: Option<ReconcileReport>,
 }
@@ -1039,6 +1121,10 @@ pub struct ReconcileOutcome {
 /// Compare the Oracle CDC table with the Doris log over the current epoch and feed the
 /// serials missing from the log to the stream's hole re-read (as open holes in its
 /// checkpoint). Refuses a window that starts before the purged CDC bound.
+///
+/// Scheduled runs (`window_minutes == None`) resume from the persisted `last_reconciled_serial`
+/// for the current epoch so unpurged history is not re-scanned on every run while never hiding
+/// unreconciled ranges.
 pub async fn run_reconcile(
     ctx: &PipelineContext,
     table: &str,
@@ -1065,7 +1151,7 @@ pub async fn run_reconcile(
         return Err(refuse("reconcile window", start, bound));
     }
     let from_time_ms = requested_time.or(bounds.log_time_ms);
-    let from = match from_time_ms {
+    let base_from = match from_time_ms {
         Some(at) => {
             let s = source
                 .binary_search_serial_by_time(table, at)
@@ -1081,6 +1167,13 @@ pub async fn run_reconcile(
         }
         None => bounds.cdc_serial.unwrap_or(1).max(floor),
     };
+    let from = if requested_time.is_none() {
+        let (_, wm) = load_reconcile_watermark(ctx, table).await?;
+        wm.filter(|w| w.epoch == epoch)
+            .map_or(base_from, |w| base_from.max(w.reconciled_through))
+    } else {
+        base_from
+    };
     let mut req = ReconcileRequest::new(
         SerialRange::new(from.min(hw + 1), hw + 1),
         ctx.settings.reconcile_bucket_size,
@@ -1089,7 +1182,7 @@ pub async fn run_reconcile(
     req.open_holes = holes;
     req.purge_bound = bounds.cdc_serial;
     let (oracle, log) = sides.sides(&entry, epoch).await?;
-    let rep = reconcile(oracle.as_ref(), log.as_ref(), &req).await?;
+    let mut rep = reconcile(oracle.as_ref(), log.as_ref(), &req).await?;
 
     let mut serials: BTreeSet<u64> = rep.missing_keys.iter().map(|k| k.serial).collect();
     let whole: Vec<SerialRange> = merge_ranges(
@@ -1097,16 +1190,36 @@ pub async fn run_reconcile(
             .iter()
             .chain(&rep.unresolved)
             .map(|r| r.range)
-            .chain(rep.repull.iter().copied())
             .collect(),
     );
-    if !whole.is_empty() {
-        serials.extend(oracle.keys(&whole).await?.into_iter().map(|k| k.serial));
+    let mut truncated = false;
+    match params.max_keys {
+        Some(max) => {
+            let keep = usize::try_from(max).unwrap_or(usize::MAX);
+            if serials.len() > keep {
+                truncated = true;
+                serials = serials.into_iter().take(keep).collect();
+            } else if !whole.is_empty() {
+                let remaining = keep - serials.len();
+                let (fetched, hit_limit) = oracle.keys_limited(&whole, Some(remaining)).await?;
+                if hit_limit {
+                    truncated = true;
+                }
+                serials.extend(fetched.into_iter().map(|k| k.serial));
+                if serials.len() > keep {
+                    truncated = true;
+                    serials = serials.into_iter().take(keep).collect();
+                }
+            }
+        }
+        None => {
+            if !whole.is_empty() {
+                let (fetched, _) = oracle.keys_limited(&whole, None).await?;
+                serials.extend(fetched.into_iter().map(|k| k.serial));
+            }
+        }
     }
-    if let Some(max) = params.max_keys {
-        let keep = usize::try_from(max).unwrap_or(usize::MAX);
-        serials = serials.into_iter().take(keep).collect();
-    }
+    rep.keys_truncated = truncated;
     if !serials.is_empty() {
         run_op(
             ctx,
@@ -1119,6 +1232,8 @@ pub async fn run_reconcile(
         )
         .await?;
     }
+    save_reconcile_watermark(ctx, table, epoch, &rep, requested_time.is_some()).await?;
+    let clean = rep.is_clean() && !truncated;
     Ok(ReconcileOutcome {
         summary: format!(
             "{}; {} serials queued for re-read",
@@ -1130,7 +1245,8 @@ pub async fn run_reconcile(
         pending_keys: rep.pending_keys.len(),
         extra_keys: rep.extra_keys.len(),
         reread_serials: serials.into_iter().collect(),
-        clean: rep.is_clean(),
+        clean,
+        truncated,
         report: Some(rep),
     })
 }
@@ -1236,5 +1352,86 @@ mod tests {
             vec![(9, 13, 5), (20, 21, 50)]
         );
         s.restore_tracker().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_permit_uses_exponential_jittered_backoff() {
+        use crate::{PipelineSettings, SinkAdmin, Sinks, Stores, WallClock};
+        use dse_coord_local::Clock;
+        use dse_core::meta_columns::MetaColumnNames;
+        use dse_core::traits::SecretProvider;
+        use dse_engine::{FakeDoris, MemoryNotifier};
+        use dse_sink_doris::ddl::TableDdl;
+        use dse_sink_doris::swap::{BackupDrop, BackupRotation};
+
+        struct NoSecrets;
+        #[async_trait::async_trait]
+        impl SecretProvider for NoSecrets {
+            async fn resolve(&self, _: &str) -> Result<String> {
+                Err(Error::NotFound)
+            }
+        }
+
+        struct NoopAdmin;
+        #[async_trait::async_trait]
+        impl SinkAdmin for NoopAdmin {
+            fn bind(&self, _: &TableDdl) -> Result<()> {
+                Ok(())
+            }
+            async fn rename_meta_columns(
+                &self,
+                _: &TableDdl,
+                _: &MetaColumnNames,
+            ) -> Result<(TableDdl, String)> {
+                unreachable!()
+            }
+            async fn plan_backup_rotation(&self, table: &str) -> Result<BackupRotation> {
+                Ok(BackupRotation {
+                    table: table.into(),
+                    ..Default::default()
+                })
+            }
+            async fn execute_backup_rotation(&self, _: &BackupRotation) -> Result<Vec<BackupDrop>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let clock: Arc<dyn Clock> = Arc::new(WallClock);
+        let doris = Arc::new(FakeDoris::default());
+        let settings = PipelineSettings {
+            drain_timeout: Duration::from_secs(3),
+            ..Default::default()
+        };
+        let ctx = PipelineContext::new(
+            "w1",
+            Stores::local(Arc::clone(&clock)),
+            Arc::new(MemoryNotifier::new()),
+            Arc::clone(&clock),
+            Arc::new(NoSecrets),
+            Sinks {
+                log: doris.clone(),
+                applier: doris.clone(),
+                writer: doris.clone(),
+                swap: doris.clone(),
+                admin: Arc::new(NoopAdmin),
+            },
+            settings,
+        );
+        // Hold exclusive gate so `shared_permit` must back off until deadline.
+        let excl = ctx
+            .write_gate
+            .acquire_exclusive(
+                "t1",
+                "other",
+                Duration::from_secs(1),
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap();
+        let start = tokio::time::Instant::now();
+        let res = shared_permit(&ctx, "t1").await;
+        assert!(matches!(res, Err(Error::Busy)));
+        assert!(start.elapsed() >= Duration::from_secs(3));
+        excl.release().await.unwrap();
     }
 }

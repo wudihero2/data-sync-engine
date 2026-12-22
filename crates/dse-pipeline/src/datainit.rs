@@ -533,21 +533,28 @@ async fn write_snapshot(
     Ok(total)
 }
 
-/// One split with retries. Every attempt re-reads the split from its start.
+/// One split with retries. Every attempt re-reads the split from its start with
+/// exponential jittered backoff between retries.
 async fn write_split(job: &SnapshotJob, split: &Split) -> Result<u64> {
     let mut attempt = 1;
+    let mut backoff = crate::stream::RetryBackoff::new(
+        &format!("{}:split-{}", job.schema.table, split.id),
+        job.ctx.settings.poll_interval,
+    );
     loop {
         match write_split_attempt(job, split, attempt).await {
             Ok(rows) => return Ok(rows),
             Err(e) if attempt < SPLIT_ATTEMPTS && !matches!(e, Error::Conflict) => {
+                let delay = backoff.next_for(&e);
                 tracing::warn!(
                     table = %job.schema.table,
                     split = split.id,
                     attempt,
+                    delay_ms = delay.as_millis() as u64,
                     error = %e,
                     "DataInit snapshot split failed; retrying it from the start"
                 );
-                tokio::time::sleep(job.ctx.settings.poll_interval).await;
+                tokio::time::sleep(delay).await;
                 attempt += 1;
             }
             Err(e) => return Err(e),
@@ -882,5 +889,189 @@ mod backup_reconcile_tests {
         let before = admin.reconciled.lock().unwrap().len();
         rotate_backups(&admin, &config, "lot", 9).await.unwrap();
         assert_eq!(admin.reconciled.lock().unwrap().len(), before);
+    }
+}
+
+#[cfg(test)]
+mod split_retry_backoff_tests {
+    use super::*;
+    use crate::{PipelineSettings, SinkAdmin, Sinks, Stores, WallClock};
+    use dse_coord_local::Clock;
+    use dse_core::meta_columns::MetaColumnNames;
+    use dse_core::traits::{SecretProvider, Source, SourceCapabilities};
+    use dse_core::{Split, SplitPayload};
+    use dse_engine::testkit::lot_schema;
+    use dse_engine::{FakeDoris, MemoryNotifier};
+    use dse_sink_doris::ddl::TableDdl;
+    use dse_sink_doris::swap::{BackupDrop, BackupRotation};
+
+    struct NoSecrets;
+    #[async_trait::async_trait]
+    impl SecretProvider for NoSecrets {
+        async fn resolve(&self, _: &str) -> Result<String> {
+            Err(Error::NotFound)
+        }
+    }
+
+    struct NoopAdmin;
+    #[async_trait::async_trait]
+    impl SinkAdmin for NoopAdmin {
+        fn bind(&self, _: &TableDdl) -> Result<()> {
+            Ok(())
+        }
+        async fn rename_meta_columns(
+            &self,
+            _: &TableDdl,
+            _: &MetaColumnNames,
+        ) -> Result<(TableDdl, String)> {
+            unreachable!()
+        }
+        async fn plan_backup_rotation(&self, table: &str) -> Result<BackupRotation> {
+            Ok(BackupRotation {
+                table: table.into(),
+                ..Default::default()
+            })
+        }
+        async fn execute_backup_rotation(&self, _: &BackupRotation) -> Result<Vec<BackupDrop>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct FailingSource {
+        attempt_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    struct FailingReader {
+        attempt_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Source for FailingReader {
+        fn capabilities(&self) -> SourceCapabilities {
+            SourceCapabilities::default()
+        }
+        async fn read(&mut self, _: &Split) -> Result<Option<RecordBatch>> {
+            self.attempt_times
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            Err(Error::Backend("transient oracle error".into()))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl EngineSource for FailingSource {
+        fn source_name(&self) -> &str {
+            "SRC"
+        }
+        fn open_reader(&self) -> Box<dyn Source> {
+            Box::new(FailingReader {
+                attempt_times: Arc::clone(&self.attempt_times),
+            })
+        }
+        async fn read_split_all(&self, _: &Split) -> Result<Vec<RecordBatch>> {
+            unreachable!()
+        }
+        async fn plan_snapshot_splits(&self, _: u64, _: &str, _: usize) -> Result<Vec<Split>> {
+            unreachable!()
+        }
+        async fn max_serial_id(&self, _: &str) -> Result<Option<u64>> {
+            Ok(Some(0))
+        }
+        async fn max_watermark(&self, _: &str) -> Result<Option<i64>> {
+            Ok(None)
+        }
+        async fn binary_search_serial_by_time(&self, _: &str, _: i64) -> Result<Option<u64>> {
+            Ok(None)
+        }
+        async fn reconcile_cdc_distinct_count(&self, _: &str, _: u64, _: u64) -> Result<u64> {
+            Ok(0)
+        }
+        fn current_time_ms(&self) -> i64 {
+            0
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn datainit_split_retry_uses_exponential_jittered_backoff() {
+        let clock: Arc<dyn Clock> = Arc::new(WallClock);
+        let doris = Arc::new(FakeDoris::default());
+        let times_a = Arc::new(Mutex::new(Vec::new()));
+        let source_a: Arc<dyn EngineSource> = Arc::new(FailingSource {
+            attempt_times: Arc::clone(&times_a),
+        });
+        let settings = PipelineSettings {
+            poll_interval: Duration::from_millis(500),
+            ..Default::default()
+        };
+        let ctx = PipelineContext::new(
+            "w1",
+            Stores::local(Arc::clone(&clock)),
+            Arc::new(MemoryNotifier::new()),
+            Arc::clone(&clock),
+            Arc::new(NoSecrets),
+            Sinks {
+                log: doris.clone(),
+                applier: doris.clone(),
+                writer: doris.clone(),
+                swap: doris.clone(),
+                admin: Arc::new(NoopAdmin),
+            },
+            settings,
+        );
+        ctx.add_source(Arc::clone(&source_a)).unwrap();
+        let schema = lot_schema("lot");
+        let job = SnapshotJob {
+            ctx,
+            schema,
+            source: source_a,
+            queue: Mutex::new(VecDeque::new()),
+            ids: Mutex::new(Snowflake::new(1).unwrap()),
+            epoch: 1,
+            seq: 1,
+            job_id: 99,
+            load_rows: 100,
+        };
+        let split_1 = Split {
+            id: 1,
+            job_id: 99,
+            table: "lot".into(),
+            partition: None,
+            payload: SplitPayload::Serial {
+                lower: Some(0),
+                upper: Some(10),
+            },
+            estimated_rows: None,
+        };
+        let split_2 = Split {
+            id: 2,
+            ..split_1.clone()
+        };
+
+        let err = write_split(&job, &split_1).await.unwrap_err();
+        assert!(err.to_string().contains("transient oracle error"));
+        let ts1 = times_a.lock().unwrap().clone();
+        assert_eq!(ts1.len(), SPLIT_ATTEMPTS as usize);
+        let d1 = ts1[1].duration_since(ts1[0]);
+        let d2 = ts1[2].duration_since(ts1[1]);
+        assert!(
+            d2 > d1,
+            "second retry delay ({d2:?}) must exceed first ({d1:?})"
+        );
+        assert!(
+            d1 >= Duration::from_millis(375) && d1 <= Duration::from_millis(625),
+            "first delay out of +/-25% jitter range: {d1:?}"
+        );
+        assert!(
+            d2 >= Duration::from_millis(750) && d2 <= Duration::from_millis(1250),
+            "second delay out of +/-25% jitter range: {d2:?}"
+        );
+
+        // A sibling split gets a different jittered delay (no thundering herd).
+        times_a.lock().unwrap().clear();
+        let _ = write_split(&job, &split_2).await.unwrap_err();
+        let ts2 = times_a.lock().unwrap().clone();
+        let d1_sibling = ts2[1].duration_since(ts2[0]);
+        assert_ne!(d1, d1_sibling, "sibling splits should jitter independently");
     }
 }
