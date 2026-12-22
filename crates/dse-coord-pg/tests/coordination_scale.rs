@@ -79,16 +79,9 @@ async fn worker(
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let snapshot = held.lock().unwrap().clone();
-                let mut renewals = tokio::task::JoinSet::new();
-                for item in snapshot {
-                    let coord = coord.clone();
-                    renewals.spawn(async move {
-                        let result = coord.renew(&item.lease, Duration::from_secs(20)).await;
-                        (item, result)
-                    });
-                }
-                while let Some(result) = renewals.join_next().await {
-                    let (item, renewed) = result.unwrap();
+                let leases: Vec<_> = snapshot.iter().map(|i| i.lease.clone()).collect();
+                let outcomes = coord.renew_many(&leases, Duration::from_secs(20)).await;
+                for (item, renewed) in snapshot.into_iter().zip(outcomes) {
                     if renewed.is_ok() {
                         sink.lock()
                             .unwrap()

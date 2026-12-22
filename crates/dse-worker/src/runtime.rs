@@ -197,9 +197,9 @@ impl JobExecutor for StubJobExecutor {
 ///   it has run this long on its current worker, and a worker that handed a table off rejects
 ///   re-leasing that table for this long, so tables do not bounce between workers.
 ///
-/// Fair share is `ceil(cdc_stream tables / live workers)`, with tables counted from the
+/// The balance target is `max - min <= 1` (`floor(cdc_stream tables / live workers)`), with tables counted from the
 /// work queue (`RuntimeInspector`, not-done items) and live workers from `WorkerRegistry`. A
-/// worker running more than `share + 1` streams hands off at most one per lease renew interval
+/// worker running more than the floor while another live worker holds at least two fewer hands off at most one per lease renew interval
 /// by asking the job to drain ([`JobExecutor::request_drain`]) and requeueing it through the
 /// same path as a shutdown drain; idle workers then lease it normally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,15 +329,23 @@ impl Balance {
         self.min_live + 2 <= self.own
     }
 
-    /// Lease more streams unless this worker is at `share + 1` and another live worker has room.
-    /// Never refuses when nobody else could take the stream, so items cannot be stranded.
-    fn accepts_more(&self) -> bool {
-        self.own <= self.share || !self.someone_has_room()
+    /// `floor(tables / live)`: above this a worker only keeps a stream while nobody has room.
+    fn floor(&self) -> usize {
+        self.tables / self.live.max(1)
     }
 
-    /// Hand one stream off: above `share + 1`, and another live worker has room.
+    /// Lease more streams unless a handoff would immediately be due (so a receiver never hands
+    /// the stream straight back). Never refuses when nobody else could take the stream, so
+    /// items cannot be stranded.
+    fn accepts_more(&self) -> bool {
+        !self.should_hand_off()
+    }
+
+    /// Hand one stream off: above `floor(tables / live)` and another live worker holds at
+    /// least two fewer. Each move strictly shrinks the spread, so the cluster converges to
+    /// `max - min <= 1` without oscillation.
     fn should_hand_off(&self) -> bool {
-        self.own > self.share + 1 && self.someone_has_room()
+        self.own > self.floor() && self.someone_has_room()
     }
 }
 
@@ -1095,38 +1103,61 @@ impl RunningWorker {
                     };
 
                     if !due.is_empty() {
-                        for (split_id, split_table, split_lease, ora_l, dor_l) in due {
+                        // Concurrency slots renew one by one (a handful per worker); the
+                        // work leases, one per table, renew in set-based batches below.
+                        for (_, _, _, ora_l, dor_l) in &due {
                             if shutdown.is_shutdown() {
                                 break;
                             }
-                            if let Some(ref l) = ora_l {
+                            if let Some(l) = ora_l {
                                 let _ = tokio::time::timeout(
                                     per_call_timeout,
                                     stores.concurrency_limiter.renew(l, lease_ttl),
                                 )
                                 .await;
                             }
-                            if let Some(ref l) = dor_l {
+                            if let Some(l) = dor_l {
                                 let _ = tokio::time::timeout(
                                     per_call_timeout,
                                     stores.concurrency_limiter.renew(l, lease_ttl),
                                 )
                                 .await;
                             }
-                            match tokio::time::timeout(
-                                per_call_timeout,
-                                stores.work_queue.renew(&split_lease, lease_ttl),
-                            )
-                            .await
-                            {
-                                Ok(Ok(())) => {
+                        }
+                        if shutdown.is_shutdown() {
+                            continue;
+                        }
+                        let batch: Vec<dse_core::traits::Lease> =
+                            due.iter().map(|d| d.2.clone()).collect();
+                        let statements =
+                            u32::try_from(batch.len().div_ceil(256).max(1)).unwrap_or(u32::MAX);
+                        let mut outcomes: Vec<Option<Result<()>>> = match tokio::time::timeout(
+                            per_call_timeout.saturating_mul(statements),
+                            stores.work_queue.renew_many(&batch, lease_ttl),
+                        )
+                        .await
+                        {
+                            Ok(v) if v.len() == batch.len() => v.into_iter().map(Some).collect(),
+                            Ok(_) => batch
+                                .iter()
+                                .map(|_| {
+                                    Some(Err(Error::Backend("renew_many length mismatch".into())))
+                                })
+                                .collect(),
+                            Err(_) => batch.iter().map(|_| None).collect(),
+                        };
+                        for ((split_id, split_table, _, _, _), outcome) in
+                            due.into_iter().zip(outcomes.drain(..))
+                        {
+                            match outcome {
+                                Some(Ok(())) => {
                                     if let Some(entry) = lock_std(&leases).get_mut(&split_id) {
                                         entry.next_due =
                                             tokio::time::Instant::now() + renew_interval;
                                     }
                                 }
                                 // Fenced: someone else may own the item now.
-                                Ok(Err(
+                                Some(Err(
                                     e @ (Error::StaleToken
                                     | Error::NotFound
                                     | Error::InvalidInput(_)),
@@ -1149,7 +1180,7 @@ impl RunningWorker {
                                 }
                                 // Transient (e.g. no leader during a k8s handover) or timeout:
                                 // keep the item and retry next interval.
-                                Ok(Err(e)) => {
+                                Some(Err(e)) => {
                                     warn!(
                                         worker_id = %worker_id,
                                         split_id,
@@ -1162,7 +1193,7 @@ impl RunningWorker {
                                             tokio::time::Instant::now() + renew_interval;
                                     }
                                 }
-                                Err(_) => {
+                                None => {
                                     warn!(
                                         worker_id = %worker_id,
                                         split_id,
@@ -1296,7 +1327,7 @@ impl RunningWorker {
                             let is_cdc_stream = is_cdc_stream_split(&item.split);
 
                             // A table this worker just handed off, or any stream while this
-                            // worker leases `share + 1` and another live worker has room, goes
+                            // worker is above `floor(tables / live)` and another live worker has room, goes
                             // back to the queue for another worker instead of piling up here.
                             if is_cdc_stream && rebalance.enabled {
                                 let cooling = {
@@ -1778,12 +1809,18 @@ mod rebalance_tests {
     }
 
     #[test]
-    fn hands_off_youngest_eligible_only_above_share_plus_one() {
+    fn hands_off_youngest_eligible_only_above_floor_with_room() {
         let now = Instant::now() + Duration::from_secs(1000);
         let cd = Duration::from_secs(30);
-        // 6 tables, 2 workers: share 3; "a" keeps up to 4.
+        // 6 tables, 2 workers: floor 3; 4 vs 2 is max-min == 2, so "a" hands one off,
+        // but 3 vs 3 stays put.
         let b4 = balance(&["a", "a", "a", "a", "b", "b"], &["a", "b"], "a");
-        assert_eq!(pick_handoff(&streams(&[100; 4], now), &b4, now, cd), None);
+        assert_eq!(
+            pick_handoff(&streams(&[100; 4], now), &b4, now, cd),
+            Some(3)
+        );
+        let b33 = balance(&["a", "a", "a", "b", "b", "b"], &["a", "b"], "a");
+        assert_eq!(pick_handoff(&streams(&[100; 3], now), &b33, now, cd), None);
         let b6 = balance(&["a"; 6], &["a", "b"], "a");
         // Stream 2 is the youngest past the cooldown; stream 4 is still cooling.
         let s = streams(&[100, 90, 40, 80, 5, 100], now);
@@ -1811,13 +1848,13 @@ mod rebalance_tests {
         let w1 = balance(&owners, &live, "w1");
         let w3 = balance(&owners, &live, "w3");
         assert_eq!((w1.share, w1.own, w1.min_live), (7, 8, 0));
-        assert!(!w1.accepts_more(), "w1 is above share and w3 has room");
+        assert!(!w1.accepts_more(), "w1 is above floor and w3 has room");
         assert!(w3.accepts_more());
-        // Everyone at share + 1 and nobody with room: accept rather than strand.
+        // Nobody has room: accept rather than strand.
         let full = balance(&["a", "a", "b", "b", "c", "c", ""], &["a", "b", "c"], "a");
         assert_eq!(full.share, 3);
         assert!(full.accepts_more());
-        // Above share + 1 but nobody has room: no handoff.
+        // Above the floor but nobody has room: no handoff.
         let even = balance(&["a", "a", "a", "b", "b", "b"], &["a", "b"], "a");
         assert!(!even.should_hand_off());
     }
@@ -1863,5 +1900,89 @@ mod rebalance_tests {
         s.get_mut(&0).unwrap().handing_off = true;
         let b = balance(&["a"; 6], &["a", "b"], "a");
         assert_eq!(pick_handoff(&s, &b, now, Duration::ZERO), None);
+    }
+
+    /// Per worker lease counts as a [`Balance`] seen from worker `me`.
+    fn bal(counts: &[usize], pending: usize, me: usize) -> Balance {
+        let live: Vec<String> = (0..counts.len()).map(|i| format!("w{i}")).collect();
+        let mut owners: Vec<String> = Vec::new();
+        for (i, n) in counts.iter().enumerate() {
+            owners.extend(std::iter::repeat_n(live[i].clone(), *n));
+        }
+        owners.extend(std::iter::repeat_n(String::new(), pending));
+        let o: Vec<&str> = owners.iter().map(String::as_str).collect();
+        let l: Vec<&str> = live.iter().map(String::as_str).collect();
+        balance(&o, &l, &live[me])
+    }
+
+    /// Round simulation: every worker hands off at most one stream per round, then one pending
+    /// item goes to the first accepting worker in a rotating order. Returns the number of
+    /// handoffs; panics if it does not settle.
+    fn converge(mut counts: Vec<usize>, mut pending: usize) -> usize {
+        let n = counts.len();
+        let mut moves = 0;
+        for round in 0..200 {
+            let mut changed = false;
+            for w in 0..n {
+                if bal(&counts, pending, w).should_hand_off() {
+                    counts[w] -= 1;
+                    pending += 1;
+                    moves += 1;
+                    changed = true;
+                }
+            }
+            for k in 0..n {
+                let w = (k + round) % n;
+                if pending > 0 && bal(&counts, pending, w).accepts_more() {
+                    counts[w] += 1;
+                    pending -= 1;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        assert_eq!(pending, 0, "stranded items: {counts:?}");
+        let (max, min) = (counts.iter().max().unwrap(), counts.iter().min().unwrap());
+        assert!(max - min <= 1, "not converged: {counts:?}");
+        moves
+    }
+
+    #[test]
+    fn stable_distributions_do_not_hand_off() {
+        for counts in [&[4, 4, 4, 4, 4][..], &[3, 3, 2, 2, 2], &[1, 0, 0], &[3, 3]] {
+            for me in 0..counts.len() {
+                assert!(!bal(counts, 0, me).should_hand_off(), "{counts:?} w{me}");
+            }
+        }
+    }
+
+    #[test]
+    fn rebalance_converges_without_ping_pong() {
+        let cases: [(&[usize], usize); 8] = [
+            (&[2, 3, 2, 0, 3], 0),
+            (&[3, 3, 3, 2, 0], 0),
+            (&[10, 10, 0, 0, 0], 0),
+            (&[20, 0, 0, 0, 0], 0),
+            (&[7, 7, 6, 0, 0], 0),
+            (&[5, 5, 0], 0),
+            (&[3, 3, 3, 0, 0], 2),
+            (&[1, 1, 0, 0, 0], 0),
+        ];
+        for (counts, pending) in cases {
+            let total: usize = counts.iter().sum::<usize>() + pending;
+            let moves = converge(counts.to_vec(), pending);
+            // Bounded: a pending item may land on a non-minimum worker first, so some move twice.
+            assert!(
+                moves <= 2 * total,
+                "{counts:?}: {moves} moves for {total} tables"
+            );
+        }
+        assert_eq!(bal(&[2, 3, 2, 0, 3], 0, 1).floor(), 2);
+        assert!(bal(&[2, 3, 2, 0, 3], 0, 1).should_hand_off());
+        assert!(bal(&[3, 3, 3, 2, 0], 0, 0).should_hand_off());
+        assert!(bal(&[3, 3, 3, 2, 0], 0, 3).accepts_more());
+        assert!(!bal(&[4, 4, 4, 4, 0], 0, 0).accepts_more());
     }
 }

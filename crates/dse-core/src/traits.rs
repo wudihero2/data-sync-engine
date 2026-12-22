@@ -86,6 +86,17 @@ pub trait WorkQueue: Send + Sync {
     async fn enqueue(&self, split: Split) -> Result<()>;
     async fn lease(&self, worker: &str, n: usize, ttl: Duration) -> Result<Vec<LeasedSplit>>;
     async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()>;
+    /// Renew many work leases at once. The result has one entry per input lease, in order, with
+    /// exactly the outcome [`Self::renew`] would give that lease (`StaleToken` when the owner or
+    /// token no longer matches or the lease expired). One lost lease never fails the others.
+    /// The default loops [`Self::renew`]; backends with a set-based statement override it.
+    async fn renew_many(&self, leases: &[Lease], ttl: Duration) -> Vec<Result<()>> {
+        let mut out = Vec::with_capacity(leases.len());
+        for lease in leases {
+            out.push(self.renew(lease, ttl).await);
+        }
+        out
+    }
     async fn complete(&self, lease: &Lease) -> Result<()>;
     /// Retryable failures return work to pending; terminal failures stay failed.
     async fn fail(&self, lease: &Lease, retryable: bool) -> Result<()>;
