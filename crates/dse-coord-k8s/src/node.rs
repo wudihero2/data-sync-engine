@@ -14,7 +14,7 @@ use crate::lease::{K8sLeaseConfig, K8sLeaseElection, LeaderRecord};
 use crate::rpc::{
     LeaseAcquireReq, LeaseOnlyReq, LeaseRenewReq, LimitAcquireReq, RpcClient, RpcServerState,
     TriggerClaimReq, TriggerClaimResp, WireLease, WireLeaseInfo, WireLeasedSplit, WireWorkItemInfo,
-    WireWorkerRecord, WorkEnqueueReq, WorkFailReq, WorkLeaseReq, WorkResubmitReq,
+    WireWorkerRecord, WorkEnqueueReq, WorkFailReq, WorkLeaseReq, WorkRerunReq, WorkResubmitReq,
     WorkerDeregisterReq, WorkerHeartbeatReq, WorkerRegisterReq, build_internal_router,
 };
 use crate::secret::SharedSecret;
@@ -1152,9 +1152,38 @@ impl WorkQueue for K8sCoordNode {
     }
 
     async fn fail(&self, lease: &Lease, retryable: bool) -> Result<()> {
-        let r = self.fail_work(lease, retryable).await;
+        let r = self.fail_work(lease, retryable, None).await;
         self.forget_work(&lease.key);
         r
+    }
+
+    async fn fail_with_reason(
+        &self,
+        lease: &Lease,
+        retryable: bool,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        let r = self.fail_work(lease, retryable, reason).await;
+        self.forget_work(&lease.key);
+        r
+    }
+
+    async fn rerun(&self, split_id: u64) -> Result<()> {
+        self.route_op(
+            |st| async move { st.work_rerun(split_id).await },
+            |rpc, addr, term| async move {
+                let resp_term = rpc
+                    .post_void(
+                        &addr,
+                        "/internal/v1/work/rerun",
+                        term,
+                        &WorkRerunReq { split_id },
+                    )
+                    .await?;
+                Ok(((), resp_term))
+            },
+        )
+        .await
     }
 }
 
@@ -1213,15 +1242,21 @@ impl K8sCoordNode {
         .await
     }
 
-    async fn fail_work(&self, lease: &Lease, retryable: bool) -> Result<()> {
+    async fn fail_work(&self, lease: &Lease, retryable: bool, reason: Option<&str>) -> Result<()> {
         let l = lease.clone();
+        let reason_owned = reason.map(str::to_string);
         self.route_op(
             |st| {
                 let l = l.clone();
-                async move { st.work_fail(&l, retryable).await }
+                let reason_owned = reason_owned.clone();
+                async move {
+                    st.work_fail_with_reason(&l, retryable, reason_owned.as_deref())
+                        .await
+                }
             },
             |rpc, addr, term| {
                 let l = l.clone();
+                let reason_owned = reason_owned.clone();
                 async move {
                     let resp_term = rpc
                         .post_void(
@@ -1231,6 +1266,7 @@ impl K8sCoordNode {
                             &WorkFailReq {
                                 lease: l.into(),
                                 retryable,
+                                reason: reason_owned,
                             },
                         )
                         .await?;
@@ -1506,7 +1542,7 @@ impl RuntimeInspector for K8sCoordNode {
         // An older leader ignores `active` and returns finished items too.
         Ok(items
             .into_iter()
-            .filter(|w| w.state != dse_core::traits::WorkItemState::Done)
+            .filter(|w| !w.state.is_terminal())
             .collect())
     }
 

@@ -38,11 +38,26 @@ struct HeldWorker {
     heartbeat: Duration,
     until: Duration,
 }
+/// Stored state of one work item in [`Local`] and in [`CoordinationExport`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkRecord {
+    pub split: Split,
+    pub done: bool,
+    pub failed: bool,
+    pub failure_reason: Option<String>,
+}
+
+impl WorkRecord {
+    pub fn is_terminal(&self) -> bool {
+        self.done || self.failed
+    }
+}
+
 #[derive(Default)]
 struct Data {
     token: u64,
     leases: BTreeMap<String, Held>,
-    work: BTreeMap<u64, (Split, bool)>,
+    work: BTreeMap<u64, WorkRecord>,
     fires: BTreeSet<(String, DateTime<Utc>)>,
     limits: BTreeMap<String, usize>,
     checkpoints: BTreeMap<String, Checkpoint>,
@@ -125,7 +140,7 @@ impl Local {
         d.leases.get_mut(&l.key).unwrap().until = self.clock.now();
         Ok(())
     }
-    async fn finish(&self, l: &Lease, retry: bool) -> Result<()> {
+    async fn complete_inner(&self, l: &Lease) -> Result<()> {
         let mut d = self.data.lock().await;
         self.validate(&d, l)?;
         let id = l
@@ -133,7 +148,31 @@ impl Local {
             .strip_prefix("work:")
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or(Error::StaleToken)?;
-        d.work.get_mut(&id).ok_or(Error::NotFound)?.1 = !retry;
+        let rec = d.work.get_mut(&id).ok_or(Error::NotFound)?;
+        rec.done = true;
+        rec.failed = false;
+        rec.failure_reason = None;
+        d.leases.get_mut(&l.key).unwrap().until = self.clock.now();
+        Ok(())
+    }
+    async fn fail_inner(&self, l: &Lease, retryable: bool, reason: Option<&str>) -> Result<()> {
+        let mut d = self.data.lock().await;
+        self.validate(&d, l)?;
+        let id = l
+            .key
+            .strip_prefix("work:")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(Error::StaleToken)?;
+        let rec = d.work.get_mut(&id).ok_or(Error::NotFound)?;
+        if retryable {
+            rec.done = false;
+            rec.failed = false;
+            rec.failure_reason = None;
+        } else {
+            rec.done = false;
+            rec.failed = true;
+            rec.failure_reason = reason.map(str::to_string);
+        }
         d.leases.get_mut(&l.key).unwrap().until = self.clock.now();
         Ok(())
     }
@@ -174,7 +213,15 @@ impl WorkQueue for Local {
         if d.work.contains_key(&split.id) {
             return Err(Error::Conflict);
         }
-        d.work.insert(split.id, (split, false));
+        d.work.insert(
+            split.id,
+            WorkRecord {
+                split,
+                done: false,
+                failed: false,
+                failure_reason: None,
+            },
+        );
         Ok(())
     }
     async fn lease(&self, worker: &str, n: usize, ttl: Duration) -> Result<Vec<LeasedSplit>> {
@@ -183,8 +230,8 @@ impl WorkQueue for Local {
         let mut splits: Vec<_> = d
             .work
             .values()
-            .filter(|(_, done)| !*done)
-            .map(|(s, _)| s.clone())
+            .filter(|r| !r.is_terminal())
+            .map(|r| r.split.clone())
             .collect();
         splits.sort_by_key(|s| (std::cmp::Reverse(s.estimated_rows.unwrap_or(0)), s.id));
         let mut result = Vec::new();
@@ -202,10 +249,29 @@ impl WorkQueue for Local {
         self.renew_inner(l, ttl).await
     }
     async fn complete(&self, l: &Lease) -> Result<()> {
-        self.finish(l, false).await
+        self.complete_inner(l).await
     }
     async fn fail(&self, l: &Lease, retryable: bool) -> Result<()> {
-        self.finish(l, retryable).await
+        self.fail_inner(l, retryable, None).await
+    }
+    async fn fail_with_reason(
+        &self,
+        l: &Lease,
+        retryable: bool,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        self.fail_inner(l, retryable, reason).await
+    }
+    async fn rerun(&self, split_id: u64) -> Result<()> {
+        let mut d = self.data.lock().await;
+        let rec = d.work.get_mut(&split_id).ok_or(Error::NotFound)?;
+        if !rec.failed {
+            return Err(Error::Conflict);
+        }
+        rec.failed = false;
+        rec.done = false;
+        rec.failure_reason = None;
+        Ok(())
     }
 }
 #[async_trait]
@@ -404,42 +470,53 @@ impl RuntimeInspector for Local {
 }
 
 impl Local {
-    /// Work items, not-done first; `active_only` skips `Done` items before cloning.
+    /// Work items, active first, then failed, then done; `active_only` skips terminal
+    /// (`Done` and `Failed`) items before cloning.
     async fn work_items(&self, limit: usize, active_only: bool) -> Result<Vec<WorkItemInfo>> {
         let now = self.clock.now();
         let d = self.data.lock().await;
-        let mut items: Vec<&(Split, bool)> = d
+        let mut items: Vec<&WorkRecord> = d
             .work
             .values()
-            .filter(|(_, done)| !(active_only && *done))
+            .filter(|r| !(active_only && r.is_terminal()))
             .collect();
-        items.sort_by_key(|(s, done)| {
+        items.sort_by_key(|r| {
             (
-                *done,
-                std::cmp::Reverse(s.estimated_rows.unwrap_or(0)),
-                s.id,
+                r.is_terminal(),
+                r.done,
+                std::cmp::Reverse(r.split.estimated_rows.unwrap_or(0)),
+                r.split.id,
             )
         });
         let take_n = if limit == 0 { items.len() } else { limit };
         Ok(items
             .into_iter()
             .take(take_n)
-            .map(|(split, done)| {
-                let lease_key = format!("work:{}", split.id);
+            .map(|r| {
+                let lease_key = format!("work:{}", r.split.id);
                 let active_lease = d.leases.get(&lease_key).filter(|h| h.until > now);
-                let state = if *done {
+                let state = if r.done {
                     WorkItemState::Done
+                } else if r.failed {
+                    WorkItemState::Failed
                 } else if active_lease.is_some() {
                     WorkItemState::Leased
                 } else {
                     WorkItemState::Pending
                 };
                 WorkItemInfo {
-                    split: split.clone(),
+                    split: r.split.clone(),
                     state,
-                    owner: active_lease.map(|h| h.lease.owner.clone()),
-                    token: active_lease.map(|h| h.lease.token),
-                    expires_at: active_lease.map(|h| self.wall_time(h.until)),
+                    owner: (!r.is_terminal())
+                        .then(|| active_lease.map(|h| h.lease.owner.clone()))
+                        .flatten(),
+                    token: (!r.is_terminal())
+                        .then(|| active_lease.map(|h| h.lease.token))
+                        .flatten(),
+                    expires_at: (!r.is_terminal())
+                        .then(|| active_lease.map(|h| self.wall_time(h.until)))
+                        .flatten(),
+                    failure_reason: r.failed.then(|| r.failure_reason.clone()).flatten(),
                 }
             })
             .collect())
@@ -450,7 +527,7 @@ impl Local {
 /// limits) for a leader snapshot. Lease deadlines are wall-clock instants.
 #[derive(Debug, Clone, Default)]
 pub struct CoordinationExport {
-    pub work: Vec<(Split, bool)>,
+    pub work: Vec<WorkRecord>,
     pub leases: Vec<(Lease, DateTime<Utc>)>,
     pub fires: Vec<(String, DateTime<Utc>)>,
     pub limits: Vec<(String, usize)>,
@@ -478,13 +555,13 @@ impl Local {
     /// overrides existing entries.
     pub async fn restore_coordination(
         &self,
-        work: Vec<(Split, bool)>,
+        work: Vec<WorkRecord>,
         fires: Vec<(String, DateTime<Utc>)>,
         limits: Vec<(String, usize)>,
     ) {
         let mut d = self.data.lock().await;
-        for (split, done) in work {
-            d.work.entry(split.id).or_insert((split, done));
+        for rec in work {
+            d.work.entry(rec.split.id).or_insert(rec);
         }
         d.fires.extend(fires);
         for (scope, limit) in limits {
@@ -492,17 +569,23 @@ impl Local {
         }
     }
 
-    /// `Some(done)` if work item `id` exists.
+    /// `Some(terminal)` (`done || failed`) if work item `id` exists.
     pub async fn work_state(&self, id: u64) -> Option<bool> {
-        self.data.lock().await.work.get(&id).map(|(_, done)| *done)
+        self.data
+            .lock()
+            .await
+            .work
+            .get(&id)
+            .map(WorkRecord::is_terminal)
     }
 
-    /// Drop only terminal queue entries and the fire keys `retired` selects, after the
-    /// caller published their durable replacement.
+    /// Drop only `Done` queue entries (never `Failed` entries so operators can inspect/rerun
+    /// them) and the fire keys `retired` selects, after the caller published their durable
+    /// replacement.
     pub async fn prune_finished(&self, ids: &[u64], retired: impl Fn(&str, DateTime<Utc>) -> bool) {
         let mut d = self.data.lock().await;
         for id in ids {
-            if d.work.get(id).is_some_and(|(_, done)| *done) {
+            if d.work.get(id).is_some_and(|r| r.done) {
                 d.work.remove(id);
                 d.leases.remove(&format!("work:{id}"));
             }
@@ -511,19 +594,30 @@ impl Local {
             .retain(|(schedule, fire_at)| !retired(schedule, *fire_at));
     }
 
-    /// Insert `split` if missing, or mark an existing item not done.
+    /// Insert `split` if missing, or mark an existing non-terminal item pending.
     pub async fn reopen_work(&self, split: Split) {
         let mut d = self.data.lock().await;
         d.work
             .entry(split.id)
-            .and_modify(|e| e.1 = false)
-            .or_insert((split, false));
+            .and_modify(|e| {
+                e.done = false;
+                e.failed = false;
+                e.failure_reason = None;
+            })
+            .or_insert(WorkRecord {
+                split,
+                done: false,
+                failed: false,
+                failure_reason: None,
+            });
     }
 
     /// Mark work item `id` done without a lease (superseded by another item).
     pub async fn retire_work(&self, id: u64) {
         if let Some(e) = self.data.lock().await.work.get_mut(&id) {
-            e.1 = true;
+            e.done = true;
+            e.failed = false;
+            e.failure_reason = None;
         }
     }
 

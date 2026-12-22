@@ -29,12 +29,14 @@ CREATE TABLE IF NOT EXISTS dse_lease (
     expires_us INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS dse_work (
-    id       TEXT PRIMARY KEY,
-    split    TEXT NOT NULL,
-    est_rows TEXT NOT NULL,
-    done     INTEGER NOT NULL DEFAULT 0
+    id             TEXT PRIMARY KEY,
+    split          TEXT NOT NULL,
+    est_rows       TEXT NOT NULL,
+    done           INTEGER NOT NULL DEFAULT 0,
+    failed         INTEGER NOT NULL DEFAULT 0,
+    failure_reason TEXT
 );
-CREATE INDEX IF NOT EXISTS dse_work_pending ON dse_work (done, est_rows DESC, id);
+CREATE INDEX IF NOT EXISTS dse_work_pending ON dse_work (done, failed, est_rows DESC, id);
 CREATE TABLE IF NOT EXISTS dse_fire (
     schedule_id TEXT NOT NULL,
     fire_us     INTEGER NOT NULL,
@@ -201,16 +203,40 @@ impl SqliteCoord {
         tx.commit().await.map_err(err)
     }
 
-    async fn finish(&self, l: &Lease, retry: bool) -> Result<()> {
+    async fn complete_inner(&self, l: &Lease) -> Result<()> {
         let id = l.key.strip_prefix("work:").ok_or(Error::StaleToken)?;
         let mut tx = self.db.begin_write().await?;
         Self::end_lease(&mut tx, self.now_us(), l).await?;
-        sqlx::query("UPDATE dse_work SET done = ? WHERE id = ?")
-            .bind(!retry)
+        sqlx::query("UPDATE dse_work SET done = 1, failed = 0, failure_reason = NULL WHERE id = ?")
             .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(err)?;
+        tx.commit().await.map_err(err)
+    }
+
+    async fn fail_inner(&self, l: &Lease, retryable: bool, reason: Option<&str>) -> Result<()> {
+        let id = l.key.strip_prefix("work:").ok_or(Error::StaleToken)?;
+        let mut tx = self.db.begin_write().await?;
+        Self::end_lease(&mut tx, self.now_us(), l).await?;
+        if retryable {
+            sqlx::query(
+                "UPDATE dse_work SET done = 0, failed = 0, failure_reason = NULL WHERE id = ?",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        } else {
+            sqlx::query(
+                "UPDATE dse_work SET done = 0, failed = 1, failure_reason = ? WHERE id = ?",
+            )
+            .bind(reason)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        }
         tx.commit().await.map_err(err)
     }
 }
@@ -265,7 +291,7 @@ impl WorkQueue for SqliteCoord {
         }
         let mut tx = self.db.begin_write().await?;
         let rows = sqlx::query(
-            "SELECT w.id, w.split FROM dse_work w WHERE w.done = 0 AND NOT EXISTS \
+            "SELECT w.id, w.split FROM dse_work w WHERE w.done = 0 AND w.failed = 0 AND NOT EXISTS \
              (SELECT 1 FROM dse_lease l WHERE l.key = 'work:' || w.id AND l.expires_us > ?) \
              ORDER BY w.est_rows DESC, w.id LIMIT ?",
         )
@@ -298,10 +324,38 @@ impl WorkQueue for SqliteCoord {
         self.renew_key(l, d).await
     }
     async fn complete(&self, l: &Lease) -> Result<()> {
-        self.finish(l, false).await
+        self.complete_inner(l).await
     }
     async fn fail(&self, l: &Lease, retryable: bool) -> Result<()> {
-        self.finish(l, retryable).await
+        self.fail_inner(l, retryable, None).await
+    }
+    async fn fail_with_reason(
+        &self,
+        l: &Lease,
+        retryable: bool,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        self.fail_inner(l, retryable, reason).await
+    }
+    async fn rerun(&self, split_id: u64) -> Result<()> {
+        let id = split_id.to_string();
+        let mut tx = self.db.begin_write().await?;
+        let row = sqlx::query("SELECT failed FROM dse_work WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(err)?
+            .ok_or(Error::NotFound)?;
+        let failed: bool = row.get("failed");
+        if !failed {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("UPDATE dse_work SET failed = 0, done = 0, failure_reason = NULL WHERE id = ?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        tx.commit().await.map_err(err)
     }
 }
 
@@ -460,28 +514,37 @@ fn limit_i64(limit: usize) -> Result<i64> {
     }
 }
 
-#[async_trait]
-impl RuntimeInspector for SqliteCoord {
-    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+impl SqliteCoord {
+    async fn query_work_items(&self, limit: usize, active_only: bool) -> Result<Vec<WorkItemInfo>> {
         let now = self.now_us();
-        let rows = sqlx::query(
-            "SELECT w.split, w.done, l.owner, l.token, l.expires_us \
+        let sql = if active_only {
+            "SELECT w.split, w.done, w.failed, w.failure_reason, l.owner, l.token, l.expires_us \
              FROM dse_work w LEFT JOIN dse_lease l ON l.key = 'work:' || w.id \
-             ORDER BY w.done ASC, w.est_rows DESC, w.id ASC LIMIT ?",
-        )
-        .bind(limit_i64(limit)?)
-        .fetch_all(&self.db.pool)
-        .await
-        .map_err(err)?;
+             WHERE w.done = 0 AND w.failed = 0 \
+             ORDER BY w.est_rows DESC, w.id ASC LIMIT ?"
+        } else {
+            "SELECT w.split, w.done, w.failed, w.failure_reason, l.owner, l.token, l.expires_us \
+             FROM dse_work w LEFT JOIN dse_lease l ON l.key = 'work:' || w.id \
+             ORDER BY (w.done OR w.failed) ASC, w.done ASC, w.est_rows DESC, w.id ASC LIMIT ?"
+        };
+        let rows = sqlx::query(sql)
+            .bind(limit_i64(limit)?)
+            .fetch_all(&self.db.pool)
+            .await
+            .map_err(err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let split: Split = serde_json::from_value(parse_json(r.get::<&str, _>("split"))?)
                 .map_err(|e| Error::Backend(e.to_string()))?;
             let done: bool = r.get("done");
+            let failed: bool = r.get("failed");
+            let failure_reason: Option<String> = r.get("failure_reason");
             let expires: Option<i64> = r.get("expires_us");
-            let leased = expires.is_some_and(|e| e > now);
+            let leased = !done && !failed && expires.is_some_and(|e| e > now);
             let state = if done {
                 WorkItemState::Done
+            } else if failed {
+                WorkItemState::Failed
             } else if leased {
                 WorkItemState::Leased
             } else {
@@ -503,9 +566,21 @@ impl RuntimeInspector for SqliteCoord {
                 owner,
                 token,
                 expires_at,
+                failure_reason: failed.then_some(failure_reason).flatten(),
             });
         }
         Ok(out)
+    }
+}
+
+#[async_trait]
+impl RuntimeInspector for SqliteCoord {
+    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        self.query_work_items(limit, false).await
+    }
+
+    async fn list_active_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        self.query_work_items(limit, true).await
     }
 
     async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>> {

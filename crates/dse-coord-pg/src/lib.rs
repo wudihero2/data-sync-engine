@@ -47,10 +47,15 @@ impl PgCoord {
             .execute(&mut *tx)
             .await
             .map_err(err)?;
-        sqlx::raw_sql(include_str!("../migrations/001.sql"))
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
+        for migration in [
+            include_str!("../migrations/001.sql"),
+            include_str!("../migrations/002.sql"),
+        ] {
+            sqlx::raw_sql(migration)
+                .execute(&mut *tx)
+                .await
+                .map_err(err)?;
+        }
         tx.commit().await.map_err(err)?;
         Ok(Self { pool })
     }
@@ -197,7 +202,7 @@ impl PgCoord {
             Err(Error::StaleToken)
         }
     }
-    async fn finish(&self, l: &Lease, retry: bool) -> Result<()> {
+    async fn complete_inner(&self, l: &Lease) -> Result<()> {
         let id = l.key.strip_prefix("work:").ok_or(Error::StaleToken)?;
         let mut tx = self.begin_tx().await?;
         sqlx::query("SELECT id FROM dse_work WHERE id=$1 FOR UPDATE")
@@ -205,17 +210,65 @@ impl PgCoord {
             .fetch_optional(&mut *tx)
             .await
             .map_err(err)?;
-        let n=sqlx::query("UPDATE dse_lease SET expires=now() WHERE key=$1 AND owner=$2 AND token=$3 AND expires>now()")
-            .bind(&l.key).bind(&l.owner).bind(i64::try_from(l.token).map_err(|_|Error::StaleToken)?).execute(&mut *tx).await.map_err(err)?.rows_affected();
+        let n = sqlx::query(
+            "UPDATE dse_lease SET expires=now() WHERE key=$1 AND owner=$2 AND token=$3 AND expires>now()",
+        )
+        .bind(&l.key)
+        .bind(&l.owner)
+        .bind(i64::try_from(l.token).map_err(|_| Error::StaleToken)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?
+        .rows_affected();
         if n == 0 {
             return Err(Error::StaleToken);
         }
-        sqlx::query("UPDATE dse_work SET done=$2 WHERE id=$1")
+        sqlx::query("UPDATE dse_work SET done=true, failed=false, failure_reason=NULL WHERE id=$1")
             .bind(id)
-            .bind(!retry)
             .execute(&mut *tx)
             .await
             .map_err(err)?;
+        tx.commit().await.map_err(err)
+    }
+    async fn fail_inner(&self, l: &Lease, retryable: bool, reason: Option<&str>) -> Result<()> {
+        let id = l.key.strip_prefix("work:").ok_or(Error::StaleToken)?;
+        let mut tx = self.begin_tx().await?;
+        sqlx::query("SELECT id FROM dse_work WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(err)?;
+        let n = sqlx::query(
+            "UPDATE dse_lease SET expires=now() WHERE key=$1 AND owner=$2 AND token=$3 AND expires>now()",
+        )
+        .bind(&l.key)
+        .bind(&l.owner)
+        .bind(i64::try_from(l.token).map_err(|_| Error::StaleToken)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?
+        .rows_affected();
+        if n == 0 {
+            return Err(Error::StaleToken);
+        }
+        if retryable {
+            sqlx::query(
+                "UPDATE dse_work SET done=false, failed=false, failure_reason=NULL WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        } else {
+            sqlx::query(
+                "UPDATE dse_work SET done=false, failed=true, failure_reason=$2 WHERE id=$1",
+            )
+            .bind(id)
+            .bind(reason)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        }
         tx.commit().await.map_err(err)
     }
 }
@@ -260,7 +313,7 @@ impl WorkQueue for PgCoord {
         let mut tx = self.begin_tx().await?;
         let mut out = Vec::new();
         while out.len() < n {
-            let rows=sqlx::query("SELECT w.id,w.split FROM dse_work w WHERE NOT done AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) ORDER BY est_rows DESC,id LIMIT $1 FOR UPDATE OF w SKIP LOCKED")
+            let rows=sqlx::query("SELECT w.id,w.split FROM dse_work w WHERE NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) ORDER BY est_rows DESC,id LIMIT $1 FOR UPDATE OF w SKIP LOCKED")
             .bind(i64::try_from(n - out.len()).map_err(|_|Error::Overflow)?).fetch_all(&mut *tx).await.map_err(err)?;
             if rows.is_empty() {
                 break;
@@ -285,10 +338,40 @@ impl WorkQueue for PgCoord {
         self.renew_keys(leases, d).await
     }
     async fn complete(&self, l: &Lease) -> Result<()> {
-        self.finish(l, false).await
+        self.complete_inner(l).await
     }
     async fn fail(&self, l: &Lease, retryable: bool) -> Result<()> {
-        self.finish(l, retryable).await
+        self.fail_inner(l, retryable, None).await
+    }
+    async fn fail_with_reason(
+        &self,
+        l: &Lease,
+        retryable: bool,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        self.fail_inner(l, retryable, reason).await
+    }
+    async fn rerun(&self, split_id: u64) -> Result<()> {
+        let id = split_id.to_string();
+        let mut tx = self.begin_tx().await?;
+        let row = sqlx::query("SELECT failed FROM dse_work WHERE id=$1 FOR UPDATE")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(err)?
+            .ok_or(Error::NotFound)?;
+        let failed: bool = row.get("failed");
+        if !failed {
+            return Err(Error::Conflict);
+        }
+        sqlx::query(
+            "UPDATE dse_work SET failed=false, done=false, failure_reason=NULL WHERE id=$1",
+        )
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .map_err(err)?;
+        tx.commit().await.map_err(err)
     }
 }
 #[async_trait]
@@ -524,34 +607,45 @@ impl WorkerRegistry for PgCoord {
         Ok(out)
     }
 }
-#[async_trait]
-impl RuntimeInspector for PgCoord {
-    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+impl PgCoord {
+    async fn query_work_items(&self, limit: usize, active_only: bool) -> Result<Vec<WorkItemInfo>> {
         let lim = if limit == 0 {
             1000i64
         } else {
             i64::try_from(limit).map_err(|_| Error::Overflow)?
         };
-        let rows = sqlx::query(
-            "SELECT w.split, w.done, l.owner, l.token, l.expires, (l.expires > now()) AS lease_active \
+        let sql = if active_only {
+            "SELECT w.split, w.done, w.failed, w.failure_reason, l.owner, l.token, l.expires, (l.expires > now()) AS lease_active \
              FROM dse_work w \
              LEFT JOIN dse_lease l ON l.key = 'work:' || w.id \
-             ORDER BY w.done ASC, w.est_rows DESC, w.id ASC \
-             LIMIT $1",
-        )
-        .bind(lim)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(err)?;
+             WHERE NOT w.done AND NOT w.failed \
+             ORDER BY w.est_rows DESC, w.id ASC \
+             LIMIT $1"
+        } else {
+            "SELECT w.split, w.done, w.failed, w.failure_reason, l.owner, l.token, l.expires, (l.expires > now()) AS lease_active \
+             FROM dse_work w \
+             LEFT JOIN dse_lease l ON l.key = 'work:' || w.id \
+             ORDER BY (w.done OR w.failed) ASC, w.done ASC, w.est_rows DESC, w.id ASC \
+             LIMIT $1"
+        };
+        let rows = sqlx::query(sql)
+            .bind(lim)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let split: Split = serde_json::from_value(r.get("split"))
                 .map_err(|e| Error::Backend(e.to_string()))?;
             let done: bool = r.get("done");
+            let failed: bool = r.get("failed");
+            let failure_reason: Option<String> = r.get("failure_reason");
             let lease_active: Option<bool> = r.get("lease_active");
-            let is_leased = lease_active.unwrap_or(false);
+            let is_leased = !done && !failed && lease_active.unwrap_or(false);
             let state = if done {
                 WorkItemState::Done
+            } else if failed {
+                WorkItemState::Failed
             } else if is_leased {
                 WorkItemState::Leased
             } else {
@@ -571,9 +665,19 @@ impl RuntimeInspector for PgCoord {
                 owner,
                 token,
                 expires_at,
+                failure_reason: failed.then_some(failure_reason).flatten(),
             });
         }
         Ok(out)
+    }
+}
+#[async_trait]
+impl RuntimeInspector for PgCoord {
+    async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        self.query_work_items(limit, false).await
+    }
+    async fn list_active_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
+        self.query_work_items(limit, true).await
     }
     async fn list_leases(&self, limit: usize) -> Result<Vec<LeaseInfo>> {
         let lim = if limit == 0 {

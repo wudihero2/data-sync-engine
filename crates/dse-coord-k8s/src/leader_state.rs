@@ -456,13 +456,29 @@ impl LeaderMemoryState {
         lease: &Lease,
         retryable: bool,
     ) -> std::result::Result<(), LeaderOpError> {
+        self.work_fail_with_reason(lease, retryable, None).await
+    }
+
+    pub async fn work_fail_with_reason(
+        &self,
+        lease: &Lease,
+        retryable: bool,
+        reason: Option<&str>,
+    ) -> std::result::Result<(), LeaderOpError> {
         let _queue = self.queue.lock().await;
         let settings = self.queue_settings().await?;
         let local_l = self.import_lease(lease).await?;
-        self.local.fail(&local_l, retryable).await?;
-        if !retryable {
-            self.note_finished(&local_l.key);
-        }
+        self.local
+            .fail_with_reason(&local_l, retryable, reason)
+            .await?;
+        self.persist_queue(settings.as_ref()).await?;
+        Ok(())
+    }
+
+    pub async fn work_rerun(&self, split_id: u64) -> std::result::Result<(), LeaderOpError> {
+        let _queue = self.queue.lock().await;
+        let settings = self.queue_settings().await?;
+        self.local.rerun(split_id).await?;
         self.persist_queue(settings.as_ref()).await?;
         Ok(())
     }
@@ -718,16 +734,18 @@ impl LeaderMemoryState {
         snap.work = ex
             .work
             .into_iter()
-            .map(|(split, done)| SnapshotWork {
-                finished_at: done.then(|| {
+            .map(|r| SnapshotWork {
+                finished_at: r.done.then(|| {
                     retention
                         .finished
-                        .get(&split.id)
+                        .get(&r.split.id)
                         .copied()
                         .unwrap_or(taken_at)
                 }),
-                split,
-                done,
+                split: r.split,
+                done: r.done,
+                failed: r.failed,
+                failure_reason: r.failure_reason,
             })
             .collect();
         snap.leases = leases;
@@ -752,7 +770,12 @@ impl LeaderMemoryState {
             .restore_coordination(
                 snap.work
                     .iter()
-                    .map(|w| (w.split.clone(), w.done))
+                    .map(|w| dse_coord_local::WorkRecord {
+                        split: w.split.clone(),
+                        done: w.done,
+                        failed: w.failed,
+                        failure_reason: w.failure_reason.clone(),
+                    })
                     .collect(),
                 snap.fires
                     .iter()
@@ -911,7 +934,7 @@ impl LeaderMemoryState {
         let mut superseded = Vec::new();
         for it in self.local.list_work_items(0).await? {
             if it.split.id == split.id
-                || it.state == dse_core::traits::WorkItemState::Done
+                || it.state.is_terminal()
                 || r.slot(&it.split).as_deref() != Some(slot.as_str())
             {
                 continue;
@@ -928,7 +951,7 @@ impl LeaderMemoryState {
         Ok(true)
     }
 
-    /// True if another not-done item fills `split`'s reconciler slot.
+    /// True if another active (non-terminal) item fills `split`'s reconciler slot.
     async fn slot_taken_by_other(&self, split: &Split) -> Result<bool> {
         let reconciler = self
             .settings
@@ -944,12 +967,12 @@ impl LeaderMemoryState {
         };
         Ok(self.local.list_work_items(0).await?.iter().any(|it| {
             it.split.id != split.id
-                && it.state != dse_core::traits::WorkItemState::Done
+                && !it.state.is_terminal()
                 && r.slot(&it.split).as_deref() == Some(slot.as_str())
         }))
     }
 
-    /// Enqueue one item for every desired slot that has no not-done item.
+    /// Enqueue one item for every desired slot that has no active (non-terminal) item.
     async fn reconcile(&self, r: &dyn QueueReconciler) -> Result<usize> {
         let desired = r.desired(self.leader_term()).await?;
         let mut filled: BTreeSet<String> = self
@@ -957,7 +980,7 @@ impl LeaderMemoryState {
             .list_work_items(0)
             .await?
             .iter()
-            .filter(|it| it.state != dse_core::traits::WorkItemState::Done)
+            .filter(|it| !it.state.is_terminal())
             .filter_map(|it| r.slot(&it.split))
             .collect();
         let mut added = 0;

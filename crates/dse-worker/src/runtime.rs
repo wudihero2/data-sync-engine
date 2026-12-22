@@ -391,7 +391,7 @@ async fn rebalance_tick(
         .list_active_work_items(0)
         .await?
         .into_iter()
-        .filter(|w| w.state != dse_core::traits::WorkItemState::Done)
+        .filter(|w| !w.state.is_terminal())
         .filter(|w| is_cdc_stream_split(&w.split))
         .map(|w| {
             let owner = (w.state == dse_core::traits::WorkItemState::Leased)
@@ -620,6 +620,27 @@ impl WorkerAlertRouter {
                 action: Some("worker_shutdown".to_string()),
                 threshold: Some(format!("{deadline_secs}s")),
                 detail: Some(detail.to_string()),
+                ..Default::default()
+            },
+        );
+        self.emit(&event).await;
+    }
+
+    /// Emit `DSE-012` (`AlertKind::WorkItemFailed`) when a work item fails terminally.
+    pub async fn notify_work_item_failed(
+        &self,
+        worker_id: &str,
+        table: &str,
+        split_id: u64,
+        reason: &str,
+    ) {
+        let event = AlertKind::WorkItemFailed.render(
+            self.lang,
+            &AlertContext {
+                table: Some(table.to_string()),
+                actor: Some(worker_id.to_string()),
+                action: Some(format!("split:{split_id}")),
+                detail: Some(reason.to_string()),
                 ..Default::default()
             },
         );
@@ -1208,6 +1229,7 @@ impl RunningWorker {
             let dispatch_failures = Arc::clone(&non_cdc_failures);
             let stores = Arc::clone(&stores);
             let metrics = Arc::clone(&metrics);
+            let alerts = alerts.clone();
             let executor = Arc::clone(&executor);
             let shutdown = shutdown.clone();
             let poll_interval = cfg.poll_interval();
@@ -1285,6 +1307,7 @@ impl RunningWorker {
                     for (item, permit) in leased.into_iter().zip(batch_permits) {
                         let stores = Arc::clone(&stores);
                         let metrics = Arc::clone(&metrics);
+                        let alerts = alerts.clone();
                         let executor = Arc::clone(&executor);
                         let shutdown = shutdown.clone();
                         let worker_id = worker_id.clone();
@@ -1495,8 +1518,27 @@ impl RunningWorker {
                                         }
                                     }
                                     drop(lease_reg);
-                                    let _ = stores.work_queue.fail(&item.lease, retryable).await;
+                                    let reason = (!retryable).then(|| e.to_string());
+                                    let _ = stores
+                                        .work_queue
+                                        .fail_with_reason(
+                                            &item.lease,
+                                            retryable,
+                                            reason.as_deref(),
+                                        )
+                                        .await;
                                     metrics.inc_splits_failed();
+                                    if let Some(ref detail) = reason {
+                                        metrics.inc_splits_failed_terminal();
+                                        alerts
+                                            .notify_work_item_failed(
+                                                &worker_id,
+                                                &item.split.table,
+                                                item.split.id,
+                                                detail,
+                                            )
+                                            .await;
+                                    }
                                 }
                             }
                         });

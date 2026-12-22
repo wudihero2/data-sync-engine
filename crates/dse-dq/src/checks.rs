@@ -5,7 +5,7 @@
 //!
 //! Every check records its [`DqReport`] (pass / lag / diff / error) through [`DqResultSink`].
 
-use crate::diff::{compare_segments, drill_down_rows};
+use crate::diff::{CanonicalRow, compare_segments, drill_down_rows};
 use crate::doris::DorisDqClient;
 use crate::lag::{
     CdcBucketWindow, classify_cdc_vs_log_split, classify_count, classify_fingerprint_diffs,
@@ -13,6 +13,7 @@ use crate::lag::{
 };
 use crate::oracle_exec::OracleDqClient;
 use crate::sink::DqResultSink;
+use crate::sqlgen::{DRILL_DOWN_ROW_LIMIT, MAX_DRILL_DOWN_SEGMENTS};
 use crate::types::{CdcBucketCount, CdcPosition, CheckKind, DqReport, DqStatus, TableDqSpec};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -24,6 +25,42 @@ use std::sync::Arc;
 
 /// Optional external provider supplying checkpoint watermarks (`log_hw_serial`,
 /// `applied_hw_serial`, `open_holes`) from `StateStore` for lag classification.
+/// Rows gathered for the drilled-down mismatched segments of one run.
+#[derive(Debug, Default)]
+struct DrillRows {
+    oracle_rows: Vec<CanonicalRow>,
+    doris_rows: Vec<CanonicalRow>,
+    /// Mismatched segments not drilled because of [`MAX_DRILL_DOWN_SEGMENTS`].
+    omitted_segments: usize,
+    /// Drilled segments dropped because a side returned more than [`DRILL_DOWN_ROW_LIMIT`] rows.
+    /// Their partial rows would produce bogus missing/extra keys, so none are used.
+    row_limited_segments: Vec<usize>,
+}
+
+/// Fetch at most [`MAX_DRILL_DOWN_SEGMENTS`] mismatched segments through `fetch`
+/// (`segment_id -> (oracle_rows, doris_rows)`), each limited to [`DRILL_DOWN_ROW_LIMIT`] rows.
+async fn collect_drill_rows<F, Fut>(mismatched: &[usize], mut fetch: F) -> Result<DrillRows>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<CanonicalRow>, Vec<CanonicalRow>)>>,
+{
+    let take = mismatched.len().min(MAX_DRILL_DOWN_SEGMENTS);
+    let mut out = DrillRows {
+        omitted_segments: mismatched.len() - take,
+        ..DrillRows::default()
+    };
+    for &seg_id in &mismatched[..take] {
+        let (mut o, mut d) = fetch(seg_id).await?;
+        if o.len() > DRILL_DOWN_ROW_LIMIT || d.len() > DRILL_DOWN_ROW_LIMIT {
+            out.row_limited_segments.push(seg_id);
+            continue;
+        }
+        out.oracle_rows.append(&mut o);
+        out.doris_rows.append(&mut d);
+    }
+    Ok(out)
+}
+
 #[async_trait]
 pub trait CdcPositionProvider: Send + Sync {
     async fn position_for(&self, table: &str) -> Result<Option<CdcPosition>>;
@@ -95,7 +132,14 @@ impl DqEngine {
 
     /// Capture CDC position at check time, combining external checkpoint info (if supplied)
     /// with live Oracle CDC `MAX(SERIAL_ID)` and Doris `raw`/`log` `MAX(__serial_id)`.
-    async fn capture_position(&self, spec: &TableDqSpec) -> Result<CdcPosition> {
+    ///
+    /// `known_bounds` are `(MIN, MAX)` CDC serials the caller already fetched; they replace the
+    /// extra `cdc_serial_bounds` round trip so one job queries the bounds at most once.
+    async fn capture_position(
+        &self,
+        spec: &TableDqSpec,
+        known_bounds: Option<(Option<i64>, Option<i64>)>,
+    ) -> Result<CdcPosition> {
         let mut pos = if let Some(provider) = &self.positions {
             provider
                 .position_for(&spec.table_name)
@@ -106,8 +150,10 @@ impl DqEngine {
         };
 
         if pos.oracle_max_serial.is_none() {
-            let (_, max_ser) = self.oracle.cdc_serial_bounds(spec).await?;
-            pos.oracle_max_serial = max_ser;
+            pos.oracle_max_serial = match known_bounds {
+                Some((_, max_ser)) => max_ser,
+                None => self.oracle.cdc_serial_bounds(spec).await?.1,
+            };
         }
         if pos.applied_hw_serial.is_none() && spec.oracle_cdc_table.is_some() {
             pos.applied_hw_serial = self.doris.raw_max_serial(spec).await?;
@@ -167,7 +213,7 @@ impl DqEngine {
     }
 
     async fn exec_source_vs_raw_count(&self, spec: &TableDqSpec) -> Result<DqReport> {
-        let pos = self.capture_position(spec).await?;
+        let pos = self.capture_position(spec, None).await?;
         let oracle_count = self.oracle.source_count(spec).await?;
         let raw_count = self.doris.raw_count(spec).await?;
         let pending_events = if oracle_count != raw_count && pos.has_unapplied_range() {
@@ -225,7 +271,7 @@ impl DqEngine {
     }
 
     async fn exec_source_vs_raw_fingerprint(&self, spec: &TableDqSpec) -> Result<DqReport> {
-        let pos = self.capture_position(spec).await?;
+        let pos = self.capture_position(spec, None).await?;
         let plan = self.oracle.plan_segments(spec).await?;
         let ora_fps = self.oracle.segment_fingerprints(spec, &plan).await?;
         let dor_fps = self.doris.segment_fingerprints(spec, &plan).await?;
@@ -234,21 +280,24 @@ impl DqEngine {
 
         let value_col_names: Vec<String> =
             spec.value_columns.iter().map(|c| c.name.clone()).collect();
-        let mut all_ora_rows = Vec::new();
-        let mut all_dor_rows = Vec::new();
-        for &seg_id in &seg_summary.mismatched_segments {
-            let mut o_rows = self.oracle.fetch_segment_rows(spec, &plan, seg_id).await?;
-            let mut d_rows = self.doris.fetch_segment_rows(spec, &plan, seg_id).await?;
-            all_ora_rows.append(&mut o_rows);
-            all_dor_rows.append(&mut d_rows);
-        }
+        let fetched = collect_drill_rows(&seg_summary.mismatched_segments, |seg_id| {
+            let plan = &plan;
+            async move {
+                let o = self.oracle.fetch_segment_rows(spec, plan, seg_id).await?;
+                let d = self.doris.fetch_segment_rows(spec, plan, seg_id).await?;
+                Ok((o, d))
+            }
+        })
+        .await?;
 
-        let drill = drill_down_rows(
-            &all_ora_rows,
-            &all_dor_rows,
+        let mut drill = drill_down_rows(
+            &fetched.oracle_rows,
+            &fetched.doris_rows,
             &value_col_names,
             spec.max_diff_keys.max(1),
         );
+        // Segments left undrilled (count cap or row cap) can hold more diffs: never a pass.
+        drill.truncated |= fetched.omitted_segments > 0 || !fetched.row_limited_segments.is_empty();
 
         let pending_keys: HashSet<Vec<String>> =
             if !drill.diffs.is_empty() && pos.has_unapplied_range() {
@@ -280,6 +329,8 @@ impl DqEngine {
                 "value_diffs": drill.value_diffs,
                 "total_diff_keys": drill.total_diff_keys,
                 "truncated": drill.truncated,
+                "omitted_segments": fetched.omitted_segments,
+                "row_limited_segments": fetched.row_limited_segments,
                 "diffs": drill.diffs,
             },
             "lag_breakdown": breakdown,
@@ -323,8 +374,9 @@ impl DqEngine {
     }
 
     async fn exec_cdc_vs_log(&self, spec: &TableDqSpec) -> Result<DqReport> {
-        let pos = self.capture_position(spec).await?;
-        let (min_ser, max_ser) = self.oracle.cdc_serial_bounds(spec).await?;
+        let bounds = self.oracle.cdc_serial_bounds(spec).await?;
+        let pos = self.capture_position(spec, Some(bounds)).await?;
+        let (min_ser, max_ser) = bounds;
         let Some((from_serial, to_serial)) =
             resolve_cdc_window(spec.cdc_window, (min_ser, max_ser))
         else {
@@ -420,5 +472,53 @@ impl DqCheck for KindDqCheck {
             CheckKind::CdcVsLog => self.engine.run_cdc_vs_log(table).await?,
         };
         serde_json::to_value(report).map_err(|e| Error::Backend(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn rows(n: usize) -> Vec<CanonicalRow> {
+        (0..n)
+            .map(|i| CanonicalRow {
+                uk: vec![i.to_string()],
+                values: vec![],
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn dq_drill_down_bounds_queries_and_rows() {
+        let calls = AtomicUsize::new(0);
+        let mismatched: Vec<usize> = (0..8).collect();
+        let got = collect_drill_rows(&mismatched, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok((rows(3), rows(3))) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_DRILL_DOWN_SEGMENTS);
+        assert_eq!(got.omitted_segments, 8 - MAX_DRILL_DOWN_SEGMENTS);
+        assert_eq!(got.oracle_rows.len(), 3 * MAX_DRILL_DOWN_SEGMENTS);
+    }
+
+    #[tokio::test]
+    async fn dq_drill_down_row_limit_hit_is_reported_not_used() {
+        let got = collect_drill_rows(&[5], |_| async {
+            Ok((rows(DRILL_DOWN_ROW_LIMIT + 1), rows(DRILL_DOWN_ROW_LIMIT)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.row_limited_segments, vec![5]);
+        assert!(got.oracle_rows.is_empty() && got.doris_rows.is_empty());
+    }
+
+    #[test]
+    fn truncated_drill_down_without_diffs_is_never_pass() {
+        let (status, _) =
+            classify_fingerprint_diffs(8, &[], true, &CdcPosition::default(), &HashSet::new());
+        assert_ne!(status, DqStatus::Pass);
     }
 }

@@ -279,6 +279,7 @@ const ROUTES: &[RouteCase] = &[
         &[],
     ),
     page("/jobs", "/jobs", Perm::Any),
+    form("/jobs/{id}/rerun", "/jobs/90001/rerun", Perm::Operate, &[]),
     page("/cluster", "/cluster", Perm::Any),
     page("/approvals", "/approvals", Perm::Any),
     form(
@@ -525,6 +526,30 @@ async fn seed(env: &TestEnv) -> Fixture {
             Role::Viewer,
             Some(7),
         )
+        .await
+        .unwrap();
+    // Seed one Failed work item for `/jobs/{id}/rerun` acceptance coverage.
+    env.state
+        .work_queue
+        .enqueue(dse_core::Split {
+            id: 90_001,
+            job_id: 90_001,
+            table: "lot_hist".into(),
+            partition: None,
+            payload: dse_core::SplitPayload::Holes(vec![1]),
+            estimated_rows: Some(1),
+        })
+        .await
+        .unwrap();
+    let leased = env
+        .state
+        .work_queue
+        .lease("seed-worker", 1, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    env.state
+        .work_queue
+        .fail_with_reason(&leased[0].lease, false, Some("seeded failure"))
         .await
         .unwrap();
     Fixture {

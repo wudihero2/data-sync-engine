@@ -85,3 +85,19 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - LIST 次數有上限，不在每次讀取時 LIST。
 - 只建立不覆蓋的物件要有清理，數量有上限。
 - 單一物件大小與每次操作的 PUT 次數合理。
+
+### DQ 結果、鑽取與 Doris 指紋（WP-06）
+
+- **結果 sink 有上限**：`InMemoryDqResultSink` 改為最多 `1,000` 筆的環形緩衝（最舊先淘汰，ID 單調遞增不重用）。
+- **鑽取有上限，截斷不算通過**：每次執行最多鑽取 `2` 個不一致 segment（`MAX_DRILL_DOWN_SEGMENTS`），每側每個 segment 最多 `10,000` 列（Oracle `FETCH FIRST :n ROWS ONLY`、Doris `LIMIT`，多取 1 列以偵測超限）。超出 segment 數的記為 `omitted_segments`；單一 segment 超出列數則整段不採用（部分列會產生假的 missing/extra），記為 `row_limited_segments`。兩者都使 `drill_down.truncated = true`，狀態不會是 `Pass`。Oracle 鑽取新增的上限是 bind，語句形狀不增加。
+- **Doris 指紋 SQL**：`seg_key`（UK 的 MD5）在內層子查詢只算一次，不再於每個 `WHEN` 重複計算；segment 數上限 `256`（`MAX_DORIS_SEGMENTS`）。
+- **Oracle DQ 連線**：每次呼叫設 `call_timeout = 300 s`，用完還原；鑽取查詢 `fetch_array_size = prefetch_rows = 500`。
+- **Doris DQ 連線池**：`SET time_zone = '+00:00'` 移到 `OptsBuilder::setup`（連線池重置只重跑 `setup`），不再每次取連線多一次往返。
+- **`cdc_vs_log`** 只呼叫一次 `cdc_serial_bounds`（位置擷取重用）。
+- 未做：`HashBuckets` 單次掃描取多個 segment（鑽取已限 2 段，最多 2 次掃描；單次掃描需改 SQL 形狀，風險大於收益）。
+
+### S3 checkpoint 存檔不再每次 LIST（M6）
+
+- `S3StateStore::save_one` 以前每次存檔先 LIST 該表前綴（算下一個 seq、取保留清單）。現在每張表在記憶體保留一份物件清單：第一次存檔（或重啟後、或 Conflict 後）LIST 一次，之後由自己的存檔與保留刪除更新，每 `256` 次存檔再 LIST 一次，讓其他寫入者（換手時的舊／新 owner）建立的物件納入保留。1000 次存檔約 1 + 3 次 LIST，PUT 仍是每次一個。
+- 正確性不變：寫入仍是條件式建立（`if_not_exists`），快取的 seq 若過期（同 token 的另一個寫入者已寫入該 key）會得到 `Conflict`，此時丟棄快取，下次存檔重新 LIST。不支援條件式建立的後端維持每次存檔 LIST。保留只刪除自己清單中較舊的物件，不會刪除清單最大者，也不會刪除快取沒看過的物件（例如新 owner 的較高 token）；`load` 與 `gc` 仍各 LIST 一次，重啟後讀到最新 checkpoint。
+- 測試：`thousand_saves_issue_few_lists_and_restart_recovers_latest`（`load_budget`）。

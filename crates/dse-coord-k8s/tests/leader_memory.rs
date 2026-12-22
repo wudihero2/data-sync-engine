@@ -185,6 +185,8 @@ async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
         old.work.push(SnapshotWork {
             split: cdc_split(1 + i as u64, t.clone()),
             done: false,
+            failed: false,
+            failure_reason: None,
             finished_at: None,
         });
     }
@@ -193,6 +195,8 @@ async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
             old.work.push(SnapshotWork {
                 split: cron_split(&schedule(s), fire(k)),
                 done: true,
+                failed: false,
+                failure_reason: None,
                 finished_at: Some(now - chrono::Duration::hours(1)),
             });
             old.fires.push(SnapshotFire {
@@ -207,6 +211,8 @@ async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
     old.work.push(SnapshotWork {
         split: stuck.clone(),
         done: false,
+        failed: false,
+        failure_reason: None,
         finished_at: None,
     });
     // Finished a minute ago, above schedule 1's watermark: kept until it ages.
@@ -214,6 +220,8 @@ async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
     old.work.push(SnapshotWork {
         split: recent.clone(),
         done: true,
+        failed: false,
+        failure_reason: None,
         finished_at: Some(now - chrono::Duration::minutes(1)),
     });
     // Encoding all 50k records takes seconds in a debug build: size one record and its key.
