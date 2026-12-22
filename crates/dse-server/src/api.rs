@@ -111,6 +111,10 @@ pub fn api_router() -> Router<AppState> {
             post(api_meta_table_rename_submit),
         )
         .route(
+            "/api/v1/meta/tables/{name}/add-missing",
+            post(api_meta_table_add_missing_submit),
+        )
+        .route(
             "/api/v1/notifications",
             get(api_notifications_list).post(api_notifications_upsert),
         )
@@ -2209,6 +2213,88 @@ async fn api_meta_table_rename_submit(
     }
 }
 
+/// Request a two-person approval to add the optional log metadata columns (`cdc_rowid`) that a
+/// table created before they existed lacks. Same action, gate and revision rules as a rename;
+/// the job params carry target `add_missing`. `overrides` must be empty.
+async fn api_meta_table_add_missing_submit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ApiMetaRenameRequest>,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/meta/tables/{name}/add-missing",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    if let Err(resp) = require_self_minted(&auth) {
+        return resp;
+    }
+    let table = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v.item,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    if !body.overrides.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "add-missing takes no overrides; use rename to change names".to_string(),
+        );
+    }
+    let reason = body.reason.trim();
+    if reason.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "reason is required".to_string(),
+        );
+    }
+    let params = match add_missing_job_params(table.meta_columns_version.max(1)) {
+        Ok(v) => v,
+        Err(e) => return map_core_error(e),
+    };
+    match state
+        .approvals
+        .request(
+            &auth.username,
+            auth.role,
+            DangerousAction::RenameMetaColumns,
+            &table.name,
+            params,
+            reason,
+        )
+        .await
+    {
+        Ok(req) => (StatusCode::CREATED, Json::<ApprovalRequest>(req)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+/// Approval params of an add-missing-columns request against metadata names `version`.
+pub fn add_missing_job_params(version: u64) -> dse_core::Result<Value> {
+    serde_json::to_value(dse_jobs::RenameMetaColumnsParams {
+        expected_version: version,
+        target: dse_jobs::MetaRenameTarget::AddMissing,
+    })
+    .map_err(|e| dse_core::Error::Backend(e.to_string()))
+}
+
 /// Approval params of a metadata rename: the `dse_jobs::RenameMetaColumnsParams` job contract
 /// (the changes against the version the preview was made from). An unknown logical key is
 /// `InvalidInput` (400).
@@ -2654,5 +2740,22 @@ async fn api_users_create(
             (StatusCode::CREATED, Json::<PublicUser>(created)).into_response()
         }
         Err(e) => map_core_error(e),
+    }
+}
+
+#[cfg(test)]
+mod add_missing_tests {
+    use super::add_missing_job_params;
+
+    #[test]
+    fn add_missing_params_are_the_rename_job_contract() {
+        let v = add_missing_job_params(3).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"expected_version": 3, "target": "add_missing"})
+        );
+        let p: dse_jobs::RenameMetaColumnsParams = serde_json::from_value(v).unwrap();
+        assert_eq!(p.to_version(), 4);
+        assert_eq!(p.target, dse_jobs::MetaRenameTarget::AddMissing);
     }
 }

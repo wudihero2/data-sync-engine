@@ -156,10 +156,12 @@ impl SinkAdmin for DorisAdmin {
         let report = rename_meta_columns(&self.doris, ddl, next).await?;
         let applied = report.steps.iter().filter(|s| s.applied).count();
         let summary = format!(
-            "{applied} of {} column renames applied ({} already done), {} comments restored",
+            "{applied} of {} column renames applied ({} already done), {} comments restored, \
+             {} log columns added",
             report.steps.len(),
             report.steps.len() - applied,
-            report.comments_fixed.len()
+            report.comments_fixed.len(),
+            report.added.len()
         );
         Ok((report.ddl, summary))
     }

@@ -71,7 +71,7 @@ DISTRIBUTED BY HASH (__serial_id) BUCKETS AUTO;
 
 - log 允許重複（at-least-once），所以沒有 UNIQUE KEY。
 - `__cdc_rowid`（邏輯鍵 `cdc_rowid`，可更名，只在 log，不進 raw / `raw_v`）：`time` 抓取模式（見 [cdc-time-capture.md](cdc-time-capture.md)）存 queue table 該列的 `ROWIDTOCHAR(ROWID)`，`serial` 模式為 NULL。結算掃描用 `LogSink::log_rowids_in_range`（`cdc_date` 加 `cdc_created_at` 範圍、`DISTINCT`、有上限，超過上限回錯誤而不是截斷）找出 log 已有的 rowid。raw 一個 key 只留一列，不記 queue 列身分，所以不複製這個欄位。
-- 這個欄位加在欄位清單**最後面**。此前建立的 log 表沒有它：`TableDdl::ensure` 只回報一筆 `missing column`，不會自動改表（`ensure` 從不改既有物件）；寫入時 NULL 的 rowid 不會送出，所以 serial 模式照常寫入，非 NULL 的 rowid 寫到沒有該欄位的表會被拒絕（Doris 會默默忽略不認得的 JSON key），讀取則回空清單。要啟用 time 模式，由操作者先執行 `ALTER TABLE log.<t> ADD COLUMN __cdc_rowid VARCHAR(32) NULL COMMENT 'dse:meta=cdc_rowid'`（實體名依該表的 `MetaColumnNames`）。
+- 這個欄位加在欄位清單**最後面**。此前建立的 log 表沒有它：`TableDdl::ensure` 只回報一筆 `missing column`，不會自動改表（`ensure` 從不改既有物件）；寫入時 NULL 的 rowid 不會送出，所以 serial 模式照常寫入，非 NULL 的 rowid 寫到沒有該欄位的表會被拒絕（Doris 會默默忽略不認得的 JSON key），讀取則回空清單。要啟用 time 模式，操作者送出 `dse meta add-missing <表> --reason …`：這是 `RenameMetaColumns` 作業的 `add_missing` 目標，走同一套雙人覆核、獨佔寫入閘門與只新增的修訂歷史（版次 +1、名稱不變），對 log 表執行 `ADD COLUMN`（nullable、加在最後，Doris light schema change，先檢查 `light_schema_change`，不是就拒絕；可重複執行，欄位已在就不動；`raw` 與 `raw_v` 不動）。切換 `time` 模式前的前置檢查（`TableDdl::require_optional_log_columns`）在欄位缺少時拒絕並指向這個作業，不會默默改表。步驟見 [runbook.md](runbook.md) 2.5.1。
 - log 使用 `AUTO PARTITION BY RANGE (date_trunc(__cdc_date, 'day')) ()`，**不啟用** `dynamic_partition.*` 屬性，確保延遲到達或重播（Replay）的歷史列不會被 Doris 拒絕；保留期限改由 `dse-purge-doris` 依截止點執行 `DROP PARTITION` / `TRUNCATE PARTITION` 清理。
 - 一個 `SERIAL_ID` 的 B 和 U 一定在同一批：引擎切批次時以號碼為單位，不會把同一個號碼拆到兩批。
 - 寫入的連線先 `SET time_zone = '+00:00'`，時間一律 UTC。

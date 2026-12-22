@@ -8,6 +8,13 @@
 //! the comment across a rename and updates `function_column.sequence_col` when the `seq`
 //! column is renamed.
 //!
+//! The same operation adds the optional log columns ([`OPTIONAL_LOG_COLUMNS`], today
+//! `cdc_rowid`) that a log created before they existed lacks: a nullable `ADD COLUMN` at the
+//! end of the log, which Doris runs as a light schema change (checked first; a table without
+//! `light_schema_change` is refused, not rewritten). It runs on every call and does nothing
+//! when the columns exist, so a rename request with no renames (`target: add_missing`) is the
+//! explicit "add the missing columns" operation. `raw` and `raw_v` are untouched by it.
+//!
 //! The operation is safe to rerun after a partial failure: before each rename it reads the
 //! current physical columns of the table and skips columns that already carry the new name.
 //! A table that has neither (or both) names is an error that needs an operator.
@@ -21,7 +28,7 @@
 //! (date_trunc(cdc_date, 'day'))`), which Doris refuses to rename. See [`renamable`].
 use crate::{
     Doris,
-    ddl::{TableDdl, columns},
+    ddl::{ExpectedColumn, OPTIONAL_LOG_COLUMNS, TableDdl, columns},
     sql::{identifier, qualified},
 };
 use dse_core::{
@@ -58,6 +65,8 @@ pub struct RenameReport {
     pub steps: Vec<RenameStep>,
     /// Comments restored to `dse:meta=<key>`, as `db.table.column`.
     pub comments_fixed: Vec<String>,
+    /// Optional log columns added by this call, as `db.table.column`.
+    pub added: Vec<String>,
     /// The table's DDL with the new names; rebind the table with it.
     pub ddl: TableDdl,
 }
@@ -77,6 +86,22 @@ pub fn comment_sql(table: &str, column: &str, comment: &str) -> Result<String> {
         comment.replace('\\', "\\\\").replace('\'', "''")
     ))
 }
+
+/// `ALTER TABLE <log> ADD COLUMN <definition>`: one fixed shape per column definition.
+pub fn add_column_sql(table: &str, column: &ExpectedColumn) -> Result<String> {
+    Ok(format!(
+        "ALTER TABLE {table} ADD COLUMN {}",
+        column.definition()?
+    ))
+}
+
+/// Whether a `SHOW CREATE TABLE` text says the table uses light schema change.
+pub fn is_light_schema_change(show_create: &str) -> bool {
+    show_create.contains("\"light_schema_change\" = \"true\"")
+}
+
+/// How many times (100 ms apart) to look for a new column; a light change shows at once.
+const ADD_COLUMN_POLLS: usize = 100;
 
 /// The renames a change needs, after validating the new names.
 pub fn plan(
@@ -122,6 +147,7 @@ pub async fn rename_meta_columns(
     let mut conn = doris.sql.get_conn().await.map_err(err)?;
     let mut steps = Vec::new();
     let mut comments_fixed = Vec::new();
+    let mut added = Vec::new();
     for (layer, db, table) in &tables {
         let qualified_name = qualified(db, table)?;
         let current = columns(doris, db, table).await?;
@@ -157,6 +183,47 @@ pub async fn rename_meta_columns(
                 applied,
             });
         }
+        if *layer == Layer::Log {
+            for col in OPTIONAL_LOG_COLUMNS {
+                let name = next.name(col);
+                let now = columns(doris, db, table).await?;
+                if now.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+                    continue;
+                }
+                let create: Option<(String, String)> = conn
+                    .query_first(format!("SHOW CREATE TABLE {qualified_name}"))
+                    .await
+                    .map_err(err)?;
+                if !create.is_some_and(|c| is_light_schema_change(&c.1)) {
+                    return Err(Error::InvalidInput(format!(
+                        "{db}.{table}: not a light schema change table; adding {name} \
+                         would rewrite the data, so it was not attempted"
+                    )));
+                }
+                let def = new_ddl.log_column(col).ok_or_else(|| {
+                    Error::InvalidInput(format!("{} is not a log column", col.key()))
+                })?;
+                conn.query_drop(add_column_sql(&qualified_name, &def)?)
+                    .await
+                    .map_err(err)?;
+                let mut visible = false;
+                for _ in 0..ADD_COLUMN_POLLS {
+                    if columns(doris, db, table)
+                        .await?
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(name))
+                    {
+                        visible = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                if !visible {
+                    return Err(err(format!("{db}.{table}: column {name} did not appear")));
+                }
+                added.push(format!("{db}.{table}.{name}"));
+            }
+        }
         // Every metadata column of this layer keeps its dse:meta tag.
         let after = columns(doris, db, table).await?;
         for col in MetaColumn::ALL
@@ -175,14 +242,17 @@ pub async fn rename_meta_columns(
             }
         }
     }
-    // raw_v filters on the is_deleted column by name: rebuild it from the new layout.
-    conn.query_drop(format!(
-        "DROP VIEW IF EXISTS {}",
-        qualified(&new_ddl.raw_v_db, &b.raw_table)?
-    ))
-    .await
-    .map_err(err)?;
-    conn.query_drop(new_ddl.raw_v_sql()?).await.map_err(err)?;
+    // raw_v filters on the is_deleted column by name: rebuild it from the new layout (only
+    // when a name changed; adding a log column does not touch it).
+    if !changes.is_empty() {
+        conn.query_drop(format!(
+            "DROP VIEW IF EXISTS {}",
+            qualified(&new_ddl.raw_v_db, &b.raw_table)?
+        ))
+        .await
+        .map_err(err)?;
+        conn.query_drop(new_ddl.raw_v_sql()?).await.map_err(err)?;
+    }
     // Sanity: the live table's sequence column follows the rename.
     let create: Option<(String, String)> = conn
         .query_first(format!(
@@ -206,6 +276,7 @@ pub async fn rename_meta_columns(
     Ok(RenameReport {
         steps,
         comments_fixed,
+        added,
         ddl: new_ddl,
     })
 }
@@ -225,6 +296,65 @@ mod tests {
             comment_sql("`raw`.`t`", "chg_seq", "dse:meta=seq").unwrap(),
             "ALTER TABLE `raw`.`t` MODIFY COLUMN `chg_seq` COMMENT 'dse:meta=seq'"
         );
+    }
+
+    #[test]
+    fn add_column_is_one_fixed_nullable_statement() {
+        let ddl = TableDdl::new(
+            crate::apply::TableBinding::new(lot_schema("lot"), "log", "raw"),
+            "raw_v",
+        );
+        let def = ddl.log_column(MetaColumn::CdcRowid).unwrap();
+        assert_eq!(
+            add_column_sql("`log`.`lot`", &def).unwrap(),
+            "ALTER TABLE `log`.`lot` ADD COLUMN `__cdc_rowid` VARCHAR(32) NULL \
+             COMMENT 'dse:meta=cdc_rowid'"
+        );
+        // The added column is the last one of the log layout, so ADD COLUMN (at the end)
+        // yields exactly the layout `ensure` expects; and it is only ever nullable.
+        assert_eq!(ddl.log_columns().last().unwrap(), &def);
+        assert!(def.nullable);
+        // Only optional columns can be added, and a renamed column keeps its tag.
+        assert_eq!(OPTIONAL_LOG_COLUMNS, [MetaColumn::CdcRowid]);
+        assert!(ddl.log_column(MetaColumn::Seq).is_some());
+        let r = TableDdl::new(
+            crate::apply::TableBinding::new(
+                dse_engine::testkit::lot_schema_with_meta("lot", renamed_meta()),
+                "log",
+                "raw",
+            ),
+            "raw_v",
+        );
+        assert!(
+            add_column_sql("`log`.`lot`", &r.log_column(MetaColumn::CdcRowid).unwrap())
+                .unwrap()
+                .contains("ADD COLUMN `chg_rowid` VARCHAR(32) NULL")
+        );
+    }
+
+    #[test]
+    fn light_schema_change_and_missing_column_message() {
+        assert!(is_light_schema_change(
+            "PROPERTIES (\n\"light_schema_change\" = \"true\"\n)"
+        ));
+        assert!(!is_light_schema_change(
+            "PROPERTIES (\"light_schema_change\" = \"false\")"
+        ));
+        assert!(!is_light_schema_change(
+            "PROPERTIES (\"replication_num\" = \"1\")"
+        ));
+        let ddl = TableDdl::new(
+            crate::apply::TableBinding::new(lot_schema("lot"), "log", "raw"),
+            "raw_v",
+        );
+        let msg =
+            crate::ddl::missing_optional_log_columns(&ddl, &["__seq", "json_payload"]).unwrap();
+        assert!(
+            msg.contains("__cdc_rowid") && msg.contains("dse meta add-missing lot"),
+            "{msg}"
+        );
+        // Present (any case) = nothing to do: the operation is idempotent.
+        assert!(crate::ddl::missing_optional_log_columns(&ddl, &["__CDC_ROWID"]).is_none());
     }
 
     #[test]
