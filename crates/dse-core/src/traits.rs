@@ -89,6 +89,26 @@ pub trait WorkQueue: Send + Sync {
     async fn complete(&self, lease: &Lease) -> Result<()>;
     /// Retryable failures return work to pending; terminal failures stay failed.
     async fn fail(&self, lease: &Lease, retryable: bool) -> Result<()>;
+    /// Like [`Self::fail`], attaching a human-readable failure reason on terminal failures.
+    async fn fail_with_reason(
+        &self,
+        lease: &Lease,
+        retryable: bool,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        let _ = reason;
+        self.fail(lease, retryable).await
+    }
+    /// Explicitly return a terminal [`WorkItemState::Failed`] item to `Pending` for a new
+    /// attempt under its existing deterministic `split_id`. Returns `NotFound` if absent, or
+    /// `Conflict` if the item is not in `Failed` state (never reopens `Done`, `Pending`, or
+    /// `Leased` items).
+    async fn rerun(&self, split_id: u64) -> Result<()> {
+        let _ = split_id;
+        Err(crate::Error::Backend(
+            "rerun not supported by this work queue".into(),
+        ))
+    }
 }
 #[async_trait]
 pub trait TriggerDedup: Send + Sync {
@@ -298,6 +318,7 @@ pub enum WorkItemState {
     Pending,
     Leased,
     Done,
+    Failed,
 }
 
 impl WorkItemState {
@@ -306,11 +327,17 @@ impl WorkItemState {
             Self::Pending => "pending",
             Self::Leased => "leased",
             Self::Done => "done",
+            Self::Failed => "failed",
         }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Failed)
     }
 }
 
-/// Read-only view of a [`WorkQueue`] item with its current lease metadata (if leased).
+/// Read-only view of a [`WorkQueue`] item with its current lease metadata (if leased)
+/// or terminal failure reason (if [`WorkItemState::Failed`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkItemInfo {
     pub split: Split,
@@ -318,6 +345,7 @@ pub struct WorkItemInfo {
     pub owner: Option<String>,
     pub token: Option<FencingToken>,
     pub expires_at: Option<DateTime<Utc>>,
+    pub failure_reason: Option<String>,
 }
 
 /// Read-only view of a lease record with owner, fencing token, expiry, and active status.
@@ -336,15 +364,16 @@ pub struct LeaseInfo {
 pub trait RuntimeInspector: Send + Sync {
     /// List queued, leased, and completed work items (`limit == 0` means backend default / all).
     async fn list_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>>;
-    /// List only queued and leased work items, never `Done` ones (`limit == 0` means all).
-    /// Hot paths such as the rebalance tick use this so the finished-work history is not
-    /// copied and shipped on every call. Backends should override the filtering default.
+    /// List only queued and leased work items, never terminal (`Done` or `Failed`) ones
+    /// (`limit == 0` means all). Hot paths such as the rebalance tick use this so the
+    /// finished-work history is not copied and shipped on every call. Backends should override
+    /// the filtering default.
     async fn list_active_work_items(&self, limit: usize) -> Result<Vec<WorkItemInfo>> {
         let mut items: Vec<WorkItemInfo> = self
             .list_work_items(0)
             .await?
             .into_iter()
-            .filter(|w| w.state != WorkItemState::Done)
+            .filter(|w| !w.state.is_terminal())
             .collect();
         if limit > 0 {
             items.truncate(limit);

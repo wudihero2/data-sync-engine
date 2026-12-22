@@ -56,8 +56,24 @@ pub async fn work_queue<T: WorkQueue>(factory: impl Fn() -> T, advance: impl Fn(
     let d = s.lease("d", 1, TTL).await.unwrap().remove(0);
     assert!(d.lease.token > c.lease.token);
     assert!(matches!(s.complete(&c.lease).await, Err(Error::StaleToken)));
-    s.fail(&d.lease, false).await.unwrap();
+    // Terminal failure marks item Failed (never leased again), still dedups its deterministic id,
+    // and can be explicitly rerun into a new attempt.
+    s.fail_with_reason(&d.lease, false, Some("bad schema"))
+        .await
+        .unwrap();
     assert!(s.lease("e", 10, TTL).await.unwrap().is_empty());
+    assert!(matches!(s.enqueue(split(1)).await, Err(Error::Conflict)));
+    assert!(matches!(s.rerun(2).await, Err(Error::Conflict)));
+    assert!(matches!(s.rerun(9_999).await, Err(Error::NotFound)));
+    s.rerun(1).await.unwrap();
+    assert!(matches!(s.enqueue(split(1)).await, Err(Error::Conflict)));
+    assert!(matches!(s.rerun(1).await, Err(Error::Conflict)));
+    let e = s.lease("e", 10, TTL).await.unwrap().remove(0);
+    assert_eq!(e.split.id, 1);
+    assert!(e.lease.token > d.lease.token);
+    s.complete(&e.lease).await.unwrap();
+    assert!(s.lease("f", 10, TTL).await.unwrap().is_empty());
+    assert!(matches!(s.rerun(1).await, Err(Error::Conflict)));
 }
 pub async fn trigger_dedup<T: TriggerDedup + 'static>(factory: impl Fn() -> T) {
     let s = Arc::new(factory());
@@ -351,6 +367,38 @@ pub async fn runtime_inspector<T, S, F, Fut>(
     let w20_done = after_done.iter().find(|w| w.split.id == 20).unwrap();
     assert_eq!(w20_done.state, WorkItemState::Done);
     assert!(w20_done.owner.is_none());
+    assert!(w20_done.failure_reason.is_none());
+
+    // 1b. Terminal failure -> Failed with reason, excluded from active list, then explicit rerun
+    let leased_s1 = coord.lease("reader-b", 1, TTL).await.unwrap();
+    assert_eq!(leased_s1.len(), 1);
+    assert_eq!(leased_s1[0].split.id, 10);
+    coord
+        .fail_with_reason(&leased_s1[0].lease, false, Some("invalid column"))
+        .await
+        .unwrap();
+    let after_fail = RuntimeInspector::list_work_items(&coord, 100)
+        .await
+        .unwrap();
+    let w10_fail = after_fail.iter().find(|w| w.split.id == 10).unwrap();
+    assert_eq!(w10_fail.state, WorkItemState::Failed);
+    assert_eq!(w10_fail.failure_reason.as_deref(), Some("invalid column"));
+    assert!(w10_fail.owner.is_none());
+    assert!(
+        RuntimeInspector::list_active_work_items(&coord, 100)
+            .await
+            .unwrap()
+            .is_empty(),
+        "both Done and Failed items must be excluded from list_active_work_items"
+    );
+    coord.rerun(10).await.unwrap();
+    let after_rerun = RuntimeInspector::list_active_work_items(&coord, 100)
+        .await
+        .unwrap();
+    assert_eq!(after_rerun.len(), 1);
+    assert_eq!(after_rerun[0].split.id, 10);
+    assert_eq!(after_rerun[0].state, WorkItemState::Pending);
+    assert!(after_rerun[0].failure_reason.is_none());
 
     // 2. Leases via LeaseStore + RuntimeInspector::list_leases
     let enum_l = LeaseStore::acquire(&coord, "enum:t1", "worker-x", TTL)

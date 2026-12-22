@@ -41,6 +41,10 @@ pub const SNAPSHOT_FORMAT: u32 = 1;
 pub struct SnapshotWork {
     pub split: Split,
     pub done: bool,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
 }
@@ -250,5 +254,49 @@ impl TakeoverSettings {
     pub fn with_snapshot_interval(mut self, interval: Duration) -> Self {
         self.snapshot_interval = interval.max(Duration::from_millis(100));
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_core::SplitPayload;
+
+    #[test]
+    fn snapshot_work_deserializes_legacy_payload_without_failed_fields() {
+        let legacy = serde_json::json!({
+            "split": {
+                "id": 7,
+                "job_id": 1,
+                "table": "lot",
+                "partition": null,
+                "payload": { "Holes": [1] },
+                "estimated_rows": 10
+            },
+            "done": false
+        });
+        let w: SnapshotWork = serde_json::from_value(legacy).unwrap();
+        assert_eq!(w.split.id, 7);
+        assert!(!w.done);
+        assert!(!w.failed);
+        assert!(w.failure_reason.is_none());
+
+        let failed = SnapshotWork {
+            split: Split {
+                id: 8,
+                job_id: 2,
+                table: "lot".into(),
+                partition: None,
+                payload: SplitPayload::Holes(vec![2]),
+                estimated_rows: Some(1),
+            },
+            done: false,
+            failed: true,
+            failure_reason: Some("bad column type".into()),
+            finished_at: None,
+        };
+        let bytes = serde_json::to_vec(&failed).unwrap();
+        let back: SnapshotWork = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back, failed);
     }
 }

@@ -42,6 +42,7 @@ pub struct WorkerMetrics {
     jobs_running: AtomicU64,
     splits_completed: AtomicU64,
     splits_failed: AtomicU64,
+    splits_failed_terminal: AtomicU64,
     lease_lost_total: AtomicU64,
     shutdown_timeout_total: AtomicU64,
     last_heartbeat_unix_ms: AtomicI64,
@@ -57,6 +58,7 @@ impl WorkerMetrics {
             jobs_running: AtomicU64::new(0),
             splits_completed: AtomicU64::new(0),
             splits_failed: AtomicU64::new(0),
+            splits_failed_terminal: AtomicU64::new(0),
             lease_lost_total: AtomicU64::new(0),
             shutdown_timeout_total: AtomicU64::new(0),
             last_heartbeat_unix_ms: AtomicI64::new(0),
@@ -99,6 +101,14 @@ impl WorkerMetrics {
 
     pub fn inc_splits_failed(&self) {
         self.splits_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_splits_failed_terminal(&self) {
+        self.splits_failed_terminal.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn splits_failed_terminal(&self) -> u64 {
+        self.splits_failed_terminal.load(Ordering::Relaxed)
     }
 
     pub fn inc_lease_lost(&self) {
@@ -169,6 +179,18 @@ impl WorkerMetrics {
         out.push_str(&format!(
             "dse_worker_splits_total{{worker=\"{w}\",outcome=\"failed\"}} {}\n",
             self.splits_failed.load(Ordering::Relaxed)
+        ));
+        out.push_str(&format!(
+            "dse_worker_splits_total{{worker=\"{w}\",outcome=\"failed_terminal\"}} {}\n",
+            self.splits_failed_terminal.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP dse_worker_work_items_failed_total Total work items transitioned to terminal Failed state.\n",
+        );
+        out.push_str("# TYPE dse_worker_work_items_failed_total counter\n");
+        out.push_str(&format!(
+            "dse_worker_work_items_failed_total{{worker=\"{w}\"}} {}\n",
+            self.splits_failed_terminal.load(Ordering::Relaxed)
         ));
 
         out.push_str(

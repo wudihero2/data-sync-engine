@@ -79,11 +79,12 @@ pub enum AlertKind {
     PurgeDone,
     ApprovalPending,
     DqInconclusive,
+    WorkItemFailed,
 }
 
 impl AlertKind {
     /// Complete catalogue of all system alerts in stable code order.
-    pub const ALL: [AlertKind; 11] = [
+    pub const ALL: [AlertKind; 12] = [
         Self::DqDiff,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -95,6 +96,7 @@ impl AlertKind {
         Self::PurgeDone,
         Self::ApprovalPending,
         Self::DqInconclusive,
+        Self::WorkItemFailed,
     ];
 
     /// Stable, immutable alert code (referenced in `docs/runbook.md` and webhook/SMTP headers).
@@ -111,6 +113,7 @@ impl AlertKind {
             Self::PurgeDone => "DSE-009",
             Self::ApprovalPending => "DSE-010",
             Self::DqInconclusive => "DSE-011",
+            Self::WorkItemFailed => "DSE-012",
         }
     }
 
@@ -121,9 +124,10 @@ impl AlertKind {
 
     pub const fn default_severity(self) -> AlertSeverity {
         match self {
-            Self::DqDiff | Self::WriteGateDrainTimeout | Self::DataInitFailure => {
-                AlertSeverity::Critical
-            }
+            Self::DqDiff
+            | Self::WriteGateDrainTimeout
+            | Self::DataInitFailure
+            | Self::WorkItemFailed => AlertSeverity::Critical,
             Self::SuspectHole
             | Self::LagOverThreshold
             | Self::AimdFloorPause
@@ -159,6 +163,8 @@ impl AlertKind {
             (Self::ApprovalPending, AlertLang::En) => "Approval Request Pending Review",
             (Self::DqInconclusive, AlertLang::ZhTw) => "資料品質比對無法判定（DQ Inconclusive）",
             (Self::DqInconclusive, AlertLang::En) => "Data Quality Check Inconclusive",
+            (Self::WorkItemFailed, AlertLang::ZhTw) => "工作項目永久失敗（Failed）",
+            (Self::WorkItemFailed, AlertLang::En) => "Work Item Terminally Failed",
         }
     }
 
@@ -291,6 +297,18 @@ impl AlertKind {
                 format!("[{}] DQ Inconclusive on {}", self.code(), table),
                 format!(
                     "Data quality check {action} on table {table} (source {source}) could not reach a conclusion (not a pass). Details: {detail}. Check the CDC table mapping or fingerprint settings per runbook and rerun."
+                ),
+            ),
+            (Self::WorkItemFailed, AlertLang::ZhTw) => (
+                format!("[{}] 工作項目失敗: {} ({})", self.code(), table, action),
+                format!(
+                    "表 {table} 的工作項目 {action}（worker {actor}）發生不可重試錯誤並標記為 Failed，不再自動派工。原因：{detail}。排除問題後請由主控台 /jobs 或 API 手動重跑。"
+                ),
+            ),
+            (Self::WorkItemFailed, AlertLang::En) => (
+                format!("[{}] Work Item Failed: {} ({})", self.code(), table, action),
+                format!(
+                    "Work item {action} for table {table} (worker {actor}) failed terminally and is marked Failed (will not auto-retry). Reason: {detail}. Fix the underlying cause and rerun explicitly from /jobs or the API."
                 ),
             ),
             (Self::ApprovalPending, AlertLang::ZhTw) => (
@@ -691,7 +709,7 @@ mod tests {
             assert!(!en.message.is_empty());
             assert_ne!(zh.subject, en.subject);
         }
-        assert_eq!(codes.len(), 11);
+        assert_eq!(codes.len(), 12);
     }
 
     #[test]

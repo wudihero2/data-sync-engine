@@ -23,14 +23,16 @@
           <th>{{ t.job_payload }}</th>
           <th>{{ t.job_est_rows }}</th>
           <th>{{ t.status }}</th>
+          <th>{{ t.job_failure_reason }}</th>
           <th>{{ t.job_owner }}</th>
           <th>{{ t.job_token }}</th>
           <th>{{ t.job_expires }}</th>
+          {% if can_operate %}<th>{{ t.actions }}</th>{% endif %}
         </tr>
       </thead>
       <tbody>
         {% if work_items.is_empty() %}
-        <tr><td colspan="9" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        <tr><td colspan="{% if can_operate %}11{% else %}10{% endif %}" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
         {% else %}
         {% for row in work_items %}
         <tr>
@@ -40,9 +42,20 @@
           <td><span class="cc-tag cc-tag-info">{{ row.payload_kind }}</span></td>
           <td class="cc-mono">{{ row.estimated_rows }}</td>
           <td><span class="cc-jst cc-jst-{{ row.state }}">{{ row.state }}</span></td>
+          <td class="cc-mono">{{ row.failure_reason }}</td>
           <td class="cc-mono">{{ row.owner }}</td>
           <td class="cc-mono">{{ row.token }}</td>
           <td class="cc-mono">{{ row.expires_at }}</td>
+          {% if can_operate %}
+          <td>
+            {% if row.can_rerun %}
+            <form method="post" action="/jobs/{{ row.id }}/rerun" class="d-inline">
+              <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-sm btn-outline-primary">{{ t.job_rerun }}</button>
+            </form>
+            {% endif %}
+          </td>
+          {% endif %}
         </tr>
         {% endfor %}
         {% endif %}

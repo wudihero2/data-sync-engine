@@ -517,7 +517,11 @@ impl ReaderRuntime {
             }
             Err(err) => {
                 let retryable = !matches!(err, Error::InvalidInput(_));
-                let _ = self.queue.fail(&item.lease, retryable).await;
+                let reason = (!retryable).then(|| err.to_string());
+                let _ = self
+                    .queue
+                    .fail_with_reason(&item.lease, retryable, reason.as_deref())
+                    .await;
                 Ok(ReaderStepOutcome::Failed {
                     split_id,
                     retryable,
