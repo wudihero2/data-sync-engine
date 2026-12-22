@@ -1082,38 +1082,61 @@ impl RunningWorker {
                     };
 
                     if !due.is_empty() {
-                        for (split_id, split_table, split_lease, ora_l, dor_l) in due {
+                        // Concurrency slots renew one by one (a handful per worker); the
+                        // work leases, one per table, renew in set-based batches below.
+                        for (_, _, _, ora_l, dor_l) in &due {
                             if shutdown.is_shutdown() {
                                 break;
                             }
-                            if let Some(ref l) = ora_l {
+                            if let Some(l) = ora_l {
                                 let _ = tokio::time::timeout(
                                     per_call_timeout,
                                     stores.concurrency_limiter.renew(l, lease_ttl),
                                 )
                                 .await;
                             }
-                            if let Some(ref l) = dor_l {
+                            if let Some(l) = dor_l {
                                 let _ = tokio::time::timeout(
                                     per_call_timeout,
                                     stores.concurrency_limiter.renew(l, lease_ttl),
                                 )
                                 .await;
                             }
-                            match tokio::time::timeout(
-                                per_call_timeout,
-                                stores.work_queue.renew(&split_lease, lease_ttl),
-                            )
-                            .await
-                            {
-                                Ok(Ok(())) => {
+                        }
+                        if shutdown.is_shutdown() {
+                            continue;
+                        }
+                        let batch: Vec<dse_core::traits::Lease> =
+                            due.iter().map(|d| d.2.clone()).collect();
+                        let statements =
+                            u32::try_from(batch.len().div_ceil(256).max(1)).unwrap_or(u32::MAX);
+                        let mut outcomes: Vec<Option<Result<()>>> = match tokio::time::timeout(
+                            per_call_timeout.saturating_mul(statements),
+                            stores.work_queue.renew_many(&batch, lease_ttl),
+                        )
+                        .await
+                        {
+                            Ok(v) if v.len() == batch.len() => v.into_iter().map(Some).collect(),
+                            Ok(_) => batch
+                                .iter()
+                                .map(|_| {
+                                    Some(Err(Error::Backend("renew_many length mismatch".into())))
+                                })
+                                .collect(),
+                            Err(_) => batch.iter().map(|_| None).collect(),
+                        };
+                        for ((split_id, split_table, _, _, _), outcome) in
+                            due.into_iter().zip(outcomes.drain(..))
+                        {
+                            match outcome {
+                                Some(Ok(())) => {
                                     if let Some(entry) = lock_std(&leases).get_mut(&split_id) {
                                         entry.next_due =
                                             tokio::time::Instant::now() + renew_interval;
                                     }
                                 }
                                 // Fenced: someone else may own the item now.
-                                Ok(Err(
+                                Some(Err(
                                     e @ (Error::StaleToken
                                     | Error::NotFound
                                     | Error::InvalidInput(_)),
@@ -1136,7 +1159,7 @@ impl RunningWorker {
                                 }
                                 // Transient (e.g. no leader during a k8s handover) or timeout:
                                 // keep the item and retry next interval.
-                                Ok(Err(e)) => {
+                                Some(Err(e)) => {
                                     warn!(
                                         worker_id = %worker_id,
                                         split_id,
@@ -1149,7 +1172,7 @@ impl RunningWorker {
                                             tokio::time::Instant::now() + renew_interval;
                                     }
                                 }
-                                Err(_) => {
+                                None => {
                                     warn!(
                                         worker_id = %worker_id,
                                         split_id,

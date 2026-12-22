@@ -58,6 +58,59 @@ pub async fn work_queue<T: WorkQueue>(factory: impl Fn() -> T, advance: impl Fn(
     assert!(matches!(s.complete(&c.lease).await, Err(Error::StaleToken)));
     s.fail(&d.lease, false).await.unwrap();
     assert!(s.lease("e", 10, TTL).await.unwrap().is_empty());
+    work_queue_renew_many(&factory(), &advance).await;
+}
+/// `renew_many` must give each lease the outcome `renew` would: live ones renewed, expired,
+/// stolen, forged-token, foreign-owner and completed ones `StaleToken`, in input order.
+async fn work_queue_renew_many<T: WorkQueue>(s: &T, advance: &impl Fn(Duration)) {
+    for id in 10..16 {
+        s.enqueue(split(id)).await.unwrap();
+    }
+    let got = s.lease("w", 6, TTL).await.unwrap();
+    assert_eq!(got.len(), 6);
+    let mut l: Vec<Lease> = got.into_iter().map(|g| g.lease).collect();
+    assert!(s.renew_many(&[], TTL).await.is_empty());
+    let all = s.renew_many(&l, TTL).await;
+    assert_eq!(all.len(), 6);
+    assert!(all.iter().all(Result::is_ok), "{all:?}");
+    // Completed, forged token, foreign owner, duplicate of a live lease.
+    s.complete(&l[0]).await.unwrap();
+    let mut forged = l[1].clone();
+    forged.token += 1000;
+    let mut foreign = l[2].clone();
+    foreign.owner = "other".into();
+    let batch = vec![
+        l[0].clone(),
+        forged.clone(),
+        foreign.clone(),
+        l[3].clone(),
+        l[3].clone(),
+        l[4].clone(),
+    ];
+    let out = s.renew_many(&batch, TTL).await;
+    for (i, (r, lease)) in out.iter().zip(&batch).enumerate() {
+        let single = s.renew(lease, TTL).await;
+        assert_eq!(r.is_ok(), single.is_ok(), "entry {i}: {r:?} vs {single:?}");
+    }
+    assert!(matches!(out[0], Err(Error::StaleToken)));
+    assert!(matches!(out[1], Err(Error::StaleToken)));
+    assert!(matches!(out[2], Err(Error::StaleToken)));
+    assert!(out[3].is_ok() && out[4].is_ok() && out[5].is_ok());
+    // Expired then stolen: the old holder is fenced, the new holder renews.
+    advance(TTL);
+    let stolen = s.lease("thief", 6, TTL).await.unwrap();
+    assert!(!stolen.is_empty());
+    let fresh: Vec<Lease> = stolen.into_iter().map(|g| g.lease).collect();
+    let mixed: Vec<Lease> = l.drain(1..).chain(fresh.iter().cloned()).collect();
+    let out = s.renew_many(&mixed, TTL).await;
+    for (r, lease) in out.iter().zip(&mixed) {
+        let is_old = lease.owner == "w";
+        if is_old {
+            assert!(matches!(r, Err(Error::StaleToken)), "{lease:?}: {r:?}");
+        } else {
+            assert!(r.is_ok(), "{lease:?}: {r:?}");
+        }
+    }
 }
 pub async fn trigger_dedup<T: TriggerDedup + 'static>(factory: impl Fn() -> T) {
     let s = Arc::new(factory());

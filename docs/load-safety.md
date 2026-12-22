@@ -61,6 +61,13 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - 每個 worker 的查詢頻率有上限；`FOR UPDATE SKIP LOCKED` 等鎖定查詢很短。
 - 交易保持短（`idle_in_transaction_session_timeout`）；SQLite 寫鎖持有時間短，忙碌時有 timeout 與退避。
 
+### PG 租約續期預算（公式與上限）
+
+- **批次續期**：`WorkQueue::renew_many` 讓 worker 每個續期週期用 `ceil(L / 256)` 條 `UPDATE ... FROM unnest(keys, owners, tokens)` 續 L 條 work lease，而不是 L 條單筆 UPDATE（3,000 條 lease 是 12 條，原本 3,000 條）。條件與單筆 `renew` 相同（key、owner、token、未過期），不符的 lease 不會出現在 `RETURNING` 中，回報 `StaleToken`，圍欄語意不變；單一失效的 lease 不影響其他。每條語句最多 256 個 key，且先依 key 排序，讓並行批次以相同順序鎖列。陣列參數讓語句文字固定，不隨 L 變化。
+- **每個 worker 的 PG 查詢頻率**：續期約 `ceil(L/256) / renew_interval`，再加上 slot 續期（每個 worker 數個）與 dispatch 的 lease 呼叫；不隨 L×W 的乘積增長到每秒數百次。3,000 表模擬（`DSE_SIM_TABLES=3000 scripts/coordination-sim.sh`）的結果見 `docs/bench/`。
+- 預設實作（K8s、S3、SQLite、本地）逐筆呼叫 `renew`，行為不變；`dse-coord-pg/tests/renew_batch.rs` 檢查 3,000 條只用 12 條語句，`conformance::work_queue` 檢查 `renew_many` 與 `renew` 在遺失、過期、被搶、重複的 lease 上結果相同。
+- 尚未做：`lease()` 的 `NOT EXISTS` 要略過所有仍被持有的列，成本隨已租出的數量增長（3,000 表時初始派發 178 秒的主因之一）；write gate 的 renewal wheel 續的是 LeaseStore／ConcurrencyLimiter 的 lease，數量少，沒有改。
+
 ## K8s API
 
 - Lease 續約與 watch 頻率固定，不隨表數增長；錯誤時退避。

@@ -10,6 +10,8 @@ use std::time::Duration;
 /// Longest a coordination transaction may sit idle between statements before PostgreSQL ends it
 /// (`idle_in_transaction_session_timeout`).
 pub const COORD_TX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most leases renewed by one statement; 3,000 leases take 12 statements.
+pub const RENEW_BATCH: usize = 256;
 #[derive(Clone)]
 pub struct PgCoord {
     pool: PgPool,
@@ -116,6 +118,76 @@ impl PgCoord {
             Err(Error::StaleToken)
         }
     }
+    /// Renew many leases with one `UPDATE ... FROM unnest(...)` per [`RENEW_BATCH`] keys. The
+    /// fencing predicate is the same as [`Self::renew_key`] (key, owner, token, not expired), so
+    /// a lease that no longer matches is simply absent from `RETURNING` and reported
+    /// `StaleToken`. Keys are sorted inside a statement so concurrent batches lock rows in one
+    /// order. A failed statement reports its error for its own chunk only.
+    async fn renew_keys(&self, leases: &[Lease], d: Duration) -> Vec<Result<()>> {
+        let secs = match ttl(d) {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = e.to_string();
+                return leases
+                    .iter()
+                    .map(|_| Err(Error::InvalidInput(msg.clone())))
+                    .collect();
+            }
+        };
+        let mut out: Vec<Result<()>> = leases.iter().map(|_| Err(Error::StaleToken)).collect();
+        let mut order: Vec<usize> = (0..leases.len()).collect();
+        order.sort_by(|a, b| leases[*a].key.cmp(&leases[*b].key));
+        for chunk in order.chunks(RENEW_BATCH) {
+            let mut keys = Vec::with_capacity(chunk.len());
+            let mut owners = Vec::with_capacity(chunk.len());
+            let mut tokens = Vec::with_capacity(chunk.len());
+            let mut valid = Vec::with_capacity(chunk.len());
+            for &i in chunk {
+                // A token that does not fit bigint can never match, as in `renew_key`.
+                if let Ok(t) = i64::try_from(leases[i].token) {
+                    keys.push(leases[i].key.clone());
+                    owners.push(leases[i].owner.clone());
+                    tokens.push(t);
+                    valid.push(i);
+                }
+            }
+            if valid.is_empty() {
+                continue;
+            }
+            let rows = sqlx::query(
+                "UPDATE dse_lease l SET expires=now()+$1*interval '1 second' \
+                 FROM unnest($2::text[],$3::text[],$4::bigint[]) AS v(key,owner,token) \
+                 WHERE l.key=v.key AND l.owner=v.owner AND l.token=v.token AND l.expires>now() \
+                 RETURNING l.key,l.owner,l.token",
+            )
+            .bind(secs)
+            .bind(&keys)
+            .bind(&owners)
+            .bind(&tokens)
+            .fetch_all(&self.pool)
+            .await;
+            match rows {
+                Ok(rows) => {
+                    let renewed: std::collections::HashSet<(String, String, i64)> = rows
+                        .iter()
+                        .map(|r| (r.get("key"), r.get("owner"), r.get("token")))
+                        .collect();
+                    for (n, &i) in valid.iter().enumerate() {
+                        if renewed.contains(&(keys[n].clone(), owners[n].clone(), tokens[n])) {
+                            out[i] = Ok(());
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = err(e).to_string();
+                    for &i in &valid {
+                        out[i] = Err(Error::Backend(msg.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
     async fn release_key(&self, l: &Lease) -> Result<()> {
         let n=sqlx::query("UPDATE dse_lease SET expires=now() WHERE key=$1 AND owner=$2 AND token=$3 AND expires>now()")
             .bind(&l.key).bind(&l.owner).bind(i64::try_from(l.token).map_err(|_|Error::StaleToken)?).execute(&self.pool).await.map_err(err)?.rows_affected();
@@ -208,6 +280,9 @@ impl WorkQueue for PgCoord {
     }
     async fn renew(&self, l: &Lease, d: Duration) -> Result<()> {
         self.renew_key(l, d).await
+    }
+    async fn renew_many(&self, leases: &[Lease], d: Duration) -> Vec<Result<()>> {
+        self.renew_keys(leases, d).await
     }
     async fn complete(&self, l: &Lease) -> Result<()> {
         self.finish(l, false).await
