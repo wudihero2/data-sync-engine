@@ -159,7 +159,13 @@ else
             if [[ $package == reconcile ]]; then
                 skip=(--skip no_physical_metadata_name_in_sources)
             fi
-            run_step "oracle-${package%-oracle}" "$oracle_users" dev/it/run-oracle-it.sh "dse-$package" -- --test '*' --no-fail-fast -- --test-threads=1 ${skip[@]+"${skip[@]}"}
+            # oracle-source ends with the V$SQL literal-variation check
+            # (docs/oracle-sql-audit.md, "Enforcement").
+            vsql=()
+            if [[ $package == source-oracle ]]; then
+                vsql=(env DSE_IT_VSQL_CHECK="${DSE_IT_VSQL_CHECK:-1}" DSE_IT_VSQL_MAX_SQL_IDS="${DSE_IT_VSQL_MAX_SQL_IDS:-120}")
+            fi
+            run_step "oracle-${package%-oracle}" ${vsql[@]+"${vsql[@]}"} "$oracle_users" dev/it/run-oracle-it.sh "dse-$package" -- --test '*' --no-fail-fast -- --test-threads=1 ${skip[@]+"${skip[@]}"}
         done
         run_step worker-all "$oracle_users" dev/it/run-oracle-it.sh dse-worker -- -j1 \
             --test dq_e2e_it --test pipeline_cdc_it --test purge_e2e_it --test scheduler --test worker_pg_it --no-fail-fast -- --test-threads=1

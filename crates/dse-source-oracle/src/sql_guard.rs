@@ -222,6 +222,12 @@ pub const ALLOWED_NUMBERS: &[(&str, &str)] = &[
         "1",
         "existence probes and counters: SELECT 1, ROWNUM = 1, + 1",
     ),
+    // dse-reconcile checksum constants (lib.rs CHECKSUM_*), compiled into the
+    // digest text; a dse-reconcile test keeps these in sync.
+    ("2147483647", "reconcile CHECKSUM_MOD"),
+    ("506952114", "reconcile CHECKSUM_SERIAL_MUL"),
+    ("104729", "reconcile CHECKSUM_HIGH_MUL"),
+    ("40503", "reconcile CHECKSUM_OP_MUL"),
 ];
 
 /// Quoted-string literals allowed anywhere (exact text without quotes). Each

@@ -514,11 +514,21 @@ pub fn oracle_segment_fingerprints_sql(
     let seg_expr = if binds.is_empty() {
         "CAST(0 AS NUMBER)".to_owned()
     } else {
-        let mut conditions = (0..binds.len())
-            .map(|i| format!(" WHEN seg_key < :{} THEN {i}", i + 1))
+        // Oracle binds positional placeholders in order of appearance, so the
+        // binds interleave as (upper_i, segment_i) pairs matching
+        // `WHEN seg_key < :2i+1 THEN :2i+2`, then the ELSE segment. The text is
+        // fixed per bucket size and holds no literals.
+        let uppers = std::mem::take(&mut binds);
+        let n = uppers.len();
+        let conditions = (0..n)
+            .map(|i| format!(" WHEN seg_key < :{} THEN :{}", 2 * i + 1, 2 * i + 2))
             .collect::<String>();
+        for (i, upper) in uppers.into_iter().enumerate() {
+            binds.push(upper);
+            binds.push(i as i64);
+        }
         binds.push(plan.num_segments().saturating_sub(1) as i64);
-        conditions.push_str(&format!(" ELSE :{} END", binds.len()));
+        let conditions = format!("{conditions} ELSE :{} END", binds.len());
         format!("CASE{conditions}")
     };
     Ok((
@@ -757,13 +767,55 @@ mod tests {
         }
     }
 
+    /// The Oracle text passes the literal guard that `OracleConn` runs in
+    /// live debug builds (docs/oracle-sql-audit.md, "Enforcement").
+    #[test]
+    fn oracle_dq_sql_passes_the_runtime_literal_guard() {
+        use dse_source_oracle::sql_guard::literal_issues;
+        let spec = sample_spec();
+        let check = |sql: &str| assert!(literal_issues(sql).is_empty(), "{sql}");
+        let plans = [
+            SegmentPlan::hash_buckets(4).unwrap(),
+            SegmentPlan::hash_buckets(200).unwrap(),
+            SegmentPlan::numeric_from_samples("SEQ_NO", &[10, 20, 30]).unwrap(),
+        ];
+        for plan in &plans {
+            check(&oracle_segment_fingerprints_sql(&spec, plan).unwrap().0);
+            for seg in 0..plan.num_segments().min(5) {
+                check(&oracle_fetch_segment_sql(&spec, plan, seg).unwrap().0);
+            }
+        }
+        check(&oracle_count_sql(&spec).unwrap());
+        check(
+            &oracle_cdc_buckets_sql("MFGA", "LOT_HIST_CDC", 1000, 1, 99)
+                .unwrap()
+                .0,
+        );
+        for holes in [vec![], vec![3, 5], (1..300).collect::<Vec<_>>()] {
+            for (q, _) in oracle_pending_cdc_keys_sql(&spec, Some(500), &holes).unwrap() {
+                check(&q);
+            }
+            for (q, _) in
+                oracle_pending_cdc_count_sql("MFGA", "LOT_HIST_CDC", None, &holes).unwrap()
+            {
+                check(&q);
+            }
+        }
+    }
+
     #[test]
     fn generates_matching_oracle_and_doris_segment_fingerprint_sql() {
         let spec = sample_spec();
         let plan = SegmentPlan::hash_buckets(4).unwrap();
         assert_eq!(plan.num_segments(), 4);
 
-        let (ora, _) = oracle_segment_fingerprints_sql(&spec, &plan).unwrap();
+        let (ora, binds) = oracle_segment_fingerprints_sql(&spec, &plan).unwrap();
+        // Three upper bounds pad to 16 (upper, segment) pairs, then the ELSE.
+        assert_eq!(binds.len(), 33);
+        assert_eq!(&[binds[1], binds[3], binds[5]], &[0, 1, 2]);
+        assert_eq!(binds[32], 3);
+        assert!(ora.contains(" WHEN seg_key < :1 THEN :2 WHEN seg_key < :3 THEN :4"));
+        assert!(ora.contains(" ELSE :33 END"));
         assert!(ora.contains("STANDARD_HASH("));
         assert!(ora.contains("SYS_EXTRACT_UTC(FROM_TZ("));
         assert!(ora.contains("FM99999999999990.0000"));

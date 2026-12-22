@@ -18,6 +18,8 @@ pub mod schema;
 pub mod session;
 pub mod sql;
 pub mod sql_guard;
+#[cfg(test)]
+mod sql_guard_builders;
 pub mod types;
 pub mod tz;
 

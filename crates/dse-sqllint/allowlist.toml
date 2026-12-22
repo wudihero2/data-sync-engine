@@ -29,12 +29,6 @@ function = "oracle_col_field_sql"
 contains = "oracle_sql_lit"
 reason = "FROM_TZ zone is the configured source time zone (one value per source); oracle_sql_lit escapes quotes"
 
-[[allow]]
-file = "crates/dse-dq/src/sqlgen.rs"
-function = "oracle_segment_fingerprints_sql"
-contains = "interpolates `i`"
-reason = "segment numbers 0..n in the CASE are fixed by the padded bind bucket (16/64/256): one text per bucket"
-
 # Session initialization: one text per configured time zone, once per
 # physical session (pool tag).
 [[allow]]
