@@ -26,10 +26,27 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Arrow field metadata key carrying the logical role of a CDC field
-/// (`serial_id`, `op`, `cdc_created_at`; the [`MetaColumn::key`] values).
+/// (`serial_id`, `op`, `cdc_created_at`, `cdc_rowid`, `cdc_scn`).
 pub const FIELD_META_CDC_ROLE: &str = "dse:cdc";
 /// Arrow field metadata key carrying the Oracle type of a source field (debug aid).
 pub const FIELD_META_ORACLE_TYPE: &str = "dse:oracle_type";
+/// Logical CDC role tag for the Oracle `ROWIDTOCHAR(ROWID)` column in time mode.
+pub const CDC_ROLE_ROWID: &str = "cdc_rowid";
+/// Logical CDC role tag for the optional Oracle `CDC_SCN` column in time mode.
+pub const CDC_ROLE_SCN: &str = "cdc_scn";
+/// SQL alias and Arrow field name for `ROWIDTOCHAR(ROWID)` in time-mode CDC reads.
+pub const CDC_ROWID_ALIAS: &str = "CDC_ROWID";
+
+/// CDC capture mode for an Oracle CDC queue table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CdcCaptureMode {
+    /// Legacy sequence-driven capture (`SERIAL_ID` + hole tracking).
+    #[default]
+    Serial,
+    /// Sequence-free time-window capture (`CDC_CREATED_AT` index + `ROWID` identity).
+    Time,
+}
 
 /// CDC roles in the order their fields are appended after the source columns.
 pub const CDC_ROLES: [MetaColumn; 3] = [
@@ -189,11 +206,38 @@ impl CdcColumnNames {
     /// Oracle column for a CDC role, or `None` for other metadata columns.
     pub fn for_role(&self, role: MetaColumn) -> Option<&str> {
         match role {
-            MetaColumn::SerialId => Some(&self.serial_id),
+            MetaColumn::SerialId if !self.serial_id.is_empty() => Some(&self.serial_id),
             MetaColumn::Op => Some(&self.op_type),
             MetaColumn::CdcCreatedAt => Some(&self.created_at),
             _ => None,
         }
+    }
+}
+
+/// Oracle column names for a time-capture CDC queue table (no `SERIAL_ID`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcTimeColumnNames {
+    pub op_type: String,
+    pub created_at: String,
+    /// Optional SCN column (e.g. `CDC_SCN`) populated by `DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER`.
+    #[serde(default)]
+    pub scn: Option<String>,
+}
+
+impl Default for CdcTimeColumnNames {
+    fn default() -> Self {
+        Self {
+            op_type: "OP_TYPE".into(),
+            created_at: "CDC_CREATED_AT".into(),
+            scn: None,
+        }
+    }
+}
+
+impl CdcTimeColumnNames {
+    pub fn with_scn(mut self, scn_col: impl Into<String>) -> Self {
+        self.scn = Some(scn_col.into());
+        self
     }
 }
 
@@ -202,13 +246,20 @@ impl CdcColumnNames {
 pub struct CdcTable {
     pub owner: String,
     pub table: String,
+    pub mode: CdcCaptureMode,
     pub columns: CdcColumnNames,
+    /// Optional SCN column (e.g. `CDC_SCN`) in time capture mode.
+    pub scn_column: Option<String>,
     /// Oracle type of the created-at column (DATE, TIMESTAMP or TIMESTAMP WITH [LOCAL] TIME ZONE).
     pub created_at_type: OracleColumnType,
 }
 
 impl CdcTable {
-    /// Read plan for the three CDC fields, in [`CDC_ROLES`] order.
+    pub fn is_time_mode(&self) -> bool {
+        self.mode == CdcCaptureMode::Time
+    }
+
+    /// Read plan for the three serial-mode CDC fields, in [`CDC_ROLES`] order.
     pub fn read_columns(&self) -> Vec<ReadColumn> {
         vec![
             ReadColumn {
@@ -230,6 +281,39 @@ impl CdcTable {
                 arrow_type: utc_micros(),
             },
         ]
+    }
+
+    /// Read plan for time-mode CDC metadata fields:
+    /// `[CDC_ROWID, OP_TYPE, CDC_CREATED_AT, optional CDC_SCN]`.
+    pub fn time_read_columns(&self) -> Vec<ReadColumn> {
+        let mut cols = vec![
+            ReadColumn {
+                name: CDC_ROWID_ALIAS.into(),
+                oracle_type: OracleColumnType::Varchar2 { byte_len: 32 },
+                arrow_type: DataType::Utf8,
+            },
+            ReadColumn {
+                name: self.columns.op_type.clone(),
+                oracle_type: OracleColumnType::Char { byte_len: 1 },
+                arrow_type: DataType::Utf8,
+            },
+            ReadColumn {
+                name: self.columns.created_at.clone(),
+                oracle_type: self.created_at_type.clone(),
+                arrow_type: utc_micros(),
+            },
+        ];
+        if let Some(scn) = &self.scn_column {
+            cols.push(ReadColumn {
+                name: scn.clone(),
+                oracle_type: OracleColumnType::Number {
+                    precision: Some(19),
+                    scale: Some(0),
+                },
+                arrow_type: DataType::Int64,
+            });
+        }
+        cols
     }
 }
 
@@ -376,8 +460,136 @@ impl SourceSchema {
         self.cdc = Some(CdcTable {
             owner: cdc_meta.owner.clone(),
             table: cdc_meta.table_name.clone(),
+            mode: CdcCaptureMode::Serial,
+            scn_column: None,
             created_at_type: created.oracle_type.clone(),
             columns: names,
+        });
+        Ok(self)
+    }
+
+    /// Attach a time-mode CDC queue table (no `SERIAL_ID`, optional `CDC_SCN`).
+    ///
+    /// Rejects missing `op_type`, `created_at`, optional `scn`, missing/mismatched
+    /// source columns, or a missing usable index with leading column `created_at`.
+    pub fn with_time_cdc_table(
+        mut self,
+        cdc_meta: &TableMeta,
+        names: CdcTimeColumnNames,
+    ) -> Result<Self> {
+        let op_type = names.op_type.trim().to_ascii_uppercase();
+        let created_at = names.created_at.trim().to_ascii_uppercase();
+        let scn = names
+            .scn
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty());
+        let where_ = format!("{}.{}", cdc_meta.owner, cdc_meta.table_name);
+
+        for (role, col_name) in [
+            (MetaColumn::Op.key(), op_type.as_str()),
+            (MetaColumn::CdcCreatedAt.key(), created_at.as_str()),
+            (CDC_ROLE_ROWID, CDC_ROWID_ALIAS),
+        ] {
+            if self.column(col_name).is_some() {
+                return Err(Error::InvalidInput(format!(
+                    "CDC column {col_name} ({role}) is also a source column of {}.{}",
+                    self.owner, self.table
+                )));
+            }
+        }
+        if let Some(scn_name) = &scn
+            && self.column(scn_name).is_some()
+        {
+            return Err(Error::InvalidInput(format!(
+                "CDC column {scn_name} ({CDC_ROLE_SCN}) is also a source column of {}.{}",
+                self.owner, self.table
+            )));
+        }
+
+        let op = cdc_meta.column(&op_type).ok_or_else(|| {
+            Error::InvalidInput(format!("CDC table {where_} has no column {op_type}"))
+        })?;
+        if !matches!(
+            op.oracle_type,
+            OracleColumnType::Char { .. } | OracleColumnType::Varchar2 { .. }
+        ) {
+            return Err(Error::InvalidInput(format!(
+                "CDC column {where_}.{op_type} must be CHAR or VARCHAR2, found {:?}",
+                op.oracle_type
+            )));
+        }
+
+        let created = cdc_meta.column(&created_at).ok_or_else(|| {
+            Error::InvalidInput(format!("CDC table {where_} has no column {created_at}"))
+        })?;
+        if !matches!(
+            created.oracle_type,
+            OracleColumnType::Date
+                | OracleColumnType::Timestamp { .. }
+                | OracleColumnType::TimestampTz { .. }
+                | OracleColumnType::TimestampLtz { .. }
+        ) {
+            return Err(Error::InvalidInput(format!(
+                "CDC column {where_}.{created_at} must be DATE or TIMESTAMP, found {:?}",
+                created.oracle_type
+            )));
+        }
+
+        if let Some(scn_name) = &scn {
+            let scn_col = cdc_meta.column(scn_name).ok_or_else(|| {
+                Error::InvalidInput(format!("CDC table {where_} has no column {scn_name}"))
+            })?;
+            if !matches!(
+                scn_col.oracle_type,
+                OracleColumnType::Number {
+                    scale: Some(0) | None,
+                    ..
+                }
+            ) {
+                return Err(Error::InvalidInput(format!(
+                    "CDC column {where_}.{scn_name} must be an integer NUMBER, found {:?}",
+                    scn_col.oracle_type
+                )));
+            }
+        }
+
+        let has_created_at_index = cdc_meta.indexes.iter().any(|idx| {
+            idx.columns
+                .first()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&created_at))
+        });
+        if !has_created_at_index {
+            return Err(Error::InvalidInput(format!(
+                "time-mode CDC table {where_} requires a usable index with leading column {created_at}"
+            )));
+        }
+
+        for col in &self.columns {
+            let cdc_col = cdc_meta.column(&col.name).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "CDC table {where_} is missing source column {}",
+                    col.name
+                ))
+            })?;
+            if cdc_col.oracle_type != col.oracle_type {
+                return Err(Error::InvalidInput(format!(
+                    "column {} is {:?} in {}.{} but {:?} in CDC table {where_}",
+                    col.name, col.oracle_type, self.owner, self.table, cdc_col.oracle_type
+                )));
+            }
+        }
+
+        self.cdc = Some(CdcTable {
+            owner: cdc_meta.owner.clone(),
+            table: cdc_meta.table_name.clone(),
+            mode: CdcCaptureMode::Time,
+            scn_column: scn,
+            created_at_type: created.oracle_type.clone(),
+            columns: CdcColumnNames {
+                serial_id: String::new(),
+                op_type,
+                created_at,
+            },
         });
         Ok(self)
     }
@@ -453,12 +665,63 @@ impl SourceSchema {
         Ok(cols)
     }
 
-    /// Index of a CDC role in CDC batches.
+    /// Index of a CDC role in serial-mode CDC batches.
     pub fn cdc_field_index(&self, role: MetaColumn) -> Option<usize> {
         CDC_ROLES
             .iter()
             .position(|r| *r == role)
             .map(|i| self.columns.len() + i)
+    }
+
+    /// Schema of time-mode CDC batches:
+    /// `[CDC_ROWID (Utf8), OP_TYPE (Utf8), CDC_CREATED_AT (Timestamp(us, UTC)), optional CDC_SCN (Int64)]`
+    /// followed by all source columns (nullable).
+    pub fn time_cdc_arrow_schema(&self) -> Result<SchemaRef> {
+        let cdc = self.cdc_table()?;
+        if !cdc.is_time_mode() {
+            return Err(Error::InvalidInput(format!(
+                "{}.{} CDC table is in serial mode, not time mode",
+                self.owner, self.table
+            )));
+        }
+        let mut roles: Vec<&str> = vec![
+            CDC_ROLE_ROWID,
+            MetaColumn::Op.key(),
+            MetaColumn::CdcCreatedAt.key(),
+        ];
+        if cdc.scn_column.is_some() {
+            roles.push(CDC_ROLE_SCN);
+        }
+        let mut fields: Vec<Field> = roles
+            .into_iter()
+            .zip(cdc.time_read_columns())
+            .map(|(role, rc)| {
+                Field::new(rc.name, rc.arrow_type, false).with_metadata(HashMap::from([(
+                    FIELD_META_CDC_ROLE.to_string(),
+                    role.to_string(),
+                )]))
+            })
+            .collect();
+        fields.extend(
+            self.columns
+                .iter()
+                .map(|c| c.arrow_field().with_nullable(true)),
+        );
+        Ok(Arc::new(Schema::new(fields)))
+    }
+
+    /// Read plan for time-mode CDC batches (matches [`Self::time_cdc_arrow_schema`]).
+    pub fn time_cdc_read_columns(&self) -> Result<Vec<ReadColumn>> {
+        let cdc = self.cdc_table()?;
+        if !cdc.is_time_mode() {
+            return Err(Error::InvalidInput(format!(
+                "{}.{} CDC table is in serial mode, not time mode",
+                self.owner, self.table
+            )));
+        }
+        let mut cols = cdc.time_read_columns();
+        cols.extend(self.read_columns());
+        Ok(cols)
     }
 }
 
@@ -890,5 +1153,121 @@ mod tests {
         assert!(rename_cdc_fields(&batch, &clash).is_err());
         assert!(s.validate_meta_names(&clash).is_err());
         assert!(s.validate_meta_names(&names).is_ok());
+    }
+
+    #[test]
+    fn time_mode_cdc_discovery_accepts_no_serial_and_requires_created_at_index() {
+        let src = lot_hist();
+        let mut cdc_cols = src.columns.clone();
+        cdc_cols.push(col(
+            "OP_TYPE",
+            OracleColumnType::Char { byte_len: 1 },
+            false,
+            7,
+        ));
+        cdc_cols.push(col(
+            "CDC_CREATED_AT",
+            OracleColumnType::TimestampTz { scale: 6 },
+            false,
+            8,
+        ));
+        cdc_cols.push(col("CDC_SCN", num(Some(19), Some(0)), false, 9));
+        let mut cdc = table("LOT_HIST_TC_CDC", cdc_cols);
+
+        let base = SourceSchema::from_table_meta(
+            &src,
+            chrono_tz::Asia::Taipei,
+            &SourceSchemaOptions::default(),
+        )
+        .unwrap();
+
+        // Missing index on CDC_CREATED_AT must be rejected.
+        let err = base
+            .clone()
+            .with_time_cdc_table(&cdc, CdcTimeColumnNames::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("index") && err.contains("CDC_CREATED_AT"),
+            "unexpected error: {err}"
+        );
+
+        // Index where CDC_CREATED_AT is NOT the leading column must also be rejected.
+        cdc.indexes.push(IndexMeta {
+            name: "IDX_WRONG_ORDER".into(),
+            unique: false,
+            is_primary_key: false,
+            columns: vec!["OP_TYPE".into(), "CDC_CREATED_AT".into()],
+            clustering_factor: None,
+            distinct_keys: None,
+            leaf_blocks: None,
+        });
+        assert!(
+            base.clone()
+                .with_time_cdc_table(&cdc, CdcTimeColumnNames::default())
+                .is_err()
+        );
+
+        // Usable index with leading CDC_CREATED_AT succeeds (with and without CDC_SCN).
+        cdc.indexes.push(IndexMeta {
+            name: "IDX_TC_CA".into(),
+            unique: false,
+            is_primary_key: false,
+            columns: vec!["CDC_CREATED_AT".into()],
+            clustering_factor: None,
+            distinct_keys: None,
+            leaf_blocks: None,
+        });
+
+        let without_scn = base
+            .clone()
+            .with_time_cdc_table(&cdc, CdcTimeColumnNames::default())
+            .unwrap();
+        assert!(without_scn.cdc_table().unwrap().is_time_mode());
+        assert_eq!(without_scn.cdc_table().unwrap().scn_column, None);
+        let arrow_no_scn = without_scn.time_cdc_arrow_schema().unwrap();
+        let names_no_scn: Vec<&str> = arrow_no_scn
+            .fields()
+            .iter()
+            .take(3)
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(names_no_scn, vec!["CDC_ROWID", "OP_TYPE", "CDC_CREATED_AT"]);
+        assert_eq!(arrow_no_scn.fields().len(), 3 + 6);
+
+        let with_scn = base
+            .with_time_cdc_table(&cdc, CdcTimeColumnNames::default().with_scn("CDC_SCN"))
+            .unwrap();
+        assert_eq!(
+            with_scn.cdc_table().unwrap().scn_column.as_deref(),
+            Some("CDC_SCN")
+        );
+        let arrow_scn = with_scn.time_cdc_arrow_schema().unwrap();
+        let names_scn: Vec<&str> = arrow_scn
+            .fields()
+            .iter()
+            .take(4)
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(
+            names_scn,
+            vec!["CDC_ROWID", "OP_TYPE", "CDC_CREATED_AT", "CDC_SCN"]
+        );
+        assert_eq!(
+            arrow_scn
+                .field(0)
+                .metadata()
+                .get(FIELD_META_CDC_ROLE)
+                .map(String::as_str),
+            Some(CDC_ROLE_ROWID)
+        );
+        assert_eq!(
+            arrow_scn
+                .field(3)
+                .metadata()
+                .get(FIELD_META_CDC_ROLE)
+                .map(String::as_str),
+            Some(CDC_ROLE_SCN)
+        );
     }
 }

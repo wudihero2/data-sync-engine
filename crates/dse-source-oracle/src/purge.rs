@@ -894,7 +894,9 @@ mod tests {
         CdcTable {
             owner: "MFG".into(),
             table: "LOT_HIST_CDC".into(),
+            mode: crate::schema::CdcCaptureMode::Serial,
             columns: CdcColumnNames::default(),
+            scn_column: None,
             created_at_type: created,
         }
     }

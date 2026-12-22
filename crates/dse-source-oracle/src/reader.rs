@@ -10,16 +10,19 @@ use crate::arrow_conv::{RecordBatchBuilder, slice_record_batch};
 use crate::config::{OracleConnector, validate_ident};
 use crate::dict::DictResolver;
 use crate::metadata::{TableMeta, fetch_table_metadata};
-use crate::schema::{CdcColumnNames, SourceSchema, SourceSchemaOptions};
+use crate::schema::{CdcColumnNames, CdcTimeColumnNames, SourceSchema, SourceSchemaOptions};
 use crate::session::{
     MetaCache, TABLE_META_TTL, TableMetaCache, effective_fetch_array_size, is_stale_schema_error,
     table_meta_key,
 };
 use crate::sql::{
-    BindValue, ChangeProbeTarget, build_cdc_exact_serial_query, build_cdc_holes_queries,
-    build_cdc_serial_range_query, build_cdc_tail_query, build_change_probe_queries,
-    build_incremental_query, build_serial_minmax_query, build_serial_probe_query,
-    build_snapshot_query,
+    BindValue, ChangeProbeTarget, TimeChangeProbeTarget, build_cdc_exact_serial_query,
+    build_cdc_holes_queries, build_cdc_serial_range_query, build_cdc_tail_query,
+    build_change_probe_queries, build_incremental_query, build_serial_minmax_query,
+    build_serial_probe_query, build_snapshot_query, build_time_cdc_bucket_count_query,
+    build_time_cdc_change_probe_queries, build_time_cdc_fetch_by_rowid_queries,
+    build_time_cdc_range_estimate_query, build_time_cdc_range_query,
+    build_time_cdc_rowid_list_query,
 };
 use crate::types::OracleColumnType;
 use crate::tz::{DstAmbiguityWarning, oracle_timestamp_to_utc, utc_to_source_naive};
@@ -44,6 +47,22 @@ pub struct CdcBatch {
     pub batch: RecordBatch,
     pub serial_ids: Vec<u64>,
     pub dst_warnings: Vec<DstAmbiguityWarning>,
+}
+
+/// One Arrow `RecordBatch` of time-mode CDC rows (schema [`SourceSchema::time_cdc_arrow_schema`])
+/// paired with any DST ambiguity warnings.
+#[derive(Debug, Clone)]
+pub struct TimeCdcBatch {
+    pub batch: RecordBatch,
+    pub dst_warnings: Vec<DstAmbiguityWarning>,
+}
+
+/// Result of an index-only ROWID list query over `(lo_utc_micros, hi_utc_micros]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeCdcRowIdPage {
+    pub rowids: Vec<String>,
+    /// True when Oracle held more than `limit` rows in the window.
+    pub truncated: bool,
 }
 
 /// High-level Oracle client holding connector configuration and per-source dictionary cache.
@@ -174,6 +193,30 @@ impl OracleClient {
             self.fetch_table_metadata_uncached(o, t)
         })
         .await
+    }
+
+    /// Build the source description for `owner.table` with a time-mode CDC queue
+    /// table (no `SERIAL_ID`, optional `CDC_SCN`, verified `created_at` index).
+    pub async fn source_schema_time_cdc(
+        &self,
+        owner: &str,
+        table: &str,
+        cdc_table: &str,
+        names: CdcTimeColumnNames,
+        opts: &SourceSchemaOptions,
+    ) -> Result<SourceSchema> {
+        let meta = self
+            .fresh_meta(owner, table, |o, t| {
+                self.fetch_table_metadata_uncached(o, t)
+            })
+            .await?;
+        let schema = SourceSchema::from_table_meta(&meta, self.connector.timezone(), opts)?;
+        let cdc_meta = self
+            .fresh_meta(owner, cdc_table, |o, t| {
+                self.fetch_table_metadata_uncached(o, t)
+            })
+            .await?;
+        schema.with_time_cdc_table(&cdc_meta, names)
     }
 
     async fn source_schema_with<F, Fut>(
@@ -782,6 +825,349 @@ impl OracleClient {
         .await
         .map_err(|e| Error::Backend(format!("change probe task join error: {e}")))?
     }
+
+    /// Fast-path time-mode CDC range read over `(lo_utc_micros, hi_utc_micros]`.
+    ///
+    /// Returns Arrow batches matching [`SourceSchema::time_cdc_arrow_schema`]
+    /// (`CDC_ROWID`, `OP_TYPE`, `CDC_CREATED_AT`, optional `CDC_SCN`, then business columns).
+    pub async fn read_time_cdc_range(
+        &self,
+        source: &SourceSchema,
+        lo_utc_micros: i64,
+        hi_utc_micros: i64,
+    ) -> Result<Vec<TimeCdcBatch>> {
+        if hi_utc_micros <= lo_utc_micros {
+            return Ok(Vec::new());
+        }
+        let plan = TimeCdcPlan::new(source)?;
+        let lo_bind = micros_to_oracle_bind(lo_utc_micros, &plan.created_at_type, source.timezone)?;
+        let hi_bind = micros_to_oracle_bind(hi_utc_micros, &plan.created_at_type, source.timezone)?;
+        let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(source);
+        let cfg = self.connector.config().clone();
+        let tz = source.timezone;
+
+        let r = conn
+            .spawn(move |conn| {
+                let fetch_rows = effective_fetch_array_size(
+                    cfg.fetch_array_size,
+                    plan.read_cols.iter().map(|c| &c.oracle_type),
+                );
+                let sql = build_time_cdc_range_query(
+                    &plan.owner,
+                    &plan.table,
+                    &plan.read_cols,
+                    &plan.created_at_col,
+                    &plan.created_at_type,
+                )?;
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(fetch_rows)
+                    .prefetch_rows(cfg.prefetch_rows)
+                    .build()
+                    .map_err(|e| Error::Backend(format!("prepare time CDC range query: {e}")))?;
+                let rows = stmt
+                    .query(&[&lo_bind, &hi_bind])
+                    .map_err(|e| Error::Backend(format!("execute time CDC range query: {e}")))?;
+
+                let mut builder =
+                    RecordBatchBuilder::new(plan.read_cols, plan.schema, tz, cfg.batch_size)?;
+                let mut out = Vec::new();
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(format!("fetch time CDC row: {e}")))?;
+                    builder.append_row(&r)?;
+                    if builder.len() >= cfg.batch_size {
+                        let (batch, dst_warnings) = builder.finish()?;
+                        out.push(TimeCdcBatch {
+                            batch,
+                            dst_warnings,
+                        });
+                    }
+                }
+                if !builder.is_empty() {
+                    let (batch, dst_warnings) = builder.finish()?;
+                    out.push(TimeCdcBatch {
+                        batch,
+                        dst_warnings,
+                    });
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("time CDC range task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
+    }
+
+    /// Index-only bucket `COUNT(*)` settlement scan over `(lo_utc_micros, hi_utc_micros]`.
+    ///
+    /// Returns `(bucket_utc_micros, row_count)` sorted by `bucket_utc_micros` ascending.
+    pub async fn read_time_cdc_bucket_counts(
+        &self,
+        source: &SourceSchema,
+        lo_utc_micros: i64,
+        hi_utc_micros: i64,
+        bucket_secs: u64,
+    ) -> Result<Vec<(i64, u64)>> {
+        if hi_utc_micros <= lo_utc_micros {
+            return Ok(Vec::new());
+        }
+        let plan = TimeCdcPlan::new(source)?;
+        let sql = build_time_cdc_bucket_count_query(
+            &plan.owner,
+            &plan.table,
+            &plan.created_at_col,
+            &plan.created_at_type,
+            bucket_secs,
+        )?;
+        let lo_bind = micros_to_oracle_bind(lo_utc_micros, &plan.created_at_type, source.timezone)?;
+        let hi_bind = micros_to_oracle_bind(hi_utc_micros, &plan.created_at_type, source.timezone)?;
+        let has_tz = plan.created_at_type.has_explicit_tz();
+        let tz = source.timezone;
+        let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(source);
+
+        let r = conn
+            .spawn(move |conn| {
+                let rows = conn
+                    .query(&sql, &[&lo_bind, &hi_bind])
+                    .map_err(|e| Error::Backend(format!("time CDC bucket count query: {e}")))?;
+                let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                    let ts: oracle::sql_type::Timestamp =
+                        r.get(0).map_err(|e| Error::Backend(e.to_string()))?;
+                    let cnt: i64 = r.get(1).map_err(|e| Error::Backend(e.to_string()))?;
+                    let (utc, _) = oracle_timestamp_to_utc(&ts, has_tz, tz)?;
+                    let cnt_u64 = u64::try_from(cnt).map_err(|_| Error::Overflow)?;
+                    *counts.entry(utc.timestamp_micros()).or_insert(0) += cnt_u64;
+                }
+                Ok(counts.into_iter().collect())
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("time CDC bucket count task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
+    }
+
+    /// Index-only `ROWIDTOCHAR(ROWID)` list over `(lo_utc_micros, hi_utc_micros]`
+    /// capped at `limit` rows, with exact truncation detection.
+    pub async fn read_time_cdc_rowids(
+        &self,
+        source: &SourceSchema,
+        lo_utc_micros: i64,
+        hi_utc_micros: i64,
+        limit: usize,
+    ) -> Result<TimeCdcRowIdPage> {
+        if limit == 0 {
+            return Err(Error::InvalidInput("limit must be positive".into()));
+        }
+        if hi_utc_micros <= lo_utc_micros {
+            return Ok(TimeCdcRowIdPage {
+                rowids: Vec::new(),
+                truncated: false,
+            });
+        }
+        let plan = TimeCdcPlan::new(source)?;
+        let sql = build_time_cdc_rowid_list_query(
+            &plan.owner,
+            &plan.table,
+            &plan.created_at_col,
+            &plan.created_at_type,
+        )?;
+        let lo_bind = micros_to_oracle_bind(lo_utc_micros, &plan.created_at_type, source.timezone)?;
+        let hi_bind = micros_to_oracle_bind(hi_utc_micros, &plan.created_at_type, source.timezone)?;
+        let probe_cap = i64::try_from(limit.checked_add(1).ok_or(Error::Overflow)?)
+            .map_err(|_| Error::Overflow)?;
+        let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(source);
+        let cfg = self.connector.config().clone();
+
+        let r = conn
+            .spawn(move |conn| {
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(cfg.fetch_array_size)
+                    .prefetch_rows(cfg.prefetch_rows)
+                    .build()
+                    .map_err(|e| Error::Backend(format!("prepare time CDC rowid query: {e}")))?;
+                let rows = stmt
+                    .query(&[&lo_bind, &hi_bind, &probe_cap])
+                    .map_err(|e| Error::Backend(format!("execute time CDC rowid query: {e}")))?;
+                let mut rowids = Vec::with_capacity(limit.min(1024));
+                let mut truncated = false;
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                    if rowids.len() == limit {
+                        truncated = true;
+                        break;
+                    }
+                    let rid: String = r.get(0).map_err(|e| Error::Backend(e.to_string()))?;
+                    rowids.push(rid);
+                }
+                Ok(TimeCdcRowIdPage { rowids, truncated })
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("time CDC rowid task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
+    }
+
+    /// Backfill specific time-mode CDC rows by `ROWID` using fixed 16/64/256
+    /// `CHARTOROWID(:i)` bind shapes (`TABLE ACCESS BY USER ROWID`).
+    pub async fn read_time_cdc_by_rowids(
+        &self,
+        source: &SourceSchema,
+        rowids: &[String],
+    ) -> Result<Vec<TimeCdcBatch>> {
+        if rowids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let plan = TimeCdcPlan::new(source)?;
+        let queries = build_time_cdc_fetch_by_rowid_queries(
+            &plan.owner,
+            &plan.table,
+            &plan.read_cols,
+            rowids,
+        )?;
+        let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(source);
+        let cfg = self.connector.config().clone();
+        let tz = source.timezone;
+
+        let r = conn
+            .spawn(move |conn| {
+                let fetch_rows = effective_fetch_array_size(
+                    cfg.fetch_array_size,
+                    plan.read_cols.iter().map(|c| &c.oracle_type),
+                );
+                let mut builder =
+                    RecordBatchBuilder::new(plan.read_cols, plan.schema, tz, cfg.batch_size)?;
+                let mut out = Vec::new();
+                for (sql, rids) in queries {
+                    let mut stmt = conn
+                        .statement(&sql)
+                        .fetch_array_size(fetch_rows)
+                        .prefetch_rows(cfg.prefetch_rows)
+                        .build()
+                        .map_err(|e| {
+                            Error::Backend(format!("prepare time CDC fetch-by-rowid query: {e}"))
+                        })?;
+                    let refs: Vec<&dyn ToSql> = rids.iter().map(|s| s as &dyn ToSql).collect();
+                    let rows = stmt.query(&refs).map_err(|e| {
+                        Error::Backend(format!("execute time CDC fetch-by-rowid query: {e}"))
+                    })?;
+                    for r in rows {
+                        let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                        builder.append_row(&r)?;
+                        if builder.len() >= cfg.batch_size {
+                            let (batch, dst_warnings) = builder.finish()?;
+                            out.push(TimeCdcBatch {
+                                batch,
+                                dst_warnings,
+                            });
+                        }
+                    }
+                }
+                if !builder.is_empty() {
+                    let (batch, dst_warnings) = builder.finish()?;
+                    out.push(TimeCdcBatch {
+                        batch,
+                        dst_warnings,
+                    });
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("time CDC fetch-by-rowid task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
+    }
+
+    /// Capped index-only row count estimate over `(lo_utc_micros, hi_utc_micros]`
+    /// (for splitting oversized fast-path windows).
+    pub async fn estimate_time_cdc_range_count(
+        &self,
+        source: &SourceSchema,
+        lo_utc_micros: i64,
+        hi_utc_micros: i64,
+        cap: usize,
+    ) -> Result<u64> {
+        if cap == 0 {
+            return Err(Error::InvalidInput("cap must be positive".into()));
+        }
+        if hi_utc_micros <= lo_utc_micros {
+            return Ok(0);
+        }
+        let plan = TimeCdcPlan::new(source)?;
+        let sql = build_time_cdc_range_estimate_query(
+            &plan.owner,
+            &plan.table,
+            &plan.created_at_col,
+            &plan.created_at_type,
+        )?;
+        let lo_bind = micros_to_oracle_bind(lo_utc_micros, &plan.created_at_type, source.timezone)?;
+        let hi_bind = micros_to_oracle_bind(hi_utc_micros, &plan.created_at_type, source.timezone)?;
+        let cap_i64 = i64::try_from(cap).map_err(|_| Error::Overflow)?;
+        let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(source);
+
+        let r = conn
+            .spawn(move |conn| {
+                let cnt: i64 = conn
+                    .query_row_as(&sql, &[&lo_bind, &hi_bind, &cap_i64])
+                    .map_err(|e| Error::Backend(format!("time CDC range estimate query: {e}")))?;
+                u64::try_from(cnt).map_err(|_| Error::Overflow)
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("time CDC range estimate task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
+    }
+
+    /// Execute grouped `UNION ALL` time-mode change-probe queries returning
+    /// `tag -> Option<max_created_at_utc_micros>`.
+    pub async fn time_change_probe(
+        &self,
+        targets: &[TimeChangeProbeTarget],
+        group_size: usize,
+    ) -> Result<BTreeMap<String, Option<i64>>> {
+        let queries = build_time_cdc_change_probe_queries(targets, group_size)?;
+        if queries.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let tz_flags: BTreeMap<String, bool> = targets
+            .iter()
+            .map(|t| (t.tag.clone(), t.created_at_type.has_explicit_tz()))
+            .collect();
+        let source_tz = self.connector.timezone();
+        let conn = self.connector.checkout().await?.read_only();
+
+        conn.spawn(move |conn| {
+            let mut out = BTreeMap::new();
+            for (sql, tags) in queries {
+                let tag_type = OracleType::Varchar2(4000);
+                let typed: Vec<_> = tags.iter().map(|tag| (tag, &tag_type)).collect();
+                let binds: Vec<&dyn ToSql> = typed.iter().map(|tag| tag as &dyn ToSql).collect();
+                let rows = conn
+                    .query(&sql, &binds)
+                    .map_err(|e| Error::Backend(format!("time change probe query failed: {e}")))?;
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(e.to_string()))?;
+                    let tag: String = r.get(0).map_err(|e| Error::Backend(e.to_string()))?;
+                    let max_ts: Option<oracle::sql_type::Timestamp> =
+                        r.get(1).map_err(|e| Error::Backend(e.to_string()))?;
+                    let has_tz = tz_flags.get(&tag).copied().unwrap_or(false);
+                    let parsed = match max_ts {
+                        Some(ts) => {
+                            let (utc, _) = oracle_timestamp_to_utc(&ts, has_tz, source_tz)?;
+                            Some(utc.timestamp_micros())
+                        }
+                        None => None,
+                    };
+                    out.insert(tag, parsed);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("time change probe task join error: {e}")))?
+    }
 }
 
 /// Streaming `dse_core::traits::Source` adapter for a single Oracle table (or CDC table).
@@ -1097,6 +1483,50 @@ impl CdcPlan {
                 .cdc_field_index(MetaColumn::SerialId)
                 .ok_or_else(|| Error::InvalidInput("CDC schema has no serial id".into()))?,
         })
+    }
+}
+
+struct TimeCdcPlan {
+    owner: String,
+    table: String,
+    created_at_col: String,
+    created_at_type: OracleColumnType,
+    read_cols: Vec<crate::schema::ReadColumn>,
+    schema: arrow::datatypes::SchemaRef,
+}
+
+impl TimeCdcPlan {
+    fn new(source: &SourceSchema) -> Result<Self> {
+        let cdc = source.cdc_table()?;
+        if !cdc.is_time_mode() {
+            return Err(Error::InvalidInput(format!(
+                "{}.{} CDC table is in serial mode, not time mode",
+                source.owner, source.table
+            )));
+        }
+        Ok(Self {
+            owner: cdc.owner.clone(),
+            table: cdc.table.clone(),
+            created_at_col: cdc.columns.created_at.clone(),
+            created_at_type: cdc.created_at_type.clone(),
+            read_cols: source.time_cdc_read_columns()?,
+            schema: source.time_cdc_arrow_schema()?,
+        })
+    }
+}
+
+fn micros_to_oracle_bind(
+    utc_micros: i64,
+    created_at_type: &OracleColumnType,
+    source_tz: chrono_tz::Tz,
+) -> Result<chrono::NaiveDateTime> {
+    let utc = DateTime::<Utc>::from_timestamp_micros(utc_micros).ok_or_else(|| {
+        Error::InvalidInput(format!("UTC timestamp micros out of range: {utc_micros}"))
+    })?;
+    if created_at_type.has_explicit_tz() {
+        Ok(utc.naive_utc())
+    } else {
+        Ok(utc_to_source_naive(utc, source_tz))
     }
 }
 

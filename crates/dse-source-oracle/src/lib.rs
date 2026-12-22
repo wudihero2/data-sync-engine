@@ -28,11 +28,14 @@ pub use purge::{
     BoundLimit, PartitionAction, PurgeGuards, PurgeMethod, PurgePlan, PurgeReport, PurgeRequest,
     SafeBound,
 };
-pub use reader::{CdcBatch, OracleClient, OracleSource, read_cdc_serial_range};
+pub use reader::{
+    CdcBatch, OracleClient, OracleSource, TimeCdcBatch, TimeCdcRowIdPage, read_cdc_serial_range,
+};
 pub use schema::{
-    CdcColumnNames, CdcTable, FIELD_META_CDC_ROLE, NumberMapping, SourceColumn, SourceSchema,
+    CDC_ROLE_ROWID, CDC_ROLE_SCN, CDC_ROWID_ALIAS, CdcCaptureMode, CdcColumnNames, CdcTable,
+    CdcTimeColumnNames, FIELD_META_CDC_ROLE, NumberMapping, SourceColumn, SourceSchema,
     SourceSchemaOptions, UniqueKeyOrigin, rename_cdc_fields,
 };
-pub use sql::ChangeProbeTarget;
+pub use sql::{ChangeProbeTarget, TIME_CDC_BUCKET_SECS, TimeChangeProbeTarget};
 pub use types::{OracleColumnType, OracleRowId};
 pub use tz::DstAmbiguityWarning;

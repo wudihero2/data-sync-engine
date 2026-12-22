@@ -457,7 +457,73 @@ fn fetch_indexes(
         entry.columns.push(col.to_ascii_uppercase());
     }
 
+    // Oracle indexes on TIMESTAMP WITH TIME ZONE columns appear in *_IND_COLUMNS
+    // as hidden virtual columns (`SYS_NC...$`) backed by `SYS_EXTRACT_UTC("COL")`
+    // in *_IND_EXPRESSIONS. Resolve those back to the underlying column name so
+    // schema discovery can verify the created-at index uniformly.
+    let has_sys_nc = idx_map
+        .values()
+        .any(|idx| idx.columns.iter().any(|c| c.starts_with("SYS_NC")));
+    if has_sys_nc && let Ok(ie_lvl) = resolver.resolve(conn, DictView::IndExpressions) {
+        let ie_view = DictView::IndExpressions.qualified_name(ie_lvl);
+        let expr_rows = if ie_lvl.has_owner_column() {
+            let sql = format!(
+                "SELECT index_name, column_position, column_expression \
+                 FROM {ie_view} \
+                 WHERE table_owner = :1 AND table_name = :2"
+            );
+            conn.query(&sql, &[&owner, &table_name])
+        } else {
+            let sql = format!(
+                "SELECT index_name, column_position, column_expression \
+                 FROM {ie_view} \
+                 WHERE table_name = :1"
+            );
+            conn.query(&sql, &[&table_name])
+        };
+        if let Ok(expr_rows) = expr_rows {
+            for r in expr_rows.flatten() {
+                let Ok(idx_name) = r.get::<usize, String>(0) else {
+                    continue;
+                };
+                let Ok(pos) = r.get::<usize, usize>(1) else {
+                    continue;
+                };
+                let Ok(Some(expr)) = r.get::<usize, Option<String>>(2) else {
+                    continue;
+                };
+                if let Some(col_name) = extract_indexed_column_from_expr(&expr)
+                    && let Some(idx) = idx_map.get_mut(&idx_name.to_ascii_uppercase())
+                    && pos >= 1
+                    && pos <= idx.columns.len()
+                    && idx.columns[pos - 1].starts_with("SYS_NC")
+                {
+                    idx.columns[pos - 1] = col_name;
+                }
+            }
+        }
+    }
+
     Ok(idx_map.into_values().collect())
+}
+
+/// Extract the underlying Oracle column name from a `*_IND_EXPRESSIONS` entry
+/// such as `SYS_EXTRACT_UTC("CDC_CREATED_AT")` or `"CDC_CREATED_AT"`.
+pub(crate) fn extract_indexed_column_from_expr(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    let inner = if let Some(rest) = trimmed
+        .strip_prefix("SYS_EXTRACT_UTC(")
+        .or_else(|| trimmed.strip_prefix("sys_extract_utc("))
+    {
+        rest.strip_suffix(')')?.trim()
+    } else {
+        trimmed
+    };
+    let unquoted = inner.strip_prefix('"')?.strip_suffix('"')?;
+    if unquoted.is_empty() || unquoted.contains('"') {
+        return None;
+    }
+    Some(unquoted.to_ascii_uppercase())
 }
 
 fn fetch_partitions(
@@ -685,4 +751,33 @@ pub fn fetch_histogram_endpoints(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_indexed_column_from_expr;
+
+    #[test]
+    fn extracts_column_name_from_sys_extract_utc_index_expression() {
+        assert_eq!(
+            extract_indexed_column_from_expr(r#"SYS_EXTRACT_UTC("CDC_CREATED_AT")"#).as_deref(),
+            Some("CDC_CREATED_AT")
+        );
+        assert_eq!(
+            extract_indexed_column_from_expr(r#"  sys_extract_utc( "ts_col" ) "#).as_deref(),
+            Some("TS_COL")
+        );
+        assert_eq!(
+            extract_indexed_column_from_expr(r#""PLAIN_COL""#).as_deref(),
+            Some("PLAIN_COL")
+        );
+        assert_eq!(
+            extract_indexed_column_from_expr(r#"TRUNC("COL",'MI')"#),
+            None
+        );
+        assert_eq!(
+            extract_indexed_column_from_expr(r#"SYS_EXTRACT_UTC("")"#),
+            None
+        );
+    }
 }
