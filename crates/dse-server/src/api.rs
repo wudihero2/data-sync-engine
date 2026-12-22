@@ -1529,6 +1529,18 @@ async fn api_config_import(
                     ),
                 );
             }
+            let identity = crate::models::identity_changes(&ex.item, &t);
+            if !identity.is_empty() {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "identity_change_requires_approval",
+                    format!(
+                        "cannot change identity fields [{}] of existing table '{}' via config import; submit an UpdateTableIdentity approval (POST /api/v1/approvals)",
+                        identity.join(","),
+                        t.name
+                    ),
+                );
+            }
             t.meta_columns_version = ex.item.meta_columns_version.max(1);
         } else {
             // New table inherits global meta_profile overlaid with its own overrides and freezes them.
