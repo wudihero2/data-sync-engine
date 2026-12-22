@@ -23,11 +23,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Default)]
 struct PollCache {
-    checked: Option<(Instant, u64)>,
+    checked: Option<(tokio::time::Instant, u64)>,
+    /// Active single-flight `config_version()` refresh watcher, if one is in flight.
+    refreshing: Option<tokio::sync::watch::Receiver<bool>>,
     tables: BTreeMap<String, Arc<tokio::sync::OnceCell<PolledControl>>>,
 }
 
@@ -279,7 +281,7 @@ impl TableControl {
 #[derive(Clone)]
 pub struct ControlStore {
     config: Arc<dyn ConfigStore>,
-    polls: Arc<tokio::sync::Mutex<PollCache>>,
+    polls: Arc<std::sync::Mutex<PollCache>>,
 }
 
 impl ControlStore {
@@ -309,19 +311,74 @@ impl ControlStore {
 
     /// One version probe per worker poll interval. Only background polls may
     /// reuse values. Claims, forced reads and CAS updates always read directly.
+    ///
+    /// Never holds the `PollCache` lock across `.await`: concurrent callers coalesce onto a
+    /// single in-flight `config_version()` probe while `invalidate_poll`, pause/resume, and
+    /// epoch updates proceed without blocking or reordering.
     pub(crate) async fn poll(&self, table: &str, interval: Duration) -> Result<PolledControl> {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::ControlRead);
-        let cell = {
-            let mut cache = self.polls.lock().await;
-            if cache.checked.is_none_or(|(at, _)| at.elapsed() >= interval) {
-                let now = Instant::now();
-                let version = self.config.config_version().await?;
-                if cache.checked.is_none_or(|(_, old)| old != version) {
-                    cache.tables.clear();
+        enum PollAction {
+            Fresh(Arc<tokio::sync::OnceCell<PolledControl>>),
+            Wait(tokio::sync::watch::Receiver<bool>),
+            Refresh(tokio::sync::watch::Sender<bool>),
+        }
+
+        let cell = loop {
+            let action = {
+                let mut cache = self.polls.lock().unwrap_or_else(|e| e.into_inner());
+                let stale = cache.checked.is_none_or(|(at, _)| at.elapsed() >= interval);
+                if !stale {
+                    PollAction::Fresh(cache.tables.entry(table.to_owned()).or_default().clone())
+                } else if let Some(rx) = &cache.refreshing {
+                    PollAction::Wait(rx.clone())
+                } else {
+                    let (tx, rx) = tokio::sync::watch::channel(false);
+                    cache.refreshing = Some(rx);
+                    PollAction::Refresh(tx)
                 }
-                cache.checked = Some((now, version));
+            };
+
+            match action {
+                PollAction::Fresh(cell) => break cell,
+                PollAction::Wait(mut rx) => {
+                    // Single-flight follower: wakes when the leader finishes or is cancelled.
+                    let _ = rx.wait_for(|done| *done).await;
+                }
+                PollAction::Refresh(tx) => {
+                    // Clears `refreshing` and wakes all followers even if this task is cancelled
+                    // mid-`.await`.
+                    struct RefreshGuard<'a> {
+                        polls: &'a std::sync::Mutex<PollCache>,
+                        tx: tokio::sync::watch::Sender<bool>,
+                    }
+                    impl Drop for RefreshGuard<'_> {
+                        fn drop(&mut self) {
+                            let mut cache = self.polls.lock().unwrap_or_else(|e| e.into_inner());
+                            cache.refreshing = None;
+                            let _ = self.tx.send(true);
+                        }
+                    }
+                    let _guard = RefreshGuard {
+                        polls: &self.polls,
+                        tx,
+                    };
+                    let now = tokio::time::Instant::now();
+                    let version = self.config.config_version().await?;
+                    let cell = {
+                        let mut cache = self.polls.lock().unwrap_or_else(|e| e.into_inner());
+                        // Monotonic guard: never let an older in-flight probe overwrite a newer
+                        // observed version.
+                        if cache.checked.is_none_or(|(_, old)| version >= old) {
+                            if cache.checked.is_none_or(|(_, old)| old != version) {
+                                cache.tables.clear();
+                            }
+                            cache.checked = Some((now, version));
+                        }
+                        cache.tables.entry(table.to_owned()).or_default().clone()
+                    };
+                    break cell;
+                }
             }
-            cache.tables.entry(table.to_owned()).or_default().clone()
         };
         // Independent cold reads can use the whole pool.
         cell.get_or_try_init(|| async {
@@ -350,7 +407,11 @@ impl ControlStore {
     }
 
     pub(crate) async fn invalidate_poll(&self, table: &str) {
-        self.polls.lock().await.tables.remove(table);
+        self.polls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tables
+            .remove(table);
     }
 
     /// Persist the same pause flag the console edits. Preserve all other table fields and use
@@ -824,5 +885,117 @@ mod tests {
         assert!(!op(OpState::Running, Some(150)).is_runnable(100));
         assert!(op(OpState::Running, Some(50)).is_runnable(100));
         assert!(!op(OpState::Done, None).is_runnable(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_poll_single_flight_does_not_block_invalidation_or_reorder_updates() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct GatedConfig {
+            inner: Local,
+            version_calls: AtomicUsize,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            gate_open: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ConfigStore for GatedConfig {
+            async fn get(&self, key: &str) -> Result<Option<ConfigEntry>> {
+                self.inner.get(key).await
+            }
+            async fn put(
+                &self,
+                key: &str,
+                expected: Option<u64>,
+                value: Value,
+            ) -> Result<ConfigEntry> {
+                self.inner.put(key, expected, value).await
+            }
+            async fn config_version(&self) -> Result<u64> {
+                self.version_calls.fetch_add(1, Ordering::SeqCst);
+                let v = self.inner.config_version().await?;
+                if !self.gate_open.load(Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    self.release.notified().await;
+                }
+                Ok(v)
+            }
+        }
+
+        let cfg = Arc::new(GatedConfig {
+            inner: Local::default(),
+            version_calls: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            gate_open: AtomicBool::new(false),
+        });
+        cfg.put(
+            &sync_table_config_key("t0"),
+            None,
+            serde_json::json!({"paused": false}),
+        )
+        .await
+        .unwrap();
+
+        let store = ControlStore::new(cfg.clone());
+        let entered = cfg.entered.notified();
+        let mut tasks = Vec::new();
+        for i in 0..50usize {
+            let s = store.clone();
+            tasks.push(tokio::spawn(async move {
+                s.poll(&format!("t{i}"), Duration::from_secs(30)).await
+            }));
+        }
+        entered.await;
+
+        // While `config_version().await` is blocked, epoch and pause updates must complete
+        // immediately without blocking on `PollCache` (would deadlock under the old async mutex).
+        tokio::time::timeout(Duration::from_secs(1), async {
+            store
+                .update("t0", |c| {
+                    c.epochs.insert(
+                        1,
+                        EpochStart {
+                            source: "MFGB".into(),
+                            start_serial: 42,
+                            op: Some("sw1".into()),
+                        },
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            store
+                .pause_after_oom(
+                    "t0",
+                    &mut PendingOomPause::default(),
+                    OomRecovery::default(),
+                    10,
+                )
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("update/pause must not block on in-flight config_version()");
+
+        // Release the blocked `config_version()` probe.
+        cfg.gate_open.store(true, Ordering::SeqCst);
+        cfg.release.notify_waiters();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+
+        assert_eq!(
+            cfg.version_calls.load(Ordering::SeqCst),
+            1,
+            "50 concurrent pollers must coalesce onto a single config_version() call"
+        );
+        let polled = store.poll("t0", Duration::from_secs(30)).await.unwrap();
+        assert_eq!(polled.paused, Some(true));
+        assert_eq!(
+            polled.control.epochs.get(&1).map(|e| e.start_serial),
+            Some(42)
+        );
     }
 }
