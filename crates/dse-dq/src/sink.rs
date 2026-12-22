@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use dse_core::{Error, Result};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -23,7 +24,17 @@ pub trait DqResultSink: Send + Sync {
 /// Thread-safe in-memory [`DqResultSink`] for unit tests and lightweight runs.
 #[derive(Default, Clone)]
 pub struct InMemoryDqResultSink {
-    rows: Arc<RwLock<Vec<DqReport>>>,
+    rows: Arc<RwLock<InMemoryRows>>,
+}
+
+/// Maximum reports kept by [`InMemoryDqResultSink`]; the oldest are evicted first.
+pub const IN_MEMORY_DQ_SINK_CAP: usize = 1_000;
+
+#[derive(Default)]
+struct InMemoryRows {
+    /// Last assigned ID (monotonic, never reused after eviction).
+    last_id: i64,
+    ring: VecDeque<DqReport>,
 }
 
 impl InMemoryDqResultSink {
@@ -36,16 +47,21 @@ impl InMemoryDqResultSink {
 impl DqResultSink for InMemoryDqResultSink {
     async fn record(&self, report: &DqReport) -> Result<i64> {
         let mut guard = self.rows.write().await;
-        let id = (guard.len() as i64) + 1;
+        guard.last_id += 1;
+        let id = guard.last_id;
         let mut stored = report.clone();
         stored.id = Some(id);
-        guard.push(stored);
+        if guard.ring.len() >= IN_MEMORY_DQ_SINK_CAP {
+            guard.ring.pop_front();
+        }
+        guard.ring.push_back(stored);
         Ok(id)
     }
 
     async fn list_recent(&self, sync_table_id: Option<i64>, limit: usize) -> Result<Vec<DqReport>> {
         let guard = self.rows.read().await;
         let iter = guard
+            .ring
             .iter()
             .rev()
             .filter(|r| sync_table_id.is_none() || r.sync_table_id == sync_table_id);
@@ -211,5 +227,30 @@ mod tests {
         let only_10 = sink.list_recent(Some(10), 10).await.unwrap();
         assert_eq!(only_10.len(), 1);
         assert_eq!(only_10[0].table, "mfg__t1");
+    }
+
+    #[tokio::test]
+    async fn in_memory_dq_sink_evicts_oldest_above_cap() {
+        let sink = InMemoryDqResultSink::new();
+        let report = DqReport {
+            id: None,
+            sync_table_id: Some(1),
+            table: "t".into(),
+            check_kind: CheckKind::SourceVsRawCount,
+            ran_at: Utc::now(),
+            status: DqStatus::Pass,
+            at_position: None,
+            summary: json!({}),
+            detail_ref: None,
+        };
+        for _ in 0..5_000 {
+            sink.record(&report).await.unwrap();
+        }
+        assert_eq!(sink.rows.read().await.ring.len(), IN_MEMORY_DQ_SINK_CAP);
+        let all = sink.list_recent(None, 0).await.unwrap();
+        assert_eq!(all.len(), IN_MEMORY_DQ_SINK_CAP);
+        // Newest first, IDs stay monotonic across eviction; the oldest kept is 4001.
+        assert_eq!(all[0].id, Some(5_000));
+        assert_eq!(all.last().unwrap().id, Some(4_001));
     }
 }

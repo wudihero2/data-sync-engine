@@ -18,6 +18,11 @@ use oracle::sql_type::ToSql;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// Per-call Oracle timeout for DQ queries (full-table fingerprints can be slow, not unbounded).
+const DQ_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// Rows per fetch round trip for DQ drill-down (rows are wide canonical strings).
+const DQ_FETCH_ARRAY_SIZE: u32 = 500;
+
 fn ora_err(e: impl std::fmt::Display) -> Error {
     Error::Backend(format!("oracle dq error: {e}"))
 }
@@ -48,7 +53,14 @@ impl OracleDqClient {
         self.connector
             .checkout()
             .await?
-            .spawn(f)
+            .spawn(move |conn| {
+                // A stuck DQ query must not pin a pooled session forever.
+                conn.set_call_timeout(Some(DQ_CALL_TIMEOUT))
+                    .map_err(ora_err)?;
+                let out = f(conn);
+                let _ = conn.set_call_timeout(None);
+                out
+            })
             .await
             .map_err(|e| Error::Backend(format!("oracle dq blocking task failed: {e}")))?
     }
@@ -221,7 +233,13 @@ impl OracleDqClient {
     ) -> Result<Vec<SegmentFingerprint>> {
         let (sql, values) = oracle_segment_fingerprints_sql(spec, plan)?;
         self.run_blocking(move |conn| {
-            let rows = conn.query(&sql, &bind_refs(&values)).map_err(ora_err)?;
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(DQ_FETCH_ARRAY_SIZE)
+                .prefetch_rows(DQ_FETCH_ARRAY_SIZE)
+                .build()
+                .map_err(ora_err)?;
+            let rows = stmt.query(&bind_refs(&values)).map_err(ora_err)?;
             let mut out = Vec::new();
             for row_res in rows {
                 let row = row_res.map_err(ora_err)?;
@@ -255,7 +273,13 @@ impl OracleDqClient {
         let uk_len = spec.uk_columns.len();
         let total_cols = uk_len + spec.value_columns.len();
         self.run_blocking(move |conn| {
-            let rows = conn.query(&sql, &bind_refs(&values)).map_err(ora_err)?;
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(DQ_FETCH_ARRAY_SIZE)
+                .prefetch_rows(DQ_FETCH_ARRAY_SIZE)
+                .build()
+                .map_err(ora_err)?;
+            let rows = stmt.query(&bind_refs(&values)).map_err(ora_err)?;
             let mut out = Vec::new();
             for row_res in rows {
                 let row = row_res.map_err(ora_err)?;
@@ -293,7 +317,13 @@ impl OracleDqClient {
             to_serial,
         )?;
         self.run_blocking(move |conn| {
-            let rows = conn.query(&sql, &bind_refs(&values)).map_err(ora_err)?;
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(DQ_FETCH_ARRAY_SIZE)
+                .prefetch_rows(DQ_FETCH_ARRAY_SIZE)
+                .build()
+                .map_err(ora_err)?;
+            let rows = stmt.query(&bind_refs(&values)).map_err(ora_err)?;
             let mut out = Vec::new();
             for row_res in rows {
                 let row = row_res.map_err(ora_err)?;

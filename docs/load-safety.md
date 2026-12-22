@@ -78,3 +78,13 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - LIST 次數有上限，不在每次讀取時 LIST。
 - 只建立不覆蓋的物件要有清理，數量有上限。
 - 單一物件大小與每次操作的 PUT 次數合理。
+
+### DQ 結果、鑽取與 Doris 指紋（WP-06）
+
+- **結果 sink 有上限**：`InMemoryDqResultSink` 改為最多 `1,000` 筆的環形緩衝（最舊先淘汰，ID 單調遞增不重用）。
+- **鑽取有上限，截斷不算通過**：每次執行最多鑽取 `2` 個不一致 segment（`MAX_DRILL_DOWN_SEGMENTS`），每側每個 segment 最多 `10,000` 列（Oracle `FETCH FIRST :n ROWS ONLY`、Doris `LIMIT`，多取 1 列以偵測超限）。超出 segment 數的記為 `omitted_segments`；單一 segment 超出列數則整段不採用（部分列會產生假的 missing/extra），記為 `row_limited_segments`。兩者都使 `drill_down.truncated = true`，狀態不會是 `Pass`。Oracle 鑽取新增的上限是 bind，語句形狀不增加。
+- **Doris 指紋 SQL**：`seg_key`（UK 的 MD5）在內層子查詢只算一次，不再於每個 `WHEN` 重複計算；segment 數上限 `256`（`MAX_DORIS_SEGMENTS`）。
+- **Oracle DQ 連線**：每次呼叫設 `call_timeout = 300 s`，用完還原；鑽取查詢 `fetch_array_size = prefetch_rows = 500`。
+- **Doris DQ 連線池**：`SET time_zone = '+00:00'` 移到 `OptsBuilder::setup`（連線池重置只重跑 `setup`），不再每次取連線多一次往返。
+- **`cdc_vs_log`** 只呼叫一次 `cdc_serial_bounds`（位置擷取重用）。
+- 未做：`HashBuckets` 單次掃描取多個 segment（鑽取已限 2 段，最多 2 次掃描；單次掃描需改 SQL 形狀，風險大於收益）。
