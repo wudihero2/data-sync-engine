@@ -182,8 +182,10 @@ impl CdcPositionProvider for StateStorePositionProvider {
         };
         let hw = cp.state.get("hw").and_then(serde_json::Value::as_u64);
         let mut holes = Vec::new();
+        let mut truncated = false;
+        let mut total_holes: u64 = 0;
         if let Some(arr) = cp.state.get("holes").and_then(serde_json::Value::as_array) {
-            'spans: for v in arr {
+            for v in arr {
                 if let (Some(start), Some(end)) = (
                     v.get("start").and_then(serde_json::Value::as_u64),
                     v.get("end").and_then(serde_json::Value::as_u64),
@@ -191,22 +193,38 @@ impl CdcPositionProvider for StateStorePositionProvider {
                     if end < start {
                         continue;
                     }
+                    let span_len = end.saturating_sub(start).saturating_add(1);
+                    total_holes = total_holes.saturating_add(span_len);
                     let remaining = MAX_EXPANDED_OPEN_HOLES.saturating_sub(holes.len());
                     if remaining == 0 {
-                        break 'spans;
+                        truncated = true;
+                        continue;
                     }
-                    let span_take = (end - start).min((remaining - 1) as u64);
-                    for s in start..=start.saturating_add(span_take) {
-                        holes.push(s as i64);
+                    let take = span_len.min(remaining as u64);
+                    if take < span_len {
+                        truncated = true;
+                    }
+                    for offset in 0..take {
+                        holes.push(start.saturating_add(offset) as i64);
                     }
                 }
             }
+        }
+        if truncated {
+            warn!(
+                table = %table,
+                expanded_holes = holes.len(),
+                total_open_holes = total_holes,
+                cap = MAX_EXPANDED_OPEN_HOLES,
+                "DQ position open_holes exceeded expansion cap; marking position truncated so unexplained diffs report Inconclusive"
+            );
         }
         Ok(Some(CdcPosition {
             oracle_max_serial: None,
             log_hw_serial: hw.map(|v| v as i64),
             applied_hw_serial: hw.map(|v| v as i64),
             open_holes: holes,
+            open_holes_truncated: truncated,
         }))
     }
 }
@@ -637,6 +655,46 @@ mod tests {
             MAX_EXPANDED_OPEN_HOLES,
             "total expanded open_holes across all spans must be capped at {MAX_EXPANDED_OPEN_HOLES}"
         );
+        assert!(
+            pos.open_holes_truncated,
+            "position must be marked open_holes_truncated when total holes exceed {MAX_EXPANDED_OPEN_HOLES}"
+        );
+        assert!(pos.to_position_string().contains("truncated"));
         assert_eq!(pos.open_holes[0], 1);
+
+        // DQ lag classification must NEVER report a confirmed Diff when open_holes_truncated is
+        // true (dropped holes could explain the difference); it reports Inconclusive instead.
+        assert_eq!(
+            dse_dq::lag::classify_count(1_050, 1_000, &pos, 0),
+            DqStatus::Inconclusive
+        );
+        let diff = dse_dq::RowDiff {
+            kind: dse_dq::DiffKind::MissingInRaw,
+            key: vec!["LOT_IN_DROPPED_HOLE".into()],
+            columns: vec![],
+        };
+        let (fp_status, _) =
+            dse_dq::lag::classify_fingerprint_diffs(1, &[diff], false, &pos, &HashSet::new());
+        assert_eq!(fp_status, DqStatus::Inconclusive);
+        let (cdc_status, _) = dse_dq::lag::classify_cdc_vs_log(
+            &[dse_dq::CdcBucketCount {
+                bucket_id: 20,
+                op_type: "I".into(),
+                distinct_count: 50,
+            }],
+            &[dse_dq::CdcBucketCount {
+                bucket_id: 20,
+                op_type: "I".into(),
+                distinct_count: 45,
+            }],
+            1_000,
+            &pos,
+        );
+        assert_eq!(cdc_status, DqStatus::Inconclusive);
+        // When counts actually match, Pass still holds.
+        assert_eq!(
+            dse_dq::lag::classify_count(1_000, 1_000, &pos, 0),
+            DqStatus::Pass
+        );
     }
 }

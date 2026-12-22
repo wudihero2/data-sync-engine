@@ -153,6 +153,11 @@ pub struct CdcPosition {
     pub applied_hw_serial: Option<i64>,
     /// Active uncommitted / in-flight CDC hole `SERIAL_ID`s at check time.
     pub open_holes: Vec<i64>,
+    /// True when the position provider hit its DQ open-hole expansion cap and could not expand
+    /// every open hole into `open_holes`. DQ must never classify unexplained differences as
+    /// confirmed [`DqStatus::Diff`] when this flag is set (it reports [`DqStatus::Inconclusive`]).
+    #[serde(default)]
+    pub open_holes_truncated: bool,
 }
 
 impl CdcPosition {
@@ -168,7 +173,9 @@ impl CdcPosition {
         if let Some(a) = self.applied_hw_serial {
             parts.push(format!("applied_hw={a}"));
         }
-        if !self.open_holes.is_empty() {
+        if self.open_holes_truncated {
+            parts.push(format!("holes={}+(truncated)", self.open_holes.len()));
+        } else if !self.open_holes.is_empty() {
             parts.push(format!("holes={}", self.open_holes.len()));
         }
         if parts.is_empty() {
@@ -180,7 +187,7 @@ impl CdcPosition {
 
     /// True if the source CDC table has events beyond `applied_hw_serial` or open holes.
     pub fn has_unapplied_range(&self) -> bool {
-        if !self.open_holes.is_empty() {
+        if self.open_holes_truncated || !self.open_holes.is_empty() {
             return true;
         }
         matches!(
@@ -191,7 +198,7 @@ impl CdcPosition {
 
     /// True if the source CDC table has events beyond `log_hw_serial` or open holes.
     pub fn has_uningested_range(&self) -> bool {
-        if !self.open_holes.is_empty() {
+        if self.open_holes_truncated || !self.open_holes.is_empty() {
             return true;
         }
         matches!(

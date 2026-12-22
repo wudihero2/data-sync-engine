@@ -334,13 +334,32 @@ impl Doris {
             .or_insert_with(|| Arc::new(RwLock::new(())))
             .clone()
     }
-    /// Evict a cached per-table gate entry when the table is handed off or unloaded.
+    /// Evict a cached per-table gate entry only when no other task holds or waits on it
+    /// (`Arc::strong_count == 1`). Returns `false` if the gate is still referenced or absent.
     pub async fn evict_gate(&self, db: &str, table: &str) -> bool {
-        self.gates
-            .lock()
-            .await
-            .remove(&format!("{db}.{table}"))
-            .is_some()
+        let key = format!("{db}.{table}");
+        let mut gates = self.gates.lock().await;
+        if gates.get(&key).is_some_and(|g| Arc::strong_count(g) > 1) {
+            return false;
+        }
+        gates.remove(&key).is_some()
+    }
+    /// Atomically evict all listed `(db, table)` gates iff none of them is referenced by any
+    /// active holder or waiter (`Arc::strong_count > 1`). Returns `false` (leaving every gate
+    /// intact) if any entry is still in use.
+    pub async fn evict_table_gates(&self, entries: &[(&str, &str)]) -> bool {
+        let keys: Vec<String> = entries.iter().map(|(db, t)| format!("{db}.{t}")).collect();
+        let mut gates = self.gates.lock().await;
+        if keys
+            .iter()
+            .any(|k| gates.get(k).is_some_and(|g| Arc::strong_count(g) > 1))
+        {
+            return false;
+        }
+        for key in keys {
+            gates.remove(&key);
+        }
+        true
     }
     /// Number of currently cached per-table gate entries (diagnostics / tests).
     pub async fn cached_gate_count(&self) -> usize {

@@ -859,9 +859,12 @@ impl DynamicPipelineLoader {
 
     /// Evict per-table cached state from `PipelineContext.tables`, `Bindings`, `Doris.gates`,
     /// all cached `OracleEngineSource.tables`, and `BoundedEngineSource.observed_max` when a
-    /// stream is drained or handed off.
-    pub async fn evict_table(&self, ctx: &PipelineContext, table_name: &str) {
-        let _ = ctx.remove_table(table_name).await;
+    /// stream is drained or handed off. Returns `false` (leaving all caches intact) if an active
+    /// stream or sink gate guard is still held for `table_name` in this process.
+    pub async fn evict_table(&self, ctx: &PipelineContext, table_name: &str) -> bool {
+        if !ctx.remove_table(table_name).await.unwrap_or(false) {
+            return false;
+        }
         {
             let sources = self.sources.lock().await;
             for src in sources.values() {
@@ -874,6 +877,7 @@ impl DynamicPipelineLoader {
                 src.evict_observed_max(table_name);
             }
         }
+        true
     }
 
     /// Ensure `table_name` and its active source are loaded into `ctx`.
@@ -1797,16 +1801,45 @@ mod tests {
         })
         .unwrap();
         ora_src.register("mfg__lot_hist", src_schema, None);
-        // Populate Doris.gates for log and raw.
+        // Populate Doris.gates for log and raw, keeping a swap drain guard held on `raw`.
         let _g1 = doris.drain_table("log", "mfg__lot_hist").await;
         drop(_g1);
-        let _g2 = doris.drain_table("raw", "mfg__lot_hist").await;
-        drop(_g2);
+        let held_raw_guard = doris.drain_table("raw", "mfg__lot_hist").await;
         assert_eq!(doris.cached_gate_count().await, 2);
         assert_eq!(bindings.len(), 1);
 
-        // Evict on stream handoff -> all 5 caches must drop the table entry.
-        loader.evict_table(&ctx, "mfg__lot_hist").await;
+        // While a guard is held (e.g. swap drain), eviction must refuse and keep all caches
+        // intact so no fresh duplicate gate can be created and break local exclusivity.
+        assert!(
+            !loader.evict_table(&ctx, "mfg__lot_hist").await,
+            "evict_table must not evict while a gate guard is held"
+        );
+        assert_eq!(doris.cached_gate_count().await, 2);
+        assert!(ctx.table("mfg__lot_hist").is_ok());
+        assert!(bindings.get("mfg__lot_hist").is_ok());
+        assert!(ora_src.table("mfg__lot_hist").is_ok());
+        assert!(
+            bounded
+                .observed_max
+                .lock()
+                .unwrap()
+                .contains_key("mfg__lot_hist")
+        );
+        // Local exclusivity: a second drain_table on the same table must still block behind
+        // `held_raw_guard` (not acquire a brand-new gate!).
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                doris.drain_table("raw", "mfg__lot_hist"),
+            )
+            .await
+            .is_err(),
+            "second drain_table must block behind held_raw_guard"
+        );
+
+        // Once the guard is released, eviction cleanly removes all 5 caches.
+        drop(held_raw_guard);
+        assert!(loader.evict_table(&ctx, "mfg__lot_hist").await);
         assert!(ctx.table("mfg__lot_hist").is_err());
         assert!(bindings.get("mfg__lot_hist").is_err());
         assert_eq!(doris.cached_gate_count().await, 0);

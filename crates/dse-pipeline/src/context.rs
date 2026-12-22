@@ -72,8 +72,10 @@ pub trait SinkAdmin: Send + Sync {
     /// Make the sink use `ddl`'s binding (names and location) for its table.
     fn bind(&self, ddl: &TableDdl) -> Result<()>;
     /// Evict any cached binding and per-table gate state for `table` on stream handoff.
-    async fn unbind(&self, _table: &str) -> Result<()> {
-        Ok(())
+    /// Returns `Ok(false)` (leaving bindings and gates intact) if any in-process task still
+    /// holds or waits on a gate for `table`.
+    async fn unbind(&self, _table: &str) -> Result<bool> {
+        Ok(true)
     }
     /// Rename the metadata columns of `ddl`'s table to `next`; returns the new DDL and a
     /// one-line summary. The caller holds the table's exclusive write gate.
@@ -126,19 +128,24 @@ impl SinkAdmin for DorisAdmin {
         self.bindings.insert(ddl.binding.clone())
     }
 
-    async fn unbind(&self, table: &str) -> Result<()> {
-        if let Some(binding) = self.bindings.remove(table)? {
-            self.doris
-                .evict_gate(&binding.log_db, &binding.log_table)
-                .await;
-            self.doris
-                .evict_gate(&binding.raw_db, &binding.raw_table)
-                .await;
-            self.doris
-                .evict_gate(&binding.raw_db, &binding.shadow_table())
-                .await;
+    async fn unbind(&self, table: &str) -> Result<bool> {
+        let Ok(binding) = self.bindings.get(table) else {
+            return Ok(true);
+        };
+        let shadow = binding.shadow_table();
+        let evicted = self
+            .doris
+            .evict_table_gates(&[
+                (&binding.log_db, &binding.log_table),
+                (&binding.raw_db, &binding.raw_table),
+                (&binding.raw_db, &shadow),
+            ])
+            .await;
+        if !evicted {
+            return Ok(false);
         }
-        Ok(())
+        let _ = self.bindings.remove(table)?;
+        Ok(true)
     }
 
     async fn rename_meta_columns(
@@ -533,14 +540,21 @@ impl PipelineContext {
 
     /// Evict `table` from the local table registry and its sink bindings/gates (used when a
     /// stream is drained or handed off so idle workers do not retain per-table metadata).
+    /// Returns `Ok(false)` (leaving all entries intact) if a stream or sink gate for `table`
+    /// is still active in this process.
     pub async fn remove_table(&self, table: &str) -> Result<bool> {
+        if self.stream(table).is_some_and(|h| !h.is_stopped()) {
+            return Ok(false);
+        }
+        if !self.sinks.admin.unbind(table).await? {
+            return Ok(false);
+        }
         let removed = self
             .tables
             .write()
             .map_err(|_| poisoned())?
             .remove(table)
             .is_some();
-        self.sinks.admin.unbind(table).await?;
         Ok(removed)
     }
 
