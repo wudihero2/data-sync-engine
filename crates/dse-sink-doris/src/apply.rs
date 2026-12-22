@@ -709,8 +709,10 @@ mod tests {
         bindings.insert(b).unwrap();
         let applier = DorisRawApplier::new(doris.clone(), bindings, "w1", 3).unwrap();
 
-        // 1. Single batch whose rows_written was recorded by write_log -> 1 SQL statement (no COUNT(*)).
-        doris.record_batch_rows("lot_hist", 42, 12);
+        // 1. Clean first-attempt single batch -> 1 SQL statement (no COUNT(*)).
+        let clean1 = doris.begin_batch_write("lot_hist", 42);
+        assert!(clean1);
+        doris.finish_batch_write("lot_hist", 42, 12, clean1);
         let single_req = ApplyRequest {
             table: "lot_hist".into(),
             target: RawTarget::Live,
@@ -736,8 +738,10 @@ mod tests {
         );
         assert!(exec.statements[0].starts_with("INSERT INTO "));
 
-        // 2. Empty batch (rows_written == 0) -> 0 SQL statements.
-        doris.record_batch_rows("lot_hist", 43, 0);
+        // 2. Empty clean first-attempt batch (rows_written == 0) -> 0 SQL statements.
+        let clean0 = doris.begin_batch_write("lot_hist", 43);
+        assert!(clean0);
+        doris.finish_batch_write("lot_hist", 43, 0, clean0);
         let empty_req = ApplyRequest {
             batch_id_from: 43,
             batch_id_to: 43,
@@ -753,7 +757,54 @@ mod tests {
         assert_eq!(r0.rows_applied, 0);
         assert_eq!(exec_empty.statements.len(), 0);
 
-        // 3. Unknown batch (e.g. crash recovery) or multi-batch range -> falls back to COUNT(*) + INSERT (<= 2).
+        // 3. Retried write after a failed/ambiguous attempt -> MUST fall back to COUNT(*) + INSERT (2 statements).
+        let a1 = doris.begin_batch_write("lot_hist", 44);
+        assert!(a1);
+        doris.mark_batch_ambiguous("lot_hist", 44);
+        let a2 = doris.begin_batch_write("lot_hist", 44);
+        assert!(
+            !a2,
+            "retry for same batch_id must not be treated as clean first attempt"
+        );
+        doris.finish_batch_write("lot_hist", 44, 10, a2);
+        assert_eq!(doris.known_batch_rows("lot_hist", 44), None);
+        let retried_req = ApplyRequest {
+            batch_id_from: 44,
+            batch_id_to: 44,
+            ..single_req.clone()
+        };
+        let mut exec_retried = RecordingExec {
+            statements: Vec::new(),
+        };
+        applier
+            .apply_with_exec(&retried_req, &mut exec_retried)
+            .await
+            .unwrap();
+        assert_eq!(
+            exec_retried.statements.len(),
+            2,
+            "retried batch_id must fall back to COUNT(*) + INSERT: {:?}",
+            exec_retried.statements
+        );
+        assert!(exec_retried.statements[0].starts_with("SELECT COUNT(*)"));
+        assert!(exec_retried.statements[1].starts_with("INSERT INTO "));
+
+        // 4. Duplicate write for a previously succeeded batch_id also poisons the cache -> falls back to COUNT(*).
+        let dup = doris.begin_batch_write("lot_hist", 42);
+        assert!(!dup);
+        doris.finish_batch_write("lot_hist", 42, 6, dup);
+        assert_eq!(doris.known_batch_rows("lot_hist", 42), None);
+        let mut exec_dup = RecordingExec {
+            statements: Vec::new(),
+        };
+        applier
+            .apply_with_exec(&single_req, &mut exec_dup)
+            .await
+            .unwrap();
+        assert_eq!(exec_dup.statements.len(), 2);
+        assert!(exec_dup.statements[0].starts_with("SELECT COUNT(*)"));
+
+        // 5. Unknown batch (e.g. after process restart) or multi-batch range -> falls back to COUNT(*) + INSERT (<= 2).
         let unknown_req = ApplyRequest {
             batch_id_from: 99,
             batch_id_to: 99,
