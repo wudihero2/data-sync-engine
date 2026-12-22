@@ -194,6 +194,14 @@ async fn pg_audit_store_persists_and_enforces_append_only_at_db_level() {
             del_err.to_string().contains("append-only"),
             "unexpected DELETE error: {del_err}"
         );
+        let trunc_err = sqlx::query("TRUNCATE dse_audit")
+            .execute(&pool)
+            .await
+            .expect_err("TRUNCATE on dse_audit must be rejected by append-only trigger");
+        assert!(
+            trunc_err.to_string().contains("append-only"),
+            "unexpected TRUNCATE error: {trunc_err}"
+        );
         assert_eq!(store.count().await.unwrap(), 2);
     });
 }
