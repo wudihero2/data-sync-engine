@@ -35,6 +35,14 @@ use std::time::Duration;
 
 /// Default rows per DELETE batch.
 pub const DEFAULT_DELETE_BATCH_ROWS: u32 = 10_000;
+/// Default cap on DELETE batches per purge run (the next run continues).
+pub const DEFAULT_MAX_DELETE_BATCHES: u32 = 500;
+/// Default pause between consecutive DELETE batches to throttle Oracle redo/undo pressure.
+pub const DEFAULT_DELETE_BATCH_PAUSE: Duration = Duration::from_millis(100);
+
+fn default_delete_batch_pause() -> Duration {
+    DEFAULT_DELETE_BATCH_PAUSE
+}
 
 /// Watermarks reported by the engine. `None` means "not reported" and refuses
 /// the purge; an empty list means "known to be none".
@@ -145,6 +153,9 @@ pub struct PurgeRequest {
     pub delete_batch_rows: u32,
     /// Stop after this many DELETE batches (the next run continues).
     pub max_delete_batches: Option<u32>,
+    /// Pause between consecutive DELETE batches to avoid saturating Oracle redo/undo.
+    #[serde(default = "default_delete_batch_pause")]
+    pub delete_batch_pause: Duration,
     pub guards: PurgeGuards,
 }
 
@@ -154,7 +165,8 @@ impl PurgeRequest {
             method,
             retention,
             delete_batch_rows: DEFAULT_DELETE_BATCH_ROWS,
-            max_delete_batches: None,
+            max_delete_batches: Some(DEFAULT_MAX_DELETE_BATCHES),
+            delete_batch_pause: DEFAULT_DELETE_BATCH_PAUSE,
             guards,
         }
     }
@@ -210,6 +222,8 @@ pub struct PurgePlan {
     pub estimated_batches: u64,
     pub delete_batch_rows: u32,
     pub max_delete_batches: Option<u32>,
+    #[serde(default = "default_delete_batch_pause")]
+    pub delete_batch_pause: Duration,
     /// Partition method: every partition with its action (skips explain why).
     pub partitions: Vec<PartitionPlan>,
 }
@@ -487,6 +501,48 @@ fn partition_stats(
     })
 }
 
+/// Run bounded DELETE batches with a pause between consecutive batches.
+///
+/// Stops early as soon as `max_delete_batches` is reached or a batch deletes
+/// fewer than `delete_batch_rows` rows. Never skips rows protected by the purge
+/// guard (the guard bound is enforced by `run_batch`).
+pub async fn execute_delete_batches<F, Fut>(
+    delete_batch_rows: u32,
+    max_delete_batches: Option<u32>,
+    delete_batch_pause: Duration,
+    mut run_batch: F,
+) -> Result<(u64, u64)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<u64>>,
+{
+    if delete_batch_rows == 0 {
+        return Err(Error::InvalidInput(
+            "delete_batch_rows must be positive".into(),
+        ));
+    }
+    let mut batches: u64 = 0;
+    let mut rows_deleted: u64 = 0;
+    loop {
+        if max_delete_batches.is_some_and(|m| batches >= u64::from(m)) {
+            break;
+        }
+        let n = run_batch().await?;
+        batches += 1;
+        rows_deleted += n;
+        if n < u64::from(delete_batch_rows) {
+            break;
+        }
+        if max_delete_batches.is_some_and(|m| batches >= u64::from(m)) {
+            break;
+        }
+        if !delete_batch_pause.is_zero() {
+            tokio::time::sleep(delete_batch_pause).await;
+        }
+    }
+    Ok((batches, rows_deleted))
+}
+
 impl OracleClient {
     /// Dry run: compute the safe bound, cutoff and what would be purged.
     /// Changes nothing. The connection's user needs SELECT on the CDC table.
@@ -538,6 +594,7 @@ impl OracleClient {
                 estimated_batches: 0,
                 delete_batch_rows: req.delete_batch_rows,
                 max_delete_batches: req.max_delete_batches,
+                delete_batch_pause: req.delete_batch_pause,
                 partitions: Vec::new(),
             };
             match method {
@@ -594,42 +651,54 @@ impl OracleClient {
             )));
         }
         let tz = source.timezone;
-        let conn = self.connector().checkout().await?;
         let plan = plan.clone();
-        conn.spawn(move |conn| {
-            let mut report = PurgeReport {
-                bound,
-                ..PurgeReport::default()
-            };
-            match plan.method {
-                ResolvedMethod::Delete => {
-                    let sql = build_delete_batch_sql(&cdc)?;
-                    let b = i64::try_from(bound).map_err(|_| Error::Overflow)?;
-                    let cutoff = bind_cutoff(&cdc, plan.cutoff_utc, tz);
-                    let limit = i64::from(plan.delete_batch_rows);
-                    let mut stmt = conn
-                        .statement(&sql)
-                        .build()
-                        .map_err(backend("prepare delete"))?;
-                    loop {
-                        if plan
-                            .max_delete_batches
-                            .is_some_and(|m| report.batches >= u64::from(m))
-                        {
-                            break;
+        match plan.method {
+            ResolvedMethod::Delete => {
+                let sql = build_delete_batch_sql(&cdc)?;
+                let b = i64::try_from(bound).map_err(|_| Error::Overflow)?;
+                let cutoff = bind_cutoff(&cdc, plan.cutoff_utc, tz);
+                let limit = i64::from(plan.delete_batch_rows);
+                let connector = self.connector().clone();
+                let (batches, rows_deleted) = execute_delete_batches(
+                    plan.delete_batch_rows,
+                    plan.max_delete_batches,
+                    plan.delete_batch_pause,
+                    || {
+                        let connector = connector.clone();
+                        let sql = sql.clone();
+                        async move {
+                            let conn = connector.checkout().await?;
+                            conn.spawn(move |conn| {
+                                let mut stmt = conn
+                                    .statement(&sql)
+                                    .build()
+                                    .map_err(backend("prepare delete"))?;
+                                stmt.execute(&[&b, &cutoff, &limit])
+                                    .map_err(backend("delete batch"))?;
+                                let n = stmt.row_count().map_err(backend("row count"))?;
+                                conn.commit().map_err(backend("commit delete batch"))?;
+                                Ok(n)
+                            })
+                            .await
+                            .map_err(|e| Error::Backend(format!("purge execute join error: {e}")))?
                         }
-                        stmt.execute(&[&b, &cutoff, &limit])
-                            .map_err(backend("delete batch"))?;
-                        let n = stmt.row_count().map_err(backend("row count"))?;
-                        conn.commit().map_err(backend("commit delete batch"))?;
-                        report.batches += 1;
-                        report.rows_deleted += n;
-                        if n < u64::from(plan.delete_batch_rows) {
-                            break;
-                        }
-                    }
-                }
-                ResolvedMethod::Partition => {
+                    },
+                )
+                .await?;
+                Ok(PurgeReport {
+                    bound,
+                    batches,
+                    rows_deleted,
+                    ..PurgeReport::default()
+                })
+            }
+            ResolvedMethod::Partition => {
+                let conn = self.connector().checkout().await?;
+                conn.spawn(move |conn| {
+                    let mut report = PurgeReport {
+                        bound,
+                        ..PurgeReport::default()
+                    };
                     let mode = match plan.requested {
                         PurgeMethod::DropPartition => PurgeMethod::DropPartition,
                         _ => PurgeMethod::TruncatePartition,
@@ -680,12 +749,12 @@ impl OracleClient {
                             report.truncated.push(name.clone());
                         }
                     }
-                }
+                    Ok(report)
+                })
+                .await
+                .map_err(|e| Error::Backend(format!("purge execute join error: {e}")))?
             }
-            Ok(report)
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("purge execute join error: {e}")))?
+        }
     }
 }
 
@@ -914,6 +983,7 @@ mod tests {
             estimated_batches: 0,
             delete_batch_rows: 100,
             max_delete_batches: None,
+            delete_batch_pause: DEFAULT_DELETE_BATCH_PAUSE,
             partitions: vec![PartitionPlan {
                 stats: stats(10, Some(9), "2026-01-01T00:00:00Z", true),
                 action: PartitionAction::Truncate,
@@ -926,5 +996,61 @@ mod tests {
         );
         let json = serde_json::to_string(&plan).unwrap();
         assert_eq!(serde_json::from_str::<PurgePlan>(&json).unwrap(), plan);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oracle_purge_respects_batch_cap_and_pause() {
+        let req = PurgeRequest::new(
+            PurgeMethod::Delete,
+            Duration::from_secs(86_400),
+            guards(10_000_000, &[], &[]),
+        );
+        assert_eq!(req.max_delete_batches, Some(DEFAULT_MAX_DELETE_BATCHES));
+        assert_eq!(req.delete_batch_pause, DEFAULT_DELETE_BATCH_PAUSE);
+        assert_eq!(req.max_delete_batches, Some(500));
+        assert_eq!(req.delete_batch_pause, Duration::from_millis(100));
+
+        // Guard still fails closed when any watermark is missing.
+        assert!(PurgeGuards::default().safe_bound().is_err());
+
+        // 1,000 full batches available: must stop at 500 with 499 pauses of 100 ms.
+        let mut remaining: u64 = 1_000 * u64::from(req.delete_batch_rows);
+        let start = tokio::time::Instant::now();
+        let mut timestamps = Vec::new();
+        let (batches, deleted) = execute_delete_batches(
+            req.delete_batch_rows,
+            req.max_delete_batches,
+            req.delete_batch_pause,
+            || {
+                let take = remaining.min(u64::from(req.delete_batch_rows));
+                remaining -= take;
+                timestamps.push(start.elapsed());
+                async move { Ok(take) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(batches, 500);
+        assert_eq!(deleted, 500 * u64::from(req.delete_batch_rows));
+        assert_eq!(remaining, 500 * u64::from(req.delete_batch_rows));
+        assert_eq!(start.elapsed(), Duration::from_millis(49_900));
+        for pair in timestamps.windows(2) {
+            assert_eq!(pair[1] - pair[0], Duration::from_millis(100));
+        }
+
+        // Partial final batch stops early without an extra trailing sleep.
+        let mut left: u64 = 15_000;
+        let t2 = tokio::time::Instant::now();
+        let (b2, d2) =
+            execute_delete_batches(10_000, Some(500), Duration::from_millis(100), || {
+                let take = left.min(10_000);
+                left -= take;
+                async move { Ok(take) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(b2, 2);
+        assert_eq!(d2, 15_000);
+        assert_eq!(t2.elapsed(), Duration::from_millis(100));
     }
 }
