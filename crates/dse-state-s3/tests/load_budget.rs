@@ -199,3 +199,40 @@ async fn outage_retries_back_off_with_jitter_and_stay_below_healthy_rate() {
     store.save_batch(&[cp("t00", 1, 999)]).await.unwrap();
     assert!(counts.total() <= 3, "{:?}", counts.snapshot());
 }
+
+/// Saving does not LIST each time: 1000 saves of one table cost one LIST per
+/// `RELIST_EVERY_SAVES` (256) plus the first, retention still holds, and a restarted store
+/// (cold cache) loads the latest checkpoint and continues the sequence without a clash.
+#[tokio::test(start_paused = true)]
+async fn thousand_saves_issue_few_lists_and_restart_recovers_latest() {
+    let (op, counts) = counted();
+    let store = S3StateStore::new(op.clone());
+    for hw in 1..=1000 {
+        store.save_batch(&[cp("t", 7, hw)]).await.unwrap();
+    }
+    let lists = counts.get(ObjectOp::List);
+    assert!(lists <= 5, "1000 saves issued {lists} LISTs");
+    assert_eq!(counts.get(ObjectOp::Put), 1000);
+    // Retention (default keep = 10) is unchanged: at most 10 objects remain.
+    let left = op.list("checkpoints/t/").await.unwrap().len();
+    assert!(left <= 10, "{left} objects left");
+
+    // Restart: a fresh store lists once, reads the latest, and its next save wins.
+    let restarted = S3StateStore::new(op.clone());
+    let latest = restarted.load("t").await.unwrap().unwrap();
+    assert_eq!((latest.token, latest.state), (7, json!({ "hw": 1000 })));
+    restarted.save_batch(&[cp("t", 7, 1001)]).await.unwrap();
+    // A new owner (higher token) and the stale old owner coexist: load sees the new owner.
+    let new_owner = S3StateStore::new(op.clone());
+    new_owner.save_batch(&[cp("t", 8, 1)]).await.unwrap();
+    // `store` still caches the pre-restart view: its next sequence collides with the restarted
+    // writer's object (same token = unsupported concurrency), which the conditional create
+    // reports as Conflict; the cache is dropped and the retry re-lists and succeeds.
+    assert!(matches!(
+        store.save_batch(&[cp("t", 7, 1002)]).await,
+        Err(dse_core::Error::Conflict)
+    ));
+    store.save_batch(&[cp("t", 7, 1002)]).await.unwrap();
+    let latest = restarted.load("t").await.unwrap().unwrap();
+    assert_eq!((latest.token, latest.state), (8, json!({ "hw": 1 })));
+}

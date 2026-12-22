@@ -88,3 +88,9 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - **Doris DQ 連線池**：`SET time_zone = '+00:00'` 移到 `OptsBuilder::setup`（連線池重置只重跑 `setup`），不再每次取連線多一次往返。
 - **`cdc_vs_log`** 只呼叫一次 `cdc_serial_bounds`（位置擷取重用）。
 - 未做：`HashBuckets` 單次掃描取多個 segment（鑽取已限 2 段，最多 2 次掃描；單次掃描需改 SQL 形狀，風險大於收益）。
+
+### S3 checkpoint 存檔不再每次 LIST（M6）
+
+- `S3StateStore::save_one` 以前每次存檔先 LIST 該表前綴（算下一個 seq、取保留清單）。現在每張表在記憶體保留一份物件清單：第一次存檔（或重啟後、或 Conflict 後）LIST 一次，之後由自己的存檔與保留刪除更新，每 `256` 次存檔再 LIST 一次，讓其他寫入者（換手時的舊／新 owner）建立的物件納入保留。1000 次存檔約 1 + 3 次 LIST，PUT 仍是每次一個。
+- 正確性不變：寫入仍是條件式建立（`if_not_exists`），快取的 seq 若過期（同 token 的另一個寫入者已寫入該 key）會得到 `Conflict`，此時丟棄快取，下次存檔重新 LIST。不支援條件式建立的後端維持每次存檔 LIST。保留只刪除自己清單中較舊的物件，不會刪除清單最大者，也不會刪除快取沒看過的物件（例如新 owner 的較高 token）；`load` 與 `gc` 仍各 LIST 一次，重啟後讀到最新 checkpoint。
+- 測試：`thousand_saves_issue_few_lists_and_restart_recovers_latest`（`load_budget`）。

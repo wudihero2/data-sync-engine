@@ -47,8 +47,20 @@ pub(crate) fn retry_layer() -> RetryLayer {
 pub struct S3StateStore {
     op: Operator,
     sequences: Arc<Mutex<BTreeMap<(String, u64), u64>>>,
+    /// Per-table view of the checkpoint objects, kept current by this store's own saves so a
+    /// save needs no LIST. Only used on backends with conditional create (see `save_one`).
+    listings: Arc<Mutex<BTreeMap<String, Listing>>>,
     keep: usize,
 }
+type Objects = Vec<(u64, u64, String)>;
+#[derive(Default)]
+struct Listing {
+    objects: Objects,
+    saves_since_list: u32,
+}
+/// Saves between two real LISTs of one table. The LIST also picks up objects other writers
+/// created (a takeover's old/new owner) so retention still covers them.
+const RELIST_EVERY_SAVES: u32 = 256;
 /// A process-unique, restart-unique id for one checkpoint write.
 fn new_write_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -87,6 +99,7 @@ impl S3StateStore {
                 .layer(TimeoutLayer::new().with_timeout(Duration::from_secs(30)))
                 .layer(retry_layer()),
             sequences: Arc::new(Mutex::new(BTreeMap::new())),
+            listings: Arc::new(Mutex::new(BTreeMap::new())),
             keep: 10,
         }
     }
@@ -121,7 +134,22 @@ impl S3StateStore {
     async fn save_one(&self, c: &Checkpoint) -> Result<()> {
         let p = prefix(&c.table)?;
         let mut sequences = self.sequences.lock().await;
-        let snapshot = self.objects(&c.table).await?;
+        let conditional = self.op.info().capability().write_with_if_not_exists();
+        let mut listings = self.listings.lock().await;
+        // Without conditional create a stale view could overwrite another writer's object, so
+        // those backends keep one LIST per save. With it, a stale sequence collides on
+        // `create_new` (Conflict) and the view is dropped, so the retry re-lists.
+        let cached = conditional
+            .then(|| listings.get_mut(&c.table))
+            .flatten()
+            .filter(|l| l.saves_since_list < RELIST_EVERY_SAVES);
+        let snapshot = match cached {
+            Some(l) => {
+                l.saves_since_list += 1;
+                l.objects.clone()
+            }
+            None => self.objects(&c.table).await?,
+        };
         let disk = snapshot
             .iter()
             .filter(|(t, _, _)| *t == c.token)
@@ -145,12 +173,29 @@ impl S3StateStore {
             "write_id": write_id,
         }))
         .map_err(backend)?;
-        if self.op.info().capability().write_with_if_not_exists() {
-            self.create_new(&path, bytes, &write_id).await?;
+        if conditional {
+            if let Err(e) = self.create_new(&path, bytes, &write_id).await {
+                listings.remove(&c.table);
+                return Err(e);
+            }
         } else {
             self.op.write(&path, bytes).await.map_err(backend)?;
         }
-        self.prune(snapshot).await;
+        let mut objects = snapshot;
+        let deleted = self.prune(&objects).await;
+        objects.drain(..deleted);
+        if conditional {
+            let fresh = !listings.contains_key(&c.table);
+            let entry = listings.entry(c.table.clone()).or_default();
+            if fresh || entry.saves_since_list >= RELIST_EVERY_SAVES {
+                entry.saves_since_list = 0;
+            }
+            if !objects.iter().any(|(_, _, p)| *p == path) {
+                objects.push((c.token, seq, path));
+                objects.sort();
+            }
+            entry.objects = objects;
+        }
         Ok(())
     }
     /// Retention on save, since no caller schedules [`Self::gc`]: once this save landed, delete
@@ -160,15 +205,22 @@ impl S3StateStore {
     /// as `gc`: only keys below the snapshot's retained suffix go, never its maximum (a stale
     /// writer's new object may sort below it), and `load` re-lists on `NotFound`. A failed delete
     /// leaves an extra object for the next save and does not fail this one.
-    async fn prune(&self, snapshot: Vec<(u64, u64, String)>) {
+    ///
+    /// The snapshot is the listing from the last real LIST plus this store's own saves since.
+    /// Objects other writers added in between are not in it and are never deleted by it; the
+    /// periodic re-LIST brings them under retention. Returns how many leading entries went.
+    async fn prune(&self, snapshot: &[(u64, u64, String)]) -> usize {
         let count = (snapshot.len() + 1)
             .saturating_sub(self.keep)
             .min(snapshot.len().saturating_sub(1));
-        for (_, _, path) in snapshot.into_iter().take(count) {
-            if self.op.delete(&path).await.is_err() {
+        let mut deleted = 0;
+        for (_, _, path) in snapshot.iter().take(count) {
+            if self.op.delete(path).await.is_err() {
                 break;
             }
+            deleted += 1;
         }
+        deleted
     }
     /// Conditionally create `path`. `ConditionNotMatch` is success when the existing object is
     /// this write's own (an earlier attempt landed but its response was lost) and `Conflict`
