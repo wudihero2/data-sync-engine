@@ -1,6 +1,6 @@
 //! Direct Apache Doris MySQL-protocol query executor (`mysql_async`) for `dse-dq`.
 //!
-//! Always runs `SET time_zone = '+00:00'` on each acquired connection so all `DATETIME`
+//! Sets `time_zone = '+00:00'` once per pooled connection (`OptsBuilder::setup`) so all `DATETIME`
 //! values are formatted in UTC consistent with `docs/schema.md`.
 
 use crate::diff::CanonicalRow;
@@ -30,8 +30,11 @@ pub fn doris_pool_opts(
     let pool_opts = PoolOpts::default().with_constraints(
         PoolConstraints::new(0, DEFAULT_DQ_POOL_MAX_CONNS).expect("valid pool bounds"),
     );
+    // `setup` (not `init`) because a pool reset re-runs only `setup`; every pooled connection
+    // therefore stays on UTC without a per-query `SET`.
     let mut builder = OptsBuilder::default()
         .pool_opts(pool_opts)
+        .setup(vec!["SET time_zone = '+00:00'"])
         .ip_or_hostname(host.into())
         .tcp_port(port)
         .user(Some(user.into()))
@@ -87,11 +90,8 @@ impl DorisDqClient {
     }
 
     async fn utc_conn(&self) -> Result<Conn> {
-        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
-        conn.query_drop("SET time_zone = '+00:00'")
-            .await
-            .map_err(backend_err)?;
-        Ok(conn)
+        // `time_zone` is set once per physical connection by `doris_pool_opts` (`setup`).
+        self.pool.get_conn().await.map_err(backend_err)
     }
 
     /// Count live rows (`__is_deleted = 0`) in Doris raw.
@@ -230,5 +230,6 @@ mod tests {
             opts.pool_opts().constraints().max(),
             DEFAULT_DQ_POOL_MAX_CONNS
         );
+        assert_eq!(opts.setup(), ["SET time_zone = '+00:00'"]);
     }
 }

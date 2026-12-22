@@ -10,3 +10,4 @@ dev/tools/workload/.venv/
 dev/tools/workload/__pycache__/
 dev/tools/workload/*.pyc
 /.cargo-home
+__pycache__/

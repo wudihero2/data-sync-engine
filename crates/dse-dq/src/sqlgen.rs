@@ -311,17 +311,23 @@ impl SegmentPlan {
         }
     }
 
-    pub fn doris_segment_id_sql(&self, spec: &TableDqSpec) -> Result<String> {
+    /// Doris segmentation key expression (the quoted UK column, or the 32-bit UK MD5 prefix).
+    fn doris_segment_key(&self, spec: &TableDqSpec) -> Result<String> {
         match self {
-            Self::NumericRange { column, chunks } => {
-                let q = quote_doris_ident(column)?;
-                Ok(case_expr_i64(&q, chunks))
-            }
-            Self::HashBuckets { chunks } => {
-                let uk_payload = doris_payload_sql(&spec.uk_columns, &spec.norm_opts)?;
-                let key_hash = doris_md5_u32_sql(&uk_payload);
-                Ok(case_expr_u64(&key_hash, chunks))
-            }
+            Self::NumericRange { column, .. } => quote_doris_ident(column),
+            Self::HashBuckets { .. } => Ok(doris_md5_u32_sql(&doris_payload_sql(
+                &spec.uk_columns,
+                &spec.norm_opts,
+            )?)),
+        }
+    }
+
+    /// `CASE` expression mapping the already-computed alias `seg_key` to a segment ID, so the
+    /// (possibly MD5-based) key is evaluated once per row instead of once per `WHEN`.
+    fn doris_segment_id_from_key_sql(&self) -> String {
+        match self {
+            Self::NumericRange { chunks, .. } => case_expr_i64("seg_key", chunks),
+            Self::HashBuckets { chunks } => case_expr_u64("seg_key", chunks),
         }
     }
 
@@ -479,6 +485,13 @@ pub fn doris_max_serial_sql(db: &str, table: &str, meta: &MetaColumnNames) -> Re
 }
 
 pub(crate) const MAX_ORACLE_SEGMENTS: usize = 256;
+/// Doris fingerprint `CASE` has one `WHEN` per segment; bound it like the Oracle side.
+pub(crate) const MAX_DORIS_SEGMENTS: usize = 256;
+/// Row cap per side for one segment drill-down. The query fetches `DRILL_DOWN_ROW_LIMIT + 1`
+/// rows so hitting the cap is detectable (and reported as truncated, never as a pass).
+pub const DRILL_DOWN_ROW_LIMIT: usize = 10_000;
+/// Mismatched segments drilled down per run; the rest are reported as omitted.
+pub const MAX_DRILL_DOWN_SEGMENTS: usize = 2;
 
 /// Oracle per-segment `(seg_id, row_count, hash_sum_text)` fingerprint query.
 pub fn oracle_segment_fingerprints_sql(
@@ -525,11 +538,19 @@ pub fn doris_segment_fingerprints_sql(spec: &TableDqSpec, plan: &SegmentPlan) ->
     let all_cols = spec.all_columns();
     let payload = doris_payload_sql(&all_cols, &spec.norm_opts)?;
     let row_hash = doris_md5_u64_sql(&payload);
-    let seg_expr = plan.doris_segment_id_sql(spec)?;
+    if plan.num_segments() > MAX_DORIS_SEGMENTS {
+        return Err(Error::InvalidInput(format!(
+            "Doris DQ supports up to {MAX_DORIS_SEGMENTS} segments"
+        )));
+    }
+    let key = plan.doris_segment_key(spec)?;
+    let seg_expr = plan.doris_segment_id_from_key_sql();
     let is_del = quote_doris_ident(spec.meta_columns.name(MetaColumn::IsDeleted))?;
+    // `seg_key` is computed once per row in the inner query; the `CASE` only compares it.
     Ok(format!(
         "SELECT seg_id, COUNT(*) AS row_cnt, CAST(COALESCE(SUM(row_hash), 0) AS STRING) AS hash_sum \
-         FROM (SELECT ({seg_expr}) AS seg_id, ({row_hash}) AS row_hash FROM {fqn} WHERE {is_del} = 0) t \
+         FROM (SELECT ({seg_expr}) AS seg_id, row_hash \
+               FROM (SELECT {key} AS seg_key, ({row_hash}) AS row_hash FROM {fqn} WHERE {is_del} = 0) k) t \
          GROUP BY seg_id ORDER BY seg_id"
     ))
 }
@@ -546,11 +567,13 @@ pub fn oracle_fetch_segment_sql(
         .iter()
         .map(|c| oracle_col_field_sql(c, &spec.norm_opts))
         .collect();
-    let (where_pred, binds) = plan.oracle_segment_where_sql(spec, segment_id)?;
+    let (where_pred, mut binds) = plan.oracle_segment_where_sql(spec, segment_id)?;
+    binds.push(DRILL_DOWN_ROW_LIMIT as i64 + 1);
     Ok((
         format!(
-            "SELECT {} FROM {fqn} WHERE {where_pred}",
-            select_list?.join(", ")
+            "SELECT {} FROM {fqn} WHERE {where_pred} FETCH FIRST :{} ROWS ONLY",
+            select_list?.join(", "),
+            binds.len()
         ),
         binds,
     ))
@@ -571,8 +594,9 @@ pub fn doris_fetch_segment_sql(
     let where_pred = plan.doris_segment_where_sql(spec, segment_id)?;
     let is_del = quote_doris_ident(spec.meta_columns.name(MetaColumn::IsDeleted))?;
     Ok(format!(
-        "SELECT {} FROM {fqn} WHERE {is_del} = 0 AND ({where_pred})",
-        select_list?.join(", ")
+        "SELECT {} FROM {fqn} WHERE {is_del} = 0 AND ({where_pred}) LIMIT {}",
+        select_list?.join(", "),
+        DRILL_DOWN_ROW_LIMIT + 1
     ))
 }
 
@@ -850,5 +874,54 @@ mod tests {
         assert!(log.contains("COUNT(DISTINCT CONCAT(CAST(`dse_sid` AS STRING), '|', `dse_op`))"));
         assert!(!log.contains("__serial_id"));
         assert!(!log.contains("__op"));
+    }
+
+    #[test]
+    fn doris_fingerprint_sql_computes_uk_md5_once() {
+        let mut spec = sample_spec();
+        spec.uk_columns = vec![
+            DqColumn::new("A", DqColumnType::Integer, false),
+            DqColumn::new("B", DqColumnType::Integer, false),
+        ];
+        let plan = SegmentPlan::hash_buckets(MAX_DORIS_SEGMENTS).unwrap();
+        let sql = doris_segment_fingerprints_sql(&spec, &plan).unwrap();
+        assert_eq!(
+            sql.matches("MD5(").count(),
+            2,
+            "1 UK key + 1 row hash: {sql}"
+        );
+        let too_many = SegmentPlan::hash_buckets(MAX_DORIS_SEGMENTS + 1).unwrap();
+        assert!(doris_segment_fingerprints_sql(&spec, &too_many).is_err());
+    }
+
+    #[test]
+    fn drill_down_sql_has_row_cap_and_single_shape() {
+        let spec = sample_spec();
+        let limit = DRILL_DOWN_ROW_LIMIT + 1;
+        let mut ora_shapes = std::collections::HashSet::new();
+        for plan in [
+            SegmentPlan::hash_buckets(8).unwrap(),
+            SegmentPlan::numeric_from_samples("LOT_ID", &[10, 20, 30]).unwrap(),
+        ] {
+            for seg in 0..plan.num_segments() {
+                let (sql, binds) = oracle_fetch_segment_sql(&spec, &plan, seg).unwrap();
+                assert!(sql.contains("FETCH FIRST :"), "{sql}");
+                assert_eq!(*binds.last().unwrap(), limit as i64);
+                ora_shapes.insert((
+                    plan_kind(&plan),
+                    seg == 0,
+                    seg + 1 == plan.num_segments(),
+                    sql,
+                ));
+                let d = doris_fetch_segment_sql(&spec, &plan, seg).unwrap();
+                assert!(d.ends_with(&format!("LIMIT {limit}")), "{d}");
+            }
+        }
+        // Shapes depend only on plan kind and first/middle/last position, never on bound values.
+        assert!(ora_shapes.len() <= 6, "{}", ora_shapes.len());
+    }
+
+    fn plan_kind(p: &SegmentPlan) -> u8 {
+        matches!(p, SegmentPlan::HashBuckets { .. }) as u8
     }
 }
