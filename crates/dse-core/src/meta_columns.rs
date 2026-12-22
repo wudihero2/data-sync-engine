@@ -40,6 +40,8 @@ pub enum MetaColumn {
     DeletedAt,
     WriteId,
     WrittenAt,
+    /// `ROWIDTOCHAR(ROWID)` of the Oracle queue-table row (time-capture CDC); NULL in serial mode.
+    CdcRowid,
 }
 
 /// Which Doris table layer a metadata column appears in.
@@ -50,7 +52,7 @@ pub enum Layer {
 }
 
 impl MetaColumn {
-    pub const ALL: [MetaColumn; 21] = [
+    pub const ALL: [MetaColumn; 22] = [
         MetaColumn::CdcDate,
         MetaColumn::SerialId,
         MetaColumn::Op,
@@ -72,6 +74,7 @@ impl MetaColumn {
         MetaColumn::DeletedAt,
         MetaColumn::WriteId,
         MetaColumn::WrittenAt,
+        MetaColumn::CdcRowid,
     ];
 
     /// Logical key used in config files, the API and column comments.
@@ -98,6 +101,7 @@ impl MetaColumn {
             MetaColumn::DeletedAt => "deleted_at",
             MetaColumn::WriteId => "write_id",
             MetaColumn::WrittenAt => "written_at",
+            MetaColumn::CdcRowid => "cdc_rowid",
         }
     }
 
@@ -125,6 +129,7 @@ impl MetaColumn {
             MetaColumn::DeletedAt => "__deleted_at",
             MetaColumn::WriteId => "__write_id",
             MetaColumn::WrittenAt => "__written_at",
+            MetaColumn::CdcRowid => "__cdc_rowid",
         }
     }
 
@@ -136,7 +141,7 @@ impl MetaColumn {
     pub fn layers(self) -> &'static [Layer] {
         use MetaColumn::*;
         match self {
-            CdcDate | Label | JsonPayload => &[Layer::Log],
+            CdcDate | Label | JsonPayload | CdcRowid => &[Layer::Log],
             Mode | IsDeleted | DeletedAt | WriteId | WrittenAt => &[Layer::Raw],
             _ => &[Layer::Log, Layer::Raw],
         }
@@ -393,5 +398,28 @@ mod tests {
         assert_eq!(MetaColumn::WriteId.layers(), &[Layer::Raw]);
         assert_eq!(MetaColumn::Seq.layers(), &[Layer::Log, Layer::Raw]);
         assert_eq!(MetaColumn::Seq.comment_tag(), "dse:meta=seq");
+        // cdc_rowid is a log-only, renamable column (raw keeps one row per key, not per queue row).
+        assert_eq!(MetaColumn::CdcRowid.layers(), &[Layer::Log]);
+        assert_eq!(MetaColumn::CdcRowid.key(), "cdc_rowid");
+        assert_eq!(MetaColumn::CdcRowid.default_name(), "__cdc_rowid");
+        assert_eq!(MetaColumn::CdcRowid.comment_tag(), "dse:meta=cdc_rowid");
+    }
+
+    #[test]
+    fn cdc_rowid_is_renamable_validated_and_hidden_from_raw_v() {
+        let n = MetaColumnNames::with_overrides([(MetaColumn::CdcRowid, "q_rowid")]).unwrap();
+        assert_eq!(n.name(MetaColumn::CdcRowid), "q_rowid");
+        assert_eq!(n.lookup("Q_ROWID"), Some(MetaColumn::CdcRowid));
+        assert!(n.is_meta("q_rowid") && !n.is_meta("__cdc_rowid"));
+        assert!(n.validate(&["q_rowid"]).is_err());
+        assert!(
+            MetaColumnNames::defaults()
+                .validate(&["__CDC_ROWID"])
+                .is_err()
+        );
+        assert!(MetaColumnNames::with_overrides([(MetaColumn::CdcRowid, "__op")]).is_err());
+        let j = serde_json::to_string(&n).unwrap();
+        assert_eq!(j, r#"{"cdc_rowid":"q_rowid"}"#);
+        assert_eq!(serde_json::from_str::<MetaColumnNames>(&j).unwrap(), n);
     }
 }

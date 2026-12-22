@@ -60,9 +60,10 @@ pub use switch::{
     RewindAnchor, RewindPolicy, SwitchPlan, plan_switch, rewind_start_ms, start_serial_before,
 };
 pub use traits::{
-    ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, EngineSource, LogBatch, LogSink,
-    LogWriteReceipt, OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, ShadowMarker,
-    SwapReceipt, SwapTarget, is_oom_error,
+    ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, DEFAULT_ROWID_RANGE_LIMIT, EngineSource,
+    LogBatch, LogSink, LogWriteReceipt, MAX_ROWID_RANGE_LIMIT, OOM_ERROR_TAG,
+    ROWID_RANGE_TRUNCATED_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, ShadowMarker,
+    SwapReceipt, SwapTarget, is_oom_error, is_rowid_range_truncated,
 };
 pub use write_gate::{
     DEFAULT_WRITE_GATE_SLOTS, ExclusiveWritePermit, SharedWritePermit, WriteGate, write_gate_scope,

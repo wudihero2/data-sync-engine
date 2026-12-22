@@ -23,7 +23,7 @@ use crate::traits::BackupRetention;
 use crate::traits::{
     ApplyReceipt, ApplyRequest, CdcOp, EngineSource, LogBatch, LogSink, LogWriteReceipt,
     OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, ShadowMarker, SwapReceipt,
-    SwapTarget,
+    SwapTarget, check_rowid_range_limit, rowid_range_truncated,
 };
 use arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
 use async_trait::async_trait;
@@ -852,6 +852,8 @@ pub struct LogEntry {
     pub seq: i128,
     pub batch_id: u64,
     pub log_id: u64,
+    /// `cdc_rowid` (time-capture mode); `None` in serial mode.
+    pub cdc_rowid: Option<String>,
     pub key: RowKey,
     pub row: Row,
 }
@@ -1003,6 +1005,10 @@ fn decode_log(batch: &LogBatch) -> Result<Vec<LogEntry>> {
             seq,
             batch_id: num(MetaColumn::BatchId)? as u64,
             log_id: num(MetaColumn::LogId)? as u64,
+            cdc_rowid: match m(MetaColumn::CdcRowid)? {
+                Datum::Null => None,
+                d => Some(str_of(d).ok_or_else(|| bad_meta(MetaColumn::CdcRowid))?),
+            },
             key: key_idx.iter().map(|k| row[*k].clone()).collect(),
             row,
         });
@@ -1276,6 +1282,32 @@ impl LogSink for FakeDoris {
             .map(|r| r.serial_id)
             .max()
             .unwrap_or(0))
+    }
+
+    async fn log_rowids_in_range(
+        &self,
+        table: &str,
+        lo_created_at_exclusive_micros: i64,
+        hi_inclusive_micros: i64,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        check_rowid_range_limit(limit)?;
+        let g = self.tables.lock().unwrap();
+        let Some(tbl) = g.get(table) else {
+            return Ok(Vec::new());
+        };
+        let ids: BTreeSet<&str> = tbl
+            .log
+            .iter()
+            .filter(|r| {
+                r.created_us > lo_created_at_exclusive_micros && r.created_us <= hi_inclusive_micros
+            })
+            .filter_map(|r| r.cdc_rowid.as_deref())
+            .collect();
+        if ids.len() > limit {
+            return Err(rowid_range_truncated(table, limit));
+        }
+        Ok(ids.into_iter().map(str::to_string).collect())
     }
 
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>> {
