@@ -417,7 +417,22 @@ impl DorisRawApplier {
         exec: &mut E,
     ) -> Result<ApplyReceipt> {
         let b = self.bindings.get(&req.table)?;
-        let candidates = exec.query_count(count_sql(&b, req)?).await?;
+        // When `DorisLogSink::write_log` committed this exact single batch in-process and no
+        // extra epoch/serial filter narrows it, `rows_written` is an exact upper bound on the
+        // candidate rows in `log` (each `I`/`U`/`D`/`B` is one row in `log`, and 2PC is atomic).
+        // Reusing it skips the redundant `SELECT COUNT(*)` round-trip (cutting per-batch Doris
+        // SQL statements from 2 to 1) without risking snowflake `write_id` overlap.
+        let candidates = if req.batch_id_from == req.batch_id_to
+            && req.epoch_filter.is_none()
+            && req.min_serial_exclusive.is_none()
+        {
+            match self.doris.known_batch_rows(&req.table, req.batch_id_from) {
+                Some(rows) => rows,
+                None => exec.query_count(count_sql(&b, req)?).await?,
+            }
+        } else {
+            exec.query_count(count_sql(&b, req)?).await?
+        };
         if candidates == 0 {
             return Ok(ApplyReceipt { rows_applied: 0 });
         }
@@ -659,5 +674,100 @@ mod tests {
             exec.statements
         );
         assert!(exec.statements[1].contains("WITH base AS ("));
+    }
+
+    #[tokio::test]
+    async fn apply_statement_count_budget_skips_count_sql_when_rows_known() {
+        let b = TableBinding::new(lot_schema("lot_hist"), "log", "raw");
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+
+        struct RecordingExec {
+            statements: Vec<String>,
+        }
+        #[async_trait]
+        impl ApplyExec for RecordingExec {
+            async fn query_count(&mut self, sql: String) -> Result<u64> {
+                self.statements.push(sql);
+                Ok(5)
+            }
+            async fn exec_apply(&mut self, sql: String) -> Result<u64> {
+                self.statements.push(sql);
+                Ok(5)
+            }
+        }
+
+        let bindings = Bindings::default();
+        bindings.insert(b).unwrap();
+        let applier = DorisRawApplier::new(doris.clone(), bindings, "w1", 3).unwrap();
+
+        // 1. Single batch whose rows_written was recorded by write_log -> 1 SQL statement (no COUNT(*)).
+        doris.record_batch_rows("lot_hist", 42, 12);
+        let single_req = ApplyRequest {
+            table: "lot_hist".into(),
+            target: RawTarget::Live,
+            batch_id_from: 42,
+            batch_id_to: 42,
+            epoch_filter: None,
+            min_serial_exclusive: None,
+            job_id: 9,
+        };
+        let mut exec = RecordingExec {
+            statements: Vec::new(),
+        };
+        let receipt = applier
+            .apply_with_exec(&single_req, &mut exec)
+            .await
+            .unwrap();
+        assert_eq!(receipt.rows_applied, 5);
+        assert_eq!(
+            exec.statements.len(),
+            1,
+            "single-batch CDC apply with known rows_written must issue only 1 SQL statement: {:?}",
+            exec.statements
+        );
+        assert!(exec.statements[0].starts_with("INSERT INTO "));
+
+        // 2. Empty batch (rows_written == 0) -> 0 SQL statements.
+        doris.record_batch_rows("lot_hist", 43, 0);
+        let empty_req = ApplyRequest {
+            batch_id_from: 43,
+            batch_id_to: 43,
+            ..single_req.clone()
+        };
+        let mut exec_empty = RecordingExec {
+            statements: Vec::new(),
+        };
+        let r0 = applier
+            .apply_with_exec(&empty_req, &mut exec_empty)
+            .await
+            .unwrap();
+        assert_eq!(r0.rows_applied, 0);
+        assert_eq!(exec_empty.statements.len(), 0);
+
+        // 3. Unknown batch (e.g. crash recovery) or multi-batch range -> falls back to COUNT(*) + INSERT (<= 2).
+        let unknown_req = ApplyRequest {
+            batch_id_from: 99,
+            batch_id_to: 99,
+            ..single_req
+        };
+        let mut exec_fb = RecordingExec {
+            statements: Vec::new(),
+        };
+        applier
+            .apply_with_exec(&unknown_req, &mut exec_fb)
+            .await
+            .unwrap();
+        assert_eq!(exec_fb.statements.len(), 2);
+        assert!(exec_fb.statements[0].starts_with("SELECT COUNT(*)"));
+        assert!(exec_fb.statements[1].starts_with("INSERT INTO "));
     }
 }

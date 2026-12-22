@@ -613,7 +613,8 @@ impl LogSink for DorisLogSink {
 
     async fn write_log(&self, batch: &LogBatch) -> Result<LogWriteReceipt> {
         let b = self.bindings.get(&batch.table)?;
-        if batch.num_rows() > 0 {
+        let rows_written = batch.num_rows() as u64;
+        if rows_written > 0 {
             let schema = Arc::clone(&batch.schema);
             let data = batch.data.clone();
             let est = estimate_json_bytes(&data);
@@ -628,9 +629,11 @@ impl LogSink for DorisLogSink {
             )
             .await?;
         }
+        self.doris
+            .record_batch_rows(&batch.table, batch.batch_id, rows_written);
         Ok(LogWriteReceipt {
             batch_id: batch.batch_id,
-            rows_written: batch.num_rows() as u64,
+            rows_written,
         })
     }
 

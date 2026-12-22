@@ -155,6 +155,35 @@ impl Drop for EncodeTrackGuard {
     }
 }
 
+const MAX_RECENT_BATCH_ROWS: usize = 4_096;
+
+/// Bounded FIFO cache of `(table, batch_id) -> rows_written` populated by `DorisLogSink::write_log`
+/// and read by `DorisRawApplier::apply_log_to_raw` so single-batch CDC applies skip the redundant
+/// `SELECT COUNT(*)` round-trip while preserving an exact upper bound for snowflake `write_id` space.
+#[derive(Default)]
+struct RecentBatchRows {
+    map: std::collections::HashMap<(String, u64), u64>,
+    order: std::collections::VecDeque<(String, u64)>,
+}
+
+impl RecentBatchRows {
+    fn insert(&mut self, table: String, batch_id: u64, rows: u64) {
+        let key = (table, batch_id);
+        if self.map.insert(key.clone(), rows).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > MAX_RECENT_BATCH_ROWS {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn get(&self, table: &str, batch_id: u64) -> Option<u64> {
+        self.map.get(&(table.to_string(), batch_id)).copied()
+    }
+}
+
 #[derive(Clone)]
 pub struct Doris {
     http: reqwest::Client,
@@ -166,6 +195,7 @@ pub struct Doris {
     stream_load_byte_budget: usize,
     visibility_ms: Arc<AtomicUsize>,
     adaptive_flush: bool,
+    recent_batch_rows: Arc<std::sync::Mutex<RecentBatchRows>>,
     pub sql: Pool,
     user: String,
     password: String,
@@ -247,6 +277,7 @@ impl Doris {
             stream_load_byte_budget: DEFAULT_STREAM_LOAD_BYTE_BUDGET,
             visibility_ms: Arc::default(),
             adaptive_flush: true,
+            recent_batch_rows: Arc::default(),
             // Reuse keep-alive connections across buffered Content-Length Stream Load requests,
             // bounded to `limit` idle sockets per BE host and evicted after 30 s.
             http: reqwest::Client::builder()
@@ -284,6 +315,22 @@ impl Doris {
     pub fn with_adaptive_flush(mut self, enabled: bool) -> Self {
         self.adaptive_flush = enabled;
         self
+    }
+
+    /// Record the exact row count committed by `DorisLogSink::write_log` for `(table, batch_id)`
+    /// so the subsequent single-batch `apply_log_to_raw` can skip `SELECT COUNT(*)`.
+    pub(crate) fn record_batch_rows(&self, table: &str, batch_id: u64, rows: u64) {
+        if let Ok(mut g) = self.recent_batch_rows.lock() {
+            g.insert(table.to_string(), batch_id, rows);
+        }
+    }
+
+    /// Look up the row count written for `(table, batch_id)` if it was committed in this process.
+    pub(crate) fn known_batch_rows(&self, table: &str, batch_id: u64) -> Option<u64> {
+        self.recent_batch_rows
+            .lock()
+            .ok()
+            .and_then(|g| g.get(table, batch_id))
     }
 
     pub async fn query(&self, sql: &str) -> Result<Vec<Row>> {
