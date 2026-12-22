@@ -124,10 +124,7 @@ async fn build_executor(
             .checkpoint_interval_secs
             .map(|s| Duration::from_secs(s.max(1)))
             .unwrap_or_else(|| Duration::from_secs(1).min(cfg.lease_ttl() / 2)),
-        max_wait: d
-            .max_wait_ms
-            .map(|ms| Duration::from_millis(ms.max(1)))
-            .unwrap_or_else(|| Duration::from_millis(250)),
+        max_wait: dse_core::batching::resolve_max_wait(None, d.max_wait_ms),
         drain_timeout: cfg.shutdown_deadline(),
         oracle_readers: cfg.oracle_concurrency_limit.max(1),
         doris_writers: cfg.doris_concurrency_limit.max(1),

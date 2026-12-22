@@ -22,6 +22,31 @@ pub enum OomAction {
     PauseTable,
 }
 
+pub const DEFAULT_CDC_MAX_WAIT_MS: u64 = 2_000;
+pub const MIN_CDC_MAX_WAIT_MS: u64 = 200;
+pub const MAX_CDC_MAX_WAIT_MS: u64 = 60_000;
+pub const DEFAULT_CDC_MAX_WAIT: Duration = Duration::from_millis(DEFAULT_CDC_MAX_WAIT_MS);
+
+/// Validate a CDC `max_wait_ms` value (200 ms to 60 s inclusive).
+pub fn validate_max_wait_ms(ms: u64) -> Result<Duration> {
+    if !(MIN_CDC_MAX_WAIT_MS..=MAX_CDC_MAX_WAIT_MS).contains(&ms) {
+        return Err(Error::InvalidInput(format!(
+            "max_wait_ms must be between {MIN_CDC_MAX_WAIT_MS} and {MAX_CDC_MAX_WAIT_MS} (got {ms})"
+        )));
+    }
+    Ok(Duration::from_millis(ms))
+}
+
+/// Resolve effective CDC `max_wait` in priority order:
+/// per-table override -> global env override -> default (2000 ms).
+pub fn resolve_max_wait(table_override_ms: Option<u64>, global_env_ms: Option<u64>) -> Duration {
+    Duration::from_millis(
+        table_override_ms
+            .or(global_env_ms)
+            .unwrap_or(DEFAULT_CDC_MAX_WAIT_MS),
+    )
+}
+
 pub const DEFAULT_OOM_FLOOR_RETRIES: u64 = 3;
 pub const DEFAULT_OOM_FLOOR_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_OOM_FLOOR_BACKOFF: Duration = Duration::from_secs(30);
@@ -128,6 +153,46 @@ mod tests {
         let cloned = p.clone();
         assert_eq!(cloned, p);
         assert!(format!("{cloned:?}").contains("TriggerPolicy"));
+    }
+
+    #[test]
+    fn validate_max_wait_bounds() {
+        assert!(validate_max_wait_ms(0).is_err());
+        assert!(validate_max_wait_ms(199).is_err());
+        assert_eq!(
+            validate_max_wait_ms(200).unwrap(),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            validate_max_wait_ms(2_000).unwrap(),
+            Duration::from_millis(2_000)
+        );
+        assert_eq!(
+            validate_max_wait_ms(60_000).unwrap(),
+            Duration::from_secs(60)
+        );
+        assert!(validate_max_wait_ms(60_001).is_err());
+    }
+
+    #[test]
+    fn resolve_max_wait_precedence() {
+        // Default when neither is set
+        assert_eq!(resolve_max_wait(None, None), Duration::from_millis(2_000));
+        // Global env overrides default
+        assert_eq!(
+            resolve_max_wait(None, Some(5_000)),
+            Duration::from_millis(5_000)
+        );
+        // Per-table overrides default
+        assert_eq!(
+            resolve_max_wait(Some(500), None),
+            Duration::from_millis(500)
+        );
+        // Per-table overrides global env
+        assert_eq!(
+            resolve_max_wait(Some(500), Some(5_000)),
+            Duration::from_millis(500)
+        );
     }
     #[test]
     fn backoff_recovery_and_pause() {

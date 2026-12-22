@@ -103,6 +103,7 @@
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_seq_col }}</label></div><div class="cc-row-ctl"><input class="form-control" name="seq_column"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_group_commit }}</label></div><div class="cc-row-ctl"><select class="form-select" name="group_commit"><option value="off">off</option><option value="sync">sync</option></select></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_2pc }}</label></div><div class="cc-row-ctl"><input class="form-check-input" type="checkbox" name="two_phase_commit" value="true"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_max_wait_ms }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" type="number" name="max_wait_ms" min="200" max="60000" placeholder="2000"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.meta_source_cols }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="source_columns" placeholder="QTY,STATUS"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.meta_overrides_input }}</label></div><div class="cc-row-ctl"><textarea class="form-control cc-mono" name="meta_overrides" rows="2" placeholder="seq=dse_seq"></textarea></div></div>
         </div>
@@ -135,6 +136,7 @@
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_seq_col }}</label></div><div class="cc-row-ctl"><input class="form-control" name="seq_column" value="{{ row.seq_column }}"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_group_commit }}</label></div><div class="cc-row-ctl"><select class="form-select" name="group_commit"><option value="off"{% if row.group_commit == "off" %} selected{% endif %}>off</option><option value="sync"{% if row.group_commit == "sync" %} selected{% endif %}>sync</option></select></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_2pc }}</label></div><div class="cc-row-ctl"><input class="form-check-input" type="checkbox" name="two_phase_commit" value="true"{% if row.two_phase_commit %} checked{% endif %}></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_max_wait_ms }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" type="number" name="max_wait_ms" min="200" max="60000" value="{{ row.max_wait_ms }}" placeholder="2000"></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>

@@ -92,6 +92,8 @@ struct TableItem {
     seq_column: Option<String>,
     group_commit: String,
     two_phase_commit: bool,
+    #[serde(default)]
+    max_wait_ms: Option<u64>,
     paused: bool,
     checkpoint: CheckpointStatus,
     #[serde(default)]
@@ -741,6 +743,12 @@ async fn execute(
                         ],
                         vec!["group_commit".into(), t.group_commit],
                         vec!["two_phase_commit".into(), t.two_phase_commit.to_string()],
+                        vec![
+                            "max_wait_ms".into(),
+                            t.max_wait_ms
+                                .map(|ms| format!("{ms} ms"))
+                                .unwrap_or_else(|| "-".into()),
+                        ],
                         vec!["paused".into(), t.paused.to_string()],
                         vec![
                             "checkpoint.has_checkpoint".into(),
@@ -786,6 +794,7 @@ async fn execute(
                     "group_commit": args.group_commit,
                     "two_phase_commit": args.two_phase_commit,
                     "paused": args.paused,
+                    "max_wait_ms": args.max_wait_ms,
                     "meta_columns": meta_columns,
                     "meta_columns_version": 1,
                 });

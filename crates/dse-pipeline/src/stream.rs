@@ -51,6 +51,17 @@ pub fn cdc_config(
     params: &CdcStreamParams,
     job_id: u64,
 ) -> CdcStreamConfig {
+    let table_max_wait_ms = ctx.table(&schema.table).ok().and_then(|e| e.max_wait_ms);
+    cdc_config_with_max_wait(ctx, schema, params, job_id, table_max_wait_ms)
+}
+
+fn cdc_config_with_max_wait(
+    ctx: &PipelineContext,
+    schema: Arc<TableSchema>,
+    params: &CdcStreamParams,
+    job_id: u64,
+    table_max_wait_ms: Option<u64>,
+) -> CdcStreamConfig {
     let s = &ctx.settings;
     let rows = params.batch_size.unwrap_or(s.batch_rows).max(1);
     let mut cfg = CdcStreamConfig::default_for(schema, ctx.worker_id.clone());
@@ -63,7 +74,9 @@ pub fn cdc_config(
     cfg.parallel_split_size = s.parallel_split_size.max(1);
     cfg.max_poll_serials = s.max_poll_serials;
     cfg.trigger.max_rows = rows;
-    cfg.trigger.max_wait = s.max_wait;
+    cfg.trigger.max_wait = table_max_wait_ms
+        .map(Duration::from_millis)
+        .unwrap_or(s.max_wait);
     cfg.aimd_initial = rows;
     cfg.aimd_ceiling = rows.saturating_mul(5).max(rows);
     cfg.aimd_floor_retries = s.aimd_floor_retries;
@@ -227,7 +240,13 @@ impl CdcHandle {
         });
         // Backlog splits go to a queue of this job only (split ids restart at 1 per job).
         let queue = Arc::new(Local::new(Arc::clone(&ctx.clock)));
-        let mut cfg = cdc_config(ctx, entry.schema(), &self.params, self.job_id);
+        let mut cfg = cdc_config_with_max_wait(
+            ctx,
+            entry.schema(),
+            &self.params,
+            self.job_id,
+            entry.max_wait_ms,
+        );
         cfg.notify_oom_pause = false;
         let mut job = CdcStreamJob::start(
             cfg,

@@ -189,6 +189,9 @@ pub struct TableCreateArgs {
     pub two_phase_commit: bool,
     #[arg(long, default_value_t = false)]
     pub paused: bool,
+    /// Optional per-table CDC flush max wait in milliseconds (200..=60000).
+    #[arg(long)]
+    pub max_wait_ms: Option<u64>,
     /// Optional metadata column name overrides (`KEY=PHYSICAL_NAME`, repeatable).
     #[arg(long = "meta", value_name = "KEY=NAME")]
     pub meta_overrides: Vec<String>,
@@ -200,7 +203,7 @@ pub enum TablesAction {
     Show {
         name: String,
     },
-    Create(TableCreateArgs),
+    Create(Box<TableCreateArgs>),
     /// Ensure Doris `log`, `raw`, and `raw_v` objects exist and record drift status.
     Bootstrap {
         name: String,

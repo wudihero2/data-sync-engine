@@ -168,7 +168,7 @@
 | `DSE-002` | `warning` | CDC 可疑缺號逾時（Suspect Hole） | 某 `SERIAL_ID` 缺號停留超過 `hole_suspect_after`（預設 1 小時） | Oracle 長交易未 commit、交易 rollback 留下永久空號、或 trigger 異常 | 依第 4.4 節查 Oracle `V$TRANSACTION` 並確認是否為 rollback 空號 |
 | `DSE-003` | `warning` | 同步延遲超過門檻（Lag Over Threshold） | 表的同步延遲超過設定門檻（Prometheus 端看 `dse_table_lag_seconds`，見 3.1） | 來源大批量寫入、Doris compaction 壓力、Reader 副本不足或卡住 | 檢查 `/overview`、`Jobs` 佇列深度與 Doris BE 負載；必要時擴容或檢查 AIMD 退避 |
 | `DSE-004` | `critical` | 寫入閘門排空逾時（Write Gate Drain Timeout） | `DataInit` / `SwitchSource` / `RenameMetaColumns` 申請獨佔寫入閘門時無法於期限內排空既有寫入 | 長時間執行的 Doris Stream Load / Apply SQL、殭屍 pod 持有未過期租約 | 依第 4.2 節排查卡住的 reader 或 lease，排除阻塞後再重試 |
-| `DSE-005` | `warning` | AIMD 退避達下限暫停（AIMD Floor Pause） | Doris 連續回報寫入過載（如 `-235` version limit），AIMD 批次大小降至下限並自動暫停保護 | Doris BE compaction 落後、tablet 數過少、或同時寫入過多表 | 檢查 Doris BE compaction score 與磁碟 I/O；待 Doris 壓力緩解後恢復表同步 |
+| `DSE-005` | `warning` | AIMD 退避達下限暫停（AIMD Floor Pause） | Doris 連續回報寫入過載（如 `-235` version limit），AIMD 批次大小降至下限並自動暫停保護 | Doris BE compaction 落後、tablet 數過少、或同時寫入過多表 | 檢查 Doris BE compaction score 與磁碟 I/O；可調大單表 `max_wait_ms`（200 ms～60 秒，預設 2000 ms）或全域 `DSE_PIPELINE_MAX_WAIT_MS` 減少小批次版本數，待 Doris 壓力緩解後恢復表同步 |
 | `DSE-006` | `warning` | 工作租約遺失（Lease Lost） | Enumerator 或 Leader 續約失敗、或遭更高 fencing token 接手 | Pod 遭遇 OOM / GC 停頓 / 網路瞬斷、PG 或 K8s API 短暫逾時 | 檢查 `/cluster` 確認新 pod 已接手；若頻繁發生，檢查 pod 資源上限與網路延遲 |
 | `DSE-007` | `critical` | DataInit 初始化失敗（DataInit Failure） | `DataInit` 建表、平行抽數、追平或換表任一步驟失敗 | Oracle 連線中斷、Doris 磁碟滿、型別轉換錯誤或權限不足 | 確認正式 `raw` 表未受影響；檢視錯誤日誌與 `dse_audit`，修復後清理殘留 `__shadow` 再重新送審 |
 | `DSE-008` | `info` | SwitchSource 來源切換完成 | 來源切換成功並開始由新來源推進 | 計畫性或故障切換完成 | 確認 `/overview` 新來源 `HW` 正常推進並執行一次 DQ 驗證 |

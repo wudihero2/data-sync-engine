@@ -324,6 +324,7 @@ mod tests {
             source_columns: vec!["QTY".into(), "STATUS".into()],
             meta_columns: MetaColumnNames::with_overrides([(MetaColumn::Seq, "dse_seq")]).unwrap(),
             meta_columns_version: 1,
+            max_wait_ms: None,
         }
     }
 
