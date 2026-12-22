@@ -39,12 +39,14 @@ All 71 top-level Rust integration files under `crates/*/tests` are Cargo targets
 
 ## Backend load budgets
 
-The [load-safety checklist](load-safety.md) asks for each backend's request rate as a formula in tables `T` and workers `W`, with no `T × W` growth and no retry storms. These Tier 0 tests enforce the budgets for PG, SQLite, the Kubernetes API and S3/MinIO. They use counting fakes and Tokio virtual time (`start_paused`), never real sleeps. All three files finish in under 6 seconds of wall time on a warm build.
+The [load-safety checklist](load-safety.md) asks for each backend's request rate as a formula in tables `T` and workers `W`, with no `T × W` growth and no retry storms. These Tier 0 tests enforce the budgets for PG, SQLite, the Kubernetes API, S3/MinIO and Oracle CDC polling. They use counting fakes and Tokio virtual time (`start_paused`), never real sleeps. All three files finish in under 6 seconds of wall time on a warm build.
 
 ```sh
 cargo test --offline -p dse-state-s3 --test load_budget
 cargo test --offline -p dse-coord-k8s --test load_budget
 cargo test --offline -p dse-worker --test load_budget -- --nocapture   # prints measured rates
+cargo test --offline -p dse-engine --test cdc_load_budget
+cargo test --offline -p dse-pipeline --test cdc_idle_budget -- --nocapture
 ```
 
 | Backend | Path | Budget | Test |
@@ -58,6 +60,11 @@ cargo test --offline -p dse-worker --test load_budget -- --nocapture   # prints 
 | S3/MinIO | S3 election | per step ≤ 3 reads per pod, plus ≤ 2 requests for the leader; no LIST in `If-Match` mode | `s3_election_requests_per_step_are_bounded` |
 | S3/MinIO | checkpoints | save = LIST + PUT + ≤ 1 DELETE, load = LIST + GET: `≤ 0.6·T` requests/s at the 5 s checkpoint interval, linear in `T` | `dse-state-s3` `checkpoint_requests_stay_within_per_table_budget_and_scale_linearly` |
 | S3/MinIO | metaStore `config_version` poll | one GET per poll, no LIST | `config_version_poll_is_one_get_per_interval` |
+| Oracle | idle CDC streams | `poll_interval` floor 200 ms; idle backoff `poll -> 5 s` (±25%): ≤ 17 `MAX(SERIAL_ID)` probes per idle table per minute (100 tables: ≤ 1,700, not 12,000); a new row is still read within 6.3 s | `dse-pipeline` `idle_cdc_streams_back_off`, `poll_interval_has_a_floor` |
+| Oracle | CDC hole re-reads | by hole age: every step < 5 s, 2 s < 60 s, 15 s < 10 min, 60 s after, 15 min past `hole_suspect_after`; one permanent hole ≤ 130 reads in 2 h (not 7,200). The hole stays tracked and suspect; a commit 90 min late is applied within 15 min | `dse-engine` `permanent_hole_rereads_back_off_and_the_hole_stays_tracked`, `dse-core` `cdc_holes` unit tests and proptest |
+| Oracle | CDC tail | `max_poll_serials = N`: every tail read asks for ≤ `N` serials; a sequence jump wider than `N` does not stall | `cdc_tail_caps_the_source_range_and_never_stalls` |
+| Engine memory | CDC pending rows | byte trigger uses real Arrow buffer size: 20 × 16 KiB rows flush at 256 KiB, narrow rows wait for the time trigger | `wide_rows_flush_at_real_arrow_bytes` |
+| Coordination store | backlog reader with full concurrency slots | 50 ms → 500 ms jittered wait: ≤ 30 polls in 10 s (was 500) | `dse-pipeline` `backlog_reader_waits_back_off_with_jitter` |
 | S3/MinIO | 60 s outage | ≤ 4 attempts per request (backoff 1 s, 2 s, 4 s) with jitter; outage rate below the healthy rate | `outage_retries_back_off_with_jitter_and_stay_below_healthy_rate` |
 
 Helpers for new tests: `dse_state_s3::counting::CountingLayer` is an OpenDAL layer that counts S3 requests by kind, records their virtual-time instants and can fail every request. Put it on the raw operator so the store's own retry layer sits above it. `FakeK8sLeaseServer::request_counts()` counts Kubernetes API requests by method. `crates/dse-worker/tests/load_budget.rs` wraps `dse-coord-local::Local` in a counting, fault-injecting store that implements every coordination trait.

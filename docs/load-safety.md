@@ -20,6 +20,15 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - 每張表的查詢頻率、同時開的 session 數、平行查詢、全表掃描、長查詢（undo、ORA-01555）都要有上限，查詢要能用到索引。
 - fetch／prefetch 大小合理。
 
+### Oracle CDC 負載預算（公式與上限）
+
+- **閒置輪詢**：`poll_interval`／`poll_interval_ms` 下限 200 ms（預設 500 ms）。連續 Idle 的串流把睡眠時間從 `poll_interval` 加倍到 5 秒（±25% jitter），處理到資料就重設。每張閒置表每分鐘約 15 次 `MAX(SERIAL_ID)`，100 張表約 1,500 次（不退避時 12,000 次）；新資料最多晚一次退避（≤ 6.25 秒）才讀到。
+- **缺號重讀**：依缺號年齡（`now - first_seen`）退避：5 秒內每步讀、60 秒內每 2 秒、10 分鐘內每 15 秒、之後每 60 秒，超過 `hole_suspect_after` 每 15 分鐘。缺號**永遠不因年齡關閉或丟棄**（只有 SwitchSource 的 switch hole 會關，Q56），超過 `hole_suspect_after` 只標成可疑。一個永久缺號 2 小時約 125 次重讀（每步讀時 7,200 次）。每個缺號只多記一個記憶體中的讀取時間；相鄰缺號合併成一段，不會少掉任何號碼。coverage point 不超過最舊的缺號讀取時間，所以 SwitchSource 不會錨定在沒讀過的缺號上。
+- **尾端範圍**：`max_poll_serials = N` 時尾端只向 Oracle 要 `hw+1..=hw+N`；這段沒有任何已提交列（序號跳號）時才讀到 `MAX(SERIAL_ID)` 一次，尾端不會卡住。
+- **待寫緩衝**：位元組觸發用 polled Arrow 緩衝的實際大小（`get_array_memory_size`），不是每列 128 bytes；上限是 `trigger.max_bytes`（預設 64 MiB）。
+- **Backlog reader**：split 失敗或 concurrency slot 滿時等待 50 ms → 500 ms（±25% jitter），每次輪詢都會向協調儲存取放 slot；佇列空時每個 reader 最多三次短輪詢就結束。
+- 尚未做：同一來源多張表合併成一個 `change_probe`（`UNION ALL`）。目前閒置探測的公式是每張表每 5 秒一次。
+
 ## Doris
 
 - 大量寫入走 Stream Load，不用大量 VALUES 的 SQL。
