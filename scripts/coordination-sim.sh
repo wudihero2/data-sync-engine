@@ -2,10 +2,9 @@
 # Manual Tier 2. Uses only PostgreSQL, with bounded fake record/state payloads.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if pgrep -x cargo >/dev/null || pgrep -f '(^|/)[i]t.sh( |$)|(^|/)[r]un-oracle-it.sh( |$)' >/dev/null; then
-    echo 'Another build or integration run is active' >&2
-    exit 1
-fi
+source scripts/guard.sh
+dse_guard "$PWD" 'Another build or integration run is active'
+trap dse_guard_release EXIT
 if [[ -z ${CARGO_HOME:-} && -d .cargo-home ]]; then export CARGO_HOME="$PWD/.cargo-home"; fi
 export CARGO_BUILD_JOBS=2
 set -a

@@ -138,6 +138,10 @@ echo "[oracle-it] Image=${IMAGE} IC=${IC_VER} Network=${NETWORK} Crates=${CRATES
 echo "[oracle-it] Volumes: dse-it-target -> /tmp/dse-it-target, dse-cargo-registry -> /usr/local/cargo/registry"
 echo "[oracle-it] Forwarded env vars: DSE_IT_REQUIRED ${FORWARDED_NAMES[*]:-(none)}"
 
+# Machine-wide guard (all worktrees share the live backends): refuse when another runner is
+# active. A parent (scripts/it.sh, matrix.sh) that already holds the lock lets us through.
+source "${REPO_DIR}/scripts/guard.sh"
+dse_guard "${REPO_DIR}" 'Another build or live runner is active'
 # Only one container IT run at a time across all workers (memory in the VM is shared).
 LOCK_DIR="${TMPDIR:-/tmp}/dse-oracle-it.lock"
 until mkdir "${LOCK_DIR}" 2>/dev/null; do
@@ -148,7 +152,7 @@ until mkdir "${LOCK_DIR}" 2>/dev/null; do
     sleep 10
 done
 echo $$ > "${LOCK_DIR}/pid"
-trap 'rm -rf "${LOCK_DIR}"; if [[ -n $ARTIFACT_FILE ]]; then rm -f "$ARTIFACT_FILE"; fi' EXIT INT TERM
+trap 'dse_guard_release; rm -rf "${LOCK_DIR}"; if [[ -n $ARTIFACT_FILE ]]; then rm -f "$ARTIFACT_FILE"; fi' EXIT INT TERM
 # Cap memory and build parallelism so IT builds cannot OOM-kill other containers in the 16 GiB VM.
 # No ports are published (nothing listens beyond the Docker network); the container is --rm.
 docker run --rm -i \
