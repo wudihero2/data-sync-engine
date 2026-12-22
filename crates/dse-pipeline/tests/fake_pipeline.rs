@@ -589,3 +589,41 @@ async fn reconcile_persists_last_reconciled_serial_and_marks_max_keys_truncated_
     assert_eq!(healed.compared, (21, 41));
     assert!(healed.clean && !healed.truncated, "{}", healed.summary);
 }
+
+#[test]
+fn cdc_config_max_wait_resolution_order() {
+    let mut h = harness();
+    h.ctx.settings = dse_pipeline::PipelineSettings::default();
+    let schema = h.ctx.table(T).unwrap().schema();
+
+    // 1. Neither per-table nor global env override -> default 2000 ms
+    let cfg = dse_pipeline::stream::cdc_config(
+        &h.ctx,
+        Arc::clone(&schema),
+        &CdcStreamParams::default(),
+        1,
+    );
+    assert_eq!(cfg.trigger.max_wait, Duration::from_millis(2_000));
+
+    // 2. Global env override (5000 ms) beats default
+    h.ctx.settings.max_wait = Duration::from_millis(5_000);
+    let cfg_env = dse_pipeline::stream::cdc_config(
+        &h.ctx,
+        Arc::clone(&schema),
+        &CdcStreamParams::default(),
+        2,
+    );
+    assert_eq!(cfg_env.trigger.max_wait, Duration::from_millis(5_000));
+
+    // 3. Per-table override (750 ms) beats global env override (5000 ms)
+    let mut entry = h.ctx.table(T).unwrap();
+    entry.max_wait_ms = Some(750);
+    h.ctx.put_table(entry).unwrap();
+    let cfg_tbl = dse_pipeline::stream::cdc_config(
+        &h.ctx,
+        Arc::clone(&schema),
+        &CdcStreamParams::default(),
+        3,
+    );
+    assert_eq!(cfg_tbl.trigger.max_wait, Duration::from_millis(750));
+}

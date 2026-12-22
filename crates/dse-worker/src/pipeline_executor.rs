@@ -956,6 +956,10 @@ impl DynamicPipelineLoader {
 
         if let Ok(mut existing) = ctx.table(table_name) {
             let mut changed = false;
+            if existing.max_wait_ms != tbl.max_wait_ms {
+                existing.max_wait_ms = tbl.max_wait_ms;
+                changed = true;
+            }
             let cdc_arg = cdc_table.as_ref().map(|(t, c)| (t.as_str(), c.clone()));
             for (mirror_ora, mirror_owner) in &loaded_mirrors {
                 let mname = dse_engine::EngineSource::source_name(mirror_ora).to_string();
@@ -1038,6 +1042,7 @@ impl DynamicPipelineLoader {
                 raw_v_db: self.raw_v_db.clone(),
             },
             ddl_options: self.ddl_options.clone(),
+            max_wait_ms: tbl.max_wait_ms,
         };
         let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
             .iter()
@@ -1487,6 +1492,7 @@ mod tests {
                 source_columns: vec!["QTY".into()],
                 meta_columns: MetaColumnNames::defaults(),
                 meta_columns_version: 1,
+                max_wait_ms: None,
             },
             None,
         )
@@ -1814,6 +1820,7 @@ mod tests {
             cdc_tables: HashMap::new(),
             meta_version: Some(1),
             epoch_start_serial: None,
+            max_wait_ms: None,
         })
         .unwrap();
         ora_src.register("mfg__lot_hist", src_schema, None);

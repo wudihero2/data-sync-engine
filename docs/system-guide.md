@@ -191,7 +191,7 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 | 恢復：`POST /tables/{name}/resume` | 清掉暫停旗標，寫稽核 |
 | 查看：`GET /api/v1/tables`、`GET /api/v1/tables/{name}` | 讀設定、`table_bootstrap:{名稱}`、checkpoint（stateStore）、租約持有者 |
 
-註：CDC 表的 `cdc_stream` 工作由對應的排程（`schedule:{名稱}`）或 k8s/s3 換主時的 `CdcTableReconciler` 負責入列，建表／編輯本身不會直接入列工作。
+註：CDC 表的 `cdc_stream` 工作由對應的排程（`schedule:{名稱}`）或 k8s/s3 換主時的 `CdcTableReconciler` 負責入列，建表／編輯本身不會直接入列工作。每張表可選擇設定 `max_wait_ms`（200 ms～60 秒），控制 CDC 小批次寫進 Doris 的最長等待時間；解析優先順序為單表 `max_wait_ms` > worker 全域環境變數 `DSE_PIPELINE_MAX_WAIT_MS` > 預設 2000 ms（2 秒）。
 
 暫停不會放掉租約：持有這張表的 worker 輪詢暫停旗標，看到就停在安全點，checkpoint 不前進，資料留在 log。
 

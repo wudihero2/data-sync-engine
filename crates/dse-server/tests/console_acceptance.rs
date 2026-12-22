@@ -447,6 +447,7 @@ async fn seed(env: &TestEnv) -> Fixture {
             source_columns: vec!["QTY".into(), "STATUS".into()],
             meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
             meta_columns_version: 1,
+            max_wait_ms: None,
         },
         None,
     )

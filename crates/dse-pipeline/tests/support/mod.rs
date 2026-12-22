@@ -160,6 +160,7 @@ impl Cluster {
             cdc_tables: HashMap::new(),
             meta_version: Some(1),
             epoch_start_serial: None,
+            max_wait_ms: None,
         })
         .unwrap();
         ctx

@@ -93,7 +93,7 @@ impl CdcStreamConfig {
             trigger: TriggerPolicy {
                 max_rows: 10_000,
                 max_bytes: 64 * 1024 * 1024,
-                max_wait: Duration::from_secs(1),
+                max_wait: dse_core::batching::DEFAULT_CDC_MAX_WAIT,
             },
             aimd_initial: 10_000,
             aimd_floor: 1,

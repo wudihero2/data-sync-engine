@@ -309,6 +309,7 @@ impl TableBootstrapper for PipelineTableBootstrapper {
                 raw_v_db: self.raw_v_db.clone(),
             },
             ddl_options: self.ddl_options.clone(),
+            max_wait_ms: table.max_wait_ms,
         };
 
         let ddl_lease = if let Some(ref lim) = self.ddl_limiter {
