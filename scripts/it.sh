@@ -5,10 +5,8 @@ if [[ -z ${CARGO_HOME:-} && -d .cargo-home ]]; then export CARGO_HOME="$PWD/.car
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 export DSE_IT_BUILD_JOBS="${DSE_IT_BUILD_JOBS:-2}"
 export DSE_IT_CONTAINER_MEMORY="${DSE_IT_CONTAINER_MEMORY:-2g}"
-if pgrep -f '[r]un-oracle-it' >/dev/null || pgrep -x cargo >/dev/null; then
-    echo 'Another build or live runner is active' >&2
-    exit 1
-fi
+source scripts/guard.sh
+dse_guard "$PWD" 'Another build or live runner is active'
 chunk=
 if [[ ${1:-} == --chunk ]]; then
     [[ $# == 2 && -n $2 ]] || { echo 'Usage: scripts/it.sh --chunk SUITE' >&2; exit 2; }
@@ -46,7 +44,7 @@ summary() {
     printf 'Total wall seconds=%s\n' "$((SECONDS-started_at))"
     if [[ $status -ne 0 || $FAILED -ne 0 ]]; then echo 'Integration run FAILED'; else echo 'Integration run PASSED'; fi
 }
-trap summary EXIT
+trap 'summary; dse_guard_release' EXIT
 [[ -f dev/.env ]] || { echo 'Required dev/.env is missing' >&2; exit 1; }
 set -a
 source dev/.env

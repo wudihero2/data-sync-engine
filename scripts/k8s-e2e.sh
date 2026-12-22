@@ -11,7 +11,8 @@ for mode in "$STATE" "$META"; do
     case "$mode" in pg|s3|doris) ;; *) echo "expected pg, doris or s3" >&2; exit 2;; esac
 done
 [[ "$(kubectl config current-context)" == colima ]] || exit 1
-if pgrep -f run-oracle-it || pgrep -x cargo; then exit 1; fi
+source scripts/guard.sh
+dse_guard "$PWD"
 if [[ -z ${K8S_MATRIX_DIR:-} ]]; then
     exec scripts/matrix.sh --k8s "$STATE" "$META"
 fi

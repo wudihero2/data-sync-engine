@@ -3,7 +3,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${K8S_MATRIX_DIR:?}" "${K8S_MATRIX_IMAGE:?}"
-if pgrep -f run-oracle-it || pgrep -x cargo; then exit 1; fi
+source scripts/guard.sh
+dse_guard "$PWD"
+trap dse_guard_release EXIT
 build() {
     docker run --rm --memory 2g -e CARGO_BUILD_JOBS=2 -v "$PWD":/src \
         -v dse-it-target:/tmp/dse-it-target -v dse-cargo-registry:/usr/local/cargo/registry \

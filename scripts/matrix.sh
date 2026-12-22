@@ -4,13 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export CARGO_BUILD_JOBS=2
-idle() {
-    if pgrep -x cargo >/dev/null || pgrep -f run-oracle-it >/dev/null || pgrep -f '[s]cale_it' >/dev/null; then
-        echo "Another integration test is running" >&2
-        exit 1
-    fi
-}
-idle
+source scripts/guard.sh
+dse_guard "$PWD" 'Another integration test is running'
+trap dse_guard_release EXIT
 if [[ ${1:-} == --k8s ]]; then
     if [[ $# != 1 && $# != 3 ]]; then echo 'Usage: scripts/matrix.sh --k8s [STATE META]' >&2; exit 2; fi
     [[ "$(kubectl config current-context)" == colima ]] || exit 1
@@ -26,7 +22,7 @@ if [[ ${1:-} == --k8s ]]; then
             rm -rf "$K8S_MATRIX_DIR"
         fi
     }
-    trap cleanup_k8s EXIT
+    trap 'cleanup_k8s; dse_guard_release' EXIT
     if [[ -z ${K8S_MATRIX_DIR:-} ]]; then
         mkdir -p target
         K8S_MATRIX_DIR="$(mktemp -d "$PWD/target/k9.XXXXXXXX")"
