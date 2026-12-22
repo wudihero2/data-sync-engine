@@ -273,3 +273,57 @@ async fn two_pools_share_leadership_and_the_work_queue() {
     all.sort_unstable();
     assert_eq!(all, (1..=40).collect::<Vec<_>>());
 }
+
+/// 3,000 finished items must not cost the idle poll or the rebalance view anything: the poll
+/// is an index range over `(done, failed, ...)` with no table scan, and the active view returns
+/// every queued item (not the console's 1000 default) without the history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_poll_and_active_view_skip_finished_history() {
+    use dse_core::traits::{RuntimeInspector, WorkQueue};
+    use dse_core::{Split, SplitPayload};
+    use sqlx::Row;
+    let dir = tempfile::tempdir().unwrap();
+    let db = fresh(dir.path());
+    let c = db.coord();
+    sqlx::query(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) \
+         INSERT INTO dse_work (id, split, est_rows, done) SELECT 'd' || i, '{}', '1', 1 FROM n",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    for id in 1..=1200u64 {
+        c.enqueue(Split {
+            id,
+            job_id: 1,
+            table: format!("t{id}"),
+            partition: None,
+            payload: SplitPayload::Holes(vec![id]),
+            estimated_rows: Some(1),
+        })
+        .await
+        .unwrap();
+    }
+    let plan = sqlx::query(&format!(
+        "EXPLAIN QUERY PLAN {}",
+        dse_store_sqlite::coord::LEASE_POLL_SQL
+    ))
+    .bind(0_i64)
+    .bind(32_i64)
+    .fetch_all(db.pool())
+    .await
+    .unwrap()
+    .iter()
+    .map(|r| r.get::<String, _>("detail"))
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert!(plan.contains("dse_work_pending"), "{plan}");
+    assert!(!plan.contains("SCAN w"), "{plan}");
+    assert!(
+        !plan.contains("USE TEMP B-TREE"),
+        "poll must not sort: {plan}"
+    );
+    let active = c.list_active_work_items(0).await.unwrap();
+    assert_eq!(active.len(), 1200, "active view is not capped at 1000");
+    assert!(active.iter().all(|w| !w.state.is_terminal()));
+}

@@ -290,16 +290,12 @@ impl WorkQueue for SqliteCoord {
             return Ok(Vec::new());
         }
         let mut tx = self.db.begin_write().await?;
-        let rows = sqlx::query(
-            "SELECT w.id, w.split FROM dse_work w WHERE w.done = 0 AND w.failed = 0 AND NOT EXISTS \
-             (SELECT 1 FROM dse_lease l WHERE l.key = 'work:' || w.id AND l.expires_us > ?) \
-             ORDER BY w.est_rows DESC, w.id LIMIT ?",
-        )
-        .bind(self.now_us())
-        .bind(i64::try_from(n).map_err(|_| Error::Overflow)?)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(err)?;
+        let rows = sqlx::query(LEASE_POLL_SQL)
+            .bind(self.now_us())
+            .bind(i64::try_from(n).map_err(|_| Error::Overflow)?)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(err)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             let split: Split = serde_json::from_value(parse_json(r.get::<&str, _>("split"))?)
@@ -506,6 +502,13 @@ impl WorkerRegistry for SqliteCoord {
     }
 }
 
+/// The idle work-queue poll. `dse_work_pending (done, failed, est_rows DESC, id)` serves the
+/// filter and the order, so finished and failed history is never read (tested).
+#[doc(hidden)]
+pub const LEASE_POLL_SQL: &str = "SELECT w.id, w.split FROM dse_work w WHERE w.done = 0 AND w.failed = 0 AND NOT EXISTS \
+     (SELECT 1 FROM dse_lease l WHERE l.key = 'work:' || w.id AND l.expires_us > ?) \
+     ORDER BY w.est_rows DESC, w.id LIMIT ?";
+
 fn limit_i64(limit: usize) -> Result<i64> {
     if limit == 0 {
         Ok(1000)
@@ -527,8 +530,14 @@ impl SqliteCoord {
              FROM dse_work w LEFT JOIN dse_lease l ON l.key = 'work:' || w.id \
              ORDER BY (w.done OR w.failed) ASC, w.done ASC, w.est_rows DESC, w.id ASC LIMIT ?"
         };
+        // `limit == 0`: console default 1000, but the active view (rebalance) is all (-1).
+        let limit = if limit == 0 && active_only {
+            -1
+        } else {
+            limit_i64(limit)?
+        };
         let rows = sqlx::query(sql)
-            .bind(limit_i64(limit)?)
+            .bind(limit)
             .fetch_all(&self.db.pool)
             .await
             .map_err(err)?;

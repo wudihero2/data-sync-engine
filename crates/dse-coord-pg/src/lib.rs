@@ -10,6 +10,10 @@ use std::time::Duration;
 /// Longest a coordination transaction may sit idle between statements before PostgreSQL ends it
 /// (`idle_in_transaction_session_timeout`).
 pub const COORD_TX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The idle work-queue poll; the partial index `dse_work_pending` serves it, so finished and
+/// failed history is never read (tested).
+#[doc(hidden)]
+pub const LEASE_POLL_SQL: &str = "SELECT w.id,w.split FROM dse_work w WHERE NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) ORDER BY est_rows DESC,id LIMIT $1 FOR UPDATE OF w SKIP LOCKED";
 /// Most leases renewed by one statement; 3,000 leases take 12 statements.
 pub const RENEW_BATCH: usize = 256;
 #[derive(Clone)]
@@ -78,17 +82,30 @@ impl PgCoord {
     async fn lock_scope(&self, s: &str, n: usize) -> Result<Transaction<'static, Postgres>> {
         let n = i64::try_from(n).map_err(|_| Error::Overflow)?;
         let mut tx = self.begin_tx().await?;
-        sqlx::query("INSERT INTO dse_scope VALUES($1,$2) ON CONFLICT DO NOTHING")
-            .bind(s)
-            .bind(n)
-            .execute(&mut *tx)
-            .await
-            .map_err(err)?;
-        let old: i64 = sqlx::query_scalar("SELECT slots FROM dse_scope WHERE scope=$1 FOR UPDATE")
-            .bind(s)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(err)?;
+        // Lock the existing row first; the upsert only runs for a scope's first ever use, so a
+        // busy scope does not write `dse_scope` on every acquire.
+        let mut locked: Option<i64> =
+            sqlx::query_scalar("SELECT slots FROM dse_scope WHERE scope=$1 FOR UPDATE")
+                .bind(s)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(err)?;
+        if locked.is_none() {
+            sqlx::query("INSERT INTO dse_scope VALUES($1,$2) ON CONFLICT DO NOTHING")
+                .bind(s)
+                .bind(n)
+                .execute(&mut *tx)
+                .await
+                .map_err(err)?;
+            locked = Some(
+                sqlx::query_scalar("SELECT slots FROM dse_scope WHERE scope=$1 FOR UPDATE")
+                    .bind(s)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(err)?,
+            );
+        }
+        let old = locked.unwrap_or(n);
         if old != n {
             return Err(Error::Conflict);
         }
@@ -313,8 +330,11 @@ impl WorkQueue for PgCoord {
         let mut tx = self.begin_tx().await?;
         let mut out = Vec::new();
         while out.len() < n {
-            let rows=sqlx::query("SELECT w.id,w.split FROM dse_work w WHERE NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) ORDER BY est_rows DESC,id LIMIT $1 FOR UPDATE OF w SKIP LOCKED")
-            .bind(i64::try_from(n - out.len()).map_err(|_|Error::Overflow)?).fetch_all(&mut *tx).await.map_err(err)?;
+            let rows = sqlx::query(LEASE_POLL_SQL)
+                .bind(i64::try_from(n - out.len()).map_err(|_| Error::Overflow)?)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(err)?;
             if rows.is_empty() {
                 break;
             }
@@ -394,17 +414,34 @@ impl ConcurrencyLimiter for PgCoord {
     async fn acquire(&self, s: &str, o: &str, n: usize, d: Duration) -> Result<Option<Lease>> {
         ttl(d)?;
         let mut tx = self.lock_scope(s, n).await?;
-        let mut found = None;
-        for slot in 0..n {
-            if let Some(l) =
-                Self::take(&mut tx, &format!("slot:{}:{s}:{slot}", s.len()), o, d).await?
-            {
-                found = Some(l);
-                break;
-            }
-        }
+        // One statement takes the lowest free (never held, or expired) slot, instead of one
+        // upsert per slot while the scope lock is held.
+        let row = sqlx::query(
+            "INSERT INTO dse_lease(key, owner, token, expires)
+             SELECT $1 || i::text, $2, nextval('dse_fence'),
+                    statement_timestamp() + $3 * interval '1 second'
+             FROM generate_series(0::bigint, $4::bigint - 1) AS slots(i)
+             WHERE NOT EXISTS (SELECT 1 FROM dse_lease
+                               WHERE key = $1 || i::text AND expires > statement_timestamp())
+             ORDER BY i LIMIT 1
+             ON CONFLICT(key) DO UPDATE SET owner = EXCLUDED.owner,
+                 token = EXCLUDED.token, expires = EXCLUDED.expires
+             WHERE dse_lease.expires <= statement_timestamp()
+             RETURNING key, token",
+        )
+        .bind(format!("slot:{}:{s}:", s.len()))
+        .bind(o)
+        .bind(ttl(d)?)
+        .bind(i64::try_from(n).map_err(|_| Error::Overflow)?)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(err)?;
         tx.commit().await.map_err(err)?;
-        Ok(found)
+        Ok(row.map(|r| Lease {
+            key: r.get("key"),
+            owner: o.into(),
+            token: r.get::<i64, _>("token") as u64,
+        }))
     }
     async fn acquire_available(
         &self,
@@ -611,10 +648,11 @@ impl WorkerRegistry for PgCoord {
 }
 impl PgCoord {
     async fn query_work_items(&self, limit: usize, active_only: bool) -> Result<Vec<WorkItemInfo>> {
-        let lim = if limit == 0 {
-            1000i64
+        // `limit == 0`: the console default is 1000, but the active view (rebalance) is all.
+        let lim: Option<i64> = if limit == 0 {
+            (!active_only).then_some(1000)
         } else {
-            i64::try_from(limit).map_err(|_| Error::Overflow)?
+            Some(i64::try_from(limit).map_err(|_| Error::Overflow)?)
         };
         let sql = if active_only {
             "SELECT w.split, w.done, w.failed, w.failure_reason, l.owner, l.token, l.expires, (l.expires > now()) AS lease_active \
