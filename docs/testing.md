@@ -22,6 +22,7 @@ The short storage matrix starts a server per coordination and metadata pair, ope
 
 * `DSE_IT_SHORT=0 DSE_IT_CHAOS_SEEDS=11,42 scripts/it.sh --chunk chaos` runs the full schedules. Set `DSE_IT_CHAOS_STATE=pg|doris|s3` to choose the checkpoint store. Use `DSE_IT_SHORT=0` with the pipeline, scale-out and Oracle bench chunks for full sizes.
 * `scripts/systest.sh --scale` and `scripts/systest.sh --datainit` exercise the scale and DataInit benchmarks on sufficiently provisioned hardware.
+* `scripts/systest.sh --tc-soak` runs the sequence-free CDC time-capture soak driver & chunked verifier (`dse-systest/tc_soak_it`, gated behind `DSE_IT_TC_SOAK=1`). By default (`DSE_TC_SOAK_STANDALONE=1`) it runs a fast (<60 s) standalone driver + verifier check against live Oracle and Doris; set `DSE_TC_SOAK_TABLES`, `DSE_TC_SOAK_DURATION_SECS` (default 300 s in non-standalone), `DSE_TC_SOAK_RATE_RPS` (default 50), `DSE_TC_SOAK_LONG_TX_SECS`, `DSE_TC_SOAK_BURST_ROWS`, and opt-in chaos flags (`DSE_TC_SOAK_CHAOS_KILL_WORKER=1`, `DSE_TC_SOAK_CHAOS_DROP_ORACLE=1`, `DSE_TC_SOAK_CHAOS_PAUSE_DORIS_SECS=3`).
 * `scripts/matrix.sh --k8s` exercises all nine real Kubernetes cells on a provisioned Colima cluster. See [the matrix report](bench/matrix-2026-12-20.md) before attempting this.
 * Run the live quickstart with the Oracle runner described in [quickstart](quickstart.md) and `DSE_IT_QUICKSTART=1`.
 
@@ -33,13 +34,13 @@ Every Rust integration test target (`crates/*/tests/*.rs` and `[[test]]` entries
 - **Tier 1 (`scripts/it.sh`, `scripts/matrix.sh`, `scripts/it-artifacts.py`)**: every live test target (`#[cfg(feature = "it")]` or live env-var gated) must be wired into a Tier 1 chunk or a Tier 2 runner, and `scripts/it.sh` and `scripts/it-artifacts.py` must agree on the exact set of Tier 1 targets.
 - **Tier 2 (`scripts/systest.sh`, `scripts/matrix.sh --k8s`, `scripts/coordination-sim.sh`, `docs/quickstart.md`)**: long-running, high-scale, or cluster-specific live tests.
 
-Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-23, all **85** top-level integration test targets are mapped with zero unmapped targets:
+Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-23, all **86** top-level integration test targets are mapped with zero unmapped targets:
 
 | Tier | Count | Chunks / Entry Points |
 |---|---:|---|
 | Tier 0 (offline) | 40 | `scripts/check.sh` — all offline integration targets across `dse-cli`, `dse-coord-k8s`, `dse-coord-local`, `dse-engine` (including `rowid_range`), `dse-pipeline` (including `swap_receipt`), `dse-reconcile`, `dse-server`, `dse-source-oracle`, `dse-state-s3`, `dse-store-sqlite`, `dse-worker` |
 | Tier 1 (live) | 42 | Host chunks (`coord-pg` 4, `state-pg` 2, `state-s3` 2, `state-doris` 1, `purge-doris` 1, `server` 6, `sink-doris` 7, `storage-matrix` 1) + Oracle container chunks (`oracle-source` 4 including `time_capture_it` and time-mode `oracle_purge_it`, `oracle-dq` 1, `oracle-reconcile` 1 including time-mode reconcile, `oracle-bench` 2, `worker-all` 5, `pipeline` 2, `chaos` 1, `scale-out` 1, `systest` 1) |
-| Tier 2 (manual) | 3 | `dse-systest/scale_it` (`scripts/systest.sh --scale`), `dse-systest/quickstart_it` (`docs/quickstart.md`, `DSE_IT_QUICKSTART=1`), `dse-worker/k8s_e2e_it` (`scripts/matrix.sh --k8s`); plus `#[ignore]` `pg_3000_table_coordination` in `dse-coord-pg/coordination_scale` (`scripts/coordination-sim.sh`) |
+| Tier 2 (manual) | 4 | `dse-systest/scale_it` (`scripts/systest.sh --scale`), `dse-systest/tc_soak_it` (`scripts/systest.sh --tc-soak`), `dse-systest/quickstart_it` (`docs/quickstart.md`, `DSE_IT_QUICKSTART=1`), `dse-worker/k8s_e2e_it` (`scripts/matrix.sh --k8s`); plus `#[ignore]` `pg_3000_table_coordination` in `dse-coord-pg/coordination_scale` (`scripts/coordination-sim.sh`) |
 
 ### Live suites exceeding the ~60 s per-target guideline (measured in `dse-wt/logs`)
 

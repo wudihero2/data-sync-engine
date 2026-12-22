@@ -37,6 +37,7 @@ LIVE_ENV_VARS = frozenset({
     "DSE_IT_QUICKSTART",
     "DSE_IT_SCALE_RUN",
     "DSE_IT_DATAINIT_RUN",
+    "DSE_IT_TC_SOAK",
     "DSE_K8S_E2E_STEP",
     "DSE_PG_URL",
     "DSE_S3_ENDPOINT",
