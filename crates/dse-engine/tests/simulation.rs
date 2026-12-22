@@ -574,70 +574,89 @@ async fn run_simulation_seed(seed: u64, steps: usize) -> SimStats {
     stats
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn scenario_q_deterministic_simulation_200_seeds() {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let mut total_ops = 0usize;
-        let mut total_crashes = 0usize;
-        let mut total_zombies = 0usize;
-        let mut total_datainits = 0usize;
-        let mut total_post_switch_datainits = 0usize;
-        let mut total_switches = 0usize;
-        let mut total_ooms = 0usize;
-
-        // Each seed owns its fake stores and clock. Run independent seeds on two executor threads.
-        let mut runs = tokio::task::JoinSet::new();
-        for seed in 1u64..=200 {
-            runs.spawn(async move {
-                tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(seed, 180))
-                    .await
-                    .unwrap_or_else(|_| panic!("seed {seed} timed out after 10s"))
-            });
-        }
-        while let Some(result) = runs.join_next().await {
-            let st = result.unwrap();
-            total_ops += st.ops_applied;
-            total_crashes += st.crashes;
-            total_zombies += st.zombies_fenced;
-            total_datainits += st.datainits_completed;
-            total_post_switch_datainits += st.post_switch_datainits;
-            total_switches += st.switches_completed;
-            total_ooms += st.ooms_injected;
-        }
-
-        // Ensure every fault/feature class was actually exercised across the 200-seed campaign
-        assert!(total_ops > 10_000);
-        assert!(total_crashes > 100);
-        assert!(total_zombies > 100);
-        assert!(total_datainits > 100);
-        assert!(total_post_switch_datainits > 50);
-        assert!(total_switches > 100);
-        assert!(total_ooms > 100);
-    })
-    .await
-    .expect("200-seed simulation timed out after 60s");
+/// Run one seed on its own current-thread runtime with paused Tokio time. Every deadline
+/// inside it (the WriteGate drain, lease renewals) then runs on virtual time, so the result
+/// never depends on how fast the host is: on a busy host, seeds sharing one runtime starved
+/// each other and a DataInit drain that already held every slot hit its 5 s wall deadline.
+fn run_seed_paused(seed: u64, steps: usize) -> SimStats {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(run_simulation_seed(seed, steps))
 }
 
-#[tokio::test]
-async fn scenario_q_regression_seed_17192() {
+/// Hang watchdog only (a stuck seed would otherwise spin forever on virtual time); far above
+/// the normal run time, so host speed does not decide the result.
+const HANG_WATCHDOG: Duration = Duration::from_secs(600);
+
+#[test]
+fn scenario_q_deterministic_simulation_200_seeds() {
+    let mut total_ops = 0usize;
+    let mut total_crashes = 0usize;
+    let mut total_zombies = 0usize;
+    let mut total_datainits = 0usize;
+    let mut total_post_switch_datainits = 0usize;
+    let mut total_switches = 0usize;
+    let mut total_ooms = 0usize;
+
+    // Each seed owns its fake stores, clock and runtime. Two threads run the seeds.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let threads: Vec<_> = (0..2u64)
+        .map(|t| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                for seed in (1u64..=200).filter(|s| s % 2 == t) {
+                    tx.send(run_seed_paused(seed, 180)).unwrap();
+                }
+            })
+        })
+        .collect();
+    drop(tx);
+    for _ in 0..200 {
+        let st = match rx.recv_timeout(HANG_WATCHDOG) {
+            Ok(st) => st,
+            // A seed panicked: surface its message below.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("a simulation seed made no progress for {HANG_WATCHDOG:?}")
+            }
+        };
+        total_ops += st.ops_applied;
+        total_crashes += st.crashes;
+        total_zombies += st.zombies_fenced;
+        total_datainits += st.datainits_completed;
+        total_post_switch_datainits += st.post_switch_datainits;
+        total_switches += st.switches_completed;
+        total_ooms += st.ooms_injected;
+    }
+    for t in threads {
+        if let Err(panic) = t.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    // Ensure every fault/feature class was actually exercised across the 200-seed campaign
+    assert!(total_ops > 10_000);
+    assert!(total_crashes > 100);
+    assert!(total_zombies > 100);
+    assert!(total_datainits > 100);
+    assert!(total_post_switch_datainits > 50);
+    assert!(total_switches > 100);
+    assert!(total_ooms > 100);
+}
+
+#[test]
+fn scenario_q_regression_seed_17192() {
     // The final OOM injection exercises a floor retry during quiescence.
-    tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(17192, 120))
-        .await
-        .expect("seed 17192 timed out after 10s");
+    run_seed_paused(17192, 120);
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn scenario_q_proptest_random_seeds(seed in 1000u64..100_000u64) {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let _ = rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), run_simulation_seed(seed, 120))
-                .await
-                .unwrap_or_else(|_| panic!("proptest seed {seed} timed out after 10s"))
-        });
+        let _ = run_seed_paused(seed, 120);
     }
 }
