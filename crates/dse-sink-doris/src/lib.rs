@@ -215,7 +215,10 @@ impl Doris {
             // Use `setup` (not `init`) because `PoolOpts::reset_connection` defaults to true:
             // `COM_RESET_CONNECTION` clears session variables on pool return, and mysql_async
             // re-runs only `setup` commands on reuse.
-            .setup(vec!["SET enable_insert_strict = true".to_string()])
+            .setup(vec![
+                "SET enable_insert_strict = true".to_string(),
+                "SET time_zone = '+00:00'".to_string(),
+            ])
             .into()
     }
 
@@ -330,6 +333,37 @@ impl Doris {
             .entry(format!("{db}.{table}"))
             .or_insert_with(|| Arc::new(RwLock::new(())))
             .clone()
+    }
+    /// Evict a cached per-table gate entry only when no other task holds or waits on it
+    /// (`Arc::strong_count == 1`). Returns `false` if the gate is still referenced or absent.
+    pub async fn evict_gate(&self, db: &str, table: &str) -> bool {
+        let key = format!("{db}.{table}");
+        let mut gates = self.gates.lock().await;
+        if gates.get(&key).is_some_and(|g| Arc::strong_count(g) > 1) {
+            return false;
+        }
+        gates.remove(&key).is_some()
+    }
+    /// Atomically evict all listed `(db, table)` gates iff none of them is referenced by any
+    /// active holder or waiter (`Arc::strong_count > 1`). Returns `false` (leaving every gate
+    /// intact) if any entry is still in use.
+    pub async fn evict_table_gates(&self, entries: &[(&str, &str)]) -> bool {
+        let keys: Vec<String> = entries.iter().map(|(db, t)| format!("{db}.{t}")).collect();
+        let mut gates = self.gates.lock().await;
+        if keys
+            .iter()
+            .any(|k| gates.get(k).is_some_and(|g| Arc::strong_count(g) > 1))
+        {
+            return false;
+        }
+        for key in keys {
+            gates.remove(&key);
+        }
+        true
+    }
+    /// Number of currently cached per-table gate entries (diagnostics / tests).
+    pub async fn cached_gate_count(&self) -> usize {
+        self.gates.lock().await.len()
     }
     /// Hold the returned guard across a swap. It drains active HTTP loads and
     /// blocks new ones; the engine must also resolve precommitted transactions.

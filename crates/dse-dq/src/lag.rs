@@ -26,6 +26,9 @@ pub fn classify_count(
         && abs_delta <= pending_row_delta_bound
     {
         DqStatus::Lag
+    } else if pos.open_holes_truncated {
+        // Some open holes were omitted from the DQ query; cannot confirm this is a real diff.
+        DqStatus::Inconclusive
     } else {
         DqStatus::Diff
     }
@@ -86,6 +89,9 @@ pub fn classify_fingerprint_diffs(
 
     let status = if unexplained_diffs.is_empty() && !truncated {
         DqStatus::Lag
+    } else if pos.open_holes_truncated {
+        // Omitted open holes could explain these diffs; never report a confirmed Diff.
+        DqStatus::Inconclusive
     } else {
         DqStatus::Diff
     };
@@ -223,6 +229,9 @@ pub fn classify_cdc_vs_log_split(
         DqStatus::Pass
     } else if summary.diff_mismatches.is_empty() {
         DqStatus::Lag
+    } else if pos.open_holes_truncated {
+        // Omitted open holes could fall inside the mismatched buckets; never confirm Diff.
+        DqStatus::Inconclusive
     } else {
         DqStatus::Diff
     };
@@ -301,6 +310,7 @@ mod tests {
             log_hw_serial: Some(100),
             applied_hw_serial: Some(100),
             open_holes: vec![],
+            open_holes_truncated: false,
         };
         assert_eq!(classify_count(1000, 1000, &pos_lag, 5), DqStatus::Pass);
         // Delta = 3 <= 5 pending events -> Lag
@@ -314,6 +324,7 @@ mod tests {
             log_hw_serial: Some(100),
             applied_hw_serial: Some(100),
             open_holes: vec![],
+            open_holes_truncated: false,
         };
         assert_eq!(
             classify_count(1001, 1000, &pos_caught_up, 0),
@@ -366,6 +377,7 @@ mod tests {
             log_hw_serial: Some(40),
             applied_hw_serial: Some(40),
             open_holes: vec![],
+            open_holes_truncated: false,
         };
         let d1 = RowDiff {
             kind: DiffKind::MissingInRaw,
@@ -402,6 +414,7 @@ mod tests {
             log_hw_serial: Some(199),
             applied_hw_serial: Some(199),
             open_holes: vec![120],
+            open_holes_truncated: false,
         };
         // Bucket size = 100 -> buckets 0:[0..99], 1:[100..199], 2:[200..299] (wholly above the HW)
         let ora = vec![
@@ -485,6 +498,7 @@ mod tests {
             log_hw_serial: Some(150),
             applied_hw_serial: Some(150),
             open_holes: vec![],
+            open_holes_truncated: false,
         };
         // 100..=199 in Oracle; 100..=150 minus 120 in the log.
         let (st, sum) = classify_cdc_vs_log(&[bucket(1, 100)], &[bucket(1, 50)], 100, &pos);

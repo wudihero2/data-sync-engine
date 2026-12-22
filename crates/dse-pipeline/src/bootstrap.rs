@@ -8,9 +8,10 @@ use dse_core::meta_columns::MetaColumnNames;
 use dse_engine::TableSchema;
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::{DdlOptions, DdlReport, TableDdl};
-use dse_source_oracle::{CdcColumnNames, SourceSchema, SourceSchemaOptions};
+use dse_source_oracle::{CdcColumnNames, SourceSchema, SourceSchemaOptions, TableMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tracing::warn;
 
 /// A table binding: where the rows come from and how they are synced.
 #[derive(Debug, Clone)]
@@ -38,10 +39,59 @@ pub struct BootstrapReport {
     pub ddl: TableDdl,
     /// Objects created or found, and any layout drift (`report.is_clean()`).
     pub report: DdlReport,
+    /// Advisory warnings for missing leading Oracle indexes on `SERIAL_ID` or `watermark_column`.
+    pub index_warnings: Vec<String>,
 }
 
-/// Read `spec`'s `SourceSchema` from `source`, register the table on the source, and ensure the
-/// Doris tables with ddl.rs. Existing tables are compared, never altered: drift is reported.
+/// Returns `true` when `meta.indexes` contains an index whose leading (first) column matches
+/// `column` case-insensitively.
+pub fn has_leading_index(meta: &TableMeta, column: &str) -> bool {
+    let target = column.trim();
+    if target.is_empty() {
+        return false;
+    }
+    meta.indexes.iter().any(|idx| {
+        idx.columns
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(target))
+    })
+}
+
+/// Check `TableMeta.indexes` for a leading index on `SERIAL_ID` (CDC) or `watermark_column`
+/// (incremental) so polling does not degrade into full Oracle table scans.
+pub fn check_leading_indexes(
+    src_meta: &TableMeta,
+    cdc_meta: Option<&TableMeta>,
+    spec: &TableSpec,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    match &spec.mode {
+        SyncMode::Cdc => {
+            if let (Some(cdc_m), Some((_, cols))) = (cdc_meta, &spec.cdc_table)
+                && !has_leading_index(cdc_m, &cols.serial_id)
+            {
+                warnings.push(format!(
+                    "table '{}': Oracle CDC table {}.{} has no leading index on '{}' (CDC polling may full-scan)",
+                    spec.table, cdc_m.owner, cdc_m.table_name, cols.serial_id
+                ));
+            }
+        }
+        SyncMode::Incremental { watermark_column } => {
+            let wm = watermark_column.trim();
+            if !wm.is_empty() && !has_leading_index(src_meta, wm) {
+                warnings.push(format!(
+                    "table '{}': Oracle source table {}.{} has no leading index on watermark column '{}' (incremental polling may full-scan)",
+                    spec.table, src_meta.owner, src_meta.table_name, wm
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+/// Read `spec`'s `SourceSchema` from `source`, check leading indexes on `SERIAL_ID` /
+/// `watermark_column`, register the table on the source, and ensure the Doris tables with ddl.rs.
+/// Existing tables are compared, never altered: drift is reported.
 pub async fn bootstrap_table(
     source: &OracleEngineSource,
     doris: &Doris,
@@ -57,10 +107,26 @@ pub async fn bootstrap_table(
         (_, Some((t, cols))) => Some((t.as_str(), cols.clone())),
         (_, None) => None,
     };
-    let source_schema = source
+    let tz = source.client().connector().timezone();
+    let src_meta = source
         .client()
-        .source_schema(&spec.owner, &spec.source_table, cdc, &spec.schema_options)
+        .table_metadata(&spec.owner, &spec.source_table)
         .await?;
+    let mut source_schema = SourceSchema::from_table_meta(&src_meta, tz, &spec.schema_options)?;
+    let cdc_meta = if let Some((cdc_table, cols)) = cdc {
+        let cm = source
+            .client()
+            .table_metadata(&spec.owner, cdc_table)
+            .await?;
+        source_schema = source_schema.with_cdc_table(&cm, cols)?;
+        Some(cm)
+    } else {
+        None
+    };
+    let index_warnings = check_leading_indexes(&src_meta, cdc_meta.as_ref(), spec);
+    for msg in &index_warnings {
+        warn!(table = %spec.table, "{msg}");
+    }
     source_schema.validate_meta_names(&spec.meta)?;
     let watermark = match &spec.mode {
         SyncMode::Incremental { watermark_column } => Some(watermark_column.as_str()),
@@ -89,6 +155,7 @@ pub async fn bootstrap_table(
         schema,
         ddl,
         report,
+        index_warnings,
     })
 }
 
@@ -197,5 +264,76 @@ mod mirror_error_tests {
             super::mirror_schema_error(dse_core::Error::Busy, "X", "O", "T", "M"),
             dse_core::Error::Busy
         ));
+    }
+
+    #[test]
+    fn check_leading_indexes_warns_when_serial_or_watermark_unindexed() {
+        use super::*;
+        use dse_source_oracle::metadata::{IndexMeta, TableStats};
+
+        let make_meta = |table: &str, indexes: Vec<IndexMeta>| TableMeta {
+            owner: "MFG".into(),
+            table_name: table.into(),
+            is_view: false,
+            is_iot: false,
+            partitioned: false,
+            columns: Vec::new(),
+            primary_key: Vec::new(),
+            unique_keys: Vec::new(),
+            indexes,
+            partitions: Vec::new(),
+            stats: TableStats::default(),
+        };
+        let idx = |cols: &[&str]| IndexMeta {
+            name: "IDX".into(),
+            unique: false,
+            is_primary_key: false,
+            columns: cols.iter().map(|s| (*s).to_string()).collect(),
+            clustering_factor: None,
+            distinct_keys: None,
+            leaf_blocks: None,
+        };
+        let base_spec = |mode: SyncMode| TableSpec {
+            table: "lot_hist".into(),
+            owner: "MFG".into(),
+            source_table: "LOT_HIST".into(),
+            cdc_table: Some(("LOT_HIST_CDC".into(), CdcColumnNames::default())),
+            mode,
+            meta: MetaColumnNames::defaults(),
+            meta_version: Some(1),
+            schema_options: SourceSchemaOptions::default(),
+            doris: DorisLocation {
+                log_db: "log".into(),
+                log_table: "lot_hist".into(),
+                raw_db: "raw".into(),
+                raw_table: "lot_hist".into(),
+                raw_v_db: "raw_v".into(),
+            },
+            ddl_options: DdlOptions::default(),
+        };
+
+        // CDC without leading SERIAL_ID index -> warns (even if SERIAL_ID is 2nd column).
+        let src = make_meta("LOT_HIST", vec![]);
+        let cdc_non_leading = make_meta("LOT_HIST_CDC", vec![idx(&["OP_TYPE", "SERIAL_ID"])]);
+        let w = check_leading_indexes(&src, Some(&cdc_non_leading), &base_spec(SyncMode::Cdc));
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("SERIAL_ID"), "{}", w[0]);
+
+        // CDC with leading SERIAL_ID index -> clean.
+        let cdc_leading = make_meta("LOT_HIST_CDC", vec![idx(&["SERIAL_ID", "OP_TYPE"])]);
+        assert!(
+            check_leading_indexes(&src, Some(&cdc_leading), &base_spec(SyncMode::Cdc)).is_empty()
+        );
+
+        // Incremental without leading watermark index -> warns; with leading -> clean.
+        let incr_spec = base_spec(SyncMode::Incremental {
+            watermark_column: "UPDATED_AT".into(),
+        });
+        let w = check_leading_indexes(&src, None, &incr_spec);
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("UPDATED_AT"), "{}", w[0]);
+
+        let src_indexed = make_meta("LOT_HIST", vec![idx(&["UPDATED_AT"])]);
+        assert!(check_leading_indexes(&src_indexed, None, &incr_spec).is_empty());
     }
 }

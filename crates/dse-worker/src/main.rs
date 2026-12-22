@@ -170,7 +170,12 @@ async fn build_executor(
         &d.raw_v_db,
         ddl_options,
     )
-    .with_oracle_concurrency(cfg.oracle_concurrency_limit.max(1));
+    .with_oracle_concurrency(cfg.oracle_concurrency_limit.max(1))
+    .with_concurrency_limiter(
+        Arc::clone(&stores.concurrency_limiter),
+        cfg.worker_id.clone(),
+        cfg.lease_ttl(),
+    );
 
     let ctx = build_pipeline_context(
         &cfg.worker_id,
@@ -198,23 +203,37 @@ async fn build_executor(
         None => Arc::new(InMemoryDqResultSink::new()),
     };
 
-    let dq_executor = Arc::new(DynamicDqExecutor::new(
-        config_repo.clone(),
-        Arc::clone(&stores.state_store),
-        doris_pool.clone(),
-        Arc::clone(&secrets),
-        dq_sink,
-        alerts.clone(),
-        &d.log_db,
-        &d.raw_db,
-    ));
+    let dq_executor = Arc::new(
+        DynamicDqExecutor::new(
+            config_repo.clone(),
+            Arc::clone(&stores.state_store),
+            doris_pool.clone(),
+            Arc::clone(&secrets),
+            dq_sink,
+            alerts.clone(),
+            &d.log_db,
+            &d.raw_db,
+        )
+        .with_pipeline_loader(loader.clone())
+        .with_concurrency_limiter(
+            Arc::clone(&stores.concurrency_limiter),
+            cfg.worker_id.clone(),
+            cfg.lease_ttl(),
+        ),
+    );
 
-    let purge_client = DorisPurgeClient::new(doris_pool);
+    let purge_client = DorisPurgeClient::new(doris_pool).with_pool_sets_utc(true);
     let purge_executor = Arc::new(
         PurgeJobExecutor::new(Some(purge_client), Arc::clone(&stores.config_store), alerts)
             .with_default_dbs(&d.log_db, &d.raw_db)
             .with_config_repo(config_repo)
             .with_state_store(Arc::clone(&stores.state_store))
+            .with_pipeline_loader(loader.clone())
+            .with_concurrency_limiter(
+                Arc::clone(&stores.concurrency_limiter),
+                cfg.worker_id.clone(),
+                cfg.lease_ttl(),
+            )
             .with_maintenance_leases(
                 Arc::clone(&stores.lease_store),
                 cfg.worker_id.clone(),

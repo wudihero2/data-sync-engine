@@ -117,6 +117,23 @@ impl Bindings {
             .cloned()
             .ok_or_else(|| Error::InvalidInput(format!("no Doris binding for table {table}")))
     }
+
+    /// Remove and return the binding for `table`, if present.
+    pub fn remove(&self, table: &str) -> Result<Option<TableBinding>> {
+        Ok(self
+            .0
+            .write()
+            .map_err(|_| err("bindings poisoned"))?
+            .remove(table))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// Doris type used to `CAST` a payload value and to declare the raw column.

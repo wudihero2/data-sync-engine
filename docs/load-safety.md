@@ -19,6 +19,7 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - 連線開啟 statement cache。
 - 每張表的查詢頻率、同時開的 session 數、平行查詢、全表掃描、長查詢（undo、ORA-01555）都要有上限，查詢要能用到索引。
 - fetch／prefetch 大小合理。
+- **Worker／Server 共用連線池與並行上限**：Pipeline、`DynamicDqExecutor`、`DynamicReconcileSides`、`PurgeJobExecutor` 共用 `DynamicPipelineLoader` 每個來源唯一一個 `OracleClient` 連線池，並同時受 worker semaphore 與叢集級 `ConcurrencyLimiter`（`oracle:{source}`）限制；`BoundedSource` 從第一批 `read()` 持有 permit 至 EOF／錯誤／`Drop`（不於批次間提前釋放）；`dse-server` `PipelineTableBootstrapper` 每來源上限 `2` 條連線；`bootstrap_table` 檢查 `SERIAL_ID`／`watermark_column` 是否有前導索引並發出告警，且一般載入延遲 mirror `source_schema` 內省直到 `SwitchSource` 才執行。
 
 ### Oracle CDC 負載預算（公式與上限）
 
@@ -48,6 +49,7 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
   - `DorisStateStore` 單表 checkpoint 寫入以 `200 ms` 視窗合併成多列 `INSERT`（單條 SQL 上限 `64` 列且 `256 KiB`；因 `write_seq` 為 128-bit `LARGEINT` 且 Doris FE prepared statement 不用於多列 `INSERT`，改以轉義字面值搭配列數與位元組雙上限控制），避免 `dse_checkpoint` MOW 版本數隨表數暴增；保留前綴 `.`（如 `.dse-meta-leader-snapshot`）與超過 `64 KiB` 的大物件立即寫入，並切成 `120 KiB` 區塊進 `dse_blob_chunk`（單條 SQL 仍 `<= 256 KiB`，遠低於 FE `max_allowed_packet = 16 MiB`）。
   - `DorisConfigStore::get_many` 採固定桶大小（`16`、`64`、`256`，不足槽位以重複 key 補齊）的 prepared `WHERE config_key IN (?, ..., ?)` bind 查詢，將 SQL 文字種類鎖在 `<= 3` 種並消除重載設定時的 $W \times T$ N+1 風暴。
   - 高 QPS 點查詢（`load`、`get`、`config_version`、`session::get`、`token::get_by_*`、`approval::get`）走 prepared `exec_first`；`session::delete_for_user` 採單條 `DELETE ... WHERE username = ...`；`api_token::touch_last_used` 每張 token 至少間隔 `60 s` 才寫回一次。
+- **叢集級維護作業上限與記憶體清理**：DQ、Reconcile、Purge／Rename／Bootstrap DDL 分別受叢集級 `ConcurrencyLimiter`（`doris:dq`、`doris:reconcile`、`doris:ddl`，預設各 `4` 個名額）節流；`dse-purge-doris` 將 `SET time_zone = '+00:00'` 移至 MySQL 連線池 `OptsBuilder::setup`；`StateStorePositionProvider::position_for` 將所有 span 展開後的 `open_holes` 總數上限設為 `10,000`；CDC 串流排空／換手時從 `PipelineContext.tables`、`OracleEngineSource.tables`、`Bindings`、`Doris.gates`、`observed_max` 清除該表快取。
 
 - **通用**：
   - 單一 worker 的 `work_queue` 續約、`EnumeratorLease` 續約與 `WriteGate` 續約皆合併為共享背景迴圈（不再每張表／每次寫入各 spawn 一條 task），續約失敗時仍立即標記對應租約或 `WriteGuard` 失效。

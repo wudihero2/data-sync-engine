@@ -8,9 +8,13 @@
 //! All non-DQ job kinds delegate cleanly to a configurable fallback executor (defaulting to
 //! [`StubJobExecutor`]) until the remaining engine pipelines are wired.
 
+use crate::pipeline_executor::{
+    ClusterSlotConfig, ClusterSlotGuard, DEFAULT_DORIS_JOB_CONCURRENCY, DORIS_DQ_SCOPE,
+    DynamicPipelineLoader,
+};
 use crate::runtime::{JobExecutor, StubJobExecutor, WorkerAlertRouter};
 use async_trait::async_trait;
-use dse_core::traits::{SecretProvider, StateStore};
+use dse_core::traits::{ConcurrencyLimiter, SecretProvider, StateStore};
 use dse_core::{Error, Result, Split};
 use dse_dq::{
     CdcPosition, CdcPositionProvider, DorisDqClient, DqColumn, DqColumnType, DqEngine, DqReport,
@@ -26,7 +30,12 @@ use dse_source_oracle::{OracleClient, OracleConfig, OracleConnector, SourceSchem
 use mysql_async::Pool as DorisPool;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{info, warn};
+
+/// Maximum total expanded open-hole serial IDs returned by [`StateStorePositionProvider::position_for`]
+/// across all hole spans, preventing unbounded memory and SQL `IN`-list growth.
+pub const MAX_EXPANDED_OPEN_HOLES: usize = 10_000;
 
 /// Executes `JobAction::Dq` splits via [`DqEngine`] and delegates all other splits to `fallback`.
 pub struct DqJobExecutor {
@@ -34,6 +43,7 @@ pub struct DqJobExecutor {
     alerts: WorkerAlertRouter,
     fallback: Arc<dyn JobExecutor>,
     alert_lang: AlertLang,
+    cluster_slots: Option<(ClusterSlotConfig, usize)>,
 }
 
 impl DqJobExecutor {
@@ -43,6 +53,7 @@ impl DqJobExecutor {
             alerts,
             fallback: Arc::new(StubJobExecutor),
             alert_lang: AlertLang::ZhTw,
+            cluster_slots: None,
         }
     }
 
@@ -53,6 +64,32 @@ impl DqJobExecutor {
 
     pub fn with_alert_lang(mut self, lang: AlertLang) -> Self {
         self.alert_lang = lang;
+        self
+    }
+
+    /// Gate DQ job execution with the cluster-wide `doris:dq` [`ConcurrencyLimiter`] scope.
+    pub fn with_concurrency_limiter(
+        mut self,
+        limiter: Arc<dyn ConcurrencyLimiter>,
+        owner: impl Into<String>,
+        ttl: Duration,
+    ) -> Self {
+        self.cluster_slots = Some((
+            ClusterSlotConfig {
+                limiter,
+                owner: owner.into(),
+                ttl,
+            },
+            DEFAULT_DORIS_JOB_CONCURRENCY,
+        ));
+        self
+    }
+
+    /// Override the `doris:dq` concurrency cap (default [`DEFAULT_DORIS_JOB_CONCURRENCY`]).
+    pub fn with_doris_dq_concurrency(mut self, limit: usize) -> Self {
+        if let Some((_, ref mut cap)) = self.cluster_slots {
+            *cap = limit.max(1);
+        }
         self
     }
 
@@ -111,7 +148,17 @@ impl JobExecutor for DqJobExecutor {
         if let Some(decoded) = JobSpec::from_split(split) {
             let spec = decoded?;
             if let JobAction::Dq(ref params) = spec.action {
-                let reports = self.run_dq_job(&spec, &params.checks).await?;
+                let slot = match &self.cluster_slots {
+                    Some((cfg, limit)) => {
+                        Some(ClusterSlotGuard::acquire(cfg, DORIS_DQ_SCOPE, *limit).await?)
+                    }
+                    None => None,
+                };
+                let res = self.run_dq_job(&spec, &params.checks).await;
+                if let Some(s) = slot {
+                    s.release().await;
+                }
+                let reports = res?;
                 return Ok(reports.len() as u64);
             }
         }
@@ -135,24 +182,49 @@ impl CdcPositionProvider for StateStorePositionProvider {
         };
         let hw = cp.state.get("hw").and_then(serde_json::Value::as_u64);
         let mut holes = Vec::new();
+        let mut truncated = false;
+        let mut total_holes: u64 = 0;
         if let Some(arr) = cp.state.get("holes").and_then(serde_json::Value::as_array) {
             for v in arr {
                 if let (Some(start), Some(end)) = (
                     v.get("start").and_then(serde_json::Value::as_u64),
                     v.get("end").and_then(serde_json::Value::as_u64),
                 ) {
-                    let cap_end = end.min(start.saturating_add(10_000));
-                    for s in start..=cap_end {
-                        holes.push(s as i64);
+                    if end < start {
+                        continue;
+                    }
+                    let span_len = end.saturating_sub(start).saturating_add(1);
+                    total_holes = total_holes.saturating_add(span_len);
+                    let remaining = MAX_EXPANDED_OPEN_HOLES.saturating_sub(holes.len());
+                    if remaining == 0 {
+                        truncated = true;
+                        continue;
+                    }
+                    let take = span_len.min(remaining as u64);
+                    if take < span_len {
+                        truncated = true;
+                    }
+                    for offset in 0..take {
+                        holes.push(start.saturating_add(offset) as i64);
                     }
                 }
             }
+        }
+        if truncated {
+            warn!(
+                table = %table,
+                expanded_holes = holes.len(),
+                total_open_holes = total_holes,
+                cap = MAX_EXPANDED_OPEN_HOLES,
+                "DQ position open_holes exceeded expansion cap; marking position truncated so unexplained diffs report Inconclusive"
+            );
         }
         Ok(Some(CdcPosition {
             oracle_max_serial: None,
             log_hw_serial: hw.map(|v| v as i64),
             applied_hw_serial: hw.map(|v| v as i64),
             open_holes: holes,
+            open_holes_truncated: truncated,
         }))
     }
 }
@@ -225,6 +297,8 @@ pub struct DynamicDqExecutor {
     log_db: String,
     raw_db: String,
     alert_lang: AlertLang,
+    loader: Option<DynamicPipelineLoader>,
+    cluster_slots: Option<(ClusterSlotConfig, usize)>,
 }
 
 impl DynamicDqExecutor {
@@ -249,10 +323,41 @@ impl DynamicDqExecutor {
             log_db: log_db.into(),
             raw_db: raw_db.into(),
             alert_lang: AlertLang::ZhTw,
+            loader: None,
+            cluster_slots: None,
         }
     }
 
-    async fn build_engine_for(&self, table_name: &str, params: &DqParams) -> Result<DqEngine> {
+    /// Share [`DynamicPipelineLoader`]'s per-source `OracleClient` pool and Oracle concurrency
+    /// permits instead of creating unpooled per-job Oracle connectors.
+    pub fn with_pipeline_loader(mut self, loader: DynamicPipelineLoader) -> Self {
+        self.loader = Some(loader);
+        self
+    }
+
+    /// Gate dynamic DQ jobs with the cluster-wide `doris:dq` [`ConcurrencyLimiter`] scope.
+    pub fn with_concurrency_limiter(
+        mut self,
+        limiter: Arc<dyn ConcurrencyLimiter>,
+        owner: impl Into<String>,
+        ttl: Duration,
+    ) -> Self {
+        self.cluster_slots = Some((
+            ClusterSlotConfig {
+                limiter,
+                owner: owner.into(),
+                ttl,
+            },
+            DEFAULT_DORIS_JOB_CONCURRENCY,
+        ));
+        self
+    }
+
+    async fn build_engine_for(
+        &self,
+        table_name: &str,
+        params: &DqParams,
+    ) -> Result<(DqEngine, Option<crate::pipeline_executor::OracleSlotGuard>)> {
         let tbl = self
             .config_repo
             .get_table(table_name)
@@ -299,15 +404,31 @@ impl DynamicDqExecutor {
             .and_then(|c| c.meta_names.clone())
             .unwrap_or(tbl.meta_columns);
 
-        let ora_cfg = OracleConfig::new(
-            &src.name,
-            &src.dsn,
-            &src.username,
-            &src.secret_ref,
-            &src.timezone,
-        );
-        let connector = OracleConnector::new(ora_cfg.clone(), Arc::clone(&self.secrets))?;
-        let client = OracleClient::new(connector);
+        let (oracle_slot, client, ora_dq) = if let Some(ref loader) = self.loader {
+            let slot = loader.acquire_oracle_slot(&active_source_name).await?;
+            let shared_source = loader.get_or_load_source(&active_source_name).await?;
+            let shared_connector = Arc::new(shared_source.client().connector().clone());
+            (
+                Some(slot),
+                shared_source.client().clone(),
+                OracleDqClient::from_connector(shared_connector),
+            )
+        } else {
+            let ora_cfg = OracleConfig::new(
+                &src.name,
+                &src.dsn,
+                &src.username,
+                &src.secret_ref,
+                &src.timezone,
+            );
+            let connector = OracleConnector::new(ora_cfg, Arc::clone(&self.secrets))?;
+            let shared_connector = Arc::new(connector.clone());
+            (
+                None,
+                OracleClient::new(connector),
+                OracleDqClient::from_connector(shared_connector),
+            )
+        };
         let schema = client
             .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
             .await?;
@@ -336,8 +457,6 @@ impl DynamicDqExecutor {
                 "no UK columns matched Oracle schema for DQ table '{table_name}'"
             )));
         }
-
-        let ora_dq = OracleDqClient::new(ora_cfg, Arc::clone(&self.secrets))?;
 
         let epoch_floor = cp
             .as_ref()
@@ -395,10 +514,11 @@ impl DynamicDqExecutor {
         let positions = Arc::new(StateStorePositionProvider {
             state_store: Arc::clone(&self.state_store),
         });
-        Ok(
+        Ok((
             DqEngine::new(ora_dq, doris_dq, vec![spec], Arc::clone(&self.sink))
                 .with_position_provider(positions),
-        )
+            oracle_slot,
+        ))
     }
 }
 
@@ -412,10 +532,32 @@ impl JobExecutor for DynamicDqExecutor {
         let JobAction::Dq(ref params) = spec.action else {
             return Ok(0);
         };
-        let engine = Arc::new(self.build_engine_for(&spec.table, params).await?);
-        let runner =
-            DqJobExecutor::new(engine, self.alerts.clone()).with_alert_lang(self.alert_lang);
-        let reports = runner.run_dq_job(&spec, &params.checks).await?;
+        let dq_slot = match &self.cluster_slots {
+            Some((cfg, limit)) => {
+                Some(ClusterSlotGuard::acquire(cfg, DORIS_DQ_SCOPE, *limit).await?)
+            }
+            None => None,
+        };
+        let built = self.build_engine_for(&spec.table, params).await;
+        let (engine, oracle_slot) = match built {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some(s) = dq_slot {
+                    s.release().await;
+                }
+                return Err(e);
+            }
+        };
+        let runner = DqJobExecutor::new(Arc::new(engine), self.alerts.clone())
+            .with_alert_lang(self.alert_lang);
+        let res = runner.run_dq_job(&spec, &params.checks).await;
+        if let Some(s) = oracle_slot {
+            s.release().await;
+        }
+        if let Some(s) = dq_slot {
+            s.release().await;
+        }
+        let reports = res?;
         Ok(reports.len() as u64)
     }
 }
@@ -480,5 +622,79 @@ mod tests {
         );
         assert!(dq_alert(&report(DqStatus::Pass), AlertLang::En).is_none());
         assert!(dq_alert(&report(DqStatus::Lag), AlertLang::En).is_none());
+    }
+
+    #[tokio::test]
+    async fn position_provider_caps_expanded_holes() {
+        use dse_coord_local::Local;
+        let local = Arc::new(Local::default());
+        // 25 spans × 1,000 serials each = 25,000 total open-hole serials across spans.
+        let spans: Vec<_> = (0..25u64)
+            .map(|i| {
+                let start = i * 2_000 + 1;
+                json!({"start": start, "end": start + 999, "first_seen_ms": 1})
+            })
+            .collect();
+        local
+            .save_batch(&[dse_core::traits::Checkpoint {
+                table: "mfg__lot_hist".into(),
+                token: 1,
+                state: json!({"hw": 100_000, "holes": spans}),
+            }])
+            .await
+            .unwrap();
+
+        let provider = StateStorePositionProvider { state_store: local };
+        let pos = provider
+            .position_for("mfg__lot_hist")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pos.open_holes.len(),
+            MAX_EXPANDED_OPEN_HOLES,
+            "total expanded open_holes across all spans must be capped at {MAX_EXPANDED_OPEN_HOLES}"
+        );
+        assert!(
+            pos.open_holes_truncated,
+            "position must be marked open_holes_truncated when total holes exceed {MAX_EXPANDED_OPEN_HOLES}"
+        );
+        assert!(pos.to_position_string().contains("truncated"));
+        assert_eq!(pos.open_holes[0], 1);
+
+        // DQ lag classification must NEVER report a confirmed Diff when open_holes_truncated is
+        // true (dropped holes could explain the difference); it reports Inconclusive instead.
+        assert_eq!(
+            dse_dq::lag::classify_count(1_050, 1_000, &pos, 0),
+            DqStatus::Inconclusive
+        );
+        let diff = dse_dq::RowDiff {
+            kind: dse_dq::DiffKind::MissingInRaw,
+            key: vec!["LOT_IN_DROPPED_HOLE".into()],
+            columns: vec![],
+        };
+        let (fp_status, _) =
+            dse_dq::lag::classify_fingerprint_diffs(1, &[diff], false, &pos, &HashSet::new());
+        assert_eq!(fp_status, DqStatus::Inconclusive);
+        let (cdc_status, _) = dse_dq::lag::classify_cdc_vs_log(
+            &[dse_dq::CdcBucketCount {
+                bucket_id: 20,
+                op_type: "I".into(),
+                distinct_count: 50,
+            }],
+            &[dse_dq::CdcBucketCount {
+                bucket_id: 20,
+                op_type: "I".into(),
+                distinct_count: 45,
+            }],
+            1_000,
+            &pos,
+        );
+        assert_eq!(cdc_status, DqStatus::Inconclusive);
+        // When counts actually match, Pass still holds.
+        assert_eq!(
+            dse_dq::lag::classify_count(1_000, 1_000, &pos, 0),
+            DqStatus::Pass
+        );
     }
 }

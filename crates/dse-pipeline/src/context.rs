@@ -71,6 +71,12 @@ pub trait SinkAdmin: Send + Sync {
 
     /// Make the sink use `ddl`'s binding (names and location) for its table.
     fn bind(&self, ddl: &TableDdl) -> Result<()>;
+    /// Evict any cached binding and per-table gate state for `table` on stream handoff.
+    /// Returns `Ok(false)` (leaving bindings and gates intact) if any in-process task still
+    /// holds or waits on a gate for `table`.
+    async fn unbind(&self, _table: &str) -> Result<bool> {
+        Ok(true)
+    }
     /// Rename the metadata columns of `ddl`'s table to `next`; returns the new DDL and a
     /// one-line summary. The caller holds the table's exclusive write gate.
     async fn rename_meta_columns(
@@ -120,6 +126,26 @@ impl SinkAdmin for DorisAdmin {
 
     fn bind(&self, ddl: &TableDdl) -> Result<()> {
         self.bindings.insert(ddl.binding.clone())
+    }
+
+    async fn unbind(&self, table: &str) -> Result<bool> {
+        let Ok(binding) = self.bindings.get(table) else {
+            return Ok(true);
+        };
+        let shadow = binding.shadow_table();
+        let evicted = self
+            .doris
+            .evict_table_gates(&[
+                (&binding.log_db, &binding.log_table),
+                (&binding.raw_db, &binding.raw_table),
+                (&binding.raw_db, &shadow),
+            ])
+            .await;
+        if !evicted {
+            return Ok(false);
+        }
+        let _ = self.bindings.remove(table)?;
+        Ok(true)
     }
 
     async fn rename_meta_columns(
@@ -510,6 +536,26 @@ impl PipelineContext {
             .get(table)
             .cloned()
             .ok_or_else(|| Error::InvalidInput(format!("unknown table {table}")))
+    }
+
+    /// Evict `table` from the local table registry and its sink bindings/gates (used when a
+    /// stream is drained or handed off so idle workers do not retain per-table metadata).
+    /// Returns `Ok(false)` (leaving all entries intact) if a stream or sink gate for `table`
+    /// is still active in this process.
+    pub async fn remove_table(&self, table: &str) -> Result<bool> {
+        if self.stream(table).is_some_and(|h| !h.is_stopped()) {
+            return Ok(false);
+        }
+        if !self.sinks.admin.unbind(table).await? {
+            return Ok(false);
+        }
+        let removed = self
+            .tables
+            .write()
+            .map_err(|_| poisoned())?
+            .remove(table)
+            .is_some();
+        Ok(removed)
     }
 
     pub(crate) fn update_table(&self, table: &str, f: impl FnOnce(&mut TableEntry)) -> Result<()> {

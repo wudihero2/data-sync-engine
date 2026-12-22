@@ -672,6 +672,7 @@ async fn dq_classifies_unapplied_cdc_tail_as_lag_across_all_three_checks() {
                     log_hw_serial: Some(5),
                     applied_hw_serial: Some(5),
                     open_holes: vec![],
+                    open_holes_truncated: false,
                 },
             ));
             let engine = DqEngine::new(

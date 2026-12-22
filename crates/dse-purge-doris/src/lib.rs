@@ -45,23 +45,28 @@ use tracing::info;
 pub const DEFAULT_PURGE_POOL_MAX_CONNS: usize = 4;
 
 /// Build `mysql_async::OptsBuilder` for Apache Doris FE MySQL protocol.
-/// Sets `prefer_socket(false)` because Doris FE rejects `SELECT @@socket`, and bounds the pool
-/// to [`DEFAULT_PURGE_POOL_MAX_CONNS`].
+/// Sets `prefer_socket(false)` because Doris FE rejects `SELECT @@socket`, bounds the pool
+/// to [`DEFAULT_PURGE_POOL_MAX_CONNS`], keeps idle sessions warm for 30 s, and configures
+/// `SET time_zone = '+00:00'` in pool `setup` (so it survives `COM_RESET_CONNECTION` on reuse
+/// without issuing a per-checkout `SET` round-trip).
 pub fn doris_pool_opts(
     host: impl Into<String>,
     port: u16,
     user: impl Into<String>,
     password: Option<String>,
 ) -> OptsBuilder {
-    let pool_opts = PoolOpts::default().with_constraints(
-        PoolConstraints::new(0, DEFAULT_PURGE_POOL_MAX_CONNS).expect("valid pool bounds"),
-    );
+    let pool_opts = PoolOpts::default()
+        .with_constraints(
+            PoolConstraints::new(0, DEFAULT_PURGE_POOL_MAX_CONNS).expect("valid pool bounds"),
+        )
+        .with_inactive_connection_ttl(std::time::Duration::from_secs(30));
     let mut builder = OptsBuilder::default()
         .pool_opts(pool_opts)
         .ip_or_hostname(host.into())
         .tcp_port(port)
         .user(Some(user.into()))
-        .prefer_socket(false);
+        .prefer_socket(false)
+        .setup(vec!["SET time_zone = '+00:00'".to_string()]);
     if let Some(pw) = password.filter(|p| !p.is_empty()) {
         builder = builder.pass(Some(pw));
     }
@@ -132,6 +137,7 @@ fn row_column_str(row: &Row, col_name: &str) -> Option<String> {
 pub struct DorisPurgeClient {
     pool: Pool,
     raw_partition_tz: chrono_tz::Tz,
+    pool_sets_utc: bool,
 }
 
 impl DorisPurgeClient {
@@ -139,11 +145,32 @@ impl DorisPurgeClient {
         Self {
             pool,
             raw_partition_tz: chrono_tz::Tz::UTC,
+            pool_sets_utc: false,
         }
     }
 
     pub fn from_opts(opts: OptsBuilder) -> Self {
-        Self::new(Pool::new(opts))
+        let mysql_opts = mysql_async::Opts::from(opts);
+        let pool_sets_utc = mysql_opts
+            .setup()
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("SET time_zone = '+00:00'"));
+        Self {
+            pool: Pool::new(mysql_opts),
+            raw_partition_tz: chrono_tz::Tz::UTC,
+            pool_sets_utc,
+        }
+    }
+
+    /// Declare whether the underlying pool already executes `SET time_zone = '+00:00'` in its
+    /// connection `setup` hook (e.g., when sharing `dse-sink-doris`'s SQL pool).
+    pub fn with_pool_sets_utc(mut self, enabled: bool) -> Self {
+        self.pool_sets_utc = enabled;
+        self
+    }
+
+    pub fn pool_sets_utc(&self) -> bool {
+        self.pool_sets_utc
     }
 
     /// Zone of the `DATE` / `DATETIME` partition bounds of `raw` tables (default UTC), e.g. the
@@ -178,9 +205,11 @@ impl DorisPurgeClient {
 
     async fn utc_conn(&self) -> Result<Conn> {
         let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
-        conn.query_drop("SET time_zone = '+00:00'")
-            .await
-            .map_err(backend_err)?;
+        if !self.pool_sets_utc {
+            conn.query_drop("SET time_zone = '+00:00'")
+                .await
+                .map_err(backend_err)?;
+        }
         Ok(conn)
     }
 
@@ -1006,6 +1035,15 @@ mod tests {
             opts.pool_opts().constraints().max(),
             DEFAULT_PURGE_POOL_MAX_CONNS
         );
+        assert!(
+            opts.setup()
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("SET time_zone = '+00:00'")),
+            "pool setup must set UTC time_zone: {:?}",
+            opts.setup()
+        );
+        let client = DorisPurgeClient::from_opts(doris_pool_opts("127.0.0.1", 9030, "root", None));
+        assert!(client.pool_sets_utc());
     }
 
     #[tokio::test]
