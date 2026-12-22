@@ -131,6 +131,8 @@ pub struct WireWorkItemInfo {
     pub owner: Option<String>,
     pub token: Option<FencingToken>,
     pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 impl From<WorkItemInfo> for WireWorkItemInfo {
@@ -141,6 +143,7 @@ impl From<WorkItemInfo> for WireWorkItemInfo {
             owner: w.owner,
             token: w.token,
             expires_at: w.expires_at,
+            failure_reason: w.failure_reason,
         }
     }
 }
@@ -153,6 +156,7 @@ impl From<WireWorkItemInfo> for WorkItemInfo {
             owner: w.owner,
             token: w.token,
             expires_at: w.expires_at,
+            failure_reason: w.failure_reason,
         }
     }
 }
@@ -247,6 +251,13 @@ pub struct WorkLeaseReq {
 pub struct WorkFailReq {
     pub lease: WireLease,
     pub retryable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkRerunReq {
+    pub split_id: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -520,6 +531,7 @@ pub fn build_internal_router(state: RpcServerState) -> Router {
         .route("/internal/v1/work/resubmit", post(handle_work_resubmit))
         .route("/internal/v1/work/complete", post(handle_work_complete))
         .route("/internal/v1/work/fail", post(handle_work_fail))
+        .route("/internal/v1/work/rerun", post(handle_work_rerun))
         .route("/internal/v1/trigger/claim", post(handle_trigger_claim))
         .route("/internal/v1/limit/acquire", post(handle_limit_acquire))
         .route("/internal/v1/limit/renew", post(handle_limit_renew))
@@ -787,7 +799,25 @@ async fn handle_work_fail(
         Err(resp) => return resp,
     };
     let lease: Lease = req.lease.into();
-    match st.work_fail(&lease, req.retryable).await {
+    match st
+        .work_fail_with_reason(&lease, req.retryable, req.reason.as_deref())
+        .await
+    {
+        Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
+    }
+}
+
+async fn handle_work_rerun(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+    Json(req): Json<WorkRerunReq>,
+) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.work_rerun(req.split_id).await {
         Ok(()) => ok_empty_term(term),
         Err(e) => err_response(Some(term), e),
     }

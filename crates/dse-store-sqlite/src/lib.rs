@@ -197,6 +197,17 @@ impl SqliteDb {
             .execute(&mut *tx)
             .await
             .map_err(err)?;
+        // Backward-compatible migration for existing SQLite DBs created before `failed` / `failure_reason`.
+        for stmt in [
+            "ALTER TABLE dse_work ADD COLUMN failed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE dse_work ADD COLUMN failure_reason TEXT",
+        ] {
+            if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await
+                && !e.to_string().contains("duplicate column name")
+            {
+                return Err(err(e));
+            }
+        }
         tx.commit().await.map_err(err)?;
         Ok(db)
     }
