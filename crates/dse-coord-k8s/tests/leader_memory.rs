@@ -222,7 +222,11 @@ async fn leader_snapshot_stays_compact_with_3000_tables_and_50k_cron_fires() {
     // Takeover: the token offset still covers every checkpoint token...
     let st = leader(2, &clock, &state, &lister).await;
     assert_eq!(state.loads.load(Ordering::Relaxed), TABLES);
-    assert_eq!(st.token_offset(), (2u64 << 32).max(7));
+    assert_eq!(
+        st.token_offset(),
+        2u64 << 32,
+        "leader token beats checkpoint token 7"
+    );
     let settings = TakeoverSettings::new(snapshots.clone(), Duration::from_secs(1));
     take_over(&st, &settings, &clock).await;
 
