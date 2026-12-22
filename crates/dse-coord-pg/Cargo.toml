@@ -13,6 +13,8 @@ tokio.workspace = true
 chrono.workspace = true
 serde_json.workspace = true
 [dev-dependencies]
+tracing = "0.1"
+tracing-subscriber = "0.3"
 dse-core = { path = "../dse-core", features = ["conformance"] }
 dse-state-pg = { path = "../dse-state-pg" }
 [lints]
