@@ -20,6 +20,11 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - 每張表的查詢頻率、同時開的 session 數、平行查詢、全表掃描、長查詢（undo、ORA-01555）都要有上限，查詢要能用到索引。
 - fetch／prefetch 大小合理。
 - **Worker／Server 共用連線池與並行上限**：Pipeline、`DynamicDqExecutor`、`DynamicReconcileSides`、`PurgeJobExecutor` 共用 `DynamicPipelineLoader` 每個來源唯一一個 `OracleClient` 連線池，並同時受 worker semaphore 與叢集級 `ConcurrencyLimiter`（`oracle:{source}`）限制；`BoundedSource` 從第一批 `read()` 持有 permit 至 EOF／錯誤／`Drop`（不於批次間提前釋放）；`dse-server` `PipelineTableBootstrapper` 每來源上限 `2` 條連線；`bootstrap_table` 檢查 `SERIAL_ID`／`watermark_column` 是否有前導索引並發出告警，且一般載入延遲 mirror `source_schema` 內省直到 `SwitchSource` 才執行。
+- **Snapshot 規劃、增量查詢與 CDC Purge 節流（WP-02）**：
+  - `plan_snapshot_splits` 對一般 heap 表優先使用 `Extents` → `SampleBlock`（`DEFAULT_SAMPLE_TARGET_ROWS = 200,000`），僅在 `num_rows <= 5,000,000` 且有索引時才允許 `IndexFfs`；IOT／View 優先 `SampleBlock` → `Histogram`，且當 `num_rows > 1,000,000` 時拒絕未抽樣全表 `NTILE` 備援；所有主規劃與備援查詢皆套用 `timeout`。
+  - 依 `ceil(num_rows / 2,000,000)` 自動放大 snapshot split 數（大表夾限 `8..=512`）以縮短游標存活時間、避免 `ORA-01555`；分區表將總 split 預算依各分區列數按比例分配（單分區為 1 split 時不發 `SAMPLE BLOCK` 查詢，不再對每個分區乘以 `oversplit`）。
+  - `build_incremental_query` 移除 `ORDER BY wm`，避免 Oracle TEMP 排序（Doris MOW 依 `__seq` 合併，且 `BatchIncrJob` 僅在整段視窗所有 split 寫入成功後才推進 watermark）。
+  - `PurgeRequest` 預設 `max_delete_batches = Some(500)` 與 `delete_batch_pause = 100 ms`，每批 DELETE 提交並歸還連線後再暫停，避免飽和 Oracle redo／undo；guard 檢查仍為 fail-closed，達批次上限時提早結束由下次接續，絕不跳過受保護的列。
 
 ### Oracle session 生命週期與熔斷（WP-01）
 

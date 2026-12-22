@@ -273,13 +273,19 @@ impl EngineSource for OracleEngineSource {
                 "snapshot planning timeout must be positive".into(),
             ));
         }
-        let sampled = PlanRequest::new(job_id, table, target_splits.max(1));
-        let mut exact = sampled.clone();
-        exact.method = dse_source_oracle::ChunkMethod::IndexFfs;
-        exact.target_chunks = Some(target_splits.max(1));
-        exact.timeout = Some(std::time::Duration::from_secs(seconds));
-        let mut splits = exact_or_sampled(table, self.client.plan_chunks(&meta, &exact), || {
-            self.client.plan_chunks(&meta, &sampled)
+        let timeout = std::time::Duration::from_secs(seconds);
+        let requests = dse_source_oracle::planner::build_snapshot_plan_requests(
+            &meta,
+            job_id,
+            table,
+            target_splits.max(1),
+            timeout,
+        );
+        let mut splits = run_plan_fallbacks(table, &meta, &requests, |req| {
+            let client = self.client.clone();
+            let meta = meta.clone();
+            let req = req.clone();
+            async move { client.plan_chunks(&meta, &req).await }
         })
         .await?;
         tracing::info!(
@@ -369,26 +375,60 @@ mod tests {
     }
 }
 
-/// The exact (index) snapshot plan, or the sampled plan when the exact one fails or misses its
-/// deadline.
-async fn exact_or_sampled<E, S, SF>(table: &str, exact: E, sampled: S) -> Result<Vec<Split>>
+/// Run ordered snapshot plan requests (`Extents` -> `SampleBlock` -> optional `IndexFfs`,
+/// or `SampleBlock` -> `Histogram` -> optional `IndexFfs` for IOTs/views), falling through
+/// on error or when `Extents` returns a single split for a large table.
+async fn run_plan_fallbacks<F, Fut>(
+    table: &str,
+    meta: &dse_source_oracle::TableMeta,
+    requests: &[PlanRequest],
+    mut run: F,
+) -> Result<Vec<Split>>
 where
-    E: std::future::Future<Output = Result<Vec<Split>>>,
-    S: FnOnce() -> SF,
-    SF: std::future::Future<Output = Result<Vec<Split>>>,
+    F: FnMut(&PlanRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Split>>>,
 {
-    match exact.await {
-        Ok(splits) => Ok(splits),
-        Err(error) => {
-            tracing::warn!(table, %error, "index snapshot planning failed; falling back to sampled plan");
-            sampled().await
+    let mut last_err = None;
+    for (idx, req) in requests.iter().enumerate() {
+        let has_next = idx + 1 < requests.len();
+        match run(req).await {
+            Ok(splits) => {
+                if has_next
+                    && req.method == dse_source_oracle::ChunkMethod::Extents
+                    && splits.len() <= 1
+                    && meta
+                        .stats
+                        .num_rows
+                        .is_some_and(|n| n > dse_source_oracle::planner::DEFAULT_MAX_ROWS_PER_SPLIT)
+                {
+                    tracing::warn!(
+                        table,
+                        "extents planning returned a single split on a large table; falling back"
+                    );
+                    continue;
+                }
+                return Ok(splits);
+            }
+            Err(error) => {
+                if has_next {
+                    tracing::warn!(
+                        table,
+                        method = ?req.method,
+                        %error,
+                        "snapshot planning method failed; trying fallback"
+                    );
+                }
+                last_err = Some(error);
+            }
         }
     }
+    Err(last_err.unwrap_or_else(|| Error::InvalidInput("no snapshot plan methods".into())))
 }
 
 #[cfg(test)]
 mod plan_fallback_tests {
     use super::*;
+    use dse_source_oracle::{ChunkMethod, TableMeta, TableStats};
 
     fn split(id: u64) -> Split {
         Split {
@@ -404,22 +444,92 @@ mod plan_fallback_tests {
         }
     }
 
-    #[tokio::test]
-    async fn sampled_plan_is_used_only_when_the_exact_plan_fails() {
-        let got = exact_or_sampled(
-            "t",
-            async { Err(Error::Backend("snapshot planning deadline exceeded".into())) },
-            || async { Ok(vec![split(7)]) },
-        )
-        .await
-        .unwrap();
-        assert_eq!(got.iter().map(|s| s.id).collect::<Vec<_>>(), vec![7]);
+    fn meta_with_rows(rows: u64) -> TableMeta {
+        TableMeta {
+            owner: "MFG".into(),
+            table_name: "BIG".into(),
+            is_view: false,
+            is_iot: false,
+            partitioned: false,
+            columns: vec![],
+            primary_key: vec![],
+            unique_keys: vec![],
+            indexes: vec![],
+            partitions: vec![],
+            stats: TableStats {
+                num_rows: Some(rows),
+                blocks: Some(1000),
+                avg_row_len: Some(64),
+                last_analyzed: None,
+            },
+        }
+    }
 
-        let got = exact_or_sampled("t", async { Ok(vec![split(1), split(2)]) }, || async {
-            panic!("sampled plan must not run when the exact plan succeeds")
+    #[tokio::test]
+    async fn fallback_runs_on_error_or_unsplit_extents_and_propagates_timeout() {
+        let meta = meta_with_rows(500_000_000);
+        let timeout = std::time::Duration::from_secs(90);
+        let reqs =
+            dse_source_oracle::planner::build_snapshot_plan_requests(&meta, 1, "t", 8, timeout);
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, ChunkMethod::Extents);
+        assert_eq!(reqs[1].method, ChunkMethod::SampleBlock);
+
+        // Extents error -> falls back to SampleBlock with timeout intact.
+        let mut seen = Vec::new();
+        let got = run_plan_fallbacks("t", &meta, &reqs, |r| {
+            seen.push((r.method, r.timeout));
+            let method = r.method;
+            async move {
+                if method == ChunkMethod::Extents {
+                    Err(Error::Backend("ORA-00942 DBA_EXTENTS".into()))
+                } else {
+                    Ok(vec![split(7), split(8)])
+                }
+            }
         })
         .await
         .unwrap();
-        assert_eq!(got.len(), 2);
+        assert_eq!(got.iter().map(|s| s.id).collect::<Vec<_>>(), vec![7, 8]);
+        assert_eq!(
+            seen,
+            vec![
+                (ChunkMethod::Extents, Some(timeout)),
+                (ChunkMethod::SampleBlock, Some(timeout))
+            ]
+        );
+
+        // Extents returning only 1 split on a 500M-row table -> falls back to SampleBlock.
+        let mut seen2 = Vec::new();
+        let got2 = run_plan_fallbacks("t", &meta, &reqs, |r| {
+            seen2.push(r.method);
+            let method = r.method;
+            async move {
+                if method == ChunkMethod::Extents {
+                    Ok(vec![split(1)])
+                } else {
+                    Ok(vec![split(2), split(3)])
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got2.iter().map(|s| s.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(seen2, vec![ChunkMethod::Extents, ChunkMethod::SampleBlock]);
+
+        // Extents returning multiple splits -> SampleBlock is not run.
+        let got3 = run_plan_fallbacks("t", &meta, &reqs, |r| {
+            let method = r.method;
+            async move {
+                if method == ChunkMethod::Extents {
+                    Ok(vec![split(1), split(2)])
+                } else {
+                    panic!("fallback must not run when Extents succeeds with multiple splits")
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got3.len(), 2);
     }
 }

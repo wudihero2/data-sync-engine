@@ -561,7 +561,9 @@ impl PurgeJobExecutor {
                     .unwrap_or(ORACLE_DEFAULT_BATCH_ROWS)
                     .max(1);
             }
-            req.max_delete_batches = params.max_batches;
+            if let Some(max) = params.max_batches {
+                req.max_delete_batches = Some(max);
+            }
             client.purge_preview(&target.schema, &req).await?
         };
 

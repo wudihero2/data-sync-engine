@@ -17,10 +17,18 @@ use dse_core::{Error, Result, Split, SplitPayload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const DEFAULT_SAMPLE_TARGET_ROWS: u64 = 5_000_000;
+pub const DEFAULT_SAMPLE_TARGET_ROWS: u64 = 200_000;
 pub const DEFAULT_OVERSPLIT_FACTOR: usize = 6;
 pub const MIN_OVERSPLIT_FACTOR: usize = 4;
 pub const MAX_OVERSPLIT_FACTOR: usize = 8;
+/// Maximum `num_rows` for which `IndexFfs` is allowed on normal heap tables.
+pub const MAX_INDEX_FFS_HEAP_ROWS: u64 = 5_000_000;
+/// Maximum `num_rows` allowed for un-sampled full-table `NTILE` fallback (e.g., IOT/view when `SAMPLE BLOCK` fails).
+pub const MAX_UNSAMPLED_NTILE_ROWS: u64 = 1_000_000;
+/// Target rows per snapshot split when auto-scaling split count to avoid long cursors / `ORA-01555`.
+pub const DEFAULT_MAX_ROWS_PER_SPLIT: u64 = 2_000_000;
+pub const MIN_AUTO_SNAPSHOT_SPLITS: usize = 8;
+pub const MAX_AUTO_SNAPSHOT_SPLITS: usize = 512;
 
 /// Boundary-calculation strategy (design 7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -51,7 +59,7 @@ pub struct PlanRequest {
     pub reader_count: usize,
     /// Oversplit multiplier for `SampleBlock` (clamped to 4..=8 per Stage 0 Spike 6).
     pub oversplit_factor: usize,
-    /// Target rows to sample under `SampleBlock` (default 5,000,000 per design 7.3).
+    /// Target rows to sample under `SampleBlock` (default 200,000).
     pub sample_target_rows: u64,
     pub method: ChunkMethod,
     /// Optional user override forcing index chunking on a specific column.
@@ -213,6 +221,134 @@ pub fn compute_sample_block_pct(num_rows: Option<u64>, target_rows: u64) -> f64 
         Some(n) if n > 0 => ((target_rows as f64) / (n as f64) * 100.0).clamp(0.001, 99.99),
         _ => 10.0,
     }
+}
+
+/// Scale requested snapshot splits by `num_rows / max_rows_per_split` so snapshot
+/// cursors stay short enough to avoid `ORA-01555`, clamped to `8..=512` when scaled up.
+pub fn effective_snapshot_splits(
+    requested_splits: usize,
+    num_rows: Option<u64>,
+    max_rows_per_split: u64,
+) -> usize {
+    let max_rows = max_rows_per_split.max(1);
+    let base = requested_splits.max(1);
+    let Some(rows) = num_rows.filter(|&n| n > 0) else {
+        return base.clamp(1, MAX_AUTO_SNAPSHOT_SPLITS);
+    };
+    let by_rows = usize::try_from(rows.div_ceil(max_rows)).unwrap_or(MAX_AUTO_SNAPSHOT_SPLITS);
+    if by_rows > base {
+        by_rows.clamp(MIN_AUTO_SNAPSHOT_SPLITS, MAX_AUTO_SNAPSHOT_SPLITS)
+    } else {
+        base.clamp(1, MAX_AUTO_SNAPSHOT_SPLITS)
+    }
+}
+
+/// Whether an un-sampled full-table `NTILE` fallback is safe for a planning unit.
+/// Refuses when `est_rows > MAX_UNSAMPLED_NTILE_ROWS` (1,000,000) to avoid multi-GB TEMP sorts.
+pub fn allow_unsampled_ntile_fallback(est_rows: Option<u64>) -> bool {
+    est_rows.is_none_or(|n| n <= MAX_UNSAMPLED_NTILE_ROWS)
+}
+
+/// Proportionally allocate `total_chunks` across `partitions` by `num_rows`.
+///
+/// Every partition gets at least 1 chunk (a 1-chunk partition emits a single
+/// full-partition split without running `SAMPLE BLOCK`). Any remaining budget
+/// (`total_chunks - partitions.len()`) is distributed proportionally to
+/// `part.num_rows` using largest-remainder allocation.
+pub fn allocate_partition_chunks(
+    partitions: &[crate::metadata::PartitionMeta],
+    total_chunks: usize,
+) -> Vec<usize> {
+    let p = partitions.len();
+    if p == 0 {
+        return Vec::new();
+    }
+    let mut alloc = vec![1usize; p];
+    let extra = total_chunks.saturating_sub(p);
+    if extra == 0 {
+        return alloc;
+    }
+
+    let weights: Vec<u128> = partitions
+        .iter()
+        .map(|part| u128::from(part.num_rows.unwrap_or(0)))
+        .collect();
+    let total_weight: u128 = weights.iter().sum();
+
+    if total_weight == 0 {
+        let base = extra / p;
+        let rem = extra % p;
+        for (i, slot) in alloc.iter_mut().enumerate() {
+            *slot += base + usize::from(i < rem);
+        }
+        return alloc;
+    }
+
+    let mut assigned = 0usize;
+    let mut remainders: Vec<(u128, usize)> = Vec::with_capacity(p);
+    for (i, &w) in weights.iter().enumerate() {
+        let num = w.saturating_mul(extra as u128);
+        let q = (num / total_weight) as usize;
+        let r = num % total_weight;
+        alloc[i] += q;
+        assigned += q;
+        remainders.push((r, i));
+    }
+    remainders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for &(_, i) in remainders.iter().take(extra.saturating_sub(assigned)) {
+        alloc[i] += 1;
+    }
+    alloc
+}
+
+/// Build the ordered list of snapshot `PlanRequest`s (primary + fallbacks) for `meta`.
+///
+/// - Normal heap tables: `Extents` -> `SampleBlock` (and `IndexFfs` only when
+///   `num_rows <= MAX_INDEX_FFS_HEAP_ROWS` and an index exists).
+/// - IOTs and views: `SampleBlock` (which refuses un-sampled `NTILE` when
+///   `num_rows > MAX_UNSAMPLED_NTILE_ROWS`) -> `Histogram` (dictionary-only) ->
+///   `IndexFfs` only when `num_rows <= MAX_INDEX_FFS_HEAP_ROWS` and indexed.
+/// - Every request scales `target_chunks` via [`effective_snapshot_splits`] and
+///   carries `timeout`.
+pub fn build_snapshot_plan_requests(
+    meta: &TableMeta,
+    job_id: u64,
+    table_label: impl Into<String>,
+    requested_splits: usize,
+    timeout: std::time::Duration,
+) -> Vec<PlanRequest> {
+    let label = table_label.into();
+    let est_rows = meta.stats.num_rows.or_else(|| {
+        let sum: u64 = meta.partitions.iter().filter_map(|p| p.num_rows).sum();
+        (sum > 0).then_some(sum)
+    });
+    let scaled = effective_snapshot_splits(requested_splits, est_rows, DEFAULT_MAX_ROWS_PER_SPLIT);
+    let small_enough_for_ffs = est_rows.is_some_and(|n| n <= MAX_INDEX_FFS_HEAP_ROWS);
+    let has_index = choose_best_index_column(meta).is_some();
+
+    let make = |method: ChunkMethod| {
+        let mut req = PlanRequest::new(job_id, label.clone(), scaled);
+        req.method = method;
+        req.target_chunks = Some(scaled);
+        req.timeout = Some(timeout);
+        req
+    };
+
+    let mut out = Vec::with_capacity(3);
+    if !meta.is_iot && !meta.is_view {
+        out.push(make(ChunkMethod::Extents));
+        out.push(make(ChunkMethod::SampleBlock));
+        if small_enough_for_ffs && has_index {
+            out.push(make(ChunkMethod::IndexFfs));
+        }
+    } else {
+        out.push(make(ChunkMethod::SampleBlock));
+        out.push(make(ChunkMethod::Histogram));
+        if small_enough_for_ffs && has_index {
+            out.push(make(ChunkMethod::IndexFfs));
+        }
+    }
+    out
 }
 
 /// Compute target number of chunks per planning unit.
@@ -382,8 +518,9 @@ pub fn build_index_splits(
 
 /// Plan splits for a table against a live Oracle connection.
 ///
-/// Partitioned tables are planned per partition (design 7.2); unpartitioned tables
-/// are planned as a single unit.
+/// Partitioned tables are planned per partition with chunks allocated
+/// proportionally to partition row counts (never `oversplit * P`); unpartitioned
+/// tables are planned as a single unit.
 pub fn plan_chunks(
     conn: &oracle::Connection,
     resolver: &DictResolver,
@@ -391,12 +528,17 @@ pub fn plan_chunks(
     req: &PlanRequest,
 ) -> Result<Vec<Split>> {
     let axis = select_chunk_axis(meta, req.method, req.force_index_column.as_deref())?;
+    let total_chunks = req
+        .target_chunks
+        .unwrap_or_else(|| target_chunk_count(req.method, req.reader_count, req.oversplit_factor))
+        .max(1);
     let mut next_id: u64 = 1;
 
-    // Partitioned tables: plan each partition independently (design 7.2)
-    if req.target_chunks.is_none() && meta.partitioned && !meta.partitions.is_empty() {
+    // Partitioned tables: allocate total_chunks proportionally across partitions (design 7.2)
+    if meta.partitioned && !meta.partitions.is_empty() {
+        let per_part = allocate_partition_chunks(&meta.partitions, total_chunks);
         let mut all_splits = Vec::new();
-        for part in &meta.partitions {
+        for (part, part_chunks) in meta.partitions.iter().zip(per_part) {
             let part_splits = plan_single_unit(
                 conn,
                 resolver,
@@ -405,6 +547,7 @@ pub fn plan_chunks(
                 &axis,
                 Some(part.name.as_str()),
                 part.num_rows,
+                part_chunks,
                 &mut next_id,
             )?;
             all_splits.extend(part_splits);
@@ -420,6 +563,7 @@ pub fn plan_chunks(
         &axis,
         None,
         meta.stats.num_rows,
+        total_chunks,
         &mut next_id,
     )
 }
@@ -433,13 +577,40 @@ fn plan_single_unit(
     axis: &ChunkAxis,
     partition: Option<&str>,
     est_rows: Option<u64>,
+    unit_target_chunks: usize,
     next_split_id: &mut u64,
 ) -> Result<Vec<Split>> {
-    let target_chunks = req
-        .target_chunks
-        .unwrap_or_else(|| target_chunk_count(req.method, req.reader_count, req.oversplit_factor))
-        .max(1);
+    let target_chunks = unit_target_chunks.max(1);
     let part_owned = partition.map(str::to_string);
+
+    // A single chunk needs no sampling/extents/NTILE query at all.
+    if target_chunks <= 1 {
+        return match axis {
+            ChunkAxis::RowId => build_rowid_splits(
+                req.job_id,
+                &req.table_label,
+                part_owned,
+                &[],
+                est_rows,
+                next_split_id,
+            ),
+            ChunkAxis::Index { column, .. } => {
+                let mut splits = build_index_splits(
+                    req.job_id,
+                    &req.table_label,
+                    part_owned,
+                    column,
+                    &[],
+                    est_rows,
+                    next_split_id,
+                )?;
+                if req.target_chunks.is_some() && meta.column(column).is_some_and(|c| !c.nullable) {
+                    splits.retain(|s| !matches!(s.payload, SplitPayload::Null { .. }));
+                }
+                Ok(splits)
+            }
+        };
+    }
 
     match (axis, req.method) {
         (ChunkAxis::RowId, ChunkMethod::Extents) => {
@@ -551,7 +722,14 @@ fn plan_single_unit(
                     )?;
                     match fetch_index_boundaries(conn, &sql, target_chunks, oracle_type) {
                         Ok(k) => k,
-                        Err(_) => {
+                        Err(sample_err) => {
+                            if !allow_unsampled_ntile_fallback(est_rows) {
+                                return Err(Error::InvalidInput(format!(
+                                    "refusing un-sampled full-table NTILE fallback on {}.{} \
+                                     (estimated rows {:?} > {}): {sample_err}",
+                                    meta.owner, meta.table_name, est_rows, MAX_UNSAMPLED_NTILE_ROWS
+                                )));
+                            }
                             let from_ref = crate::sql::format_table_ref(
                                 &meta.owner,
                                 &meta.table_name,
@@ -853,6 +1031,116 @@ mod tests {
             SplitPayload::Null {
                 column: "RECIPE_ID".into()
             }
+        );
+    }
+
+    #[test]
+    fn planner_avoids_index_ffs_on_large_heap_and_bounds_partition_splits() {
+        let timeout = std::time::Duration::from_secs(120);
+
+        // 1. Large unpartitioned heap (500M rows): Extents -> SampleBlock, no IndexFfs,
+        //    scaled to 250 splits so estimated_rows <= 2M, sample_target_rows = 200k.
+        let mut large_heap = sample_table_meta(false, false);
+        large_heap.stats.num_rows = Some(500_000_000);
+        let reqs = build_snapshot_plan_requests(&large_heap, 1, "mfg__big", 8, timeout);
+        assert_eq!(
+            reqs.iter().map(|r| r.method).collect::<Vec<_>>(),
+            vec![ChunkMethod::Extents, ChunkMethod::SampleBlock]
+        );
+        for r in &reqs {
+            assert_eq!(r.timeout, Some(timeout));
+            assert_eq!(r.target_chunks, Some(250));
+            assert_eq!(r.sample_target_rows, 200_000);
+            let est_per_split = 500_000_000u64 / (r.target_chunks.unwrap() as u64);
+            assert!(est_per_split <= DEFAULT_MAX_ROWS_PER_SPLIT);
+        }
+
+        // 2. Large partitioned heap (500M rows across 365 daily partitions):
+        //    Extents/SampleBlock chosen (never IndexFfs), proportional allocation yields
+        //    365 splits (1 per partition, NOT 48 * 365 = 17,520), each <= 2M rows.
+        let mut part_heap = large_heap.clone();
+        part_heap.partitioned = true;
+        let per_day = 500_000_000u64 / 365;
+        part_heap.partitions = (1..=365)
+            .map(|i| PartitionMeta {
+                name: format!("P_{i:03}"),
+                position: i,
+                num_rows: Some(per_day),
+                blocks: Some(10_000),
+            })
+            .collect();
+        let part_reqs = build_snapshot_plan_requests(&part_heap, 2, "mfg__part_big", 8, timeout);
+        assert_eq!(
+            part_reqs.iter().map(|r| r.method).collect::<Vec<_>>(),
+            vec![ChunkMethod::Extents, ChunkMethod::SampleBlock]
+        );
+        let alloc =
+            allocate_partition_chunks(&part_heap.partitions, part_reqs[1].target_chunks.unwrap());
+        let total_splits: usize = alloc.iter().sum();
+        assert_eq!(total_splits, 365);
+        assert!(total_splits <= MAX_AUTO_SNAPSHOT_SPLITS);
+        for (part, &chunks) in part_heap.partitions.iter().zip(&alloc) {
+            let est = part.num_rows.unwrap() / (chunks as u64);
+            assert!(est <= DEFAULT_MAX_ROWS_PER_SPLIT);
+        }
+
+        // Skewed partitions (12 partitions, 1 hot partition with 400M rows, 11 tiny):
+        // proportional allocation concentrates extra splits on the hot partition.
+        let mut skewed_parts = vec![PartitionMeta {
+            name: "P_HOT".into(),
+            position: 1,
+            num_rows: Some(400_000_000),
+            blocks: Some(1_000_000),
+        }];
+        for i in 2..=12 {
+            skewed_parts.push(PartitionMeta {
+                name: format!("P_{i}"),
+                position: i,
+                num_rows: Some(1_000),
+                blocks: Some(10),
+            });
+        }
+        let skewed_alloc = allocate_partition_chunks(&skewed_parts, 212);
+        assert_eq!(skewed_alloc.iter().sum::<usize>(), 212);
+        assert!(skewed_alloc[0] >= 200);
+        assert!(skewed_alloc[1..].iter().all(|&c| c == 1));
+
+        // 3. Large IOT (500M rows): SampleBlock -> Histogram, no IndexFfs, and
+        //    un-sampled full-table NTILE fallback is refused.
+        let mut large_iot = sample_table_meta(true, false);
+        large_iot.stats.num_rows = Some(500_000_000);
+        let iot_reqs = build_snapshot_plan_requests(&large_iot, 3, "mfg__iot_big", 8, timeout);
+        assert_eq!(
+            iot_reqs.iter().map(|r| r.method).collect::<Vec<_>>(),
+            vec![ChunkMethod::SampleBlock, ChunkMethod::Histogram]
+        );
+        assert!(iot_reqs.iter().all(|r| r.timeout == Some(timeout)));
+        assert!(!allow_unsampled_ntile_fallback(large_iot.stats.num_rows));
+        assert!(allow_unsampled_ntile_fallback(Some(1_000_000)));
+        assert!(!allow_unsampled_ntile_fallback(Some(1_000_001)));
+
+        // 4. Small heap (2M rows): Extents -> SampleBlock -> IndexFfs fallback allowed.
+        let mut small_heap = sample_table_meta(false, false);
+        small_heap.stats.num_rows = Some(2_000_000);
+        let small_reqs = build_snapshot_plan_requests(&small_heap, 4, "mfg__small", 4, timeout);
+        assert_eq!(
+            small_reqs.iter().map(|r| r.method).collect::<Vec<_>>(),
+            vec![
+                ChunkMethod::Extents,
+                ChunkMethod::SampleBlock,
+                ChunkMethod::IndexFfs
+            ]
+        );
+        assert_eq!(small_reqs[0].target_chunks, Some(4));
+
+        // 5. Extreme table (2B rows) clamps auto-scaled splits to MAX_AUTO_SNAPSHOT_SPLITS (512).
+        assert_eq!(
+            effective_snapshot_splits(8, Some(2_000_000_000), DEFAULT_MAX_ROWS_PER_SPLIT),
+            MAX_AUTO_SNAPSHOT_SPLITS
+        );
+        assert_eq!(
+            effective_snapshot_splits(4, Some(10_000_000), DEFAULT_MAX_ROWS_PER_SPLIT),
+            MIN_AUTO_SNAPSHOT_SPLITS
         );
     }
 }

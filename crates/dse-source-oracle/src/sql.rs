@@ -319,6 +319,10 @@ pub fn build_cdc_holes_queries(
 }
 
 /// Build a batch-incremental watermark query (`col > :1 AND col <= :2`).
+///
+/// Omits `ORDER BY` to avoid Oracle TEMP sorts; Doris MOW merges rows by `__seq`
+/// and `BatchIncrJob` only advances the watermark after every split in the window
+/// has been written.
 pub fn build_incremental_query(
     owner: &str,
     table: &str,
@@ -330,8 +334,7 @@ pub fn build_incremental_query(
     let wm = quote_ident(watermark_col)?;
     Ok(format!(
         "SELECT {select_cols} FROM {from_ref} \
-         WHERE {wm} > :1 AND {wm} <= :2 \
-         ORDER BY {wm}"
+         WHERE {wm} > :1 AND {wm} <= :2"
     ))
 }
 
@@ -778,8 +781,7 @@ mod tests {
         assert_eq!(
             build_incremental_query("mfg", "eqp_param", &cols, "last_update_time").unwrap(),
             "SELECT \"ID\", \"LAST_UPDATE_TIME\" FROM \"MFG\".\"EQP_PARAM\" \
-             WHERE \"LAST_UPDATE_TIME\" > :1 AND \"LAST_UPDATE_TIME\" <= :2 \
-             ORDER BY \"LAST_UPDATE_TIME\""
+             WHERE \"LAST_UPDATE_TIME\" > :1 AND \"LAST_UPDATE_TIME\" <= :2"
         );
         assert!(build_incremental_query("mfg", "t", &cols, "a b").is_err());
         assert!(build_incremental_query("mfg", "t", &[], "a").is_err());
@@ -798,6 +800,17 @@ mod tests {
         );
         assert!(format_column_list(&["OK".into(), "BAD\"".into()]).is_err());
         assert!(format_table_ref("mfg", "t", Some("p 1")).is_err());
+    }
+
+    #[test]
+    fn incremental_sql_omits_order_by() {
+        let cols = rc(&["ID", "LAST_UPDATE_TIME"]);
+        let sql = build_incremental_query("mfg", "eqp_param", &cols, "last_update_time").unwrap();
+        assert!(
+            !sql.to_ascii_uppercase().contains("ORDER BY"),
+            "incremental query must not sort in Oracle TEMP: {sql}"
+        );
+        assert!(sql.contains(":1") && sql.contains(":2"));
     }
 
     #[test]
