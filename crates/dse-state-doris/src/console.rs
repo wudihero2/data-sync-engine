@@ -19,13 +19,19 @@ use dse_core::{Error, Result};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Pool, Row};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 pub const AUDIT_TABLE: &str = "dse_audit";
 pub const APPROVAL_TABLE: &str = "dse_approval";
 pub const SESSION_TABLE: &str = "dse_session";
 pub const API_TOKEN_TABLE: &str = "dse_api_token";
+
+/// Minimum interval between persisted `touch_last_used` updates for the same API token,
+/// preventing per-request MOW write amplification on `dse_api_token`.
+pub const TOUCH_LAST_USED_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Rows per `IN (...)` list in batched deletes.
 const DELETE_CHUNK: usize = 500;
@@ -122,24 +128,46 @@ impl Cols {
     }
 }
 
-/// Shared connection pool, database and table names for the console stores.
-#[derive(Clone)]
-struct Db {
-    pool: Pool,
-    database: String,
+/// Minimal SQL execution seam for console stores so production uses `mysql_async::Pool`
+/// (with prepared `exec_first` for point lookups) while Tier 0 unit tests can drive the
+/// stores against a counting fake.
+#[async_trait]
+trait ConsoleBackend: Send + Sync {
+    async fn rows(&self, sql: String) -> Result<Vec<Cols>>;
+    async fn exec(&self, sql: String) -> Result<()>;
+    async fn scalar_i64(&self, sql: String) -> Result<i64>;
+    async fn exec_first_session(
+        &self,
+        sql: String,
+        token_hash: String,
+        now_us: i64,
+    ) -> Result<Option<SessionRecord>>;
+    async fn exec_first_token_by_id(&self, sql: String, id: i64) -> Result<Option<ApiTokenRecord>>;
+    async fn exec_first_token_by_hash(
+        &self,
+        sql: String,
+        token_hash: String,
+    ) -> Result<Option<ApiTokenRecord>>;
+    async fn exec_first_approval(&self, sql: String, id: i64) -> Result<Option<ApprovalRequest>>;
 }
 
-impl Db {
-    fn t(&self, table: &str) -> String {
-        format!("`{}`.`{table}`", self.database)
-    }
+struct PoolConsoleBackend {
+    pool: Pool,
+}
+
+impl PoolConsoleBackend {
     async fn conn(&self) -> Result<Conn> {
         self.pool.get_conn().await.map_err(backend_err)
     }
+}
+
+#[async_trait]
+impl ConsoleBackend for PoolConsoleBackend {
     async fn rows(&self, sql: String) -> Result<Vec<Cols>> {
         let rows: Vec<Row> = self.conn().await?.query(sql).await.map_err(backend_err)?;
         Ok(rows.into_iter().map(Cols).collect())
     }
+
     async fn exec(&self, sql: String) -> Result<()> {
         self.conn()
             .await?
@@ -147,6 +175,7 @@ impl Db {
             .await
             .map_err(backend_err)
     }
+
     async fn scalar_i64(&self, sql: String) -> Result<i64> {
         let v: Option<i64> = self
             .conn()
@@ -155,6 +184,77 @@ impl Db {
             .await
             .map_err(backend_err)?;
         Ok(v.unwrap_or(0))
+    }
+
+    async fn exec_first_session(
+        &self,
+        sql: String,
+        token_hash: String,
+        now_us: i64,
+    ) -> Result<Option<SessionRecord>> {
+        let row: Option<Row> = self
+            .conn()
+            .await?
+            .exec_first(sql, (token_hash, now_us))
+            .await
+            .map_err(backend_err)?;
+        row.map(|r| session_row(Cols(r))).transpose()
+    }
+
+    async fn exec_first_token_by_id(&self, sql: String, id: i64) -> Result<Option<ApiTokenRecord>> {
+        let row: Option<Row> = self
+            .conn()
+            .await?
+            .exec_first(sql, (id,))
+            .await
+            .map_err(backend_err)?;
+        row.map(|r| token_row(Cols(r))).transpose()
+    }
+
+    async fn exec_first_token_by_hash(
+        &self,
+        sql: String,
+        token_hash: String,
+    ) -> Result<Option<ApiTokenRecord>> {
+        let row: Option<Row> = self
+            .conn()
+            .await?
+            .exec_first(sql, (token_hash,))
+            .await
+            .map_err(backend_err)?;
+        row.map(|r| token_row(Cols(r))).transpose()
+    }
+
+    async fn exec_first_approval(&self, sql: String, id: i64) -> Result<Option<ApprovalRequest>> {
+        let row: Option<Row> = self
+            .conn()
+            .await?
+            .exec_first(sql, (id,))
+            .await
+            .map_err(backend_err)?;
+        row.map(|r| approval_row(Cols(r))).transpose()
+    }
+}
+
+/// Shared connection backend, database and table names for the console stores.
+#[derive(Clone)]
+struct Db {
+    backend: Arc<dyn ConsoleBackend>,
+    database: String,
+}
+
+impl Db {
+    fn t(&self, table: &str) -> String {
+        format!("`{}`.`{table}`", self.database)
+    }
+    async fn rows(&self, sql: String) -> Result<Vec<Cols>> {
+        self.backend.rows(sql).await
+    }
+    async fn exec(&self, sql: String) -> Result<()> {
+        self.backend.exec(sql).await
+    }
+    async fn scalar_i64(&self, sql: String) -> Result<i64> {
+        self.backend.scalar_i64(sql).await
     }
     async fn next_id(&self, table: &str) -> Result<i64> {
         let max = self
@@ -183,7 +283,7 @@ impl DorisConsoleStores {
         drop(conn);
         Ok(Self {
             db: Db {
-                pool,
+                backend: Arc::new(PoolConsoleBackend { pool }),
                 database: opts.database.clone(),
             },
         })
@@ -204,6 +304,7 @@ impl DorisConsoleStores {
         DorisApiTokenStore {
             db: self.db.clone(),
             lock: Arc::default(),
+            last_touched: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
     pub fn approval_store(&self) -> DorisApprovalStore {
@@ -340,6 +441,15 @@ impl DorisSessionStore {
     }
 }
 
+fn session_row(mut r: Cols) -> Result<SessionRecord> {
+    Ok(SessionRecord {
+        token_hash: r.get(0)?,
+        username: r.get(1)?,
+        csrf_token: r.get(2)?,
+        expires_at: from_us(r.get(3)?)?,
+    })
+}
+
 #[async_trait]
 impl SessionStore for DorisSessionStore {
     async fn put(&self, r: SessionRecord) -> Result<()> {
@@ -357,26 +467,18 @@ impl SessionStore for DorisSessionStore {
     }
 
     async fn get(&self, token_hash: &str) -> Result<Option<SessionRecord>> {
-        let Some(mut r) = self
-            .db
-            .rows(format!(
-                "SELECT `token_hash`, `username`, `csrf_token`, `expires_us` FROM {} \
-                 WHERE `token_hash` = {} AND `expires_us` > {}",
-                self.db.t(SESSION_TABLE),
-                q(token_hash),
-                us(Utc::now())
-            ))
-            .await?
-            .pop()
-        else {
-            return Ok(None);
-        };
-        Ok(Some(SessionRecord {
-            token_hash: r.get(0)?,
-            username: r.get(1)?,
-            csrf_token: r.get(2)?,
-            expires_at: from_us(r.get(3)?)?,
-        }))
+        self.db
+            .backend
+            .exec_first_session(
+                format!(
+                    "SELECT `token_hash`, `username`, `csrf_token`, `expires_us` FROM {} \
+                     WHERE `token_hash` = ? AND `expires_us` > ?",
+                    self.db.t(SESSION_TABLE)
+                ),
+                token_hash.to_string(),
+                us(Utc::now()),
+            )
+            .await
     }
 
     async fn delete(&self, token_hash: &str) -> Result<()> {
@@ -385,8 +487,13 @@ impl SessionStore for DorisSessionStore {
 
     async fn delete_for_user(&self, username: &str) -> Result<()> {
         let _guard = self.lock.lock().await;
-        let hashes = self.hashes(format!("`username` = {}", q(username))).await?;
-        self.delete_hashes(&hashes).await
+        self.db
+            .exec(format!(
+                "DELETE FROM {} WHERE `username` = {}",
+                self.db.t(SESSION_TABLE),
+                q(username)
+            ))
+            .await
     }
 
     async fn prune_expired(&self, batch_limit: usize) -> Result<u64> {
@@ -414,6 +521,7 @@ impl SessionStore for DorisSessionStore {
 pub struct DorisApiTokenStore {
     db: Db,
     lock: Arc<Mutex<()>>,
+    last_touched: Arc<std::sync::Mutex<HashMap<u64, tokio::time::Instant>>>,
 }
 
 const TOKEN_COLS: &str = "`id`, `name`, `token_hash`, `owner_user`, `role`, `created_by`, \
@@ -465,17 +573,29 @@ impl DorisApiTokenStore {
             ))
             .await
     }
+
+    fn is_touch_throttled(&self, id: u64, now: tokio::time::Instant) -> bool {
+        let map = self.last_touched.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&id)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < TOUCH_LAST_USED_MIN_INTERVAL)
+    }
+
+    fn record_touched(&self, id: u64, now: tokio::time::Instant) {
+        let mut map = self.last_touched.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 4096 {
+            map.retain(|_, prev| {
+                now.saturating_duration_since(*prev) < TOUCH_LAST_USED_MIN_INTERVAL
+            });
+        }
+        map.insert(id, now);
+    }
 }
 
 #[async_trait]
 impl ApiTokenStore for DorisApiTokenStore {
     async fn insert(&self, r: ApiTokenRecord) -> Result<ApiTokenRecord> {
         let _guard = self.lock.lock().await;
-        if !self
-            .select(&format!("WHERE `token_hash` = {}", q(&r.token_hash)))
-            .await?
-            .is_empty()
-        {
+        if self.get_by_hash(&r.token_hash).await?.is_some() {
             return Err(Error::Conflict);
         }
         let id = self.db.next_id(API_TOKEN_TABLE).await?;
@@ -494,23 +614,48 @@ impl ApiTokenStore for DorisApiTokenStore {
         let Some(id) = id_i64(id) else {
             return Ok(None);
         };
-        Ok(self.select(&format!("WHERE `id` = {id}")).await?.pop())
+        self.db
+            .backend
+            .exec_first_token_by_id(
+                format!(
+                    "SELECT {TOKEN_COLS} FROM {} WHERE `id` = ?",
+                    self.db.t(API_TOKEN_TABLE)
+                ),
+                id,
+            )
+            .await
     }
 
     async fn get_by_hash(&self, token_hash: &str) -> Result<Option<ApiTokenRecord>> {
-        Ok(self
-            .select(&format!("WHERE `token_hash` = {}", q(token_hash)))
-            .await?
-            .pop())
+        self.db
+            .backend
+            .exec_first_token_by_hash(
+                format!(
+                    "SELECT {TOKEN_COLS} FROM {} WHERE `token_hash` = ?",
+                    self.db.t(API_TOKEN_TABLE)
+                ),
+                token_hash.to_string(),
+            )
+            .await
     }
 
     async fn touch_last_used(&self, id: u64, used_at: DateTime<Utc>) -> Result<()> {
+        let now = tokio::time::Instant::now();
+        if self.is_touch_throttled(id, now) {
+            return Ok(());
+        }
         let _guard = self.lock.lock().await;
+        let now = tokio::time::Instant::now();
+        if self.is_touch_throttled(id, now) {
+            return Ok(());
+        }
         let Some(mut r) = self.get_by_id(id).await? else {
             return Ok(());
         };
         r.last_used_at = Some(used_at);
-        self.write(&r, id_i64(id).ok_or(Error::NotFound)?).await
+        self.write(&r, id_i64(id).ok_or(Error::NotFound)?).await?;
+        self.record_touched(id, now);
+        Ok(())
     }
 
     async fn revoke(&self, id: u64, revoked_at: DateTime<Utc>) -> Result<ApiTokenRecord> {
@@ -520,6 +665,10 @@ impl ApiTokenStore for DorisApiTokenStore {
             r.revoked_at = Some(revoked_at);
             self.write(&r, id_i64(id).ok_or(Error::NotFound)?).await?;
         }
+        self.last_touched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         Ok(r)
     }
 }
@@ -615,7 +764,16 @@ impl ApprovalStore for DorisApprovalStore {
         let Some(id) = id_i64(id) else {
             return Ok(None);
         };
-        Ok(self.select(&format!("WHERE `id` = {id}")).await?.pop())
+        self.db
+            .backend
+            .exec_first_approval(
+                format!(
+                    "SELECT {APPROVAL_COLS} FROM {} WHERE `id` = ?",
+                    self.db.t(APPROVAL_TABLE)
+                ),
+                id,
+            )
+            .await
     }
 
     async fn pending_count(&self) -> Result<usize> {
@@ -668,6 +826,7 @@ impl ApprovalStore for DorisApprovalStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex as StdMutex;
 
     #[test]
     fn console_ddls_are_unique_key_mow_tables_in_the_configured_database() {
@@ -682,5 +841,201 @@ mod tests {
             assert!(ddl.contains("enable_unique_key_merge_on_write"), "{ddl}");
         }
         assert!(console_table_ddls(&DorisMetaOptions::default().with_database("bad-db")).is_err());
+    }
+
+    #[derive(Default)]
+    struct FakeConsoleState {
+        exec_sqls: Vec<String>,
+        row_queries: usize,
+        prepared_session_gets: usize,
+        prepared_token_by_id: usize,
+        prepared_token_by_hash: usize,
+        prepared_approval_gets: usize,
+        session: Option<SessionRecord>,
+        token: Option<ApiTokenRecord>,
+        approval: Option<ApprovalRequest>,
+    }
+
+    struct FakeConsoleBackend {
+        state: StdMutex<FakeConsoleState>,
+    }
+
+    impl FakeConsoleBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                state: StdMutex::new(FakeConsoleState::default()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl ConsoleBackend for FakeConsoleBackend {
+        async fn rows(&self, _sql: String) -> Result<Vec<Cols>> {
+            self.state.lock().unwrap().row_queries += 1;
+            Ok(Vec::new())
+        }
+
+        async fn exec(&self, sql: String) -> Result<()> {
+            self.state.lock().unwrap().exec_sqls.push(sql);
+            Ok(())
+        }
+
+        async fn scalar_i64(&self, _sql: String) -> Result<i64> {
+            Ok(0)
+        }
+
+        async fn exec_first_session(
+            &self,
+            sql: String,
+            token_hash: String,
+            now_us: i64,
+        ) -> Result<Option<SessionRecord>> {
+            assert!(
+                sql.contains("`token_hash` = ? AND `expires_us` > ?"),
+                "{sql}"
+            );
+            let mut s = self.state.lock().unwrap();
+            s.prepared_session_gets += 1;
+            Ok(s.session
+                .clone()
+                .filter(|r| r.token_hash == token_hash && us(r.expires_at) > now_us))
+        }
+
+        async fn exec_first_token_by_id(
+            &self,
+            sql: String,
+            id: i64,
+        ) -> Result<Option<ApiTokenRecord>> {
+            assert!(sql.contains("WHERE `id` = ?"), "{sql}");
+            let mut s = self.state.lock().unwrap();
+            s.prepared_token_by_id += 1;
+            Ok(s.token.clone().filter(|r| r.id == id as u64))
+        }
+
+        async fn exec_first_token_by_hash(
+            &self,
+            sql: String,
+            token_hash: String,
+        ) -> Result<Option<ApiTokenRecord>> {
+            assert!(sql.contains("WHERE `token_hash` = ?"), "{sql}");
+            let mut s = self.state.lock().unwrap();
+            s.prepared_token_by_hash += 1;
+            Ok(s.token.clone().filter(|r| r.token_hash == token_hash))
+        }
+
+        async fn exec_first_approval(
+            &self,
+            sql: String,
+            id: i64,
+        ) -> Result<Option<ApprovalRequest>> {
+            assert!(sql.contains("WHERE `id` = ?"), "{sql}");
+            let mut s = self.state.lock().unwrap();
+            s.prepared_approval_gets += 1;
+            Ok(s.approval.clone().filter(|r| r.id == id as u64))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn config_get_many_and_token_touch_throttle() {
+        let backend = FakeConsoleBackend::new();
+        let now = Utc::now();
+        {
+            let mut s = backend.state.lock().unwrap();
+            s.token = Some(ApiTokenRecord {
+                id: 7,
+                name: "ci".into(),
+                token_hash: "tok_hash_7".into(),
+                owner_user: "alice".into(),
+                role: Role::Operator,
+                created_by: "admin".into(),
+                created_at: now,
+                expires_at: now + chrono::Duration::days(30),
+                last_used_at: None,
+                revoked_at: None,
+            });
+            s.session = Some(SessionRecord {
+                token_hash: "sess_hash".into(),
+                username: "alice".into(),
+                csrf_token: "csrf".into(),
+                expires_at: now + chrono::Duration::hours(1),
+            });
+            s.approval = Some(ApprovalRequest {
+                id: 3,
+                action: DangerousAction::Purge,
+                target_table: "mfg__lot".into(),
+                params: Value::Null,
+                reason: "cleanup".into(),
+                requested_by: "alice".into(),
+                requested_at: now,
+                status: ApprovalStatus::Pending,
+                decided_by: None,
+                decided_at: None,
+                decision_note: None,
+                emergency: false,
+                execution_stub: None,
+            });
+        }
+
+        let db = Db {
+            backend: backend.clone(),
+            database: "dse_meta".into(),
+        };
+        let tokens = DorisApiTokenStore {
+            db: db.clone(),
+            lock: Arc::default(),
+            last_touched: Arc::new(StdMutex::new(HashMap::new())),
+        };
+        let sessions = DorisSessionStore {
+            db: db.clone(),
+            lock: Arc::default(),
+        };
+        let approvals = DorisApprovalStore {
+            db,
+            lock: Arc::default(),
+        };
+
+        // 100 API calls in 10s of virtual time -> exactly 1 `touch_last_used` write.
+        for _ in 0..100 {
+            tokens.touch_last_used(7, Utc::now()).await.unwrap();
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            backend.state.lock().unwrap().exec_sqls.len(),
+            1,
+            "100 API calls in 10s must produce at most 1 touch_last_used write"
+        );
+
+        // After advancing past the 60s throttle window, the next call persists again.
+        tokio::time::advance(TOUCH_LAST_USED_MIN_INTERVAL).await;
+        tokens.touch_last_used(7, Utc::now()).await.unwrap();
+        assert_eq!(backend.state.lock().unwrap().exec_sqls.len(), 2);
+
+        // High-QPS point lookups use prepared `exec_first`.
+        assert!(sessions.get("sess_hash").await.unwrap().is_some());
+        assert!(tokens.get_by_id(7).await.unwrap().is_some());
+        assert!(tokens.get_by_hash("tok_hash_7").await.unwrap().is_some());
+        assert!(approvals.get(3).await.unwrap().is_some());
+        {
+            let s = backend.state.lock().unwrap();
+            assert_eq!(s.prepared_session_gets, 1);
+            assert_eq!(s.prepared_token_by_id, 3); // 2 from touch_last_used + 1 explicit
+            assert_eq!(s.prepared_token_by_hash, 1);
+            assert_eq!(s.prepared_approval_gets, 1);
+        }
+
+        // `delete_for_user` executes a single `DELETE ... WHERE username = ...` without SELECT.
+        let before_execs = backend.state.lock().unwrap().exec_sqls.len();
+        sessions.delete_for_user("alice").await.unwrap();
+        let s = backend.state.lock().unwrap();
+        assert_eq!(s.row_queries, 0, "delete_for_user must not SELECT hashes");
+        assert_eq!(s.exec_sqls.len(), before_execs + 1);
+        assert!(
+            s.exec_sqls
+                .last()
+                .unwrap()
+                .contains("DELETE FROM `dse_meta`.`dse_session` WHERE `username` = 'alice'"),
+            "{:?}",
+            s.exec_sqls.last()
+        );
     }
 }

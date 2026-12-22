@@ -35,6 +35,10 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - **錯誤退避與 `-235`**：Doris BE `-235`（`TOO_MANY_VERSIONS`）與一般非 OOM 錯誤（FE 不可用、連線拒絕）都在串流迴圈內做帶 ±25% jitter 的指數退避（`-235` 為 `2 s → 60 s` 且**不縮小** AIMD 批次大小，讓累積壓縮追上；一般非 OOM 為 `max(poll, 500 ms) → 30 s`，60 秒中斷內每表重試 `<= 9` 次）。
 - **Stream Load 記憶體與編碼上限**：`DorisLogSink` 與 `DorisRawWriter` 一律先取得 `transactions` 交易名額與 worker 級 `stream_load_bytes` 預算（預設 384 MiB；單批超過預算時夾限至預算上限以單獨執行、避免死鎖）後才編碼 JSON body；`encode_log`／`encode_flat` 直接以 `serde_json::Serializer` 串流輸出（零 `serde_json::Map`／`Value::Object` 配置），超過 1,000 列的批次移至 `spawn_blocking`。
 - **`apply_sql` 單次掃描與連線設定**：`apply_sql` 以單一 `WITH base AS (...)` CTE 掃描 `log` 並對每個來源欄位只做一次 `json_payload` `CAST`（不再重複 3 次）；`SET enable_insert_strict = true` 移至 MySQL 連線池 `OptsBuilder::setup`（確保 `COM_RESET_CONNECTION` 重用連線後仍保持嚴格模式），不在每次 apply 額外送出 `SET`。
+- **Metadata／StateStore（`dse-state-doris`）**：
+  - `DorisStateStore` 單表 checkpoint 寫入以 `200 ms` 視窗合併成多列 `INSERT`（單條 SQL 上限 `64` 列且 `256 KiB`；因 `write_seq` 為 128-bit `LARGEINT` 且 Doris FE prepared statement 不用於多列 `INSERT`，改以轉義字面值搭配列數與位元組雙上限控制），避免 `dse_checkpoint` MOW 版本數隨表數暴增；保留前綴 `.`（如 `.dse-meta-leader-snapshot`）與超過 `64 KiB` 的大物件立即寫入，並切成 `120 KiB` 區塊進 `dse_blob_chunk`（單條 SQL 仍 `<= 256 KiB`，遠低於 FE `max_allowed_packet = 16 MiB`）。
+  - `DorisConfigStore::get_many` 採固定桶大小（`16`、`64`、`256`，不足槽位以重複 key 補齊）的 prepared `WHERE config_key IN (?, ..., ?)` bind 查詢，將 SQL 文字種類鎖在 `<= 3` 種並消除重載設定時的 $W \times T$ N+1 風暴。
+  - 高 QPS 點查詢（`load`、`get`、`config_version`、`session::get`、`token::get_by_*`、`approval::get`）走 prepared `exec_first`；`session::delete_for_user` 採單條 `DELETE ... WHERE username = ...`；`api_token::touch_last_used` 每張 token 至少間隔 `60 s` 才寫回一次。
 
 ## PG／SQLite
 
