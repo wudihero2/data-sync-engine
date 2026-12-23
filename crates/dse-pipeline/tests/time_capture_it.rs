@@ -493,3 +493,234 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
         h.shutdown(&ctx).await.unwrap();
     }
 }
+
+/// A PipelineContext over local stores and the live Doris, with MFGA registered.
+async fn live_ctx(
+    env: &Env,
+    doris: &Doris,
+    tz: &str,
+) -> (PipelineContext, OracleEngineSource, Arc<MemoryNotifier>) {
+    let secrets = Arc::new(Secrets(HashMap::from([(
+        "mfga".to_string(),
+        env.password.clone(),
+    )])));
+    let src = OracleEngineSource::connect(
+        OracleConfig::new("MFGA", &env.dsn, &env.user, "mfga", tz),
+        secrets.clone(),
+    )
+    .unwrap();
+    let settings = PipelineSettings {
+        poll_interval: Duration::from_millis(200),
+        max_wait: Duration::from_millis(300),
+        catchup_timeout: Duration::from_secs(60),
+        target_splits: 2,
+        ..PipelineSettings::default()
+    };
+    let clock = Arc::new(WallClock);
+    let local = Arc::new(Local::new(clock.clone()));
+    let (sinks, _) =
+        Sinks::doris(doris.clone(), "it-worker", settings.backup_retention, None).unwrap();
+    let notifier = Arc::new(MemoryNotifier::new());
+    let ctx = PipelineContext::new(
+        "it-worker",
+        Stores {
+            leases: local.clone(),
+            state: local.clone(),
+            limiter: local.clone(),
+        },
+        notifier.clone(),
+        clock,
+        secrets,
+        sinks,
+        settings,
+    )
+    .with_config_store(local.clone());
+    ctx.add_source(Arc::new(src.clone())).unwrap();
+    (ctx, src, notifier)
+}
+
+/// DataInit of a time-capture table while it is written (docs/cdc-time-capture.md 7.9): rows
+/// that exist only in the source table (inserted with the trigger disabled) reach raw through
+/// the snapshot, changes during the rebuild through the stream, and a transaction open across
+/// the snapshot commits during the catch-up. Budget: about 40 s.
+#[tokio::test]
+async fn time_capture_data_init_under_writes_converges() {
+    let Some(env) = env() else { return };
+    let env = Arc::new(env);
+    let started = Instant::now();
+    let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
+    let td = format!("TD_{suffix}");
+    let db = format!("dse_it_{}", uuid::Uuid::new_v4().simple());
+    eprintln!("Oracle table {td}; Doris database {db}");
+
+    let (e2, td2) = (Arc::clone(&env), td.clone());
+    let tz = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        create_time_table(&c, &td2, &e2.user, false);
+        // 100 rows that never went through the queue: only the snapshot can bring them.
+        c.execute(&format!("ALTER TRIGGER {td2}_TRG DISABLE"), &[])
+            .unwrap();
+        for i in 0..100_i64 {
+            c.execute(
+                &sql(INS, &td2),
+                &[&i, &format!("SEED{i}"), &"SEED", &(i * 10)],
+            )
+            .unwrap();
+        }
+        c.commit().unwrap();
+        c.execute(&format!("ALTER TRIGGER {td2}_TRG ENABLE"), &[])
+            .unwrap();
+        server_tz(&c)
+    })
+    .await
+    .unwrap();
+
+    let doris = Doris::new(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        &env.doris_password,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+    )
+    .unwrap();
+    let be = env.be_host.clone();
+    doris
+        .discover(move |h, p| format!("http://{}:{p}", be.as_deref().unwrap_or(h)))
+        .await
+        .unwrap();
+    for d in [db.clone(), format!("{db}_v")] {
+        doris
+            .query(&format!("CREATE DATABASE `{d}`"))
+            .await
+            .unwrap();
+    }
+    let (env2, doris2, db2, td2) = (Arc::clone(&env), doris.clone(), db.clone(), td.clone());
+    let result = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            data_init_body(env2, doris2, db2, tz, td2),
+        )
+        .await
+        .expect("test timed out");
+    })
+    .await;
+    for d in [format!("{db}_v"), db.clone()] {
+        let _ = doris
+            .query(&format!("DROP DATABASE IF EXISTS `{d}` FORCE"))
+            .await;
+    }
+    let e2 = Arc::clone(&env);
+    let _ = tokio::task::spawn_blocking(move || drop_time_table(&owner_conn(&e2), &td)).await;
+    eprintln!("total {:?}", started.elapsed());
+    if let Err(e) = result {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+async fn data_init_body(env: Arc<Env>, doris: Doris, db: String, tz: String, td: String) {
+    let (ctx, src, notifier) = live_ctx(&env, &doris, &tz).await;
+    let table = td.to_lowercase();
+    let spec = TableSpec {
+        table: table.clone(),
+        owner: env.owner.clone(),
+        source_table: td.clone(),
+        cdc_table: Some((format!("{td}_CDC"), CdcColumnNames::default())),
+        mode: SyncMode::Cdc,
+        meta: Default::default(),
+        meta_version: Some(1),
+        schema_options: SourceSchemaOptions::default(),
+        doris: DorisLocation::new(&table, &db, &db, &format!("{db}_v")),
+        ddl_options: DdlOptions {
+            buckets: Some(1),
+            replication_num: Some(1),
+        },
+        max_wait_ms: None,
+        cdc_capture: capture(),
+        accept_dst_fallback_risk: false,
+    };
+    bootstrap_into(&ctx, &src, &[], &doris, &spec)
+        .await
+        .unwrap();
+    let h = CdcHandle::start(&ctx, &table, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let (h2, ctx2) = (Arc::clone(&h), ctx.clone());
+    let stream = tokio::spawn(async move { h2.run(&ctx2).await });
+
+    // Writes during the rebuild: updates of seed rows, new rows, deletes, and one transaction
+    // that opens before the snapshot and commits a few seconds into the rebuild.
+    let (e2, td2) = (Arc::clone(&env), td.clone());
+    let writer = std::thread::spawn(move || {
+        let c = owner_conn(&e2);
+        let long = owner_conn(&e2);
+        long.execute(&sql(UPD, &td2), &[&"LONG", &7_777_i64, &5_i64])
+            .unwrap();
+        for i in 0..40_i64 {
+            c.execute(&sql(UPD, &td2), &[&"RUN", &(i * 3), &(i * 2 % 100)])
+                .unwrap();
+            c.execute(&sql(INS, &td2), &[&(500 + i), &"NEW", &"NEW", &i])
+                .unwrap();
+            if i % 4 == 3 {
+                c.execute(&sql(DEL, &td2), &[&(90 + i / 4)]).unwrap();
+            }
+            c.commit().unwrap();
+            if i == 10 {
+                long.commit().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let di_started = Instant::now();
+    let out = dse_pipeline::runners::run_data_init(
+        &ctx,
+        &table,
+        &dse_jobs::DataInitParams::default(),
+        77,
+    )
+    .await
+    .unwrap();
+    eprintln!("DataInit {out:?} in {:?}", di_started.elapsed());
+    assert_eq!((out.target, out.captured_serial), ("cdc", None));
+    tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+
+    let view = format!("`{db}_v`.`{table}`");
+    let start = Instant::now();
+    loop {
+        let (e2, t2) = (Arc::clone(&env), td.clone());
+        let want = tokio::task::spawn_blocking(move || oracle_rows(&owner_conn(&e2), &t2))
+            .await
+            .unwrap();
+        let got = doris_rows(&doris, &view).await;
+        if want == got {
+            eprintln!(
+                "{td}: converged on {} rows after {:?}",
+                want.len(),
+                start.elapsed()
+            );
+            assert!(got.contains_key(&0) && got[&5].0.as_deref() == Some("LONG"));
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(45) {
+            let missing: Vec<_> = want
+                .keys()
+                .filter(|k| !got.contains_key(k))
+                .take(5)
+                .collect();
+            panic!(
+                "{td} did not converge: oracle {} rows, doris {} rows (missing e.g. {missing:?}); \
+                 alerts {:?}",
+                want.len(),
+                got.len(),
+                notifier.alerts()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    h.stop();
+    stream.await.unwrap().unwrap();
+    h.shutdown(&ctx).await.unwrap();
+}

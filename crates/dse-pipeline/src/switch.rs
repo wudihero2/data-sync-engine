@@ -14,10 +14,11 @@ use dse_core::traits::StateStore;
 use dse_core::{Error, Result};
 use dse_engine::{
     EngineSource, EnumeratorLease, RewindAnchor, RewindPolicy, SwitchPlan, TableCheckpointState,
-    TableSchema, plan_switch,
+    TableSchema, plan_switch, plan_switch_time,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// SwitchSource settings of one source group (rewind and longest transaction; the rewind
 /// must not be shorter, see [`RewindPolicy::validate`]).
@@ -85,6 +86,7 @@ pub async fn switch_checkpoint(
     op_id: Option<&str>,
     start_time_ms: Option<i64>,
     now_ms: i64,
+    time_settle: Option<Duration>,
 ) -> Result<SwitchRecord> {
     group.validate()?;
     let table = schema.table.as_str();
@@ -134,14 +136,19 @@ pub async fn switch_checkpoint(
             ),
         ),
     };
-    let mut plan = plan_switch(&cp, schema, new_source, group, anchor, now_ms)
-        .await
-        .map_err(|e| match e {
-            Error::InvalidInput(m) if m.contains("coverage point") => Error::InvalidInput(format!(
-                "{m} (pass extra.start_time_ms to choose the rewind start)"
-            )),
-            e => e,
-        })?;
+    let planned = match time_settle {
+        // A time-capture table restarts capture on the new source (fresh ledger).
+        Some(settle) if schema.is_time_mode() => {
+            plan_switch_time(&cp, schema, new_source, settle, anchor).await
+        }
+        _ => plan_switch(&cp, schema, new_source, group, anchor, now_ms).await,
+    };
+    let mut plan = planned.map_err(|e| match e {
+        Error::InvalidInput(m) if m.contains("coverage point") => Error::InvalidInput(format!(
+            "{m} (pass extra.start_time_ms to choose the rewind start)"
+        )),
+        e => e,
+    })?;
     // The control record first: a crash before the checkpoint save leaves an entry for an
     // epoch the table never reached, which a re-run overwrites.
     let carried = Coverage {

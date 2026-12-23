@@ -1004,6 +1004,11 @@ impl EngineSource for FakeOracle {
         self.now_ms()
     }
 
+    fn time_column(&self, table: &str) -> Result<Option<crate::payload::TimeColumn>> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.tables.get(table).map(|t| t.schema.time_column()))
+    }
+
     async fn time_probe(&self, table: &str) -> Result<crate::traits::TimeProbe> {
         let now = self.now_ms().saturating_mul(1000);
         let g = self.inner.lock().unwrap();

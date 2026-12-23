@@ -175,6 +175,49 @@ pub struct TableSchema {
     /// coordinates are this zone's wall clock (`None`: UTC, an explicit-TZ column). See
     /// [`crate::native_time`].
     pub created_at_tz: Option<chrono_tz::Tz>,
+    /// Source type of the time-capture `CDC_CREATED_AT` column (e.g. `TIMESTAMP(6)`), when
+    /// known; SwitchSource compares it across sources ([`TimeColumn`]).
+    pub created_at_type: Option<String>,
+}
+
+/// The coordinates of a time-capture created-at column on one source: its zone (`None`: an
+/// explicit-TZ column read in UTC) and its source type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeColumn {
+    pub tz: Option<chrono_tz::Tz>,
+    pub type_name: Option<String>,
+}
+
+impl TimeColumn {
+    /// Whether time-capture state (native micros) and anchors of `self` mean the same instants
+    /// on `other`: both explicit-TZ (UTC coordinates), or the same zone and the same type.
+    pub fn same_coordinates(&self, other: &TimeColumn) -> bool {
+        (self.tz.is_none() && other.tz.is_none()) || self == other
+    }
+
+    fn describe(&self) -> String {
+        let ty = self.type_name.as_deref().unwrap_or("unknown type");
+        match self.tz {
+            None => format!("{ty} (UTC)"),
+            Some(tz) => format!("{ty} in {tz}"),
+        }
+    }
+}
+
+/// Refuse a SwitchSource of time-capture `table` between created-at columns with different
+/// coordinates (zone or type), unless both are explicit-TZ.
+pub fn check_switch_time_column(table: &str, old: &TimeColumn, new: &TimeColumn) -> Result<()> {
+    if old.same_coordinates(new) {
+        return Ok(());
+    }
+    Err(Error::InvalidInput(format!(
+        "SwitchSource of time-capture table {table}: the created-at column is {} on the current \
+         source but {} on the target; time-capture state is kept in the column's native time \
+         zone, so both sources must use the same zone and type (or both TIMESTAMP WITH TIME \
+         ZONE). Rebaseline the table on the target instead (DataInit after switching capture)",
+        old.describe(),
+        new.describe()
+    )))
 }
 
 impl TableSchema {
@@ -194,6 +237,7 @@ impl TableSchema {
             watermark_column: None,
             capture_mode: CdcCaptureMode::Serial,
             created_at_tz: None,
+            created_at_type: None,
         };
         s.validate()?;
         Ok(s)
@@ -207,6 +251,19 @@ impl TableSchema {
     pub fn with_created_at_tz(mut self, tz: Option<chrono_tz::Tz>) -> Self {
         self.created_at_tz = tz;
         self
+    }
+
+    pub fn with_created_at_type(mut self, ty: Option<String>) -> Self {
+        self.created_at_type = ty;
+        self
+    }
+
+    /// The created-at coordinates of this schema's source.
+    pub fn time_column(&self) -> TimeColumn {
+        TimeColumn {
+            tz: self.created_at_tz,
+            type_name: self.created_at_type.clone(),
+        }
     }
 
     /// Native micros (see [`crate::native_time`]) of the UTC instant `utc_us`.

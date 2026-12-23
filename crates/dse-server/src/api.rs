@@ -3019,8 +3019,9 @@ pub struct ApiCdcCaptureRequest {
 /// - A change of the mode or `scn_column`, or a smaller `settle_window_secs`, is identity-level
 ///   (`identity_changes`): it is filed as an `UpdateTableIdentity` approval (202 with the
 ///   request) and applied when a second person approves. Other tuning applies directly (200).
-/// - The running CDC stream picks the change up when it is restarted (serial to time =
-///   rebaseline, see docs/cdc-time-capture.md).
+/// - The running CDC stream notices the change within `config_watch_interval` (30 s) and
+///   restarts itself from its checkpoint (serial to time = rebaseline; see
+///   docs/cdc-time-capture.md section 7.11).
 async fn api_tables_cdc_capture(
     State(state): State<AppState>,
     Path(name): Path<String>,

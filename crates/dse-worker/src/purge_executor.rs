@@ -511,7 +511,7 @@ impl PurgeJobExecutor {
         let client: &OracleClient = shared_client.as_ref().unwrap_or(&target.client);
 
         if target.schema.cdc_table().is_ok_and(|c| c.is_time_mode()) {
-            let bound = self.load_time_purge_bound(&spec.table, params).await?;
+            let bound = self.load_time_purge_bound(&spec.table).await?;
             let plan = if let Some(plan_val) = params.extra.get("oracle_time_plan") {
                 serde_json::from_value::<OracleTimePurgePlan>(plan_val.clone()).map_err(|e| {
                     Error::InvalidInput(format!("invalid oracle_time_plan JSON: {e}"))
@@ -536,7 +536,7 @@ impl PurgeJobExecutor {
                 plan = %plan.summary(),
                 "Oracle time-mode CDC purge preview computed"
             );
-            let fresh_bound = self.load_time_purge_bound(&spec.table, params).await?;
+            let fresh_bound = self.load_time_purge_bound(&spec.table).await?;
             let report = client
                 .time_purge_execute(&target.schema, &plan, &fresh_bound)
                 .await;
@@ -612,15 +612,9 @@ impl PurgeJobExecutor {
         Ok(report.rows_deleted)
     }
 
-    async fn load_time_purge_bound(
-        &self,
-        logical_table: &str,
-        params: &PurgeParams,
-    ) -> Result<TimePurgeBound> {
-        if let Some(val) = params.extra.get("time_bound") {
-            return serde_json::from_value::<TimePurgeBound>(val.clone())
-                .map_err(|e| Error::InvalidInput(format!("invalid time_bound JSON: {e}")));
-        }
+    /// The time-mode purge bound of `logical_table`: always from the stream's checkpoint and
+    /// the reconcile watermark (a job cannot supply its own: that would skip the reconcile).
+    async fn load_time_purge_bound(&self, logical_table: &str) -> Result<TimePurgeBound> {
         let Some(store) = &self.state_store else {
             return Ok(TimePurgeBound::default());
         };
@@ -643,10 +637,17 @@ impl PurgeJobExecutor {
             .get("settle_window_secs")
             .and_then(serde_json::Value::as_u64)
             .map(Duration::from_secs);
-        let reconciled_through_micros = cp
-            .state
-            .get("reconciled_through_micros")
-            .and_then(serde_json::Value::as_i64);
+        // Written by the time-mode reconcile (dse_pipeline::time_reconcile), per epoch: a
+        // watermark of another epoch (before a SwitchSource or rebaseline) does not count.
+        let epoch = cp.state.get("epoch").and_then(serde_json::Value::as_u64);
+        let (_, wm) = dse_pipeline::time_reconcile::load_time_reconcile_watermark(
+            &*self.config_store,
+            logical_table,
+        )
+        .await?;
+        let reconciled_through_micros = wm
+            .filter(|w| epoch == Some(u64::from(w.epoch)))
+            .map(|w| w.reconciled_through_utc_micros);
         Ok(TimePurgeBound {
             hw_ts_micros_min,
             settle_window,
@@ -947,6 +948,69 @@ mod tests {
                 lowest_open_hole: Some(700),
             })
         );
+    }
+
+    /// The time-mode Oracle purge stays refused until the time-mode reconcile has written its
+    /// watermark for the checkpoint's epoch; then the cutoff is the earlier of the settled
+    /// bound and the watermark (its UTC value).
+    #[tokio::test]
+    async fn time_purge_waits_for_the_reconcile_watermark_of_the_current_epoch() {
+        use dse_core::traits::ConfigStore;
+        use dse_pipeline::time_reconcile::{TimeReconcileWatermark, time_reconcile_watermark_key};
+        let local = Arc::new(Local::default());
+        let exec = executor(&local).with_state_store(Arc::clone(&local) as _);
+        let hw = 10_000_000_000i64;
+        local
+            .save_batch(&[dse_core::traits::Checkpoint {
+                table: "t".into(),
+                token: 1,
+                state: serde_json::json!({
+                    "source_name": "mes", "epoch": 3, "hw": 0, "holes": [],
+                    "last_batch_id": 5, "applied_batch_id": 5,
+                    "time_capture": {"hw_ts_micros": hw, "ledger": {}, "last_sweep_ms": null,
+                                     "paused_reason": null},
+                    "settle_window_secs": 7200,
+                    "hw_ts_micros_min": hw,
+                }),
+            }])
+            .await
+            .unwrap();
+        let refused = exec.load_time_purge_bound("t").await.unwrap();
+        assert!(refused.safe_cutoff_utc().is_err(), "no reconcile yet");
+
+        let put = |epoch: u32, through: i64| {
+            let local = Arc::clone(&local);
+            async move {
+                let key = time_reconcile_watermark_key("t");
+                let version = local.get(&key).await.unwrap().map(|e| e.version);
+                let wm = TimeReconcileWatermark {
+                    epoch,
+                    reconciled_through_micros: through + 1,
+                    reconciled_through_utc_micros: through,
+                };
+                local
+                    .put(&key, version, serde_json::to_value(wm).unwrap())
+                    .await
+                    .unwrap();
+            }
+        };
+        put(2, hw).await;
+        let other_epoch = exec.load_time_purge_bound("t").await.unwrap();
+        assert!(
+            other_epoch.safe_cutoff_utc().is_err(),
+            "a watermark of the previous epoch does not count"
+        );
+        let settled = hw - 7_200_000_000;
+        put(3, settled - 60_000_000).await;
+        let bound = exec.load_time_purge_bound("t").await.unwrap();
+        assert_eq!(
+            bound.safe_cutoff_utc().unwrap().cutoff_micros,
+            settled - 60_000_000,
+            "the watermark (UTC) limits the cutoff"
+        );
+        put(3, hw).await;
+        let bound = exec.load_time_purge_bound("t").await.unwrap();
+        assert_eq!(bound.safe_cutoff_utc().unwrap().cutoff_micros, settled);
     }
 
     /// An approved `dynamic_partition_ttl` purge carries the approved partitions too, so the

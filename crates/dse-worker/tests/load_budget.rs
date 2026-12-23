@@ -630,3 +630,108 @@ async fn enumerator_loop_lease_calls_track_tables_not_tables_times_workers() {
         "per-table enumerator cost must not grow with tables: {per_table:?}"
     );
 }
+
+fn table_config_json(name: &str, capture: &dse_core::CdcCaptureSpec) -> Value {
+    serde_json::json!({
+        "name": name, "source": "src", "mode": "cdc", "src_table": name, "cdc_table": null,
+        "uk_cols": ["ID"], "seq_column": null, "group_commit": "off",
+        "two_phase_commit": false, "paused": false, "cdc_capture": capture,
+    })
+}
+
+/// The capture-config watch of every running stream: 3000 tables on 3 workers, each stream
+/// asking every interval, must cost one `config_version` read per worker per interval while
+/// nothing changes, and a bounded number of batched reads per worker (not one per table) when
+/// the version moves.
+#[tokio::test(start_paused = true)]
+async fn capture_config_watch_reads_are_per_worker_not_per_table() {
+    const TABLES: usize = 3000;
+    const WORKERS: usize = 3;
+    let interval = Duration::from_secs(30);
+    let store = Arc::new(Counting::default());
+    let serial = dse_core::CdcCaptureSpec::default();
+    for i in 0..TABLES {
+        let name = format!("t{i:04}");
+        store
+            .inner
+            .put(
+                &dse_pipeline::control::sync_table_config_key(&name),
+                None,
+                table_config_json(&name, &serial),
+            )
+            .await
+            .unwrap();
+    }
+    let caches: Vec<_> = (0..WORKERS)
+        .map(|_| dse_worker::CaptureConfigCache::new(store.clone() as _, interval))
+        .collect();
+    let tables_of = |w: usize| (0..TABLES).filter(move |i| i % WORKERS == w);
+    let config_reads = |s: &Counting| -> u64 {
+        s.snapshot()
+            .iter()
+            .filter(|(k, _)| k.starts_with("ConfigStore::") && **k != "ConfigStore::put")
+            .map(|(_, v)| *v)
+            .sum()
+    };
+    let round = || async {
+        for (w, cache) in caches.iter().enumerate() {
+            for i in tables_of(w) {
+                cache.cdc_capture(&format!("t{i:04}")).await.unwrap();
+            }
+        }
+    };
+    let batches_per_worker = (TABLES / WORKERS).div_ceil(dse_worker::CAPTURE_CACHE_BATCH) as u64;
+
+    // Warm-up: the first stream on each worker loads its own table; the others register and
+    // are loaded together, in batches, at the next interval (until then `None`: keep running).
+    round().await;
+    assert_eq!(
+        config_reads(&store),
+        2 * WORKERS as u64,
+        "{:?}",
+        store.snapshot()
+    );
+    tokio::time::advance(interval).await;
+    let before = config_reads(&store);
+    round().await;
+    assert_eq!(
+        config_reads(&store) - before,
+        WORKERS as u64 * (1 + batches_per_worker)
+    );
+
+    // Steady state: 10 intervals without a change cost one version read per worker each.
+    for _ in 0..10 {
+        tokio::time::advance(interval).await;
+        let before = config_reads(&store);
+        round().await;
+        assert_eq!(config_reads(&store) - before, WORKERS as u64);
+    }
+    // Several streams asking within one interval add nothing.
+    let before = config_reads(&store);
+    round().await;
+    assert_eq!(config_reads(&store), before);
+
+    // A capture change bumps the version: each worker re-reads its tables in batches once,
+    // and the changed table is visible after at most one interval.
+    store
+        .inner
+        .put(
+            &dse_pipeline::control::sync_table_config_key("t0000"),
+            Some(1),
+            table_config_json("t0000", &dse_core::CdcCaptureSpec::time()),
+        )
+        .await
+        .unwrap();
+    tokio::time::advance(interval).await;
+    let before = config_reads(&store);
+    round().await;
+    assert_eq!(
+        config_reads(&store) - before,
+        WORKERS as u64 * (1 + batches_per_worker)
+    );
+    assert_eq!(
+        caches[0].cdc_capture("t0000").await.unwrap(),
+        Some(dse_core::CdcCaptureSpec::time())
+    );
+    assert!(batches_per_worker * (WORKERS as u64) < (TABLES as u64) / 100);
+}

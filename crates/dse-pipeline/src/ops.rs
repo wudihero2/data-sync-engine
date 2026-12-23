@@ -302,6 +302,12 @@ async fn execute_with_lease(
                 Some(id),
                 *start_time_ms,
                 now_ms(ctx),
+                entry
+                    .schema()
+                    .is_time_mode()
+                    .then(|| entry.cdc_capture.time_config())
+                    .transpose()?
+                    .map(|c| c.settle_window),
             )
             .await?;
             ctx.refresh_table(table).await?;

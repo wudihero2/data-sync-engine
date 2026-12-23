@@ -133,7 +133,7 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
   3. 拒絕 time → serial；
   4. 依變更內容決定要不要雙人覆核（`identity_changes`）：改 `mode`、改 `scn_column`、或把 `settle_window_secs` **調小**（縮小晚 commit 的安全網），都算 identity 變更，會建立 `UpdateTableIdentity` 覆核單（回 202，需帶 `reason`），另一人核准後才寫入設定；`sweep_interval_secs`、`safety_lag_ms`、`max_span_secs` 和調大 `settle_window_secs` 是單人可調的參數，直接生效（回 200）。
 - 主控台的表單編輯會保留原本的 `cdc_capture`，不會被重設。
-- 改完之後要重新啟動該表的 CDC stream 才會生效（worker 在 stream 啟動時重新 bootstrap，發現模式不同會重讀 queue table 描述）。
+- 改完之後不必手動重啟：執行中的 stream 會自己發現設定變了，在 checkpoint 邊界重啟（見 7.11）。
 
 ### 7.2 引擎流程（`crates/dse-engine/src/cdc/time_mode.rs`）
 
@@ -162,7 +162,7 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
   - 這段重疊的變更會再抓一次；log 有重複無妨，新世代的 `__seq` 比較大，raw 會收斂到來源的值。
   - 沒有 coverage point（serial stream 從來沒有完成一輪讀取）時拒絕。
 - **time → serial**：拒絕（API 和引擎都擋）。要換回 serial，請準備有 `SERIAL_ID` 的 queue table 再重新初始化。
-- **DataInit、SwitchSource**：time 表都拒絕。DataInit 的追平需要 `SERIAL_ID` 的低水位；SwitchSource 的回捲也是用號碼。這兩個功能之後要改成時間版。
+- **DataInit、SwitchSource**：已支援，見 7.9、7.10。
 - **刪除暫停**：結算時 Oracle 的筆數比 ledger 少，表示窗口內的 queue 列被刪除或搬移。該表的時間擷取暫停，發 `DSE-013`（critical），之後不會結算這些桶，直到重新建立基準。
 
 ### 7.5 指標
@@ -173,8 +173,8 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 
 ### 7.6 尚未處理（風險）
 
-- **Purge / Reconcile**：時間版的 Oracle purge（`dse-source-oracle::purge`、worker `purge_executor`）和時間版對帳（`dse-reconcile::time_mode`）由另一個工作（3930857）加入。purge 的安全下限是 `min(hw_ts − settle_window, reconciled_through)`：本工作讓 CDC checkpoint 額外存頂層 `settle_window_secs`，purge 也會讀 `time_capture.hw_ts_micros`。`reconciled_through_micros` 要由時間版對帳寫入；在那之前 purge 會拒絕執行（fail closed），不會刪到結算窗口內的列。對帳排程與 checkpoint 的銜接還沒接上。
-- **DQ / 主控台**：仍是號碼版，time 表的顯示（時間、未結算桶數）還沒做；目前看 `dse_cdc_time_*` 指標。
+- **Purge / Reconcile**：已接上，見 7.8。
+- **DQ / 主控台**：已支援 time 表（tc-ui、tc-dq 分支，已合入）。
 - **DST**：見 7.7。
 - **時鐘回跳**：見 3.3。
 - **多世代 rebaseline 的重複**：rebaseline 會重抓一整個結算窗口（預設 2 小時）的變更，負載等同一次追平，請在低峰做。
@@ -209,3 +209,74 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
   - `dse-engine/tests/time_capture.rs::naive_local_created_at_across_the_fall_back_hour_converges`：America/Los_Angeles，2026-11-01，有 SCN，三小時的流量。驗證每列只送一次、hot key 順序正確、沒有 `DSE-013`。
   - `native_time` 的單元測試（回撥、春天跳過）。
   - `check_dst_settle_window` 的單元測試。
+
+### 7.8 時間版對帳與 `reconciled_through`（TC-OPS2）
+
+- `Reconcile` 工作遇到 time 表時，改跑 `dse_pipeline::time_reconcile::run_reconcile_time`。它比對 Oracle queue table 與 Doris log（只看目前世代）的每分鐘筆數，數不合的桶再比 ROWID。
+- 比對範圍 `(lo, hi]`，用原生座標：
+  - `hi` = `hw_ts − settle_window`，向下對齊到桶的起點。比這更新的桶還在結算或補抓中，不比。
+  - `lo` = 這個世代已存的浮水印 − 1 µs（浮水印是不含端點的上界），沒有浮水印時用 `TimeCaptureState::start_micros`。比 `start_micros` 舊的列在 queue 裡，但從沒被這個世代擷取過，是由初始載入負責。
+  - Doris log 已被 purge 的範圍會跳過。
+  - 每次最多比 24 小時（`MAX_TIME_RECONCILE_SPAN`，每邊一條語句、最多 1,440 列），積壓的部分分多次追上。
+- 浮水印存在設定 key `dse-pipeline:reconcile-time:{table}`：`{epoch, reconciled_through_micros（原生）, reconciled_through_utc_micros}`。UTC 值是原生值的最早時間點，是保守值。
+  - 規則和 serial 版相同：排程執行會建立浮水印；接續的執行會推進它；在浮水印以下發現問題會往回退；指定 `window_minutes` 的執行不會新建。
+  - 浮水印不會越過缺列、未解決的桶、被截斷的 ROWID 清單或預算用完的桶。表暫停（`DSE-013`）時直接不比。
+  - 開始比對後世代若改變（SwitchSource、rebaseline），不寫入浮水印。
+- 缺列（已結算但不在 log 的 queue 列）只記警告：浮水印停在它前面，所以 purge 不會刪掉它。要修 raw 請做 DataInit（7.9）。
+- **Purge**：worker 的 `load_time_purge_bound` 讀這個浮水印的 UTC 值，而且只採用和 checkpoint 同一世代的浮水印。
+  - 沒有浮水印時 `safe_cutoff_utc` 拒絕執行，所以第一次 purge 前一定要先對帳；SwitchSource 或 rebaseline 之後也要重新對帳。
+  - checkpoint 的 `hw_ts_micros_min`（UTC）優先於原生的 `hw_ts_micros`。
+  - 原本可以由工作參數 `extra.time_bound` 自帶界線，這會繞過對帳，已移除。
+- `TimeCaptureState` 多了 `start_micros`（`TimeCaptureState::new` 時記下）。在它出現之前寫的 checkpoint 沒有這個值，對帳不會建立浮水印，purge 會一直拒絕，要 rebaseline 開新世代才行；這是 fail closed。
+- 測試：`dse-pipeline/tests/time_ops.rs` 的兩個 reconcile 測試，以及 worker 的 `time_purge_waits_for_the_reconcile_watermark_of_the_current_epoch`。
+
+### 7.9 DataInit（time 表）
+
+serial 版的 DataInit 以 `SERIAL_ID` 低水位 `P` 為界：snapshot 寫進 shadow，再把 log 裡 serial > `P` 的部分補上。time 表沒有號碼，做法如下。stream 照常在別的 worker 跑，**DataInit 不改 stream 的位置**。
+
+1. snapshot 寫進 shadow，`__seq` = `(epoch, 0, 0)`。
+2. snapshot 讀完後探測一次來源時間 `T`（原生座標）。等到 checkpoint 的 `hw_ts ≥ T`，而且 snapshot 結束後至少完成過一次結算掃描、沒有 rewind barrier、表沒有暫停，才往下走。
+3. 把這個世代**所有** log 列（不加 serial 過濾）套到 shadow。在獨占寫入閘門下再套一次，然後 swap。swap 之後照舊重套最近 `rewind_window` 的 log。
+
+**為什麼正確**：raw 是 MOW，同一個 key 留 `__seq` 最大的那列。
+- snapshot 的 `(epoch, 0, 0)` 比同世代任何 CDC 列都小，所以每個 key 的結果是「已寫進 log 的最新變更」；這個 key 沒有任何 log 變更時，就是 snapshot 的值。
+- 同一個 key 的變更由 row lock 排序。time 模式的 `__seq` 依 SCN 或語句時間排序，所以最新的變更 `__seq` 也最大（時鐘回跳的風險見 3.3）。
+- 套用 log 時可能套到比 snapshot 還舊的變更 `c1`，但這只會發生在比它新的 `c2` 還沒進 log 的時候。`c2` 遲早會進 log：stream 是至少一次，晚 commit 由掃描補抓。進 log 之後，它會以更大的 `__seq` 套到新的 Live，所以不會有永久的錯值。
+- 第 2 步的等待把這種暫時的舊值縮到最小：snapshot 結束前 commit 的變更都已進 log，晚 commit 的也被之後的那次掃描補到。
+- 不在 log 裡的列（例如 trigger 停用期間寫的）只會在 snapshot 裡；log 裡沒有它們的變更，結果就是 snapshot 的值。
+- 成本：套用全世代的 log，和 serial 版一樣（serial 也讀 batch `1..=latest`，再用 serial 過濾）。
+
+測試：
+- `time_ops.rs::data_init_of_a_time_table_under_writes_converges`（fake）：寫入不停，並有一筆長交易跨過 snapshot。
+- `time_capture_it.rs::time_capture_data_init_under_writes_converges`（live，約 40 秒）：trigger 停用時寫入 100 列，只有 snapshot 帶得進來；DataInit 期間持續更新、新增、刪除，並有一筆長交易。
+
+### 7.10 SwitchSource（time 表）
+
+- 世代 +1。新來源有自己的 queue table、ROWID 和時鐘，所以舊的 ledger 全部丟棄，新世代用新的時間擷取狀態：
+  - `anchor` = min(新來源的 `db_now`, 舊的 `hw_ts`)（原生座標）；
+  - `hw_ts` = `anchor − settle_window`，或操作員指定的 `start_time_ms`。
+- 這樣會重讀一個結算窗口：舊 stream 還沒結算的變更（包括晚 commit）都從新來源再讀一次。重複讀到沒關係，因為 log 是至少一次，而新世代的 `__seq` 比舊世代都大。
+- rewind apply barrier 設為 `anchor`：新的 `hw_ts` 追到 `anchor` 之前，log 不套到 raw，所以重讀的窗口不會讓 raw 暫時退回舊值（time 模式的 barrier 在 `time_mode.rs`）。
+- checkpoint 一開始就帶 `settle_window_secs` 與 `hw_ts_micros_min`。新世代沒有對帳浮水印，purge 會等到下一次對帳。
+- 新舊來源的 created-at 欄位座標必須相同，否則拒絕切換（`InvalidInput`，訊息說明兩邊的時區與型別）：
+  - 時間擷取狀態和 anchor 都是原生座標，只有「同一時區、同一型別」時才代表同一個時刻；
+  - 例外是兩邊都是 `TIMESTAMP WITH [LOCAL] TIME ZONE`（都用 UTC 座標），這時型別不同也可以；
+  - 目標來源若沒有描述這個欄位，也拒絕。檢查發生在查詢目標來源之前，checkpoint 不動；
+  - 真的要換時區時，改在目標來源上 rebaseline（切換後做 DataInit）。
+  - 實作：`dse_engine::check_switch_time_column`、`EngineSource::time_column`（從已註冊的描述取得，不查資料庫）。
+- 實作：`dse_engine::plan_switch_time`；pipeline 的 `switch_checkpoint` 遇到 time 表就改用它。worker 註冊 mirror 來源時，也會用時間版的 queue 描述（`source_schema_time_cdc`）。
+- 測試：`time_ops.rs::switch_source_of_a_time_table_restarts_capture_on_the_new_source`，有一筆交易在兩個來源上跨過切換；`time_ops.rs::switch_source_to_a_different_time_zone_is_refused`；`dse-engine` `switch::tests::time_switch_needs_the_same_created_at_coordinates`。
+
+### 7.11 擷取設定變更不必重啟
+
+- 執行中的 stream 每隔 `config_watch_interval`（預設 30 秒）比對設定裡的 `cdc_capture` 和自己啟動時的設定。設定值來自每個 worker 共用一份的 `CaptureConfigCache`，所以讀取量和 worker 數成正比，和表數無關：
+  - 每個 worker 每個週期最多讀一次全域 `config_version`（progress key 不會讓它增加）；
+  - 只有版本變了，或有 stream 問到快取還沒載入的表時，才用 `get_many` 分批（每批 ≤ 256 個 key）重讀這個 worker 上的表；
+  - 其餘查詢都從記憶體回答。新啟動的 stream 在下一個週期前拿到 `None`，照常執行。
+- 若設定不同：
+  1. 先重新 bootstrap（worker 的 `LoaderConfigWatch` → `ensure_table_loaded`，preflight 會再跑一次）。
+  2. 成功後在兩個 step 之間停掉 job（存 checkpoint 與 coverage），再從 checkpoint 啟動新 job。
+- serial → time 會在新 job 裡 rebaseline；只改參數就直接生效。
+- reload 失敗（例如 preflight 不過）時，stream 繼續用舊設定跑，下個週期再試。
+- 所以 `cdc-capture` API 改完不必手動重啟，最多約 30 秒生效。
+- 測試：`time_ops.rs::capture_change_restarts_the_running_stream_at_a_checkpoint`；讀取量由 `dse-worker` `load_budget` `capture_config_watch_reads_are_per_worker_not_per_table` 鎖住。
