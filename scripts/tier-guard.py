@@ -198,9 +198,16 @@ def discover_tier1_from_scripts(root: Path, all_targets: list[TestTarget]) -> di
                     mapped[(pkg, t.target)] = f"tier1:{short}"
 
     # Oracle packages loop: `for package in source-oracle dq reconcile bench; do`
-    m_ora = re.search(r"for\s+package\s+in\s+([^;]+);\s*do[^\n]*\n(?:[^\n]*\n){0,8}[^\n]*run_step\s+\"oracle-", it_sh)
+    # The whole loop body up to its `done` must contain the run_step that runs every target
+    # (`--test '*'`) of "dse-$package", however many setup lines precede it.
+    m_ora = None
+    for m_loop in re.finditer(r"(?m)^(\s*)for\s+package\s+in\s+([^;\n]+);\s*do\b(.*?)^\1done\b", it_sh, re.S):
+        body = m_loop.group(3)
+        if re.search(r"run_step\s+\"oracle-[^\n]*\"dse-\$package\"[^\n]*--test\s+'\*'", body):
+            m_ora = m_loop
+            break
     if m_ora:
-        for short in m_ora.group(1).split():
+        for short in m_ora.group(2).split():
             pkg = f"dse-{short}"
             chunk = f"oracle-{short.removesuffix('-oracle')}"
             for t in by_pkg.get(pkg, []):
