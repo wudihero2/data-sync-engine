@@ -121,6 +121,47 @@ pub struct SyncTableConfig {
     /// When `None`, falls back to worker global `DSE_PIPELINE_MAX_WAIT_MS` or default (`2000` ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// Explicit operator acknowledgement of the autumn DST fall-back ordering risk for
+    /// time-mode CDC on a TZ-naive `TIMESTAMP`/`DATE` column in a DST-observing source timezone
+    /// without `CDC_SCN`. Recorded in audit and surfaced via `dse_table_dst_fallback_risk_accepted`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_dst_fallback_risk: bool,
+}
+
+/// Table config fields a single operator may change directly. Every other field (`source`,
+/// `mode`, `src_table`, `cdc_table`, `uk_cols`, `seq_column`, meta columns, and any field added
+/// later such as a CDC capture mode) is identity-level and needs two-person approval.
+pub const NON_IDENTITY_FIELDS: &[&str] = &[
+    "group_commit",
+    "two_phase_commit",
+    "paused",
+    "max_wait_ms",
+    "source_columns",
+];
+
+/// True when changing `field` of an existing table needs two-person approval (fail closed:
+/// unknown fields count as identity-level). Setters such as `cdc-capture` must use this.
+pub fn requires_approval(field: &str) -> bool {
+    !NON_IDENTITY_FIELDS.contains(&field)
+}
+
+/// Names of the identity-level fields (see [`requires_approval`]) that differ between `old`
+/// and `new`, sorted. Empty means a single operator may apply the edit.
+pub fn identity_changes(old: &SyncTableConfig, new: &SyncTableConfig) -> Vec<String> {
+    let a = serde_json::to_value(old).unwrap_or(Value::Null);
+    let b = serde_json::to_value(new).unwrap_or(Value::Null);
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return vec!["<unserializable>".into()];
+    };
+    let mut keys: BTreeSet<&String> = a.keys().collect();
+    keys.extend(b.keys());
+    keys.into_iter()
+        .filter(|k| {
+            requires_approval(k)
+                && a.get(*k).unwrap_or(&Value::Null) != b.get(*k).unwrap_or(&Value::Null)
+        })
+        .cloned()
+        .collect()
 }
 
 impl SyncTableConfig {
@@ -1095,6 +1136,7 @@ mod tests {
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            accept_dst_fallback_risk: false,
         };
         assert!(base.validate().is_err());
 

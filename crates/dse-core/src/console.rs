@@ -191,6 +191,9 @@ pub enum DangerousAction {
     Replay,
     Purge,
     RenameMetaColumns,
+    /// Change identity fields (`uk_cols`, `src_table`, `mode`, `source`, ...) of an existing
+    /// sync table. Applied to the table config on approval; it is not a worker job.
+    UpdateTableIdentity,
 }
 
 impl DangerousAction {
@@ -201,6 +204,7 @@ impl DangerousAction {
             "Replay" | "replay" => Ok(Self::Replay),
             "Purge" | "purge" => Ok(Self::Purge),
             "RenameMetaColumns" | "rename_meta_columns" => Ok(Self::RenameMetaColumns),
+            "UpdateTableIdentity" | "update_table_identity" => Ok(Self::UpdateTableIdentity),
             other => Err(Error::InvalidInput(format!(
                 "unsupported dangerous action '{other}'"
             ))),
@@ -214,6 +218,7 @@ impl DangerousAction {
             Self::Replay => "Replay",
             Self::Purge => "Purge",
             Self::RenameMetaColumns => "RenameMetaColumns",
+            Self::UpdateTableIdentity => "UpdateTableIdentity",
         }
     }
 }

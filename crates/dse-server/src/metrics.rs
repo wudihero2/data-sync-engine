@@ -16,6 +16,7 @@ pub struct TableMetricRow {
     pub lag_seconds: Option<u64>,
     pub holes: u64,
     pub suspect_holes: u64,
+    pub accept_dst_fallback_risk: bool,
 }
 
 /// Snapshot of runtime store metrics rendered alongside HTTP counters on `/metrics`.
@@ -32,6 +33,7 @@ pub struct Metrics {
     http_requests: RwLock<BTreeMap<(String, String, u16), u64>>,
     login_failures: AtomicU64,
     emergency_approvals: AtomicU64,
+    audit_append_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -53,6 +55,14 @@ impl Metrics {
 
     pub fn inc_emergency_approval(&self) {
         self.emergency_approvals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_audit_append_failure(&self) {
+        self.audit_append_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn audit_append_failures(&self) -> u64 {
+        self.audit_append_failures.load(Ordering::Relaxed)
     }
 
     /// Render counters in Prometheus text exposition format 0.0.4.
@@ -93,6 +103,14 @@ impl Metrics {
         out.push_str(&format!(
             "dse_approvals_emergency_total {}\n",
             self.emergency_approvals.load(Ordering::Relaxed)
+        ));
+        out.push_str(
+            "# HELP dse_audit_append_failures_total Audit appends that failed (high-impact operations fail closed).\n",
+        );
+        out.push_str("# TYPE dse_audit_append_failures_total counter\n");
+        out.push_str(&format!(
+            "dse_audit_append_failures_total {}\n",
+            self.audit_append_failures.load(Ordering::Relaxed)
         ));
         out.push_str("# HELP dse_audit_entries_total Total append-only audit log entries.\n");
         out.push_str("# TYPE dse_audit_entries_total counter\n");
@@ -173,6 +191,18 @@ impl Metrics {
             ));
         }
 
+        out.push_str(
+            "# HELP dse_table_dst_fallback_risk_accepted 1 when operator accepted autumn DST fall-back ordering risk on TZ-naive time-mode CDC without CDC_SCN.\n",
+        );
+        out.push_str("# TYPE dse_table_dst_fallback_risk_accepted gauge\n");
+        for row in &snap.tables {
+            let tbl = escape_label(&row.table);
+            let val = u8::from(row.accept_dst_fallback_risk);
+            out.push_str(&format!(
+                "dse_table_dst_fallback_risk_accepted{{table=\"{tbl}\"}} {val}\n"
+            ));
+        }
+
         out
     }
 }
@@ -202,6 +232,7 @@ mod tests {
                 lag_seconds: Some(12),
                 holes: 3,
                 suspect_holes: 1,
+                accept_dst_fallback_risk: true,
             }],
         });
 
@@ -213,5 +244,6 @@ mod tests {
         assert!(text.contains("dse_table_lag_seconds{table=\"lot_hist\"} 12\n"));
         assert!(text.contains("dse_table_holes{table=\"lot_hist\"} 3\n"));
         assert!(text.contains("dse_table_suspect_holes{table=\"lot_hist\"} 1\n"));
+        assert!(text.contains("dse_table_dst_fallback_risk_accepted{table=\"lot_hist\"} 1\n"));
     }
 }

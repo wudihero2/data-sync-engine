@@ -155,13 +155,18 @@ impl AppState {
         token_cfg: ApiTokenConfig,
     ) -> Self {
         let metrics = Arc::new(Metrics::new());
+        let audit_store: Arc<dyn crate::audit::AuditStore> =
+            Arc::new(crate::audit::CountingAuditStore::new(
+                Arc::clone(&bundle.audit_store),
+                Arc::clone(&metrics),
+            ));
         let config_repo = ConfigRepo::new(Arc::clone(&bundle.config_store));
         let users = UserService::new(Arc::clone(&bundle.config_store));
         let secrets: Arc<dyn SecretProvider> = Arc::new(ChainSecretProvider::default_standard());
         let notifications = NotificationDispatcher::new(config_repo.clone(), secrets);
         let approvals = ApprovalService::with_runtime(
             Arc::clone(&bundle.approval_store),
-            Arc::clone(&bundle.audit_store),
+            Arc::clone(&audit_store),
             Arc::clone(&metrics),
             notifications.clone(),
             Arc::clone(&bundle.work_queue),
@@ -171,7 +176,7 @@ impl AppState {
         let sessions = SessionManager::with_store(signing_key, session_ttl, bundle.session_store);
         let tokens = ApiTokenService::new(
             Arc::clone(&bundle.api_token_store),
-            Arc::clone(&bundle.audit_store),
+            Arc::clone(&audit_store),
             token_cfg,
         );
         let seed_seq = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(1) << 12;
@@ -188,7 +193,7 @@ impl AppState {
             users,
             approvals,
             notifications,
-            audit: bundle.audit_store,
+            audit: audit_store,
             sessions,
             tokens,
             rate_limiter,
@@ -594,8 +599,12 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
         }
     }
 
+    let mut dst_risk_tables = std::collections::BTreeSet::new();
     if let Ok(cfg_tables) = state.config_repo.list_tables().await {
         for t in cfg_tables {
+            if t.item.accept_dst_fallback_risk {
+                dst_risk_tables.insert(t.item.name.clone());
+            }
             table_names.insert(t.item.name);
         }
     }
@@ -637,6 +646,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        let accept_dst_fallback_risk = dst_risk_tables.contains(&table);
         tables.push(TableMetricRow {
             table,
             pending_splits,
@@ -644,6 +654,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             lag_seconds,
             holes: sum.hole_count as u64,
             suspect_holes: sum.suspect_hole_count as u64,
+            accept_dst_fallback_risk,
         });
     }
 
@@ -1582,6 +1593,7 @@ async fn tables_create(
         meta_columns: effective_meta,
         meta_columns_version: 1,
         max_wait_ms,
+        accept_dst_fallback_risk: false,
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
@@ -1706,6 +1718,8 @@ async fn tables_edit(
         return (StatusCode::NOT_FOUND, "table not found").into_response();
     };
     let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let existing_item = existing.item.clone();
+    let existing_version = existing.version;
     let max_wait_ms = match parse_opt_u64("max_wait_ms", form.max_wait_ms) {
         Ok(v) => v,
         Err(e) => {
@@ -1735,7 +1749,56 @@ async fn tables_edit(
         meta_columns: existing.item.meta_columns,
         meta_columns_version: existing.item.meta_columns_version,
         max_wait_ms,
+        accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
     };
+    // Identity-level fields (source, mode, src_table, cdc_table, uk_cols, seq_column, ...) are
+    // never applied by one operator: they go through two-person approval.
+    let changed = crate::models::identity_changes(&existing_item, &updated);
+    if !changed.is_empty() {
+        if existing_version != form.expected_version {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(t.err_conflict.to_string()),
+                None,
+            )
+            .await;
+        }
+        let current = crate::models::Versioned {
+            item: existing_item,
+            version: existing_version,
+        };
+        let reason = format!(
+            "console table edit: identity fields changed: {}",
+            changed.join(",")
+        );
+        return match state
+            .approvals
+            .request_identity_change(
+                &auth.session.username,
+                auth.role,
+                &current,
+                updated,
+                &reason,
+            )
+            .await
+        {
+            Ok(_) => Redirect::to("/approvals").into_response(),
+            Err(e) => {
+                render_tables_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(e.to_string()),
+                    None,
+                )
+                .await
+            }
+        };
+    }
     match state
         .config_repo
         .put_table(updated, Some(form.expected_version))

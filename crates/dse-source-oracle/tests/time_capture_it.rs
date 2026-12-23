@@ -737,3 +737,373 @@ async fn time_capture_tstz_index_only_plan_regression() {
         .unwrap();
     assert_eq!(max_probe.get("tz").copied().flatten(), Some(hi_utc));
 }
+
+#[tokio::test]
+async fn time_capture_dst_and_timezone_correctness() {
+    use chrono::NaiveDate;
+    use dse_core::time_capture::{
+        TimeCaptureConfig, TimeCaptureState, missing_rowids, on_backfill, on_fast_read, on_sweep,
+        sweep_window, time_seq,
+    };
+    use std::collections::BTreeMap;
+
+    let Some(env) = load_env() else { return };
+    let suf = rand_suffix();
+    let ts_biz = format!("DSE_IT_TCDST_TSB_{suf}");
+    let ts_cdc = format!("DSE_IT_TCDST_TSQ_{suf}");
+    let tz_biz = format!("DSE_IT_TCDST_TZB_{suf}");
+    let tz_cdc = format!("DSE_IT_TCDST_TZQ_{suf}");
+    let tp_biz = format!("DSE_IT_TCDST_TPB_{suf}");
+    let tp_cdc = format!("DSE_IT_TCDST_TPQ_{suf}");
+
+    let _guard = DropGuard {
+        dsn: env.dsn.clone(),
+        user: env.owner_user.clone(),
+        pass: env.owner_pass.clone(),
+        tables: vec![
+            ts_cdc.clone(),
+            ts_biz.clone(),
+            tz_cdc.clone(),
+            tz_biz.clone(),
+            tp_cdc.clone(),
+            tp_biz.clone(),
+        ],
+    };
+
+    let owner = owner_connect(&env);
+    for (biz, cdc, ts_type, idx_prefix) in [
+        (&ts_biz, &ts_cdc, "TIMESTAMP(6)", "IDX_DST_TS"),
+        (
+            &tz_biz,
+            &tz_cdc,
+            "TIMESTAMP(6) WITH TIME ZONE",
+            "IDX_DST_TZ",
+        ),
+        (&tp_biz, &tp_cdc, "TIMESTAMP(6)", "IDX_DST_TP"),
+    ] {
+        owner
+            .execute(
+                &format!("CREATE TABLE {biz} (ID NUMBER(10) PRIMARY KEY, VAL VARCHAR2(32))"),
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute(
+                &format!(
+                    "CREATE TABLE {cdc} (\
+                       CDC_CREATED_AT {ts_type} NOT NULL, \
+                       OP_TYPE CHAR(1) NOT NULL, \
+                       ID NUMBER(10) NOT NULL, \
+                       VAL VARCHAR2(32)\
+                     )"
+                ),
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute(
+                &format!("CREATE INDEX {idx_prefix}_{suf} ON {cdc} (CDC_CREATED_AT)"),
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute(
+                &format!("GRANT SELECT ON {biz} TO {}", env.reader_user),
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute(
+                &format!("GRANT SELECT ON {cdc} TO {}", env.reader_user),
+                &[],
+            )
+            .unwrap();
+    }
+
+    let naive_micros = |y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32| -> i64 {
+        NaiveDate::from_ymd_opt(y, mo, d)
+            .unwrap()
+            .and_hms_opt(h, mi, s)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros()
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. America/Los_Angeles + TIMESTAMP(6) (fall-back 2026-11-01 + spring-forward 2026-03-08)
+    // -------------------------------------------------------------------------
+    for (ts_lit, id, val) in [
+        ("TIMESTAMP '2026-11-01 00:55:10'", 1, "PRE_FB"),
+        ("TIMESTAMP '2026-11-01 01:15:10'", 2, "FB_PDT_1"),
+        ("TIMESTAMP '2026-11-01 01:15:20'", 3, "FB_PST_1"),
+        ("TIMESTAMP '2026-11-01 01:45:10'", 4, "FB_PDT_2"),
+        ("TIMESTAMP '2026-11-01 01:45:20'", 5, "FB_PST_2"),
+        ("TIMESTAMP '2026-11-01 02:05:10'", 6, "POST_FB"),
+        ("TIMESTAMP '2026-03-08 01:55:10'", 7, "PRE_GAP"),
+        ("TIMESTAMP '2026-03-08 03:05:10'", 8, "POST_GAP"),
+    ] {
+        owner
+            .execute(
+                &format!("INSERT INTO {ts_cdc} VALUES ({ts_lit}, 'I', {id}, '{val}')"),
+                &[],
+            )
+            .unwrap();
+    }
+    owner.commit().unwrap();
+
+    let la_client = make_client(&env, "America/Los_Angeles");
+    let ts_schema = la_client
+        .source_schema_time_cdc(
+            &env.owner_user,
+            &ts_biz,
+            &ts_cdc,
+            CdcTimeColumnNames::default(),
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // Contiguous native-local sub-windows across fall-back return all 6 rows exactly once.
+    let fb_lo = naive_micros(2026, 11, 1, 0, 50, 0);
+    let fb_mid = naive_micros(2026, 11, 1, 1, 30, 0);
+    let fb_hi = naive_micros(2026, 11, 1, 2, 10, 0);
+    let b1 = la_client
+        .read_time_cdc_range(&ts_schema, fb_lo, fb_mid)
+        .await
+        .unwrap();
+    let b2 = la_client
+        .read_time_cdc_range(&ts_schema, fb_mid, fb_hi)
+        .await
+        .unwrap();
+    let total_warnings: usize = b1
+        .iter()
+        .chain(b2.iter())
+        .map(|b| b.dst_warnings.len())
+        .sum();
+    assert_eq!(
+        total_warnings, 4,
+        "4 rows inside 01:00..02:00 must emit DST ambiguity warnings"
+    );
+    let fb_rows: Vec<_> = collect_rows(&b1)
+        .into_iter()
+        .chain(collect_rows(&b2))
+        .collect();
+    assert_eq!(fb_rows.len(), 6);
+    let fb_ids: HashSet<i64> = fb_rows.iter().map(|r| r.3).collect();
+    assert_eq!(fb_ids, HashSet::from([1, 2, 3, 4, 5, 6]));
+
+    // Bucket counts match native-local minute buckets.
+    let fb_buckets: BTreeMap<i64, u64> = la_client
+        .read_time_cdc_bucket_counts(&ts_schema, fb_lo, fb_hi, TIME_CDC_BUCKET_SECS)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        fb_buckets,
+        BTreeMap::from([
+            (naive_micros(2026, 11, 1, 0, 55, 0), 1),
+            (naive_micros(2026, 11, 1, 1, 15, 0), 2),
+            (naive_micros(2026, 11, 1, 1, 45, 0), 2),
+            (naive_micros(2026, 11, 1, 2, 5, 0), 1),
+        ])
+    );
+
+    // ROWID diff finds a deliberately omitted row inside the ambiguous 01:15 bucket,
+    // and TimeCaptureState sweep + backfill converges cleanly.
+    let bkt_0115_lo = naive_micros(2026, 11, 1, 1, 15, 0) - 1;
+    let bkt_0115_hi = naive_micros(2026, 11, 1, 1, 16, 0) - 1;
+    let page = la_client
+        .read_time_cdc_rowids(&ts_schema, bkt_0115_lo, bkt_0115_hi, 100)
+        .await
+        .unwrap();
+    assert_eq!(page.rowids.len(), 2);
+    let simulated_doris = vec![page.rowids[0].clone()];
+    let missing = missing_rowids(&page.rowids, &simulated_doris);
+    assert_eq!(missing, vec![page.rowids[1].clone()]);
+    let fetched = collect_rows(
+        &la_client
+            .read_time_cdc_by_rowids(&ts_schema, &missing)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].0, page.rowids[1]);
+
+    // Verify TimeCaptureState sweep converges when 1 row was missed in 01:15 bucket.
+    let tc_cfg = TimeCaptureConfig::default();
+    let mut tc_st = TimeCaptureState::new(fb_lo);
+    let mut initial_ledger = fb_buckets.clone();
+    *initial_ledger
+        .get_mut(&naive_micros(2026, 11, 1, 1, 15, 0))
+        .unwrap() = 1;
+    on_fast_read(&mut tc_st, &tc_cfg, (fb_lo, fb_hi), &initial_ledger).unwrap();
+    let sw = sweep_window(&tc_st, fb_hi, &tc_cfg).unwrap();
+    let sw_out = on_sweep(&mut tc_st, &tc_cfg, &sw, 100_000, &fb_buckets).unwrap();
+    assert!(sw_out.deleted_buckets.is_empty());
+    assert_eq!(
+        sw_out.mismatched_buckets,
+        vec![(naive_micros(2026, 11, 1, 1, 15, 0), 2, 1)]
+    );
+    on_backfill(
+        &mut tc_st,
+        &tc_cfg,
+        naive_micros(2026, 11, 1, 1, 15, 0),
+        1,
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        tc_st.ledger.get(&naive_micros(2026, 11, 1, 1, 15, 0)),
+        Some(&2)
+    );
+
+    // Spring-forward gap (2026-03-08 01:55 -> 03:05): every row read once, 0 warnings, strictly monotonic time_seq.
+    let sp_lo = naive_micros(2026, 3, 8, 1, 50, 0);
+    let sp_hi = naive_micros(2026, 3, 8, 3, 10, 0);
+    let sp_batches = la_client
+        .read_time_cdc_range(&ts_schema, sp_lo, sp_hi)
+        .await
+        .unwrap();
+    assert_eq!(
+        sp_batches
+            .iter()
+            .map(|b| b.dst_warnings.len())
+            .sum::<usize>(),
+        0
+    );
+    let sp_rows = collect_rows(&sp_batches);
+    assert_eq!(sp_rows.len(), 2);
+    let sp_pre_ts = sp_rows.iter().find(|r| r.3 == 7).unwrap().2;
+    let sp_post_ts = sp_rows.iter().find(|r| r.3 == 8).unwrap().2;
+    assert!(
+        time_seq(1, sp_post_ts, None, 0).unwrap() > time_seq(1, sp_pre_ts, None, 0).unwrap(),
+        "spring-forward time_seq must be strictly monotonic"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. America/Los_Angeles + TIMESTAMP(6) WITH TIME ZONE (unambiguous UTC buckets)
+    // -------------------------------------------------------------------------
+    for (ts_lit, id, val) in [
+        ("TIMESTAMP '2026-11-01 01:30:10 -07:00'", 11, "TZ_PDT"), // 08:30:10 UTC
+        ("TIMESTAMP '2026-11-01 01:30:10 -08:00'", 12, "TZ_PST"), // 09:30:10 UTC
+        ("TIMESTAMP '2026-03-08 01:55:10 -08:00'", 13, "TZ_SP1"), // 09:55:10 UTC
+        ("TIMESTAMP '2026-03-08 03:05:10 -07:00'", 14, "TZ_SP2"), // 10:05:10 UTC
+    ] {
+        owner
+            .execute(
+                &format!("INSERT INTO {tz_cdc} VALUES ({ts_lit}, 'I', {id}, '{val}')"),
+                &[],
+            )
+            .unwrap();
+    }
+    owner.commit().unwrap();
+
+    let tz_schema = la_client
+        .source_schema_time_cdc(
+            &env.owner_user,
+            &tz_biz,
+            &tz_cdc,
+            CdcTimeColumnNames::default(),
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let tz_fb_lo = naive_micros(2026, 11, 1, 8, 0, 0);
+    let tz_fb_hi = naive_micros(2026, 11, 1, 10, 0, 0);
+    let tz_batches = la_client
+        .read_time_cdc_range(&tz_schema, tz_fb_lo, tz_fb_hi)
+        .await
+        .unwrap();
+    assert_eq!(
+        tz_batches
+            .iter()
+            .map(|b| b.dst_warnings.len())
+            .sum::<usize>(),
+        0
+    );
+    let tz_rows = collect_rows(&tz_batches);
+    assert_eq!(tz_rows.len(), 2);
+    let pdt_ts = tz_rows.iter().find(|r| r.3 == 11).unwrap().2;
+    let pst_ts = tz_rows.iter().find(|r| r.3 == 12).unwrap().2;
+    assert_eq!(
+        pst_ts - pdt_ts,
+        3_600_000_000,
+        "PST row must be exactly +1h after PDT row in UTC"
+    );
+    assert!(time_seq(1, pst_ts, None, 0).unwrap() > time_seq(1, pdt_ts, None, 0).unwrap());
+
+    let tz_buckets: BTreeMap<i64, u64> = la_client
+        .read_time_cdc_bucket_counts(&tz_schema, tz_fb_lo, tz_fb_hi, TIME_CDC_BUCKET_SECS)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        tz_buckets,
+        BTreeMap::from([
+            (naive_micros(2026, 11, 1, 8, 30, 0), 1),
+            (naive_micros(2026, 11, 1, 9, 30, 0), 1),
+        ])
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Asia/Taipei + TIMESTAMP(6) (no-DST control)
+    // -------------------------------------------------------------------------
+    for (ts_lit, id, val) in [
+        ("TIMESTAMP '2026-11-01 01:15:10'", 21, "TPE_1"),
+        ("TIMESTAMP '2026-11-01 01:45:10'", 22, "TPE_2"),
+    ] {
+        owner
+            .execute(
+                &format!("INSERT INTO {tp_cdc} VALUES ({ts_lit}, 'I', {id}, '{val}')"),
+                &[],
+            )
+            .unwrap();
+    }
+    owner.commit().unwrap();
+
+    let tpe_client = make_client(&env, "Asia/Taipei");
+    let tp_schema = tpe_client
+        .source_schema_time_cdc(
+            &env.owner_user,
+            &tp_biz,
+            &tp_cdc,
+            CdcTimeColumnNames::default(),
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+    let tp_batches = tpe_client
+        .read_time_cdc_range(&tp_schema, fb_lo, fb_hi)
+        .await
+        .unwrap();
+    assert_eq!(
+        tp_batches
+            .iter()
+            .map(|b| b.dst_warnings.len())
+            .sum::<usize>(),
+        0
+    );
+    let tp_rows = collect_rows(&tp_batches);
+    assert_eq!(tp_rows.len(), 2);
+    let tp1_ts = tp_rows.iter().find(|r| r.3 == 21).unwrap().2;
+    let tp2_ts = tp_rows.iter().find(|r| r.3 == 22).unwrap().2;
+    // 2026-11-01 01:15:10 +08:00 == 2026-10-31 17:15:10 UTC
+    assert_eq!(tp1_ts, naive_micros(2026, 10, 31, 17, 15, 10));
+    assert!(time_seq(1, tp2_ts, None, 0).unwrap() > time_seq(1, tp1_ts, None, 0).unwrap());
+    let tp_buckets: BTreeMap<i64, u64> = tpe_client
+        .read_time_cdc_bucket_counts(&tp_schema, fb_lo, fb_hi, TIME_CDC_BUCKET_SECS)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        tp_buckets,
+        BTreeMap::from([
+            (naive_micros(2026, 11, 1, 1, 15, 0), 1),
+            (naive_micros(2026, 11, 1, 1, 45, 0), 1),
+        ])
+    );
+}
