@@ -170,7 +170,7 @@ if [[ $TC_SOAK_MODE -eq 1 ]]; then
         TC_CHAOS_DIR_NAME=".tc-soak-chaos-$$"
         TC_CHAOS_HOST_DIR="$PWD/$TC_CHAOS_DIR_NAME"
         mkdir -p "$TC_CHAOS_HOST_DIR"
-        export DSE_IT_TC_SOAK_CHAOS_DIR="/src/$TC_CHAOS_DIR_NAME"
+        export DSE_IT_TC_SOAK_CHAOS_DIR="/host-src/$TC_CHAOS_DIR_NAME"
         cleanup_tc_soak() {
             if [[ -n ${TC_CHAOS_WATCHER_PID:-} ]]; then
                 kill "$TC_CHAOS_WATCHER_PID" 2>/dev/null || true
@@ -215,7 +215,7 @@ fi
 # ---------------------------------------------------------------------------
 SCALE_DIR_NAME=".scale-tmp-$$"
 SCALE_HOST_DIR="$PWD/$SCALE_DIR_NAME"
-SCALE_CONT_DIR="/src/$SCALE_DIR_NAME"
+SCALE_CONT_DIR="/host-src/$SCALE_DIR_NAME"
 mkdir -p "$SCALE_HOST_DIR"
 if [[ $DATAINIT_MODE -eq 1 ]]; then
     export DSE_SCALE_MEM_PCT_LIMIT="${DSE_SCALE_MEM_PCT_LIMIT:-90}"
