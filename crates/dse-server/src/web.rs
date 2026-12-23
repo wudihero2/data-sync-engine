@@ -1217,10 +1217,16 @@ struct OverviewTableRow {
     name: String,
     source: String,
     mode: String,
+    is_time_capture: bool,
+    accept_dst_fallback_risk: bool,
     paused: bool,
     high_watermark: String,
     hole_count: usize,
     suspect_hole_count: usize,
+    unsettled_buckets: usize,
+    last_sweep_display: String,
+    time_paused_reason: String,
+    reconciled_through_display: String,
     last_batch_id: String,
     lag_display: String,
 }
@@ -1276,18 +1282,31 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         let cp = state.state_store.load(&v.item.name).await.ok().flatten();
         let sum =
             CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let is_time_capture =
+            v.item.is_time_capture() || sum.capture_mode == dse_core::CdcCaptureMode::Time;
+        let high_watermark = if !sum.has_checkpoint {
+            "-".into()
+        } else if is_time_capture {
+            sum.hw_ts_display.clone().unwrap_or_else(|| "-".into())
+        } else {
+            sum.high_watermark.to_string()
+        };
         tables.push(OverviewTableRow {
             name: v.item.name,
             source: v.item.source,
             mode: v.item.mode,
+            is_time_capture,
+            accept_dst_fallback_risk: v.item.accept_dst_fallback_risk,
             paused: v.item.paused,
-            high_watermark: if sum.has_checkpoint {
-                sum.high_watermark.to_string()
-            } else {
-                "-".into()
-            },
+            high_watermark,
             hole_count: sum.hole_count,
             suspect_hole_count: sum.suspect_hole_count,
+            unsettled_buckets: sum.unsettled_buckets,
+            last_sweep_display: sum.last_sweep_display.unwrap_or_else(|| "-".into()),
+            time_paused_reason: sum.time_paused_reason.unwrap_or_default(),
+            reconciled_through_display: sum
+                .reconciled_through_display
+                .unwrap_or_else(|| "-".into()),
             last_batch_id: if sum.has_checkpoint {
                 sum.last_batch_id.to_string()
             } else {
@@ -1308,18 +1327,30 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         let cp = state.state_store.load(&cp_table).await.ok().flatten();
         let sum =
             CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let is_time_capture = sum.capture_mode == dse_core::CdcCaptureMode::Time;
+        let high_watermark = if !sum.has_checkpoint {
+            "-".into()
+        } else if is_time_capture {
+            sum.hw_ts_display.clone().unwrap_or_else(|| "-".into())
+        } else {
+            sum.high_watermark.to_string()
+        };
         tables.push(OverviewTableRow {
             name: cp_table,
             source: "-".into(),
             mode: "-".into(),
+            is_time_capture,
+            accept_dst_fallback_risk: false,
             paused: false,
-            high_watermark: if sum.has_checkpoint {
-                sum.high_watermark.to_string()
-            } else {
-                "-".into()
-            },
+            high_watermark,
             hole_count: sum.hole_count,
             suspect_hole_count: sum.suspect_hole_count,
+            unsettled_buckets: sum.unsettled_buckets,
+            last_sweep_display: sum.last_sweep_display.unwrap_or_else(|| "-".into()),
+            time_paused_reason: sum.time_paused_reason.unwrap_or_default(),
+            reconciled_through_display: sum
+                .reconciled_through_display
+                .unwrap_or_else(|| "-".into()),
             last_batch_id: if sum.has_checkpoint {
                 sum.last_batch_id.to_string()
             } else {
@@ -1356,6 +1387,8 @@ struct TableRowView {
     name: String,
     source: String,
     mode: String,
+    is_time_capture: bool,
+    accept_dst_fallback_risk: bool,
     src_table: String,
     cdc_table: String,
     uk_cols: String,
@@ -1411,11 +1444,14 @@ async fn render_tables_page(
             ),
             None => (false, false, String::new(), Vec::new()),
         };
+        let is_time_capture = v.item.is_time_capture();
         items.push(TableRowView {
             idx,
             name: v.item.name,
             source: v.item.source,
             mode: v.item.mode,
+            is_time_capture,
+            accept_dst_fallback_risk: v.item.accept_dst_fallback_risk,
             src_table: v.item.src_table,
             cdc_table: v.item.cdc_table.unwrap_or_default(),
             uk_cols: v.item.uk_cols.join(", "),

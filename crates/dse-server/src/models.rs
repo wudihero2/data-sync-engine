@@ -1008,6 +1008,46 @@ pub struct CheckpointSummary {
     pub lag_display: String,
     pub source_name: Option<String>,
     pub rewind_apply_barrier: Option<u64>,
+    pub capture_mode: dse_core::CdcCaptureMode,
+    pub hw_ts_micros: Option<i64>,
+    pub hw_ts_display: Option<String>,
+    pub unsettled_buckets: usize,
+    pub last_sweep_ms: Option<i64>,
+    pub last_sweep_display: Option<String>,
+    pub time_paused_reason: Option<String>,
+    pub reconciled_through_micros: Option<i64>,
+    pub reconciled_through_display: Option<String>,
+}
+
+fn format_utc_micros(us: i64) -> String {
+    DateTime::<Utc>::from_timestamp_micros(us)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| us.to_string())
+}
+
+fn format_utc_millis(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| ms.to_string())
+}
+
+fn format_time_pause_reason(val: &Value) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(reason) = serde_json::from_value::<dse_core::time_capture::PauseReason>(val.clone()) {
+        return match reason {
+            dse_core::time_capture::PauseReason::RowsDeleted {
+                bucket,
+                oracle,
+                ledger,
+            } => Some(format!(
+                "DSE-013: rows deleted in bucket {} (oracle={oracle}, ledger={ledger})",
+                format_utc_micros(bucket)
+            )),
+        };
+    }
+    Some(format!("DSE-013: {val}"))
 }
 
 #[derive(Deserialize)]
@@ -1076,12 +1116,42 @@ impl CheckpointSummary {
             }
         }
 
-        // Compute lag display from explicit lag_seconds, last_cdc_created_at_ms / updated_at_ms,
-        // Snowflake timestamp embedded in applied_batch_id (bits 22..63 when >= 2020-01-01 UTC),
-        // or pending unapplied batches if no timestamp is present in the checkpoint.
+        let tc_obj = state.get("time_capture").and_then(Value::as_object);
+        let capture_mode = if tc_obj.is_some() {
+            dse_core::CdcCaptureMode::Time
+        } else {
+            dse_core::CdcCaptureMode::Serial
+        };
+        let hw_ts_micros = tc_obj.and_then(|tc| tc.get("hw_ts_micros").and_then(Value::as_i64));
+        let hw_ts_utc_micros = state
+            .get("hw_ts_micros_min")
+            .and_then(Value::as_i64)
+            .or(hw_ts_micros);
+        let hw_ts_display = hw_ts_utc_micros.map(format_utc_micros);
+        let unsettled_buckets = tc_obj
+            .and_then(|tc| tc.get("ledger").and_then(Value::as_object))
+            .map_or(0, |m| m.len());
+        let last_sweep_ms = tc_obj.and_then(|tc| tc.get("last_sweep_ms").and_then(Value::as_i64));
+        let last_sweep_display = last_sweep_ms.map(format_utc_millis);
+        let time_paused_reason = tc_obj
+            .and_then(|tc| tc.get("paused_reason"))
+            .and_then(format_time_pause_reason);
+        let reconciled_through_micros = state
+            .get("reconciled_through_micros")
+            .and_then(Value::as_i64);
+        let reconciled_through_display = reconciled_through_micros.map(format_utc_micros);
+
+        // Compute lag display from explicit lag_seconds, time-capture hw_ts,
+        // last_cdc_created_at_ms / updated_at_ms, Snowflake timestamp embedded in
+        // applied_batch_id (bits 22..63 when >= 2020-01-01 UTC), or pending unapplied batches.
         const MIN_EPOCH_MS_2020: u64 = 1_577_836_800_000;
         let lag_seconds = if let Some(s) = state.get("lag_seconds").and_then(Value::as_u64) {
             Some(s)
+        } else if capture_mode == dse_core::CdcCaptureMode::Time
+            && let Some(ts_us) = hw_ts_utc_micros
+        {
+            let diff_us = now.timestamp_micros().saturating_sub(ts_us).max(0) as u64;
+            Some(diff_us / 1_000_000)
         } else if let Some(ts_ms) = state
             .get("last_cdc_created_at_ms")
             .or_else(|| state.get("updated_at_ms"))
@@ -1131,6 +1201,15 @@ impl CheckpointSummary {
             lag_display,
             source_name,
             rewind_apply_barrier,
+            capture_mode,
+            hw_ts_micros,
+            hw_ts_display,
+            unsettled_buckets,
+            last_sweep_ms,
+            last_sweep_display,
+            time_paused_reason,
+            reconciled_through_micros,
+            reconciled_through_display,
         }
     }
 }
@@ -1393,5 +1472,77 @@ mod tests {
         assert_eq!(sum.applied_batch_id, 899);
         assert_eq!(sum.lag_seconds, Some(42));
         assert_eq!(sum.lag_display, "42s");
+        assert_eq!(sum.capture_mode, dse_core::CdcCaptureMode::Serial);
+        assert!(sum.hw_ts_micros.is_none());
+    }
+
+    #[test]
+    fn checkpoint_summary_parses_time_capture_state_and_paused_reason() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 23, 1, 0, 0).unwrap();
+        let hw_us = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 59, 30)
+            .unwrap()
+            .timestamp_micros();
+        let bucket_us = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 58, 0)
+            .unwrap()
+            .timestamp_micros();
+        let sweep_ms = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 59, 40)
+            .unwrap()
+            .timestamp_millis();
+        let recon_us = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 0, 0)
+            .unwrap()
+            .timestamp_micros();
+        let cp = Checkpoint {
+            table: "orders_time".into(),
+            token: 11,
+            state: serde_json::json!({
+                "source_name": "MFGA",
+                "epoch": 3,
+                "hw": 0,
+                "holes": [],
+                "last_batch_id": 500,
+                "applied_batch_id": 500,
+                "hw_ts_micros_min": hw_us,
+                "reconciled_through_micros": recon_us,
+                "time_capture": {
+                    "hw_ts_micros": hw_us,
+                    "ledger": {
+                        "1766451480000000": 10,
+                        "1766451540000000": 4
+                    },
+                    "last_sweep_ms": sweep_ms,
+                    "paused_reason": {
+                        "kind": "rows_deleted",
+                        "bucket": bucket_us,
+                        "oracle": 7,
+                        "ledger": 10
+                    }
+                }
+            }),
+        };
+        let sum = CheckpointSummary::from_checkpoint(Some(&cp), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        assert!(sum.has_checkpoint);
+        assert_eq!(sum.capture_mode, dse_core::CdcCaptureMode::Time);
+        assert_eq!(sum.hw_ts_micros, Some(hw_us));
+        assert_eq!(sum.hw_ts_display.as_deref(), Some("2026-12-23T00:59:30Z"));
+        assert_eq!(sum.lag_seconds, Some(30));
+        assert_eq!(sum.lag_display, "30s");
+        assert_eq!(sum.unsettled_buckets, 2);
+        assert_eq!(sum.last_sweep_ms, Some(sweep_ms));
+        assert_eq!(
+            sum.last_sweep_display.as_deref(),
+            Some("2026-12-23T00:59:40Z")
+        );
+        assert_eq!(
+            sum.reconciled_through_display.as_deref(),
+            Some("2026-12-23T00:00:00Z")
+        );
+        let paused = sum.time_paused_reason.as_deref().unwrap();
+        assert!(paused.contains("DSE-013"));
+        assert!(paused.contains("oracle=7"));
+        assert!(paused.contains("ledger=10"));
     }
 }

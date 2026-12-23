@@ -180,6 +180,41 @@ impl CdcPositionProvider for StateStorePositionProvider {
         let Some(cp) = self.state_store.load(table).await? else {
             return Ok(None);
         };
+        if let Some(tc) = cp
+            .state
+            .get("time_capture")
+            .and_then(serde_json::Value::as_object)
+        {
+            let hw_ts_micros = tc.get("hw_ts_micros").and_then(serde_json::Value::as_i64);
+            let hw_ts_micros_min = cp
+                .state
+                .get("hw_ts_micros_min")
+                .and_then(serde_json::Value::as_i64)
+                .or(hw_ts_micros);
+            let unsettled_buckets = tc
+                .get("ledger")
+                .and_then(serde_json::Value::as_object)
+                .map_or(0, |m| m.len());
+            let time_capture_paused = tc.get("paused_reason").is_some_and(|v| !v.is_null());
+            let time_lag_seconds = cp
+                .state
+                .get("lag_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    let ts_us = hw_ts_micros_min?;
+                    let now_us = chrono::Utc::now().timestamp_micros();
+                    Some((now_us.saturating_sub(ts_us).max(0) as u64) / 1_000_000)
+                });
+            return Ok(Some(CdcPosition {
+                capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+                hw_ts_micros,
+                hw_ts_micros_min,
+                time_lag_seconds,
+                unsettled_buckets,
+                time_capture_paused,
+                ..CdcPosition::default()
+            }));
+        }
         let hw = cp.state.get("hw").and_then(serde_json::Value::as_u64);
         let mut holes = Vec::new();
         let mut truncated = false;
@@ -225,6 +260,7 @@ impl CdcPositionProvider for StateStorePositionProvider {
             applied_hw_serial: hw.map(|v| v as i64),
             open_holes: holes,
             open_holes_truncated: truncated,
+            ..CdcPosition::default()
         }))
     }
 }
@@ -498,9 +534,11 @@ impl DynamicDqExecutor {
                 source_timezone: src.timezone,
             },
             meta_columns,
+            capture_mode: tbl.cdc_capture.mode,
         };
 
-        if let Some(floor) = min_floor
+        if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Serial
+            && let Some(floor) = min_floor
             && floor > 1
             && let Ok((_, Some(max_ser))) = ora_dq.cdc_serial_bounds(&spec).await
         {
@@ -695,6 +733,45 @@ mod tests {
         assert_eq!(
             dse_dq::lag::classify_count(1_000, 1_000, &pos, 0),
             DqStatus::Pass
+        );
+    }
+
+    #[tokio::test]
+    async fn state_store_position_provider_parses_time_capture_checkpoint() {
+        let local = Arc::new(dse_coord_local::Local::default());
+        let hw_us = chrono::Utc::now().timestamp_micros() - 45_000_000;
+        local
+            .save_batch(&[dse_core::traits::Checkpoint {
+                table: "mfg__time_orders".into(),
+                token: 2,
+                state: json!({
+                    "hw": 0,
+                    "hw_ts_micros_min": hw_us,
+                    "time_capture": {
+                        "hw_ts_micros": hw_us,
+                        "ledger": { "1766447940000000": 10, "1766448000000000": 5 },
+                        "last_sweep_ms": 1766448050000i64,
+                        "paused_reason": null
+                    }
+                }),
+            }])
+            .await
+            .unwrap();
+
+        let provider = StateStorePositionProvider { state_store: local };
+        let pos = provider
+            .position_for("mfg__time_orders")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pos.is_time_capture());
+        assert_eq!(pos.hw_ts_micros, Some(hw_us));
+        assert_eq!(pos.unsettled_buckets, 2);
+        assert!(!pos.time_capture_paused);
+        assert!(pos.time_lag_seconds.unwrap() >= 40);
+        assert_eq!(
+            dse_dq::lag::classify_count(105, 100, &pos, 0),
+            DqStatus::Lag
         );
     }
 }

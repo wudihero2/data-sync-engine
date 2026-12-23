@@ -49,6 +49,27 @@ groups:
           summary: "Table {{ $labels.table }} has {{ $value }} suspect CDC holes"
           description: "Check Oracle V$TRANSACTION for long-running or rolled-back transactions before purging (docs/runbook.md 4.4)."
 
+      # Time-capture unsettled buckets persisting across sweeps.
+      - alert: DseTimeCaptureUnsettledBuckets
+        expr: max by (table) (dse_cdc_time_unsettled_buckets) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Table {{ $labels.table }} has {{ $value }} unsettled time-capture buckets"
+          description: "dse_cdc_time_unsettled_buckets stayed above 0 for 30 m; inspect late commits and sweep logs (docs/cdc-time-capture.md 7)."
+
+      # DSE-013: Queue rows deleted or moved inside the time-capture settle window.
+      - alert: DseTimeCapturePaused
+        expr: max by (table) (dse_cdc_time_paused) > 0
+        for: 1m
+        labels:
+          severity: critical
+          dse_code: DSE-013
+        annotations:
+          summary: "Time-capture stream paused on {{ $labels.table }} (DSE-013)"
+          description: "Oracle counted fewer queue rows than the ledger inside the settle window; inspect purge/DDL activity and re-baseline (docs/cdc-time-capture.md 7.4)."
+
       # SwitchSource grace hole remaining open past max_transaction_duration (3600 s) + 900 s margin.
       - alert: DseSwitchHoleNotClosed
         expr: max by (table) (dse_switch_hole_open_seconds) > 4500
