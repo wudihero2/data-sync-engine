@@ -686,6 +686,22 @@ impl EngineSource for BoundedEngineSource {
         self.inner.current_time_ms()
     }
 
+    fn supports_grouped_probe(&self) -> bool {
+        self.inner.supports_grouped_probe()
+    }
+
+    // One grouped statement per chunk takes one Oracle slot, like any other source statement.
+    async fn probe_changes(
+        &self,
+        tables: &[dse_engine::ProbeRequest],
+    ) -> Result<std::collections::BTreeMap<String, dse_engine::ProbeMax>> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self.inner.probe_changes(tables).await;
+        slot.release().await;
+        res
+    }
+
     // Time-capture statements take an Oracle slot like every other source statement.
     async fn time_probe(&self, table: &str) -> Result<TimeProbe> {
         let slot = self.acquire_slot().await?;
@@ -892,7 +908,8 @@ impl DynamicPipelineLoader {
         );
         let connector = OracleConnector::new(ora_cfg, Arc::clone(&self.secrets))?
             .with_pool(self.oracle_pool_limit)?;
-        let ora_source = OracleEngineSource::new(OracleClient::new(connector));
+        let ora_source = OracleEngineSource::new(OracleClient::new(connector))
+            .with_grouped_probe(src.change_probe);
         let mut guard = self.sources.lock().await;
         let cached = guard.entry(src.name.clone()).or_insert(ora_source).clone();
         Ok(cached)

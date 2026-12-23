@@ -723,3 +723,28 @@ impl CdcStreamJob {
         Ok(true)
     }
 }
+
+impl TimeRun {
+    /// The grouped-probe position, `None` while the stream must keep stepping on its own.
+    pub(super) fn probe_position(&self) -> Option<crate::traits::ProbePosition> {
+        let state = self.state.as_ref()?;
+        if state.is_paused() || !self.pending.is_empty() || !self.ranges.is_empty() {
+            return None;
+        }
+        Some(crate::traits::ProbePosition::Time {
+            hw_ts_micros: state.hw_ts_micros,
+        })
+    }
+
+    /// Time until the next sweep is due (`ZERO` when due), `None` before the first probe.
+    pub(super) fn sweep_due_in(&self, now_ms: i64) -> Option<Duration> {
+        let state = self.state.as_ref()?;
+        if tc::sweep_due(state, now_ms, &self.cfg) {
+            return Some(Duration::ZERO);
+        }
+        let last = state.last_sweep_ms?;
+        let interval = ms_of(self.cfg.sweep_interval);
+        let remaining = last.saturating_add(interval).saturating_sub(now_ms);
+        Some(Duration::from_millis(u64::try_from(remaining).unwrap_or(0)))
+    }
+}

@@ -80,11 +80,13 @@ cargo test --offline -p dse-worker --test load_budget -- --nocapture   # prints 
 cargo test --offline -p dse-engine --test cdc_load_budget
 cargo test --offline -p dse-engine --test time_capture_load_budget
 cargo test --offline -p dse-pipeline --test cdc_idle_budget -- --nocapture
+cargo test --offline -p dse-pipeline --test cdc_probe_budget -- --nocapture   # grouped change probe
 ```
 
 | Backend | Path | Budget | Test |
 |---|---|---|---|
 | Coordination store (PG transactions, SQLite `BEGIN IMMEDIATE`, routed k8s/s3 leader calls) | heartbeat, idle work-queue poll, work-item renewals, rebalance, scheduler | `1.1·W·(1/5 + 1/0.2 + 1/1 + 2/5) + 1.1·T/5 + 2` calls/s. Measured with 3 workers: 29.0 calls/s for 50 tables, 39.2 calls/s for 100. Doubling `T` adds only the `T/5` renewals. | `dse-worker` `cluster_coordination_rate_stays_within_budget_and_is_linear_in_tables` |
+| Oracle source (idle CDC streams, grouped change probe) | 100 idle tables, 60 s steady state | `ceil(100/32) = 4` grouped `UNION ALL` statements per 5 s tick (serial and time tables in separate statements, at most 32 branches each), plus the 30 s safety-net poll per table: 248 statements against 1,296 per-table polls; a change wakes only its table within one tick; a failed probe wakes everyone; a lost wake costs at most `MAX_IDLE_INTERVAL` | `dse-pipeline` `cdc_probe_budget`, `probe::tests`, `dse-engine` `idle_time_job_reports_position_and_sweep_deadline` |
 | Coordination store | 15 s outage | attempted calls during the outage ≤ 1.1 × the healthy rate (fixed intervals, no amplification); every stream keeps an owner | `coordination_outage_does_not_amplify_requests` |
 | Coordination store | stream handed back by a full or cooling worker | ≤ 1 `fail` per two poll intervals | `full_worker_hands_streams_back_at_most_once_per_two_polls` |
 | Coordination store | built-in enumerator loop (executors without their own leases) | per worker per renew interval: one lease listing, one checkpoint read per held table, acquire attempts only for free tables; startup ≤ `W·T` attempts | `enumerator_loop_lease_calls_track_tables_not_tables_times_workers` |

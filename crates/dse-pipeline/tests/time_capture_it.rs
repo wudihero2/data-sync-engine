@@ -338,7 +338,9 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
         OracleConfig::new("MFGA", &env.dsn, &env.user, "mfga", &tz),
         secrets.clone(),
     )
-    .unwrap();
+    .unwrap()
+    // Idle streams share one grouped probe (serial and time tables alike).
+    .with_grouped_probe(true);
     let settings = PipelineSettings {
         poll_interval: Duration::from_millis(200),
         max_wait: Duration::from_millis(300),

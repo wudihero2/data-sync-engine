@@ -16,6 +16,7 @@
 
 use crate::context::{PipelineContext, TableEntry};
 use crate::control::{OpState, PendingOomPause, TableControl};
+use crate::probe::MAX_IDLE_INTERVAL;
 use dse_coord_local::Local;
 use dse_core::traits::{Checkpoint, LeaseStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split};
@@ -133,6 +134,15 @@ impl EngineSource for PrefetchSource {
     fn current_time_ms(&self) -> i64 {
         self.inner.current_time_ms()
     }
+    fn supports_grouped_probe(&self) -> bool {
+        self.inner.supports_grouped_probe()
+    }
+    async fn probe_changes(
+        &self,
+        tables: &[dse_engine::ProbeRequest],
+    ) -> Result<BTreeMap<String, dse_engine::ProbeMax>> {
+        self.inner.probe_changes(tables).await
+    }
     async fn time_probe(&self, table: &str) -> Result<TimeProbe> {
         self.inner.time_probe(table).await
     }
@@ -188,6 +198,8 @@ pub struct CdcHandle {
     errors: AtomicU64,
     ops_run: AtomicU64,
     backlog: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Wakes an idle stream sleeping on the grouped probe (probe hit or stop).
+    wake: Arc<tokio::sync::Notify>,
 }
 
 fn ms(d: Duration) -> i64 {
@@ -225,6 +237,7 @@ impl CdcHandle {
             errors: AtomicU64::new(0),
             ops_run: AtomicU64::new(0),
             backlog: Arc::default(),
+            wake: Arc::default(),
         });
         let running = handle.start_job(&entry).await?;
         *handle.job.lock().await = Some(running);
@@ -243,6 +256,7 @@ impl CdcHandle {
     /// Ask [`Self::run`] to return after its current step.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
     }
 
     pub fn stats(&self) -> StreamStats {
@@ -697,7 +711,13 @@ impl CdcHandle {
                     } else if matches!(outcome, CdcStepOutcome::Idle) {
                         // A quiet table backs off to `IDLE_MAX_BACKOFF`; buffered rows
                         // still flush when due.
+                        let at_ceiling = idle_backoff.at_ceiling();
                         let idle = idle_backoff.next();
+                        // At the ceiling a source with a grouped probe takes over: the stream
+                        // sleeps until the probe sees a change (or `MAX_IDLE_INTERVAL`).
+                        if at_ceiling && self.idle_until_probe(ctx, poll).await {
+                            continue;
+                        }
                         self.job
                             .lock()
                             .await
@@ -749,6 +769,45 @@ impl CdcHandle {
             }
         }
         Ok(self.stats())
+    }
+
+    /// Sleep until the source's grouped probe sees a change for this table, the safety-net
+    /// interval passes or something scheduled is due (hole re-read, flush, sweep), whichever
+    /// is first. Returns `false` without waiting when the source has no grouped probe or the
+    /// job must keep polling on its own.
+    async fn idle_until_probe(&self, ctx: &PipelineContext, poll: Duration) -> bool {
+        let (source, position, due) = {
+            let guard = self.job.lock().await;
+            let Some(r) = guard.as_ref() else {
+                return false;
+            };
+            if !r.source.supports_grouped_probe() {
+                return false;
+            }
+            let Some(position) = r.job.probe_position() else {
+                return false;
+            };
+            (Arc::clone(&r.source), position, r.job.idle_wake_delay())
+        };
+        let limit = due
+            .unwrap_or(MAX_IDLE_INTERVAL)
+            .clamp(poll, MAX_IDLE_INTERVAL);
+        let _registration =
+            ctx.probes
+                .register(&source, &self.table, position, Arc::clone(&self.wake));
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() || self.is_stopped() || ctx.shutdown.is_shutdown() {
+                break;
+            }
+            // Short slices keep stop and shutdown prompt (the shutdown signal is polled).
+            tokio::select! {
+                () = self.wake.notified() => break,
+                () = tokio::time::sleep(left.min(Duration::from_secs(1))) => {}
+            }
+        }
+        true
     }
 
     /// Stop, save the checkpoint and coverage, release the lease and unregister.
@@ -980,6 +1039,11 @@ impl DoublingBackoff {
 
     pub(crate) fn reset(&mut self) {
         self.cur = self.min;
+    }
+
+    /// True once the next sleep is the ceiling (before jitter).
+    pub(crate) fn at_ceiling(&self) -> bool {
+        self.cur >= self.max
     }
 
     pub(crate) fn next(&mut self) -> Duration {

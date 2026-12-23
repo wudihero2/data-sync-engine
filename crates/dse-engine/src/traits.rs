@@ -341,6 +341,27 @@ pub trait EngineSource: Send + Sync {
     /// Current source clock timestamp in epoch milliseconds.
     fn current_time_ms(&self) -> i64;
 
+    // ---- Grouped change probe (idle streams of one source share one query per tick). Sources
+    // without it keep the defaults and every stream polls on its own.
+
+    /// True when [`Self::probe_changes`] works, so idle streams of this source may be woken by
+    /// the per-source probe instead of polling the queue table themselves.
+    fn supports_grouped_probe(&self) -> bool {
+        false
+    }
+
+    /// The newest position of each requested queue table, in one grouped query per
+    /// [`MAX_PROBE_GROUP`] tables and kind: `MAX(SERIAL_ID)` for serial tables,
+    /// `MAX(CDC_CREATED_AT)` (native micros) for time-capture tables. A table missing from the
+    /// result is treated as changed by the caller.
+    async fn probe_changes(&self, tables: &[ProbeRequest]) -> Result<BTreeMap<String, ProbeMax>> {
+        let _ = tables;
+        Err(Error::InvalidInput(format!(
+            "source {} does not support the grouped change probe",
+            self.source_name()
+        )))
+    }
+
     // ---- Time-capture mode (`docs/cdc-time-capture.md`). Times are UTC microseconds and
     // ranges are `(lo_exclusive, hi_inclusive]` on the queue table's `CDC_CREATED_AT`. Sources
     // without time-mode support keep the defaults, which refuse.
@@ -392,6 +413,45 @@ pub trait EngineSource: Send + Sync {
     async fn read_time_rowids(&self, table: &str, rowids: &[String]) -> Result<Vec<RecordBatch>> {
         let _ = rowids;
         Err(time_mode_unsupported(self.source_name(), table))
+    }
+}
+
+/// Most tables one grouped probe statement covers (the `UNION ALL` branch cap).
+pub const MAX_PROBE_GROUP: usize = 32;
+
+/// How far an idle stream has read: the position the grouped probe compares the source's
+/// newest value with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbePosition {
+    /// Serial mode: the contiguous high watermark.
+    Serial { hw: u64 },
+    /// Time mode: the fast-path high watermark in native created-at micros.
+    Time { hw_ts_micros: i64 },
+}
+
+/// Which probe a table needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeRequest {
+    pub table: String,
+    pub time_mode: bool,
+}
+
+/// The newest value of one queue table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeMax {
+    Serial(Option<u64>),
+    Time(Option<i64>),
+}
+
+impl ProbePosition {
+    /// True when the source may hold changes this position has not read. Fails open: a kind
+    /// mismatch counts as a change, an empty table as none.
+    pub fn is_behind(self, max: ProbeMax) -> bool {
+        match (self, max) {
+            (Self::Serial { hw }, ProbeMax::Serial(m)) => m.is_some_and(|m| m > hw),
+            (Self::Time { hw_ts_micros }, ProbeMax::Time(m)) => m.is_some_and(|m| m > hw_ts_micros),
+            _ => true,
+        }
     }
 }
 

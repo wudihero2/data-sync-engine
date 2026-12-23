@@ -398,6 +398,8 @@ pub struct PipelineContext {
     sources: Arc<RwLock<HashMap<String, Arc<dyn EngineSource>>>>,
     tables: Arc<RwLock<HashMap<String, TableEntry>>>,
     streams: Arc<RwLock<HashMap<String, std::sync::Weak<CdcHandle>>>>,
+    /// Grouped change probes of the idle streams of this context.
+    pub(crate) probes: crate::probe::ProbeCoordinator,
 }
 
 /// Coordination backends of a [`PipelineContext`].
@@ -458,6 +460,7 @@ impl PipelineContext {
             sources: Arc::default(),
             tables: Arc::default(),
             streams: Arc::default(),
+            probes: crate::probe::ProbeCoordinator::default(),
         }
     }
 

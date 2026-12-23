@@ -20,6 +20,7 @@ pub mod control;
 pub mod datainit;
 pub mod hooks;
 pub mod ops;
+pub mod probe;
 pub mod runners;
 pub mod schema;
 pub mod source;
