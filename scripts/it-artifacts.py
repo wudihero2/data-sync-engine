@@ -25,7 +25,7 @@ LINUX = {
 }
 LINUX.update({
     "dse-worker": ["dq_e2e_it", "pipeline_cdc_it", "purge_e2e_it", "scheduler", "worker_pg_it"],
-    "dse-pipeline": ["distributed", "e2e_it"],
+    "dse-pipeline": ["distributed", "e2e_it", "time_capture_it"],
     "dse-systest": ["chaos_it", "scale_out_it", "operator_flow_it"],
 })
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
