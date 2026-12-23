@@ -386,6 +386,7 @@ async fn console_stores_conformance() {
 async fn state_store_and_config_store_large_payload_round_trip() {
     let Some(env) = load_env() else { return };
     let pool = make_pool(&env);
+    let t0 = std::time::Instant::now();
     let db = unique_db_name();
     create_temp_db(&pool, &db).await;
 
@@ -420,6 +421,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             "test payload must exceed 4 MiB"
         );
 
+        eprintln!("[large] payload built {:?}", t0.elapsed());
         let cp = Checkpoint {
             table: ".dse-meta-leader-snapshot".into(),
             token: 7,
@@ -430,6 +432,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             .await
             .expect("save 4+ MiB checkpoint");
 
+        eprintln!("[large] ckpt saved {:?}", t0.elapsed());
         // Lower-token stale write must not overwrite the large chunked checkpoint.
         let stale = Checkpoint {
             table: ".dse-meta-leader-snapshot".into(),
@@ -445,6 +448,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             Some(cp)
         );
 
+        eprintln!("[large] stale+load {:?}", t0.elapsed());
         // Large ConfigStore entry round-trips and enforces CAS version checks.
         let v1 = config_store
             .put("large:snapshot", None, big_snapshot.clone())
@@ -463,6 +467,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
         assert_eq!(loaded.version, 1);
         assert_eq!(loaded.value, big_snapshot);
 
+        eprintln!("[large] config put/get {:?}", t0.elapsed());
         // Transition back to an inline value under CAS.
         let v2 = config_store
             .put("large:snapshot", Some(1), json!({"compact": true}))
