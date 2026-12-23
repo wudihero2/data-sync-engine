@@ -636,6 +636,14 @@ pub(crate) fn time_cdc_created_lt_predicate(
     }
 }
 
+/// The database's current SCN, for the preflight of the time-capture SCN sequence layout (SCN
+/// below `2^48`, `dse_core::seq::SCN_LAYOUT_MAX_SCN`). `TIMESTAMP_TO_SCN` needs no grant (the
+/// reader has no `DBMS_FLASHBACK`); its few-second granularity does not matter for that bound.
+/// One row, no binds.
+pub fn build_current_scn_query() -> String {
+    "SELECT TIMESTAMP_TO_SCN(SYSTIMESTAMP) FROM DUAL".to_string()
+}
+
 /// Build the fast-path time-mode CDC range read query:
 /// `SELECT ROWIDTOCHAR(ROWID) AS "CDC_ROWID", ... FROM owner.cdc WHERE created > :1 AND created <= :2`
 /// (no `ORDER BY`; 2 binds: `:1` = lo, `:2` = hi).
@@ -1297,6 +1305,13 @@ mod tests {
         assert!(
             build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ts, 300).is_err()
         );
+    }
+
+    #[test]
+    fn current_scn_query_is_one_fixed_statement_without_grants_or_binds() {
+        let q = build_current_scn_query();
+        assert_eq!(q, "SELECT TIMESTAMP_TO_SCN(SYSTIMESTAMP) FROM DUAL");
+        assert!(!q.contains(':') && !q.contains("DBMS_FLASHBACK"));
     }
 
     #[test]

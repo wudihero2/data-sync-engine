@@ -988,6 +988,7 @@ fn identity_change_allowed(field: &str) -> bool {
                 | "meta_columns_version"
                 | "cdc_capture"
                 | "accept_dst_fallback_risk"
+                | "accept_tied_order_risk"
         )
 }
 
@@ -3008,6 +3009,9 @@ pub struct ApiCdcCaptureRequest {
     /// Set `accept_dst_fallback_risk` with the change (identity-level: needs approval).
     #[serde(default)]
     pub accept_dst_fallback_risk: Option<bool>,
+    /// Set `accept_tied_order_risk` with the change (identity-level: needs approval).
+    #[serde(default)]
+    pub accept_tied_order_risk: Option<bool>,
 }
 
 /// Set a CDC table's capture mode and time-capture knobs.
@@ -3061,6 +3065,9 @@ async fn api_tables_cdc_capture(
     next.cdc_capture = body.capture;
     if let Some(accept) = body.accept_dst_fallback_risk {
         next.accept_dst_fallback_risk = accept;
+    }
+    if let Some(accept) = body.accept_tied_order_risk {
+        next.accept_tied_order_risk = accept;
     }
     if next == table {
         let item = build_api_table(&state, current.version, table, Utc::now()).await;
@@ -3307,6 +3314,7 @@ mod cdc_capture_tests {
             max_wait_ms: None,
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
+            accept_tied_order_risk: false,
         }
     }
 

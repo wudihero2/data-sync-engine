@@ -11,7 +11,7 @@ use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::{DdlOptions, DdlReport, TableDdl};
 use dse_source_oracle::{
     CdcColumnNames, CdcTimeColumnNames, SourceSchema, SourceSchemaOptions, TableMeta,
-    TimeCaptureDstCheck,
+    TimeCaptureDstCheck, TimeCaptureOrderCheck,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,6 +42,11 @@ pub struct TableSpec {
     /// TZ-naive created-at column in a DST zone without `CDC_SCN`); otherwise such a table is
     /// refused (`SourceSchema::validate_time_capture_dst_safety`).
     pub accept_dst_fallback_risk: bool,
+    /// Operator acknowledgement that a time-capture table without `CDC_SCN` has a created-at
+    /// column coarser than microseconds (`DATE`, `TIMESTAMP(p < 6)`), so changes of one key in
+    /// the same unit tie (review TC-2); otherwise it is refused
+    /// (`SourceSchema::validate_time_capture_order_precision`). Identity-level: needs approval.
+    pub accept_tied_order_risk: bool,
 }
 
 impl TableSpec {
@@ -149,6 +154,27 @@ pub fn check_leading_indexes(
     warnings
 }
 
+/// The SCN `__seq` layout holds SCNs below `2^48` ([`dse_core::seq::SCN_LAYOUT_MAX_SCN`]):
+/// refuse a database already past it (the stream would fail on its first row), and warn when it
+/// is past half of it.
+pub fn check_scn_layout(table: &str, current_scn: u64) -> dse_core::Result<()> {
+    let max = dse_core::seq::SCN_LAYOUT_MAX_SCN;
+    if current_scn >= max {
+        return Err(dse_core::Error::InvalidInput(format!(
+            "{table}: the database SCN {current_scn} is not below 2^48 ({max}), the largest \
+             SCN the time-capture __seq layout with CDC_SCN holds; capture this table without \
+             scn_column"
+        )));
+    }
+    if current_scn >= max / 2 {
+        warn!(
+            table,
+            current_scn, "the database SCN is past half of the 2^48 time-capture SCN limit"
+        );
+    }
+    Ok(())
+}
+
 /// Read `spec`'s `SourceSchema` from `source`, check leading indexes on `SERIAL_ID` /
 /// `watermark_column`, register the table on the source, and ensure the Doris tables with ddl.rs.
 /// Existing tables are compared, never altered: drift is reported.
@@ -188,6 +214,19 @@ pub async fn bootstrap_table(
                 spec.cdc_capture.time_config()?.settle_window,
                 chrono::Datelike::year(&chrono::Utc::now()),
             )?;
+            match s.validate_time_capture_order_precision(spec.accept_tied_order_risk)? {
+                TimeCaptureOrderCheck::Safe => {}
+                TimeCaptureOrderCheck::AcceptedWithRisk { created_at_type } => warn!(
+                    table = %spec.table,
+                    created_at_type = ?created_at_type,
+                    "time capture without CDC_SCN on a created-at column coarser than \
+                     microseconds: changes of one key in the same unit tie (risk accepted; \
+                     ties are broken by ROWID and alerted as DSE-015)"
+                ),
+            }
+            if spec.cdc_capture.scn_column.is_some() {
+                check_scn_layout(&spec.table, source.client().current_scn().await?)?;
+            }
             match s.validate_time_capture_dst_safety(spec.accept_dst_fallback_risk)? {
                 TimeCaptureDstCheck::Safe => {}
                 TimeCaptureDstCheck::AcceptedWithRisk { timezone, .. } => warn!(
@@ -354,6 +393,17 @@ mod dst_settle_tests {
     use super::*;
     use std::time::Duration;
 
+    /// Review TC-2 (b): the SCN layout holds SCNs below 2^48.
+    #[test]
+    fn scn_layout_refuses_an_scn_at_or_above_2_pow_48() {
+        check_scn_layout("T", 0).unwrap();
+        check_scn_layout("T", 12_345_678_901).unwrap();
+        check_scn_layout("T", (1 << 48) - 1).unwrap();
+        let e = check_scn_layout("T", 1 << 48).unwrap_err();
+        assert!(e.to_string().contains("2^48"), "{e}");
+        assert!(check_scn_layout("T", u64::MAX).is_err());
+    }
+
     #[test]
     fn dst_naive_columns_need_a_settle_window_over_the_repeated_hour() {
         let la = chrono_tz::America::Los_Angeles;
@@ -434,6 +484,7 @@ mod mirror_error_tests {
             max_wait_ms: None,
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
+            accept_tied_order_risk: false,
         };
 
         // CDC without leading SERIAL_ID index -> warns (even if SERIAL_ID is 2nd column).

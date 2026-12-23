@@ -85,7 +85,7 @@
           <td class="cc-mono">{% if row.is_time_capture %}{{ row.unsettled_buckets }}{% else %}{{ row.hole_count }}{% endif %}</td>
           <td class="cc-mono">
             {% if row.is_time_capture %}
-              {% if !row.time_paused_reason.is_empty() %}<span class="cc-tag cc-tag-danger" title="{{ row.time_paused_reason }}">DSE-013</span>{% endif %}
+              {% if !row.time_paused_reason.is_empty() %}<span class="cc-tag cc-tag-danger" title="{{ row.time_paused_reason }}">{% if row.time_paused_reason.starts_with("DSE-014") %}DSE-014{% else %}DSE-013{% endif %}</span>{% endif %}
               <span class="small cc-muted">sweep: {{ row.last_sweep_display }} / recon: {{ row.reconciled_through_display }}</span>
             {% else if row.suspect_hole_count > 0 %}
               <span class="cc-tag cc-tag-danger">{{ row.suspect_hole_count }}</span>
@@ -95,7 +95,7 @@
           </td>
           <td class="cc-mono">{{ row.last_batch_id }}</td>
           <td class="cc-mono">{{ row.lag_display }}</td>
-          <td>{% if !row.time_paused_reason.is_empty() %}<span class="cc-tag cc-tag-danger" title="{{ row.time_paused_reason }}">DSE-013</span>{% else if row.paused %}<span class="cc-status cc-status-off">{{ t.paused }}</span>{% else %}<span class="cc-status cc-status-on">{{ t.active }}</span>{% endif %}</td>
+          <td>{% if !row.time_paused_reason.is_empty() %}<span class="cc-tag cc-tag-danger" title="{{ row.time_paused_reason }}">{% if row.time_paused_reason.starts_with("DSE-014") %}DSE-014{% else %}DSE-013{% endif %}</span>{% else if row.paused %}<span class="cc-status cc-status-off">{{ t.paused }}</span>{% else %}<span class="cc-status cc-status-on">{{ t.active }}</span>{% endif %}</td>
         </tr>
         {% endfor %}
         {% endif %}

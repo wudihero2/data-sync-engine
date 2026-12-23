@@ -111,8 +111,18 @@ const COLS: &str = "ORDER_ID NUMBER(19) NOT NULL, LOT_ID VARCHAR2(64), STATUS VA
 const LIST: &str = "ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT";
 
 /// Source table, queue table (template 01 without partitioning) and the trigger: template A
-/// (U-only) or template B (B row only when ORDER_ID changes).
-fn create_time_table(c: &oracle::Connection, t: &str, reader: &str, b_rows: bool) {
+/// (U-only) or template B (B row only when ORDER_ID changes); `scn` adds `CDC_SCN` from
+/// `DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER` (template 04; the IT owner has the grant).
+fn create_time_table(c: &oracle::Connection, t: &str, reader: &str, b_rows: bool, scn: bool) {
+    let (scn_col, scn_val, scn_decl) = if scn {
+        (
+            "CDC_SCN, ",
+            "v_scn, ",
+            " v_scn NUMBER(19) := DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER;",
+        )
+    } else {
+        ("", "", "")
+    };
     let img = |p: &str| {
         LIST.split(", ")
             .map(|col| format!(":{p}.{col}"))
@@ -121,7 +131,8 @@ fn create_time_table(c: &oracle::Connection, t: &str, reader: &str, b_rows: bool
     };
     let ins = |p: &str, op: &str| {
         format!(
-            "INSERT INTO {t}_CDC (CDC_CREATED_AT, OP_TYPE, {LIST}) VALUES (v_ts, '{op}', {});",
+            "INSERT INTO {t}_CDC (CDC_CREATED_AT, {scn_col}OP_TYPE, {LIST}) VALUES (v_ts, \
+             {scn_val}'{op}', {});",
             img(p)
         )
     };
@@ -137,13 +148,14 @@ fn create_time_table(c: &oracle::Connection, t: &str, reader: &str, b_rows: bool
     for sql in [
         format!("CREATE TABLE {t} ({COLS}, CONSTRAINT {t}_PK PRIMARY KEY (ORDER_ID))"),
         format!(
-            "CREATE TABLE {t}_CDC (CDC_CREATED_AT TIMESTAMP(6) NOT NULL, OP_TYPE CHAR(1) NOT \
-             NULL, {COLS}, CONSTRAINT {t}_CK CHECK (OP_TYPE IN ('I', 'B', 'U', 'D')))"
+            "CREATE TABLE {t}_CDC (CDC_CREATED_AT TIMESTAMP(6) NOT NULL, {} OP_TYPE CHAR(1) \
+             NOT NULL, {COLS}, CONSTRAINT {t}_CK CHECK (OP_TYPE IN ('I', 'B', 'U', 'D')))",
+            if scn { "CDC_SCN NUMBER(19)," } else { "" }
         ),
         format!("CREATE INDEX {t}_CDC_TS ON {t}_CDC (CDC_CREATED_AT)"),
         format!(
             "CREATE OR REPLACE TRIGGER {t}_TRG AFTER INSERT OR UPDATE OR DELETE ON {t} \
-             FOR EACH ROW DECLARE v_ts TIMESTAMP(6) := SYSTIMESTAMP; BEGIN \
+             FOR EACH ROW DECLARE v_ts TIMESTAMP(6) := SYSTIMESTAMP;{scn_decl} BEGIN \
              IF INSERTING THEN {} ELSIF UPDATING THEN {update} ELSIF DELETING THEN {} \
              END IF; END;",
             ins("NEW", "I"),
@@ -260,14 +272,17 @@ async fn time_capture_u_only_bu_and_late_commit_converge() {
     let started = Instant::now();
     let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
     let (tu, tb) = (format!("TU_{suffix}"), format!("TB_{suffix}"));
+    // Review TC-2 (b): a template-B table with CDC_SCN (the SCN __seq layout).
+    let ts = format!("TS_{suffix}");
     let db = format!("dse_it_{}", uuid::Uuid::new_v4().simple());
-    eprintln!("Oracle tables {tu}, {tb}; Doris database {db}");
+    eprintln!("Oracle tables {tu}, {tb}, {ts}; Doris database {db}");
 
-    let (e2, tu2, tb2) = (Arc::clone(&env), tu.clone(), tb.clone());
+    let (e2, tu2, tb2, ts2) = (Arc::clone(&env), tu.clone(), tb.clone(), ts.clone());
     let tz = tokio::task::spawn_blocking(move || {
         let c = owner_conn(&e2);
-        create_time_table(&c, &tu2, &e2.user, false);
-        create_time_table(&c, &tb2, &e2.user, true);
+        create_time_table(&c, &tu2, &e2.user, false, false);
+        create_time_table(&c, &tb2, &e2.user, true, false);
+        create_time_table(&c, &ts2, &e2.user, true, true);
         server_tz(&c)
     })
     .await
@@ -294,17 +309,18 @@ async fn time_capture_u_only_bu_and_late_commit_converge() {
             .unwrap();
     }
 
-    let (env2, doris2, db2, tu2, tb2) = (
+    let (env2, doris2, db2, tu2, tb2, ts2) = (
         Arc::clone(&env),
         doris.clone(),
         db.clone(),
         tu.clone(),
         tb.clone(),
+        ts.clone(),
     );
     let result = tokio::spawn(async move {
         tokio::time::timeout(
             Duration::from_secs(150),
-            body(env2, doris2, db2, tz, tu2, tb2),
+            body(env2, doris2, db2, tz, tu2, tb2, ts2),
         )
         .await
         .expect("test timed out");
@@ -321,6 +337,7 @@ async fn time_capture_u_only_bu_and_late_commit_converge() {
         let c = owner_conn(&e2);
         drop_time_table(&c, &tu);
         drop_time_table(&c, &tb);
+        drop_time_table(&c, &ts);
     })
     .await;
     eprintln!("total {:?}", started.elapsed());
@@ -329,7 +346,15 @@ async fn time_capture_u_only_bu_and_late_commit_converge() {
     }
 }
 
-async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, tb: String) {
+async fn body(
+    env: Arc<Env>,
+    doris: Doris,
+    db: String,
+    tz: String,
+    tu: String,
+    tb: String,
+    ts: String,
+) {
     let secrets = Arc::new(Secrets(HashMap::from([(
         "mfga".to_string(),
         env.password.clone(),
@@ -366,7 +391,7 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
     ctx.add_source(Arc::new(src.clone())).unwrap();
 
     let mut handles = Vec::new();
-    for t in [&tu, &tb] {
+    for t in [&tu, &tb, &ts] {
         let table = t.to_lowercase();
         let spec = TableSpec {
             table: table.clone(),
@@ -383,8 +408,12 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
                 replication_num: Some(1),
             },
             max_wait_ms: None,
-            cdc_capture: capture(),
+            cdc_capture: CdcCaptureSpec {
+                scn_column: (t == &ts).then(|| "CDC_SCN".to_string()),
+                ..capture()
+            },
             accept_dst_fallback_risk: false,
+            accept_tied_order_risk: false,
         };
         let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)
             .await
@@ -409,11 +438,26 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
         std::thread::sleep(Duration::from_secs(8));
         c.commit().unwrap();
     });
-    let (e2, tu2, tb2) = (Arc::clone(&env), tu.clone(), tb.clone());
+    let (e2, tu2, tb2, ts2) = (Arc::clone(&env), tu.clone(), tb.clone(), ts.clone());
     tokio::task::spawn_blocking(move || {
         let c = owner_conn(&e2);
         workload(&c, &tu2, false);
         workload(&c, &tb2, true);
+        workload(&c, &ts2, true);
+        // One transaction: key 7001 -> 7002 -> 7001, then two updates of 7001. Its
+        // statements may share one SCN; (SCN, created_at, op) must order them.
+        c.execute(&sql(INS, &ts2), &[&7_001_i64, &"TX", &"NEW", &100_i64])
+            .unwrap();
+        c.commit().unwrap();
+        c.execute(&sql(REKEY, &ts2), &[&7_002_i64, &7_001_i64])
+            .unwrap();
+        c.execute(&sql(REKEY, &ts2), &[&7_001_i64, &7_002_i64])
+            .unwrap();
+        c.execute(&sql(UPD, &ts2), &[&"MID", &200_i64, &7_001_i64])
+            .unwrap();
+        c.execute(&sql(UPD, &ts2), &[&"LAST", &300_i64, &7_001_i64])
+            .unwrap();
+        c.commit().unwrap();
     })
     .await
     .unwrap();
@@ -424,7 +468,7 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
     // Converge: raw_v equals the source for both tables (the late row needs a sweep after
     // its minute bucket completes, so allow up to 100 s).
     let start = Instant::now();
-    for t in [&tu, &tb] {
+    for t in [&tu, &tb, &ts] {
         let view = format!("`{db}_v`.`{}`", t.to_lowercase());
         loop {
             let (e2, t2) = (Arc::clone(&env), t.clone());
@@ -458,9 +502,30 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
         tb_rows.contains_key(&1_020) && !tb_rows.contains_key(&20),
         "key change applied"
     );
+    let ts_rows = doris_rows(&doris, &format!("`{db}_v`.`{}`", ts.to_lowercase())).await;
+    assert!(
+        ts_rows.contains_key(&7_001) && !ts_rows.contains_key(&7_002),
+        "A -> B -> A in one transaction leaves no phantom row: {:?}",
+        ts_rows.get(&7_002)
+    );
+    // The SCN layout reached Doris as positive LARGEINTs below 2^122 (the convergence above
+    // shows Doris orders them like the engine).
+    let r = doris
+        .query(&format!(
+            "SELECT CAST(MIN(__seq) > 0 AND MAX(__seq) < CAST('5316911983139663491615228241121378304' AS LARGEINT) AS INT) \
+             FROM `{db}`.`{}_log`",
+            ts.to_lowercase()
+        ))
+        .await
+        .unwrap();
+    let in_range: i64 = r[0].get(0).unwrap();
+    assert_eq!(
+        in_range, 1,
+        "SCN-layout __seq values are positive LARGEINTs below 2^122"
+    );
 
     // Every queue row reached the log exactly once (no crash in this run).
-    for t in [&tu, &tb] {
+    for t in [&tu, &tb, &ts] {
         let (e2, t2) = (Arc::clone(&env), t.clone());
         let queued: i64 = tokio::task::spawn_blocking(move || {
             owner_conn(&e2)
@@ -556,7 +621,7 @@ async fn time_capture_data_init_under_writes_converges() {
     let (e2, td2) = (Arc::clone(&env), td.clone());
     let tz = tokio::task::spawn_blocking(move || {
         let c = owner_conn(&e2);
-        create_time_table(&c, &td2, &e2.user, false);
+        create_time_table(&c, &td2, &e2.user, false, false);
         // 100 rows that never went through the queue: only the snapshot can bring them.
         c.execute(&format!("ALTER TRIGGER {td2}_TRG DISABLE"), &[])
             .unwrap();
@@ -638,6 +703,7 @@ async fn data_init_body(env: Arc<Env>, doris: Doris, db: String, tz: String, td:
         max_wait_ms: None,
         cdc_capture: capture(),
         accept_dst_fallback_risk: false,
+        accept_tied_order_risk: false,
     };
     bootstrap_into(&ctx, &src, &[], &doris, &spec)
         .await

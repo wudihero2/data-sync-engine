@@ -491,6 +491,161 @@ async fn database_clock_stepping_back_is_settled_by_the_sweep() {
     );
 }
 
+/// Review TC-2 (b): with `CDC_SCN`, all statements of one transaction can share an SCN. A key
+/// change A -> B and back B -> A in one transaction writes B1(A) U1(B) B2(B) U2(A) with one
+/// SCN; `(SCN, created_at, sub)` orders them, so B is tombstoned (no phantom row) and A holds
+/// the last value. The reads return rows in reverse order (no `ORDER BY` in Oracle).
+#[tokio::test]
+async fn scn_key_change_and_back_in_one_transaction_leaves_no_phantom_row() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, true));
+    h.oracle.set_scn_per_transaction(true);
+    h.oracle.set_reverse_time_reads(T, true);
+    let mut job = h.start(h.cfg(time_schema(T, true))).await;
+    h.run(&mut job, Duration::from_secs(3), S).await;
+    h.oracle.insert(T, "A", 1).unwrap();
+    h.run(&mut job, Duration::from_secs(4), S).await;
+    let tx = h.oracle.begin_tx(T);
+    h.oracle.tx_update(tx, "A", "B", 2).unwrap();
+    h.oracle.tx_update(tx, "B", "A", 3).unwrap();
+    h.oracle.commit_tx(tx).unwrap();
+    let scns: BTreeSet<u64> = h.oracle.queue_scns(T).into_iter().skip(1).collect();
+    assert_eq!(scns.len(), 1, "one SCN for the whole transaction: {scns:?}");
+    h.run(&mut job, Duration::from_secs(6), S).await;
+    h.assert_converged(T);
+    let raw = lot_raw_v(&h.doris, T);
+    assert!(!raw.contains_key("B"), "phantom row B: {raw:?}");
+    assert_eq!(raw["A"].value, 3);
+}
+
+/// Review TC-2 (b): the same key updated twice in one transaction (one SCN): the second
+/// update wins.
+#[tokio::test]
+async fn scn_same_key_updated_twice_in_one_transaction_keeps_the_last_value() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, true));
+    h.oracle.set_scn_per_transaction(true);
+    h.oracle.set_reverse_time_reads(T, true);
+    let mut job = h.start(h.cfg(time_schema(T, true))).await;
+    h.run(&mut job, Duration::from_secs(3), S).await;
+    h.oracle.insert(T, "K", 1).unwrap();
+    h.run(&mut job, Duration::from_secs(4), S).await;
+    let tx = h.oracle.begin_tx(T);
+    h.oracle.tx_update(tx, "K", "K", 2).unwrap();
+    h.oracle.tx_update(tx, "K", "K", 3).unwrap();
+    h.oracle.commit_tx(tx).unwrap();
+    h.run(&mut job, Duration::from_secs(6), S).await;
+    h.assert_converged(T);
+    assert_eq!(lot_raw_v(&h.doris, T)["K"].value, 3);
+    assert_eq!(
+        dse_engine::ops_metrics::time_seq_ties_total(T),
+        0,
+        "no tie with SCN + micros"
+    );
+}
+
+/// Review TC-2 (c): a created-at of millisecond precision without `CDC_SCN` (allowed only with
+/// `accept_tied_order_risk`): two transactions update one key in the same millisecond, so
+/// their `__seq` ties. The tie is counted, alerted (DSE-015) and broken by the queue ROWID
+/// instead of the (reversed) read order.
+#[tokio::test]
+async fn seq_tie_is_counted_alerted_and_broken_by_rowid() {
+    const TT: &str = "tie_hist";
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(TT, false));
+    h.oracle.set_created_at_millis(TT, true);
+    h.oracle.set_reverse_time_reads(TT, true);
+    let mut job = h.start(h.cfg(time_schema(TT, false))).await;
+    h.run(&mut job, Duration::from_secs(3), S).await;
+    h.oracle.insert(TT, "K", 1).unwrap();
+    h.run(&mut job, Duration::from_secs(4), S).await;
+    // same clock millisecond: no tick between the two committed updates
+    h.oracle.update(TT, "K", "K", 2).unwrap();
+    h.oracle.update(TT, "K", "K", 3).unwrap();
+    h.run(&mut job, Duration::from_secs(6), S).await;
+    h.assert_converged(TT);
+    assert_eq!(lot_raw_v(&h.doris, TT)["K"].value, 3);
+    assert!(dse_engine::ops_metrics::time_seq_ties_total(TT) >= 1);
+    let alerts = h.notifier.alerts();
+    assert_eq!(
+        alerts
+            .iter()
+            .filter(|(s, _)| s.contains("DSE-015") && s.contains(TT))
+            .count(),
+        1,
+        "{alerts:?}"
+    );
+}
+
+/// Review TC-4: the database clock jumps an hour ahead (`hw_ts` follows) and is corrected.
+/// Rows stamped after the correction are far below `hw_ts`, outside the sweep: capture pauses
+/// with DSE-014 instead of leaving them to the reconcile, and a re-baseline restarts one
+/// settle window before the clock seen at detection.
+#[tokio::test]
+async fn clock_stepped_back_far_below_hw_pauses_and_rebaseline_recovers() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, false));
+    let mut job = h.start(h.cfg(time_schema(T, false))).await;
+    h.run(&mut job, Duration::from_secs(3), S).await;
+    h.oracle.insert(T, "BEFORE", 1).unwrap();
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    h.oracle.step_db_clock(3_600_000_000);
+    h.oracle.insert(T, "AHEAD", 2).unwrap();
+    // max_span (30 s) per step: hw_ts catches up with the stepped clock
+    h.run(&mut job, Duration::from_secs(70), S).await;
+    let ahead_hw = job.time_capture_state().unwrap().hw_ts_micros;
+    h.oracle.step_db_clock(-3_600_000_000);
+    h.oracle.insert(T, "AFTER", 3).unwrap();
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    let st = job.time_capture_state().unwrap().clone();
+    assert!(
+        matches!(
+            st.paused_reason,
+            Some(dse_core::time_capture::PauseReason::ClockSteppedBack { hw_ts_micros, .. })
+                if hw_ts_micros == ahead_hw
+        ),
+        "{st:?}"
+    );
+    let alerts = h.notifier.alerts();
+    assert!(
+        alerts
+            .iter()
+            .any(|(s, _)| s.contains("DSE-014") && s.contains(T)),
+        "{alerts:?}"
+    );
+    assert!(
+        !alerts.iter().any(|(s, _)| s.contains("DSE-013")),
+        "{alerts:?}"
+    );
+    assert!(!lot_raw_v(&h.doris, T).contains_key("AFTER"));
+    assert_eq!(job.step_once(false).await.unwrap(), CdcStepOutcome::Paused);
+    // survives a restart, then the operator re-baselines
+    let mut job = h.crash_restart(job, h.cfg(time_schema(T, false))).await;
+    assert_eq!(job.step_once(false).await.unwrap(), CdcStepOutcome::Paused);
+    assert!(job.rebaseline_time_capture().await.unwrap());
+    let st = job.time_capture_state().unwrap();
+    assert!(!st.is_paused());
+    assert!(st.hw_ts_micros < ahead_hw - 3_000_000_000, "{st:?}");
+    h.oracle.insert(T, "LATER", 4).unwrap();
+    h.run(&mut job, Duration::from_secs(60), S).await;
+    h.assert_converged(T);
+    assert!(!job.time_capture_state().unwrap().is_paused());
+}
+
+/// TC-4 must not fire on a small step (40 s, `database_clock_stepping_back_is_settled_by_the_sweep`)
+/// nor on the DST fall-back hour of a TZ-naive column (`naive_local_created_at_across_the_fall_back_hour_converges`):
+/// the allowance is half the settle window plus one hour for TZ-naive columns.
+#[test]
+fn clock_step_allowance_covers_the_fall_back_hour_of_tz_naive_columns() {
+    use dse_core::time_capture::{DST_FALLBACK_MICROS, clock_step_allowance};
+    let c = tc_cfg();
+    assert_eq!(clock_step_allowance(&c, false), 450_000_000);
+    assert_eq!(
+        clock_step_allowance(&c, true),
+        450_000_000 + DST_FALLBACK_MICROS
+    );
+}
+
 /// A TZ-naive `CDC_CREATED_AT` in America/Los_Angeles across the autumn fall-back
 /// (2026-11-01, 01:00..02:00 local happens twice). The reader works in local wall-clock micros
 /// and returns the earliest UTC instant; the engine keeps `hw_ts`, the ledger and the sweep in

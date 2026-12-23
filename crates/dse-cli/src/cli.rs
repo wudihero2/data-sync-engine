@@ -258,6 +258,10 @@ pub struct TableCdcCaptureArgs {
     /// zone without an SCN column); needs approval.
     #[arg(long, default_value_t = false)]
     pub accept_dst_fallback_risk: bool,
+    /// Accept tied change order (created-at column coarser than microseconds, e.g. `DATE`,
+    /// without an SCN column; ties are broken by ROWID and alerted as DSE-015); needs approval.
+    #[arg(long, default_value_t = false)]
+    pub accept_tied_order_risk: bool,
 }
 
 #[derive(Debug, Args)]

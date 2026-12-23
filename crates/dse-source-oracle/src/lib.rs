@@ -38,7 +38,7 @@ pub use reader::{
 pub use schema::{
     CDC_ROLE_ROWID, CDC_ROLE_SCN, CDC_ROWID_ALIAS, CdcCaptureMode, CdcColumnNames, CdcTable,
     CdcTimeColumnNames, FIELD_META_CDC_ROLE, NumberMapping, SourceColumn, SourceSchema,
-    SourceSchemaOptions, UniqueKeyOrigin, rename_cdc_fields,
+    SourceSchemaOptions, TimeCaptureOrderCheck, UniqueKeyOrigin, rename_cdc_fields,
 };
 pub use sql::{ChangeProbeTarget, TIME_CDC_BUCKET_SECS, TimeChangeProbeTarget};
 pub use types::{OracleColumnType, OracleRowId};

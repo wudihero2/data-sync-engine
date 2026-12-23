@@ -33,6 +33,71 @@ pub fn encode(epoch: u32, order: u64, sub: u32) -> Result<i128> {
     }
     Ok((i128::from(epoch) << 96) | (i128::from(order) << 32) | i128::from(sub))
 }
+/// Bits of the SCN-ordered time-capture layout ([`encode_scn_time`]).
+pub const SCN_LAYOUT_EPOCH_BITS: u32 = 20;
+/// Largest-plus-one SCN the SCN layout holds (`2^48`).
+pub const SCN_LAYOUT_MAX_SCN: u64 = 1 << 48;
+/// Largest-plus-one UTC microsecond value the SCN layout holds (`2^53`, year 2255).
+pub const SCN_LAYOUT_MAX_MICROS: i64 = 1 << 53;
+const SCN_LAYOUT_EPOCH_SHIFT: u32 = 102;
+const SCN_LAYOUT_SCN_SHIFT: u32 = 54;
+
+/// `__seq` of a time-capture table ordered by `CDC_SCN` (docs/cdc-time-capture.md section 2):
+///
+/// ```text
+/// bit 121..102  epoch (20 bits)
+/// bit 101..54   SCN (48 bits)
+/// bit  53..1    CDC_CREATED_AT, UTC microseconds (53 bits)
+/// bit       0   op sub-order (B = 0, U = 1, I / D = 0)
+/// ```
+///
+/// 122 bits, so the value is a positive Doris `LARGEINT` (bit 127 is the sign) and compares
+/// as the tuple `(epoch, SCN, created_at, sub)`. Statements of one transaction can share an
+/// SCN; they run one after another in one session, so their `SYSTIMESTAMP` separates them.
+///
+/// Across epochs it stays above every value of a lower epoch in either layout: `E << 102`
+/// is at least `E << 96`, and the standard layout of epoch `E - 1` stays below `E << 96`. The
+/// reverse does not hold (a standard-layout value of epoch `E` is below SCN-layout values of
+/// epoch `E - 1` for `E >= 2`), so a table never changes from the SCN layout to the standard
+/// one within its history (refused on restore).
+pub fn encode_scn_time(epoch: u32, scn: u64, created_micros: i64, sub: u32) -> Result<i128> {
+    if epoch >= 1 << SCN_LAYOUT_EPOCH_BITS
+        || scn >= SCN_LAYOUT_MAX_SCN
+        || !(0..SCN_LAYOUT_MAX_MICROS).contains(&created_micros)
+        || sub > 1
+    {
+        return Err(Error::Overflow);
+    }
+    Ok((i128::from(epoch) << SCN_LAYOUT_EPOCH_SHIFT)
+        | (i128::from(scn) << SCN_LAYOUT_SCN_SHIFT)
+        | (i128::from(created_micros) << 1)
+        | i128::from(sub))
+}
+
+/// Inverse of [`encode_scn_time`]: `(epoch, scn, created_micros, sub)`.
+pub fn decode_scn_time(value: i128) -> Result<(u32, u64, i64, u32)> {
+    if !(0..1i128 << (SCN_LAYOUT_EPOCH_SHIFT + SCN_LAYOUT_EPOCH_BITS)).contains(&value) {
+        return Err(Error::Overflow);
+    }
+    Ok((
+        (value >> SCN_LAYOUT_EPOCH_SHIFT) as u32,
+        ((value >> SCN_LAYOUT_SCN_SHIFT) as u64) & (SCN_LAYOUT_MAX_SCN - 1),
+        ((value >> 1) as i64) & (SCN_LAYOUT_MAX_MICROS - 1),
+        (value & 1) as u32,
+    ))
+}
+
+/// The lowest `__seq` of `epoch` (snapshot rows): `encode(epoch, 0, 0)`, or
+/// `encode_scn_time(epoch, 0, 0, 0)` for SCN-ordered tables, so a snapshot of epoch `E` sorts
+/// below every change of `E` and above every value of lower epochs in its layout.
+pub fn epoch_floor(epoch: u32, scn_layout: bool) -> Result<i128> {
+    if scn_layout {
+        encode_scn_time(epoch, 0, 0, 0)
+    } else {
+        encode(epoch, 0, 0)
+    }
+}
+
 pub fn decode(value: i128) -> Result<(u32, u64, u32)> {
     if value < 0 {
         return Err(Error::Overflow);
@@ -117,6 +182,51 @@ mod tests {
         assert!(encode_bigint(0, 0, 2).is_err());
         assert!(decode(-1).is_err());
         assert!(decode_bigint(-1).is_err());
+    }
+
+    #[test]
+    fn scn_layout_bounds_sign_and_tuple_order() {
+        let max = encode_scn_time(
+            (1 << SCN_LAYOUT_EPOCH_BITS) - 1,
+            SCN_LAYOUT_MAX_SCN - 1,
+            SCN_LAYOUT_MAX_MICROS - 1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(max, (1i128 << 122) - 1);
+        assert!(
+            max > 0 && max <= i128::MAX >> 5,
+            "fits a positive LARGEINT with 5 spare bits"
+        );
+        assert_eq!(
+            decode_scn_time(max).unwrap(),
+            (
+                (1 << 20) - 1,
+                SCN_LAYOUT_MAX_SCN - 1,
+                SCN_LAYOUT_MAX_MICROS - 1,
+                1
+            )
+        );
+        assert!(encode_scn_time(1 << 20, 0, 0, 0).is_err());
+        assert!(encode_scn_time(0, SCN_LAYOUT_MAX_SCN, 0, 0).is_err());
+        assert!(encode_scn_time(0, 0, SCN_LAYOUT_MAX_MICROS, 0).is_err());
+        assert!(encode_scn_time(0, 0, -1, 0).is_err());
+        assert!(encode_scn_time(0, 0, 0, 2).is_err());
+        assert!(decode_scn_time(-1).is_err() && decode_scn_time(1 << 122).is_err());
+        // (scn, micros, sub) is lexicographic.
+        let s = |scn, us, sub| encode_scn_time(3, scn, us, sub).unwrap();
+        assert!(s(10, 5, 0) < s(10, 5, 1));
+        assert!(s(10, 5, 1) < s(10, 6, 0));
+        assert!(s(10, SCN_LAYOUT_MAX_MICROS - 1, 1) < s(11, 0, 0));
+        // An SCN-layout epoch floor is above every lower epoch in either layout and below
+        // every change of its own epoch.
+        for e in 1..50u32 {
+            let floor = epoch_floor(e, true).unwrap();
+            assert!(floor > encode(e - 1, u64::MAX, u32::MAX).unwrap());
+            assert!(floor > encode_scn_time(e - 1, SCN_LAYOUT_MAX_SCN - 1, 0, 1).unwrap());
+            assert!(floor < encode_scn_time(e, 1, 0, 0).unwrap());
+            assert_eq!(epoch_floor(e, false).unwrap(), encode(e, 0, 0).unwrap());
+        }
     }
     #[test]
     fn business_mapping() {

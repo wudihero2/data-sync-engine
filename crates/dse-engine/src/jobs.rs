@@ -424,7 +424,7 @@ impl FullJob {
             .poll_once(
                 move |split| async move {
                     let batches = source.read_split_all(&split).await?;
-                    let snapshot_seq = seq::encode(epoch, 0, 0)?;
+                    let snapshot_seq = schema.snapshot_seq(epoch)?;
                     let w = DirectWrite {
                         schema: &schema,
                         target: RawTarget::Shadow,
@@ -659,7 +659,7 @@ impl DataInitCdcSession {
             DataInitPhase::Snapshotting => {
                 if let Some(split) = self.pending_splits.pop() {
                     let batches = source.read_split_all(&split).await?;
-                    let snapshot_seq = seq::encode(self.epoch, 0, 0)?;
+                    let snapshot_seq = cdc.schema().snapshot_seq(self.epoch)?;
                     let w = DirectWrite {
                         schema: cdc.schema(),
                         target: RawTarget::Shadow,

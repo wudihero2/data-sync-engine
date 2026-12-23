@@ -18,10 +18,11 @@ use crate::session::{
 use crate::sql::{
     BindValue, ChangeProbeTarget, TimeChangeProbeTarget, build_cdc_exact_serial_query,
     build_cdc_holes_queries, build_cdc_serial_range_query, build_cdc_tail_query,
-    build_change_probe_queries, build_incremental_query, build_serial_minmax_query,
-    build_serial_probe_query, build_snapshot_query, build_time_cdc_bucket_count_query,
-    build_time_cdc_change_probe_queries, build_time_cdc_fetch_by_rowid_queries,
-    build_time_cdc_probe_query, build_time_cdc_range_estimate_query, build_time_cdc_range_query,
+    build_change_probe_queries, build_current_scn_query, build_incremental_query,
+    build_serial_minmax_query, build_serial_probe_query, build_snapshot_query,
+    build_time_cdc_bucket_count_query, build_time_cdc_change_probe_queries,
+    build_time_cdc_fetch_by_rowid_queries, build_time_cdc_probe_query,
+    build_time_cdc_range_estimate_query, build_time_cdc_range_query,
     build_time_cdc_rowid_list_query,
 };
 use crate::types::OracleColumnType;
@@ -1132,6 +1133,18 @@ impl OracleClient {
     /// **native coordinates** (UTC micros for zoned columns, source-local wall-clock micros for
     /// TZ-naive `TIMESTAMP` / `DATE`, like the range reads), from one statement without binds
     /// (the clock plus the index-only `MAX(created_at)`).
+    /// The database's current SCN (one statement, no binds; see [`build_current_scn_query`]).
+    pub async fn current_scn(&self) -> Result<u64> {
+        let sql = build_current_scn_query();
+        let conn = self.connector.checkout().await?.read_only();
+        conn.spawn(move |conn| {
+            conn.query_row_as::<u64>(&sql, &[])
+                .map_err(|e| Error::Backend(format!("current SCN query: {e}")))
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("current SCN task join error: {e}")))?
+    }
+
     pub async fn time_cdc_probe(&self, source: &SourceSchema) -> Result<(i64, Option<i64>)> {
         let plan = TimeCdcPlan::new(source)?;
         let sql = build_time_cdc_probe_query(

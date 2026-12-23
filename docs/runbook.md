@@ -167,7 +167,7 @@
 
 ---
 
-## 3. 告警代碼對照表（`DSE-001` ~ `DSE-013`）
+## 3. 告警代碼對照表（`DSE-001` ~ `DSE-015`）
 
 所有系統告警皆定義於 `dse-ops` 的統一目錄，可於主控台 `/notifications` 或 `GET /api/v1/alerts/catalogue` 查閱，並透過 Webhook（帶 `X-Dse-Signature` HMAC-SHA256 簽章與 `X-Dse-Alert-Code` / `X-Dse-Severity` 標頭）或 SMTP（STARTTLS）送出。設定新通道後請務必點擊「發送測試告警（Send Test Alert）」（免覆核、會寫入 `notification.test` 稽核）驗證端對端連通。
 
@@ -186,6 +186,8 @@
 | `DSE-011` | `warning` | 資料品質比對無法判定（DQ Inconclusive） | DQ 檢查回報 `inconclusive`：沒有比對到任何資料（例如 `cdc_vs_log` 時 CDC 表是空的），所以不算通過 | CDC 表映射錯誤或來源已清空、比對窗口內沒有資料、指紋設定不符 | 看告警詳情的 `summary` 原因；依第 4.3 節確認 CDC 表映射與指紋設定後重跑檢查，確認來源真的沒有資料時才可忽略 |
 | `DSE-012` | `warning` | 工作項目執行失敗（Work Item Failed） | Worker 上報 `dse_worker_work_items_failed_total` 增加 | 單一作業執行失敗（Oracle/Doris 錯誤、權限不足或參數無效） | 依第 1.2 節於 `/jobs` 檢視失敗項目與錯誤詳情，排除原因後重新送審或重試 |
 | `DSE-013` | `critical` | 時間擷取佇列列被刪除（Time Capture Rows Deleted） | 時間擷取（`cdc_capture.mode = time`）的結算掃描發現某個時間桶在 Oracle 佇列表的列數少於已寫入 log 的列數 | 有人在結算窗口內刪除佇列列（含 purge 腳本）、`ALTER TABLE ... MOVE` / `SHRINK SPACE` 改變了 ROWID | 該表的時間擷取已暫停；確認佇列表沒有被刪除或搬移，必要時用 DQ 比對 raw 與來源；排除原因後依 `docs/cdc-time-capture.md` 重新建立基準 |
+| `DSE-014` | `critical` | 時間擷取資料庫時鐘倒退（Time Capture Clock Stepped Back） | 探測時資料庫時鐘低於時間擷取高水位 `hw_ts` 超過 `settle_window / 2`（不帶時區的欄位再加一小時） | 資料庫時鐘曾往前跳又被校正（NTP 設定錯誤、手動改時間），`hw_ts` 跟著跑到前面 | 該表的時間擷取已暫停；確認資料庫時鐘正確後重新建立基準（rebaseline），擷取會從偵測當時的時鐘往前一個結算窗口重新開始 |
+| `DSE-015` | `warning` | 時間擷取 `__seq` 平手（Time Capture __seq Tie） | 同一批 log 裡同一個 key 有多筆變更的 `__seq` 完全相同 | 沒有 `CDC_SCN` 而 created-at 精度不到微秒（`DATE`、`TIMESTAMP(3)`，且設了 `accept_tied_order_risk`），或同一微秒內的兩次變更 | 已用佇列 ROWID 固定順序（可重現，但不一定是交易順序）；看 `dse_cdc_time_seq_ties_total`；根本解法是把 created-at 改成 `TIMESTAMP(6)` 或加上 `CDC_SCN` |
 
 ### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
 

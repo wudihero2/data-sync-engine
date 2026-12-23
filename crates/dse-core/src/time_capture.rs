@@ -260,6 +260,76 @@ pub enum PauseReason {
         oracle: u64,
         ledger: u64,
     },
+    /// The database clock is far below `hw_ts` (review TC-4: a forward clock step that was
+    /// corrected, so `hw_ts` raced ahead): rows stamped now are below the sweep window and only
+    /// the reconcile would find them. Alert DSE-014; [`rebaseline`] restarts the capture at
+    /// `db_now_micros - settle_window` (both native micros, as detected).
+    ClockSteppedBack {
+        hw_ts_micros: i64,
+        db_now_micros: i64,
+    },
+}
+
+impl PauseReason {
+    /// The alert code of this pause.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::RowsDeleted { .. } => "DSE-013",
+            Self::ClockSteppedBack { .. } => "DSE-014",
+        }
+    }
+}
+
+/// One hour, the largest backward step of a TZ-naive created-at column at the DST fall-back.
+pub const DST_FALLBACK_MICROS: i64 = 3_600_000_000;
+
+/// How far the database clock may be below `hw_ts` before capture pauses
+/// ([`check_clock_step`]): half the settle window, plus the fall-back hour for TZ-naive
+/// columns (`tz_naive`), whose wall clock legitimately repeats an hour every autumn.
+pub fn clock_step_allowance(cfg: &TimeCaptureConfig, tz_naive: bool) -> i64 {
+    cfg.settle_micros() / 2 + if tz_naive { DST_FALLBACK_MICROS } else { 0 }
+}
+
+/// Pause with [`PauseReason::ClockSteppedBack`] when `db_now` is more than
+/// [`clock_step_allowance`] below `hw_ts`. Returns `true` when it paused now.
+pub fn check_clock_step(
+    state: &mut TimeCaptureState,
+    db_now_micros: i64,
+    cfg: &TimeCaptureConfig,
+    tz_naive: bool,
+) -> bool {
+    if state.is_paused() {
+        return false;
+    }
+    let floor = state
+        .hw_ts_micros
+        .saturating_sub(clock_step_allowance(cfg, tz_naive));
+    if db_now_micros >= floor {
+        return false;
+    }
+    state.paused_reason = Some(PauseReason::ClockSteppedBack {
+        hw_ts_micros: state.hw_ts_micros,
+        db_now_micros,
+    });
+    true
+}
+
+/// After a [`PauseReason::ClockSteppedBack`] pause: restart the capture one settle window
+/// before the clock seen at detection (rows read twice are harmless in `log`), keeping where
+/// the epoch began and its `__seq` layout. Returns `false` (and changes nothing) for any other
+/// state.
+pub fn reset_after_clock_step(state: &mut TimeCaptureState, cfg: &TimeCaptureConfig) -> bool {
+    let Some(PauseReason::ClockSteppedBack { db_now_micros, .. }) = state.paused_reason else {
+        return false;
+    };
+    let mut next = TimeCaptureState::new(db_now_micros.saturating_sub(cfg.settle_micros()));
+    next.start_micros = match (state.start_micros, next.start_micros) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    next.scn_ordered = state.scn_ordered;
+    *state = next;
+    true
 }
 
 /// Per-table checkpointed state. See the module docs for the invariants.
@@ -278,6 +348,11 @@ pub struct TimeCaptureState {
     /// reconcile then never creates a watermark, so the time-mode purge stays refused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_micros: Option<i64>,
+    /// Whether this capture writes the SCN `__seq` layout ([`seq::encode_scn_time`]). Set by
+    /// the engine; a restore whose config disagrees is refused, because the two layouts of one
+    /// epoch do not compare (`None` in checkpoints written before it existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scn_ordered: Option<bool>,
 }
 
 impl TimeCaptureState {
@@ -289,6 +364,7 @@ impl TimeCaptureState {
             last_sweep_ms: None,
             paused_reason: None,
             start_micros: Some(hw_ts_micros),
+            scn_ordered: None,
         }
     }
 
@@ -617,19 +693,29 @@ pub fn order_value(created_at_micros: i64, scn: Option<u64>) -> Result<u64> {
     }
 }
 
-/// `__seq` for a time-mode row, composed by the shared [`seq::encode`]
-/// (`epoch × 2^96 + order × 2^32 + sub`). `sub_order` is the op's sub-order, which the engine
-/// takes from `CdcOp::seq_sub_order` (dse-engine): `B` = 0, `U` = 1, `I` and `D` = 0. A trigger
-/// writes `B` before `U` so `ts_B <= ts_U`; on a tie the `U` wins through its sub-order. `B`
-/// always soft-deletes the old key at `seq_B`; when the key did not change, `U` overrides it.
-/// Tables without `B` rows never change their key, so they need no soft delete.
+/// `__seq` for a time-mode row (docs/cdc-time-capture.md section 2). `sub_order` is the op's
+/// sub-order, which the engine takes from `CdcOp::seq_sub_order` (dse-engine): `B` = 0,
+/// `U` = 1, `I` and `D` = 0.
+///
+/// * Without `CDC_SCN`: the shared [`seq::encode`]
+///   (`epoch × 2^96 + created_at UTC micros × 2^32 + sub`), unchanged.
+/// * With `CDC_SCN`: [`seq::encode_scn_time`], the tuple `(epoch, SCN, created_at micros, sub)`.
+///   Statements of one transaction often share an SCN; the micros then order them, and the
+///   `B` and `U` of one statement share both, so the sub-order puts `U` last.
+///
+/// A trigger writes `B` before `U` so `ts_B <= ts_U`; on a tie the `U` wins through its
+/// sub-order. `B` always soft-deletes the old key at `seq_B`; when the key did not change, `U`
+/// overrides it. Tables without `B` rows never change their key, so they need no soft delete.
 pub fn time_seq(
     epoch: u32,
     created_at_micros: i64,
     scn: Option<u64>,
     sub_order: u32,
 ) -> Result<i128> {
-    seq::encode(epoch, order_value(created_at_micros, scn)?, sub_order)
+    match scn {
+        Some(scn) => seq::encode_scn_time(epoch, scn, created_at_micros, sub_order),
+        None => seq::encode(epoch, order_value(created_at_micros, None)?, sub_order),
+    }
 }
 
 /// ROWIDs Oracle has that the log lacks, sorted and deduplicated.

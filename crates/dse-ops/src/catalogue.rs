@@ -81,11 +81,13 @@ pub enum AlertKind {
     DqInconclusive,
     WorkItemFailed,
     TimeCaptureRowsDeleted,
+    TimeCaptureClockStep,
+    TimeCaptureSeqTie,
 }
 
 impl AlertKind {
     /// Complete catalogue of all system alerts in stable code order.
-    pub const ALL: [AlertKind; 13] = [
+    pub const ALL: [AlertKind; 15] = [
         Self::DqDiff,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -99,6 +101,8 @@ impl AlertKind {
         Self::DqInconclusive,
         Self::WorkItemFailed,
         Self::TimeCaptureRowsDeleted,
+        Self::TimeCaptureClockStep,
+        Self::TimeCaptureSeqTie,
     ];
 
     /// Stable, immutable alert code (referenced in `docs/runbook.md` and webhook/SMTP headers).
@@ -117,6 +121,8 @@ impl AlertKind {
             Self::DqInconclusive => "DSE-011",
             Self::WorkItemFailed => "DSE-012",
             Self::TimeCaptureRowsDeleted => "DSE-013",
+            Self::TimeCaptureClockStep => "DSE-014",
+            Self::TimeCaptureSeqTie => "DSE-015",
         }
     }
 
@@ -131,13 +137,15 @@ impl AlertKind {
             | Self::WriteGateDrainTimeout
             | Self::DataInitFailure
             | Self::WorkItemFailed
-            | Self::TimeCaptureRowsDeleted => AlertSeverity::Critical,
+            | Self::TimeCaptureRowsDeleted
+            | Self::TimeCaptureClockStep => AlertSeverity::Critical,
             Self::SuspectHole
             | Self::LagOverThreshold
             | Self::AimdFloorPause
             | Self::LeaseLost
             | Self::ApprovalPending
-            | Self::DqInconclusive => AlertSeverity::Warning,
+            | Self::DqInconclusive
+            | Self::TimeCaptureSeqTie => AlertSeverity::Warning,
             Self::SwitchSourceDone | Self::PurgeDone => AlertSeverity::Info,
         }
     }
@@ -173,6 +181,14 @@ impl AlertKind {
             (Self::TimeCaptureRowsDeleted, AlertLang::En) => {
                 "Time Capture Queue Rows Deleted (Paused)"
             }
+            (Self::TimeCaptureClockStep, AlertLang::ZhTw) => {
+                "時間擷取：資料庫時鐘遠落後高水位（已暫停）"
+            }
+            (Self::TimeCaptureClockStep, AlertLang::En) => {
+                "Time Capture Database Clock Stepped Back (Paused)"
+            }
+            (Self::TimeCaptureSeqTie, AlertLang::ZhTw) => "時間擷取：同一個 key 的 __seq 相同",
+            (Self::TimeCaptureSeqTie, AlertLang::En) => "Time Capture __seq Tie on One Key",
         }
     }
 
@@ -329,6 +345,34 @@ impl AlertKind {
                 format!("[{}] Time Capture Rows Deleted on {}", self.code(), table),
                 format!(
                     "The CDC queue table of {table} (source {source}) holds fewer rows than were shipped inside the settle window: rows were deleted or moved (MOVE/SHRINK changes ROWIDs). Time capture is paused and will not settle those buckets. Details: {detail}. Investigate, then re-baseline per runbook."
+                ),
+            ),
+            (Self::TimeCaptureClockStep, AlertLang::ZhTw) => (
+                format!("[{}] 時間擷取資料庫時鐘倒退: {}", self.code(), table),
+                format!(
+                    "表 {table}（來源 {source}）的資料庫時鐘遠低於時間擷取的高水位 hw_ts（超過結算窗口的一半）。時鐘可能曾往前跳又被校正，hw_ts 已跑到前面，現在寫入的列會落在結算掃描範圍之外。時間擷取已暫停。詳情：{detail}。請確認資料庫時鐘後依 runbook 重新建立基準（rebaseline），擷取會從偵測當時的時鐘往前一個結算窗口重新開始。"
+                ),
+            ),
+            (Self::TimeCaptureClockStep, AlertLang::En) => (
+                format!(
+                    "[{}] Time Capture Clock Stepped Back on {}",
+                    self.code(),
+                    table
+                ),
+                format!(
+                    "The database clock of {table} (source {source}) is far below the time-capture high watermark hw_ts (more than half the settle window). The clock was probably stepped forward and corrected, so hw_ts ran ahead and rows stamped now fall below the settle sweep. Time capture is paused. Details: {detail}. Check the database clock, then re-baseline per runbook; capture restarts one settle window before the clock seen at detection."
+                ),
+            ),
+            (Self::TimeCaptureSeqTie, AlertLang::ZhTw) => (
+                format!("[{}] 時間擷取 __seq 相同: {}", self.code(), table),
+                format!(
+                    "表 {table}（來源 {source}）同一批 log 裡，同一個 key 有多筆變更的 __seq 完全相同，無法分出先後；已改用佇列 ROWID 決定順序（可重現，但不一定是交易順序）。詳情：{detail}。請改用 TIMESTAMP(6) 的 created-at 或加上 CDC_SCN。"
+                ),
+            ),
+            (Self::TimeCaptureSeqTie, AlertLang::En) => (
+                format!("[{}] Time Capture __seq Tie on {}", self.code(), table),
+                format!(
+                    "In one log batch of {table} (source {source}) several changes of one key share the same __seq, so their order is unknown; the tie was broken by the queue ROWID (deterministic, but not necessarily the transaction order). Details: {detail}. Use a TIMESTAMP(6) created-at column or add CDC_SCN."
                 ),
             ),
             (Self::ApprovalPending, AlertLang::ZhTw) => (
@@ -552,6 +596,7 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_table_holes",
     "dse_table_suspect_holes",
     "dse_table_dst_fallback_risk_accepted",
+    "dse_table_tied_order_risk_accepted",
     // dse-worker
     "dse_worker_leases_held",
     "dse_worker_jobs_running",
@@ -576,6 +621,7 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_cdc_time_lag_seconds",
     "dse_cdc_time_unsettled_buckets",
     "dse_cdc_time_paused",
+    "dse_cdc_time_seq_ties_total",
     // dse-coord-k8s through dse-engine ops_metrics (k8s and s3 coordination modes)
     "dse_leader",
     "dse_leader_term",
@@ -746,7 +792,7 @@ mod tests {
             assert!(!en.message.is_empty());
             assert_ne!(zh.subject, en.subject);
         }
-        assert_eq!(codes.len(), 13);
+        assert_eq!(codes.len(), 15);
     }
 
     #[test]

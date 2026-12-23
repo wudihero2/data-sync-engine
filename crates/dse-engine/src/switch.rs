@@ -338,7 +338,8 @@ pub async fn plan_switch_time(
             (anchor.saturating_sub(settle), anchor, c)
         }
     };
-    let state = dse_core::time_capture::TimeCaptureState::new(start);
+    let mut state = dse_core::time_capture::TimeCaptureState::new(start);
+    state.scn_ordered = Some(schema.scn_seq_layout());
     let start_utc = crate::native_time::native_bound_to_utc(tz, start);
     let next = TableCheckpointState {
         source_name: new_source.source_name().to_string(),

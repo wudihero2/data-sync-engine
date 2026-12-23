@@ -79,6 +79,28 @@
   - 送 DSE 警報，表進入暫停（與 `DSE-013` 同一套流程）；
   - 由操作者 rebaseline，把 `hw_ts` 設回 `db_now − settle_window`；重抓的重複列無害。
 
+## 後續：TC-2、TC-4 的決定與實作
+
+協調者的決定已在同一個分支實作（上面「建議」保留作為紀錄）。
+
+TC-2：
+- (a) Preflight：沒有 `CDC_SCN` 時，time 模式要求 `TIMESTAMP(6)` / `TSTZ(6)` / `TSLTZ(6)`。其他型別要設定 `accept_tied_order_risk`。
+  - 這是 identity 層級的設定，要經過核准。
+  - gauge `dse_table_tied_order_risk_accepted` 記錄有哪些表接受了這個風險。
+- (b) SCN 表改用另一種 `__seq` 配置，不改 trigger：`epoch 20 bits | SCN 48 bits | created_at UTC 微秒 53 bits | 子順序 1 bit`，共 122 bits，是正的 LARGEINT。
+  - Preflight 會讀一次目前的 SCN，不小於 2^48 就拒絕。
+  - serial 表和沒有 SCN 的 time 表，編碼都不變。
+  - 世代地板（snapshot seq）跟著配置走。
+  - 已經在跑的 time 表不能改 `scn_column`，因為 checkpoint 記了 `scn_ordered`，必須重建。
+  - A→B→A 和「同交易同 key 改兩次」都有測試；舊編碼下 A→B→A 的測試會失敗。
+- (c) 寫 log 前先依 (`__seq`, 佇列 ROWID) 排序，再配發 log_id。所以相同 `__seq` 時，結果由 ROWID 決定，不再看讀取順序。
+  - 同一批裡同一個 key 出現相同 `__seq` 時，會累加 `dse_cdc_time_seq_ties_total`、寫 warn log，並送 DSE-015 警告。警告每表每小時最多一次。
+
+TC-4：
+- 探測發現 `db_now < hw_ts − settle_window/2` 時，送 DSE-014（嚴重），表進入暫停（`ClockSteppedBack`）。
+- TZ-naive 欄位多容許 1 小時，避免秋季 DST 回撥誤報。
+- 操作者 rebaseline 後，`hw_ts` 設回 `db_now − settle_window`。
+
 ## 檢查過、判定沒問題
 
 - **快速路徑／checkpoint 順序**：暫存的範圍要等所有列都確實寫進 log，才用 `on_fast_read` 推進 `hw_ts` 與 ledger；checkpoint 在那之後。log 寫入後、checkpoint 前當掉會重讀，重複列無害（`crash_between_log_write_and_checkpoint_rereads_and_converges`）。

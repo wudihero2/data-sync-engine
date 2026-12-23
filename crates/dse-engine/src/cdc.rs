@@ -263,6 +263,8 @@ pub struct CdcStreamJob {
     switch_hole_error: Option<String>,
     /// Time-capture runtime; `Some` exactly when the table is in time mode.
     time: Option<Box<time_mode::TimeRun>>,
+    /// Engine clock of the last DSE-015 (`__seq` tie) alert; at most one per hour.
+    time_tie_alerted_at: Option<Duration>,
     /// Drops this table's switch-hole metrics when the stream is dropped.
     _metrics_scope: TableMetricsScope,
 }
@@ -351,6 +353,7 @@ impl CdcStreamJob {
             switch_hole_audit: saved.switch_hole_audit,
             switch_hole_error: None,
             time,
+            time_tie_alerted_at: None,
             _metrics_scope: scope,
         }))
     }

@@ -116,6 +116,8 @@ struct TableItem {
     cdc_capture: dse_core::time_capture::CdcCaptureSpec,
     #[serde(default)]
     accept_dst_fallback_risk: bool,
+    #[serde(default)]
+    accept_tied_order_risk: bool,
     paused: bool,
     checkpoint: CheckpointStatus,
     #[serde(default)]
@@ -143,6 +145,8 @@ fn format_table_list_row(t: &TableItem) -> Vec<String> {
     let status = if let Some(reason) = &t.checkpoint.time_paused_reason {
         if reason.contains("DSE-013") {
             "paused(DSE-013)".into()
+        } else if reason.contains("DSE-014") {
+            "paused(DSE-014)".into()
         } else {
             "paused(time)".into()
         }
@@ -221,6 +225,10 @@ fn format_table_show_rows(t: &TableItem) -> Vec<Vec<String>> {
         rows.push(vec![
             "accept_dst_fallback_risk".into(),
             t.accept_dst_fallback_risk.to_string(),
+        ]);
+        rows.push(vec![
+            "accept_tied_order_risk".into(),
+            t.accept_tied_order_risk.to_string(),
         ]);
         rows.push(vec![
             "checkpoint.has_checkpoint".into(),
@@ -987,6 +995,9 @@ async fn execute(
                 }
                 if args.accept_dst_fallback_risk {
                     payload["accept_dst_fallback_risk"] = json!(true);
+                }
+                if args.accept_tied_order_risk {
+                    payload["accept_tied_order_risk"] = json!(true);
                 }
                 // 200: the table (applied); 202: an approval request (identity-level change).
                 let v: Value = api
@@ -2355,6 +2366,7 @@ mod tests {
         };
         assert_eq!(find("cdc_capture.mode"), "time");
         assert_eq!(find("accept_dst_fallback_risk"), "true");
+        assert_eq!(find("accept_tied_order_risk"), "false");
         assert_eq!(find("checkpoint.hw_ts"), "2026-12-23T00:00:00Z");
         assert_eq!(find("checkpoint.lag"), "18s (18s)");
         assert_eq!(find("checkpoint.unsettled_buckets"), "3");

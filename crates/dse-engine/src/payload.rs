@@ -275,6 +275,18 @@ impl TableSchema {
         self.capture_mode == CdcCaptureMode::Time
     }
 
+    /// Whether `__seq` uses the SCN time-capture layout (time mode with `CDC_SCN`; see
+    /// [`dse_core::seq::encode_scn_time`]).
+    pub fn scn_seq_layout(&self) -> bool {
+        self.is_time_mode() && self.cdc.scn.is_some()
+    }
+
+    /// `__seq` of snapshot rows of `epoch`: below every change of the epoch, above every
+    /// value of lower epochs ([`dse_core::seq::epoch_floor`]).
+    pub fn snapshot_seq(&self, epoch: u32) -> dse_core::Result<i128> {
+        dse_core::seq::epoch_floor(epoch, self.scn_seq_layout())
+    }
+
     pub fn with_watermark(mut self, column: impl Into<String>) -> Result<Self> {
         self.watermark_column = Some(column.into());
         self.validate()?;

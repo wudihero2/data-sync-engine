@@ -132,6 +132,12 @@ pub struct SyncTableConfig {
     /// without `CDC_SCN`. Recorded in audit and surfaced via `dse_table_dst_fallback_risk_accepted`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_dst_fallback_risk: bool,
+    /// Explicit operator acknowledgement that a time-mode table without `CDC_SCN` has a
+    /// created-at column coarser than microseconds (`DATE`, `TIMESTAMP(p < 6)`): changes of one
+    /// key in the same unit tie (broken by ROWID, alert DSE-015). Identity-level (approval),
+    /// recorded in audit and surfaced via `dse_table_tied_order_risk_accepted`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_tied_order_risk: bool,
 }
 
 /// Table config fields a single operator may change directly. Every other field (`source`,
@@ -1045,6 +1051,14 @@ fn format_time_pause_reason(val: &Value) -> Option<String> {
                 "DSE-013: rows deleted in bucket {} (oracle={oracle}, ledger={ledger})",
                 format_utc_micros(bucket)
             )),
+            dse_core::time_capture::PauseReason::ClockSteppedBack {
+                hw_ts_micros,
+                db_now_micros,
+            } => Some(format!(
+                "DSE-014: database clock {} is far below hw_ts {}",
+                format_utc_micros(db_now_micros),
+                format_utc_micros(hw_ts_micros)
+            )),
         };
     }
     Some(format!("DSE-013: {val}"))
@@ -1319,8 +1333,25 @@ mod tests {
             max_wait_ms: None,
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
+            accept_tied_order_risk: false,
         };
         assert!(base.validate().is_err());
+
+        // Accepting the tied-order risk is identity-level (two-person approval), like the DST
+        // risk; it is omitted from the stored JSON while false.
+        let mut tied = base.clone();
+        tied.accept_tied_order_risk = true;
+        assert_eq!(
+            identity_changes(&base, &tied),
+            vec!["accept_tied_order_risk"]
+        );
+        assert!(requires_approval("accept_tied_order_risk"));
+        assert!(
+            serde_json::to_value(&base)
+                .unwrap()
+                .get("accept_tied_order_risk")
+                .is_none()
+        );
 
         let mut ok_incr = base.clone();
         ok_incr.seq_column = Some("LAST_UPDATE_TIME".into());

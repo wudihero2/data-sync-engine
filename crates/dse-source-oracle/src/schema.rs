@@ -234,6 +234,16 @@ impl CdcTimeColumnNames {
     }
 }
 
+/// Result of [`SourceSchema::validate_time_capture_order_precision`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeCaptureOrderCheck {
+    /// A microsecond created-at column, a `CDC_SCN` column, or not a time-capture table.
+    Safe,
+    /// Allowed only because the operator set `accept_tied_order_risk = true`; surfaced by the
+    /// `dse_table_tied_order_risk_accepted` gauge and the audit log.
+    AcceptedWithRisk { created_at_type: OracleColumnType },
+}
+
 /// CDC table bound to a source table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CdcTable {
@@ -609,6 +619,45 @@ impl SourceSchema {
             cdc.scn_column.is_some(),
             accept_dst_fallback_risk,
         )
+    }
+
+    /// Preflight of the time-capture order precision (review TC-2 a). Without `CDC_SCN` the
+    /// change order is `CDC_CREATED_AT` alone, so two changes of one key in the same unit of
+    /// the column tie and their order is unknown. Time mode without `CDC_SCN` therefore needs a
+    /// microsecond column: `TIMESTAMP(6)`, `TIMESTAMP(6) WITH TIME ZONE` or
+    /// `TIMESTAMP(6) WITH LOCAL TIME ZONE` (or finer). `DATE` and lower precisions are refused
+    /// unless `accept_tied_order_risk` is true (`Ok(TimeCaptureOrderCheck::AcceptedWithRisk)`).
+    pub fn validate_time_capture_order_precision(
+        &self,
+        accept_tied_order_risk: bool,
+    ) -> Result<TimeCaptureOrderCheck> {
+        let Some(cdc) = self.cdc.as_ref() else {
+            return Ok(TimeCaptureOrderCheck::Safe);
+        };
+        if !cdc.is_time_mode() || cdc.scn_column.is_some() {
+            return Ok(TimeCaptureOrderCheck::Safe);
+        }
+        let fine = matches!(
+            cdc.created_at_type,
+            OracleColumnType::Timestamp { scale }
+                | OracleColumnType::TimestampTz { scale }
+                | OracleColumnType::TimestampLtz { scale } if scale >= 6
+        );
+        if fine {
+            return Ok(TimeCaptureOrderCheck::Safe);
+        }
+        if accept_tied_order_risk {
+            return Ok(TimeCaptureOrderCheck::AcceptedWithRisk {
+                created_at_type: cdc.created_at_type.clone(),
+            });
+        }
+        Err(Error::InvalidInput(format!(
+            "time-mode CDC on {}.{}: created-at column {} is {:?}, coarser than microseconds, \
+             and there is no CDC_SCN: two changes of one key in the same unit would tie and \
+             their order would be unknown. Use TIMESTAMP(6) (or WITH [LOCAL] TIME ZONE), add a \
+             CDC_SCN column, or set accept_tied_order_risk=true (needs approval)",
+            cdc.owner, cdc.table, cdc.columns.created_at, cdc.created_at_type
+        )))
     }
 
     /// Case-insensitive column lookup.
@@ -1170,6 +1219,97 @@ mod tests {
         assert!(rename_cdc_fields(&batch, &clash).is_err());
         assert!(s.validate_meta_names(&clash).is_err());
         assert!(s.validate_meta_names(&names).is_ok());
+    }
+
+    /// Review TC-2 (a): without CDC_SCN, time mode needs a microsecond created-at column.
+    #[test]
+    fn time_mode_order_precision_needs_microseconds_or_scn_or_accepted_risk() {
+        let src = lot_hist();
+        let mut cdc_cols = src.columns.clone();
+        cdc_cols.push(col(
+            "OP_TYPE",
+            OracleColumnType::Char { byte_len: 1 },
+            false,
+            7,
+        ));
+        cdc_cols.push(col(
+            "CDC_CREATED_AT",
+            OracleColumnType::Timestamp { scale: 6 },
+            false,
+            8,
+        ));
+        cdc_cols.push(col("CDC_SCN", num(Some(19), Some(0)), false, 9));
+        let mut cdc = table("LOT_HIST_TC_CDC", cdc_cols);
+        cdc.indexes.push(IndexMeta {
+            name: "IDX_TC_CA".into(),
+            unique: false,
+            is_primary_key: false,
+            columns: vec!["CDC_CREATED_AT".into()],
+            clustering_factor: None,
+            distinct_keys: None,
+            leaf_blocks: None,
+        });
+        let base = SourceSchema::from_table_meta(
+            &src,
+            chrono_tz::Asia::Taipei,
+            &SourceSchemaOptions::default(),
+        )
+        .unwrap();
+        let no_scn = base
+            .clone()
+            .with_time_cdc_table(&cdc, CdcTimeColumnNames::default())
+            .unwrap();
+        let with_scn = base
+            .clone()
+            .with_time_cdc_table(&cdc, CdcTimeColumnNames::default().with_scn("CDC_SCN"))
+            .unwrap();
+        let typed = |s: &SourceSchema, t: OracleColumnType| {
+            let mut s = s.clone();
+            s.cdc.as_mut().unwrap().created_at_type = t;
+            s
+        };
+        for t in [
+            OracleColumnType::Timestamp { scale: 6 },
+            OracleColumnType::Timestamp { scale: 9 },
+            OracleColumnType::TimestampTz { scale: 6 },
+            OracleColumnType::TimestampLtz { scale: 6 },
+        ] {
+            assert_eq!(
+                typed(&no_scn, t.clone())
+                    .validate_time_capture_order_precision(false)
+                    .unwrap(),
+                TimeCaptureOrderCheck::Safe,
+                "{t:?}"
+            );
+        }
+        for t in [
+            OracleColumnType::Date,
+            OracleColumnType::Timestamp { scale: 3 },
+            OracleColumnType::TimestampTz { scale: 0 },
+            OracleColumnType::TimestampLtz { scale: 5 },
+        ] {
+            let s = typed(&no_scn, t.clone());
+            let e = s.validate_time_capture_order_precision(false).unwrap_err();
+            assert!(e.to_string().contains("accept_tied_order_risk"), "{e}");
+            assert_eq!(
+                s.validate_time_capture_order_precision(true).unwrap(),
+                TimeCaptureOrderCheck::AcceptedWithRisk {
+                    created_at_type: t.clone()
+                }
+            );
+            // CDC_SCN orders them: no risk to accept
+            assert_eq!(
+                typed(&with_scn, t.clone())
+                    .validate_time_capture_order_precision(false)
+                    .unwrap(),
+                TimeCaptureOrderCheck::Safe
+            );
+        }
+        // serial tables are not concerned
+        assert_eq!(
+            base.validate_time_capture_order_precision(false).unwrap(),
+            TimeCaptureOrderCheck::Safe
+        );
     }
 
     #[test]

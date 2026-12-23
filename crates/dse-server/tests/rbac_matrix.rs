@@ -49,6 +49,7 @@ async fn seed_fixtures(env: &TestEnv) {
                 max_wait_ms: None,
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
+                accept_tied_order_risk: false,
             },
             None,
         )

@@ -42,7 +42,7 @@ use crate::ops::owner_exists;
 use crate::runners::DataInitOutcome;
 use arrow::record_batch::RecordBatch;
 use dse_core::snowflake::Snowflake;
-use dse_core::{Error, Result, Split, seq};
+use dse_core::{Error, Result, Split};
 use dse_engine::payload::RawMeta;
 use dse_engine::traits::retention_deadline_ms;
 use dse_engine::{
@@ -391,7 +391,7 @@ async fn steps(
     let splits = source
         .plan_snapshot_splits(job_id, table, target_splits.max(1))
         .await?;
-    let snapshot_seq = seq::encode(epoch, 0, 0)?;
+    let snapshot_seq = schema.snapshot_seq(epoch)?;
     write_snapshot(
         ctx,
         &schema,

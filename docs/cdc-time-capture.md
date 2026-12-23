@@ -8,7 +8,7 @@
 
 | 欄位 | 必要 | 由誰寫 | 用途 |
 |---|---|---|---|
-| `CDC_CREATED_AT` `TIMESTAMP(6)`（或 WITH TIME ZONE） | 必要，**要有索引** | 欄位 `DEFAULT SYSTIMESTAMP` 或 trigger 裡設 | 讀取窗口、`__seq` 順序值 |
+| `CDC_CREATED_AT` `TIMESTAMP(6)`（或 WITH [LOCAL] TIME ZONE，精度至少微秒） | 必要，**要有索引** | 欄位 `DEFAULT SYSTIMESTAMP` 或 trigger 裡設 | 讀取窗口、`__seq` 順序值 |
 | `OP_TYPE` `CHAR(1)` | 必要 | trigger | `I` / `U` / `D` / `B` |
 | `CDC_SCN` `NUMBER` | 選用 | trigger 裡呼叫 `DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER` | RAC 跨節點時鐘有偏差時，用 SCN 當順序值才精確 |
 | 業務欄位 | 必要 | trigger | 同舊設計 |
@@ -20,11 +20,28 @@
 
 ## 2. `__seq`：決定新舊的順序
 
+沒有 `CDC_SCN` 的表（和 serial 表同一種編碼，沒有改）：
+
 ```
-__seq = 世代 × 2^96 + 順序值 × 2^32 + 子順序
-順序值 = CDC_SCN（有設定時）否則 CDC_CREATED_AT 的 UTC 微秒
+__seq = 世代 × 2^96 + CDC_CREATED_AT 的 UTC 微秒 × 2^32 + 子順序
 子順序 = B → 0，U → 1，I / D → 0
 ```
+
+有 `CDC_SCN` 的表（2026-12-23 起，`dse_core::seq::encode_scn_time`）：
+
+```
+bit 121..102  世代            20 bits
+bit 101..54   CDC_SCN         48 bits
+bit  53..1    CDC_CREATED_AT  UTC 微秒，53 bits（到 2255 年）
+bit       0   子順序          B → 0，U → 1，I / D → 0
+```
+
+- 比較起來就是 `(世代, SCN, created_at 微秒, 子順序)` 的字典序。
+- 共 122 bits，是正的 Doris `LARGEINT`（bit 127 是符號位，還空 5 bits），Doris 以有號 128 位元比較，順序不變。
+- 為什麼要放微秒：同一筆交易的幾條 statement 常拿到**同一個** SCN（`GET_SYSTEM_CHANGE_NUMBER` 只隨 commit 和定期遞增前進）。這些 statement 在同一個 session 裡依序執行，`SYSTIMESTAMP` 會把它們分開。同一條 statement 的 `B` 和 `U` 共用 `v_ts`，由子順序讓 `U` 在後。
+  - 例：同一筆交易把 PK A→B 再改回 A，產生 B1(A)、U1(B)、B2(B)、U2(A)。key B 的 B2 晚於 U1，墓碑勝出，不會留下幽靈列（`scn_key_change_and_back_in_one_transaction_leaves_no_phantom_row`）。同一筆交易對同一個 key 改兩次也是後者勝出（`scn_same_key_updated_twice_in_one_transaction_keeps_the_last_value`）。
+- 上限：SCN `< 2^48`（bootstrap 讀一次 `TIMESTAMP_TO_SCN(SYSTIMESTAMP)` 檢查，`check_scn_layout`；過半時記警告）、世代 `< 2^20`、微秒 `0..2^53`。超過就報錯，絕不截斷。
+- 跨世代：SCN 版的世代下限 `E << 102` 大於任何較低世代的值（兩種編碼都是），所以 serial→time rebaseline、SwitchSource 都正確；snapshot 列用 `TableSchema::snapshot_seq`（SCN 表是 `E << 102`）。反過來，標準編碼的世代 E 會**小於** SCN 編碼的世代 E−1（E ≥ 2），所以一張表不能從「有 SCN」改成「沒有 SCN」，也不能在同一個世代裡加上 SCN：checkpoint 的 `time_capture.scn_ordered` 記住編碼，設定改了 `scn_column` 時串流拒絕啟動，要重建這張表。
 
 為什麼這樣排是對的：
 
@@ -37,6 +54,8 @@ __seq = 世代 × 2^96 + 順序值 × 2^32 + 子順序
 
 - RAC 不同節點的時鐘偏差：如果同一個 key 先後在兩個節點被改，而兩次修改的間隔比時鐘偏差還短，用時間排序可能會排錯。可以加上 `CDC_SCN` 欄位避免；沒有 `CDC_SCN` 時，由 DQ 抽查負責發現。
 - 同一筆交易在同一微秒內改同一列兩次，實務上不會發生，因為兩條 statement 之間至少隔幾十微秒。
+- **精度**：沒有 `CDC_SCN` 時，順序只看 `CDC_CREATED_AT`。`DATE` 或 `TIMESTAMP(p < 6)` 會讓同一個 key 在同一個單位內的兩次變更平手，所以 bootstrap 預檢要求 `TIMESTAMP(6)`／`TSTZ(6)`／`TSLTZ(6)`（`SourceSchema::validate_time_capture_order_precision`）。真的要用較粗的欄位，要設 `accept_tied_order_risk = true`：這是 identity 等級的設定，需要雙人覆核，寫進稽核，並由 `dse_table_tied_order_risk_accepted` gauge 顯示（和 `accept_dst_fallback_risk` 同一套）。
+- **平手偵測**：寫 log 前，引擎把一批列依 `(__seq, ROWID)` 排序後才配 batch 與 log id。apply 平手時看 batch 與 log id，所以結果固定由 ROWID 決定，不再取決於 Oracle 的讀取順序（讀取 SQL 沒有 `ORDER BY`）。同一個 key 在同一批裡有不同 ROWID 但 `__seq` 相同時，計入 `dse_cdc_time_seq_ties_total{table}`，並發 `DSE-015`（warning，每小時最多一次）。ROWID 順序可重現，但不保證是交易順序，所以根本解法仍是微秒欄位或 `CDC_SCN`。
 
 ## 3. 抓取流程：快速路徑 + 結算掃描
 
@@ -80,6 +99,12 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 如果 NTP 把時鐘往回調，新的列可能落在 `hw_ts` 以下。快速路徑會漏掉這些列，但它們仍然落在結算窗口內，會被結算掃描補回來。
 
 但要注意：時鐘往回跳的幅度如果大於同一個 key 兩次修改的間隔，後一次修改的時間反而比較小，沒有 `CDC_SCN` 時 `__seq` 會排錯（和 RAC 時鐘偏差同一類問題）。引擎在兩次探測之間發現資料庫時鐘往回超過 1 秒時會記一筆警告（`database clock stepped back`，帶 `scn_ordered`）。需要防這種情況的表請加 `CDC_SCN`。
+
+**往回跳太多（時鐘先往前跳、再校正）**：`hw_ts` 會跟著跑到前面。校正之後寫入的列遠低於 `hw_ts`，落在結算掃描範圍之外。所以探測發現 `db_now < hw_ts − 容許值` 時，該表暫停並發 `DSE-014`（critical）：
+- 容許值 = `settle_window / 2`；不帶時區的欄位再加一小時（秋天回撥那一小時是正常的往回跳）。`dse_core::time_capture::check_clock_step`。
+- 暫停期間不推進、不修剪，重啟後仍暫停。暫存中還沒套用的範圍會丟掉，之後重讀。
+- 操作者確認時鐘後執行 rebaseline：擷取從「偵測當時的 `db_now` − `settle_window`」重新開始（`reset_after_clock_step`），ledger 清空，結算掃描會用 ROWID 比對補回缺的列；重讀的重複列無害。
+- 測試：`clock_stepped_back_far_below_hw_pauses_and_rebaseline_recovers`。
 
 ## 4. 其他元件要怎麼改
 

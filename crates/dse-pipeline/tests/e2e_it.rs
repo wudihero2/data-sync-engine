@@ -728,6 +728,7 @@ where
         max_wait_ms: None,
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
+        accept_tied_order_risk: false,
     };
     let fx = Arc::new(Fx {
         env: env.clone(),

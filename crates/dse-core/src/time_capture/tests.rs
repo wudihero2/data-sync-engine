@@ -329,6 +329,32 @@ fn order_value_and_seq_composition() {
     assert_eq!(seq::decode(u).unwrap(), (3, 500, 1));
 }
 
+/// Review TC-2 (b): statements of one transaction share an SCN; `(SCN, created_at, sub)`
+/// orders them. A -> B -> A in one transaction: B1(A) U1(B) at t1, B2(B) U2(A) at t2 > t1.
+#[test]
+fn scn_seq_orders_statements_of_one_transaction() {
+    let scn = Some(7_000_000_000);
+    let (t1, t2) = (1_766_000_000_000_001, 1_766_000_000_000_045);
+    let b1 = time_seq(2, t1, scn, 0).unwrap();
+    let u1 = time_seq(2, t1, scn, 1).unwrap();
+    let b2 = time_seq(2, t2, scn, 0).unwrap();
+    let u2 = time_seq(2, t2, scn, 1).unwrap();
+    assert!(b1 < u1 && u1 < b2 && b2 < u2);
+    // key B: its tombstone B2 beats its insert U1; key A: U2 beats B1
+    assert!(b2 > u1 && u2 > b1);
+    // a later SCN wins whatever the clock says (RAC skew), and the epoch dominates
+    assert!(time_seq(2, 0, Some(7_000_000_001), 0).unwrap() > u2);
+    assert!(time_seq(3, 0, Some(1), 0).unwrap() > time_seq(2, t2, Some((1 << 48) - 1), 1).unwrap());
+    assert_eq!(seq::decode_scn_time(u2).unwrap(), (2, 7_000_000_000, t2, 1));
+    // SCN beyond 2^48 is refused, never truncated
+    assert!(time_seq(2, t1, Some(1 << 48), 0).is_err());
+    // without SCN the encoding is unchanged
+    assert_eq!(
+        time_seq(2, t1, None, 1).unwrap(),
+        seq::encode(2, t1 as u64, 1).unwrap()
+    );
+}
+
 #[test]
 fn missing_rowids_sorted_and_deduped() {
     let o = ["c", "a", "b", "a", "d"].map(String::from);
@@ -906,7 +932,10 @@ fn deletion_inside_the_window_pauses_and_never_settles() {
         bucket,
         oracle,
         ledger,
-    } = reason;
+    } = reason
+    else {
+        panic!("{reason:?}")
+    };
     assert!((40 * S..100 * S).contains(&bucket));
     assert_eq!(oracle + 1, ledger);
     assert!(

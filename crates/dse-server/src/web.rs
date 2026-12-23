@@ -612,10 +612,14 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
     }
 
     let mut dst_risk_tables = std::collections::BTreeSet::new();
+    let mut tied_risk_tables = std::collections::BTreeSet::new();
     if let Ok(cfg_tables) = state.config_repo.list_tables().await {
         for t in cfg_tables {
             if t.item.accept_dst_fallback_risk {
                 dst_risk_tables.insert(t.item.name.clone());
+            }
+            if t.item.accept_tied_order_risk {
+                tied_risk_tables.insert(t.item.name.clone());
             }
             table_names.insert(t.item.name);
         }
@@ -659,6 +663,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             (None, None) => None,
         };
         let accept_dst_fallback_risk = dst_risk_tables.contains(&table);
+        let accept_tied_order_risk = tied_risk_tables.contains(&table);
         tables.push(TableMetricRow {
             table,
             pending_splits,
@@ -667,6 +672,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             holes: sum.hole_count as u64,
             suspect_holes: sum.suspect_hole_count as u64,
             accept_dst_fallback_risk,
+            accept_tied_order_risk,
         });
     }
 
@@ -1643,6 +1649,7 @@ async fn tables_create(
         max_wait_ms,
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
+        accept_tied_order_risk: false,
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
@@ -1801,6 +1808,7 @@ async fn tables_edit(
         // Changed only through the preflighted cdc-capture setter.
         cdc_capture: existing.item.cdc_capture,
         accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
+        accept_tied_order_risk: existing.item.accept_tied_order_risk,
     };
     // Identity-level fields (source, mode, src_table, cdc_table, uk_cols, seq_column, ...) are
     // never applied by one operator: they go through two-person approval.

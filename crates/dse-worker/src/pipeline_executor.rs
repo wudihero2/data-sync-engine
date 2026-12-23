@@ -1138,6 +1138,7 @@ impl DynamicPipelineLoader {
             max_wait_ms: tbl.max_wait_ms,
             cdc_capture: tbl.cdc_capture.clone(),
             accept_dst_fallback_risk: tbl.accept_dst_fallback_risk,
+            accept_tied_order_risk: tbl.accept_tied_order_risk,
         };
         let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
             .iter()
@@ -1749,6 +1750,7 @@ mod tests {
                 max_wait_ms: None,
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
+                accept_tied_order_risk: false,
             },
             None,
         )

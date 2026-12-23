@@ -162,9 +162,22 @@ impl TimeRun {
         }
         let tcfg = cfg.time_capture.clone();
         tcfg.validate()?;
-        let (state, epoch, dirty) = match &saved.time_capture {
+        let scn_layout = cfg.schema.scn_seq_layout();
+        let (mut state, epoch, mut dirty) = match &saved.time_capture {
             Some(st) => {
                 st.validate(&tcfg)?;
+                if st.scn_ordered.is_some_and(|was| was != scn_layout) {
+                    // The SCN `__seq` layout and the created-at one of one epoch do not
+                    // compare (docs/cdc-time-capture.md section 2).
+                    return Err(Error::InvalidInput(format!(
+                        "table {} was captured {} CDC_SCN; changing scn_column on a running \
+                         time-capture table is not supported (its __seq layout would change \
+                         within the epoch). Rebuild the table: drop its checkpoint and log, \
+                         then DataInit",
+                        cfg.table,
+                        if scn_layout { "without" } else { "with" }
+                    )));
+                }
                 (Some(st.clone()), saved.epoch, false)
             }
             None if saved.hw > 0 || !saved.holes.is_empty() || saved.last_batch_id > 0 => {
@@ -192,6 +205,18 @@ impl TimeRun {
             }
             None => (None, saved.epoch, false),
         };
+        if let Some(st) = state.as_mut()
+            && st.scn_ordered != Some(scn_layout)
+        {
+            st.scn_ordered = Some(scn_layout);
+            dirty = true;
+        }
+        if scn_layout && epoch >= 1 << dse_core::seq::SCN_LAYOUT_EPOCH_BITS {
+            return Err(Error::InvalidInput(format!(
+                "table {}: epoch {epoch} does not fit the 20-bit epoch of the SCN __seq layout",
+                cfg.table
+            )));
+        }
         Ok((
             Some(Box::new(Self {
                 cfg: tcfg,
@@ -273,9 +298,24 @@ impl CdcStreamJob {
                 );
             }
             run.last_probe = Some(probe);
+            let tz_naive = self.cfg.schema.created_at_tz.is_some();
+            if let Some(st) = run.state.as_mut()
+                && tc::check_clock_step(st, probe.db_now_micros, &run.cfg, tz_naive)
+            {
+                // Nothing buffered is applied: the ranges read so far stay unapplied and are
+                // read again after the re-baseline.
+                run.pending.clear();
+                run.ranges.clear();
+                self.checkpoint_dirty = true;
+                let reason = st.paused_reason.clone().expect("just paused");
+                self.alert_clock_step(&reason).await;
+                return Ok(CdcStepOutcome::Paused);
+            }
             if run.state.is_none() {
                 let hw = probe.db_now_micros.saturating_sub(run.cfg.settle_micros());
-                run.state = Some(TimeCaptureState::new(hw));
+                let mut st = TimeCaptureState::new(hw);
+                st.scn_ordered = Some(self.cfg.schema.scn_seq_layout());
+                run.state = Some(st);
                 self.checkpoint_dirty = true;
             }
             self.time_read(run, probe).await?;
@@ -523,6 +563,7 @@ impl CdcStreamJob {
         kind: &str,
         now: Duration,
     ) -> Result<WriteEnd> {
+        self.order_time_rows(rows, now).await?;
         let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
         let (mut written, mut batches, mut offset) = (0u64, 0u64, 0usize);
         while offset < rows.rows.len() {
@@ -597,6 +638,88 @@ impl CdcStreamJob {
         })
     }
 
+    /// Sort `rows` by `(__seq, ROWID)` before they get their batch and log ids (review TC-2 c).
+    /// The apply breaks a `__seq` tie by batch and log id, which then follow the ROWID instead
+    /// of Oracle's read order (the reads have no `ORDER BY`), so a tie resolves the same way on
+    /// every read. Rows of one key sharing a `__seq` (different ROWIDs) are counted in
+    /// `dse_cdc_time_seq_ties_total` and alerted as DSE-015 (at most once per hour).
+    async fn order_time_rows(&mut self, rows: &mut TimeRows, now: Duration) -> Result<()> {
+        if rows.rows.len() < 2 {
+            return Ok(());
+        }
+        let mut keyed = Vec::with_capacity(rows.rows.len());
+        for r in rows.rows.drain(..) {
+            let seq = tc::time_seq(self.epoch, r.created_us, r.scn, r.op.seq_sub_order())?;
+            keyed.push((seq, r));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.rowid.cmp(&b.1.rowid)));
+        let key_idx = self.cfg.schema.key_indices();
+        let key_of = |r: &TimeRow| -> Result<Vec<crate::row::Datum>> {
+            key_idx
+                .iter()
+                .map(|&k| crate::row::datum_at(rows.batches[r.batch][k].as_ref(), r.row))
+                .collect()
+        };
+        let mut ties = 0u64;
+        let mut example = None;
+        let mut i = 0;
+        while i < keyed.len() {
+            let mut j = i + 1;
+            while j < keyed.len() && keyed[j].0 == keyed[i].0 {
+                j += 1;
+            }
+            if j - i > 1 {
+                // One `__seq`, several rows: compare their keys (rare, so computed only here).
+                let mut seen: Vec<(Vec<crate::row::Datum>, &str)> = Vec::new();
+                for (_, r) in &keyed[i..j] {
+                    let k = key_of(r)?;
+                    if seen.iter().any(|(sk, rid)| *sk == k && *rid != r.rowid) {
+                        ties += 1;
+                        example.get_or_insert_with(|| (keyed[i].0, r.rowid.clone()));
+                    }
+                    seen.push((k, r.rowid.as_str()));
+                }
+            }
+            i = j;
+        }
+        rows.rows = keyed.into_iter().map(|(_, r)| r).collect();
+        if ties > 0 {
+            ops_metrics::record_time_seq_ties(&self.cfg.table, ties);
+            let (seq, rowid) = example.expect("set with ties");
+            tracing::warn!(
+                table = %self.cfg.table,
+                ties,
+                seq = %seq,
+                rowid = %rowid,
+                "time-capture rows of one key share a __seq; tie broken by ROWID"
+            );
+            let due = self
+                .time_tie_alerted_at
+                .is_none_or(|at| now < at || now - at >= Duration::from_secs(3600));
+            if due {
+                self.time_tie_alerted_at = Some(now);
+                let _ = self
+                    .notifier
+                    .notify(
+                        &format!("[DSE-015] time capture __seq tie: {}", self.cfg.table),
+                        &format!(
+                            "Table '{}' on {}: {ties} log row(s) of one key share their __seq \
+                             with another row of the same batch (first: __seq {seq}, ROWID \
+                             {rowid}), so their order is unknown. The tie was broken by the \
+                             queue ROWID (deterministic, not necessarily the transaction \
+                             order). Use a TIMESTAMP(6) created-at column or add CDC_SCN. \
+                             Further ties are counted in dse_cdc_time_seq_ties_total; this \
+                             alert repeats at most hourly.",
+                            self.cfg.table,
+                            self.source.source_name(),
+                        ),
+                    )
+                    .await;
+            }
+        }
+        Ok(())
+    }
+
     fn build_time_log_batch(
         &mut self,
         batches: &[Vec<ArrayRef>],
@@ -654,11 +777,14 @@ impl CdcStreamJob {
     }
 
     async fn alert_rows_deleted(&self, reason: &tc::PauseReason, deleted: &[(i64, u64, u64)]) {
-        let tc::PauseReason::RowsDeleted {
+        let &tc::PauseReason::RowsDeleted {
             bucket,
             oracle,
             ledger,
-        } = reason;
+        } = reason
+        else {
+            return self.alert_clock_step(reason).await;
+        };
         tracing::error!(
             table = %self.cfg.table,
             bucket,
@@ -682,6 +808,45 @@ impl CdcStreamJob {
                     bucket,
                     oracle,
                     ledger
+                ),
+            )
+            .await;
+    }
+
+    /// DSE-014 (review TC-4): the database clock is far below `hw_ts`.
+    async fn alert_clock_step(&self, reason: &tc::PauseReason) {
+        let &tc::PauseReason::ClockSteppedBack {
+            hw_ts_micros,
+            db_now_micros,
+        } = reason
+        else {
+            return;
+        };
+        tracing::error!(
+            table = %self.cfg.table,
+            hw_ts_micros,
+            db_now_micros,
+            "time capture paused: the database clock is far below hw_ts"
+        );
+        let _ = self
+            .notifier
+            .notify(
+                &format!(
+                    "[DSE-014] time capture clock stepped back: {}",
+                    self.cfg.table
+                ),
+                &format!(
+                    "Table '{}' on {}: the database clock ({} us, native) is {} s below the \
+                     capture high watermark hw_ts ({} us). The clock was probably stepped \
+                     forward and corrected, so hw_ts ran ahead: rows stamped now would fall \
+                     below the settle sweep and only the daily reconcile would find them. \
+                     Time capture is paused; check the database clock, then re-baseline the \
+                     table (capture restarts one settle window before the clock seen here).",
+                    self.cfg.table,
+                    self.source.source_name(),
+                    db_now_micros,
+                    (hw_ts_micros - db_now_micros) / 1_000_000,
+                    hw_ts_micros
                 ),
             )
             .await;
@@ -731,6 +896,18 @@ impl CdcStreamJob {
             let Some(state) = run.state.as_mut() else {
                 return Ok(());
             };
+            if tc::reset_after_clock_step(state, &run.cfg) {
+                // A fresh capture from one settle window before the clock seen at the pause:
+                // the empty ledger makes the sweeps compare and backfill that window by ROWID.
+                tracing::info!(
+                    table = %self.cfg.table,
+                    hw_ts_micros = state.hw_ts_micros,
+                    "time capture re-baselined after a clock step"
+                );
+                run.pending.clear();
+                run.ranges.clear();
+                return Ok(());
+            }
             match tc::sweep_window(state, probe.db_now_micros, &run.cfg) {
                 Some(w) => {
                     let counts = self

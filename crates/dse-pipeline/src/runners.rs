@@ -17,7 +17,7 @@ use crate::stream::{CdcHandle, StreamStats, acquire_table_maintenance, load_chec
 use crate::switch::SwitchRecord;
 use chrono::{DateTime, Utc};
 use dse_core::snowflake::Snowflake;
-use dse_core::{Error, Result, Split, SplitPayload, seq};
+use dse_core::{Error, Result, Split, SplitPayload};
 use dse_engine::checkpoint::SavedHole;
 use dse_engine::payload::RawMeta;
 use dse_engine::{
@@ -995,7 +995,7 @@ async fn run_replay_inner(
             };
             let (epoch, _, _) = cdc_position(ctx, &entry).await?;
             let schema = entry.schema();
-            let snapshot_seq = seq::encode(epoch, 0, 0)?;
+            let snapshot_seq = schema.snapshot_seq(epoch)?;
             let mut rows = 0u64;
             for split in &splits {
                 rows += write_source_split(

@@ -12,7 +12,11 @@
 //! - `dse_cdc_time_lag_seconds{table}` / `dse_cdc_time_unsettled_buckets{table}` /
 //!   `dse_cdc_time_paused{table}`: time-capture streams only: `MAX(CDC_CREATED_AT) - hw_ts` in
 //!   seconds (0 when caught up), the ledger buckets still inside the settle window, and `1`
-//!   while the table is paused because rows were deleted inside the window (DSE-013).
+//!   while the table is paused (rows deleted inside the window, DSE-013, or the database clock
+//!   far below `hw_ts`, DSE-014).
+//! - `dse_cdc_time_seq_ties_total{table}`: time-capture log rows of one key that shared a
+//!   `__seq` with another row of the same batch (review TC-2; the tie is broken by ROWID, see
+//!   DSE-015).
 //! - `dse_dq_status{table,check}`: latest DQ result this process produced for the pair
 //!   (`0` pass, `1` lag, `2` diff, `3` error, `4` inconclusive). Labels are bounded to the tables
 //!   and checks whose DQ jobs ran in this process.
@@ -54,6 +58,7 @@ struct SwitchHoleState {
 static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTreeMap::new());
 /// `table -> (lag seconds, unsettled buckets, paused)` of time-capture streams in this process.
 static TIME_CAPTURE: Mutex<BTreeMap<String, (f64, u64, bool)>> = Mutex::new(BTreeMap::new());
+static TIME_SEQ_TIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static DQ_STATUS: Mutex<BTreeMap<(String, String), u8>> = Mutex::new(BTreeMap::new());
 /// `(mode, node id) -> (is_leader, observed term, snapshot loading)`; one node per worker in production, several
 /// in tests that run many nodes in one process.
@@ -200,8 +205,31 @@ pub fn time_capture_state(table: &str) -> Option<(f64, u64, bool)> {
         .copied()
 }
 
+/// Count `n` time-capture `__seq` ties of `table` (same key, same `__seq`, one batch).
+pub fn record_time_seq_ties(table: &str, n: u64) {
+    *TIME_SEQ_TIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(table.to_string())
+        .or_insert(0) += n;
+}
+
+/// `__seq` ties counted for `table`.
+pub fn time_seq_ties_total(table: &str) -> u64 {
+    TIME_SEQ_TIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Forget `table` (its stream stopped running in this process).
 pub fn forget_table(table: &str) {
+    TIME_SEQ_TIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
     with_holes(|m| {
         m.remove(table);
     });
@@ -317,6 +345,24 @@ pub fn render_prometheus() -> String {
             ));
         }
     }
+    let ties: Vec<(String, u64)> = TIME_SEQ_TIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !ties.is_empty() {
+        out.push_str(
+            "# HELP dse_cdc_time_seq_ties_total Time-capture log rows of one key sharing a __seq within a batch (broken by ROWID).\n",
+        );
+        out.push_str("# TYPE dse_cdc_time_seq_ties_total counter\n");
+        for (table, n) in &ties {
+            out.push_str(&format!(
+                "dse_cdc_time_seq_ties_total{{table=\"{}\"}} {n}\n",
+                escape_label(table)
+            ));
+        }
+    }
     let dq: Vec<((String, String), u8)> = DQ_STATUS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -404,6 +450,23 @@ mod tests {
             line_value(&text, &format!("dse_cdc_time_paused{t}")),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn time_seq_ties_counter_is_typed_and_per_table() {
+        record_time_seq_ties("tc_tie_metric_test", 2);
+        record_time_seq_ties("tc_tie_metric_test", 1);
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_cdc_time_seq_ties_total counter\n"));
+        assert_eq!(
+            line_value(
+                &text,
+                "dse_cdc_time_seq_ties_total{table=\"tc_tie_metric_test\"} "
+            ),
+            Some(3.0)
+        );
+        forget_table("tc_tie_metric_test");
+        assert_eq!(time_seq_ties_total("tc_tie_metric_test"), 0);
     }
 
     #[test]

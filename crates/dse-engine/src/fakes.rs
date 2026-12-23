@@ -69,6 +69,9 @@ struct PendingTx {
     cdc_rows: Vec<CdcEntry>,
     /// Row keys locked by this transaction (mimics Oracle row-level locking).
     locked_keys: BTreeSet<RowKey>,
+    /// SCN of the transaction's first statement, reused by its later statements when
+    /// [`FakeOracle::set_scn_per_transaction`] is on.
+    scn: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -86,6 +89,12 @@ struct OracleTableState {
     /// Time mode: statements in the same clock millisecond get increasing microseconds.
     last_stamp_ms: i64,
     stamp_seq: i64,
+    /// [`FakeOracle::set_created_at_millis`]: `CDC_CREATED_AT` without the per-statement
+    /// microseconds (a `TIMESTAMP(3)`-like column; statements of one millisecond tie).
+    created_at_millis: bool,
+    /// [`FakeOracle::set_reverse_time_reads`]: time-range and ROWID reads return rows in
+    /// reverse statement order (the Oracle reads have no `ORDER BY`).
+    reverse_time_reads: bool,
 }
 
 impl OracleTableState {
@@ -100,6 +109,8 @@ impl OracleTableState {
             locked_keys: BTreeSet::new(),
             next_rowid: 0,
             no_before_rows: false,
+            created_at_millis: false,
+            reverse_time_reads: false,
             last_stamp_ms: i64::MIN,
             stamp_seq: 0,
         }
@@ -133,6 +144,8 @@ struct FakeOracleInner {
     /// [`FakeOracle::step_db_clock`]). Applied to `CDC_CREATED_AT` and the time probe.
     clock_offset_us: i64,
     next_scn: u64,
+    /// [`FakeOracle::set_scn_per_transaction`].
+    scn_per_tx: bool,
 }
 
 impl FakeOracleInner {
@@ -164,13 +177,26 @@ impl FakeOracleInner {
     /// `(CDC_CREATED_AT µs, SCN)` of a statement on `table` at clock `ts_ms`. Serial tables keep
     /// the millisecond value; time-mode tables add a per-millisecond counter so successive
     /// statements get increasing microseconds, as a real `SYSTIMESTAMP` does.
-    fn stamp(&mut self, table: &str, ts_ms: i64) -> (i64, u64) {
+    fn stamp(&mut self, table: &str, ts_ms: i64, tx_id: u64) -> (i64, u64) {
         let offset = self.clock_offset_us;
-        self.next_scn += 1;
-        let scn = self.next_scn;
+        let frozen = self
+            .scn_per_tx
+            .then(|| self.pending_txs.get(&tx_id).and_then(|t| t.scn))
+            .flatten();
+        let scn = match frozen {
+            Some(scn) => scn,
+            None => {
+                self.next_scn += 1;
+                let scn = self.next_scn;
+                if let Some(t) = self.pending_txs.get_mut(&tx_id) {
+                    t.scn = Some(scn);
+                }
+                scn
+            }
+        };
         let tbl = self.table(table);
         let mut us = ts_ms.saturating_mul(1000).saturating_add(offset);
-        if tbl.schema.is_time_mode() {
+        if tbl.schema.is_time_mode() && !tbl.created_at_millis {
             if tbl.last_stamp_ms == ts_ms {
                 tbl.stamp_seq = (tbl.stamp_seq + 1).min(999);
             } else {
@@ -225,6 +251,7 @@ impl FakeOracle {
                 failing_serial_range: None,
                 clock_offset_us: 0,
                 next_scn: 1_000,
+                scn_per_tx: false,
             })),
             mirrors: Mutex::new(Vec::new()),
         })
@@ -304,6 +331,7 @@ impl FakeOracle {
                 mutations: Vec::new(),
                 cdc_rows: Vec::new(),
                 locked_keys: BTreeSet::new(),
+                scn: None,
             },
         );
         tx_id
@@ -341,7 +369,7 @@ impl FakeOracle {
         tbl.next_serial += 1;
         tbl.next_version += 1;
         let rowid = tbl.next_rowid();
-        let (created_us, scn) = g.stamp(&table, ts);
+        let (created_us, scn) = g.stamp(&table, ts, tx_id);
         let tx = g.pending_txs.get_mut(&tx_id).unwrap();
         tx.locked_keys.insert(key.clone());
         tx.mutations.push(TxMutation::Upsert(key, row.clone()));
@@ -374,7 +402,9 @@ impl FakeOracle {
         g.lock(tx_id, &table, old_key)?;
         if &new_key != old_key {
             g.lock(tx_id, &table, &new_key)?;
-            if g.table(&table).source_rows.contains_key(&new_key) {
+            // As seen inside the transaction: a key it deleted earlier (A -> B, then B -> A)
+            // is free again.
+            if g.visible(tx_id, &table, &new_key).is_some() {
                 return Err(Error::Conflict);
             }
         }
@@ -385,7 +415,7 @@ impl FakeOracle {
         tbl.next_serial += 1;
         tbl.next_version += 1;
         let (b_rowid, u_rowid) = (tbl.next_rowid(), tbl.next_rowid());
-        let (created_us, scn) = g.stamp(&table, ts);
+        let (created_us, scn) = g.stamp(&table, ts, tx_id);
 
         let tx = g.pending_txs.get_mut(&tx_id).unwrap();
         tx.locked_keys.insert(old_key.clone());
@@ -436,7 +466,7 @@ impl FakeOracle {
         tbl.next_serial += 1;
         tbl.next_version += 1;
         let rowid = tbl.next_rowid();
-        let (created_us, scn) = g.stamp(&table, ts);
+        let (created_us, scn) = g.stamp(&table, ts, tx_id);
         let tx = g.pending_txs.get_mut(&tx_id).unwrap();
         tx.locked_keys.insert(key.clone());
         tx.mutations.push(TxMutation::Delete(key.clone()));
@@ -578,6 +608,24 @@ impl FakeOracle {
         g.table(table).no_before_rows = !emit;
     }
 
+    /// All statements of one transaction get the SCN of its first statement, as
+    /// `DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER` often returns in a trigger (the SCN moves
+    /// with commits, not statements). Off by default (one SCN per statement).
+    pub fn set_scn_per_transaction(&self, on: bool) {
+        self.inner.lock().unwrap().scn_per_tx = on;
+    }
+
+    /// `CDC_CREATED_AT` of `table` keeps whole milliseconds only (statements in one
+    /// millisecond share it, like a `TIMESTAMP(3)` or `DATE` column within its unit).
+    pub fn set_created_at_millis(&self, table: &str, on: bool) {
+        self.inner.lock().unwrap().table(table).created_at_millis = on;
+    }
+
+    /// Time-range and ROWID reads of `table` return rows in reverse statement order.
+    pub fn set_reverse_time_reads(&self, table: &str, on: bool) {
+        self.inner.lock().unwrap().table(table).reverse_time_reads = on;
+    }
+
     /// Delete committed queue rows (a purge that violates the time-capture contract).
     /// Returns how many were removed.
     pub fn delete_queue_rows(&self, table: &str, keep: impl Fn(i64, &str) -> bool) -> usize {
@@ -589,6 +637,15 @@ impl FakeOracle {
     }
 
     /// Committed queue rows as `(created_us, rowid, op)`.
+    /// `CDC_SCN` of every committed queue row of `table`, in commit order.
+    pub fn queue_scns(&self, table: &str) -> Vec<u64> {
+        let g = self.inner.lock().unwrap();
+        g.tables
+            .get(table)
+            .map(|t| t.cdc_rows.iter().map(|r| r.scn).collect())
+            .unwrap_or_default()
+    }
+
     pub fn queue_rows(&self, table: &str) -> Vec<(i64, String, CdcOp)> {
         let g = self.inner.lock().unwrap();
         g.tables
@@ -1029,7 +1086,10 @@ impl EngineSource for FakeOracle {
     async fn read_time_range(&self, table: &str, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
         self.time_rows(
             table,
-            |t, rows| {
+            |t, mut rows| {
+                if t.reverse_time_reads {
+                    rows.reverse();
+                }
                 if rows.is_empty() {
                     Ok(vec![])
                 } else {
@@ -1093,7 +1153,10 @@ impl EngineSource for FakeOracle {
         let want: BTreeSet<&str> = rowids.iter().map(String::as_str).collect();
         self.time_rows(
             table,
-            |t, rows| {
+            |t, mut rows| {
+                if t.reverse_time_reads {
+                    rows.reverse();
+                }
                 if rows.is_empty() {
                     Ok(vec![])
                 } else {
