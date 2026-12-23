@@ -914,3 +914,123 @@ fn deletion_inside_the_window_pauses_and_never_settles() {
         "a paused bucket is never pruned"
     );
 }
+
+#[test]
+fn dst_fall_back_native_local_sweep_converges_without_false_pause() {
+    // Simulate America/Los_Angeles 2026-11-01 autumn fall-back in native source-local micros:
+    //   00:55..01:59 (1st occurrence, PDT) -> clock steps back to 01:00 (2nd occurrence, PST)
+    //   -> 02:00..02:10 (PST).
+    // With native local bucket keys, fast path pauses advancing hw while db_now <= hw,
+    // sweep_window keeps the repeated 01:00..01:59 buckets inside the 2h settle_window,
+    // and 2nd-occurrence rows are detected as oracle > ledger and backfilled cleanly.
+    let cfg = TimeCaptureConfig::default(); // 1 min bucket, 2 h settle, 2 s safety, 5 min max_span
+    let base = 1_793_491_200_000_000i64; // 2026-11-01 00:00:00 naive-as-micros
+    let min = |m: i64| base + m * 60 * S;
+
+    let mut st = TimeCaptureState::new(min(50));
+    let mut oracle_rows: BTreeMap<i64, Vec<&'static str>> = BTreeMap::new();
+
+    // 1st occurrence (PDT): rows at 00:55, 01:15, 01:45
+    oracle_rows.entry(min(55)).or_default().push("RID_0055");
+    oracle_rows.entry(min(75)).or_default().push("RID_0115_PDT");
+    oracle_rows
+        .entry(min(105))
+        .or_default()
+        .push("RID_0145_PDT");
+
+    // Advance fast path up to 01:59 (local)
+    let now = min(120); // 02:00:00 right before fall-back
+    while let Some(r) = next_fast_range(&st, now, &cfg) {
+        let mut by = BTreeMap::new();
+        for (&bkt, rids) in &oracle_rows {
+            if bkt > r.0 && bkt <= r.1 {
+                by.insert(bkt, rids.len() as u64);
+            }
+        }
+        on_fast_read(&mut st, &cfg, r, &by).unwrap();
+    }
+    assert_eq!(st.hw_ts_micros, now - 2 * S);
+    assert_eq!(st.ledger.get(&min(75)), Some(&1));
+    assert_eq!(st.ledger.get(&min(105)), Some(&1));
+
+    // Fall-back! Local clock steps back 1 hour to 01:00 -> 01:46 (2nd occurrence, PST).
+    // Two new rows arrive in local buckets 01:15 and 01:45.
+    oracle_rows.entry(min(75)).or_default().push("RID_0115_PST");
+    oracle_rows
+        .entry(min(105))
+        .or_default()
+        .push("RID_0145_PST");
+
+    let db_now_pst = min(106); // 01:46 PST (< hw = 01:59:58)
+    assert_eq!(
+        next_fast_range(&st, db_now_pst, &cfg),
+        None,
+        "fast range must not invert when local clock steps back at DST fall-back"
+    );
+
+    // Sweep still covers (hw - 2h, last complete bucket <= hw], catching both 2nd-occurrence rows!
+    let w = sweep_window(&st, db_now_pst, &cfg).unwrap();
+    let oracle_counts: BTreeMap<i64, u64> = oracle_rows
+        .iter()
+        .filter(|(b, _)| **b > w.lo_exclusive && **b <= w.hi_inclusive)
+        .map(|(b, r)| (*b, r.len() as u64))
+        .collect();
+    let out = on_sweep(&mut st, &cfg, &w, 100_000, &oracle_counts).unwrap();
+    assert!(out.deleted_buckets.is_empty(), "must never false-pause");
+    assert_eq!(
+        out.mismatched_buckets,
+        vec![(min(75), 2, 1), (min(105), 2, 1)]
+    );
+
+    // Backfill converges both buckets to 2 distinct ROWIDs (1 already in Doris + 1 added).
+    on_backfill(&mut st, &cfg, min(75), 1, 1).unwrap();
+    on_backfill(&mut st, &cfg, min(105), 1, 1).unwrap();
+    assert!(!st.is_paused());
+    assert_eq!(st.ledger.get(&min(75)), Some(&2));
+    assert_eq!(st.ledger.get(&min(105)), Some(&2));
+
+    // Clock reaches 02:06 PST -> fast path resumes cleanly and picks up 02:05 row.
+    oracle_rows
+        .entry(min(125))
+        .or_default()
+        .push("RID_0205_PST");
+    let now_after = min(126);
+    while let Some(r) = next_fast_range(&st, now_after, &cfg) {
+        let mut by = BTreeMap::new();
+        for (&bkt, rids) in &oracle_rows {
+            if bkt > r.0 && bkt <= r.1 {
+                by.insert(bkt, rids.len() as u64);
+            }
+        }
+        on_fast_read(&mut st, &cfg, r, &by).unwrap();
+    }
+    assert_eq!(st.ledger.get(&min(125)), Some(&1));
+    st.validate(&cfg).unwrap();
+}
+
+#[test]
+fn dst_spring_forward_gap_advances_cleanly() {
+    // America/Los_Angeles 2026-03-08 spring-forward: 01:59:59 -> 03:00:00 (02:00..02:59 empty).
+    let cfg = TimeCaptureConfig::default();
+    let base = 1_772_928_000_000_000i64; // 2026-03-08 00:00:00 naive-as-micros
+    let min = |m: i64| base + m * 60 * S;
+
+    let mut st = TimeCaptureState::new(min(110)); // 01:50
+    let oracle_rows: BTreeMap<i64, u64> = BTreeMap::from([(min(115), 1), (min(185), 1)]); // 01:55, 03:05
+    let db_now = min(186); // 03:06
+    let mut seen = 0u64;
+    while let Some(r) = next_fast_range(&st, db_now, &cfg) {
+        let mut by = BTreeMap::new();
+        for (&bkt, &cnt) in &oracle_rows {
+            if bkt > r.0 && bkt <= r.1 {
+                by.insert(bkt, cnt);
+                seen += cnt;
+            }
+        }
+        on_fast_read(&mut st, &cfg, r, &by).unwrap();
+    }
+    assert_eq!(seen, 2);
+    assert_eq!(st.ledger.get(&min(115)), Some(&1));
+    assert_eq!(st.ledger.get(&min(185)), Some(&1));
+    st.validate(&cfg).unwrap();
+}
