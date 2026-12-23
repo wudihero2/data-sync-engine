@@ -542,6 +542,38 @@ fn read_password(
     Ok(password)
 }
 
+/// Parse `--set FIELD=VALUE` pairs of `dse tables identity-change` into the request's
+/// `changes` object (`uk_cols` as a list, empty/`null` as JSON null).
+fn parse_identity_sets(pairs: &[String]) -> Result<serde_json::Map<String, Value>, CliError> {
+    let mut out = serde_json::Map::new();
+    for p in pairs {
+        let (k, v) = p
+            .split_once('=')
+            .ok_or_else(|| CliError::bad_input(format!("--set expects FIELD=VALUE, got '{p}'")))?;
+        let k = k.trim();
+        let v = v.trim();
+        let value = match k {
+            "uk_cols" => json!(
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            ),
+            "cdc_table" | "seq_column" if v.is_empty() || v == "null" => Value::Null,
+            "source" | "mode" | "src_table" | "cdc_table" | "seq_column" => json!(v),
+            other => {
+                return Err(CliError::bad_input(format!(
+                    "unsupported identity field '{other}' (source, mode, src_table, cdc_table, uk_cols, seq_column)"
+                )));
+            }
+        };
+        if out.insert(k.to_string(), value).is_some() {
+            return Err(CliError::bad_input(format!("--set {k} given twice")));
+        }
+    }
+    Ok(out)
+}
+
 fn validate_path_segment<'a>(label: &str, name: &'a str) -> Result<&'a str, CliError> {
     let trimmed = name.trim();
     if trimmed.is_empty()
@@ -854,6 +886,50 @@ async fn execute(
                         args.mode,
                         v.get("version").and_then(Value::as_u64).unwrap_or_default()
                     )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::IdentityChange {
+                name,
+                set,
+                reason,
+                preview,
+            } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let changes = parse_identity_sets(&set)?;
+                let reason = reason.unwrap_or_default();
+                if !preview && reason.trim().is_empty() {
+                    return Err(CliError::bad_input("--reason is required unless --preview"));
+                }
+                let payload = json!({
+                    "changes": changes,
+                    "reason": reason,
+                    "dry_run": preview,
+                });
+                let resp: Value = api
+                    .post_json(&format!("/api/v1/tables/{seg}/identity-change"), &payload)
+                    .await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    for c in resp["changes"].as_array().into_iter().flatten() {
+                        writeln!(
+                            out,
+                            "{}: {} -> {}",
+                            c["field"].as_str().unwrap_or("?"),
+                            c["from"],
+                            c["to"]
+                        )
+                        .map_err(io_err)?;
+                    }
+                    match resp["approval"]["id"].as_u64() {
+                        Some(id) => writeln!(
+                            out,
+                            "submitted approval #{id} (UpdateTableIdentity on {name}, status={})",
+                            resp["approval"]["status"].as_str().unwrap_or("?")
+                        ),
+                        None => writeln!(out, "preview only; nothing submitted"),
+                    }
                     .map_err(io_err)?;
                 }
             }

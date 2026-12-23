@@ -482,3 +482,322 @@ async fn metrics_snapshot_reads_active_work_items_only() {
     );
     assert!(active.load(Ordering::SeqCst) >= 1);
 }
+
+// --- POST /api/v1/tables/{name}/identity-change ---------------------------------------------
+
+use axum::body::Body;
+use axum::http::{Request, header};
+use tower::ServiceExt;
+
+async fn self_token(env: &TestEnv, user: &str, role: Role) -> String {
+    env.state
+        .tokens
+        .create_self(user, role, "idc", role, Some(1))
+        .await
+        .unwrap()
+        .plaintext
+}
+
+async fn post_json(
+    env: &TestEnv,
+    uri: &str,
+    tok: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = env.app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let text = body_text(resp).await;
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn api_identity_change_previews_submits_and_validates() {
+    let env = TestEnv::new().await;
+    let cur = seeded(&env).await;
+    let tok = self_token(&env, "oper1", Role::Operator).await;
+    let uri = "/api/v1/tables/lot_hist/identity-change";
+
+    // dry run: diff, nothing filed
+    let (st, v) = post_json(
+        &env,
+        uri,
+        &tok,
+        serde_json::json!({
+            "changes": {"uk_cols": ["LOT_ID"], "src_table": "MFGA.LOT_HIST2"}, "dry_run": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["submitted"], false);
+    let fields: Vec<&str> = v["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["field"].as_str().unwrap())
+        .collect();
+    assert_eq!(fields, vec!["src_table", "uk_cols"]);
+    assert!(env.state.approvals.list().await.unwrap().is_empty());
+
+    // rejected inputs
+    for (body, want) in [
+        (
+            serde_json::json!({"changes": {}, "reason": "r"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"changes": {"group_commit": "sync"}, "reason": "r"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"changes": {"name": "x"}, "reason": "r"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"changes": {"cdc_capture": {"mode": "time"}}, "reason": "r"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"changes": {"uk_cols": ["LOT_ID", "SEQ_NO"]}, "reason": "r"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"changes": {"uk_cols": []}, "reason": "r"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"changes": {"uk_cols": ["A"]}, "reason": " "}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"changes": {"uk_cols": ["A"]}, "reason": "r", "expected_version": 99}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (st, v) = post_json(&env, uri, &tok, body.clone()).await;
+        assert_eq!(st, want, "{body} -> {v}");
+    }
+    assert!(env.state.approvals.list().await.unwrap().is_empty());
+
+    // viewer cannot, unknown table 404
+    let viewer = self_token(&env, "viewer1", Role::Viewer).await;
+    let (st, _) = post_json(
+        &env,
+        uri,
+        &viewer,
+        serde_json::json!({"changes": {"uk_cols": ["A"]}, "reason": "r"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = post_json(
+        &env,
+        "/api/v1/tables/nope/identity-change",
+        &tok,
+        serde_json::json!({"changes": {"uk_cols": ["A"]}, "reason": "r"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // submit: 201 with approval; table untouched until a second person approves
+    let (st, v) = post_json(&env, uri, &tok, serde_json::json!({
+        "changes": {"uk_cols": ["LOT_ID"]}, "reason": "narrow key", "expected_version": cur.version
+    })).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(v["submitted"], true);
+    assert_eq!(v["approval"]["action"], "UpdateTableIdentity");
+    assert_eq!(
+        env.state
+            .config_repo
+            .get_table("lot_hist")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .uk_cols
+            .len(),
+        2
+    );
+
+    // delegated (admin-minted) tokens may preview but not submit
+    let deleg = env
+        .state
+        .tokens
+        .create("admin1", Role::Admin, "oper1", "d", Role::Operator, Some(1))
+        .await
+        .unwrap()
+        .plaintext;
+    let (st, _) = post_json(
+        &env,
+        uri,
+        &deleg,
+        serde_json::json!({"changes": {"uk_cols": ["B"]}, "reason": "r"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = post_json(
+        &env,
+        uri,
+        &deleg,
+        serde_json::json!({"changes": {"uk_cols": ["B"]}, "dry_run": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+// --- user / token admin operations fail closed ----------------------------------------------
+
+#[tokio::test]
+async fn user_and_token_admin_operations_fail_closed_when_audit_is_down() {
+    let (env, fail) = flaky_env().await;
+    let admin_tok = self_token(&env, "admin1", Role::Admin).await;
+    let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
+    fail.store(true, Ordering::SeqCst);
+
+    // API user create: 503 and no account
+    let (st, v) = post_json(
+        &env,
+        "/api/v1/users",
+        &admin_tok,
+        serde_json::json!({
+            "username": "newbie", "password": "Pass1234!", "role": "viewer"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(env.state.users.get("newbie").await.unwrap().is_none());
+
+    // console user create / role / disable: 503 and unchanged
+    let body = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("username", "newbie2"),
+        ("password", "Pass1234!"),
+        ("role", "viewer"),
+    ]);
+    let resp = env.post_form("/users", &body, Some(&admin_c)).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(env.state.users.get("newbie2").await.unwrap().is_none());
+
+    let (_, ver) = env.state.users.get("viewer1").await.unwrap().unwrap();
+    let body = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("expected_version", &ver.to_string()),
+        ("role", "admin"),
+    ]);
+    let resp = env
+        .post_form("/users/viewer1/role", &body, Some(&admin_c))
+        .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        env.state
+            .users
+            .get("viewer1")
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .role,
+        Role::Viewer
+    );
+
+    let body = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("expected_version", &ver.to_string()),
+        ("enabled", "false"),
+    ]);
+    let resp = env
+        .post_form("/users/viewer1/toggle", &body, Some(&admin_c))
+        .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        env.state
+            .users
+            .get("viewer1")
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            .enabled
+    );
+
+    // token create: refused and the token is unusable
+    let active = || async {
+        env.state
+            .tokens
+            .list()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|t| t.status == "active")
+            .count()
+    };
+    let before = active().await;
+    assert!(
+        env.state
+            .tokens
+            .create_self("oper1", Role::Operator, "t2", Role::Operator, Some(1))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        active().await,
+        before,
+        "an unaudited token must not stay usable"
+    );
+
+    // token revoke: refused and the token stays valid
+    fail.store(false, Ordering::SeqCst);
+    let made = env
+        .state
+        .tokens
+        .create_self("oper1", Role::Operator, "t3", Role::Operator, Some(1))
+        .await
+        .unwrap();
+    fail.store(true, Ordering::SeqCst);
+    assert!(
+        env.state
+            .tokens
+            .revoke("admin1", Role::Admin, made.token.id)
+            .await
+            .is_err()
+    );
+    assert!(
+        env.state
+            .tokens
+            .authenticate(&made.plaintext)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // audit back: the same operations succeed and are recorded
+    fail.store(false, Ordering::SeqCst);
+    let (st, _) = post_json(
+        &env,
+        "/api/v1/users",
+        &admin_tok,
+        serde_json::json!({
+            "username": "newbie", "password": "Pass1234!", "role": "viewer"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(
+        env.state
+            .audit
+            .list(0)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "user.create" && e.target == "newbie")
+    );
+    assert!(env.state.metrics.audit_append_failures() >= 5);
+}
