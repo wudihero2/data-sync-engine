@@ -212,6 +212,11 @@ pub enum TablesAction {
     /// to `time` runs the preflight (created-at index, log `cdc_rowid`) and refuses on failure;
     /// a running CDC stream restarts itself with the new settings within about 30 s.
     CdcCapture(TableCdcCaptureArgs),
+    /// Dry run of moving a serial CDC table to time capture: runs the checks of the
+    /// `cdc-capture` preflight (created-at index, `cdc_rowid`, DST guard, settle window),
+    /// reads the serial lag and open holes, and prints the ordered steps with their commands.
+    /// Changes nothing and files no approval.
+    MigratePlan(TableMigratePlanArgs),
     /// Preview or submit a two-person approval for identity-level changes of a table
     /// (source, mode, src_table, cdc_table, uk_cols, seq_column).
     IdentityChange {
@@ -227,6 +232,26 @@ pub enum TablesAction {
         #[arg(long)]
         preview: bool,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct TableMigratePlanArgs {
+    pub name: String,
+    /// Settle window in seconds to plan for (multiple of 60; default 7200).
+    #[arg(long)]
+    pub settle_window_secs: Option<u64>,
+    /// Seconds between sweeps (default 60).
+    #[arg(long)]
+    pub sweep_interval_secs: Option<u64>,
+    /// Fast-path distance behind the Oracle clock in ms (default 2000).
+    #[arg(long)]
+    pub safety_lag_ms: Option<u64>,
+    /// Widest single fast-path range in seconds (default 300).
+    #[arg(long)]
+    pub max_span_secs: Option<u64>,
+    /// Optional queue-table SCN column used as the order value (e.g. `CDC_SCN`).
+    #[arg(long)]
+    pub scn_column: Option<String>,
 }
 
 #[derive(Debug, Args)]

@@ -64,6 +64,10 @@ pub fn api_router() -> Router<AppState> {
             post(api_tables_cdc_capture),
         )
         .route(
+            "/api/v1/tables/{name}/migrate-plan",
+            get(api_tables_migrate_plan),
+        )
+        .route(
             "/api/v1/schedules",
             get(api_schedules_list).post(api_schedules_create),
         )
@@ -3141,6 +3145,89 @@ async fn api_tables_cdc_capture(
         }
         Err(e) => map_core_error(e),
     }
+}
+
+/// Query of `GET /api/v1/tables/{name}/migrate-plan`: the time-capture knobs to plan for.
+#[derive(Debug, Default, Deserialize)]
+pub struct ApiMigratePlanQuery {
+    pub settle_window_secs: Option<u64>,
+    pub sweep_interval_secs: Option<u64>,
+    pub safety_lag_ms: Option<u64>,
+    pub max_span_secs: Option<u64>,
+    pub scn_column: Option<String>,
+}
+
+/// Dry run of moving a serial CDC table to time capture (docs/runbook.md section 7): the
+/// preflight of the `cdc-capture` setter (it only reads), the serial position, and the ordered
+/// steps with their commands. Changes nothing and files no approval.
+async fn api_tables_migrate_plan(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<ApiMigratePlanQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "GET",
+        "/api/v1/tables/{name}/migrate-plan",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let current = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let table = current.item;
+    let target = dse_core::CdcCaptureSpec {
+        mode: dse_core::CdcCaptureMode::Time,
+        settle_window_secs: q.settle_window_secs,
+        sweep_interval_secs: q.sweep_interval_secs,
+        safety_lag_ms: q.safety_lag_ms,
+        max_span_secs: q.max_span_secs,
+        scn_column: q.scn_column,
+    };
+    let cp = state.state_store.load(&table.name).await.ok().flatten();
+    let summary =
+        CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    // Only a serial cdc table with valid settings reaches the (read-only) preflight.
+    let preflight = if table.mode == "cdc"
+        && table.cdc_capture.mode == dse_core::CdcCaptureMode::Serial
+        && target.validate().is_ok()
+    {
+        match state.bootstrapper {
+            None => crate::migrate_plan::Preflight::Unavailable,
+            Some(ref bootstrapper) => {
+                let source = match state.config_repo.get_source(&table.source).await {
+                    Ok(opt) => opt.map(|v| v.item),
+                    Err(e) => return map_core_error(e),
+                };
+                let mut next = table.clone();
+                next.cdc_capture = target.clone();
+                match bootstrapper.time_preflight(&next, source.as_ref()).await {
+                    Ok(items) => crate::migrate_plan::Preflight::Items(items),
+                    Err(e) => crate::migrate_plan::Preflight::Failed(e.to_string()),
+                }
+            }
+        }
+    } else {
+        crate::migrate_plan::Preflight::Passed
+    };
+    let plan = crate::migrate_plan::build_plan(&table, &target, &summary, &preflight);
+    (StatusCode::OK, Json(plan)).into_response()
 }
 
 async fn api_schedules_create(

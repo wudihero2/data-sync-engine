@@ -6,6 +6,9 @@ use dse_cli::cli::{EXIT_BAD_INPUT, EXIT_NOT_AUTHORIZED, EXIT_OK, EXIT_SERVER_ERR
 use dse_cli::run_with_args;
 use dse_core::traits::{Checkpoint, WorkerInfo};
 use dse_core::{Split, SplitPayload};
+use dse_server::bootstrap::{
+    PreflightItem, PreflightOutcome, TableBootstrapStatus, TableBootstrapper,
+};
 use dse_server::{
     AppState, Role, ScheduleConfig, SourceConfig, StoreBundle, SyncTableConfig, build_router,
 };
@@ -27,10 +30,17 @@ struct RunningServer {
 
 impl RunningServer {
     async fn start() -> Self {
-        let state = AppState::from_bundle(
+        Self::start_with(None).await
+    }
+
+    async fn start_with(bootstrapper: Option<std::sync::Arc<dyn TableBootstrapper>>) -> Self {
+        let mut state = AppState::from_bundle(
             StoreBundle::local(),
             b"e2e-cli-signing-key-32-bytes!!!!".to_vec(),
         );
+        if let Some(b) = bootstrapper {
+            state = state.with_bootstrapper(b);
+        }
         state
             .users
             .create_user("viewer1", "Pass1234!", Role::Viewer)
@@ -1842,4 +1852,313 @@ async fn e2e_tables_identity_change_preview_submit_and_two_person_apply() {
         .unwrap()
         .unwrap();
     assert_eq!(t.item.uk_cols, vec!["LOT_ID".to_string()]);
+}
+
+/// Preflight stub: records every call and answers with the configured outcome.
+struct StubPreflight {
+    refuse: Option<&'static str>,
+    /// Per-check results for the dry run (instead of the single fail-fast refusal).
+    items: Option<Vec<PreflightItem>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl TableBootstrapper for StubPreflight {
+    async fn bootstrap(
+        &self,
+        table: &SyncTableConfig,
+        _source: Option<&SourceConfig>,
+    ) -> dse_core::Result<TableBootstrapStatus> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        assert!(table.is_time_capture(), "the plan runs the time preflight");
+        match self.refuse {
+            Some(m) => Err(dse_core::Error::InvalidInput(m.into())),
+            None => Ok(TableBootstrapStatus {
+                bootstrapped_at: Utc::now(),
+                log_state: "existing".into(),
+                raw_state: "existing".into(),
+                raw_v_state: "existing".into(),
+                clean: true,
+                drift_items: Vec::new(),
+                warnings: Vec::new(),
+                error: None,
+            }),
+        }
+    }
+
+    async fn time_preflight(
+        &self,
+        table: &SyncTableConfig,
+        source: Option<&SourceConfig>,
+    ) -> dse_core::Result<Vec<PreflightItem>> {
+        if let Some(items) = &self.items {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            return Ok(items.clone());
+        }
+        self.bootstrap(table, source).await?;
+        Ok(
+            ["created_at_index", "queue_layout", "dst_guard", "cdc_rowid"]
+                .into_iter()
+                .map(|id| PreflightItem {
+                    id,
+                    outcome: PreflightOutcome::Ok,
+                })
+                .collect(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn e2e_migrate_plan_is_a_dry_run_with_ordered_steps() {
+    let stub = std::sync::Arc::new(StubPreflight {
+        refuse: None,
+        items: None,
+        calls: Default::default(),
+    });
+    let srv = RunningServer::start_with(Some(stub.clone())).await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let before = srv
+        .state
+        .config_repo
+        .get_table("lot_hist")
+        .await
+        .unwrap()
+        .map(|v| (v.version, v.item));
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tables",
+            "migrate-plan",
+            "lot_hist",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains("migrate-plan for 'lot_hist'"), "{out}");
+    assert!(out.contains("[ok       ] created_at_index"), "{out}");
+    assert!(
+        out.contains("[WARN     ] open_holes"),
+        "the seeded checkpoint has a hole: {out}"
+    );
+    assert!(out.contains("ready (no step below was run"), "{out}");
+    let pos = |needle: &str| {
+        out.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {out}"))
+    };
+    assert!(
+        pos("dse tables cdc-capture lot_hist --mode time") < pos("dse approvals approve <id>")
+            && pos("dse approvals approve <id>") < pos("MODIFY (SERIAL_ID NULL)")
+            && pos("MODIFY (SERIAL_ID NULL)") < pos("DROP COLUMN SERIAL_ID"),
+        "{out}"
+    );
+    assert_eq!(stub.calls.load(Ordering::Relaxed), 1);
+
+    // Knobs reach the plan and its command line; --json is the structured plan.
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "tables",
+            "migrate-plan",
+            "lot_hist",
+            "--settle-window-secs",
+            "3600",
+            "--scn-column",
+            "CDC_SCN",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["ready"], true);
+    assert_eq!(v["target"]["settle_window_secs"], 3600);
+    let cmds: Vec<String> = v["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["command"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        cmds.iter()
+            .any(|c| c.contains("--settle-window-secs 3600 --scn-column CDC_SCN")),
+        "{cmds:?}"
+    );
+
+    // Nothing changed: same table version and config, no approval filed.
+    let after = srv
+        .state
+        .config_repo
+        .get_table("lot_hist")
+        .await
+        .unwrap()
+        .map(|v| (v.version, v.item));
+    assert_eq!(before, after);
+    let (code, out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "--json",
+            "approvals",
+            "list",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn e2e_migrate_plan_reports_a_refused_preflight_and_bad_input() {
+    let stub = std::sync::Arc::new(StubPreflight {
+        refuse: Some(
+            "time-mode CDC table MFGA.LOT_HIST_CDC requires a usable index with leading column \
+             CDC_CREATED_AT",
+        ),
+        items: None,
+        calls: Default::default(),
+    });
+    let srv = RunningServer::start_with(Some(stub)).await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tables",
+            "migrate-plan",
+            "lot_hist",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "a dry run reports, it does not fail: {err}");
+    assert!(out.contains("[FAIL     ] created_at_index"), "{out}");
+    assert!(out.contains("[unchecked] cdc_rowid"), "{out}");
+    assert!(out.contains("NOT ready"), "{out}");
+    assert!(
+        out.contains("CREATE INDEX <index> ON MFGA.LOT_HIST_CDC (CDC_CREATED_AT)"),
+        "{out}"
+    );
+
+    // A viewer may not run the preflight; an unknown table is not found; bad knobs are refused.
+    let viewer = srv.issue_token("viewer1").await;
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tables",
+            "migrate-plan",
+            "lot_hist",
+        ],
+        Some(&viewer),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED);
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tables",
+            "migrate-plan",
+            "nope",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_ne!(code, EXIT_OK);
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tables",
+            "migrate-plan",
+            "lot_hist",
+            "--scn-column",
+            "a b;",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+}
+
+#[tokio::test]
+async fn e2e_migrate_plan_reports_every_failed_check_in_one_pass() {
+    let stub = std::sync::Arc::new(StubPreflight {
+        refuse: None,
+        items: Some(vec![
+            PreflightItem {
+                id: "created_at_index",
+                outcome: PreflightOutcome::Fail(
+                    "time-mode CDC table MFGA.LOT_HIST_CDC requires a usable index with leading \
+                     column CDC_CREATED_AT"
+                        .into(),
+                ),
+            },
+            PreflightItem {
+                id: "queue_layout",
+                outcome: PreflightOutcome::Ok,
+            },
+            PreflightItem {
+                id: "dst_guard",
+                outcome: PreflightOutcome::Fail(
+                    "needs settle_window_secs >= 4500 in DST time zone".into(),
+                ),
+            },
+            PreflightItem {
+                id: "cdc_rowid",
+                outcome: PreflightOutcome::Fail(
+                    "log lacks cdc_rowid; use dse meta add-missing".into(),
+                ),
+            },
+        ]),
+        calls: Default::default(),
+    });
+    let srv = RunningServer::start_with(Some(stub)).await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tables",
+            "migrate-plan",
+            "lot_hist",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    for id in ["created_at_index", "dst_guard", "cdc_rowid"] {
+        assert!(out.contains(&format!("[FAIL     ] {id}")), "{id}: {out}");
+    }
+    assert!(out.contains("[ok       ] queue_layout"), "{out}");
+    assert!(!out.contains("unchecked"), "{out}");
+    assert!(out.contains("NOT ready"), "{out}");
+    assert!(
+        out.contains("CREATE INDEX") && out.contains("dse meta add-missing lot_hist"),
+        "{out}"
+    );
 }

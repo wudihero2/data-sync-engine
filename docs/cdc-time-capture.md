@@ -186,6 +186,7 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
   - `hw_ts` = serial stream 最後一次完整讀取的時間點（coverage point）− `settle_window`。
   - 這段重疊的變更會再抓一次；log 有重複無妨，新世代的 `__seq` 比較大，raw 會收斂到來源的值。
   - 沒有 coverage point（serial stream 從來沒有完成一輪讀取）時拒絕。
+- **既有 serial 表的操作程序**（與 DBA 換 trigger 的順序、驗證、回滾）：`docs/runbook.md` 第 7 節；`dse tables migrate-plan <表>` 是只讀的乾跑。
 - **time → serial**：拒絕（API 和引擎都擋）。要換回 serial，請準備有 `SERIAL_ID` 的 queue table 再重新初始化。
 - **DataInit、SwitchSource**：已支援，見 7.9、7.10。
 - **刪除暫停**：結算時 Oracle 的筆數比 ledger 少，表示窗口內的 queue 列被刪除或搬移。該表的時間擷取暫停，發 `DSE-013`（critical），之後不會結算這些桶，直到重新建立基準。

@@ -1026,3 +1026,450 @@ async fn repair_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: St
     stream.await.unwrap().unwrap();
     h.shutdown(&ctx).await.unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Serial table -> time capture while writes continue (docs/runbook.md section 7)
+// ---------------------------------------------------------------------------------------------
+
+/// A table as it exists in production today: queue table with `SERIAL_ID` (from a sequence),
+/// `CDC_CREATED_AT`, `OP_TYPE`, an index on `SERIAL_ID` only, and the old trigger writing I / D
+/// and B+U sharing one `SERIAL_ID`.
+fn create_serial_table(c: &oracle::Connection, t: &str, reader: &str) {
+    let img = |p: &str| {
+        LIST.split(", ")
+            .map(|col| format!(":{p}.{col}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let ins = |p: &str, op: &str| {
+        format!(
+            "INSERT INTO {t}_CDC ({LIST}, SERIAL_ID, CDC_CREATED_AT, OP_TYPE) \
+             VALUES ({}, v_ser, v_ts, '{op}');",
+            img(p)
+        )
+    };
+    for sql in [
+        format!("CREATE TABLE {t} ({COLS}, CONSTRAINT {t}_PK PRIMARY KEY (ORDER_ID))"),
+        format!(
+            "CREATE TABLE {t}_CDC ({COLS}, SERIAL_ID NUMBER(19) NOT NULL, \
+             CDC_CREATED_AT TIMESTAMP(6) NOT NULL, OP_TYPE CHAR(1) NOT NULL)"
+        ),
+        format!("CREATE INDEX {t}_CDC_SER ON {t}_CDC (SERIAL_ID)"),
+        format!("CREATE SEQUENCE {t}_SQ START WITH 1 INCREMENT BY 1 CACHE 20 ORDER"),
+        format!(
+            "CREATE OR REPLACE TRIGGER {t}_TRG AFTER INSERT OR UPDATE OR DELETE ON {t} \
+             FOR EACH ROW DECLARE v_ser NUMBER(19); v_ts TIMESTAMP(6) := SYSTIMESTAMP; BEGIN \
+             v_ser := {t}_SQ.NEXTVAL; \
+             IF INSERTING THEN {} ELSIF DELETING THEN {} ELSE {} {} END IF; END;",
+            ins("NEW", "I"),
+            ins("OLD", "D"),
+            ins("OLD", "B"),
+            ins("NEW", "U")
+        ),
+        format!("GRANT SELECT ON {t} TO {reader}"),
+        format!("GRANT SELECT ON {t}_CDC TO {reader}"),
+    ] {
+        c.execute(&sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// The DBA's first step: the created-at index time capture needs, and `SERIAL_ID` nullable so
+/// the new trigger may leave it out. The old trigger keeps working unchanged.
+fn dba_prepare_queue(c: &oracle::Connection, t: &str) {
+    for sql in [
+        format!("CREATE INDEX {t}_CDC_TS ON {t}_CDC (CDC_CREATED_AT)"),
+        format!("ALTER TABLE {t}_CDC MODIFY (SERIAL_ID NULL)"),
+    ] {
+        c.execute(&sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// The DBA swaps in the no-sequence trigger (template A of docs/oracle-cdc-trigger.md).
+fn dba_swap_trigger(c: &oracle::Connection, t: &str) {
+    let img = |p: &str| {
+        LIST.split(", ")
+            .map(|col| format!(":{p}.{col}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let ins = |p: &str, op: &str| {
+        format!(
+            "INSERT INTO {t}_CDC (CDC_CREATED_AT, OP_TYPE, {LIST}) VALUES (v_ts, '{op}', {});",
+            img(p)
+        )
+    };
+    let sql = format!(
+        "CREATE OR REPLACE TRIGGER {t}_TRG AFTER INSERT OR UPDATE OR DELETE ON {t} \
+         FOR EACH ROW DECLARE v_ts TIMESTAMP(6) := SYSTIMESTAMP; BEGIN \
+         IF INSERTING THEN {} ELSIF UPDATING THEN {} ELSIF DELETING THEN {} END IF; END;",
+        ins("NEW", "I"),
+        ins("NEW", "U"),
+        ins("OLD", "D"),
+    );
+    c.execute(&sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+/// The DBA's last step, after the switch is verified: the serial column and the sequence go.
+fn dba_drop_serial(c: &oracle::Connection, t: &str) {
+    for sql in [
+        format!("DROP INDEX {t}_CDC_SER"),
+        format!("ALTER TABLE {t}_CDC DROP COLUMN SERIAL_ID"),
+        format!("DROP SEQUENCE {t}_SQ"),
+    ] {
+        c.execute(&sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// Re-registers the table with the configured capture, like the worker's re-bootstrap after
+/// `POST /api/v1/tables/{name}/cdc-capture` was approved (the preflight runs again).
+struct MigrateWatch {
+    src: OracleEngineSource,
+    doris: Doris,
+    spec: std::sync::Mutex<TableSpec>,
+}
+
+#[async_trait]
+impl dse_pipeline::TableConfigWatch for MigrateWatch {
+    async fn cdc_capture(&self, _: &str) -> Result<Option<CdcCaptureSpec>> {
+        Ok(Some(self.spec.lock().unwrap().cdc_capture.clone()))
+    }
+
+    async fn reload(&self, ctx: &PipelineContext, _: &str) -> Result<()> {
+        let spec = self.spec.lock().unwrap().clone();
+        bootstrap_into(ctx, &self.src, &[], &self.doris, &spec)
+            .await
+            .map(|_| ())
+    }
+}
+
+/// Writes (insert / update / delete, one row per commit) until `stop`; returns the count.
+fn migrate_writer(
+    env: Arc<Env>,
+    t: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<i64> {
+    std::thread::spawn(move || {
+        use std::sync::atomic::Ordering;
+        let c = owner_conn(&env);
+        let (mut next, mut n) = (0_i64, 0_i64);
+        while !stop.load(Ordering::SeqCst) {
+            match n % 5 {
+                0..=2 => {
+                    c.execute(
+                        &sql(INS, &t),
+                        &[&next, &format!("LOT{next}"), &"NEW", &(next * 3)],
+                    )
+                    .unwrap();
+                    next += 1;
+                }
+                3 => {
+                    c.execute(&sql(UPD, &t), &[&"RUN", &(n * 7), &(next / 2)])
+                        .unwrap();
+                }
+                _ => {
+                    c.execute(&sql(DEL, &t), &[&(next / 3)]).unwrap();
+                }
+            }
+            c.commit().unwrap();
+            n += 1;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        n
+    })
+}
+
+/// The operator path of docs/runbook.md section 7 on a running table: serial capture with the
+/// old trigger -> the DBA indexes the queue table -> the DBA swaps in the no-sequence trigger
+/// while writes continue (rows now have no `SERIAL_ID`) -> the capture mode is switched
+/// (the rebaseline re-reads one settle window) -> the DBA drops `SERIAL_ID` and the sequence.
+/// `raw_v` must equal the source at the end. Budget: about 45 s.
+#[tokio::test]
+async fn serial_table_migrates_to_time_capture_under_writes() {
+    migrate_live(false).await;
+}
+
+/// The same path where the DBA drops `SERIAL_ID` and the sequence in the same maintenance as
+/// the trigger swap, before the capture switch: the serial stream can read nothing from then
+/// on (its probe fails), and the switch must still recover everything from the queue table
+/// through `CDC_CREATED_AT`. Budget: about 45 s.
+#[tokio::test]
+async fn serial_table_migrates_when_serial_id_is_dropped_with_the_trigger_swap() {
+    migrate_live(true).await;
+}
+
+async fn migrate_live(drop_at_swap: bool) {
+    let Some(env) = env() else { return };
+    let env = Arc::new(env);
+    let started = Instant::now();
+    let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
+    let tm = format!("TM_{suffix}");
+    let db = format!("dse_it_{}", uuid::Uuid::new_v4().simple());
+    eprintln!("Oracle table {tm}; Doris database {db}");
+
+    let (e2, tm2) = (Arc::clone(&env), tm.clone());
+    let tz = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        create_serial_table(&c, &tm2, &e2.user);
+        server_tz(&c)
+    })
+    .await
+    .unwrap();
+
+    let doris = Doris::new(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        &env.doris_password,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+    )
+    .unwrap();
+    let be = env.be_host.clone();
+    doris
+        .discover(move |h, p| format!("http://{}:{p}", be.as_deref().unwrap_or(h)))
+        .await
+        .unwrap();
+    for d in [db.clone(), format!("{db}_v")] {
+        doris
+            .query(&format!("CREATE DATABASE `{d}`"))
+            .await
+            .unwrap();
+    }
+    let (env2, doris2, db2, tm2) = (Arc::clone(&env), doris.clone(), db.clone(), tm.clone());
+    let result = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(150),
+            migrate_body(env2, doris2, db2, tz, tm2, drop_at_swap),
+        )
+        .await
+        .expect("test timed out");
+    })
+    .await;
+    for d in [format!("{db}_v"), db.clone()] {
+        let _ = doris
+            .query(&format!("DROP DATABASE IF EXISTS `{d}` FORCE"))
+            .await;
+    }
+    let e2 = Arc::clone(&env);
+    let _ = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        drop_time_table(&c, &tm);
+        let _ = c.execute(&format!("DROP SEQUENCE {tm}_SQ"), &[]);
+    })
+    .await;
+    eprintln!("total {:?}", started.elapsed());
+    if let Err(e) = result {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+async fn converge_to_source(env: &Arc<Env>, doris: &Doris, view: &str, tm: &str, within: u64) {
+    let start = Instant::now();
+    loop {
+        let (e2, t2) = (Arc::clone(env), tm.to_string());
+        let want = tokio::task::spawn_blocking(move || oracle_rows(&owner_conn(&e2), &t2))
+            .await
+            .unwrap();
+        let got = doris_rows(doris, view).await;
+        if want == got {
+            eprintln!(
+                "{tm}: converged on {} rows after {:?}",
+                want.len(),
+                start.elapsed()
+            );
+            return;
+        }
+        if start.elapsed() > Duration::from_secs(within) {
+            let missing: Vec<_> = want
+                .keys()
+                .filter(|k| !got.contains_key(k))
+                .take(8)
+                .collect();
+            let extra: Vec<_> = got
+                .keys()
+                .filter(|k| !want.contains_key(k))
+                .take(8)
+                .collect();
+            let differ: Vec<_> = want
+                .iter()
+                .filter(|(k, v)| got.get(k).is_some_and(|g| g != *v))
+                .map(|(k, _)| k)
+                .take(8)
+                .collect();
+            panic!(
+                "{tm} did not converge: oracle {} rows, doris {} rows; missing {missing:?}, \
+                 extra {extra:?}, differing {differ:?}",
+                want.len(),
+                got.len()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+async fn migrate_body(
+    env: Arc<Env>,
+    doris: Doris,
+    db: String,
+    tz: String,
+    tm: String,
+    drop_at_swap: bool,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (ctx, src, notifier) = live_ctx(&env, &doris, &tz).await;
+    let mut ctx = ctx;
+    ctx.settings.config_watch_interval = Duration::from_secs(1);
+    let table = tm.to_lowercase();
+    let mut spec = TableSpec {
+        table: table.clone(),
+        owner: env.owner.clone(),
+        source_table: tm.clone(),
+        cdc_table: Some((format!("{tm}_CDC"), CdcColumnNames::default())),
+        mode: SyncMode::Cdc,
+        meta: Default::default(),
+        meta_version: Some(1),
+        schema_options: SourceSchemaOptions::default(),
+        doris: DorisLocation::new(&table, &db, &db, &format!("{db}_v")),
+        ddl_options: DdlOptions {
+            buckets: Some(1),
+            replication_num: Some(1),
+        },
+        max_wait_ms: None,
+        cdc_capture: CdcCaptureSpec::default(),
+        accept_dst_fallback_risk: false,
+    };
+    // 1. Serial capture with the old trigger.
+    let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)
+        .await
+        .unwrap();
+    assert!(rep.report.is_clean(), "{:?}", rep.report.diffs);
+    assert!(!rep.schema.is_time_mode());
+    // The switch is refused while the queue table has no created-at index (the preflight).
+    let mut time_spec = spec.clone();
+    time_spec.cdc_capture = capture();
+    let refused = bootstrap_into(&ctx, &src, &[], &doris, &time_spec).await;
+    assert!(
+        refused.is_err(),
+        "the preflight must refuse a queue table without a created-at index"
+    );
+    // The dry run (migrate-plan) reports every check, not only the first failure.
+    let dry = dse_pipeline::time_preflight_checks(&src, &doris, &time_spec)
+        .await
+        .unwrap();
+    let outcome = |items: &[dse_pipeline::PreflightItem], id: &str| {
+        items.iter().find(|i| i.id == id).unwrap().outcome.clone()
+    };
+    assert!(matches!(
+        outcome(&dry, "created_at_index"),
+        dse_pipeline::PreflightOutcome::Fail(_)
+    ));
+    for id in ["queue_layout", "dst_guard", "cdc_rowid"] {
+        assert_eq!(
+            outcome(&dry, id),
+            dse_pipeline::PreflightOutcome::Ok,
+            "{id}"
+        );
+    }
+    // The refused preflight must not have switched the registered table.
+    assert!(ctx.table(&table).unwrap().cdc_capture.is_default());
+
+    let watch = Arc::new(MigrateWatch {
+        src: src.clone(),
+        doris: doris.clone(),
+        spec: std::sync::Mutex::new(spec.clone()),
+    });
+    ctx = ctx.with_config_watch(watch.clone() as _);
+    let h = CdcHandle::start(&ctx, &table, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let (h2, ctx2) = (Arc::clone(&h), ctx.clone());
+    let stream = tokio::spawn(async move { h2.run(&ctx2).await });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = migrate_writer(Arc::clone(&env), tm.clone(), Arc::clone(&stop));
+    let on_oracle = |f: fn(&oracle::Connection, &str)| {
+        let (e2, t2) = (Arc::clone(&env), tm.clone());
+        tokio::task::spawn_blocking(move || f(&owner_conn(&e2), &t2))
+    };
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // 2. The DBA indexes the queue table (old trigger still writing SERIAL_ID).
+    on_oracle(dba_prepare_queue).await.unwrap();
+    let dry = dse_pipeline::time_preflight_checks(&src, &doris, &time_spec)
+        .await
+        .unwrap();
+    assert!(
+        dry.iter()
+            .all(|i| i.outcome == dse_pipeline::PreflightOutcome::Ok),
+        "after the DBA's index every check passes: {dry:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    // 3. The DBA swaps the trigger: from now on the queue rows have no SERIAL_ID. The serial
+    //    stream sees nothing new; the rows exist only for time capture.
+    on_oracle(dba_swap_trigger).await.unwrap();
+    if drop_at_swap {
+        on_oracle(dba_drop_serial).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    // 4. The capture mode is switched (approved): the running stream restarts and rebaselines.
+    spec.cdc_capture = capture();
+    *watch.spec.lock().unwrap() = spec.clone();
+    let switched = Instant::now();
+    while h.config_restarts() == 0 {
+        assert!(
+            switched.elapsed() < Duration::from_secs(30),
+            "the stream did not restart for the capture change; alerts {:?}",
+            notifier.alerts()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("capture switched after {:?}", switched.elapsed());
+    assert!(ctx.table(&table).unwrap().cdc_capture.mode == dse_core::CdcCaptureMode::Time);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    stop.store(true, Ordering::SeqCst);
+    let writes = tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    eprintln!("{writes} source writes");
+
+    let view = format!("`{db}_v`.`{table}`");
+    converge_to_source(&env, &doris, &view, &tm, 60).await;
+    let cp = ctx.checkpoint(&table).await.unwrap();
+    assert_eq!(cp.epoch, 1, "serial -> time is one rebaseline");
+    assert!(
+        cp.time_capture.is_some(),
+        "the checkpoint carries the time-capture state"
+    );
+
+    // 5. The DBA drops SERIAL_ID and the sequence; capture goes on.
+    if !drop_at_swap {
+        on_oracle(dba_drop_serial).await.unwrap();
+    }
+    let (e2, t2) = (Arc::clone(&env), tm.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        for i in 0..10_i64 {
+            c.execute(&sql(INS, &t2), &[&(10_000 + i), &"POST", &"POST", &i])
+                .unwrap();
+            c.execute(&sql(UPD, &t2), &[&"POST2", &i, &(10_000 + i / 2)])
+                .unwrap();
+        }
+        c.execute(&sql(DEL, &t2), &[&10_009_i64]).unwrap();
+        c.commit().unwrap();
+    })
+    .await
+    .unwrap();
+    converge_to_source(&env, &doris, &view, &tm, 45).await;
+    assert!(
+        !notifier.alerts().iter().any(|a| a.0.contains("DSE-013")),
+        "no deletion alert: {:?}",
+        notifier.alerts()
+    );
+    h.stop();
+    stream.await.unwrap().unwrap();
+    h.shutdown(&ctx).await.unwrap();
+}

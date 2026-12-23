@@ -285,6 +285,116 @@ pub async fn bootstrap_table(
     })
 }
 
+/// The result of one time-capture preflight check in a dry run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreflightOutcome {
+    Ok,
+    Fail(String),
+    /// The check cannot run because something it depends on failed.
+    NotApplicable(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreflightItem {
+    pub id: &'static str,
+    pub outcome: PreflightOutcome,
+}
+
+fn outcome(r: Result<()>) -> PreflightOutcome {
+    match r {
+        Ok(()) => PreflightOutcome::Ok,
+        Err(e) => PreflightOutcome::Fail(e.to_string()),
+    }
+}
+
+/// The checks `bootstrap_table` makes for a time-capture spec, each run on its own so a dry run
+/// reports every result (the real preflight stops at the first failure). Reads only: it
+/// registers nothing and alters nothing. `Err` means the metadata could not be read at all.
+///
+/// Ids: `created_at_index`, `queue_layout`, `dst_guard`, `cdc_rowid`.
+pub async fn time_preflight_checks(
+    source: &OracleEngineSource,
+    doris: &Doris,
+    spec: &TableSpec,
+) -> Result<Vec<PreflightItem>> {
+    let Some((cdc_table, cols)) = &spec.cdc_table else {
+        return Err(dse_core::Error::InvalidInput(format!(
+            "{}: time capture needs a CDC table",
+            spec.table
+        )));
+    };
+    let tz = source.client().connector().timezone();
+    let src_meta = source
+        .client()
+        .table_metadata_fresh(&spec.owner, &spec.source_table)
+        .await?;
+    let base = SourceSchema::from_table_meta(&src_meta, tz, &spec.schema_options)?;
+    let cm = source
+        .client()
+        .table_metadata_fresh(&spec.owner, cdc_table)
+        .await?;
+    let (index, layout) = base.time_cdc_dry_run(&cm, spec.time_names(cols));
+    let mut out = vec![PreflightItem {
+        id: "created_at_index",
+        outcome: outcome(index),
+    }];
+    let schema = match layout {
+        Ok(s) => {
+            out.push(PreflightItem {
+                id: "queue_layout",
+                outcome: PreflightOutcome::Ok,
+            });
+            Some(s)
+        }
+        Err(e) => {
+            out.push(PreflightItem {
+                id: "queue_layout",
+                outcome: PreflightOutcome::Fail(e.to_string()),
+            });
+            None
+        }
+    };
+    let blocked = || PreflightOutcome::NotApplicable("needs a valid queue table layout".into());
+    let Some(s) = schema else {
+        out.push(PreflightItem {
+            id: "dst_guard",
+            outcome: blocked(),
+        });
+        out.push(PreflightItem {
+            id: "cdc_rowid",
+            outcome: blocked(),
+        });
+        return Ok(out);
+    };
+    let dst = (|| -> Result<()> {
+        check_dst_settle_window(
+            &spec.table,
+            s.cdc_table()?.created_at_type.has_explicit_tz(),
+            s.timezone,
+            spec.cdc_capture.time_config()?.settle_window,
+            chrono::Datelike::year(&chrono::Utc::now()),
+        )?;
+        s.validate_time_capture_dst_safety(spec.accept_dst_fallback_risk)
+            .map(|_| ())
+    })();
+    out.push(PreflightItem {
+        id: "dst_guard",
+        outcome: outcome(dst),
+    });
+    let rowid = async {
+        s.validate_meta_names(&spec.meta)?;
+        let schema = Arc::new(engine_schema(&s, &spec.table, spec.meta.clone(), None)?);
+        let ddl = table_ddl(&s, schema, &spec.doris, spec.ddl_options.clone());
+        ddl.require_optional_log_columns(doris).await
+    }
+    .await;
+    out.push(PreflightItem {
+        id: "cdc_rowid",
+        outcome: outcome(rowid),
+    });
+    Ok(out)
+}
+
 impl BootstrapReport {
     /// The registry entry for `ctx.put_table`.
     pub fn entry(&self, spec: &TableSpec, source_name: &str) -> TableEntry {

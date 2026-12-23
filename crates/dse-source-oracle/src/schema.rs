@@ -597,6 +597,45 @@ impl SourceSchema {
         Ok(self)
     }
 
+    /// Dry run of [`Self::with_time_cdc_table`] for `migrate-plan`: the created-at index check
+    /// and the rest of the queue-table layout checks are reported **separately** (the real
+    /// attach stops at the first problem). The layout is validated as if the index existed, so
+    /// a missing index never hides a layout error. `Ok` carries the attached schema (for the
+    /// checks that need it).
+    pub fn time_cdc_dry_run(
+        &self,
+        cdc_meta: &TableMeta,
+        names: CdcTimeColumnNames,
+    ) -> (Result<()>, Result<Self>) {
+        let created_at = names.created_at.trim().to_ascii_uppercase();
+        let has_index = cdc_meta.indexes.iter().any(|idx| {
+            idx.columns
+                .first()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&created_at))
+        });
+        let index = if has_index {
+            Ok(())
+        } else {
+            Err(Error::InvalidInput(format!(
+                "time-mode CDC table {}.{} requires a usable index with leading column {created_at}",
+                cdc_meta.owner, cdc_meta.table_name
+            )))
+        };
+        let mut meta = cdc_meta.clone();
+        if !has_index {
+            meta.indexes.push(crate::metadata::IndexMeta {
+                name: "DRY_RUN_CREATED_AT".into(),
+                unique: false,
+                is_primary_key: false,
+                columns: vec![created_at],
+                clustering_factor: None,
+                distinct_keys: None,
+                leaf_blocks: None,
+            });
+        }
+        (index, self.clone().with_time_cdc_table(&meta, names))
+    }
+
     /// Preflight check for time-mode CDC DST fall-back ordering safety.
     ///
     /// Returns `Ok(TimeCaptureDstCheck::Safe)` for non-time-mode tables, non-DST source
@@ -1310,6 +1349,41 @@ mod tests {
             base.validate_time_capture_order_precision(false).unwrap(),
             TimeCaptureOrderCheck::Safe
         );
+    }
+
+    #[test]
+    fn time_cdc_dry_run_reports_the_index_and_the_layout_independently() {
+        let src = lot_hist();
+        let base = SourceSchema::from_table_meta(
+            &src,
+            chrono_tz::Asia::Taipei,
+            &SourceSchemaOptions::default(),
+        )
+        .unwrap();
+        let mut cols = src.columns.clone();
+        cols.push(col(
+            "OP_TYPE",
+            OracleColumnType::Char { byte_len: 1 },
+            false,
+            7,
+        ));
+        cols.push(col(
+            "CDC_CREATED_AT",
+            OracleColumnType::Timestamp { scale: 6 },
+            false,
+            8,
+        ));
+        // No created-at index, layout fine: only the index fails, the schema is still built.
+        let cdc = table("LOT_HIST_TC_CDC", cols.clone());
+        let (index, layout) = base.time_cdc_dry_run(&cdc, CdcTimeColumnNames::default());
+        assert!(index.unwrap_err().to_string().contains("CDC_CREATED_AT"));
+        assert!(layout.unwrap().cdc_table().unwrap().is_time_mode());
+        // No index and a broken layout (no OP_TYPE): both are reported.
+        cols.retain(|c| c.name != "OP_TYPE");
+        let cdc = table("LOT_HIST_TC_CDC", cols);
+        let (index, layout) = base.time_cdc_dry_run(&cdc, CdcTimeColumnNames::default());
+        assert!(index.is_err());
+        assert!(layout.unwrap_err().to_string().contains("OP_TYPE"));
     }
 
     #[test]

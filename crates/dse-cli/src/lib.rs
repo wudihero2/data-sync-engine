@@ -978,6 +978,43 @@ async fn execute(
                     .map_err(io_err)?;
                 }
             }
+            TablesAction::MigratePlan(args) => {
+                let seg = validate_path_segment("table name", &args.name)?;
+                let mut query = Vec::new();
+                for (k, v) in [
+                    ("settle_window_secs", args.settle_window_secs),
+                    ("sweep_interval_secs", args.sweep_interval_secs),
+                    ("safety_lag_ms", args.safety_lag_ms),
+                    ("max_span_secs", args.max_span_secs),
+                ] {
+                    if let Some(v) = v {
+                        query.push(format!("{k}={v}"));
+                    }
+                }
+                if let Some(scn) = &args.scn_column {
+                    if scn.is_empty()
+                        || !scn
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                    {
+                        return Err(CliError::bad_input(
+                            "--scn-column must be a plain column name (letters, digits, _ or $)",
+                        ));
+                    }
+                    query.push(format!("scn_column={scn}"));
+                }
+                let path = if query.is_empty() {
+                    format!("/api/v1/tables/{seg}/migrate-plan")
+                } else {
+                    format!("/api/v1/tables/{seg}/migrate-plan?{}", query.join("&"))
+                };
+                let plan: dse_core::migrate_plan::MigratePlan = api.get_json(&path).await?;
+                if cli.json {
+                    write_json(out, &plan).map_err(io_err)?;
+                } else {
+                    write!(out, "{}", dse_core::migrate_plan::render(&plan)).map_err(io_err)?;
+                }
+            }
             TablesAction::CdcCapture(args) => {
                 let seg = validate_path_segment("table name", &args.name)?;
                 let mut payload = json!({ "mode": args.mode });

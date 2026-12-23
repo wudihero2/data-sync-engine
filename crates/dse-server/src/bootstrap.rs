@@ -8,7 +8,11 @@ use chrono::{DateTime, Utc};
 use dse_core::traits::{ConcurrencyLimiter, SecretProvider};
 use dse_core::{Error, Result};
 use dse_pipeline::schema::DorisLocation;
-use dse_pipeline::{BootstrapReport, OracleEngineSource, SyncMode, TableSpec, bootstrap_table};
+use dse_pipeline::{
+    BootstrapReport, OracleEngineSource, SyncMode, TableSpec, bootstrap_table,
+    time_preflight_checks,
+};
+pub use dse_pipeline::{PreflightItem, PreflightOutcome};
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::{DdlOptions, LayoutDiff, ObjectState};
 use dse_source_oracle::{
@@ -125,6 +129,27 @@ pub trait TableBootstrapper: Send + Sync {
         table: &SyncTableConfig,
         source: Option<&SourceConfig>,
     ) -> Result<TableBootstrapStatus>;
+
+    /// Every time-capture preflight check on its own, for the `migrate-plan` dry run (reads
+    /// only; `table` carries the target capture settings). The default has only the
+    /// fail-fast bootstrap: it reports success as all-ok, and a failure as an `Err` the caller
+    /// attributes to a single check.
+    async fn time_preflight(
+        &self,
+        table: &SyncTableConfig,
+        source: Option<&SourceConfig>,
+    ) -> Result<Vec<PreflightItem>> {
+        self.bootstrap(table, source).await?;
+        Ok(
+            ["created_at_index", "queue_layout", "dst_guard", "cdc_rowid"]
+                .into_iter()
+                .map(|id| PreflightItem {
+                    id,
+                    outcome: PreflightOutcome::Ok,
+                })
+                .collect(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -242,13 +267,13 @@ impl PipelineTableBootstrapper {
     }
 }
 
-#[async_trait]
-impl TableBootstrapper for PipelineTableBootstrapper {
-    async fn bootstrap(
+impl PipelineTableBootstrapper {
+    /// The Oracle source and the bootstrap spec of `table`.
+    async fn spec_for(
         &self,
         table: &SyncTableConfig,
         source: Option<&SourceConfig>,
-    ) -> Result<TableBootstrapStatus> {
+    ) -> Result<(OracleEngineSource, TableSpec)> {
         let src = source.ok_or_else(|| {
             Error::InvalidInput(format!(
                 "bound source '{}' not found for table '{}'",
@@ -314,7 +339,18 @@ impl TableBootstrapper for PipelineTableBootstrapper {
             accept_dst_fallback_risk: table.accept_dst_fallback_risk,
             accept_tied_order_risk: table.accept_tied_order_risk,
         };
+        Ok((ora_source, spec))
+    }
+}
 
+#[async_trait]
+impl TableBootstrapper for PipelineTableBootstrapper {
+    async fn bootstrap(
+        &self,
+        table: &SyncTableConfig,
+        source: Option<&SourceConfig>,
+    ) -> Result<TableBootstrapStatus> {
+        let (ora_source, spec) = self.spec_for(table, source).await?;
         let ddl_lease = if let Some(ref lim) = self.ddl_limiter {
             let mut backoff_ms = 50u64;
             let lease = loop {
@@ -338,6 +374,15 @@ impl TableBootstrapper for PipelineTableBootstrapper {
         }
         let report = res?;
         Ok(TableBootstrapStatus::from_report(&report, Utc::now()))
+    }
+
+    async fn time_preflight(
+        &self,
+        table: &SyncTableConfig,
+        source: Option<&SourceConfig>,
+    ) -> Result<Vec<PreflightItem>> {
+        let (ora_source, spec) = self.spec_for(table, source).await?;
+        time_preflight_checks(&ora_source, &self.doris, &spec).await
     }
 }
 
