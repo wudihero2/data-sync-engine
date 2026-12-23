@@ -383,7 +383,8 @@ pub struct TableDqSpec {
     pub meta_columns: MetaColumnNames,
     /// CDC capture mode (`serial` default, or `time`).
     pub capture_mode: CdcCaptureMode,
-    /// Optional time-capture settings for `cdc_vs_log` (defaults when `None`).
+    /// Discovered time-capture settings for `cdc_vs_log` (must be populated from the queue
+    /// table's schema; `None` reports `Inconclusive` rather than guessing the coordinate space).
     pub time_cdc: Option<TimeCdcDqSpec>,
 }
 
@@ -396,14 +397,15 @@ impl TableDqSpec {
         cols
     }
 
-    /// Effective time-capture DQ settings (uses [`TimeCdcDqSpec::default`] when `time_cdc` is `None`).
-    pub fn effective_time_cdc(&self) -> TimeCdcDqSpec {
-        self.time_cdc.clone().unwrap_or_default()
-    }
-
     /// Build a [`dse_reconcile::TimeReconcileBinding`] reusing this table's metadata names and
-    /// timezone configuration.
+    /// timezone configuration. Refuses to guess when `time_cdc` is `None`.
     pub fn time_reconcile_binding(&self) -> Result<TimeReconcileBinding> {
+        let tc = self.time_cdc.as_ref().ok_or_else(|| {
+            Error::InvalidInput(
+                "time_cdc (created_at column name and OracleColumnType) is required for time-mode cdc_vs_log"
+                    .into(),
+            )
+        })?;
         let oracle_cdc_table = self.oracle_cdc_table.clone().ok_or_else(|| {
             Error::InvalidInput("oracle_cdc_table is required for cdc_vs_log".into())
         })?;
@@ -414,12 +416,11 @@ impl TableDqSpec {
         let doris_log_table = self.doris_log_table.clone().ok_or_else(|| {
             Error::InvalidInput("doris_log_table is required for cdc_vs_log".into())
         })?;
-        let tc = self.effective_time_cdc();
         Ok(TimeReconcileBinding {
             oracle_owner: self.oracle_owner.clone(),
             oracle_cdc_table,
-            oracle_created_at_col: tc.created_at_col,
-            oracle_created_at_type: tc.created_at_type,
+            oracle_created_at_col: tc.created_at_col.clone(),
+            oracle_created_at_type: tc.created_at_type.clone(),
             source_timezone: self.norm_opts.source_timezone.clone(),
             doris_db,
             doris_log_table,

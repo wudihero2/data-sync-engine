@@ -283,6 +283,23 @@ impl CdcPositionProvider for StateStorePositionProvider {
     }
 }
 
+fn time_cdc_spec_from_cdc(
+    cdc: Option<&dse_source_oracle::CdcTable>,
+    log_epoch: Option<i64>,
+) -> Option<dse_dq::TimeCdcDqSpec> {
+    let cdc = cdc?;
+    if !cdc.is_time_mode() {
+        return None;
+    }
+    Some(dse_dq::TimeCdcDqSpec {
+        created_at_col: cdc.columns.created_at.clone(),
+        created_at_type: cdc.created_at_type.clone(),
+        time_window: None,
+        log_epoch,
+        max_buckets: dse_dq::DEFAULT_MAX_TIME_CDC_BUCKETS,
+    })
+}
+
 fn oracle_type_to_dq(ty: &OracleColumnType) -> DqColumnType {
     match ty {
         OracleColumnType::Number { scale: Some(0), .. } => DqColumnType::Integer,
@@ -483,9 +500,42 @@ impl DynamicDqExecutor {
                 OracleDqClient::from_connector(shared_connector),
             )
         };
-        let schema = client
-            .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
-            .await?;
+        let schema = if tbl.cdc_capture.mode == dse_core::time_capture::CdcCaptureMode::Time
+            && let Some(ref cdc_tbl) = ora_cdc
+        {
+            let names = dse_source_oracle::CdcTimeColumnNames {
+                scn: tbl.cdc_capture.scn_column.clone(),
+                ..dse_source_oracle::CdcTimeColumnNames::default()
+            };
+            match client
+                .source_schema_time_cdc(
+                    &owner,
+                    &ora_table,
+                    cdc_tbl,
+                    names,
+                    &SourceSchemaOptions::default(),
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(
+                        table = %table_name,
+                        cdc_table = %cdc_tbl,
+                        error = %e,
+                        "could not discover time-capture CDC table metadata; leaving time_cdc unset so cdc_vs_log reports Inconclusive"
+                    );
+                    client
+                        .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
+                        .await?
+                }
+            }
+        } else {
+            client
+                .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
+                .await?
+        };
+        let time_cdc = time_cdc_spec_from_cdc(schema.cdc.as_ref(), None);
 
         let uk_set: HashSet<String> = tbl
             .uk_cols
@@ -553,7 +603,7 @@ impl DynamicDqExecutor {
             },
             meta_columns,
             capture_mode: tbl.cdc_capture.mode,
-            time_cdc: None,
+            time_cdc,
         };
 
         if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Serial
@@ -792,5 +842,42 @@ mod tests {
             dse_dq::lag::classify_count(105, 100, &pos, 0),
             DqStatus::Lag
         );
+    }
+
+    #[test]
+    fn time_cdc_spec_from_cdc_uses_discovered_column_and_returns_none_when_missing() {
+        // Missing CdcTable metadata -> None (never guess TIMESTAMP(6) CDC_CREATED_AT).
+        assert!(time_cdc_spec_from_cdc(None, None).is_none());
+
+        // Serial-mode CdcTable -> None.
+        let serial_cdc = dse_source_oracle::CdcTable {
+            owner: "MFGA".into(),
+            table: "ORDERS_CDC".into(),
+            mode: dse_core::time_capture::CdcCaptureMode::Serial,
+            columns: dse_source_oracle::CdcColumnNames::default(),
+            scn_column: None,
+            created_at_type: OracleColumnType::Timestamp { scale: 6 },
+        };
+        assert!(time_cdc_spec_from_cdc(Some(&serial_cdc), None).is_none());
+
+        // Discovered time-mode CdcTable with custom column name and TSTZ -> populated accurately.
+        let time_cdc = dse_source_oracle::CdcTable {
+            owner: "MFGA".into(),
+            table: "ORDERS_CDC".into(),
+            mode: dse_core::time_capture::CdcCaptureMode::Time,
+            columns: dse_source_oracle::CdcColumnNames {
+                created_at: "EVENT_TS".into(),
+                ..dse_source_oracle::CdcColumnNames::default()
+            },
+            scn_column: Some("CDC_SCN".into()),
+            created_at_type: OracleColumnType::TimestampTz { scale: 6 },
+        };
+        let spec = time_cdc_spec_from_cdc(Some(&time_cdc), Some(2)).expect("time_cdc populated");
+        assert_eq!(spec.created_at_col, "EVENT_TS");
+        assert_eq!(
+            spec.created_at_type,
+            OracleColumnType::TimestampTz { scale: 6 }
+        );
+        assert_eq!(spec.log_epoch, Some(2));
     }
 }
