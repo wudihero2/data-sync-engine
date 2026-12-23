@@ -11,7 +11,7 @@ use dse_source_oracle::config::quote_ident as quote_oracle;
 
 /// Leaves room below Doris FE's default expression-depth limit even for a
 /// left-deep OR tree and the epoch filter.
-pub(crate) const DORIS_KEY_RANGES_PER_QUERY: usize = 256;
+pub(crate) const DORIS_KEY_RANGES_PER_QUERY: usize = dse_core::sql_literal::MAX_SQL_LIST_ITEMS;
 
 /// Maximum `UNION ALL` branches in one Doris digest query (bounded <= 16 for FE parse load).
 pub const DORIS_DIGEST_MAX_PROBES: usize = 8;
@@ -94,7 +94,7 @@ impl KeyTable {
     fn doris_digest_batch_sql(&self, batch: &[(usize, Probe)]) -> String {
         let branches: Vec<String> = batch
             .iter()
-            .map(|&(i, p)| {
+            .map(|&(i, p): &(usize, Probe)| {
                 let a = p.range.start;
                 let w = p.width.max(1);
                 let bucket = format!("(ks - {a}) DIV {w}");
@@ -129,6 +129,7 @@ impl KeyTable {
 
     /// One query: distinct `(serial, op)` keys in the ranges.
     fn doris_keys_sql(&self, ranges: &[SerialRange]) -> String {
+        debug_assert!(ranges.len() <= DORIS_KEY_RANGES_PER_QUERY);
         let preds: Vec<String> = ranges
             .iter()
             .map(|r| format!("({})", self.range_pred(*r)))

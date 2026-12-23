@@ -10,6 +10,7 @@ pub mod meta_lock;
 pub mod schedule;
 pub mod seq;
 pub mod snowflake;
+pub mod sql_literal;
 pub mod time_capture;
 pub mod traits;
 pub mod types;

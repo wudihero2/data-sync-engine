@@ -64,6 +64,13 @@ Time capture (`cdc_capture.mode = time`, see [CDC time capture](cdc-time-capture
 
 `cargo test -p dse-sqllint --offline` (part of `cargo test --workspace`) parses every Rust file of the crates that depend on `oracle` and fails on SQL that formats a value into the text, embeds a non-allowlisted literal, or cannot be traced to a literal, constant or approved builder. It also fails when a file outside the `OracleConn` wrapper module names `oracle::Connection`, `Statement`, `StatementBuilder` or the pool, unless the file has a `[raw-oracle]` allowlist entry. It takes about 2 seconds in a debug build. `sql_guard` unit tests in `dse-source-oracle` cover the shared tokenizer and the debug-build runtime guard, which also runs during every live Oracle suite. The `oracle-source`, `oracle-dq` and `oracle-reconcile` chunks end with a `V$SQL` literal-variation check in `with-oracle-users.sh`. See [Oracle SQL audit, Enforcement](oracle-sql-audit.md#enforcement).
 
+The same crate runs two more lints in that command:
+
+- `workspace_doris_sql_is_injection_safe_and_bounded` checks every crate that depends on `mysql_async`. Values must go through typed literal helpers or be integers, and identifiers must go through validating helpers. `IN` lists and `OR` chains must use a registered cap of at most 256.
+- `workspace_sqlx_sql_formats_only_identifiers` checks every crate that depends on `sqlx`. Values must be passed with `.bind`, and `format!` may add only validated identifiers.
+
+Each lint takes about 2 seconds. See [Doris and sqlx SQL audit](doris-sql-audit.md).
+
 ### Swap receipts (Tier 0)
 
 `crates/dse-pipeline/tests/swap_receipt.rs` runs offline with FakeOracle and FakeDoris under `cargo test`. It was added after the audit above and is not in its count. It covers a DataInit whose swap commits but whose acknowledgement is lost: the retry completes with no second rebuild and the same backup count. A crash before the swap makes the retry rebuild and swap exactly once. An older backup on `X__shadow` is never taken as this job's swap. A Full with a lost acknowledgement also completes on retry. The unit tests in `crates/dse-pipeline/src/swap_receipt.rs` check the match rule and the per-table bound, and `crates/dse-sink-doris/src/swap.rs` checks the marker parsing.

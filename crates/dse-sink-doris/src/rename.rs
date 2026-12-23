@@ -81,9 +81,9 @@ pub fn rename_sql(table: &str, from: &str, to: &str) -> Result<String> {
 
 pub fn comment_sql(table: &str, column: &str, comment: &str) -> Result<String> {
     Ok(format!(
-        "ALTER TABLE {table} MODIFY COLUMN {} COMMENT '{}'",
+        "ALTER TABLE {table} MODIFY COLUMN {} COMMENT {}",
         identifier(column)?,
-        comment.replace('\\', "\\\\").replace('\'', "''")
+        crate::sql::string_literal(comment)
     ))
 }
 

@@ -34,7 +34,8 @@ pub const API_TOKEN_TABLE: &str = "dse_api_token";
 pub const TOUCH_LAST_USED_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Rows per `IN (...)` list in batched deletes.
-const DELETE_CHUNK: usize = 500;
+/// Largest `token_hash IN (...)` list per DELETE.
+const DELETE_CHUNK: usize = dse_core::sql_literal::MAX_SQL_LIST_ITEMS;
 
 fn props(replication_num: u32) -> String {
     format!(

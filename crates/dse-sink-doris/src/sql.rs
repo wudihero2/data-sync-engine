@@ -32,7 +32,10 @@ impl ColumnType {
             Self::Int => "INT".into(),
             Self::Date => "DATE".into(),
             Self::DateTime => "DATETIME(6)".into(),
-            Self::Varchar(n) if *n > 0 && *n <= 65533 => format!("VARCHAR({n})"),
+            Self::Varchar(n) if *n > 0 && *n <= 65533 => {
+                let n: u32 = *n;
+                format!("VARCHAR({n})")
+            }
             Self::Decimal { precision, scale }
                 if *precision > 0 && *precision <= 38 && scale <= precision =>
             {
@@ -41,6 +44,11 @@ impl ColumnType {
             _ => return Err(Error::InvalidInput("invalid column type parameters".into())),
         })
     }
+}
+
+/// `'...'` string literal: backslashes and single quotes doubled.
+pub fn string_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 #[derive(Debug, Clone)]
@@ -65,10 +73,10 @@ impl Column {
     }
     /// VARIANT extraction uses a SQL string literal independent of identifier quoting.
     pub fn cast_payload(&self) -> Result<String> {
-        let key = self.name.replace('\\', "\\\\").replace('\'', "''");
         identifier(&self.name)?;
         Ok(format!(
-            "CAST(json_payload['{key}'] AS {})",
+            "CAST(json_payload[{}] AS {})",
+            string_literal(&self.name),
             self.data_type.sql()?
         ))
     }
