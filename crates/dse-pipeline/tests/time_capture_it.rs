@@ -1341,6 +1341,7 @@ async fn migrate_body(
         max_wait_ms: None,
         cdc_capture: CdcCaptureSpec::default(),
         accept_dst_fallback_risk: false,
+        accept_tied_order_risk: false,
     };
     // 1. Serial capture with the old trigger.
     let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)
