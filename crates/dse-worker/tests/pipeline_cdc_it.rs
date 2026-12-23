@@ -347,6 +347,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             },
             max_wait_ms: None,
             cdc_capture: Default::default(),
+            accept_dst_fallback_risk: false,
         };
         let rep = bootstrap_table(&ora_src, &doris, &spec)
             .await
