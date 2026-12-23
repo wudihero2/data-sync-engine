@@ -259,6 +259,17 @@ pub fn lot_log_batch_with_rowids(
     batch_id: u64,
     rows: &[(u64, i64, Option<&str>)],
 ) -> crate::traits::LogBatch {
+    lot_log_batch_with_rowids_in_epoch(schema, 1, batch_id, rows)
+}
+
+/// [`lot_log_batch_with_rowids`] written in `epoch` (`__seq` and the log's epoch column), e.g.
+/// the rows an older source generation left in the log before a SwitchSource.
+pub fn lot_log_batch_with_rowids_in_epoch(
+    schema: &Arc<TableSchema>,
+    epoch: u32,
+    batch_id: u64,
+    rows: &[(u64, i64, Option<&str>)],
+) -> crate::traits::LogBatch {
     let src_rows: Vec<Row> = rows
         .iter()
         .map(|(serial, created_us, _)| {
@@ -277,7 +288,7 @@ pub fn lot_log_batch_with_rowids(
     let ops = vec![crate::traits::CdcOp::Insert; rows.len()];
     let seqs: Vec<i128> = serials
         .iter()
-        .map(|s| dse_core::seq::encode(1, *s, 0).expect("seq"))
+        .map(|s| dse_core::seq::encode(epoch, *s, 0).expect("seq"))
         .collect();
     let log_ids: Vec<u64> = serials.iter().map(|s| batch_id * 1_000_000 + s).collect();
     let label = format!("log_{batch_id}");
@@ -291,7 +302,7 @@ pub fn lot_log_batch_with_rowids(
                 seqs: &seqs,
                 log_ids: &log_ids,
                 src: "MFGA",
-                epoch: 1,
+                epoch,
                 batch_id,
                 split_id: None,
                 job_id: 1,

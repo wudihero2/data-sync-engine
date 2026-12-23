@@ -136,6 +136,11 @@ pub(super) struct TimeRun {
     /// already in `log`), oldest first, with their per-bucket row counts.
     ranges: Vec<((i64, i64), BTreeMap<i64, u64>)>,
     last_probe: Option<TimeProbe>,
+    /// Buckets whose ROWID list (Oracle or log) was over [`BACKFILL_ROWID_LIMIT`], with the
+    /// Oracle count of that sweep. Listing them again cannot settle them, so a bucket is
+    /// listed again only when its count changes (review TC-3; the reconcile is their safety
+    /// net). In memory only: a restart lists each such bucket once more.
+    over_limit: BTreeMap<i64, u64>,
 }
 
 impl TimeRun {
@@ -194,6 +199,7 @@ impl TimeRun {
                 pending: TimeRows::default(),
                 ranges: Vec::new(),
                 last_probe: None,
+                over_limit: BTreeMap::new(),
             })),
             epoch,
             dirty,
@@ -412,12 +418,17 @@ impl CdcStreamJob {
             return Ok((0, 0));
         }
         let (mut rows, mut batches) = (0, 0);
-        for &(bucket, _, _) in out
+        let first = window.first_bucket();
+        run.over_limit.retain(|&b, _| b >= first);
+        let todo: Vec<(i64, u64)> = out
             .mismatched_buckets
             .iter()
+            .filter(|&&(b, oracle, _)| run.over_limit.get(&b) != Some(&oracle))
+            .map(|&(b, oracle, _)| (b, oracle))
             .take(MAX_BACKFILL_BUCKETS_PER_SWEEP)
-        {
-            match self.time_backfill(run, bucket, now).await? {
+            .collect();
+        for (bucket, oracle) in todo {
+            match self.time_backfill(run, bucket, oracle, now).await? {
                 Some((r, b)) => {
                     rows += r;
                     batches += b;
@@ -435,6 +446,7 @@ impl CdcStreamJob {
         &mut self,
         run: &mut TimeRun,
         bucket: i64,
+        oracle_count: u64,
         now: Duration,
     ) -> Result<Option<(u64, u64)>> {
         let table = self.cfg.table.clone();
@@ -448,8 +460,10 @@ impl CdcStreamJob {
                 table = %table,
                 bucket,
                 limit = BACKFILL_ROWID_LIMIT,
-                "time-capture bucket holds more ROWIDs than the backfill limit; left unsettled"
+                "time-capture bucket holds more ROWIDs than the backfill limit; left unsettled \
+                 (listed again when its count changes)"
             );
+            run.over_limit.insert(bucket, oracle_count);
             return Ok(Some((0, 0)));
         }
         // `log.created_at` holds the reader's UTC instants; map the native bucket bounds onto
@@ -461,12 +475,13 @@ impl CdcStreamJob {
         );
         let logged = match self
             .log_sink
-            .log_rowids_in_range(&table, ulo, uhi, BACKFILL_ROWID_LIMIT)
+            .log_rowids_in_range(&table, self.epoch, ulo, uhi, BACKFILL_ROWID_LIMIT)
             .await
         {
             Ok(v) => v,
             Err(e) if crate::traits::is_rowid_range_truncated(&e) => {
                 tracing::warn!(table = %table, bucket, "log ROWID list over the backfill limit");
+                run.over_limit.insert(bucket, oracle_count);
                 return Ok(Some((0, 0)));
             }
             Err(e) => return Err(e),
@@ -487,6 +502,7 @@ impl CdcStreamJob {
                 WriteEnd::RetryLater | WriteEnd::Paused => return Ok(None),
             }
         }
+        run.over_limit.remove(&bucket);
         let state = run.state.as_mut().expect("initialized");
         tc::on_backfill(state, &run.cfg, bucket, logged.len() as u64, fetched)?;
         self.checkpoint_dirty = true;

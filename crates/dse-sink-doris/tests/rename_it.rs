@@ -376,7 +376,7 @@ async fn add_missing_log_column_is_light_idempotent_and_enables_rowid_writes() {
             .await
             .unwrap();
         assert_eq!(
-            sink.log_rowids_in_range(table, t - 1, t + 1, 10)
+            sink.log_rowids_in_range(table, 1, t - 1, t + 1, 10)
                 .await
                 .unwrap(),
             ["AAAxAA", "AAAxBB"]

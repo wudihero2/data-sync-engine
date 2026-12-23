@@ -124,19 +124,25 @@ pub trait LogSink: Send + Sync {
     /// (used for DataInit post-swap N-minute rewind replay).
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>>;
 
-    /// Distinct non-NULL `cdc_rowid` values of `table`'s log rows whose `cdc_created_at` is in
-    /// `(lo_created_at_exclusive_micros, hi_inclusive_micros]` (UTC microseconds since the Unix
-    /// epoch), sorted ascending. Used by the time-capture settle scan to find which queue rows
-    /// are already in the log.
+    /// Distinct non-NULL `cdc_rowid` values of `table`'s log rows of `epoch` whose
+    /// `cdc_created_at` is in `(lo_created_at_exclusive_micros, hi_inclusive_micros]` (UTC
+    /// microseconds since the Unix epoch), sorted ascending. Used by the time-capture settle
+    /// scan to find which queue rows are already in the log.
     ///
     /// The result is bounded by `limit` (see [`DEFAULT_ROWID_RANGE_LIMIT`]); if more than `limit`
     /// distinct rowids exist the call fails with an error satisfying
     /// [`is_rowid_range_truncated`]; it never returns a silently cut list. An empty range
-    /// (`hi <= lo`) returns an empty list. Rows from every epoch are included: the trait has no
-    /// generation argument, so callers narrow the range per source generation.
+    /// (`hi <= lo`) returns an empty list.
+    ///
+    /// Only rows of `epoch` count: after a SwitchSource (or a rebaseline) the log still holds
+    /// the previous generation's rows for the re-read window. Their ROWIDs belong to another
+    /// queue table (counting them inflates the ledger: a spurious DSE-013) or, on a physical
+    /// standby, equal the new source's ROWIDs (they would hide a late row from the backfill
+    /// although only a row of the current epoch outranks the epoch's re-read rows).
     async fn log_rowids_in_range(
         &self,
         table: &str,
+        epoch: u32,
         lo_created_at_exclusive_micros: i64,
         hi_inclusive_micros: i64,
         limit: usize,

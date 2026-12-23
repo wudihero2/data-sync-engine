@@ -644,7 +644,8 @@ pub fn batch_ids_since_sql(b: &TableBinding, since_ms: i64) -> Result<String> {
     ))
 }
 
-/// Distinct `cdc_rowid` values of log rows with `cdc_created_at` in `(lo, hi]` (UTC micros).
+/// Distinct `cdc_rowid` values of log rows of `epoch` with `cdc_created_at` in `(lo, hi]`
+/// (UTC micros).
 ///
 /// Fixed shape, no user text: the identifiers are validated, every value is a typed literal
 /// (timestamps and dates formatted from integers, `LIMIT` an integer). The `cdc_date`
@@ -653,6 +654,7 @@ pub fn batch_ids_since_sql(b: &TableBinding, since_ms: i64) -> Result<String> {
 /// full result from a truncated one.
 pub fn log_rowids_in_range_sql(
     b: &TableBinding,
+    epoch: u32,
     lo_exclusive_micros: i64,
     hi_inclusive_micros: i64,
     limit: usize,
@@ -663,7 +665,7 @@ pub fn log_rowids_in_range_sql(
     let rowid = col(b, MetaColumn::CdcRowid)?;
     Ok(format!(
         "SELECT DISTINCT {rowid} FROM {} WHERE {date} >= {} AND {date} <= {} \
-         AND {at} > {} AND {at} <= {} AND {rowid} IS NOT NULL \
+         AND {at} > {} AND {at} <= {} AND {ep} = {epoch} AND {rowid} IS NOT NULL \
          ORDER BY {rowid} LIMIT {}",
         b.log()?,
         date_literal(&lo.date()),
@@ -671,6 +673,7 @@ pub fn log_rowids_in_range_sql(
         datetime_literal(&lo),
         datetime_literal(&hi),
         limit + 1,
+        ep = col(b, MetaColumn::Epoch)?,
         date = col(b, MetaColumn::CdcDate)?,
         at = col(b, MetaColumn::CdcCreatedAt)?,
     ))
@@ -751,6 +754,7 @@ impl LogSink for DorisLogSink {
     async fn log_rowids_in_range(
         &self,
         table: &str,
+        epoch: u32,
         lo_created_at_exclusive_micros: i64,
         hi_inclusive_micros: i64,
         limit: usize,
@@ -758,6 +762,7 @@ impl LogSink for DorisLogSink {
         let b = self.bindings.get(table)?;
         let sql = log_rowids_in_range_sql(
             &b,
+            epoch,
             lo_created_at_exclusive_micros,
             hi_inclusive_micros,
             limit,
@@ -1122,27 +1127,33 @@ mod tests {
     fn rowid_range_sql_is_fixed_shape_bounded_and_prunes_partitions() {
         let b = TableBinding::new(lot_schema("lot"), "log", "raw");
         // (1970-01-01 23:59:59.5, 1970-01-02 00:00:00.123]: two daily partitions.
-        let sql = log_rowids_in_range_sql(&b, 86_399_500_000, 86_400_123_000, 100_000).unwrap();
+        let sql = log_rowids_in_range_sql(&b, 1, 86_399_500_000, 86_400_123_000, 100_000).unwrap();
         assert_eq!(
             sql,
             "SELECT DISTINCT `__cdc_rowid` FROM `log`.`lot` WHERE `__cdc_date` >= '1970-01-01' \
              AND `__cdc_date` <= '1970-01-02' AND `__cdc_created_at` > '1970-01-01 23:59:59.500000' \
-             AND `__cdc_created_at` <= '1970-01-02 00:00:00.123000' AND `__cdc_rowid` IS NOT NULL \
-             ORDER BY `__cdc_rowid` LIMIT 100001"
+             AND `__cdc_created_at` <= '1970-01-02 00:00:00.123000' AND `__epoch` = 1 \
+             AND `__cdc_rowid` IS NOT NULL ORDER BY `__cdc_rowid` LIMIT 100001"
         );
+        // Only the requested epoch counts (review TC-1: older generations' ROWIDs).
+        let e7 = log_rowids_in_range_sql(&b, 7, 86_399_500_000, 86_400_123_000, 100_000).unwrap();
+        assert!(e7.contains("AND `__epoch` = 7 AND"), "{e7}");
         // Renamed columns follow the table's names.
         let r = TableBinding::new(lot_schema_with_meta("lot", renamed_meta()), "log", "raw");
-        let sql = log_rowids_in_range_sql(&r, 0, 1_000_000, 5).unwrap();
+        let sql = log_rowids_in_range_sql(&r, 1, 0, 1_000_000, 5).unwrap();
         assert!(sql.starts_with("SELECT DISTINCT `chg_rowid` FROM"), "{sql}");
         assert!(
             sql.contains("`chg_at` > '1970-01-01 00:00:00.000000'"),
             "{sql}"
         );
         assert!(sql.ends_with("ORDER BY `chg_rowid` LIMIT 6"), "{sql}");
+        assert!(sql.contains("`chg_epoch` = 1"), "{sql}");
         // The statement always carries a finite LIMIT; the limit itself is bounded.
-        assert!(log_rowids_in_range_sql(&b, 0, 1, 0).is_err());
-        assert!(log_rowids_in_range_sql(&b, 0, 1, dse_engine::MAX_ROWID_RANGE_LIMIT + 1).is_err());
-        let max = log_rowids_in_range_sql(&b, 0, 1, dse_engine::MAX_ROWID_RANGE_LIMIT).unwrap();
+        assert!(log_rowids_in_range_sql(&b, 1, 0, 1, 0).is_err());
+        assert!(
+            log_rowids_in_range_sql(&b, 1, 0, 1, dse_engine::MAX_ROWID_RANGE_LIMIT + 1).is_err()
+        );
+        let max = log_rowids_in_range_sql(&b, 1, 0, 1, dse_engine::MAX_ROWID_RANGE_LIMIT).unwrap();
         assert!(max.ends_with(&format!("LIMIT {}", dse_engine::MAX_ROWID_RANGE_LIMIT + 1)));
         // Same text for any values: no value text can alter the statement shape.
         let shape = |s: &str| {
@@ -1150,10 +1161,10 @@ mod tests {
                 .filter(|c| !c.is_ascii_digit())
                 .collect::<String>()
         };
-        let other = log_rowids_in_range_sql(&b, 5_000_000_000, 9_000_000_000, 77).unwrap();
+        let other = log_rowids_in_range_sql(&b, 1, 5_000_000_000, 9_000_000_000, 77).unwrap();
         assert_eq!(
             shape(&other),
-            shape(&log_rowids_in_range_sql(&b, 0, 1, 9).unwrap())
+            shape(&log_rowids_in_range_sql(&b, 1, 0, 1, 9).unwrap())
         );
     }
 

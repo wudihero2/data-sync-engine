@@ -1563,6 +1563,7 @@ impl LogSink for FakeDoris {
     async fn log_rowids_in_range(
         &self,
         table: &str,
+        epoch: u32,
         lo_created_at_exclusive_micros: i64,
         hi_inclusive_micros: i64,
         limit: usize,
@@ -1576,7 +1577,9 @@ impl LogSink for FakeDoris {
             .log
             .iter()
             .filter(|r| {
-                r.created_us > lo_created_at_exclusive_micros && r.created_us <= hi_inclusive_micros
+                r.epoch == epoch
+                    && r.created_us > lo_created_at_exclusive_micros
+                    && r.created_us <= hi_inclusive_micros
             })
             .filter_map(|r| r.cdc_rowid.as_deref())
             .collect();

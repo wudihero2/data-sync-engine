@@ -59,6 +59,8 @@ enum Stmt {
 struct CountingSource {
     inner: Arc<FakeOracle>,
     log: Mutex<Vec<Stmt>>,
+    /// Report every ROWID list as over its limit (a bucket hotter than the backfill limit).
+    truncate_rowids: std::sync::atomic::AtomicBool,
 }
 
 impl CountingSource {
@@ -121,7 +123,14 @@ impl EngineSource for CountingSource {
     }
     async fn time_rowids(&self, t: &str, lo: i64, hi: i64, limit: usize) -> Result<TimeRowidPage> {
         self.push(Stmt::Rowids { lo, hi, limit });
-        self.inner.time_rowids(t, lo, hi, limit).await
+        let mut page = self.inner.time_rowids(t, lo, hi, limit).await?;
+        if self
+            .truncate_rowids
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            page.truncated = true;
+        }
+        Ok(page)
     }
     async fn read_time_rowids(&self, t: &str, rowids: &[String]) -> Result<Vec<RecordBatch>> {
         self.push(Stmt::Fetch { n: rowids.len() });
@@ -164,6 +173,7 @@ impl Harness {
             source: Arc::new(CountingSource {
                 inner: Arc::clone(&oracle),
                 log: Mutex::default(),
+                truncate_rowids: Default::default(),
             }),
             clock,
             oracle,
@@ -369,4 +379,49 @@ async fn late_rows_cost_one_rowid_list_per_bucket_and_chunked_fetches() {
     // A settled table goes back to one bucket count per sweep.
     let s = h.run(&mut job, Duration::from_secs(60)).await;
     assert_eq!(count(&s, |x| matches!(x, Stmt::Rowids { .. })), 0, "{s:?}");
+}
+
+/// Review TC-3: a bucket whose ROWID list is over the backfill limit cannot be settled by the
+/// backfill (the reconcile is its safety net). Listing it again every sweep (up to 100,000
+/// ROWIDs from Oracle per bucket per minute, for the whole settle window) is load without
+/// progress: it is listed again only when its Oracle count changes.
+#[tokio::test]
+async fn truncated_bucket_is_not_relisted_until_its_count_changes() {
+    let h = Harness::new();
+    let mut job = h.start().await;
+    h.run(&mut job, Duration::from_secs(3)).await;
+    h.source
+        .truncate_rowids
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // Three long transactions write in the same minute and commit at different times.
+    let txs: Vec<u64> = (1..=3)
+        .map(|i| {
+            let tx = h.oracle.begin_tx(T);
+            h.oracle.tx_insert(tx, format!("LATE{i}"), i).unwrap();
+            tx
+        })
+        .collect();
+    h.run(&mut job, Duration::from_secs(90)).await;
+    h.oracle.commit_tx(txs[0]).unwrap();
+    // Ten sweeps: the bucket is listed once.
+    let s = h.run(&mut job, Duration::from_secs(600)).await;
+    assert_shapes(&s);
+    assert_eq!(count(&s, |x| matches!(x, Stmt::Rowids { .. })), 1, "{s:?}");
+    // A second late row in the same minute changes its count: listed once more.
+    h.oracle.commit_tx(txs[1]).unwrap();
+    let s = h.run(&mut job, Duration::from_secs(300)).await;
+    assert_eq!(count(&s, |x| matches!(x, Stmt::Rowids { .. })), 1, "{s:?}");
+    // The listing works again: the next count change settles the bucket.
+    h.source
+        .truncate_rowids
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    h.oracle.commit_tx(txs[2]).unwrap();
+    h.run(&mut job, Duration::from_secs(120)).await;
+    let raw = dse_engine::testkit::lot_raw_v(&h.doris, T);
+    assert!(
+        ["LATE1", "LATE2", "LATE3"]
+            .iter()
+            .all(|k| raw.contains_key(*k)),
+        "{raw:?}"
+    );
 }

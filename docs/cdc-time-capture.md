@@ -144,7 +144,7 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 3. 否則先做有上限的索引估計（上限 `parallel_split_size × MAX_SPLITS`），用 `split_range` 切成最多 `MAX_SPLITS` 段，每段不超過 `max_span`，逐段讀進暫存。
 4. 依 flush 觸發條件（列數、位元組、`max_wait`）和 AIMD 寫進 log。log 的 `cdc_rowid` 有值，`__seq` 用時間順序值，`serial_id` 一律是 0。
 5. **所有列都寫進 log 之後**，才用 `on_fast_read` 把範圍算進 ledger，並推進 `hw_ts`，再存 checkpoint。所以在「寫 log」和「存 checkpoint」之間當機，重啟後會重讀同一段；log 裡會有重複列，但套用到 raw 的結果不變（測試 `crash_between_log_write_and_checkpoint_rereads_and_converges`）。
-6. 到了 `sweep_interval` 而且沒有暫存中的範圍時做結算掃描。對不上的時間桶每次最多補 16 個；每個桶最多列 100,000 個 ROWID，超過就記警告、留到之後；抓缺的列時每次最多 256 個 ROWID（Oracle 端用 16 / 64 / 256 固定 bind 形狀）。補完用 `on_backfill`（帶「補之前 Doris 已有的 distinct 數」）更新 ledger。
+6. 到了 `sweep_interval` 而且沒有暫存中的範圍時做結算掃描。對不上的時間桶每次最多補 16 個；每個桶最多列 100,000 個 ROWID，超過就記警告、留給每日對帳；這種桶要等 Oracle 的筆數變了才會再列一次（否則每分鐘重列十萬個 ROWID 卻毫無進展）；log 端的 ROWID 清單只算**目前世代**的列（SwitchSource 之後，舊世代的列還留在 log 裡）；抓缺的列時每次最多 256 個 ROWID（Oracle 端用 16 / 64 / 256 固定 bind 形狀）。補完用 `on_backfill`（帶「補之前 Doris 已有的 distinct 數」）更新 ledger。
 7. 照舊做 log → raw 的套用。寫入閘門、fencing、AIMD、OOM 暫停都和 serial 共用同一套。
 
 ### 7.3 Doris 套用規則

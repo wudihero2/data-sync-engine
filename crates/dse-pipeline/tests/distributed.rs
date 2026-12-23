@@ -640,6 +640,7 @@ impl dse_engine::LogSink for WaitingLog {
     async fn log_rowids_in_range(
         &self,
         table: &str,
+        epoch: u32,
         lo_created_at_exclusive_micros: i64,
         hi_inclusive_micros: i64,
         limit: usize,
@@ -647,6 +648,7 @@ impl dse_engine::LogSink for WaitingLog {
         self.inner
             .log_rowids_in_range(
                 table,
+                epoch,
                 lo_created_at_exclusive_micros,
                 hi_inclusive_micros,
                 limit,

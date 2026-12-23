@@ -470,37 +470,37 @@ async fn log_rowids_in_range_matches_fake_and_tolerates_legacy_log() {
             (d2 + 9, d2 + 9),               // empty
         ] {
             assert_eq!(
-                sink.log_rowids_in_range(table, lo, hi, 100).await.unwrap(),
-                fake.log_rowids_in_range(table, lo, hi, 100).await.unwrap(),
+                sink.log_rowids_in_range(table, 1, lo, hi, 100).await.unwrap(),
+                fake.log_rowids_in_range(table, 1, lo, hi, 100).await.unwrap(),
                 "range ({lo}, {hi}]"
             );
         }
         assert_eq!(
-            sink.log_rowids_in_range(table, d1, d2 + day, 100).await.unwrap(),
+            sink.log_rowids_in_range(table, 1, d1, d2 + day, 100).await.unwrap(),
             ["AAA1", "AAA2", "BBB1", "BBB2"]
         );
 
         // Truncation: exactly the limit is fine, one more is an error on both sides.
         assert_eq!(
-            sink.log_rowids_in_range(table, d1, d2 + day, 4).await.unwrap().len(),
+            sink.log_rowids_in_range(table, 1, d1, d2 + day, 4).await.unwrap().len(),
             4
         );
-        let e = sink.log_rowids_in_range(table, d1, d2 + day, 3).await.unwrap_err();
+        let e = sink.log_rowids_in_range(table, 1, d1, d2 + day, 3).await.unwrap_err();
         assert!(is_rowid_range_truncated(&e), "{e}");
         assert!(
             is_rowid_range_truncated(
-                &fake.log_rowids_in_range(table, d1, d2 + day, 3).await.unwrap_err()
+                &fake.log_rowids_in_range(table, 1, d1, d2 + day, 3).await.unwrap_err()
             )
         );
-        assert!(sink.log_rowids_in_range(table, d1, d2, 0).await.is_err());
+        assert!(sink.log_rowids_in_range(table, 1, d1, d2, 0).await.is_err());
         assert!(
-            sink.log_rowids_in_range(table, d1, d2, MAX_ROWID_RANGE_LIMIT + 1)
+            sink.log_rowids_in_range(table, 1, d1, d2, MAX_ROWID_RANGE_LIMIT + 1)
                 .await
                 .is_err()
         );
 
         // A one-day range scans one daily partition.
-        let sql = dse_sink_doris::log_sink::log_rowids_in_range_sql(&b, d2, d2 + day, 10).unwrap();
+        let sql = dse_sink_doris::log_sink::log_rowids_in_range_sql(&b, 1, d2, d2 + day, 10).unwrap();
         let plan: Vec<String> = conn.query(format!("EXPLAIN {sql}")).await.unwrap();
         let plan = plan.join("\n");
         assert!(plan.contains("partitions=1/2"), "no partition pruning:\n{plan}");
@@ -534,7 +534,7 @@ async fn log_rowids_in_range_matches_fake_and_tolerates_legacy_log() {
             .write_log(&batch(&lschema, 1, &[(1, d2 + 1, None), (2, d2 + 2, None)]))
             .await
             .unwrap();
-        assert!(lsink.log_rowids_in_range(lt, d2, d2 + day, 10).await.unwrap().is_empty());
+        assert!(lsink.log_rowids_in_range(lt, 1, d2, d2 + day, 10).await.unwrap().is_empty());
         // A rowid it cannot store is refused, not dropped.
         let e = lsink
             .write_log(&batch(&lschema, 2, &[(3, d2 + 3, Some("ZZZ"))]))
@@ -561,7 +561,7 @@ async fn log_rowids_in_range_matches_fake_and_tolerates_legacy_log() {
             .await
             .unwrap();
         assert_eq!(
-            lsink.log_rowids_in_range(lt, d2, d2 + day, 10).await.unwrap(),
+            lsink.log_rowids_in_range(lt, 1, d2, d2 + day, 10).await.unwrap(),
             ["ZZZ"]
         );
     })

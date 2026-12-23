@@ -259,6 +259,91 @@ async fn late_commit_inside_the_window_is_captured_exactly_once() {
     }
 }
 
+/// Review 2026-12-23 (TC-1): after a SwitchSource the log still holds the previous epoch's rows
+/// for the re-read window. The backfill must compare Oracle's ROWIDs with the *current*
+/// epoch's log rows only: an older-epoch row with the same ROWID (a physical standby keeps
+/// ROWIDs; here the standby lags and shows the row only after the new epoch read its range)
+/// must not hide the late row, and older-epoch rows with foreign ROWIDs must not inflate the
+/// ledger (a spurious DSE-013 pause at the next sweep).
+#[tokio::test]
+async fn backfill_after_a_switch_ignores_log_rows_of_older_epochs() {
+    use dse_core::traits::{Checkpoint, StateStore};
+    use dse_engine::testkit::lot_log_batch_with_rowids_in_epoch;
+    use dse_engine::{LogSink, RewindAnchor, TableCheckpointState, plan_switch_time};
+    let h = Harness::new();
+    let schema = time_schema(T, false);
+    h.oracle.create_table(Arc::clone(&schema));
+    let mut job = h.start(h.cfg(Arc::clone(&schema))).await;
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    h.oracle.insert(T, "L7", 1).unwrap();
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    assert_eq!(lot_raw_v(&h.doris, T)["L7"].value, 1);
+    // L7 -> 7 commits on the old primary (the old stream logs it below) but reaches the
+    // lagging standby only after the switch.
+    let tx = h.oracle.begin_tx(T);
+    h.oracle.tx_update(tx, "L7", "L7", 7).unwrap();
+    let (late_us, late_rowid, _) = h.oracle.queue_rows(T).last().cloned().unwrap();
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    let old_epoch = job.epoch();
+    let old = lot_log_batch_with_rowids_in_epoch(
+        &schema,
+        old_epoch,
+        1, // below the applied batches: the old stream already applied it
+        &[
+            (7, late_us, Some(late_rowid.as_str())),
+            (8, late_us, Some("OLDSRC.ROWID.8")),
+        ],
+    );
+    h.doris.write_log(&old).await.unwrap();
+    job.save_checkpoint_now().await.unwrap();
+    drop(job);
+    // SwitchSource to the standby (same fake: same ROWIDs and clock).
+    let cp = h.coord.load(T).await.unwrap().unwrap();
+    let current = TableCheckpointState::from_json(&cp.state).unwrap();
+    let plan = plan_switch_time(
+        &current,
+        &schema,
+        h.oracle.as_ref(),
+        tc_cfg().settle_window,
+        RewindAnchor::Coverage(None),
+    )
+    .await
+    .unwrap();
+    h.coord
+        .save_batch(&[Checkpoint {
+            table: T.to_string(),
+            token: cp.token,
+            state: plan.next.to_json().unwrap(),
+        }])
+        .await
+        .unwrap();
+    h.tick(Duration::from_secs(5));
+    let mut job = h.start(h.cfg(Arc::clone(&schema))).await;
+    assert_eq!(job.epoch(), old_epoch + 1);
+    // The new epoch re-reads the window (the late row is not visible yet), then the standby
+    // catches up and the sweeps backfill.
+    h.run(&mut job, Duration::from_secs(40), S).await;
+    h.oracle.commit_tx(tx).unwrap();
+    h.run(&mut job, Duration::from_secs(90), S).await;
+    let st = job.time_capture_state().unwrap();
+    assert!(!st.is_paused(), "spurious DSE-013: {st:?}");
+    let raw = lot_raw_v(&h.doris, T);
+    assert_eq!(
+        raw["L7"].value, 7,
+        "late row hidden by an older-epoch log row"
+    );
+    let current_copies = h
+        .doris
+        .log_rows(T)
+        .into_iter()
+        .filter(|r| r.epoch == old_epoch + 1 && r.cdc_rowid.as_deref() == Some(late_rowid.as_str()))
+        .count();
+    assert_eq!(
+        current_copies, 1,
+        "the late row is logged once in the new epoch"
+    );
+}
+
 #[tokio::test]
 async fn crash_between_log_write_and_checkpoint_rereads_and_converges() {
     let h = Harness::new();
