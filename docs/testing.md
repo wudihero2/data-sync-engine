@@ -18,6 +18,30 @@ Use `scripts/it.sh --chunk coord-pg` to run just the PostgreSQL coordination che
 
 The short storage matrix starts a server per coordination and metadata pair, opens the selected checkpoint reader for each cell and boots a fresh worker each time. Set `DSE_IT_SHORT=0` to rebuild both bundles per cell. The short pipeline workload stops extra writes after at least 100 operations per writer once the scenario reaches its join point. Both switch directions, deliberate stalls, rollback, the long transaction and final comparisons remain. Short chaos and scale-out use ten tables, including both fault targets. Full runs use twenty. Short system tests use the production default of 32 Doris writer slots per worker. Short chaos halves the planned event offsets, keeps all six injections, and allows 135 seconds plus convergence. Scale-out still uses 2 → 5 → 2 workers with 12 seconds each for warmup and tail. Real lease TTLs and takeover bounds are unchanged.
 
+### Container build cache
+
+Every container build and test (`dev/it/run-oracle-it.sh`, `scripts/k8s-matrix-build.sh`) goes through `dev/it/docker-run.sh`. All worktrees share one cargo target in the `dse-it-target` volume, so a new worktree does not pay for a cold build or add gigabytes of disk.
+
+**What went wrong before.** Each worktree used to be bind-mounted as `/src`, and cargo decides freshness by mtime. After a build from worktree A, worktree B's older files at the same paths looked up to date, so cargo reused A's crates. A merge that added a module then failed with "unresolved import", and a stale crate could also pass silently.
+
+**How builds work now.**
+- The host worktree is mounted at `/host-src`, and `/src` is the volume's `workspace/` subdirectory.
+- `dev/it/manifest.py` hashes the worktree on the host. That takes about 0.2 s, while reading it through the VM's 9p mount takes 20 to 30 s.
+- `dev/it/in-workspace.sh` compares that manifest with a hash of `/src` and copies only the files whose content differs. A copied file gets the current mtime, so cargo rebuilds exactly the crates that changed, whichever worktree or branch the run comes from. Unchanged files keep their mtime. Files removed from the worktree are removed from `/src`.
+- `/src/target` is a symlink to the host worktree's `target/`. Per-run command files and test outputs under the workspace `target/` (chaos logs, scale diagnostics) still land on the host. `scripts/systest.sh` exchanges files through `/host-src/<dir>`.
+- **Guard for other builds.** A build that bypassed the mirror (a worktree still on the old scripts, or a run killed mid-way) leaves fingerprints newer than `/tmp/dse-it-target/.in-workspace-stamp`, which is written after every completed command. The next run then marks every mirrored file changed, and cargo rebuilds the workspace crates once. Registry dependencies stay cached.
+
+Measured with `dse-reconcile --features it --no-run`, 2 build jobs, 2 GiB container, qemu VM:
+
+| Run | Sync | Wall | Crates compiled |
+|---|---|---|---|
+| First run after another build (guard) | 1 s | 23 s | 3 (all workspace crates of `dse-reconcile`) |
+| Rerun, no change | 0 s | 2 s | 0 |
+| One file changed with an old mtime (the old stale case) | 0 s | 7 s | 1 (the error surfaced) |
+| Same file reverted, old mtime | 1 s | 18 s | 1 |
+
+The first mirror of a fresh volume copies all 486 files in about 45 s, once. The volume does not grow, because the build path stays `/src` and the target is shared. Plain `cargo test` on the host is unaffected.
+
 ## Tier 2 and coverage
 
 * `DSE_IT_SHORT=0 DSE_IT_CHAOS_SEEDS=11,42 scripts/it.sh --chunk chaos` runs the full schedules. Set `DSE_IT_CHAOS_STATE=pg|doris|s3` to choose the checkpoint store. Use `DSE_IT_SHORT=0` with the pipeline, scale-out and Oracle bench chunks for full sizes.

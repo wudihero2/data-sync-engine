@@ -283,35 +283,38 @@ pub fn render_prometheus() -> String {
         .map(|(k, v)| (k.clone(), *v))
         .collect();
     if !time.is_empty() {
-        for (name, help, kind) in [
-            (
-                "dse_cdc_time_lag_seconds",
-                "Time-capture lag behind MAX(CDC_CREATED_AT) in seconds.",
-                0,
-            ),
-            (
-                "dse_cdc_time_unsettled_buckets",
-                "Time-capture ledger buckets still inside the settle window.",
-                1,
-            ),
-            (
-                "dse_cdc_time_paused",
-                "Time-capture settlement paused after rows were deleted inside the window (1/0).",
-                2,
-            ),
-        ] {
-            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
-            for (table, (lag, buckets, paused)) in &time {
-                let v = match kind {
-                    0 => format!("{lag:.3}"),
-                    1 => buckets.to_string(),
-                    _ => u8::from(*paused).to_string(),
-                };
-                out.push_str(&format!(
-                    "{name}{{table=\"{}\"}} {v}\n",
-                    escape_label(table)
-                ));
-            }
+        // Literal HELP/TYPE lines: scripts/tests/test_monitoring_metrics.py checks alert
+        // rules and dashboards against the `# TYPE` lines in the source.
+        out.push_str(
+            "# HELP dse_cdc_time_lag_seconds Time-capture lag behind MAX(CDC_CREATED_AT) in seconds.\n",
+        );
+        out.push_str("# TYPE dse_cdc_time_lag_seconds gauge\n");
+        for (table, (lag, _, _)) in &time {
+            out.push_str(&format!(
+                "dse_cdc_time_lag_seconds{{table=\"{}\"}} {lag:.3}\n",
+                escape_label(table)
+            ));
+        }
+        out.push_str(
+            "# HELP dse_cdc_time_unsettled_buckets Time-capture ledger buckets still inside the settle window.\n",
+        );
+        out.push_str("# TYPE dse_cdc_time_unsettled_buckets gauge\n");
+        for (table, (_, buckets, _)) in &time {
+            out.push_str(&format!(
+                "dse_cdc_time_unsettled_buckets{{table=\"{}\"}} {buckets}\n",
+                escape_label(table)
+            ));
+        }
+        out.push_str(
+            "# HELP dse_cdc_time_paused Time-capture settlement paused after rows were deleted inside the window (1/0).\n",
+        );
+        out.push_str("# TYPE dse_cdc_time_paused gauge\n");
+        for (table, (_, _, paused)) in &time {
+            out.push_str(&format!(
+                "dse_cdc_time_paused{{table=\"{}\"}} {}\n",
+                escape_label(table),
+                u8::from(*paused)
+            ));
         }
     }
     let dq: Vec<((String, String), u8)> = DQ_STATUS
@@ -375,6 +378,32 @@ mod tests {
         text.lines()
             .find_map(|l| l.strip_prefix(prefix))
             .and_then(|v| v.trim().parse().ok())
+    }
+
+    #[test]
+    fn time_capture_gauges_are_typed_and_per_table() {
+        set_time_capture("tc_metric_test", 12.5, 3, true);
+        let text = render_prometheus();
+        for name in [
+            "dse_cdc_time_lag_seconds",
+            "dse_cdc_time_unsettled_buckets",
+            "dse_cdc_time_paused",
+        ] {
+            assert!(text.contains(&format!("# TYPE {name} gauge\n")), "{name}");
+        }
+        let t = "{table=\"tc_metric_test\"} ";
+        assert_eq!(
+            line_value(&text, &format!("dse_cdc_time_lag_seconds{t}")),
+            Some(12.5)
+        );
+        assert_eq!(
+            line_value(&text, &format!("dse_cdc_time_unsettled_buckets{t}")),
+            Some(3.0)
+        );
+        assert_eq!(
+            line_value(&text, &format!("dse_cdc_time_paused{t}")),
+            Some(1.0)
+        );
     }
 
     #[test]
