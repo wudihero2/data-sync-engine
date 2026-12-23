@@ -253,6 +253,8 @@ async fn live_schedule_fire_to_dq_worker_to_stored_result_and_diff_alert() {
             ..NormOptions::default()
         },
         meta_columns: MetaColumnNames::defaults(),
+        capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
+        time_cdc: None,
     };
 
     let dq_engine = Arc::new(DqEngine::new(

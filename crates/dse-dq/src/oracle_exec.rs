@@ -11,8 +11,10 @@ use crate::sqlgen::{
 use crate::types::{CdcBucketCount, SegmentFingerprint, TableDqSpec};
 use dse_core::traits::SecretProvider;
 use dse_core::{Error, Result};
+use dse_reconcile::{TimeBucketCount, TimeRange, TimeReconcileBinding};
 use dse_source_oracle::config::quote_ident as quote_oracle_ident;
-use dse_source_oracle::sql::build_sample_block_ntile_sql;
+use dse_source_oracle::sql::{build_sample_block_ntile_sql, build_time_cdc_bucket_count_query};
+use dse_source_oracle::tz::oracle_timestamp_to_utc;
 use dse_source_oracle::{OracleConfig, OracleConnector};
 use oracle::sql_type::ToSql;
 use std::collections::HashSet;
@@ -47,7 +49,7 @@ impl OracleDqClient {
 
     async fn run_blocking<F, T>(&self, f: F) -> Result<T>
     where
-        F: FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+        F: FnOnce(&dse_source_oracle::OracleConn<'_>) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
         self.connector
@@ -334,6 +336,96 @@ impl OracleDqClient {
                     bucket_id,
                     op_type: op_type.trim().to_string(),
                     distinct_count: distinct_count.max(0) as u64,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Query `(MIN(created_at), MAX(created_at))` from the Oracle CDC queue table in the
+    /// column's native coordinate space (UTC microseconds for zoned columns, source-local
+    /// wall-clock microseconds for TZ-naive `TIMESTAMP`/`DATE`), matching `dse-reconcile`.
+    pub async fn cdc_time_bounds(
+        &self,
+        binding: &TimeReconcileBinding,
+    ) -> Result<(Option<i64>, Option<i64>)> {
+        let fqn = oracle_fqn(&binding.oracle_owner, &binding.oracle_cdc_table)?;
+        let col = quote_oracle_ident(&binding.oracle_created_at_col)?;
+        let sql = if binding.oracle_created_at_type.has_explicit_tz() {
+            format!("SELECT MIN(SYS_EXTRACT_UTC({col})), MAX(SYS_EXTRACT_UTC({col})) FROM {fqn}")
+        } else {
+            format!("SELECT MIN({col}), MAX({col}) FROM {fqn}")
+        };
+        self.run_blocking(move |conn| {
+            let (min_ts, max_ts): (
+                Option<oracle::sql_type::Timestamp>,
+                Option<oracle::sql_type::Timestamp>,
+            ) = conn.query_row_as(&sql, &[]).map_err(ora_err)?;
+            let to_us = |opt: Option<oracle::sql_type::Timestamp>| -> Result<Option<i64>> {
+                opt.map(|ts| {
+                    oracle_timestamp_to_utc(&ts, false, chrono_tz::UTC)
+                        .map(|(dt, _)| dt.timestamp_micros())
+                })
+                .transpose()
+            };
+            Ok((to_us(min_ts)?, to_us(max_ts)?))
+        })
+        .await
+    }
+
+    /// Count rows per minute bucket in native coordinates from the Oracle CDC queue table,
+    /// reusing [`dse_source_oracle::sql::build_time_cdc_bucket_count_query`] (same SQL shape
+    /// and bind variables as `dse_reconcile::OracleTimeCdcSide`).
+    pub async fn time_cdc_bucket_counts(
+        &self,
+        binding: &TimeReconcileBinding,
+        range: TimeRange,
+        bucket_secs: u64,
+    ) -> Result<Vec<TimeBucketCount>> {
+        if range.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = build_time_cdc_bucket_count_query(
+            &binding.oracle_owner,
+            &binding.oracle_cdc_table,
+            &binding.oracle_created_at_col,
+            &binding.oracle_created_at_type,
+            bucket_secs,
+        )?;
+        let lo = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(range.lo_micros)
+            .map(|dt| dt.naive_utc())
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "timestamp micros out of range: {}",
+                    range.lo_micros
+                ))
+            })?;
+        let hi = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(range.hi_micros)
+            .map(|dt| dt.naive_utc())
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "timestamp micros out of range: {}",
+                    range.hi_micros
+                ))
+            })?;
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(DQ_FETCH_ARRAY_SIZE)
+                .prefetch_rows(DQ_FETCH_ARRAY_SIZE)
+                .build()
+                .map_err(ora_err)?;
+            let rows = stmt.query(&[&lo, &hi]).map_err(ora_err)?;
+            let mut out = Vec::new();
+            for row_res in rows {
+                let row = row_res.map_err(ora_err)?;
+                let ts: oracle::sql_type::Timestamp = row.get(0).map_err(ora_err)?;
+                let cnt: i64 = row.get(1).map_err(ora_err)?;
+                let native = oracle_timestamp_to_utc(&ts, false, chrono_tz::UTC)?.0;
+                out.push(TimeBucketCount {
+                    bucket_key_micros: native.timestamp_micros(),
+                    count: u64::try_from(cnt).map_err(|_| Error::Overflow)?,
                 });
             }
             Ok(out)

@@ -681,7 +681,8 @@ pub async fn run_many_tables(
                 names
                     .iter()
                     .map(|n| {
-                        conn.query_row_as::<i64>(&format!("SELECT COUNT(*) FROM {owner}.{n}"), &[])
+                        conn.conn()
+                            .query_row_as::<i64>(&format!("SELECT COUNT(*) FROM {owner}.{n}"), &[])
                             .map(|v| v as u64)
                             .map_err(backend)
                     })

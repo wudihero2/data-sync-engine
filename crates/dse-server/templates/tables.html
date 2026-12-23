@@ -40,7 +40,10 @@
         <tr{% if row.paused %} class="cc-off"{% endif %}>
           <td class="cc-name">{{ row.name }}</td>
           <td>{{ row.source }}</td>
-          <td><span class="cc-tag cc-tag-info">{{ row.mode }}</span></td>
+          <td>
+            <span class="cc-tag cc-tag-info">{{ row.mode }}{% if row.is_time_capture %} (time){% endif %}</span>
+            {% if row.accept_dst_fallback_risk %}<span class="cc-tag cc-tag-warning">DST risk</span>{% endif %}
+          </td>
           <td class="cc-mono">{{ row.src_table }}</td>
           <td class="cc-mono">{{ row.group_commit }}{% if row.two_phase_commit %} + 2PC{% endif %}</td>
           <td>

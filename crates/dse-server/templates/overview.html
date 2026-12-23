@@ -77,13 +77,25 @@
         <tr{% if row.paused %} class="cc-off"{% endif %}>
           <td class="cc-name cc-mono">{{ row.name }}</td>
           <td class="cc-mono">{{ row.source }}</td>
-          <td><span class="cc-tag cc-tag-info">{{ row.mode }}</span></td>
+          <td>
+            <span class="cc-tag cc-tag-info">{{ row.mode }}{% if row.is_time_capture %} (time){% endif %}</span>
+            {% if row.accept_dst_fallback_risk %}<span class="cc-tag cc-tag-warning">DST risk</span>{% endif %}
+          </td>
           <td class="cc-mono">{{ row.high_watermark }}</td>
-          <td class="cc-mono">{{ row.hole_count }}</td>
-          <td class="cc-mono">{% if row.suspect_hole_count > 0 %}<span class="cc-tag cc-tag-danger">{{ row.suspect_hole_count }}</span>{% else %}0{% endif %}</td>
+          <td class="cc-mono">{% if row.is_time_capture %}{{ row.unsettled_buckets }}{% else %}{{ row.hole_count }}{% endif %}</td>
+          <td class="cc-mono">
+            {% if row.is_time_capture %}
+              {% if !row.time_paused_reason.is_empty() %}<span class="cc-tag cc-tag-danger" title="{{ row.time_paused_reason }}">DSE-013</span>{% endif %}
+              <span class="small cc-muted">sweep: {{ row.last_sweep_display }} / recon: {{ row.reconciled_through_display }}</span>
+            {% else if row.suspect_hole_count > 0 %}
+              <span class="cc-tag cc-tag-danger">{{ row.suspect_hole_count }}</span>
+            {% else %}
+              0
+            {% endif %}
+          </td>
           <td class="cc-mono">{{ row.last_batch_id }}</td>
           <td class="cc-mono">{{ row.lag_display }}</td>
-          <td>{% if row.paused %}<span class="cc-status cc-status-off">{{ t.paused }}</span>{% else %}<span class="cc-status cc-status-on">{{ t.active }}</span>{% endif %}</td>
+          <td>{% if !row.time_paused_reason.is_empty() %}<span class="cc-tag cc-tag-danger" title="{{ row.time_paused_reason }}">DSE-013</span>{% else if row.paused %}<span class="cc-status cc-status-off">{{ t.paused }}</span>{% else %}<span class="cc-status cc-status-on">{{ t.active }}</span>{% endif %}</td>
         </tr>
         {% endfor %}
         {% endif %}

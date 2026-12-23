@@ -406,6 +406,8 @@ fn lot_hist_spec(owner: &str, doris_db: &str, max_diff_keys: usize) -> TableDqSp
             source_timezone: "Asia/Taipei".to_string(),
         },
         meta_columns: MetaColumnNames::defaults(),
+        capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
+        time_cdc: None,
     }
 }
 
@@ -445,6 +447,8 @@ fn work_order_spec(owner: &str, doris_db: &str) -> TableDqSpec {
         cdc_window: None,
         norm_opts: NormOptions::default(),
         meta_columns: work_order_meta(),
+        capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
+        time_cdc: None,
     }
 }
 
@@ -673,6 +677,7 @@ async fn dq_classifies_unapplied_cdc_tail_as_lag_across_all_three_checks() {
                     applied_hw_serial: Some(5),
                     open_holes: vec![],
                     open_holes_truncated: false,
+                    ..CdcPosition::default()
                 },
             ));
             let engine = DqEngine::new(
@@ -895,6 +900,8 @@ async fn doris_dq_queries_succeed_with_non_default_meta_column_names() {
                 cdc_window: None,
                 norm_opts: NormOptions::default(),
                 meta_columns: meta,
+                capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
+                time_cdc: None,
             };
 
             let doris = DorisDqClient::new(pool.clone());
@@ -924,6 +931,296 @@ async fn doris_dq_queries_succeed_with_non_default_meta_column_names() {
     })
     .await;
 
+    drop_doris_db(&pool, &db).await;
+    let _ = pool.disconnect().await;
+    run.unwrap();
+}
+
+#[tokio::test]
+async fn dq_time_capture_cdc_vs_log_live_settled_pending_diff_and_truncation() {
+    let Some(env) = load_env() else { return };
+    let db = unique_doris_db();
+    let pool = Pool::new(doris_pool_opts(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        (!env.doris_password.is_empty()).then(|| env.doris_password.clone()),
+    ));
+
+    // Native Asia/Taipei minute buckets:
+    //   m0 = 2026-12-23 09:00:00 (settled)  -> UTC 2026-12-23 01:00:00
+    //   m1 = 2026-12-23 09:01:00 (settled)  -> UTC 2026-12-23 01:01:00
+    //   m2 = 2026-12-23 09:02:00 (unsettled)-> UTC 2026-12-23 01:02:00
+    let m0_local = chrono::NaiveDate::from_ymd_opt(2026, 12, 23)
+        .unwrap()
+        .and_hms_opt(9, 0, 0)
+        .unwrap();
+    let m0_us = m0_local.and_utc().timestamp_micros();
+    let m1_us = m0_us + 60_000_000;
+    let m2_us = m0_us + 120_000_000;
+    let hw_us = m2_us + 30_000_000;
+
+    // 1. Setup Oracle queue table (no SERIAL_ID) and insert rows across 3 minute buckets.
+    let env_ora = env.clone();
+    let ora_rows: Vec<(String, i64, i64)> = tokio::task::spawn_blocking(move || {
+        let conn = oracle::Connection::connect(
+            &env_ora.oracle_owner,
+            &env_ora.oracle_owner_password,
+            &env_ora.oracle_dsn,
+        )
+        .expect("oracle owner connect");
+        let _ = conn.execute("DROP TABLE DQ_TIME_CDC PURGE", &[]);
+        conn.execute(
+            "CREATE TABLE DQ_TIME_CDC (
+                CDC_CREATED_AT TIMESTAMP(6) NOT NULL,
+                OP_TYPE CHAR(1) NOT NULL,
+                ID NUMBER(18) NOT NULL
+            )",
+            &[],
+        )
+        .expect("create DQ_TIME_CDC");
+        conn.execute(
+            "CREATE INDEX IDX_DQ_TIME_CDC_TS ON DQ_TIME_CDC (CDC_CREATED_AT)",
+            &[],
+        )
+        .expect("create index");
+        let grant = format!("GRANT SELECT ON DQ_TIME_CDC TO {}", env_ora.oracle_user);
+        conn.execute(&grant, &[]).expect("grant select");
+
+        let seed = [
+            (1i64, m0_local + chrono::Duration::seconds(5)),
+            (2i64, m0_local + chrono::Duration::seconds(20)),
+            (3i64, m0_local + chrono::Duration::seconds(45)),
+            (4i64, m0_local + chrono::Duration::seconds(70)),
+            (5i64, m0_local + chrono::Duration::seconds(95)),
+            (6i64, m0_local + chrono::Duration::seconds(125)),
+            (7i64, m0_local + chrono::Duration::seconds(140)),
+        ];
+        for (id, ts) in seed {
+            conn.execute(
+                "INSERT INTO DQ_TIME_CDC (CDC_CREATED_AT, OP_TYPE, ID) VALUES (:1, 'I', :2)",
+                &[&ts, &id],
+            )
+            .expect("insert seed row");
+        }
+        conn.commit().expect("commit seed");
+
+        let mut out = Vec::new();
+        let rows = conn
+            .query(
+                "SELECT ROWIDTOCHAR(ROWID), ID FROM DQ_TIME_CDC ORDER BY ID",
+                &[],
+            )
+            .expect("select rowids");
+        for r in rows {
+            let r = r.expect("row");
+            let rid: String = r.get(0).expect("rowid");
+            let id: i64 = r.get(1).expect("id");
+            let bkt = if id <= 3 {
+                m0_us
+            } else if id <= 5 {
+                m1_us
+            } else {
+                m2_us
+            };
+            out.push((rid, id, bkt));
+        }
+        out
+    })
+    .await
+    .expect("oracle setup");
+
+    let run = tokio::spawn({
+        let pool = pool.clone();
+        let db = db.clone();
+        let env = env.clone();
+        async move {
+            let mut conn = pool.get_conn().await.expect("doris conn");
+            conn.query_drop(format!("CREATE DATABASE `{db}`"))
+                .await
+                .expect("create db");
+            conn.query_drop(format!(
+                "CREATE TABLE `{db}`.`log_time_orders` (
+                    `__cdc_date` DATE NOT NULL,
+                    `__cdc_created_at` DATETIME(6) NOT NULL,
+                    `__cdc_rowid` VARCHAR(32) NOT NULL,
+                    `__op` VARCHAR(2) NOT NULL,
+                    `__epoch` INT NOT NULL,
+                    `ID` BIGINT NOT NULL
+                ) DUPLICATE KEY(`__cdc_date`, `__cdc_created_at`)
+                DISTRIBUTED BY HASH(`ID`) BUCKETS 1
+                PROPERTIES ('replication_num' = '1')"
+            ))
+            .await
+            .expect("create log table");
+
+            // Insert all rows for settled buckets m0 (plus 1 duplicate rowid to test DISTINCT)
+            // and m1, and only 1 of 2 rows for unsettled bucket m2.
+            let insert_row = |rid: &str, id: i64, utc_ts: &str| -> String {
+                format!(
+                    "INSERT INTO `{db}`.`log_time_orders` \
+                     (`__cdc_date`, `__cdc_created_at`, `__cdc_rowid`, `__op`, `__epoch`, `ID`) \
+                     VALUES ('2026-12-23', '{utc_ts}', '{rid}', 'I', 1, {id})"
+                )
+            };
+            let utc_for = |id: i64| match id {
+                1 => "2026-12-23 01:00:05.000000",
+                2 => "2026-12-23 01:00:20.000000",
+                3 => "2026-12-23 01:00:45.000000",
+                4 => "2026-12-23 01:01:10.000000",
+                5 => "2026-12-23 01:01:35.000000",
+                6 => "2026-12-23 01:02:05.000000",
+                _ => "2026-12-23 01:02:20.000000",
+            };
+            for (rid, id, _) in &ora_rows {
+                if *id == 7 {
+                    continue; // omit one row in unsettled bucket m2
+                }
+                conn.query_drop(insert_row(rid, *id, utc_for(*id)))
+                    .await
+                    .expect("insert log row");
+            }
+            // Duplicate of row 1 in settled bucket m0: COUNT(DISTINCT __cdc_rowid) must ignore it.
+            conn.query_drop(insert_row(&ora_rows[0].0, 1, utc_for(1)))
+                .await
+                .expect("insert dup log row");
+
+            let base_spec = TableDqSpec {
+                sync_table_id: Some(701),
+                table_name: "mfg__dq_time_orders".into(),
+                oracle_owner: env.oracle_owner.clone(),
+                oracle_table: "DQ_TIME_CDC".into(),
+                oracle_cdc_table: Some("DQ_TIME_CDC".into()),
+                doris_raw_db: db.clone(),
+                doris_raw_table: "log_time_orders".into(),
+                doris_log_db: Some(db.clone()),
+                doris_log_table: Some("log_time_orders".into()),
+                uk_columns: vec![DqColumn::new("ID", DqColumnType::Integer, false)],
+                value_columns: vec![],
+                segment_count: 1,
+                max_diff_keys: 100,
+                cdc_bucket_size: 100,
+                cdc_window: None,
+                norm_opts: NormOptions {
+                    source_timezone: "Asia/Taipei".into(),
+                    ..NormOptions::default()
+                },
+                meta_columns: MetaColumnNames::defaults(),
+                capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+                time_cdc: Some(dse_dq::TimeCdcDqSpec::default()),
+            };
+
+            let pos = CdcPosition {
+                capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+                hw_ts_micros: Some(hw_us),
+                hw_ts_micros_min: Some(hw_us - 8 * 3600 * 1_000_000),
+                settle_window_secs: Some(60),
+                unsettled_buckets: 1,
+                unsettled_bucket_keys: vec![m2_us],
+                ..CdcPosition::default()
+            };
+
+            let sink = Arc::new(InMemoryDqResultSink::new());
+            let engine = DqEngine::new(
+                make_oracle_client(&env),
+                DorisDqClient::new(pool.clone()),
+                vec![base_spec.clone()],
+                sink.clone(),
+            )
+            .with_position_provider(Arc::new(
+                StaticPositionProvider::new().with_position("mfg__dq_time_orders", pos.clone()),
+            ));
+
+            // 1. Settled buckets m0 & m1 match (with duplicate rowid in m0); unsettled m2 is missing 1 -> Lag (not Diff).
+            let r1 = engine.run_cdc_vs_log("mfg__dq_time_orders").await.unwrap();
+            assert_eq!(r1.status, DqStatus::Lag, "summary={}", r1.summary);
+            assert_eq!(r1.summary["comparison"]["settled_buckets_compared"], 2);
+            assert_eq!(r1.summary["comparison"]["matched_settled_buckets"], 2);
+            assert_eq!(
+                r1.summary["comparison"]["pending_buckets"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                r1.summary["comparison"]["diff_buckets"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // 2. Insert the missing row 7 in unsettled m2 -> Pass.
+            conn.query_drop(insert_row(&ora_rows[6].0, 7, utc_for(7)))
+                .await
+                .expect("insert row 7");
+            let r2 = engine.run_cdc_vs_log("mfg__dq_time_orders").await.unwrap();
+            assert_eq!(r2.status, DqStatus::Pass, "summary={}", r2.summary);
+
+            // 3. Truncated budget (max_buckets = 1 over a 3-bucket span) -> Inconclusive, never Pass.
+            let mut trunc_spec = base_spec.clone();
+            trunc_spec.time_cdc = Some(dse_dq::TimeCdcDqSpec {
+                max_buckets: 1,
+                ..dse_dq::TimeCdcDqSpec::default()
+            });
+            let trunc_engine = DqEngine::new(
+                make_oracle_client(&env),
+                DorisDqClient::new(pool.clone()),
+                vec![trunc_spec],
+                sink.clone(),
+            )
+            .with_position_provider(Arc::new(
+                StaticPositionProvider::new().with_position("mfg__dq_time_orders", pos.clone()),
+            ));
+            let r3 = trunc_engine
+                .run_cdc_vs_log("mfg__dq_time_orders")
+                .await
+                .unwrap();
+            assert_eq!(r3.status, DqStatus::Inconclusive, "summary={}", r3.summary);
+            assert_eq!(r3.summary["comparison"]["truncated"], true);
+
+            // 4. Insert an extra row into settled bucket m0 on Oracle -> Diff!
+            let env_diff = env.clone();
+            tokio::task::spawn_blocking(move || {
+                let c = oracle::Connection::connect(
+                    &env_diff.oracle_owner,
+                    &env_diff.oracle_owner_password,
+                    &env_diff.oracle_dsn,
+                )
+                .expect("oracle connect");
+                let ts = m0_local + chrono::Duration::seconds(55);
+                c.execute(
+                    "INSERT INTO DQ_TIME_CDC (CDC_CREATED_AT, OP_TYPE, ID) VALUES (:1, 'I', :2)",
+                    &[&ts, &8i64],
+                )
+                .expect("insert diff row");
+                c.commit().expect("commit diff row");
+            })
+            .await
+            .unwrap();
+
+            let r4 = engine.run_cdc_vs_log("mfg__dq_time_orders").await.unwrap();
+            assert_eq!(r4.status, DqStatus::Diff, "summary={}", r4.summary);
+            assert_eq!(
+                r4.summary["comparison"]["diff_buckets"][0]["bucket_key_micros"],
+                m0_us
+            );
+        }
+    })
+    .await;
+
+    // Cleanup Oracle + Doris.
+    let env_clean = env.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(c) = oracle::Connection::connect(
+            &env_clean.oracle_owner,
+            &env_clean.oracle_owner_password,
+            &env_clean.oracle_dsn,
+        ) {
+            let _ = c.execute("DROP TABLE DQ_TIME_CDC PURGE", &[]);
+        }
+    })
+    .await;
     drop_doris_db(&pool, &db).await;
     let _ = pool.disconnect().await;
     run.unwrap();

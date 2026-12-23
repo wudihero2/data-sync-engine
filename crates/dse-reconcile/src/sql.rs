@@ -288,6 +288,41 @@ mod tests {
         assert_eq!(keys[0].1, vec![1, 5, 9, 10, 9, 10, 9, 10]);
     }
 
+    /// Oracle digest and key SQL passes the literal guard `OracleConn` runs in
+    /// live debug builds; the checksum constants are on its allowlist.
+    #[test]
+    fn oracle_sql_passes_the_runtime_literal_guard() {
+        use dse_source_oracle::sql_guard::{ALLOWED_NUMBERS, literal_issues};
+        for c in [
+            CHECKSUM_MOD,
+            CHECKSUM_SERIAL_MUL,
+            CHECKSUM_HIGH_MUL,
+            CHECKSUM_OP_MUL,
+        ] {
+            assert!(
+                ALLOWED_NUMBERS.iter().any(|(n, _)| *n == c.to_string()),
+                "add {c} to sql_guard::ALLOWED_NUMBERS"
+            );
+        }
+        let t = KeyTable::oracle(&binding()).unwrap();
+        for count in [1, 3, 9, 40] {
+            let ranges: Vec<_> = (0..count)
+                .map(|n| SerialRange::new(n * 100, n * 100 + 7))
+                .collect();
+            let probes: Vec<_> = ranges
+                .iter()
+                .map(|&range| Probe { range, width: 3 })
+                .collect();
+            for (sql, _) in oracle_digest_queries(&t, &probes)
+                .into_iter()
+                .chain(oracle_key_queries(&t, &ranges))
+                .chain(oracle_key_queries_limited(&t, &ranges, Some(10)))
+            {
+                assert!(literal_issues(&sql).is_empty(), "{sql}");
+            }
+        }
+    }
+
     #[test]
     fn oracle_reconciliation_has_bounded_query_shapes() {
         let table = KeyTable::oracle(&binding()).unwrap();

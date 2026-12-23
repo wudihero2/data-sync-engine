@@ -180,6 +180,59 @@ impl CdcPositionProvider for StateStorePositionProvider {
         let Some(cp) = self.state_store.load(table).await? else {
             return Ok(None);
         };
+        if let Some(tc) = cp
+            .state
+            .get("time_capture")
+            .and_then(serde_json::Value::as_object)
+        {
+            let hw_ts_micros = tc.get("hw_ts_micros").and_then(serde_json::Value::as_i64);
+            let hw_ts_micros_min = cp
+                .state
+                .get("hw_ts_micros_min")
+                .and_then(serde_json::Value::as_i64)
+                .or(hw_ts_micros);
+            let ledger_map = tc.get("ledger").and_then(serde_json::Value::as_object);
+            let unsettled_buckets = ledger_map.map_or(0, |m| m.len());
+            let mut unsettled_bucket_keys = Vec::new();
+            let mut unsettled_buckets_truncated = false;
+            if let Some(map) = ledger_map {
+                for k in map.keys() {
+                    if let Ok(ts) = k.parse::<i64>() {
+                        if unsettled_bucket_keys.len() >= MAX_EXPANDED_OPEN_HOLES {
+                            unsettled_buckets_truncated = true;
+                            break;
+                        }
+                        unsettled_bucket_keys.push(ts);
+                    }
+                }
+            }
+            let settle_window_secs = cp
+                .state
+                .get("settle_window_secs")
+                .and_then(serde_json::Value::as_u64);
+            let time_capture_paused = tc.get("paused_reason").is_some_and(|v| !v.is_null());
+            let time_lag_seconds = cp
+                .state
+                .get("lag_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| {
+                    let ts_us = hw_ts_micros_min?;
+                    let now_us = chrono::Utc::now().timestamp_micros();
+                    Some((now_us.saturating_sub(ts_us).max(0) as u64) / 1_000_000)
+                });
+            return Ok(Some(CdcPosition {
+                capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+                hw_ts_micros,
+                hw_ts_micros_min,
+                time_lag_seconds,
+                unsettled_buckets,
+                unsettled_bucket_keys,
+                unsettled_buckets_truncated,
+                settle_window_secs,
+                time_capture_paused,
+                ..CdcPosition::default()
+            }));
+        }
         let hw = cp.state.get("hw").and_then(serde_json::Value::as_u64);
         let mut holes = Vec::new();
         let mut truncated = false;
@@ -225,8 +278,26 @@ impl CdcPositionProvider for StateStorePositionProvider {
             applied_hw_serial: hw.map(|v| v as i64),
             open_holes: holes,
             open_holes_truncated: truncated,
+            ..CdcPosition::default()
         }))
     }
+}
+
+fn time_cdc_spec_from_cdc(
+    cdc: Option<&dse_source_oracle::CdcTable>,
+    log_epoch: Option<i64>,
+) -> Option<dse_dq::TimeCdcDqSpec> {
+    let cdc = cdc?;
+    if !cdc.is_time_mode() {
+        return None;
+    }
+    Some(dse_dq::TimeCdcDqSpec {
+        created_at_col: cdc.columns.created_at.clone(),
+        created_at_type: cdc.created_at_type.clone(),
+        time_window: None,
+        log_epoch,
+        max_buckets: dse_dq::DEFAULT_MAX_TIME_CDC_BUCKETS,
+    })
 }
 
 fn oracle_type_to_dq(ty: &OracleColumnType) -> DqColumnType {
@@ -429,9 +500,42 @@ impl DynamicDqExecutor {
                 OracleDqClient::from_connector(shared_connector),
             )
         };
-        let schema = client
-            .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
-            .await?;
+        let schema = if tbl.cdc_capture.mode == dse_core::time_capture::CdcCaptureMode::Time
+            && let Some(ref cdc_tbl) = ora_cdc
+        {
+            let names = dse_source_oracle::CdcTimeColumnNames {
+                scn: tbl.cdc_capture.scn_column.clone(),
+                ..dse_source_oracle::CdcTimeColumnNames::default()
+            };
+            match client
+                .source_schema_time_cdc(
+                    &owner,
+                    &ora_table,
+                    cdc_tbl,
+                    names,
+                    &SourceSchemaOptions::default(),
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    warn!(
+                        table = %table_name,
+                        cdc_table = %cdc_tbl,
+                        error = %e,
+                        "could not discover time-capture CDC table metadata; leaving time_cdc unset so cdc_vs_log reports Inconclusive"
+                    );
+                    client
+                        .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
+                        .await?
+                }
+            }
+        } else {
+            client
+                .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
+                .await?
+        };
+        let time_cdc = time_cdc_spec_from_cdc(schema.cdc.as_ref(), None);
 
         let uk_set: HashSet<String> = tbl
             .uk_cols
@@ -498,9 +602,12 @@ impl DynamicDqExecutor {
                 source_timezone: src.timezone,
             },
             meta_columns,
+            capture_mode: tbl.cdc_capture.mode,
+            time_cdc,
         };
 
-        if let Some(floor) = min_floor
+        if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Serial
+            && let Some(floor) = min_floor
             && floor > 1
             && let Ok((_, Some(max_ser))) = ora_dq.cdc_serial_bounds(&spec).await
         {
@@ -696,5 +803,81 @@ mod tests {
             dse_dq::lag::classify_count(1_000, 1_000, &pos, 0),
             DqStatus::Pass
         );
+    }
+
+    #[tokio::test]
+    async fn state_store_position_provider_parses_time_capture_checkpoint() {
+        let local = Arc::new(dse_coord_local::Local::default());
+        let hw_us = chrono::Utc::now().timestamp_micros() - 45_000_000;
+        local
+            .save_batch(&[dse_core::traits::Checkpoint {
+                table: "mfg__time_orders".into(),
+                token: 2,
+                state: json!({
+                    "hw": 0,
+                    "hw_ts_micros_min": hw_us,
+                    "time_capture": {
+                        "hw_ts_micros": hw_us,
+                        "ledger": { "1766447940000000": 10, "1766448000000000": 5 },
+                        "last_sweep_ms": 1766448050000i64,
+                        "paused_reason": null
+                    }
+                }),
+            }])
+            .await
+            .unwrap();
+
+        let provider = StateStorePositionProvider { state_store: local };
+        let pos = provider
+            .position_for("mfg__time_orders")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pos.is_time_capture());
+        assert_eq!(pos.hw_ts_micros, Some(hw_us));
+        assert_eq!(pos.unsettled_buckets, 2);
+        assert!(!pos.time_capture_paused);
+        assert!(pos.time_lag_seconds.unwrap() >= 40);
+        assert_eq!(
+            dse_dq::lag::classify_count(105, 100, &pos, 0),
+            DqStatus::Lag
+        );
+    }
+
+    #[test]
+    fn time_cdc_spec_from_cdc_uses_discovered_column_and_returns_none_when_missing() {
+        // Missing CdcTable metadata -> None (never guess TIMESTAMP(6) CDC_CREATED_AT).
+        assert!(time_cdc_spec_from_cdc(None, None).is_none());
+
+        // Serial-mode CdcTable -> None.
+        let serial_cdc = dse_source_oracle::CdcTable {
+            owner: "MFGA".into(),
+            table: "ORDERS_CDC".into(),
+            mode: dse_core::time_capture::CdcCaptureMode::Serial,
+            columns: dse_source_oracle::CdcColumnNames::default(),
+            scn_column: None,
+            created_at_type: OracleColumnType::Timestamp { scale: 6 },
+        };
+        assert!(time_cdc_spec_from_cdc(Some(&serial_cdc), None).is_none());
+
+        // Discovered time-mode CdcTable with custom column name and TSTZ -> populated accurately.
+        let time_cdc = dse_source_oracle::CdcTable {
+            owner: "MFGA".into(),
+            table: "ORDERS_CDC".into(),
+            mode: dse_core::time_capture::CdcCaptureMode::Time,
+            columns: dse_source_oracle::CdcColumnNames {
+                created_at: "EVENT_TS".into(),
+                ..dse_source_oracle::CdcColumnNames::default()
+            },
+            scn_column: Some("CDC_SCN".into()),
+            created_at_type: OracleColumnType::TimestampTz { scale: 6 },
+        };
+        let spec = time_cdc_spec_from_cdc(Some(&time_cdc), Some(2)).expect("time_cdc populated");
+        assert_eq!(spec.created_at_col, "EVENT_TS");
+        assert_eq!(
+            spec.created_at_type,
+            OracleColumnType::TimestampTz { scale: 6 }
+        );
+        assert_eq!(spec.log_epoch, Some(2));
     }
 }

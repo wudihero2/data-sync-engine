@@ -334,11 +334,10 @@ async fn time_mode_reconcile_and_rowid_backfill_live() {
     for (id, val, ts) in rows_spec {
         owner_conn
             .execute(
-                &format!(
-                    "INSERT INTO DSE_TRECON_CDC (ID, VAL, OP_TYPE, CDC_CREATED_AT) \
-                     VALUES (:1, :2, 'I', FROM_TZ(TIMESTAMP '{ts}', '+00:00'))"
-                ),
-                &[&id, &val],
+                "INSERT INTO DSE_TRECON_CDC (ID, VAL, OP_TYPE, CDC_CREATED_AT) \
+                 VALUES (:1, :2, 'I', \
+                 FROM_TZ(TO_TIMESTAMP(:3, 'YYYY-MM-DD HH24:MI:SS'), '+00:00'))",
+                &[&id, &val, &ts],
             )
             .unwrap();
     }

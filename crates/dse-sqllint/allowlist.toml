@@ -1,0 +1,198 @@
+# Exceptions to the Oracle SQL bind lint (crates/dse-sqllint).
+#
+# Each entry needs file, function and reason. `contains` narrows the entry to
+# findings whose message contains that text. Unused entries fail the lint.
+
+# DQ canonical hash expressions. The text is fixed per configured column type,
+# precision, scale and NormOptions (float scale, source time zone); no row
+# value ever appears in it. See docs/oracle-sql-audit.md priority 4.
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "decimal_oracle_fmt"
+reason = "number format mask built from the column's declared precision and scale (fixed per column)"
+
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "oracle_col_field_sql"
+contains = "value `fmt` formatted inside a quoted SQL literal"
+reason = "TO_CHAR mask from decimal_oracle_fmt: fixed per column precision and scale"
+
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "oracle_col_field_sql"
+contains = "interpolates `k`"
+reason = "ROUND scale is NormOptions.float_scale, fixed per DQ configuration"
+
+[[allow]]
+file = "crates/dse-dq/src/sqlgen.rs"
+function = "oracle_col_field_sql"
+contains = "oracle_sql_lit"
+reason = "FROM_TZ zone is the configured source time zone (one value per source); oracle_sql_lit escapes quotes"
+
+# Session initialization: one text per configured time zone, once per
+# physical session (pool tag).
+[[allow]]
+file = "crates/dse-source-oracle/src/config.rs"
+function = "session_init_statements"
+contains = "value `tz` formatted inside a quoted SQL literal"
+reason = "ALTER SESSION SET TIME_ZONE takes a literal; tz is the validated chrono_tz source zone"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/config.rs"
+function = "session_init_block"
+reason = "wraps session_init_statements in EXECUTE IMMEDIATE quotes; the statements are checked there"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/sql.rs"
+function = "select_item"
+contains = "scale.min(9)"
+reason = "TIMESTAMP(n) precision from the column's declared scale, 0..=9 (fixed per column)"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/sql.rs"
+function = "time_cdc_max_expr"
+contains = "(* scale).min(9)"
+reason = "time-mode LTZ MAX cast: TIMESTAMP(n) precision from the column's declared scale, 0..=9 (fixed per column)"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/sql.rs"
+function = "build_sample_block_ntile_sql"
+contains = "interpolates `pct`"
+reason = "Oracle requires a literal SAMPLE BLOCK percentage; pct is one of 16 fixed rates in the source"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/sql.rs"
+function = "build_sample_block_ntile_sql"
+contains = "interpolates `seed`"
+reason = "Oracle requires a literal SEED; planner and DQ callers pass a constant seed"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/config.rs"
+function = "init_session"
+contains = "bypasses the runtime literal guard"
+reason = "runs the session init PL/SQL block from the pool acquire hook, before a checkout exists; the guard skips PL/SQL anyway"
+
+# ---- [raw-oracle] structural rule: files allowed to name oracle::Connection & co.
+# Product code holds OracleSession / OracleConn instead. Fixture owner
+# connections run test DDL/DML that the call-site lint checks in fixture mode;
+# they stay off the runtime guard because fixture text may contain literals.
+
+[[allow]]
+file = "crates/dse-bench/src/cdc.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "bench harness owner connection that creates, loads and drops fixture tables (fixture crate)"
+
+[[allow]]
+file = "crates/dse-bench/src/lib.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "bench harness owner connection that creates, loads and drops fixture tables (fixture crate)"
+
+[[allow]]
+file = "crates/dse-bench/tests/datainit_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-dq/tests/dq_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-pipeline/tests/e2e_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-reconcile/tests/reconcile_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/config.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "the OracleConn wrapper module: connection setup, session init, the pool and the guarded wrapper itself"
+
+[[allow]]
+file = "crates/dse-source-oracle/tests/oracle_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-source-oracle/tests/oracle_purge_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-source-oracle/tests/oracle_types_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-source-oracle/tests/time_capture_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-systest/tests/drill/drill.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-systest/tests/operator_flow_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-systest/tests/quickstart_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-systest/tests/scale_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-systest/tests/tc_soak_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-worker/tests/dq_e2e_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-worker/tests/k8s_e2e_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-worker/tests/pipeline_cdc_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
+file = "crates/dse-worker/tests/purge_e2e_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"

@@ -9,7 +9,8 @@ use crate::diff::{CanonicalRow, compare_segments, drill_down_rows};
 use crate::doris::DorisDqClient;
 use crate::lag::{
     CdcBucketWindow, classify_cdc_vs_log_split, classify_count, classify_fingerprint_diffs,
-    resolve_cdc_window, split_cdc_window_at_log_hw,
+    classify_time_cdc_vs_log, resolve_cdc_window, resolve_time_cdc_window,
+    split_cdc_window_at_log_hw,
 };
 use crate::oracle_exec::OracleDqClient;
 use crate::sink::DqResultSink;
@@ -149,6 +150,13 @@ impl DqEngine {
             CdcPosition::default()
         };
 
+        if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Time
+            || pos.is_time_capture()
+        {
+            pos.capture_mode = dse_core::time_capture::CdcCaptureMode::Time;
+            return Ok(pos);
+        }
+
         if pos.oracle_max_serial.is_none() {
             pos.oracle_max_serial = match known_bounds {
                 Some((_, max_ser)) => max_ser,
@@ -216,13 +224,14 @@ impl DqEngine {
         let pos = self.capture_position(spec, None).await?;
         let oracle_count = self.oracle.source_count(spec).await?;
         let raw_count = self.doris.raw_count(spec).await?;
-        let pending_events = if oracle_count != raw_count && pos.has_unapplied_range() {
-            self.oracle
-                .pending_cdc_event_count(spec, pos.applied_hw_serial, &pos.open_holes)
-                .await?
-        } else {
-            0
-        };
+        let pending_events =
+            if oracle_count != raw_count && pos.has_unapplied_range() && !pos.is_time_capture() {
+                self.oracle
+                    .pending_cdc_event_count(spec, pos.applied_hw_serial, &pos.open_holes)
+                    .await?
+            } else {
+                0
+            };
         let status = classify_count(oracle_count, raw_count, &pos, pending_events);
         let summary = json!({
             "table": spec.table_name,
@@ -300,7 +309,7 @@ impl DqEngine {
         drill.truncated |= fetched.omitted_segments > 0 || !fetched.row_limited_segments.is_empty();
 
         let pending_keys: HashSet<Vec<String>> =
-            if !drill.diffs.is_empty() && pos.has_unapplied_range() {
+            if !drill.diffs.is_empty() && pos.has_unapplied_range() && !pos.is_time_capture() {
                 self.oracle
                     .pending_cdc_keys(spec, pos.applied_hw_serial, &pos.open_holes)
                     .await?
@@ -374,6 +383,9 @@ impl DqEngine {
     }
 
     async fn exec_cdc_vs_log(&self, spec: &TableDqSpec) -> Result<DqReport> {
+        if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Time {
+            return self.exec_time_cdc_vs_log(spec).await;
+        }
         let bounds = self.oracle.cdc_serial_bounds(spec).await?;
         let pos = self.capture_position(spec, Some(bounds)).await?;
         let (min_ser, max_ser) = bounds;
@@ -444,12 +456,103 @@ impl DqEngine {
         })
     }
 
+    async fn exec_time_cdc_vs_log(&self, spec: &TableDqSpec) -> Result<DqReport> {
+        let pos = self.capture_position(spec, None).await?;
+        let Some(tc) = spec.time_cdc.as_ref() else {
+            return Ok(missing_time_cdc_report(spec, &pos));
+        };
+        let binding = spec.time_reconcile_binding()?;
+        let bucket_secs = dse_source_oracle::sql::TIME_CDC_BUCKET_SECS;
+        let bounds = if tc.time_window.is_some() {
+            (None, None)
+        } else {
+            self.oracle.cdc_time_bounds(&binding).await?
+        };
+        let Some((range, window_truncated)) =
+            resolve_time_cdc_window(tc.time_window, bounds, bucket_secs, tc.max_buckets)
+        else {
+            return Ok(DqReport {
+                id: None,
+                sync_table_id: spec.sync_table_id,
+                table: spec.table_name.clone(),
+                check_kind: CheckKind::CdcVsLog,
+                ran_at: Utc::now(),
+                status: DqStatus::Inconclusive,
+                at_position: Some(pos.to_position_string()),
+                summary: json!({
+                    "table": spec.table_name,
+                    "capture_mode": "time",
+                    "empty_cdc_window": true,
+                    "reason": "the time-capture CDC table is empty and no explicit window was given; nothing was compared",
+                    "position": pos,
+                }),
+                detail_ref: None,
+            });
+        };
+
+        let (ora_buckets, dor_buckets) = tokio::try_join!(
+            self.oracle
+                .time_cdc_bucket_counts(&binding, range, bucket_secs),
+            self.doris
+                .log_time_cdc_buckets(&binding, range, bucket_secs),
+        )?;
+        let (status, cmp) = classify_time_cdc_vs_log(
+            &ora_buckets,
+            &dor_buckets,
+            bucket_secs,
+            &pos,
+            window_truncated,
+            tc.max_buckets,
+        );
+        let summary = json!({
+            "table": spec.table_name,
+            "capture_mode": "time",
+            "window": [range.lo_micros, range.hi_micros],
+            "window_truncated": window_truncated,
+            "comparison": cmp,
+            "position": pos,
+        });
+        Ok(DqReport {
+            id: None,
+            sync_table_id: spec.sync_table_id,
+            table: spec.table_name.clone(),
+            check_kind: CheckKind::CdcVsLog,
+            ran_at: Utc::now(),
+            status,
+            at_position: Some(pos.to_position_string()),
+            summary,
+            detail_ref: None,
+        })
+    }
+
     /// Build a [`dse_core::traits::DqCheck`] handle for a specific [`CheckKind`].
     pub fn as_check(&self, kind: CheckKind) -> KindDqCheck {
         KindDqCheck {
             engine: self.clone(),
             kind,
         }
+    }
+}
+
+/// Build an [`DqStatus::Inconclusive`] report when time-mode `cdc_vs_log` lacks discovered
+/// `created_at` column metadata (`TableDqSpec.time_cdc` is `None`), refusing to guess the
+/// coordinate space.
+fn missing_time_cdc_report(spec: &TableDqSpec, pos: &CdcPosition) -> DqReport {
+    DqReport {
+        id: None,
+        sync_table_id: spec.sync_table_id,
+        table: spec.table_name.clone(),
+        check_kind: CheckKind::CdcVsLog,
+        ran_at: Utc::now(),
+        status: DqStatus::Inconclusive,
+        at_position: Some(pos.to_position_string()),
+        summary: json!({
+            "table": spec.table_name,
+            "capture_mode": "time",
+            "reason": "time-capture cdc_vs_log requires discovered created_at column name and OracleColumnType (TableDqSpec.time_cdc is None); refusing to guess coordinate space",
+            "position": pos,
+        }),
+        detail_ref: None,
     }
 }
 
@@ -520,5 +623,40 @@ mod tests {
         let (status, _) =
             classify_fingerprint_diffs(8, &[], true, &CdcPosition::default(), &HashSet::new());
         assert_ne!(status, DqStatus::Pass);
+    }
+
+    #[test]
+    fn missing_time_cdc_metadata_refuses_to_guess_and_reports_inconclusive() {
+        let spec = TableDqSpec {
+            sync_table_id: None,
+            table_name: "mfg__time_unknown".into(),
+            oracle_owner: "MFGA".into(),
+            oracle_table: "ORDERS".into(),
+            oracle_cdc_table: Some("ORDERS_CDC".into()),
+            doris_raw_db: "raw".into(),
+            doris_raw_table: "mfg__time_unknown".into(),
+            doris_log_db: Some("log".into()),
+            doris_log_table: Some("mfg__time_unknown".into()),
+            uk_columns: vec![],
+            value_columns: vec![],
+            segment_count: 1,
+            max_diff_keys: 100,
+            cdc_bucket_size: 100,
+            cdc_window: None,
+            norm_opts: crate::normalize::NormOptions::default(),
+            meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
+            capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+            time_cdc: None,
+        };
+        assert!(spec.time_reconcile_binding().is_err());
+        let pos = CdcPosition {
+            capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+            ..CdcPosition::default()
+        };
+        let report = missing_time_cdc_report(&spec, &pos);
+        assert_eq!(report.status, DqStatus::Inconclusive);
+        assert_eq!(report.check_kind, CheckKind::CdcVsLog);
+        let reason = report.summary["reason"].as_str().unwrap();
+        assert!(reason.contains("refusing to guess"));
     }
 }

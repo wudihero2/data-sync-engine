@@ -5,12 +5,16 @@
 //! [`DqStatus::Diff`].
 
 use crate::types::{CdcBucketCount, CdcPosition, DqStatus, RowDiff};
+use dse_reconcile::{TimeBucketCount, TimeBucketMismatch, TimeRange};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Classify a `source_vs_raw_count` result given the CDC position and the upper bound on
 /// unapplied row-count delta (`pending_row_delta_bound`, e.g. count of unapplied CDC events
 /// with `SERIAL_ID > applied_hw` or in `open_holes`).
+///
+/// For time-capture tables (no `SERIAL_ID`), lag is determined by `pos.time_lag_seconds` and
+/// `pos.unsettled_buckets` (when not paused due to `DSE-013`).
 pub fn classify_count(
     oracle_count: u64,
     raw_count: u64,
@@ -21,6 +25,14 @@ pub fn classify_count(
         return DqStatus::Pass;
     }
     let abs_delta = oracle_count.abs_diff(raw_count);
+    if pos.is_time_capture() {
+        if pos.has_unapplied_range()
+            && (pending_row_delta_bound == 0 || abs_delta <= pending_row_delta_bound)
+        {
+            return DqStatus::Lag;
+        }
+        return DqStatus::Diff;
+    }
     if pos.has_unapplied_range()
         && pending_row_delta_bound > 0
         && abs_delta <= pending_row_delta_bound
@@ -79,8 +91,16 @@ pub fn classify_fingerprint_diffs(
     let mut lag_keys = Vec::new();
     let mut unexplained_diffs = Vec::new();
 
+    // Time-capture tables do not have SERIAL_ID-based pending key sets; when time lag or
+    // unsettled buckets are active and no explicit pending_cdc_keys were supplied, classify
+    // non-truncated diffs as Lag rather than false Diff.
+    let time_mode_lag_without_key_set =
+        pos.is_time_capture() && pos.has_unapplied_range() && pending_cdc_keys.is_empty();
+
     for diff in diffs {
-        if pos.has_unapplied_range() && pending_cdc_keys.contains(&diff.key) {
+        if time_mode_lag_without_key_set
+            || (pos.has_unapplied_range() && pending_cdc_keys.contains(&diff.key))
+        {
             lag_keys.push(diff.clone());
         } else {
             unexplained_diffs.push(diff.clone());
@@ -298,6 +318,155 @@ fn compare_buckets(
     }
 }
 
+/// Resolve the half-open time window `(lo_micros, hi_micros]` (native coordinates) for time-mode
+/// `cdc_vs_log`, enforcing the `max_buckets` budget.
+///
+/// Returns `None` when neither an explicit window nor non-empty Oracle bounds exist (reported as
+/// [`DqStatus::Inconclusive`], never `Pass`). When the window spans more than `max_buckets`
+/// buckets, clamps it to the most recent `max_buckets` buckets and returns `truncated = true`.
+pub fn resolve_time_cdc_window(
+    explicit: Option<(i64, i64)>,
+    oracle_bounds: (Option<i64>, Option<i64>),
+    bucket_secs: u64,
+    max_buckets: usize,
+) -> Option<(TimeRange, bool)> {
+    let (lo, hi) = match (explicit, oracle_bounds) {
+        (Some((a, b)), _) if b > a => (a, b),
+        (None, (Some(min_us), Some(max_us))) if max_us >= min_us => {
+            (min_us.saturating_sub(1), max_us)
+        }
+        _ => return None,
+    };
+    let bucket_us = i64::try_from(bucket_secs.max(1))
+        .unwrap_or(60)
+        .saturating_mul(1_000_000);
+    let first_bucket = lo.saturating_add(1).div_euclid(bucket_us) * bucket_us;
+    let last_bucket = hi.div_euclid(bucket_us) * bucket_us;
+    let span_buckets = ((last_bucket.saturating_sub(first_bucket)) / bucket_us).saturating_add(1);
+    if max_buckets > 0 && span_buckets > i64::try_from(max_buckets).unwrap_or(i64::MAX) {
+        let keep_span = i64::try_from(max_buckets - 1)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(bucket_us);
+        let clamped_lo = last_bucket
+            .saturating_sub(keep_span)
+            .saturating_sub(1)
+            .max(lo);
+        Some((TimeRange::new(clamped_lo, hi), true))
+    } else {
+        Some((TimeRange::new(lo, hi), false))
+    }
+}
+
+/// Summary of a time-mode `cdc_vs_log` comparison (Oracle queue `COUNT(*)` vs Doris log
+/// `COUNT(DISTINCT cdc_rowid)` per minute bucket in native coordinates).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeCdcVsLogSummary {
+    pub bucket_secs: u64,
+    pub settled_buckets_compared: usize,
+    pub matched_settled_buckets: usize,
+    pub oracle_settled_rows: u64,
+    pub doris_settled_rows: u64,
+    /// Unsettled buckets inside the settle window or active ledger (reported as pending, never
+    /// as failures).
+    pub pending_buckets: Vec<TimeBucketMismatch>,
+    /// Settled buckets whose Oracle and Doris counts disagreed.
+    pub diff_buckets: Vec<TimeBucketMismatch>,
+    /// True when the comparison hit the bucket budget or the unsettled-bucket list was truncated.
+    /// Truncated comparisons never report [`DqStatus::Pass`].
+    pub truncated: bool,
+}
+
+/// Compare per-bucket Oracle queue `COUNT(*)` vs Doris log `COUNT(DISTINCT cdc_rowid)` for a
+/// time-capture table.
+///
+/// Only settled buckets count toward pass/diff; unsettled buckets are reported as pending, not
+/// failures. Truncated runs (window clamped by `max_buckets`, bucket count exceeding
+/// `max_buckets`, or `pos.unsettled_buckets_truncated`) never report `Pass`.
+pub fn classify_time_cdc_vs_log(
+    oracle_buckets: &[TimeBucketCount],
+    doris_buckets: &[TimeBucketCount],
+    bucket_secs: u64,
+    pos: &CdcPosition,
+    window_truncated: bool,
+    max_buckets: usize,
+) -> (DqStatus, TimeCdcVsLogSummary) {
+    let mut ora_map: BTreeMap<i64, u64> = BTreeMap::new();
+    for b in oracle_buckets {
+        *ora_map.entry(b.bucket_key_micros).or_insert(0) += b.count;
+    }
+    let mut dor_map: BTreeMap<i64, u64> = BTreeMap::new();
+    for b in doris_buckets {
+        *dor_map.entry(b.bucket_key_micros).or_insert(0) += b.count;
+    }
+
+    let all_keys: BTreeSet<i64> = ora_map.keys().chain(dor_map.keys()).copied().collect();
+    let buckets_over_cap = max_buckets > 0 && all_keys.len() > max_buckets;
+    let truncated = window_truncated || buckets_over_cap;
+    let limit = if max_buckets > 0 {
+        max_buckets
+    } else {
+        usize::MAX
+    };
+
+    let mut summary = TimeCdcVsLogSummary {
+        bucket_secs,
+        settled_buckets_compared: 0,
+        matched_settled_buckets: 0,
+        oracle_settled_rows: 0,
+        doris_settled_rows: 0,
+        pending_buckets: Vec::new(),
+        diff_buckets: Vec::new(),
+        truncated: truncated || pos.unsettled_buckets_truncated,
+    };
+
+    for bkt in all_keys.into_iter().take(limit) {
+        let o = ora_map.get(&bkt).copied().unwrap_or(0);
+        let d = dor_map.get(&bkt).copied().unwrap_or(0);
+        if pos.is_bucket_unsettled(bkt, bucket_secs) {
+            summary.pending_buckets.push(TimeBucketMismatch {
+                bucket_key_micros: bkt,
+                oracle_count: o,
+                doris_count: d,
+            });
+            continue;
+        }
+        summary.settled_buckets_compared += 1;
+        summary.oracle_settled_rows += o;
+        summary.doris_settled_rows += d;
+        if o == d {
+            summary.matched_settled_buckets += 1;
+        } else {
+            summary.diff_buckets.push(TimeBucketMismatch {
+                bucket_key_micros: bkt,
+                oracle_count: o,
+                doris_count: d,
+            });
+        }
+    }
+
+    let status = if !summary.diff_buckets.is_empty() {
+        if pos.unsettled_buckets_truncated {
+            DqStatus::Inconclusive
+        } else {
+            DqStatus::Diff
+        }
+    } else if summary.truncated
+        || (summary.settled_buckets_compared == 0 && summary.pending_buckets.is_empty())
+    {
+        DqStatus::Inconclusive
+    } else if summary
+        .pending_buckets
+        .iter()
+        .any(|p| p.oracle_count != p.doris_count)
+    {
+        DqStatus::Lag
+    } else {
+        DqStatus::Pass
+    };
+
+    (status, summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +480,7 @@ mod tests {
             applied_hw_serial: Some(100),
             open_holes: vec![],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         assert_eq!(classify_count(1000, 1000, &pos_lag, 5), DqStatus::Pass);
         // Delta = 3 <= 5 pending events -> Lag
@@ -325,11 +495,188 @@ mod tests {
             applied_hw_serial: Some(100),
             open_holes: vec![],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         assert_eq!(
             classify_count(1001, 1000, &pos_caught_up, 0),
             DqStatus::Diff
         );
+    }
+
+    #[test]
+    fn time_capture_lag_classification_uses_time_lag_and_unsettled_buckets() {
+        let base_ts = 1_766_448_000_000_000i64;
+        let lagging = CdcPosition {
+            capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+            hw_ts_micros: Some(base_ts),
+            hw_ts_micros_min: Some(base_ts),
+            time_lag_seconds: Some(15),
+            unsettled_buckets: 2,
+            time_capture_paused: false,
+            ..CdcPosition::default()
+        };
+        assert!(lagging.is_time_capture());
+        assert!(lagging.has_unapplied_range());
+        assert_eq!(classify_count(100, 100, &lagging, 0), DqStatus::Pass);
+        assert_eq!(classify_count(105, 100, &lagging, 0), DqStatus::Lag);
+        assert!(lagging.to_position_string().contains("hw_ts="));
+        assert!(lagging.to_position_string().contains("time_lag=15s"));
+        assert!(lagging.to_position_string().contains("unsettled=2"));
+
+        // Fingerprint diffs during time lag classify as Lag when no serial pending key set exists.
+        let d1 = RowDiff {
+            kind: DiffKind::MissingInRaw,
+            key: vec!["K1".into()],
+            columns: vec![],
+        };
+        let (st, br) = classify_fingerprint_diffs(
+            1,
+            std::slice::from_ref(&d1),
+            false,
+            &lagging,
+            &HashSet::new(),
+        );
+        assert_eq!(st, DqStatus::Lag);
+        assert_eq!(br.lag_explained_keys, 1);
+        assert_eq!(br.unexplained_diff_keys, 0);
+
+        // Zero time lag and zero unsettled buckets -> any delta is a real Diff.
+        let caught_up = CdcPosition {
+            time_lag_seconds: Some(0),
+            unsettled_buckets: 0,
+            ..lagging.clone()
+        };
+        assert!(!caught_up.has_unapplied_range());
+        assert_eq!(classify_count(105, 100, &caught_up, 0), DqStatus::Diff);
+        let (st, _) = classify_fingerprint_diffs(
+            1,
+            std::slice::from_ref(&d1),
+            false,
+            &caught_up,
+            &HashSet::new(),
+        );
+        assert_eq!(st, DqStatus::Diff);
+
+        // Paused due to DSE-013 is NOT transient lag -> Diff, and position records paused=DSE-013.
+        let paused = CdcPosition {
+            time_capture_paused: true,
+            ..lagging
+        };
+        assert!(!paused.has_unapplied_range());
+        assert_eq!(classify_count(105, 100, &paused, 0), DqStatus::Diff);
+        assert!(paused.to_position_string().contains("paused=DSE-013"));
+    }
+
+    #[test]
+    fn time_cdc_vs_log_counts_only_settled_buckets_and_handles_truncation() {
+        let m0 = 1_766_448_000_000_000i64; // minute 0 (settled)
+        let m1 = m0 + 60_000_000; // minute 1 (settled)
+        let m2 = m0 + 120_000_000; // minute 2 (unsettled: in settle window)
+        let hw = m2 + 30_000_000;
+        let pos = CdcPosition {
+            capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+            hw_ts_micros: Some(hw),
+            hw_ts_micros_min: Some(hw),
+            settle_window_secs: Some(120), // floor = hw - 120s = m0 + 30s -> m0 settled, m1 & m2 > floor? Wait:
+            // let's place hw at m2 + 30s and settle_window = 60s -> floor = m1 + 30s -> m0, m1 settled; m2 unsettled!
+            unsettled_bucket_keys: vec![m2],
+            unsettled_buckets: 1,
+            ..CdcPosition::default()
+        };
+        let pos = CdcPosition {
+            settle_window_secs: Some(60),
+            ..pos
+        };
+        assert!(!pos.is_bucket_unsettled(m0, 60));
+        assert!(!pos.is_bucket_unsettled(m1, 60));
+        assert!(pos.is_bucket_unsettled(m2, 60));
+
+        // 1. Settled buckets match, unsettled bucket m2 differs -> Lag (not Diff), pending reported.
+        let ora = vec![
+            TimeBucketCount {
+                bucket_key_micros: m0,
+                count: 10,
+            },
+            TimeBucketCount {
+                bucket_key_micros: m1,
+                count: 20,
+            },
+            TimeBucketCount {
+                bucket_key_micros: m2,
+                count: 5,
+            },
+        ];
+        let dor_lag = vec![
+            TimeBucketCount {
+                bucket_key_micros: m0,
+                count: 10,
+            },
+            TimeBucketCount {
+                bucket_key_micros: m1,
+                count: 20,
+            },
+            TimeBucketCount {
+                bucket_key_micros: m2,
+                count: 2,
+            },
+        ];
+        let (st, sum) = classify_time_cdc_vs_log(&ora, &dor_lag, 60, &pos, false, 100);
+        assert_eq!(st, DqStatus::Lag);
+        assert_eq!(sum.settled_buckets_compared, 2);
+        assert_eq!(sum.matched_settled_buckets, 2);
+        assert!(sum.diff_buckets.is_empty());
+        assert_eq!(sum.pending_buckets.len(), 1);
+        assert_eq!(sum.pending_buckets[0].bucket_key_micros, m2);
+
+        // 2. Settled and unsettled all match -> Pass.
+        let (st, sum) = classify_time_cdc_vs_log(&ora, &ora, 60, &pos, false, 100);
+        assert_eq!(st, DqStatus::Pass);
+        assert_eq!(sum.matched_settled_buckets, 2);
+        assert_eq!(sum.pending_buckets.len(), 1);
+
+        // 3. Settled bucket m0 differs -> Diff.
+        let dor_diff = vec![
+            TimeBucketCount {
+                bucket_key_micros: m0,
+                count: 9,
+            },
+            TimeBucketCount {
+                bucket_key_micros: m1,
+                count: 20,
+            },
+            TimeBucketCount {
+                bucket_key_micros: m2,
+                count: 5,
+            },
+        ];
+        let (st, sum) = classify_time_cdc_vs_log(&ora, &dor_diff, 60, &pos, false, 100);
+        assert_eq!(st, DqStatus::Diff);
+        assert_eq!(sum.diff_buckets.len(), 1);
+        assert_eq!(sum.diff_buckets[0].bucket_key_micros, m0);
+
+        // 4. Truncated window or max_buckets cap -> Inconclusive, NEVER Pass.
+        let (st, sum) = classify_time_cdc_vs_log(&ora, &ora, 60, &pos, true, 100);
+        assert_eq!(st, DqStatus::Inconclusive);
+        assert!(sum.truncated);
+        let (st, sum) = classify_time_cdc_vs_log(&ora, &ora, 60, &pos, false, 2);
+        assert_eq!(st, DqStatus::Inconclusive);
+        assert!(sum.truncated);
+
+        // 5. Truncated unsettled_bucket_keys -> diff is Inconclusive, never confirmed Diff.
+        let pos_trunc = CdcPosition {
+            unsettled_buckets_truncated: true,
+            ..pos
+        };
+        let (st, _) = classify_time_cdc_vs_log(&ora, &dor_diff, 60, &pos_trunc, false, 100);
+        assert_eq!(st, DqStatus::Inconclusive);
+
+        // 6. Window budget resolution clamps large ranges and sets truncated=true.
+        assert_eq!(resolve_time_cdc_window(None, (None, None), 60, 10), None);
+        let (range, trunc) =
+            resolve_time_cdc_window(None, (Some(m0), Some(m0 + 10 * 60_000_000)), 60, 5).unwrap();
+        assert!(trunc);
+        assert_eq!(range.hi_micros, m0 + 10 * 60_000_000);
+        assert_eq!(range.lo_micros, m0 + 6 * 60_000_000 - 1);
     }
 
     /// Segment fingerprints disagree but the drill-down found no row diff (for example the SQL
@@ -378,6 +725,7 @@ mod tests {
             applied_hw_serial: Some(40),
             open_holes: vec![],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         let d1 = RowDiff {
             kind: DiffKind::MissingInRaw,
@@ -415,6 +763,7 @@ mod tests {
             applied_hw_serial: Some(199),
             open_holes: vec![120],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         // Bucket size = 100 -> buckets 0:[0..99], 1:[100..199], 2:[200..299] (wholly above the HW)
         let ora = vec![
@@ -499,6 +848,7 @@ mod tests {
             applied_hw_serial: Some(150),
             open_holes: vec![],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         // 100..=199 in Oracle; 100..=150 minus 120 in the log.
         let (st, sum) = classify_cdc_vs_log(&[bucket(1, 100)], &[bucket(1, 50)], 100, &pos);

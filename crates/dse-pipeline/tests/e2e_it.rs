@@ -1232,7 +1232,7 @@ async fn rename_meta_columns_mid_stream() {
         .unwrap();
         eprintln!("Rename: {out:?}");
         assert!(out.stream_restarted);
-        assert_eq!(out.renamed.len(), 10);
+        assert_eq!(out.renamed.len(), 11);
         let entry = fx.ctx.table(&fx.table).unwrap();
         assert_eq!(entry.meta_version, Some(2));
         assert_eq!(entry.schema().meta, renamed_meta());

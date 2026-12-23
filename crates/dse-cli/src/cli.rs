@@ -212,6 +212,21 @@ pub enum TablesAction {
     /// to `time` runs the preflight (created-at index, log `cdc_rowid`) and refuses on failure;
     /// a running CDC stream restarts itself with the new settings within about 30 s.
     CdcCapture(TableCdcCaptureArgs),
+    /// Preview or submit a two-person approval for identity-level changes of a table
+    /// (source, mode, src_table, cdc_table, uk_cols, seq_column).
+    IdentityChange {
+        name: String,
+        /// Field to change as FIELD=VALUE (repeatable). `uk_cols` takes a comma list;
+        /// an empty value or `null` clears `cdc_table` / `seq_column`.
+        #[arg(long = "set", value_name = "FIELD=VALUE", required = true)]
+        set: Vec<String>,
+        /// Operational reason (required unless --preview).
+        #[arg(long)]
+        reason: Option<String>,
+        /// Show the diff without filing an approval request.
+        #[arg(long)]
+        preview: bool,
+    },
 }
 
 #[derive(Debug, Args)]

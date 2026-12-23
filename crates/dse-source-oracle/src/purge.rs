@@ -620,7 +620,7 @@ pub fn build_time_partition_stats_sql(cdc: &CdcTable, partition: &str) -> Result
 }
 
 fn time_partition_stats(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     cdc: &CdcTable,
     tz: Tz,
     name: &str,
@@ -674,7 +674,7 @@ fn bind_cutoff(cdc: &CdcTable, cutoff_utc: DateTime<Utc>, tz: Tz) -> NaiveDateTi
 
 /// `(name, position, interval)` of every partition, in position order.
 fn list_partitions(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
     cdc: &CdcTable,
 ) -> Result<Vec<(String, u32, bool)>> {
@@ -717,7 +717,7 @@ fn list_partitions(
 /// wall clock in a DST overlap takes the later instant and one in a gap counts as
 /// a day newer, so the retention check errs on the side of keeping data.
 fn partition_stats(
-    conn: &oracle::Connection,
+    conn: &crate::OracleConn<'_>,
     cdc: &CdcTable,
     tz: Tz,
     name: &str,

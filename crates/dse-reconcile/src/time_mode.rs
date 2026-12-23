@@ -28,7 +28,7 @@ use dse_source_oracle::sql::{
     TIME_CDC_BUCKET_SECS, build_time_cdc_bucket_count_query, build_time_cdc_rowid_list_query,
 };
 use dse_source_oracle::tz::{oracle_timestamp_to_utc, parse_iana_tz};
-use dse_source_oracle::{OracleColumnType, OracleConnector};
+use dse_source_oracle::{OracleColumnType, OracleConnector, OracleSession};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Pool, Row, Value};
 use serde::{Deserialize, Serialize};
@@ -400,7 +400,7 @@ fn micros_to_naive(micros: i64) -> Result<NaiveDateTime> {
 
 /// Oracle CDC table side for time-mode reconciliation.
 pub struct OracleTimeCdcSide {
-    conn: Arc<oracle::Connection>,
+    conn: Arc<OracleSession>,
     owner: String,
     cdc_table: String,
     created_at_col: String,
@@ -408,12 +408,12 @@ pub struct OracleTimeCdcSide {
 }
 
 impl OracleTimeCdcSide {
-    pub fn new(conn: oracle::Connection, binding: &TimeReconcileBinding) -> Result<Self> {
+    pub fn new(conn: impl Into<OracleSession>, binding: &TimeReconcileBinding) -> Result<Self> {
         let owner = validate_ident(&binding.oracle_owner)?;
         let cdc_table = validate_ident(&binding.oracle_cdc_table)?;
         let created_at_col = validate_ident(&binding.oracle_created_at_col)?;
         Ok(Self {
-            conn: Arc::new(conn),
+            conn: Arc::new(conn.into()),
             owner,
             cdc_table,
             created_at_col,
@@ -459,7 +459,7 @@ impl TimeKeySide for OracleTimeCdcSide {
         let hi = micros_to_naive(range.hi_micros)?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let rows = conn.query(&sql, &[&lo, &hi]).map_err(ora_err)?;
+            let rows = conn.conn().query(&sql, &[&lo, &hi]).map_err(ora_err)?;
             let mut out = Vec::new();
             for r in rows {
                 let r = r.map_err(ora_err)?;
@@ -499,7 +499,10 @@ impl TimeKeySide for OracleTimeCdcSide {
             .map_err(|_| Error::Overflow)?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let rows = conn.query(&sql, &[&lo, &hi, &probe_cap]).map_err(ora_err)?;
+            let rows = conn
+                .conn()
+                .query(&sql, &[&lo, &hi, &probe_cap])
+                .map_err(ora_err)?;
             let mut out = Vec::with_capacity(max_rowids.min(1024));
             let mut truncated = false;
             for r in rows {
@@ -968,6 +971,7 @@ mod tests {
 
     #[test]
     fn dst_reconcile_where_clause_and_bucket_keying_america_la_and_taipei() {
+        let at = MetaColumn::CdcCreatedAt.default_name();
         use chrono::NaiveDate;
 
         let make_binding = |tz: &str, col_ty: OracleColumnType| TimeReconcileBinding {
@@ -983,7 +987,6 @@ mod tests {
             log_epoch: Some(1),
         };
 
-        let ca = MetaColumn::CdcCreatedAt.default_name();
         // 1. America/Los_Angeles + TIMESTAMP(6) across 2026-11-01 01:00..02:00 fall-back:
         //    earliest(01:00) = 08:00 UTC (-07:00), latest(02:00) = 10:00 UTC (-08:00),
         //    covering BOTH occurrences, and bucket key uses CONVERT_TZ(..., 'UTC', 'America/Los_Angeles').
@@ -1009,7 +1012,7 @@ mod tests {
             .unwrap();
         assert!(
             fb_sql.contains(&format!(
-                "DATE_TRUNC(CONVERT_TZ(`{ca}`, 'UTC', 'America/Los_Angeles'), 'minute')"
+                "DATE_TRUNC(CONVERT_TZ(`{at}`, 'UTC', 'America/Los_Angeles'), 'minute')"
             )),
             "TZ-naive LA bucket must key in native local time: {fb_sql}"
         );
@@ -1035,7 +1038,7 @@ mod tests {
             .timestamp_micros();
         let gap_sql = la_ts.where_clause(TimeRange::new(gap_lo, gap_hi)).unwrap();
         assert!(gap_sql.contains(&format!(
-            "CONVERT_TZ(`{ca}`, 'UTC', 'America/Los_Angeles') <= '2026-03-08 02:30:00.000000'"
+            "CONVERT_TZ(`{at}`, 'UTC', 'America/Los_Angeles') <= '2026-03-08 02:30:00.000000'"
         )));
 
         // 3. America/Los_Angeles + TIMESTAMP(6) WITH TIME ZONE: pure UTC buckets, no CONVERT_TZ.
@@ -1051,7 +1054,7 @@ mod tests {
             !tz_sql.contains("CONVERT_TZ"),
             "TSTZ must stay in UTC: {tz_sql}"
         );
-        assert!(tz_sql.contains(&format!("DATE_TRUNC(`{ca}`, 'minute')")));
+        assert!(tz_sql.contains(&format!("DATE_TRUNC(`{at}`, 'minute')")));
 
         // 4. Asia/Taipei (no DST) + TIMESTAMP(6): CONVERT_TZ to Asia/Taipei, unambiguous -8h offset.
         let tpe_ts = DorisTimeSqlSpec::from_binding(&make_binding(
@@ -1062,7 +1065,7 @@ mod tests {
         let tpe_sql = tpe_ts
             .bucket_count_sql(TimeRange::new(fb_lo, fb_hi))
             .unwrap();
-        assert!(tpe_sql.contains(&format!("CONVERT_TZ(`{ca}`, 'UTC', 'Asia/Taipei')")));
+        assert!(tpe_sql.contains(&format!("CONVERT_TZ(`{at}`, 'UTC', 'Asia/Taipei')")));
         assert!(tpe_sql.contains("2026-10-31 17:00:00.000000"));
     }
 }
