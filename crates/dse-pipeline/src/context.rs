@@ -1,7 +1,7 @@
 //! What every runner gets: stores, sinks, sources, the table registry, settings.
 
 use crate::control::ControlStore;
-use crate::hooks::Hooks;
+use crate::hooks::{Hooks, TableConfigWatch};
 use crate::source::OracleEngineSource;
 use crate::stream::{CdcHandle, load_checkpoint};
 use crate::switch::SwitchSettings;
@@ -16,7 +16,10 @@ use dse_engine::{
     EngineSource, LogSink, PauseController, RawApplier, RawWriter, ReaderConcurrency,
     ReaderRuntime, ShutdownSignal, SwapTarget, TableSchema, WriteGate, worker_no,
 };
-use dse_reconcile::{DorisLogSide, KeySide, OracleCdcSide, ReconcileBinding};
+use dse_reconcile::{
+    DorisLogSide, DorisTimeLogSide, KeySide, OracleCdcSide, OracleTimeCdcSide, ReconcileBinding,
+    TimeKeySide, TimeReconcileBinding,
+};
 use dse_sink_doris::Doris;
 use dse_sink_doris::apply::{Bindings, DorisRawApplier};
 use dse_sink_doris::ddl::TableDdl;
@@ -260,6 +263,54 @@ pub trait ReconcileSides: Send + Sync {
         entry: &TableEntry,
         epoch: u32,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)>;
+
+    /// Time-capture sides of `entry`: per-minute counts and ROWIDs of the Oracle queue table
+    /// and of the Doris log (rows of `epoch` only).
+    async fn time_sides(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+    ) -> Result<(Box<dyn TimeKeySide>, Box<dyn TimeKeySide>)> {
+        let _ = epoch;
+        Err(Error::InvalidInput(format!(
+            "time-capture reconcile of {} is not configured on this worker",
+            entry.ddl.binding.raw_table
+        )))
+    }
+}
+
+/// The time-mode reconcile binding of `entry` on `source` (log rows of `epoch` only).
+pub fn time_reconcile_binding(
+    source: &OracleEngineSource,
+    entry: &TableEntry,
+    epoch: u32,
+) -> Result<TimeReconcileBinding> {
+    let table = entry.ddl.binding.schema.table.as_str();
+    let registered = source.table(table)?;
+    let cdc = registered.schema.cdc_table()?;
+    if !cdc.is_time_mode() {
+        return Err(Error::InvalidInput(format!(
+            "{table} is not a time-capture CDC table on {}",
+            entry.source
+        )));
+    }
+    let b = &entry.ddl.binding;
+    Ok(TimeReconcileBinding {
+        oracle_owner: cdc.owner.clone(),
+        oracle_cdc_table: cdc.table.clone(),
+        oracle_created_at_col: cdc.columns.created_at.clone(),
+        oracle_created_at_type: cdc.created_at_type.clone(),
+        source_timezone: registered.schema.timezone.to_string(),
+        doris_db: b.log_db.clone(),
+        doris_log_table: b.log_table.clone(),
+        meta_names: b.schema.meta.clone(),
+        doris_rowid_column: b
+            .schema
+            .meta
+            .name(dse_core::meta_columns::MetaColumn::CdcRowid)
+            .to_string(),
+        log_epoch: Some(i64::from(epoch)),
+    })
 }
 
 /// [`ReconcileSides`] over the registered Oracle sources and a Doris cluster.
@@ -299,6 +350,21 @@ impl ReconcileSides for OracleDorisSides {
         let log = DorisLogSide::new(self.doris.sql.clone(), &binding)?;
         Ok((Box::new(oracle), Box::new(log)))
     }
+
+    async fn time_sides(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+    ) -> Result<(Box<dyn TimeKeySide>, Box<dyn TimeKeySide>)> {
+        let source = self
+            .sources
+            .get(&entry.source)
+            .ok_or_else(|| Error::InvalidInput(format!("unknown source {}", entry.source)))?;
+        let binding = time_reconcile_binding(source, entry, epoch)?;
+        let oracle = OracleTimeCdcSide::connect(source.client().connector(), &binding).await?;
+        let log = DorisTimeLogSide::new(self.doris.sql.clone(), &binding)?;
+        Ok((Box::new(oracle), Box::new(log)))
+    }
 }
 
 /// Tunables shared by the runners.
@@ -336,6 +402,10 @@ pub struct PipelineSettings {
     pub backlog_readers: usize,
     /// How often the stream owner reads the table's control record.
     pub control_poll: Duration,
+    /// How often a running stream compares its capture configuration with the stored one
+    /// (the worker's watch reads the global config version at most once per interval and
+    /// re-reads table configurations only when it changed; see [`TableConfigWatch`]).
+    pub config_watch_interval: Duration,
     /// How long a runner waits for the stream owner to run a queued operation.
     pub op_timeout: Duration,
     /// How long DataInit waits for the stream to reach the snapshot.
@@ -369,6 +439,7 @@ impl Default for PipelineSettings {
             parallel_split_size: 20_000,
             backlog_readers: 2,
             control_poll: Duration::from_millis(200),
+            config_watch_interval: Duration::from_secs(30),
             op_timeout: Duration::from_secs(600),
             catchup_timeout: Duration::from_secs(3600),
         }
@@ -391,6 +462,8 @@ pub struct PipelineContext {
     pub sinks: Sinks,
     pub reconcile: Option<Arc<dyn ReconcileSides>>,
     pub hooks: Hooks,
+    /// Lets a running stream notice a capture-mode change (see [`TableConfigWatch`]).
+    pub config_watch: Option<Arc<dyn TableConfigWatch>>,
     pub settings: PipelineSettings,
     /// Per-table control records (must be the cluster-wide `ConfigStore` in production; see
     /// [`Self::with_config_store`]).
@@ -454,6 +527,7 @@ impl PipelineContext {
             shutdown: ShutdownSignal::new(),
             sinks,
             reconcile: None,
+            config_watch: None,
             hooks: Hooks::default(),
             settings,
             control,
@@ -466,6 +540,11 @@ impl PipelineContext {
 
     pub fn with_reconcile(mut self, sides: Arc<dyn ReconcileSides>) -> Self {
         self.reconcile = Some(sides);
+        self
+    }
+
+    pub fn with_config_watch(mut self, watch: Arc<dyn TableConfigWatch>) -> Self {
+        self.config_watch = Some(watch);
         self
     }
 

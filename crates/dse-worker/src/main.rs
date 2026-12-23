@@ -16,8 +16,8 @@ use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::DdlOptions;
 use dse_worker::{
     DynamicDqExecutor, DynamicPipelineLoader, DynamicReconcileSides, JobExecutor,
-    PipelineJobExecutor, PurgeJobExecutor, RunningWorker, StubJobExecutor, WorkerAlertRouter,
-    WorkerConfig, WorkerStores, build_pipeline_context,
+    LoaderConfigWatch, PipelineJobExecutor, PurgeJobExecutor, RunningWorker, StubJobExecutor,
+    WorkerAlertRouter, WorkerConfig, WorkerStores, build_pipeline_context,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -174,6 +174,7 @@ async fn build_executor(
         cfg.lease_ttl(),
     );
 
+    let config_watch_interval = settings.config_watch_interval;
     let ctx = build_pipeline_context(
         &cfg.worker_id,
         stores,
@@ -186,6 +187,10 @@ async fn build_executor(
     .with_reconcile(Arc::new(DynamicReconcileSides::new(
         loader.clone(),
         doris.clone(),
+    )))
+    .with_config_watch(Arc::new(LoaderConfigWatch::new(
+        loader.clone(),
+        config_watch_interval,
     )));
 
     // DQ, purge, apply and visibility reads share the sink SQL budget.

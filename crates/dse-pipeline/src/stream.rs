@@ -182,6 +182,8 @@ struct Running {
     cache: Prefetched,
     oom_pause_pending: Option<PendingOomPause>,
     oom_reset_pending: bool,
+    /// The capture configuration the job was started with.
+    cdc_capture: dse_core::CdcCaptureSpec,
 }
 
 /// One table's CDC stream (see the module docs).
@@ -200,6 +202,9 @@ pub struct CdcHandle {
     backlog: Arc<Mutex<BTreeMap<String, u64>>>,
     /// Wakes an idle stream sleeping on the grouped probe (probe hit or stop).
     wake: Arc<tokio::sync::Notify>,
+    /// Engine clock (ms) of the last capture-configuration check (`i64::MIN`: never).
+    config_checked_ms: std::sync::atomic::AtomicI64,
+    config_restarts: AtomicU64,
 }
 
 fn ms(d: Duration) -> i64 {
@@ -238,6 +243,8 @@ impl CdcHandle {
             ops_run: AtomicU64::new(0),
             backlog: Arc::default(),
             wake: Arc::default(),
+            config_checked_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
+            config_restarts: AtomicU64::new(0),
         });
         let running = handle.start_job(&entry).await?;
         *handle.job.lock().await = Some(running);
@@ -326,7 +333,79 @@ impl CdcHandle {
             cache,
             oom_pause_pending: None,
             oom_reset_pending: false,
+            cdc_capture: entry.cdc_capture.clone(),
         })
+    }
+
+    /// How often this stream restarted itself for a capture-configuration change.
+    pub fn config_restarts(&self) -> u64 {
+        self.config_restarts.load(Ordering::Relaxed)
+    }
+
+    /// Every `config_watch_interval`: when the stored capture configuration differs from the
+    /// running job's, re-bootstrap the table (preflight included) and restart the job from its
+    /// checkpoint. The job is stopped between steps, so its checkpoint (with coverage) is
+    /// saved first; a serial-to-time change then rebaselines in the new job, a knob change just
+    /// takes effect. A failed reload leaves the running job as it is (retried next interval).
+    async fn watch_config(&self) -> Result<()> {
+        let Some(watch) = self.ctx.config_watch.clone() else {
+            return Ok(());
+        };
+        let now = ms(self.ctx.clock.now());
+        let last = self.config_checked_ms.load(Ordering::Relaxed);
+        if last != i64::MIN
+            && now.saturating_sub(last) < ms(self.ctx.settings.config_watch_interval)
+        {
+            return Ok(());
+        }
+        self.config_checked_ms.store(now, Ordering::Relaxed);
+        let running = match self.job.lock().await.as_ref() {
+            Some(r) => r.cdc_capture.clone(),
+            None => return Ok(()),
+        };
+        let configured = match watch.cdc_capture(&self.table).await {
+            Ok(Some(c)) => c,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                tracing::warn!(table = %self.table, error = %e, "reading the capture configuration failed");
+                return Ok(());
+            }
+        };
+        if configured == running {
+            return Ok(());
+        }
+        if let Err(e) = watch.reload(&self.ctx, &self.table).await {
+            tracing::warn!(
+                table = %self.table,
+                error = %e,
+                "capture configuration changed but the reload failed; the stream keeps running \
+                 with the old configuration"
+            );
+            return Ok(());
+        }
+        let entry = self.ctx.refresh_table(&self.table).await?;
+        if entry.cdc_capture != configured {
+            tracing::warn!(table = %self.table, "reload did not pick up the new capture configuration");
+            return Ok(());
+        }
+        let mut g = self.job.lock().await;
+        if let Some(r) = g.take() {
+            self.stop_job(r).await?;
+        }
+        tracing::info!(
+            table = %self.table,
+            from = ?running.mode,
+            to = ?configured.mode,
+            "capture configuration changed: restarting the stream from its checkpoint"
+        );
+        self.config_restarts.fetch_add(1, Ordering::Relaxed);
+        match self.start_job(&entry).await {
+            Ok(r) => *g = Some(r),
+            // Another worker took the lease meanwhile: it runs the stream now.
+            Err(Error::Busy) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 
     /// The job, for inspection between steps (`None` while it is restarting or owned
@@ -338,6 +417,7 @@ impl CdcHandle {
     /// Serve the control record (throttled), then run one CDC step and keep the coverage
     /// point. Returns `Idle` while the job is down (another worker owns the lease).
     pub async fn step(&self) -> Result<CdcStepOutcome> {
+        self.watch_config().await?;
         {
             let mut guard = self.job.lock().await;
             if guard.is_none() {
@@ -789,9 +869,10 @@ impl CdcHandle {
             };
             (Arc::clone(&r.source), position, r.job.idle_wake_delay())
         };
-        let limit = due
-            .unwrap_or(MAX_IDLE_INTERVAL)
-            .clamp(poll, MAX_IDLE_INTERVAL);
+        // Never sleep past the capture-configuration check (`watch_config` runs at the next
+        // step), so a `cdc-capture` change is still applied within about its interval.
+        let cap = MAX_IDLE_INTERVAL.min(ctx.settings.config_watch_interval.max(poll));
+        let limit = due.unwrap_or(cap).clamp(poll, cap);
         let _registration =
             ctx.probes
                 .register(&source, &self.table, position, Arc::clone(&self.wake));

@@ -27,6 +27,7 @@ pub mod source;
 pub mod stream;
 pub mod swap_receipt;
 pub mod switch;
+pub mod time_reconcile;
 
 pub use bootstrap::{BootstrapReport, TableSpec, bootstrap_table};
 pub use context::{
@@ -34,7 +35,9 @@ pub use context::{
     Sinks, Stores, SyncMode, TableEntry, WallClock,
 };
 pub use control::{ControlStore, TableControl};
-pub use hooks::{Hooks, MemoryNamesStore, MetaNamesStore, NoPurge, PurgeGuard, PurgedBounds};
+pub use hooks::{
+    Hooks, MemoryNamesStore, MetaNamesStore, NoPurge, PurgeGuard, PurgedBounds, TableConfigWatch,
+};
 pub use runners::{JobOutcome, run_job};
 pub use source::OracleEngineSource;
 pub use stream::CdcHandle;

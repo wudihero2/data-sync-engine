@@ -21,6 +21,19 @@
 //!
 //! The epoch must not change meanwhile (a SwitchSource aborts the DataInit).
 //!
+//! **Time-capture tables** (docs/cdc-time-capture.md section 7.9) have no `SERIAL_ID`, so
+//! there is no `P`: the stream's position is left alone, and
+//!
+//! - step 3 waits until the saved `hw_ts` has passed the source clock read right after the
+//!   snapshot, and one sweep started after that has run (late commits that committed before
+//!   the snapshot ended are then in `log`);
+//! - steps 3 to 5 apply **every** log row of the epoch (no serial filter). That is correct
+//!   because the snapshot's `__seq` `(epoch, 0, 0)` is below every CDC row of the epoch: per key
+//!   the raw table keeps the highest `__seq`, i.e. the newest logged change, or the snapshot
+//!   when the key has no logged change. A change missing from `log` at the swap is logged later
+//!   and applied to the new Live with a higher `__seq`. It costs the same scan as the serial
+//!   catch-up (which also reads batches `1..=latest`, filtered by serial).
+//!
 //! The swap records a per-job receipt ([`crate::swap_receipt`]). A retry of a job whose swap
 //! already committed skips steps 1 to 4 and only re-runs step 5.
 
@@ -70,14 +83,6 @@ pub(crate) async fn run_cdc(
     lease: &EnumeratorLease,
 ) -> Result<DataInitOutcome> {
     let table = entry.ddl.binding.schema.table.clone();
-    if entry.ddl.binding.schema.is_time_mode() {
-        // DataInit catches the snapshot up from a SERIAL_ID low watermark; a time-capture queue
-        // has none. A time table is (re)baselined by its stream instead (docs/cdc-time-capture.md).
-        return Err(Error::InvalidInput(format!(
-            "DataInit of {table} is not supported in time-capture mode (the queue table has no \
-             SERIAL_ID); switch the table to serial capture with a serial queue table first"
-        )));
-    }
     if let Some(done) = crate::swap_receipt::recover(
         ctx.control.config().as_ref(),
         ctx.sinks.swap.as_ref(),
@@ -93,7 +98,20 @@ pub(crate) async fn run_cdc(
             "DataInit of {table} needs its CdcStream running (in any worker)"
         )));
     }
-    let cp = ctx.checkpoint(&table).await?;
+    let mut cp = ctx.checkpoint(&table).await?;
+    if entry.ddl.binding.schema.is_time_mode() {
+        // A stream that just started has not saved its first time-capture checkpoint yet.
+        let deadline = tokio::time::Instant::now() + ctx.settings.catchup_timeout;
+        while cp.time_capture.is_none() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Backend(format!(
+                    "DataInit of {table}: its time-capture stream saved no checkpoint in time"
+                )));
+            }
+            tokio::time::sleep(ctx.settings.poll_interval).await;
+            cp = ctx.checkpoint(&table).await?;
+        }
+    }
     let (epoch, p) = (cp.epoch, low_watermark(&cp));
     steps(
         ctx,
@@ -115,6 +133,15 @@ struct CdcResume {
     epoch: u32,
     p: u64,
     swap_source_ms: i64,
+    /// A time-capture table: its log rows have no serial, so no `SERIAL_ID > P` filter.
+    #[serde(default)]
+    time_mode: bool,
+}
+
+/// The `SERIAL_ID > P` filter of the catch-up applies: none for a time-capture table (its
+/// log rows carry serial 0; the whole epoch is applied, see the module docs).
+fn serial_filter(time_mode: bool, p: u64) -> Option<u64> {
+    (!time_mode).then_some(p)
 }
 
 /// Finish a job whose swap already committed (its receipt was lost): step 5 only.
@@ -130,7 +157,7 @@ async fn finish_swapped(
         ctx,
         table,
         resume.epoch,
-        resume.p,
+        serial_filter(resume.time_mode, resume.p),
         resume.swap_source_ms,
         job_id,
     )
@@ -138,7 +165,7 @@ async fn finish_swapped(
     let receipt = done.receipt();
     Ok(DataInitOutcome {
         target: "cdc",
-        captured_serial: Some(resume.p),
+        captured_serial: (!resume.time_mode).then_some(resume.p),
         live_rows: receipt.live_rows_after_swap,
         backup_rows: receipt.backup_rows_in_shadow,
         rewind_batches,
@@ -151,7 +178,7 @@ async fn rewind_live(
     ctx: &PipelineContext,
     table: &str,
     epoch: u32,
-    p: u64,
+    min_serial_exclusive: Option<u64>,
     swap_ms: i64,
     job_id: u64,
 ) -> Result<usize> {
@@ -171,7 +198,7 @@ async fn rewind_live(
             batch_id_from: lo,
             batch_id_to: hi,
             epoch_filter: Some(epoch),
-            min_serial_exclusive: Some(p),
+            min_serial_exclusive,
             job_id,
         })
         .await;
@@ -349,6 +376,7 @@ async fn steps(
 ) -> Result<DataInitOutcome> {
     let table = entry.ddl.binding.schema.table.as_str();
     let schema = entry.schema();
+    let time_mode = schema.is_time_mode();
     let (log, applier, swap) = (&ctx.sinks.log, &ctx.sinks.applier, &ctx.sinks.swap);
 
     // 2. Snapshot into Shadow.
@@ -375,7 +403,21 @@ async fn steps(
         job_id,
     )
     .await?;
-    let snapshot_max = source.max_serial_id(table).await?.unwrap_or(0);
+    // Catch-up target. Serial: the snapshot's MAX(SERIAL_ID). Time capture: the source clock
+    // (native micros) once the snapshot is read, plus one sweep started after it, so changes
+    // committed before the snapshot ended are logged (late commits included) before the swap.
+    let (snapshot_max, time_target) = if time_mode {
+        let probe = source.time_probe(table).await?;
+        (
+            0,
+            Some((
+                probe.db_now_micros,
+                i64::try_from(ctx.now_ms()).unwrap_or(i64::MAX),
+            )),
+        )
+    } else {
+        (source.max_serial_id(table).await?.unwrap_or(0), None)
+    };
 
     // 3. Catch up. The owner may hand the lease over briefly (an operation restarting the
     // stream, a takeover): only a stream gone for two lease periods fails the DataInit.
@@ -383,15 +425,39 @@ async fn steps(
     let mut owner_gone_since: Option<tokio::time::Instant> = None;
     loop {
         let cp = same_epoch(ctx, table, epoch).await?;
-        let logged = log.max_serial_for_epoch(table, epoch).await?;
-        if cp.rewind_apply_barrier.is_none() && cp.hw.max(logged) >= snapshot_max {
+        let caught_up = match time_target {
+            Some((native, at_ms)) => match &cp.time_capture {
+                Some(st) if st.is_paused() => {
+                    return Err(Error::InvalidInput(format!(
+                        "DataInit of {table}: time capture is paused (DSE-013); rebaseline first"
+                    )));
+                }
+                Some(st) => {
+                    cp.rewind_apply_barrier.is_none()
+                        && st.hw_ts_micros >= native
+                        && st.last_sweep_ms.is_some_and(|m| m >= at_ms)
+                }
+                None => false,
+            },
+            None => {
+                let logged = log.max_serial_for_epoch(table, epoch).await?;
+                cp.rewind_apply_barrier.is_none() && cp.hw.max(logged) >= snapshot_max
+            }
+        };
+        if caught_up {
             break;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return Err(Error::Backend(format!(
-                "DataInit of {table}: the stream did not reach serial {snapshot_max} in time"
-            )));
+            return Err(Error::Backend(match time_target {
+                Some((native, _)) => format!(
+                    "DataInit of {table}: the time-capture stream did not reach {native} (native \
+                     micros) and sweep once in time"
+                ),
+                None => format!(
+                    "DataInit of {table}: the stream did not reach serial {snapshot_max} in time"
+                ),
+            }));
         }
         if owner_exists(ctx, table).await? {
             owner_gone_since = None;
@@ -410,7 +476,7 @@ async fn steps(
         batch_id_from: 1,
         batch_id_to: to,
         epoch_filter: Some(epoch),
-        min_serial_exclusive: Some(p),
+        min_serial_exclusive: serial_filter(time_mode, p),
         job_id,
     };
     let latest = log.max_batch_id(table).await?;
@@ -440,6 +506,7 @@ async fn steps(
             epoch,
             p,
             swap_source_ms: source.current_time_ms(),
+            time_mode,
         };
         crate::swap_receipt::ReceiptSwap::new(
             Arc::clone(swap),
@@ -459,10 +526,18 @@ async fn steps(
     let now_ms = ctx.now_ms();
 
     // 5. Re-apply the recent log to the new Live.
-    let rewind_batches = rewind_live(ctx, table, epoch, p, swap_ms, job_id).await?;
+    let rewind_batches = rewind_live(
+        ctx,
+        table,
+        epoch,
+        serial_filter(time_mode, p),
+        swap_ms,
+        job_id,
+    )
+    .await?;
     Ok(DataInitOutcome {
         target: "cdc",
-        captured_serial: Some(p),
+        captured_serial: (!time_mode).then_some(p),
         live_rows: receipt.live_rows_after_swap,
         backup_rows: receipt.backup_rows_in_shadow,
         rewind_batches,

@@ -101,3 +101,16 @@ impl Default for Hooks {
         }
     }
 }
+
+/// How a running CDC stream learns that its table's capture configuration changed
+/// (`POST /api/v1/tables/{name}/cdc-capture`), so it can restart itself at a checkpoint
+/// boundary instead of waiting for an operator.
+#[async_trait]
+pub trait TableConfigWatch: Send + Sync {
+    /// The configured capture of `table` now (`None`: not known here; keep running).
+    async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>>;
+
+    /// Re-bootstrap `table` into `ctx` from its configuration (the preflight runs again; an
+    /// error leaves the running stream untouched).
+    async fn reload(&self, ctx: &crate::PipelineContext, table: &str) -> Result<()>;
+}

@@ -210,7 +210,7 @@ pub enum TablesAction {
     },
     /// Set a CDC table's capture mode (`serial` or `time`) and time-capture knobs. Switching
     /// to `time` runs the preflight (created-at index, log `cdc_rowid`) and refuses on failure;
-    /// restart the table's CDC stream afterwards.
+    /// a running CDC stream restarts itself with the new settings within about 30 s.
     CdcCapture(TableCdcCaptureArgs),
     /// Preview or submit a two-person approval for identity-level changes of a table
     /// (source, mode, src_table, cdc_table, uk_cols, seq_column).

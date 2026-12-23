@@ -366,6 +366,13 @@ pub trait EngineSource: Send + Sync {
     // ranges are `(lo_exclusive, hi_inclusive]` on the queue table's `CDC_CREATED_AT`. Sources
     // without time-mode support keep the defaults, which refuse.
 
+    /// Created-at coordinates of time-capture `table` on this source, from the registered
+    /// description (no query; `None`: unknown here). SwitchSource refuses a target whose
+    /// coordinates differ (see [`crate::payload::check_switch_time_column`]).
+    fn time_column(&self, _table: &str) -> Result<Option<crate::payload::TimeColumn>> {
+        Ok(None)
+    }
+
     /// Oracle's clock and the queue table's `MAX(CDC_CREATED_AT)` (index-only), in one statement.
     async fn time_probe(&self, table: &str) -> Result<TimeProbe> {
         Err(time_mode_unsupported(self.source_name(), table))

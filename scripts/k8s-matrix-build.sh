@@ -7,10 +7,8 @@ source scripts/guard.sh
 dse_guard "$PWD"
 trap dse_guard_release EXIT
 build() {
-    docker run --rm --memory 2g -e CARGO_BUILD_JOBS=2 -v "$PWD":/src \
-        -v dse-it-target:/tmp/dse-it-target -v dse-cargo-registry:/usr/local/cargo/registry \
-        -e CARGO_TARGET_DIR=/tmp/dse-it-target -v "$K8S_MATRIX_DIR":/stage -w /src \
-        dse-oracle-it:dev sh -ec "$1"
+    dev/it/docker-run.sh "$PWD" --memory 2g -e CARGO_BUILD_JOBS=2 -v "$K8S_MATRIX_DIR":/stage \
+        -- dse-oracle-it:dev sh -ec "$1"
 }
 build 'for bin in dse-server dse-worker dse; do cargo build --locked --bin "$bin"; done
     cd /tmp/dse-it-target/debug && cp dse dse-server dse-worker /stage/'

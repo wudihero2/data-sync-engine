@@ -220,9 +220,7 @@ pub async fn plan_switch(
     let table = schema.table.as_str();
     if schema.is_time_mode() || current.time_capture.is_some() {
         return Err(Error::InvalidInput(format!(
-            "{table}: SwitchSource is not supported for time-capture CDC tables yet \
-             (docs/cdc-time-capture.md); rebuild the table on the new source with DataInit \
-             in serial mode or keep the current source"
+            "{table}: a time-capture table is switched with plan_switch_time"
         )));
     }
     let (t0, coverage_ms) = match anchor {
@@ -279,6 +277,98 @@ pub async fn plan_switch(
     })
 }
 
+/// Plan a SwitchSource of a time-capture table (docs/cdc-time-capture.md section 7.10).
+///
+/// The new source has its own queue table, ROWIDs and clock, so nothing of the old ledger
+/// carries over. The new epoch starts with a fresh time-capture state at
+///
+/// ```text
+/// anchor = min(new source db_now, old hw_ts)      (native micros; db_now alone without hw)
+/// hw_ts  = anchor - settle_window                 (or the explicit start time)
+/// ```
+///
+/// so it re-reads one settle window: every change the old stream had not settled yet (late
+/// commits included) is read again from the standby, which has the same changes. Rows read
+/// twice are harmless (at-least-once log, and the new epoch's `__seq` is greater than every
+/// old one). Applies wait until the new `hw_ts` reaches `anchor` (the rewind apply barrier),
+/// so the window lands in raw without a transient regression.
+pub async fn plan_switch_time(
+    current: &TableCheckpointState,
+    schema: &TableSchema,
+    new_source: &dyn EngineSource,
+    settle_window: Duration,
+    anchor: RewindAnchor,
+) -> Result<SwitchPlan> {
+    let table = schema.table.as_str();
+    if !schema.is_time_mode() {
+        return Err(Error::InvalidInput(format!(
+            "{table}: plan_switch_time needs a time-capture table"
+        )));
+    }
+    // State and anchors are native micros: they only carry over between columns with the
+    // same coordinates (checked before any query of the target).
+    let target = new_source.time_column(table)?.ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "SwitchSource of time-capture table {table}: target source {} does not describe its \
+             created-at column, so its time zone cannot be checked",
+            new_source.source_name()
+        ))
+    })?;
+    crate::payload::check_switch_time_column(table, &schema.time_column(), &target)?;
+    let tz = schema.created_at_tz;
+    let settle = i64::try_from(settle_window.as_micros()).map_err(|_| Error::Overflow)?;
+    let new_epoch = current.epoch.checked_add(1).ok_or(Error::Overflow)?;
+    let probe = new_source.time_probe(table).await?;
+    let (start, barrier, coverage_ms) = match anchor {
+        RewindAnchor::StartTime(t_ms) => {
+            let start = crate::native_time::utc_to_native(tz, t_ms.saturating_mul(1000));
+            (
+                start,
+                probe.db_now_micros.min(start.saturating_add(settle)),
+                None,
+            )
+        }
+        RewindAnchor::Coverage(c) => {
+            let anchor = current
+                .time_capture
+                .as_ref()
+                .map_or(probe.db_now_micros, |s| {
+                    s.hw_ts_micros.min(probe.db_now_micros)
+                });
+            (anchor.saturating_sub(settle), anchor, c)
+        }
+    };
+    let state = dse_core::time_capture::TimeCaptureState::new(start);
+    let start_utc = crate::native_time::native_bound_to_utc(tz, start);
+    let next = TableCheckpointState {
+        source_name: new_source.source_name().to_string(),
+        epoch: new_epoch,
+        hw: 0,
+        holes: Vec::new(),
+        last_batch_id: current.last_batch_id,
+        applied_batch_id: current.applied_batch_id,
+        coverage_ms: None,
+        incr_watermark_ms: None,
+        rewind_apply_barrier: (barrier > start).then(|| u64::try_from(barrier).unwrap_or(0)),
+        switch_hole: None,
+        switch_hole_audit: current.switch_hole_audit.clone(),
+        time_capture: Some(state),
+        settle_window_secs: Some(settle_window.as_secs()),
+        hw_ts_micros_min: Some(start_utc),
+    };
+    Ok(SwitchPlan {
+        old_source: current.source_name.clone(),
+        new_source: next.source_name.clone(),
+        old_epoch: current.epoch,
+        new_epoch,
+        rewind_start_ms: start_utc.div_euclid(1000),
+        coverage_ms,
+        start_serial_hw: 0,
+        switch_max_serial: 0,
+        next,
+    })
+}
+
 impl SwitchPlan {
     /// Stamp the switch completion time (engine clock ms) on the switch hole tag, if any.
     pub fn mark_switched_at(&mut self, now_ms: i64) {
@@ -313,6 +403,38 @@ impl SwitchPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_switch_needs_the_same_created_at_coordinates() {
+        use crate::payload::{TimeColumn, check_switch_time_column};
+        let col = |tz: Option<chrono_tz::Tz>, ty: &str| TimeColumn {
+            tz,
+            type_name: Some(ty.to_string()),
+        };
+        let taipei = Some(chrono_tz::Asia::Taipei);
+        let la = Some(chrono_tz::America::Los_Angeles);
+        // Same zone and type: native coordinates mean the same instants.
+        check_switch_time_column(
+            "T",
+            &col(taipei, "TIMESTAMP(6)"),
+            &col(taipei, "TIMESTAMP(6)"),
+        )
+        .unwrap();
+        // Both explicit-TZ: UTC coordinates on both sides, whatever the exact type.
+        check_switch_time_column("T", &col(None, "TSTZ(6)"), &col(None, "TSLTZ(6)")).unwrap();
+        for (old, new) in [
+            (col(taipei, "TIMESTAMP(6)"), col(la, "TIMESTAMP(6)")),
+            (col(taipei, "TIMESTAMP(6)"), col(taipei, "DATE")),
+            (col(taipei, "TIMESTAMP(6)"), col(None, "TSTZ(6)")),
+            (col(None, "TSTZ(6)"), col(la, "TIMESTAMP(6)")),
+        ] {
+            let e = check_switch_time_column("T", &old, &new).unwrap_err();
+            assert!(
+                matches!(&e, Error::InvalidInput(m) if m.contains("same zone and type")),
+                "{old:?} -> {new:?}: {e:?}"
+            );
+        }
+    }
 
     #[test]
     fn rewind_is_validated_against_the_longest_transaction() {

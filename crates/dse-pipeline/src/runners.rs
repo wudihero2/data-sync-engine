@@ -97,8 +97,13 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
             outcome(spec, o.summary.clone(), o)
         }
         JobAction::Reconcile(p) => {
-            let o = run_reconcile(ctx, t, p, job_id).await?;
-            outcome(spec, o.summary.clone(), o)
+            if ctx.refresh_table(t).await?.schema().is_time_mode() {
+                let o = crate::time_reconcile::run_reconcile_time(ctx, t, p).await?;
+                outcome(spec, o.summary.clone(), o)
+            } else {
+                let o = run_reconcile(ctx, t, p, job_id).await?;
+                outcome(spec, o.summary.clone(), o)
+            }
         }
         JobAction::RenameMetaColumns(p) => {
             let o = run_rename_meta_columns(ctx, t, p, job_id).await?;

@@ -51,14 +51,15 @@ pub use jobs::{
     DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, SwitchSourceResult,
     switch_source_light, worker_no,
 };
-pub use payload::{CdcColumns, ColumnDef, TableSchema};
+pub use payload::{CdcColumns, ColumnDef, TableSchema, TimeColumn, check_switch_time_column};
 pub use row::{Datum, Row, RowKey};
 pub use runtime::{
     EnumeratorLease, MemoryNotifier, PauseController, ReaderConcurrency, ReaderRuntime,
     ReaderStepOutcome, ShutdownSignal, enumerator_lease_key,
 };
 pub use switch::{
-    RewindAnchor, RewindPolicy, SwitchPlan, plan_switch, rewind_start_ms, start_serial_before,
+    RewindAnchor, RewindPolicy, SwitchPlan, plan_switch, plan_switch_time, rewind_start_ms,
+    start_serial_before,
 };
 pub use traits::{
     ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, DEFAULT_ROWID_RANGE_LIMIT, EngineSource,

@@ -135,7 +135,7 @@ done < <(compgen -e | sort)
 echo "[oracle-it] Image=${IMAGE} IC=${IC_VER} Network=${NETWORK} Crates=${CRATES[*]}"
 # Named volumes are created by `docker run` when missing (e.g. dse-it-target after it was removed
 # to free disk); the first run then rebuilds the workspace from scratch.
-echo "[oracle-it] Volumes: dse-it-target -> /tmp/dse-it-target, dse-cargo-registry -> /usr/local/cargo/registry"
+echo "[oracle-it] Volumes: dse-it-target -> /tmp/dse-it-target (worktree mirrored into its workspace/ at /src), dse-cargo-registry -> /usr/local/cargo/registry"
 echo "[oracle-it] Forwarded env vars: DSE_IT_REQUIRED ${FORWARDED_NAMES[*]:-(none)}"
 
 # Machine-wide guard (all worktrees share the live backends): refuse when another runner is
@@ -155,14 +155,12 @@ echo $$ > "${LOCK_DIR}/pid"
 trap 'dse_guard_release; rm -rf "${LOCK_DIR}"; if [[ -n $ARTIFACT_FILE ]]; then rm -f "$ARTIFACT_FILE"; fi' EXIT INT TERM
 # Cap memory and build parallelism so IT builds cannot OOM-kill other containers in the 16 GiB VM.
 # No ports are published (nothing listens beyond the Docker network); the container is --rm.
-docker run --rm -i \
+# dev/it/docker-run.sh mirrors the worktree by content into the volume's stable /src, so the
+# shared cache never serves another worktree's stale crates (docs/testing.md).
+"${SCRIPT_DIR}/docker-run.sh" "${REPO_DIR}" -i \
     --memory "${DSE_IT_CONTAINER_MEMORY:-4g}" \
     -e CARGO_BUILD_JOBS="${DSE_IT_BUILD_JOBS:-3}" \
-    -v "${REPO_DIR}:/src" \
-    -v "dse-it-target:/tmp/dse-it-target" \
-    -v "dse-cargo-registry:/usr/local/cargo/registry" \
     --network "${NETWORK}" \
     ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} \
-    -w /src \
-    "${IMAGE}" \
+    -- "${IMAGE}" \
     "${CARGO_CMD[@]}"
