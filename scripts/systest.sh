@@ -164,8 +164,43 @@ export DSE_PG_URL
 
 if [[ $TC_SOAK_MODE -eq 1 ]]; then
     export DSE_IT_TC_SOAK=1
-    exec crates/dse-source-oracle/it/with-oracle-users.sh \
+    TC_CHAOS_DIR_NAME=""
+    TC_CHAOS_WATCHER_PID=""
+    if [[ -n ${DSE_IT_TC_SOAK_CHAOS_PAUSE_DORIS_SECS:-} && ${DSE_IT_TC_SOAK_CHAOS_PAUSE_DORIS_SECS} -gt 0 ]]; then
+        TC_CHAOS_DIR_NAME=".tc-soak-chaos-$$"
+        TC_CHAOS_HOST_DIR="$PWD/$TC_CHAOS_DIR_NAME"
+        mkdir -p "$TC_CHAOS_HOST_DIR"
+        export DSE_IT_TC_SOAK_CHAOS_DIR="/src/$TC_CHAOS_DIR_NAME"
+        cleanup_tc_soak() {
+            if [[ -n ${TC_CHAOS_WATCHER_PID:-} ]]; then
+                kill "$TC_CHAOS_WATCHER_PID" 2>/dev/null || true
+                wait "$TC_CHAOS_WATCHER_PID" 2>/dev/null || true
+            fi
+            docker --context colima-qemu unpause doris-be >/dev/null 2>&1 || true
+            rm -rf "$TC_CHAOS_HOST_DIR"
+        }
+        trap cleanup_tc_soak EXIT
+        (
+            req="$TC_CHAOS_HOST_DIR/pause_doris_be"
+            done_f="$TC_CHAOS_HOST_DIR/pause_doris_be.done"
+            while [[ ! -f $req ]]; do
+                sleep 0.2
+            done
+            secs="$(tr -dc '0-9' < "$req")"
+            secs="${secs:-5}"
+            (( secs > 10 )) && secs=10
+            echo "[tc-soak-host] pausing doris-be for ${secs}s..." >&2
+            docker --context colima-qemu pause doris-be
+            sleep "$secs"
+            docker --context colima-qemu unpause doris-be
+            echo "[tc-soak-host] unpaused doris-be" >&2
+            touch "$done_f"
+        ) &
+        TC_CHAOS_WATCHER_PID=$!
+    fi
+    crates/dse-source-oracle/it/with-oracle-users.sh \
         dev/it/run-oracle-it.sh dse-systest -- --test tc_soak_it -- --test-threads=1 --nocapture ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+    exit $?
 fi
 
 if [[ $SCALE_MODE -eq 0 && $DATAINIT_MODE -eq 0 ]]; then
