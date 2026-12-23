@@ -146,8 +146,43 @@ pub fn requires_approval(field: &str) -> bool {
     !NON_IDENTITY_FIELDS.contains(&field)
 }
 
+/// `cdc_capture` knobs a single operator may tune: they change cost and latency, not what is
+/// captured. `settle_window_secs` is single-operator only when it does not shrink (a smaller
+/// window narrows the late-commit safety net). The mode and `scn_column` need approval.
+pub const CDC_CAPTURE_TUNING_FIELDS: &[&str] = &[
+    "sweep_interval_secs",
+    "safety_lag_ms",
+    "max_span_secs",
+    "settle_window_secs",
+];
+
+/// Identity-level changes inside `cdc_capture`, as `cdc_capture.<field>` (fail closed: an
+/// unknown sub-field needs approval).
+fn cdc_capture_identity_changes(old: &CdcCaptureSpec, new: &CdcCaptureSpec) -> Vec<String> {
+    let a = serde_json::to_value(old).unwrap_or(Value::Null);
+    let b = serde_json::to_value(new).unwrap_or(Value::Null);
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return vec!["cdc_capture".into()];
+    };
+    let mut keys: BTreeSet<&String> = a.keys().collect();
+    keys.extend(b.keys());
+    let default_settle = dse_core::time_capture::TimeCaptureConfig::default()
+        .settle_window
+        .as_secs();
+    let settle = |s: &CdcCaptureSpec| s.settle_window_secs.unwrap_or(default_settle);
+    keys.into_iter()
+        .filter(|k| a.get(*k).unwrap_or(&Value::Null) != b.get(*k).unwrap_or(&Value::Null))
+        .filter(|k| match k.as_str() {
+            "settle_window_secs" => settle(new) < settle(old),
+            f => !CDC_CAPTURE_TUNING_FIELDS.contains(&f),
+        })
+        .map(|k| format!("cdc_capture.{k}"))
+        .collect()
+}
+
 /// Names of the identity-level fields (see [`requires_approval`]) that differ between `old`
-/// and `new`, sorted. Empty means a single operator may apply the edit.
+/// and `new`, sorted. Empty means a single operator may apply the edit. `cdc_capture` is
+/// checked per sub-field ([`CDC_CAPTURE_TUNING_FIELDS`]).
 pub fn identity_changes(old: &SyncTableConfig, new: &SyncTableConfig) -> Vec<String> {
     let a = serde_json::to_value(old).unwrap_or(Value::Null);
     let b = serde_json::to_value(new).unwrap_or(Value::Null);
@@ -156,13 +191,21 @@ pub fn identity_changes(old: &SyncTableConfig, new: &SyncTableConfig) -> Vec<Str
     };
     let mut keys: BTreeSet<&String> = a.keys().collect();
     keys.extend(b.keys());
-    keys.into_iter()
+    let mut out: Vec<String> = keys
+        .into_iter()
         .filter(|k| {
-            requires_approval(k)
+            k.as_str() != "cdc_capture"
+                && requires_approval(k)
                 && a.get(*k).unwrap_or(&Value::Null) != b.get(*k).unwrap_or(&Value::Null)
         })
         .cloned()
-        .collect()
+        .collect();
+    out.extend(cdc_capture_identity_changes(
+        &old.cdc_capture,
+        &new.cdc_capture,
+    ));
+    out.sort();
+    out
 }
 
 impl SyncTableConfig {
@@ -1091,6 +1134,49 @@ impl CheckpointSummary {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn cdc_capture_mode_and_shrinking_settle_window_need_approval_tuning_does_not() {
+        let serial: SyncTableConfig = serde_json::from_value(serde_json::json!({
+            "name": "t", "source": "ora", "mode": "cdc", "src_table": "O.T",
+            "cdc_table": "O.T_CDC", "uk_cols": ["ID"], "group_commit": "off",
+            "two_phase_commit": false, "paused": false
+        }))
+        .unwrap();
+        let mut time = serial.clone();
+        time.cdc_capture = CdcCaptureSpec::time();
+        assert_eq!(identity_changes(&serial, &time), vec!["cdc_capture.mode"]);
+        assert_eq!(identity_changes(&time, &serial), vec!["cdc_capture.mode"]);
+        // Tuning knobs and a wider settle window: single operator.
+        let mut tuned = time.clone();
+        tuned.cdc_capture.sweep_interval_secs = Some(30);
+        tuned.cdc_capture.safety_lag_ms = Some(500);
+        tuned.cdc_capture.max_span_secs = Some(60);
+        tuned.cdc_capture.settle_window_secs = Some(4 * 3600);
+        assert!(identity_changes(&time, &tuned).is_empty());
+        // Narrower than the current (default 7200 s) window: approval.
+        let mut narrow = time.clone();
+        narrow.cdc_capture.settle_window_secs = Some(3600);
+        assert_eq!(
+            identity_changes(&time, &narrow),
+            vec!["cdc_capture.settle_window_secs"]
+        );
+        assert!(identity_changes(&narrow, &time).is_empty());
+        // The SCN order column changes what orders rows: approval.
+        let mut scn = time.clone();
+        scn.cdc_capture.scn_column = Some("CDC_SCN".into());
+        assert_eq!(
+            identity_changes(&time, &scn),
+            vec!["cdc_capture.scn_column"]
+        );
+        // Mixed with a top-level identity field, sorted.
+        let mut both = narrow.clone();
+        both.src_table = "O.T2".into();
+        assert_eq!(
+            identity_changes(&time, &both),
+            vec!["cdc_capture.settle_window_secs", "src_table"]
+        );
+    }
 
     #[tokio::test]
     async fn table_edit_preserves_oom_state_but_explicit_pause_revokes_auto_resume() {

@@ -263,6 +263,7 @@ pub async fn plan_switch(
         switch_hole,
         switch_hole_audit: current.switch_hole_audit.clone(),
         time_capture: None,
+        settle_window_secs: None,
     };
     Ok(SwitchPlan {
         old_source: current.source_name.clone(),

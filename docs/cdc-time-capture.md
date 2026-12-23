@@ -130,7 +130,8 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 - 已存在的表要切換模式，只能走 `POST /api/v1/tables/{name}/cdc-capture`（CLI：`dse tables cdc-capture <name> --mode time ...`）。這個入口會：
   1. 驗證參數，並且只接受 `mode = cdc` 的表；
   2. 切到 `time` 時先用新設定跑一次 bootstrap 當 preflight：queue table 要有以 `CDC_CREATED_AT` 開頭的索引，Doris log 要有 `cdc_rowid` 欄位。缺 `cdc_rowid` 會拒絕，並指向 `dse meta add-missing`（需雙人覆核的 AddMissing）。preflight 只檢查，不改表；
-  3. 拒絕 time → serial。
+  3. 拒絕 time → serial；
+  4. 依變更內容決定要不要雙人覆核（`identity_changes`）：改 `mode`、改 `scn_column`、或把 `settle_window_secs` **調小**（縮小晚 commit 的安全網），都算 identity 變更，會建立 `UpdateTableIdentity` 覆核單（回 202，需帶 `reason`），另一人核准後才寫入設定；`sweep_interval_secs`、`safety_lag_ms`、`max_span_secs` 和調大 `settle_window_secs` 是單人可調的參數，直接生效（回 200）。
 - 主控台的表單編輯會保留原本的 `cdc_capture`，不會被重設。
 - 改完之後要重新啟動該表的 CDC stream 才會生效（worker 在 stream 啟動時重新 bootstrap，發現模式不同會重讀 queue table 描述）。
 
@@ -172,8 +173,8 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 
 ### 7.6 尚未處理（風險）
 
-- **Purge**：time 表的 queue 列 `SERIAL_ID` 是 NULL，serial 的 purge 不會碰它們，但也還沒有依 `min(hw_ts) − settle_window` 清 queue table 的時間版 purge。queue table 請用每日分區，超過結算窗口後再手動 drop partition。
-- **Reconcile / DQ / 主控台**：仍是號碼版，time 表的對帳還沒做（第 4 節表格）。
+- **Purge / Reconcile**：時間版的 Oracle purge（`dse-source-oracle::purge`、worker `purge_executor`）和時間版對帳（`dse-reconcile::time_mode`）由另一個工作（3930857）加入。purge 的安全下限是 `min(hw_ts − settle_window, reconciled_through)`：本工作讓 CDC checkpoint 額外存頂層 `settle_window_secs`，purge 也會讀 `time_capture.hw_ts_micros`。`reconciled_through_micros` 要由時間版對帳寫入；在那之前 purge 會拒絕執行（fail closed），不會刪到結算窗口內的列。對帳排程與 checkpoint 的銜接還沒接上。
+- **DQ / 主控台**：仍是號碼版，time 表的顯示（時間、未結算桶數）還沒做；目前看 `dse_cdc_time_*` 指標。
 - **DST**：`CDC_CREATED_AT` 用不帶時區的 `TIMESTAMP`，而資料庫時區有日光節約時，秋天回撥那一小時的時間無法唯一換成 UTC。reader 會記警告，但那一小時的順序可能錯。建議用 `TIMESTAMP WITH TIME ZONE` 或 UTC 時區的資料庫。
 - **時鐘回跳**：見 3.3。
 - **多世代 rebaseline 的重複**：rebaseline 會重抓一整個結算窗口（預設 2 小時）的變更，負載等同一次追平，請在低峰做。

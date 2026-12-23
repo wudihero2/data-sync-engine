@@ -198,8 +198,8 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 - queue table 只需要 `CDC_CREATED_AT`（要有索引）、`OP_TYPE`，可選 `CDC_SCN`。trigger 範本在 `dev/spikes/cdc-time-capture/templates/`：PK 不會變的表用只記 `U` 的範本，PK 可能變的表用「改到 PK 才記 `B`」的範本。
 - 引擎每輪用一條語句讀 Oracle 時間和 `MAX(CDC_CREATED_AT)`，有新資料才依時間範圍讀取；每隔 `sweep_interval_secs` 做一次只讀索引的分鐘桶 `COUNT`，把晚 commit 的列用 ROWID 補抓回來。結算窗口（`settle_window_secs`，預設 2 小時）要大於最長的交易。
 - 結算窗口內**不能刪除或搬移**（`MOVE`／`SHRINK`）queue table 的列。發現筆數變少時，該表暫停並發出 `DSE-013` 告警。
-- 切換方式：`dse tables cdc-capture <表> --mode time`（或 `POST /api/v1/tables/{name}/cdc-capture`）。切換前會先檢查 queue table 的索引和 Doris log 的 `cdc_rowid` 欄位；缺欄位時請先跑 `dse meta add-missing`。切換後重新啟動該表的 CDC stream，serial → time 會自動重新建立基準（世代 +1，重抓一個結算窗口）。不能從 time 換回 serial。
-- time 表目前不支援 DataInit 和 SwitchSource，Reconcile／DQ／Purge 也還是號碼版。細節與限制見 [CDC 時間擷取](cdc-time-capture.md) 第 7 節。
+- 切換方式：`dse tables cdc-capture <表> --mode time`（或 `POST /api/v1/tables/{name}/cdc-capture`）。切換前會先檢查 queue table 的索引和 Doris log 的 `cdc_rowid` 欄位；缺欄位時請先跑 `dse meta add-missing`。切換後重新啟動該表的 CDC stream，serial → time 會自動重新建立基準（世代 +1，重抓一個結算窗口）。不能從 time 換回 serial。改模式、改 SCN 欄位或調小結算窗口需要雙人覆核（`--reason`，建立 `UpdateTableIdentity` 覆核單）；其他參數單人可調。
+- time 表目前不支援 DataInit 和 SwitchSource；DQ 與主控台顯示仍是號碼版，時間版 Purge 需要對帳寫入 `reconciled_through` 後才會執行。細節與限制見 [CDC 時間擷取](cdc-time-capture.md) 第 7 節。
 
 暫停不會放掉租約：持有這張表的 worker 輪詢暫停旗標，看到就停在安全點，checkpoint 不前進，資料留在 log。
 

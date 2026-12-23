@@ -46,6 +46,10 @@ pub struct TableCheckpointState {
     /// tables, so their checkpoints serialize exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_capture: Option<TimeCaptureState>,
+    /// Settle window of a time-mode table, in seconds. The time-mode Oracle purge bounds its
+    /// cutoff by `time_capture.hw_ts_micros - settle_window_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_window_secs: Option<u64>,
 }
 
 /// How many [`SwitchHoleAudit`] records a checkpoint keeps.
@@ -184,6 +188,7 @@ mod tests {
         let s = TableCheckpointState::default();
         let v = s.to_json().unwrap();
         assert!(v.get("time_capture").is_none());
+        assert!(v.get("settle_window_secs").is_none());
         let mut t = TableCheckpointState::default();
         let mut st = TimeCaptureState::new(120_000_000);
         st.ledger.insert(60_000_000, 3);

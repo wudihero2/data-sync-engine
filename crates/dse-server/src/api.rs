@@ -2743,16 +2743,32 @@ pub fn cdc_capture_change_error(
     None
 }
 
-/// Set a CDC table's capture mode and time-capture knobs. Switching to time capture runs the
-/// bootstrap preflight with the new settings first (the queue table has a created-at index,
-/// the Doris log has `cdc_rowid`; a log without it must get the gated add-missing first) and
-/// refuses on failure. The running CDC stream picks the change up when it is restarted
-/// (serial to time = rebaseline, see docs/cdc-time-capture.md).
+/// Body of `POST /api/v1/tables/{name}/cdc-capture`: the capture settings plus the reason a
+/// change that needs two-person approval is filed with.
+#[derive(Debug, Deserialize)]
+pub struct ApiCdcCaptureRequest {
+    #[serde(flatten)]
+    pub capture: dse_core::CdcCaptureSpec,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Set a CDC table's capture mode and time-capture knobs.
+///
+/// - Switching to time capture (or changing its settings) runs the bootstrap preflight with
+///   the new settings first (the queue table has a created-at index, the Doris log has
+///   `cdc_rowid`; a log without it must get the gated add-missing first) and refuses on
+///   failure.
+/// - A change of the mode or `scn_column`, or a smaller `settle_window_secs`, is identity-level
+///   (`identity_changes`): it is filed as an `UpdateTableIdentity` approval (202 with the
+///   request) and applied when a second person approves. Other tuning applies directly (200).
+/// - The running CDC stream picks the change up when it is restarted (serial to time =
+///   rebaseline, see docs/cdc-time-capture.md).
 async fn api_tables_cdc_capture(
     State(state): State<AppState>,
     Path(name): Path<String>,
     headers: HeaderMap,
-    Json(body): Json<dse_core::CdcCaptureSpec>,
+    Json(body): Json<ApiCdcCaptureRequest>,
 ) -> Response {
     let auth = match require_api_auth(
         &state,
@@ -2768,8 +2784,8 @@ async fn api_tables_cdc_capture(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
-    let (version, table) = match state.config_repo.get_table(&name).await {
-        Ok(Some(v)) => (v.version, v.item),
+    let current = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v,
         Ok(None) => {
             return api_error(
                 StatusCode::NOT_FOUND,
@@ -2779,11 +2795,16 @@ async fn api_tables_cdc_capture(
         }
         Err(e) => return map_core_error(e),
     };
-    if let Some(msg) = cdc_capture_change_error(&table, &body) {
+    let table = current.item.clone();
+    if let Some(msg) = cdc_capture_change_error(&table, &body.capture) {
         return api_error(StatusCode::BAD_REQUEST, "invalid_input", msg);
     }
     let mut next = table.clone();
-    next.cdc_capture = body;
+    next.cdc_capture = body.capture;
+    if next.cdc_capture == table.cdc_capture {
+        let item = build_api_table(&state, current.version, table, Utc::now()).await;
+        return (StatusCode::OK, Json(item)).into_response();
+    }
     if next.is_time_capture() {
         let Some(ref bootstrapper) = state.bootstrapper else {
             return api_error(
@@ -2805,7 +2826,29 @@ async fn api_tables_cdc_capture(
             );
         }
     }
-    match state.config_repo.put_table(next, Some(version)).await {
+    if !crate::models::identity_changes(&table, &next).is_empty() {
+        let reason = body.reason.as_deref().map(str::trim).unwrap_or("");
+        if reason.is_empty() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "this capture change needs two-person approval; give a reason".to_string(),
+            );
+        }
+        return match state
+            .approvals
+            .request_identity_change(&auth.username, auth.role, &current, next, reason)
+            .await
+        {
+            Ok(req) => (StatusCode::ACCEPTED, Json::<ApprovalRequest>(req)).into_response(),
+            Err(e) => map_core_error(e),
+        };
+    }
+    match state
+        .config_repo
+        .put_table(next, Some(current.version))
+        .await
+    {
         Ok(saved) => {
             write_audit(
                 state.audit.as_ref(),

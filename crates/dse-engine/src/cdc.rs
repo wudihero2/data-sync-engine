@@ -540,6 +540,10 @@ impl CdcStreamJob {
             switch_hole: self.switch_hole,
             switch_hole_audit: self.switch_hole_audit.clone(),
             time_capture: self.time.as_ref().and_then(|t| t.state.clone()),
+            settle_window_secs: self
+                .time
+                .as_ref()
+                .map(|_| self.cfg.time_capture.settle_window.as_secs()),
         };
         state.capture_tracker(&self.tracker);
         let cp = Checkpoint {

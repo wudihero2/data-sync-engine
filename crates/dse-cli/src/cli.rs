@@ -235,6 +235,10 @@ pub struct TableCdcCaptureArgs {
     /// Optional queue-table SCN column used as the order value (e.g. `CDC_SCN`).
     #[arg(long)]
     pub scn_column: Option<String>,
+    /// Reason for a change that needs two-person approval (mode, SCN column, or a smaller
+    /// settle window); such a change is filed as an approval request.
+    #[arg(long)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Args)]

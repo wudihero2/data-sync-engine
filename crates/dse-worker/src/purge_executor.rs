@@ -631,6 +631,12 @@ impl PurgeJobExecutor {
             .state
             .get("hw_ts_micros_min")
             .or_else(|| cp.state.get("hw_ts_micros"))
+            // The CDC stream's checkpoint keeps it under `time_capture` (dse-engine).
+            .or_else(|| {
+                cp.state
+                    .get("time_capture")
+                    .and_then(|t| t.get("hw_ts_micros"))
+            })
             .and_then(serde_json::Value::as_i64);
         let settle_window = cp
             .state
