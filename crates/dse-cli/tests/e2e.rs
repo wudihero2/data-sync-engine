@@ -158,6 +158,7 @@ impl RunningServer {
                     meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
                     meta_columns_version: 1,
                     max_wait_ms: None,
+                    accept_dst_fallback_risk: false,
                 },
                 None,
             )

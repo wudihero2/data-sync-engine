@@ -273,6 +273,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            accept_dst_fallback_risk: false,
         };
         let bs_status = bootstrapper
             .bootstrap(&tbl_cfg, Some(&src_cfg))

@@ -16,6 +16,7 @@ pub struct TableMetricRow {
     pub lag_seconds: Option<u64>,
     pub holes: u64,
     pub suspect_holes: u64,
+    pub accept_dst_fallback_risk: bool,
 }
 
 /// Snapshot of runtime store metrics rendered alongside HTTP counters on `/metrics`.
@@ -173,6 +174,18 @@ impl Metrics {
             ));
         }
 
+        out.push_str(
+            "# HELP dse_table_dst_fallback_risk_accepted 1 when operator accepted autumn DST fall-back ordering risk on TZ-naive time-mode CDC without CDC_SCN.\n",
+        );
+        out.push_str("# TYPE dse_table_dst_fallback_risk_accepted gauge\n");
+        for row in &snap.tables {
+            let tbl = escape_label(&row.table);
+            let val = u8::from(row.accept_dst_fallback_risk);
+            out.push_str(&format!(
+                "dse_table_dst_fallback_risk_accepted{{table=\"{tbl}\"}} {val}\n"
+            ));
+        }
+
         out
     }
 }
@@ -202,6 +215,7 @@ mod tests {
                 lag_seconds: Some(12),
                 holes: 3,
                 suspect_holes: 1,
+                accept_dst_fallback_risk: true,
             }],
         });
 
@@ -213,5 +227,6 @@ mod tests {
         assert!(text.contains("dse_table_lag_seconds{table=\"lot_hist\"} 12\n"));
         assert!(text.contains("dse_table_holes{table=\"lot_hist\"} 3\n"));
         assert!(text.contains("dse_table_suspect_holes{table=\"lot_hist\"} 1\n"));
+        assert!(text.contains("dse_table_dst_fallback_risk_accepted{table=\"lot_hist\"} 1\n"));
     }
 }

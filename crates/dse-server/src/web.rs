@@ -594,8 +594,12 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
         }
     }
 
+    let mut dst_risk_tables = std::collections::BTreeSet::new();
     if let Ok(cfg_tables) = state.config_repo.list_tables().await {
         for t in cfg_tables {
+            if t.item.accept_dst_fallback_risk {
+                dst_risk_tables.insert(t.item.name.clone());
+            }
             table_names.insert(t.item.name);
         }
     }
@@ -637,6 +641,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             (None, Some(b)) => Some(b),
             (None, None) => None,
         };
+        let accept_dst_fallback_risk = dst_risk_tables.contains(&table);
         tables.push(TableMetricRow {
             table,
             pending_splits,
@@ -644,6 +649,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             lag_seconds,
             holes: sum.hole_count as u64,
             suspect_holes: sum.suspect_hole_count as u64,
+            accept_dst_fallback_risk,
         });
     }
 
@@ -1582,6 +1588,7 @@ async fn tables_create(
         meta_columns: effective_meta,
         meta_columns_version: 1,
         max_wait_ms,
+        accept_dst_fallback_risk: false,
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
@@ -1735,6 +1742,7 @@ async fn tables_edit(
         meta_columns: existing.item.meta_columns,
         meta_columns_version: existing.item.meta_columns_version,
         max_wait_ms,
+        accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
     };
     match state
         .config_repo
