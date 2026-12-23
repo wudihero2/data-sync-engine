@@ -58,7 +58,8 @@ pub use runtime::{
     ReaderStepOutcome, ShutdownSignal, enumerator_lease_key,
 };
 pub use switch::{
-    RewindAnchor, RewindPolicy, SwitchPlan, plan_switch, rewind_start_ms, start_serial_before,
+    RewindAnchor, RewindPolicy, SwitchPlan, plan_switch, plan_switch_time, rewind_start_ms,
+    start_serial_before,
 };
 pub use traits::{
     ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, DEFAULT_ROWID_RANGE_LIMIT, EngineSource,

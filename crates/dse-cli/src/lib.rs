@@ -842,15 +842,16 @@ async fn execute(
                     writeln!(
                         out,
                         "cdc capture change of '{seg}' needs two-person approval: request #{} \
-                         is pending; restart the table's CDC stream after it is approved",
+                         is pending; once approved, the running CDC stream applies it by itself within \
+                         about 30 s",
                         v.get("id").and_then(Value::as_u64).unwrap_or_default()
                     )
                     .map_err(io_err)?;
                 } else {
                     writeln!(
                         out,
-                        "table '{seg}' cdc capture set to {} (version={}); restart its CDC \
-                         stream to apply",
+                        "table '{seg}' cdc capture set to {} (version={}); the running CDC \
+                         stream restarts itself at a checkpoint within about 30 s",
                         args.mode,
                         v.get("version").and_then(Value::as_u64).unwrap_or_default()
                     )

@@ -273,6 +273,11 @@ pub struct TimeCaptureState {
     pub last_sweep_ms: Option<i64>,
     /// While set, neither the fast path nor sweeps run and nothing is pruned.
     pub paused_reason: Option<PauseReason>,
+    /// Where capture of this epoch began (native micros): the stream read every row created
+    /// after it. Reconciliation starts here (`None` in checkpoints written before it existed:
+    /// reconcile then never creates a watermark, so the time-mode purge stays refused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_micros: Option<i64>,
 }
 
 impl TimeCaptureState {
@@ -283,6 +288,7 @@ impl TimeCaptureState {
             ledger: BTreeMap::new(),
             last_sweep_ms: None,
             paused_reason: None,
+            start_micros: Some(hw_ts_micros),
         }
     }
 

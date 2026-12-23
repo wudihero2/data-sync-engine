@@ -314,7 +314,20 @@ impl CdcStreamJob {
             batches_written += b;
         }
 
-        let applied_to_raw = if self.applied_batch_id < self.last_batch_id {
+        // After a SwitchSource the new epoch re-reads one settle window; its barrier (native
+        // micros) holds applies until `hw_ts` reaches the switch point, so the window lands in
+        // raw without a transient regression to an older value.
+        let hw_now = run.state.as_ref().map_or(i64::MIN, |s| s.hw_ts_micros);
+        let barrier_cleared = match self.rewind_apply_barrier {
+            Some(target) if hw_now < i64::try_from(target).unwrap_or(i64::MAX) => false,
+            Some(_) => {
+                self.rewind_apply_barrier = None;
+                self.checkpoint_dirty = true;
+                true
+            }
+            None => true,
+        };
+        let applied_to_raw = if barrier_cleared && self.applied_batch_id < self.last_batch_id {
             self.apply_pending_batches().await?
         } else {
             false

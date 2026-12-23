@@ -203,7 +203,7 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
   - 結算窗口至少要 75 分鐘（`settle_window_secs ≥ 4500`），才蓋得住秋天回撥重複的那一小時；
   - 沒有 `CDC_SCN` 時，切換會被拒絕，因為同一個 key 跨回撥的變更可能排反。若確定接受這個風險，可以加 `--accept-dst-fallback-risk`。這需要雙人覆核，並會亮 `dse_table_dst_fallback_risk_accepted` 指標。
   - 建議改用 `TIMESTAMP WITH TIME ZONE`，或加上 `CDC_SCN`。
-- time 表目前不支援 DataInit 和 SwitchSource；DQ 與主控台顯示仍是號碼版，時間版 Purge 需要對帳寫入 `reconciled_through` 後才會執行。細節與限制見 [CDC 時間擷取](cdc-time-capture.md) 第 7 節。
+- time 表支援 DataInit 與 SwitchSource（新來源從一個結算窗口前重新擷取）。改 `cdc_capture` 後，執行中的 stream 約 30 秒內會自己在 checkpoint 邊界重啟套用。時間版 Purge 要等時間版對帳寫入同一世代的 `reconciled_through` 浮水印後才會執行，所以第一次 purge 前、以及每次 SwitchSource 或 rebaseline 後，都要先跑一次 Reconcile。DQ 與主控台顯示仍是號碼版。細節見 [CDC 時間擷取](cdc-time-capture.md) 7.8～7.11 節。
 
 暫停不會放掉租約：持有這張表的 worker 輪詢暫停旗標，看到就停在安全點，checkpoint 不前進，資料留在 log。
 

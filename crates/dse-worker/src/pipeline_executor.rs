@@ -31,7 +31,8 @@ use dse_pipeline::{
 };
 use dse_purge_doris::load_purge_guard;
 use dse_reconcile::{
-    BucketDigest, DorisLogSide, Key, KeySide, OracleCdcSide, Probe, ReconcileBinding, SerialRange,
+    BucketDigest, DorisLogSide, DorisTimeLogSide, Key, KeySide, OracleCdcSide, OracleTimeCdcSide,
+    Probe, ReconcileBinding, SerialRange, TimeBucketCount, TimeKeySide, TimeRange,
 };
 use dse_server::{ConfigRepo, MetaRevisionStore};
 use dse_sink_doris::Doris;
@@ -1037,15 +1038,37 @@ impl DynamicPipelineLoader {
                     || !existing.cdc_tables.contains_key(&mname)
                 {
                     let slot = self.acquire_oracle_slot(&mname).await?;
-                    let ms = mirror_ora
-                        .client()
-                        .source_schema(
-                            mirror_owner,
-                            &source_table,
-                            cdc_arg.clone(),
-                            &SourceSchemaOptions::default(),
-                        )
-                        .await;
+                    // A time-capture table needs the mirror's queue table described in time
+                    // mode too (no SERIAL_ID; created-at type and optional SCN).
+                    let ms = match &cdc_arg {
+                        Some((t, c)) if tbl.cdc_capture.mode == dse_core::CdcCaptureMode::Time => {
+                            mirror_ora
+                                .client()
+                                .source_schema_time_cdc(
+                                    mirror_owner,
+                                    &source_table,
+                                    t,
+                                    dse_source_oracle::CdcTimeColumnNames {
+                                        op_type: c.op_type.clone(),
+                                        created_at: c.created_at.clone(),
+                                        scn: tbl.cdc_capture.scn_column.clone(),
+                                    },
+                                    &SourceSchemaOptions::default(),
+                                )
+                                .await
+                        }
+                        _ => {
+                            mirror_ora
+                                .client()
+                                .source_schema(
+                                    mirror_owner,
+                                    &source_table,
+                                    cdc_arg.clone(),
+                                    &SourceSchemaOptions::default(),
+                                )
+                                .await
+                        }
+                    };
                     slot.release().await;
                     let ms = ms.map_err(|error| {
                         dse_pipeline::bootstrap::mirror_schema_error(
@@ -1167,6 +1190,62 @@ impl KeySide for GuardedKeySide {
     }
 }
 
+/// [`dse_pipeline::TableConfigWatch`] over the config repository: a running stream compares
+/// its capture configuration with the stored table and reloads it through the loader (full
+/// bootstrap, preflight included) when it changed.
+#[derive(Clone)]
+pub struct LoaderConfigWatch {
+    loader: DynamicPipelineLoader,
+}
+
+impl LoaderConfigWatch {
+    pub fn new(loader: DynamicPipelineLoader) -> Self {
+        Self { loader }
+    }
+}
+
+#[async_trait]
+impl dse_pipeline::TableConfigWatch for LoaderConfigWatch {
+    async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
+        Ok(self
+            .loader
+            .config_repo
+            .get_table(table)
+            .await?
+            .map(|v| v.item.cdc_capture))
+    }
+
+    async fn reload(&self, ctx: &PipelineContext, table: &str) -> Result<()> {
+        self.loader.ensure_table_loaded(ctx, table).await
+    }
+}
+
+/// A time-mode reconcile side holding its admission slots for its lifetime.
+struct GuardedTimeKeySide {
+    inner: Box<dyn TimeKeySide>,
+    _oracle_slot: OracleSlotGuard,
+    _reconcile_slot: Option<ClusterSlotGuard>,
+}
+
+#[async_trait]
+impl TimeKeySide for GuardedTimeKeySide {
+    async fn bucket_counts(
+        &self,
+        range: TimeRange,
+        bucket_secs: u64,
+    ) -> Result<Vec<TimeBucketCount>> {
+        self.inner.bucket_counts(range, bucket_secs).await
+    }
+
+    async fn rowids_limited(
+        &self,
+        range: TimeRange,
+        max_rowids: usize,
+    ) -> Result<(Vec<String>, bool)> {
+        self.inner.rowids_limited(range, max_rowids).await
+    }
+}
+
 /// [`dse_pipeline::ReconcileSides`] implementation backed by [`DynamicPipelineLoader`] so
 /// `Reconcile` works for any dynamically registered table and source (including post-SwitchSource).
 #[derive(Clone)]
@@ -1211,6 +1290,27 @@ impl ReconcileSides for DynamicReconcileSides {
         let log = DorisLogSide::new(self.doris.sql.clone(), &binding)?;
         Ok((
             Box::new(GuardedKeySide {
+                inner: Box::new(oracle),
+                _oracle_slot: oracle_slot,
+                _reconcile_slot: reconcile_slot,
+            }),
+            Box::new(log),
+        ))
+    }
+
+    async fn time_sides(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+    ) -> Result<(Box<dyn TimeKeySide>, Box<dyn TimeKeySide>)> {
+        let source = self.loader.get_or_load_source(&entry.source).await?;
+        let binding = dse_pipeline::context::time_reconcile_binding(&source, entry, epoch)?;
+        let reconcile_slot = self.loader.acquire_doris_reconcile_slot().await?;
+        let oracle_slot = self.loader.acquire_oracle_slot(&entry.source).await?;
+        let oracle = OracleTimeCdcSide::connect(source.client().connector(), &binding).await?;
+        let log = DorisTimeLogSide::new(self.doris.sql.clone(), &binding)?;
+        Ok((
+            Box::new(GuardedTimeKeySide {
                 inner: Box::new(oracle),
                 _oracle_slot: oracle_slot,
                 _reconcile_slot: reconcile_slot,
