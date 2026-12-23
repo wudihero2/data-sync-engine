@@ -25,6 +25,7 @@ pub mod bootstrap;
 pub mod i18n;
 pub mod meta;
 pub mod metrics;
+pub mod migrate_plan;
 pub mod models;
 pub mod notify;
 pub mod oidc;

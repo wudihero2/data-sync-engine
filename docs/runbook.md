@@ -367,3 +367,103 @@ crates/dse-source-oracle/it/with-oracle-users.sh \
 `DSE_IT_CHAOS_STATE=pg|doris|s3`（預設 `pg`）決定 worker 的 checkpoint 存在哪裡（協調仍用 PG）：`doris` 用隨機的 `dse_it_chaos_state_*` meta database，`s3` 用 dev bucket 並讓表名帶本輪標記，經 SeaweedFS filer（`DSE_IT_CHAOS_S3_FILER`，預設為 S3 endpoint 換成 19001 埠）讀取與刪除；演練中每 3 秒取樣，結束時要求每張表的 checkpoint 都讀得到、且 fencing token 與 `(epoch, hw)` 從未倒退。
 
 一輪約 5 分鐘（建置不計）：演練 240 秒，加上收斂與檢查。2026-12-19 的結果見 roadmap 階段 4、6。行程日誌寫在 `target/chaos/dse_it_chaos_*`（repository 的 target 目錄，容器內外都看得到），成功時刪除、失敗時保留。
+
+## 7. 既有 serial 表改成 time capture（移除 sequence）
+
+公司要移除 sequence，所以現有的 serial 表（queue table 有 `SERIAL_ID`）都要改成 time capture（見 `docs/cdc-time-capture.md`）。這一節是操作員與 DBA 的共同程序。DSE 這邊的工具：`dse tables migrate-plan`（只讀的乾跑）、`dse tables cdc-capture`（需要雙人覆核）、`dse meta add-missing`（補 `cdc_rowid`）。DBA 這邊的 SQL 範本在 `docs/oracle-cdc-trigger.md`。
+
+### 7.1 先決條件與每個表的準備
+
+1. serial stream 正常運作：有 checkpoint、lag 不大、沒有長期未關閉的缺號。換模式時 DSE 會從 serial stream **最後一次完整讀取的時間點（coverage point）** 往前一個結算窗口開始重讀（見 `docs/cdc-time-capture.md` 7.4），所以 serial 落後或停擺時，先讓它追上。
+2. queue table 要有 `CDC_CREATED_AT`。現有的 serial queue table 通常已經有（trigger 填 `SYSTIMESTAMP`），型別要是 `TIMESTAMP(6)`：
+   - 若是 `DATE`（只到秒），同一秒內同一個 key 的兩次變更無法排出先後，必須另外加 `CDC_SCN`（`--scn-column CDC_SCN`）；
+   - 時區有夏令時間（DST）且欄位是不含時區的 `TIMESTAMP`，要加 `CDC_SCN` 或把 `settle_window_secs` 設到至少 4500（`docs/oracle-cdc-trigger.md` 第 2 節）；
+   - 欄位沒有的表，由 DBA 先 `ALTER TABLE ... ADD (CDC_CREATED_AT TIMESTAMP(6) DEFAULT SYSTIMESTAMP NOT NULL)`；舊 trigger 不用改，預設值會填。
+3. Doris log 要有 `cdc_rowid` 欄位。早期建立的表沒有，用 `dse meta add-missing <表> --reason ...` 補（雙人覆核，只對 log 做 ALTER）。
+4. 在低峰時段做：換模式會重讀一個結算窗口（預設 2 小時）的 queue 列，負載等同一次追平。要縮短可以用 `--settle-window-secs`，但窗口必須大於 7.3 說明的各個間隔。
+
+先跑乾跑，它會逐項檢查並列出完整步驟，**不改任何東西、不建立覆核單**：
+
+```sh
+dse tables migrate-plan lot_hist [--settle-window-secs 3600] [--scn-column CDC_SCN]
+```
+
+檢查項目：
+
+| 項目 | 意義 |
+|---|---|
+| `table_mode` | 必須是 serial 的 cdc 表；已經是 time 的表不適用 |
+| `settings` | 結算窗口、SCN 欄位等參數合法（窗口必須是 60 的倍數） |
+| `created_at_index` | queue table 有以 `CDC_CREATED_AT` 開頭的索引 |
+| `dst_guard` | 時區、型別、`CDC_SCN`、結算窗口的 DST 檢查 |
+| `cdc_rowid` | Doris log 有 `cdc_rowid` |
+| `serial_lag` / `open_holes` | serial 目前的落後秒數與未關閉缺號（警告，不擋） |
+| `serial_position` | 沒有 checkpoint 就沒有 coverage point，換模式會被拒絕 |
+
+preflight 在第一個失敗就停止，後面的項目顯示 `unchecked`；修好後再跑一次。結果是 `ready` 才進行下一步。
+
+### 7.2 建議的順序（先換 DSE 的模式，再換 trigger）
+
+```
+DBA   1. 建 CDC_CREATED_AT 索引（線上）              舊 trigger 照寫 SERIAL_ID 與 CDC_CREATED_AT
+運維  2. cdc-capture --mode time（雙人覆核）          約 30 秒內 stream 自己重啟，epoch + 1，重讀一個窗口
+DBA   3. 換成免 sequence 的 trigger                  只剩 CDC_CREATED_AT；SERIAL_ID 先改成可為 NULL
+運維  4. 驗證（7.5）
+DBA   5. 觀察幾天都乾淨之後，才 DROP SERIAL_ID 與 sequence
+```
+
+為什麼先換模式：time capture 只讀 `CDC_CREATED_AT`、`OP_TYPE` 與業務欄位，**完全不讀 `SERIAL_ID`**。所以第 2 步之後，舊 trigger 寫的列（有 `SERIAL_ID`）和第 3 步之後新 trigger 寫的列（沒有）都會被抓到，中間沒有空窗。
+
+要點：
+
+- **兩個 trigger 同時存在的時間窗**：`CREATE OR REPLACE TRIGGER` 是原子的，同一個表同一時間只會有一個 trigger 在寫。請用同名取代，**不要**另建一個 trigger 與舊的並存：並存時每次 DML 會寫兩列（一列有 `SERIAL_ID`、一列沒有），time capture 兩列都會讀。套用結果仍然正確（同 key 同值，後者 `__seq` 較大），但 queue table 的寫入量加倍。若一定要並存，換模式完成後立刻 `ALTER TRIGGER ... DISABLE` 舊的。
+- **舊 trigger 寫的列在切換之後怎麼處理**：
+  - 切換之前已寫入、serial stream 已經讀過的列：重讀窗口會把它們再讀一次，log 會有重複列，套用到 raw 的結果不變（新世代的 `__seq` 較大，raw 收斂到來源值）；
+  - 切換之後、第 3 步之前舊 trigger 還在寫的列：因為有 `CDC_CREATED_AT`，由 time capture 正常抓到；
+  - 舊 trigger 寫的 `B`+`U` 成對列（每次 UPDATE 都寫 `B`）：同一個 trigger 呼叫內 `B` 的子順序是 0、`U` 是 1，`U` 勝出，結果正確。
+- **queue table 的 `SERIAL_ID NOT NULL` 約束**：第 3 步的新 trigger 不寫 `SERIAL_ID`，所以要先 `ALTER TABLE <queue> MODIFY (SERIAL_ID NULL)`（`migrate-plan` 的步驟列有）。不改的話新 trigger 的 INSERT 會失敗，**來源表的 DML 會跟著失敗**，這是最大的風險點，請在換 trigger 之前先確認。
+
+### 7.3 DBA 先換 trigger 的情況（反過來的順序）
+
+有時 DBA 已經先換了 trigger。這樣也能救回來，但有時間限制：
+
+- 換 trigger 之後，serial stream 讀不到新列（它們沒有 `SERIAL_ID`），但它的 coverage point 仍然會往前走，好像讀過一樣。
+- 換模式時從 `coverage point − settle_window` 開始重讀。所以「換 trigger 的時間」到「serial stream 最後一次完整讀取的時間」之間的間隔必須小於 `settle_window_secs`（預設 7200 秒），否則更早的那些列不會被重讀，要用 DataInit 補。
+- 實務上：趕快做第 2 步；趕不及（例如超過窗口）就先用 `--settle-window-secs` 調大再換（調大是單人可做的參數，但換模式本身要雙人覆核）。
+
+這個順序有 live 測試：`serial_table_migrates_to_time_capture_under_writes`（trigger 先換、寫入不停、6 秒後換模式、最後 raw 等於來源）。
+
+### 7.4 DBA 同時刪掉 `SERIAL_ID` 與 sequence 的情況
+
+如果 DBA 在同一次維護裡把 trigger、`SERIAL_ID` 欄位和 sequence 一起改掉（還沒換 DSE 的模式）：
+
+- serial stream 的探測和讀取查 `SERIAL_ID`，會開始報 `ORA-00904`：該表的 serial stream 失敗、退避重試、告警，**沒有新資料進來**，直到換模式。這段時間 coverage point 停在最後一次成功讀取。
+- 立刻做第 2 步。`cdc-capture` 的 preflight 只看 `CDC_CREATED_AT` 索引、`cdc_rowid` 與 DST，不需要 `SERIAL_ID`，所以不會被擋；覆核通過後 stream 在退避迴圈裡仍會每次先檢查設定並重啟，從 `coverage point − settle_window` 重讀，這段時間的列全部補回來。
+- 條件和 7.3 一樣：從最後一次成功讀取到完成換模式的時間必須小於結算窗口。
+- live 測試：`serial_table_migrates_when_serial_id_is_dropped_with_the_trigger_swap`。
+
+**不要**在換模式之前刪 `SERIAL_ID`，除非沒有別的選擇；在時間允許的情況下請遵守 7.2 的順序，並把「刪欄位與 sequence」留到驗證之後。
+
+### 7.5 驗證
+
+換模式後（以及換 trigger 後）逐項確認：
+
+1. `dse tables show <表>`：`capture_mode` 是 `time`，世代（epoch）比之前多 1，`hw_ts` 在前進，`lag` 回到幾秒內。
+2. 監控：`dse_cdc_time_lag_seconds`、`dse_cdc_time_unsettled_buckets` 正常；沒有 `DSE-013`（queue 列被刪除）。
+3. DQ：`cdc_vs_log` 在 time 模式比 queue table 與 Doris log 每 60 秒時間桶的筆數（以目前世代為準），再看 `source_vs_raw_count` 與 `source_vs_raw_fingerprint` 皆為 `pass`。重讀窗口造成的 log 重複列不會讓 raw 變得不同；若 `cdc_vs_log` 因為重複列回報筆數差異，先確認它比的是新世代的範圍，再依 4.3 節處理。
+4. Reconcile：跑一次 Reconcile，建立這個世代的 `reconciled_through` 浮水印；沒有浮水印時 Purge 會拒絕（所以換模式之後 Purge 要等到第一次對帳完成）。
+5. 之後的幾天：每天確認一次上面幾項，才進行第 5 步（刪除 `SERIAL_ID` 與 sequence）。
+
+### 7.6 回滾
+
+- **覆核核准之前**：駁回覆核單（`dse approvals reject <id>`）即可，什麼都沒有改。
+- **換模式之後、換 trigger 之前**：DSE 不支援 time → serial（API 與引擎都擋）。但不需要回去：舊 trigger 仍在寫，time capture 讀得到它寫的列。若 time capture 本身出問題，先暫停該表（`paused`），保留 `SERIAL_ID` 與 sequence 不動。
+- **換 trigger 之後想退回舊 trigger**：把舊 trigger 換回去（`SERIAL_ID` 與 sequence 都還在，所以請**不要**提前刪），time capture 照常讀；兩種 trigger 對 time capture 都有效。
+- **真的要回到 serial 模式**：只能用 serial 的 queue table 重新建立一個同步表（新名稱，`SERIAL_ID` 與 sequence 要還在）並做 DataInit；這是為什麼第 5 步要等驗證完才做。
+- 換模式後的 DataInit、SwitchSource 都已支援 time 表（見 `docs/cdc-time-capture.md` 7.9、7.10），資料有疑慮時可用 DataInit 重建。
+
+### 7.7 對應的測試
+
+- `cargo test --offline -p dse-server --lib migrate_plan`、`cargo test --offline -p dse-cli --test e2e migrate_plan`：`migrate-plan` 的檢查、步驟順序與乾跑不改任何東西。
+- `scripts/it.sh --chunk pipeline-time`：`serial_table_migrates_to_time_capture_under_writes`（約 45 秒）與 `serial_table_migrates_when_serial_id_is_dropped_with_the_trigger_swap`（約 35 秒）。
+
