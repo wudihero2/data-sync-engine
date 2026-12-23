@@ -515,27 +515,39 @@ struct AuditParams<'a> {
     result: &'a str,
 }
 
+fn audit_entry(params: AuditParams<'_>) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        timestamp: Utc::now(),
+        actor: params.actor.to_string(),
+        role: params.role,
+        action: params.action.to_string(),
+        target: params.target.to_string(),
+        before: params.before,
+        after: params.after,
+        result: params.result.to_string(),
+        emergency: false,
+        reason: None,
+    }
+}
+
 async fn record_audit(state: &AppState, params: AuditParams<'_>) {
     let action = params.action.to_string();
-    if let Err(e) = state
-        .audit
-        .append(AuditEntry {
-            id: 0,
-            timestamp: Utc::now(),
-            actor: params.actor.to_string(),
-            role: params.role,
-            action: action.clone(),
-            target: params.target.to_string(),
-            before: params.before,
-            after: params.after,
-            result: params.result.to_string(),
-            emergency: false,
-            reason: None,
-        })
-        .await
-    {
+    if let Err(e) = state.audit.append(audit_entry(params)).await {
         tracing::error!(%action, error = %e, "audit append failed");
     }
+}
+
+/// Security-relevant admin operations (users, roles) record their audit row BEFORE acting and
+/// are refused when it cannot be written (fail closed). A later failure of the operation itself
+/// is recorded with [`record_audit`] as `failed:<reason>`.
+async fn audit_strict(state: &AppState, params: AuditParams<'_>) -> std::result::Result<(), ()> {
+    state
+        .audit
+        .append(audit_entry(params))
+        .await
+        .map(|_| ())
+        .map_err(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -3585,6 +3597,45 @@ struct UsersTemplate {
     items: Vec<UserRowView>,
 }
 
+/// Record that a user operation, already authorized and audited as intended, did not happen.
+async fn record_user_failure(
+    state: &AppState,
+    auth: &AuthUser,
+    action: &str,
+    target: &str,
+    err: &Error,
+) {
+    record_audit(
+        state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action,
+            target,
+            before: None,
+            after: None,
+            result: &format!("failed:{err}"),
+        },
+    )
+    .await;
+}
+
+async fn audit_unavailable_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+) -> Response {
+    render_users_page(
+        state,
+        auth,
+        t,
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("audit log unavailable; the operation was refused".to_string()),
+        None,
+    )
+    .await
+}
+
 async fn render_users_page(
     state: &AppState,
     auth: &AuthUser,
@@ -3669,27 +3720,32 @@ async fn users_create(
             .await;
         }
     };
-    match state
+    if audit_strict(
+        &state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action: "user.create",
+            target: form.username.trim(),
+            before: None,
+            after: Some(json!({"username": form.username.trim(), "role": role.as_str()})),
+            result: "ok",
+        },
+    )
+    .await
+    .is_err()
+    {
+        return audit_unavailable_page(&state, &auth, t).await;
+    }
+    let created = state
         .users
         .create_user(&form.username, &form.password, role)
-        .await
-    {
-        Ok(created) => {
-            record_audit(
-                &state,
-                AuditParams {
-                    actor: &auth.session.username,
-                    role: auth.role,
-                    action: "user.create",
-                    target: &created.username,
-                    before: None,
-                    after: Some(serde_json::to_value(&created).unwrap_or(Value::Null)),
-                    result: "ok",
-                },
-            )
-            .await;
-            Redirect::to("/users").into_response()
-        }
+        .await;
+    if let Err(e) = &created {
+        record_user_failure(&state, &auth, "user.create", form.username.trim(), e).await;
+    }
+    match created {
+        Ok(_) => Redirect::to("/users").into_response(),
         Err(Error::Conflict) => {
             render_users_page(
                 &state,
@@ -3754,27 +3810,33 @@ async fn users_change_role(
             .await;
         }
     };
-    match state
+    let current = state.users.get(&username).await.ok().flatten();
+    if audit_strict(
+        &state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action: "user.role",
+            target: &username,
+            before: current.map(|(r, _)| json!({"role": r.role.as_str(), "enabled": r.enabled})),
+            after: Some(json!({"role": role.as_str()})),
+            result: "ok",
+        },
+    )
+    .await
+    .is_err()
+    {
+        return audit_unavailable_page(&state, &auth, t).await;
+    }
+    let changed = state
         .users
         .update_role(&username, form.expected_version, role)
-        .await
-    {
-        Ok((before, after)) => {
-            record_audit(
-                &state,
-                AuditParams {
-                    actor: &auth.session.username,
-                    role: auth.role,
-                    action: "user.role",
-                    target: &username,
-                    before: Some(serde_json::to_value(&before).unwrap_or(Value::Null)),
-                    after: Some(serde_json::to_value(&after).unwrap_or(Value::Null)),
-                    result: "ok",
-                },
-            )
-            .await;
-            Redirect::to("/users").into_response()
-        }
+        .await;
+    if let Err(e) = &changed {
+        record_user_failure(&state, &auth, "user.role", &username, e).await;
+    }
+    match changed {
+        Ok(_) => Redirect::to("/users").into_response(),
         Err(Error::Conflict) => {
             render_users_page(
                 &state,
@@ -3827,32 +3889,41 @@ async fn users_toggle(
         return resp;
     }
     let enabled = matches!(form.enabled.trim(), "true" | "1" | "on");
-    match state
+    let toggle_action = if enabled {
+        "user.enable"
+    } else {
+        "user.disable"
+    };
+    let current = state.users.get(&username).await.ok().flatten();
+    if audit_strict(
+        &state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action: toggle_action,
+            target: &username,
+            before: current.map(|(r, _)| json!({"role": r.role.as_str(), "enabled": r.enabled})),
+            after: Some(json!({"enabled": enabled})),
+            result: "ok",
+        },
+    )
+    .await
+    .is_err()
+    {
+        return audit_unavailable_page(&state, &auth, t).await;
+    }
+    let toggled = state
         .users
         .set_enabled(&username, form.expected_version, enabled)
-        .await
-    {
-        Ok((before, after)) => {
+        .await;
+    if let Err(e) = &toggled {
+        record_user_failure(&state, &auth, toggle_action, &username, e).await;
+    }
+    match toggled {
+        Ok(_) => {
             if !enabled {
                 state.sessions.revoke_user(&username).await;
             }
-            record_audit(
-                &state,
-                AuditParams {
-                    actor: &auth.session.username,
-                    role: auth.role,
-                    action: if enabled {
-                        "user.enable"
-                    } else {
-                        "user.disable"
-                    },
-                    target: &username,
-                    before: Some(serde_json::to_value(&before).unwrap_or(Value::Null)),
-                    after: Some(serde_json::to_value(&after).unwrap_or(Value::Null)),
-                    result: "ok",
-                },
-            )
-            .await;
             Redirect::to("/users").into_response()
         }
         Err(Error::Conflict) => {
