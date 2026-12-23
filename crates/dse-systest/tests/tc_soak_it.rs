@@ -72,6 +72,7 @@ struct SoakConfig {
     burst_rows: usize,
     seed: u64,
     standalone: bool,
+    with_scn: bool,
     chaos_kill_worker: u32,
     chaos_drop_oracle: bool,
     chaos_pause_doris_secs: Option<u64>,
@@ -245,6 +246,8 @@ fn load_config() -> SoakConfig {
         .max(1) as usize,
         seed: env_u64("DSE_IT_TC_SOAK_SEED", "DSE_TC_SOAK_SEED", 42),
         standalone,
+        with_scn: env_var_pair("DSE_IT_TC_SOAK_WITH_SCN", "DSE_TC_SOAK_WITH_SCN").as_deref()
+            == Some("1"),
         chaos_kill_worker: env_u64(
             "DSE_IT_TC_SOAK_CHAOS_KILL_WORKER",
             "DSE_TC_SOAK_CHAOS_KILL_WORKER",
@@ -702,7 +705,12 @@ fn server_tz(c: &oracle::Connection) -> String {
 
 /// Create N business + sequence-free CDC queue tables using the templates from
 /// `dev/spikes/cdc-time-capture/templates/` (alternating U-only and B+U).
-fn create_oracle_tables(env: &SoakEnv, tag: &str, count: usize) -> (Vec<TableSpec>, String) {
+fn create_oracle_tables(
+    env: &SoakEnv,
+    tag: &str,
+    count: usize,
+    with_scn: bool,
+) -> (Vec<TableSpec>, String) {
     let conn = oracle_connect(env);
     let tz = server_tz(&conn);
     let mut specs = Vec::with_capacity(count);
@@ -733,12 +741,18 @@ fn create_oracle_tables(env: &SoakEnv, tag: &str, count: usize) -> (Vec<TableSpe
         )
         .unwrap();
 
-        // Sequence-free partitioned queue table (01_queue_table.sql template)
+        // Sequence-free partitioned queue table (01_queue_table.sql / 04_trigger_bu_scn.sql)
+        let scn_col_ddl = if with_scn {
+            "CDC_SCN        NUMBER(19)   NOT NULL, "
+        } else {
+            ""
+        };
         conn.execute(
             &format!(
                 "CREATE TABLE {cdc} (\
                     CDC_CREATED_AT TIMESTAMP(6) NOT NULL, \
                     OP_TYPE        CHAR(1)      NOT NULL, \
+                    {scn_col_ddl}\
                     ORDER_ID       NUMBER(19)   NOT NULL, \
                     LOT_ID         VARCHAR2(64), \
                     STATUS         VARCHAR2(32), \
@@ -760,18 +774,27 @@ fn create_oracle_tables(env: &SoakEnv, tag: &str, count: usize) -> (Vec<TableSpe
         )
         .unwrap();
 
+        let (scn_decl, scn_col, scn_val) = if with_scn {
+            (
+                "v_scn NUMBER(19) := DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER; ",
+                "CDC_SCN, ",
+                "v_scn, ",
+            )
+        } else {
+            ("", "", "")
+        };
         let update_branch = match kind {
             TriggerKind::UOnly => format!(
-                "INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
-                 VALUES (v_ts, 'U', :NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY_CENTS, :NEW.UPDATED_AT);"
+                "INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, {scn_col}ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
+                 VALUES (v_ts, 'U', {scn_val}:NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY_CENTS, :NEW.UPDATED_AT);"
             ),
             TriggerKind::BPlusU => format!(
                 "IF :OLD.ORDER_ID <> :NEW.ORDER_ID THEN \
-                   INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
-                   VALUES (v_ts, 'B', :OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY_CENTS, :OLD.UPDATED_AT); \
+                   INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, {scn_col}ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
+                   VALUES (v_ts, 'B', {scn_val}:OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY_CENTS, :OLD.UPDATED_AT); \
                  END IF; \
-                 INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
-                 VALUES (v_ts, 'U', :NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY_CENTS, :NEW.UPDATED_AT);"
+                 INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, {scn_col}ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
+                 VALUES (v_ts, 'U', {scn_val}:NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY_CENTS, :NEW.UPDATED_AT);"
             ),
         };
 
@@ -782,15 +805,16 @@ fn create_oracle_tables(env: &SoakEnv, tag: &str, count: usize) -> (Vec<TableSpe
                  FOR EACH ROW \
                  DECLARE \
                    v_ts TIMESTAMP(6) := SYSTIMESTAMP; \
+                   {scn_decl}\
                  BEGIN \
                    IF INSERTING THEN \
-                     INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
-                     VALUES (v_ts, 'I', :NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY_CENTS, :NEW.UPDATED_AT); \
+                     INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, {scn_col}ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
+                     VALUES (v_ts, 'I', {scn_val}:NEW.ORDER_ID, :NEW.LOT_ID, :NEW.STATUS, :NEW.QTY_CENTS, :NEW.UPDATED_AT); \
                    ELSIF UPDATING THEN \
                      {update_branch} \
                    ELSIF DELETING THEN \
-                     INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
-                     VALUES (v_ts, 'D', :OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY_CENTS, :OLD.UPDATED_AT); \
+                     INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, {scn_col}ORDER_ID, LOT_ID, STATUS, QTY_CENTS, UPDATED_AT) \
+                     VALUES (v_ts, 'D', {scn_val}:OLD.ORDER_ID, :OLD.LOT_ID, :OLD.STATUS, :OLD.QTY_CENTS, :OLD.UPDATED_AT); \
                    END IF; \
                  END;"
             ),
@@ -1075,6 +1099,7 @@ fn spawn_oracle_workload(
             let mut stats = WorkloadStats::default();
             let mut round = 0u64;
             while !stop.load(Ordering::Relaxed) {
+                let tx_start = Instant::now();
                 let id = next_id.fetch_add(1, Ordering::Relaxed) as i64;
                 let lot = format!("LONG-{id:06}");
                 let status = "LONG_TX";
@@ -1096,6 +1121,10 @@ fn spawn_oracle_workload(
 
                 if round.is_multiple_of(2) {
                     conn.commit().unwrap();
+                    eprintln!(
+                        "[tc-soak] long_tx committed id={id} after {:.1}s hold",
+                        tx_start.elapsed().as_secs_f64()
+                    );
                     stats.commits += 1;
                     stats.long_tx_commits += 1;
                     stats.rows_inserted += 1;
@@ -1352,7 +1381,7 @@ async fn tc_soak_driver_and_verifier() {
     let tag_lower = tag.to_ascii_lowercase();
     let started = Instant::now();
 
-    let (specs, oracle_tz) = create_oracle_tables(&env, &tag, cfg.tables);
+    let (specs, oracle_tz) = create_oracle_tables(&env, &tag, cfg.tables, cfg.with_scn);
     let _oracle_guard = OracleCleanupGuard {
         env: env.clone(),
         tables: specs
@@ -1447,13 +1476,14 @@ async fn run_real_dse_soak(
     let admin_pw = format!("TcSoak-admin-{tag_lower}");
 
     eprintln!(
-        "[tc-soak] starting real DSE stack: tables={} duration={}s rate={}rps long_tx={}s settle={}s sweep={}s kill_worker={} drop_oracle={} pause_doris={:?} tz={}",
+        "[tc-soak] starting real DSE stack: tables={} duration={}s rate={}rps long_tx={}s settle={}s sweep={}s with_scn={} kill_worker={} drop_oracle={} pause_doris={:?} tz={}",
         specs.len(),
         cfg.duration.as_secs(),
         cfg.rate_rps,
         cfg.long_tx_duration.as_secs(),
         cfg.settle_window_secs,
         cfg.sweep_interval_secs,
+        cfg.with_scn,
         cfg.chaos_kill_worker,
         cfg.chaos_drop_oracle,
         cfg.chaos_pause_doris_secs,
@@ -1553,7 +1583,8 @@ async fn run_real_dse_soak(
                     "settle_window_secs": cfg.settle_window_secs,
                     "sweep_interval_secs": cfg.sweep_interval_secs,
                     "safety_lag_ms": 1000,
-                    "max_span_secs": 30.min(cfg.settle_window_secs)
+                    "max_span_secs": 30.min(cfg.settle_window_secs),
+                    "scn_column": if cfg.with_scn { Some("CDC_SCN") } else { None }
                 }
             })
         })
@@ -1825,7 +1856,8 @@ async fn run_real_dse_soak(
     // Verify queue row counts and exact Oracle <-> Doris raw_v match for every table.
     let env_c = env.clone();
     let specs_c = specs.to_vec();
-    let queue_counts: Vec<(String, i64, i64)> = tokio::task::spawn_blocking(move || {
+    let with_scn = cfg.with_scn;
+    let queue_counts: Vec<(String, i64, i64, i64)> = tokio::task::spawn_blocking(move || {
         let conn = oracle_connect(&env_c);
         specs_c
             .iter()
@@ -1839,7 +1871,19 @@ async fn run_real_dse_soak(
                         &[],
                     )
                     .unwrap();
-                (s.cdc_table.clone(), total, b_rows)
+                let bad_scn: i64 = if with_scn {
+                    conn.query_row_as(
+                        &format!(
+                            "SELECT COUNT(*) FROM {} WHERE CDC_SCN IS NULL OR CDC_SCN <= 0",
+                            s.cdc_table
+                        ),
+                        &[],
+                    )
+                    .unwrap()
+                } else {
+                    0
+                };
+                (s.cdc_table.clone(), total, b_rows, bad_scn)
             })
             .collect()
     })
@@ -1850,7 +1894,11 @@ async fn run_real_dse_soak(
     let mut total_dor_rows = 0usize;
     let mut total_queue_rows = 0i64;
     let mut diffs_found = Vec::new();
-    for (spec, (q, q_total, b_rows)) in specs.iter().zip(queue_counts.iter()) {
+    for (spec, (q, q_total, b_rows, bad_scn)) in specs.iter().zip(queue_counts.iter()) {
+        assert_eq!(
+            *bad_scn, 0,
+            "queue {q} had {bad_scn} rows with NULL or non-positive CDC_SCN"
+        );
         total_queue_rows += *q_total;
         let diff = verify_table_chunked(env, pool, v_db, spec).await;
         total_ora_rows += diff.oracle_rows;
