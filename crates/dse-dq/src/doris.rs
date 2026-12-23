@@ -10,6 +10,9 @@ use crate::sqlgen::{
 };
 use crate::types::{CdcBucketCount, SegmentFingerprint, TableDqSpec};
 use dse_core::{Error, Result};
+use dse_reconcile::{
+    DorisTimeLogSide, TimeBucketCount, TimeKeySide, TimeRange, TimeReconcileBinding,
+};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, Value as MySqlValue};
 
@@ -216,6 +219,18 @@ impl DorisDqClient {
                 distinct_count,
             })
             .collect())
+    }
+
+    /// Compute per-minute `COUNT(DISTINCT cdc_rowid)` from the Doris log table in native
+    /// coordinates, reusing [`dse_reconcile::DorisTimeLogSide`] and its `DorisTimeSqlSpec`.
+    pub async fn log_time_cdc_buckets(
+        &self,
+        binding: &TimeReconcileBinding,
+        range: TimeRange,
+        bucket_secs: u64,
+    ) -> Result<Vec<TimeBucketCount>> {
+        let side = DorisTimeLogSide::new(self.pool.clone(), binding)?;
+        side.bucket_counts(range, bucket_secs).await
     }
 }
 

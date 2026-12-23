@@ -28,8 +28,9 @@ pub use diff::{
 pub use doris::{DorisDqClient, doris_pool_opts};
 pub use lag::{
     BucketMismatch, CdcBucketWindow, CdcVsLogSummary, FingerprintLagBreakdown, SerialRange,
-    classify_cdc_vs_log, classify_cdc_vs_log_split, classify_count, classify_fingerprint_diffs,
-    resolve_cdc_window, split_cdc_window_at_log_hw,
+    TimeCdcVsLogSummary, classify_cdc_vs_log, classify_cdc_vs_log_split, classify_count,
+    classify_fingerprint_diffs, classify_time_cdc_vs_log, resolve_cdc_window,
+    resolve_time_cdc_window, split_cdc_window_at_log_hw,
 };
 pub use normalize::{
     DqColumn, DqColumnType, FIELD_SEP, NormOptions, StringTrimRule, ValueOrigin, canonicalize_bool,
@@ -41,6 +42,6 @@ pub use oracle_exec::OracleDqClient;
 pub use sink::{DqResultSink, InMemoryDqResultSink, PgDqResultSink};
 pub use sqlgen::SegmentPlan;
 pub use types::{
-    CdcBucketCount, CdcPosition, CheckKind, ColumnDiff, DiffKind, DqReport, DqStatus, RowDiff,
-    SegmentFingerprint, TableDqSpec,
+    CdcBucketCount, CdcPosition, CheckKind, ColumnDiff, DEFAULT_MAX_TIME_CDC_BUCKETS, DiffKind,
+    DqReport, DqStatus, RowDiff, SegmentFingerprint, TableDqSpec, TimeCdcDqSpec,
 };
