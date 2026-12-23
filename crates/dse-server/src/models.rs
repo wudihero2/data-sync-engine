@@ -121,6 +121,11 @@ pub struct SyncTableConfig {
     /// When `None`, falls back to worker global `DSE_PIPELINE_MAX_WAIT_MS` or default (`2000` ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// Explicit operator acknowledgement of the autumn DST fall-back ordering risk for
+    /// time-mode CDC on a TZ-naive `TIMESTAMP`/`DATE` column in a DST-observing source timezone
+    /// without `CDC_SCN`. Recorded in audit and surfaced via `dse_table_dst_fallback_risk_accepted`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_dst_fallback_risk: bool,
 }
 
 /// Table config fields a single operator may change directly. Every other field (`source`,
@@ -1131,6 +1136,7 @@ mod tests {
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            accept_dst_fallback_risk: false,
         };
         assert!(base.validate().is_err());
 

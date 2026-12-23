@@ -39,4 +39,7 @@ pub use schema::{
 };
 pub use sql::{ChangeProbeTarget, TIME_CDC_BUCKET_SECS, TimeChangeProbeTarget};
 pub use types::{OracleColumnType, OracleRowId};
-pub use tz::DstAmbiguityWarning;
+pub use tz::{
+    DstAmbiguityWarning, TimeCaptureDstCheck, timezone_observes_dst,
+    validate_time_capture_dst_safety,
+};

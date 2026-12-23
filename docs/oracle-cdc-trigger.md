@@ -19,8 +19,10 @@
 - `CDC_CREATED_AT TIMESTAMP(6) NOT NULL` 與 `OP_TYPE CHAR(1) NOT NULL`（允許值 `'I'`、`'B'`、`'U'`、`'D'`）加上業務欄位。
 - **必須在 `CDC_CREATED_AT` 建立索引**（DSE 的快速路徑讀取、每分鐘結算掃描與 `MAX` 變更偵測都依賴此索引走 `INDEX RANGE SCAN` / `INDEX FULL SCAN (MIN/MAX)`）。
 - **建議按天做 `INTERVAL` Range Partitioning** 搭配 `LOCAL` 索引，清除舊資料可直接 `DROP PARTITION`，不產生大量 redo 也不鎖表。
-- **選用 `CDC_SCN NUMBER(19)`：** 若為 Oracle RAC 且擔心跨節點時鐘偏差影響同 key 排序，可加上此欄位（單機實測 CPU 幾乎無額外成本，每列僅多約 13 bytes redo）。
-- **型別建議：** 建議使用純 `TIMESTAMP(6)`（執行計畫最單純、結算掃描最快）。若既有表已使用 `TIMESTAMP(6) WITH TIME ZONE`，DSE 會在查詢時以 `SYS_EXTRACT_UTC(CDC_CREATED_AT)` 包裝以維持只讀索引；不建議新建表時選用 `WITH TIME ZONE`。
+- **選用 `CDC_SCN NUMBER(19)`：** 若為 Oracle RAC（擔心跨節點時鐘偏差）或來源位於實施夏令時間（DST）的時區且使用純 `TIMESTAMP(6)`，必須加上此欄位以確保同 key 更新的順序嚴格遞增（單機實測 CPU 幾乎無額外成本，每列僅多約 13 bytes redo）。
+- **型別建議（與夏令時間 DST 規則）：**
+  - **無夏令時間的時區（如 `Asia/Taipei`、`Asia/Tokyo`、`UTC`）**：建議使用純 `TIMESTAMP(6)`（執行計畫最單純、結算掃描最快）。
+  - **實施夏令時間的時區（如 `America/Los_Angeles`、`America/New_York`、`Europe/London`）**：**請務必使用 `TIMESTAMP(6) WITH TIME ZONE`，或在純 `TIMESTAMP(6)` 之外加上 `CDC_SCN`**。純 `TIMESTAMP(6)` 不含時區偏移，秋天撥回（fall-back）時同一個 key 跨 `01:59 PDT → 01:00 PST` 的連續更新會使時間戳倒退 1 小時；DSE 預設會於設定檢查與 preflight 拒絕「DST 時區 + 純 `TIMESTAMP`/`DATE` + 無 `CDC_SCN`」的組合（除非維運明確設定 `accept_dst_fallback_risk = true`，該旗標會寫入稽核紀錄並以告警指標 `dse_table_dst_fallback_risk_accepted` 暴露）。使用 `TIMESTAMP(6) WITH TIME ZONE` 時，DSE 查詢會以 `SYS_EXTRACT_UTC(CDC_CREATED_AT)` 包裝以維持只讀索引。
 
 以下為實測通過的 DDL（[01_queue_table.sql](../dev/spikes/cdc-time-capture/templates/01_queue_table.sql)）：
 
@@ -234,7 +236,7 @@ GRANT SELECT ON <owner>.<queue_table>    TO <dse_reader>;
 ## 6. DBA 交付檢核清單
 
 - [ ] 已確認該表 `UPDATE` 是否會改動 PK/UK，並選擇對應 trigger 範本（不動 PK → 範本 A 僅記 `U`；會動 PK → 範本 B `B`+`U`）。
-- [ ] Queue table 已建立 `CDC_CREATED_AT TIMESTAMP(6) NOT NULL`（若用 `WITH TIME ZONE` 已告知 DSE 團隊）、`OP_TYPE CHAR(1) NOT NULL` 與全部業務欄位。
+- [ ] Queue table 已建立 `CDC_CREATED_AT`（無 DST 時區建議 `TIMESTAMP(6) NOT NULL`；**實施 DST 的時區請用 `TIMESTAMP(6) WITH TIME ZONE NOT NULL` 或於純 `TIMESTAMP(6)` 額外加上 `CDC_SCN`**）、`OP_TYPE CHAR(1) NOT NULL` 與全部業務欄位。
 - [ ] 已在 `CDC_CREATED_AT` 建立索引（建議日分區 + `LOCAL` 索引）。
 - [ ] 若啟用 `CDC_SCN`，已執行**直接授權** `GRANT EXECUTE ON SYS.DBMS_FLASHBACK TO <schema_owner>`。
 - [ ] Trigger 已編譯通過（`USER_ERRORS` 無錯誤），且已測試 `INSERT` / `UPDATE`（若使用範本 B，須分別驗證「未改 PK/UK 只寫 `U`」與「改 PK/UK 寫 `B`+`U` 且共用 `CDC_CREATED_AT`」，nullable UK 已用空值安全比較）/ `DELETE` 確認 queue table 寫入正確。

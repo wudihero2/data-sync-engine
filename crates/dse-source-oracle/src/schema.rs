@@ -594,6 +594,30 @@ impl SourceSchema {
         Ok(self)
     }
 
+    /// Preflight check for time-mode CDC DST fall-back ordering safety.
+    ///
+    /// Returns `Ok(TimeCaptureDstCheck::Safe)` for non-time-mode tables, non-DST source
+    /// timezones, zoned `TIMESTAMP WITH [LOCAL] TIME ZONE` columns, or tables with `CDC_SCN`.
+    /// Refuses TZ-naive `TIMESTAMP`/`DATE` in DST zones without `CDC_SCN` unless
+    /// `accept_dst_fallback_risk` is true (returning `Ok(TimeCaptureDstCheck::AcceptedWithRisk)`).
+    pub fn validate_time_capture_dst_safety(
+        &self,
+        accept_dst_fallback_risk: bool,
+    ) -> Result<crate::tz::TimeCaptureDstCheck> {
+        let Some(cdc) = self.cdc.as_ref() else {
+            return Ok(crate::tz::TimeCaptureDstCheck::Safe);
+        };
+        if !cdc.is_time_mode() {
+            return Ok(crate::tz::TimeCaptureDstCheck::Safe);
+        }
+        crate::tz::validate_time_capture_dst_safety(
+            self.timezone,
+            &cdc.created_at_type,
+            cdc.scn_column.is_some(),
+            accept_dst_fallback_risk,
+        )
+    }
+
     /// Case-insensitive column lookup.
     pub fn column(&self, name: &str) -> Option<&SourceColumn> {
         self.columns

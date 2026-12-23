@@ -1,9 +1,106 @@
 //! Timezone and DST ambiguity conversion helpers (design section 1.3).
 
-use chrono::{DateTime, FixedOffset, LocalResult, NaiveDateTime, TimeZone, Utc};
+use crate::types::OracleColumnType;
+use chrono::{
+    DateTime, Datelike, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone, Utc,
+};
 use chrono_tz::Tz;
 use dse_core::{Error, Result};
 use std::str::FromStr;
+
+/// Result of checking DST fall-back ordering safety for time-mode CDC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimeCaptureDstCheck {
+    /// Safe: either `created_at` carries an explicit timezone (`TIMESTAMP WITH [LOCAL] TIME ZONE`),
+    /// a monotonic `CDC_SCN` column is configured, or the source timezone does not observe DST.
+    Safe,
+    /// Allowed only because the operator explicitly set `accept_dst_fallback_risk = true`.
+    /// Callers should surface this as a warning metric / alert and record it in audit.
+    AcceptedWithRisk {
+        timezone: String,
+        created_at_type: OracleColumnType,
+    },
+}
+
+/// Returns `true` if `tz` has any UTC-offset transitions across `[reference_year - 3, reference_year + 3]`.
+///
+/// Samples the 1st and 15th of every month across the 7-year window so both Northern and
+/// Southern Hemisphere DST schedules (and non-hourly offsets) are detected reliably.
+pub fn timezone_observes_dst(tz: Tz, reference_year: i32) -> bool {
+    let mut first_offset: Option<i32> = None;
+    for year in (reference_year - 3)..=(reference_year + 3) {
+        for month in 1..=12u32 {
+            for day in [1u32, 15u32] {
+                if let Some(d) = NaiveDate::from_ymd_opt(year, month, day) {
+                    let utc = d.and_hms_opt(12, 0, 0).expect("valid noon").and_utc();
+                    let off = utc.with_timezone(&tz).offset().fix().local_minus_utc();
+                    match first_offset {
+                        None => first_offset = Some(off),
+                        Some(prev) if prev != off => return true,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Validate that time-mode CDC will not silently mis-order same-key updates across an autumn
+/// DST fall-back hour.
+///
+/// Refuses TZ-naive `TIMESTAMP` / `DATE` columns in a DST-observing timezone unless either:
+/// - a monotonic `CDC_SCN` column is configured (`has_scn_column == true`), or
+/// - the operator explicitly acknowledges the risk (`accept_dst_fallback_risk == true`), in which
+///   case [`TimeCaptureDstCheck::AcceptedWithRisk`] is returned and a warning is logged.
+///
+/// Non-DST timezones (e.g. `Asia/Taipei`, `UTC`) and zoned columns (`TIMESTAMP WITH [LOCAL] TIME ZONE`)
+/// always return `Ok(TimeCaptureDstCheck::Safe)`.
+pub fn validate_time_capture_dst_safety(
+    source_tz: Tz,
+    created_at_type: &OracleColumnType,
+    has_scn_column: bool,
+    accept_dst_fallback_risk: bool,
+) -> Result<TimeCaptureDstCheck> {
+    validate_time_capture_dst_safety_at_year(
+        source_tz,
+        created_at_type,
+        has_scn_column,
+        accept_dst_fallback_risk,
+        Utc::now().year(),
+    )
+}
+
+pub(crate) fn validate_time_capture_dst_safety_at_year(
+    source_tz: Tz,
+    created_at_type: &OracleColumnType,
+    has_scn_column: bool,
+    accept_dst_fallback_risk: bool,
+    reference_year: i32,
+) -> Result<TimeCaptureDstCheck> {
+    if created_at_type.has_explicit_tz() || has_scn_column {
+        return Ok(TimeCaptureDstCheck::Safe);
+    }
+    if !timezone_observes_dst(source_tz, reference_year) {
+        return Ok(TimeCaptureDstCheck::Safe);
+    }
+    if accept_dst_fallback_risk {
+        tracing::warn!(
+            timezone = %source_tz,
+            created_at_type = ?created_at_type,
+            "time-mode CDC on TZ-naive column in DST timezone without CDC_SCN accepted via accept_dst_fallback_risk=true; same-key updates across autumn fall-back may order backwards"
+        );
+        return Ok(TimeCaptureDstCheck::AcceptedWithRisk {
+            timezone: source_tz.to_string(),
+            created_at_type: created_at_type.clone(),
+        });
+    }
+    Err(Error::InvalidInput(format!(
+        "time-mode CDC on TZ-naive {created_at_type:?} in DST-observing timezone '{source_tz}' \
+         without CDC_SCN can order same-key updates backwards across the autumn fall-back hour; \
+         use TIMESTAMP WITH TIME ZONE, add a CDC_SCN column, or set accept_dst_fallback_risk=true"
+    )))
+}
 
 /// Emitted when a wall-clock timestamp falls in an autumn DST fall-back hour
 /// (design 1.3: choose the earlier instant and emit a warning).
@@ -150,6 +247,125 @@ mod tests {
         let (utc, warn) = oracle_naive_to_utc(local, tz).unwrap();
         assert!(warn.is_none());
         assert_eq!(utc.to_rfc3339(), "2026-06-15T04:30:00.123456+00:00");
+    }
+
+    #[test]
+    fn detects_dst_observing_vs_fixed_timezones() {
+        assert!(timezone_observes_dst(chrono_tz::America::Los_Angeles, 2026));
+        assert!(timezone_observes_dst(chrono_tz::America::New_York, 2026));
+        assert!(timezone_observes_dst(chrono_tz::Europe::London, 2026));
+        assert!(timezone_observes_dst(chrono_tz::Australia::Sydney, 2026));
+
+        assert!(!timezone_observes_dst(chrono_tz::Asia::Taipei, 2026));
+        assert!(!timezone_observes_dst(chrono_tz::Asia::Tokyo, 2026));
+        assert!(!timezone_observes_dst(chrono_tz::UTC, 2026));
+        assert!(!timezone_observes_dst(chrono_tz::America::Phoenix, 2026));
+    }
+
+    #[test]
+    fn time_capture_dst_safety_guard_rules() {
+        let ts_naive = OracleColumnType::Timestamp { scale: 6 };
+        let date_naive = OracleColumnType::Date;
+        let tstz = OracleColumnType::TimestampTz { scale: 6 };
+        let tsltz = OracleColumnType::TimestampLtz { scale: 6 };
+
+        // 1. TZ-naive TIMESTAMP/DATE in DST zone without CDC_SCN and without ack -> REFUSED.
+        let err = validate_time_capture_dst_safety_at_year(
+            chrono_tz::America::Los_Angeles,
+            &ts_naive,
+            false,
+            false,
+            2026,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("accept_dst_fallback_risk=true"));
+        assert!(
+            validate_time_capture_dst_safety_at_year(
+                chrono_tz::America::Los_Angeles,
+                &date_naive,
+                false,
+                false,
+                2026,
+            )
+            .is_err()
+        );
+
+        // 2. Explicit accept_dst_fallback_risk=true -> AcceptedWithRisk.
+        assert_eq!(
+            validate_time_capture_dst_safety_at_year(
+                chrono_tz::America::Los_Angeles,
+                &ts_naive,
+                false,
+                true,
+                2026,
+            )
+            .unwrap(),
+            TimeCaptureDstCheck::AcceptedWithRisk {
+                timezone: "America/Los_Angeles".into(),
+                created_at_type: ts_naive.clone(),
+            }
+        );
+
+        // 3. With CDC_SCN -> Safe even on TZ-naive TIMESTAMP in DST zone.
+        assert_eq!(
+            validate_time_capture_dst_safety_at_year(
+                chrono_tz::America::Los_Angeles,
+                &ts_naive,
+                true,
+                false,
+                2026,
+            )
+            .unwrap(),
+            TimeCaptureDstCheck::Safe
+        );
+
+        // 4. TIMESTAMP WITH [LOCAL] TIME ZONE -> Safe even in DST zone without CDC_SCN.
+        assert_eq!(
+            validate_time_capture_dst_safety_at_year(
+                chrono_tz::America::Los_Angeles,
+                &tstz,
+                false,
+                false,
+                2026,
+            )
+            .unwrap(),
+            TimeCaptureDstCheck::Safe
+        );
+        assert_eq!(
+            validate_time_capture_dst_safety_at_year(
+                chrono_tz::America::Los_Angeles,
+                &tsltz,
+                false,
+                false,
+                2026,
+            )
+            .unwrap(),
+            TimeCaptureDstCheck::Safe
+        );
+
+        // 5. Non-DST zone (Asia/Taipei, UTC) -> Safe on TZ-naive TIMESTAMP without CDC_SCN.
+        assert_eq!(
+            validate_time_capture_dst_safety_at_year(
+                chrono_tz::Asia::Taipei,
+                &ts_naive,
+                false,
+                false,
+                2026,
+            )
+            .unwrap(),
+            TimeCaptureDstCheck::Safe
+        );
+        assert_eq!(
+            validate_time_capture_dst_safety_at_year(
+                chrono_tz::UTC,
+                &ts_naive,
+                false,
+                false,
+                2026,
+            )
+            .unwrap(),
+            TimeCaptureDstCheck::Safe
+        );
     }
 
     #[test]
