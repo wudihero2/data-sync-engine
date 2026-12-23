@@ -356,6 +356,41 @@ async fn execute_with_lease(
             .await?;
             Ok(json!({"serials": set.len(), "holes": s.holes.len()}))
         }
+        OpRequest::RepairTimeRows {
+            id,
+            rowids,
+            epoch,
+            from_time,
+        } => {
+            if rowids.len() > dse_core::time_capture::MAX_TIME_REPAIR_ROWS {
+                return Err(Error::InvalidInput(format!(
+                    "{table}: {} repair ROWIDs exceed the bound of {}",
+                    rowids.len(),
+                    dse_core::time_capture::MAX_TIME_REPAIR_ROWS
+                )));
+            }
+            check_repair_range(
+                ctx,
+                table,
+                *epoch,
+                GuardCheckRequest::reconcile(*from_time, None),
+            )
+            .await?;
+            let s = edit_checkpoint_with(ctx, table, &entry.source, lease, |s| {
+                let st = s.time_capture.as_mut().ok_or_else(|| {
+                    Error::InvalidInput(format!("{table} has no time-capture state to repair"))
+                })?;
+                // A repair still queued (not yet written) is replaced: the new list comes
+                // from a newer comparison of the same rows.
+                st.repair = Some(dse_core::time_capture::TimeRepair {
+                    id: *id,
+                    rowids: rowids.clone(),
+                });
+                Ok(())
+            })
+            .await?;
+            Ok(json!({"repair_id": id, "rowids": rowids.len(), "epoch": s.epoch}))
+        }
         OpRequest::Rename {
             next,
             from_version,

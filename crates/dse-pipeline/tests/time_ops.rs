@@ -1,8 +1,9 @@
 //! Operations on time-capture tables through the pipeline (docs/cdc-time-capture.md sections
 //! 7.8 to 7.11), on FakeOracle + FakeDoris with a manual clock:
 //!
-//! - Reconcile writes the per-epoch `reconciled_through` watermark only over settled buckets
-//!   and stops it before a queue row the stream missed;
+//! - Reconcile writes the per-epoch `reconciled_through` watermark only over settled buckets,
+//!   stops it before a queue row the stream missed and repairs that row by ROWID (bounded,
+//!   audited);
 //! - DataInit rebuilds raw from a snapshot while the stream runs, a transaction committing
 //!   across the snapshot included;
 //! - SwitchSource starts the new source with a fresh time-capture state one settle window back;
@@ -13,12 +14,15 @@
 mod support;
 
 use async_trait::async_trait;
+use dse_core::time_capture::MAX_TIME_REPAIR_ROWS;
 use dse_core::{CdcCaptureMode, CdcCaptureSpec, Result};
 use dse_engine::testkit::lot_schema;
 use dse_engine::{FakeDoris, FakeOracle, ManualClock, TableSchema};
 use dse_jobs::{CdcStreamParams, DataInitParams, ReconcileParams, SwitchSourceParams};
 use dse_pipeline::runners::{run_data_init, run_switch_source};
-use dse_pipeline::time_reconcile::{load_time_reconcile_watermark, run_reconcile_time};
+use dse_pipeline::time_reconcile::{
+    load_time_reconcile_watermark, load_time_repair_audit, run_reconcile_time,
+};
 use dse_pipeline::{CdcHandle, PipelineContext, ReconcileSides, TableConfigWatch, TableEntry};
 use dse_reconcile::{FakeTimeSide, KeySide, TimeKeySide};
 use std::sync::{Arc, Mutex};
@@ -53,6 +57,9 @@ struct FakeSides {
     oracle: Mutex<Arc<FakeOracle>>,
     doris: Arc<FakeDoris>,
     calls: Mutex<u32>,
+    /// Extra queue rows (never in the log) the Oracle side reports, split over the first two
+    /// buckets after the oldest queue row.
+    fake_missing: Mutex<usize>,
 }
 
 #[async_trait]
@@ -68,10 +75,18 @@ impl ReconcileSides for FakeSides {
     ) -> Result<(Box<dyn TimeKeySide>, Box<dyn TimeKeySide>)> {
         *self.calls.lock().unwrap() += 1;
         let oracle = self.oracle.lock().unwrap().clone();
-        let queue = oracle
+        let mut queue: Vec<(i64, String)> = oracle
             .queue_rows(T)
             .into_iter()
-            .map(|(created, rowid, _)| (created, rowid));
+            .map(|(created, rowid, _)| (created, rowid))
+            .collect();
+        let extra = *self.fake_missing.lock().unwrap();
+        if let Some(first) = queue.iter().map(|q| q.0).min() {
+            queue.extend((0..extra).map(|i| {
+                let offset = if i % 2 == 0 { 0 } else { 60_000_000 };
+                (first + offset, format!("FAKE{i:06}"))
+            }));
+        }
         let log = self
             .doris
             .log_rows(T)
@@ -108,6 +123,13 @@ impl TableConfigWatch for TestWatch {
     }
 }
 
+async fn repair_audit(w: &PipelineContext) -> Vec<dse_pipeline::time_reconcile::TimeRepairAudit> {
+    load_time_repair_audit(w.control.config().as_ref(), T)
+        .await
+        .unwrap()
+        .1
+}
+
 struct H {
     clock: Arc<ManualClock>,
     a: Arc<FakeOracle>,
@@ -135,6 +157,7 @@ impl H {
             oracle: Mutex::new(a.clone()),
             doris: cluster.doris.clone(),
             calls: Mutex::new(0),
+            fake_missing: Mutex::new(0),
         });
         Self {
             clock,
@@ -156,6 +179,24 @@ impl H {
         e.cdc_capture = capture();
         ctx.put_table(e).unwrap();
         ctx
+    }
+
+    /// Run a time-mode reconcile while stepping the stream (a repair is queued with the stream
+    /// owner, which serves it between steps).
+    async fn reconcile_while_stepping(
+        &self,
+        w: &PipelineContext,
+        s: &CdcHandle,
+    ) -> dse_pipeline::time_reconcile::TimeReconcileOutcome {
+        let w2 = w.clone();
+        let task =
+            tokio::spawn(async move { run_reconcile_time(&w2, T, &reconcile_params()).await });
+        while !task.is_finished() {
+            self.clock.advance(SEC);
+            s.step().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        task.await.unwrap().unwrap()
     }
 
     /// Change both sources the same way (the standby has the same changes).
@@ -194,7 +235,7 @@ fn reconcile_params() -> ReconcileParams {
 }
 
 #[tokio::test]
-async fn reconcile_watermark_covers_settled_buckets_and_stops_before_a_missed_row() {
+async fn reconcile_watermark_covers_settled_buckets_and_repairs_a_missed_row() {
     let h = H::new();
     let w1 = h.worker("w1");
     let s = CdcHandle::start(&w1, T, CdcStreamParams::default(), 1)
@@ -236,29 +277,93 @@ async fn reconcile_watermark_covers_settled_buckets_and_stops_before_a_missed_ro
     assert_eq!(wm.reconciled_through_utc_micros, through, "UTC column");
 
     // A transaction stamps its queue row now and commits after the settle window: the stream
-    // never sees it, and the watermark stops before its bucket (the purge keeps it).
+    // never sees it. The reconcile finds it, stops the watermark before its bucket and queues
+    // a repair by ROWID with the stream owner.
     let tx = h.a.begin_tx(T);
     h.a.tx_insert(tx, "LOST", 1).unwrap();
     let lost_at = i64::try_from(dse_coord_local::Clock::now(&*h.clock).as_micros()).unwrap();
     h.run(&s, Duration::from_secs(200), SEC).await;
     h.a.commit_tx(tx).unwrap();
     h.run(&s, Duration::from_secs(200), SEC).await;
-    let out = run_reconcile_time(&w1, T, &reconcile_params())
-        .await
-        .unwrap();
-    assert_eq!(out.missing_rowids, 1, "{out:?}");
-    assert!(!out.clean);
+    assert!(
+        !diff(&h.a.rows(T), &h.cluster.raw_v()).is_empty(),
+        "raw lacks the lost row"
+    );
+    let out = h.reconcile_while_stepping(&w1, &s).await;
+    assert_eq!((out.missing_rowids, out.repair_queued), (1, 1), "{out:?}");
+    assert!(!out.clean && !out.repair_refused);
     let stopped = out.reconciled_through_micros.unwrap();
     assert!(
         stopped > through && stopped <= lost_at,
         "watermark {stopped} must stop at or before the missed row at {lost_at}"
     );
-    // Later runs stay there until the row is dealt with.
-    h.run(&s, Duration::from_secs(120), SEC).await;
+    let a = repair_audit(&w1).await;
+    assert_eq!(a.len(), 1);
+    assert_eq!((a[0].status.as_str(), a[0].missing), ("queued", 1));
+    // The repair stays queued (and the reconcile blocked) until the stream wrote the row and
+    // saved its checkpoint.
+    let cp = w1.checkpoint(T).await.unwrap();
+    if cp.time_capture.as_ref().unwrap().repair.is_some() {
+        let blocked = run_reconcile_time(&w1, T, &reconcile_params())
+            .await
+            .unwrap();
+        assert!(blocked.blocked_by.is_some(), "{blocked:?}");
+        assert_eq!(blocked.reconciled_through_micros, Some(stopped));
+    }
+    h.run(&s, Duration::from_secs(30), SEC).await;
+    let cp = w1.checkpoint(T).await.unwrap();
+    let st = cp.time_capture.as_ref().unwrap();
+    assert!(st.repair.is_none());
+    let done = st.last_repair.unwrap();
+    assert_eq!((done.requested, done.fetched, done.written), (1, 1, 1));
+    // Applied as usual: raw has the row.
+    h.assert_raw_matches(&h.a);
+    // The next run audits the counts and moves the watermark past the repaired row.
     let again = run_reconcile_time(&w1, T, &reconcile_params())
         .await
         .unwrap();
-    assert_eq!(again.reconciled_through_micros, Some(stopped));
+    assert!(again.clean, "{again:?}");
+    assert!(again.reconciled_through_micros.unwrap() > lost_at);
+    let a = repair_audit(&w1).await;
+    assert_eq!(
+        (a[0].status.as_str(), a[0].fetched, a[0].written),
+        ("written", Some(1), Some(1))
+    );
+    s.shutdown(&w1).await.unwrap();
+}
+
+#[tokio::test]
+async fn reconcile_refuses_to_repair_more_than_the_bound_and_alerts() {
+    let h = H::new();
+    let mut w1 = h.worker("w1");
+    let alerts = Arc::new(dse_engine::MemoryNotifier::new());
+    w1.notifier = alerts.clone();
+    let s = CdcHandle::start(&w1, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.insert("A", 1);
+    h.run(&s, Duration::from_secs(30), SEC).await;
+    // The reconcile Oracle side reports more missing rows than one repair may fetch.
+    *h.sides.fake_missing.lock().unwrap() = MAX_TIME_REPAIR_ROWS + 1;
+    h.run(&s, Duration::from_secs(200), SEC).await;
+    let out = h.reconcile_while_stepping(&w1, &s).await;
+    assert!(out.repair_refused && out.repair_queued == 0, "{out:?}");
+    assert!(out.summary.contains("DataInit"), "{}", out.summary);
+    let cp = w1.checkpoint(T).await.unwrap();
+    assert!(cp.time_capture.as_ref().unwrap().repair.is_none());
+    let (_, a) = load_time_repair_audit(w1.control.config().as_ref(), T)
+        .await
+        .unwrap();
+    assert_eq!(a.last().unwrap().status, "too_many");
+    assert_eq!(a.last().unwrap().missing, MAX_TIME_REPAIR_ROWS as u64 + 1);
+    assert!(
+        alerts
+            .alerts()
+            .iter()
+            .any(|(subject, _)| subject.contains("needs DataInit")),
+        "{:?}",
+        alerts.alerts()
+    );
     s.shutdown(&w1).await.unwrap();
 }
 

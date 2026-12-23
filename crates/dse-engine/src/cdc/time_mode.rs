@@ -160,7 +160,20 @@ impl TimeRun {
         let (state, epoch, dirty) = match &saved.time_capture {
             Some(st) => {
                 st.validate(&tcfg)?;
-                (Some(st.clone()), saved.epoch, false)
+                let mut st = st.clone();
+                // Written before `start_micros` existed: derive a safe start once and save it,
+                // so the reconcile watermark can start without a rebaseline.
+                let derive = st.start_micros.is_none();
+                if derive {
+                    let start = st.effective_start_micros(&tcfg);
+                    tracing::info!(
+                        table = %cfg.table,
+                        start_micros = start,
+                        "time-capture checkpoint has no start; derived hw_ts - settle_window"
+                    );
+                    st.start_micros = Some(start);
+                }
+                (Some(st), saved.epoch, derive)
             }
             None if saved.hw > 0 || !saved.holes.is_empty() || saved.last_batch_id > 0 => {
                 let coverage = saved.coverage_ms.ok_or_else(|| {
@@ -304,6 +317,19 @@ impl CdcStreamJob {
             tc::on_fast_read(state, &run.cfg, range, &counts)?;
             self.checkpoint_dirty = true;
         }
+
+        // A repair queued by the reconcile (settled rows missing from `log`).
+        if !retrying && state.repair.is_some() {
+            match self.time_repair(run, now).await? {
+                WriteEnd::Done { rows, batches } => {
+                    rows_logged += rows;
+                    batches_written += batches;
+                }
+                WriteEnd::RetryLater => return Ok(CdcStepOutcome::RetryingOnOom),
+                WriteEnd::Paused => return Ok(CdcStepOutcome::PausedOnOom),
+            }
+        }
+        let state = run.state.as_mut().expect("initialized above");
 
         if !retrying
             && let Some(probe) = run.last_probe
@@ -497,6 +523,60 @@ impl CdcStreamJob {
             "time-capture backfill wrote late-committed rows"
         );
         Ok(Some(written))
+    }
+
+    /// Fetch the queued repair ROWIDs (chunks of [`BACKFILL_FETCH_CHUNK`], fixed 16/64/256
+    /// bind shapes) and write them to `log` like any other rows (write gate, fencing, AIMD);
+    /// the apply that follows moves them to `raw`. The repair is cleared, with its counts in
+    /// `last_repair`, only once every row is in `log`; until the checkpoint is saved a crash
+    /// repeats it, which only duplicates `log` rows (harmless: `cdc_rowid` is counted
+    /// distinct, `raw` keeps the highest `__seq`).
+    async fn time_repair(&mut self, run: &mut TimeRun, now: Duration) -> Result<WriteEnd> {
+        let table = self.cfg.table.clone();
+        let repair = run
+            .state
+            .as_ref()
+            .and_then(|s| s.repair.clone())
+            .expect("checked by the caller");
+        let schema = Arc::clone(&self.cfg.schema);
+        let mut rows = TimeRows::default();
+        for chunk in repair.rowids.chunks(BACKFILL_FETCH_CHUNK) {
+            for batch in self.source.read_time_rowids(&table, chunk).await? {
+                rows.absorb(&schema, &batch, |_| true)?;
+            }
+        }
+        let fetched = rows.len() as u64;
+        let (mut written, mut batches) = (0, 0);
+        if fetched > 0 {
+            match self.write_time_rows(&mut rows, "repair", now).await? {
+                WriteEnd::Done { rows, batches: b } => {
+                    written = rows;
+                    batches = b;
+                }
+                other => return Ok(other),
+            }
+        }
+        let state = run.state.as_mut().expect("initialized");
+        state.repair = None;
+        state.last_repair = Some(tc::TimeRepairDone {
+            id: repair.id,
+            requested: repair.rowids.len() as u64,
+            fetched,
+            written,
+        });
+        self.checkpoint_dirty = true;
+        tracing::info!(
+            table = %table,
+            repair_id = repair.id,
+            requested = repair.rowids.len(),
+            fetched,
+            written,
+            "time-mode reconcile repair wrote missing rows to the log"
+        );
+        Ok(WriteEnd::Done {
+            rows: written,
+            batches,
+        })
     }
 
     /// Write `rows` to `log` in AIMD-sized batches. Written rows are removed from `rows`; on an

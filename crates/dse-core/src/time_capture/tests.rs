@@ -1071,3 +1071,28 @@ fn dst_spring_forward_gap_advances_cleanly() {
     assert_eq!(st.ledger.get(&min(185)), Some(&1));
     st.validate(&cfg).unwrap();
 }
+
+#[test]
+fn old_checkpoints_get_a_safe_start_on_load() {
+    let c = cfg();
+    // A checkpoint written before `start_micros` existed, with ledger buckets.
+    let json = r#"{"hw_ts_micros":10000000000,"ledger":{"9500000000":3,"9990000000":1}}"#;
+    let st: TimeCaptureState = serde_json::from_str(json).unwrap();
+    assert_eq!(st.start_micros, None);
+    st.validate(&c).unwrap();
+    let start = st.effective_start_micros(&c);
+    // hw - settle_window: earlier than (and so covering) every ledger bucket.
+    assert_eq!(start, 10_000 * S - 600 * S);
+    assert!(st.ledger.keys().all(|&b| start < b));
+    // A recorded start always wins.
+    let mut fresh = TimeCaptureState::new(42 * S);
+    assert_eq!(fresh.effective_start_micros(&c), 42 * S);
+    fresh.hw_ts_micros = 5_000 * S;
+    assert_eq!(fresh.effective_start_micros(&c), 42 * S);
+    // The repair list is bounded.
+    fresh.repair = Some(TimeRepair {
+        id: 1,
+        rowids: vec!["R".into(); MAX_TIME_REPAIR_ROWS + 1],
+    });
+    assert!(fresh.validate(&c).is_err());
+}
