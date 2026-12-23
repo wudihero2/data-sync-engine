@@ -557,14 +557,38 @@ mod tests {
         );
         assert_eq!(st, DqStatus::Diff);
 
-        // Paused due to DSE-013 is NOT transient lag -> Diff, and position records paused=DSE-013.
+        // A paused stream is NOT transient lag -> Diff, and the position records the actual
+        // pause code and kind (DSE-013 rows deleted, DSE-014 clock step, or unknown).
         let paused = CdcPosition {
             time_capture_paused: true,
-            ..lagging
+            time_capture_pause: Some("DSE-013(rows_deleted)".into()),
+            ..lagging.clone()
         };
         assert!(!paused.has_unapplied_range());
         assert_eq!(classify_count(105, 100, &paused, 0), DqStatus::Diff);
-        assert!(paused.to_position_string().contains("paused=DSE-013"));
+        assert!(
+            paused
+                .to_position_string()
+                .contains("paused=DSE-013(rows_deleted)")
+        );
+        let stepped = CdcPosition {
+            time_capture_paused: true,
+            time_capture_pause: Some("DSE-014(clock_stepped_back)".into()),
+            ..lagging.clone()
+        };
+        assert!(!stepped.has_unapplied_range());
+        let s = stepped.to_position_string();
+        assert!(s.contains("paused=DSE-014(clock_stepped_back)"), "{s}");
+        assert!(!s.contains("DSE-013"), "{s}");
+        let unlabeled = CdcPosition {
+            time_capture_paused: true,
+            ..lagging
+        };
+        let s = unlabeled.to_position_string();
+        assert!(
+            s.contains("paused=unknown") && !s.contains("DSE-013"),
+            "{s}"
+        );
     }
 
     #[test]

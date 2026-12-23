@@ -278,6 +278,40 @@ impl PauseReason {
             Self::ClockSteppedBack { .. } => "DSE-014",
         }
     }
+
+    /// The serde `kind` of this pause (`rows_deleted`, `clock_stepped_back`).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::RowsDeleted { .. } => "rows_deleted",
+            Self::ClockSteppedBack { .. } => "clock_stepped_back",
+        }
+    }
+}
+
+/// Alert code of an unrecognised (newer or corrupt) stored pause reason.
+pub const UNKNOWN_PAUSE_CODE: &str = "unknown";
+
+/// Code and kind of a stored `paused_reason` JSON value, for displays (DQ position, console,
+/// CLI): `None` when not paused (absent or `null`). A reason this build cannot parse keeps its
+/// `kind` string when it has one, with code [`UNKNOWN_PAUSE_CODE`], so it is never shown as
+/// another code.
+pub fn pause_code_and_kind(value: &serde_json::Value) -> Option<(String, String)> {
+    if value.is_null() {
+        return None;
+    }
+    if let Ok(r) = serde_json::from_value::<PauseReason>(value.clone()) {
+        return Some((r.code().to_string(), r.kind().to_string()));
+    }
+    let kind = value
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unparsed");
+    Some((UNKNOWN_PAUSE_CODE.to_string(), kind.to_string()))
+}
+
+/// `CODE(kind)`, e.g. `DSE-014(clock_stepped_back)`; see [`pause_code_and_kind`].
+pub fn pause_label(value: &serde_json::Value) -> Option<String> {
+    pause_code_and_kind(value).map(|(c, k)| format!("{c}({k})"))
 }
 
 /// One hour, the largest backward step of a TZ-naive created-at column at the DST fall-back.

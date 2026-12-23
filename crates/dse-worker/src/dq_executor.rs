@@ -210,7 +210,10 @@ impl CdcPositionProvider for StateStorePositionProvider {
                 .state
                 .get("settle_window_secs")
                 .and_then(serde_json::Value::as_u64);
-            let time_capture_paused = tc.get("paused_reason").is_some_and(|v| !v.is_null());
+            let time_capture_pause = tc
+                .get("paused_reason")
+                .and_then(dse_core::time_capture::pause_label);
+            let time_capture_paused = time_capture_pause.is_some();
             let time_lag_seconds = cp
                 .state
                 .get("lag_seconds")
@@ -230,6 +233,7 @@ impl CdcPositionProvider for StateStorePositionProvider {
                 unsettled_buckets_truncated,
                 settle_window_secs,
                 time_capture_paused,
+                time_capture_pause,
                 ..CdcPosition::default()
             }));
         }
@@ -837,6 +841,7 @@ mod tests {
         assert_eq!(pos.hw_ts_micros, Some(hw_us));
         assert_eq!(pos.unsettled_buckets, 2);
         assert!(!pos.time_capture_paused);
+        assert_eq!(pos.time_capture_pause, None);
         assert!(pos.time_lag_seconds.unwrap() >= 40);
         assert_eq!(
             dse_dq::lag::classify_count(105, 100, &pos, 0),

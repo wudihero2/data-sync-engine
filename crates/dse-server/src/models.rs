@@ -1021,6 +1021,8 @@ pub struct CheckpointSummary {
     pub last_sweep_ms: Option<i64>,
     pub last_sweep_display: Option<String>,
     pub time_paused_reason: Option<String>,
+    /// Alert code of the pause (`DSE-013`, `DSE-014`, or `unknown`), for console tags.
+    pub time_paused_code: Option<String>,
     pub reconciled_through_micros: Option<i64>,
     pub reconciled_through_display: Option<String>,
 }
@@ -1061,7 +1063,9 @@ fn format_time_pause_reason(val: &Value) -> Option<String> {
             )),
         };
     }
-    Some(format!("DSE-013: {val}"))
+    // Unrecognised (newer or corrupt) reason: never label it as another code.
+    let (code, kind) = dse_core::time_capture::pause_code_and_kind(val)?;
+    Some(format!("{code}: paused ({kind}): {val}"))
 }
 
 #[derive(Deserialize)]
@@ -1147,9 +1151,11 @@ impl CheckpointSummary {
             .map_or(0, |m| m.len());
         let last_sweep_ms = tc_obj.and_then(|tc| tc.get("last_sweep_ms").and_then(Value::as_i64));
         let last_sweep_display = last_sweep_ms.map(format_utc_millis);
-        let time_paused_reason = tc_obj
-            .and_then(|tc| tc.get("paused_reason"))
-            .and_then(format_time_pause_reason);
+        let paused_value = tc_obj.and_then(|tc| tc.get("paused_reason"));
+        let time_paused_reason = paused_value.and_then(format_time_pause_reason);
+        let time_paused_code = paused_value
+            .and_then(dse_core::time_capture::pause_code_and_kind)
+            .map(|(code, _)| code);
         let reconciled_through_micros = state
             .get("reconciled_through_micros")
             .and_then(Value::as_i64);
@@ -1222,6 +1228,7 @@ impl CheckpointSummary {
             last_sweep_ms,
             last_sweep_display,
             time_paused_reason,
+            time_paused_code,
             reconciled_through_micros,
             reconciled_through_display,
         }
@@ -1571,9 +1578,57 @@ mod tests {
             sum.reconciled_through_display.as_deref(),
             Some("2026-12-23T00:00:00Z")
         );
+        assert_eq!(sum.time_paused_code.as_deref(), Some("DSE-013"));
         let paused = sum.time_paused_reason.as_deref().unwrap();
         assert!(paused.contains("DSE-013"));
         assert!(paused.contains("oracle=7"));
         assert!(paused.contains("ledger=10"));
+    }
+
+    #[test]
+    fn checkpoint_summary_shows_the_actual_pause_code_not_always_dse_013() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 23, 1, 0, 0).unwrap();
+        let summary = |reason: serde_json::Value| {
+            let cp = Checkpoint {
+                table: "orders_time".into(),
+                token: 1,
+                state: serde_json::json!({
+                    "hw": 0,
+                    "hw_ts_micros_min": 1_766_451_570_000_000i64,
+                    "time_capture": {
+                        "hw_ts_micros": 1_766_451_570_000_000i64,
+                        "ledger": {},
+                        "paused_reason": reason
+                    }
+                }),
+            };
+            CheckpointSummary::from_checkpoint(Some(&cp), now, DEFAULT_HOLE_SUSPECT_AFTER_MS)
+        };
+        let stepped = summary(serde_json::json!({
+            "kind": "clock_stepped_back",
+            "hw_ts_micros": 1_766_451_570_000_000i64,
+            "db_now_micros": 1_766_440_000_000_000i64
+        }));
+        assert_eq!(stepped.time_paused_code.as_deref(), Some("DSE-014"));
+        let reason = stepped.time_paused_reason.unwrap();
+        assert!(reason.starts_with("DSE-014: database clock"), "{reason}");
+        assert!(!reason.contains("DSE-013"), "{reason}");
+
+        let unknown = summary(serde_json::json!({"kind": "future_thing"}));
+        assert_eq!(unknown.time_paused_code.as_deref(), Some("unknown"));
+        let reason = unknown.time_paused_reason.unwrap();
+        assert!(
+            reason.starts_with("unknown: paused (future_thing)"),
+            "{reason}"
+        );
+
+        let running = summary(serde_json::Value::Null);
+        assert_eq!(running.time_paused_code, None);
+        assert_eq!(running.time_paused_reason, None);
+
+        let api = crate::api::ApiCheckpointStatus::from(summary(serde_json::json!({
+            "kind": "rows_deleted", "bucket": 0, "oracle": 1, "ledger": 2
+        })));
+        assert_eq!(api.time_paused_code.as_deref(), Some("DSE-013"));
     }
 }

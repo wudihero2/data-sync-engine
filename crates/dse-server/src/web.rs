@@ -1244,6 +1244,7 @@ struct OverviewTableRow {
     unsettled_buckets: usize,
     last_sweep_display: String,
     time_paused_reason: String,
+    time_paused_code: String,
     reconciled_through_display: String,
     last_batch_id: String,
     lag_display: String,
@@ -1322,6 +1323,7 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
             unsettled_buckets: sum.unsettled_buckets,
             last_sweep_display: sum.last_sweep_display.unwrap_or_else(|| "-".into()),
             time_paused_reason: sum.time_paused_reason.unwrap_or_default(),
+            time_paused_code: sum.time_paused_code.unwrap_or_default(),
             reconciled_through_display: sum
                 .reconciled_through_display
                 .unwrap_or_else(|| "-".into()),
@@ -1366,6 +1368,7 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
             unsettled_buckets: sum.unsettled_buckets,
             last_sweep_display: sum.last_sweep_display.unwrap_or_else(|| "-".into()),
             time_paused_reason: sum.time_paused_reason.unwrap_or_default(),
+            time_paused_code: sum.time_paused_code.unwrap_or_default(),
             reconciled_through_display: sum
                 .reconciled_through_display
                 .unwrap_or_else(|| "-".into()),

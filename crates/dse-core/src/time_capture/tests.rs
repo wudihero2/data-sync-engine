@@ -1100,3 +1100,37 @@ fn dst_spring_forward_gap_advances_cleanly() {
     assert_eq!(st.ledger.get(&min(185)), Some(&1));
     st.validate(&cfg).unwrap();
 }
+
+#[test]
+fn pause_label_names_the_actual_code_and_kind() {
+    use serde_json::json;
+    let deleted = serde_json::to_value(PauseReason::RowsDeleted {
+        bucket: 0,
+        oracle: 1,
+        ledger: 2,
+    })
+    .unwrap();
+    let stepped = serde_json::to_value(PauseReason::ClockSteppedBack {
+        hw_ts_micros: 10,
+        db_now_micros: 1,
+    })
+    .unwrap();
+    assert_eq!(
+        pause_label(&deleted).as_deref(),
+        Some("DSE-013(rows_deleted)")
+    );
+    assert_eq!(
+        pause_label(&stepped).as_deref(),
+        Some("DSE-014(clock_stepped_back)")
+    );
+    assert_eq!(pause_label(&serde_json::Value::Null), None);
+    // A reason from a newer build is never shown as DSE-013.
+    assert_eq!(
+        pause_label(&json!({"kind": "future_thing", "x": 1})).as_deref(),
+        Some("unknown(future_thing)")
+    );
+    assert_eq!(
+        pause_label(&json!("garbage")).as_deref(),
+        Some("unknown(unparsed)")
+    );
+}

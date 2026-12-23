@@ -190,6 +190,10 @@ pub struct CdcPosition {
     /// True when time capture is paused (e.g. `DSE-013` rows deleted inside settle window).
     #[serde(default)]
     pub time_capture_paused: bool,
+    /// The pause as `CODE(kind)` (`DSE-013(rows_deleted)`, `DSE-014(clock_stepped_back)`,
+    /// `unknown(...)`), from `dse_core::time_capture::pause_label`; recorded in the position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_capture_pause: Option<String>,
 }
 
 impl CdcPosition {
@@ -215,7 +219,8 @@ impl CdcPosition {
             }
             parts.push(format!("unsettled={}", self.unsettled_buckets));
             if self.time_capture_paused {
-                parts.push("paused=DSE-013".into());
+                let label = self.time_capture_pause.as_deref().unwrap_or("unknown");
+                parts.push(format!("paused={label}"));
             }
             return parts.join(",");
         }

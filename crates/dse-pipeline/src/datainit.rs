@@ -428,8 +428,9 @@ async fn steps(
         let caught_up = match time_target {
             Some((native, at_ms)) => match &cp.time_capture {
                 Some(st) if st.is_paused() => {
+                    let code = st.paused_reason.as_ref().map_or("unknown", |r| r.code());
                     return Err(Error::InvalidInput(format!(
-                        "DataInit of {table}: time capture is paused (DSE-013); rebaseline first"
+                        "DataInit of {table}: time capture is paused ({code}); rebaseline first"
                     )));
                 }
                 Some(st) => {

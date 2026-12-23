@@ -131,7 +131,10 @@ pub async fn run_reconcile_time(
     };
     if let Some(reason) = &state.paused_reason {
         return Ok(TimeReconcileOutcome::blocked(
-            format!("time capture is paused ({reason:?}, DSE-013); rebaseline first"),
+            format!(
+                "time capture is paused ({}, {reason:?}); rebaseline first",
+                reason.code()
+            ),
             wm,
         ));
     }

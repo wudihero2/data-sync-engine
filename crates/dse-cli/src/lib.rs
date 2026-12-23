@@ -73,6 +73,8 @@ struct CheckpointStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     time_paused_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_paused_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reconciled_through_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reconciled_through_display: Option<String>,
@@ -143,13 +145,15 @@ fn format_table_list_row(t: &TableItem) -> Vec<String> {
         t.mode.clone()
     };
     let status = if let Some(reason) = &t.checkpoint.time_paused_reason {
-        if reason.contains("DSE-013") {
-            "paused(DSE-013)".into()
-        } else if reason.contains("DSE-014") {
-            "paused(DSE-014)".into()
-        } else {
-            "paused(time)".into()
-        }
+        // The server's code (DSE-013 rows deleted, DSE-014 clock step, unknown); an older
+        // server only sends the reason, which starts with `CODE: `.
+        let code = t.checkpoint.time_paused_code.clone().or_else(|| {
+            reason
+                .split_once(':')
+                .map(|(c, _)| c.trim().to_string())
+                .filter(|c| c.starts_with("DSE-"))
+        });
+        format!("paused({})", code.as_deref().unwrap_or("time"))
     } else if t.paused {
         "paused".into()
     } else {
@@ -2352,6 +2356,13 @@ mod tests {
         let t_row = format_table_list_row(&time);
         assert_eq!(t_row[2], "cdc(time,dst-risk)");
         assert_eq!(t_row[3], "paused(DSE-013)");
+        let mut stepped = time.clone();
+        stepped.checkpoint.time_paused_reason =
+            Some("DSE-014: database clock 2026-12-23T00:00:00Z is far below hw_ts".into());
+        assert_eq!(format_table_list_row(&stepped)[3], "paused(DSE-014)");
+        stepped.checkpoint.time_paused_code = Some("unknown".into());
+        stepped.checkpoint.time_paused_reason = Some("unknown: paused (future_thing)".into());
+        assert_eq!(format_table_list_row(&stepped)[3], "paused(unknown)");
         assert_eq!(t_row[4], "2026-12-23T00:00:00Z");
         assert_eq!(t_row[5], "unsettled=3");
         assert_eq!(t_row[7], "18s");

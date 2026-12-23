@@ -460,6 +460,9 @@ pub struct ApiCheckpointStatus {
     pub last_sweep_display: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_paused_reason: Option<String>,
+    /// Alert code of the pause: `DSE-013` rows deleted, `DSE-014` clock step, or `unknown`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_paused_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconciled_through_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -489,6 +492,7 @@ impl From<CheckpointSummary> for ApiCheckpointStatus {
             last_sweep_ms: s.last_sweep_ms,
             last_sweep_display: s.last_sweep_display,
             time_paused_reason: s.time_paused_reason,
+            time_paused_code: s.time_paused_code,
             reconciled_through_micros: s.reconciled_through_micros,
             reconciled_through_display: s.reconciled_through_display,
         }
