@@ -28,7 +28,10 @@ pub mod swap_receipt;
 pub mod switch;
 pub mod time_reconcile;
 
-pub use bootstrap::{BootstrapReport, TableSpec, bootstrap_table};
+pub use bootstrap::{
+    BootstrapReport, PreflightItem, PreflightOutcome, TableSpec, bootstrap_table,
+    time_preflight_checks,
+};
 pub use context::{
     DorisAdmin, OracleDorisSides, PipelineContext, PipelineSettings, ReconcileSides, SinkAdmin,
     Sinks, Stores, SyncMode, TableEntry, WallClock,

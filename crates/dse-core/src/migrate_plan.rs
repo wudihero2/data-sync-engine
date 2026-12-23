@@ -12,6 +12,8 @@ pub enum CheckStatus {
     Fail,
     /// The preflight stops at its first failure; later checks were not reached.
     Unchecked,
+    /// The check cannot run because something it depends on failed.
+    NotApplicable,
     Info,
 }
 
@@ -60,6 +62,7 @@ pub fn render(plan: &MigratePlan) -> String {
             CheckStatus::Warn => "WARN     ",
             CheckStatus::Fail => "FAIL     ",
             CheckStatus::Unchecked => "unchecked",
+            CheckStatus::NotApplicable => "n/a      ",
             CheckStatus::Info => "info     ",
         };
         out.push_str(&format!("  [{tag}] {}: {}\n", c.id, c.detail));

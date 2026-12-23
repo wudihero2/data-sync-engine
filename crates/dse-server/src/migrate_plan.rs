@@ -8,6 +8,7 @@ use crate::models::{CheckpointSummary, SyncTableConfig};
 pub use dse_core::migrate_plan::render;
 use dse_core::migrate_plan::{CheckStatus, MigratePlan, PlanCheck, PlanStep};
 use dse_core::{CdcCaptureMode, CdcCaptureSpec};
+use dse_pipeline::PreflightOutcome;
 
 /// A serial lag above this is worth waiting out before the switch (the rebaseline starts from
 /// the serial stream's last coverage point).
@@ -18,6 +19,8 @@ pub const LAG_WARN_SECS: u64 = 300;
 pub enum Preflight {
     Passed,
     Failed(String),
+    /// Every check run on its own (the dry run's normal result): all of them are reported.
+    Items(Vec<dse_pipeline::PreflightItem>),
     /// This server has no bootstrapper (the setter would refuse too).
     Unavailable,
 }
@@ -32,7 +35,7 @@ fn check(id: &str, status: CheckStatus, detail: impl Into<String>) -> PlanCheck 
 
 /// The three things the preflight verifies, in the order it verifies them. A failure message
 /// is attributed to one of them; the ones after it were not reached.
-const PREFLIGHT_CHECKS: [&str; 3] = ["created_at_index", "dst_guard", "cdc_rowid"];
+const PREFLIGHT_CHECKS: [&str; 4] = ["created_at_index", "queue_layout", "dst_guard", "cdc_rowid"];
 
 fn failed_preflight_check(msg: &str) -> &'static str {
     let m = msg.to_ascii_lowercase();
@@ -49,6 +52,7 @@ fn failed_preflight_check(msg: &str) -> &'static str {
 fn preflight_checks(p: &Preflight) -> Vec<PlanCheck> {
     let label = |id: &str| match id {
         "created_at_index" => "the queue table has an index starting with CDC_CREATED_AT",
+        "queue_layout" => "the queue table has the OP_TYPE / CDC_CREATED_AT / source columns",
         "dst_guard" => "the DST guard (time zone, created-at type, SCN column, settle window)",
         _ => "the Doris log has the cdc_rowid column",
     };
@@ -65,6 +69,23 @@ fn preflight_checks(p: &Preflight) -> Vec<PlanCheck> {
                     CheckStatus::Unchecked,
                     "this server has no table bootstrapper; the preflight cannot run here",
                 )
+            })
+            .collect(),
+        Preflight::Items(items) => PREFLIGHT_CHECKS
+            .iter()
+            .map(|id| match items.iter().find(|i| i.id == *id) {
+                Some(i) => match &i.outcome {
+                    PreflightOutcome::Ok => check(id, CheckStatus::Ok, label(id)),
+                    PreflightOutcome::Fail(m) => check(id, CheckStatus::Fail, m.clone()),
+                    PreflightOutcome::NotApplicable(m) => {
+                        check(id, CheckStatus::NotApplicable, m.clone())
+                    }
+                },
+                None => check(
+                    id,
+                    CheckStatus::Unchecked,
+                    "the preflight did not report this check",
+                ),
             })
             .collect(),
         Preflight::Failed(msg) => {
@@ -251,6 +272,15 @@ fn build_steps(
              running and keeps filling SERIAL_ID and CDC_CREATED_AT)"
                 .into(),
             Some(format!("CREATE INDEX <index> ON {queue} (CDC_CREATED_AT)")),
+        ));
+    }
+    if status_of("queue_layout") == Some(CheckStatus::Fail) {
+        steps.push((
+            "dba",
+            "Fix the queue table layout (columns OP_TYPE, CDC_CREATED_AT and every source column \
+             with the same types; see the queue_layout check for the exact problem)"
+                .into(),
+            None,
         ));
     }
     if status_of("cdc_rowid") != Some(CheckStatus::Ok) {
@@ -461,6 +491,91 @@ mod tests {
         assert_eq!(status(&p, "dst_guard"), CheckStatus::Fail);
         assert_eq!(status(&p, "created_at_index"), CheckStatus::Ok);
         assert_eq!(status(&p, "cdc_rowid"), CheckStatus::Unchecked);
+    }
+
+    fn item(id: &'static str, outcome: PreflightOutcome) -> dse_pipeline::PreflightItem {
+        dse_pipeline::PreflightItem { id, outcome }
+    }
+
+    #[test]
+    fn two_simultaneous_failures_are_both_reported() {
+        let p = build_plan(
+            &table("cdc", CdcCaptureMode::Serial),
+            &CdcCaptureSpec::time(),
+            &cp(true, 3, 0),
+            &Preflight::Items(vec![
+                item(
+                    "created_at_index",
+                    PreflightOutcome::Fail("no index with leading column CDC_CREATED_AT".into()),
+                ),
+                item("queue_layout", PreflightOutcome::Ok),
+                item("dst_guard", PreflightOutcome::Ok),
+                item(
+                    "cdc_rowid",
+                    PreflightOutcome::Fail("log lacks cdc_rowid; run dse meta add-missing".into()),
+                ),
+            ]),
+        );
+        assert!(!p.ready);
+        assert_eq!(status(&p, "created_at_index"), CheckStatus::Fail);
+        assert_eq!(status(&p, "cdc_rowid"), CheckStatus::Fail);
+        assert_eq!(status(&p, "queue_layout"), CheckStatus::Ok);
+        assert_eq!(
+            status(&p, "dst_guard"),
+            CheckStatus::Ok,
+            "nothing is left unchecked"
+        );
+        assert!(p.checks.iter().all(|c| c.status != CheckStatus::Unchecked));
+        let cmds: Vec<_> = p
+            .steps
+            .iter()
+            .filter_map(|s| s.command.as_deref())
+            .collect();
+        assert!(
+            cmds.iter().any(|c| c.starts_with("CREATE INDEX")),
+            "{cmds:?}"
+        );
+        assert!(
+            cmds.iter().any(|c| c.starts_with("dse meta add-missing")),
+            "{cmds:?}"
+        );
+        let text = render(&p);
+        assert!(
+            text.contains("[FAIL     ] created_at_index") && text.contains("[FAIL     ] cdc_rowid")
+        );
+    }
+
+    #[test]
+    fn a_broken_layout_makes_the_checks_that_need_it_not_applicable() {
+        let p = build_plan(
+            &table("cdc", CdcCaptureMode::Serial),
+            &CdcCaptureSpec::time(),
+            &cp(true, 3, 0),
+            &Preflight::Items(vec![
+                item(
+                    "created_at_index",
+                    PreflightOutcome::Fail("no index".into()),
+                ),
+                item("queue_layout", PreflightOutcome::Fail("no OP_TYPE".into())),
+                item(
+                    "dst_guard",
+                    PreflightOutcome::NotApplicable("needs layout".into()),
+                ),
+                item(
+                    "cdc_rowid",
+                    PreflightOutcome::NotApplicable("needs layout".into()),
+                ),
+            ]),
+        );
+        assert!(!p.ready);
+        assert_eq!(status(&p, "queue_layout"), CheckStatus::Fail);
+        assert_eq!(status(&p, "dst_guard"), CheckStatus::NotApplicable);
+        assert!(render(&p).contains("[n/a      ] cdc_rowid"));
+        assert!(
+            p.steps
+                .iter()
+                .any(|s| s.action.contains("queue table layout"))
+        );
     }
 
     #[test]

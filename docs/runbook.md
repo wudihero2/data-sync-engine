@@ -395,12 +395,13 @@ dse tables migrate-plan lot_hist [--settle-window-secs 3600] [--scn-column CDC_S
 | `table_mode` | 必須是 serial 的 cdc 表；已經是 time 的表不適用 |
 | `settings` | 結算窗口、SCN 欄位等參數合法（窗口必須是 60 的倍數） |
 | `created_at_index` | queue table 有以 `CDC_CREATED_AT` 開頭的索引 |
+| `queue_layout` | queue table 有 `OP_TYPE`、`CDC_CREATED_AT`（與 `CDC_SCN`），業務欄位型別和來源表一致 |
 | `dst_guard` | 時區、型別、`CDC_SCN`、結算窗口的 DST 檢查 |
 | `cdc_rowid` | Doris log 有 `cdc_rowid` |
 | `serial_lag` / `open_holes` | serial 目前的落後秒數與未關閉缺號（警告，不擋） |
 | `serial_position` | 沒有 checkpoint 就沒有 coverage point，換模式會被拒絕 |
 
-preflight 在第一個失敗就停止，後面的項目顯示 `unchecked`；修好後再跑一次。結果是 `ready` 才進行下一步。
+乾跑會把每個檢查各跑一次並全部列出（索引、queue table 欄位、DST、`cdc_rowid` 各自獨立，一次看完所有問題）；只有某項依賴的前提失敗時才顯示 `n/a`（例如 queue table 欄位不對，就無法判斷 DST）。真正的 `cdc-capture` 切換仍然在第一個失敗就拒絕。結果是 `ready` 才進行下一步。
 
 ### 7.2 建議的順序（先換 DSE 的模式，再換 trigger）
 

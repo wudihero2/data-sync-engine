@@ -1054,6 +1054,24 @@ async fn migrate_body(
         refused.is_err(),
         "the preflight must refuse a queue table without a created-at index"
     );
+    // The dry run (migrate-plan) reports every check, not only the first failure.
+    let dry = dse_pipeline::time_preflight_checks(&src, &doris, &time_spec)
+        .await
+        .unwrap();
+    let outcome = |items: &[dse_pipeline::PreflightItem], id: &str| {
+        items.iter().find(|i| i.id == id).unwrap().outcome.clone()
+    };
+    assert!(matches!(
+        outcome(&dry, "created_at_index"),
+        dse_pipeline::PreflightOutcome::Fail(_)
+    ));
+    for id in ["queue_layout", "dst_guard", "cdc_rowid"] {
+        assert_eq!(
+            outcome(&dry, id),
+            dse_pipeline::PreflightOutcome::Ok,
+            "{id}"
+        );
+    }
     // The refused preflight must not have switched the registered table.
     assert!(ctx.table(&table).unwrap().cdc_capture.is_default());
 
@@ -1079,6 +1097,14 @@ async fn migrate_body(
     tokio::time::sleep(Duration::from_secs(5)).await;
     // 2. The DBA indexes the queue table (old trigger still writing SERIAL_ID).
     on_oracle(dba_prepare_queue).await.unwrap();
+    let dry = dse_pipeline::time_preflight_checks(&src, &doris, &time_spec)
+        .await
+        .unwrap();
+    assert!(
+        dry.iter()
+            .all(|i| i.outcome == dse_pipeline::PreflightOutcome::Ok),
+        "after the DBA's index every check passes: {dry:?}"
+    );
     tokio::time::sleep(Duration::from_secs(4)).await;
     // 3. The DBA swaps the trigger: from now on the queue rows have no SERIAL_ID. The serial
     //    stream sees nothing new; the rows exist only for time capture.

@@ -3206,8 +3206,8 @@ async fn api_tables_migrate_plan(
                 };
                 let mut next = table.clone();
                 next.cdc_capture = target.clone();
-                match bootstrapper.bootstrap(&next, source.as_ref()).await {
-                    Ok(_) => crate::migrate_plan::Preflight::Passed,
+                match bootstrapper.time_preflight(&next, source.as_ref()).await {
+                    Ok(items) => crate::migrate_plan::Preflight::Items(items),
                     Err(e) => crate::migrate_plan::Preflight::Failed(e.to_string()),
                 }
             }
