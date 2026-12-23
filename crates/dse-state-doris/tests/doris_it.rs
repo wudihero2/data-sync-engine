@@ -361,10 +361,14 @@ async fn console_stores_conformance() {
     let run = tokio::spawn({
         let s = stores.clone();
         async move {
-            conformance::audit_store(|| s[0].audit_store()).await;
-            conformance::session_store(|| s[1].session_store()).await;
-            conformance::api_token_store(|| s[2].api_token_store()).await;
-            conformance::approval_store(|| s[3].approval_store()).await;
+            // Four suites on four separate databases and table sets; run them together
+            // (four clients in total) rather than back to back.
+            tokio::join!(
+                conformance::audit_store(|| s[0].audit_store()),
+                conformance::session_store(|| s[1].session_store()),
+                conformance::api_token_store(|| s[2].api_token_store()),
+                conformance::approval_store(|| s[3].approval_store()),
+            );
         }
     })
     .await;
@@ -382,6 +386,7 @@ async fn console_stores_conformance() {
 async fn state_store_and_config_store_large_payload_round_trip() {
     let Some(env) = load_env() else { return };
     let pool = make_pool(&env);
+    let t0 = std::time::Instant::now();
     let db = unique_db_name();
     create_temp_db(&pool, &db).await;
 
@@ -416,6 +421,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             "test payload must exceed 4 MiB"
         );
 
+        eprintln!("[large] payload built {:?}", t0.elapsed());
         let cp = Checkpoint {
             table: ".dse-meta-leader-snapshot".into(),
             token: 7,
@@ -426,6 +432,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             .await
             .expect("save 4+ MiB checkpoint");
 
+        eprintln!("[large] ckpt saved {:?}", t0.elapsed());
         // Lower-token stale write must not overwrite the large chunked checkpoint.
         let stale = Checkpoint {
             table: ".dse-meta-leader-snapshot".into(),
@@ -441,6 +448,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             Some(cp)
         );
 
+        eprintln!("[large] stale+load {:?}", t0.elapsed());
         // Large ConfigStore entry round-trips and enforces CAS version checks.
         let v1 = config_store
             .put("large:snapshot", None, big_snapshot.clone())
@@ -459,6 +467,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
         assert_eq!(loaded.version, 1);
         assert_eq!(loaded.value, big_snapshot);
 
+        eprintln!("[large] config put/get {:?}", t0.elapsed());
         // Transition back to an inline value under CAS.
         let v2 = config_store
             .put("large:snapshot", Some(1), json!({"compact": true}))
@@ -489,6 +498,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
 async fn coalesced_concurrent_saves_higher_token_wins_and_get_many_binds() {
     let Some(env) = load_env() else { return };
     let pool = make_pool(&env);
+    let t0 = std::time::Instant::now();
     let db = unique_db_name();
     create_temp_db(&pool, &db).await;
 
@@ -500,6 +510,7 @@ async fn coalesced_concurrent_saves_higher_token_wins_and_get_many_binds() {
         .await
         .expect("init DorisConfigStore");
 
+    eprintln!("[coalesce] setup {:?}", t0.elapsed());
     let run = tokio::spawn(async move {
         // Two concurrent saves to the same table with different tokens (lower first, then higher).
         let low = Checkpoint {
@@ -523,6 +534,7 @@ async fn coalesced_concurrent_saves_higher_token_wins_and_get_many_binds() {
             Some(high)
         );
 
+        eprintln!("[coalesce] first pair {:?}", t0.elapsed());
         // Reverse arrival order (higher first, then lower): higher token must still win.
         let newer = Checkpoint {
             table: "mfg__coalesce_same".into(),
@@ -546,15 +558,23 @@ async fn coalesced_concurrent_saves_higher_token_wins_and_get_many_binds() {
         );
 
         // Live `get_many` with fixed-bucket prepared binds across varied sizes (1, 17, 70).
-        let mut keys = Vec::with_capacity(70);
-        for i in 0..70usize {
-            let k = format!("sync_table:live_{i:03}");
+        eprintln!("[coalesce] second pair {:?}", t0.elapsed());
+        // 70 looked-up keys reach every IN bucket (16, 64, 256). Every `put` is serialized by the
+        // store's write lock and costs about 0.8 s on live Doris, so only seven of the keys
+        // exist, placed at bucket edges and the ends; the rest must come back as `None`, in
+        // order. Binds, ordering and missing-key handling over 3,000 keys are asserted by the
+        // offline mock test.
+        let keys: Vec<String> = (0..70usize)
+            .map(|i| format!("sync_table:live_{i:03}"))
+            .collect();
+        let present = [0usize, 15, 16, 32, 63, 64, 69];
+        for &i in &present {
             config_store
-                .put(&k, None, json!({"idx": i}))
+                .put(&keys[i], None, json!({"idx": i}))
                 .await
                 .expect("put config");
-            keys.push(k);
         }
+        eprintln!("[coalesce] seeded {:?}", t0.elapsed());
         for size in [1usize, 17, 70] {
             let got = config_store
                 .get_many(&keys[..size])
@@ -562,7 +582,11 @@ async fn coalesced_concurrent_saves_higher_token_wins_and_get_many_binds() {
                 .expect("get_many");
             assert_eq!(got.len(), size);
             for (i, entry) in got.iter().enumerate() {
-                assert_eq!(entry.as_ref().unwrap().value, json!({"idx": i}));
+                if present.contains(&i) {
+                    assert_eq!(entry.as_ref().unwrap().value, json!({"idx": i}));
+                } else {
+                    assert!(entry.is_none(), "key {i} must be missing");
+                }
             }
         }
         let mixed = config_store

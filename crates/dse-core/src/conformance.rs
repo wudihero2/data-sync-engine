@@ -3,14 +3,23 @@
 use crate::{Error, Split, SplitPayload, traits::*};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-const TTL: Duration = Duration::from_secs(10);
+// Short enough that real-clock backends (PostgreSQL) wait seconds, not tens of
+// seconds, yet far above statement latency (milliseconds) so held leases stay held.
+const TTL: Duration = Duration::from_secs(5);
+const HALF_TTL: Duration = Duration::from_millis(2500);
+// 55 percent of TTL: two steps pass the first TTL, while a heartbeat after the first keeps its
+// worker alive.
+const HEARTBEAT_STEP: Duration = Duration::from_millis(2750);
+// The inspector suite runs many statements between electing its leader and expiring it, so its
+// leader and leases get a longer TTL than the single-operation suites.
+const INSPECTOR_TTL: Duration = Duration::from_secs(8);
 pub async fn lease_store<T: LeaseStore>(factory: impl Fn() -> T, advance: impl Fn(Duration)) {
     let s = factory();
     let a = s.acquire("x", "a", TTL).await.unwrap().unwrap();
     assert!(s.acquire("x", "b", TTL).await.unwrap().is_none());
-    advance(Duration::from_secs(5));
+    advance(HALF_TTL);
     s.renew(&a, TTL).await.unwrap();
-    advance(Duration::from_secs(5));
+    advance(HALF_TTL);
     assert!(s.acquire("x", "b", TTL).await.unwrap().is_none());
     advance(TTL);
     let b = s.acquire("x", "b", TTL).await.unwrap().unwrap();
@@ -347,9 +356,9 @@ pub async fn worker_registry<T: WorkerRegistry>(
     assert!(list[0].expires_at > list[0].heartbeat_at);
 
     // Advance half TTL and heartbeat w1 only; then advance past w2's original TTL
-    advance(Duration::from_secs(6));
+    advance(HEARTBEAT_STEP);
     reg.heartbeat(&w1.id, TTL).await.unwrap();
-    advance(Duration::from_secs(6));
+    advance(HEARTBEAT_STEP);
 
     let alive = reg.list_workers().await.unwrap();
     assert_eq!(alive.len(), 1);
@@ -389,13 +398,13 @@ pub async fn runtime_inspector<T, S, F, Fut>(
     F: FnOnce(T, Duration) -> Fut,
     Fut: std::future::Future<Output = Lease>,
 {
-    const WORKER_TTL: Duration = Duration::from_secs(2);
+    const WORKER_TTL: Duration = Duration::from_secs(1);
 
     let coord = coord_factory();
     let state = state_factory();
 
     // 0. Elect / wait for an active leader before touching WorkQueue or LeaseStore
-    let leader_l = ensure_leader(coord.clone(), TTL).await;
+    let leader_l = ensure_leader(coord.clone(), INSPECTOR_TTL).await;
     let cur_leader = RuntimeInspector::current_leader(&coord)
         .await
         .unwrap()
@@ -436,7 +445,7 @@ pub async fn runtime_inspector<T, S, F, Fut>(
     assert!(pending.iter().all(|w| w.state == WorkItemState::Pending));
 
     // Highest est_rows (id=20) is leased first
-    let leased = coord.lease("reader-a", 1, TTL).await.unwrap();
+    let leased = coord.lease("reader-a", 1, INSPECTOR_TTL).await.unwrap();
     assert_eq!(leased.len(), 1);
     assert_eq!(leased[0].split.id, 20);
     let after_lease = RuntimeInspector::list_work_items(&coord, 100)
@@ -458,7 +467,7 @@ pub async fn runtime_inspector<T, S, F, Fut>(
     assert!(w20_done.failure_reason.is_none());
 
     // 1b. Terminal failure -> Failed with reason, excluded from active list, then explicit rerun
-    let leased_s1 = coord.lease("reader-b", 1, TTL).await.unwrap();
+    let leased_s1 = coord.lease("reader-b", 1, INSPECTOR_TTL).await.unwrap();
     assert_eq!(leased_s1.len(), 1);
     assert_eq!(leased_s1[0].split.id, 10);
     coord
@@ -489,7 +498,7 @@ pub async fn runtime_inspector<T, S, F, Fut>(
     assert!(after_rerun[0].failure_reason.is_none());
 
     // 2. Leases via LeaseStore + RuntimeInspector::list_leases
-    let enum_l = LeaseStore::acquire(&coord, "enum:t1", "worker-x", TTL)
+    let enum_l = LeaseStore::acquire(&coord, "enum:t1", "worker-x", INSPECTOR_TTL)
         .await
         .unwrap()
         .unwrap();
@@ -550,8 +559,8 @@ pub async fn runtime_inspector<T, S, F, Fut>(
             .is_some()
     );
 
-    // 6. Leader expires after remaining TTL
-    advance(TTL);
+    // 6. Leader expires after remaining INSPECTOR_TTL
+    advance(INSPECTOR_TTL);
     assert!(
         RuntimeInspector::current_leader(&coord)
             .await
