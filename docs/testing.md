@@ -14,7 +14,7 @@ Use `scripts/it.sh --chunk coord-pg` to run just the PostgreSQL coordination che
 
 * Host chunks are `postgres-s3-health`, `coord-pg`, `state-pg`, `state-s3`, `state-doris`, `purge-doris`, `server` and `sink-doris`. The server suite includes the simulated Kubernetes matrix.
 * `storage-matrix` runs the worker matrix with SQLite, PG and S3 coordination. `s3-cas` checks status codes, stale writes, and the winning object in a 20-writer race. `helm-and-alerts` runs Helm and promtool without a cluster.
-* Oracle runner chunks are `oracle-source`, `oracle-dq`, `oracle-reconcile`, `oracle-bench`, `worker-all`, `pipeline`, `systest`, `chaos` and `scale-out`. Each receives fresh Oracle accounts. The `oracle-source` chunk includes a cursor-reuse test that reads up to 2,049 CDC holes and varies snapshot split counts. The disposable catalog reader checks SQL IDs and loads in `V$SQL` and measures hard parses in `V$MYSTAT` after warming the same session and changing the bind values. See the [Oracle SQL audit](oracle-sql-audit.md).
+* Oracle runner chunks are `oracle-source`, `oracle-dq`, `oracle-reconcile`, `oracle-bench`, `worker-all`, `pipeline`, `pipeline-time`, `systest`, `chaos` and `scale-out`. Each receives fresh Oracle accounts. The `oracle-source` chunk includes a cursor-reuse test that reads up to 2,049 CDC holes and varies snapshot split counts. The disposable catalog reader checks SQL IDs and loads in `V$SQL` and measures hard parses in `V$MYSTAT` after warming the same session and changing the bind values. See the [Oracle SQL audit](oracle-sql-audit.md).
 
 The short storage matrix starts a server per coordination and metadata pair, opens the selected checkpoint reader for each cell and boots a fresh worker each time. Set `DSE_IT_SHORT=0` to rebuild both bundles per cell. The short pipeline workload stops extra writes after at least 100 operations per writer once the scenario reaches its join point. Both switch directions, deliberate stalls, rollback, the long transaction and final comparisons remain. Short chaos and scale-out use ten tables, including both fault targets. Full runs use twenty. Short system tests use the production default of 32 Doris writer slots per worker. Short chaos halves the planned event offsets, keeps all six injections, and allows 135 seconds plus convergence. Scale-out still uses 2 → 5 → 2 workers with 12 seconds each for warmup and tail. Real lease TTLs and takeover bounds are unchanged.
 
@@ -52,6 +52,14 @@ Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 
 | `pipeline` (`dse-pipeline/distributed`, `e2e_it`) | 93.5–95.2 s | 368–377 s | Two-source switch + long-tx E2E |
 | `server` (`dse-server/*_it`) | 67.9 s | 273 s | Six live PG/Doris server integration binaries |
 
+### CDC time capture (Tier 0 and Tier 1)
+
+Time capture (`cdc_capture.mode = time`, see [CDC time capture](cdc-time-capture.md)) has three test layers, all wired into the tiers above:
+
+* Tier 0 simulation: `cargo test --offline -p dse-engine --test time_capture` (about 1 to 4 s). It covers a fresh table, a late commit captured exactly once, a crash between the log write and the checkpoint, a burst wider than `max_span` after an outage, a deleted queue row that pauses the table with `DSE-013`, tables with and without B rows and with `CDC_SCN`, the serial to time rebaseline (and the refusals), a database clock stepping back, and a seeded random workload (4 seeds × B rows on/off, with late commits, crashes, outages and SCN-ordered clock steps).
+* Tier 0 load budget: `cargo test --offline -p dse-engine --test time_capture_load_budget` (milliseconds). See the Oracle rows in the budget table below.
+* Tier 1 live: `scripts/it.sh --chunk pipeline-time` runs `crates/dse-pipeline/tests/time_capture_it.rs` in the Oracle container (about 90 s, most of it waiting for the late row's minute bucket). It creates a random `TU_*` table with the U-only trigger template and a `TB_*` table with the B+U template, applies a workload with primary key changes plus a transaction that commits 8 s late, checks that `raw_v` equals the source and that every queue ROWID is in the log exactly once, then drops the Oracle tables and the `dse_it_*` databases.
+
 ### Swap receipts (Tier 0)
 
 `crates/dse-pipeline/tests/swap_receipt.rs` runs offline with FakeOracle and FakeDoris under `cargo test`. It was added after the audit above and is not in its count. It covers a DataInit whose swap commits but whose acknowledgement is lost: the retry completes with no second rebuild and the same backup count. A crash before the swap makes the retry rebuild and swap exactly once. An older backup on `X__shadow` is never taken as this job's swap. A Full with a lost acknowledgement also completes on retry. The unit tests in `crates/dse-pipeline/src/swap_receipt.rs` check the match rule and the per-table bound, and `crates/dse-sink-doris/src/swap.rs` checks the marker parsing.
@@ -70,6 +78,7 @@ cargo test --offline -p dse-coord-k8s --test load_budget
 cargo test --offline -p dse-coord-k8s --test leader_memory -- --nocapture   # prints snapshot size
 cargo test --offline -p dse-worker --test load_budget -- --nocapture   # prints measured rates
 cargo test --offline -p dse-engine --test cdc_load_budget
+cargo test --offline -p dse-engine --test time_capture_load_budget
 cargo test --offline -p dse-pipeline --test cdc_idle_budget -- --nocapture
 ```
 
@@ -87,6 +96,9 @@ cargo test --offline -p dse-pipeline --test cdc_idle_budget -- --nocapture
 | S3/MinIO | metaStore `config_version` poll | one GET per poll, no LIST | `config_version_poll_is_one_get_per_interval` |
 | Oracle | idle CDC streams | `poll_interval` floor 200 ms; idle backoff `poll -> 5 s` (±25%): ≤ 17 `MAX(SERIAL_ID)` probes per idle table per minute (100 tables: ≤ 1,700, not 12,000); a new row is still read within 6.3 s | `dse-pipeline` `idle_cdc_streams_back_off`, `poll_interval_has_a_floor` |
 | Oracle | CDC hole re-reads | by hole age: every step < 5 s, 2 s < 60 s, 15 s < 10 min, 60 s after, 15 min past `hole_suspect_after`; one permanent hole ≤ 130 reads in 2 h (not 7,200). The hole stays tracked and suspect; a commit 90 min late is applied within 15 min | `dse-engine` `permanent_hole_rereads_back_off_and_the_hole_stays_tracked`, `dse-core` `cdc_holes` unit tests and proptest |
+| Oracle | idle time-capture stream | one statement per poll (`SYSTIMESTAMP` and `MAX(created_at)` together, no binds), plus one bucket-count statement per `sweep_interval` | `dse-engine` `time_capture_load_budget` `idle_poll_is_one_probe` |
+| Oracle | busy time-capture stream | per poll one probe, one capped index-only estimate and at most `MAX_SPLITS` range reads, each range ≤ `max_span` | `busy_poll_is_probe_estimate_and_bounded_reads` |
+| Oracle | time-capture sweep | settled: one bucket count over ≤ the settle window; with late rows: ≤ 16 one-bucket ROWID lists per sweep (≤ 100,000 ROWIDs each) and fetches of ≤ 256 ROWIDs in fixed 16/64/256 bind shapes | `settled_sweep_is_one_bucket_count`, `late_rows_cost_one_rowid_list_per_bucket_and_chunked_fetches` |
 | Oracle | CDC tail | `max_poll_serials = N`: every tail read asks for ≤ `N` serials; a sequence jump wider than `N` does not stall | `cdc_tail_caps_the_source_range_and_never_stalls` |
 | Engine memory | CDC pending rows | byte trigger uses real Arrow buffer size: 20 × 16 KiB rows flush at 256 KiB, narrow rows wait for the time trigger | `wide_rows_flush_at_real_arrow_bytes` |
 | Coordination store | backlog reader with full concurrency slots | 50 ms → 500 ms jittered wait: ≤ 30 polls in 10 s (was 500) | `dse-pipeline` `backlog_reader_waits_back_off_with_jitter` |

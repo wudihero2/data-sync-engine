@@ -33,6 +33,8 @@ fn table() -> SyncTableConfig {
         meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
         meta_columns_version: 1,
         max_wait_ms: None,
+        cdc_capture: Default::default(),
+        accept_dst_fallback_risk: false,
     }
 }
 
@@ -558,6 +560,10 @@ async fn api_identity_change_previews_submits_and_validates() {
         ),
         (
             serde_json::json!({"changes": {"name": "x"}, "reason": "r"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({"changes": {"cdc_capture": {"mode": "time"}}, "reason": "r"}),
             StatusCode::BAD_REQUEST,
         ),
         (

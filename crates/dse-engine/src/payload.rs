@@ -26,6 +26,7 @@ use arrow::array::{
 use arrow::compute::interleave;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
+use dse_core::time_capture::CdcCaptureMode;
 use dse_core::{Error, RecordBatch, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -126,6 +127,9 @@ pub struct CdcColumns {
     pub serial_id: String,
     pub op: String,
     pub created_at: String,
+    /// Optional `CDC_SCN` column of a time-mode queue table (orders `__seq` when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scn: Option<String>,
 }
 
 impl Default for CdcColumns {
@@ -134,9 +138,14 @@ impl Default for CdcColumns {
             serial_id: "SERIAL_ID".into(),
             op: "OP_TYPE".into(),
             created_at: "CDC_CREATED_AT".into(),
+            scn: None,
         }
     }
 }
+
+/// Name of the `ROWIDTOCHAR(ROWID)` column in time-mode CDC read batches (the Oracle reader's
+/// `CDC_ROWID_ALIAS`).
+pub const CDC_ROWID_COLUMN: &str = "CDC_ROWID";
 
 /// What the engine needs to know about one synced table.
 ///
@@ -159,6 +168,13 @@ pub struct TableSchema {
     pub meta: MetaColumnNames,
     /// Watermark column for `BatchIncr` (timestamp, date or integer milliseconds).
     pub watermark_column: Option<String>,
+    /// How the CDC queue table is captured (`Serial` unless set with
+    /// [`Self::with_capture_mode`]).
+    pub capture_mode: CdcCaptureMode,
+    /// Time zone of a TZ-naive time-capture `CDC_CREATED_AT` column: the reader's native
+    /// coordinates are this zone's wall clock (`None`: UTC, an explicit-TZ column). See
+    /// [`crate::native_time`].
+    pub created_at_tz: Option<chrono_tz::Tz>,
 }
 
 impl TableSchema {
@@ -176,9 +192,30 @@ impl TableSchema {
             cdc,
             meta,
             watermark_column: None,
+            capture_mode: CdcCaptureMode::Serial,
+            created_at_tz: None,
         };
         s.validate()?;
         Ok(s)
+    }
+
+    pub fn with_capture_mode(mut self, mode: CdcCaptureMode) -> Self {
+        self.capture_mode = mode;
+        self
+    }
+
+    pub fn with_created_at_tz(mut self, tz: Option<chrono_tz::Tz>) -> Self {
+        self.created_at_tz = tz;
+        self
+    }
+
+    /// Native micros (see [`crate::native_time`]) of the UTC instant `utc_us`.
+    pub fn native_created_us(&self, utc_us: i64) -> i64 {
+        crate::native_time::utc_to_native(self.created_at_tz, utc_us)
+    }
+
+    pub fn is_time_mode(&self) -> bool {
+        self.capture_mode == CdcCaptureMode::Time
     }
 
     pub fn with_watermark(mut self, column: impl Into<String>) -> Result<Self> {
@@ -261,6 +298,20 @@ impl TableSchema {
         f.push(Field::new(&self.cdc.serial_id, DataType::Int64, false));
         f.push(Field::new(&self.cdc.op, DataType::Utf8, false));
         f.push(Field::new(&self.cdc.created_at, utc_us(), false));
+        Arc::new(Schema::new(f))
+    }
+
+    /// Source columns (nullable) plus the time-mode CDC columns: [`CDC_ROWID_COLUMN`], op,
+    /// created-at and the optional SCN (`Int64`). Columns are looked up by name, so a reader
+    /// may put them in any order.
+    pub fn time_cdc_arrow_schema(&self) -> SchemaRef {
+        let mut f = self.source_fields(true);
+        f.push(Field::new(CDC_ROWID_COLUMN, DataType::Utf8, false));
+        f.push(Field::new(&self.cdc.op, DataType::Utf8, false));
+        f.push(Field::new(&self.cdc.created_at, utc_us(), false));
+        if let Some(scn) = &self.cdc.scn {
+            f.push(Field::new(scn, DataType::Int64, false));
+        }
         Arc::new(Schema::new(f))
     }
 
@@ -372,6 +423,78 @@ impl<'a> CdcColumnsView<'a> {
 
     pub fn created_us(&self, i: usize) -> i64 {
         self.created.value(i)
+    }
+}
+
+/// Typed access to the CDC columns of a time-mode read batch.
+pub struct TimeCdcView<'a> {
+    rowid: &'a StringArray,
+    op: &'a StringArray,
+    created: &'a TimestampMicrosecondArray,
+    scn: Option<&'a Int64Array>,
+}
+
+impl<'a> TimeCdcView<'a> {
+    pub fn new(schema: &TableSchema, batch: &'a RecordBatch) -> Result<Self> {
+        fn col<'b, T: 'static>(
+            schema: &TableSchema,
+            batch: &'b RecordBatch,
+            name: &str,
+        ) -> Result<&'b T> {
+            batch
+                .column_by_name(name)
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "{}: time CDC batch has no column {name}",
+                        schema.table
+                    ))
+                })?
+                .as_any()
+                .downcast_ref::<T>()
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "{}: time CDC column {name} has the wrong type",
+                        schema.table
+                    ))
+                })
+        }
+        Ok(Self {
+            rowid: col(schema, batch, CDC_ROWID_COLUMN)?,
+            op: col(schema, batch, &schema.cdc.op)?,
+            created: col(schema, batch, &schema.cdc.created_at)?,
+            scn: match &schema.cdc.scn {
+                Some(s) => Some(col(schema, batch, s)?),
+                None => None,
+            },
+        })
+    }
+
+    pub fn rowid(&self, i: usize) -> Result<&'a str> {
+        if self.rowid.is_null(i) || self.rowid.value(i).is_empty() {
+            return Err(Error::InvalidInput("time CDC row without a ROWID".into()));
+        }
+        Ok(self.rowid.value(i))
+    }
+
+    pub fn op(&self, i: usize) -> Result<CdcOp> {
+        CdcOp::parse(self.op.value(i).trim())
+    }
+
+    pub fn created_us(&self, i: usize) -> i64 {
+        self.created.value(i)
+    }
+
+    /// `CDC_SCN` when the table has it (a NULL SCN is an error: the order would be undefined).
+    pub fn scn(&self, i: usize) -> Result<Option<u64>> {
+        match self.scn {
+            None => Ok(None),
+            Some(a) if a.is_null(i) => Err(Error::InvalidInput(
+                "time CDC row with a NULL CDC_SCN".into(),
+            )),
+            Some(a) => u64::try_from(a.value(i))
+                .map(Some)
+                .map_err(|_| Error::InvalidInput(format!("negative CDC_SCN {}", a.value(i)))),
+        }
     }
 }
 

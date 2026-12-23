@@ -161,6 +161,7 @@ impl Cluster {
             meta_version: Some(1),
             epoch_start_serial: None,
             max_wait_ms: None,
+            cdc_capture: Default::default(),
         })
         .unwrap();
         ctx

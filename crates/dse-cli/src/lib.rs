@@ -701,197 +701,247 @@ async fn execute(
             }
         },
 
-        Command::Tables { action } => {
-            match action {
-                TablesAction::List => {
-                    let items: Vec<TableItem> = api.get_json("/api/v1/tables").await?;
-                    if cli.json {
-                        write_json(out, &items).map_err(io_err)?;
-                    } else {
-                        let rows: Vec<Vec<String>> = items
-                            .into_iter()
-                            .map(|t| {
-                                let hw = if t.checkpoint.has_checkpoint {
-                                    t.checkpoint.high_watermark.to_string()
-                                } else {
-                                    "-".into()
-                                };
-                                let batch = if t.checkpoint.has_checkpoint {
-                                    t.checkpoint.last_batch_id.to_string()
-                                } else {
-                                    "-".into()
-                                };
-                                vec![
-                                    t.name,
-                                    t.source,
-                                    t.mode,
-                                    if t.paused { "paused" } else { "active" }.into(),
-                                    hw,
-                                    format!(
-                                        "{}/{}",
-                                        t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
-                                    ),
-                                    batch,
-                                    t.checkpoint.lag_display,
-                                ]
-                            })
-                            .collect();
-                        write_table(
-                            out,
-                            &[
-                                "TABLE",
-                                "SOURCE",
-                                "MODE",
-                                "STATUS",
-                                "HW",
-                                "HOLES/SUSPECT",
-                                "LAST_BATCH",
-                                "LAG",
-                            ],
-                            &rows,
-                        )
-                        .map_err(io_err)?;
-                    }
-                }
-                TablesAction::Show { name } => {
-                    let seg = validate_path_segment("table name", &name)?;
-                    let t: TableItem = api.get_json(&format!("/api/v1/tables/{seg}")).await?;
-                    if cli.json {
-                        write_json(out, &t).map_err(io_err)?;
-                    } else {
-                        let rows = vec![
-                            vec!["name".into(), t.name],
-                            vec!["version".into(), t.version.to_string()],
-                            vec!["source".into(), t.source],
-                            vec!["mode".into(), t.mode],
-                            vec!["src_table".into(), t.src_table],
+        Command::Tables { action } => match action {
+            TablesAction::List => {
+                let items: Vec<TableItem> = api.get_json("/api/v1/tables").await?;
+                if cli.json {
+                    write_json(out, &items).map_err(io_err)?;
+                } else {
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|t| {
+                            let hw = if t.checkpoint.has_checkpoint {
+                                t.checkpoint.high_watermark.to_string()
+                            } else {
+                                "-".into()
+                            };
+                            let batch = if t.checkpoint.has_checkpoint {
+                                t.checkpoint.last_batch_id.to_string()
+                            } else {
+                                "-".into()
+                            };
                             vec![
-                                "cdc_table".into(),
-                                t.cdc_table.unwrap_or_else(|| "-".into()),
-                            ],
-                            vec!["uk_cols".into(), t.uk_cols.join(",")],
-                            vec![
-                                "seq_column".into(),
-                                t.seq_column.unwrap_or_else(|| "-".into()),
-                            ],
-                            vec!["group_commit".into(), t.group_commit],
-                            vec!["two_phase_commit".into(), t.two_phase_commit.to_string()],
-                            vec![
-                                "max_wait_ms".into(),
-                                t.max_wait_ms
-                                    .map(|ms| format!("{ms} ms"))
-                                    .unwrap_or_else(|| "-".into()),
-                            ],
-                            vec!["paused".into(), t.paused.to_string()],
-                            vec![
-                                "checkpoint.has_checkpoint".into(),
-                                t.checkpoint.has_checkpoint.to_string(),
-                            ],
-                            vec![
-                                "checkpoint.high_watermark".into(),
-                                t.checkpoint.high_watermark.to_string(),
-                            ],
-                            vec![
-                                "checkpoint.holes".into(),
+                                t.name,
+                                t.source,
+                                t.mode,
+                                if t.paused { "paused" } else { "active" }.into(),
+                                hw,
                                 format!(
-                                    "{} (suspect={})",
+                                    "{}/{}",
                                     t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
                                 ),
-                            ],
-                            vec![
-                                "checkpoint.last_batch_id".into(),
-                                t.checkpoint.last_batch_id.to_string(),
-                            ],
-                            vec!["checkpoint.lag".into(), t.checkpoint.lag_display],
-                        ];
-                        write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                                batch,
+                                t.checkpoint.lag_display,
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "TABLE",
+                            "SOURCE",
+                            "MODE",
+                            "STATUS",
+                            "HW",
+                            "HOLES/SUSPECT",
+                            "LAST_BATCH",
+                            "LAG",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::Show { name } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let t: TableItem = api.get_json(&format!("/api/v1/tables/{seg}")).await?;
+                if cli.json {
+                    write_json(out, &t).map_err(io_err)?;
+                } else {
+                    let rows = vec![
+                        vec!["name".into(), t.name],
+                        vec!["version".into(), t.version.to_string()],
+                        vec!["source".into(), t.source],
+                        vec!["mode".into(), t.mode],
+                        vec!["src_table".into(), t.src_table],
+                        vec![
+                            "cdc_table".into(),
+                            t.cdc_table.unwrap_or_else(|| "-".into()),
+                        ],
+                        vec!["uk_cols".into(), t.uk_cols.join(",")],
+                        vec![
+                            "seq_column".into(),
+                            t.seq_column.unwrap_or_else(|| "-".into()),
+                        ],
+                        vec!["group_commit".into(), t.group_commit],
+                        vec!["two_phase_commit".into(), t.two_phase_commit.to_string()],
+                        vec![
+                            "max_wait_ms".into(),
+                            t.max_wait_ms
+                                .map(|ms| format!("{ms} ms"))
+                                .unwrap_or_else(|| "-".into()),
+                        ],
+                        vec!["paused".into(), t.paused.to_string()],
+                        vec![
+                            "checkpoint.has_checkpoint".into(),
+                            t.checkpoint.has_checkpoint.to_string(),
+                        ],
+                        vec![
+                            "checkpoint.high_watermark".into(),
+                            t.checkpoint.high_watermark.to_string(),
+                        ],
+                        vec![
+                            "checkpoint.holes".into(),
+                            format!(
+                                "{} (suspect={})",
+                                t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
+                            ),
+                        ],
+                        vec![
+                            "checkpoint.last_batch_id".into(),
+                            t.checkpoint.last_batch_id.to_string(),
+                        ],
+                        vec!["checkpoint.lag".into(), t.checkpoint.lag_display],
+                    ];
+                    write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                }
+            }
+            TablesAction::Create(args) => {
+                let uk_cols: Vec<String> = args
+                    .uk_cols
+                    .iter()
+                    .flat_map(|s| s.split(','))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let meta_columns = parse_key_value_overrides(&args.meta_overrides)?;
+                let payload = json!({
+                    "name": args.name,
+                    "source": args.source,
+                    "mode": args.mode,
+                    "src_table": args.src_table,
+                    "cdc_table": args.cdc_table,
+                    "uk_cols": uk_cols,
+                    "seq_column": args.seq_column,
+                    "group_commit": args.group_commit,
+                    "two_phase_commit": args.two_phase_commit,
+                    "paused": args.paused,
+                    "max_wait_ms": args.max_wait_ms,
+                    "meta_columns": meta_columns,
+                    "meta_columns_version": 1,
+                });
+                let item: TableItem = api.post_json("/api/v1/tables", &payload).await?;
+                if cli.json {
+                    write_json(out, &item).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "created table '{}' (source={}, mode={}, version={})",
+                        item.name, item.source, item.mode, item.version
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::CdcCapture(args) => {
+                let seg = validate_path_segment("table name", &args.name)?;
+                let mut payload = json!({ "mode": args.mode });
+                for (k, v) in [
+                    ("settle_window_secs", args.settle_window_secs),
+                    ("sweep_interval_secs", args.sweep_interval_secs),
+                    ("safety_lag_ms", args.safety_lag_ms),
+                    ("max_span_secs", args.max_span_secs),
+                ] {
+                    if let Some(v) = v {
+                        payload[k] = json!(v);
                     }
                 }
-                TablesAction::Create(args) => {
-                    let uk_cols: Vec<String> = args
-                        .uk_cols
-                        .iter()
-                        .flat_map(|s| s.split(','))
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let meta_columns = parse_key_value_overrides(&args.meta_overrides)?;
-                    let payload = json!({
-                        "name": args.name,
-                        "source": args.source,
-                        "mode": args.mode,
-                        "src_table": args.src_table,
-                        "cdc_table": args.cdc_table,
-                        "uk_cols": uk_cols,
-                        "seq_column": args.seq_column,
-                        "group_commit": args.group_commit,
-                        "two_phase_commit": args.two_phase_commit,
-                        "paused": args.paused,
-                        "max_wait_ms": args.max_wait_ms,
-                        "meta_columns": meta_columns,
-                        "meta_columns_version": 1,
-                    });
-                    let item: TableItem = api.post_json("/api/v1/tables", &payload).await?;
-                    if cli.json {
-                        write_json(out, &item).map_err(io_err)?;
-                    } else {
+                if let Some(scn) = &args.scn_column {
+                    payload["scn_column"] = json!(scn);
+                }
+                if let Some(reason) = &args.reason {
+                    payload["reason"] = json!(reason);
+                }
+                if args.accept_dst_fallback_risk {
+                    payload["accept_dst_fallback_risk"] = json!(true);
+                }
+                // 200: the table (applied); 202: an approval request (identity-level change).
+                let v: Value = api
+                    .post_json(&format!("/api/v1/tables/{seg}/cdc-capture"), &payload)
+                    .await?;
+                if cli.json {
+                    write_json(out, &v).map_err(io_err)?;
+                } else if v.get("action").is_some() {
+                    writeln!(
+                        out,
+                        "cdc capture change of '{seg}' needs two-person approval: request #{} \
+                         is pending; restart the table's CDC stream after it is approved",
+                        v.get("id").and_then(Value::as_u64).unwrap_or_default()
+                    )
+                    .map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "table '{seg}' cdc capture set to {} (version={}); restart its CDC \
+                         stream to apply",
+                        args.mode,
+                        v.get("version").and_then(Value::as_u64).unwrap_or_default()
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::IdentityChange {
+                name,
+                set,
+                reason,
+                preview,
+            } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let changes = parse_identity_sets(&set)?;
+                let reason = reason.unwrap_or_default();
+                if !preview && reason.trim().is_empty() {
+                    return Err(CliError::bad_input("--reason is required unless --preview"));
+                }
+                let payload = json!({
+                    "changes": changes,
+                    "reason": reason,
+                    "dry_run": preview,
+                });
+                let resp: Value = api
+                    .post_json(&format!("/api/v1/tables/{seg}/identity-change"), &payload)
+                    .await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    for c in resp["changes"].as_array().into_iter().flatten() {
                         writeln!(
                             out,
-                            "created table '{}' (source={}, mode={}, version={})",
-                            item.name, item.source, item.mode, item.version
+                            "{}: {} -> {}",
+                            c["field"].as_str().unwrap_or("?"),
+                            c["from"],
+                            c["to"]
                         )
                         .map_err(io_err)?;
                     }
-                }
-                TablesAction::IdentityChange {
-                    name,
-                    set,
-                    reason,
-                    preview,
-                } => {
-                    let seg = validate_path_segment("table name", &name)?;
-                    let changes = parse_identity_sets(&set)?;
-                    let reason = reason.unwrap_or_default();
-                    if !preview && reason.trim().is_empty() {
-                        return Err(CliError::bad_input("--reason is required unless --preview"));
-                    }
-                    let payload = json!({
-                        "changes": changes,
-                        "reason": reason,
-                        "dry_run": preview,
-                    });
-                    let resp: Value = api
-                        .post_json(&format!("/api/v1/tables/{seg}/identity-change"), &payload)
-                        .await?;
-                    if cli.json {
-                        write_json(out, &resp).map_err(io_err)?;
-                    } else {
-                        for c in resp["changes"].as_array().into_iter().flatten() {
-                            writeln!(
-                                out,
-                                "{}: {} -> {}",
-                                c["field"].as_str().unwrap_or("?"),
-                                c["from"],
-                                c["to"]
-                            )
-                            .map_err(io_err)?;
-                        }
-                        match resp["approval"]["id"].as_u64() {
-                        Some(id) => writeln!(out, "submitted approval #{id} (UpdateTableIdentity on {name}, status={})", resp["approval"]["status"].as_str().unwrap_or("?")),
+                    match resp["approval"]["id"].as_u64() {
+                        Some(id) => writeln!(
+                            out,
+                            "submitted approval #{id} (UpdateTableIdentity on {name}, status={})",
+                            resp["approval"]["status"].as_str().unwrap_or("?")
+                        ),
                         None => writeln!(out, "preview only; nothing submitted"),
                     }
                     .map_err(io_err)?;
-                    }
                 }
-                TablesAction::Bootstrap { name } => {
-                    let seg = validate_path_segment("table name", &name)?;
-                    let status: BootstrapStatusItem = api
-                        .post_empty(&format!("/api/v1/tables/{seg}/bootstrap"))
-                        .await?;
-                    if cli.json {
-                        write_json(out, &status).map_err(io_err)?;
-                    } else {
-                        writeln!(
+            }
+            TablesAction::Bootstrap { name } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let status: BootstrapStatusItem = api
+                    .post_empty(&format!("/api/v1/tables/{seg}/bootstrap"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &status).map_err(io_err)?;
+                } else {
+                    writeln!(
                         out,
                         "bootstrapped table '{}' (log={}, raw={}, raw_v={}, clean={}, drift={})",
                         seg,
@@ -902,10 +952,9 @@ async fn execute(
                         status.drift_items.len()
                     )
                     .map_err(io_err)?;
-                    }
                 }
             }
-        }
+        },
 
         Command::Schedules { action } => match action {
             SchedulesAction::List => {

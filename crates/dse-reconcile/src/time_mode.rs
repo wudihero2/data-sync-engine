@@ -965,4 +965,101 @@ mod tests {
         assert!(!rep_trunc.is_clean());
         assert!(rep_trunc.summary().contains("truncated/inconclusive"));
     }
+
+    #[test]
+    fn dst_reconcile_where_clause_and_bucket_keying_america_la_and_taipei() {
+        use chrono::NaiveDate;
+
+        let make_binding = |tz: &str, col_ty: OracleColumnType| TimeReconcileBinding {
+            oracle_owner: "MFG".into(),
+            oracle_cdc_table: "LOT_CDC".into(),
+            oracle_created_at_col: "CDC_CREATED_AT".into(),
+            oracle_created_at_type: col_ty,
+            source_timezone: tz.into(),
+            doris_db: "dse_log".into(),
+            doris_log_table: "lot_hist".into(),
+            meta_names: MetaColumnNames::defaults(),
+            doris_rowid_column: "__cdc_rowid".into(),
+            log_epoch: Some(1),
+        };
+
+        // 1. America/Los_Angeles + TIMESTAMP(6) across 2026-11-01 01:00..02:00 fall-back:
+        //    earliest(01:00) = 08:00 UTC (-07:00), latest(02:00) = 10:00 UTC (-08:00),
+        //    covering BOTH occurrences, and bucket key uses CONVERT_TZ(..., 'UTC', 'America/Los_Angeles').
+        let la_ts = DorisTimeSqlSpec::from_binding(&make_binding(
+            "America/Los_Angeles",
+            OracleColumnType::Timestamp { scale: 6 },
+        ))
+        .unwrap();
+        let fb_lo = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let fb_hi = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(1, 59, 59)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let fb_sql = la_ts
+            .bucket_count_sql(TimeRange::new(fb_lo, fb_hi))
+            .unwrap();
+        assert!(
+            fb_sql.contains(
+                "DATE_TRUNC(CONVERT_TZ(`__cdc_created_at`, 'UTC', 'America/Los_Angeles'), 'minute')"
+            ),
+            "TZ-naive LA bucket must key in native local time: {fb_sql}"
+        );
+        assert!(
+            fb_sql.contains("2026-11-01 08:00:00.000000")
+                && fb_sql.contains("2026-11-01 09:59:59.000000"),
+            "fall-back coarse UTC range must span PDT earliest to PST latest: {fb_sql}"
+        );
+
+        // 2. America/Los_Angeles + TIMESTAMP(6) with a bound inside the non-existent
+        //    2026-03-08 02:30 spring-forward gap does not error and falls back to +/-24h coarse UTC.
+        let gap_lo = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(1, 50, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let gap_hi = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let gap_sql = la_ts.where_clause(TimeRange::new(gap_lo, gap_hi)).unwrap();
+        assert!(gap_sql.contains("CONVERT_TZ(`__cdc_created_at`, 'UTC', 'America/Los_Angeles') <= '2026-03-08 02:30:00.000000'"));
+
+        // 3. America/Los_Angeles + TIMESTAMP(6) WITH TIME ZONE: pure UTC buckets, no CONVERT_TZ.
+        let la_tstz = DorisTimeSqlSpec::from_binding(&make_binding(
+            "America/Los_Angeles",
+            OracleColumnType::TimestampTz { scale: 6 },
+        ))
+        .unwrap();
+        let tz_sql = la_tstz
+            .bucket_count_sql(TimeRange::new(fb_lo, fb_hi))
+            .unwrap();
+        assert!(
+            !tz_sql.contains("CONVERT_TZ"),
+            "TSTZ must stay in UTC: {tz_sql}"
+        );
+        assert!(tz_sql.contains("DATE_TRUNC(`__cdc_created_at`, 'minute')"));
+
+        // 4. Asia/Taipei (no DST) + TIMESTAMP(6): CONVERT_TZ to Asia/Taipei, unambiguous -8h offset.
+        let tpe_ts = DorisTimeSqlSpec::from_binding(&make_binding(
+            "Asia/Taipei",
+            OracleColumnType::Timestamp { scale: 6 },
+        ))
+        .unwrap();
+        let tpe_sql = tpe_ts
+            .bucket_count_sql(TimeRange::new(fb_lo, fb_hi))
+            .unwrap();
+        assert!(tpe_sql.contains("CONVERT_TZ(`__cdc_created_at`, 'UTC', 'Asia/Taipei')"));
+        assert!(tpe_sql.contains("2026-10-31 17:00:00.000000"));
+    }
 }

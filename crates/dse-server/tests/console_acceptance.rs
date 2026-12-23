@@ -448,6 +448,8 @@ async fn seed(env: &TestEnv) -> Fixture {
             meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            cdc_capture: Default::default(),
+            accept_dst_fallback_risk: false,
         },
         None,
     )

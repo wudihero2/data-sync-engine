@@ -11,9 +11,11 @@
 //!   more in Oracle means a late commit (fetch the missing ROWIDs), fewer means rows were
 //!   deleted inside the window (pause and alert, never settle).
 //!
-//! Buckets are `[start, start + bucket)` with `start` a multiple of the bucket size in UTC
-//! microseconds, so Oracle can mirror them with integer arithmetic on the epoch value.
-//! Every time range here is `(lo_exclusive, hi_inclusive]` in microseconds.
+//! Buckets are `[start, start + bucket)` with `start` a multiple of the bucket size in the
+//! column's **native coordinate space** (UTC microseconds for `TIMESTAMP WITH [LOCAL] TIME ZONE`,
+//! or native source-local wall-clock microseconds for TZ-naive `TIMESTAMP` / `DATE`, matching
+//! `dse-source-oracle` and `dse-reconcile::time_mode`). Every time range here is
+//! `(lo_exclusive, hi_inclusive]` in those same microseconds.
 //!
 //! The functions expect a config that passed [`TimeCaptureConfig::validate`].
 //!
@@ -62,6 +64,86 @@ pub const MAX_SPLITS: usize = 64;
 /// ROWID strings. Note: `padded_batches` could later delegate here.
 pub const ROWID_BIND_BUCKETS: &[usize] = &[16, 64, 256];
 const DAY_MICROS: i64 = 86_400_000_000;
+/// The Oracle reader groups the sweep counts by `TRUNC(..., 'MI')`, so the bucket is fixed.
+pub const TIME_CAPTURE_BUCKET: Duration = Duration::from_secs(60);
+
+/// Per-table capture settings as stored in the table config (ConfigStore, API, worker YAML).
+/// Absent knobs take the [`TimeCaptureConfig`] defaults; the knobs are ignored in serial mode.
+/// The bucket is not configurable ([`TIME_CAPTURE_BUCKET`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CdcCaptureSpec {
+    #[serde(default)]
+    pub mode: CdcCaptureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_window_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safety_lag_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_span_secs: Option<u64>,
+    /// Optional queue-table SCN column (e.g. `CDC_SCN`); when set, rows are ordered by SCN
+    /// instead of the created-at time (robust to RAC clock skew and clock steps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scn_column: Option<String>,
+}
+
+impl CdcCaptureSpec {
+    /// Time mode with the default knobs.
+    pub fn time() -> Self {
+        Self {
+            mode: CdcCaptureMode::Time,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// The validated time-capture config these settings describe.
+    pub fn time_config(&self) -> Result<TimeCaptureConfig> {
+        let d = TimeCaptureConfig::default();
+        let cfg = TimeCaptureConfig {
+            bucket: TIME_CAPTURE_BUCKET,
+            settle_window: self
+                .settle_window_secs
+                .map_or(d.settle_window, Duration::from_secs),
+            safety_lag: self
+                .safety_lag_ms
+                .map_or(d.safety_lag, Duration::from_millis),
+            max_span: self.max_span_secs.map_or(d.max_span, Duration::from_secs),
+            sweep_interval: self
+                .sweep_interval_secs
+                .map_or(d.sweep_interval, Duration::from_secs),
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate the knobs (only meaningful in time mode, but always checked so a later switch
+    /// to time mode cannot start with a bad config).
+    pub fn validate(&self) -> Result<()> {
+        if let Some(scn) = &self.scn_column {
+            let ok = !scn.is_empty()
+                && scn.len() <= 128
+                && scn
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '#');
+            if !ok {
+                return Err(Error::InvalidInput(format!(
+                    "cdc capture scn_column {scn:?} is not a plain Oracle identifier"
+                )));
+            }
+            if self.mode != CdcCaptureMode::Time {
+                return Err(Error::InvalidInput(
+                    "cdc capture scn_column needs mode \"time\"".into(),
+                ));
+            }
+        }
+        self.time_config().map(|_| ())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -184,7 +266,8 @@ pub enum PauseReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeCaptureState {
     pub hw_ts_micros: i64,
-    /// bucket start (UTC micros) -> distinct rows shipped to the log.
+    /// bucket start (native column micros: UTC for zoned columns, source-local for TZ-naive)
+    /// -> distinct rows shipped to the log.
     pub ledger: BTreeMap<i64, u64>,
     /// Engine clock (ms) of the last applied sweep.
     pub last_sweep_ms: Option<i64>,
