@@ -511,14 +511,15 @@ struct AuditParams<'a> {
 }
 
 async fn record_audit(state: &AppState, params: AuditParams<'_>) {
-    let _ = state
+    let action = params.action.to_string();
+    if let Err(e) = state
         .audit
         .append(AuditEntry {
             id: 0,
             timestamp: Utc::now(),
             actor: params.actor.to_string(),
             role: params.role,
-            action: params.action.to_string(),
+            action: action.clone(),
             target: params.target.to_string(),
             before: params.before,
             after: params.after,
@@ -526,7 +527,10 @@ async fn record_audit(state: &AppState, params: AuditParams<'_>) {
             emergency: false,
             reason: None,
         })
-        .await;
+        .await
+    {
+        tracing::error!(%action, error = %e, "audit append failed");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +567,11 @@ async fn metrics_endpoint(State(state): State<AppState>) -> Response {
 
 async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
     let audit_entries = state.audit.count().await.unwrap_or(0);
-    let work_items = state.inspector.list_work_items(0).await.unwrap_or_default();
+    let work_items = state
+        .inspector
+        .list_active_work_items(0)
+        .await
+        .unwrap_or_default();
 
     let mut work_queue_pending = 0u64;
     let mut work_queue_leased = 0u64;
@@ -1343,6 +1351,7 @@ struct TableRowView {
     seq_column: String,
     group_commit: String,
     two_phase_commit: bool,
+    max_wait_ms: String,
     paused: bool,
     version: u64,
     bootstrap_checked: bool,
@@ -1402,6 +1411,11 @@ async fn render_tables_page(
             seq_column: v.item.seq_column.unwrap_or_default(),
             group_commit: v.item.group_commit,
             two_phase_commit: v.item.two_phase_commit,
+            max_wait_ms: v
+                .item
+                .max_wait_ms
+                .map(|ms| ms.to_string())
+                .unwrap_or_default(),
             paused: v.item.paused,
             version: v.version,
             bootstrap_checked,
@@ -1450,6 +1464,8 @@ struct TableCreateForm {
     #[serde(default)]
     two_phase_commit: Option<String>,
     #[serde(default)]
+    max_wait_ms: Option<String>,
+    #[serde(default)]
     source_columns: Option<String>,
     #[serde(default)]
     meta_overrides: Option<String>,
@@ -1465,6 +1481,17 @@ fn parse_uk_cols(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn parse_opt_u64(field: &str, raw: Option<String>) -> dse_core::Result<Option<u64>> {
+    match opt_non_empty(raw) {
+        None => Ok(None),
+        Some(s) => s.parse::<u64>().map(Some).map_err(|_| {
+            Error::InvalidInput(format!(
+                "{field} must be a non-negative integer (got '{s}')"
+            ))
+        }),
+    }
 }
 
 async fn tables_create(
@@ -1526,6 +1553,20 @@ async fn tables_create(
             .await;
         }
     };
+    let max_wait_ms = match parse_opt_u64("max_wait_ms", form.max_wait_ms) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
     let cfg = SyncTableConfig {
         name: form.name.trim().to_string(),
         source: form.source.trim().to_string(),
@@ -1540,6 +1581,7 @@ async fn tables_create(
         source_columns: parse_uk_cols(form.source_columns.as_deref().unwrap_or("")),
         meta_columns: effective_meta,
         meta_columns_version: 1,
+        max_wait_ms,
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
@@ -1639,6 +1681,8 @@ struct TableEditForm {
     group_commit: String,
     #[serde(default)]
     two_phase_commit: Option<String>,
+    #[serde(default)]
+    max_wait_ms: Option<String>,
 }
 
 async fn tables_edit(
@@ -1662,6 +1706,20 @@ async fn tables_edit(
         return (StatusCode::NOT_FOUND, "table not found").into_response();
     };
     let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let max_wait_ms = match parse_opt_u64("max_wait_ms", form.max_wait_ms) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
     let updated = SyncTableConfig {
         name: existing.item.name,
         source: form.source.trim().to_string(),
@@ -1676,6 +1734,7 @@ async fn tables_edit(
         source_columns: existing.item.source_columns,
         meta_columns: existing.item.meta_columns,
         meta_columns_version: existing.item.meta_columns_version,
+        max_wait_ms,
     };
     match state
         .config_repo

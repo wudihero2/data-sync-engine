@@ -834,6 +834,10 @@ impl WorkerConfig {
             }
         }
 
+        if let Some(ms) = self.doris_pipeline.as_ref().and_then(|d| d.max_wait_ms) {
+            dse_core::batching::validate_max_wait_ms(ms)?;
+        }
+
         for ch in &self.notifications {
             ch.validate()?;
         }
@@ -1157,5 +1161,25 @@ tables:
         bad_s3.state_store.mode = StateStoreMode::S3;
         bad_s3.state_store.s3.endpoint = String::new();
         assert!(bad_s3.validate().is_err());
+
+        // DSE_PIPELINE_MAX_WAIT_MS validation bounds (200..=60_000 ms)
+        let mut mw_cfg = WorkerConfig::default();
+        mw_cfg
+            .apply_env_with(|k| match k {
+                "DSE_DORIS_MYSQL_HOST" => Some("127.0.0.1".into()),
+                "DSE_PIPELINE_MAX_WAIT_MS" => Some("199".into()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(mw_cfg.validate().is_err());
+
+        mw_cfg.doris_pipeline.as_mut().unwrap().max_wait_ms = Some(60_001);
+        assert!(mw_cfg.validate().is_err());
+
+        mw_cfg.doris_pipeline.as_mut().unwrap().max_wait_ms = Some(200);
+        assert!(mw_cfg.validate().is_ok());
+
+        mw_cfg.doris_pipeline.as_mut().unwrap().max_wait_ms = Some(60_000);
+        assert!(mw_cfg.validate().is_ok());
     }
 }

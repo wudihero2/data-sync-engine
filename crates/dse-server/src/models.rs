@@ -117,6 +117,10 @@ pub struct SyncTableConfig {
     /// Monotonic revision version of `meta_columns` (starts at 1 on creation, +1 per rename).
     #[serde(default = "default_meta_columns_version")]
     pub meta_columns_version: u64,
+    /// Optional per-table CDC flush `max_wait` override in milliseconds (`200..=60_000`).
+    /// When `None`, falls back to worker global `DSE_PIPELINE_MAX_WAIT_MS` or default (`2000` ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wait_ms: Option<u64>,
 }
 
 impl SyncTableConfig {
@@ -205,6 +209,9 @@ impl SyncTableConfig {
             return Err(Error::InvalidInput(
                 "meta_columns_version must be >= 1".into(),
             ));
+        }
+        if let Some(ms) = self.max_wait_ms {
+            dse_core::batching::validate_max_wait_ms(ms)?;
         }
         let src_cols = self.all_source_columns();
         let src_refs: Vec<&str> = src_cols.iter().map(String::as_str).collect();
@@ -1087,6 +1094,7 @@ mod tests {
             source_columns: vec![],
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
+            max_wait_ms: None,
         };
         assert!(base.validate().is_err());
 
@@ -1108,6 +1116,19 @@ mod tests {
         assert!(bad_cdc.validate().is_err());
         bad_cdc.cdc_table = Some("MFGA.LOT_HIST_CDC".into());
         assert!(bad_cdc.validate().is_ok());
+
+        // Per-table max_wait_ms bounds: 200..=60_000 ms
+        let mut mw = bad_cdc.clone();
+        mw.max_wait_ms = Some(199);
+        assert!(mw.validate().is_err());
+        mw.max_wait_ms = Some(60_001);
+        assert!(mw.validate().is_err());
+        mw.max_wait_ms = Some(200);
+        assert!(mw.validate().is_ok());
+        mw.max_wait_ms = Some(60_000);
+        assert!(mw.validate().is_ok());
+        mw.max_wait_ms = Some(2_000);
+        assert!(mw.validate().is_ok());
     }
 
     #[test]

@@ -203,6 +203,18 @@ pub const BUILDERS: &[SqlFn] = &[
     b(SRC_SQL, "build_serial_minmax_query"),
     b(SRC_SQL, "build_serial_probe_query"),
     b(SRC_SQL, "build_change_probe_queries"),
+    // Time capture mode (tc-reader).
+    b(SRC_SQL, "format_time_cdc_select_list"),
+    b(SRC_SQL, "time_cdc_range_predicate"),
+    b(SRC_SQL, "time_cdc_bucket_expr"),
+    b(SRC_SQL, "time_cdc_max_expr"),
+    b(SRC_SQL, "time_cdc_created_lt_predicate"),
+    b(SRC_SQL, "build_time_cdc_range_query"),
+    b(SRC_SQL, "build_time_cdc_bucket_count_query"),
+    b(SRC_SQL, "build_time_cdc_rowid_list_query"),
+    b(SRC_SQL, "build_time_cdc_fetch_by_rowid_queries"),
+    b(SRC_SQL, "build_time_cdc_range_estimate_query"),
+    b(SRC_SQL, "build_time_cdc_change_probe_queries"),
     // Dictionary view names: DBA_/ALL_/USER_ prefix + fixed suffix.
     b(SRC_DICT, "qualified_name"),
     b(SRC_DICT, "prefix"),
@@ -218,6 +230,10 @@ pub const BUILDERS: &[SqlFn] = &[
     b(SRC_PURGE, "build_partition_stats_sql"),
     b(SRC_PURGE, "build_partition_lock_sql"),
     b(SRC_PURGE, "build_partition_ddl"),
+    // Time-mode CDC purge (tc-ops).
+    b(SRC_PURGE, "build_time_delete_batch_sql"),
+    b(SRC_PURGE, "build_time_purge_count_sql"),
+    b(SRC_PURGE, "build_time_partition_stats_sql"),
     // dse-dq Oracle side.
     b(DQ_SQLGEN, "oracle_fqn"),
     b(DQ_SQLGEN, "decimal_oracle_fmt"),
@@ -256,6 +272,12 @@ pub const SINKS: &[SqlFn] = &[
     bp(
         "crates/dse-source-oracle/tests/oracle_purge_it.rs",
         "count",
+        &["sql"],
+    ),
+    // EXPLAIN PLAN cannot bind its statement; callers pass builder output.
+    bp(
+        "crates/dse-source-oracle/tests/time_capture_it.rs",
+        "explain_plan",
         &["sql"],
     ),
 ];

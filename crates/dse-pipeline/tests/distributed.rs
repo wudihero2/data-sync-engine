@@ -636,6 +636,23 @@ impl dse_engine::LogSink for WaitingLog {
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>> {
         self.inner.batch_ids_since(table, since_ms).await
     }
+
+    async fn log_rowids_in_range(
+        &self,
+        table: &str,
+        lo_created_at_exclusive_micros: i64,
+        hi_inclusive_micros: i64,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.inner
+            .log_rowids_in_range(
+                table,
+                lo_created_at_exclusive_micros,
+                hi_inclusive_micros,
+                limit,
+            )
+            .await
+    }
 }
 
 #[tokio::test]

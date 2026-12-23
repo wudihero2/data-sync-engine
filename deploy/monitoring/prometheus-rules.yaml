@@ -1,0 +1,243 @@
+# Standalone Prometheus alerting rules for Doris Sync Engine (DSE).
+#
+# Covers every catalogue alert (crates/dse-ops/src/catalogue.rs, DSE-001..DSE-012)
+# backed by an exported Prometheus metric, plus core worker/stage health alerts.
+# Event-only notifications without continuous gauges (DSE-007 DataInitFailure,
+# DSE-008 SwitchSourceDone, DSE-009 PurgeDone, DSE-010 ApprovalPending) are
+# emitted directly by dse-ops webhooks/SMTP.
+#
+# Threshold baselines derive from the 300-table benchmark
+# (docs/bench/scale-300-oracle8-2026-12-18.md). Tune per deployment.
+# Runbook mapping: docs/runbook.md sections 3.1, 3.2, and 4.
+
+groups:
+  - name: dse.tables
+    rules:
+      # DSE-003: Baseline end-to-end max lag at 300 tables is ~226 s; 600 s for 15 m
+      # avoids paging on brief bulk bursts while catching sustained backlog.
+      - alert: DseTableLagHigh
+        expr: max by (table) (dse_table_lag_seconds) > 600
+        for: 15m
+        labels:
+          severity: warning
+          dse_code: DSE-003
+        annotations:
+          summary: "Table {{ $labels.table }} lag is {{ $value | humanizeDuration }}"
+          description: "dse_table_lag_seconds exceeded 600 s for 15 m. Inspect dse_stage_seconds and WorkQueue depth (docs/runbook.md 1.4, 3.1)."
+
+      # DSE-003 (critical): Lag never fell below 3600 s over a full hour, indicating
+      # a stuck stream, paused table, or lost lease owner.
+      - alert: DseTableStuck
+        expr: min by (table) (min_over_time(dse_table_lag_seconds[3600s])) > 3600
+        for: 5m
+        labels:
+          severity: critical
+          dse_code: DSE-003
+        annotations:
+          summary: "Table {{ $labels.table }} made no progress for 1 h"
+          description: "dse_table_lag_seconds stayed above 3600 s across the entire window (docs/runbook.md 3.1)."
+
+      # DSE-002: Holes older than hole_suspect_after (default 1 h) or unsettled
+      # buckets that fail to clear after 30 m require operator inspection before purge.
+      - alert: DseSuspectHoles
+        expr: max by (table) (dse_table_suspect_holes) > 0
+        for: 30m
+        labels:
+          severity: warning
+          dse_code: DSE-002
+        annotations:
+          summary: "Table {{ $labels.table }} has {{ $value }} suspect CDC holes"
+          description: "Check Oracle V$TRANSACTION for long-running or rolled-back transactions before purging (docs/runbook.md 4.4)."
+
+      # SwitchSource grace hole remaining open past max_transaction_duration (3600 s) + 900 s margin.
+      - alert: DseSwitchHoleNotClosed
+        expr: max by (table) (dse_switch_hole_open_seconds) > 4500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SwitchSource hole on {{ $labels.table }} open for {{ $value | humanizeDuration }}"
+          description: "Check dse_switch_hole_close_failures_total and worker logs (docs/runbook.md 2.2)."
+
+  - name: dse.write_gate_and_doris
+    rules:
+      # DSE-004: Exclusive write-gate waits > 30 s p95 for 5 m indicate a stalled
+      # Doris Stream Load/Apply or a stuck write-gate holder.
+      - alert: DseWriteGateStall
+        expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{stage="doris_gate_wait"}[10m]))) > 30
+        for: 5m
+        labels:
+          severity: critical
+          dse_code: DSE-004
+        annotations:
+          summary: "Doris write-gate wait p95 is {{ $value | humanizeDuration }}"
+          description: "Write-gate permits are stalling; inspect active holders and leases (docs/runbook.md 4.2)."
+
+      # DSE-004 (warning): More than 2 fencing/write-guard aborts in 15 m signals
+      # coordination latency or lease-renewal starvation.
+      - alert: DseWriteGuardLost
+        expr: (sum(increase(dse_write_guard_lost_total[15m])) + sum(increase(dse_stale_token_total[15m]))) > 2
+        for: 1m
+        labels:
+          severity: warning
+          dse_code: DSE-004
+        annotations:
+          summary: "{{ $value | humanize }} writes refused or aborted for lost fencing in 15 m"
+          description: "Check coordination store latency and DSE_PG_MAX_CONNECTIONS (docs/runbook.md 4.2)."
+
+      # DSE-005: AIMD batch size pinned at/below 100 rows for 10 m indicates
+      # sustained Doris backpressure (-235 version limit / compaction pressure).
+      - alert: DseAimdBackoffFloor
+        expr: min by (table) (dse_batch_size_current) <= 100
+        for: 10m
+        labels:
+          severity: warning
+          dse_code: DSE-005
+        annotations:
+          summary: "Table {{ $labels.table }} AIMD batch size backed off to {{ $value }}"
+          description: "Doris BE write pressure or compaction backlog forced AIMD to floor; check BE compaction score and max_wait_ms (docs/runbook.md 3)."
+
+      # DSE-005: Doris publish/visibility p95 above 5 s (baseline ~2 s) for 15 m.
+      - alert: DseDorisWaitVisibleHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{stage="wait_visible"}[10m]))) > 5
+        for: 15m
+        labels:
+          severity: warning
+          dse_code: DSE-005
+        annotations:
+          summary: "Doris wait_visible p95 is {{ $value | humanizeDuration }}"
+          description: "Committed Doris loads are slow to become visible; check Doris BE compaction and FE txn load (docs/runbook.md 3.1)."
+
+      # Repeated split failures (> 3 in 15 m per worker; baseline 0) catch Doris load
+      # or Oracle read errors before lag thresholds breach.
+      - alert: DseSplitFailures
+        expr: sum by (worker) (increase(dse_worker_splits_total{outcome="failed"}[15m])) > 3
+        for: 1m
+        labels:
+          severity: warning
+          dse_code: DSE-005
+        annotations:
+          summary: "Worker {{ $labels.worker }} failed {{ $value | humanize }} splits in 15 m"
+          description: "Inspect worker logs for Oracle or Doris load errors (docs/runbook.md 3.1)."
+
+  - name: dse.coordination_and_workers
+    rules:
+      # DSE-006: More than 5 lease losses across workers in 15 m indicates lease
+      # renew failures, PG/K8s latency, or pod OOM/GC pauses.
+      - alert: DseEnumeratorLeaseLost
+        expr: sum(increase(dse_worker_lease_lost_total[15m])) > 5
+        for: 1m
+        labels:
+          severity: warning
+          dse_code: DSE-006
+        annotations:
+          summary: "{{ $value | humanize }} worker leases lost in 15 m"
+          description: "Check /cluster, PG/K8s API latency, and pod memory limits for OOM pauses (docs/runbook.md 3, 4.1)."
+
+      # DSE-006 (critical): Heartbeat older than 60 s for 2 m means the worker is
+      # paused (OOM/CPU throttle) or partitioned from the coordination store.
+      - alert: DseWorkerHeartbeatStale
+        expr: max by (worker) (dse_worker_heartbeat_age_seconds) > 60
+        for: 2m
+        labels:
+          severity: critical
+          dse_code: DSE-006
+        annotations:
+          summary: "Worker {{ $labels.worker }} heartbeat is {{ $value | humanizeDuration }} old"
+          description: "Worker is stalled or partitioned; verify pod health and OOMKilled events (docs/runbook.md 3.1, 4.1)."
+
+      # Zero workers reporting metrics for 5 m (crash loop, OOMKilled, or scrape failure).
+      - alert: DseWorkerMissing
+        expr: (count(dse_worker_heartbeat_age_seconds) or vector(0)) < 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No DSE workers reporting metrics"
+          description: "Check pod status (CrashLoopBackOff / OOMKilled) and PodMonitor (docs/runbook.md 3.1, 4.1)."
+
+      # Graceful shutdown timed out before draining active work (risk of forced termination).
+      - alert: DseWorkerShutdownTimeout
+        expr: sum by (worker) (increase(dse_worker_shutdown_timeout_total[15m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Worker {{ $labels.worker }} hit shutdown drain timeout"
+          description: "In-flight splits did not finish within the shutdown grace period; check Doris/Oracle latency (docs/runbook.md 4.1)."
+
+      # DSE-012: Any failed work item in 15 m requires operator triage on /jobs.
+      - alert: DseWorkItemsFailed
+        expr: sum by (worker) (increase(dse_worker_work_items_failed_total[15m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+          dse_code: DSE-012
+        annotations:
+          summary: "Worker {{ $labels.worker }} recorded {{ $value | humanize }} failed work items in 15 m"
+          description: "Inspect failed work items on /jobs and worker logs (docs/runbook.md 1.2, 3)."
+
+      # Leader snapshot still loading past 2 m blocks queue admission and dispatch.
+      - alert: DseLeaderSnapshotLoading
+        expr: max by (mode) (dse_leader_snapshot_loading) > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Leader ({{ $labels.mode }}) stuck loading queue snapshot"
+          description: "Verify metaStore reachability and snapshot integrity (docs/runbook.md 3.1)."
+
+      # No active leader in K8s/S3 leader-elected modes for 2 m stops dispatch.
+      - alert: DseLeaderMissing
+        expr: (sum(dse_leader) or vector(0)) == 0
+        for: 2m
+        labels:
+          severity: critical
+          dse_code: DSE-006
+        annotations:
+          summary: "No DSE worker holds coordination leadership"
+          description: "Check Lease object and worker election logs (docs/runbook.md 3.1)."
+
+      # dse-server metrics absent for 5 m blinds table-level lag and hole alerts.
+      - alert: DseServerMetricsAbsent
+        expr: absent(dse_work_queue_backlog)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "dse-server metrics are absent"
+          description: "Verify dse-server pods and ServiceMonitor scraping (docs/runbook.md 3.1)."
+
+  - name: dse.dq_and_oracle
+    rules:
+      # DSE-001: Latest DQ / reconcile check status == 2 (diff).
+      - alert: DseDqDiff
+        expr: max by (table, check) (dse_dq_status) == 2
+        for: 1m
+        labels:
+          severity: critical
+          dse_code: DSE-001
+        annotations:
+          summary: "DQ/reconcile check {{ $labels.check }} on {{ $labels.table }} reported diff"
+          description: "Rule out transient lag, then follow DQ/reconcile triage (docs/runbook.md 4.3)."
+
+      # DSE-011: Latest DQ / reconcile check status == 4 (inconclusive; never treated as Pass).
+      - alert: DseDqInconclusive
+        expr: max by (table, check) (dse_dq_status) == 4
+        for: 5m
+        labels:
+          severity: warning
+          dse_code: DSE-011
+        annotations:
+          summary: "DQ/reconcile check {{ $labels.check }} on {{ $labels.table }} is inconclusive"
+          description: "Verify CDC table mapping, bounds, and rerun check (docs/runbook.md 4.3)."
+
+      # Oracle per-worker permit wait p95 above 45 s (baseline ~29 s at 300 tables).
+      - alert: DseOraclePermitWaitHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{stage="oracle_permit_wait"}[10m]))) > 45
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Oracle permit wait p95 is {{ $value | humanizeDuration }}"
+          description: "Reads are queueing on per-worker Oracle concurrency; review DSE_WORKER_ORACLE_CONCURRENCY_LIMIT (docs/runbook.md 3.1)."

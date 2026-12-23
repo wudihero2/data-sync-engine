@@ -27,6 +27,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 SCALE_MODE=0
 DATAINIT_MODE=0
+TC_SOAK_MODE=0
 DATAINIT_ROWS="${DSE_DATAINIT_ROWS:-1000000}"
 DATAINIT_SPLITS="${DSE_DATAINIT_SPLITS:-8,16,32}"
 SCALE_TABLES="${DSE_SCALE_TABLES:-300}"
@@ -45,6 +46,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --datainit)
             DATAINIT_MODE=1
+            shift
+            ;;
+        --tc-soak)
+            TC_SOAK_MODE=1
             shift
             ;;
         --rows)
@@ -156,6 +161,12 @@ export DSE_DORIS_FE_HTTP="${DSE_DORIS_CONTAINER_HTTP:-${DSE_DORIS_FE_HTTP/127.0.
 export DSE_S3_ENDPOINT="${DSE_S3_ENDPOINT/127.0.0.1/host.docker.internal}"
 DSE_PG_URL="$(python3 -c 'import os; print(os.environ["DSE_PG_URL"].replace("@127.0.0.1:","@host.docker.internal:"))')"
 export DSE_PG_URL
+
+if [[ $TC_SOAK_MODE -eq 1 ]]; then
+    export DSE_IT_TC_SOAK=1
+    exec crates/dse-source-oracle/it/with-oracle-users.sh \
+        dev/it/run-oracle-it.sh dse-systest -- --test tc_soak_it -- --test-threads=1 --nocapture ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+fi
 
 if [[ $SCALE_MODE -eq 0 && $DATAINIT_MODE -eq 0 ]]; then
     exec crates/dse-source-oracle/it/with-oracle-users.sh \

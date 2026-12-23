@@ -33,7 +33,10 @@ use chrono::DateTime;
 use dse_core::{Error, Result, meta_columns::MetaColumn};
 use dse_engine::{
     TableSchema,
-    traits::{LogBatch, LogSink, LogWriteReceipt, OOM_ERROR_TAG},
+    traits::{
+        LogBatch, LogSink, LogWriteReceipt, OOM_ERROR_TAG, check_rowid_range_limit,
+        rowid_range_truncated,
+    },
 };
 use mysql_async::prelude::Queryable;
 use serde::{Serialize, Serializer, ser::SerializeMap};
@@ -291,6 +294,7 @@ pub fn encode_log(schema: &TableSchema, data: &RecordBatch) -> Result<Vec<u8>> {
     }
     let n_source = schema.columns.len();
     let payload_name = schema.meta_name(MetaColumn::JsonPayload);
+    let rowid_name = schema.meta_name(MetaColumn::CdcRowid);
     let arrow_schema = data.schema();
     let all_fields = arrow_schema.fields();
     let all_cols = data.columns();
@@ -308,6 +312,11 @@ pub fn encode_log(schema: &TableSchema, data: &RecordBatch) -> Result<Vec<u8>> {
             .map_err(err)?;
         for (field, col) in meta_fields.iter().zip(meta_cols) {
             let v = cell_ref(col.as_ref(), i)?;
+            // A NULL cdc_rowid (serial mode) is left out, not sent as `null`: Doris fills NULL
+            // for a missing key, so log tables created before the column existed still load.
+            if matches!(v, CellRef::Null) && field.name() == rowid_name {
+                continue;
+            }
             top.serialize_entry(field.name().as_str(), &v)
                 .map_err(err)?;
         }
@@ -554,11 +563,36 @@ pub(crate) async fn wait_visible(doris: &Doris, db: &str, txn: u64) -> Result<()
 pub struct DorisLogSink {
     doris: Doris,
     bindings: Bindings,
+    /// `db.table.column` of log tables confirmed to have their `cdc_rowid` column (it never
+    /// disappears except through a rename, which changes the physical name in the key).
+    rowid_column_ok: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl DorisLogSink {
     pub fn new(doris: Doris, bindings: Bindings) -> Self {
-        Self { doris, bindings }
+        Self {
+            doris,
+            bindings,
+            rowid_column_ok: Default::default(),
+        }
+    }
+
+    /// Whether the log table has its `cdc_rowid` column (log tables created before the column
+    /// existed do not; DDL `ensure` reports that as a missing column).
+    async fn has_rowid_column(&self, b: &TableBinding) -> Result<bool> {
+        let name = b.schema.meta_name(MetaColumn::CdcRowid);
+        let key = format!("{}.{}.{}", b.log_db, b.log_table, name.to_ascii_lowercase());
+        if self.rowid_column_ok.lock().unwrap().contains(&key) {
+            return Ok(true);
+        }
+        let found = crate::ddl::columns(&self.doris, &b.log_db, &b.log_table)
+            .await?
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(name));
+        if found {
+            self.rowid_column_ok.lock().unwrap().insert(key);
+        }
+        Ok(found)
     }
 
     async fn first_u64(&self, sql: String) -> Result<u64> {
@@ -601,6 +635,36 @@ pub fn batch_ids_since_sql(b: &TableBinding, since_ms: i64) -> Result<String> {
     ))
 }
 
+/// Distinct `cdc_rowid` values of log rows with `cdc_created_at` in `(lo, hi]` (UTC micros).
+///
+/// Fixed shape, no user text: the identifiers are validated, every value is a typed literal
+/// (timestamps and dates formatted from integers, `LIMIT` an integer). The `cdc_date`
+/// predicates are what lets Doris prune the daily partitions; the `cdc_created_at` predicates
+/// give the exact bounds inside them. It fetches `limit + 1` rows so the caller can tell a
+/// full result from a truncated one.
+pub fn log_rowids_in_range_sql(
+    b: &TableBinding,
+    lo_exclusive_micros: i64,
+    hi_inclusive_micros: i64,
+    limit: usize,
+) -> Result<String> {
+    check_rowid_range_limit(limit)?;
+    let lo = timestamp_text(lo_exclusive_micros)?;
+    let hi = timestamp_text(hi_inclusive_micros)?;
+    let rowid = col(b, MetaColumn::CdcRowid)?;
+    Ok(format!(
+        "SELECT DISTINCT {rowid} FROM {} WHERE {date} >= '{}' AND {date} <= '{}' \
+         AND {at} > '{lo}' AND {at} <= '{hi}' AND {rowid} IS NOT NULL \
+         ORDER BY {rowid} LIMIT {}",
+        b.log()?,
+        &lo[..10],
+        &hi[..10],
+        limit + 1,
+        date = col(b, MetaColumn::CdcDate)?,
+        at = col(b, MetaColumn::CdcCreatedAt)?,
+    ))
+}
+
 #[async_trait]
 impl LogSink for DorisLogSink {
     fn flush_interval_hint(&self) -> Duration {
@@ -613,11 +677,29 @@ impl LogSink for DorisLogSink {
 
     async fn write_log(&self, batch: &LogBatch) -> Result<LogWriteReceipt> {
         let b = self.bindings.get(&batch.table)?;
-        if batch.num_rows() > 0 {
+        let rows_written = batch.num_rows() as u64;
+        if rows_written > 0 {
+            // Doris ignores JSON keys that are not table columns, so rowids sent to a log table
+            // without the column would be dropped silently. Refuse instead.
+            let rowids = batch
+                .schema
+                .meta_column(&batch.data, MetaColumn::CdcRowid)?;
+            if rowids.null_count() < rowids.len() && !self.has_rowid_column(&b).await? {
+                return Err(Error::InvalidInput(format!(
+                    "log table {} has no {} column; add it with the approved RenameMetaColumns \
+                     job (target add_missing): `dse meta add-missing {} --reason ...`",
+                    b.log()?,
+                    b.schema.meta_name(MetaColumn::CdcRowid),
+                    b.schema.table,
+                )));
+            }
+        }
+        let clean_first_attempt = self.doris.begin_batch_write(&batch.table, batch.batch_id);
+        if rows_written > 0 {
             let schema = Arc::clone(&batch.schema);
             let data = batch.data.clone();
             let est = estimate_json_bytes(&data);
-            load_2pc_encoded(
+            if let Err(e) = load_2pc_encoded(
                 &self.doris,
                 &b.log_db,
                 &b.log_table,
@@ -626,11 +708,22 @@ impl LogSink for DorisLogSink {
                 None,
                 move || encode_log_async(schema, data),
             )
-            .await?;
+            .await
+            {
+                self.doris
+                    .mark_batch_ambiguous(&batch.table, batch.batch_id);
+                return Err(e);
+            }
         }
+        self.doris.finish_batch_write(
+            &batch.table,
+            batch.batch_id,
+            rows_written,
+            clean_first_attempt,
+        );
         Ok(LogWriteReceipt {
             batch_id: batch.batch_id,
-            rows_written: batch.num_rows() as u64,
+            rows_written,
         })
     }
 
@@ -642,6 +735,39 @@ impl LogSink for DorisLogSink {
     async fn max_serial_for_epoch(&self, table: &str, epoch: u32) -> Result<u64> {
         self.first_u64(max_serial_sql(&self.bindings.get(table)?, epoch)?)
             .await
+    }
+
+    async fn log_rowids_in_range(
+        &self,
+        table: &str,
+        lo_created_at_exclusive_micros: i64,
+        hi_inclusive_micros: i64,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let b = self.bindings.get(table)?;
+        let sql = log_rowids_in_range_sql(
+            &b,
+            lo_created_at_exclusive_micros,
+            hi_inclusive_micros,
+            limit,
+        )?;
+        if hi_inclusive_micros <= lo_created_at_exclusive_micros {
+            return Ok(Vec::new());
+        }
+        if !self.has_rowid_column(&b).await? {
+            // A legacy log table holds no rowids, so the range has none.
+            tracing::warn!(
+                table,
+                "log table has no cdc_rowid column; reporting no rowids"
+            );
+            return Ok(Vec::new());
+        }
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let rows: Vec<String> = conn.query(sql).await.map_err(err)?;
+        if rows.len() > limit {
+            return Err(rowid_range_truncated(table, limit));
+        }
+        Ok(rows)
     }
 
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>> {
@@ -871,6 +997,7 @@ mod tests {
                     worker: "w",
                     label: "l",
                     extracted_at_us: 0,
+                    cdc_rowids: None,
                 },
             )
             .unwrap();
@@ -890,6 +1017,133 @@ mod tests {
         assert!(line.get("LOT_ID").is_none());
         let wrong = Arc::new(TableSchema::clone(&lot_schema("lot")));
         assert!(encode_log(&wrong, &data).is_err());
+    }
+
+    fn rowid_batch(schema: &Arc<TableSchema>, rowids: Option<&[Option<String>]>) -> RecordBatch {
+        let rows = vec![
+            dse_engine::testkit::lot_row("A", 4, 1_766_000_000_000, 1),
+            dse_engine::testkit::lot_row("B", 5, 1_766_000_000_000, 1),
+        ];
+        let src = dse_engine::testkit::rows_to_batch(schema, &rows).unwrap();
+        schema
+            .build_log_batch(
+                src.columns().to_vec(),
+                &dse_engine::payload::LogMeta {
+                    serial_ids: &[7, 8],
+                    ops: &[dse_engine::CdcOp::Insert, dse_engine::CdcOp::Insert],
+                    created_us: &[1_766_000_000_000_000, 1_766_000_001_000_000],
+                    seqs: &[1, 2],
+                    log_ids: &[9, 10],
+                    src: "MFGA",
+                    epoch: 1,
+                    batch_id: 5,
+                    split_id: None,
+                    job_id: 2,
+                    worker: "w",
+                    label: "l",
+                    extracted_at_us: 0,
+                    cdc_rowids: rowids,
+                },
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn cdc_rowid_is_sent_only_when_present_and_under_its_physical_name() {
+        let schema = lot_schema_with_meta("lot", renamed_meta());
+        let lines = |data: &RecordBatch| -> Vec<Value> {
+            encode_log(&schema, data)
+                .unwrap()
+                .split(|b| *b == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| serde_json::from_slice(l).unwrap())
+                .collect()
+        };
+        // Serial mode: the key is absent, so a log table without the column still loads.
+        let serial = lines(&rowid_batch(&schema, None));
+        assert!(
+            serial
+                .iter()
+                .all(|l| l.get("chg_rowid").is_none() && l.get("__cdc_rowid").is_none())
+        );
+        // Time mode: present rows carry the text, NULL rows omit the key.
+        let ids = [Some("AAAXyzAAFAAAACxAAA".to_string()), None];
+        let timed = lines(&rowid_batch(&schema, Some(&ids)));
+        assert_eq!(
+            timed[0]["chg_rowid"],
+            Value::String("AAAXyzAAFAAAACxAAA".into())
+        );
+        assert!(timed[1].get("chg_rowid").is_none());
+        assert!(timed[0].get("__cdc_rowid").is_none());
+        // Length must match the rows.
+        let one = [Some("X".to_string())];
+        let src = dse_engine::testkit::rows_to_batch(
+            &schema,
+            &[dse_engine::testkit::lot_row("A", 4, 1, 1)],
+        )
+        .unwrap();
+        assert!(
+            schema
+                .build_log_batch(
+                    src.columns().to_vec(),
+                    &dse_engine::payload::LogMeta {
+                        serial_ids: &[7],
+                        ops: &[dse_engine::CdcOp::Insert],
+                        created_us: &[0],
+                        seqs: &[1],
+                        log_ids: &[9],
+                        src: "S",
+                        epoch: 1,
+                        batch_id: 5,
+                        split_id: None,
+                        job_id: 2,
+                        worker: "w",
+                        label: "l",
+                        extracted_at_us: 0,
+                        cdc_rowids: Some(&[one[0].clone(), None]),
+                    },
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rowid_range_sql_is_fixed_shape_bounded_and_prunes_partitions() {
+        let b = TableBinding::new(lot_schema("lot"), "log", "raw");
+        // (1970-01-01 23:59:59.5, 1970-01-02 00:00:00.123]: two daily partitions.
+        let sql = log_rowids_in_range_sql(&b, 86_399_500_000, 86_400_123_000, 100_000).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT DISTINCT `__cdc_rowid` FROM `log`.`lot` WHERE `__cdc_date` >= '1970-01-01' \
+             AND `__cdc_date` <= '1970-01-02' AND `__cdc_created_at` > '1970-01-01 23:59:59.500000' \
+             AND `__cdc_created_at` <= '1970-01-02 00:00:00.123000' AND `__cdc_rowid` IS NOT NULL \
+             ORDER BY `__cdc_rowid` LIMIT 100001"
+        );
+        // Renamed columns follow the table's names.
+        let r = TableBinding::new(lot_schema_with_meta("lot", renamed_meta()), "log", "raw");
+        let sql = log_rowids_in_range_sql(&r, 0, 1_000_000, 5).unwrap();
+        assert!(sql.starts_with("SELECT DISTINCT `chg_rowid` FROM"), "{sql}");
+        assert!(
+            sql.contains("`chg_at` > '1970-01-01 00:00:00.000000'"),
+            "{sql}"
+        );
+        assert!(sql.ends_with("ORDER BY `chg_rowid` LIMIT 6"), "{sql}");
+        // The statement always carries a finite LIMIT; the limit itself is bounded.
+        assert!(log_rowids_in_range_sql(&b, 0, 1, 0).is_err());
+        assert!(log_rowids_in_range_sql(&b, 0, 1, dse_engine::MAX_ROWID_RANGE_LIMIT + 1).is_err());
+        let max = log_rowids_in_range_sql(&b, 0, 1, dse_engine::MAX_ROWID_RANGE_LIMIT).unwrap();
+        assert!(max.ends_with(&format!("LIMIT {}", dse_engine::MAX_ROWID_RANGE_LIMIT + 1)));
+        // Same text for any values: no value text can alter the statement shape.
+        let shape = |s: &str| {
+            s.chars()
+                .filter(|c| !c.is_ascii_digit())
+                .collect::<String>()
+        };
+        let other = log_rowids_in_range_sql(&b, 5_000_000_000, 9_000_000_000, 77).unwrap();
+        assert_eq!(
+            shape(&other),
+            shape(&log_rowids_in_range_sql(&b, 0, 1, 9).unwrap())
+        );
     }
 
     #[tokio::test]
@@ -1033,6 +1287,7 @@ mod tests {
                     worker: "w",
                     label: "l",
                     extracted_at_us: 0,
+                    cdc_rowids: None,
                 },
             )
             .unwrap();
@@ -1129,6 +1384,7 @@ mod tests {
                     worker: "w",
                     label: "l",
                     extracted_at_us: 0,
+                    cdc_rowids: None,
                 },
             )
             .unwrap();
@@ -1264,6 +1520,7 @@ mod tests {
                     worker: "w",
                     label: "l",
                     extracted_at_us: 0,
+                    cdc_rowids: None,
                 },
             )
             .unwrap();

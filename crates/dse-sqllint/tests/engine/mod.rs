@@ -605,6 +605,8 @@ const PASSTHROUGH_METHODS: &[&str] = &[
     "zip",
     "values",
     "keys",
+    "pop",
+    "next",
 ];
 
 impl FnCx<'_, '_> {

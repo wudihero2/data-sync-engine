@@ -50,6 +50,12 @@ reason = "TIMESTAMP(n) precision from the column's declared scale, 0..=9 (fixed 
 
 [[allow]]
 file = "crates/dse-source-oracle/src/sql.rs"
+function = "time_cdc_max_expr"
+contains = "(* scale).min(9)"
+reason = "time-mode LTZ MAX cast: TIMESTAMP(n) precision from the column's declared scale, 0..=9 (fixed per column)"
+
+[[allow]]
+file = "crates/dse-source-oracle/src/sql.rs"
 function = "build_sample_block_ntile_sql"
 contains = "interpolates `pct`"
 reason = "Oracle requires a literal SAMPLE BLOCK percentage; pct is one of 16 fixed rates in the source"

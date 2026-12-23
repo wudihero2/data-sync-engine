@@ -95,6 +95,7 @@ fn worker(
             cdc_tables: HashMap::new(),
             meta_version: Some(1),
             epoch_start_serial: None,
+            max_wait_ms: None,
         })
         .unwrap();
     }
@@ -126,6 +127,15 @@ async fn idle_cdc_streams_back_off() {
     );
     assert!(probes >= 100 * 10, "streams stopped polling: {probes}");
     assert_eq!(counting.reads.load(Ordering::Relaxed), 0);
+    // Idle CDC polls must issue 0 Doris writes / apply statements.
+    assert_eq!(
+        handles
+            .iter()
+            .map(|h| h.stats().batches_written)
+            .sum::<u64>(),
+        0,
+        "idle CDC streams must not write or apply to Doris"
+    );
 
     // A change on an idle table is still picked up within one backoff (5 s * 1.25).
     oracle.insert(&tables[7], "LOT_NEW", 1).unwrap();

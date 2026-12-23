@@ -6,7 +6,7 @@
 //! Creation-only vs renamable policy (empirically verified against Doris 4.1.5):
 //! - [`MetaColumn::CdcDate`] is the `log` table's `PARTITION BY RANGE` column; Doris 4.1.5
 //!   forbids `ALTER TABLE ... RENAME COLUMN` on partition columns, so it is **creation-only**.
-//! - All other 20 [`MetaColumn`] variants (including `Seq`, `SerialId`, `Op`, `IsDeleted`,
+//! - All other 21 [`MetaColumn`] variants (including `Seq`, `SerialId`, `Op`, `IsDeleted`,
 //!   `JsonPayload`, etc.) are **renamable** after creation via the two-person approved
 //!   `RenameMetaColumns` action executed under the exclusive table write gate.
 
@@ -24,7 +24,7 @@ use std::sync::Arc;
 ///
 /// Verified against Doris 4.1.5: partition columns (`cdc_date` on `log`) cannot be renamed
 /// (`ERROR 1105: Renaming partition columns has problems, forbidden in current Doris version`),
-/// whereas all other 20 metadata columns (including `seq`, which automatically updates
+/// whereas all other 21 metadata columns (including `seq`, which automatically updates
 /// `function_column.sequence_col`) are renamable via `ALTER TABLE ... RENAME COLUMN`.
 pub const fn is_renamable_after_creation(col: MetaColumn) -> bool {
     !matches!(col, MetaColumn::CdcDate)
@@ -54,7 +54,7 @@ pub struct MetaColumnEntryView {
     pub policy_note: Option<String>,
 }
 
-/// Build the full 21-column metadata mapping table for UI and JSON API responses.
+/// Build the full 22-column metadata mapping table for UI and JSON API responses.
 pub fn build_column_views(effective: &MetaColumnNames) -> Vec<MetaColumnEntryView> {
     MetaColumn::ALL
         .into_iter()
@@ -324,6 +324,7 @@ mod tests {
             source_columns: vec!["QTY".into(), "STATUS".into()],
             meta_columns: MetaColumnNames::with_overrides([(MetaColumn::Seq, "dse_seq")]).unwrap(),
             meta_columns_version: 1,
+            max_wait_ms: None,
         }
     }
 

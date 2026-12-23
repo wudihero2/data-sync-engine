@@ -29,6 +29,11 @@ CREATE TRIGGER dse_audit_append_only
     BEFORE UPDATE OR DELETE ON dse_audit
     FOR EACH ROW EXECUTE FUNCTION dse_audit_forbid_mutation();
 
+DROP TRIGGER IF EXISTS dse_audit_no_truncate ON dse_audit;
+CREATE TRIGGER dse_audit_no_truncate
+    BEFORE TRUNCATE ON dse_audit
+    FOR EACH STATEMENT EXECUTE FUNCTION dse_audit_forbid_mutation();
+
 CREATE TABLE IF NOT EXISTS dse_approval (
     id              bigserial PRIMARY KEY,
     action          text NOT NULL,

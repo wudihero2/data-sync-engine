@@ -77,6 +77,7 @@ pub fn renamed_meta() -> MetaColumnNames {
         (MetaColumn::IsDeleted, "chg_deleted"),
         (MetaColumn::LogId, "chg_log_id"),
         (MetaColumn::Label, "chg_label"),
+        (MetaColumn::CdcRowid, "chg_rowid"),
     ])
     .expect("renamed metadata names are valid")
 }
@@ -249,4 +250,64 @@ pub fn rows_to_batch(schema: &TableSchema, rows: &[Row]) -> Result<RecordBatch> 
         .collect::<Result<Vec<_>>>()?;
     RecordBatch::try_new(schema.source_arrow_schema(), cols)
         .map_err(|e| dse_core::Error::InvalidInput(e.to_string()))
+}
+
+/// A log batch of insert rows `(serial, created_us, cdc_rowid)` for `schema` (key `L{serial}`),
+/// for tests of [`crate::LogSink::log_rowids_in_range`]. `label` and `batch_id` identify it.
+pub fn lot_log_batch_with_rowids(
+    schema: &Arc<TableSchema>,
+    batch_id: u64,
+    rows: &[(u64, i64, Option<&str>)],
+) -> crate::traits::LogBatch {
+    let src_rows: Vec<Row> = rows
+        .iter()
+        .map(|(serial, created_us, _)| {
+            lot_row(
+                &format!("L{serial}"),
+                *serial as i64,
+                created_us / 1000,
+                *serial,
+            )
+        })
+        .collect();
+    let source = rows_to_batch(schema, &src_rows).expect("rows match the schema");
+    let serials: Vec<u64> = rows.iter().map(|r| r.0).collect();
+    let created: Vec<i64> = rows.iter().map(|r| r.1).collect();
+    let rowids: Vec<Option<String>> = rows.iter().map(|r| r.2.map(str::to_string)).collect();
+    let ops = vec![crate::traits::CdcOp::Insert; rows.len()];
+    let seqs: Vec<i128> = serials
+        .iter()
+        .map(|s| dse_core::seq::encode(1, *s, 0).expect("seq"))
+        .collect();
+    let log_ids: Vec<u64> = serials.iter().map(|s| batch_id * 1_000_000 + s).collect();
+    let label = format!("log_{batch_id}");
+    let data = schema
+        .build_log_batch(
+            source.columns().to_vec(),
+            &crate::payload::LogMeta {
+                serial_ids: &serials,
+                ops: &ops,
+                created_us: &created,
+                seqs: &seqs,
+                log_ids: &log_ids,
+                src: "MFGA",
+                epoch: 1,
+                batch_id,
+                split_id: None,
+                job_id: 1,
+                worker: "test",
+                label: &label,
+                extracted_at_us: created.first().copied().unwrap_or(0),
+                cdc_rowids: Some(&rowids),
+            },
+        )
+        .expect("log batch");
+    crate::traits::LogBatch {
+        table: schema.table.clone(),
+        schema: Arc::clone(schema),
+        batch_id,
+        label,
+        data,
+        bytes_len: 0,
+    }
 }

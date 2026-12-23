@@ -189,6 +189,9 @@ pub struct TableCreateArgs {
     pub two_phase_commit: bool,
     #[arg(long, default_value_t = false)]
     pub paused: bool,
+    /// Optional per-table CDC flush max wait in milliseconds (200..=60000).
+    #[arg(long)]
+    pub max_wait_ms: Option<u64>,
     /// Optional metadata column name overrides (`KEY=PHYSICAL_NAME`, repeatable).
     #[arg(long = "meta", value_name = "KEY=NAME")]
     pub meta_overrides: Vec<String>,
@@ -200,7 +203,7 @@ pub enum TablesAction {
     Show {
         name: String,
     },
-    Create(TableCreateArgs),
+    Create(Box<TableCreateArgs>),
     /// Ensure Doris `log`, `raw`, and `raw_v` objects exist and record drift status.
     Bootstrap {
         name: String,
@@ -426,6 +429,15 @@ pub enum MetaAction {
         /// Replace the entire global profile instead of merging into existing overrides.
         #[arg(long)]
         replace: bool,
+    },
+    /// Submit a two-person approval request to add the optional log metadata columns
+    /// (`cdc_rowid`) that a table created before they existed lacks (needed before time capture).
+    AddMissing {
+        /// Sync table name.
+        table: String,
+        /// Mandatory operational reason.
+        #[arg(long)]
+        reason: String,
     },
     /// Preview or submit a two-person approval request to rename metadata columns on an existing table.
     Rename {

@@ -1,0 +1,379 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "Doris Sync Engine (DSE) operational overview: per-table lag, throughput, Doris load latency, Oracle statement rate, AIMD batch size, and coordination health.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "title": "Per-Table CDC Lag (s)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "max by (table) (dse_table_lag_seconds{table=~\"$table\"})",
+          "legendFormat": "{{table}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
+      },
+      "id": 2,
+      "title": "Throughput (Rows/s)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(dse_oracle_rows_total[5m]))",
+          "legendFormat": "oracle rows/s",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
+      "id": 3,
+      "title": "Doris Load Latency p50 / p95",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, stage) (rate(dse_stage_seconds_bucket{stage=~\"stream_load|commit_2pc|wait_visible|apply_sql\"}[5m])))",
+          "legendFormat": "p50 {{stage}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(dse_stage_seconds_bucket{stage=~\"stream_load|commit_2pc|wait_visible|apply_sql\"}[5m])))",
+          "legendFormat": "p95 {{stage}}",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "id": 4,
+      "title": "Oracle Statement Rate",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(dse_oracle_splits_total[5m]))",
+          "legendFormat": "data splits/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(dse_oracle_max_checks_total[5m]))",
+          "legendFormat": "change-probe checks/s",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(dse_oracle_max_unchanged_total[5m]))",
+          "legendFormat": "unchanged probes/s",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "id": 5,
+      "title": "Statements per Poll & Empty Split Ratio",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum(rate(dse_oracle_splits_total[5m])) / clamp_min(sum(rate(dse_oracle_max_checks_total[5m])), 1e-6)",
+          "legendFormat": "splits per probe",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(dse_oracle_empty_splits_total[5m])) / clamp_min(sum(rate(dse_oracle_splits_total[5m])), 1e-6)",
+          "legendFormat": "empty split ratio",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "id": 6,
+      "title": "AIMD Batch Size (Per Table)",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "dse_batch_size_current{table=~\"$table\"}",
+          "legendFormat": "{{table}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "id": 7,
+      "title": "Lease & Coordination Health",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "dse_worker_leases_held",
+          "legendFormat": "leases held {{worker}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (worker) (increase(dse_worker_lease_lost_total[15m]))",
+          "legendFormat": "leases lost (15m) {{worker}}",
+          "refId": "B"
+        },
+        {
+          "expr": "dse_worker_heartbeat_age_seconds",
+          "legendFormat": "heartbeat age s {{worker}}",
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (mode) (dse_leader)",
+          "legendFormat": "active leaders ({{mode}})",
+          "refId": "D"
+        },
+        {
+          "expr": "max by (mode) (dse_leader_snapshot_loading)",
+          "legendFormat": "snapshot loading ({{mode}})",
+          "refId": "E"
+        },
+        {
+          "expr": "sum(increase(dse_write_guard_lost_total[15m])) + sum(increase(dse_stale_token_total[15m]))",
+          "legendFormat": "fencing / guard aborts (15m)",
+          "refId": "F"
+        }
+      ]
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "id": 8,
+      "title": "Holes, Queue Depth, DQ Status & Failed Work Items",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "dse_table_holes{table=~\"$table\"}",
+          "legendFormat": "holes {{table}}",
+          "refId": "A"
+        },
+        {
+          "expr": "dse_table_suspect_holes{table=~\"$table\"}",
+          "legendFormat": "suspect holes {{table}}",
+          "refId": "B"
+        },
+        {
+          "expr": "dse_work_queue_depth",
+          "legendFormat": "work queue {{state}}",
+          "refId": "C"
+        },
+        {
+          "expr": "max by (table, check) (dse_dq_status{table=~\"$table\"})",
+          "legendFormat": "dq {{table}}/{{check}}",
+          "refId": "D"
+        },
+        {
+          "expr": "sum by (worker) (increase(dse_worker_work_items_failed_total[15m]))",
+          "legendFormat": "failed work items (15m) {{worker}}",
+          "refId": "E"
+        }
+      ]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "dse",
+    "oracle",
+    "doris",
+    "cdc"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "name": "DS_PROMETHEUS",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "definition": "label_values(dse_table_lag_seconds, table)",
+        "includeAll": true,
+        "label": "Source Group",
+        "multi": false,
+        "name": "source_group",
+        "query": {
+          "query": "label_values(dse_table_lag_seconds, table)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "regex": "/^([^_]+)__/",
+        "sort": 1,
+        "type": "query"
+      },
+      {
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "definition": "label_values(dse_table_lag_seconds{table=~\"${source_group}.*\"}, table)",
+        "includeAll": true,
+        "label": "Table",
+        "multi": true,
+        "name": "table",
+        "query": {
+          "query": "label_values(dse_table_lag_seconds{table=~\"${source_group}.*\"}, table)",
+          "refId": "StandardVariableQuery"
+        },
+        "refresh": 2,
+        "sort": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "title": "DSE Operations Overview",
+  "uid": "dse-ops-overview",
+  "version": 1
+}

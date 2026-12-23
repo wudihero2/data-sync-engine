@@ -381,3 +381,188 @@ async fn batched_delete_stops_at_hole_and_retention() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn time_mode_batched_delete_and_partition_purge_respect_settle_window() {
+    use dse_source_oracle::{CdcTimeColumnNames, TimePurgeBound, TimePurgeRequest};
+
+    let Some(e) = env() else { return };
+    let owner_conn = oracle::Connection::connect(&e.owner, &e.owner_pw, &e.dsn).unwrap();
+    for t in [
+        "DSE_TPURGE_PART_CDC",
+        "DSE_TPURGE_HEAP_CDC",
+        "DSE_TPURGE_SRC",
+    ] {
+        let _ = owner_conn.execute(&format!("DROP TABLE {t} PURGE"), &[]);
+    }
+    owner_conn
+        .execute(
+            "CREATE TABLE DSE_TPURGE_SRC (ID NUMBER(12) PRIMARY KEY, NAME VARCHAR2(20))",
+            &[],
+        )
+        .unwrap();
+    owner_conn
+        .execute(
+            "CREATE TABLE DSE_TPURGE_HEAP_CDC (\
+                ID NUMBER(12) NOT NULL, \
+                NAME VARCHAR2(20), \
+                OP_TYPE CHAR(1) NOT NULL, \
+                CDC_CREATED_AT TIMESTAMP(6) WITH TIME ZONE NOT NULL\
+             )",
+            &[],
+        )
+        .unwrap();
+    owner_conn
+        .execute(
+            "CREATE INDEX IDX_TPURGE_HEAP_TS ON DSE_TPURGE_HEAP_CDC (CDC_CREATED_AT)",
+            &[],
+        )
+        .unwrap();
+    owner_conn
+        .execute(
+            "CREATE TABLE DSE_TPURGE_PART_CDC (\
+                ID NUMBER(12) NOT NULL, \
+                NAME VARCHAR2(20), \
+                OP_TYPE CHAR(1) NOT NULL, \
+                CDC_CREATED_AT TIMESTAMP(6) NOT NULL\
+             ) PARTITION BY RANGE (CDC_CREATED_AT) INTERVAL (NUMTODSINTERVAL(1, 'DAY')) (\
+                PARTITION P_INIT VALUES LESS THAN (TIMESTAMP '2026-01-01 00:00:00')\
+             )",
+            &[],
+        )
+        .unwrap();
+    owner_conn
+        .execute(
+            "CREATE INDEX IDX_TPURGE_PART_TS ON DSE_TPURGE_PART_CDC (CDC_CREATED_AT) LOCAL",
+            &[],
+        )
+        .unwrap();
+    for t in [
+        "DSE_TPURGE_SRC",
+        "DSE_TPURGE_HEAP_CDC",
+        "DSE_TPURGE_PART_CDC",
+    ] {
+        owner_conn
+            .execute(&format!("GRANT SELECT ON {t} TO {}", e.reader), &[])
+            .unwrap();
+    }
+
+    // 1. Heap table (TIMESTAMP WITH TIME ZONE):
+    //    - 10 old rows at 2026-01-01 00:00:00 UTC (outside settle window & reconciled)
+    //    - 5 rows at 2026-06-01 11:00:00 UTC (inside 2h settle window when hw_ts = 12:00:00 UTC)
+    owner_conn
+        .execute(
+            "INSERT INTO DSE_TPURGE_HEAP_CDC (ID, NAME, OP_TYPE, CDC_CREATED_AT) \
+             SELECT LEVEL, 'OLD', 'I', FROM_TZ(TIMESTAMP '2026-01-01 00:00:00', '+00:00') \
+             FROM DUAL CONNECT BY LEVEL <= 10",
+            &[],
+        )
+        .unwrap();
+    owner_conn
+        .execute(
+            "INSERT INTO DSE_TPURGE_HEAP_CDC (ID, NAME, OP_TYPE, CDC_CREATED_AT) \
+             SELECT 100 + LEVEL, 'SETTLE', 'I', FROM_TZ(TIMESTAMP '2026-06-01 11:00:00', '+00:00') \
+             FROM DUAL CONNECT BY LEVEL <= 5",
+            &[],
+        )
+        .unwrap();
+    owner_conn.commit().unwrap();
+
+    let reader = client(&e.dsn, &e.reader, &e.reader_pw);
+    let purger = client(&e.dsn, &e.owner, &e.owner_pw);
+    let heap_schema = reader
+        .source_schema_time_cdc(
+            &e.owner,
+            "DSE_TPURGE_SRC",
+            "DSE_TPURGE_HEAP_CDC",
+            CdcTimeColumnNames::default(),
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let hw_ts = chrono::DateTime::parse_from_rfc3339("2026-06-01T12:00:00Z")
+        .unwrap()
+        .timestamp_micros();
+    let bound = TimePurgeBound {
+        hw_ts_micros_min: Some(hw_ts),
+        settle_window: Some(Duration::from_secs(7200)), // cutoff = 2026-06-01 10:00:00Z
+        reconciled_through_micros: Some(hw_ts),
+    };
+    let mut req = TimePurgeRequest::new(PurgeMethod::Delete, Duration::ZERO, bound.clone());
+    req.delete_batch_rows = 4;
+
+    let plan = reader.time_purge_preview(&heap_schema, &req).await.unwrap();
+    assert_eq!(plan.method, ResolvedMethod::Delete);
+    assert_eq!((plan.estimated_rows, plan.estimated_batches), (10, 3));
+
+    let rep = purger
+        .time_purge_execute(&heap_schema, &plan, &bound)
+        .await
+        .unwrap();
+    assert_eq!((rep.rows_deleted, rep.batches), (10, 3));
+    assert_eq!(
+        count(&owner_conn, "SELECT COUNT(*) FROM DSE_TPURGE_HEAP_CDC"),
+        5,
+        "rows inside settle window must never be purged"
+    );
+
+    // 2. Partitioned table: 1 old interval partition (2026-01-02) + 1 settle-window partition (2026-06-01).
+    owner_conn
+        .execute(
+            "INSERT INTO DSE_TPURGE_PART_CDC (ID, NAME, OP_TYPE, CDC_CREATED_AT) \
+             SELECT LEVEL, 'OLD', 'I', TIMESTAMP '2026-01-02 00:00:00' \
+             FROM DUAL CONNECT BY LEVEL <= 6",
+            &[],
+        )
+        .unwrap();
+    owner_conn
+        .execute(
+            "INSERT INTO DSE_TPURGE_PART_CDC (ID, NAME, OP_TYPE, CDC_CREATED_AT) \
+             SELECT 100 + LEVEL, 'SETTLE', 'I', TIMESTAMP '2026-06-01 11:00:00' \
+             FROM DUAL CONNECT BY LEVEL <= 4",
+            &[],
+        )
+        .unwrap();
+    owner_conn.commit().unwrap();
+
+    let part_schema = reader
+        .source_schema_time_cdc(
+            &e.owner,
+            "DSE_TPURGE_SRC",
+            "DSE_TPURGE_PART_CDC",
+            CdcTimeColumnNames::default(),
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+    let part_req = TimePurgeRequest::new(PurgeMethod::DropPartition, Duration::ZERO, bound.clone());
+    let part_plan = reader
+        .time_purge_preview(&part_schema, &part_req)
+        .await
+        .unwrap();
+    assert_eq!(part_plan.method, ResolvedMethod::Partition);
+    assert_eq!(part_plan.estimated_rows, 6);
+
+    let part_rep = purger
+        .time_purge_execute(&part_schema, &part_plan, &bound)
+        .await
+        .unwrap();
+    assert_eq!(part_rep.rows_deleted, 6);
+    assert_eq!(part_rep.dropped.len(), 1);
+    assert_eq!(
+        count(&owner_conn, "SELECT COUNT(*) FROM DSE_TPURGE_PART_CDC"),
+        4,
+        "partition inside settle window must remain untouched"
+    );
+
+    for t in [
+        "DSE_TPURGE_PART_CDC",
+        "DSE_TPURGE_HEAP_CDC",
+        "DSE_TPURGE_SRC",
+    ] {
+        owner_conn
+            .execute(&format!("DROP TABLE {t} PURGE"), &[])
+            .unwrap();
+    }
+}

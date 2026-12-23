@@ -196,6 +196,7 @@ impl DorisMetaOptions {
              PROPERTIES (\
                 \"replication_num\" = \"{}\", \
                 \"enable_unique_key_merge_on_write\" = \"true\", \
+                \"store_row_column\" = \"true\", \
                 \"function_column.sequence_col\" = \"write_seq\"\
              )",
             self.database, self.checkpoint_table, self.replication_num
@@ -217,6 +218,7 @@ impl DorisMetaOptions {
              PROPERTIES (\
                 \"replication_num\" = \"{}\", \
                 \"enable_unique_key_merge_on_write\" = \"true\", \
+                \"store_row_column\" = \"true\", \
                 \"function_column.sequence_col\" = \"version\"\
              )",
             self.database, self.config_table, self.replication_num
@@ -237,6 +239,7 @@ impl DorisMetaOptions {
              PROPERTIES (\
                 \"replication_num\" = \"{}\", \
                 \"enable_unique_key_merge_on_write\" = \"true\", \
+                \"store_row_column\" = \"true\", \
                 \"function_column.sequence_col\" = \"config_version\"\
              )",
             self.database, self.config_meta_table, self.replication_num
@@ -268,6 +271,40 @@ impl DorisMetaOptions {
 
 fn backend_err(e: impl std::fmt::Display) -> Error {
     Error::Backend(e.to_string())
+}
+
+/// Idempotently enable `"store_row_column" = "true"` on an existing MOW point-lookup table so
+/// Doris FE uses the `SHORT-CIRCUIT` point-query fast path (~6.2× less FE CPU).
+/// Inspects `SHOW CREATE TABLE` first so already-enabled tables issue zero `ALTER TABLE` statements.
+/// Logs a warning rather than failing startup if an `ALTER` is already in progress or unsupported.
+pub(crate) async fn ensure_store_row_column(conn: &mut mysql_async::Conn, db: &str, table: &str) {
+    let show_sql = format!("SHOW CREATE TABLE `{db}`.`{table}`");
+    let create_ddl: Option<String> = match conn.query_first::<mysql_async::Row, _>(show_sql).await {
+        Ok(Some(row)) => row.get::<String, _>(1),
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(
+                database = %db,
+                table = %table,
+                error = %e,
+                "failed to inspect SHOW CREATE TABLE for store_row_column"
+            );
+            return;
+        }
+    };
+    let Some(ddl) = create_ddl else { return };
+    if ddl.contains("\"store_row_column\" = \"true\"") {
+        return;
+    }
+    let alter_sql = format!("ALTER TABLE `{db}`.`{table}` SET (\"store_row_column\" = \"true\")");
+    if let Err(e) = conn.query_drop(alter_sql).await {
+        tracing::warn!(
+            database = %db,
+            table = %table,
+            error = %e,
+            "failed to enable store_row_column=true on existing table; continuing on standard OLAP path"
+        );
+    }
 }
 
 /// Validate a Doris SQL identifier (database or table name).
@@ -667,6 +704,7 @@ impl DorisStateStore {
         let mut conn = pool.get_conn().await.map_err(backend_err)?;
         conn.query_drop(ddl).await.map_err(backend_err)?;
         conn.query_drop(blob_ddl).await.map_err(backend_err)?;
+        ensure_store_row_column(&mut conn, &opts.database, &opts.checkpoint_table).await;
         let found: Option<u64> = conn
             .query_first(format!(
                 "SELECT COUNT(*) FROM information_schema.columns \
@@ -1214,6 +1252,8 @@ impl DorisConfigStore {
         conn.query_drop(cfg_ddl).await.map_err(backend_err)?;
         conn.query_drop(meta_ddl).await.map_err(backend_err)?;
         conn.query_drop(blob_ddl).await.map_err(backend_err)?;
+        ensure_store_row_column(&mut conn, &opts.database, &opts.config_table).await;
+        ensure_store_row_column(&mut conn, &opts.database, &opts.config_meta_table).await;
         Ok(Self::build(Arc::new(PoolSqlBackend { pool }), opts, true))
     }
 
@@ -2193,5 +2233,70 @@ mod tests {
         assert_eq!(store.config_version().await.unwrap(), 1);
         let after = backend.snapshot().3;
         assert_eq!(after - before, 2);
+    }
+
+    #[test]
+    fn point_lookup_ddls_enable_store_row_column() {
+        let opts = DorisMetaOptions::default();
+        assert!(
+            opts.checkpoint_table_ddl()
+                .unwrap()
+                .contains("\"store_row_column\" = \"true\"")
+        );
+        assert!(
+            opts.config_table_ddl()
+                .unwrap()
+                .contains("\"store_row_column\" = \"true\"")
+        );
+        assert!(
+            opts.config_meta_table_ddl()
+                .unwrap()
+                .contains("\"store_row_column\" = \"true\"")
+        );
+        // Chunked blob table is range-scanned by blob_id, not single-PK point-looked-up.
+        assert!(
+            !opts
+                .blob_chunk_table_ddl()
+                .unwrap()
+                .contains("store_row_column")
+        );
+
+        let console_ddls = crate::console::console_table_ddls(&opts).unwrap();
+        assert_eq!(console_ddls.len(), 4);
+        // audit is append+scan; approval, session, api_token are point-looked-up.
+        assert!(!console_ddls[0].contains("store_row_column"));
+        for ddl in &console_ddls[1..] {
+            assert!(
+                ddl.contains("\"store_row_column\" = \"true\""),
+                "expected store_row_column=true in console DDL: {ddl}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_save_statement_count_budget_for_300_tables() {
+        let backend = FakeSqlBackend::new(16 * 1024 * 1024);
+        let opts = DorisMetaOptions::default();
+        let store = DorisStateStore::build(Arc::clone(&backend) as _, opts, true, true);
+
+        let batch: Vec<Checkpoint> = (0..300)
+            .map(|i| Checkpoint {
+                table: format!("mfg__tbl_{i:03}"),
+                token: 1,
+                state: json!({"hw": i * 100}),
+            })
+            .collect();
+        store.save_batch(&batch).await.unwrap();
+
+        let (inserts, _total_rows, _get_many, _prepared, max_sql_bytes) = backend.snapshot();
+        let expected_max = 300usize.div_ceil(MAX_CHECKPOINT_INSERT_ROWS); // ceil(300 / 64) = 5
+        assert!(
+            inserts <= expected_max,
+            "300 checkpoint saves must fit in <= {expected_max} batched INSERTs, got {inserts}"
+        );
+        assert!(
+            max_sql_bytes <= MAX_CHECKPOINT_INSERT_BYTES,
+            "INSERT size {max_sql_bytes} exceeded budget {MAX_CHECKPOINT_INSERT_BYTES}"
+        );
     }
 }

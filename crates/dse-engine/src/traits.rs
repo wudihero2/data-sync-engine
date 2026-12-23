@@ -122,6 +122,57 @@ pub trait LogSink: Send + Sync {
     /// Return all batch IDs written for `table` whose `cdc_created_at_ms >= since_ms`
     /// (used for DataInit post-swap N-minute rewind replay).
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>>;
+
+    /// Distinct non-NULL `cdc_rowid` values of `table`'s log rows whose `cdc_created_at` is in
+    /// `(lo_created_at_exclusive_micros, hi_inclusive_micros]` (UTC microseconds since the Unix
+    /// epoch), sorted ascending. Used by the time-capture settle scan to find which queue rows
+    /// are already in the log.
+    ///
+    /// The result is bounded by `limit` (see [`DEFAULT_ROWID_RANGE_LIMIT`]); if more than `limit`
+    /// distinct rowids exist the call fails with an error satisfying
+    /// [`is_rowid_range_truncated`]; it never returns a silently cut list. An empty range
+    /// (`hi <= lo`) returns an empty list. Rows from every epoch are included: the trait has no
+    /// generation argument, so callers narrow the range per source generation.
+    async fn log_rowids_in_range(
+        &self,
+        table: &str,
+        lo_created_at_exclusive_micros: i64,
+        hi_inclusive_micros: i64,
+        limit: usize,
+    ) -> Result<Vec<String>>;
+}
+
+/// Default `limit` for [`LogSink::log_rowids_in_range`].
+pub const DEFAULT_ROWID_RANGE_LIMIT: usize = 100_000;
+
+/// Largest `limit` a sink accepts for [`LogSink::log_rowids_in_range`] (bounds memory and the
+/// Doris result set).
+pub const MAX_ROWID_RANGE_LIMIT: usize = 1_000_000;
+
+/// Tag in the error of [`LogSink::log_rowids_in_range`] when the range holds more than `limit`
+/// distinct rowids.
+pub const ROWID_RANGE_TRUNCATED_TAG: &str = "ROWID_RANGE_TRUNCATED";
+
+/// Whether `e` reports that a rowid range exceeded its `limit` (narrow the range and retry).
+pub fn is_rowid_range_truncated(e: &Error) -> bool {
+    matches!(e, Error::Backend(t) if t.contains(ROWID_RANGE_TRUNCATED_TAG))
+}
+
+/// Error for a rowid range with more than `limit` distinct rowids.
+pub fn rowid_range_truncated(table: &str, limit: usize) -> Error {
+    Error::Backend(format!(
+        "{ROWID_RANGE_TRUNCATED_TAG}: more than {limit} distinct cdc_rowid values in range for {table}; narrow the range"
+    ))
+}
+
+/// Validate `limit` of [`LogSink::log_rowids_in_range`].
+pub fn check_rowid_range_limit(limit: usize) -> Result<()> {
+    if limit == 0 || limit > MAX_ROWID_RANGE_LIMIT {
+        return Err(Error::InvalidInput(format!(
+            "rowid range limit {limit} must be in 1..={MAX_ROWID_RANGE_LIMIT}"
+        )));
+    }
+    Ok(())
 }
 
 /// Request to apply a `__batch_id` range from `log` into `raw` (or `shadow`) inside the sink.

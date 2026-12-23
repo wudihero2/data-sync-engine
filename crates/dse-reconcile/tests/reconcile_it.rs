@@ -282,3 +282,230 @@ async fn reconcile_oracle_cdc_against_doris_log() {
     }
     assert!(capped.reconciled_through <= 1_201);
 }
+
+#[tokio::test]
+async fn time_mode_reconcile_and_rowid_backfill_live() {
+    use dse_reconcile::{
+        DorisTimeLogSide, OracleTimeCdcSide, TimeRange, TimeReconcileBinding, TimeReconcileRequest,
+        reconcile_time,
+    };
+    use dse_source_oracle::{
+        CdcTimeColumnNames, OracleClient, OracleColumnType, SourceSchemaOptions,
+    };
+
+    let Some(e) = env() else { return };
+    let owner_conn = oracle::Connection::connect(&e.owner, &e.owner_pw, &e.dsn).unwrap();
+    for t in ["DSE_TRECON_CDC", "DSE_TRECON_SRC"] {
+        let _ = owner_conn.execute(&format!("DROP TABLE {t} PURGE"), &[]);
+    }
+    owner_conn
+        .execute(
+            "CREATE TABLE DSE_TRECON_SRC (ID NUMBER(12) PRIMARY KEY, VAL VARCHAR2(32))",
+            &[],
+        )
+        .unwrap();
+    owner_conn
+        .execute(
+            "CREATE TABLE DSE_TRECON_CDC (\
+                ID NUMBER(12) NOT NULL, \
+                VAL VARCHAR2(32), \
+                OP_TYPE CHAR(1) NOT NULL, \
+                CDC_CREATED_AT TIMESTAMP(6) WITH TIME ZONE NOT NULL\
+             )",
+            &[],
+        )
+        .unwrap();
+    owner_conn
+        .execute(
+            "CREATE INDEX IDX_TRECON_CDC_TS ON DSE_TRECON_CDC (CDC_CREATED_AT)",
+            &[],
+        )
+        .unwrap();
+
+    // Insert 6 rows across 3 UTC minutes (10:00, 10:01, 10:02 UTC).
+    let rows_spec = [
+        (1, "M0_A", "2026-12-22 10:00:10"),
+        (2, "M0_B", "2026-12-22 10:00:20"),
+        (3, "M1_A", "2026-12-22 10:01:10"),
+        (4, "M1_MISS", "2026-12-22 10:01:20"),
+        (5, "M2_A", "2026-12-22 10:02:10"),
+        (6, "M2_MISS", "2026-12-22 10:02:20"),
+    ];
+    for (id, val, ts) in rows_spec {
+        owner_conn
+            .execute(
+                "INSERT INTO DSE_TRECON_CDC (ID, VAL, OP_TYPE, CDC_CREATED_AT) \
+                 VALUES (:1, :2, 'I', \
+                 FROM_TZ(TO_TIMESTAMP(:3, 'YYYY-MM-DD HH24:MI:SS'), '+00:00'))",
+                &[&id, &val, &ts],
+            )
+            .unwrap();
+    }
+    owner_conn.commit().unwrap();
+    for t in ["DSE_TRECON_SRC", "DSE_TRECON_CDC"] {
+        owner_conn
+            .execute(&format!("GRANT SELECT ON {t} TO {}", e.reader), &[])
+            .unwrap();
+    }
+
+    // Collect Oracle ROWIDs so we can seed Doris with all except IDs 4 and 6 (+1 dup +1 extra).
+    let mut ora_rows: Vec<(i64, String, String)> = Vec::new();
+    for r in owner_conn
+        .query(
+            "SELECT ID, ROWIDTOCHAR(ROWID), TO_CHAR(SYS_EXTRACT_UTC(CDC_CREATED_AT), 'YYYY-MM-DD HH24:MI:SS.FF6') \
+             FROM DSE_TRECON_CDC ORDER BY ID",
+            &[],
+        )
+        .unwrap()
+    {
+        let r = r.unwrap();
+        ora_rows.push((r.get(0).unwrap(), r.get(1).unwrap(), r.get(2).unwrap()));
+    }
+    let miss_rid_4 = ora_rows[3].1.clone();
+    let miss_rid_6 = ora_rows[5].1.clone();
+
+    let names = MetaColumnNames::with_overrides([
+        (MetaColumn::CdcDate, "chg_dt"),
+        (MetaColumn::CdcCreatedAt, "chg_ts"),
+        (MetaColumn::Epoch, "chg_ep"),
+    ])
+    .unwrap();
+    let db = format!(
+        "dse_it_trecon_{:08x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u32
+    );
+    let pool = mysql_async::Pool::new(doris_opts(
+        &e.doris_host,
+        e.doris_port,
+        &e.doris_user,
+        &e.doris_pw,
+    ));
+    let mut conn = pool.get_conn().await.unwrap();
+    conn.query_drop(format!("CREATE DATABASE `{db}`"))
+        .await
+        .unwrap();
+    conn.query_drop(format!(
+        "CREATE TABLE `{db}`.`log_trecon` (\
+            `chg_dt` DATE NOT NULL, \
+            `chg_ts` DATETIME(6) NOT NULL, \
+            `chg_rid` VARCHAR(32) NOT NULL, \
+            `chg_ep` INT NOT NULL\
+         ) DUPLICATE KEY (`chg_dt`, `chg_ts`) DISTRIBUTED BY HASH (`chg_rid`) BUCKETS 1 \
+         PROPERTIES (\"replication_num\" = \"1\")"
+    ))
+    .await
+    .unwrap();
+
+    // Seed Doris: IDs 1, 2, 3, 5 + duplicate of ID 1 + extra phantom ROWID in minute 10:00.
+    let mut values = Vec::new();
+    for (id, rid, ts) in &ora_rows {
+        if *id == 4 || *id == 6 {
+            continue;
+        }
+        values.push(format!("('2026-12-22', '{ts}', '{rid}', 1)"));
+    }
+    // Duplicate of ID 1 (COUNT(DISTINCT) must ignore duplicate)
+    values.push(format!(
+        "('2026-12-22', '{}', '{}', 1)",
+        ora_rows[0].2, ora_rows[0].1
+    ));
+    // Extra row in minute 10:00
+    values.push("('2026-12-22', '2026-12-22 10:00:30.000000', 'AAAPhantomExtra001', 1)".into());
+    conn.query_drop(format!(
+        "INSERT INTO `{db}`.`log_trecon` VALUES {}",
+        values.join(", ")
+    ))
+    .await
+    .unwrap();
+
+    let binding = TimeReconcileBinding {
+        oracle_owner: e.owner.clone(),
+        oracle_cdc_table: "DSE_TRECON_CDC".into(),
+        oracle_created_at_col: "CDC_CREATED_AT".into(),
+        oracle_created_at_type: OracleColumnType::TimestampTz { scale: 6 },
+        source_timezone: "UTC".into(),
+        doris_db: db.clone(),
+        doris_log_table: "log_trecon".into(),
+        meta_names: names,
+        doris_rowid_column: "chg_rid".into(),
+        log_epoch: Some(1),
+    };
+    let cfg = OracleConfig::new("IT_TRECON", &e.dsn, &e.reader, "pw", "UTC");
+    let connector = OracleConnector::new(cfg, Arc::new(StaticSecret(e.reader_pw.clone()))).unwrap();
+
+    let lo = chrono::DateTime::parse_from_rfc3339("2026-12-22T09:59:59Z")
+        .unwrap()
+        .timestamp_micros();
+    let hi = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:03:00Z")
+        .unwrap()
+        .timestamp_micros();
+    let m1 = chrono::DateTime::parse_from_rfc3339("2026-12-22T10:01:00Z")
+        .unwrap()
+        .timestamp_micros();
+
+    let run = async {
+        let ora_side = OracleTimeCdcSide::connect(&connector, &binding).await?;
+        let log_side = DorisTimeLogSide::new(pool.clone(), &binding)?;
+        let req = TimeReconcileRequest::new(TimeRange::new(lo, hi));
+        let rep1 = reconcile_time(&ora_side, &log_side, &req).await?;
+
+        // Backfill missing ROWIDs via OracleClient::read_time_cdc_by_rowids (16/64/256 binds).
+        let client = OracleClient::new(connector.clone());
+        let schema = client
+            .source_schema_time_cdc(
+                &e.owner,
+                "DSE_TRECON_SRC",
+                "DSE_TRECON_CDC",
+                CdcTimeColumnNames::default(),
+                &SourceSchemaOptions::default(),
+            )
+            .await?;
+        let backfilled = client
+            .read_time_cdc_by_rowids(&schema, &rep1.missing_rowids)
+            .await?;
+        let backfilled_rows: usize = backfilled.iter().map(|b| b.batch.num_rows()).sum();
+
+        // Insert missing rows into Doris and re-reconcile -> clean!
+        let backfill_vals: Vec<String> = [&ora_rows[3], &ora_rows[5]]
+            .into_iter()
+            .map(|(_, rid, ts)| format!("('2026-12-22', '{ts}', '{rid}', 1)"))
+            .collect();
+        conn.query_drop(format!(
+            "INSERT INTO `{db}`.`log_trecon` VALUES {}",
+            backfill_vals.join(", ")
+        ))
+        .await
+        .map_err(|err| dse_core::Error::Backend(err.to_string()))?;
+        let rep2 = reconcile_time(&ora_side, &log_side, &req).await?;
+        Ok::<_, dse_core::Error>((rep1, backfilled_rows, rep2))
+    };
+
+    let res = run.await;
+    let _ = conn.query_drop(format!("DROP DATABASE `{db}` FORCE")).await;
+    drop(conn);
+    pool.disconnect().await.unwrap();
+    for t in ["DSE_TRECON_CDC", "DSE_TRECON_SRC"] {
+        let _ = owner_conn.execute(&format!("DROP TABLE {t} PURGE"), &[]);
+    }
+
+    let (rep1, backfilled_rows, rep2) = res.unwrap();
+    let mut expected_missing = vec![miss_rid_4, miss_rid_6];
+    expected_missing.sort();
+    assert!(!rep1.is_clean());
+    assert_eq!(rep1.missing_rowids, expected_missing);
+    assert_eq!(rep1.extra_rowids, vec!["AAAPhantomExtra001"]);
+    assert_eq!(rep1.reconciled_through_micros, m1);
+    assert_eq!(backfilled_rows, 2);
+
+    assert!(
+        rep2.is_clean(),
+        "after backfill reconcile must be clean: {}",
+        rep2.summary()
+    );
+    assert_eq!(rep2.missing_rowids, Vec::<String>::new());
+    assert_eq!(rep2.extra_rowids, vec!["AAAPhantomExtra001"]);
+    assert_eq!(rep2.reconciled_through_micros, hi);
+}

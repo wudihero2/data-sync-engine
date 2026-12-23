@@ -23,7 +23,7 @@ use crate::config::quote_ident;
 use crate::dict::{DictResolver, DictView};
 use crate::reader::OracleClient;
 use crate::schema::{CdcTable, SourceSchema};
-use crate::sql::format_table_ref;
+use crate::sql::{format_table_ref, time_cdc_created_lt_predicate, time_cdc_max_expr};
 use crate::types::OracleColumnType;
 use crate::tz::{oracle_timestamp_to_utc, utc_to_source_naive};
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, Utc};
@@ -403,6 +403,259 @@ pub fn build_partition_ddl(cdc: &CdcTable, partition: &str, drop: bool) -> Resul
     ))
 }
 
+/// Which guard set the safe created-at cutoff in time-capture purge mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeBoundLimit {
+    SettleWindow,
+    ReconciledThrough,
+    Retention,
+}
+
+/// Exclusive UTC-microsecond cutoff for time-mode purge:
+/// only rows strictly older than `cutoff_micros` may be purged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeSafeBound {
+    pub cutoff_micros: i64,
+    pub limited_by: TimeBoundLimit,
+}
+
+/// Engine-reported bounds for time-mode Oracle CDC purge.
+///
+/// The safe cutoff is `min(hw_ts_micros_min - settle_window, reconciled_through_micros)`.
+/// Never purges inside the settle window or past the reconciled-through point;
+/// any missing (`None`) field refuses the purge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimePurgeBound {
+    /// Minimum applied `hw_ts` across all consumers, in UTC microseconds.
+    pub hw_ts_micros_min: Option<i64>,
+    /// Settle window duration; rows at or above `hw_ts_micros_min - settle_window`
+    /// are never purged.
+    pub settle_window: Option<Duration>,
+    /// Exclusive UTC microseconds through which the CDC table has been reconciled.
+    pub reconciled_through_micros: Option<i64>,
+}
+
+impl TimePurgeBound {
+    /// Compute `min(hw_ts_micros_min - settle_window, reconciled_through_micros)`.
+    pub fn safe_cutoff_utc(&self) -> Result<TimeSafeBound> {
+        let mut missing = Vec::new();
+        if self.hw_ts_micros_min.is_none() {
+            missing.push("the minimum consumer hw_ts");
+        }
+        if self.settle_window.is_none() {
+            missing.push("the settle_window duration");
+        }
+        if self.reconciled_through_micros.is_none() {
+            missing.push("the reconciled_through timestamp");
+        }
+        if !missing.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "time-mode purge refused: missing {}; without them a purge could delete \
+                 rows inside the settle window or not yet reconciled",
+                missing.join(", ")
+            )));
+        }
+        let hw_min = self.hw_ts_micros_min.unwrap();
+        let settle = self.settle_window.unwrap();
+        let reconciled = self.reconciled_through_micros.unwrap();
+        let settle_micros = i64::try_from(settle.as_micros()).map_err(|_| Error::Overflow)?;
+        let settled_cutoff = hw_min.checked_sub(settle_micros).ok_or(Error::Overflow)?;
+        if reconciled < settled_cutoff {
+            Ok(TimeSafeBound {
+                cutoff_micros: reconciled,
+                limited_by: TimeBoundLimit::ReconciledThrough,
+            })
+        } else {
+            Ok(TimeSafeBound {
+                cutoff_micros: settled_cutoff,
+                limited_by: TimeBoundLimit::SettleWindow,
+            })
+        }
+    }
+
+    /// Combine [`Self::safe_cutoff_utc`] with a retention cutoff (`oracle_now_utc - retention`),
+    /// returning the tighter (earlier) bound.
+    pub fn effective_cutoff(&self, retention_cutoff_micros: i64) -> Result<TimeSafeBound> {
+        let safe = self.safe_cutoff_utc()?;
+        if retention_cutoff_micros < safe.cutoff_micros {
+            Ok(TimeSafeBound {
+                cutoff_micros: retention_cutoff_micros,
+                limited_by: TimeBoundLimit::Retention,
+            })
+        } else {
+            Ok(safe)
+        }
+    }
+}
+
+/// Request for a time-mode Oracle CDC purge preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimePurgeRequest {
+    pub method: PurgeMethod,
+    /// Additional retention floor (`oracle_now_utc - retention`).
+    pub retention: Duration,
+    pub delete_batch_rows: u32,
+    pub max_delete_batches: Option<u32>,
+    #[serde(default = "default_delete_batch_pause")]
+    pub delete_batch_pause: Duration,
+    pub bound: TimePurgeBound,
+}
+
+impl TimePurgeRequest {
+    pub fn new(method: PurgeMethod, retention: Duration, bound: TimePurgeBound) -> Self {
+        Self {
+            method,
+            retention,
+            delete_batch_rows: DEFAULT_DELETE_BATCH_ROWS,
+            max_delete_batches: Some(DEFAULT_MAX_DELETE_BATCHES),
+            delete_batch_pause: DEFAULT_DELETE_BATCH_PAUSE,
+            bound,
+        }
+    }
+}
+
+/// Dry-run plan for time-mode Oracle CDC purge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimePurgePlan {
+    pub owner: String,
+    pub cdc_table: String,
+    pub method: ResolvedMethod,
+    pub requested: PurgeMethod,
+    pub safe_bound: TimeSafeBound,
+    pub oracle_now_utc: DateTime<Utc>,
+    pub effective_cutoff_utc: DateTime<Utc>,
+    pub estimated_rows: u64,
+    pub estimated_batches: u64,
+    pub delete_batch_rows: u32,
+    pub max_delete_batches: Option<u32>,
+    #[serde(default = "default_delete_batch_pause")]
+    pub delete_batch_pause: Duration,
+    pub partitions: Vec<PartitionPlan>,
+}
+
+impl TimePurgePlan {
+    pub fn summary(&self) -> String {
+        let limit = match self.safe_bound.limited_by {
+            TimeBoundLimit::SettleWindow => "settle window (hw_ts - settle_window)",
+            TimeBoundLimit::ReconciledThrough => "reconciled_through",
+            TimeBoundLimit::Retention => "retention window",
+        };
+        format!(
+            "time-purge {}.{}: created_at < {} (limited by {limit}), estimated {} rows",
+            self.owner,
+            self.cdc_table,
+            self.effective_cutoff_utc.to_rfc3339(),
+            self.estimated_rows
+        )
+    }
+}
+
+/// Execution result of a time-mode Oracle CDC purge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimePurgeReport {
+    pub rows_deleted: u64,
+    pub batches: u64,
+    pub truncated: Vec<String>,
+    pub dropped: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+    /// Effective exclusive cutoff actually used (`min(plan cutoff, fresh bound)`), UTC micros.
+    pub effective_cutoff_micros: i64,
+}
+
+/// Decide what to do with one partition in time-capture mode (no `SERIAL_ID`).
+pub fn decide_time_partition(
+    stats: &PartitionStats,
+    effective_cutoff_utc: DateTime<Utc>,
+    method: PurgeMethod,
+) -> PartitionAction {
+    if stats.rows == 0 {
+        return PartitionAction::Skip {
+            reason: "empty".into(),
+        };
+    }
+    match stats.max_created_utc {
+        Some(t) if t < effective_cutoff_utc => {}
+        Some(t) => {
+            return PartitionAction::Skip {
+                reason: format!(
+                    "holds changes from {} at or after safe cutoff {}",
+                    t.to_rfc3339(),
+                    effective_cutoff_utc.to_rfc3339()
+                ),
+            };
+        }
+        None => {
+            return PartitionAction::Skip {
+                reason: "no created-at values".into(),
+            };
+        }
+    }
+    if method == PurgeMethod::DropPartition && stats.interval {
+        PartitionAction::Drop
+    } else {
+        PartitionAction::Truncate
+    }
+}
+
+/// Time-mode batched DELETE: `DELETE FROM t WHERE <created_lt_1> AND ROWNUM <= :2`.
+pub fn build_time_delete_batch_sql(cdc: &CdcTable) -> Result<String> {
+    let from = format_table_ref(&cdc.owner, &cdc.table, None)?;
+    let pred = time_cdc_created_lt_predicate(&cdc.columns.created_at, &cdc.created_at_type, 1)?;
+    Ok(format!("DELETE FROM {from} WHERE {pred} AND ROWNUM <= :2"))
+}
+
+/// Time-mode count estimate: `SELECT COUNT(*) FROM t WHERE <created_lt_1>`.
+pub fn build_time_purge_count_sql(cdc: &CdcTable) -> Result<String> {
+    let from = format_table_ref(&cdc.owner, &cdc.table, None)?;
+    let pred = time_cdc_created_lt_predicate(&cdc.columns.created_at, &cdc.created_at_type, 1)?;
+    Ok(format!("SELECT COUNT(*) FROM {from} WHERE {pred}"))
+}
+
+/// Time-mode partition stats: `SELECT COUNT(*), <max_created_expr> FROM t PARTITION (p)`.
+pub fn build_time_partition_stats_sql(cdc: &CdcTable, partition: &str) -> Result<String> {
+    let from = format_table_ref(&cdc.owner, &cdc.table, Some(partition))?;
+    let max_expr = time_cdc_max_expr(&cdc.columns.created_at, &cdc.created_at_type)?;
+    Ok(format!("SELECT COUNT(*), {max_expr} FROM {from}"))
+}
+
+fn time_partition_stats(
+    conn: &crate::OracleConn<'_>,
+    cdc: &CdcTable,
+    tz: Tz,
+    name: &str,
+    position: u32,
+    interval: bool,
+) -> Result<PartitionStats> {
+    use chrono::TimeZone;
+    let sql = build_time_partition_stats_sql(cdc, name)?;
+    let (rows, max_created): (i64, Option<oracle::sql_type::Timestamp>) = conn
+        .query_row_as(&sql, &[])
+        .map_err(backend("time partition stats"))?;
+    let max_created_utc = match max_created {
+        Some(ts) => {
+            let naive = oracle_timestamp_to_utc(&ts, false, chrono_tz::UTC)?.0;
+            Some(if cdc.created_at_type.has_explicit_tz() {
+                naive
+            } else {
+                match tz.from_local_datetime(&naive.naive_utc()).latest() {
+                    Some(d) => d.with_timezone(&Utc),
+                    None => naive + ChronoDuration::hours(24),
+                }
+            })
+        }
+        None => None,
+    };
+    Ok(PartitionStats {
+        name: name.to_string(),
+        position,
+        interval,
+        rows: u64_of(rows)?,
+        max_serial: None,
+        max_created_utc,
+    })
+}
+
 fn backend(ctx: &str) -> impl Fn(oracle::Error) -> Error + '_ {
     move |e| Error::Backend(format!("{ctx}: {e}"))
 }
@@ -756,6 +1009,239 @@ impl OracleClient {
             }
         }
     }
+
+    /// Dry-run preview for time-mode Oracle CDC purge (`hw_ts - settle_window`,
+    /// clamped by `reconciled_through` and `retention`).
+    pub async fn time_purge_preview(
+        &self,
+        source: &SourceSchema,
+        req: &TimePurgeRequest,
+    ) -> Result<TimePurgePlan> {
+        let _ = req.bound.safe_cutoff_utc()?;
+        if req.delete_batch_rows == 0 {
+            return Err(Error::InvalidInput(
+                "delete_batch_rows must be positive".into(),
+            ));
+        }
+        let retention = ChronoDuration::from_std(req.retention)
+            .map_err(|_| Error::InvalidInput("retention out of range".into()))?;
+        let cdc = source.cdc_table()?.clone();
+        if !cdc.is_time_mode() {
+            return Err(Error::InvalidInput(format!(
+                "{}.{} is in serial mode; use purge_preview",
+                cdc.owner, cdc.table
+            )));
+        }
+        let tz = source.timezone;
+        let conn = self.connector().checkout().await?;
+        let resolver = self.dict_resolver().clone();
+        let req = req.clone();
+        conn.spawn(move |conn| {
+            let now: oracle::sql_type::Timestamp = conn
+                .query_row_as("SELECT SYSTIMESTAMP FROM DUAL", &[])
+                .map_err(backend("SYSTIMESTAMP"))?;
+            let now_utc = oracle_timestamp_to_utc(&now, true, tz)?.0;
+            let retention_cutoff_micros = (now_utc - retention).timestamp_micros();
+            let effective = req.bound.effective_cutoff(retention_cutoff_micros)?;
+            let effective_cutoff_utc = DateTime::<Utc>::from_timestamp_micros(
+                effective.cutoff_micros,
+            )
+            .ok_or_else(|| Error::InvalidInput("effective cutoff timestamp out of range".into()))?;
+
+            let parts = list_partitions(conn, &resolver, &cdc)?;
+            let method = match (req.method, parts.is_empty()) {
+                (PurgeMethod::Delete, _) | (PurgeMethod::Auto, true) => ResolvedMethod::Delete,
+                (PurgeMethod::Auto, false) => ResolvedMethod::Partition,
+                (_, true) => {
+                    return Err(Error::InvalidInput(format!(
+                        "{}.{} is not partitioned; use the delete method",
+                        cdc.owner, cdc.table
+                    )));
+                }
+                (_, false) => ResolvedMethod::Partition,
+            };
+
+            let mut plan = TimePurgePlan {
+                owner: cdc.owner.clone(),
+                cdc_table: cdc.table.clone(),
+                method,
+                requested: req.method,
+                safe_bound: effective,
+                oracle_now_utc: now_utc,
+                effective_cutoff_utc,
+                estimated_rows: 0,
+                estimated_batches: 0,
+                delete_batch_rows: req.delete_batch_rows,
+                max_delete_batches: req.max_delete_batches,
+                delete_batch_pause: req.delete_batch_pause,
+                partitions: Vec::new(),
+            };
+
+            match method {
+                ResolvedMethod::Delete => {
+                    let cutoff = bind_cutoff(&cdc, effective_cutoff_utc, tz);
+                    let n: i64 = conn
+                        .query_row_as(&build_time_purge_count_sql(&cdc)?, &[&cutoff])
+                        .map_err(backend("time purge row estimate"))?;
+                    plan.estimated_rows = u64_of(n)?;
+                    let per = u64::from(req.delete_batch_rows);
+                    plan.estimated_batches = plan.estimated_rows.div_ceil(per);
+                }
+                ResolvedMethod::Partition => {
+                    let partition_mode = match req.method {
+                        PurgeMethod::DropPartition => PurgeMethod::DropPartition,
+                        _ => PurgeMethod::TruncatePartition,
+                    };
+                    for (name, pos, interval) in parts {
+                        let stats = time_partition_stats(conn, &cdc, tz, &name, pos, interval)?;
+                        let action =
+                            decide_time_partition(&stats, effective_cutoff_utc, partition_mode);
+                        if !matches!(action, PartitionAction::Skip { .. }) {
+                            plan.estimated_rows += stats.rows;
+                        }
+                        plan.partitions.push(PartitionPlan { stats, action });
+                    }
+                }
+            }
+            Ok(plan)
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("time purge preview join error: {e}")))?
+    }
+
+    /// Execute an approved time-mode purge plan against fresh `TimePurgeBound`,
+    /// clamping to `min(plan.effective_cutoff_utc, fresh_bound)`.
+    pub async fn time_purge_execute(
+        &self,
+        source: &SourceSchema,
+        plan: &TimePurgePlan,
+        fresh_bound: &TimePurgeBound,
+    ) -> Result<TimePurgeReport> {
+        let fresh = fresh_bound.safe_cutoff_utc()?;
+        let effective_micros = fresh
+            .cutoff_micros
+            .min(plan.effective_cutoff_utc.timestamp_micros());
+        let effective_cutoff_utc = DateTime::<Utc>::from_timestamp_micros(effective_micros)
+            .ok_or_else(|| Error::InvalidInput("effective cutoff timestamp out of range".into()))?;
+        let cdc = source.cdc_table()?.clone();
+        if !cdc.is_time_mode() {
+            return Err(Error::InvalidInput(format!(
+                "{}.{} is in serial mode; use purge_execute",
+                cdc.owner, cdc.table
+            )));
+        }
+        if cdc.owner != plan.owner || cdc.table != plan.cdc_table {
+            return Err(Error::InvalidInput(format!(
+                "plan is for {}.{} but the source CDC table is {}.{}",
+                plan.owner, plan.cdc_table, cdc.owner, cdc.table
+            )));
+        }
+        let tz = source.timezone;
+        let plan = plan.clone();
+
+        match plan.method {
+            ResolvedMethod::Delete => {
+                let sql = build_time_delete_batch_sql(&cdc)?;
+                let cutoff = bind_cutoff(&cdc, effective_cutoff_utc, tz);
+                let limit = i64::from(plan.delete_batch_rows);
+                let connector = self.connector().clone();
+                let (batches, rows_deleted) = execute_delete_batches(
+                    plan.delete_batch_rows,
+                    plan.max_delete_batches,
+                    plan.delete_batch_pause,
+                    || {
+                        let connector = connector.clone();
+                        let sql = sql.clone();
+                        async move {
+                            let conn = connector.checkout().await?;
+                            conn.spawn(move |conn| {
+                                let mut stmt = conn
+                                    .statement(&sql)
+                                    .build()
+                                    .map_err(backend("prepare time delete"))?;
+                                stmt.execute(&[&cutoff, &limit])
+                                    .map_err(backend("time delete batch"))?;
+                                let n = stmt.row_count().map_err(backend("row count"))?;
+                                conn.commit().map_err(backend("commit time delete batch"))?;
+                                Ok(n)
+                            })
+                            .await
+                            .map_err(|e| {
+                                Error::Backend(format!("time purge execute join error: {e}"))
+                            })?
+                        }
+                    },
+                )
+                .await?;
+                Ok(TimePurgeReport {
+                    rows_deleted,
+                    batches,
+                    effective_cutoff_micros: effective_micros,
+                    ..TimePurgeReport::default()
+                })
+            }
+            ResolvedMethod::Partition => {
+                let conn = self.connector().checkout().await?;
+                conn.spawn(move |conn| {
+                    let mut report = TimePurgeReport {
+                        effective_cutoff_micros: effective_micros,
+                        ..TimePurgeReport::default()
+                    };
+                    let mode = match plan.requested {
+                        PurgeMethod::DropPartition => PurgeMethod::DropPartition,
+                        _ => PurgeMethod::TruncatePartition,
+                    };
+                    for p in &plan.partitions {
+                        if matches!(p.action, PartitionAction::Skip { .. }) {
+                            continue;
+                        }
+                        let name = &p.stats.name;
+                        if let Err(e) = conn.execute(&build_partition_lock_sql(&cdc, name)?, &[]) {
+                            let _ = conn.rollback();
+                            report
+                                .skipped
+                                .push((name.clone(), format!("could not lock partition: {e}")));
+                            continue;
+                        }
+                        let now = time_partition_stats(
+                            conn,
+                            &cdc,
+                            tz,
+                            name,
+                            p.stats.position,
+                            p.stats.interval,
+                        )?;
+                        let action = decide_time_partition(&now, effective_cutoff_utc, mode);
+                        let drop = match action {
+                            PartitionAction::Skip { reason } if now.rows > 0 => {
+                                let _ = conn.rollback();
+                                report.skipped.push((name.clone(), reason));
+                                continue;
+                            }
+                            PartitionAction::Skip { .. } => {
+                                let _ = conn.rollback();
+                                continue;
+                            }
+                            PartitionAction::Drop => true,
+                            PartitionAction::Truncate => false,
+                        };
+                        let drop = drop && p.action == PartitionAction::Drop;
+                        conn.execute(&build_partition_ddl(&cdc, name, drop)?, &[])
+                            .map_err(backend("time partition purge DDL"))?;
+                        report.rows_deleted += now.rows;
+                        if drop {
+                            report.dropped.push(name.clone());
+                        } else {
+                            report.truncated.push(name.clone());
+                        }
+                    }
+                    Ok(report)
+                })
+                .await
+                .map_err(|e| Error::Backend(format!("time purge execute join error: {e}")))?
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -894,7 +1380,9 @@ mod tests {
         CdcTable {
             owner: "MFG".into(),
             table: "LOT_HIST_CDC".into(),
+            mode: crate::schema::CdcCaptureMode::Serial,
             columns: CdcColumnNames::default(),
+            scn_column: None,
             created_at_type: created,
         }
     }
@@ -1052,5 +1540,86 @@ mod tests {
         assert_eq!(b2, 2);
         assert_eq!(d2, 15_000);
         assert_eq!(t2.elapsed(), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn time_purge_bound_never_purges_inside_settle_window_or_past_reconcile() {
+        // Missing any guard refuses the purge.
+        let missing_all = TimePurgeBound::default();
+        assert!(missing_all.safe_cutoff_utc().is_err());
+        let missing_recon = TimePurgeBound {
+            hw_ts_micros_min: Some(10_000_000_000),
+            settle_window: Some(Duration::from_secs(7200)),
+            reconciled_through_micros: None,
+        };
+        assert!(missing_recon.safe_cutoff_utc().is_err());
+
+        // Settle window tighter than reconciled_through -> SettleWindow wins.
+        let hw = 20_000_000_000i64;
+        let settle = Duration::from_secs(7200); // 7_200_000_000 us
+        let b1 = TimePurgeBound {
+            hw_ts_micros_min: Some(hw),
+            settle_window: Some(settle),
+            reconciled_through_micros: Some(hw),
+        };
+        assert_eq!(
+            b1.safe_cutoff_utc().unwrap(),
+            TimeSafeBound {
+                cutoff_micros: hw - 7_200_000_000,
+                limited_by: TimeBoundLimit::SettleWindow,
+            }
+        );
+
+        // Reconciled-through tighter than settle window -> ReconciledThrough wins.
+        let b2 = TimePurgeBound {
+            hw_ts_micros_min: Some(hw),
+            settle_window: Some(settle),
+            reconciled_through_micros: Some(10_000_000_000),
+        };
+        assert_eq!(
+            b2.safe_cutoff_utc().unwrap(),
+            TimeSafeBound {
+                cutoff_micros: 10_000_000_000,
+                limited_by: TimeBoundLimit::ReconciledThrough,
+            }
+        );
+
+        // Retention tighter than both -> Retention wins.
+        assert_eq!(
+            b2.effective_cutoff(5_000_000_000).unwrap(),
+            TimeSafeBound {
+                cutoff_micros: 5_000_000_000,
+                limited_by: TimeBoundLimit::Retention,
+            }
+        );
+    }
+
+    #[test]
+    fn time_purge_sql_uses_sys_extract_utc_for_tstz() {
+        let mut c = cdc(OracleColumnType::Timestamp { scale: 6 });
+        c.mode = crate::schema::CdcCaptureMode::Time;
+        assert_eq!(
+            build_time_delete_batch_sql(&c).unwrap(),
+            "DELETE FROM \"MFG\".\"LOT_HIST_CDC\" WHERE \"CDC_CREATED_AT\" < :1 AND ROWNUM <= :2"
+        );
+        assert_eq!(
+            build_time_purge_count_sql(&c).unwrap(),
+            "SELECT COUNT(*) FROM \"MFG\".\"LOT_HIST_CDC\" WHERE \"CDC_CREATED_AT\" < :1"
+        );
+        assert_eq!(
+            build_time_partition_stats_sql(&c, "P_OLD").unwrap(),
+            "SELECT COUNT(*), MAX(\"CDC_CREATED_AT\") FROM \"MFG\".\"LOT_HIST_CDC\" PARTITION (\"P_OLD\")"
+        );
+
+        let mut tz = cdc(OracleColumnType::TimestampTz { scale: 6 });
+        tz.mode = crate::schema::CdcCaptureMode::Time;
+        assert_eq!(
+            build_time_delete_batch_sql(&tz).unwrap(),
+            "DELETE FROM \"MFG\".\"LOT_HIST_CDC\" WHERE SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") < :1 AND ROWNUM <= :2"
+        );
+        assert_eq!(
+            build_time_partition_stats_sql(&tz, "P_OLD").unwrap(),
+            "SELECT COUNT(*), MAX(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\")) FROM \"MFG\".\"LOT_HIST_CDC\" PARTITION (\"P_OLD\")"
+        );
     }
 }

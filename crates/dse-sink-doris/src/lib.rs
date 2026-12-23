@@ -155,6 +155,91 @@ impl Drop for EncodeTrackGuard {
     }
 }
 
+const MAX_RECENT_BATCH_ROWS: usize = 4_096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchRowState {
+    /// First attempt in progress (no prior attempt for this `(table, batch_id)`).
+    InFlight,
+    /// First and only attempt succeeded cleanly with `rows` committed.
+    Exact(u64),
+    /// A prior attempt failed/timed out or a second attempt ran for this `(table, batch_id)`;
+    /// `apply_log_to_raw` MUST fall back to `SELECT COUNT(*)`.
+    Ambiguous,
+}
+
+/// Bounded FIFO cache of `(table, batch_id)` write outcomes populated by `DorisLogSink::write_log`
+/// and read by `DorisRawApplier::apply_log_to_raw`.
+///
+/// Only a clean first-attempt write with no prior failed or duplicate attempt for the same
+/// `(table, batch_id)` is recorded as `Exact(rows)`. Any retry or failed attempt poisons the
+/// entry to `Ambiguous` so `apply_log_to_raw` falls back to `SELECT COUNT(*)` and never
+/// under-reserves snowflake `write_id` space. In-memory only (never persisted across restarts).
+#[derive(Default)]
+struct RecentBatchRows {
+    map: std::collections::HashMap<(String, u64), BatchRowState>,
+    order: std::collections::VecDeque<(String, u64)>,
+}
+
+impl RecentBatchRows {
+    fn touch(&mut self, key: (String, u64), state: BatchRowState) {
+        if self.map.insert(key.clone(), state).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > MAX_RECENT_BATCH_ROWS {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Record the start of a `write_log` attempt. Returns `true` iff this is the first attempt
+    /// for `(table, batch_id)` in this process; otherwise poisons the key as `Ambiguous`.
+    fn begin(&mut self, table: String, batch_id: u64) -> bool {
+        let key = (table, batch_id);
+        match self.map.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.insert(BatchRowState::Ambiguous);
+                false
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let k = e.key().clone();
+                e.insert(BatchRowState::InFlight);
+                self.order.push_back(k);
+                while self.order.len() > MAX_RECENT_BATCH_ROWS {
+                    if let Some(old) = self.order.pop_front() {
+                        self.map.remove(&old);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Poison `(table, batch_id)` after a failed/ambiguous attempt so retries fall back to `COUNT(*)`.
+    fn mark_ambiguous(&mut self, table: String, batch_id: u64) {
+        self.touch((table, batch_id), BatchRowState::Ambiguous);
+    }
+
+    /// Record `Exact(rows)` only when `clean_first_attempt` is true and no concurrent/later
+    /// attempt has poisoned the key; otherwise leave it `Ambiguous`.
+    fn finish(&mut self, table: String, batch_id: u64, rows: u64, clean_first_attempt: bool) {
+        let key = (table, batch_id);
+        if clean_first_attempt && self.map.get(&key) == Some(&BatchRowState::InFlight) {
+            self.map.insert(key, BatchRowState::Exact(rows));
+        } else {
+            self.touch(key, BatchRowState::Ambiguous);
+        }
+    }
+
+    fn get_exact(&self, table: &str, batch_id: u64) -> Option<u64> {
+        match self.map.get(&(table.to_string(), batch_id)) {
+            Some(BatchRowState::Exact(rows)) => Some(*rows),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Doris {
     http: reqwest::Client,
@@ -166,6 +251,7 @@ pub struct Doris {
     stream_load_byte_budget: usize,
     visibility_ms: Arc<AtomicUsize>,
     adaptive_flush: bool,
+    recent_batch_rows: Arc<std::sync::Mutex<RecentBatchRows>>,
     pub sql: Pool,
     user: String,
     password: String,
@@ -247,6 +333,7 @@ impl Doris {
             stream_load_byte_budget: DEFAULT_STREAM_LOAD_BYTE_BUDGET,
             visibility_ms: Arc::default(),
             adaptive_flush: true,
+            recent_batch_rows: Arc::default(),
             // Reuse keep-alive connections across buffered Content-Length Stream Load requests,
             // bounded to `limit` idle sockets per BE host and evicted after 30 s.
             http: reqwest::Client::builder()
@@ -284,6 +371,46 @@ impl Doris {
     pub fn with_adaptive_flush(mut self, enabled: bool) -> Self {
         self.adaptive_flush = enabled;
         self
+    }
+
+    /// Mark the start of a `write_log` attempt for `(table, batch_id)`.
+    /// Returns `true` iff no earlier attempt has been seen for this `(table, batch_id)`.
+    pub(crate) fn begin_batch_write(&self, table: &str, batch_id: u64) -> bool {
+        self.recent_batch_rows
+            .lock()
+            .map(|mut g| g.begin(table.to_string(), batch_id))
+            .unwrap_or(false)
+    }
+
+    /// Poison `(table, batch_id)` after a failed/ambiguous write attempt so `apply_log_to_raw`
+    /// falls back to `SELECT COUNT(*)`.
+    pub(crate) fn mark_batch_ambiguous(&self, table: &str, batch_id: u64) {
+        if let Ok(mut g) = self.recent_batch_rows.lock() {
+            g.mark_ambiguous(table.to_string(), batch_id);
+        }
+    }
+
+    /// Record the exact row count committed by `DorisLogSink::write_log` for `(table, batch_id)`
+    /// only if it completed on a clean first attempt with no retry.
+    pub(crate) fn finish_batch_write(
+        &self,
+        table: &str,
+        batch_id: u64,
+        rows: u64,
+        clean_first_attempt: bool,
+    ) {
+        if let Ok(mut g) = self.recent_batch_rows.lock() {
+            g.finish(table.to_string(), batch_id, rows, clean_first_attempt);
+        }
+    }
+
+    /// Look up the exact row count written for `(table, batch_id)` iff it completed in this
+    /// process on a clean first attempt with no prior failed or duplicate attempt.
+    pub(crate) fn known_batch_rows(&self, table: &str, batch_id: u64) -> Option<u64> {
+        self.recent_batch_rows
+            .lock()
+            .ok()
+            .and_then(|g| g.get_exact(table, batch_id))
     }
 
     pub async fn query(&self, sql: &str) -> Result<Vec<Row>> {

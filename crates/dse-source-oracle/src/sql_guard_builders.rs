@@ -99,7 +99,9 @@ fn source_oracle_builders_pass_the_runtime_guard() {
         let table = CdcTable {
             owner: "mfg".into(),
             table: "lot_cdc".into(),
+            mode: crate::CdcCaptureMode::Serial,
             columns: cdc.clone(),
+            scn_column: None,
             created_at_type: t,
         };
         check(&crate::purge::build_delete_batch_sql(&table).unwrap());
@@ -123,4 +125,59 @@ fn session_and_ddl_text_is_skipped_but_queries_are_not() {
     debug_check(&crate::config::session_init_block(chrono_tz::UTC));
     let r = std::panic::catch_unwind(|| debug_check("SELECT * FROM T WHERE C = 'ABC'"));
     assert_eq!(r.is_err(), cfg!(debug_assertions));
+}
+
+#[test]
+fn time_mode_builders_pass_the_runtime_guard() {
+    use crate::schema::CdcCaptureMode;
+    use crate::sql::{TIME_CDC_BUCKET_SECS, TimeChangeProbeTarget};
+    let mut cols = vec![ReadColumn {
+        name: crate::schema::CDC_ROWID_ALIAS.into(),
+        oracle_type: OracleColumnType::Varchar2 { byte_len: 32 },
+        arrow_type: DataType::Utf8,
+    }];
+    cols.extend(columns());
+    let rowids: Vec<String> = (0..20).map(|i| format!("AAAR{i:014}")).collect();
+    for t in [
+        OracleColumnType::Date,
+        OracleColumnType::Timestamp { scale: 6 },
+        OracleColumnType::TimestampTz { scale: 6 },
+        OracleColumnType::TimestampLtz { scale: 9 },
+    ] {
+        let c = "CDC_CREATED_AT";
+        check(&sql::build_time_cdc_range_query("mfg", "q_cdc", &cols, c, &t).unwrap());
+        check(
+            &sql::build_time_cdc_bucket_count_query("mfg", "q_cdc", c, &t, TIME_CDC_BUCKET_SECS)
+                .unwrap(),
+        );
+        check(&sql::build_time_cdc_rowid_list_query("mfg", "q_cdc", c, &t).unwrap());
+        check(&sql::build_time_cdc_range_estimate_query("mfg", "q_cdc", c, &t).unwrap());
+        for n in [1, 17, 20] {
+            for (q, _) in
+                sql::build_time_cdc_fetch_by_rowid_queries("mfg", "q_cdc", &cols, &rowids[..n])
+                    .unwrap()
+            {
+                check(&q);
+            }
+        }
+        let targets: Vec<_> = (0..40)
+            .map(|i| {
+                TimeChangeProbeTarget::new(format!("t{i}"), "mfg", format!("Q{i}"), c, t.clone())
+            })
+            .collect();
+        for (q, _) in sql::build_time_cdc_change_probe_queries(&targets, 32).unwrap() {
+            check(&q);
+        }
+        let table = CdcTable {
+            owner: "mfg".into(),
+            table: "q_cdc".into(),
+            mode: CdcCaptureMode::Time,
+            columns: CdcColumnNames::default(),
+            scn_column: Some("CDC_SCN".into()),
+            created_at_type: t,
+        };
+        check(&crate::purge::build_time_delete_batch_sql(&table).unwrap());
+        check(&crate::purge::build_time_purge_count_sql(&table).unwrap());
+        check(&crate::purge::build_time_partition_stats_sql(&table, "SYS_P42").unwrap());
+    }
 }

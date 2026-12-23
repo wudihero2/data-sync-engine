@@ -725,6 +725,7 @@ where
             buckets: Some(1),
             replication_num: Some(1),
         },
+        max_wait_ms: None,
     };
     let fx = Arc::new(Fx {
         env: env.clone(),

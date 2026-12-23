@@ -750,6 +750,7 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
             buckets: None,
             replication_num: Some(1),
         },
+        max_wait_ms: None,
     };
     let rep = bootstrap_into(&ctx, &source, &[], &doris, &spec)
         .await

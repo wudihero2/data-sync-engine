@@ -29,6 +29,8 @@ pub struct TableSpec {
     pub schema_options: SourceSchemaOptions,
     pub doris: DorisLocation,
     pub ddl_options: DdlOptions,
+    /// Optional per-table CDC flush `max_wait` override in milliseconds (200..=60000).
+    pub max_wait_ms: Option<u64>,
 }
 
 /// What [`bootstrap_table`] found and did.
@@ -176,6 +178,7 @@ impl BootstrapReport {
             cdc_tables,
             meta_version: spec.meta_version,
             epoch_start_serial: None,
+            max_wait_ms: spec.max_wait_ms,
         }
     }
 }
@@ -310,6 +313,7 @@ mod mirror_error_tests {
                 raw_v_db: "raw_v".into(),
             },
             ddl_options: DdlOptions::default(),
+            max_wait_ms: None,
         };
 
         // CDC without leading SERIAL_ID index -> warns (even if SERIAL_ID is 2nd column).

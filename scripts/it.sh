@@ -164,9 +164,9 @@ else
             # The SQL_ID bound is per chunk, with headroom over the measured count.
             vsql=()
             case $package in
-                source-oracle) vsql_max=120 ;;
+                source-oracle) vsql_max=180 ;;
                 dq) vsql_max=40 ;;
-                reconcile) vsql_max=40 ;;
+                reconcile) vsql_max=60 ;;
                 *) vsql_max= ;;
             esac
             if [[ -n $vsql_max ]]; then

@@ -72,7 +72,7 @@ pub struct ExpectedColumn {
 }
 
 impl ExpectedColumn {
-    fn definition(&self) -> Result<String> {
+    pub(crate) fn definition(&self) -> Result<String> {
         let mut d = format!(
             "{} {} {}",
             identifier(&self.name)?,
@@ -157,7 +157,7 @@ const RAW_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 18] = [
     ),
 ];
 
-const LOG_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 16] = [
+const LOG_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 17] = [
     (MetaColumn::CdcDate, "DATE", false, None),
     (MetaColumn::SerialId, "BIGINT", false, None),
     (MetaColumn::Op, "CHAR(1)", false, None),
@@ -179,7 +179,38 @@ const LOG_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 16] = [
         Some("CURRENT_TIMESTAMP(6)"),
     ),
     (MetaColumn::JsonPayload, "VARIANT", false, None),
+    // Last on purpose: a log table created before this column existed is missing exactly
+    // this trailing column, so `ensure` reports one "missing column" diff and nothing else
+    // (an `ALTER TABLE ... ADD COLUMN` at the end then makes the layout match).
+    (MetaColumn::CdcRowid, "VARCHAR(32)", true, None),
 ];
+
+/// Log metadata columns that tables created before they existed lack, and that
+/// [`rename::rename_meta_columns`](crate::rename::rename_meta_columns) adds on request.
+/// All are nullable and last in [`LOG_META_LAYOUT`], so `ADD COLUMN` at the end matches.
+pub const OPTIONAL_LOG_COLUMNS: [MetaColumn; 1] = [MetaColumn::CdcRowid];
+
+/// Message for a log that lacks optional columns (`have` = its physical column names), or
+/// `None` when none is missing.
+pub fn missing_optional_log_columns(ddl: &TableDdl, have: &[&str]) -> Option<String> {
+    let missing: Vec<String> = OPTIONAL_LOG_COLUMNS
+        .iter()
+        .map(|c| ddl.meta(*c).to_string())
+        .filter(|n| !have.iter().any(|h| h.eq_ignore_ascii_case(n)))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let b = &ddl.binding;
+    Some(format!(
+        "log table {}.{} lacks column(s) {}; time capture needs them. Add them with an approved \
+         RenameMetaColumns job (target add_missing): `dse meta add-missing {} --reason ...`",
+        b.log_db,
+        b.log_table,
+        missing.join(", "),
+        b.schema.table
+    ))
+}
 
 impl TableDdl {
     pub fn new(binding: TableBinding, raw_v_db: &str) -> Self {
@@ -254,6 +285,25 @@ impl TableDdl {
                 })
             })
             .collect()
+    }
+
+    /// Expected definition of one log metadata column, if the log has it.
+    pub fn log_column(&self, col: MetaColumn) -> Option<ExpectedColumn> {
+        LOG_META_LAYOUT
+            .iter()
+            .find(|c| c.0 == col)
+            .map(|c| self.meta_column(*c))
+    }
+
+    /// Preflight for switching a table to time capture: the log must already have every
+    /// column in [`OPTIONAL_LOG_COLUMNS`]. It only reads; it never alters. The error names the
+    /// operation that adds them (an approved `RenameMetaColumns` job with target `add_missing`,
+    /// CLI `dse meta add-missing`).
+    pub async fn require_optional_log_columns(&self, doris: &Doris) -> Result<()> {
+        let b = &self.binding;
+        let have = columns(doris, &b.log_db, &b.log_table).await?;
+        let names: Vec<&str> = have.iter().map(|c| c.name.as_str()).collect();
+        missing_optional_log_columns(self, &names).map_or(Ok(()), |m| Err(Error::InvalidInput(m)))
     }
 
     pub fn log_columns(&self) -> Vec<ExpectedColumn> {
@@ -677,7 +727,13 @@ mod tests {
             meta.iter()
                 .all(|c| c.comment.as_deref().unwrap().starts_with("dse:meta="))
         );
-        assert_eq!(d.log_columns().len(), 16);
+        assert_eq!(d.log_columns().len(), 17);
+        let last = d.log_columns().pop().unwrap();
+        assert_eq!(
+            (last.name.as_str(), last.sql_type.as_str(), last.nullable),
+            ("__cdc_rowid", "VARCHAR(32)", true)
+        );
+        assert_eq!(last.comment.as_deref(), Some("dse:meta=cdc_rowid"));
         assert!(
             d.raw_v_columns()
                 .unwrap()

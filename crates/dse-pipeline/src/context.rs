@@ -156,10 +156,12 @@ impl SinkAdmin for DorisAdmin {
         let report = rename_meta_columns(&self.doris, ddl, next).await?;
         let applied = report.steps.iter().filter(|s| s.applied).count();
         let summary = format!(
-            "{applied} of {} column renames applied ({} already done), {} comments restored",
+            "{applied} of {} column renames applied ({} already done), {} comments restored, \
+             {} log columns added",
             report.steps.len(),
             report.steps.len() - applied,
-            report.comments_fixed.len()
+            report.comments_fixed.len(),
+            report.added.len()
         );
         Ok((report.ddl, summary))
     }
@@ -227,6 +229,8 @@ pub struct TableEntry {
     /// First serial of the current epoch on the current source (set by SwitchSource); Reconcile
     /// starts there by default.
     pub epoch_start_serial: Option<u64>,
+    /// Optional per-table CDC flush `max_wait` override in milliseconds (200..=60000).
+    pub max_wait_ms: Option<u64>,
 }
 
 impl TableEntry {
@@ -342,7 +346,7 @@ impl Default for PipelineSettings {
             lease_ttl: Duration::from_secs(30),
             checkpoint_interval: Duration::from_secs(5),
             poll_interval: Duration::from_millis(500),
-            max_wait: Duration::from_millis(500),
+            max_wait: dse_core::batching::DEFAULT_CDC_MAX_WAIT,
             max_poll_serials: Some(20_000),
             batch_rows: 10_000,
             aimd_floor_retries: dse_core::batching::DEFAULT_OOM_FLOOR_RETRIES,

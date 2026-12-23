@@ -16,15 +16,15 @@
 
 ### 1.1 中繼資料欄位命名規則、標記與更名原則
 
-引擎內部所有邏輯統一以邏輯鍵（`MetaColumn`，共 21 個欄位）引用中繼資料欄位，執行期再透過該表綁定的 `MetaColumnNames` 對應到實際的 Doris 實體欄位名，不在 SQL、DDL、DQ 或主控台程式中寫死 `__` 名稱：
+引擎內部所有邏輯統一以邏輯鍵（`MetaColumn`，共 22 個欄位）引用中繼資料欄位，執行期再透過該表綁定的 `MetaColumnNames` 對應到實際的 Doris 實體欄位名，不在 SQL、DDL、DQ 或主控台程式中寫死 `__` 名稱：
 
 1. **全域組態與單表凍結綁定**：
-   - `ConfigStore` 儲存一份全域命名組態（global profile），建立新表時以「全域組態疊加單表覆寫」解析出 21 個欄位的有效實體名稱，直接凍結寫入該表設定並標註 `meta_columns_version = 1`，同時在修訂歷史表 `dse_meta_column_revision` 寫入第 1 版紀錄。
+   - `ConfigStore` 儲存一份全域命名組態（global profile），建立新表時以「全域組態疊加單表覆寫」解析出 22 個欄位的有效實體名稱，直接凍結寫入該表設定並標註 `meta_columns_version = 1`，同時在修訂歷史表 `dse_meta_column_revision` 寫入第 1 版紀錄。
    - 後續修改全域組態只影響**未來新建的表**，不會動到既有表的凍結綁定。
 2. **命名驗證規則**：
    - 每個實體名稱必須符合 Doris 識別字規則（1–64 字元，僅限英文字母、數字、底線，首字為字母或底線）。
    - 禁止 `__doris_` 保留前綴（不分大小寫）。
-   - 21 個中繼資料欄位的實體名稱彼此不可重複（不分大小寫）。
+   - 22 個中繼資料欄位的實體名稱彼此不可重複（不分大小寫）。
    - 不可與該表的來源欄位撞名（包含 `uk_cols`、`seq_column` 與所有來源業務欄位，不分大小寫）。
 3. **Doris 欄位註解標記（`dse:meta`）**：
    - 建表與更名時，每個中繼資料欄位的 Doris `COMMENT` 必須帶上標準標記 `dse:meta=<logical_key>`（例如 `COMMENT 'dse:meta=seq | sequence column'`、`COMMENT 'dse:meta=is_deleted | soft delete flag'`），確保任何表即使改成自訂欄位名，仍能由 schema 直接辨識各中繼資料欄位的邏輯角色。
@@ -35,7 +35,7 @@
 | 政策 | 涵蓋的邏輯欄位 | 說明 |
 |---|---|---|
 | 僅限建表時設定（creation-only） | `cdc_date` | `log` 表的 `PARTITION BY RANGE` 分區鍵；Doris 4.1.5 禁止以 `ALTER TABLE ... RENAME COLUMN` 更名分區欄位，因此建表後不可更名 |
-| 建表後可更名（renamable） | 其餘 20 個中繼資料欄位（含 `seq`、`serial_id`、`op`、`is_deleted`、`json_payload` 等） | Doris 4.1.5 支援 `ALTER TABLE ... RENAME COLUMN`（含 `seq`，更名時會自動更新 `function_column.sequence_col` 屬性並維持順序比較語意）；變更須經過預覽差異與雙人覆核（`RenameMetaColumns`），在表的獨佔寫入閘門下執行 DDL、重建 `raw_v`，並將 `meta_columns_version` 遞增且寫入只新增的修訂歷史 |
+| 建表後可更名（renamable） | 其餘 21 個中繼資料欄位（含 `seq`、`cdc_rowid`、`serial_id`、`op`、`is_deleted`、`json_payload` 等） | Doris 4.1.5 支援 `ALTER TABLE ... RENAME COLUMN`（含 `seq`，更名時會自動更新 `function_column.sequence_col` 屬性並維持順序比較語意）；變更須經過預覽差異與雙人覆核（`RenameMetaColumns`），在表的獨佔寫入閘門下執行 DDL、重建 `raw_v`，並將 `meta_columns_version` 遞增且寫入只新增的修訂歷史 |
 
 ## 2. log（bronze）
 
@@ -60,7 +60,8 @@ CREATE TABLE log.mfg__mfg_lot_hist (
     __ingested_at     DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6) COMMENT '寫進 Doris 的時間',
     -- 可選：設定裡指定要展開的欄位，例如
     -- LOT_ID         VARCHAR(64)  NULL,
-    json_payload      VARIANT      NOT NULL COMMENT '來源表整列（排除設定裡指定不要的欄位）'
+    json_payload      VARIANT      NOT NULL COMMENT '來源表整列（排除設定裡指定不要的欄位）',
+    __cdc_rowid       VARCHAR(32)  NULL     COMMENT 'time 模式：queue table 該列的 ROWIDTOCHAR(ROWID)；serial 模式為 NULL'
 )
 DUPLICATE KEY (__cdc_date, __serial_id)
 AUTO PARTITION BY RANGE (date_trunc(__cdc_date, 'day')) ()
@@ -69,6 +70,8 @@ DISTRIBUTED BY HASH (__serial_id) BUCKETS AUTO;
 ```
 
 - log 允許重複（at-least-once），所以沒有 UNIQUE KEY。
+- `__cdc_rowid`（邏輯鍵 `cdc_rowid`，可更名，只在 log，不進 raw / `raw_v`）：`time` 抓取模式（見 [cdc-time-capture.md](cdc-time-capture.md)）存 queue table 該列的 `ROWIDTOCHAR(ROWID)`，`serial` 模式為 NULL。結算掃描用 `LogSink::log_rowids_in_range`（`cdc_date` 加 `cdc_created_at` 範圍、`DISTINCT`、有上限，超過上限回錯誤而不是截斷）找出 log 已有的 rowid。raw 一個 key 只留一列，不記 queue 列身分，所以不複製這個欄位。
+- 這個欄位加在欄位清單**最後面**。此前建立的 log 表沒有它：`TableDdl::ensure` 只回報一筆 `missing column`，不會自動改表（`ensure` 從不改既有物件）；寫入時 NULL 的 rowid 不會送出，所以 serial 模式照常寫入，非 NULL 的 rowid 寫到沒有該欄位的表會被拒絕（Doris 會默默忽略不認得的 JSON key），讀取則回空清單。要啟用 time 模式，操作者送出 `dse meta add-missing <表> --reason …`：這是 `RenameMetaColumns` 作業的 `add_missing` 目標，走同一套雙人覆核、獨佔寫入閘門與只新增的修訂歷史（版次 +1、名稱不變），對 log 表執行 `ADD COLUMN`（nullable、加在最後，Doris light schema change，先檢查 `light_schema_change`，不是就拒絕；可重複執行，欄位已在就不動；`raw` 與 `raw_v` 不動）。切換 `time` 模式前的前置檢查（`TableDdl::require_optional_log_columns`）在欄位缺少時拒絕並指向這個作業，不會默默改表。步驟見 [runbook.md](runbook.md) 2.5.1。
 - log 使用 `AUTO PARTITION BY RANGE (date_trunc(__cdc_date, 'day')) ()`，**不啟用** `dynamic_partition.*` 屬性，確保延遲到達或重播（Replay）的歷史列不會被 Doris 拒絕；保留期限改由 `dse-purge-doris` 依截止點執行 `DROP PARTITION` / `TRUNCATE PARTITION` 清理。
 - 一個 `SERIAL_ID` 的 B 和 U 一定在同一批：引擎切批次時以號碼為單位，不會把同一個號碼拆到兩批。
 - 寫入的連線先 `SET time_zone = '+00:00'`，時間一律 UTC。
