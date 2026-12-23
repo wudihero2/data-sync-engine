@@ -16,7 +16,7 @@ pub mod sql_guard;
 
 use proc_macro2::Span;
 use quote::ToTokens;
-use registry::{Registry, SqlFn};
+use registry::{Dialect, Registry, SqlFn};
 use sql_guard::HOLE;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -88,15 +88,125 @@ enum ConstKind {
     Other,
 }
 
+type TypeDef = (String, Vec<String>, HashMap<String, String>);
+
+/// `crates/<name>/` of a workspace-relative path.
+fn crate_dir(rel: &str) -> &str {
+    rel.match_indices('/')
+        .nth(1)
+        .map_or(rel, |(i, _)| &rel[..i])
+}
+
 /// Workspace-wide facts collected before linting.
 #[derive(Default)]
 pub struct Globals {
     consts: HashMap<String, ConstKind>,
+    /// Integer constant values (literal initializers, or another constant).
+    int_values: HashMap<String, Expr>,
+    /// Struct field name -> every declared type of a field with that name.
+    field_types: HashMap<String, HashSet<String>>,
+    /// Function name -> every declared return type of a function so named.
+    fn_returns: HashMap<String, HashSet<String>>,
+    /// Struct or enum name -> its definitions: (crate dir, generic
+    /// parameter names, field name -> type).
+    structs: HashMap<String, Vec<TypeDef>>,
     /// Function name -> parameter names (without `self`), per definition file.
     fns: HashMap<(String, String), Vec<String>>,
 }
 
 impl Globals {
+    /// Value of an integer constant, following `const A: usize = B;`.
+    pub fn int_value(&self, name: &str) -> Option<u64> {
+        let mut name = name.to_string();
+        for _ in 0..8 {
+            match self.int_values.get(&name)? {
+                Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Int(i),
+                    ..
+                }) => return i.base10_parse().ok(),
+                Expr::Path(p) => name = last_seg(&p.path),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// A field name declared only with numeric types in the scanned crates.
+    pub fn numeric_field(&self, name: &str) -> bool {
+        self.field_types
+            .get(name)
+            .is_some_and(|tys| !tys.is_empty() && tys.iter().all(|t| is_numeric_type(t)))
+    }
+
+    /// Declared type of field `field` of a value of type `ty` (e.g.
+    /// `&Chunk<i64>`), with struct generics substituted; `None` when the
+    /// struct or field is unknown.
+    pub fn field_type(&self, ty: &str, field: &str, rel: &str) -> Option<String> {
+        let t = ty.replace([' ', '&'], "");
+        let t = t.strip_prefix("mut").unwrap_or(&t);
+        let (name, args) = match t.split_once('<') {
+            Some((n, rest)) => (n, rest.strip_suffix('>').unwrap_or(rest)),
+            None => (t, ""),
+        };
+        let name = name.rsplit("::").next().unwrap_or(name);
+        let defs = self.structs.get(name)?;
+        // A same-named type of the current crate wins; otherwise the name
+        // must be unique in the scanned crates.
+        let local: Vec<&TypeDef> = defs.iter().filter(|d| d.0 == crate_dir(rel)).collect();
+        let (_, generics, fields) = match (local.as_slice(), defs.as_slice()) {
+            ([d], _) => *d,
+            ([], [d]) => d,
+            _ => return None,
+        };
+        let fty = fields.get(field)?.replace(' ', "");
+        if generics.is_empty() {
+            return Some(fty);
+        }
+        // Substitute generic parameters token by token (`Option<T>` with
+        // `T = i64` is `Option<i64>`).
+        let args: Vec<&str> = args.split(',').collect();
+        let mut out = String::new();
+        let mut word = String::new();
+        let flush = |word: &mut String, out: &mut String| {
+            match generics.iter().position(|g| g == word) {
+                Some(i) => out.push_str(args.get(i).copied().unwrap_or("?")),
+                None => out.push_str(word),
+            }
+            word.clear();
+        };
+        for c in fty.chars() {
+            if c.is_alphanumeric() || c == '_' {
+                word.push(c);
+            } else {
+                flush(&mut word, &mut out);
+                out.push(c);
+            }
+        }
+        flush(&mut word, &mut out);
+        Some(out)
+    }
+
+    /// Every function so named returns a number (`Result<N>` and `Option<N>`
+    /// count: `?` / `unwrap` take the number out).
+    pub fn returns_numeric(&self, name: &str) -> bool {
+        self.fn_returns.get(name).is_some_and(|tys| {
+            !tys.is_empty()
+                && tys.iter().all(|t| {
+                    let t = t.replace(' ', "");
+                    let t = t
+                        .strip_prefix("Result<")
+                        .and_then(|r| r.strip_suffix('>'))
+                        .map(|r| r.split(',').next().unwrap_or(r).to_string())
+                        .unwrap_or(t);
+                    is_numeric_type(&t)
+                })
+        })
+    }
+
+    pub fn has_fn(&self, file: &str, name: &str) -> bool {
+        self.fns.contains_key(&(file.to_string(), name.to_string()))
+    }
+
     pub fn params_of(&self, f: &SqlFn) -> Option<&Vec<String>> {
         self.fns.get(&(f.file.to_string(), f.fn_name().to_string()))
     }
@@ -121,7 +231,8 @@ pub fn parse_source(rel: &str, crate_name: &str, src: &str) -> Result<SourceFile
 }
 
 /// Crates under `crates/` whose manifest depends on the `oracle` crate.
-pub fn oracle_crates(root: &Path) -> Vec<(String, PathBuf)> {
+/// Crates under `crates/` whose manifest depends on `dep`.
+pub fn crates_depending_on(root: &Path, dep: &str) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut dirs: Vec<_> = std::fs::read_dir(root.join("crates"))
         .expect("crates dir")
@@ -135,7 +246,8 @@ pub fn oracle_crates(root: &Path) -> Vec<(String, PathBuf)> {
         };
         let depends = manifest.lines().any(|l| {
             let l = l.trim_start();
-            l.starts_with("oracle ") || l.starts_with("oracle=") || l.starts_with("oracle.")
+            l.strip_prefix(dep)
+                .is_some_and(|r| r.starts_with(' ') || r.starts_with('=') || r.starts_with('.'))
         });
         if depends {
             let name = dir.file_name().unwrap().to_string_lossy().into_owned();
@@ -169,6 +281,11 @@ pub fn collect_globals(files: &[SourceFile]) -> Globals {
     impl<'ast> Visit<'ast> for C<'_> {
         fn visit_item_const(&mut self, i: &'ast syn::ItemConst) {
             let kind = const_kind(&i.ty, &i.expr);
+            if matches!(kind, ConstKind::Int) {
+                self.g
+                    .int_values
+                    .insert(i.ident.to_string(), (*i.expr).clone());
+            }
             self.g.consts.insert(i.ident.to_string(), kind);
             visit::visit_item_const(self, i);
         }
@@ -176,6 +293,60 @@ pub fn collect_globals(files: &[SourceFile]) -> Globals {
             let kind = const_kind(&i.ty, &i.expr);
             self.g.consts.insert(i.ident.to_string(), kind);
             visit::visit_item_static(self, i);
+        }
+        fn visit_item_struct(&mut self, i: &'ast syn::ItemStruct) {
+            let generics = i
+                .generics
+                .type_params()
+                .map(|t| t.ident.to_string())
+                .collect();
+            let fields = i
+                .fields
+                .iter()
+                .filter_map(|f| {
+                    let id = f.ident.as_ref()?;
+                    Some((id.to_string(), f.ty.to_token_stream().to_string()))
+                })
+                .collect();
+            self.g
+                .structs
+                .entry(i.ident.to_string())
+                .or_default()
+                .push((crate_dir(self.rel).to_string(), generics, fields));
+            visit::visit_item_struct(self, i);
+        }
+        fn visit_item_enum(&mut self, i: &'ast syn::ItemEnum) {
+            let generics = i
+                .generics
+                .type_params()
+                .map(|t| t.ident.to_string())
+                .collect();
+            let mut fields = HashMap::new();
+            for v in &i.variants {
+                for f in &v.fields {
+                    if let Some(id) = &f.ident {
+                        fields
+                            .entry(id.to_string())
+                            .or_insert_with(|| f.ty.to_token_stream().to_string());
+                    }
+                }
+            }
+            self.g
+                .structs
+                .entry(i.ident.to_string())
+                .or_default()
+                .push((crate_dir(self.rel).to_string(), generics, fields));
+            visit::visit_item_enum(self, i);
+        }
+        fn visit_field(&mut self, f: &'ast syn::Field) {
+            if let Some(id) = &f.ident {
+                self.g
+                    .field_types
+                    .entry(id.to_string())
+                    .or_default()
+                    .insert(f.ty.to_token_stream().to_string());
+            }
+            visit::visit_field(self, f);
         }
         fn visit_signature(&mut self, s: &'ast syn::Signature) {
             let params = s
@@ -186,9 +357,20 @@ pub fn collect_globals(files: &[SourceFile]) -> Globals {
                     syn::FnArg::Receiver(_) => None,
                 })
                 .collect();
+            // The first definition wins (product code precedes test mocks).
             self.g
                 .fns
-                .insert((self.rel.to_string(), s.ident.to_string()), params);
+                .entry((self.rel.to_string(), s.ident.to_string()))
+                .or_insert(params);
+            let ret = match &s.output {
+                syn::ReturnType::Default => "()".to_string(),
+                syn::ReturnType::Type(_, t) => t.to_token_stream().to_string(),
+            };
+            self.g
+                .fn_returns
+                .entry(s.ident.to_string())
+                .or_default()
+                .insert(ret);
         }
     }
     for f in files {
@@ -289,9 +471,12 @@ pub fn lint_file(
         stats,
         findings: Vec::new(),
         mode_stack: vec![base_mode],
+        aliases: use_renames(&file.ast),
     };
     l.items(&file.ast.items);
-    l.findings.extend(raw::findings(&file.rel, &file.ast));
+    if reg.dialect == Dialect::Oracle {
+        l.findings.extend(raw::findings(&file.rel, &file.ast));
+    }
     l.findings.sort();
     l.findings.dedup();
     l.findings
@@ -304,6 +489,20 @@ struct FileLinter<'a> {
     stats: &'a mut Stats,
     findings: Vec<Finding>,
     mode_stack: Vec<Mode>,
+    /// `use path::name as alias` in this file: alias -> name.
+    aliases: HashMap<String, String>,
+}
+
+fn use_renames(ast: &syn::File) -> HashMap<String, String> {
+    struct V(HashMap<String, String>);
+    impl<'ast> Visit<'ast> for V {
+        fn visit_use_rename(&mut self, r: &'ast syn::UseRename) {
+            self.0.insert(r.rename.to_string(), r.ident.to_string());
+        }
+    }
+    let mut v = V(HashMap::new());
+    v.visit_file(ast);
+    v.0
 }
 
 impl FileLinter<'_> {
@@ -365,7 +564,7 @@ impl FileLinter<'_> {
 
     /// SQL constants are checked where they are defined.
     fn const_item(&mut self, ident: &syn::Ident, expr: &Expr) {
-        if self.mode() != Mode::Product {
+        if self.mode() != Mode::Product || self.reg.dialect != Dialect::Oracle {
             return;
         }
         if let Expr::Lit(syn::ExprLit {
@@ -426,16 +625,118 @@ impl FileLinter<'_> {
             excluded: 0,
             depth: 0,
             overrides: Vec::new(),
+            self_ty: impl_ty.map(str::to_string),
         };
         for input in &sig.inputs {
             if let syn::FnArg::Typed(t) = input {
-                let ty = t.ty.to_token_stream().to_string();
-                for id in pat_idents(&t.pat) {
-                    cx.bind(id, Binding::Param(ty.clone()));
+                cx.bind_typed(&t.pat, &t.ty);
+            }
+        }
+        let sites_before = cx.fl.stats.call_sites + cx.fl.stats.sink_calls;
+        cx.visit_block(block);
+        // Lists matter where SQL of this dialect is built or sent: registered
+        // builders and sinks, and functions with a driver call site.
+        let sends = self.stats.call_sites + self.stats.sink_calls > sites_before;
+        if self.reg.dialect != Dialect::Oracle
+            && self.mode() == Mode::Product
+            && (builder.is_some() || sink.is_some() || sends)
+        {
+            self.list_shape(&name, block);
+        }
+    }
+
+    /// IN lists and OR chains must be built only by registered functions
+    /// that name a cap no larger than `MAX_LIST_ITEMS`.
+    fn list_shape(&mut self, name: &str, block: &syn::Block) {
+        struct V {
+            hits: Vec<(usize, String)>,
+        }
+        impl<'ast> Visit<'ast> for V {
+            fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+                if m.method == "join"
+                    && let Some(Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(sep),
+                        ..
+                    })) = m.args.first()
+                    && sep.value().trim().eq_ignore_ascii_case("or")
+                {
+                    self.hits
+                        .push((line(sep.span()), "an OR chain (`.join(\" OR \")`)".into()));
+                }
+                visit::visit_expr_method_call(self, m);
+            }
+            fn visit_lit_str(&mut self, s: &'ast syn::LitStr) {
+                let u = s.value().to_ascii_uppercase();
+                let u = format!(" {}", u.split_whitespace().collect::<Vec<_>>().join(" "));
+                // A word `IN (` followed by a hole, or ending the piece.
+                let word_in = |pat: &str| {
+                    u.match_indices(pat).any(|(i, _)| {
+                        !u[..i]
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+                };
+                if word_in("IN ({") || u.trim_end().ends_with(" IN (") {
+                    self.hits.push((line(s.span()), "an IN list".into()));
+                }
+            }
+            fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+                if let Ok(args) =
+                    mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+                {
+                    for a in &args {
+                        self.visit_expr(a);
+                    }
                 }
             }
         }
-        cx.visit_block(block);
+        let mut v = V { hits: vec![] };
+        v.visit_block(block);
+        if v.hits.is_empty() {
+            return;
+        }
+        let file = self.file.rel.clone();
+        let (l, what) = v.hits[0].clone();
+        let Some(cap) = self.reg.list_cap(&file, name) else {
+            self.findings.push(Finding {
+                file,
+                line: l,
+                function: name.to_string(),
+                message: format!(
+                    "builds {what} without a registered cap; chunk by a cap of at most {} items and register the function in LIST_CAPS",
+                    registry::MAX_LIST_ITEMS
+                ),
+            });
+            return;
+        };
+        let body = block.to_token_stream().to_string();
+        let names_cap = body
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|t| t == cap);
+        let value = self.globals.int_value(cap);
+        let msg = if !names_cap {
+            Some(format!("builds {what} but never refers to its cap `{cap}`"))
+        } else {
+            match value {
+                None => Some(format!(
+                    "cap `{cap}` is not an integer constant the lint can read"
+                )),
+                Some(v) if v > registry::MAX_LIST_ITEMS => Some(format!(
+                    "cap `{cap}` = {v} exceeds MAX_LIST_ITEMS = {}",
+                    registry::MAX_LIST_ITEMS
+                )),
+                Some(_) => None,
+            }
+        };
+        if let Some(message) = msg {
+            self.findings.push(Finding {
+                file,
+                line: l,
+                function: name.to_string(),
+                message,
+            });
+        }
     }
 }
 
@@ -450,6 +751,46 @@ fn looks_like_sql(s: &str) -> bool {
             || u.contains(" INTO ")
             || u.contains(" SET ")
             || u.contains("\nFROM "))
+}
+
+/// Names bound by struct-pattern fields that are numeric: by the declared
+/// type of the matched value `ty` when known, else by field name.
+fn numeric_pattern_fields(p: &Pat, g: &Globals, ty: Option<&str>, rel: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    fn go(p: &Pat, g: &Globals, ty: Option<&str>, rel: &str, out: &mut HashSet<String>) {
+        match p {
+            Pat::Struct(st) => {
+                for f in &st.fields {
+                    let numeric = match &f.member {
+                        syn::Member::Named(m) => {
+                            let m = m.to_string();
+                            match ty.and_then(|t| g.field_type(t, &m, rel)) {
+                                Some(t) => is_numeric_type(&t),
+                                None => g.numeric_field(&m),
+                            }
+                        }
+                        syn::Member::Unnamed(_) => false,
+                    };
+                    if numeric {
+                        for id in pat_idents(&f.pat) {
+                            out.insert(id);
+                        }
+                    } else {
+                        go(&f.pat, g, None, rel, out);
+                    }
+                }
+            }
+            Pat::Reference(r) => go(&r.pat, g, ty, rel, out),
+            Pat::Tuple(t) => t.elems.iter().for_each(|e| go(e, g, None, rel, out)),
+            Pat::TupleStruct(t) => t.elems.iter().for_each(|e| go(e, g, None, rel, out)),
+            Pat::Or(o) => o.cases.iter().for_each(|e| go(e, g, ty, rel, out)),
+            Pat::Paren(pp) => go(&pp.pat, g, ty, rel, out),
+            Pat::Type(t) => go(&t.pat, g, ty, rel, out),
+            _ => {}
+        }
+    }
+    go(p, g, ty, rel, &mut out);
+    out
 }
 
 fn pat_idents(p: &Pat) -> Vec<String> {
@@ -519,6 +860,8 @@ struct FnCx<'a, 'b> {
     /// While classifying a binding's initializer, its own name refers to the
     /// binding it shadowed.
     overrides: Vec<(String, Option<Binding>)>,
+    /// The `impl` self type of a method.
+    self_ty: Option<String>,
 }
 
 const QUOTED_HOLE: &str = "formatted value inside a quoted literal";
@@ -567,6 +910,157 @@ const EXCLUDED_MACROS: &[&str] = &[
     "ensure",
 ];
 
+/// `mysql_async::prelude::Queryable` methods whose first argument is SQL text,
+/// with arity. Calls must be awaited.
+pub const DORIS_SQL_METHODS: &[(&str, usize)] = &[
+    ("query", 1),
+    ("query_drop", 1),
+    ("query_first", 1),
+    ("query_iter", 1),
+    ("query_map", 2),
+    ("query_fold", 3),
+    ("exec", 2),
+    ("exec_drop", 2),
+    ("exec_first", 2),
+    ("exec_iter", 2),
+    ("exec_map", 3),
+    ("exec_fold", 4),
+    ("exec_batch", 2),
+    ("prep", 1),
+];
+
+/// `sqlx` free functions whose first argument is SQL text.
+pub const SQLX_SQL_FNS: &[&str] = &[
+    "query",
+    "query_as",
+    "query_scalar",
+    "query_with",
+    "query_as_with",
+    "query_scalar_with",
+    "raw_sql",
+];
+
+/// `sqlx::Executor` methods that take SQL text when called on a pool,
+/// connection or transaction (one argument, awaited).
+pub const SQLX_EXECUTOR_METHODS: &[&str] = &[
+    "execute",
+    "execute_many",
+    "fetch",
+    "fetch_all",
+    "fetch_one",
+    "fetch_optional",
+    "fetch_many",
+];
+
+/// Methods whose result is a number regardless of the receiver.
+const INT_METHODS: &[&str] = &[
+    "len",
+    "count",
+    "count_ones",
+    "leading_zeros",
+    "trailing_zeros",
+    "as_secs",
+    "as_millis",
+    "as_micros",
+    "as_nanos",
+    "as_secs_f64",
+    "subsec_nanos",
+    "subsec_micros",
+    "num_seconds",
+    "num_milliseconds",
+    "timestamp",
+    "timestamp_millis",
+    "timestamp_micros",
+    "is_empty",
+    "is_some",
+    "is_none",
+    "checked_add",
+    "checked_sub",
+    "checked_mul",
+    "checked_div",
+    "checked_rem",
+    "saturating_add",
+    "saturating_sub",
+    "saturating_mul",
+    "wrapping_add",
+    "wrapping_sub",
+    "wrapping_mul",
+    "rows_affected",
+    "last_insert_id",
+    "count_ones",
+];
+
+/// Methods that keep a numeric receiver numeric.
+const INT_PRESERVING_METHODS: &[&str] = &[
+    "min",
+    "max",
+    "clamp",
+    "abs",
+    "pow",
+    "div_ceil",
+    "ok_or",
+    "ok_or_else",
+    "unwrap",
+    "unwrap_or",
+    "unwrap_or_default",
+    "expect",
+    "get",
+    "clone",
+    "to_owned",
+];
+
+/// `return`, `break`, `continue` or a panicking macro: no value flows out.
+fn diverges(e: &Expr) -> bool {
+    match e {
+        Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => true,
+        Expr::Macro(m) => matches!(
+            last_seg(&m.mac.path).as_str(),
+            "panic" | "unreachable" | "todo" | "unimplemented" | "bail"
+        ),
+        Expr::Block(b) => matches!(b.block.stmts.last(), Some(Stmt::Expr(e, _)) if diverges(e)),
+        _ => false,
+    }
+}
+
+/// A number, or a tuple of numbers.
+fn numeric_type_tree(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Tuple(t) => !t.elems.is_empty() && t.elems.iter().all(numeric_type_tree),
+        syn::Type::Paren(p) => numeric_type_tree(&p.elem),
+        t => is_numeric_type(&t.to_token_stream().to_string()),
+    }
+}
+
+fn is_numeric_type(ty: &str) -> bool {
+    let t = ty.replace([' ', '&'], "");
+    let t = t.strip_prefix("mut").unwrap_or(&t);
+    // `Option<N>` has no `Display`; its value reaches SQL only unwrapped.
+    let t = t
+        .strip_prefix("Option<")
+        .and_then(|r| r.strip_suffix('>'))
+        .unwrap_or(t);
+    matches!(
+        t,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "NonZeroU32"
+            | "NonZeroU64"
+            | "NonZeroUsize"
+    )
+}
+
 /// Methods that pass their receiver's SQL text through unchanged.
 const PASSTHROUGH_METHODS: &[&str] = &[
     "clone",
@@ -603,6 +1097,9 @@ const PASSTHROUGH_METHODS: &[&str] = &[
     "enumerate",
     "to_vec",
     "filter",
+    "transpose",
+    "find",
+    "expect",
     "peekable",
     "zip",
     "values",
@@ -614,6 +1111,201 @@ const PASSTHROUGH_METHODS: &[&str] = &[
 impl FnCx<'_, '_> {
     fn mode(&self) -> Mode {
         self.fl.mode()
+    }
+
+    fn dialect(&self) -> Dialect {
+        self.fl.reg.dialect
+    }
+
+    /// Registry name for a callee, following this file's `use .. as` renames.
+    fn canon(&self, name: &str) -> String {
+        self.fl
+            .aliases
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| name.to_string())
+    }
+
+    /// Whether `e` is a number or boolean, so its `Display` text cannot carry
+    /// SQL syntax (Doris and sqlx rules).
+    fn int_like(&self, e: &Expr, depth: usize) -> bool {
+        if depth > 20 {
+            return false;
+        }
+        let d = depth + 1;
+        match e {
+            Expr::Lit(l) => matches!(
+                l.lit,
+                syn::Lit::Int(_) | syn::Lit::Float(_) | syn::Lit::Bool(_)
+            ),
+            Expr::Cast(c) => is_numeric_type(&c.ty.to_token_stream().to_string()),
+            Expr::Paren(p) => self.int_like(&p.expr, d),
+            Expr::Group(g) => self.int_like(&g.expr, d),
+            Expr::Reference(r) => self.int_like(&r.expr, d),
+            Expr::Try(t) => self.int_like(&t.expr, d),
+            Expr::Await(a) => self.int_like(&a.base, d),
+            Expr::Unary(u) => match u.op {
+                syn::UnOp::Neg(_) | syn::UnOp::Deref(_) => self.int_like(&u.expr, d),
+                _ => false,
+            },
+            Expr::Binary(b) => {
+                use syn::BinOp::*;
+                matches!(
+                    b.op,
+                    Add(_)
+                        | Sub(_)
+                        | Mul(_)
+                        | Div(_)
+                        | Rem(_)
+                        | Shl(_)
+                        | Shr(_)
+                        | BitAnd(_)
+                        | BitOr(_)
+                        | BitXor(_)
+                ) && self.int_like(&b.left, d)
+                    && self.int_like(&b.right, d)
+            }
+            Expr::MethodCall(m) => {
+                let n = m.method.to_string();
+                if INT_METHODS.contains(&n.as_str()) || self.fl.globals.returns_numeric(&n) {
+                    return true;
+                }
+                INT_PRESERVING_METHODS.contains(&n.as_str()) && self.int_like(&m.receiver, d)
+            }
+            Expr::Call(c) => match &*c.func {
+                Expr::Path(p) => {
+                    let segs: Vec<String> = p
+                        .path
+                        .segments
+                        .iter()
+                        .map(|s| s.ident.to_string())
+                        .collect();
+                    if self.fl.globals.returns_numeric(&last_seg(&p.path)) {
+                        return true;
+                    }
+                    segs.len() == 2
+                        && is_numeric_type(&segs[0])
+                        && matches!(segs[1].as_str(), "from" | "try_from" | "MAX" | "MIN")
+                }
+                _ => false,
+            },
+            Expr::Field(f) => match &f.member {
+                syn::Member::Named(id) => match self.expr_type(e, 0) {
+                    Some(t) => is_numeric_type(&t),
+                    None => self.fl.globals.numeric_field(&id.to_string()),
+                },
+                syn::Member::Unnamed(_) => false,
+            },
+            // A range is not `Display`; this types `for i in 0..n` loop variables.
+            Expr::Range(r) => {
+                r.start.as_ref().is_none_or(|x| self.int_like(x, d))
+                    && r.end.as_ref().is_none_or(|x| self.int_like(x, d))
+            }
+            Expr::Match(m) => m
+                .arms
+                .iter()
+                .all(|a| diverges(&a.body) || self.int_like(&a.body, d)),
+            Expr::If(i) => {
+                self.block_int_like(&i.then_branch, d)
+                    && i.else_branch
+                        .as_ref()
+                        .is_some_and(|(_, e)| diverges(e) || self.int_like(e, d))
+            }
+            Expr::Block(b) => self.block_int_like(&b.block, d),
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                let name = last_seg(&p.path);
+                match self.lookup(&name) {
+                    Some(Binding::Param(ty)) => is_numeric_type(ty),
+                    // `Some(e)` / `Ok(e)` from a numeric value.
+                    Some(Binding::Derived(src)) => self.int_like(src, d),
+                    Some(Binding::Exprs(v, _, checked)) => {
+                        checked.is_empty() && !v.is_empty() && v.iter().all(|x| self.int_like(x, d))
+                    }
+                    Some(_) => false,
+                    None => matches!(self.fl.globals.consts.get(&name), Some(ConstKind::Int)),
+                }
+            }
+            Expr::Path(p) => {
+                let segs: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                (segs.len() == 2 && is_numeric_type(&segs[0]))
+                    || matches!(
+                        self.fl.globals.consts.get(&last_seg(&p.path)),
+                        Some(ConstKind::Int)
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    /// Declared type of a `self`, typed-parameter or field-access expression.
+    fn expr_type(&self, e: &Expr, depth: usize) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        match e {
+            Expr::Path(p) if p.path.is_ident("self") => self.self_ty.clone(),
+            Expr::Path(p) if p.path.segments.len() == 1 => match self.lookup(&last_seg(&p.path)) {
+                Some(Binding::Param(ty)) => Some(ty.clone()),
+                // An element of `xs.iter()` (the name is the whole element).
+                Some(Binding::Derived(src)) if matches!(&**src, Expr::MethodCall(m) if m.method == "iter" || m.method == "into_iter") =>
+                {
+                    let src = src.clone();
+                    self.expr_type(&src, depth + 1)
+                }
+                _ => None,
+            },
+            // Elements of `xs.iter()` where `xs: &[T]` or `Vec<T>`.
+            Expr::MethodCall(m)
+                if matches!(m.method.to_string().as_str(), "iter" | "into_iter") =>
+            {
+                let t = self
+                    .expr_type(&m.receiver, depth + 1)?
+                    .replace([' ', '&'], "");
+                let t = t.strip_prefix("mut").unwrap_or(&t);
+                t.strip_prefix('[')
+                    .and_then(|r| r.strip_suffix(']'))
+                    .or_else(|| t.strip_prefix("Vec<").and_then(|r| r.strip_suffix('>')))
+                    .map(str::to_string)
+            }
+            Expr::Paren(p) => self.expr_type(&p.expr, depth + 1),
+            Expr::Reference(r) => self.expr_type(&r.expr, depth + 1),
+            Expr::Field(f) => match &f.member {
+                syn::Member::Named(id) => {
+                    let base = self.expr_type(&f.base, depth + 1)?;
+                    self.fl
+                        .globals
+                        .field_type(&base, &id.to_string(), &self.fl.file.rel)
+                }
+                syn::Member::Unnamed(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Bind a pattern against its declared type, splitting tuples so that
+    /// `|&(i, p): &(usize, Probe)|` types `i` and `p` separately.
+    fn bind_typed(&mut self, pat: &Pat, ty: &syn::Type) {
+        match (pat, ty) {
+            (Pat::Reference(r), syn::Type::Reference(t)) => self.bind_typed(&r.pat, &t.elem),
+            (Pat::Paren(p), _) => self.bind_typed(&p.pat, ty),
+            (_, syn::Type::Paren(t)) => self.bind_typed(pat, &t.elem),
+            (Pat::Tuple(pt), syn::Type::Tuple(tt)) if pt.elems.len() == tt.elems.len() => {
+                for (p, t) in pt.elems.iter().zip(tt.elems.iter()) {
+                    self.bind_typed(p, t);
+                }
+            }
+            _ => {
+                let t = ty.to_token_stream().to_string();
+                for id in pat_idents(pat) {
+                    self.bind(id, Binding::Param(t.clone()));
+                }
+            }
+        }
     }
 
     fn bind(&mut self, name: String, b: Binding) {
@@ -651,6 +1343,11 @@ impl FnCx<'_, '_> {
     }
 
     fn push_finding(&mut self, line: usize, message: String) {
+        // Doris / sqlx fixtures (tests, harness crates) are counted, not
+        // checked: their SQL carries only test-generated names and values.
+        if self.mode() == Mode::Fixture && !self.fl.reg.check_fixtures {
+            return;
+        }
         let f = Finding {
             file: self.fl.file.rel.clone(),
             line,
@@ -660,6 +1357,33 @@ impl FnCx<'_, '_> {
         self.fl.findings.push(f);
     }
 
+    /// Bind the names of `pat`, whose values come from `src`. Struct-pattern
+    /// fields declared numeric in the workspace are bound as numbers.
+    fn bind_from(&mut self, pat: &Pat, src: &Expr) {
+        // `for (i, x) in it.enumerate()`: `i` is a `usize`.
+        if let (Pat::Tuple(pt), Expr::MethodCall(m)) = (pat, src)
+            && m.method == "enumerate"
+            && pt.elems.len() == 2
+        {
+            for id in pat_idents(&pt.elems[0]) {
+                self.bind(id, Binding::Param("usize".into()));
+            }
+            self.bind_from(&pt.elems[1], &m.receiver);
+            return;
+        }
+        let ty = self.expr_type(src, 0);
+        let numeric =
+            numeric_pattern_fields(pat, self.fl.globals, ty.as_deref(), &self.fl.file.rel);
+        for id in pat_idents(pat) {
+            let b = if numeric.contains(&id) {
+                Binding::Param("i64".into())
+            } else {
+                Binding::Derived(Box::new(src.clone()))
+            };
+            self.bind(id, b);
+        }
+    }
+
     fn bind_pattern(&mut self, pat: &Pat, init: Option<&Expr>) {
         match (pat, init) {
             (Pat::Tuple(pt), Some(Expr::Tuple(et))) if pt.elems.len() == et.elems.len() => {
@@ -667,7 +1391,10 @@ impl FnCx<'_, '_> {
                     self.bind_pattern(p, Some(e));
                 }
             }
+            // Rust checks the annotation, so a numeric `let` is a number.
+            (Pat::Type(t), _) if numeric_type_tree(&t.ty) => self.bind_typed(&t.pat, &t.ty),
             (Pat::Type(t), _) => self.bind_pattern(&t.pat, init),
+            (Pat::Struct(_), Some(src)) => self.bind_from(pat, src),
             _ => {
                 for id in pat_idents(pat) {
                     // The initializer sees the previous binding of the same
@@ -703,7 +1430,18 @@ impl FnCx<'_, '_> {
         }]
     }
 
+    fn block_int_like(&self, b: &syn::Block, depth: usize) -> bool {
+        match b.stmts.last() {
+            Some(Stmt::Expr(e, None)) => diverges(e) || self.int_like(e, depth),
+            _ => false,
+        }
+    }
+
     fn lit_str(&self, s: &syn::LitStr, role: Role) -> Vec<Problem> {
+        // Fixed text cannot inject; only Oracle forbids literal values in it.
+        if self.dialect() != Dialect::Oracle {
+            return vec![];
+        }
         if self.mode() == Mode::Fixture && role == Role::Statement {
             return vec![];
         }
@@ -723,6 +1461,9 @@ impl FnCx<'_, '_> {
     }
 
     fn classify_inner(&mut self, e: &Expr, role: Role) -> Vec<Problem> {
+        if self.dialect() != Dialect::Oracle && role == Role::Fragment && self.int_like(e, 0) {
+            return vec![];
+        }
         match e {
             Expr::Lit(l) => match &l.lit {
                 syn::Lit::Str(s) => self.lit_str(s, role),
@@ -741,6 +1482,13 @@ impl FnCx<'_, '_> {
             Expr::Cast(c) => self.classify(&c.expr, role),
             Expr::Path(p) => self.classify_path(e, &p.path, role),
             Expr::Field(f) => {
+                let text = e.to_token_stream().to_string().replace(' ', "");
+                if self.fl.reg.ident_fields.iter().any(|(file, path, _)| {
+                    *file == self.fl.file.rel
+                        && (text == *path || text.ends_with(&format!(".{path}")))
+                }) {
+                    return vec![];
+                }
                 if let Expr::Path(p) = &*f.base
                     && p.path.is_ident("self")
                 {
@@ -788,9 +1536,7 @@ impl FnCx<'_, '_> {
                 let mut v = Vec::new();
                 for (p, body) in pats.iter().zip(arms.iter()) {
                     self.scopes.push(HashMap::new());
-                    for id in pat_idents(p) {
-                        self.bind(id, Binding::Derived(Box::new((*m.expr).clone())));
-                    }
+                    self.bind_from(p, &m.expr);
                     v.extend(self.classify(body, role));
                     self.scopes.pop();
                 }
@@ -859,6 +1605,10 @@ impl FnCx<'_, '_> {
 
     fn classify_path(&mut self, e: &Expr, path: &syn::Path, role: Role) -> Vec<Problem> {
         let name = last_seg(path);
+        // `None` carries no text.
+        if path.is_ident("None") {
+            return vec![];
+        }
         if path.segments.len() == 1 && !is_const_name(&name) {
             if let Some(b) = self.lookup(&name).cloned() {
                 return self.classify_binding(e, &name, &b, role);
@@ -871,7 +1621,11 @@ impl FnCx<'_, '_> {
                 format!("`{name}` is not a local SQL value, approved builder or constant"),
             );
         }
-        if self.fl.reg.builder_named(&name).is_some() || self.fl.reg.is_ident_fn(&name) {
+        let name = self.canon(&name);
+        if self.fl.reg.builder_named(&name).is_some()
+            || self.fl.reg.is_ident_fn(&name)
+            || self.fl.reg.is_literal_fn(&name)
+        {
             // A function item passed by name, e.g. `.map(quote_ident)`.
             return vec![];
         }
@@ -881,6 +1635,13 @@ impl FnCx<'_, '_> {
     fn classify_const(&mut self, e: &Expr, name: &str, role: Role) -> Vec<Problem> {
         if self.fl.reg.int_consts.iter().any(|(n, _)| *n == name) {
             return vec![];
+        }
+        if self.dialect() != Dialect::Oracle {
+            // Constants are fixed text or numbers.
+            return match self.fl.globals.consts.get(name) {
+                Some(_) => vec![],
+                None => Self::bad(e, format!("unknown constant `{name}` in SQL")),
+            };
         }
         if self.mode() == Mode::Fixture && self.fl.globals.consts.contains_key(name) {
             // Fixture constants are fixed text.
@@ -932,6 +1693,16 @@ impl FnCx<'_, '_> {
             Binding::Param(ty) => {
                 if self.sql_params.contains(name) {
                     vec![]
+                } else if self.dialect() != Dialect::Oracle {
+                    Self::bad(
+                        e,
+                        format!(
+                            "runtime value `{name}: {}` formatted into {} SQL; render values with a literal helper (LITERAL_FNS), identifiers with an identifier helper (IDENT_FNS), or register `{}` with sql_params = [\"{name}\"]",
+                            ty.replace(' ', ""),
+                            self.dialect_name(),
+                            self.name
+                        ),
+                    )
                 } else {
                     Self::bad(
                         e,
@@ -954,9 +1725,9 @@ impl FnCx<'_, '_> {
         let Expr::Path(p) = &*c.func else {
             return Self::bad(e, "SQL from a computed function call");
         };
-        let name = last_seg(&p.path);
+        let name = self.canon(&last_seg(&p.path));
         let reg = self.fl.reg;
-        if reg.is_ident_fn(&name) || reg.is_placeholder_fn(&name) {
+        if reg.is_ident_fn(&name) || reg.is_placeholder_fn(&name) || reg.is_literal_fn(&name) {
             return vec![];
         }
         if let Some(b) = reg.builder_named(&name) {
@@ -977,9 +1748,12 @@ impl FnCx<'_, '_> {
         }
         if matches!(
             name.as_str(),
-            "Some" | "Ok" | "from" | "Owned" | "Borrowed" | "new"
+            "Some" | "Ok" | "from" | "Owned" | "Borrowed" | "new" | "once"
         ) && (segs.len() == 1
-            || matches!(segs[0].as_str(), "String" | "Cow" | "Box" | "Arc" | "Rc"))
+            || matches!(
+                segs[segs.len() - 2].as_str(),
+                "String" | "Cow" | "Box" | "Arc" | "Rc" | "iter"
+            ))
         {
             let args: Vec<Expr> = c.args.iter().cloned().collect();
             return args.iter().flat_map(|a| self.classify(a, role)).collect();
@@ -1013,12 +1787,12 @@ impl FnCx<'_, '_> {
     }
 
     fn classify_method(&mut self, e: &Expr, m: &syn::ExprMethodCall, role: Role) -> Vec<Problem> {
-        let name = m.method.to_string();
+        let name = self.canon(&m.method.to_string());
         let reg = self.fl.reg;
         if let Some(b) = reg.builder_named(&name) {
             return self.check_sql_args(b, m.args.iter().collect());
         }
-        if reg.is_ident_fn(&name) || reg.is_placeholder_fn(&name) {
+        if reg.is_ident_fn(&name) || reg.is_placeholder_fn(&name) || reg.is_literal_fn(&name) {
             return vec![];
         }
         let recv = (*m.receiver).clone();
@@ -1032,6 +1806,7 @@ impl FnCx<'_, '_> {
                 }
                 v
             }
+            "repeat" => self.classify(&recv, role),
             "replace" | "replacen" => {
                 let mut v = self.classify(&recv, role);
                 if let Some(a) = args.get(1) {
@@ -1061,6 +1836,10 @@ impl FnCx<'_, '_> {
             Expr::Closure(c) => {
                 self.scopes.push(HashMap::new());
                 for p in &c.inputs {
+                    if let Pat::Type(t) = p {
+                        self.bind_typed(&t.pat, &t.ty);
+                        continue;
+                    }
                     for id in pat_idents(p) {
                         self.bind(id, Binding::Derived(Box::new(recv.clone())));
                     }
@@ -1070,8 +1849,11 @@ impl FnCx<'_, '_> {
                 v
             }
             Expr::Path(p) => {
-                let name = last_seg(&p.path);
-                if self.fl.reg.is_ident_fn(&name) || self.fl.reg.builder_named(&name).is_some() {
+                let name = self.canon(&last_seg(&p.path));
+                if self.fl.reg.is_ident_fn(&name)
+                    || self.fl.reg.is_literal_fn(&name)
+                    || self.fl.reg.builder_named(&name).is_some()
+                {
                     vec![]
                 } else {
                     Self::bad(f, format!("`{name}` is not an approved SQL builder"))
@@ -1090,6 +1872,8 @@ impl FnCx<'_, '_> {
                 Err(_) => Self::bad(&mac.path, "unparsed vec! in SQL"),
             },
             "concat" => vec![],
+            // Compile-time file contents (migrations) are fixed text.
+            "include_str" if self.dialect() != Dialect::Oracle => vec![],
             _ => Self::bad(
                 &mac.path,
                 format!("macro `{name}!` producing SQL is not understood"),
@@ -1125,9 +1909,12 @@ impl FnCx<'_, '_> {
         }
         let parsed = parse_format(&fmt.value());
         let mode = self.mode();
+        let oracle = self.dialect() == Dialect::Oracle;
         let ddl = sql_guard::is_ddl_or_plsql(&parsed.template);
         let mut out = vec![];
-        if mode == Mode::Product {
+        if !oracle {
+            // Fixed text cannot inject; holes are judged below.
+        } else if mode == Mode::Product {
             // Quoted holes are judged per hole below.
             for i in sql_guard::literal_issues(&parsed.template)
                 .into_iter()
@@ -1165,8 +1952,21 @@ impl FnCx<'_, '_> {
             let Some(arg) = arg else {
                 continue;
             };
-            if h.placeholder {
+            if h.placeholder && oracle {
                 // `:{n}` is a bind position; its count is bounded by the bind shape.
+                continue;
+            }
+            if h.in_quotes && !oracle {
+                // A value inside quotes skips the literal helper's escaping.
+                if self.literal_values(&arg, 0).is_none() && !self.int_like(&arg, 0) {
+                    out.push(Problem {
+                        line: fmt_line,
+                        msg: format!(
+                            "value `{}` formatted inside a quoted SQL literal; render it with a literal helper (it adds the quotes and escapes)",
+                            short(&arg.to_token_stream().to_string())
+                        ),
+                    });
+                }
                 continue;
             }
             if h.in_quotes {
@@ -1218,6 +2018,7 @@ impl FnCx<'_, '_> {
             }) => Some(vec![s.value()]),
             Expr::Reference(r) => self.literal_values(&r.expr, d),
             Expr::Paren(p) => self.literal_values(&p.expr, d),
+            Expr::MethodCall(m) if m.method == "repeat" => self.literal_values(&m.receiver, d),
             Expr::Path(p) if p.path.segments.len() == 1 => {
                 match self.lookup(&last_seg(&p.path))? {
                     Binding::Exprs(v, _, checked) if checked.is_empty() && !v.is_empty() => {
@@ -1317,6 +2118,140 @@ impl FnCx<'_, '_> {
                 _ => false,
             },
         }
+    }
+
+    fn dialect_name(&self) -> &'static str {
+        match self.dialect() {
+            Dialect::Oracle => "Oracle",
+            Dialect::Doris => "Doris",
+            Dialect::Sqlx => "sqlx",
+        }
+    }
+
+    fn count_call_site(&mut self, l: usize) {
+        self.fl.stats.call_sites += 1;
+        if std::env::var_os("SQLLINT_DUMP").is_some() {
+            eprintln!("call {}:{l}", self.fl.file.rel);
+        }
+        *self
+            .fl
+            .stats
+            .per_crate
+            .entry(self.fl.file.crate_name.clone())
+            .or_default() += 1;
+    }
+
+    /// Lint a driver call; true when `m` was one.
+    fn method_call(&mut self, m: &syn::ExprMethodCall) -> bool {
+        let before = self.fl.stats.call_sites;
+        match self.dialect() {
+            Dialect::Oracle => self.oracle_call(m),
+            Dialect::Doris => self.doris_call(m),
+            Dialect::Sqlx => self.sqlx_executor_call(m),
+        }
+        self.fl.stats.call_sites != before
+    }
+
+    fn doris_call(&mut self, m: &syn::ExprMethodCall) {
+        let name = m.method.to_string();
+        let Some(&(_, arity)) = DORIS_SQL_METHODS.iter().find(|(n, _)| *n == name) else {
+            return;
+        };
+        if m.args.len() != arity {
+            return;
+        }
+        if !self.awaited.contains(&(m as *const _ as usize)) {
+            // Same-named synchronous calls (the `oracle` crate) are not Doris.
+            self.fl.stats.skipped_async += 1;
+            return;
+        }
+        let l = line(m.method.span());
+        self.count_call_site(l);
+        let sql = m.args.first().unwrap().clone();
+        let problems = self.classify(&sql, Role::Statement);
+        self.report(problems, &format!("Doris `.{name}(..)` SQL: "));
+    }
+
+    /// `pool.execute(sql)`-style calls: SQL text straight to an executor,
+    /// without `sqlx::query(..)` and its binds.
+    fn sqlx_executor_call(&mut self, m: &syn::ExprMethodCall) {
+        let name = m.method.to_string();
+        if !SQLX_EXECUTOR_METHODS.contains(&name.as_str()) || m.args.len() != 1 {
+            return;
+        }
+        if !self.awaited.contains(&(m as *const _ as usize)) {
+            return;
+        }
+        if self.is_sqlx_query_chain(&m.receiver, 0) {
+            return;
+        }
+        let arg = m.args.first().unwrap();
+        let t = arg.to_token_stream().to_string();
+        if [
+            "pool",
+            "tx",
+            "conn",
+            "executor",
+            "db",
+            "transaction",
+            "& mut *",
+            "self . 0",
+        ]
+        .iter()
+        .any(|k| t.contains(k))
+            && !matches!(arg, Expr::Lit(_) | Expr::Macro(_))
+        {
+            return;
+        }
+        let l = line(m.method.span());
+        self.count_call_site(l);
+        let problems = self.classify(arg, Role::Statement);
+        self.report(problems, &format!("sqlx executor `.{name}(..)` SQL: "));
+    }
+
+    fn is_sqlx_query_chain(&self, e: &Expr, depth: usize) -> bool {
+        if depth > 30 {
+            return false;
+        }
+        match e {
+            Expr::MethodCall(m) => self.is_sqlx_query_chain(&m.receiver, depth + 1),
+            Expr::Call(c) => match &*c.func {
+                Expr::Path(p) => {
+                    let n = last_seg(&p.path);
+                    SQLX_SQL_FNS.contains(&n.as_str())
+                }
+                _ => false,
+            },
+            Expr::Paren(p) => self.is_sqlx_query_chain(&p.expr, depth + 1),
+            Expr::Reference(r) => self.is_sqlx_query_chain(&r.expr, depth + 1),
+            Expr::Path(p) if p.path.segments.len() == 1 => match self.lookup(&last_seg(&p.path)) {
+                Some(Binding::Exprs(v, ..)) => {
+                    v.iter().any(|x| self.is_sqlx_query_chain(x, depth + 1))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `sqlx::query(sql)` and friends.
+    fn sqlx_fn_call(&mut self, c: &syn::ExprCall) {
+        let Expr::Path(p) = &*c.func else {
+            return;
+        };
+        let name = last_seg(&p.path);
+        let qualified =
+            p.path.segments.len() >= 2 && p.path.segments.iter().any(|s| s.ident == "sqlx");
+        if !qualified || !SQLX_SQL_FNS.contains(&name.as_str()) {
+            return;
+        }
+        let Some(sql) = c.args.first() else {
+            return;
+        };
+        let l = line(p.path.span());
+        self.count_call_site(l);
+        let problems = self.classify(sql, Role::Statement);
+        self.report(problems, &format!("`sqlx::{name}(..)` SQL: "));
     }
 
     fn oracle_call(&mut self, m: &syn::ExprMethodCall) {
@@ -1519,9 +2454,7 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
                 return;
             }
         }
-        for id in pat_idents(&f.pat) {
-            self.bind(id, Binding::Derived(f.expr.clone()));
-        }
+        self.bind_from(&f.pat, &f.expr);
         self.visit_block(&f.body);
         self.scopes.pop();
     }
@@ -1530,9 +2463,7 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
         self.scopes.push(HashMap::new());
         if let Expr::Let(l) = &*i.cond {
             self.visit_expr(&l.expr);
-            for id in pat_idents(&l.pat) {
-                self.bind(id, Binding::Derived(l.expr.clone()));
-            }
+            self.bind_from(&l.pat, &l.expr);
         } else {
             self.visit_expr(&i.cond);
         }
@@ -1547,9 +2478,7 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
         self.scopes.push(HashMap::new());
         if let Expr::Let(l) = &*w.cond {
             self.visit_expr(&l.expr);
-            for id in pat_idents(&l.pat) {
-                self.bind(id, Binding::Derived(l.expr.clone()));
-            }
+            self.bind_from(&l.pat, &l.expr);
         } else {
             self.visit_expr(&w.cond);
         }
@@ -1573,9 +2502,7 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
         self.visit_expr(&m.expr);
         for a in &m.arms {
             self.scopes.push(HashMap::new());
-            for id in pat_idents(&a.pat) {
-                self.bind(id, Binding::Derived(m.expr.clone()));
-            }
+            self.bind_from(&a.pat, &m.expr);
             if let Some((_, g)) = &a.guard {
                 self.visit_expr(g);
             }
@@ -1588,16 +2515,12 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
         // Parameters are bound by the enclosing method call when known.
         self.scopes.push(HashMap::new());
         for p in &c.inputs {
-            let ty = match p {
-                Pat::Type(t) => Some(t.ty.to_token_stream().to_string()),
-                _ => None,
-            };
+            if let Pat::Type(t) = p {
+                self.bind_typed(&t.pat, &t.ty);
+                continue;
+            }
             for id in pat_idents(p) {
-                let b = match &ty {
-                    Some(t) => Binding::Param(t.clone()),
-                    None => Binding::Opaque,
-                };
-                self.bind(id, b);
+                self.bind(id, Binding::Opaque);
             }
         }
         self.visit_expr(&c.body);
@@ -1620,6 +2543,9 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
         if let Expr::MethodCall(m) = &*a.base {
             self.awaited.insert(m as *const _ as usize);
         }
+        if let Expr::Call(c) = &*a.base {
+            self.awaited.insert(c as *const _ as usize);
+        }
         visit::visit_expr_await(self, a);
     }
 
@@ -1627,7 +2553,13 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
         let mut excluded = false;
         if let Expr::Path(p) = &*c.func {
             let name = last_seg(&p.path);
-            self.sink_call(&name, c.args.iter().collect());
+            if self.dialect() != Dialect::Doris || self.awaited.contains(&(c as *const _ as usize))
+            {
+                self.sink_call(&name, c.args.iter().collect());
+            }
+            if self.dialect() == Dialect::Sqlx {
+                self.sqlx_fn_call(c);
+            }
             excluded = excluded_call(&p.path);
         }
         if excluded {
@@ -1641,8 +2573,15 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
         let name = m.method.to_string();
-        self.oracle_call(m);
-        self.sink_call(&name, m.args.iter().collect());
+        let driver = self.method_call(m);
+        let awaited = self.awaited.contains(&(m as *const _ as usize));
+        match self.dialect() {
+            Dialect::Oracle => self.sink_call(&name, m.args.iter().collect()),
+            // Doris wrappers are async; same-named sync calls are other APIs.
+            Dialect::Doris if !driver && awaited => self.sink_call(&name, m.args.iter().collect()),
+            Dialect::Sqlx if !driver => self.sink_call(&name, m.args.iter().collect()),
+            _ => {}
+        }
         if self.builder && self.excluded == 0 && name == "push_str" {
             let a = m.args[0].clone();
             let p = self.classify(&a, Role::Fragment);
@@ -1661,11 +2600,13 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
             if let Expr::Closure(c) = a {
                 self.scopes.push(HashMap::new());
                 for p in &c.inputs {
+                    if !conn_closure && let Pat::Type(t) = p {
+                        self.bind_typed(&t.pat, &t.ty);
+                        continue;
+                    }
                     for id in pat_idents(p) {
                         let b = if conn_closure {
                             Binding::Connection
-                        } else if let Pat::Type(t) = p {
-                            Binding::Param(t.ty.to_token_stream().to_string())
                         } else {
                             Binding::Derived(m.receiver.clone())
                         };
@@ -1723,9 +2664,10 @@ impl<'ast> Visit<'ast> for FnCx<'_, '_> {
             }
         } else {
             let t = mac.tokens.to_string();
-            if ORACLE_SQL_METHODS
-                .iter()
-                .any(|(m, _)| t.contains(&format!(". {m} (")))
+            if self.dialect() == Dialect::Oracle
+                && ORACLE_SQL_METHODS
+                    .iter()
+                    .any(|(m, _)| t.contains(&format!(". {m} (")))
             {
                 self.push_finding(
                     line(mac.path.span()),

@@ -150,6 +150,7 @@ pub fn doris_type(data_type: &arrow::datatypes::DataType) -> Result<String> {
         D::Float64 => "DOUBLE".into(),
         D::Utf8 | D::LargeUtf8 | D::Utf8View => "STRING".into(),
         D::Decimal128(p, s) if *p >= 1 && *p <= 38 && *s >= 0 && (*s as u8) <= *p => {
+            let (p, s): (u8, i8) = (*p, *s);
             format!("DECIMAL({p},{s})")
         }
         D::Date32 => "DATE".into(),
@@ -214,6 +215,39 @@ fn sql_string(s: &str) -> String {
     format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+/// Backquoted per-column alias in the apply CTE.
+fn src_alias(i: usize) -> String {
+    format!("`__dse_c{i}`")
+}
+
+/// `p.a1, p.a2, ...` over the given aliases.
+fn pick(p: &str, aliases: &[String]) -> String {
+    aliases
+        .iter()
+        .map(|a| format!("{p}.{a}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// First row per `(epoch, serial)` of op `op_val` in the `base` CTE.
+fn dedup(alias: &str, op_val: &str) -> String {
+    format!(
+        "SELECT {alias}.*, ROW_NUMBER() OVER (PARTITION BY {alias}.`__dse_epoch`, {alias}.`__dse_serial` \
+         ORDER BY {alias}.`__dse_batch` ASC, {alias}.`__dse_log_id` ASC) AS `__dse_dup` \
+         FROM base {alias} WHERE {alias}.`__dse_op` = {}",
+        sql_string(op_val)
+    )
+}
+
+/// The `c.<alias>` of a meta column carried through from the log.
+fn carried(col: MetaColumn) -> String {
+    CARRIED
+        .iter()
+        .find(|(c, _)| *c == col)
+        .map(|(_, a)| format!("c.`{a}`"))
+        .expect("carried column")
+}
+
 /// Filter on the log rows for one request.
 fn log_filter(b: &TableBinding, req: &ApplyRequest) -> Result<String> {
     if req.batch_id_from > req.batch_id_to {
@@ -257,7 +291,6 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
     let log = b.log()?;
     let payload = b.meta(MetaColumn::JsonPayload)?;
     let op = b.meta(MetaColumn::Op)?;
-    let src_alias = |i: usize| format!("`__dse_c{i}`");
 
     // Scan `log` and project `json_payload` once in a shared `base` CTE instead of repeating
     // the casts across the winners, before-image (`B`) and after-image (`U`) subqueries.
@@ -288,20 +321,13 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         .chain(std::iter::once(format!("`{EXTRACTED_ALIAS}`")))
         .collect();
     let key_aliases: Vec<String> = schema.key_indices().into_iter().map(src_alias).collect();
-    let pick = |p: &str| {
-        all_aliases
-            .iter()
-            .map(|a| format!("{p}.{a}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
 
     // I / U / D: one winner per key by seq; duplicates resolved toward the latest write.
     let winners = format!(
         "SELECT {}, IF(w.`__dse_op` = 'D', 1, 0) AS `__dse_del` FROM (\
          SELECT x.*, ROW_NUMBER() OVER (PARTITION BY {} ORDER BY x.`__dse_seq` DESC, x.`__dse_batch` DESC, x.`__dse_log_id` DESC) AS `__dse_win` \
          FROM base x WHERE x.`__dse_op` IN ('I', 'U', 'D')) w WHERE w.`__dse_win` = 1",
-        pick("w"),
+        pick("w", &all_aliases),
         key_aliases
             .iter()
             .map(|a| format!("x.{a}"))
@@ -314,18 +340,11 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         .map(|a| format!("bb.{a} <=> uu.{a}"))
         .collect::<Vec<_>>()
         .join(" AND ");
-    let dedup = |alias: &str, op_val: &str| {
-        format!(
-            "SELECT {alias}.*, ROW_NUMBER() OVER (PARTITION BY {alias}.`__dse_epoch`, {alias}.`__dse_serial` \
-             ORDER BY {alias}.`__dse_batch` ASC, {alias}.`__dse_log_id` ASC) AS `__dse_dup` \
-             FROM base {alias} WHERE {alias}.`__dse_op` = '{op_val}'"
-        )
-    };
     let tombstones = format!(
         "SELECT {}, 1 AS `__dse_del` FROM ({}) bb JOIN ({}) uu \
          ON bb.`__dse_epoch` = uu.`__dse_epoch` AND bb.`__dse_serial` = uu.`__dse_serial` AND uu.`__dse_dup` = 1 \
          WHERE bb.`__dse_dup` = 1 AND NOT ({same_key})",
-        pick("bb"),
+        pick("bb", &all_aliases),
         dedup("b", "B"),
         dedup("u", "U"),
     );
@@ -341,13 +360,6 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
     let mut select: Vec<String> = (0..schema.columns.len())
         .map(|i| format!("c.{}", src_alias(i)))
         .collect();
-    let carried = |col: MetaColumn| {
-        CARRIED
-            .iter()
-            .find(|(c, _)| *c == col)
-            .map(|(_, a)| format!("c.`{a}`"))
-            .expect("carried column")
-    };
     let id_base = (stamp.write_ms << 22) | (u64::from(stamp.worker_no) << 12);
     for col in RAW_APPLY_META {
         select.push(match col {

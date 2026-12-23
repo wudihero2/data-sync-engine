@@ -29,7 +29,8 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use async_trait::async_trait;
-use chrono::DateTime;
+use chrono::{DateTime, NaiveDateTime};
+use dse_core::sql_literal::{date_literal, datetime_literal};
 use dse_core::{Error, Result, meta_columns::MetaColumn};
 use dse_engine::{
     TableSchema,
@@ -111,6 +112,13 @@ pub fn timestamp_text(micros: i64) -> Result<String> {
         .ok_or_else(|| Error::InvalidInput(format!("timestamp {micros} us out of range")))?
         .format("%Y-%m-%d %H:%M:%S%.6f")
         .to_string())
+}
+
+/// UTC instant of epoch microseconds, for typed SQL literals.
+fn utc_naive(micros: i64) -> Result<NaiveDateTime> {
+    DateTime::from_timestamp_micros(micros)
+        .map(|d| d.naive_utc())
+        .ok_or_else(|| Error::InvalidInput(format!("timestamp {micros} us out of range")))
 }
 
 /// Exact decimal text of an unscaled value.
@@ -624,13 +632,14 @@ pub fn max_serial_sql(b: &TableBinding, epoch: u32) -> Result<String> {
 }
 
 pub fn batch_ids_since_sql(b: &TableBinding, since_ms: i64) -> Result<String> {
-    let ts = timestamp_text(since_ms.saturating_mul(1000))?;
+    let ts = utc_naive(since_ms.saturating_mul(1000))?;
     Ok(format!(
-        "SELECT DISTINCT {bt} FROM {} WHERE {} >= '{}' AND {} >= '{ts}' ORDER BY {bt}",
+        "SELECT DISTINCT {bt} FROM {} WHERE {} >= {} AND {} >= {} ORDER BY {bt}",
         b.log()?,
         col(b, MetaColumn::CdcDate)?,
-        &ts[..10],
+        date_literal(&ts.date()),
         col(b, MetaColumn::CdcCreatedAt)?,
+        datetime_literal(&ts),
         bt = col(b, MetaColumn::BatchId)?,
     ))
 }
@@ -649,16 +658,18 @@ pub fn log_rowids_in_range_sql(
     limit: usize,
 ) -> Result<String> {
     check_rowid_range_limit(limit)?;
-    let lo = timestamp_text(lo_exclusive_micros)?;
-    let hi = timestamp_text(hi_inclusive_micros)?;
+    let lo = utc_naive(lo_exclusive_micros)?;
+    let hi = utc_naive(hi_inclusive_micros)?;
     let rowid = col(b, MetaColumn::CdcRowid)?;
     Ok(format!(
-        "SELECT DISTINCT {rowid} FROM {} WHERE {date} >= '{}' AND {date} <= '{}' \
-         AND {at} > '{lo}' AND {at} <= '{hi}' AND {rowid} IS NOT NULL \
+        "SELECT DISTINCT {rowid} FROM {} WHERE {date} >= {} AND {date} <= {} \
+         AND {at} > {} AND {at} <= {} AND {rowid} IS NOT NULL \
          ORDER BY {rowid} LIMIT {}",
         b.log()?,
-        &lo[..10],
-        &hi[..10],
+        date_literal(&lo.date()),
+        date_literal(&hi.date()),
+        datetime_literal(&lo),
+        datetime_literal(&hi),
         limit + 1,
         date = col(b, MetaColumn::CdcDate)?,
         at = col(b, MetaColumn::CdcCreatedAt)?,

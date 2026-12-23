@@ -77,7 +77,9 @@ pub const DEFAULT_COALESCE_WINDOW: Duration = Duration::from_millis(200);
 /// Fixed `IN (?, ..., ?)` bucket sizes for [`DorisConfigStore::get_many`].
 /// Unused slots are padded with a repeated key from the chunk so the number of distinct
 /// prepared SQL statement texts stays bounded (`<= CONFIG_GET_MANY_BUCKETS.len()`).
-pub const CONFIG_GET_MANY_BUCKETS: &[usize] = &[16, 64, 256];
+pub const CONFIG_GET_MANY_BUCKETS: &[usize] = &[16, 64, CONFIG_GET_MANY_MAX];
+/// Largest `get_many` IN list; keys beyond it go to further statements.
+pub const CONFIG_GET_MANY_MAX: usize = dse_core::sql_literal::MAX_SQL_LIST_ITEMS;
 
 fn select_in_bucket(len: usize) -> usize {
     CONFIG_GET_MANY_BUCKETS
@@ -1334,8 +1336,7 @@ impl ConfigStore for DorisConfigStore {
             }
         }
         let mut found: HashMap<String, ConfigEntry> = HashMap::with_capacity(unique.len());
-        let max_bucket = *CONFIG_GET_MANY_BUCKETS.last().expect("non-empty buckets");
-        for chunk in unique.chunks(max_bucket) {
+        for chunk in unique.chunks(CONFIG_GET_MANY_MAX) {
             let bucket = select_in_bucket(chunk.len());
             let mut placeholders = String::with_capacity(bucket * 3);
             for i in 0..bucket {

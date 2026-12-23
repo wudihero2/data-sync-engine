@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
+use dse_core::sql_literal::{date_literal, datetime_literal, string_literal};
 use dse_core::{Error, Result};
 use dse_source_oracle::config::validate_ident;
 use dse_source_oracle::sql::{
@@ -619,28 +620,29 @@ impl DorisTimeSqlSpec {
         };
 
         // Pad cdc_date by +/- 1 day so partition pruning is always safe across TZ offsets.
-        let date_lo = (lo_utc - ChronoDuration::days(1)).format("%Y-%m-%d");
-        let date_hi = (hi_utc + ChronoDuration::days(1)).format("%Y-%m-%d");
-        let lo_utc_str = lo_utc.format("%Y-%m-%d %H:%M:%S%.6f");
-        let hi_utc_str = hi_utc.format("%Y-%m-%d %H:%M:%S%.6f");
+        let date_lo = date_literal(&(lo_utc - ChronoDuration::days(1)).date_naive());
+        let date_hi = date_literal(&(hi_utc + ChronoDuration::days(1)).date_naive());
+        let lo_utc_lit = datetime_literal(&lo_utc.naive_utc());
+        let hi_utc_lit = datetime_literal(&hi_utc.naive_utc());
 
         let mut preds = vec![format!(
-            "{} >= '{date_lo}' AND {} <= '{date_hi}'",
+            "{} >= {date_lo} AND {} <= {date_hi}",
             self.cdc_date, self.cdc_date
         )];
 
         match &self.convert_to_tz {
             None => {
                 preds.push(format!(
-                    "{} > '{lo_utc_str}' AND {} <= '{hi_utc_str}'",
+                    "{} > {lo_utc_lit} AND {} <= {hi_utc_lit}",
                     self.created_at, self.created_at
                 ));
             }
             Some(tz_name) => {
-                let lo_local_str = lo_naive.format("%Y-%m-%d %H:%M:%S%.6f");
-                let hi_local_str = hi_naive.format("%Y-%m-%d %H:%M:%S%.6f");
+                let tz = string_literal(tz_name);
+                let lo_local_lit = datetime_literal(&lo_naive);
+                let hi_local_lit = datetime_literal(&hi_naive);
                 preds.push(format!(
-                    "{} >= '{lo_utc_str}' AND {} <= '{hi_utc_str}' AND CONVERT_TZ({}, 'UTC', '{tz_name}') > '{lo_local_str}' AND CONVERT_TZ({}, 'UTC', '{tz_name}') <= '{hi_local_str}'",
+                    "{} >= {lo_utc_lit} AND {} <= {hi_utc_lit} AND CONVERT_TZ({}, 'UTC', {tz}) > {lo_local_lit} AND CONVERT_TZ({}, 'UTC', {tz}) <= {hi_local_lit}",
                     self.created_at, self.created_at, self.created_at, self.created_at
                 ));
             }
@@ -659,8 +661,9 @@ impl DorisTimeSqlSpec {
         let bucket_expr = match &self.convert_to_tz {
             None => format!("DATE_TRUNC({}, 'minute')", self.created_at),
             Some(tz_name) => format!(
-                "DATE_TRUNC(CONVERT_TZ({}, 'UTC', '{tz_name}'), 'minute')",
-                self.created_at
+                "DATE_TRUNC(CONVERT_TZ({}, 'UTC', {}), 'minute')",
+                self.created_at,
+                string_literal(tz_name)
             ),
         };
         Ok(format!(

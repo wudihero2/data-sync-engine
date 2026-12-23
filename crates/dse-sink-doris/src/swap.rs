@@ -481,6 +481,9 @@ impl DorisSwapTarget {
         if !db_id.bytes().all(|c| c.is_ascii_digit()) {
             return Err(err(format!("unexpected DbId {db_id}")));
         }
+        let db_id: u64 = db_id
+            .parse()
+            .map_err(|_| err(format!("unexpected DbId {db_id}")))?;
         let rows: Vec<Row> = conn
             .query(format!("SHOW PROC '/transactions/{db_id}/running'"))
             .await

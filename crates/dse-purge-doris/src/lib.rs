@@ -104,21 +104,21 @@ fn mysql_val_as_string(v: &MySqlValue) -> Option<String> {
     }
 }
 
-fn mysql_val_as_sql_literal(v: &MySqlValue, cutoff: PurgeCutoff) -> Result<String> {
+fn mysql_val_as_sql_literal(v: &MySqlValue, cutoff: PurgeCutoff) -> Result<sql::KeyLiteral> {
     match cutoff {
         PurgeCutoff::BeforeSerial(_) => {
             let s = mysql_val_as_string(v)
                 .ok_or_else(|| Error::Backend("unexpected NULL serial bound".into()))?;
-            // Validate strictly numeric before embedding unquoted
-            let _: i128 = s
+            // Only an integer is embedded unquoted.
+            let n: i128 = s
                 .parse()
                 .map_err(|_| Error::Backend(format!("non-integer serial key '{s}'")))?;
-            Ok(s)
+            Ok(sql::KeyLiteral::serial(n))
         }
         PurgeCutoff::BeforeTime(_) | PurgeCutoff::BeforeDate(_) => {
             let s = mysql_val_as_string(v)
                 .ok_or_else(|| Error::Backend("unexpected NULL time bound".into()))?;
-            Ok(format!("'{}'", sql::escape_sql_string(&s)))
+            Ok(sql::KeyLiteral::text(&s))
         }
     }
 }
@@ -724,7 +724,7 @@ impl DorisPurgeClient {
                     }
                     _ => None,
                 };
-                let mut prev_upper: Option<String> = None;
+                let mut prev_upper: Option<sql::KeyLiteral> = None;
 
                 loop {
                     if max_batches.is_some_and(|m| report.batches >= u64::from(m)) {
@@ -734,7 +734,7 @@ impl DorisPurgeClient {
                         &preview.database,
                         &preview.table,
                         col,
-                        prev_upper.as_deref(),
+                        prev_upper.as_ref(),
                         *cutoff,
                         *batch_rows,
                         scope,
@@ -766,7 +766,7 @@ impl DorisPurgeClient {
                         &preview.database,
                         &preview.table,
                         col,
-                        prev_upper.as_deref(),
+                        prev_upper.as_ref(),
                         &batch_upper_lit,
                         *cutoff,
                         scope,
@@ -781,7 +781,7 @@ impl DorisPurgeClient {
                         &preview.database,
                         &preview.table,
                         col,
-                        prev_upper.as_deref(),
+                        prev_upper.as_ref(),
                         &batch_upper_lit,
                         *cutoff,
                         scope,

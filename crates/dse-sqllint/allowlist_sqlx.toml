@@ -1,0 +1,6 @@
+# Exceptions to the sqlx (PostgreSQL, SQLite) SQL lint (crates/dse-sqllint,
+# docs/doris-sql-audit.md). Same format as allowlist.toml: file, function,
+# reason and an optional `contains` filter. Unused entries fail the lint.
+#
+# Empty on purpose: every finding was fixed in code or is covered by a
+# registry entry (tests/engine/registry.rs) with its reason.
