@@ -337,6 +337,12 @@ impl EngineSource for OracleEngineSource {
         Utc::now().timestamp_millis()
     }
 
+    fn time_column(&self, table: &str) -> Result<Option<dse_engine::TimeColumn>> {
+        Ok(crate::schema::source_time_column(
+            &self.table(table)?.schema,
+        ))
+    }
+
     async fn time_probe(&self, table: &str) -> Result<TimeProbe> {
         let t = self.time_table(table)?;
         let (db_now_micros, max_created_micros) = self.client.time_cdc_probe(&t.schema).await?;

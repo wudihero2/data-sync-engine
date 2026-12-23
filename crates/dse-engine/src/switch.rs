@@ -305,6 +305,16 @@ pub async fn plan_switch_time(
             "{table}: plan_switch_time needs a time-capture table"
         )));
     }
+    // State and anchors are native micros: they only carry over between columns with the
+    // same coordinates (checked before any query of the target).
+    let target = new_source.time_column(table)?.ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "SwitchSource of time-capture table {table}: target source {} does not describe its \
+             created-at column, so its time zone cannot be checked",
+            new_source.source_name()
+        ))
+    })?;
+    crate::payload::check_switch_time_column(table, &schema.time_column(), &target)?;
     let tz = schema.created_at_tz;
     let settle = i64::try_from(settle_window.as_micros()).map_err(|_| Error::Overflow)?;
     let new_epoch = current.epoch.checked_add(1).ok_or(Error::Overflow)?;
@@ -393,6 +403,38 @@ impl SwitchPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_switch_needs_the_same_created_at_coordinates() {
+        use crate::payload::{TimeColumn, check_switch_time_column};
+        let col = |tz: Option<chrono_tz::Tz>, ty: &str| TimeColumn {
+            tz,
+            type_name: Some(ty.to_string()),
+        };
+        let taipei = Some(chrono_tz::Asia::Taipei);
+        let la = Some(chrono_tz::America::Los_Angeles);
+        // Same zone and type: native coordinates mean the same instants.
+        check_switch_time_column(
+            "T",
+            &col(taipei, "TIMESTAMP(6)"),
+            &col(taipei, "TIMESTAMP(6)"),
+        )
+        .unwrap();
+        // Both explicit-TZ: UTC coordinates on both sides, whatever the exact type.
+        check_switch_time_column("T", &col(None, "TSTZ(6)"), &col(None, "TSLTZ(6)")).unwrap();
+        for (old, new) in [
+            (col(taipei, "TIMESTAMP(6)"), col(la, "TIMESTAMP(6)")),
+            (col(taipei, "TIMESTAMP(6)"), col(taipei, "DATE")),
+            (col(taipei, "TIMESTAMP(6)"), col(None, "TSTZ(6)")),
+            (col(None, "TSTZ(6)"), col(la, "TIMESTAMP(6)")),
+        ] {
+            let e = check_switch_time_column("T", &old, &new).unwrap_err();
+            assert!(
+                matches!(&e, Error::InvalidInput(m) if m.contains("same zone and type")),
+                "{old:?} -> {new:?}: {e:?}"
+            );
+        }
+    }
 
     #[test]
     fn rewind_is_validated_against_the_longest_transaction() {

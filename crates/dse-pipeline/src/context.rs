@@ -403,7 +403,8 @@ pub struct PipelineSettings {
     /// How often the stream owner reads the table's control record.
     pub control_poll: Duration,
     /// How often a running stream compares its capture configuration with the stored one
-    /// (one config-store read per stream; see [`TableConfigWatch`]).
+    /// (the worker's watch reads the global config version at most once per interval and
+    /// re-reads table configurations only when it changed; see [`TableConfigWatch`]).
     pub config_watch_interval: Duration,
     /// How long a runner waits for the stream owner to run a queued operation.
     pub op_timeout: Duration,

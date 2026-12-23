@@ -1190,29 +1190,111 @@ impl KeySide for GuardedKeySide {
     }
 }
 
+/// Capture configurations of the tables a worker streams, shared by all its streams so the
+/// config watch costs O(workers) coordination reads per interval, not O(tables).
+///
+/// - At most once per `interval` (per worker) the cache reads the global `config_version`
+///   (one read; progress keys never bump it, see [`dse_core::traits::bumps_config_version`]).
+/// - Only when the version changed, or a stream asked about a table the cache has not loaded
+///   yet, it re-reads the watched tables with batched `get_many` calls of at most
+///   [`CAPTURE_CACHE_BATCH`] keys (one transaction or one bucketed IN query each).
+/// - Every other `cdc_capture` call is answered from memory.
+pub struct CaptureConfigCache {
+    store: Arc<dyn ConfigStore>,
+    interval: Duration,
+    state: Mutex<CaptureCacheState>,
+}
+
+/// Keys per `get_many` when the cache reloads (matches the largest Doris IN bucket).
+pub const CAPTURE_CACHE_BATCH: usize = 256;
+
+#[derive(Default)]
+struct CaptureCacheState {
+    checked_at: Option<tokio::time::Instant>,
+    version: Option<u64>,
+    /// Tables some stream asked about; `None`: not loaded yet (or deleted).
+    captures: BTreeMap<String, Option<dse_core::CdcCaptureSpec>>,
+    /// A table was added since the last load.
+    dirty: bool,
+}
+
+impl CaptureConfigCache {
+    pub fn new(store: Arc<dyn ConfigStore>, interval: Duration) -> Self {
+        Self {
+            store,
+            interval,
+            state: Mutex::new(CaptureCacheState::default()),
+        }
+    }
+
+    /// The configured capture of `table`, at most `interval` stale (`None`: not known yet).
+    pub async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
+        let mut st = self.state.lock().await;
+        if !st.captures.contains_key(table) {
+            st.captures.insert(table.to_string(), None);
+            st.dirty = true;
+        }
+        let due = st.checked_at.is_none_or(|t| t.elapsed() >= self.interval);
+        if due {
+            let version = self.store.config_version().await?;
+            st.checked_at = Some(tokio::time::Instant::now());
+            if st.version != Some(version) || st.dirty {
+                self.reload(&mut st).await?;
+                st.version = Some(version);
+                st.dirty = false;
+            }
+        }
+        Ok(st.captures.get(table).cloned().flatten())
+    }
+
+    async fn reload(&self, st: &mut CaptureCacheState) -> Result<()> {
+        let names: Vec<String> = st.captures.keys().cloned().collect();
+        for chunk in names.chunks(CAPTURE_CACHE_BATCH) {
+            let keys: Vec<String> = chunk
+                .iter()
+                .map(|n| dse_pipeline::control::sync_table_config_key(n))
+                .collect();
+            let entries = self.store.get_many(&keys).await?;
+            for (name, entry) in chunk.iter().zip(entries) {
+                let capture = match entry {
+                    Some(e) => Some(
+                        serde_json::from_value::<dse_server::SyncTableConfig>(e.value)
+                            .map_err(|e| Error::Backend(e.to_string()))?
+                            .cdc_capture,
+                    ),
+                    None => None,
+                };
+                st.captures.insert(name.clone(), capture);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// [`dse_pipeline::TableConfigWatch`] over the config repository: a running stream compares
-/// its capture configuration with the stored table and reloads it through the loader (full
-/// bootstrap, preflight included) when it changed.
+/// its capture configuration with the stored table (through the worker-wide
+/// [`CaptureConfigCache`]) and reloads it through the loader (full bootstrap, preflight
+/// included) when it changed.
 #[derive(Clone)]
 pub struct LoaderConfigWatch {
     loader: DynamicPipelineLoader,
+    cache: Arc<CaptureConfigCache>,
 }
 
 impl LoaderConfigWatch {
-    pub fn new(loader: DynamicPipelineLoader) -> Self {
-        Self { loader }
+    pub fn new(loader: DynamicPipelineLoader, interval: Duration) -> Self {
+        let cache = Arc::new(CaptureConfigCache::new(
+            loader.config_repo.raw_store_arc(),
+            interval,
+        ));
+        Self { loader, cache }
     }
 }
 
 #[async_trait]
 impl dse_pipeline::TableConfigWatch for LoaderConfigWatch {
     async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
-        Ok(self
-            .loader
-            .config_repo
-            .get_table(table)
-            .await?
-            .map(|v| v.item.cdc_capture))
+        self.cache.cdc_capture(table).await
     }
 
     async fn reload(&self, ctx: &PipelineContext, table: &str) -> Result<()> {

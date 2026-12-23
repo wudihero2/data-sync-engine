@@ -174,7 +174,7 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 ### 7.6 尚未處理（風險）
 
 - **Purge / Reconcile**：已接上，見 7.8。
-- **DQ / 主控台**：仍是號碼版，time 表的顯示（時間、未結算桶數）還沒做；目前看 `dse_cdc_time_*` 指標。
+- **DQ / 主控台**：已支援 time 表（tc-ui、tc-dq 分支，已合入）。
 - **DST**：見 7.7。
 - **時鐘回跳**：見 3.3。
 - **多世代 rebaseline 的重複**：rebaseline 會重抓一整個結算窗口（預設 2 小時）的變更，負載等同一次追平，請在低峰做。
@@ -258,15 +258,25 @@ serial 版的 DataInit 以 `SERIAL_ID` 低水位 `P` 為界：snapshot 寫進 sh
 - 這樣會重讀一個結算窗口：舊 stream 還沒結算的變更（包括晚 commit）都從新來源再讀一次。重複讀到沒關係，因為 log 是至少一次，而新世代的 `__seq` 比舊世代都大。
 - rewind apply barrier 設為 `anchor`：新的 `hw_ts` 追到 `anchor` 之前，log 不套到 raw，所以重讀的窗口不會讓 raw 暫時退回舊值（time 模式的 barrier 在 `time_mode.rs`）。
 - checkpoint 一開始就帶 `settle_window_secs` 與 `hw_ts_micros_min`。新世代沒有對帳浮水印，purge 會等到下一次對帳。
+- 新舊來源的 created-at 欄位座標必須相同，否則拒絕切換（`InvalidInput`，訊息說明兩邊的時區與型別）：
+  - 時間擷取狀態和 anchor 都是原生座標，只有「同一時區、同一型別」時才代表同一個時刻；
+  - 例外是兩邊都是 `TIMESTAMP WITH [LOCAL] TIME ZONE`（都用 UTC 座標），這時型別不同也可以；
+  - 目標來源若沒有描述這個欄位，也拒絕。檢查發生在查詢目標來源之前，checkpoint 不動；
+  - 真的要換時區時，改在目標來源上 rebaseline（切換後做 DataInit）。
+  - 實作：`dse_engine::check_switch_time_column`、`EngineSource::time_column`（從已註冊的描述取得，不查資料庫）。
 - 實作：`dse_engine::plan_switch_time`；pipeline 的 `switch_checkpoint` 遇到 time 表就改用它。worker 註冊 mirror 來源時，也會用時間版的 queue 描述（`source_schema_time_cdc`）。
-- 測試：`time_ops.rs::switch_source_of_a_time_table_restarts_capture_on_the_new_source`，有一筆交易在兩個來源上跨過切換。
+- 測試：`time_ops.rs::switch_source_of_a_time_table_restarts_capture_on_the_new_source`，有一筆交易在兩個來源上跨過切換；`time_ops.rs::switch_source_to_a_different_time_zone_is_refused`；`dse-engine` `switch::tests::time_switch_needs_the_same_created_at_coordinates`。
 
 ### 7.11 擷取設定變更不必重啟
 
-- 執行中的 stream 每隔 `config_watch_interval`（預設 30 秒；每個 stream 讀一次 metaStore）比對設定裡的 `cdc_capture` 和自己啟動時的設定。若不同：
+- 執行中的 stream 每隔 `config_watch_interval`（預設 30 秒）比對設定裡的 `cdc_capture` 和自己啟動時的設定。設定值來自每個 worker 共用一份的 `CaptureConfigCache`，所以讀取量和 worker 數成正比，和表數無關：
+  - 每個 worker 每個週期最多讀一次全域 `config_version`（progress key 不會讓它增加）；
+  - 只有版本變了，或有 stream 問到快取還沒載入的表時，才用 `get_many` 分批（每批 ≤ 256 個 key）重讀這個 worker 上的表；
+  - 其餘查詢都從記憶體回答。新啟動的 stream 在下一個週期前拿到 `None`，照常執行。
+- 若設定不同：
   1. 先重新 bootstrap（worker 的 `LoaderConfigWatch` → `ensure_table_loaded`，preflight 會再跑一次）。
   2. 成功後在兩個 step 之間停掉 job（存 checkpoint 與 coverage），再從 checkpoint 啟動新 job。
 - serial → time 會在新 job 裡 rebaseline；只改參數就直接生效。
 - reload 失敗（例如 preflight 不過）時，stream 繼續用舊設定跑，下個週期再試。
 - 所以 `cdc-capture` API 改完不必手動重啟，最多約 30 秒生效。
-- 測試：`time_ops.rs::capture_change_restarts_the_running_stream_at_a_checkpoint`。
+- 測試：`time_ops.rs::capture_change_restarts_the_running_stream_at_a_checkpoint`；讀取量由 `dse-worker` `load_budget` `capture_config_watch_reads_are_per_worker_not_per_table` 鎖住。

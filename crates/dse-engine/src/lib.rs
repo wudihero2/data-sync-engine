@@ -51,7 +51,7 @@ pub use jobs::{
     DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, SwitchSourceResult,
     switch_source_light, worker_no,
 };
-pub use payload::{CdcColumns, ColumnDef, TableSchema};
+pub use payload::{CdcColumns, ColumnDef, TableSchema, TimeColumn, check_switch_time_column};
 pub use row::{Datum, Row, RowKey};
 pub use runtime::{
     EnumeratorLease, MemoryNotifier, PauseController, ReaderConcurrency, ReaderRuntime,

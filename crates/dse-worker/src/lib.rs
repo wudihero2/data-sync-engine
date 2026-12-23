@@ -28,9 +28,9 @@ pub use config::{
 pub use dq_executor::{DqJobExecutor, DynamicDqExecutor};
 pub use metrics::WorkerMetrics;
 pub use pipeline_executor::{
-    ConfigStoreMetaNamesStore, DorisPurgeGuardCallback, DynamicPipelineLoader,
-    DynamicReconcileSides, LoaderConfigWatch, PipelineJobExecutor, WorkerNotifierBridge,
-    build_pipeline_context,
+    CAPTURE_CACHE_BATCH, CaptureConfigCache, ConfigStoreMetaNamesStore, DorisPurgeGuardCallback,
+    DynamicPipelineLoader, DynamicReconcileSides, LoaderConfigWatch, PipelineJobExecutor,
+    WorkerNotifierBridge, build_pipeline_context,
 };
 pub use purge_executor::{
     DorisTableBinding, OracleCdcPurgeTarget, OraclePurgeGuardsProvider, PurgeJobExecutor,

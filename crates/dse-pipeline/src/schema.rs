@@ -8,6 +8,15 @@ use dse_sink_doris::ddl::{DdlOptions, TableDdl};
 use dse_source_oracle::SourceSchema;
 use std::sync::Arc;
 
+/// Created-at coordinates of `source`'s CDC queue table: the source time zone's wall clock
+/// for a TZ-naive column, UTC (`tz: None`) for an explicit-TZ one.
+pub fn source_time_column(source: &SourceSchema) -> Option<dse_engine::TimeColumn> {
+    source.cdc.as_ref().map(|c| dse_engine::TimeColumn {
+        tz: (!c.created_at_type.has_explicit_tz()).then_some(source.timezone),
+        type_name: Some(format!("{:?}", c.created_at_type)),
+    })
+}
+
 /// Engine description of `source` under the engine table name `table`.
 ///
 /// Columns keep the Oracle order, names and Arrow types; the unique key and CDC column names
@@ -32,11 +41,9 @@ pub fn engine_schema(
     let capture_mode = source.cdc.as_ref().map(|c| c.mode).unwrap_or_default();
     // The time-capture reader works in native created-at coordinates: the source time zone's
     // wall clock for a TZ-naive column, UTC otherwise.
-    let created_at_tz = source
-        .cdc
-        .as_ref()
-        .filter(|c| !c.created_at_type.has_explicit_tz())
-        .map(|_| source.timezone);
+    let time_column = source_time_column(source);
+    let created_at_tz = time_column.as_ref().and_then(|t| t.tz);
+    let created_at_type = time_column.and_then(|t| t.type_name);
     let schema = TableSchema::new(
         table,
         source
@@ -48,7 +55,8 @@ pub fn engine_schema(
         meta,
     )?
     .with_capture_mode(capture_mode)
-    .with_created_at_tz(created_at_tz);
+    .with_created_at_tz(created_at_tz)
+    .with_created_at_type(created_at_type);
     match watermark {
         Some(w) => {
             let name = source

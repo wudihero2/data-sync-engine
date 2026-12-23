@@ -426,6 +426,57 @@ async fn switch_source_of_a_time_table_restarts_capture_on_the_new_source() {
 }
 
 #[tokio::test]
+async fn switch_source_to_a_different_time_zone_is_refused() {
+    let h = H::new();
+    // The standby's queue table keeps CDC_CREATED_AT as a TZ-naive column in another zone.
+    h.b.set_schema(Arc::new(
+        (*time_schema())
+            .clone()
+            .with_created_at_tz(Some(chrono_tz::Asia::Taipei)),
+    ));
+    let w1 = h.worker("w1");
+    let s = CdcHandle::start(&w1, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    for i in 0..3 {
+        h.insert(&format!("K{i}"), i);
+        h.run(&s, Duration::from_secs(5), SEC).await;
+    }
+    let before = w1.checkpoint(T).await.unwrap();
+    let w2 = h.worker("w2");
+    let task = tokio::spawn(async move {
+        run_switch_source(
+            &w2,
+            T,
+            &SwitchSourceParams {
+                target_source: Some("MFGB".into()),
+                ..Default::default()
+            },
+            9,
+        )
+        .await
+    });
+    while !task.is_finished() {
+        h.clock.advance(SEC);
+        s.step().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let err = task.await.unwrap().unwrap_err().to_string();
+    assert!(
+        err.contains("same zone and type") && err.contains("Asia/Taipei"),
+        "{err}"
+    );
+    // Nothing moved: same source, epoch and capture state.
+    let after = w1.checkpoint(T).await.unwrap();
+    assert_eq!((after.source_name.as_str(), after.epoch), ("MFGA", 0));
+    assert_eq!(
+        after.time_capture.as_ref().unwrap().start_micros,
+        before.time_capture.as_ref().unwrap().start_micros
+    );
+    s.shutdown(&w1).await.unwrap();
+}
+
+#[tokio::test]
 async fn capture_change_restarts_the_running_stream_at_a_checkpoint() {
     let h = H::new();
     let watch = Arc::new(TestWatch {

@@ -174,6 +174,7 @@ async fn build_executor(
         cfg.lease_ttl(),
     );
 
+    let config_watch_interval = settings.config_watch_interval;
     let ctx = build_pipeline_context(
         &cfg.worker_id,
         stores,
@@ -187,7 +188,10 @@ async fn build_executor(
         loader.clone(),
         doris.clone(),
     )))
-    .with_config_watch(Arc::new(LoaderConfigWatch::new(loader.clone())));
+    .with_config_watch(Arc::new(LoaderConfigWatch::new(
+        loader.clone(),
+        config_watch_interval,
+    )));
 
     // DQ, purge, apply and visibility reads share the sink SQL budget.
     let doris_pool = doris.sql.clone();
