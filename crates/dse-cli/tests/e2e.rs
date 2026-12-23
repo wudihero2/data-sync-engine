@@ -158,6 +158,7 @@ impl RunningServer {
                     meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
                     meta_columns_version: 1,
                     max_wait_ms: None,
+                    cdc_capture: Default::default(),
                     accept_dst_fallback_risk: false,
                 },
                 None,
@@ -1725,4 +1726,119 @@ async fn cli_does_not_follow_redirects_with_bearer_token() {
         0,
         "token leaked via redirect"
     );
+}
+
+#[tokio::test]
+async fn e2e_tables_identity_change_preview_submit_and_two_person_apply() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let run = |args: Vec<&'static str>, tok: String, extra: Vec<String>| {
+        let base = srv.base_url.clone();
+        async move {
+            let mut a: Vec<String> = ["dse", "--server", &base, "--json"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            a.extend(args.iter().map(|s| s.to_string()));
+            a.extend(extra);
+            let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+            run_cli(&refs, Some(&tok)).await
+        }
+    };
+
+    // Preview: shows the diff, files nothing.
+    let (code, out, err) = run(
+        vec![
+            "tables",
+            "identity-change",
+            "lot_hist",
+            "--preview",
+            "--set",
+            "uk_cols=LOT_ID",
+        ],
+        oper.clone(),
+        vec![],
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["submitted"], false);
+    assert_eq!(v["changes"][0]["field"], "uk_cols");
+    assert_eq!(v["changes"][0]["to"], json!(["LOT_ID"]));
+    assert!(srv.state.approvals.list().await.unwrap().is_empty());
+
+    // Submit needs a reason, then files a pending UpdateTableIdentity request.
+    let (code, _, err) = run(
+        vec![
+            "tables",
+            "identity-change",
+            "lot_hist",
+            "--set",
+            "uk_cols=LOT_ID",
+        ],
+        oper.clone(),
+        vec![],
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT, "{err}");
+    let (code, out, err) = run(
+        vec![
+            "tables",
+            "identity-change",
+            "lot_hist",
+            "--set",
+            "uk_cols=LOT_ID",
+            "--reason",
+            "narrow key",
+        ],
+        oper.clone(),
+        vec![],
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["submitted"], true);
+    let id = v["approval"]["id"].as_u64().unwrap().to_string();
+    assert_eq!(v["approval"]["action"], "UpdateTableIdentity");
+
+    // Unsupported field and non-identity change are refused.
+    let (code, _, _) = run(
+        vec![
+            "tables",
+            "identity-change",
+            "lot_hist",
+            "--preview",
+            "--set",
+            "paused=true",
+        ],
+        oper.clone(),
+        vec![],
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+
+    // Second person approves; the table now has the new key.
+    let appr = srv.issue_token("appr1").await;
+    let (code, _, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "approvals",
+            "approve",
+            &id,
+        ],
+        Some(&appr),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let t = srv
+        .state
+        .config_repo
+        .get_table("lot_hist")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t.item.uk_cols, vec!["LOT_ID".to_string()]);
 }

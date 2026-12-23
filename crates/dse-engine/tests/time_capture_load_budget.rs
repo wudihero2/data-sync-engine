@@ -1,0 +1,372 @@
+//! Oracle load budgets of one time-capture `CdcStreamJob` (Tier 0, `docs/load-safety.md`): a
+//! counting source over `FakeOracle` and a manual clock. Each test runs in milliseconds.
+//!
+//! - An idle poll costs exactly one Oracle statement (the clock + `MAX(created_at)` probe).
+//! - A busy poll costs one probe, one capped estimate and at most `MAX_SPLITS` range reads.
+//! - A sweep with nothing late costs one bucket-count statement and no ROWID lists.
+//! - A sweep that finds late rows costs one ROWID list per mismatched bucket (at most
+//!   `MAX_BACKFILL_BUCKETS_PER_SWEEP`) and fetches in chunks of at most `BACKFILL_FETCH_CHUNK`
+//!   ROWIDs; the Oracle reader binds them in fixed 16/64/256 shapes (`sql.rs` tests).
+//! - Every range a statement covers is bounded (`max_span` for reads, the settle window for
+//!   bucket counts, one bucket for ROWID lists).
+
+use async_trait::async_trait;
+use dse_coord_local::Local;
+use dse_core::time_capture::{CdcCaptureMode, MAX_SPLITS, TimeCaptureConfig};
+use dse_core::{RecordBatch, Result, Split};
+use dse_engine::cdc::time_mode::{BACKFILL_FETCH_CHUNK, MAX_BACKFILL_BUCKETS_PER_SWEEP};
+use dse_engine::testkit::lot_schema;
+use dse_engine::{
+    CdcStreamConfig, CdcStreamJob, DualApplyState, EngineSource, FakeDoris, FakeOracle,
+    ManualClock, MemoryNotifier, PauseController, ShutdownSignal, TableSchema, TimeProbe,
+    TimeRowidPage, WriteGate,
+};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const T: &str = "lot_hist";
+const START_MS: u64 = 1_700_000_000_000;
+
+/// One time-capture statement the engine sent to the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Stmt {
+    Probe,
+    Range {
+        lo: i64,
+        hi: i64,
+    },
+    Estimate {
+        lo: i64,
+        hi: i64,
+    },
+    Buckets {
+        lo: i64,
+        hi: i64,
+    },
+    Rowids {
+        lo: i64,
+        hi: i64,
+        limit: usize,
+    },
+    Fetch {
+        n: usize,
+    },
+    /// Any serial-mode call (must never happen for a time table).
+    Serial,
+}
+
+struct CountingSource {
+    inner: Arc<FakeOracle>,
+    log: Mutex<Vec<Stmt>>,
+}
+
+impl CountingSource {
+    fn take(&self) -> Vec<Stmt> {
+        std::mem::take(&mut *self.log.lock().unwrap())
+    }
+    fn push(&self, s: Stmt) {
+        self.log.lock().unwrap().push(s);
+    }
+}
+
+#[async_trait]
+impl EngineSource for CountingSource {
+    fn source_name(&self) -> &str {
+        self.inner.source_name()
+    }
+    fn open_reader(&self) -> Box<dyn dse_core::traits::Source> {
+        self.inner.open_reader()
+    }
+    async fn read_split_all(&self, split: &Split) -> Result<Vec<RecordBatch>> {
+        self.push(Stmt::Serial);
+        self.inner.read_split_all(split).await
+    }
+    async fn max_serial_id(&self, t: &str) -> Result<Option<u64>> {
+        self.push(Stmt::Serial);
+        self.inner.max_serial_id(t).await
+    }
+    async fn binary_search_serial_by_time(&self, t: &str, ms: i64) -> Result<Option<u64>> {
+        self.push(Stmt::Serial);
+        self.inner.binary_search_serial_by_time(t, ms).await
+    }
+    async fn max_watermark(&self, t: &str) -> Result<Option<i64>> {
+        self.inner.max_watermark(t).await
+    }
+    async fn plan_snapshot_splits(&self, j: u64, t: &str, n: usize) -> Result<Vec<Split>> {
+        self.inner.plan_snapshot_splits(j, t, n).await
+    }
+    async fn reconcile_cdc_distinct_count(&self, t: &str, a: u64, b: u64) -> Result<u64> {
+        self.push(Stmt::Serial);
+        self.inner.reconcile_cdc_distinct_count(t, a, b).await
+    }
+    fn current_time_ms(&self) -> i64 {
+        self.inner.current_time_ms()
+    }
+    async fn time_probe(&self, t: &str) -> Result<TimeProbe> {
+        self.push(Stmt::Probe);
+        self.inner.time_probe(t).await
+    }
+    async fn read_time_range(&self, t: &str, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
+        self.push(Stmt::Range { lo, hi });
+        self.inner.read_time_range(t, lo, hi).await
+    }
+    async fn estimate_time_range(&self, t: &str, lo: i64, hi: i64, cap: u64) -> Result<u64> {
+        self.push(Stmt::Estimate { lo, hi });
+        self.inner.estimate_time_range(t, lo, hi, cap).await
+    }
+    async fn time_bucket_counts(&self, t: &str, lo: i64, hi: i64) -> Result<BTreeMap<i64, u64>> {
+        self.push(Stmt::Buckets { lo, hi });
+        self.inner.time_bucket_counts(t, lo, hi).await
+    }
+    async fn time_rowids(&self, t: &str, lo: i64, hi: i64, limit: usize) -> Result<TimeRowidPage> {
+        self.push(Stmt::Rowids { lo, hi, limit });
+        self.inner.time_rowids(t, lo, hi, limit).await
+    }
+    async fn read_time_rowids(&self, t: &str, rowids: &[String]) -> Result<Vec<RecordBatch>> {
+        self.push(Stmt::Fetch { n: rowids.len() });
+        self.inner.read_time_rowids(t, rowids).await
+    }
+}
+
+fn tc_cfg() -> TimeCaptureConfig {
+    TimeCaptureConfig {
+        bucket: Duration::from_secs(60),
+        // Longer than the 21 minutes the late transactions below stay open.
+        settle_window: Duration::from_secs(1800),
+        safety_lag: Duration::from_secs(2),
+        max_span: Duration::from_secs(30),
+        sweep_interval: Duration::from_secs(15),
+    }
+}
+
+fn time_schema() -> Arc<TableSchema> {
+    Arc::new(
+        (*lot_schema(T))
+            .clone()
+            .with_capture_mode(CdcCaptureMode::Time),
+    )
+}
+
+struct Harness {
+    clock: Arc<ManualClock>,
+    oracle: Arc<FakeOracle>,
+    source: Arc<CountingSource>,
+    doris: Arc<FakeDoris>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let oracle = FakeOracle::new("MFGA", Arc::clone(&clock) as _);
+        oracle.create_table(time_schema());
+        Self {
+            source: Arc::new(CountingSource {
+                inner: Arc::clone(&oracle),
+                log: Mutex::default(),
+            }),
+            clock,
+            oracle,
+            doris: FakeDoris::new(),
+        }
+    }
+
+    async fn start(&self) -> CdcStreamJob {
+        let mut cfg = CdcStreamConfig::default_for(time_schema(), "pod-1");
+        cfg.lease_ttl = Duration::from_secs(24 * 3600);
+        cfg.trigger.max_wait = Duration::ZERO;
+        cfg.checkpoint_interval = Duration::ZERO;
+        cfg.time_capture = tc_cfg();
+        let coord = Arc::new(Local::new(Arc::clone(&self.clock) as _));
+        let notifier = Arc::new(MemoryNotifier::new());
+        let gate = WriteGate::new(
+            Arc::clone(&coord) as _,
+            Arc::clone(&coord) as _,
+            Arc::clone(&notifier) as _,
+            Arc::clone(&self.clock) as _,
+            4,
+            Duration::from_secs(30),
+        );
+        CdcStreamJob::start(
+            cfg,
+            Arc::clone(&coord) as _,
+            Arc::clone(&self.source) as _,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&coord) as _,
+            Arc::clone(&coord) as _,
+            gate,
+            notifier as _,
+            PauseController::new(),
+            ShutdownSignal::new(),
+            Arc::clone(&self.clock) as _,
+            Arc::new(Mutex::new(DualApplyState::default())),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    /// Advance the clock by `step` and step once; the statements of that step.
+    async fn step(&self, job: &mut CdcStreamJob, step: Duration) -> Vec<Stmt> {
+        self.clock.advance(step);
+        job.step_once(false).await.unwrap();
+        self.source.take()
+    }
+
+    /// Run `total` in 1 s steps, returning every statement.
+    async fn run(&self, job: &mut CdcStreamJob, total: Duration) -> Vec<Stmt> {
+        let mut all = Vec::new();
+        let mut t = Duration::ZERO;
+        while t < total {
+            all.extend(self.step(job, Duration::from_secs(1)).await);
+            t += Duration::from_secs(1);
+        }
+        all
+    }
+}
+
+fn count(stmts: &[Stmt], f: impl Fn(&Stmt) -> bool) -> usize {
+    stmts.iter().filter(|s| f(s)).count()
+}
+
+/// Every statement covers a bounded range: reads `max_span`, bucket counts the settle window
+/// plus one bucket, ROWID lists one bucket; fetches at most one chunk; no serial calls.
+fn assert_shapes(stmts: &[Stmt]) {
+    let c = tc_cfg();
+    let us = |d: Duration| d.as_micros() as i64;
+    for s in stmts {
+        match *s {
+            Stmt::Probe => {}
+            Stmt::Range { lo, hi } | Stmt::Estimate { lo, hi } => {
+                assert!(hi > lo && hi - lo <= us(c.max_span), "{s:?}");
+            }
+            Stmt::Buckets { lo, hi } => {
+                assert!(hi - lo <= us(c.settle_window + c.bucket), "{s:?}");
+            }
+            Stmt::Rowids { lo, hi, limit } => {
+                assert_eq!(hi - lo, us(c.bucket), "{s:?}");
+                assert!(limit <= dse_engine::MAX_ROWID_RANGE_LIMIT, "{s:?}");
+            }
+            Stmt::Fetch { n } => assert!(n > 0 && n <= BACKFILL_FETCH_CHUNK, "{s:?}"),
+            Stmt::Serial => panic!("a time-capture table sent a serial-mode statement"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn idle_poll_is_one_probe() {
+    let h = Harness::new();
+    let mut job = h.start().await;
+    h.run(&mut job, Duration::from_secs(5)).await;
+    // Between sweeps an idle poll is exactly the probe.
+    for _ in 0..10 {
+        let s = h.step(&mut job, Duration::from_millis(500)).await;
+        assert_shapes(&s);
+        let sweeps = count(&s, |x| matches!(x, Stmt::Buckets { .. }));
+        assert_eq!(s.len(), 1 + sweeps, "idle poll: {s:?}");
+        assert_eq!(s[0], Stmt::Probe);
+    }
+    // 60 s idle: 120 probes, one sweep per 15 s, nothing else.
+    let mut s = Vec::new();
+    for _ in 0..120 {
+        s.extend(h.step(&mut job, Duration::from_millis(500)).await);
+    }
+    assert_shapes(&s);
+    assert_eq!(count(&s, |x| *x == Stmt::Probe), 120);
+    let sweeps = count(&s, |x| matches!(x, Stmt::Buckets { .. }));
+    assert!((3..=5).contains(&sweeps), "{sweeps} sweeps in 60 s");
+    assert_eq!(s.len(), 120 + sweeps, "{s:?}");
+}
+
+#[tokio::test]
+async fn busy_poll_is_probe_estimate_and_bounded_reads() {
+    let h = Harness::new();
+    let mut job = h.start().await;
+    h.run(&mut job, Duration::from_secs(3)).await;
+    for i in 0..30 {
+        h.oracle.insert(T, format!("L{i:03}"), i).unwrap();
+        let s = h.step(&mut job, Duration::from_secs(1)).await;
+        assert_shapes(&s);
+        let fast: Vec<_> = s
+            .iter()
+            .filter(|x| {
+                !matches!(
+                    x,
+                    Stmt::Buckets { .. } | Stmt::Rowids { .. } | Stmt::Fetch { .. }
+                )
+            })
+            .collect();
+        assert_eq!(fast[0], &Stmt::Probe, "{s:?}");
+        assert!(
+            count(&s, |x| matches!(x, Stmt::Estimate { .. })) <= 1,
+            "{s:?}"
+        );
+        assert!(
+            count(&s, |x| matches!(x, Stmt::Range { .. })) <= MAX_SPLITS,
+            "{s:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settled_sweep_is_one_bucket_count() {
+    let h = Harness::new();
+    let mut job = h.start().await;
+    for i in 0..20 {
+        h.oracle.insert(T, format!("L{i:03}"), i).unwrap();
+        h.step(&mut job, Duration::from_secs(1)).await;
+    }
+    let s = h.run(&mut job, Duration::from_secs(120)).await;
+    assert_shapes(&s);
+    assert!(count(&s, |x| matches!(x, Stmt::Buckets { .. })) >= 6);
+    assert_eq!(count(&s, |x| matches!(x, Stmt::Rowids { .. })), 0, "{s:?}");
+    assert_eq!(count(&s, |x| matches!(x, Stmt::Fetch { .. })), 0, "{s:?}");
+}
+
+#[tokio::test]
+async fn late_rows_cost_one_rowid_list_per_bucket_and_chunked_fetches() {
+    let h = Harness::new();
+    let mut job = h.start().await;
+    h.run(&mut job, Duration::from_secs(3)).await;
+    // 600 rows in one long transaction (one bucket), plus 20 single-row late transactions in
+    // 20 different minutes: 21 mismatched buckets once they commit.
+    let big = h.oracle.begin_tx(T);
+    for i in 0..600 {
+        h.oracle.tx_insert(big, format!("B{i:04}"), i).unwrap();
+    }
+    let mut small = Vec::new();
+    for i in 0..20 {
+        h.run(&mut job, Duration::from_secs(30)).await;
+        let tx = h.oracle.begin_tx(T);
+        h.oracle.tx_insert(tx, format!("S{i:03}"), i).unwrap();
+        small.push(tx);
+        h.run(&mut job, Duration::from_secs(30)).await;
+    }
+    h.oracle.commit_tx(big).unwrap();
+    for tx in small {
+        h.oracle.commit_tx(tx).unwrap();
+    }
+    // The first sweep after the commits: bounded ROWID lists and chunked fetches.
+    let mut first = Vec::new();
+    while count(&first, |x| matches!(x, Stmt::Buckets { .. })) == 0 {
+        first = h.step(&mut job, Duration::from_secs(1)).await;
+    }
+    assert_shapes(&first);
+    let lists = count(&first, |x| matches!(x, Stmt::Rowids { .. }));
+    // 21 mismatched buckets: one sweep backfills at most 16 of them.
+    assert_eq!(lists, MAX_BACKFILL_BUCKETS_PER_SWEEP, "{lists} lists");
+    let fetched: usize = first
+        .iter()
+        .map(|x| if let Stmt::Fetch { n } = x { *n } else { 0 })
+        .sum();
+    assert!(fetched > 0);
+    // Everything converges within a few sweeps, and every statement stays bounded.
+    let rest = h.run(&mut job, Duration::from_secs(120)).await;
+    assert_shapes(&rest);
+    let raw = dse_engine::testkit::lot_raw_v(&h.doris, T);
+    assert_eq!(raw.len(), 620);
+    // A settled table goes back to one bucket count per sweep.
+    let s = h.run(&mut job, Duration::from_secs(60)).await;
+    assert_eq!(count(&s, |x| matches!(x, Stmt::Rowids { .. })), 0, "{s:?}");
+}

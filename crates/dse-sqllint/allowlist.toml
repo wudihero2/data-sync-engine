@@ -108,6 +108,12 @@ contains = "[raw-oracle]"
 reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
 
 [[allow]]
+file = "crates/dse-pipeline/tests/time_capture_it.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "test fixture owner connection for setup DDL/DML and verification reads (fixture mode)"
+
+[[allow]]
 file = "crates/dse-reconcile/tests/reconcile_it.rs"
 function = "*"
 contains = "[raw-oracle]"

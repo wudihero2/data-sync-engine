@@ -57,6 +57,9 @@ struct CdcEntry {
     op: CdcOp,
     created_us: i64,
     row: Row,
+    /// Queue-table `ROWID` (time mode) and the statement's SCN.
+    rowid: String,
+    scn: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +80,12 @@ struct OracleTableState {
     next_serial: u64,
     next_version: u64,
     locked_keys: BTreeSet<RowKey>,
+    next_rowid: u64,
+    /// Model a trigger that writes `B` only when the key changes (the "U-only" template).
+    no_before_rows: bool,
+    /// Time mode: statements in the same clock millisecond get increasing microseconds.
+    last_stamp_ms: i64,
+    stamp_seq: i64,
 }
 
 impl OracleTableState {
@@ -89,7 +98,16 @@ impl OracleTableState {
             next_serial: start_serial,
             next_version: 1,
             locked_keys: BTreeSet::new(),
+            next_rowid: 0,
+            no_before_rows: false,
+            last_stamp_ms: i64::MIN,
+            stamp_seq: 0,
         }
+    }
+
+    fn next_rowid(&mut self) -> String {
+        self.next_rowid += 1;
+        format!("AAAQ{:012}", self.next_rowid)
     }
 
     fn key_of(&self, row: &[Datum]) -> RowKey {
@@ -111,6 +129,10 @@ struct FakeOracleInner {
     default_start_serial: u64,
     /// Injected fault: reads of exactly `SplitPayload::Serial { lower, upper }` fail.
     failing_serial_range: Option<(u64, u64)>,
+    /// Database clock minus engine clock, in microseconds (NTP steps; see
+    /// [`FakeOracle::step_db_clock`]). Applied to `CDC_CREATED_AT` and the time probe.
+    clock_offset_us: i64,
+    next_scn: u64,
 }
 
 impl FakeOracleInner {
@@ -137,6 +159,27 @@ impl FakeOracleInner {
             }
         }
         cur
+    }
+
+    /// `(CDC_CREATED_AT µs, SCN)` of a statement on `table` at clock `ts_ms`. Serial tables keep
+    /// the millisecond value; time-mode tables add a per-millisecond counter so successive
+    /// statements get increasing microseconds, as a real `SYSTIMESTAMP` does.
+    fn stamp(&mut self, table: &str, ts_ms: i64) -> (i64, u64) {
+        let offset = self.clock_offset_us;
+        self.next_scn += 1;
+        let scn = self.next_scn;
+        let tbl = self.table(table);
+        let mut us = ts_ms.saturating_mul(1000).saturating_add(offset);
+        if tbl.schema.is_time_mode() {
+            if tbl.last_stamp_ms == ts_ms {
+                tbl.stamp_seq = (tbl.stamp_seq + 1).min(999);
+            } else {
+                tbl.last_stamp_ms = ts_ms;
+                tbl.stamp_seq = 0;
+            }
+            us = us.saturating_add(tbl.stamp_seq);
+        }
+        (us, scn)
     }
 
     /// Lock `key` for `tx_id`; `Busy` if another open transaction holds it.
@@ -180,6 +223,8 @@ impl FakeOracle {
                 next_tx_id: 1,
                 default_start_serial: start_serial.max(1),
                 failing_serial_range: None,
+                clock_offset_us: 0,
+                next_scn: 1_000,
             })),
             mirrors: Mutex::new(Vec::new()),
         })
@@ -198,6 +243,15 @@ impl FakeOracle {
         let start = g.default_start_serial;
         g.tables
             .insert(schema.table.clone(), OracleTableState::new(schema, start));
+    }
+
+    /// Replace the schema of an existing table and keep its rows (e.g. the queue table moved
+    /// to the time-capture trigger).
+    pub fn set_schema(&self, schema: Arc<TableSchema>) {
+        let mut g = self.inner.lock().unwrap();
+        let t = g.table(&schema.table.clone());
+        t.key_idx = schema.key_indices();
+        t.schema = schema;
     }
 
     /// Create a standby replica (e.g. `MFGB`) containing an identical copy of current source
@@ -286,14 +340,18 @@ impl FakeOracle {
         let serial = tbl.next_serial;
         tbl.next_serial += 1;
         tbl.next_version += 1;
+        let rowid = tbl.next_rowid();
+        let (created_us, scn) = g.stamp(&table, ts);
         let tx = g.pending_txs.get_mut(&tx_id).unwrap();
         tx.locked_keys.insert(key.clone());
         tx.mutations.push(TxMutation::Upsert(key, row.clone()));
         tx.cdc_rows.push(CdcEntry {
             serial,
             op: CdcOp::Insert,
-            created_us: ts.saturating_mul(1000),
+            created_us,
             row,
+            rowid,
+            scn,
         });
         Ok(serial)
     }
@@ -326,6 +384,8 @@ impl FakeOracle {
         let serial = tbl.next_serial;
         tbl.next_serial += 1;
         tbl.next_version += 1;
+        let (b_rowid, u_rowid) = (tbl.next_rowid(), tbl.next_rowid());
+        let (created_us, scn) = g.stamp(&table, ts);
 
         let tx = g.pending_txs.get_mut(&tx_id).unwrap();
         tx.locked_keys.insert(old_key.clone());
@@ -335,18 +395,30 @@ impl FakeOracle {
         }
         tx.mutations
             .push(TxMutation::Upsert(new_key, new_row.clone()));
-        let created_us = ts.saturating_mul(1000);
-        tx.cdc_rows.push(CdcEntry {
-            serial,
-            op: CdcOp::BeforeUpdate,
-            created_us,
-            row: current,
-        });
+        // Tables without B rows (time-mode tables whose updates never change the key) are
+        // modelled by [`FakeOracle::set_emit_before_rows`].
+        let emit_b = !g
+            .tables
+            .get(&table)
+            .is_some_and(|t| t.no_before_rows && t.key_of(&current) == t.key_of(&new_row));
+        let tx = g.pending_txs.get_mut(&tx_id).unwrap();
+        if emit_b {
+            tx.cdc_rows.push(CdcEntry {
+                serial,
+                op: CdcOp::BeforeUpdate,
+                created_us,
+                row: current,
+                rowid: b_rowid,
+                scn,
+            });
+        }
         tx.cdc_rows.push(CdcEntry {
             serial,
             op: CdcOp::Update,
             created_us,
             row: new_row,
+            rowid: u_rowid,
+            scn,
         });
         Ok(serial)
     }
@@ -363,14 +435,18 @@ impl FakeOracle {
         let serial = tbl.next_serial;
         tbl.next_serial += 1;
         tbl.next_version += 1;
+        let rowid = tbl.next_rowid();
+        let (created_us, scn) = g.stamp(&table, ts);
         let tx = g.pending_txs.get_mut(&tx_id).unwrap();
         tx.locked_keys.insert(key.clone());
         tx.mutations.push(TxMutation::Delete(key.clone()));
         tx.cdc_rows.push(CdcEntry {
             serial,
             op: CdcOp::Delete,
-            created_us: ts.saturating_mul(1000),
+            created_us,
             row: current,
+            rowid,
+            scn,
         });
         Ok(serial)
     }
@@ -486,6 +562,66 @@ impl FakeOracle {
             }
         }
         Ok(())
+    }
+
+    /// Step the database clock by `delta_us` (negative = NTP stepped it back). Affects
+    /// `CDC_CREATED_AT` of later statements and [`EngineSource::time_probe`].
+    pub fn step_db_clock(&self, delta_us: i64) {
+        let mut g = self.inner.lock().unwrap();
+        g.clock_offset_us = g.clock_offset_us.saturating_add(delta_us);
+    }
+
+    /// `false`: updates that keep the key write only a `U` row (the trigger template without
+    /// `:old` for unchanged keys); key changes still write `B` + `U`.
+    pub fn set_emit_before_rows(&self, table: &str, emit: bool) {
+        let mut g = self.inner.lock().unwrap();
+        g.table(table).no_before_rows = !emit;
+    }
+
+    /// Delete committed queue rows (a purge that violates the time-capture contract).
+    /// Returns how many were removed.
+    pub fn delete_queue_rows(&self, table: &str, keep: impl Fn(i64, &str) -> bool) -> usize {
+        let mut g = self.inner.lock().unwrap();
+        let tbl = g.table(table);
+        let before = tbl.cdc_rows.len();
+        tbl.cdc_rows.retain(|r| keep(r.created_us, &r.rowid));
+        before - tbl.cdc_rows.len()
+    }
+
+    /// Committed queue rows as `(created_us, rowid, op)`.
+    pub fn queue_rows(&self, table: &str) -> Vec<(i64, String, CdcOp)> {
+        let g = self.inner.lock().unwrap();
+        g.tables
+            .get(table)
+            .map(|t| {
+                t.cdc_rows
+                    .iter()
+                    .map(|r| (r.created_us, r.rowid.clone(), r.op))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn time_rows<T>(
+        &self,
+        table: &str,
+        f: impl FnOnce(&OracleTableState, Vec<&CdcEntry>) -> Result<T>,
+        keep: impl Fn(i64, &CdcEntry) -> bool,
+    ) -> Result<T> {
+        let g = self.inner.lock().unwrap();
+        let tbl = g.tables.get(table).ok_or(Error::NotFound)?;
+        if !tbl.schema.is_time_mode() {
+            return Err(Error::InvalidInput(format!(
+                "{table} is not a time-capture table"
+            )));
+        }
+        // `keep` sees the native created-at (see `native_time`), as the Oracle reader filters.
+        let rows: Vec<&CdcEntry> = tbl
+            .cdc_rows
+            .iter()
+            .filter(|r| keep(tbl.schema.native_created_us(r.created_us), r))
+            .collect();
+        f(tbl, rows)
     }
 
     /// Simulate a RAC sequence cache drop (`CACHE 20` lost on node restart).
@@ -612,6 +748,38 @@ fn cdc_batch(schema: &TableSchema, rows: &[&CdcEntry]) -> Result<RecordBatch> {
     ));
     RecordBatch::try_new(schema.cdc_arrow_schema(), cols)
         .map_err(|e| Error::Backend(format!("fake CDC batch: {e}")))
+}
+
+/// Time-mode read batch: source columns + `CDC_ROWID`, op, created-at and the optional SCN.
+fn time_cdc_batch(schema: &TableSchema, rows: &[&CdcEntry]) -> Result<RecordBatch> {
+    let imgs: Vec<&Row> = rows.iter().map(|r| &r.row).collect();
+    let mut cols = source_arrays(schema, &imgs)?;
+    cols.push(std::sync::Arc::new(StringArray::from_iter_values(
+        rows.iter().map(|r| r.rowid.as_str()),
+    )));
+    cols.push(std::sync::Arc::new(StringArray::from_iter_values(
+        rows.iter().map(|r| r.op.as_str()),
+    )));
+    cols.push(std::sync::Arc::new(
+        // A TZ-naive column stores the local wall clock; the reader returns its earliest UTC
+        // instant (an hour early for the second pass of a fall-back hour).
+        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| {
+            let tz = schema.created_at_tz;
+            crate::native_time::native_to_utc_earliest(
+                tz,
+                crate::native_time::utc_to_native(tz, r.created_us),
+            )
+            .unwrap_or(r.created_us)
+        }))
+        .with_timezone("UTC"),
+    ));
+    if schema.cdc.scn.is_some() {
+        cols.push(std::sync::Arc::new(Int64Array::from_iter_values(
+            rows.iter().map(|r| r.scn as i64),
+        )));
+    }
+    RecordBatch::try_new(schema.time_cdc_arrow_schema(), cols)
+        .map_err(|e| Error::Backend(format!("fake time CDC batch: {e}")))
 }
 
 fn data_batch(schema: &TableSchema, rows: &[&Row]) -> Result<RecordBatch> {
@@ -835,6 +1003,101 @@ impl EngineSource for FakeOracle {
     fn current_time_ms(&self) -> i64 {
         self.now_ms()
     }
+
+    async fn time_probe(&self, table: &str) -> Result<crate::traits::TimeProbe> {
+        let now = self.now_ms().saturating_mul(1000);
+        let g = self.inner.lock().unwrap();
+        let offset = g.clock_offset_us;
+        let tz = g.tables.get(table).and_then(|t| t.schema.created_at_tz);
+        let max = g.tables.get(table).and_then(|t| {
+            t.cdc_rows
+                .iter()
+                .map(|r| t.schema.native_created_us(r.created_us))
+                .max()
+        });
+        Ok(crate::traits::TimeProbe {
+            db_now_micros: crate::native_time::utc_to_native(tz, now.saturating_add(offset)),
+            max_created_micros: max,
+        })
+    }
+
+    async fn read_time_range(&self, table: &str, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
+        self.time_rows(
+            table,
+            |t, rows| {
+                if rows.is_empty() {
+                    Ok(vec![])
+                } else {
+                    Ok(vec![time_cdc_batch(&t.schema, &rows)?])
+                }
+            },
+            |n, _| n > lo && n <= hi,
+        )
+    }
+
+    async fn estimate_time_range(&self, table: &str, lo: i64, hi: i64, cap: u64) -> Result<u64> {
+        self.time_rows(
+            table,
+            |_, rows| Ok((rows.len() as u64).min(cap)),
+            |n, _| n > lo && n <= hi,
+        )
+    }
+
+    async fn time_bucket_counts(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<BTreeMap<i64, u64>> {
+        self.time_rows(
+            table,
+            |t, rows| {
+                let mut out = BTreeMap::new();
+                for r in rows {
+                    let n = t.schema.native_created_us(r.created_us);
+                    *out.entry(n.div_euclid(60_000_000) * 60_000_000)
+                        .or_insert(0) += 1;
+                }
+                Ok(out)
+            },
+            |n, _| n > lo && n <= hi,
+        )
+    }
+
+    async fn time_rowids(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+        limit: usize,
+    ) -> Result<crate::traits::TimeRowidPage> {
+        self.time_rows(
+            table,
+            |_, rows| {
+                let truncated = rows.len() > limit;
+                Ok(crate::traits::TimeRowidPage {
+                    rowids: rows.iter().take(limit).map(|r| r.rowid.clone()).collect(),
+                    truncated,
+                })
+            },
+            |n, _| n > lo && n <= hi,
+        )
+    }
+
+    async fn read_time_rowids(&self, table: &str, rowids: &[String]) -> Result<Vec<RecordBatch>> {
+        let want: BTreeSet<&str> = rowids.iter().map(String::as_str).collect();
+        self.time_rows(
+            table,
+            |t, rows| {
+                if rows.is_empty() {
+                    Ok(vec![])
+                } else {
+                    Ok(vec![time_cdc_batch(&t.schema, &rows)?])
+                }
+            },
+            |_, r| want.contains(r.rowid.as_str()),
+        )
+    }
 }
 
 // ===========================================================================
@@ -887,15 +1150,23 @@ struct DorisTableState {
 }
 
 impl DorisTableState {
-    /// The table binding is fixed by the first batch; later batches must use the same schema.
+    /// The table binding is fixed by the first batch; later batches must use the same Doris
+    /// layout. The queue-side settings (CDC source column names, capture mode) do not shape the
+    /// Doris tables, so a table may switch them (serial → time rebaseline); the latest wins.
     fn bind(&mut self, schema: &Arc<TableSchema>) -> Result<()> {
+        fn same_layout(a: &TableSchema, b: &TableSchema) -> bool {
+            a.table == b.table
+                && a.columns == b.columns
+                && a.unique_key == b.unique_key
+                && a.meta == b.meta
+                && a.watermark_column == b.watermark_column
+        }
         match &self.schema {
-            Some(s) if s.as_ref() != schema.as_ref() => Err(Error::InvalidInput(format!(
+            Some(s) if !same_layout(s, schema) => Err(Error::InvalidInput(format!(
                 "table {} written with a different schema or metadata names",
                 schema.table
             ))),
-            Some(_) => Ok(()),
-            None => {
+            _ => {
                 self.schema = Some(Arc::clone(schema));
                 Ok(())
             }
@@ -1372,12 +1643,15 @@ impl RawApplier for FakeDoris {
                 RawTarget::Shadow => tbl.shadow.as_mut().ok_or(Error::NotFound)?,
             };
 
-            // Pass 1: I / U / D — deduplicate per composite UK picking highest seq (schema.md 3.1)
+            // Pass 1: I / U / D — deduplicate per composite UK picking highest seq (schema.md 3.1).
+            // A time-capture `B` row (it carries a `cdc_rowid`) is a tombstone candidate for its
+            // (old) key at its own seq: a same-key `U` has the higher sub-order and wins, a key
+            // change leaves the old key deleted (docs/cdc-time-capture.md section 2).
             let mut winners: BTreeMap<RowKey, &LogEntry> = BTreeMap::new();
-            for row in filtered
-                .iter()
-                .filter(|r| matches!(r.op, CdcOp::Insert | CdcOp::Update | CdcOp::Delete))
-            {
+            for row in filtered.iter().filter(|r| {
+                matches!(r.op, CdcOp::Insert | CdcOp::Update | CdcOp::Delete)
+                    || (r.op == CdcOp::BeforeUpdate && r.cdc_rowid.is_some())
+            }) {
                 match winners.get(&row.key) {
                     Some(prev) if row.seq < prev.seq => {}
                     _ => {
@@ -1388,7 +1662,8 @@ impl RawApplier for FakeDoris {
 
             let mut applied = 0u64;
             for row in winners.values() {
-                FakeDoris::upsert_mow(target_map, raw_from_log(row, row.op == CdcOp::Delete));
+                let deleted = matches!(row.op, CdcOp::Delete | CdcOp::BeforeUpdate);
+                FakeDoris::upsert_mow(target_map, raw_from_log(row, deleted));
                 applied += 1;
             }
 
@@ -1396,7 +1671,7 @@ impl RawApplier for FakeDoris {
             // tombstoned when it differs from the U key of the same (epoch, serial_id)
             let mut b_by_serial: HashMap<(u32, u64), &LogEntry> = HashMap::new();
             let mut u_by_serial: HashMap<(u32, u64), &LogEntry> = HashMap::new();
-            for row in &filtered {
+            for row in filtered.iter().filter(|r| r.cdc_rowid.is_none()) {
                 match row.op {
                     CdcOp::BeforeUpdate => {
                         b_by_serial.entry((row.epoch, row.serial_id)).or_insert(row);

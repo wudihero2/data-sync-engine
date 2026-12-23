@@ -80,11 +80,12 @@ pub enum AlertKind {
     ApprovalPending,
     DqInconclusive,
     WorkItemFailed,
+    TimeCaptureRowsDeleted,
 }
 
 impl AlertKind {
     /// Complete catalogue of all system alerts in stable code order.
-    pub const ALL: [AlertKind; 12] = [
+    pub const ALL: [AlertKind; 13] = [
         Self::DqDiff,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -97,6 +98,7 @@ impl AlertKind {
         Self::ApprovalPending,
         Self::DqInconclusive,
         Self::WorkItemFailed,
+        Self::TimeCaptureRowsDeleted,
     ];
 
     /// Stable, immutable alert code (referenced in `docs/runbook.md` and webhook/SMTP headers).
@@ -114,6 +116,7 @@ impl AlertKind {
             Self::ApprovalPending => "DSE-010",
             Self::DqInconclusive => "DSE-011",
             Self::WorkItemFailed => "DSE-012",
+            Self::TimeCaptureRowsDeleted => "DSE-013",
         }
     }
 
@@ -127,7 +130,8 @@ impl AlertKind {
             Self::DqDiff
             | Self::WriteGateDrainTimeout
             | Self::DataInitFailure
-            | Self::WorkItemFailed => AlertSeverity::Critical,
+            | Self::WorkItemFailed
+            | Self::TimeCaptureRowsDeleted => AlertSeverity::Critical,
             Self::SuspectHole
             | Self::LagOverThreshold
             | Self::AimdFloorPause
@@ -165,6 +169,10 @@ impl AlertKind {
             (Self::DqInconclusive, AlertLang::En) => "Data Quality Check Inconclusive",
             (Self::WorkItemFailed, AlertLang::ZhTw) => "工作項目永久失敗（Failed）",
             (Self::WorkItemFailed, AlertLang::En) => "Work Item Terminally Failed",
+            (Self::TimeCaptureRowsDeleted, AlertLang::ZhTw) => "時間擷取佇列列被刪除（已暫停）",
+            (Self::TimeCaptureRowsDeleted, AlertLang::En) => {
+                "Time Capture Queue Rows Deleted (Paused)"
+            }
         }
     }
 
@@ -309,6 +317,18 @@ impl AlertKind {
                 format!("[{}] Work Item Failed: {} ({})", self.code(), table, action),
                 format!(
                     "Work item {action} for table {table} (worker {actor}) failed terminally and is marked Failed (will not auto-retry). Reason: {detail}. Fix the underlying cause and rerun explicitly from /jobs or the API."
+                ),
+            ),
+            (Self::TimeCaptureRowsDeleted, AlertLang::ZhTw) => (
+                format!("[{}] 時間擷取佇列列被刪除: {}", self.code(), table),
+                format!(
+                    "表 {table}（來源 {source}）的 CDC 佇列表在結算窗口內的列數少於已寫入 log 的列數，代表佇列列被刪除或搬移（MOVE/SHRINK 會改變 ROWID）。時間擷取已暫停，這些時間桶不會結算。詳情：{detail}。請排查後依 runbook 重新建立基準（rebaseline）。"
+                ),
+            ),
+            (Self::TimeCaptureRowsDeleted, AlertLang::En) => (
+                format!("[{}] Time Capture Rows Deleted on {}", self.code(), table),
+                format!(
+                    "The CDC queue table of {table} (source {source}) holds fewer rows than were shipped inside the settle window: rows were deleted or moved (MOVE/SHRINK changes ROWIDs). Time capture is paused and will not settle those buckets. Details: {detail}. Investigate, then re-baseline per runbook."
                 ),
             ),
             (Self::ApprovalPending, AlertLang::ZhTw) => (
@@ -531,11 +551,13 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_table_lag_seconds",
     "dse_table_holes",
     "dse_table_suspect_holes",
+    "dse_table_dst_fallback_risk_accepted",
     // dse-worker
     "dse_worker_leases_held",
     "dse_worker_jobs_running",
     "dse_worker_heartbeat_age_seconds",
     "dse_worker_splits_total",
+    "dse_worker_work_items_failed_total",
     "dse_worker_lease_lost_total",
     "dse_worker_shutdown_timeout_total",
     "dse_batch_size_current",
@@ -551,6 +573,9 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_switch_hole_open_seconds",
     "dse_switch_hole_close_failures_total",
     "dse_dq_status",
+    "dse_cdc_time_lag_seconds",
+    "dse_cdc_time_unsettled_buckets",
+    "dse_cdc_time_paused",
     // dse-coord-k8s through dse-engine ops_metrics (k8s and s3 coordination modes)
     "dse_leader",
     "dse_leader_term",
@@ -589,6 +614,18 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         kind: Some(AlertKind::SuspectHole),
         severity: AlertSeverity::Warning,
         metrics: &["dse_table_suspect_holes"],
+    },
+    PrometheusAlert {
+        name: "DseTimeCaptureUnsettledBuckets",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_cdc_time_unsettled_buckets"],
+    },
+    PrometheusAlert {
+        name: "DseTimeCapturePaused",
+        kind: Some(AlertKind::TimeCaptureRowsDeleted),
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_cdc_time_paused"],
     },
     PrometheusAlert {
         name: "DseSplitFailures",
@@ -709,7 +746,7 @@ mod tests {
             assert!(!en.message.is_empty());
             assert_ne!(zh.subject, en.subject);
         }
-        assert_eq!(codes.len(), 12);
+        assert_eq!(codes.len(), 13);
     }
 
     #[test]
@@ -730,11 +767,12 @@ mod tests {
 
     const RULE_TEMPLATE: &str =
         include_str!("../../../deploy/helm/dse/templates/prometheusrule.yaml");
+    const STANDALONE_RULES: &str = include_str!("../../../deploy/monitoring/prometheus-rules.yaml");
 
-    /// `(alert name, rule body up to the next alert)` pairs from the Helm template.
-    fn template_rules() -> Vec<(String, String)> {
+    /// `(alert name, rule body up to the next alert)` pairs from a Prometheus rule YAML.
+    fn parse_rules(src: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
-        for line in RULE_TEMPLATE.lines() {
+        for line in src.lines() {
             if let Some(name) = line.trim().strip_prefix("- alert: ") {
                 out.push((name.trim().to_string(), String::new()));
             } else if let Some((_, body)) = out.last_mut() {
@@ -743,6 +781,10 @@ mod tests {
             }
         }
         out
+    }
+
+    fn template_rules() -> Vec<(String, String)> {
+        parse_rules(RULE_TEMPLATE)
     }
 
     #[test]
@@ -789,24 +831,29 @@ mod tests {
 
     #[test]
     fn rule_template_reads_only_exported_metrics() {
-        for (name, body) in template_rules() {
-            let expr = body
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("expr: "))
-                .unwrap_or_else(|| panic!("{name}: no expr"));
-            let mut rest = expr;
-            while let Some(i) = rest.find("dse_") {
-                let tail = &rest[i..];
-                let end = tail
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(tail.len());
-                let metric = &tail[..end];
-                let base = metric.strip_suffix("_bucket").unwrap_or(metric);
-                assert!(
-                    EXPORTED_METRICS.contains(&base),
-                    "{name}: {metric} is not an exported metric"
-                );
-                rest = &tail[end..];
+        for (source, rules) in [
+            ("helm", template_rules()),
+            ("standalone", parse_rules(STANDALONE_RULES)),
+        ] {
+            for (name, body) in rules {
+                let expr = body
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("expr: "))
+                    .unwrap_or_else(|| panic!("{source}/{name}: no expr"));
+                let mut rest = expr;
+                while let Some(i) = rest.find("dse_") {
+                    let tail = &rest[i..];
+                    let end = tail
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(tail.len());
+                    let metric = &tail[..end];
+                    let base = metric.strip_suffix("_bucket").unwrap_or(metric);
+                    assert!(
+                        EXPORTED_METRICS.contains(&base),
+                        "{source}/{name}: {metric} is not an exported metric"
+                    );
+                    rest = &tail[end..];
+                }
             }
         }
     }

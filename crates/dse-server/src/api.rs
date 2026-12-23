@@ -52,8 +52,16 @@ pub fn api_router() -> Router<AppState> {
         )
         .route("/api/v1/tables/{name}", get(api_tables_show))
         .route(
+            "/api/v1/tables/{name}/identity-change",
+            post(api_table_identity_change),
+        )
+        .route(
             "/api/v1/tables/{name}/bootstrap",
             post(api_tables_bootstrap),
+        )
+        .route(
+            "/api/v1/tables/{name}/cdc-capture",
+            post(api_tables_cdc_capture),
         )
         .route(
             "/api/v1/schedules",
@@ -341,6 +349,43 @@ fn require_api_perm(allowed: bool) -> Result<(), Response> {
     }
 }
 
+/// Like [`write_audit`] but reports failure; used before security-relevant operations.
+async fn audit_strict(
+    audit: &dyn AuditStore,
+    auth: &ApiAuthUser,
+    action: &str,
+    target: &str,
+    before: Option<Value>,
+    after: Option<Value>,
+    result: &str,
+) -> std::result::Result<(), ()> {
+    audit
+        .append(AuditEntry {
+            id: 0,
+            timestamp: Utc::now(),
+            actor: auth.username.clone(),
+            role: auth.role,
+            action: action.to_string(),
+            target: target.to_string(),
+            before,
+            after,
+            result: result.to_string(),
+            emergency: false,
+            reason: None,
+        })
+        .await
+        .map(|_| ())
+        .map_err(|_| ())
+}
+
+fn audit_unavailable() -> Response {
+    api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "audit_unavailable",
+        "audit log unavailable; the operation was refused",
+    )
+}
+
 async fn write_audit(
     audit: &dyn AuditStore,
     auth: &ApiAuthUser,
@@ -381,6 +426,10 @@ pub struct ApiSource {
     pub source: SourceConfig,
 }
 
+fn is_serial_capture(mode: &dse_core::CdcCaptureMode) -> bool {
+    *mode == dse_core::CdcCaptureMode::Serial
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiCheckpointStatus {
     pub has_checkpoint: bool,
@@ -397,10 +446,29 @@ pub struct ApiCheckpointStatus {
     pub source_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewind_apply_barrier: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_serial_capture")]
+    pub capture_mode: dse_core::CdcCaptureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_ts_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_ts_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsettled_buckets: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sweep_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sweep_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_through_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_through_display: Option<String>,
 }
 
 impl From<CheckpointSummary> for ApiCheckpointStatus {
     fn from(s: CheckpointSummary) -> Self {
+        let is_time = s.capture_mode == dse_core::CdcCaptureMode::Time;
         Self {
             has_checkpoint: s.has_checkpoint,
             token: s.token,
@@ -414,6 +482,15 @@ impl From<CheckpointSummary> for ApiCheckpointStatus {
             lag_display: s.lag_display,
             source_name: s.source_name,
             rewind_apply_barrier: s.rewind_apply_barrier,
+            capture_mode: s.capture_mode,
+            hw_ts_micros: s.hw_ts_micros,
+            hw_ts_display: s.hw_ts_display,
+            unsettled_buckets: is_time.then_some(s.unsettled_buckets),
+            last_sweep_ms: s.last_sweep_ms,
+            last_sweep_display: s.last_sweep_display,
+            time_paused_reason: s.time_paused_reason,
+            reconciled_through_micros: s.reconciled_through_micros,
+            reconciled_through_display: s.reconciled_through_display,
         }
     }
 }
@@ -866,6 +943,187 @@ async fn api_tables_show(
         ),
         Err(e) => map_core_error(e),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiIdentityChangeRequest {
+    /// Identity fields to set, for example `{"uk_cols": ["A"], "cdc_table": null}`.
+    changes: serde_json::Map<String, Value>,
+    #[serde(default)]
+    reason: String,
+    /// Table version the change was prepared against; defaults to the current one.
+    #[serde(default)]
+    expected_version: Option<u64>,
+    /// Return the diff without filing an approval.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiIdentityChangeResponse {
+    table: String,
+    version: u64,
+    changes: Vec<ApiIdentityDiff>,
+    submitted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<ApprovalRequest>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApiIdentityDiff {
+    field: String,
+    from: Value,
+    to: Value,
+}
+
+/// Fields that `identity-change` may set: identity-level (see `requires_approval`) and not
+/// owned by another workflow (`name`, the metadata names of `dse meta rename`, and the capture
+/// settings of `dse tables cdc-capture`, which runs the time-capture preflight first).
+fn identity_change_allowed(field: &str) -> bool {
+    crate::models::requires_approval(field)
+        && !matches!(
+            field,
+            "name"
+                | "meta_columns"
+                | "meta_columns_version"
+                | "cdc_capture"
+                | "accept_dst_fallback_risk"
+        )
+}
+
+/// Preview (`dry_run`) or file a two-person approval for identity-level changes of a table.
+async fn api_table_identity_change(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ApiIdentityChangeRequest>,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/tables/{name}/identity-change",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    if !body.dry_run
+        && let Err(resp) = require_self_minted(&auth)
+    {
+        return resp;
+    }
+    let current = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    if let Some(v) = body.expected_version
+        && v != current.version
+    {
+        return map_core_error(Error::Conflict);
+    }
+    if body.changes.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_input", "changes is empty");
+    }
+    let mut value = serde_json::to_value(&current.item).unwrap_or(Value::Null);
+    for (field, new) in &body.changes {
+        if !identity_change_allowed(field)
+            || value.get(field).is_none() && !new.is_null() && !is_optional_identity_field(field)
+        {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("'{field}' is not an identity field that can be changed here"),
+            );
+        }
+        value[field] = new.clone();
+    }
+    let proposed: SyncTableConfig = match serde_json::from_value(value) {
+        Ok(t) => t,
+        Err(e) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                format!("invalid value: {e}"),
+            );
+        }
+    };
+    if let Err(e) = proposed.validate() {
+        return map_core_error(e);
+    }
+    let fields = crate::models::identity_changes(&current.item, &proposed);
+    if fields.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "no identity field differs from the current config",
+        );
+    }
+    let old_v = serde_json::to_value(&current.item).unwrap_or(Value::Null);
+    let new_v = serde_json::to_value(&proposed).unwrap_or(Value::Null);
+    let changes: Vec<ApiIdentityDiff> = fields
+        .iter()
+        .map(|f| ApiIdentityDiff {
+            field: f.clone(),
+            from: old_v.get(f).cloned().unwrap_or(Value::Null),
+            to: new_v.get(f).cloned().unwrap_or(Value::Null),
+        })
+        .collect();
+    if body.dry_run {
+        return (
+            StatusCode::OK,
+            Json(ApiIdentityChangeResponse {
+                table: name,
+                version: current.version,
+                changes,
+                submitted: false,
+                approval: None,
+            }),
+        )
+            .into_response();
+    }
+    let reason = body.reason.trim();
+    if reason.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "reason is required".to_string(),
+        );
+    }
+    match state
+        .approvals
+        .request_identity_change(&auth.username, auth.role, &current, proposed, reason)
+        .await
+    {
+        Ok(req) => (
+            StatusCode::CREATED,
+            Json(ApiIdentityChangeResponse {
+                table: name,
+                version: current.version,
+                changes,
+                submitted: true,
+                approval: Some(req),
+            }),
+        )
+            .into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+/// Optional table fields that are absent from the serialized config when `None`.
+fn is_optional_identity_field(field: &str) -> bool {
+    matches!(field, "cdc_table" | "seq_column")
 }
 
 async fn api_schedules_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2714,6 +2972,165 @@ async fn api_tables_bootstrap(
     }
 }
 
+/// Why a capture-mode change of `current` to `next` is refused, if it is.
+pub fn cdc_capture_change_error(
+    current: &SyncTableConfig,
+    next: &dse_core::CdcCaptureSpec,
+) -> Option<String> {
+    use dse_core::CdcCaptureMode;
+    if current.mode != "cdc" {
+        return Some(format!(
+            "table '{}' is mode '{}'; a capture mode applies to cdc tables only",
+            current.name, current.mode
+        ));
+    }
+    if let Err(e) = next.validate() {
+        return Some(e.to_string());
+    }
+    if current.cdc_capture.mode == CdcCaptureMode::Time && next.mode == CdcCaptureMode::Serial {
+        return Some(format!(
+            "table '{}' cannot switch from time capture back to serial; run DataInit with a \
+             serial queue table instead",
+            current.name
+        ));
+    }
+    None
+}
+
+/// Body of `POST /api/v1/tables/{name}/cdc-capture`: the capture settings plus the reason a
+/// change that needs two-person approval is filed with.
+#[derive(Debug, Deserialize)]
+pub struct ApiCdcCaptureRequest {
+    #[serde(flatten)]
+    pub capture: dse_core::CdcCaptureSpec,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Set `accept_dst_fallback_risk` with the change (identity-level: needs approval).
+    #[serde(default)]
+    pub accept_dst_fallback_risk: Option<bool>,
+}
+
+/// Set a CDC table's capture mode and time-capture knobs.
+///
+/// - Switching to time capture (or changing its settings) runs the bootstrap preflight with
+///   the new settings first (the queue table has a created-at index, the Doris log has
+///   `cdc_rowid`; a log without it must get the gated add-missing first) and refuses on
+///   failure.
+/// - A change of the mode or `scn_column`, or a smaller `settle_window_secs`, is identity-level
+///   (`identity_changes`): it is filed as an `UpdateTableIdentity` approval (202 with the
+///   request) and applied when a second person approves. Other tuning applies directly (200).
+/// - The running CDC stream picks the change up when it is restarted (serial to time =
+///   rebaseline, see docs/cdc-time-capture.md).
+async fn api_tables_cdc_capture(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ApiCdcCaptureRequest>,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/tables/{name}/cdc-capture",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let current = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let table = current.item.clone();
+    if let Some(msg) = cdc_capture_change_error(&table, &body.capture) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_input", msg);
+    }
+    let mut next = table.clone();
+    next.cdc_capture = body.capture;
+    if let Some(accept) = body.accept_dst_fallback_risk {
+        next.accept_dst_fallback_risk = accept;
+    }
+    if next == table {
+        let item = build_api_table(&state, current.version, table, Utc::now()).await;
+        return (StatusCode::OK, Json(item)).into_response();
+    }
+    if next.is_time_capture() {
+        let Some(ref bootstrapper) = state.bootstrapper else {
+            return api_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "bootstrap_unconfigured",
+                "time capture needs the bootstrap preflight; the table bootstrapper is not \
+                 configured on this server",
+            );
+        };
+        let source = match state.config_repo.get_source(&next.source).await {
+            Ok(opt) => opt.map(|v| v.item),
+            Err(e) => return map_core_error(e),
+        };
+        if let Err(e) = bootstrapper.bootstrap(&next, source.as_ref()).await {
+            return api_error(
+                StatusCode::CONFLICT,
+                "preflight_failed",
+                format!("time capture preflight failed for '{name}': {e}"),
+            );
+        }
+    }
+    if !crate::models::identity_changes(&table, &next).is_empty() {
+        // Same rule as `identity-change`: filing an approval needs a self-minted token.
+        if let Err(resp) = require_self_minted(&auth) {
+            return resp;
+        }
+        let reason = body.reason.as_deref().map(str::trim).unwrap_or("");
+        if reason.is_empty() {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "this capture change needs two-person approval; give a reason".to_string(),
+            );
+        }
+        return match state
+            .approvals
+            .request_identity_change(&auth.username, auth.role, &current, next, reason)
+            .await
+        {
+            Ok(req) => (StatusCode::ACCEPTED, Json::<ApprovalRequest>(req)).into_response(),
+            Err(e) => map_core_error(e),
+        };
+    }
+    match state
+        .config_repo
+        .put_table(next, Some(current.version))
+        .await
+    {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "table.cdc_capture",
+                &saved.item.name,
+                serde_json::to_value(&table.cdc_capture).ok(),
+                serde_json::to_value(&saved.item.cdc_capture).ok(),
+                "ok",
+            )
+            .await;
+            let item = build_api_table(&state, saved.version, saved.item, Utc::now()).await;
+            (StatusCode::OK, Json(item)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
 async fn api_schedules_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2810,25 +3227,40 @@ async fn api_users_create(
         Ok(r) => r,
         Err(e) => return map_core_error(e),
     };
+    // Fail closed: record the audit row before creating the account.
+    if audit_strict(
+        state.audit.as_ref(),
+        &auth,
+        "user.create",
+        body.username.trim(),
+        None,
+        Some(json!({"username": body.username.trim(), "role": role.as_str()})),
+        "ok",
+    )
+    .await
+    .is_err()
+    {
+        return audit_unavailable();
+    }
     match state
         .users
         .create_user(&body.username, &body.password, role)
         .await
     {
-        Ok(created) => {
+        Ok(created) => (StatusCode::CREATED, Json::<PublicUser>(created)).into_response(),
+        Err(e) => {
             write_audit(
                 state.audit.as_ref(),
                 &auth,
                 "user.create",
-                &created.username,
+                body.username.trim(),
                 None,
-                Some(serde_json::to_value(&created).unwrap_or(Value::Null)),
-                "ok",
+                None,
+                &format!("failed:{e}"),
             )
             .await;
-            (StatusCode::CREATED, Json::<PublicUser>(created)).into_response()
+            map_core_error(e)
         }
-        Err(e) => map_core_error(e),
     }
 }
 
@@ -2846,5 +3278,62 @@ mod add_missing_tests {
         let p: dse_jobs::RenameMetaColumnsParams = serde_json::from_value(v).unwrap();
         assert_eq!(p.to_version(), 4);
         assert_eq!(p.target, dse_jobs::MetaRenameTarget::AddMissing);
+    }
+}
+
+#[cfg(test)]
+mod cdc_capture_tests {
+    use super::cdc_capture_change_error;
+    use crate::models::SyncTableConfig;
+    use dse_core::CdcCaptureSpec;
+    use dse_core::meta_columns::MetaColumnNames;
+
+    fn table(mode: &str) -> SyncTableConfig {
+        SyncTableConfig {
+            name: "lot_hist".into(),
+            source: "ora_mfga".into(),
+            mode: mode.into(),
+            src_table: "MFGA.LOT_HIST".into(),
+            cdc_table: Some("MFGA.LOT_HIST_CDC".into()),
+            uk_cols: vec!["LOT_ID".into()],
+            seq_column: Some("UPDATED_AT".into()),
+            group_commit: "off".into(),
+            two_phase_commit: false,
+            paused: false,
+            source_columns: vec![],
+            meta_columns: MetaColumnNames::defaults(),
+            meta_columns_version: 1,
+            max_wait_ms: None,
+            cdc_capture: CdcCaptureSpec::default(),
+            accept_dst_fallback_risk: false,
+        }
+    }
+
+    #[test]
+    fn capture_change_rules() {
+        let serial = table("cdc");
+        assert_eq!(
+            cdc_capture_change_error(&serial, &CdcCaptureSpec::time()),
+            None
+        );
+        let mut bad = CdcCaptureSpec::time();
+        bad.settle_window_secs = Some(90);
+        assert!(cdc_capture_change_error(&serial, &bad).is_some());
+        let incr = table("batch_incr");
+        assert!(
+            cdc_capture_change_error(&incr, &CdcCaptureSpec::time())
+                .unwrap()
+                .contains("cdc tables only")
+        );
+        let mut time = table("cdc");
+        time.cdc_capture = CdcCaptureSpec::time();
+        let mut knobs = CdcCaptureSpec::time();
+        knobs.sweep_interval_secs = Some(30);
+        assert_eq!(cdc_capture_change_error(&time, &knobs), None);
+        assert!(
+            cdc_capture_change_error(&time, &CdcCaptureSpec::default())
+                .unwrap()
+                .contains("back to serial")
+        );
     }
 }

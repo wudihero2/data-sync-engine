@@ -9,6 +9,10 @@
 //! - `dse_switch_hole_open_seconds{table}`: age of a still-open SwitchSource hole (Q56),
 //!   reported by the stream that owns the table and removed when the hole closes.
 //! - `dse_switch_hole_close_failures_total{table}`: failed final reads of a switch hole.
+//! - `dse_cdc_time_lag_seconds{table}` / `dse_cdc_time_unsettled_buckets{table}` /
+//!   `dse_cdc_time_paused{table}`: time-capture streams only: `MAX(CDC_CREATED_AT) - hw_ts` in
+//!   seconds (0 when caught up), the ledger buckets still inside the settle window, and `1`
+//!   while the table is paused because rows were deleted inside the window (DSE-013).
 //! - `dse_dq_status{table,check}`: latest DQ result this process produced for the pair
 //!   (`0` pass, `1` lag, `2` diff, `3` error, `4` inconclusive). Labels are bounded to the tables
 //!   and checks whose DQ jobs ran in this process.
@@ -48,6 +52,8 @@ struct SwitchHoleState {
 }
 
 static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTreeMap::new());
+/// `table -> (lag seconds, unsettled buckets, paused)` of time-capture streams in this process.
+static TIME_CAPTURE: Mutex<BTreeMap<String, (f64, u64, bool)>> = Mutex::new(BTreeMap::new());
 static DQ_STATUS: Mutex<BTreeMap<(String, String), u8>> = Mutex::new(BTreeMap::new());
 /// `(mode, node id) -> (is_leader, observed term, snapshot loading)`; one node per worker in production, several
 /// in tests that run many nodes in one process.
@@ -173,11 +179,36 @@ pub fn record_switch_hole_close_failure(table: &str) {
     with_holes(|m| m.entry(table.to_string()).or_default().close_failures += 1);
 }
 
+/// Time-capture lag of `table`: seconds behind `MAX(CDC_CREATED_AT)`, ledger buckets not yet
+/// settled, and whether settlement is paused.
+pub fn set_time_capture(table: &str, lag_seconds: f64, unsettled_buckets: u64, paused: bool) {
+    TIME_CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            table.to_string(),
+            (lag_seconds.max(0.0), unsettled_buckets, paused),
+        );
+}
+
+/// `(lag seconds, unsettled buckets, paused)` reported for `table`, if any.
+pub fn time_capture_state(table: &str) -> Option<(f64, u64, bool)> {
+    TIME_CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+}
+
 /// Forget `table` (its stream stopped running in this process).
 pub fn forget_table(table: &str) {
     with_holes(|m| {
         m.remove(table);
     });
+    TIME_CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
 }
 
 /// `(open_seconds, close_failures)` reported for `table`, if any.
@@ -243,6 +274,44 @@ pub fn render_prometheus() -> String {
                 escape_label(table),
                 s.close_failures
             ));
+        }
+    }
+    let time: Vec<(String, (f64, u64, bool))> = TIME_CAPTURE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !time.is_empty() {
+        for (name, help, kind) in [
+            (
+                "dse_cdc_time_lag_seconds",
+                "Time-capture lag behind MAX(CDC_CREATED_AT) in seconds.",
+                0,
+            ),
+            (
+                "dse_cdc_time_unsettled_buckets",
+                "Time-capture ledger buckets still inside the settle window.",
+                1,
+            ),
+            (
+                "dse_cdc_time_paused",
+                "Time-capture settlement paused after rows were deleted inside the window (1/0).",
+                2,
+            ),
+        ] {
+            out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+            for (table, (lag, buckets, paused)) in &time {
+                let v = match kind {
+                    0 => format!("{lag:.3}"),
+                    1 => buckets.to_string(),
+                    _ => u8::from(*paused).to_string(),
+                };
+                out.push_str(&format!(
+                    "{name}{{table=\"{}\"}} {v}\n",
+                    escape_label(table)
+                ));
+            }
         }
     }
     let dq: Vec<((String, String), u8)> = DQ_STATUS

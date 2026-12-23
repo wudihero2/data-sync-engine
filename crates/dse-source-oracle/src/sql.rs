@@ -736,6 +736,32 @@ pub fn build_time_cdc_range_estimate_query(
     ))
 }
 
+/// Build the per-table time-mode poll probe: Oracle's clock and the index-only
+/// `MAX(created_at)` in one statement, no binds:
+/// `SELECT SYS_EXTRACT_UTC(SYSTIMESTAMP), <max expr> FROM owner.cdc`.
+/// The first column is UTC; the second is read like the change probe's (UTC for zoned types,
+/// source-time-zone naive for `TIMESTAMP` / `DATE`).
+pub fn build_time_cdc_probe_query(
+    owner: &str,
+    cdc_table: &str,
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+) -> Result<String> {
+    let from_ref = format_table_ref(owner, cdc_table, None)?;
+    let max_expr = time_cdc_max_expr(created_col, created_at_type)?;
+    // The clock in the column's native coordinates (like `time_cdc_max_expr`): UTC for zoned
+    // columns, the server's wall clock for TZ-naive TIMESTAMP / DATE (what a trigger's
+    // `v_ts TIMESTAMP := SYSTIMESTAMP` stores).
+    let now_expr = if created_at_type.has_explicit_tz() {
+        "SYS_EXTRACT_UTC(SYSTIMESTAMP)"
+    } else {
+        "CAST(SYSTIMESTAMP AS TIMESTAMP)"
+    };
+    Ok(format!(
+        "SELECT {now_expr} AS db_now, {max_expr} AS max_created_at FROM {from_ref}"
+    ))
+}
+
 /// Target CDC table descriptor for time-mode `MAX(created_at)` change-probe queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimeChangeProbeTarget {
@@ -1271,6 +1297,31 @@ mod tests {
         assert!(
             build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ts, 300).is_err()
         );
+    }
+
+    #[test]
+    fn time_cdc_probe_query_reads_clock_and_max_in_one_statement() {
+        let q = build_time_cdc_probe_query(
+            "MFG",
+            "LOT_CDC",
+            "CDC_CREATED_AT",
+            &OracleColumnType::Timestamp { scale: 6 },
+        )
+        .unwrap();
+        assert_eq!(
+            q,
+            "SELECT CAST(SYSTIMESTAMP AS TIMESTAMP) AS db_now, MAX(\"CDC_CREATED_AT\") AS max_created_at FROM \"MFG\".\"LOT_CDC\""
+        );
+        assert!(!q.contains(':'), "no binds");
+        let tz = build_time_cdc_probe_query(
+            "MFG",
+            "LOT_CDC",
+            "CDC_CREATED_AT",
+            &OracleColumnType::TimestampTz { scale: 6 },
+        )
+        .unwrap();
+        assert!(tz.contains("MAX(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\"))"));
+        assert!(tz.starts_with("SELECT SYS_EXTRACT_UTC(SYSTIMESTAMP) AS db_now"));
     }
 
     #[test]

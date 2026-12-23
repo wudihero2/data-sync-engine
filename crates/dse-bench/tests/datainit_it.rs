@@ -751,6 +751,8 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
             replication_num: Some(1),
         },
         max_wait_ms: None,
+        cdc_capture: Default::default(),
+        accept_dst_fallback_risk: false,
     };
     let rep = bootstrap_into(&ctx, &source, &[], &doris, &spec)
         .await

@@ -47,6 +47,23 @@ spec:
           annotations:
             summary: {{`"Table {{ $labels.table }} has {{ $value }} suspect CDC holes"`}}
             description: "Holes older than hole_suspect_after. Follow runbook 4.4 before any purge past them."
+        - alert: DseTimeCaptureUnsettledBuckets
+          expr: max by (table) (dse_cdc_time_unsettled_buckets) > 0
+          for: {{ $t.suspectHolesFor }}
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"Table {{ $labels.table }} has {{ $value }} unsettled time-capture buckets"`}}
+            description: "Time-capture buckets remained unsettled across sweeps; inspect late commits and sweep logs (docs/cdc-time-capture.md 7)."
+        - alert: DseTimeCapturePaused
+          expr: max by (table) (dse_cdc_time_paused) > 0
+          for: 1m
+          labels:
+            severity: critical
+            dse_code: DSE-013
+          annotations:
+            summary: {{`"Time-capture stream paused on {{ $labels.table }} (DSE-013)"`}}
+            description: "Oracle counted fewer queue rows than the ledger inside the settle window; inspect purge/DDL activity and re-baseline (docs/cdc-time-capture.md 7.4)."
     - name: dse.workers
       rules:
         - alert: DseSplitFailures

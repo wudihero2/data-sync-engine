@@ -21,7 +21,7 @@ use crate::sql::{
     build_change_probe_queries, build_incremental_query, build_serial_minmax_query,
     build_serial_probe_query, build_snapshot_query, build_time_cdc_bucket_count_query,
     build_time_cdc_change_probe_queries, build_time_cdc_fetch_by_rowid_queries,
-    build_time_cdc_range_estimate_query, build_time_cdc_range_query,
+    build_time_cdc_probe_query, build_time_cdc_range_estimate_query, build_time_cdc_range_query,
     build_time_cdc_rowid_list_query,
 };
 use crate::types::OracleColumnType;
@@ -1125,6 +1125,44 @@ impl OracleClient {
             })
             .await
             .map_err(|e| Error::Backend(format!("time CDC range estimate task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
+    }
+
+    /// Time-mode poll probe for one table: `(oracle_now, max_created_at)` in the column's
+    /// **native coordinates** (UTC micros for zoned columns, source-local wall-clock micros for
+    /// TZ-naive `TIMESTAMP` / `DATE`, like the range reads), from one statement without binds
+    /// (the clock plus the index-only `MAX(created_at)`).
+    pub async fn time_cdc_probe(&self, source: &SourceSchema) -> Result<(i64, Option<i64>)> {
+        let plan = TimeCdcPlan::new(source)?;
+        let sql = build_time_cdc_probe_query(
+            &plan.owner,
+            &plan.table,
+            &plan.created_at_col,
+            &plan.created_at_type,
+        )?;
+        let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(source);
+        let r = conn
+            .spawn(move |conn| {
+                let row = conn
+                    .query_row(&sql, &[])
+                    .map_err(|e| Error::Backend(format!("time CDC probe query: {e}")))?;
+                let now: oracle::sql_type::Timestamp =
+                    row.get(0).map_err(|e| Error::Backend(e.to_string()))?;
+                let max: Option<oracle::sql_type::Timestamp> =
+                    row.get(1).map_err(|e| Error::Backend(e.to_string()))?;
+                // Both values are plain TIMESTAMPs in the column's native coordinates (see
+                // `build_time_cdc_probe_query`); read them as-is, never through a zone.
+                let native = |ts: &oracle::sql_type::Timestamp| -> Result<i64> {
+                    Ok(oracle_timestamp_to_utc(ts, false, chrono_tz::UTC)?
+                        .0
+                        .timestamp_micros())
+                };
+                let max = max.as_ref().map(native).transpose()?;
+                Ok((native(&now)?, max))
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("time CDC probe task join error: {e}")))?;
         self.invalidate_on_schema_error(&tables, r)
     }
 

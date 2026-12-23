@@ -79,6 +79,8 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 
 如果 NTP 把時鐘往回調，新的列可能落在 `hw_ts` 以下。快速路徑會漏掉這些列，但它們仍然落在結算窗口內，會被結算掃描補回來。
 
+但要注意：時鐘往回跳的幅度如果大於同一個 key 兩次修改的間隔，後一次修改的時間反而比較小，沒有 `CDC_SCN` 時 `__seq` 會排錯（和 RAC 時鐘偏差同一類問題）。引擎在兩次探測之間發現資料庫時鐘往回超過 1 秒時會記一筆警告（`database clock stepped back`，帶 `scn_ordered`）。需要防這種情況的表請加 `CDC_SCN`。
+
 ## 4. 其他元件要怎麼改
 
 | 元件 | serial 模式（舊） | time 模式（新） |
@@ -114,3 +116,96 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
    - PK 變更。
    - 晚 commit 一小段時間後補到。
    - 每一項都放進 tier。
+
+## 7. 實作說明與偏差（TC-ENGINE，2026-12-23）
+
+### 7.1 設定
+
+- 每張表的 `cdc_capture`（`SyncTableConfig`、`TableSpec`、`TableEntry`）：
+  - `mode`：`serial`（預設）或 `time`。
+  - `settle_window_secs`（預設 7200，必須是 60 的倍數）、`sweep_interval_secs`（60）、`safety_lag_ms`（2000）、`max_span_secs`（300）。
+  - `scn_column`（選用，例如 `CDC_SCN`）。
+- 時間桶固定 60 秒（`TIME_CAPTURE_BUCKET`），不能設定。Oracle 端用 `TRUNC(...,'MI')`。
+- serial 表的設定 JSON 不會多出 `cdc_capture`，舊資料照常讀取。
+- 已存在的表要切換模式，只能走 `POST /api/v1/tables/{name}/cdc-capture`（CLI：`dse tables cdc-capture <name> --mode time ...`）。這個入口會：
+  1. 驗證參數，並且只接受 `mode = cdc` 的表；
+  2. 切到 `time` 時先用新設定跑一次 bootstrap 當 preflight：queue table 要有以 `CDC_CREATED_AT` 開頭的索引，Doris log 要有 `cdc_rowid` 欄位。缺 `cdc_rowid` 會拒絕，並指向 `dse meta add-missing`（需雙人覆核的 AddMissing）。preflight 只檢查，不改表；
+  3. 拒絕 time → serial；
+  4. 依變更內容決定要不要雙人覆核（`identity_changes`）：改 `mode`、改 `scn_column`、或把 `settle_window_secs` **調小**（縮小晚 commit 的安全網），都算 identity 變更，會建立 `UpdateTableIdentity` 覆核單（回 202，需帶 `reason`），另一人核准後才寫入設定；`sweep_interval_secs`、`safety_lag_ms`、`max_span_secs` 和調大 `settle_window_secs` 是單人可調的參數，直接生效（回 200）。
+- 主控台的表單編輯會保留原本的 `cdc_capture`，不會被重設。
+- 改完之後要重新啟動該表的 CDC stream 才會生效（worker 在 stream 啟動時重新 bootstrap，發現模式不同會重讀 queue table 描述）。
+
+### 7.2 引擎流程（`crates/dse-engine/src/cdc/time_mode.rs`）
+
+每一步：
+
+1. 探測：一條語句同時讀 Oracle 現在時間和 `MAX(CDC_CREATED_AT)`（都是原生座標，見 7.7），沒有 bind。這也是 change probe。
+2. `MAX(created) ≤ hw_ts` 時不讀資料，直接把空範圍推到 `db_now − safety`。
+3. 否則先做有上限的索引估計（上限 `parallel_split_size × MAX_SPLITS`），用 `split_range` 切成最多 `MAX_SPLITS` 段，每段不超過 `max_span`，逐段讀進暫存。
+4. 依 flush 觸發條件（列數、位元組、`max_wait`）和 AIMD 寫進 log。log 的 `cdc_rowid` 有值，`__seq` 用時間順序值，`serial_id` 一律是 0。
+5. **所有列都寫進 log 之後**，才用 `on_fast_read` 把範圍算進 ledger，並推進 `hw_ts`，再存 checkpoint。所以在「寫 log」和「存 checkpoint」之間當機，重啟後會重讀同一段；log 裡會有重複列，但套用到 raw 的結果不變（測試 `crash_between_log_write_and_checkpoint_rereads_and_converges`）。
+6. 到了 `sweep_interval` 而且沒有暫存中的範圍時做結算掃描。對不上的時間桶每次最多補 16 個；每個桶最多列 100,000 個 ROWID，超過就記警告、留到之後；抓缺的列時每次最多 256 個 ROWID（Oracle 端用 16 / 64 / 256 固定 bind 形狀）。補完用 `on_backfill`（帶「補之前 Doris 已有的 distinct 數」）更新 ledger。
+7. 照舊做 log → raw 的套用。寫入閘門、fencing、AIMD、OOM 暫停都和 serial 共用同一套。
+
+### 7.3 Doris 套用規則
+
+- time 表的 `B` 列（`cdc_rowid` 不是 NULL）是每個 key 的候選勝出者之一，勝出時當作刪除（墓碑）。
+- time 列不參加 serial 的 `(epoch, serial_id)` B/U 配對。
+- serial 表的 apply SQL 文字完全沒變（golden 測試沒動）。
+
+### 7.4 模式切換與不支援的作業（設計決定）
+
+- **全新的 time 表**：從 `db_now − settle_window` 開始讀，所以 queue table 裡最近一個結算窗口內的變更都會抓到；更早的資料要靠初始載入。
+- **serial → time = rebaseline**：
+  - 世代（epoch）+1；
+  - `hw_ts` = serial stream 最後一次完整讀取的時間點（coverage point）− `settle_window`。
+  - 這段重疊的變更會再抓一次；log 有重複無妨，新世代的 `__seq` 比較大，raw 會收斂到來源的值。
+  - 沒有 coverage point（serial stream 從來沒有完成一輪讀取）時拒絕。
+- **time → serial**：拒絕（API 和引擎都擋）。要換回 serial，請準備有 `SERIAL_ID` 的 queue table 再重新初始化。
+- **DataInit、SwitchSource**：time 表都拒絕。DataInit 的追平需要 `SERIAL_ID` 的低水位；SwitchSource 的回捲也是用號碼。這兩個功能之後要改成時間版。
+- **刪除暫停**：結算時 Oracle 的筆數比 ledger 少，表示窗口內的 queue 列被刪除或搬移。該表的時間擷取暫停，發 `DSE-013`（critical），之後不會結算這些桶，直到重新建立基準。
+
+### 7.5 指標
+
+- `dse_cdc_time_lag_seconds{table}`：`MAX(CDC_CREATED_AT) − hw_ts`。
+- `dse_cdc_time_unsettled_buckets{table}`：ledger 裡還沒結算的桶數。
+- `dse_cdc_time_paused{table}`：1 表示因 `DSE-013` 暫停。
+
+### 7.6 尚未處理（風險）
+
+- **Purge / Reconcile**：時間版的 Oracle purge（`dse-source-oracle::purge`、worker `purge_executor`）和時間版對帳（`dse-reconcile::time_mode`）由另一個工作（3930857）加入。purge 的安全下限是 `min(hw_ts − settle_window, reconciled_through)`：本工作讓 CDC checkpoint 額外存頂層 `settle_window_secs`，purge 也會讀 `time_capture.hw_ts_micros`。`reconciled_through_micros` 要由時間版對帳寫入；在那之前 purge 會拒絕執行（fail closed），不會刪到結算窗口內的列。對帳排程與 checkpoint 的銜接還沒接上。
+- **DQ / 主控台**：仍是號碼版，time 表的顯示（時間、未結算桶數）還沒做；目前看 `dse_cdc_time_*` 指標。
+- **DST**：見 7.7。
+- **時鐘回跳**：見 3.3。
+- **多世代 rebaseline 的重複**：rebaseline 會重抓一整個結算窗口（預設 2 小時）的變更，負載等同一次追平，請在低峰做。
+
+### 7.7 原生座標與 DST（tc-dst、tc-dst2）
+
+- **原生座標**：reader 的範圍上下界、分鐘桶、ROWID 清單、估計和探測，都用 `CDC_CREATED_AT` 的原生微秒：
+  - 不帶時區的 `TIMESTAMP`／`DATE`：來源時區的牆上時間；
+  - `TIMESTAMP WITH [LOCAL] TIME ZONE`：UTC。
+- 引擎的 `hw_ts`、ledger 的桶、結算窗口和 `db_now` 都在同一個原生座標裡：
+  - `TableSchema::created_at_tz` 記住時區，由 pipeline 的 `engine_schema` 依欄位型別和來源時區設定；
+  - 探測用 `CAST(SYSTIMESTAMP AS TIMESTAMP)` 取原生的 `db_now`。
+- 只有 `__seq`（`time_seq`，無 SCN 時）和 log 的 `created_at` 用 UTC：reader 回傳的 UTC。
+- 不帶時區的值換成 UTC 時，有歧義（秋天回撥）就取**較早**的那個時間點。這個對應是單調的，所以補抓時，原生的桶上下界可以用 `native_time::native_bound_to_utc` 換成 log `created_at` 的 UTC 範圍；落在春天跳過那一小時的界，換成跳躍時間點的前一微秒。
+- **checkpoint**：
+  - `time_capture.hw_ts_micros` 是原生座標。
+  - checkpoint 另外在頂層存 `hw_ts_micros_min`：`hw_ts` 換成 UTC，有歧義時取較早的時間點，是保守值。
+  - 時間版 Oracle purge 優先讀 `hw_ts_micros_min`，再自己把 cutoff 換回來源的牆上時間去 bind。
+- **秋天回撥**：
+  - 牆上時間倒退一小時後，原生的 `db_now` 會小於 `hw_ts`。快速路徑停住，直到時間再超過 `hw_ts`。
+  - 重複那一小時裡 commit 的列，全靠結算掃描補抓；掃描範圍是往前 `settle_window`，從 `hw_ts` 算起。
+  - 因此不帶時區的欄位，加上有日光節約的來源時區時，bootstrap preflight 要求 `settle_window_secs ≥ 4500`（75 分鐘），常數是 `MIN_SETTLE_WINDOW_DST_SECS`；有 `CDC_SCN` 也一樣，因為讀取是依時間。
+  - 重複那一小時裡，晚 commit 的容忍度是 `settle_window − 1 小時`。
+- **順序**：重複那一小時的第二輪列，回傳的 UTC 會早一小時。沒有 `CDC_SCN` 時，同一個 key 跨回撥的兩次變更可能排反。
+  - preflight 呼叫 `SourceSchema::validate_time_capture_dst_safety(accept_dst_fallback_risk)`，下列情況視為安全：
+    - 欄位帶時區；
+    - 有 `CDC_SCN`；
+    - 來源時區沒有日光節約。
+  - 其他情況拒絕，除非表設定 `accept_dst_fallback_risk = true`。設定後記警告，server 依設定輸出 `dse_table_dst_fallback_risk_accepted` gauge。
+  - `accept_dst_fallback_risk` 是 identity 等級的欄位：從 `cdc-capture` API／CLI（`--accept-dst-fallback-risk`）改動都要雙人覆核。
+- 測試：
+  - `dse-engine/tests/time_capture.rs::naive_local_created_at_across_the_fall_back_hour_converges`：America/Los_Angeles，2026-11-01，有 SCN，三小時的流量。驗證每列只送一次、hot key 順序正確、沒有 `DSE-013`。
+  - `native_time` 的單元測試（回撥、春天跳過）。
+  - `check_dst_settle_window` 的單元測試。

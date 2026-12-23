@@ -13,16 +13,18 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use dse_core::time_capture::TIME_CAPTURE_BUCKET;
 use dse_core::traits::{SecretProvider, Source, SourceCapabilities};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
-use dse_engine::EngineSource;
+use dse_engine::{EngineSource, TimeProbe, TimeRowidPage};
 use dse_source_oracle::config::quote_ident;
 use dse_source_oracle::tz::oracle_timestamp_to_utc;
 use dse_source_oracle::{
     OracleClient, OracleConfig, OracleConnector, OracleSource, PlanRequest, SourceSchema,
+    TimeCdcBatch,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 
 /// One registered table of a source.
@@ -105,6 +107,17 @@ impl OracleEngineSource {
         conn.spawn(f)
             .await
             .map_err(|e| err(format!("Oracle task join error: {e}")))?
+    }
+
+    /// `table`, which must be registered with a time-capture CDC table.
+    fn time_table(&self, table: &str) -> Result<SourceTable> {
+        let t = self.table(table)?;
+        if !t.schema.cdc_table()?.is_time_mode() {
+            return Err(Error::InvalidInput(format!(
+                "table {table} is not a time-capture CDC table"
+            )));
+        }
+        Ok(t)
     }
 
     fn cdc_target(&self, table: &str) -> Result<(String, String, String)> {
@@ -323,6 +336,88 @@ impl EngineSource for OracleEngineSource {
     fn current_time_ms(&self) -> i64 {
         Utc::now().timestamp_millis()
     }
+
+    async fn time_probe(&self, table: &str) -> Result<TimeProbe> {
+        let t = self.time_table(table)?;
+        let (db_now_micros, max_created_micros) = self.client.time_cdc_probe(&t.schema).await?;
+        Ok(TimeProbe {
+            db_now_micros,
+            max_created_micros,
+        })
+    }
+
+    async fn read_time_range(&self, table: &str, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
+        let t = self.time_table(table)?;
+        let batches = self.client.read_time_cdc_range(&t.schema, lo, hi).await?;
+        Ok(time_batches(table, batches))
+    }
+
+    async fn estimate_time_range(&self, table: &str, lo: i64, hi: i64, cap: u64) -> Result<u64> {
+        let t = self.time_table(table)?;
+        let cap = usize::try_from(cap.max(1)).map_err(|_| Error::Overflow)?;
+        self.client
+            .estimate_time_cdc_range_count(&t.schema, lo, hi, cap)
+            .await
+    }
+
+    async fn time_bucket_counts(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<BTreeMap<i64, u64>> {
+        let t = self.time_table(table)?;
+        let rows = self
+            .client
+            .read_time_cdc_bucket_counts(&t.schema, lo, hi, TIME_CAPTURE_BUCKET.as_secs())
+            .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn time_rowids(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+        limit: usize,
+    ) -> Result<TimeRowidPage> {
+        let t = self.time_table(table)?;
+        let page = self
+            .client
+            .read_time_cdc_rowids(&t.schema, lo, hi, limit)
+            .await?;
+        Ok(TimeRowidPage {
+            rowids: page.rowids,
+            truncated: page.truncated,
+        })
+    }
+
+    async fn read_time_rowids(&self, table: &str, rowids: &[String]) -> Result<Vec<RecordBatch>> {
+        let t = self.time_table(table)?;
+        let batches = self
+            .client
+            .read_time_cdc_by_rowids(&t.schema, rowids)
+            .await?;
+        Ok(time_batches(table, batches))
+    }
+}
+
+/// The record batches of time-mode reads; DST-ambiguous timestamps (naive `TIMESTAMP`
+/// created-at columns in the fall-back hour) are logged, the sweep re-checks those buckets.
+fn time_batches(table: &str, batches: Vec<TimeCdcBatch>) -> Vec<RecordBatch> {
+    batches
+        .into_iter()
+        .map(|b| {
+            if !b.dst_warnings.is_empty() {
+                tracing::warn!(
+                    table,
+                    rows = b.dst_warnings.len(),
+                    "time capture read DST-ambiguous created-at values"
+                );
+            }
+            b.batch
+        })
+        .collect()
 }
 
 #[cfg(test)]

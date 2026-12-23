@@ -974,6 +974,7 @@ mod tests {
 
     #[test]
     fn dst_reconcile_where_clause_and_bucket_keying_america_la_and_taipei() {
+        let at = MetaColumn::CdcCreatedAt.default_name();
         use chrono::NaiveDate;
 
         let make_binding = |tz: &str, col_ty: OracleColumnType| TimeReconcileBinding {
@@ -985,7 +986,7 @@ mod tests {
             doris_db: "dse_log".into(),
             doris_log_table: "lot_hist".into(),
             meta_names: MetaColumnNames::defaults(),
-            doris_rowid_column: "__cdc_rowid".into(),
+            doris_rowid_column: MetaColumn::CdcRowid.default_name().into(),
             log_epoch: Some(1),
         };
 
@@ -1013,9 +1014,9 @@ mod tests {
             .bucket_count_sql(TimeRange::new(fb_lo, fb_hi))
             .unwrap();
         assert!(
-            fb_sql.contains(
-                "DATE_TRUNC(CONVERT_TZ(`__cdc_created_at`, 'UTC', 'America/Los_Angeles'), 'minute')"
-            ),
+            fb_sql.contains(&format!(
+                "DATE_TRUNC(CONVERT_TZ(`{at}`, 'UTC', 'America/Los_Angeles'), 'minute')"
+            )),
             "TZ-naive LA bucket must key in native local time: {fb_sql}"
         );
         assert!(
@@ -1039,7 +1040,9 @@ mod tests {
             .and_utc()
             .timestamp_micros();
         let gap_sql = la_ts.where_clause(TimeRange::new(gap_lo, gap_hi)).unwrap();
-        assert!(gap_sql.contains("CONVERT_TZ(`__cdc_created_at`, 'UTC', 'America/Los_Angeles') <= '2026-03-08 02:30:00.000000'"));
+        assert!(gap_sql.contains(&format!(
+            "CONVERT_TZ(`{at}`, 'UTC', 'America/Los_Angeles') <= '2026-03-08 02:30:00.000000'"
+        )));
 
         // 3. America/Los_Angeles + TIMESTAMP(6) WITH TIME ZONE: pure UTC buckets, no CONVERT_TZ.
         let la_tstz = DorisTimeSqlSpec::from_binding(&make_binding(
@@ -1054,7 +1057,7 @@ mod tests {
             !tz_sql.contains("CONVERT_TZ"),
             "TSTZ must stay in UTC: {tz_sql}"
         );
-        assert!(tz_sql.contains("DATE_TRUNC(`__cdc_created_at`, 'minute')"));
+        assert!(tz_sql.contains(&format!("DATE_TRUNC(`{at}`, 'minute')")));
 
         // 4. Asia/Taipei (no DST) + TIMESTAMP(6): CONVERT_TZ to Asia/Taipei, unambiguous -8h offset.
         let tpe_ts = DorisTimeSqlSpec::from_binding(&make_binding(
@@ -1065,7 +1068,7 @@ mod tests {
         let tpe_sql = tpe_ts
             .bucket_count_sql(TimeRange::new(fb_lo, fb_hi))
             .unwrap();
-        assert!(tpe_sql.contains("CONVERT_TZ(`__cdc_created_at`, 'UTC', 'Asia/Taipei')"));
+        assert!(tpe_sql.contains(&format!("CONVERT_TZ(`{at}`, 'UTC', 'Asia/Taipei')")));
         assert!(tpe_sql.contains("2026-10-31 17:00:00.000000"));
     }
 }

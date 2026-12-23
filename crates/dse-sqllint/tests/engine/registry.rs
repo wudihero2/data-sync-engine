@@ -260,6 +260,7 @@ pub const BUILDERS: &[SqlFn] = &[
     b(SRC_SQL, "time_cdc_max_expr"),
     b(SRC_SQL, "time_cdc_created_lt_predicate"),
     b(SRC_SQL, "build_time_cdc_range_query"),
+    b(SRC_SQL, "build_time_cdc_probe_query"),
     b(SRC_SQL, "build_time_cdc_bucket_count_query"),
     b(SRC_SQL, "build_time_cdc_rowid_list_query"),
     b(SRC_SQL, "build_time_cdc_fetch_by_rowid_queries"),

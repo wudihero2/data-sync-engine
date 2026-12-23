@@ -515,27 +515,39 @@ struct AuditParams<'a> {
     result: &'a str,
 }
 
+fn audit_entry(params: AuditParams<'_>) -> AuditEntry {
+    AuditEntry {
+        id: 0,
+        timestamp: Utc::now(),
+        actor: params.actor.to_string(),
+        role: params.role,
+        action: params.action.to_string(),
+        target: params.target.to_string(),
+        before: params.before,
+        after: params.after,
+        result: params.result.to_string(),
+        emergency: false,
+        reason: None,
+    }
+}
+
 async fn record_audit(state: &AppState, params: AuditParams<'_>) {
     let action = params.action.to_string();
-    if let Err(e) = state
-        .audit
-        .append(AuditEntry {
-            id: 0,
-            timestamp: Utc::now(),
-            actor: params.actor.to_string(),
-            role: params.role,
-            action: action.clone(),
-            target: params.target.to_string(),
-            before: params.before,
-            after: params.after,
-            result: params.result.to_string(),
-            emergency: false,
-            reason: None,
-        })
-        .await
-    {
+    if let Err(e) = state.audit.append(audit_entry(params)).await {
         tracing::error!(%action, error = %e, "audit append failed");
     }
+}
+
+/// Security-relevant admin operations (users, roles) record their audit row BEFORE acting and
+/// are refused when it cannot be written (fail closed). A later failure of the operation itself
+/// is recorded with [`record_audit`] as `failed:<reason>`.
+async fn audit_strict(state: &AppState, params: AuditParams<'_>) -> std::result::Result<(), ()> {
+    state
+        .audit
+        .append(audit_entry(params))
+        .await
+        .map(|_| ())
+        .map_err(|_| ())
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,10 +1229,16 @@ struct OverviewTableRow {
     name: String,
     source: String,
     mode: String,
+    is_time_capture: bool,
+    accept_dst_fallback_risk: bool,
     paused: bool,
     high_watermark: String,
     hole_count: usize,
     suspect_hole_count: usize,
+    unsettled_buckets: usize,
+    last_sweep_display: String,
+    time_paused_reason: String,
+    reconciled_through_display: String,
     last_batch_id: String,
     lag_display: String,
 }
@@ -1276,18 +1294,31 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         let cp = state.state_store.load(&v.item.name).await.ok().flatten();
         let sum =
             CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let is_time_capture =
+            v.item.is_time_capture() || sum.capture_mode == dse_core::CdcCaptureMode::Time;
+        let high_watermark = if !sum.has_checkpoint {
+            "-".into()
+        } else if is_time_capture {
+            sum.hw_ts_display.clone().unwrap_or_else(|| "-".into())
+        } else {
+            sum.high_watermark.to_string()
+        };
         tables.push(OverviewTableRow {
             name: v.item.name,
             source: v.item.source,
             mode: v.item.mode,
+            is_time_capture,
+            accept_dst_fallback_risk: v.item.accept_dst_fallback_risk,
             paused: v.item.paused,
-            high_watermark: if sum.has_checkpoint {
-                sum.high_watermark.to_string()
-            } else {
-                "-".into()
-            },
+            high_watermark,
             hole_count: sum.hole_count,
             suspect_hole_count: sum.suspect_hole_count,
+            unsettled_buckets: sum.unsettled_buckets,
+            last_sweep_display: sum.last_sweep_display.unwrap_or_else(|| "-".into()),
+            time_paused_reason: sum.time_paused_reason.unwrap_or_default(),
+            reconciled_through_display: sum
+                .reconciled_through_display
+                .unwrap_or_else(|| "-".into()),
             last_batch_id: if sum.has_checkpoint {
                 sum.last_batch_id.to_string()
             } else {
@@ -1308,18 +1339,30 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         let cp = state.state_store.load(&cp_table).await.ok().flatten();
         let sum =
             CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let is_time_capture = sum.capture_mode == dse_core::CdcCaptureMode::Time;
+        let high_watermark = if !sum.has_checkpoint {
+            "-".into()
+        } else if is_time_capture {
+            sum.hw_ts_display.clone().unwrap_or_else(|| "-".into())
+        } else {
+            sum.high_watermark.to_string()
+        };
         tables.push(OverviewTableRow {
             name: cp_table,
             source: "-".into(),
             mode: "-".into(),
+            is_time_capture,
+            accept_dst_fallback_risk: false,
             paused: false,
-            high_watermark: if sum.has_checkpoint {
-                sum.high_watermark.to_string()
-            } else {
-                "-".into()
-            },
+            high_watermark,
             hole_count: sum.hole_count,
             suspect_hole_count: sum.suspect_hole_count,
+            unsettled_buckets: sum.unsettled_buckets,
+            last_sweep_display: sum.last_sweep_display.unwrap_or_else(|| "-".into()),
+            time_paused_reason: sum.time_paused_reason.unwrap_or_default(),
+            reconciled_through_display: sum
+                .reconciled_through_display
+                .unwrap_or_else(|| "-".into()),
             last_batch_id: if sum.has_checkpoint {
                 sum.last_batch_id.to_string()
             } else {
@@ -1356,6 +1399,8 @@ struct TableRowView {
     name: String,
     source: String,
     mode: String,
+    is_time_capture: bool,
+    accept_dst_fallback_risk: bool,
     src_table: String,
     cdc_table: String,
     uk_cols: String,
@@ -1411,11 +1456,14 @@ async fn render_tables_page(
             ),
             None => (false, false, String::new(), Vec::new()),
         };
+        let is_time_capture = v.item.is_time_capture();
         items.push(TableRowView {
             idx,
             name: v.item.name,
             source: v.item.source,
             mode: v.item.mode,
+            is_time_capture,
+            accept_dst_fallback_risk: v.item.accept_dst_fallback_risk,
             src_table: v.item.src_table,
             cdc_table: v.item.cdc_table.unwrap_or_default(),
             uk_cols: v.item.uk_cols.join(", "),
@@ -1593,6 +1641,7 @@ async fn tables_create(
         meta_columns: effective_meta,
         meta_columns_version: 1,
         max_wait_ms,
+        cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
     };
     match state.config_repo.put_table(cfg, None).await {
@@ -1749,6 +1798,8 @@ async fn tables_edit(
         meta_columns: existing.item.meta_columns,
         meta_columns_version: existing.item.meta_columns_version,
         max_wait_ms,
+        // Changed only through the preflighted cdc-capture setter.
+        cdc_capture: existing.item.cdc_capture,
         accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
     };
     // Identity-level fields (source, mode, src_table, cdc_table, uk_cols, seq_column, ...) are
@@ -3593,6 +3644,45 @@ struct UsersTemplate {
     items: Vec<UserRowView>,
 }
 
+/// Record that a user operation, already authorized and audited as intended, did not happen.
+async fn record_user_failure(
+    state: &AppState,
+    auth: &AuthUser,
+    action: &str,
+    target: &str,
+    err: &Error,
+) {
+    record_audit(
+        state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action,
+            target,
+            before: None,
+            after: None,
+            result: &format!("failed:{err}"),
+        },
+    )
+    .await;
+}
+
+async fn audit_unavailable_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+) -> Response {
+    render_users_page(
+        state,
+        auth,
+        t,
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some("audit log unavailable; the operation was refused".to_string()),
+        None,
+    )
+    .await
+}
+
 async fn render_users_page(
     state: &AppState,
     auth: &AuthUser,
@@ -3677,27 +3767,32 @@ async fn users_create(
             .await;
         }
     };
-    match state
+    if audit_strict(
+        &state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action: "user.create",
+            target: form.username.trim(),
+            before: None,
+            after: Some(json!({"username": form.username.trim(), "role": role.as_str()})),
+            result: "ok",
+        },
+    )
+    .await
+    .is_err()
+    {
+        return audit_unavailable_page(&state, &auth, t).await;
+    }
+    let created = state
         .users
         .create_user(&form.username, &form.password, role)
-        .await
-    {
-        Ok(created) => {
-            record_audit(
-                &state,
-                AuditParams {
-                    actor: &auth.session.username,
-                    role: auth.role,
-                    action: "user.create",
-                    target: &created.username,
-                    before: None,
-                    after: Some(serde_json::to_value(&created).unwrap_or(Value::Null)),
-                    result: "ok",
-                },
-            )
-            .await;
-            Redirect::to("/users").into_response()
-        }
+        .await;
+    if let Err(e) = &created {
+        record_user_failure(&state, &auth, "user.create", form.username.trim(), e).await;
+    }
+    match created {
+        Ok(_) => Redirect::to("/users").into_response(),
         Err(Error::Conflict) => {
             render_users_page(
                 &state,
@@ -3762,27 +3857,33 @@ async fn users_change_role(
             .await;
         }
     };
-    match state
+    let current = state.users.get(&username).await.ok().flatten();
+    if audit_strict(
+        &state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action: "user.role",
+            target: &username,
+            before: current.map(|(r, _)| json!({"role": r.role.as_str(), "enabled": r.enabled})),
+            after: Some(json!({"role": role.as_str()})),
+            result: "ok",
+        },
+    )
+    .await
+    .is_err()
+    {
+        return audit_unavailable_page(&state, &auth, t).await;
+    }
+    let changed = state
         .users
         .update_role(&username, form.expected_version, role)
-        .await
-    {
-        Ok((before, after)) => {
-            record_audit(
-                &state,
-                AuditParams {
-                    actor: &auth.session.username,
-                    role: auth.role,
-                    action: "user.role",
-                    target: &username,
-                    before: Some(serde_json::to_value(&before).unwrap_or(Value::Null)),
-                    after: Some(serde_json::to_value(&after).unwrap_or(Value::Null)),
-                    result: "ok",
-                },
-            )
-            .await;
-            Redirect::to("/users").into_response()
-        }
+        .await;
+    if let Err(e) = &changed {
+        record_user_failure(&state, &auth, "user.role", &username, e).await;
+    }
+    match changed {
+        Ok(_) => Redirect::to("/users").into_response(),
         Err(Error::Conflict) => {
             render_users_page(
                 &state,
@@ -3835,32 +3936,41 @@ async fn users_toggle(
         return resp;
     }
     let enabled = matches!(form.enabled.trim(), "true" | "1" | "on");
-    match state
+    let toggle_action = if enabled {
+        "user.enable"
+    } else {
+        "user.disable"
+    };
+    let current = state.users.get(&username).await.ok().flatten();
+    if audit_strict(
+        &state,
+        AuditParams {
+            actor: &auth.session.username,
+            role: auth.role,
+            action: toggle_action,
+            target: &username,
+            before: current.map(|(r, _)| json!({"role": r.role.as_str(), "enabled": r.enabled})),
+            after: Some(json!({"enabled": enabled})),
+            result: "ok",
+        },
+    )
+    .await
+    .is_err()
+    {
+        return audit_unavailable_page(&state, &auth, t).await;
+    }
+    let toggled = state
         .users
         .set_enabled(&username, form.expected_version, enabled)
-        .await
-    {
-        Ok((before, after)) => {
+        .await;
+    if let Err(e) = &toggled {
+        record_user_failure(&state, &auth, toggle_action, &username, e).await;
+    }
+    match toggled {
+        Ok(_) => {
             if !enabled {
                 state.sessions.revoke_user(&username).await;
             }
-            record_audit(
-                &state,
-                AuditParams {
-                    actor: &auth.session.username,
-                    role: auth.role,
-                    action: if enabled {
-                        "user.enable"
-                    } else {
-                        "user.disable"
-                    },
-                    target: &username,
-                    before: Some(serde_json::to_value(&before).unwrap_or(Value::Null)),
-                    after: Some(serde_json::to_value(&after).unwrap_or(Value::Null)),
-                    result: "ok",
-                },
-            )
-            .await;
             Redirect::to("/users").into_response()
         }
         Err(Error::Conflict) => {

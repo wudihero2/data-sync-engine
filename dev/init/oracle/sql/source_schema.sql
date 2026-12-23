@@ -40,6 +40,7 @@ CREATE USER &p_owner IDENTIFIED BY "&p_owner_pw"
     QUOTA UNLIMITED ON USERS;
 
 GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE TRIGGER, CREATE PROCEDURE TO &p_owner;
+GRANT EXECUTE ON SYS.DBMS_FLASHBACK TO &p_owner;
 
 -- ---------------------------------------------------------------------------
 -- 2. Sample source tables

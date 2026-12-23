@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
+use dse_core::CdcCaptureSpec;
 use dse_core::meta_columns::MetaColumnNames;
 use dse_core::schedule::next_fire;
 use dse_core::traits::{Checkpoint, ConfigStore};
@@ -121,6 +122,11 @@ pub struct SyncTableConfig {
     /// When `None`, falls back to worker global `DSE_PIPELINE_MAX_WAIT_MS` or default (`2000` ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// CDC capture mode (`serial` default, or `time` for queue tables without a sequence) and
+    /// the time-capture knobs. Switching an existing table to time capture goes through
+    /// `POST /api/v1/tables/{name}/cdc-capture`, which runs the preflight first.
+    #[serde(default, skip_serializing_if = "CdcCaptureSpec::is_default")]
+    pub cdc_capture: CdcCaptureSpec,
     /// Explicit operator acknowledgement of the autumn DST fall-back ordering risk for
     /// time-mode CDC on a TZ-naive `TIMESTAMP`/`DATE` column in a DST-observing source timezone
     /// without `CDC_SCN`. Recorded in audit and surfaced via `dse_table_dst_fallback_risk_accepted`.
@@ -145,8 +151,43 @@ pub fn requires_approval(field: &str) -> bool {
     !NON_IDENTITY_FIELDS.contains(&field)
 }
 
+/// `cdc_capture` knobs a single operator may tune: they change cost and latency, not what is
+/// captured. `settle_window_secs` is single-operator only when it does not shrink (a smaller
+/// window narrows the late-commit safety net). The mode and `scn_column` need approval.
+pub const CDC_CAPTURE_TUNING_FIELDS: &[&str] = &[
+    "sweep_interval_secs",
+    "safety_lag_ms",
+    "max_span_secs",
+    "settle_window_secs",
+];
+
+/// Identity-level changes inside `cdc_capture`, as `cdc_capture.<field>` (fail closed: an
+/// unknown sub-field needs approval).
+fn cdc_capture_identity_changes(old: &CdcCaptureSpec, new: &CdcCaptureSpec) -> Vec<String> {
+    let a = serde_json::to_value(old).unwrap_or(Value::Null);
+    let b = serde_json::to_value(new).unwrap_or(Value::Null);
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return vec!["cdc_capture".into()];
+    };
+    let mut keys: BTreeSet<&String> = a.keys().collect();
+    keys.extend(b.keys());
+    let default_settle = dse_core::time_capture::TimeCaptureConfig::default()
+        .settle_window
+        .as_secs();
+    let settle = |s: &CdcCaptureSpec| s.settle_window_secs.unwrap_or(default_settle);
+    keys.into_iter()
+        .filter(|k| a.get(*k).unwrap_or(&Value::Null) != b.get(*k).unwrap_or(&Value::Null))
+        .filter(|k| match k.as_str() {
+            "settle_window_secs" => settle(new) < settle(old),
+            f => !CDC_CAPTURE_TUNING_FIELDS.contains(&f),
+        })
+        .map(|k| format!("cdc_capture.{k}"))
+        .collect()
+}
+
 /// Names of the identity-level fields (see [`requires_approval`]) that differ between `old`
-/// and `new`, sorted. Empty means a single operator may apply the edit.
+/// and `new`, sorted. Empty means a single operator may apply the edit. `cdc_capture` is
+/// checked per sub-field ([`CDC_CAPTURE_TUNING_FIELDS`]).
 pub fn identity_changes(old: &SyncTableConfig, new: &SyncTableConfig) -> Vec<String> {
     let a = serde_json::to_value(old).unwrap_or(Value::Null);
     let b = serde_json::to_value(new).unwrap_or(Value::Null);
@@ -155,16 +196,28 @@ pub fn identity_changes(old: &SyncTableConfig, new: &SyncTableConfig) -> Vec<Str
     };
     let mut keys: BTreeSet<&String> = a.keys().collect();
     keys.extend(b.keys());
-    keys.into_iter()
+    let mut out: Vec<String> = keys
+        .into_iter()
         .filter(|k| {
-            requires_approval(k)
+            k.as_str() != "cdc_capture"
+                && requires_approval(k)
                 && a.get(*k).unwrap_or(&Value::Null) != b.get(*k).unwrap_or(&Value::Null)
         })
         .cloned()
-        .collect()
+        .collect();
+    out.extend(cdc_capture_identity_changes(
+        &old.cdc_capture,
+        &new.cdc_capture,
+    ));
+    out.sort();
+    out
 }
 
 impl SyncTableConfig {
+    pub fn is_time_capture(&self) -> bool {
+        self.cdc_capture.mode == dse_core::CdcCaptureMode::Time
+    }
+
     /// Deduplicated list of all known source columns (`uk_cols`, `seq_column`, and
     /// `source_columns`) used to validate metadata column name collisions.
     pub fn all_source_columns(&self) -> Vec<String> {
@@ -253,6 +306,12 @@ impl SyncTableConfig {
         }
         if let Some(ms) = self.max_wait_ms {
             dse_core::batching::validate_max_wait_ms(ms)?;
+        }
+        self.cdc_capture.validate()?;
+        if self.is_time_capture() && self.mode != "cdc" {
+            return Err(Error::InvalidInput(
+                "cdc_capture mode 'time' needs mode 'cdc'".into(),
+            ));
         }
         let src_cols = self.all_source_columns();
         let src_refs: Vec<&str> = src_cols.iter().map(String::as_str).collect();
@@ -949,6 +1008,46 @@ pub struct CheckpointSummary {
     pub lag_display: String,
     pub source_name: Option<String>,
     pub rewind_apply_barrier: Option<u64>,
+    pub capture_mode: dse_core::CdcCaptureMode,
+    pub hw_ts_micros: Option<i64>,
+    pub hw_ts_display: Option<String>,
+    pub unsettled_buckets: usize,
+    pub last_sweep_ms: Option<i64>,
+    pub last_sweep_display: Option<String>,
+    pub time_paused_reason: Option<String>,
+    pub reconciled_through_micros: Option<i64>,
+    pub reconciled_through_display: Option<String>,
+}
+
+fn format_utc_micros(us: i64) -> String {
+    DateTime::<Utc>::from_timestamp_micros(us)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| us.to_string())
+}
+
+fn format_utc_millis(ms: i64) -> String {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| ms.to_string())
+}
+
+fn format_time_pause_reason(val: &Value) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    if let Ok(reason) = serde_json::from_value::<dse_core::time_capture::PauseReason>(val.clone()) {
+        return match reason {
+            dse_core::time_capture::PauseReason::RowsDeleted {
+                bucket,
+                oracle,
+                ledger,
+            } => Some(format!(
+                "DSE-013: rows deleted in bucket {} (oracle={oracle}, ledger={ledger})",
+                format_utc_micros(bucket)
+            )),
+        };
+    }
+    Some(format!("DSE-013: {val}"))
 }
 
 #[derive(Deserialize)]
@@ -1017,12 +1116,42 @@ impl CheckpointSummary {
             }
         }
 
-        // Compute lag display from explicit lag_seconds, last_cdc_created_at_ms / updated_at_ms,
-        // Snowflake timestamp embedded in applied_batch_id (bits 22..63 when >= 2020-01-01 UTC),
-        // or pending unapplied batches if no timestamp is present in the checkpoint.
+        let tc_obj = state.get("time_capture").and_then(Value::as_object);
+        let capture_mode = if tc_obj.is_some() {
+            dse_core::CdcCaptureMode::Time
+        } else {
+            dse_core::CdcCaptureMode::Serial
+        };
+        let hw_ts_micros = tc_obj.and_then(|tc| tc.get("hw_ts_micros").and_then(Value::as_i64));
+        let hw_ts_utc_micros = state
+            .get("hw_ts_micros_min")
+            .and_then(Value::as_i64)
+            .or(hw_ts_micros);
+        let hw_ts_display = hw_ts_utc_micros.map(format_utc_micros);
+        let unsettled_buckets = tc_obj
+            .and_then(|tc| tc.get("ledger").and_then(Value::as_object))
+            .map_or(0, |m| m.len());
+        let last_sweep_ms = tc_obj.and_then(|tc| tc.get("last_sweep_ms").and_then(Value::as_i64));
+        let last_sweep_display = last_sweep_ms.map(format_utc_millis);
+        let time_paused_reason = tc_obj
+            .and_then(|tc| tc.get("paused_reason"))
+            .and_then(format_time_pause_reason);
+        let reconciled_through_micros = state
+            .get("reconciled_through_micros")
+            .and_then(Value::as_i64);
+        let reconciled_through_display = reconciled_through_micros.map(format_utc_micros);
+
+        // Compute lag display from explicit lag_seconds, time-capture hw_ts,
+        // last_cdc_created_at_ms / updated_at_ms, Snowflake timestamp embedded in
+        // applied_batch_id (bits 22..63 when >= 2020-01-01 UTC), or pending unapplied batches.
         const MIN_EPOCH_MS_2020: u64 = 1_577_836_800_000;
         let lag_seconds = if let Some(s) = state.get("lag_seconds").and_then(Value::as_u64) {
             Some(s)
+        } else if capture_mode == dse_core::CdcCaptureMode::Time
+            && let Some(ts_us) = hw_ts_utc_micros
+        {
+            let diff_us = now.timestamp_micros().saturating_sub(ts_us).max(0) as u64;
+            Some(diff_us / 1_000_000)
         } else if let Some(ts_ms) = state
             .get("last_cdc_created_at_ms")
             .or_else(|| state.get("updated_at_ms"))
@@ -1072,6 +1201,15 @@ impl CheckpointSummary {
             lag_display,
             source_name,
             rewind_apply_barrier,
+            capture_mode,
+            hw_ts_micros,
+            hw_ts_display,
+            unsettled_buckets,
+            last_sweep_ms,
+            last_sweep_display,
+            time_paused_reason,
+            reconciled_through_micros,
+            reconciled_through_display,
         }
     }
 }
@@ -1080,6 +1218,49 @@ impl CheckpointSummary {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn cdc_capture_mode_and_shrinking_settle_window_need_approval_tuning_does_not() {
+        let serial: SyncTableConfig = serde_json::from_value(serde_json::json!({
+            "name": "t", "source": "ora", "mode": "cdc", "src_table": "O.T",
+            "cdc_table": "O.T_CDC", "uk_cols": ["ID"], "group_commit": "off",
+            "two_phase_commit": false, "paused": false
+        }))
+        .unwrap();
+        let mut time = serial.clone();
+        time.cdc_capture = CdcCaptureSpec::time();
+        assert_eq!(identity_changes(&serial, &time), vec!["cdc_capture.mode"]);
+        assert_eq!(identity_changes(&time, &serial), vec!["cdc_capture.mode"]);
+        // Tuning knobs and a wider settle window: single operator.
+        let mut tuned = time.clone();
+        tuned.cdc_capture.sweep_interval_secs = Some(30);
+        tuned.cdc_capture.safety_lag_ms = Some(500);
+        tuned.cdc_capture.max_span_secs = Some(60);
+        tuned.cdc_capture.settle_window_secs = Some(4 * 3600);
+        assert!(identity_changes(&time, &tuned).is_empty());
+        // Narrower than the current (default 7200 s) window: approval.
+        let mut narrow = time.clone();
+        narrow.cdc_capture.settle_window_secs = Some(3600);
+        assert_eq!(
+            identity_changes(&time, &narrow),
+            vec!["cdc_capture.settle_window_secs"]
+        );
+        assert!(identity_changes(&narrow, &time).is_empty());
+        // The SCN order column changes what orders rows: approval.
+        let mut scn = time.clone();
+        scn.cdc_capture.scn_column = Some("CDC_SCN".into());
+        assert_eq!(
+            identity_changes(&time, &scn),
+            vec!["cdc_capture.scn_column"]
+        );
+        // Mixed with a top-level identity field, sorted.
+        let mut both = narrow.clone();
+        both.src_table = "O.T2".into();
+        assert_eq!(
+            identity_changes(&time, &both),
+            vec!["cdc_capture.settle_window_secs", "src_table"]
+        );
+    }
 
     #[tokio::test]
     async fn table_edit_preserves_oom_state_but_explicit_pause_revokes_auto_resume() {
@@ -1136,6 +1317,7 @@ mod tests {
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
         };
         assert!(base.validate().is_err());
@@ -1170,6 +1352,24 @@ mod tests {
         mw.max_wait_ms = Some(60_000);
         assert!(mw.validate().is_ok());
         mw.max_wait_ms = Some(2_000);
+        mw.validate().unwrap();
+        // Time capture: knobs validated, CDC mode only.
+        let mut tc = mw.clone();
+        tc.mode = "cdc".into();
+        tc.cdc_table = Some("MFGA.LOT_HIST_CDC".into());
+        tc.cdc_capture = CdcCaptureSpec::time();
+        tc.validate().unwrap();
+        tc.cdc_capture.settle_window_secs = Some(90);
+        assert!(tc.validate().is_err());
+        tc.cdc_capture = CdcCaptureSpec::time();
+        tc.mode = "batch_incr".into();
+        tc.seq_column = Some("UPDATED_AT".into());
+        assert!(tc.validate().is_err());
+        let json = serde_json::to_value(&mw).unwrap();
+        assert!(
+            json.get("cdc_capture").is_none(),
+            "serial tables keep the old JSON"
+        );
         assert!(mw.validate().is_ok());
     }
 
@@ -1272,5 +1472,77 @@ mod tests {
         assert_eq!(sum.applied_batch_id, 899);
         assert_eq!(sum.lag_seconds, Some(42));
         assert_eq!(sum.lag_display, "42s");
+        assert_eq!(sum.capture_mode, dse_core::CdcCaptureMode::Serial);
+        assert!(sum.hw_ts_micros.is_none());
+    }
+
+    #[test]
+    fn checkpoint_summary_parses_time_capture_state_and_paused_reason() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 23, 1, 0, 0).unwrap();
+        let hw_us = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 59, 30)
+            .unwrap()
+            .timestamp_micros();
+        let bucket_us = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 58, 0)
+            .unwrap()
+            .timestamp_micros();
+        let sweep_ms = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 59, 40)
+            .unwrap()
+            .timestamp_millis();
+        let recon_us = Utc
+            .with_ymd_and_hms(2026, 12, 23, 0, 0, 0)
+            .unwrap()
+            .timestamp_micros();
+        let cp = Checkpoint {
+            table: "orders_time".into(),
+            token: 11,
+            state: serde_json::json!({
+                "source_name": "MFGA",
+                "epoch": 3,
+                "hw": 0,
+                "holes": [],
+                "last_batch_id": 500,
+                "applied_batch_id": 500,
+                "hw_ts_micros_min": hw_us,
+                "reconciled_through_micros": recon_us,
+                "time_capture": {
+                    "hw_ts_micros": hw_us,
+                    "ledger": {
+                        "1766451480000000": 10,
+                        "1766451540000000": 4
+                    },
+                    "last_sweep_ms": sweep_ms,
+                    "paused_reason": {
+                        "kind": "rows_deleted",
+                        "bucket": bucket_us,
+                        "oracle": 7,
+                        "ledger": 10
+                    }
+                }
+            }),
+        };
+        let sum = CheckpointSummary::from_checkpoint(Some(&cp), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        assert!(sum.has_checkpoint);
+        assert_eq!(sum.capture_mode, dse_core::CdcCaptureMode::Time);
+        assert_eq!(sum.hw_ts_micros, Some(hw_us));
+        assert_eq!(sum.hw_ts_display.as_deref(), Some("2026-12-23T00:59:30Z"));
+        assert_eq!(sum.lag_seconds, Some(30));
+        assert_eq!(sum.lag_display, "30s");
+        assert_eq!(sum.unsettled_buckets, 2);
+        assert_eq!(sum.last_sweep_ms, Some(sweep_ms));
+        assert_eq!(
+            sum.last_sweep_display.as_deref(),
+            Some("2026-12-23T00:59:40Z")
+        );
+        assert_eq!(
+            sum.reconciled_through_display.as_deref(),
+            Some("2026-12-23T00:00:00Z")
+        );
+        let paused = sum.time_paused_reason.as_deref().unwrap();
+        assert!(paused.contains("DSE-013"));
+        assert!(paused.contains("oracle=7"));
+        assert!(paused.contains("ledger=10"));
     }
 }

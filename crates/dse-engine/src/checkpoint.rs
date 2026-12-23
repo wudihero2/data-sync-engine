@@ -1,6 +1,7 @@
 //! Serializable per-table checkpoint state persisted via [`dse_core::traits::StateStore`].
 
 use dse_core::cdc_holes::{Hole, Tracker};
+use dse_core::time_capture::TimeCaptureState;
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +42,19 @@ pub struct TableCheckpointState {
     /// [`SWITCH_HOLE_AUDIT_KEEP`]).
     #[serde(default)]
     pub switch_hole_audit: Vec<SwitchHoleAudit>,
+    /// Time-capture state (`hw_ts`, ledger, pause) of a time-mode table. Absent for serial
+    /// tables, so their checkpoints serialize exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_capture: Option<TimeCaptureState>,
+    /// Settle window of a time-mode table, in seconds. The time-mode Oracle purge bounds its
+    /// cutoff by `time_capture.hw_ts_micros - settle_window_secs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_window_secs: Option<u64>,
+    /// `time_capture.hw_ts_micros` as a UTC instant (the earliest one of an ambiguous wall
+    /// clock time). `hw_ts_micros` is in the column's native coordinates (source-local for a
+    /// TZ-naive column); the Oracle purge reads this UTC value first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_ts_micros_min: Option<i64>,
 }
 
 /// How many [`SwitchHoleAudit`] records a checkpoint keeps.
@@ -172,6 +186,21 @@ mod tests {
         assert_eq!(s.rewind_apply_barrier, None);
         assert_eq!(s.holes.len(), 1);
         s.restore_tracker().unwrap();
+    }
+
+    #[test]
+    fn serial_checkpoint_json_has_no_time_capture_key_and_time_state_round_trips() {
+        let s = TableCheckpointState::default();
+        let v = s.to_json().unwrap();
+        assert!(v.get("time_capture").is_none());
+        assert!(v.get("settle_window_secs").is_none());
+        assert!(v.get("hw_ts_micros_min").is_none());
+        let mut t = TableCheckpointState::default();
+        let mut st = TimeCaptureState::new(120_000_000);
+        st.ledger.insert(60_000_000, 3);
+        t.time_capture = Some(st.clone());
+        let back = TableCheckpointState::from_json(&t.to_json().unwrap()).unwrap();
+        assert_eq!(back.time_capture, Some(st));
     }
 
     #[test]

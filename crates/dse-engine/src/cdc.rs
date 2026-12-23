@@ -30,11 +30,14 @@ use dse_core::batching::{
 use dse_core::cdc_holes::{Hole, QueryPlan, Tracker, batch_ends, plan_spans};
 use dse_core::seq;
 use dse_core::snowflake::Snowflake;
+use dse_core::time_capture::{TimeCaptureConfig, TimeCaptureState};
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+pub mod time_mode;
 
 /// Shared dual-apply directive toggled by [`crate::jobs::DataInitCdcSession`] during DataInit (design 8.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,6 +75,9 @@ pub struct CdcStreamConfig {
     pub aimd_floor_backoff: Duration,
     /// The distributed stream emits the alert after saving the pause and its recovery state.
     pub notify_oom_pause: bool,
+    /// Time-capture knobs, used when `schema.capture_mode` is `Time` (the schema decides the
+    /// mode; serial tables ignore this).
+    pub time_capture: TimeCaptureConfig,
 }
 
 impl CdcStreamConfig {
@@ -102,6 +108,7 @@ impl CdcStreamConfig {
             aimd_floor_retries: DEFAULT_OOM_FLOOR_RETRIES,
             aimd_floor_backoff: DEFAULT_OOM_FLOOR_BACKOFF,
             notify_oom_pause: true,
+            time_capture: TimeCaptureConfig::default(),
         }
     }
 }
@@ -254,6 +261,8 @@ pub struct CdcStreamJob {
     switch_hole_audit: Vec<SwitchHoleAudit>,
     /// Why the last final read of the switch hole failed (cleared when it succeeds).
     switch_hole_error: Option<String>,
+    /// Time-capture runtime; `Some` exactly when the table is in time mode.
+    time: Option<Box<time_mode::TimeRun>>,
     /// Drops this table's switch-hole metrics when the stream is dropped.
     _metrics_scope: TableMetricsScope,
 }
@@ -290,6 +299,7 @@ impl CdcStreamJob {
         };
 
         let tracker = saved.restore_tracker()?;
+        let (time, epoch, time_dirty) = time_mode::TimeRun::restore(&cfg, &saved)?;
         let aimd = Aimd::new(
             cfg.aimd_initial,
             cfg.aimd_floor,
@@ -324,12 +334,12 @@ impl CdcStreamJob {
             aimd_retry_at: None,
             log_write_succeeded: false,
             snowflake,
-            epoch: saved.epoch,
+            epoch,
             last_batch_id: saved.last_batch_id,
             applied_batch_id: saved.applied_batch_id,
             last_checkpoint_at: now,
             last_flush_at: now,
-            checkpoint_dirty: false,
+            checkpoint_dirty: time_dirty,
             next_split_id: 1,
             attempt_counter: 0,
             pending_buffer: PendingRows::default(),
@@ -340,6 +350,7 @@ impl CdcStreamJob {
             switch_hole: saved.switch_hole,
             switch_hole_audit: saved.switch_hole_audit,
             switch_hole_error: None,
+            time,
             _metrics_scope: scope,
         }))
     }
@@ -528,6 +539,17 @@ impl CdcStreamJob {
             rewind_apply_barrier: self.rewind_apply_barrier,
             switch_hole: self.switch_hole,
             switch_hole_audit: self.switch_hole_audit.clone(),
+            time_capture: self.time.as_ref().and_then(|t| t.state.clone()),
+            settle_window_secs: self
+                .time
+                .as_ref()
+                .map(|_| self.cfg.time_capture.settle_window.as_secs()),
+            hw_ts_micros_min: self.time.as_ref().and_then(|t| t.state.as_ref()).map(|st| {
+                crate::native_time::native_bound_to_utc(
+                    self.cfg.schema.created_at_tz,
+                    st.hw_ts_micros,
+                )
+            }),
         };
         state.capture_tracker(&self.tracker);
         let cp = Checkpoint {
@@ -581,6 +603,12 @@ impl CdcStreamJob {
             return Ok(CdcStepOutcome::RetryingOnOom);
         }
         let retrying = self.aimd_retry_at.take().is_some();
+
+        // Time-capture tables take their own path (docs/cdc-time-capture.md); everything
+        // below is the serial path, unchanged.
+        if self.time.is_some() {
+            return self.step_time(now, retrying, skip_checkpoint_save).await;
+        }
 
         // 0. Q56: close the SwitchSource hole once `max_transaction_duration` has passed.
         if !retrying && self.close_switch_hole_if_due(now).await?.is_some() && !skip_checkpoint_save

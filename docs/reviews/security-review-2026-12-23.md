@@ -37,3 +37,8 @@ Follow-up to `2026-12-19-security-server-cli.md`. Method: read every route and i
 - #2 closed: `dse_audit_append_failures_total` counts every failed append (`CountingAuditStore`). Approval request, approve and emergency paths audit first and fail closed (request withdrawn, approval back to Pending, nothing enqueued or applied). Low-impact console and API writes stay best-effort (logged and counted).
 - #4 now has a dedicated test (`metrics_snapshot_reads_active_work_items_only`).
 - Still open: #7 (per-request token audit/touch), and user/token/role admin operations are still best-effort on audit failure (only approval-gated operations fail closed).
+
+## Follow-up 2 (sec-follow2)
+- Dedicated submit path: `POST /api/v1/tables/{name}/identity-change` (body `changes`, `reason`, optional `expected_version`, `dry_run`) returns the field diff; submit files an `UpdateTableIdentity` approval (self-minted tokens only; dry runs allow delegated tokens). CLI: `dse tables identity-change NAME --set FIELD=VALUE ... [--preview] --reason ...`. The existing console table edit form already files the approval when identity fields change, so no new page was needed.
+- User, role, enable/disable and token create/revoke now fail closed on audit failure (audit row first for users, roles, token revoke; a token whose audit row fails is revoked at once). A later failure of the operation is recorded as `failed:<reason>`. OIDC auto-provisioning (`user.create`, `user.role` at sign-in) and per-request token role-difference rows remain best-effort.
+- `pg_it` (the `server` live chunk) ran and passed, including the `TRUNCATE dse_audit` rejection from the first review.
