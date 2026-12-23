@@ -362,9 +362,9 @@ fn create_and_seed(env: &Env, t: &str) -> (Duration, f64) {
         let n = chunk.min(env.rows - base);
         let sql = format!(
             "INSERT /*+ APPEND */ INTO {t} {GEN_SELECT} \
-             FROM (SELECT {base} + LEVEL AS n FROM DUAL CONNECT BY LEVEL <= {n})"
+             FROM (SELECT :1 + LEVEL AS n FROM DUAL CONNECT BY LEVEL <= :2)"
         );
-        c.execute(&sql, &[])
+        c.execute(&sql, &[&(base as i64), &(n as i64)])
             .unwrap_or_else(|e| panic!("seed chunk at {base}: {e}"));
         c.commit().unwrap();
         base += n;

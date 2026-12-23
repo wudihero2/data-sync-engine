@@ -1402,6 +1402,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dse-sqllint"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "dse-state-doris"
 version = "0.1.0"
 dependencies = [

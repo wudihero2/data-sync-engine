@@ -169,7 +169,7 @@ async fn dict_resolver_all_vs_dba_and_metadata() {
     let conn = dba_client.connector().connect().await.unwrap();
     let ext_lvl = dba_client
         .dict_resolver()
-        .resolve(&conn, DictView::Extents)
+        .resolve(&conn.conn(), DictView::Extents)
         .unwrap();
     assert_eq!(ext_lvl, DictLevel::Dba);
 }
@@ -856,8 +856,8 @@ async fn pooled_session_resets_and_discards_errors() {
         second.run(|conn| {
             let format: String = conn
                 .query_row_as(
-                    "SELECT VALUE FROM NLS_SESSION_PARAMETERS WHERE PARAMETER = 'NLS_DATE_FORMAT'",
-                    &[],
+                    "SELECT VALUE FROM NLS_SESSION_PARAMETERS WHERE PARAMETER = :1",
+                    &[&"NLS_DATE_FORMAT"],
                 )
                 .map_err(|e| Error::Backend(e.to_string()))?;
             assert_eq!(format, "YYYY-MM-DD HH24:MI:SS");
@@ -906,8 +906,8 @@ async fn pooled_read_only_reuses_tagged_session_and_sql_error_keeps_it() {
                     .map_err(|e| Error::Backend(e.to_string()))?;
                 let fmt: String = conn
                     .query_row_as(
-                        "SELECT VALUE FROM NLS_SESSION_PARAMETERS WHERE PARAMETER = 'NLS_DATE_FORMAT'",
-                        &[],
+                        "SELECT VALUE FROM NLS_SESSION_PARAMETERS WHERE PARAMETER = :1",
+                        &[&"NLS_DATE_FORMAT"],
                     )
                     .map_err(|e| Error::Backend(e.to_string()))?;
                 assert_eq!(fmt, "YYYY-MM-DD HH24:MI:SS");
@@ -1041,7 +1041,7 @@ async fn hole_reads_and_planning_reuse_oracle_cursors() {
         client.connector().checkout().await.unwrap().spawn(|conn| {
             conn.query_row_as(
                 "SELECT m.sid, m.value FROM v$mystat m JOIN v$statname s ON s.statistic# = m.statistic# \
-                 WHERE s.name = 'parse count (hard)'", &[],
+                 WHERE s.name = :1", &[&"parse count (hard)"],
             ).map_err(|e| Error::Backend(e.to_string()))
         }).await.unwrap().unwrap()
     }
