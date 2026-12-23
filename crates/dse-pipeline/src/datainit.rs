@@ -98,12 +98,19 @@ pub(crate) async fn run_cdc(
             "DataInit of {table} needs its CdcStream running (in any worker)"
         )));
     }
-    let cp = ctx.checkpoint(&table).await?;
-    if entry.ddl.binding.schema.is_time_mode() && cp.time_capture.is_none() {
-        return Err(Error::InvalidInput(format!(
-            "DataInit of {table}: its time-capture stream has not probed the source yet; retry \
-             once it runs"
-        )));
+    let mut cp = ctx.checkpoint(&table).await?;
+    if entry.ddl.binding.schema.is_time_mode() {
+        // A stream that just started has not saved its first time-capture checkpoint yet.
+        let deadline = tokio::time::Instant::now() + ctx.settings.catchup_timeout;
+        while cp.time_capture.is_none() {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::Backend(format!(
+                    "DataInit of {table}: its time-capture stream saved no checkpoint in time"
+                )));
+            }
+            tokio::time::sleep(ctx.settings.poll_interval).await;
+            cp = ctx.checkpoint(&table).await?;
+        }
     }
     let (epoch, p) = (cp.epoch, low_watermark(&cp));
     steps(
