@@ -29,6 +29,12 @@ pub const MAX_UNSAMPLED_NTILE_ROWS: u64 = 1_000_000;
 pub const DEFAULT_MAX_ROWS_PER_SPLIT: u64 = 2_000_000;
 pub const MIN_AUTO_SNAPSHOT_SPLITS: usize = 8;
 pub const MAX_AUTO_SNAPSHOT_SPLITS: usize = 512;
+/// Automatic axis rule (design 7.2): a single-column PK/UK index counts as "data stored in
+/// index order" when `CLUSTERING_FACTOR <= AUTO_INDEX_CF_MAX_BLOCKS_RATIO_X100 / 100 * BLOCKS`
+/// (200 = 2.0 x BLOCKS). Larger values mean rows are scattered relative to key order.
+pub const AUTO_INDEX_CF_MAX_BLOCKS_RATIO_X100: u64 = 200;
+/// Table statistics older than this are treated as stale and the axis stays ROWID.
+pub const AUTO_AXIS_MAX_STATS_AGE_DAYS: i64 = 30;
 
 /// Boundary-calculation strategy (design 7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -87,6 +93,80 @@ impl PlanRequest {
     }
 }
 
+/// Chosen axis plus a short machine-readable reason (logged and shown in plan output).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxisDecision {
+    pub axis: ChunkAxis,
+    pub reason: &'static str,
+}
+
+/// Automatic ROWID-vs-index decision for a plain heap table (design 7.2). Pure: `now` is injected.
+/// Index is chosen only when every condition holds, otherwise ROWID (the safe default):
+/// not partitioned; `num_rows`, `blocks` and `last_analyzed` present, `blocks > 0`, stats not
+/// older than [`AUTO_AXIS_MAX_STATS_AGE_DAYS`]; a unique (PK/UK) single-column index whose
+/// leading column is NUMBER/DATE/TIMESTAMP and whose `CLUSTERING_FACTOR` is present and
+/// `<= 2 x BLOCKS`. Partitioned tables stay ROWID: global stats say nothing about each
+/// partition's physical order and local indexes report no table-level CF.
+pub fn auto_heap_axis(meta: &TableMeta, now: chrono::DateTime<chrono::Utc>) -> AxisDecision {
+    let rowid = |reason| AxisDecision {
+        axis: ChunkAxis::RowId,
+        reason,
+    };
+    if meta.partitioned {
+        return rowid("rowid: partitioned table");
+    }
+    let (Some(rows), Some(blocks), Some(analyzed)) = (
+        meta.stats.num_rows,
+        meta.stats.blocks,
+        meta.stats.last_analyzed,
+    ) else {
+        return rowid("rowid: missing table statistics");
+    };
+    if rows == 0 || blocks == 0 {
+        return rowid("rowid: empty table statistics");
+    }
+    if now.signed_duration_since(analyzed) > chrono::Duration::days(AUTO_AXIS_MAX_STATS_AGE_DAYS) {
+        return rowid("rowid: stale table statistics");
+    }
+    let mut saw_unique_single = false;
+    let mut best: Option<((u8, u64), &ColumnMeta, &IndexMeta)> = None;
+    for idx in &meta.indexes {
+        if !(idx.unique || idx.is_primary_key) || idx.columns.len() != 1 {
+            continue;
+        }
+        let Some(col) = meta.column(&idx.columns[0]) else {
+            continue;
+        };
+        if !col.oracle_type.is_preferred_index_chunk_type() {
+            continue;
+        }
+        saw_unique_single = true;
+        let Some(cf) = idx.clustering_factor else {
+            continue;
+        };
+        if cf.saturating_mul(100) > blocks.saturating_mul(AUTO_INDEX_CF_MAX_BLOCKS_RATIO_X100) {
+            continue;
+        }
+        // PK before UK, then lowest CF, then name for determinism.
+        let rank = (u8::from(!idx.is_primary_key), cf);
+        if best.is_none_or(|(r, _, bi)| (rank, idx.name.as_str()) < (r, bi.name.as_str())) {
+            best = Some((rank, col, idx));
+        }
+    }
+    match best {
+        Some((_, col, idx)) => AxisDecision {
+            axis: ChunkAxis::Index {
+                column: col.name.clone(),
+                oracle_type: col.oracle_type.clone(),
+                index_name: Some(idx.name.clone()),
+            },
+            reason: "index: single-column unique key stored in index order (CF <= 2 x BLOCKS)",
+        },
+        None if saw_unique_single => rowid("rowid: unique key CF missing or > 2 x BLOCKS"),
+        None => rowid("rowid: no single-column NUMBER/DATE/TIMESTAMP PK/UK index"),
+    }
+}
+
 /// Choose ROWID vs. Index chunking according to design 7.2:
 /// - Explicit `force_index_column` -> Index on that column
 /// - IOT or view -> Index (choosing best PK/UK/indexed column)
@@ -96,6 +176,17 @@ pub fn select_chunk_axis(
     method: ChunkMethod,
     force_index_column: Option<&str>,
 ) -> Result<ChunkAxis> {
+    select_chunk_axis_at(meta, method, force_index_column, chrono::Utc::now()).map(|d| d.axis)
+}
+
+/// Same as [`select_chunk_axis`] with an injected clock; also returns the reason.
+pub fn select_chunk_axis_at(
+    meta: &TableMeta,
+    method: ChunkMethod,
+    force_index_column: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<AxisDecision> {
+    let decide = |axis, reason| Ok(AxisDecision { axis, reason });
     if let Some(col_name) = force_index_column {
         let col = meta.column(col_name).ok_or_else(|| {
             Error::InvalidInput(format!(
@@ -104,26 +195,32 @@ pub fn select_chunk_axis(
             ))
         })?;
         let idx_name = find_index_leading_with(meta, &col.name).map(|i| i.name.clone());
-        return Ok(ChunkAxis::Index {
-            column: col.name.clone(),
-            oracle_type: col.oracle_type.clone(),
-            index_name: idx_name,
-        });
+        return decide(
+            ChunkAxis::Index {
+                column: col.name.clone(),
+                oracle_type: col.oracle_type.clone(),
+                index_name: idx_name,
+            },
+            "index: forced by user override",
+        );
     }
 
     let must_use_index = meta.is_iot
         || meta.is_view
         || matches!(method, ChunkMethod::Histogram | ChunkMethod::IndexFfs);
     if !must_use_index {
-        return Ok(ChunkAxis::RowId);
+        return Ok(auto_heap_axis(meta, now));
     }
 
     if let Some((col, idx)) = choose_best_index_column(meta) {
-        return Ok(ChunkAxis::Index {
-            column: col.name.clone(),
-            oracle_type: col.oracle_type.clone(),
-            index_name: Some(idx.name.clone()),
-        });
+        return decide(
+            ChunkAxis::Index {
+                column: col.name.clone(),
+                oracle_type: col.oracle_type.clone(),
+                index_name: Some(idx.name.clone()),
+            },
+            "index: required by IOT/view/method",
+        );
     }
 
     // Views have no indexes in *_INDEXES; fall back to PK/UK or first numeric/date column.
@@ -131,11 +228,14 @@ pub fn select_chunk_axis(
         && let Some(first) = uk.first()
         && let Some(col) = meta.column(first)
     {
-        return Ok(ChunkAxis::Index {
-            column: col.name.clone(),
-            oracle_type: col.oracle_type.clone(),
-            index_name: None,
-        });
+        return decide(
+            ChunkAxis::Index {
+                column: col.name.clone(),
+                oracle_type: col.oracle_type.clone(),
+                index_name: None,
+            },
+            "index: required by IOT/view/method (no index metadata)",
+        );
     }
 
     if let Some(col) = meta
@@ -144,11 +244,14 @@ pub fn select_chunk_axis(
         .find(|c| c.oracle_type.is_preferred_index_chunk_type())
         .or_else(|| meta.columns.first())
     {
-        return Ok(ChunkAxis::Index {
-            column: col.name.clone(),
-            oracle_type: col.oracle_type.clone(),
-            index_name: None,
-        });
+        return decide(
+            ChunkAxis::Index {
+                column: col.name.clone(),
+                oracle_type: col.oracle_type.clone(),
+                index_name: None,
+            },
+            "index: required by IOT/view/method (no index metadata)",
+        );
     }
 
     Err(Error::InvalidInput(format!(
@@ -527,7 +630,19 @@ pub fn plan_chunks(
     meta: &TableMeta,
     req: &PlanRequest,
 ) -> Result<Vec<Split>> {
-    let axis = select_chunk_axis(meta, req.method, req.force_index_column.as_deref())?;
+    let decision = select_chunk_axis_at(
+        meta,
+        req.method,
+        req.force_index_column.as_deref(),
+        chrono::Utc::now(),
+    )?;
+    tracing::info!(
+        table = %req.table_label,
+        axis = ?decision.axis,
+        reason = decision.reason,
+        "chunk axis selected"
+    );
+    let axis = decision.axis;
     let total_chunks = req
         .target_chunks
         .unwrap_or_else(|| target_chunk_count(req.method, req.reader_count, req.oversplit_factor))
@@ -955,6 +1070,135 @@ mod tests {
             ChunkAxis::Index { column, .. } => assert_eq!(column, "UPDATED_AT"),
             ChunkAxis::RowId => panic!("forced column must use index chunking"),
         }
+    }
+
+    fn now() -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    /// Heap table with fresh stats and a PK on SEQ_NO whose CF equals `cf`.
+    fn auto_meta(cf: Option<u64>) -> TableMeta {
+        let mut m = sample_table_meta(false, false);
+        m.stats.last_analyzed = Some(now() - chrono::Duration::days(1));
+        m.indexes.retain(|i| i.name == "PK_SEQ");
+        m.indexes[0].clustering_factor = cf;
+        m
+    }
+
+    fn reason(m: &TableMeta) -> &'static str {
+        auto_heap_axis(m, now()).reason
+    }
+
+    #[test]
+    fn auto_axis_decision_table() {
+        // Ordered data: CF 1200 <= 2 x 1000 blocks -> index on the PK.
+        let m = auto_meta(Some(1200));
+        let d = auto_heap_axis(&m, now());
+        assert!(
+            matches!(&d.axis, ChunkAxis::Index { column, index_name, .. }
+            if column == "SEQ_NO" && index_name.as_deref() == Some("PK_SEQ"))
+        );
+        assert!(d.reason.starts_with("index:"));
+        // Boundary: exactly 2 x BLOCKS is still index, one more is ROWID.
+        assert!(matches!(
+            auto_heap_axis(&auto_meta(Some(2000)), now()).axis,
+            ChunkAxis::Index { .. }
+        ));
+        assert_eq!(
+            auto_heap_axis(&auto_meta(Some(2001)), now()).axis,
+            ChunkAxis::RowId
+        );
+        // Shuffled data (CF ~ rows) and missing CF -> ROWID.
+        assert_eq!(
+            auto_heap_axis(&auto_meta(Some(9_000_000)), now()).axis,
+            ChunkAxis::RowId
+        );
+        assert!(reason(&auto_meta(None)).contains("CF missing"));
+        // Missing / stale / empty stats -> ROWID.
+        let mut m = auto_meta(Some(1000));
+        m.stats.last_analyzed = None;
+        assert!(reason(&m).contains("missing table statistics"));
+        let mut m = auto_meta(Some(1000));
+        m.stats.blocks = None;
+        assert!(reason(&m).contains("missing table statistics"));
+        let mut m = auto_meta(Some(1000));
+        m.stats.num_rows = None;
+        assert!(reason(&m).contains("missing table statistics"));
+        let mut m = auto_meta(Some(1000));
+        m.stats.blocks = Some(0);
+        assert!(reason(&m).contains("empty"));
+        let mut m = auto_meta(Some(1000));
+        m.stats.last_analyzed =
+            Some(now() - chrono::Duration::days(AUTO_AXIS_MAX_STATS_AGE_DAYS + 1));
+        assert!(reason(&m).contains("stale"));
+        let mut m = auto_meta(Some(1000));
+        m.stats.last_analyzed = Some(now() - chrono::Duration::days(AUTO_AXIS_MAX_STATS_AGE_DAYS));
+        assert!(matches!(
+            auto_heap_axis(&m, now()).axis,
+            ChunkAxis::Index { .. }
+        ));
+        // Partitioned -> ROWID.
+        let mut m = auto_meta(Some(1000));
+        m.partitioned = true;
+        assert!(reason(&m).contains("partitioned"));
+        // Composite unique index, non-unique index, string leading column -> ROWID.
+        let mut m = auto_meta(Some(1000));
+        m.indexes[0].columns = vec!["SEQ_NO".into(), "LOT_ID".into()];
+        assert!(reason(&m).contains("no single-column"));
+        let mut m = auto_meta(Some(1000));
+        m.indexes[0].unique = false;
+        m.indexes[0].is_primary_key = false;
+        assert!(reason(&m).contains("no single-column"));
+        let mut m = auto_meta(Some(1000));
+        m.indexes[0].columns = vec!["LOT_ID".into()];
+        assert!(reason(&m).contains("no single-column"));
+        // A UK is accepted; the PK wins over a UK when both qualify.
+        let mut m = auto_meta(Some(1000));
+        m.indexes[0].is_primary_key = false;
+        assert!(matches!(
+            auto_heap_axis(&m, now()).axis,
+            ChunkAxis::Index { .. }
+        ));
+        let mut m = auto_meta(Some(1500));
+        m.indexes.push(IndexMeta {
+            name: "UK_TS".into(),
+            unique: true,
+            is_primary_key: false,
+            columns: vec!["UPDATED_AT".into()],
+            clustering_factor: Some(900),
+            distinct_keys: None,
+            leaf_blocks: None,
+        });
+        assert!(matches!(&auto_heap_axis(&m, now()).axis,
+            ChunkAxis::Index { index_name, .. } if index_name.as_deref() == Some("PK_SEQ")));
+    }
+
+    #[test]
+    fn select_axis_precedence_override_iot_and_auto() {
+        let mut m = auto_meta(Some(1000));
+        // Auto picks index for ordered heap...
+        let d = select_chunk_axis_at(&m, ChunkMethod::SampleBlock, None, now()).unwrap();
+        assert!(matches!(d.axis, ChunkAxis::Index { .. }));
+        // ...forced override reports its own reason and column.
+        let d =
+            select_chunk_axis_at(&m, ChunkMethod::SampleBlock, Some("updated_at"), now()).unwrap();
+        assert!(matches!(&d.axis, ChunkAxis::Index { column, .. } if column == "UPDATED_AT"));
+        assert!(d.reason.contains("override"));
+        // IOT stays index regardless of stats.
+        m.is_iot = true;
+        m.stats = TableStats::default();
+        let d = select_chunk_axis_at(&m, ChunkMethod::SampleBlock, None, now()).unwrap();
+        assert!(matches!(d.axis, ChunkAxis::Index { .. }));
+        // Fake planner: an ordered heap with fresh stats is planned on the index axis,
+        // a shuffled one on ROWID, via the same entry point plan_chunks uses.
+        let ordered = auto_meta(Some(1100));
+        let shuffled = auto_meta(Some(8_000_000));
+        let a = select_chunk_axis_at(&ordered, ChunkMethod::SampleBlock, None, now()).unwrap();
+        let b = select_chunk_axis_at(&shuffled, ChunkMethod::SampleBlock, None, now()).unwrap();
+        assert!(matches!(a.axis, ChunkAxis::Index { .. }));
+        assert_eq!(b.axis, ChunkAxis::RowId);
     }
 
     #[test]

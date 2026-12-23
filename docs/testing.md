@@ -78,6 +78,8 @@ Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 
 
 ### CDC time capture (Tier 0 and Tier 1)
 
+Automatic ROWID-vs-index axis (design 7.2): Tier 0 unit tests `auto_axis_decision_table` and `select_axis_precedence_override_iot_and_auto` in `dse-source-oracle` cover every branch of the decision with an injected clock. Tier 1 `oracle-source` extends `planner_coverage_sum_of_chunks_equals_count_star` with an ordered-insert 20,000-row table (expects the PK index axis) and a shuffled one (expects ROWID); both plans must read every row. The extension adds about 2 s.
+
 Time capture (`cdc_capture.mode = time`, see [CDC time capture](cdc-time-capture.md)) has three test layers, all wired into the tiers above:
 
 * Tier 0 simulation: `cargo test --offline -p dse-engine --test time_capture` (about 1 to 4 s). It covers a fresh table, a late commit captured exactly once, a crash between the log write and the checkpoint, a burst wider than `max_span` after an outage, a deleted queue row that pauses the table with `DSE-013`, tables with and without B rows and with `CDC_SCN`, the serial to time rebaseline (and the refusals), a database clock stepping back, and a seeded random workload (4 seeds × B rows on/off, with late commits, crashes, outages and SCN-ordered clock steps).

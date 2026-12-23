@@ -197,9 +197,15 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 
 ### 7.2 切塊方式
 
-**預設用 ROWID 切塊**：`WHERE ROWID >= :lo AND ROWID < :hi`，執行計畫是 `TABLE ACCESS BY ROWID RANGE`，只連續讀這段 block，不經過 index，每個 block 只讀一次。
+**自動選軸（已實作，`planner::auto_heap_axis`）**：一般 heap 表預設用 ROWID 切塊（`WHERE ROWID >= :lo AND ROWID < :hi`，執行計畫是 `TABLE ACCESS BY ROWID RANGE`，只連續讀這段 block，不經過 index，每個 block 只讀一次）。只有同時符合下列全部條件才自動改用 index 切塊（`WHERE k >= :lo AND k < :hi`），任何一項不確定就用 ROWID：
 
-以下情況改用 **index 切塊**（`WHERE k >= :lo AND k < :hi`）：IOT、view，或使用者指定。選 index 時看 PK / UK 的第一個欄位（數字或日期優先）、值的分佈，以及 `CLUSTERING_FACTOR` 是否接近表的 `BLOCKS`（越接近，用 index 切越好）。
+- 不是分區表（分區表一律 ROWID：表層級的統計說不出每個分區裡資料的實體順序，local index 在表層級也沒有 `CLUSTERING_FACTOR`）。
+- 表統計齊全：`NUM_ROWS`、`BLOCKS`（大於 0）、`LAST_ANALYZED` 都有，而且 `LAST_ANALYZED` 距今不超過 `AUTO_AXIS_MAX_STATS_AGE_DAYS`（30 天）。缺少或過舊就用 ROWID。
+- 有單欄位的 PK / UK index，第一欄是 NUMBER / DATE / TIMESTAMP，且 `ALL_INDEXES.CLUSTERING_FACTOR` 有值並且 `<= 2 x BLOCKS`（常數 `AUTO_INDEX_CF_MAX_BLOCKS_RATIO_X100` = 200），代表資料大致依 index 順序存放。多個符合時 PK 優先，再比 CF 小的。複合 key、非唯一 index、字串欄位都不自動採用。
+
+不需要 DBA 權限（只讀 `ALL_TABLES` / `ALL_INDEXES`，用 bind 變數）。IOT、view 一律 index；使用者指定欄位（`force_index_column`）永遠優先。選到的軸和原因會用 `tracing::info!`（"chunk axis selected"）記在 log 裡。目前只看表的統計時間，不看 index 自己的 `LAST_ANALYZED`，也不看 `ALL_TAB_MODIFICATIONS`，所以統計在 30 天內但資料已大量改動時，仍可能誤判；誤判只影響切塊效率，不影響正確性（兩種軸都保證左閉右開、不重疊、不遺漏）。
+
+選 index 時看 PK / UK 的第一個欄位（數字或日期優先）、值的分佈，以及 `CLUSTERING_FACTOR` 是否接近表的 `BLOCKS`（越接近，用 index 切越好）。
 
 兩種切法的共同規則：
 
