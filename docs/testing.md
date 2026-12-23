@@ -78,7 +78,7 @@ Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 
 
 ### CDC time capture (Tier 0 and Tier 1)
 
-Automatic ROWID-vs-index axis (design 7.2): Tier 0 unit tests `auto_axis_decision_table` and `select_axis_precedence_override_iot_and_auto` in `dse-source-oracle` cover every branch of the decision with an injected clock. Tier 1 `oracle-source` extends `planner_coverage_sum_of_chunks_equals_count_star` with an ordered-insert 20,000-row table (expects the PK index axis) and a shuffled one (expects ROWID); both plans must read every row. The extension adds about 2 s.
+Automatic ROWID-vs-index axis (design 7.2): Tier 0 unit tests `auto_axis_decision_table`, `extents_keeps_rowid_for_ordered_heap_and_snapshot_requests_never_mismatch` and `select_axis_precedence_override_iot_and_auto` in `dse-source-oracle` cover every branch of the decision with an injected clock. Tier 1 `oracle-source` extends `planner_coverage_sum_of_chunks_equals_count_star` with an ordered-insert 20,000-row table (expects the PK index axis) and a shuffled one (expects ROWID); both plans must read every row. The extension adds about 2 s.
 
 Time capture (`cdc_capture.mode = time`, see [CDC time capture](cdc-time-capture.md)) has three test layers, all wired into the tiers above:
 

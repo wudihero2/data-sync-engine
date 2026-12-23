@@ -197,7 +197,7 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 
 ### 7.2 切塊方式
 
-**自動選軸（已實作，`planner::auto_heap_axis`）**：一般 heap 表預設用 ROWID 切塊（`WHERE ROWID >= :lo AND ROWID < :hi`，執行計畫是 `TABLE ACCESS BY ROWID RANGE`，只連續讀這段 block，不經過 index，每個 block 只讀一次）。只有同時符合下列全部條件才自動改用 index 切塊（`WHERE k >= :lo AND k < :hi`），任何一項不確定就用 ROWID：
+**自動選軸（已實作，`planner::auto_heap_axis`）**：一般 heap 表預設用 ROWID 切塊（`extents` 方法永遠用 ROWID，CF 規則只套用在 `sample_block`）（`WHERE ROWID >= :lo AND ROWID < :hi`，執行計畫是 `TABLE ACCESS BY ROWID RANGE`，只連續讀這段 block，不經過 index，每個 block 只讀一次）。只有同時符合下列全部條件才自動改用 index 切塊（`WHERE k >= :lo AND k < :hi`），任何一項不確定就用 ROWID：
 
 - 不是分區表（分區表一律 ROWID：表層級的統計說不出每個分區裡資料的實體順序，local index 在表層級也沒有 `CLUSTERING_FACTOR`）。
 - 表統計齊全：`NUM_ROWS`、`BLOCKS`（大於 0）、`LAST_ANALYZED` 都有，而且 `LAST_ANALYZED` 距今不超過 `AUTO_AXIS_MAX_STATS_AGE_DAYS`（30 天）。缺少或過舊就用 ROWID。

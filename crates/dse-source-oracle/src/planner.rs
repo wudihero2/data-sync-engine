@@ -209,6 +209,11 @@ pub fn select_chunk_axis_at(
         || meta.is_view
         || matches!(method, ChunkMethod::Histogram | ChunkMethod::IndexFfs);
     if !must_use_index {
+        // Extents is ROWID-only and exact (no table read), so it keeps ROWID. The CF rule
+        // applies to the SampleBlock plan only.
+        if method == ChunkMethod::Extents {
+            return decide(ChunkAxis::RowId, "rowid: extents available");
+        }
         return Ok(auto_heap_axis(meta, now));
     }
 
@@ -1173,6 +1178,26 @@ mod tests {
         });
         assert!(matches!(&auto_heap_axis(&m, now()).axis,
             ChunkAxis::Index { index_name, .. } if index_name.as_deref() == Some("PK_SEQ")));
+    }
+
+    #[test]
+    fn extents_keeps_rowid_for_ordered_heap_and_snapshot_requests_never_mismatch() {
+        let m = auto_meta(Some(1000));
+        let d = select_chunk_axis_at(&m, ChunkMethod::Extents, None, now()).unwrap();
+        assert_eq!(d.axis, ChunkAxis::RowId);
+        assert_eq!(d.reason, "rowid: extents available");
+        let d = select_chunk_axis_at(&m, ChunkMethod::SampleBlock, None, now()).unwrap();
+        assert!(matches!(d.axis, ChunkAxis::Index { .. }));
+        // Every request built for an ordered heap table resolves to an axis its method accepts:
+        // Extents is never paired with the index axis (plan_single_unit would reject it).
+        let reqs = build_snapshot_plan_requests(&m, 1, "t", 8, std::time::Duration::from_secs(5));
+        assert_eq!(reqs[0].method, ChunkMethod::Extents);
+        for r in &reqs {
+            let d = select_chunk_axis_at(&m, r.method, None, now()).unwrap();
+            if r.method == ChunkMethod::Extents {
+                assert_eq!(d.axis, ChunkAxis::RowId);
+            }
+        }
     }
 
     #[test]
