@@ -5,10 +5,14 @@ use crate::schema::{DorisLocation, engine_schema, table_ddl};
 use crate::source::OracleEngineSource;
 use dse_core::Result;
 use dse_core::meta_columns::MetaColumnNames;
+use dse_core::{CdcCaptureMode, CdcCaptureSpec};
 use dse_engine::TableSchema;
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::{DdlOptions, DdlReport, TableDdl};
-use dse_source_oracle::{CdcColumnNames, SourceSchema, SourceSchemaOptions, TableMeta};
+use dse_source_oracle::{
+    CdcColumnNames, CdcTimeColumnNames, SourceSchema, SourceSchemaOptions, TableMeta,
+    TimeCaptureDstCheck,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::warn;
@@ -31,6 +35,28 @@ pub struct TableSpec {
     pub ddl_options: DdlOptions,
     /// Optional per-table CDC flush `max_wait` override in milliseconds (200..=60000).
     pub max_wait_ms: Option<u64>,
+    /// How the CDC queue table is captured (serial `SERIAL_ID` or time capture) and the
+    /// time-capture knobs.
+    pub cdc_capture: CdcCaptureSpec,
+    /// Operator acknowledgement of the autumn DST fall-back ordering risk (time capture on a
+    /// TZ-naive created-at column in a DST zone without `CDC_SCN`); otherwise such a table is
+    /// refused (`SourceSchema::validate_time_capture_dst_safety`).
+    pub accept_dst_fallback_risk: bool,
+}
+
+impl TableSpec {
+    pub fn is_time_capture(&self) -> bool {
+        self.cdc_capture.mode == CdcCaptureMode::Time
+    }
+
+    /// `cdc_table` as a time-capture queue description (op, created-at, optional SCN).
+    fn time_names(&self, cols: &CdcColumnNames) -> CdcTimeColumnNames {
+        CdcTimeColumnNames {
+            op_type: cols.op_type.clone(),
+            created_at: cols.created_at.clone(),
+            scn: self.cdc_capture.scn_column.clone(),
+        }
+    }
 }
 
 /// What [`bootstrap_table`] found and did.
@@ -43,6 +69,36 @@ pub struct BootstrapReport {
     pub report: DdlReport,
     /// Advisory warnings for missing leading Oracle indexes on `SERIAL_ID` or `watermark_column`.
     pub index_warnings: Vec<String>,
+}
+
+/// Smallest settle window for a TZ-naive time-capture column in a DST time zone. After the
+/// autumn fall-back the wall clock repeats an hour below `hw_ts`; only the sweep finds those
+/// rows, and it reaches back `settle_window` from `hw_ts`, so the window must span the
+/// repeated hour plus a margin for late commits.
+pub const MIN_SETTLE_WINDOW_DST_SECS: u64 = 75 * 60;
+
+/// Refuse a time-capture config whose settle window cannot cover the repeated fall-back hour
+/// of a TZ-naive `created_at` in a DST-observing time zone (also with `CDC_SCN`: SCN orders
+/// rows, but the reads are by created-at).
+pub fn check_dst_settle_window(
+    table: &str,
+    created_at_has_tz: bool,
+    timezone: chrono_tz::Tz,
+    settle_window: std::time::Duration,
+    reference_year: i32,
+) -> Result<()> {
+    if created_at_has_tz
+        || settle_window.as_secs() >= MIN_SETTLE_WINDOW_DST_SECS
+        || !dse_source_oracle::timezone_observes_dst(timezone, reference_year)
+    {
+        return Ok(());
+    }
+    Err(dse_core::Error::InvalidInput(format!(
+        "table {table}: time capture on a TZ-naive created-at column in DST time zone \
+         '{timezone}' needs settle_window_secs >= {MIN_SETTLE_WINDOW_DST_SECS} (got {}) so the \
+         sweep covers the repeated autumn fall-back hour",
+        settle_window.as_secs()
+    )))
 }
 
 /// Returns `true` when `meta.indexes` contains an index whose leading (first) column matches
@@ -68,6 +124,8 @@ pub fn check_leading_indexes(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     match &spec.mode {
+        // Time capture refuses a queue table without a created-at index (`with_time_cdc_table`).
+        SyncMode::Cdc if spec.is_time_capture() => {}
         SyncMode::Cdc => {
             if let (Some(cdc_m), Some((_, cols))) = (cdc_meta, &spec.cdc_table)
                 && !has_leading_index(cdc_m, &cols.serial_id)
@@ -120,7 +178,29 @@ pub async fn bootstrap_table(
             .client()
             .table_metadata_fresh(&spec.owner, cdc_table)
             .await?;
-        source_schema = source_schema.with_cdc_table(&cm, cols)?;
+        source_schema = if spec.is_time_capture() {
+            let names = spec.time_names(&cols);
+            let s = source_schema.with_time_cdc_table(&cm, names)?;
+            check_dst_settle_window(
+                &spec.table,
+                s.cdc_table()?.created_at_type.has_explicit_tz(),
+                s.timezone,
+                spec.cdc_capture.time_config()?.settle_window,
+                chrono::Datelike::year(&chrono::Utc::now()),
+            )?;
+            match s.validate_time_capture_dst_safety(spec.accept_dst_fallback_risk)? {
+                TimeCaptureDstCheck::Safe => {}
+                TimeCaptureDstCheck::AcceptedWithRisk { timezone, .. } => warn!(
+                    table = %spec.table,
+                    timezone = %timezone,
+                    "time capture on a TZ-naive created-at column in a DST time zone without \
+                     CDC_SCN: the autumn fall-back hour may be ordered wrongly (risk accepted)"
+                ),
+            }
+            s
+        } else {
+            source_schema.with_cdc_table(&cm, cols)?
+        };
         Some(cm)
     } else {
         None
@@ -152,6 +232,11 @@ pub async fn bootstrap_table(
         spec.ddl_options.clone(),
     );
     let report = ddl.ensure(doris).await?;
+    if spec.is_time_capture() {
+        // Time capture writes `cdc_rowid`; a log created before that column existed must get
+        // it through the gated add-missing operation first (checked, never altered here).
+        ddl.require_optional_log_columns(doris).await?;
+    }
     Ok(BootstrapReport {
         source_schema,
         schema,
@@ -179,6 +264,7 @@ impl BootstrapReport {
             meta_version: spec.meta_version,
             epoch_start_serial: None,
             max_wait_ms: spec.max_wait_ms,
+            cdc_capture: spec.cdc_capture.clone(),
         }
     }
 }
@@ -196,23 +282,34 @@ pub async fn bootstrap_into(
     let rep = bootstrap_table(source, doris, spec).await?;
     let mut entry = rep.entry(spec, dse_engine::EngineSource::source_name(source));
     for (m, owner) in mirrors {
-        let cdc = spec
-            .cdc_table
-            .as_ref()
-            .map(|(t, c)| (t.as_str(), c.clone()));
-        let ms = m
-            .client()
-            .source_schema(owner, &spec.source_table, cdc, &spec.schema_options)
-            .await
-            .map_err(|error| {
-                mirror_schema_error(
-                    error,
-                    &spec.table,
-                    owner,
-                    &spec.source_table,
-                    dse_engine::EngineSource::source_name(*m),
-                )
-            })?;
+        let ms = match &spec.cdc_table {
+            Some((t, c)) if spec.is_time_capture() => {
+                m.client()
+                    .source_schema_time_cdc(
+                        owner,
+                        &spec.source_table,
+                        t,
+                        spec.time_names(c),
+                        &spec.schema_options,
+                    )
+                    .await
+            }
+            cdc => {
+                let cdc = cdc.as_ref().map(|(t, c)| (t.as_str(), c.clone()));
+                m.client()
+                    .source_schema(owner, &spec.source_table, cdc, &spec.schema_options)
+                    .await
+            }
+        }
+        .map_err(|error| {
+            mirror_schema_error(
+                error,
+                &spec.table,
+                owner,
+                &spec.source_table,
+                dse_engine::EngineSource::source_name(*m),
+            )
+        })?;
         let mirror_schema = engine_schema(&ms, &spec.table, spec.meta.clone(), None)?;
         if mirror_schema.columns != rep.schema.columns
             || mirror_schema.unique_key != rep.schema.unique_key
@@ -249,6 +346,27 @@ pub fn mirror_schema_error(
             "table '{table}': {owner}.{source_table} not found or not visible in mirror source '{mirror}' of source_group (every table of a group must exist in each mirror)"
         )),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod dst_settle_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn dst_naive_columns_need_a_settle_window_over_the_repeated_hour() {
+        let la = chrono_tz::America::Los_Angeles;
+        let short = Duration::from_secs(900);
+        let long = Duration::from_secs(MIN_SETTLE_WINDOW_DST_SECS);
+        let err = check_dst_settle_window("T", false, la, short, 2026).unwrap_err();
+        assert!(
+            err.to_string().contains("settle_window_secs >= 4500"),
+            "{err}"
+        );
+        check_dst_settle_window("T", false, la, long, 2026).unwrap();
+        check_dst_settle_window("T", true, la, short, 2026).unwrap();
+        check_dst_settle_window("T", false, chrono_tz::Asia::Taipei, short, 2026).unwrap();
     }
 }
 
@@ -314,6 +432,8 @@ mod mirror_error_tests {
             },
             ddl_options: DdlOptions::default(),
             max_wait_ms: None,
+            cdc_capture: CdcCaptureSpec::default(),
+            accept_dst_fallback_risk: false,
         };
 
         // CDC without leading SERIAL_ID index -> warns (even if SERIAL_ID is 2nd column).

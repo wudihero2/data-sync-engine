@@ -167,7 +167,7 @@
 
 ---
 
-## 3. 告警代碼對照表（`DSE-001` ~ `DSE-012`）
+## 3. 告警代碼對照表（`DSE-001` ~ `DSE-013`）
 
 所有系統告警皆定義於 `dse-ops` 的統一目錄，可於主控台 `/notifications` 或 `GET /api/v1/alerts/catalogue` 查閱，並透過 Webhook（帶 `X-Dse-Signature` HMAC-SHA256 簽章與 `X-Dse-Alert-Code` / `X-Dse-Severity` 標頭）或 SMTP（STARTTLS）送出。設定新通道後請務必點擊「發送測試告警（Send Test Alert）」（免覆核、會寫入 `notification.test` 稽核）驗證端對端連通。
 
@@ -185,6 +185,7 @@
 | `DSE-010` | `warning` | 高風險作業待雙人覆核（Approval Pending） | 有新的 `DataInit` / `SwitchSource` / `Replay` / `Purge` / `RenameMetaColumns` 申請單進入 `Pending` | 操作員於主控台或 CLI 送出高風險變更 | 另一位 `approver` / `admin` 登入 `/approvals` 檢視影響預覽並核准或駁回 |
 | `DSE-011` | `warning` | 資料品質比對無法判定（DQ Inconclusive） | DQ 檢查回報 `inconclusive`：沒有比對到任何資料（例如 `cdc_vs_log` 時 CDC 表是空的），所以不算通過 | CDC 表映射錯誤或來源已清空、比對窗口內沒有資料、指紋設定不符 | 看告警詳情的 `summary` 原因；依第 4.3 節確認 CDC 表映射與指紋設定後重跑檢查，確認來源真的沒有資料時才可忽略 |
 | `DSE-012` | `warning` | 工作項目執行失敗（Work Item Failed） | Worker 上報 `dse_worker_work_items_failed_total` 增加 | 單一作業執行失敗（Oracle/Doris 錯誤、權限不足或參數無效） | 依第 1.2 節於 `/jobs` 檢視失敗項目與錯誤詳情，排除原因後重新送審或重試 |
+| `DSE-013` | `critical` | 時間擷取佇列列被刪除（Time Capture Rows Deleted） | 時間擷取（`cdc_capture.mode = time`）的結算掃描發現某個時間桶在 Oracle 佇列表的列數少於已寫入 log 的列數 | 有人在結算窗口內刪除佇列列（含 purge 腳本）、`ALTER TABLE ... MOVE` / `SHRINK SPACE` 改變了 ROWID | 該表的時間擷取已暫停；確認佇列表沒有被刪除或搬移，必要時用 DQ 比對 raw 與來源；排除原因後依 `docs/cdc-time-capture.md` 重新建立基準 |
 
 ### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
 

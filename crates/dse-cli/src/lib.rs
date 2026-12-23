@@ -810,6 +810,53 @@ async fn execute(
                     .map_err(io_err)?;
                 }
             }
+            TablesAction::CdcCapture(args) => {
+                let seg = validate_path_segment("table name", &args.name)?;
+                let mut payload = json!({ "mode": args.mode });
+                for (k, v) in [
+                    ("settle_window_secs", args.settle_window_secs),
+                    ("sweep_interval_secs", args.sweep_interval_secs),
+                    ("safety_lag_ms", args.safety_lag_ms),
+                    ("max_span_secs", args.max_span_secs),
+                ] {
+                    if let Some(v) = v {
+                        payload[k] = json!(v);
+                    }
+                }
+                if let Some(scn) = &args.scn_column {
+                    payload["scn_column"] = json!(scn);
+                }
+                if let Some(reason) = &args.reason {
+                    payload["reason"] = json!(reason);
+                }
+                if args.accept_dst_fallback_risk {
+                    payload["accept_dst_fallback_risk"] = json!(true);
+                }
+                // 200: the table (applied); 202: an approval request (identity-level change).
+                let v: Value = api
+                    .post_json(&format!("/api/v1/tables/{seg}/cdc-capture"), &payload)
+                    .await?;
+                if cli.json {
+                    write_json(out, &v).map_err(io_err)?;
+                } else if v.get("action").is_some() {
+                    writeln!(
+                        out,
+                        "cdc capture change of '{seg}' needs two-person approval: request #{} \
+                         is pending; restart the table's CDC stream after it is approved",
+                        v.get("id").and_then(Value::as_u64).unwrap_or_default()
+                    )
+                    .map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "table '{seg}' cdc capture set to {} (version={}); restart its CDC \
+                         stream to apply",
+                        args.mode,
+                        v.get("version").and_then(Value::as_u64).unwrap_or_default()
+                    )
+                    .map_err(io_err)?;
+                }
+            }
             TablesAction::Bootstrap { name } => {
                 let seg = validate_path_segment("table name", &name)?;
                 let status: BootstrapStatusItem = api

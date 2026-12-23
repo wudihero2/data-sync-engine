@@ -30,6 +30,7 @@ pub mod checkpoint;
 pub mod clock;
 pub mod fakes;
 pub mod jobs;
+pub mod native_time;
 pub mod ops_metrics;
 pub mod payload;
 pub mod row;
@@ -63,7 +64,7 @@ pub use traits::{
     ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, DEFAULT_ROWID_RANGE_LIMIT, EngineSource,
     LogBatch, LogSink, LogWriteReceipt, MAX_ROWID_RANGE_LIMIT, OOM_ERROR_TAG,
     ROWID_RANGE_TRUNCATED_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, ShadowMarker,
-    SwapReceipt, SwapTarget, is_oom_error, is_rowid_range_truncated,
+    SwapReceipt, SwapTarget, TimeProbe, TimeRowidPage, is_oom_error, is_rowid_range_truncated,
 };
 pub use write_gate::{
     DEFAULT_WRITE_GATE_SLOTS, ExclusiveWritePermit, SharedWritePermit, WriteGate, write_gate_scope,

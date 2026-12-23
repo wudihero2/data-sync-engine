@@ -208,6 +208,41 @@ pub enum TablesAction {
     Bootstrap {
         name: String,
     },
+    /// Set a CDC table's capture mode (`serial` or `time`) and time-capture knobs. Switching
+    /// to `time` runs the preflight (created-at index, log `cdc_rowid`) and refuses on failure;
+    /// restart the table's CDC stream afterwards.
+    CdcCapture(TableCdcCaptureArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct TableCdcCaptureArgs {
+    pub name: String,
+    /// `serial` or `time`.
+    #[arg(long)]
+    pub mode: String,
+    /// Settle window in seconds (multiple of 60; default 7200).
+    #[arg(long)]
+    pub settle_window_secs: Option<u64>,
+    /// Seconds between sweeps (default 60).
+    #[arg(long)]
+    pub sweep_interval_secs: Option<u64>,
+    /// Fast-path distance behind the Oracle clock in ms (default 2000).
+    #[arg(long)]
+    pub safety_lag_ms: Option<u64>,
+    /// Widest single fast-path range in seconds (default 300).
+    #[arg(long)]
+    pub max_span_secs: Option<u64>,
+    /// Optional queue-table SCN column used as the order value (e.g. `CDC_SCN`).
+    #[arg(long)]
+    pub scn_column: Option<String>,
+    /// Reason for a change that needs two-person approval (mode, SCN column, or a smaller
+    /// settle window); such a change is filed as an approval request.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Accept the autumn DST fall-back ordering risk (TZ-naive created-at column in a DST
+    /// zone without an SCN column); needs approval.
+    #[arg(long, default_value_t = false)]
+    pub accept_dst_fallback_risk: bool,
 }
 
 #[derive(Debug, Args)]

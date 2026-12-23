@@ -19,7 +19,7 @@ use dse_core::traits::{
     ConcurrencyLimiter, ConfigStore, Lease, Notifier, SecretProvider, Source, SourceCapabilities,
 };
 use dse_core::{Error, RecordBatch, Result, Split};
-use dse_engine::EngineSource;
+use dse_engine::{EngineSource, TimeProbe, TimeRowidPage};
 use dse_jobs::{JobAction, JobSpec};
 use dse_ops::{AlertEvent, AlertKind, AlertSeverity};
 use dse_pipeline::bootstrap::bootstrap_into;
@@ -215,7 +215,9 @@ impl Notifier for WorkerNotifierBridge {
 
     async fn notify(&self, subject: &str, message: &str) -> Result<()> {
         let lower = subject.to_ascii_lowercase();
-        let (kind, severity) = if lower.contains("datainit") && lower.contains("fail") {
+        let (kind, severity) = if lower.contains("dse-013") {
+            (AlertKind::TimeCaptureRowsDeleted, AlertSeverity::Critical)
+        } else if lower.contains("datainit") && lower.contains("fail") {
             (AlertKind::DataInitFailure, AlertSeverity::Critical)
         } else if lower.contains("switch") {
             (AlertKind::SwitchSourceDone, AlertSeverity::Info)
@@ -683,6 +685,70 @@ impl EngineSource for BoundedEngineSource {
     fn current_time_ms(&self) -> i64 {
         self.inner.current_time_ms()
     }
+
+    // Time-capture statements take an Oracle slot like every other source statement.
+    async fn time_probe(&self, table: &str) -> Result<TimeProbe> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self.inner.time_probe(table).await;
+        slot.release().await;
+        res
+    }
+
+    async fn read_time_range(&self, table: &str, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self.inner.read_time_range(table, lo, hi).await;
+        slot.release().await;
+        let batches = res?;
+        crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
+        Ok(batches)
+    }
+
+    async fn estimate_time_range(&self, table: &str, lo: i64, hi: i64, cap: u64) -> Result<u64> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self.inner.estimate_time_range(table, lo, hi, cap).await;
+        slot.release().await;
+        res
+    }
+
+    async fn time_bucket_counts(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<BTreeMap<i64, u64>> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self.inner.time_bucket_counts(table, lo, hi).await;
+        slot.release().await;
+        res
+    }
+
+    async fn time_rowids(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+        limit: usize,
+    ) -> Result<TimeRowidPage> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self.inner.time_rowids(table, lo, hi, limit).await;
+        slot.release().await;
+        res
+    }
+
+    async fn read_time_rowids(&self, table: &str, rowids: &[String]) -> Result<Vec<RecordBatch>> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self.inner.read_time_rowids(table, rowids).await;
+        slot.release().await;
+        let batches = res?;
+        crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
+        Ok(batches)
+    }
 }
 
 /// On-demand loader that resolves sources and sync tables from `ConfigStore`, builds their
@@ -954,7 +1020,11 @@ impl DynamicPipelineLoader {
             loaded_mirrors.push((peer_ora, peer_owner));
         }
 
-        if let Ok(mut existing) = ctx.table(table_name) {
+        // A capture-mode change re-reads the queue table description (time capture has no
+        // SERIAL_ID and needs the created-at index), so it takes the full bootstrap below.
+        if let Ok(mut existing) = ctx.table(table_name)
+            && existing.cdc_capture == tbl.cdc_capture
+        {
             let mut changed = false;
             if existing.max_wait_ms != tbl.max_wait_ms {
                 existing.max_wait_ms = tbl.max_wait_ms;
@@ -1043,6 +1113,8 @@ impl DynamicPipelineLoader {
             },
             ddl_options: self.ddl_options.clone(),
             max_wait_ms: tbl.max_wait_ms,
+            cdc_capture: tbl.cdc_capture.clone(),
+            accept_dst_fallback_risk: tbl.accept_dst_fallback_risk,
         };
         let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
             .iter()
@@ -1493,6 +1565,7 @@ mod tests {
                 meta_columns: MetaColumnNames::defaults(),
                 meta_columns_version: 1,
                 max_wait_ms: None,
+                cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
             },
             None,
@@ -1822,6 +1895,7 @@ mod tests {
             meta_version: Some(1),
             epoch_start_serial: None,
             max_wait_ms: None,
+            cdc_capture: Default::default(),
         })
         .unwrap();
         ora_src.register("mfg__lot_hist", src_schema, None);

@@ -22,7 +22,7 @@ use dse_core::{Error, RecordBatch, Result, Split};
 use dse_engine::{
     CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState, EngineSource, EnumeratorLease,
     ReaderConcurrency, ReaderRuntime, ReaderStepOutcome, TableCheckpointState, TableSchema,
-    worker_no,
+    TimeProbe, TimeRowidPage, worker_no,
 };
 use dse_jobs::CdcStreamParams;
 use std::collections::{BTreeMap, HashMap};
@@ -51,8 +51,14 @@ pub fn cdc_config(
     params: &CdcStreamParams,
     job_id: u64,
 ) -> CdcStreamConfig {
-    let table_max_wait_ms = ctx.table(&schema.table).ok().and_then(|e| e.max_wait_ms);
-    cdc_config_with_max_wait(ctx, schema, params, job_id, table_max_wait_ms)
+    let entry = ctx.table(&schema.table).ok();
+    let table_max_wait_ms = entry.as_ref().and_then(|e| e.max_wait_ms);
+    let mut cfg = cdc_config_with_max_wait(ctx, schema, params, job_id, table_max_wait_ms);
+    // Validated when the table config is stored; an invalid one fails at stream start.
+    if let Some(tc) = entry.and_then(|e| e.cdc_capture.time_config().ok()) {
+        cfg.time_capture = tc;
+    }
+    cfg
 }
 
 fn cdc_config_with_max_wait(
@@ -126,6 +132,35 @@ impl EngineSource for PrefetchSource {
     }
     fn current_time_ms(&self) -> i64 {
         self.inner.current_time_ms()
+    }
+    async fn time_probe(&self, table: &str) -> Result<TimeProbe> {
+        self.inner.time_probe(table).await
+    }
+    async fn read_time_range(&self, table: &str, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
+        self.inner.read_time_range(table, lo, hi).await
+    }
+    async fn estimate_time_range(&self, table: &str, lo: i64, hi: i64, cap: u64) -> Result<u64> {
+        self.inner.estimate_time_range(table, lo, hi, cap).await
+    }
+    async fn time_bucket_counts(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<BTreeMap<i64, u64>> {
+        self.inner.time_bucket_counts(table, lo, hi).await
+    }
+    async fn time_rowids(
+        &self,
+        table: &str,
+        lo: i64,
+        hi: i64,
+        limit: usize,
+    ) -> Result<TimeRowidPage> {
+        self.inner.time_rowids(table, lo, hi, limit).await
+    }
+    async fn read_time_rowids(&self, table: &str, rowids: &[String]) -> Result<Vec<RecordBatch>> {
+        self.inner.read_time_rowids(table, rowids).await
     }
 }
 
@@ -247,6 +282,7 @@ impl CdcHandle {
             self.job_id,
             entry.max_wait_ms,
         );
+        cfg.time_capture = entry.cdc_capture.time_config()?;
         cfg.notify_oom_pause = false;
         let mut job = CdcStreamJob::start(
             cfg,

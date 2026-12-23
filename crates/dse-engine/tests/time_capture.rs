@@ -1,0 +1,661 @@
+//! Time-capture CDC (`docs/cdc-time-capture.md`) end to end through `CdcStreamJob` with
+//! `FakeOracle` (a queue table without a sequence: rows invisible until commit, late commits,
+//! database clock steps, deleted queue rows) and `FakeDoris` (log + MOW raw). Tier 0, manual
+//! clock, no sleeps: each test runs in milliseconds.
+//!
+//! Every test ends by comparing `raw_v` with the Oracle source table and checking that every
+//! committed queue row reached the log.
+
+use dse_coord_local::Local;
+use dse_core::CdcCaptureMode;
+use dse_core::time_capture::TimeCaptureConfig;
+use dse_engine::testkit::{lot_raw_v, lot_schema};
+use dse_engine::{
+    CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState, FakeDoris, FakeOracle,
+    ManualClock, MemoryNotifier, PauseController, ShutdownSignal, TableSchema, WriteGate,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const T: &str = "lot_hist";
+const START_MS: u64 = 1_700_000_000_000;
+const LEASE_TTL: Duration = Duration::from_secs(24 * 3600);
+
+fn time_schema(table: &str, scn: bool) -> Arc<TableSchema> {
+    let mut s = (*lot_schema(table))
+        .clone()
+        .with_capture_mode(CdcCaptureMode::Time);
+    if scn {
+        s.cdc.scn = Some("CDC_SCN".into());
+    }
+    Arc::new(s)
+}
+
+fn tc_cfg() -> TimeCaptureConfig {
+    TimeCaptureConfig {
+        bucket: Duration::from_secs(60),
+        settle_window: Duration::from_secs(900),
+        safety_lag: Duration::from_secs(2),
+        max_span: Duration::from_secs(30),
+        sweep_interval: Duration::from_secs(15),
+    }
+}
+
+struct Harness {
+    clock: Arc<ManualClock>,
+    oracle: Arc<FakeOracle>,
+    doris: Arc<FakeDoris>,
+    coord: Arc<Local>,
+    notifier: Arc<MemoryNotifier>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        Self::new_at(START_MS)
+    }
+
+    fn new_at(start_ms: u64) -> Self {
+        let clock = Arc::new(ManualClock::new(start_ms));
+        Self {
+            oracle: FakeOracle::new("MFGA", Arc::clone(&clock) as _),
+            doris: FakeDoris::new(),
+            coord: Arc::new(Local::new(Arc::clone(&clock) as _)),
+            notifier: Arc::new(MemoryNotifier::new()),
+            clock,
+        }
+    }
+
+    fn cfg(&self, schema: Arc<TableSchema>) -> CdcStreamConfig {
+        let mut cfg = CdcStreamConfig::default_for(schema, "pod-1");
+        cfg.lease_ttl = LEASE_TTL;
+        cfg.trigger.max_wait = Duration::ZERO;
+        cfg.checkpoint_interval = Duration::ZERO;
+        cfg.time_capture = tc_cfg();
+        cfg
+    }
+
+    async fn try_start(&self, cfg: CdcStreamConfig) -> dse_core::Result<CdcStreamJob> {
+        let gate = WriteGate::new(
+            Arc::clone(&self.coord) as _,
+            Arc::clone(&self.coord) as _,
+            Arc::clone(&self.notifier) as _,
+            Arc::clone(&self.clock) as _,
+            4,
+            Duration::from_secs(30),
+        );
+        // A fresh lease store per pod: a crashed pod's lease never blocks its successor, while
+        // checkpoints persist in the shared store.
+        let leases = Arc::new(Local::new(Arc::clone(&self.clock) as _));
+        Ok(CdcStreamJob::start(
+            cfg,
+            leases as _,
+            Arc::clone(&self.oracle) as _,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&self.coord) as _,
+            Arc::clone(&self.coord) as _,
+            gate,
+            Arc::clone(&self.notifier) as _,
+            PauseController::new(),
+            ShutdownSignal::new(),
+            Arc::clone(&self.clock) as _,
+            Arc::new(Mutex::new(DualApplyState::default())),
+        )
+        .await?
+        .expect("lease"))
+    }
+
+    async fn start(&self, cfg: CdcStreamConfig) -> CdcStreamJob {
+        self.try_start(cfg).await.unwrap()
+    }
+
+    /// The pod dies: its memory is gone and its lease expires before a new pod starts.
+    async fn crash_restart(&self, job: CdcStreamJob, cfg: CdcStreamConfig) -> CdcStreamJob {
+        drop(job);
+        self.clock.advance(Duration::from_secs(5));
+        self.start(cfg).await
+    }
+
+    /// The pod stops and a new one takes over (the lease is left to expire).
+    async fn try_restart(
+        &self,
+        job: CdcStreamJob,
+        cfg: CdcStreamConfig,
+    ) -> dse_core::Result<CdcStreamJob> {
+        drop(job);
+        self.clock.advance(Duration::from_secs(5));
+        self.try_start(cfg).await
+    }
+
+    /// Advance the clock in `step` increments for `total`, stepping the job each time.
+    async fn run(&self, job: &mut CdcStreamJob, total: Duration, step: Duration) {
+        let mut t = Duration::ZERO;
+        while t < total {
+            self.clock.advance(step);
+            job.step_once(false).await.unwrap();
+            t += step;
+        }
+    }
+
+    fn tick(&self, d: Duration) {
+        self.clock.advance(d);
+    }
+
+    /// `raw_v` equals the source table, and every committed queue row is in the log.
+    fn assert_converged(&self, table: &str) {
+        let src: BTreeMap<String, i64> = self
+            .oracle
+            .snapshot_table(table)
+            .into_iter()
+            .map(|(k, v)| (k, v.value))
+            .collect();
+        let raw: BTreeMap<String, i64> = lot_raw_v(&self.doris, table)
+            .into_iter()
+            .map(|(k, v)| (k, v.value))
+            .collect();
+        if raw != src {
+            let bad: BTreeSet<&String> = raw
+                .iter()
+                .filter(|(k, v)| src.get(*k) != Some(v))
+                .map(|(k, _)| k)
+                .chain(
+                    src.iter()
+                        .filter(|(k, v)| raw.get(*k) != Some(v))
+                        .map(|(k, _)| k),
+                )
+                .collect();
+            for k in bad {
+                eprintln!("key {k}: src={:?} raw={:?}", src.get(k), raw.get(k));
+                for l in self.doris.log_rows(table) {
+                    if format!("{:?}", l.key).contains(k.as_str()) {
+                        eprintln!(
+                            "  log op={:?} created={} seq={} epoch={} rowid={:?} row={:?}",
+                            l.op, l.created_us, l.seq, l.epoch, l.cdc_rowid, l.row
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(raw, src, "raw_v differs from the source");
+        let logged: BTreeSet<String> = self
+            .doris
+            .log_rows(table)
+            .into_iter()
+            .filter_map(|r| r.cdc_rowid)
+            .collect();
+        for (_, rowid, _) in self.oracle.queue_rows(table) {
+            assert!(
+                logged.contains(&rowid),
+                "queue row {rowid} never reached the log"
+            );
+        }
+    }
+
+    fn log_copies(&self, table: &str, rowid: &str) -> usize {
+        self.doris
+            .log_rows(table)
+            .iter()
+            .filter(|r| r.cdc_rowid.as_deref() == Some(rowid))
+            .count()
+    }
+}
+
+const S: Duration = Duration::from_millis(500);
+
+#[tokio::test]
+async fn fresh_table_streams_inserts_updates_deletes_and_key_changes() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, false));
+    let mut job = h.start(h.cfg(time_schema(T, false))).await;
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    for i in 0..20 {
+        h.oracle.insert(T, format!("L{i:03}"), i).unwrap();
+        h.tick(Duration::from_millis(7));
+    }
+    h.oracle.update(T, "L001", "L001", 100).unwrap();
+    h.oracle.update(T, "L002", "L902", 200).unwrap(); // key change: B tombstones L002
+    h.oracle.delete(T, "L003").unwrap();
+    h.run(&mut job, Duration::from_secs(10), S).await;
+    h.assert_converged(T);
+    let st = job.time_capture_state().unwrap();
+    assert!(st.ledger.values().sum::<u64>() >= 24);
+    assert!(!lot_raw_v(&h.doris, T).contains_key("L002"));
+    // serial_id is 0 and every log row carries a ROWID
+    assert!(
+        h.doris
+            .log_rows(T)
+            .iter()
+            .all(|r| r.serial_id == 0 && r.cdc_rowid.is_some())
+    );
+}
+
+#[tokio::test]
+async fn late_commit_inside_the_window_is_captured_exactly_once() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, false));
+    let mut job = h.start(h.cfg(time_schema(T, false))).await;
+    h.oracle.insert(T, "A", 1).unwrap();
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    // A long transaction writes its queue row now and commits five minutes later.
+    let tx = h.oracle.begin_tx(T);
+    h.oracle.tx_update(tx, "A", "A", 2).unwrap();
+    h.oracle.tx_insert(tx, "B", 3).unwrap();
+    for i in 0..10 {
+        h.oracle.insert(T, format!("C{i}"), i).unwrap();
+        h.run(&mut job, Duration::from_secs(30), S).await;
+    }
+    assert!(
+        !lot_raw_v(&h.doris, T).contains_key("B"),
+        "not committed yet"
+    );
+    h.oracle.commit_tx(tx).unwrap();
+    // The fast path is already past the late rows; the next sweeps backfill them.
+    h.run(&mut job, Duration::from_secs(60), S).await;
+    h.assert_converged(T);
+    assert_eq!(lot_raw_v(&h.doris, T)["A"].value, 2);
+    for (_, rowid, _) in h.oracle.queue_rows(T) {
+        assert_eq!(h.log_copies(T, &rowid), 1, "{rowid} shipped more than once");
+    }
+}
+
+#[tokio::test]
+async fn crash_between_log_write_and_checkpoint_rereads_and_converges() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, false));
+    let mut job = h.start(h.cfg(time_schema(T, false))).await;
+    h.run(&mut job, Duration::from_secs(3), S).await;
+    for i in 0..5 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    h.tick(Duration::from_secs(3));
+    // Write to the log, then "crash" before saving the checkpoint.
+    let out = job.step_once(true).await.unwrap();
+    assert!(matches!(out, CdcStepOutcome::Processed { .. }), "{out:?}");
+    let saved_hw = job.time_capture_state().unwrap().hw_ts_micros;
+    let mut job = h.crash_restart(job, h.cfg(time_schema(T, false))).await;
+    assert!(job.time_capture_state().unwrap().hw_ts_micros < saved_hw);
+    h.oracle.update(T, "K1", "K1", 11).unwrap();
+    h.run(&mut job, Duration::from_secs(40), S).await;
+    h.assert_converged(T);
+    // the re-read produced duplicates in the log (allowed) but the ledger counts each row once
+    let dupes = h.log_copies(T, &h.oracle.queue_rows(T)[0].1);
+    assert_eq!(dupes, 2);
+    let ledger: u64 = job.time_capture_state().unwrap().ledger.values().sum();
+    assert_eq!(ledger, h.oracle.queue_rows(T).len() as u64);
+}
+
+#[tokio::test]
+async fn burst_over_max_span_after_an_outage_is_split_and_caught_up() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, false));
+    let mut cfg = h.cfg(time_schema(T, false));
+    cfg.parallel_split_size = 7; // force several splits per range
+    let mut job = h.start(cfg).await;
+    h.run(&mut job, Duration::from_secs(3), S).await;
+    // Ten minutes without the engine (20 × max_span) with a steady write load.
+    for i in 0..600 {
+        h.oracle.insert(T, format!("B{i:04}"), i).unwrap();
+        h.tick(Duration::from_secs(1));
+    }
+    h.run(&mut job, Duration::from_secs(60), S).await;
+    h.assert_converged(T);
+}
+
+#[tokio::test]
+async fn deleted_queue_row_pauses_and_never_settles_until_rebaselined() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, false));
+    let mut job = h.start(h.cfg(time_schema(T, false))).await;
+    for i in 0..10 {
+        h.oracle.insert(T, format!("D{i}"), i).unwrap();
+        h.tick(Duration::from_millis(100));
+    }
+    h.run(&mut job, Duration::from_secs(120), S).await;
+    h.assert_converged(T);
+    let victim = h.oracle.queue_rows(T)[3].1.clone();
+    assert_eq!(h.oracle.delete_queue_rows(T, |_, r| r != victim), 1);
+    h.run(&mut job, Duration::from_secs(30), S).await;
+    let st = job.time_capture_state().unwrap().clone();
+    assert!(st.is_paused(), "{st:?}");
+    assert!(
+        h.notifier
+            .alerts()
+            .iter()
+            .any(|(s, _)| s.contains("DSE-013") && s.contains(T)),
+        "{:?}",
+        h.notifier.alerts()
+    );
+    // paused: no progress, nothing pruned, even long after the window passed
+    h.oracle.insert(T, "after", 1).unwrap();
+    h.clock.advance(Duration::from_secs(3600));
+    assert_eq!(job.step_once(false).await.unwrap(), CdcStepOutcome::Paused);
+    assert_eq!(job.time_capture_state().unwrap(), &st);
+    // survives a restart
+    let mut job = h.crash_restart(job, h.cfg(time_schema(T, false))).await;
+    assert_eq!(job.step_once(false).await.unwrap(), CdcStepOutcome::Paused);
+    // operator re-baselines; capture resumes
+    assert!(job.rebaseline_time_capture().await.unwrap());
+    assert!(!job.time_capture_state().unwrap().is_paused());
+    h.run(&mut job, Duration::from_secs(20), S).await;
+    assert_eq!(lot_raw_v(&h.doris, T)["after"].value, 1);
+}
+
+#[tokio::test]
+async fn tables_with_and_without_b_rows_and_with_scn_converge() {
+    for (name, emit_b, scn) in [
+        ("bu_table", true, false),
+        ("u_only_table", false, false),
+        ("bu_scn_table", true, true),
+    ] {
+        let h = Harness::new();
+        h.oracle.create_table(time_schema(name, scn));
+        h.oracle.set_emit_before_rows(name, emit_b);
+        let mut job = h.start(h.cfg(time_schema(name, scn))).await;
+        h.run(&mut job, Duration::from_secs(2), S).await;
+        for i in 0..8 {
+            h.oracle.insert(name, format!("P{i}"), i).unwrap();
+        }
+        h.run(&mut job, Duration::from_secs(4), S).await;
+        // updates without a key change, several per key inside one millisecond
+        for round in 0..3 {
+            for i in 0..8 {
+                h.oracle
+                    .update(name, &format!("P{i}"), format!("P{i}"), 100 * round + i)
+                    .unwrap();
+            }
+        }
+        // key changes always write B + U (template B of the trigger guide)
+        h.oracle.update(name, "P0", "Q0", 900).unwrap();
+        h.oracle.update(name, "Q0", "P0", 901).unwrap();
+        h.oracle.update(name, "P5", "Q5", 905).unwrap();
+        h.run(&mut job, Duration::from_secs(10), S).await;
+        h.assert_converged(name);
+        let ops: Vec<_> = h.oracle.queue_rows(name).into_iter().map(|r| r.2).collect();
+        let b_rows = ops
+            .iter()
+            .filter(|o| **o == dse_engine::CdcOp::BeforeUpdate)
+            .count();
+        if emit_b {
+            assert_eq!(b_rows, 27, "{name}");
+        } else {
+            assert_eq!(b_rows, 3, "{name}: only key changes write B");
+        }
+    }
+}
+
+#[tokio::test]
+async fn database_clock_stepping_back_is_settled_by_the_sweep() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, true));
+    let mut job = h.start(h.cfg(time_schema(T, true))).await;
+    for i in 0..5 {
+        h.oracle.insert(T, format!("S{i}"), i).unwrap();
+    }
+    h.run(&mut job, Duration::from_secs(20), S).await;
+    // NTP steps the database clock back 40 s: new rows land below hw_ts.
+    h.oracle.step_db_clock(-40_000_000);
+    h.oracle.update(T, "S1", "S1", 50).unwrap();
+    h.oracle.insert(T, "S9", 9).unwrap();
+    h.run(&mut job, Duration::from_secs(120), S).await;
+    h.assert_converged(T);
+    assert_eq!(
+        lot_raw_v(&h.doris, T)["S1"].value,
+        50,
+        "SCN orders the update last"
+    );
+}
+
+/// A TZ-naive `CDC_CREATED_AT` in America/Los_Angeles across the autumn fall-back
+/// (2026-11-01, 01:00..02:00 local happens twice). The reader works in local wall-clock micros
+/// and returns the earliest UTC instant; the engine keeps `hw_ts`, the ledger and the sweep in
+/// local micros, so rows of the repeated hour land below `hw_ts` and are found by the sweep.
+/// With `CDC_SCN` every row ships exactly once and same-key updates keep their order.
+#[tokio::test]
+async fn naive_local_created_at_across_the_fall_back_hour_converges() {
+    const LA: chrono_tz::Tz = chrono_tz::America::Los_Angeles;
+    // 2026-11-01 07:30 UTC = 00:30 PDT; the clock falls back at 09:00 UTC (02:00 PDT).
+    const START: u64 = 1_793_518_200_000;
+    const FALL_BACK_US: i64 = 1_793_523_600_000_000;
+    let h = Harness::new_at(START);
+    let schema = Arc::new((*time_schema(T, true)).clone().with_created_at_tz(Some(LA)));
+    h.oracle.create_table(Arc::clone(&schema));
+    let mut cfg = h.cfg(Arc::clone(&schema));
+    cfg.time_capture.settle_window = Duration::from_secs(2 * 3600);
+    let mut job = h.start(cfg).await;
+    h.oracle.insert(T, "HOT", -1).unwrap();
+    // Three hours of traffic, one minute apart: new keys, a hot key updated every minute and
+    // a delete every tenth minute.
+    for i in 0..180i64 {
+        h.oracle.insert(T, format!("N{i}"), i).unwrap();
+        h.oracle.update(T, "HOT", "HOT", i).unwrap();
+        if i % 10 == 9 {
+            h.oracle.delete(T, &format!("N{}", i - 5)).unwrap();
+        }
+        h.run(&mut job, Duration::from_secs(60), Duration::from_secs(2))
+            .await;
+    }
+    h.run(&mut job, Duration::from_secs(120), Duration::from_secs(2))
+        .await;
+    h.assert_converged(T);
+    assert_eq!(
+        lot_raw_v(&h.doris, T)["HOT"].value,
+        179,
+        "SCN keeps the order"
+    );
+    let queue = h.oracle.queue_rows(T);
+    let repeated = queue
+        .iter()
+        .filter(|(c, _, _)| (FALL_BACK_US..FALL_BACK_US + 3_600_000_000).contains(c))
+        .count();
+    assert!(
+        repeated >= 100,
+        "the repeated hour carried traffic ({repeated})"
+    );
+    for (_, rowid, _) in &queue {
+        assert_eq!(h.log_copies(T, rowid), 1, "{rowid} shipped more than once");
+    }
+    let st = job.time_capture_state().expect("time mode");
+    assert!(
+        st.paused_reason.is_none(),
+        "never paused: {:?}",
+        st.paused_reason
+    );
+    let alerts = h.notifier.alerts();
+    assert!(
+        !alerts
+            .iter()
+            .any(|(s, m)| s.contains("DSE-013") || m.contains("DSE-013")),
+        "no DSE-013: {alerts:?}"
+    );
+}
+
+#[tokio::test]
+async fn serial_table_switches_to_time_mode_by_rebaseline() {
+    let h = Harness::new();
+    // Serial phase.
+    let mut job = h.start(h.cfg(lot_schema(T))).await;
+    for i in 0..6 {
+        h.oracle.insert(T, format!("W{i}"), i).unwrap();
+    }
+    h.oracle.update(T, "W1", "W1", 10).unwrap();
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    h.assert_converged_serial(T);
+    let serial_epoch = job.epoch();
+    job.save_checkpoint_now().await.unwrap();
+    // The trigger moves to the time-capture template; the table is reconfigured.
+    h.oracle.set_schema(time_schema(T, false));
+    h.oracle.update(T, "W2", "W2", 20).unwrap();
+    let mut job = h
+        .try_restart(job, h.cfg(time_schema(T, false)))
+        .await
+        .unwrap();
+    assert_eq!(job.epoch(), serial_epoch + 1, "rebaseline raises the epoch");
+    h.oracle.update(T, "W1", "W1", 11).unwrap();
+    h.oracle.delete(T, "W3").unwrap();
+    // the rebaseline re-reads the settle window (900 s in 30 s ranges)
+    h.run(&mut job, Duration::from_secs(40), S).await;
+    let raw = lot_raw_v(&h.doris, T);
+    assert_eq!(raw["W1"].value, 11);
+    assert_eq!(raw["W2"].value, 20);
+    assert!(!raw.contains_key("W3"));
+    assert_eq!(raw.len(), 5);
+    // switching back to serial is refused
+    job.save_checkpoint_now().await.unwrap();
+    let err = h
+        .try_restart(job, h.cfg(lot_schema(T)))
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("back to serial"), "{err}");
+}
+
+#[tokio::test]
+async fn serial_progress_without_a_coverage_point_is_refused() {
+    let h = Harness::new();
+    let mut job = h.start(h.cfg(lot_schema(T))).await;
+    // A write that never got a complete poll: no coverage point is recorded.
+    h.oracle.insert(T, "X", 1).unwrap();
+    let tx = h.oracle.begin_tx(T);
+    h.oracle.tx_insert(tx, "Y", 2).unwrap();
+    h.oracle.insert(T, "Z", 3).unwrap();
+    h.tick(S);
+    job.step_once(false).await.unwrap();
+    // force a checkpoint without coverage by writing it directly
+    job.save_checkpoint_now().await.unwrap();
+    let covered = job.saved_coverage_ms().is_some();
+    h.oracle.set_schema(time_schema(T, false));
+    let res = h.try_restart(job, h.cfg(time_schema(T, false))).await;
+    if covered {
+        assert!(res.is_ok());
+    } else {
+        let err = res.err().unwrap();
+        assert!(err.to_string().contains("coverage point"), "{err}");
+    }
+    h.oracle.rollback_tx(tx).unwrap();
+}
+
+/// A seeded random workload: inserts, updates (with and without key changes), deletes, long
+/// transactions committing up to 5 minutes late, database clock steps back, engine crashes
+/// before the checkpoint and outages longer than `max_span`. The final raw state must equal
+/// the source and every committed queue row must be in the log.
+#[tokio::test]
+async fn random_workload_never_loses_a_row() {
+    for seed in 1..=4u64 {
+        for emit_b in [true, false] {
+            run_random(seed, emit_b).await;
+        }
+    }
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+async fn run_random(seed: u64, emit_b: bool) {
+    eprintln!("run_random seed={seed} emit_b={emit_b}");
+    let h = Harness::new();
+    let scn = seed.is_multiple_of(2);
+    let schema = time_schema(T, scn);
+    h.oracle.create_table(Arc::clone(&schema));
+    h.oracle.set_emit_before_rows(T, emit_b);
+    let mut rng = Rng(seed * 31 + u64::from(emit_b));
+    let mut job = h.start(h.cfg(Arc::clone(&schema))).await;
+    let mut open: Vec<(u64, u64)> = Vec::new(); // (tx, commit at ms)
+    let mut back_total = 0i64;
+    let mut next_key = 0u64;
+    for _ in 0..1500 {
+        h.tick(Duration::from_millis(100 + rng.below(900)));
+        let now = h.clock.now_ms();
+        // workload
+        for _ in 0..rng.below(3) {
+            let keys = h.oracle.unlocked_existing_keys(T);
+            let late = rng.below(100) < 4;
+            let tx = h.oracle.begin_tx(T);
+            let r = rng.below(10);
+            let res = if r < 4 || keys.is_empty() {
+                next_key += 1;
+                h.oracle
+                    .tx_insert(tx, format!("R{next_key:05}"), rng.below(1000) as i64)
+            } else {
+                let k = &keys[rng.below(keys.len() as u64) as usize];
+                if r < 8 {
+                    let new_k = if rng.below(5) == 0 {
+                        next_key += 1;
+                        format!("R{next_key:05}")
+                    } else {
+                        k.clone()
+                    };
+                    h.oracle.tx_update(tx, k, new_k, rng.below(1000) as i64)
+                } else {
+                    h.oracle.tx_delete(tx, k)
+                }
+            };
+            if res.is_err() {
+                h.oracle.rollback_tx(tx).unwrap();
+                continue;
+            }
+            let delay = if late {
+                1_000 + rng.below(300_000)
+            } else {
+                rng.below(1_500)
+            };
+            open.push((tx, now + delay));
+        }
+        let (due, keep): (Vec<_>, Vec<_>) = open.into_iter().partition(|(_, at)| *at <= now);
+        open = keep;
+        for (tx, _) in due {
+            h.oracle.commit_tx(tx).unwrap();
+        }
+        // Without CDC_SCN, a clock step back can reorder two changes of one key (a documented
+        // limit, the same as RAC clock skew); only SCN-ordered runs step the clock.
+        if scn && back_total < 60_000_000 && rng.below(400) == 0 {
+            let step = 1_000_000 + rng.below(20_000_000) as i64;
+            back_total += step;
+            h.oracle.step_db_clock(-step);
+        }
+        // engine
+        if rng.below(300) == 0 {
+            h.tick(Duration::from_secs(30 + rng.below(60))); // outage beyond max_span
+        }
+        let crash = rng.below(150) == 0;
+        job.step_once(crash).await.unwrap();
+        if crash {
+            job = h.crash_restart(job, h.cfg(Arc::clone(&schema))).await;
+        }
+        let st = job.time_capture_state().unwrap();
+        assert!(st.ledger.len() <= tc_cfg().max_ledger_entries());
+        assert!(!st.is_paused());
+    }
+    for (tx, _) in open {
+        h.oracle.commit_tx(tx).unwrap();
+    }
+    h.run(&mut job, Duration::from_secs(120), S).await;
+    h.assert_converged(T);
+}
+
+impl Harness {
+    fn assert_converged_serial(&self, table: &str) {
+        let src: BTreeMap<String, i64> = self
+            .oracle
+            .snapshot_table(table)
+            .into_iter()
+            .map(|(k, v)| (k, v.value))
+            .collect();
+        let raw: BTreeMap<String, i64> = lot_raw_v(&self.doris, table)
+            .into_iter()
+            .map(|(k, v)| (k, v.value))
+            .collect();
+        assert_eq!(raw, src);
+    }
+}

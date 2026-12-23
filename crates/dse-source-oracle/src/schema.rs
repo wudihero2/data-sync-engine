@@ -37,16 +37,9 @@ pub const CDC_ROLE_SCN: &str = "cdc_scn";
 /// SQL alias and Arrow field name for `ROWIDTOCHAR(ROWID)` in time-mode CDC reads.
 pub const CDC_ROWID_ALIAS: &str = "CDC_ROWID";
 
-/// CDC capture mode for an Oracle CDC queue table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CdcCaptureMode {
-    /// Legacy sequence-driven capture (`SERIAL_ID` + hole tracking).
-    #[default]
-    Serial,
-    /// Sequence-free time-window capture (`CDC_CREATED_AT` index + `ROWID` identity).
-    Time,
-}
+/// CDC capture mode for an Oracle CDC queue table: the one shared definition in dse-core
+/// (`Serial` = `SERIAL_ID` + hole tracking, `Time` = `CDC_CREATED_AT` index + `ROWID` identity).
+pub use dse_core::time_capture::CdcCaptureMode;
 
 /// CDC roles in the order their fields are appended after the source columns.
 pub const CDC_ROLES: [MetaColumn; 3] = [
