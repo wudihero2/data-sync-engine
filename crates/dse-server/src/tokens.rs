@@ -222,7 +222,8 @@ impl ApiTokenService {
 
         let view = saved.to_view(now);
         // Audit NEVER records plaintext token or token_hash.
-        self.audit
+        if let Err(e) = self
+            .audit
             .append(AuditEntry {
                 id: 0,
                 timestamp: now,
@@ -243,7 +244,12 @@ impl ApiTokenService {
                 emergency: false,
                 reason: None,
             })
-            .await?;
+            .await
+        {
+            // Fail closed: a token whose creation cannot be audited must not stay usable.
+            let _ = self.store.revoke(saved.id, now).await;
+            return Err(e);
+        }
 
         Ok(CreatedApiToken {
             token: view,
@@ -270,9 +276,7 @@ impl ApiTokenService {
             ));
         }
         let before = existing.to_view(now);
-        let updated = self.store.revoke(id, now).await?;
-        let after = updated.to_view(now);
-
+        // Fail closed: audit first; without the row the token stays as it is.
         self.audit
             .append(AuditEntry {
                 id: 0,
@@ -280,14 +284,16 @@ impl ApiTokenService {
                 actor: actor.to_string(),
                 role: actor_role,
                 action: "token.revoke".into(),
-                target: format!("{}#{}", updated.name, updated.id),
+                target: format!("{}#{}", existing.name, existing.id),
                 before: Some(serde_json::to_value(&before).unwrap_or_default()),
-                after: Some(serde_json::to_value(&after).unwrap_or_default()),
+                after: Some(json!({"revoked": true})),
                 result: "ok".into(),
                 emergency: false,
                 reason: None,
             })
             .await?;
+        let updated = self.store.revoke(id, now).await?;
+        let after = updated.to_view(now);
 
         Ok(after)
     }

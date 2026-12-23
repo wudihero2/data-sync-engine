@@ -223,7 +223,7 @@ impl OracleConnector {
     pub async fn checkout(&self) -> Result<OracleCheckout> {
         let Some(state) = self.pool.clone() else {
             return Ok(OracleCheckout::new(
-                Arc::new(self.connect().await?),
+                Arc::new(self.connect().await?.into_raw()),
                 None,
                 self.tz,
             ));
@@ -258,7 +258,7 @@ impl OracleConnector {
 
     /// Resolve password via `SecretProvider`, connect to Oracle on a blocking thread,
     /// and apply session NLS + timezone settings. Goes through the circuit breaker.
-    pub async fn connect(&self) -> Result<oracle::Connection> {
+    pub async fn connect(&self) -> Result<OracleSession> {
         let password = self.secrets.resolve(&self.config.secret_ref).await?;
         let user = self.config.username.clone();
         let dsn = self.config.dsn.clone();
@@ -274,7 +274,7 @@ impl OracleConnector {
                         .connect()
                         .map_err(|e| e.to_string())?;
                     init_session(&conn, tz).map_err(|e| e.to_string())?;
-                    Ok(conn)
+                    Ok(OracleSession(conn))
                 })
                 .await
                 .map_err(|e| format!("Oracle connect task join error: {e}"))?
@@ -329,6 +329,145 @@ fn pool_get(
         return Err(e.to_string());
     }
     Ok(checkout)
+}
+
+/// Oracle connection handed to checkout operations: the single choke point
+/// where product SQL text reaches the `oracle` crate.
+///
+/// The SQL entry points below shadow `oracle::Connection`'s and run
+/// [`crate::sql_guard::debug_check`] first (a panic on a value literal in debug
+/// builds, nothing in release). Every other method derefs to the connection.
+#[derive(Clone, Copy)]
+pub struct OracleConn<'a>(&'a oracle::Connection);
+
+impl std::ops::Deref for OracleConn<'_> {
+    type Target = oracle::Connection;
+    fn deref(&self) -> &oracle::Connection {
+        self.0
+    }
+}
+
+/// Owned Oracle connection for code outside checkouts (reconcile sides, tools).
+///
+/// It exposes no SQL entry points of its own: SQL goes through
+/// [`OracleSession::conn`], the guarded [`OracleConn`]. Outside this module
+/// the `dse-sqllint` structural rule forbids naming `oracle::Connection`, so
+/// this type and [`OracleConn`] are the only ways product code reaches Oracle.
+pub struct OracleSession(oracle::Connection);
+
+impl OracleSession {
+    pub fn new(conn: oracle::Connection) -> Self {
+        Self(conn)
+    }
+
+    /// The guarded view used for every statement.
+    pub fn conn(&self) -> OracleConn<'_> {
+        OracleConn(&self.0)
+    }
+
+    pub(crate) fn into_raw(self) -> oracle::Connection {
+        self.0
+    }
+}
+
+impl From<oracle::Connection> for OracleSession {
+    fn from(conn: oracle::Connection) -> Self {
+        Self(conn)
+    }
+}
+
+type OraResult<T> = oracle::Result<T>;
+type Params<'p> = &'p [&'p dyn oracle::sql_type::ToSql];
+type NamedParams<'p> = &'p [(&'p str, &'p dyn oracle::sql_type::ToSql)];
+
+impl<'a> OracleConn<'a> {
+    pub fn new(conn: &'a oracle::Connection) -> Self {
+        Self(conn)
+    }
+
+    pub fn query(
+        &self,
+        sql: &str,
+        params: Params<'_>,
+    ) -> OraResult<oracle::ResultSet<'static, oracle::Row>> {
+        crate::sql_guard::debug_check(sql);
+        self.0.query(sql, params)
+    }
+
+    pub fn query_named(
+        &self,
+        sql: &str,
+        params: NamedParams<'_>,
+    ) -> OraResult<oracle::ResultSet<'static, oracle::Row>> {
+        crate::sql_guard::debug_check(sql);
+        self.0.query_named(sql, params)
+    }
+
+    pub fn query_as<T: oracle::RowValue>(
+        &self,
+        sql: &str,
+        params: Params<'_>,
+    ) -> OraResult<oracle::ResultSet<'static, T>> {
+        crate::sql_guard::debug_check(sql);
+        self.0.query_as(sql, params)
+    }
+
+    pub fn query_as_named<T: oracle::RowValue>(
+        &self,
+        sql: &str,
+        params: NamedParams<'_>,
+    ) -> OraResult<oracle::ResultSet<'static, T>> {
+        crate::sql_guard::debug_check(sql);
+        self.0.query_as_named(sql, params)
+    }
+
+    pub fn query_row(&self, sql: &str, params: Params<'_>) -> OraResult<oracle::Row> {
+        crate::sql_guard::debug_check(sql);
+        self.0.query_row(sql, params)
+    }
+
+    pub fn query_row_named(&self, sql: &str, params: NamedParams<'_>) -> OraResult<oracle::Row> {
+        crate::sql_guard::debug_check(sql);
+        self.0.query_row_named(sql, params)
+    }
+
+    pub fn query_row_as<T: oracle::RowValue>(&self, sql: &str, params: Params<'_>) -> OraResult<T> {
+        crate::sql_guard::debug_check(sql);
+        self.0.query_row_as(sql, params)
+    }
+
+    pub fn query_row_as_named<T: oracle::RowValue>(
+        &self,
+        sql: &str,
+        params: NamedParams<'_>,
+    ) -> OraResult<T> {
+        crate::sql_guard::debug_check(sql);
+        self.0.query_row_as_named(sql, params)
+    }
+
+    pub fn execute(&self, sql: &str, params: Params<'_>) -> OraResult<oracle::Statement> {
+        crate::sql_guard::debug_check(sql);
+        self.0.execute(sql, params)
+    }
+
+    pub fn execute_named(
+        &self,
+        sql: &str,
+        params: NamedParams<'_>,
+    ) -> OraResult<oracle::Statement> {
+        crate::sql_guard::debug_check(sql);
+        self.0.execute_named(sql, params)
+    }
+
+    pub fn statement<'s>(&self, sql: &'s str) -> oracle::StatementBuilder<'a, 's> {
+        crate::sql_guard::debug_check(sql);
+        self.0.statement(sql)
+    }
+
+    pub fn batch<'s>(&self, sql: &'s str, max_batch_size: usize) -> oracle::BatchBuilder<'a, 's> {
+        crate::sql_guard::debug_check(sql);
+        self.0.batch(sql, max_batch_size)
+    }
 }
 
 /// A pooled session is returned for reuse unless the operation hit a
@@ -388,7 +527,7 @@ impl OracleCheckout {
     pub async fn run_timed<T: Send + 'static>(
         self,
         timeout: std::time::Duration,
-        operation: impl FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+        operation: impl FnOnce(&OracleConn<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let breaker = Arc::clone(&self.conn);
         let mut task = self.spawn(move |conn| {
@@ -408,13 +547,13 @@ impl OracleCheckout {
 
     pub fn spawn<T: Send + 'static>(
         self,
-        operation: impl FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+        operation: impl FnOnce(&OracleConn<'_>) -> Result<T> + Send + 'static,
     ) -> tokio::task::JoinHandle<Result<T>> {
         tokio::task::spawn_blocking(move || self.run(operation))
     }
 
-    pub fn run<T>(mut self, operation: impl FnOnce(&oracle::Connection) -> Result<T>) -> Result<T> {
-        let result = operation(&self.conn);
+    pub fn run<T>(mut self, operation: impl FnOnce(&OracleConn<'_>) -> Result<T>) -> Result<T> {
+        let result = operation(&OracleConn::new(&self.conn));
         let err = result.as_ref().err().map(ToString::to_string);
         let reusable = on_release(&self.session_io(), err.as_deref(), self.read_only);
         self.reusable = reusable;

@@ -127,7 +127,7 @@ impl DictResolver {
 
     /// Resolve the highest accessible dictionary level for `view`, probing
     /// `DBA_` -> `ALL_` -> `USER_` on cache miss.
-    pub fn resolve(&self, conn: &oracle::Connection, view: DictView) -> Result<DictLevel> {
+    pub fn resolve(&self, conn: &crate::OracleConn<'_>, view: DictView) -> Result<DictLevel> {
         if let Some(level) = self.get_cached(view) {
             return Ok(level);
         }
@@ -154,7 +154,7 @@ impl DictResolver {
     }
 
     /// Probe whether `DBA_EXTENTS` (or `USER_EXTENTS` if owned) is accessible.
-    pub fn resolve_extents(&self, conn: &oracle::Connection) -> Option<DictLevel> {
+    pub fn resolve_extents(&self, conn: &crate::OracleConn<'_>) -> Option<DictLevel> {
         self.resolve(conn, DictView::Extents).ok()
     }
 

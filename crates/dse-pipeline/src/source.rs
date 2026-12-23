@@ -111,7 +111,7 @@ impl OracleEngineSource {
     /// Run a blocking closure on a fresh connection.
     async fn with_conn<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&oracle::Connection) -> Result<T> + Send + 'static,
+        f: impl FnOnce(&dse_source_oracle::OracleConn<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let conn = self.client.connector().checkout().await?;
         conn.spawn(f)

@@ -149,6 +149,13 @@ impl DqEngine {
             CdcPosition::default()
         };
 
+        if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Time
+            || pos.is_time_capture()
+        {
+            pos.capture_mode = dse_core::time_capture::CdcCaptureMode::Time;
+            return Ok(pos);
+        }
+
         if pos.oracle_max_serial.is_none() {
             pos.oracle_max_serial = match known_bounds {
                 Some((_, max_ser)) => max_ser,
@@ -216,13 +223,14 @@ impl DqEngine {
         let pos = self.capture_position(spec, None).await?;
         let oracle_count = self.oracle.source_count(spec).await?;
         let raw_count = self.doris.raw_count(spec).await?;
-        let pending_events = if oracle_count != raw_count && pos.has_unapplied_range() {
-            self.oracle
-                .pending_cdc_event_count(spec, pos.applied_hw_serial, &pos.open_holes)
-                .await?
-        } else {
-            0
-        };
+        let pending_events =
+            if oracle_count != raw_count && pos.has_unapplied_range() && !pos.is_time_capture() {
+                self.oracle
+                    .pending_cdc_event_count(spec, pos.applied_hw_serial, &pos.open_holes)
+                    .await?
+            } else {
+                0
+            };
         let status = classify_count(oracle_count, raw_count, &pos, pending_events);
         let summary = json!({
             "table": spec.table_name,
@@ -300,7 +308,7 @@ impl DqEngine {
         drill.truncated |= fetched.omitted_segments > 0 || !fetched.row_limited_segments.is_empty();
 
         let pending_keys: HashSet<Vec<String>> =
-            if !drill.diffs.is_empty() && pos.has_unapplied_range() {
+            if !drill.diffs.is_empty() && pos.has_unapplied_range() && !pos.is_time_capture() {
                 self.oracle
                     .pending_cdc_keys(spec, pos.applied_hw_serial, &pos.open_holes)
                     .await?
@@ -374,6 +382,24 @@ impl DqEngine {
     }
 
     async fn exec_cdc_vs_log(&self, spec: &TableDqSpec) -> Result<DqReport> {
+        if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Time {
+            let pos = self.capture_position(spec, None).await?;
+            return Ok(DqReport {
+                id: None,
+                sync_table_id: spec.sync_table_id,
+                table: spec.table_name.clone(),
+                check_kind: CheckKind::CdcVsLog,
+                ran_at: Utc::now(),
+                status: DqStatus::Inconclusive,
+                at_position: Some(pos.to_position_string()),
+                summary: json!({
+                    "table": spec.table_name,
+                    "reason": "cdc_vs_log uses SERIAL_ID buckets and does not apply to time-capture tables; use time-mode reconcile",
+                    "position": pos,
+                }),
+                detail_ref: None,
+            });
+        }
         let bounds = self.oracle.cdc_serial_bounds(spec).await?;
         let pos = self.capture_position(spec, Some(bounds)).await?;
         let (min_ser, max_ser) = bounds;

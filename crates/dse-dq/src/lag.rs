@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, HashSet};
 /// Classify a `source_vs_raw_count` result given the CDC position and the upper bound on
 /// unapplied row-count delta (`pending_row_delta_bound`, e.g. count of unapplied CDC events
 /// with `SERIAL_ID > applied_hw` or in `open_holes`).
+///
+/// For time-capture tables (no `SERIAL_ID`), lag is determined by `pos.time_lag_seconds` and
+/// `pos.unsettled_buckets` (when not paused due to `DSE-013`).
 pub fn classify_count(
     oracle_count: u64,
     raw_count: u64,
@@ -21,6 +24,14 @@ pub fn classify_count(
         return DqStatus::Pass;
     }
     let abs_delta = oracle_count.abs_diff(raw_count);
+    if pos.is_time_capture() {
+        if pos.has_unapplied_range()
+            && (pending_row_delta_bound == 0 || abs_delta <= pending_row_delta_bound)
+        {
+            return DqStatus::Lag;
+        }
+        return DqStatus::Diff;
+    }
     if pos.has_unapplied_range()
         && pending_row_delta_bound > 0
         && abs_delta <= pending_row_delta_bound
@@ -79,8 +90,16 @@ pub fn classify_fingerprint_diffs(
     let mut lag_keys = Vec::new();
     let mut unexplained_diffs = Vec::new();
 
+    // Time-capture tables do not have SERIAL_ID-based pending key sets; when time lag or
+    // unsettled buckets are active and no explicit pending_cdc_keys were supplied, classify
+    // non-truncated diffs as Lag rather than false Diff.
+    let time_mode_lag_without_key_set =
+        pos.is_time_capture() && pos.has_unapplied_range() && pending_cdc_keys.is_empty();
+
     for diff in diffs {
-        if pos.has_unapplied_range() && pending_cdc_keys.contains(&diff.key) {
+        if time_mode_lag_without_key_set
+            || (pos.has_unapplied_range() && pending_cdc_keys.contains(&diff.key))
+        {
             lag_keys.push(diff.clone());
         } else {
             unexplained_diffs.push(diff.clone());
@@ -311,6 +330,7 @@ mod tests {
             applied_hw_serial: Some(100),
             open_holes: vec![],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         assert_eq!(classify_count(1000, 1000, &pos_lag, 5), DqStatus::Pass);
         // Delta = 3 <= 5 pending events -> Lag
@@ -325,11 +345,76 @@ mod tests {
             applied_hw_serial: Some(100),
             open_holes: vec![],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         assert_eq!(
             classify_count(1001, 1000, &pos_caught_up, 0),
             DqStatus::Diff
         );
+    }
+
+    #[test]
+    fn time_capture_lag_classification_uses_time_lag_and_unsettled_buckets() {
+        let base_ts = 1_766_448_000_000_000i64;
+        let lagging = CdcPosition {
+            capture_mode: dse_core::time_capture::CdcCaptureMode::Time,
+            hw_ts_micros: Some(base_ts),
+            hw_ts_micros_min: Some(base_ts),
+            time_lag_seconds: Some(15),
+            unsettled_buckets: 2,
+            time_capture_paused: false,
+            ..CdcPosition::default()
+        };
+        assert!(lagging.is_time_capture());
+        assert!(lagging.has_unapplied_range());
+        assert_eq!(classify_count(100, 100, &lagging, 0), DqStatus::Pass);
+        assert_eq!(classify_count(105, 100, &lagging, 0), DqStatus::Lag);
+        assert!(lagging.to_position_string().contains("hw_ts="));
+        assert!(lagging.to_position_string().contains("time_lag=15s"));
+        assert!(lagging.to_position_string().contains("unsettled=2"));
+
+        // Fingerprint diffs during time lag classify as Lag when no serial pending key set exists.
+        let d1 = RowDiff {
+            kind: DiffKind::MissingInRaw,
+            key: vec!["K1".into()],
+            columns: vec![],
+        };
+        let (st, br) = classify_fingerprint_diffs(
+            1,
+            std::slice::from_ref(&d1),
+            false,
+            &lagging,
+            &HashSet::new(),
+        );
+        assert_eq!(st, DqStatus::Lag);
+        assert_eq!(br.lag_explained_keys, 1);
+        assert_eq!(br.unexplained_diff_keys, 0);
+
+        // Zero time lag and zero unsettled buckets -> any delta is a real Diff.
+        let caught_up = CdcPosition {
+            time_lag_seconds: Some(0),
+            unsettled_buckets: 0,
+            ..lagging.clone()
+        };
+        assert!(!caught_up.has_unapplied_range());
+        assert_eq!(classify_count(105, 100, &caught_up, 0), DqStatus::Diff);
+        let (st, _) = classify_fingerprint_diffs(
+            1,
+            std::slice::from_ref(&d1),
+            false,
+            &caught_up,
+            &HashSet::new(),
+        );
+        assert_eq!(st, DqStatus::Diff);
+
+        // Paused due to DSE-013 is NOT transient lag -> Diff, and position records paused=DSE-013.
+        let paused = CdcPosition {
+            time_capture_paused: true,
+            ..lagging
+        };
+        assert!(!paused.has_unapplied_range());
+        assert_eq!(classify_count(105, 100, &paused, 0), DqStatus::Diff);
+        assert!(paused.to_position_string().contains("paused=DSE-013"));
     }
 
     /// Segment fingerprints disagree but the drill-down found no row diff (for example the SQL
@@ -378,6 +463,7 @@ mod tests {
             applied_hw_serial: Some(40),
             open_holes: vec![],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         let d1 = RowDiff {
             kind: DiffKind::MissingInRaw,
@@ -415,6 +501,7 @@ mod tests {
             applied_hw_serial: Some(199),
             open_holes: vec![120],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         // Bucket size = 100 -> buckets 0:[0..99], 1:[100..199], 2:[200..299] (wholly above the HW)
         let ora = vec![
@@ -499,6 +586,7 @@ mod tests {
             applied_hw_serial: Some(150),
             open_holes: vec![],
             open_holes_truncated: false,
+            ..CdcPosition::default()
         };
         // 100..=199 in Oracle; 100..=150 minus 120 in the log.
         let (st, sum) = classify_cdc_vs_log(&[bucket(1, 100)], &[bucket(1, 50)], 100, &pos);

@@ -551,11 +551,13 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_table_lag_seconds",
     "dse_table_holes",
     "dse_table_suspect_holes",
+    "dse_table_dst_fallback_risk_accepted",
     // dse-worker
     "dse_worker_leases_held",
     "dse_worker_jobs_running",
     "dse_worker_heartbeat_age_seconds",
     "dse_worker_splits_total",
+    "dse_worker_work_items_failed_total",
     "dse_worker_lease_lost_total",
     "dse_worker_shutdown_timeout_total",
     "dse_batch_size_current",
@@ -571,6 +573,9 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_switch_hole_open_seconds",
     "dse_switch_hole_close_failures_total",
     "dse_dq_status",
+    "dse_cdc_time_lag_seconds",
+    "dse_cdc_time_unsettled_buckets",
+    "dse_cdc_time_paused",
     // dse-coord-k8s through dse-engine ops_metrics (k8s and s3 coordination modes)
     "dse_leader",
     "dse_leader_term",
@@ -609,6 +614,18 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         kind: Some(AlertKind::SuspectHole),
         severity: AlertSeverity::Warning,
         metrics: &["dse_table_suspect_holes"],
+    },
+    PrometheusAlert {
+        name: "DseTimeCaptureUnsettledBuckets",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_cdc_time_unsettled_buckets"],
+    },
+    PrometheusAlert {
+        name: "DseTimeCapturePaused",
+        kind: Some(AlertKind::TimeCaptureRowsDeleted),
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_cdc_time_paused"],
     },
     PrometheusAlert {
         name: "DseSplitFailures",
@@ -750,11 +767,12 @@ mod tests {
 
     const RULE_TEMPLATE: &str =
         include_str!("../../../deploy/helm/dse/templates/prometheusrule.yaml");
+    const STANDALONE_RULES: &str = include_str!("../../../deploy/monitoring/prometheus-rules.yaml");
 
-    /// `(alert name, rule body up to the next alert)` pairs from the Helm template.
-    fn template_rules() -> Vec<(String, String)> {
+    /// `(alert name, rule body up to the next alert)` pairs from a Prometheus rule YAML.
+    fn parse_rules(src: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
-        for line in RULE_TEMPLATE.lines() {
+        for line in src.lines() {
             if let Some(name) = line.trim().strip_prefix("- alert: ") {
                 out.push((name.trim().to_string(), String::new()));
             } else if let Some((_, body)) = out.last_mut() {
@@ -763,6 +781,10 @@ mod tests {
             }
         }
         out
+    }
+
+    fn template_rules() -> Vec<(String, String)> {
+        parse_rules(RULE_TEMPLATE)
     }
 
     #[test]
@@ -809,24 +831,29 @@ mod tests {
 
     #[test]
     fn rule_template_reads_only_exported_metrics() {
-        for (name, body) in template_rules() {
-            let expr = body
-                .lines()
-                .find_map(|l| l.trim().strip_prefix("expr: "))
-                .unwrap_or_else(|| panic!("{name}: no expr"));
-            let mut rest = expr;
-            while let Some(i) = rest.find("dse_") {
-                let tail = &rest[i..];
-                let end = tail
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .unwrap_or(tail.len());
-                let metric = &tail[..end];
-                let base = metric.strip_suffix("_bucket").unwrap_or(metric);
-                assert!(
-                    EXPORTED_METRICS.contains(&base),
-                    "{name}: {metric} is not an exported metric"
-                );
-                rest = &tail[end..];
+        for (source, rules) in [
+            ("helm", template_rules()),
+            ("standalone", parse_rules(STANDALONE_RULES)),
+        ] {
+            for (name, body) in rules {
+                let expr = body
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("expr: "))
+                    .unwrap_or_else(|| panic!("{source}/{name}: no expr"));
+                let mut rest = expr;
+                while let Some(i) = rest.find("dse_") {
+                    let tail = &rest[i..];
+                    let end = tail
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .unwrap_or(tail.len());
+                    let metric = &tail[..end];
+                    let base = metric.strip_suffix("_bucket").unwrap_or(metric);
+                    assert!(
+                        EXPORTED_METRICS.contains(&base),
+                        "{source}/{name}: {metric} is not an exported metric"
+                    );
+                    rest = &tail[end..];
+                }
             }
         }
     }

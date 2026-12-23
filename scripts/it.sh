@@ -159,7 +159,20 @@ else
             if [[ $package == reconcile ]]; then
                 skip=(--skip no_physical_metadata_name_in_sources)
             fi
-            run_step "oracle-${package%-oracle}" "$oracle_users" dev/it/run-oracle-it.sh "dse-$package" -- --test '*' --no-fail-fast -- --test-threads=1 ${skip[@]+"${skip[@]}"}
+            # oracle-source, oracle-dq and oracle-reconcile end with the V$SQL
+            # literal-variation check (docs/oracle-sql-audit.md, "Enforcement").
+            # The SQL_ID bound is per chunk, with headroom over the measured count.
+            vsql=()
+            case $package in
+                source-oracle) vsql_max=180 ;;
+                dq) vsql_max=40 ;;
+                reconcile) vsql_max=60 ;;
+                *) vsql_max= ;;
+            esac
+            if [[ -n $vsql_max ]]; then
+                vsql=(env DSE_IT_VSQL_CHECK="${DSE_IT_VSQL_CHECK:-1}" DSE_IT_VSQL_MAX_SQL_IDS="${DSE_IT_VSQL_MAX_SQL_IDS:-$vsql_max}")
+            fi
+            run_step "oracle-${package%-oracle}" ${vsql[@]+"${vsql[@]}"} "$oracle_users" dev/it/run-oracle-it.sh "dse-$package" -- --test '*' --no-fail-fast -- --test-threads=1 ${skip[@]+"${skip[@]}"}
         done
         run_step worker-all "$oracle_users" dev/it/run-oracle-it.sh dse-worker -- -j1 \
             --test dq_e2e_it --test pipeline_cdc_it --test purge_e2e_it --test scheduler --test worker_pg_it --no-fail-fast -- --test-threads=1

@@ -8,8 +8,8 @@ use crate::sql::{
 use crate::{BucketDigest, Key, KeySide, Probe, ReconcileBinding, SerialRange, merge_ranges};
 use async_trait::async_trait;
 use dse_core::{Error, Result};
-use dse_source_oracle::OracleConnector;
 use dse_source_oracle::sql::SqlQuery;
+use dse_source_oracle::{OracleConnector, OracleSession};
 use oracle::sql_type::ToSql;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -24,16 +24,16 @@ fn ora_err(e: impl std::fmt::Display) -> Error {
 }
 
 pub struct OracleCdcSide {
-    conn: Arc<oracle::Connection>,
+    conn: Arc<OracleSession>,
     table: KeyTable,
     fetch_array_size: u32,
     prefetch_rows: u32,
 }
 
 impl OracleCdcSide {
-    pub fn new(conn: oracle::Connection, binding: &ReconcileBinding) -> Result<Self> {
+    pub fn new(conn: impl Into<OracleSession>, binding: &ReconcileBinding) -> Result<Self> {
         Ok(Self {
-            conn: Arc::new(conn),
+            conn: Arc::new(conn.into()),
             table: KeyTable::oracle(binding)?,
             fetch_array_size: DEFAULT_RECONCILE_FETCH_ARRAY_SIZE,
             prefetch_rows: DEFAULT_RECONCILE_PREFETCH_ROWS,
@@ -68,6 +68,7 @@ impl OracleCdcSide {
             for (sql, values) in queries {
                 let binds: Vec<&dyn ToSql> = values.iter().map(|v| v as &dyn ToSql).collect();
                 let mut stmt = conn
+                    .conn()
                     .statement(&sql)
                     .fetch_array_size(fetch_array_size)
                     .prefetch_rows(prefetch_rows)
@@ -143,6 +144,7 @@ impl KeySide for OracleCdcSide {
             for (sql, values) in queries {
                 let binds: Vec<&dyn ToSql> = values.iter().map(|v| v as &dyn ToSql).collect();
                 let mut stmt = conn
+                    .conn()
                     .statement(&sql)
                     .fetch_array_size(fetch_array_size)
                     .prefetch_rows(prefetch_rows)

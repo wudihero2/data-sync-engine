@@ -16,6 +16,10 @@
 #   DSE_IT_ORACLE_PDB        pluggable database (default: FREEPDB1)
 #   DSE_IT_ORACLE_HOST       host name of the container on the Docker network (default: oracle)
 #   DSE_IT_KEEP_USERS=1      keep the users for debugging (prints their names)
+#   DSE_IT_VSQL_CHECK=1      after the command, fail if V$SQL shows literal variation
+#                            (one FORCE_MATCHING_SIGNATURE, several SQL_IDs) in
+#                            statements parsed by the reader users
+#   DSE_IT_VSQL_MAX_SQL_IDS  with the check, also fail above this many distinct SQL_IDs
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,6 +50,55 @@ READER_DBA_PW="P$(rand 'A-Za-z0-9' 23)"
 
 sysdba() {
     docker exec -i "${CONTAINER}" sqlplus -s -L / as sysdba
+}
+
+# Literal-variation check (docs/oracle-sql-audit.md, "Enforcement"). Product
+# code reads as the RD and DBA users; the owner only runs fixture DDL and DML,
+# so it is excluded, as are DDL statements. Several SQL_IDs under one
+# FORCE_MATCHING_SIGNATURE means the texts differ only in literals.
+vsql_check() {
+    [[ "${DSE_IT_VSQL_CHECK:-0}" == "1" ]] || return 0
+    local started out total groups
+    started=$(date +%s)
+    out="$(sysdba <<SQL
+SET PAGESIZE 0 FEEDBACK OFF HEADING OFF LINESIZE 32767 TRIMSPOOL ON TAB OFF VERIFY OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+ALTER SESSION SET CONTAINER = ${PDB};
+WITH s AS (
+  SELECT DISTINCT force_matching_signature AS fms, sql_id,
+         REPLACE(REPLACE(SUBSTR(sql_text, 1, 400), CHR(10), ' '), CHR(13), ' ') AS txt
+    FROM v\$sql
+   WHERE parsing_schema_name IN ('${READER}', '${READER_DBA}')
+     AND command_type IN (2, 3, 6, 7, 47, 189)
+)
+SELECT 'TOTAL|' || COUNT(DISTINCT sql_id) FROM s
+UNION ALL
+SELECT * FROM (
+  SELECT 'VAR|' || s.fms || '|' || s.sql_id || '|' || s.txt
+    FROM s JOIN (SELECT fms FROM s WHERE fms <> 0 GROUP BY fms HAVING COUNT(DISTINCT sql_id) > 1) g
+      ON g.fms = s.fms
+   ORDER BY s.fms, s.sql_id
+);
+EXIT
+SQL
+)" || { echo "[vsql] ERROR: V\$SQL query failed: ${out}" >&2; return 1; }
+    total="$(grep '^TOTAL|' <<<"${out}" | cut -d'|' -f2 | tr -d ' ')"
+    groups="$(grep -c '^VAR|' <<<"${out}" || true)"
+    echo "[vsql] ${total:-?} distinct SQL_IDs parsed by ${READER}/${READER_DBA} (DML and queries), $(( $(date +%s) - started )) s" >&2
+    if [[ -z "${total}" ]]; then
+        echo "[vsql] ERROR: unexpected V\$SQL output: ${out}" >&2
+        return 1
+    fi
+    if [[ "${groups}" -gt 0 ]]; then
+        echo "[vsql] FAIL: statements that differ only in literals (bind them):" >&2
+        grep '^VAR|' <<<"${out}" | cut -d'|' -f2- | sed 's/^/[vsql]   /' >&2
+        return 1
+    fi
+    if [[ -n "${DSE_IT_VSQL_MAX_SQL_IDS:-}" && "${total}" -gt "${DSE_IT_VSQL_MAX_SQL_IDS}" ]]; then
+        echo "[vsql] FAIL: ${total} distinct SQL_IDs exceeds the bound ${DSE_IT_VSQL_MAX_SQL_IDS}" >&2
+        return 1
+    fi
+    echo "[vsql] OK: no literal variation" >&2
 }
 
 cleanup() {
@@ -94,4 +147,11 @@ export DSE_ORACLE_USER="${READER}" DSE_ORACLE_PASSWORD="${READER_PW}"
 export DSE_ORACLE_DBA_USER="${READER_DBA}" DSE_ORACLE_DBA_PASSWORD="${READER_DBA_PW}"
 export DSE_ORACLE_OWNER="${OWNER}" DSE_ORACLE_OWNER_PASSWORD="${OWNER_PW}"
 
+set +e
 "$@"
+rc=$?
+set -e
+if ! vsql_check && [[ ${rc} -eq 0 ]]; then
+    rc=1
+fi
+exit "${rc}"
