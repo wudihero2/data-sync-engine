@@ -18,11 +18,22 @@
 //! - At most [`MAX_TIME_RECONCILE_SPAN`] per run (one bucket-count row per minute on each
 //!   side), so a long backlog is caught up over several runs.
 //!
+//! **Repair.** Settled queue rows missing from the log are re-fetched automatically: the run
+//! queues their ROWIDs (at most [`MAX_TIME_REPAIR_ROWS`]) with the stream owner
+//! ([`crate::control::OpRequest::RepairTimeRows`]), which writes them to the log under the
+//! normal write gate and fencing and applies them as usual. More than that many alerts and
+//! recommends DataInit instead. Every repair is audited with its counts under
+//! [`time_repair_audit_key`]. While a repair is queued the run is blocked, and the watermark
+//! only passes the repaired rows once a later run finds them in the log.
+//!
 //! The watermark never moves past a missing row, an unresolved or truncated bucket, or a
 //! paused table (`DSE-013`). It is stored per epoch: a SwitchSource or a serial-to-time
 //! rebaseline starts the new epoch without one, so the purge waits for a reconcile.
 
 use crate::context::PipelineContext;
+use crate::control::OpRequest;
+use crate::ops::run_op;
+use dse_core::time_capture::{MAX_TIME_REPAIR_ROWS, TimeRepairDone};
 use dse_core::{Error, Result};
 use dse_jobs::ReconcileParams;
 use dse_reconcile::{TimeRange, TimeReconcileReport, TimeReconcileRequest, reconcile_time};
@@ -30,6 +41,9 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const TIME_RECONCILE_WATERMARK_PREFIX: &str = "dse-pipeline:reconcile-time:";
+const TIME_REPAIR_AUDIT_PREFIX: &str = "dse-pipeline:time-repair-audit:";
+/// Audit records kept per table (oldest dropped first).
+pub const TIME_REPAIR_AUDIT_KEEP: usize = 50;
 
 /// The longest range one time-mode reconcile compares (1,440 one-minute buckets).
 pub const MAX_TIME_RECONCILE_SPAN: Duration = Duration::from_secs(24 * 3600);
@@ -49,6 +63,91 @@ pub struct TimeReconcileWatermark {
 /// Config-store key of the time-mode reconcile watermark of `table`.
 pub fn time_reconcile_watermark_key(table: &str) -> String {
     format!("{TIME_RECONCILE_WATERMARK_PREFIX}{table}")
+}
+
+/// Config-store key of the time-mode repair audit of `table`.
+pub fn time_repair_audit_key(table: &str) -> String {
+    format!("{TIME_REPAIR_AUDIT_PREFIX}{table}")
+}
+
+/// One audited repair (or a refused one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRepairAudit {
+    pub id: u64,
+    pub epoch: u32,
+    /// Engine clock (ms) when the reconcile found the rows.
+    pub at_ms: u64,
+    /// Compared native range `(lo, hi]` the rows were found in.
+    pub range: (i64, i64),
+    /// Missing ROWIDs found.
+    pub missing: u64,
+    /// `queued`, `written` (the stream wrote them to the log) or `too_many` (above
+    /// [`MAX_TIME_REPAIR_ROWS`]: not repaired, DataInit recommended).
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<u64>,
+}
+
+/// The repair audit of `table`, oldest first.
+pub async fn load_time_repair_audit(
+    config: &dyn dse_core::traits::ConfigStore,
+    table: &str,
+) -> Result<(Option<u64>, Vec<TimeRepairAudit>)> {
+    let Some(entry) = config.get(&time_repair_audit_key(table)).await? else {
+        return Ok((None, Vec::new()));
+    };
+    let v = serde_json::from_value(entry.value)
+        .map_err(|e| Error::Backend(format!("decode time repair audit for {table}: {e}")))?;
+    Ok((Some(entry.version), v))
+}
+
+/// Apply `edit` to the audit of `table` (compare-and-swap, one retry; bounded length).
+async fn edit_time_repair_audit(
+    ctx: &PipelineContext,
+    table: &str,
+    edit: impl Fn(&mut Vec<TimeRepairAudit>) -> bool,
+) -> Result<()> {
+    let config = ctx.control.config();
+    for attempt in 0..2 {
+        let (version, mut list) = load_time_repair_audit(config.as_ref(), table).await?;
+        if !edit(&mut list) {
+            return Ok(());
+        }
+        let drop = list.len().saturating_sub(TIME_REPAIR_AUDIT_KEEP);
+        list.drain(..drop);
+        let value = serde_json::to_value(&list)
+            .map_err(|e| Error::Backend(format!("encode time repair audit for {table}: {e}")))?;
+        match config
+            .put(&time_repair_audit_key(table), version, value)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(Error::Conflict) if attempt == 0 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Record the counts of a repair the stream finished (once).
+async fn audit_repair_done(ctx: &PipelineContext, table: &str, done: TimeRepairDone) -> Result<()> {
+    edit_time_repair_audit(ctx, table, |list| {
+        match list
+            .iter_mut()
+            .find(|a| a.id == done.id && a.status == "queued")
+        {
+            Some(a) => {
+                a.status = "written".into();
+                a.fetched = Some(done.fetched);
+                a.written = Some(done.written);
+                true
+            }
+            None => false,
+        }
+    })
+    .await
 }
 
 /// The time-mode reconcile watermark of `table`, with its config version.
@@ -79,6 +178,10 @@ pub struct TimeReconcileOutcome {
     pub reconciled_through_micros: Option<i64>,
     /// Why nothing was compared, if so.
     pub blocked_by: Option<String>,
+    /// Missing ROWIDs queued for repair by this run.
+    pub repair_queued: usize,
+    /// More missing rows than one repair may fetch: not repaired, DataInit recommended.
+    pub repair_refused: bool,
     #[serde(skip)]
     pub report: Option<TimeReconcileReport>,
 }
@@ -95,6 +198,8 @@ impl TimeReconcileOutcome {
             truncated: false,
             reconciled_through_micros: wm.map(|w| w.reconciled_through_micros),
             blocked_by: Some(reason),
+            repair_queued: 0,
+            repair_refused: false,
             report: None,
         }
     }
@@ -138,20 +243,27 @@ pub async fn run_reconcile_time(
             wm,
         ));
     }
+    if let Some(done) = state.last_repair {
+        audit_repair_done(ctx, table, done).await?;
+    }
+    if let Some(r) = &state.repair {
+        return Ok(TimeReconcileOutcome::blocked(
+            format!(
+                "repair {} of {} missing rows is not in the log yet",
+                r.id,
+                r.rowids.len()
+            ),
+            wm,
+        ));
+    }
     let bucket = micros(cfg.bucket);
     let settled = state.hw_ts_micros.saturating_sub(micros(cfg.settle_window));
     let hi_settled = settled.div_euclid(bucket) * bucket;
-    let base_lo = match (wm, state.start_micros) {
-        (Some(w), _) => w.reconciled_through_micros.saturating_sub(1),
-        (None, Some(start)) => start,
-        (None, None) => {
-            return Ok(TimeReconcileOutcome::blocked(
-                "the checkpoint does not record where capture of this epoch began (written \
-                 before reconcile support); rebaseline the table to start a new epoch"
-                    .into(),
-                None,
-            ));
-        }
+    // A checkpoint from before `start_micros` gets the same derived start the stream saves
+    // on its next start (`hw_ts - settle_window`).
+    let base_lo = match wm {
+        Some(w) => w.reconciled_through_micros.saturating_sub(1),
+        None => state.effective_start_micros(&cfg),
     };
     let explicit_window = params.window_minutes.is_some();
     let lo = match params.window_minutes {
@@ -176,15 +288,76 @@ pub async fn run_reconcile_time(
         let (oracle, log) = sides.time_sides(&entry, epoch).await?;
         reconcile_time(oracle.as_ref(), log.as_ref(), &req).await?
     };
+    let (mut repair_queued, mut repair_refused) = (0, false);
     if !rep.missing_rowids.is_empty() {
-        tracing::warn!(
-            table,
+        let missing = rep.missing_rowids.len();
+        let id = ctx.now_ms();
+        let mut audit = TimeRepairAudit {
+            id,
             epoch,
-            missing = rep.missing_rowids.len(),
-            first = rep.missing_rowids.first().map(String::as_str),
-            "time-mode reconcile: settled queue rows are missing from the log; the purge \
-             watermark stops before them (rebuild with DataInit to repair raw)"
-        );
+            at_ms: id,
+            range: (rep.compared.lo_micros, rep.compared.hi_micros),
+            missing: missing as u64,
+            status: "queued".into(),
+            fetched: None,
+            written: None,
+        };
+        if missing > MAX_TIME_REPAIR_ROWS {
+            repair_refused = true;
+            audit.status = "too_many".into();
+            tracing::error!(
+                table,
+                epoch,
+                missing,
+                limit = MAX_TIME_REPAIR_ROWS,
+                "time-mode reconcile: too many settled rows are missing from the log to repair \
+                 by ROWID; rebuild the table with DataInit"
+            );
+            let _ = ctx
+                .notifier
+                .notify(
+                    &format!("DSE time-mode reconcile: {table} needs DataInit"),
+                    &format!(
+                        "{missing} settled queue rows of {table} (epoch {epoch}) are missing from \
+                         the log, more than the repair limit of {MAX_TIME_REPAIR_ROWS}. They were \
+                         not repaired; the purge watermark stops before them. Run DataInit."
+                    ),
+                )
+                .await;
+        } else {
+            tracing::warn!(
+                table,
+                epoch,
+                missing,
+                first = rep.missing_rowids.first().map(String::as_str),
+                "time-mode reconcile: settled queue rows are missing from the log; queueing a \
+                 repair by ROWID"
+            );
+        }
+        edit_time_repair_audit(ctx, table, |list| {
+            list.push(audit.clone());
+            true
+        })
+        .await?;
+        if !repair_refused {
+            let from_ms = dse_engine::native_time::native_bound_to_utc(
+                schema.created_at_tz,
+                rep.compared.lo_micros,
+            )
+            .div_euclid(1000);
+            run_op(
+                ctx,
+                table,
+                OpRequest::RepairTimeRows {
+                    id,
+                    rowids: rep.missing_rowids.clone(),
+                    epoch: Some(epoch),
+                    from_time: chrono::DateTime::<chrono::Utc>::from_timestamp_millis(from_ms),
+                },
+            )
+            .await?;
+            repair_queued = missing;
+        }
     }
     // The epoch must not have changed while comparing (a SwitchSource or rebaseline).
     let saved = if ctx.checkpoint(table).await?.epoch == epoch {
@@ -195,8 +368,15 @@ pub async fn run_reconcile_time(
     } else {
         wm
     };
+    let mut summary = rep.summary();
+    if repair_queued > 0 {
+        summary.push_str(&format!("; {repair_queued} missing rows queued for repair"));
+    }
+    if repair_refused {
+        summary.push_str("; too many missing rows to repair, run DataInit");
+    }
     Ok(TimeReconcileOutcome {
-        summary: rep.summary(),
+        summary,
         compared: (rep.compared.lo_micros, rep.compared.hi_micros),
         missing_rowids: rep.missing_rowids.len(),
         extra_rowids: rep.extra_rowids.len(),
@@ -205,6 +385,8 @@ pub async fn run_reconcile_time(
         truncated: rep.keys_truncated,
         reconciled_through_micros: saved.map(|w| w.reconciled_through_micros),
         blocked_by: None,
+        repair_queued,
+        repair_refused,
         report: Some(rep),
     })
 }

@@ -247,13 +247,23 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
   - 規則和 serial 版相同：排程執行會建立浮水印；接續的執行會推進它；在浮水印以下發現問題會往回退；指定 `window_minutes` 的執行不會新建。
   - 浮水印不會越過缺列、未解決的桶、被截斷的 ROWID 清單或預算用完的桶。表暫停（`DSE-013`）時直接不比。
   - 開始比對後世代若改變（SwitchSource、rebaseline），不寫入浮水印。
-- 缺列（已結算但不在 log 的 queue 列）只記警告：浮水印停在它前面，所以 purge 不會刪掉它。要修 raw 請做 DataInit（7.9）。
+- 缺列（已結算但不在 log 的 queue 列）會**自動修復**（TC-REPAIR）：
+  1. 對帳把缺的 ROWID 交給 stream 擁有者（控制操作 `RepairTimeRows`；會先檢查世代沒變、purge guard 允許）。操作把清單記進 checkpoint 的 `TimeCaptureState::repair`。
+  2. stream 在兩個 step 之間用 ROWID 重抓這些列（每次最多 256 個，走 16/64/256 的固定 bind 形狀），經一般的寫入閘門、fencing 與 AIMD 寫進 log，再照常套到 raw。
+  3. 全部進了 log 之後才清掉 `repair`，計數記在 `last_repair`（要求、抓到、寫入）。存 checkpoint 前若當掉，會重做一次，只會讓 log 多出重複列（`cdc_rowid` 是 distinct 計數，raw 留 `__seq` 最大的列），無害。
+  - 上限 `MAX_TIME_REPAIR_ROWS` = 10,000 列一次。超過就不修，發通知建議做 DataInit（7.9），稽核狀態記 `too_many`。
+  - 稽核：設定 key `dse-pipeline:time-repair-audit:{table}`，保留最近 50 筆 `{id, epoch, at_ms, range, missing, status, fetched, written}`。狀態是 `queued` → `written`（下一次對帳看到 `last_repair` 時補上計數）或 `too_many`。
+  - 浮水印：發現缺列的那次停在缺列前面；`repair` 還在 checkpoint 裡（尚未寫進 log 並存檔）時，對帳直接不比（`blocked_by`）；修好後下一次對帳在 log 裡看到這些列，才往前推。
+  - 被抓回來的列帶原本的 `CDC_CREATED_AT`，`__seq` 比同 key 之後的變更小，所以不會蓋掉較新的值。
 - **Purge**：worker 的 `load_time_purge_bound` 讀這個浮水印的 UTC 值，而且只採用和 checkpoint 同一世代的浮水印。
   - 沒有浮水印時 `safe_cutoff_utc` 拒絕執行，所以第一次 purge 前一定要先對帳；SwitchSource 或 rebaseline 之後也要重新對帳。
   - checkpoint 的 `hw_ts_micros_min`（UTC）優先於原生的 `hw_ts_micros`。
   - 原本可以由工作參數 `extra.time_bound` 自帶界線，這會繞過對帳，已移除。
-- `TimeCaptureState` 多了 `start_micros`（`TimeCaptureState::new` 時記下）。在它出現之前寫的 checkpoint 沒有這個值，對帳不會建立浮水印，purge 會一直拒絕，要 rebaseline 開新世代才行；這是 fail closed。
-- 測試：`dse-pipeline/tests/time_ops.rs` 的兩個 reconcile 測試，以及 worker 的 `time_purge_waits_for_the_reconcile_watermark_of_the_current_epoch`。
+- `TimeCaptureState` 多了 `start_micros`（`TimeCaptureState::new` 時記下）。在它出現之前寫的 checkpoint 沒有這個值，載入時推導（`effective_start_micros`）：
+  - 取 `hw_ts − settle_window`。ledger 的每個桶都在 `(hw − settle, hw]` 裡，所以這個值不會比最舊的桶晚；它之後建立的列，不是已經被 fast path 讀過，就是還在結算掃描的範圍內。
+  - stream 啟動時把推導值存回 checkpoint；對帳在那之前也用同一個推導值，所以不必 rebaseline 就能建立浮水印。
+  - 代價：比推導值更舊的列永遠不會被對帳，purge 之後可以刪掉它們。
+- 測試：`dse-pipeline/tests/time_ops.rs` 的三個 reconcile 測試（含修復與超過上限），`dse-core` `old_checkpoints_get_a_safe_start_on_load`，即時測試 `time_capture_it.rs::time_reconcile_repairs_missed_settled_rows`（`oracle-reconcile` chunk，約 30 秒），以及 worker 的 `time_purge_waits_for_the_reconcile_watermark_of_the_current_epoch`。
 
 ### 7.9 DataInit（time 表）
 

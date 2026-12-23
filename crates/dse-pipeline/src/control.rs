@@ -159,6 +159,16 @@ pub enum OpRequest {
         #[serde(default)]
         from_time: Option<chrono::DateTime<chrono::Utc>>,
     },
+    /// Re-fetch settled time-capture queue rows missing from the log, by ROWID (time-mode
+    /// Reconcile; at most `MAX_TIME_REPAIR_ROWS`).
+    RepairTimeRows {
+        id: u64,
+        rowids: Vec<String>,
+        #[serde(default)]
+        epoch: Option<u32>,
+        #[serde(default)]
+        from_time: Option<chrono::DateTime<chrono::Utc>>,
+    },
     /// Rename the metadata columns under the exclusive write gate.
     Rename {
         next: MetaColumnNames,
@@ -175,6 +185,7 @@ impl OpRequest {
             Self::Switch { .. } => "switch",
             Self::Rewind { .. } => "rewind",
             Self::AddHoles { .. } => "add_holes",
+            Self::RepairTimeRows { .. } => "repair_time_rows",
             Self::Rename { .. } => "rename",
         }
     }

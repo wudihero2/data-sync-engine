@@ -1134,3 +1134,51 @@ fn pause_label_names_the_actual_code_and_kind() {
         Some("unknown(unparsed)")
     );
 }
+
+#[test]
+fn old_checkpoints_get_a_safe_start_on_load() {
+    let c = cfg();
+    // A checkpoint written before `start_micros` existed, with ledger buckets.
+    let json = r#"{"hw_ts_micros":10000000000,"ledger":{"9500000000":3,"9990000000":1}}"#;
+    let st: TimeCaptureState = serde_json::from_str(json).unwrap();
+    assert_eq!(st.start_micros, None);
+    st.validate(&c).unwrap();
+    let start = st.effective_start_micros(&c);
+    // hw - settle_window: earlier than (and so covering) every ledger bucket.
+    assert_eq!(start, 10_000 * S - 600 * S);
+    assert!(st.ledger.keys().all(|&b| start < b));
+    // A recorded start always wins.
+    let mut fresh = TimeCaptureState::new(42 * S);
+    assert_eq!(fresh.effective_start_micros(&c), 42 * S);
+    fresh.hw_ts_micros = 5_000 * S;
+    assert_eq!(fresh.effective_start_micros(&c), 42 * S);
+    // The repair list is bounded.
+    fresh.repair = Some(TimeRepair {
+        id: 1,
+        rowids: vec!["R".into(); MAX_TIME_REPAIR_ROWS + 1],
+    });
+    assert!(fresh.validate(&c).is_err());
+}
+
+#[test]
+fn clock_step_reset_restarts_one_settle_window_back_and_keeps_epoch_facts() {
+    let c = cfg();
+    let mut st = TimeCaptureState::new(10_000 * S);
+    st.scn_ordered = Some(true);
+    st.repair = Some(TimeRepair {
+        id: 7,
+        rowids: vec!["R1".into()],
+    });
+    st.ledger.insert(9_990 * S, 3);
+    // Not paused by a clock step: nothing changes.
+    assert!(!reset_after_clock_step(&mut st, &c));
+    assert!(check_clock_step(&mut st, 1_000 * S, &c, false));
+    assert_eq!(st.paused_reason.as_ref().unwrap().code(), "DSE-014");
+    assert!(reset_after_clock_step(&mut st, &c));
+    assert!(!st.is_paused());
+    assert_eq!(st.hw_ts_micros, 1_000 * S - 600 * S);
+    assert!(st.ledger.is_empty());
+    assert_eq!(st.start_micros, Some(400 * S));
+    assert_eq!(st.scn_ordered, Some(true));
+    assert_eq!(st.repair.as_ref().map(|r| r.id), Some(7));
+}

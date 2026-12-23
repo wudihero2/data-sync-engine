@@ -88,6 +88,22 @@ impl Tracker {
             .map(|(&s, h)| (s, h.end))
             .collect()
     }
+    /// Time until the next hole re-read is due at `now` (`ZERO` when one is due already),
+    /// `None` without holes. An idle stream sleeping longer than this would skip the schedule
+    /// of [`hole_reread_interval`].
+    pub fn next_hole_due_in(&self, now: Duration, suspect_after: Duration) -> Option<Duration> {
+        self.holes
+            .iter()
+            .map(|(start, h)| match self.read_at.get(start) {
+                None => Duration::ZERO,
+                Some(&at) => {
+                    let interval =
+                        hole_reread_interval(now.saturating_sub(h.first_seen), suspect_after);
+                    interval.saturating_sub(now.saturating_sub(at))
+                }
+            })
+            .min()
+    }
     /// Record that the holes starting at the given spans were read by a step that started
     /// at `step_start` (call before observing that step's rows).
     pub fn mark_read(&mut self, spans: &[(u64, u64)], step_start: Duration) {
@@ -467,6 +483,42 @@ mod tests {
         t.observe_read(&[9], Duration::from_secs(5), Duration::from_secs(4));
         assert_eq!(t.holes_read_since(), Some(Duration::from_secs(2)));
         assert_eq!(t.due_spans(Duration::from_secs(5), Duration::MAX).len(), 3);
+    }
+
+    /// The idle stream of the grouped probe must wake for the next hole re-read: `None` without
+    /// holes, `ZERO` for an unread or due hole, else the time left of the age-based interval.
+    #[test]
+    fn next_hole_due_in_follows_the_reread_schedule() {
+        let s = Duration::MAX;
+        let mut t = Tracker::new(0);
+        assert_eq!(t.next_hole_due_in(Duration::from_secs(1), s), None);
+        t.observe(&[5], Duration::from_secs(10));
+        // Never read: due now.
+        assert_eq!(
+            t.next_hole_due_in(Duration::from_secs(10), s),
+            Some(Duration::ZERO)
+        );
+        t.mark_read(
+            &t.due_spans(Duration::from_secs(10), s),
+            Duration::from_secs(10),
+        );
+        // Younger than 5 s: re-read every step.
+        assert_eq!(
+            t.next_hole_due_in(Duration::from_secs(12), s),
+            Some(Duration::ZERO)
+        );
+        // 5 s to 1 min old: every 2 s, read at 16 s, so due at 18 s.
+        t.mark_read(
+            &t.due_spans(Duration::from_secs(16), s),
+            Duration::from_secs(16),
+        );
+        assert_eq!(
+            t.next_hole_due_in(Duration::from_secs(17), s),
+            Some(Duration::from_secs(1))
+        );
+        // The soonest of several holes wins; a due hole is `due_spans` of the same instant.
+        let due_now = t.next_hole_due_in(Duration::from_secs(18), s) == Some(Duration::ZERO);
+        assert_eq!(due_now, !t.due_spans(Duration::from_secs(18), s).is_empty());
     }
 
     #[test]
