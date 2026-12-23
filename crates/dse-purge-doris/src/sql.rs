@@ -51,6 +51,39 @@ pub fn escape_prop_value(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// A complete single-quoted Doris string literal.
+pub fn string_literal(s: &str) -> String {
+    format!("'{}'", escape_sql_string(s))
+}
+
+/// A complete double-quoted Doris property literal (`"key"` or `"value"`).
+pub fn prop_literal(s: &str) -> String {
+    format!("\"{}\"", escape_prop_value(s))
+}
+
+/// A purge cursor key rendered as a Doris literal: an integer serial, or a
+/// quoted, escaped time value. Only the constructors build one, so a raw
+/// string can never reach the delete-batch SQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyLiteral(String);
+
+impl KeyLiteral {
+    /// An integer serial key, rendered unquoted.
+    pub fn serial(v: i128) -> Self {
+        Self(v.to_string())
+    }
+
+    /// A time or date key as Doris returned it, rendered as a string literal.
+    pub fn text(v: &str) -> Self {
+        Self(string_literal(v))
+    }
+
+    /// The literal's SQL text.
+    pub fn as_sql(&self) -> &str {
+        &self.0
+    }
+}
+
 /// Format a [`PurgeCutoff`] as a Doris SQL literal.
 pub fn format_cutoff_literal(cutoff: PurgeCutoff) -> String {
     match cutoff {
@@ -101,7 +134,7 @@ pub fn build_alter_dynamic_partition_sql(
                 "invalid dynamic partition property key '{k}'"
             )));
         }
-        pairs.push(format!("\"{k}\" = \"{}\"", escape_prop_value(v)));
+        pairs.push(format!("{} = {}", prop_literal(k), prop_literal(v)));
     }
     Ok(format!("ALTER TABLE {tbl} SET ({})", pairs.join(", ")))
 }
@@ -192,7 +225,7 @@ pub fn build_next_delete_batch_sql(
     db: &str,
     table: &str,
     column: &str,
-    prev_upper_literal: Option<&str>,
+    prev_upper: Option<&KeyLiteral>,
     cutoff: PurgeCutoff,
     batch_rows: u64,
     scope: Option<EpochScope<'_>>,
@@ -204,8 +237,8 @@ pub fn build_next_delete_batch_sql(
     let col = quote_ident(column)?;
     let cut = format_cutoff_literal(cutoff);
     let scoped = scope_predicate(scope)?;
-    let predicate = match prev_upper_literal {
-        Some(prev) => format!("{col} > {prev} AND {col} < {cut}{scoped}"),
+    let predicate = match prev_upper {
+        Some(prev) => format!("{col} > {} AND {col} < {cut}{scoped}", prev.as_sql()),
         None => format!("{col} < {cut}{scoped}"),
     };
     Ok(format!(
@@ -222,8 +255,8 @@ pub fn build_delete_batch_sql(
     db: &str,
     table: &str,
     column: &str,
-    prev_upper_literal: Option<&str>,
-    batch_upper_literal: &str,
+    prev_upper: Option<&KeyLiteral>,
+    batch_upper: &KeyLiteral,
     cutoff: PurgeCutoff,
     scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
@@ -231,11 +264,13 @@ pub fn build_delete_batch_sql(
     let col = quote_ident(column)?;
     let cut = format_cutoff_literal(cutoff);
     let scoped = scope_predicate(scope)?;
-    let predicate = match prev_upper_literal {
-        Some(prev) => {
-            format!("{col} > {prev} AND {col} <= {batch_upper_literal} AND {col} < {cut}{scoped}")
-        }
-        None => format!("{col} <= {batch_upper_literal} AND {col} < {cut}{scoped}"),
+    let upper = batch_upper.as_sql();
+    let predicate = match prev_upper {
+        Some(prev) => format!(
+            "{col} > {} AND {col} <= {upper} AND {col} < {cut}{scoped}",
+            prev.as_sql()
+        ),
+        None => format!("{col} <= {upper} AND {col} < {cut}{scoped}"),
     };
     Ok(format!("DELETE FROM {tbl} WHERE {predicate}"))
 }
@@ -245,8 +280,8 @@ pub fn build_count_batch_sql(
     db: &str,
     table: &str,
     column: &str,
-    prev_upper_literal: Option<&str>,
-    batch_upper_literal: &str,
+    prev_upper: Option<&KeyLiteral>,
+    batch_upper: &KeyLiteral,
     cutoff: PurgeCutoff,
     scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
@@ -254,11 +289,13 @@ pub fn build_count_batch_sql(
     let col = quote_ident(column)?;
     let cut = format_cutoff_literal(cutoff);
     let scoped = scope_predicate(scope)?;
-    let predicate = match prev_upper_literal {
-        Some(prev) => {
-            format!("{col} > {prev} AND {col} <= {batch_upper_literal} AND {col} < {cut}{scoped}")
-        }
-        None => format!("{col} <= {batch_upper_literal} AND {col} < {cut}{scoped}"),
+    let upper = batch_upper.as_sql();
+    let predicate = match prev_upper {
+        Some(prev) => format!(
+            "{col} > {} AND {col} <= {upper} AND {col} < {cut}{scoped}",
+            prev.as_sql()
+        ),
+        None => format!("{col} <= {upper} AND {col} < {cut}{scoped}"),
     };
     Ok(format!("SELECT COUNT(*) FROM {tbl} WHERE {predicate}"))
 }
@@ -266,9 +303,9 @@ pub fn build_count_batch_sql(
 /// `ALTER TABLE \`db\`.\`tbl\` MODIFY COMMENT '...'` (used to stamp the DataInit backup marker).
 pub fn build_modify_table_comment_sql(db: &str, table: &str, comment: &str) -> Result<String> {
     Ok(format!(
-        "ALTER TABLE {} MODIFY COMMENT '{}'",
+        "ALTER TABLE {} MODIFY COMMENT {}",
         format_table_ref(db, table)?,
-        escape_sql_string(comment)
+        string_literal(comment)
     ))
 }
 
@@ -286,9 +323,9 @@ pub fn build_list_tables_sql(db: &str) -> Result<String> {
     Ok(format!(
         "SELECT TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_COMMENT, '') \
          FROM information_schema.tables \
-         WHERE TABLE_SCHEMA = '{}' \
+         WHERE TABLE_SCHEMA = {} \
          ORDER BY TABLE_NAME",
-        escape_sql_string(db)
+        string_literal(db)
     ))
 }
 
@@ -569,7 +606,7 @@ mod tests {
             "log",
             "mfg__lot",
             "__serial_id",
-            Some("100"),
+            Some(&KeyLiteral::serial(100)),
             PurgeCutoff::BeforeSerial(500),
             50,
             None,
@@ -582,8 +619,8 @@ mod tests {
             "log",
             "mfg__lot",
             "__serial_id",
-            Some("100"),
-            "149",
+            Some(&KeyLiteral::serial(100)),
+            &KeyLiteral::serial(149),
             PurgeCutoff::BeforeSerial(500),
             None,
         )
@@ -603,7 +640,7 @@ mod tests {
             "mfg__lot",
             "__serial_id",
             None,
-            "149",
+            &KeyLiteral::serial(149),
             PurgeCutoff::BeforeSerial(500),
             scope,
         )

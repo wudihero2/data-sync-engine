@@ -228,6 +228,7 @@ async fn k8s_coordination_with_each_meta_store_routes_config_through_the_leader(
             (StateStoreMode::Doris, "doris"),
             (StateStoreMode::S3, "s3"),
         ] {
+            let cell_start = std::time::Instant::now();
             let lease = format!("dse-leader-{}-{label}", meta.as_str());
             let mut cfg = live.config(StoreMode::K8s, meta);
             cfg.state.mode = state;
@@ -327,7 +328,11 @@ async fn k8s_coordination_with_each_meta_store_routes_config_through_the_leader(
                     .await
                     .is_err()
             );
-            eprintln!("PASS fake-k8s/{}/{label}", meta.as_str());
+            eprintln!(
+                "PASS fake-k8s/{}/{label} in {:?}",
+                meta.as_str(),
+                cell_start.elapsed()
+            );
         }
     }
     live.cleanup().await;

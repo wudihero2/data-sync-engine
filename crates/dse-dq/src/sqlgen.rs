@@ -8,6 +8,7 @@ use crate::normalize::{DqColumn, DqColumnType, NormOptions, StringTrimRule};
 use crate::types::TableDqSpec;
 use dse_core::chunking::{Chunk, from_samples};
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
+use dse_core::sql_literal::string_literal;
 use dse_core::{Error, Result};
 use dse_source_oracle::config::quote_ident as quote_oracle_ident;
 use dse_source_oracle::sql::{IN_BIND_BUCKETS, SqlQuery, padded_batches, placeholders};
@@ -138,8 +139,9 @@ pub fn doris_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String>
                 )
             } else {
                 let zero_str = format!("0.{}", "0".repeat(*scale as usize));
+                let zero_lit = string_literal(&format!("V{zero_str}"));
                 format!(
-                    "CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN 'V{zero_str}' ELSE CONCAT('V', CAST(CAST({q} AS DECIMAL({precision}, {scale})) AS STRING)) END"
+                    "CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN {zero_lit} ELSE CONCAT('V', CAST(CAST({q} AS DECIMAL({precision}, {scale})) AS STRING)) END"
                 )
             }
         }
@@ -150,8 +152,9 @@ pub fn doris_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String>
             } else {
                 format!("0.{}", "0".repeat(k as usize))
             };
+            let zero_lit = string_literal(&format!("V{zero_str}"));
             format!(
-                "CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN 'V{zero_str}' ELSE CONCAT('V', CAST(CAST(ROUND({q}, {k}) AS DECIMAL(38, {k})) AS STRING)) END"
+                "CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN {zero_lit} ELSE CONCAT('V', CAST(CAST(ROUND({q}, {k}) AS DECIMAL(38, {k})) AS STRING)) END"
             )
         }
         DqColumnType::String { fixed_char } => {
@@ -765,6 +768,7 @@ mod tests {
             },
             meta_columns: MetaColumnNames::defaults(),
             capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
+            time_cdc: None,
         }
     }
 

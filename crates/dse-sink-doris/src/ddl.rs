@@ -23,6 +23,7 @@ use crate::{
     apply::{TableBinding, doris_type},
     sql::{identifier, qualified},
 };
+use dse_core::sql_literal::property_literal;
 use dse_core::{Error, Result, meta_columns::MetaColumn};
 use dse_engine::RawTarget;
 use mysql_async::prelude::Queryable;
@@ -45,7 +46,7 @@ fn properties(props: &[(String, String)]) -> String {
         "\nPROPERTIES (\n{}\n)",
         props
             .iter()
-            .map(|(k, v)| format!("    \"{k}\" = \"{v}\""))
+            .map(|(k, v)| format!("    {} = {}", property_literal(k), property_literal(v)))
             .collect::<Vec<_>>()
             .join(",\n")
     )
@@ -398,15 +399,11 @@ impl TableDdl {
         }
         Ok(format!(
             "CREATE TABLE IF NOT EXISTS {} (\n{}\n)\nUNIQUE KEY({keys})\n\
-             DISTRIBUTED BY HASH({keys}) BUCKETS {}\nPROPERTIES (\n{}\n)",
+             DISTRIBUTED BY HASH({keys}) BUCKETS {}{}",
             self.binding.raw(RawTarget::Live)?,
             Self::defs(&self.raw_columns()?)?,
             self.buckets(),
-            props
-                .iter()
-                .map(|(k, v)| format!("    \"{k}\" = \"{v}\""))
-                .collect::<Vec<_>>()
-                .join(",\n")
+            properties(&props)
         ))
     }
 
