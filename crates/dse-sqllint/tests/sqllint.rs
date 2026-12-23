@@ -216,6 +216,44 @@ fn negative_fixture_untraceable() {
 }
 
 #[test]
+fn negative_fixture_raw_oracle_types() {
+    let f = lint_fixture("bad_raw_oracle.rs", "dse-fixture");
+    let raw: Vec<_> = f
+        .iter()
+        .filter(|x| x.message.starts_with(engine::raw::TAG))
+        .collect();
+    let dump = || raw.iter().map(|x| format!("  {x}\n")).collect::<String>();
+    for needle in [
+        "`use` renames `oracle::Connection` to `Db`",
+        "`use` names `oracle::pool`",
+        "`use oracle::*`",
+        "names `oracle::Connection`",
+        "names `ora::Statement`",
+        "names `ora_crate::Connector::new`",
+        "names `oracle::Connection::query`",
+        "explicit deref before `.query(..)`",
+        "explicit deref before `.execute(..)`",
+    ] {
+        assert!(
+            raw.iter().any(|x| x.message.contains(needle)),
+            "expected a [raw-oracle] finding containing {needle:?}, got:\n{}",
+            dump()
+        );
+    }
+    // The Arc field and the type alias are flagged where they are declared.
+    let lines: std::collections::BTreeSet<_> = raw.iter().map(|x| x.line).collect();
+    for l in [13, 16] {
+        assert!(lines.contains(&l), "line {l} not flagged:\n{}", dump());
+    }
+    // `sql_type` stays usable for bind parameters.
+    assert!(
+        !raw.iter().any(|x| x.message.contains("sql_type")),
+        "{}",
+        dump()
+    );
+}
+
+#[test]
 fn positive_fixture_is_clean() {
     let f = lint_fixture("good.rs", "dse-fixture");
     assert!(
@@ -236,7 +274,10 @@ fn fixture_mode_accepts_fixed_text_but_not_values() {
     )
     .unwrap();
     let globals = engine::collect_globals(std::slice::from_ref(&file));
-    let f = engine::lint_file(&file, &REGISTRY, &globals, &mut Stats::default());
+    let f: Vec<_> = engine::lint_file(&file, &REGISTRY, &globals, &mut Stats::default())
+        .into_iter()
+        .filter(|x| !x.message.starts_with(engine::raw::TAG))
+        .collect();
     let funcs: std::collections::BTreeSet<_> = f.iter().map(|x| x.function.as_str()).collect();
     assert_eq!(
         funcs.into_iter().collect::<Vec<_>>(),
@@ -258,4 +299,27 @@ fn allowlist_parser() {
         engine::parse_allowlist("[[allow]]\nfile = \"a.rs\"\nfunction = \"f\"\nreason = \"x\"\n")
             .is_err()
     );
+    // Whole-file entries must be narrowed by `contains`.
+    assert!(
+        engine::parse_allowlist(
+            "[[allow]]\nfile = \"a.rs\"\nfunction = \"*\"\nreason = \"fixture owner connection\"\n"
+        )
+        .is_err()
+    );
+    let w = engine::parse_allowlist(
+        "[[allow]]\nfile = \"a.rs\"\nfunction = \"*\"\ncontains = \"[raw-oracle]\"\nreason = \"fixture owner connection\"\n",
+    )
+    .unwrap();
+    let hit = Finding {
+        file: "a.rs".into(),
+        line: 1,
+        function: "any_fn".into(),
+        message: "[raw-oracle] names `oracle::Connection`".into(),
+    };
+    let other = Finding {
+        message: "string literal 'ABC'".into(),
+        ..hit.clone()
+    };
+    assert!(w[0].matches(&hit));
+    assert!(!w[0].matches(&other));
 }

@@ -28,7 +28,7 @@ use dse_source_oracle::sql::{
     TIME_CDC_BUCKET_SECS, build_time_cdc_bucket_count_query, build_time_cdc_rowid_list_query,
 };
 use dse_source_oracle::tz::{oracle_timestamp_to_utc, parse_iana_tz};
-use dse_source_oracle::{OracleColumnType, OracleConnector};
+use dse_source_oracle::{OracleColumnType, OracleConnector, OracleSession};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Pool, Row, Value};
 use serde::{Deserialize, Serialize};
@@ -400,7 +400,7 @@ fn micros_to_naive(micros: i64) -> Result<NaiveDateTime> {
 
 /// Oracle CDC table side for time-mode reconciliation.
 pub struct OracleTimeCdcSide {
-    conn: Arc<oracle::Connection>,
+    conn: Arc<OracleSession>,
     owner: String,
     cdc_table: String,
     created_at_col: String,
@@ -408,12 +408,12 @@ pub struct OracleTimeCdcSide {
 }
 
 impl OracleTimeCdcSide {
-    pub fn new(conn: oracle::Connection, binding: &TimeReconcileBinding) -> Result<Self> {
+    pub fn new(conn: impl Into<OracleSession>, binding: &TimeReconcileBinding) -> Result<Self> {
         let owner = validate_ident(&binding.oracle_owner)?;
         let cdc_table = validate_ident(&binding.oracle_cdc_table)?;
         let created_at_col = validate_ident(&binding.oracle_created_at_col)?;
         Ok(Self {
-            conn: Arc::new(conn),
+            conn: Arc::new(conn.into()),
             owner,
             cdc_table,
             created_at_col,
@@ -459,9 +459,7 @@ impl TimeKeySide for OracleTimeCdcSide {
         let hi = micros_to_naive(range.hi_micros)?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let rows = dse_source_oracle::OracleConn::new(&conn)
-                .query(&sql, &[&lo, &hi])
-                .map_err(ora_err)?;
+            let rows = conn.conn().query(&sql, &[&lo, &hi]).map_err(ora_err)?;
             let mut out = Vec::new();
             for r in rows {
                 let r = r.map_err(ora_err)?;
@@ -501,7 +499,8 @@ impl TimeKeySide for OracleTimeCdcSide {
             .map_err(|_| Error::Overflow)?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let rows = dse_source_oracle::OracleConn::new(&conn)
+            let rows = conn
+                .conn()
                 .query(&sql, &[&lo, &hi, &probe_cap])
                 .map_err(ora_err)?;
             let mut out = Vec::with_capacity(max_rowids.min(1024));

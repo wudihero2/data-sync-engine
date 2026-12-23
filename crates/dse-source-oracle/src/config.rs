@@ -223,7 +223,7 @@ impl OracleConnector {
     pub async fn checkout(&self) -> Result<OracleCheckout> {
         let Some(state) = self.pool.clone() else {
             return Ok(OracleCheckout::new(
-                Arc::new(self.connect().await?),
+                Arc::new(self.connect().await?.into_raw()),
                 None,
                 self.tz,
             ));
@@ -258,7 +258,7 @@ impl OracleConnector {
 
     /// Resolve password via `SecretProvider`, connect to Oracle on a blocking thread,
     /// and apply session NLS + timezone settings. Goes through the circuit breaker.
-    pub async fn connect(&self) -> Result<oracle::Connection> {
+    pub async fn connect(&self) -> Result<OracleSession> {
         let password = self.secrets.resolve(&self.config.secret_ref).await?;
         let user = self.config.username.clone();
         let dsn = self.config.dsn.clone();
@@ -274,7 +274,7 @@ impl OracleConnector {
                         .connect()
                         .map_err(|e| e.to_string())?;
                     init_session(&conn, tz).map_err(|e| e.to_string())?;
-                    Ok(conn)
+                    Ok(OracleSession(conn))
                 })
                 .await
                 .map_err(|e| format!("Oracle connect task join error: {e}"))?
@@ -347,6 +347,35 @@ impl std::ops::Deref for OracleConn<'_> {
     }
 }
 
+/// Owned Oracle connection for code outside checkouts (reconcile sides, tools).
+///
+/// It exposes no SQL entry points of its own: SQL goes through
+/// [`OracleSession::conn`], the guarded [`OracleConn`]. Outside this module
+/// the `dse-sqllint` structural rule forbids naming `oracle::Connection`, so
+/// this type and [`OracleConn`] are the only ways product code reaches Oracle.
+pub struct OracleSession(oracle::Connection);
+
+impl OracleSession {
+    pub fn new(conn: oracle::Connection) -> Self {
+        Self(conn)
+    }
+
+    /// The guarded view used for every statement.
+    pub fn conn(&self) -> OracleConn<'_> {
+        OracleConn(&self.0)
+    }
+
+    pub(crate) fn into_raw(self) -> oracle::Connection {
+        self.0
+    }
+}
+
+impl From<oracle::Connection> for OracleSession {
+    fn from(conn: oracle::Connection) -> Self {
+        Self(conn)
+    }
+}
+
 type OraResult<T> = oracle::Result<T>;
 type Params<'p> = &'p [&'p dyn oracle::sql_type::ToSql];
 type NamedParams<'p> = &'p [(&'p str, &'p dyn oracle::sql_type::ToSql)];
@@ -354,11 +383,6 @@ type NamedParams<'p> = &'p [(&'p str, &'p dyn oracle::sql_type::ToSql)];
 impl<'a> OracleConn<'a> {
     pub fn new(conn: &'a oracle::Connection) -> Self {
         Self(conn)
-    }
-
-    /// The unguarded connection (fixture DDL in tests only).
-    pub fn raw(&self) -> &'a oracle::Connection {
-        self.0
     }
 
     pub fn query(

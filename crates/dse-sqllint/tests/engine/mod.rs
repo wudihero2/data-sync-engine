@@ -7,6 +7,7 @@
 //! placeholders, other builders or allowlisted integer constants. Literal SQL
 //! text is tokenized and must not contain value literals.
 
+pub mod raw;
 pub mod registry;
 
 #[path = "../../../dse-source-oracle/src/sql_guard.rs"]
@@ -290,6 +291,7 @@ pub fn lint_file(
         mode_stack: vec![base_mode],
     };
     l.items(&file.ast.items);
+    l.findings.extend(raw::findings(&file.rel, &file.ast));
     l.findings.sort();
     l.findings.dedup();
     l.findings
@@ -1874,6 +1876,12 @@ pub fn parse_allowlist(text: &str) -> Result<Vec<AllowEntry>, String> {
             reason: get("reason")?,
             contains: m.get("contains").cloned(),
         };
+        if e.function == "*" && e.contains.is_none() {
+            return Err(format!(
+                "allowlist entry {}::* (whole file) must set `contains`",
+                e.file
+            ));
+        }
         if e.reason.trim().len() < 10 {
             return Err(format!(
                 "allowlist entry {}::{} needs a real reason",
@@ -1922,7 +1930,7 @@ pub fn parse_allowlist(text: &str) -> Result<Vec<AllowEntry>, String> {
 impl AllowEntry {
     pub fn matches(&self, f: &Finding) -> bool {
         f.file == self.file
-            && f.function == self.function
+            && (self.function == "*" || f.function == self.function)
             && self.contains.as_ref().is_none_or(|c| f.message.contains(c))
     }
 }

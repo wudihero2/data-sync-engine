@@ -169,10 +169,7 @@ async fn dict_resolver_all_vs_dba_and_metadata() {
     let conn = dba_client.connector().connect().await.unwrap();
     let ext_lvl = dba_client
         .dict_resolver()
-        .resolve(
-            &dse_source_oracle::OracleConn::new(&conn),
-            DictView::Extents,
-        )
+        .resolve(&conn.conn(), DictView::Extents)
         .unwrap();
     assert_eq!(ext_lvl, DictLevel::Dba);
 }

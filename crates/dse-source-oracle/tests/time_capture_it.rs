@@ -833,19 +833,22 @@ async fn time_capture_dst_and_timezone_correctness() {
     // 1. America/Los_Angeles + TIMESTAMP(6) (fall-back 2026-11-01 + spring-forward 2026-03-08)
     // -------------------------------------------------------------------------
     for (ts_lit, id, val) in [
-        ("TIMESTAMP '2026-11-01 00:55:10'", 1, "PRE_FB"),
-        ("TIMESTAMP '2026-11-01 01:15:10'", 2, "FB_PDT_1"),
-        ("TIMESTAMP '2026-11-01 01:15:20'", 3, "FB_PST_1"),
-        ("TIMESTAMP '2026-11-01 01:45:10'", 4, "FB_PDT_2"),
-        ("TIMESTAMP '2026-11-01 01:45:20'", 5, "FB_PST_2"),
-        ("TIMESTAMP '2026-11-01 02:05:10'", 6, "POST_FB"),
-        ("TIMESTAMP '2026-03-08 01:55:10'", 7, "PRE_GAP"),
-        ("TIMESTAMP '2026-03-08 03:05:10'", 8, "POST_GAP"),
+        ("2026-11-01 00:55:10", 1, "PRE_FB"),
+        ("2026-11-01 01:15:10", 2, "FB_PDT_1"),
+        ("2026-11-01 01:15:20", 3, "FB_PST_1"),
+        ("2026-11-01 01:45:10", 4, "FB_PDT_2"),
+        ("2026-11-01 01:45:20", 5, "FB_PST_2"),
+        ("2026-11-01 02:05:10", 6, "POST_FB"),
+        ("2026-03-08 01:55:10", 7, "PRE_GAP"),
+        ("2026-03-08 03:05:10", 8, "POST_GAP"),
     ] {
         owner
             .execute(
-                &format!("INSERT INTO {ts_cdc} VALUES ({ts_lit}, 'I', {id}, '{val}')"),
-                &[],
+                &format!(
+                    "INSERT INTO {ts_cdc} VALUES \
+                     (TO_TIMESTAMP(:1, 'YYYY-MM-DD HH24:MI:SS'), 'I', :2, :3)"
+                ),
+                &[&ts_lit, &id, &val],
             )
             .unwrap();
     }
@@ -985,15 +988,18 @@ async fn time_capture_dst_and_timezone_correctness() {
     // 2. America/Los_Angeles + TIMESTAMP(6) WITH TIME ZONE (unambiguous UTC buckets)
     // -------------------------------------------------------------------------
     for (ts_lit, id, val) in [
-        ("TIMESTAMP '2026-11-01 01:30:10 -07:00'", 11, "TZ_PDT"), // 08:30:10 UTC
-        ("TIMESTAMP '2026-11-01 01:30:10 -08:00'", 12, "TZ_PST"), // 09:30:10 UTC
-        ("TIMESTAMP '2026-03-08 01:55:10 -08:00'", 13, "TZ_SP1"), // 09:55:10 UTC
-        ("TIMESTAMP '2026-03-08 03:05:10 -07:00'", 14, "TZ_SP2"), // 10:05:10 UTC
+        ("2026-11-01 01:30:10 -07:00", 11, "TZ_PDT"), // 08:30:10 UTC
+        ("2026-11-01 01:30:10 -08:00", 12, "TZ_PST"), // 09:30:10 UTC
+        ("2026-03-08 01:55:10 -08:00", 13, "TZ_SP1"), // 09:55:10 UTC
+        ("2026-03-08 03:05:10 -07:00", 14, "TZ_SP2"), // 10:05:10 UTC
     ] {
         owner
             .execute(
-                &format!("INSERT INTO {tz_cdc} VALUES ({ts_lit}, 'I', {id}, '{val}')"),
-                &[],
+                &format!(
+                    "INSERT INTO {tz_cdc} VALUES \
+                     (TO_TIMESTAMP_TZ(:1, 'YYYY-MM-DD HH24:MI:SS TZH:TZM'), 'I', :2, :3)"
+                ),
+                &[&ts_lit, &id, &val],
             )
             .unwrap();
     }
@@ -1052,13 +1058,16 @@ async fn time_capture_dst_and_timezone_correctness() {
     // 3. Asia/Taipei + TIMESTAMP(6) (no-DST control)
     // -------------------------------------------------------------------------
     for (ts_lit, id, val) in [
-        ("TIMESTAMP '2026-11-01 01:15:10'", 21, "TPE_1"),
-        ("TIMESTAMP '2026-11-01 01:45:10'", 22, "TPE_2"),
+        ("2026-11-01 01:15:10", 21, "TPE_1"),
+        ("2026-11-01 01:45:10", 22, "TPE_2"),
     ] {
         owner
             .execute(
-                &format!("INSERT INTO {tp_cdc} VALUES ({ts_lit}, 'I', {id}, '{val}')"),
-                &[],
+                &format!(
+                    "INSERT INTO {tp_cdc} VALUES \
+                     (TO_TIMESTAMP(:1, 'YYYY-MM-DD HH24:MI:SS'), 'I', :2, :3)"
+                ),
+                &[&ts_lit, &id, &val],
             )
             .unwrap();
     }
