@@ -749,8 +749,16 @@ pub fn build_time_cdc_probe_query(
 ) -> Result<String> {
     let from_ref = format_table_ref(owner, cdc_table, None)?;
     let max_expr = time_cdc_max_expr(created_col, created_at_type)?;
+    // The clock in the column's native coordinates (like `time_cdc_max_expr`): UTC for zoned
+    // columns, the server's wall clock for TZ-naive TIMESTAMP / DATE (what a trigger's
+    // `v_ts TIMESTAMP := SYSTIMESTAMP` stores).
+    let now_expr = if created_at_type.has_explicit_tz() {
+        "SYS_EXTRACT_UTC(SYSTIMESTAMP)"
+    } else {
+        "CAST(SYSTIMESTAMP AS TIMESTAMP)"
+    };
     Ok(format!(
-        "SELECT SYS_EXTRACT_UTC(SYSTIMESTAMP) AS db_now, {max_expr} AS max_created_at FROM {from_ref}"
+        "SELECT {now_expr} AS db_now, {max_expr} AS max_created_at FROM {from_ref}"
     ))
 }
 
@@ -1302,7 +1310,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             q,
-            "SELECT SYS_EXTRACT_UTC(SYSTIMESTAMP) AS db_now, MAX(\"CDC_CREATED_AT\") AS max_created_at FROM \"MFG\".\"LOT_CDC\""
+            "SELECT CAST(SYSTIMESTAMP AS TIMESTAMP) AS db_now, MAX(\"CDC_CREATED_AT\") AS max_created_at FROM \"MFG\".\"LOT_CDC\""
         );
         assert!(!q.contains(':'), "no binds");
         let tz = build_time_cdc_probe_query(
@@ -1313,6 +1321,7 @@ mod tests {
         )
         .unwrap();
         assert!(tz.contains("MAX(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\"))"));
+        assert!(tz.starts_with("SELECT SYS_EXTRACT_UTC(SYSTIMESTAMP) AS db_now"));
     }
 
     #[test]
