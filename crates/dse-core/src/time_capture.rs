@@ -11,9 +11,11 @@
 //!   more in Oracle means a late commit (fetch the missing ROWIDs), fewer means rows were
 //!   deleted inside the window (pause and alert, never settle).
 //!
-//! Buckets are `[start, start + bucket)` with `start` a multiple of the bucket size in UTC
-//! microseconds, so Oracle can mirror them with integer arithmetic on the epoch value.
-//! Every time range here is `(lo_exclusive, hi_inclusive]` in microseconds.
+//! Buckets are `[start, start + bucket)` with `start` a multiple of the bucket size in the
+//! column's **native coordinate space** (UTC microseconds for `TIMESTAMP WITH [LOCAL] TIME ZONE`,
+//! or native source-local wall-clock microseconds for TZ-naive `TIMESTAMP` / `DATE`, matching
+//! `dse-source-oracle` and `dse-reconcile::time_mode`). Every time range here is
+//! `(lo_exclusive, hi_inclusive]` in those same microseconds.
 //!
 //! The functions expect a config that passed [`TimeCaptureConfig::validate`].
 //!
@@ -264,7 +266,8 @@ pub enum PauseReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeCaptureState {
     pub hw_ts_micros: i64,
-    /// bucket start (UTC micros) -> distinct rows shipped to the log.
+    /// bucket start (native column micros: UTC for zoned columns, source-local for TZ-naive)
+    /// -> distinct rows shipped to the log.
     pub ledger: BTreeMap<i64, u64>,
     /// Engine clock (ms) of the last applied sweep.
     pub last_sweep_ms: Option<i64>,

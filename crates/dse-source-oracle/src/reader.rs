@@ -826,22 +826,28 @@ impl OracleClient {
         .map_err(|e| Error::Backend(format!("change probe task join error: {e}")))?
     }
 
-    /// Fast-path time-mode CDC range read over `(lo_utc_micros, hi_utc_micros]`.
+    /// Fast-path time-mode CDC range read over `(lo_micros, hi_micros]`.
+    ///
+    /// Window bounds are in the column's **native coordinate space** (UTC microseconds for
+    /// `TIMESTAMP WITH [LOCAL] TIME ZONE`; source-local wall-clock microseconds for TZ-naive
+    /// `TIMESTAMP` / `DATE`), matching [`dse_reconcile::time_mode`] so autumn DST fall-back
+    /// windows never invert or double-read. Returned Arrow `CDC_CREATED_AT` values are converted
+    /// to UTC microseconds per design section 1.3 (emitting `dst_warnings` on fall-back overlap).
     ///
     /// Returns Arrow batches matching [`SourceSchema::time_cdc_arrow_schema`]
     /// (`CDC_ROWID`, `OP_TYPE`, `CDC_CREATED_AT`, optional `CDC_SCN`, then business columns).
     pub async fn read_time_cdc_range(
         &self,
         source: &SourceSchema,
-        lo_utc_micros: i64,
-        hi_utc_micros: i64,
+        lo_micros: i64,
+        hi_micros: i64,
     ) -> Result<Vec<TimeCdcBatch>> {
-        if hi_utc_micros <= lo_utc_micros {
+        if hi_micros <= lo_micros {
             return Ok(Vec::new());
         }
         let plan = TimeCdcPlan::new(source)?;
-        let lo_bind = micros_to_oracle_bind(lo_utc_micros, &plan.created_at_type, source.timezone)?;
-        let hi_bind = micros_to_oracle_bind(hi_utc_micros, &plan.created_at_type, source.timezone)?;
+        let lo_bind = native_micros_to_oracle_bind(lo_micros)?;
+        let hi_bind = native_micros_to_oracle_bind(hi_micros)?;
         let conn = self.connector.checkout().await?.read_only();
         let tables = schema_tables(source);
         let cfg = self.connector.config().clone();
@@ -898,17 +904,19 @@ impl OracleClient {
         self.invalidate_on_schema_error(&tables, r)
     }
 
-    /// Index-only bucket `COUNT(*)` settlement scan over `(lo_utc_micros, hi_utc_micros]`.
+    /// Index-only bucket `COUNT(*)` settlement scan over `(lo_micros, hi_micros]`.
     ///
-    /// Returns `(bucket_utc_micros, row_count)` sorted by `bucket_utc_micros` ascending.
+    /// Bounds and returned bucket keys are in the column's **native coordinate space**
+    /// (UTC microseconds for `TIMESTAMP WITH [LOCAL] TIME ZONE`; source-local wall-clock
+    /// microseconds for TZ-naive `TIMESTAMP` / `DATE`), sorted ascending.
     pub async fn read_time_cdc_bucket_counts(
         &self,
         source: &SourceSchema,
-        lo_utc_micros: i64,
-        hi_utc_micros: i64,
+        lo_micros: i64,
+        hi_micros: i64,
         bucket_secs: u64,
     ) -> Result<Vec<(i64, u64)>> {
-        if hi_utc_micros <= lo_utc_micros {
+        if hi_micros <= lo_micros {
             return Ok(Vec::new());
         }
         let plan = TimeCdcPlan::new(source)?;
@@ -919,10 +927,8 @@ impl OracleClient {
             &plan.created_at_type,
             bucket_secs,
         )?;
-        let lo_bind = micros_to_oracle_bind(lo_utc_micros, &plan.created_at_type, source.timezone)?;
-        let hi_bind = micros_to_oracle_bind(hi_utc_micros, &plan.created_at_type, source.timezone)?;
-        let has_tz = plan.created_at_type.has_explicit_tz();
-        let tz = source.timezone;
+        let lo_bind = native_micros_to_oracle_bind(lo_micros)?;
+        let hi_bind = native_micros_to_oracle_bind(hi_micros)?;
         let conn = self.connector.checkout().await?.read_only();
         let tables = schema_tables(source);
 
@@ -937,9 +943,11 @@ impl OracleClient {
                     let ts: oracle::sql_type::Timestamp =
                         r.get(0).map_err(|e| Error::Backend(e.to_string()))?;
                     let cnt: i64 = r.get(1).map_err(|e| Error::Backend(e.to_string()))?;
-                    let (utc, _) = oracle_timestamp_to_utc(&ts, has_tz, tz)?;
+                    // Native coordinate space: UTC for `SYS_EXTRACT_UTC(...)` (zoned columns),
+                    // source-local wall clock for TZ-naive `TIMESTAMP`/`DATE`.
+                    let (native, _) = oracle_timestamp_to_utc(&ts, false, chrono_tz::UTC)?;
                     let cnt_u64 = u64::try_from(cnt).map_err(|_| Error::Overflow)?;
-                    *counts.entry(utc.timestamp_micros()).or_insert(0) += cnt_u64;
+                    *counts.entry(native.timestamp_micros()).or_insert(0) += cnt_u64;
                 }
                 Ok(counts.into_iter().collect())
             })
@@ -948,19 +956,19 @@ impl OracleClient {
         self.invalidate_on_schema_error(&tables, r)
     }
 
-    /// Index-only `ROWIDTOCHAR(ROWID)` list over `(lo_utc_micros, hi_utc_micros]`
-    /// capped at `limit` rows, with exact truncation detection.
+    /// Index-only `ROWIDTOCHAR(ROWID)` list over `(lo_micros, hi_micros]` (in native column
+    /// coordinate space) capped at `limit` rows, with exact truncation detection.
     pub async fn read_time_cdc_rowids(
         &self,
         source: &SourceSchema,
-        lo_utc_micros: i64,
-        hi_utc_micros: i64,
+        lo_micros: i64,
+        hi_micros: i64,
         limit: usize,
     ) -> Result<TimeCdcRowIdPage> {
         if limit == 0 {
             return Err(Error::InvalidInput("limit must be positive".into()));
         }
-        if hi_utc_micros <= lo_utc_micros {
+        if hi_micros <= lo_micros {
             return Ok(TimeCdcRowIdPage {
                 rowids: Vec::new(),
                 truncated: false,
@@ -973,8 +981,8 @@ impl OracleClient {
             &plan.created_at_col,
             &plan.created_at_type,
         )?;
-        let lo_bind = micros_to_oracle_bind(lo_utc_micros, &plan.created_at_type, source.timezone)?;
-        let hi_bind = micros_to_oracle_bind(hi_utc_micros, &plan.created_at_type, source.timezone)?;
+        let lo_bind = native_micros_to_oracle_bind(lo_micros)?;
+        let hi_bind = native_micros_to_oracle_bind(hi_micros)?;
         let probe_cap = i64::try_from(limit.checked_add(1).ok_or(Error::Overflow)?)
             .map_err(|_| Error::Overflow)?;
         let conn = self.connector.checkout().await?.read_only();
@@ -1080,19 +1088,19 @@ impl OracleClient {
         self.invalidate_on_schema_error(&tables, r)
     }
 
-    /// Capped index-only row count estimate over `(lo_utc_micros, hi_utc_micros]`
-    /// (for splitting oversized fast-path windows).
+    /// Capped index-only row count estimate over `(lo_micros, hi_micros]` (in native column
+    /// coordinate space, for splitting oversized fast-path windows).
     pub async fn estimate_time_cdc_range_count(
         &self,
         source: &SourceSchema,
-        lo_utc_micros: i64,
-        hi_utc_micros: i64,
+        lo_micros: i64,
+        hi_micros: i64,
         cap: usize,
     ) -> Result<u64> {
         if cap == 0 {
             return Err(Error::InvalidInput("cap must be positive".into()));
         }
-        if hi_utc_micros <= lo_utc_micros {
+        if hi_micros <= lo_micros {
             return Ok(0);
         }
         let plan = TimeCdcPlan::new(source)?;
@@ -1102,8 +1110,8 @@ impl OracleClient {
             &plan.created_at_col,
             &plan.created_at_type,
         )?;
-        let lo_bind = micros_to_oracle_bind(lo_utc_micros, &plan.created_at_type, source.timezone)?;
-        let hi_bind = micros_to_oracle_bind(hi_utc_micros, &plan.created_at_type, source.timezone)?;
+        let lo_bind = native_micros_to_oracle_bind(lo_micros)?;
+        let hi_bind = native_micros_to_oracle_bind(hi_micros)?;
         let cap_i64 = i64::try_from(cap).map_err(|_| Error::Overflow)?;
         let conn = self.connector.checkout().await?.read_only();
         let tables = schema_tables(source);
@@ -1162,7 +1170,8 @@ impl OracleClient {
     }
 
     /// Execute grouped `UNION ALL` time-mode change-probe queries returning
-    /// `tag -> Option<max_created_at_utc_micros>`.
+    /// `tag -> Option<max_created_at_native_micros>` (UTC for zoned columns, source-local
+    /// wall clock for TZ-naive `TIMESTAMP` / `DATE`).
     pub async fn time_change_probe(
         &self,
         targets: &[TimeChangeProbeTarget],
@@ -1172,11 +1181,6 @@ impl OracleClient {
         if queries.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let tz_flags: BTreeMap<String, bool> = targets
-            .iter()
-            .map(|t| (t.tag.clone(), t.created_at_type.has_explicit_tz()))
-            .collect();
-        let source_tz = self.connector.timezone();
         let conn = self.connector.checkout().await?.read_only();
 
         conn.spawn(move |conn| {
@@ -1193,11 +1197,10 @@ impl OracleClient {
                     let tag: String = r.get(0).map_err(|e| Error::Backend(e.to_string()))?;
                     let max_ts: Option<oracle::sql_type::Timestamp> =
                         r.get(1).map_err(|e| Error::Backend(e.to_string()))?;
-                    let has_tz = tz_flags.get(&tag).copied().unwrap_or(false);
                     let parsed = match max_ts {
                         Some(ts) => {
-                            let (utc, _) = oracle_timestamp_to_utc(&ts, has_tz, source_tz)?;
-                            Some(utc.timestamp_micros())
+                            let (native, _) = oracle_timestamp_to_utc(&ts, false, chrono_tz::UTC)?;
+                            Some(native.timestamp_micros())
                         }
                         None => None,
                     };
@@ -1556,19 +1559,14 @@ impl TimeCdcPlan {
     }
 }
 
-fn micros_to_oracle_bind(
-    utc_micros: i64,
-    created_at_type: &OracleColumnType,
-    source_tz: chrono_tz::Tz,
-) -> Result<chrono::NaiveDateTime> {
-    let utc = DateTime::<Utc>::from_timestamp_micros(utc_micros).ok_or_else(|| {
-        Error::InvalidInput(format!("UTC timestamp micros out of range: {utc_micros}"))
-    })?;
-    if created_at_type.has_explicit_tz() {
-        Ok(utc.naive_utc())
-    } else {
-        Ok(utc_to_source_naive(utc, source_tz))
-    }
+fn native_micros_to_oracle_bind(native_micros: i64) -> Result<chrono::NaiveDateTime> {
+    DateTime::<Utc>::from_timestamp_micros(native_micros)
+        .map(|dt| dt.naive_utc())
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "native timestamp micros out of range: {native_micros}"
+            ))
+        })
 }
 
 /// Source (and CDC) table keys a read depends on.
@@ -1756,5 +1754,119 @@ mod meta_cache_tests {
             c.cached_meta("MFG", "T", &fetch).await.unwrap();
             assert_eq!(fetches.load(Ordering::SeqCst), before + 1, "{code}");
         }
+    }
+
+    #[test]
+    fn native_micros_bind_never_inverts_across_dst_fallback_or_spring_gap() {
+        use chrono::NaiveDate;
+        // Native source-local wall-clock windows across America/Los_Angeles fall-back
+        // (2026-11-01 01:00..02:00) and spring-forward (2026-03-08 02:00..03:00)
+        // must always bind strictly monotonically (lo < hi => lo_bind < hi_bind).
+        let windows = [
+            // Fall-back boundary: 01:55 -> 02:00 and 00:55 -> 02:05
+            (
+                NaiveDate::from_ymd_opt(2026, 11, 1)
+                    .unwrap()
+                    .and_hms_opt(1, 55, 0)
+                    .unwrap(),
+                NaiveDate::from_ymd_opt(2026, 11, 1)
+                    .unwrap()
+                    .and_hms_opt(2, 0, 0)
+                    .unwrap(),
+            ),
+            (
+                NaiveDate::from_ymd_opt(2026, 11, 1)
+                    .unwrap()
+                    .and_hms_opt(0, 55, 0)
+                    .unwrap(),
+                NaiveDate::from_ymd_opt(2026, 11, 1)
+                    .unwrap()
+                    .and_hms_opt(2, 5, 0)
+                    .unwrap(),
+            ),
+            // Spring-forward gap: 01:55 -> 03:05
+            (
+                NaiveDate::from_ymd_opt(2026, 3, 8)
+                    .unwrap()
+                    .and_hms_opt(1, 55, 0)
+                    .unwrap(),
+                NaiveDate::from_ymd_opt(2026, 3, 8)
+                    .unwrap()
+                    .and_hms_opt(3, 5, 0)
+                    .unwrap(),
+            ),
+        ];
+        for (lo_ndt, hi_ndt) in windows {
+            let lo_m = lo_ndt.and_utc().timestamp_micros();
+            let hi_m = hi_ndt.and_utc().timestamp_micros();
+            let lo_bind = native_micros_to_oracle_bind(lo_m).unwrap();
+            let hi_bind = native_micros_to_oracle_bind(hi_m).unwrap();
+            assert_eq!(lo_bind, lo_ndt);
+            assert_eq!(hi_bind, hi_ndt);
+            assert!(lo_bind < hi_bind);
+        }
+    }
+
+    #[test]
+    fn seq_utc_micros_monotonicity_across_dst_and_control_tz() {
+        use crate::tz::{oracle_naive_to_utc, parse_iana_tz};
+        use chrono::NaiveDate;
+        use dse_core::time_capture::time_seq;
+
+        let la = parse_iana_tz("America/Los_Angeles").unwrap();
+        let tpe = parse_iana_tz("Asia/Taipei").unwrap();
+
+        // 1. TZ-naive TIMESTAMP(6) in America/Los_Angeles across autumn fall-back:
+        //    01:59:50 PDT (08:59:50 UTC) followed 20 s later by 01:00:10 PST (stored as 01:00:10).
+        //    Because TIMESTAMP(6) drops the offset, oracle_naive_to_utc picks the earlier instant
+        //    (PDT) for BOTH, so UTC micros (and time_seq without CDC_SCN) DOES step backwards!
+        let r1_local = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(1, 59, 50)
+            .unwrap();
+        let r2_local = NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(1, 0, 10)
+            .unwrap();
+        let (r1_utc, w1) = oracle_naive_to_utc(r1_local, la).unwrap();
+        let (r2_utc, w2) = oracle_naive_to_utc(r2_local, la).unwrap();
+        assert!(w1.is_some() && w2.is_some());
+        let seq1_no_scn = time_seq(1, r1_utc.timestamp_micros(), None, 0).unwrap();
+        let seq2_no_scn = time_seq(1, r2_utc.timestamp_micros(), None, 0).unwrap();
+        assert!(
+            seq2_no_scn < seq1_no_scn,
+            "without CDC_SCN or TSTZ, fall-back TIMESTAMP(6) time_seq steps backwards by ~1h"
+        );
+        // Adding monotonic CDC_SCN restores strict monotonicity across fall-back.
+        let seq1_scn = time_seq(1, r1_utc.timestamp_micros(), Some(100), 0).unwrap();
+        let seq2_scn = time_seq(1, r2_utc.timestamp_micros(), Some(101), 0).unwrap();
+        assert!(seq2_scn > seq1_scn);
+
+        // 2. TZ-naive TIMESTAMP(6) across spring-forward (01:59:50 PST -> 03:00:10 PDT):
+        //    strictly monotonic in UTC micros (09:59:50 UTC < 10:00:10 UTC), no warnings.
+        let sp1 = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(1, 59, 50)
+            .unwrap();
+        let sp2 = NaiveDate::from_ymd_opt(2026, 3, 8)
+            .unwrap()
+            .and_hms_opt(3, 0, 10)
+            .unwrap();
+        let (sp1_utc, sw1) = oracle_naive_to_utc(sp1, la).unwrap();
+        let (sp2_utc, sw2) = oracle_naive_to_utc(sp2, la).unwrap();
+        assert!(sw1.is_none() && sw2.is_none());
+        assert!(
+            time_seq(1, sp2_utc.timestamp_micros(), None, 0).unwrap()
+                > time_seq(1, sp1_utc.timestamp_micros(), None, 0).unwrap()
+        );
+
+        // 3. Asia/Taipei (no DST): strictly monotonic, no warnings.
+        let (t1_utc, tw1) = oracle_naive_to_utc(r2_local, tpe).unwrap();
+        let (t2_utc, tw2) = oracle_naive_to_utc(r1_local, tpe).unwrap();
+        assert!(tw1.is_none() && tw2.is_none());
+        assert!(
+            time_seq(1, t2_utc.timestamp_micros(), None, 0).unwrap()
+                > time_seq(1, t1_utc.timestamp_micros(), None, 0).unwrap()
+        );
     }
 }
