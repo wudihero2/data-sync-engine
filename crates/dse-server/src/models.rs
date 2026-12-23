@@ -127,6 +127,11 @@ pub struct SyncTableConfig {
     /// `POST /api/v1/tables/{name}/cdc-capture`, which runs the preflight first.
     #[serde(default, skip_serializing_if = "CdcCaptureSpec::is_default")]
     pub cdc_capture: CdcCaptureSpec,
+    /// Explicit operator acknowledgement of the autumn DST fall-back ordering risk for
+    /// time-mode CDC on a TZ-naive `TIMESTAMP`/`DATE` column in a DST-observing source timezone
+    /// without `CDC_SCN`. Recorded in audit and surfaced via `dse_table_dst_fallback_risk_accepted`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_dst_fallback_risk: bool,
 }
 
 /// Table config fields a single operator may change directly. Every other field (`source`,
@@ -1234,6 +1239,7 @@ mod tests {
             meta_columns_version: 1,
             max_wait_ms: None,
             cdc_capture: Default::default(),
+            accept_dst_fallback_risk: false,
         };
         assert!(base.validate().is_err());
 
