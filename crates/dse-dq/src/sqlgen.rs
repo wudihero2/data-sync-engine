@@ -755,6 +755,7 @@ mod tests {
             },
             meta_columns: MetaColumnNames::defaults(),
             capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
+            time_cdc: None,
         }
     }
 

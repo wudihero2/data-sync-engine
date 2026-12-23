@@ -9,7 +9,8 @@ use crate::diff::{CanonicalRow, compare_segments, drill_down_rows};
 use crate::doris::DorisDqClient;
 use crate::lag::{
     CdcBucketWindow, classify_cdc_vs_log_split, classify_count, classify_fingerprint_diffs,
-    resolve_cdc_window, split_cdc_window_at_log_hw,
+    classify_time_cdc_vs_log, resolve_cdc_window, resolve_time_cdc_window,
+    split_cdc_window_at_log_hw,
 };
 use crate::oracle_exec::OracleDqClient;
 use crate::sink::DqResultSink;
@@ -383,22 +384,7 @@ impl DqEngine {
 
     async fn exec_cdc_vs_log(&self, spec: &TableDqSpec) -> Result<DqReport> {
         if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Time {
-            let pos = self.capture_position(spec, None).await?;
-            return Ok(DqReport {
-                id: None,
-                sync_table_id: spec.sync_table_id,
-                table: spec.table_name.clone(),
-                check_kind: CheckKind::CdcVsLog,
-                ran_at: Utc::now(),
-                status: DqStatus::Inconclusive,
-                at_position: Some(pos.to_position_string()),
-                summary: json!({
-                    "table": spec.table_name,
-                    "reason": "cdc_vs_log uses SERIAL_ID buckets and does not apply to time-capture tables; use time-mode reconcile",
-                    "position": pos,
-                }),
-                detail_ref: None,
-            });
+            return self.exec_time_cdc_vs_log(spec).await;
         }
         let bounds = self.oracle.cdc_serial_bounds(spec).await?;
         let pos = self.capture_position(spec, Some(bounds)).await?;
@@ -454,6 +440,73 @@ impl DqEngine {
             "window": [from_serial, to_serial],
             "settled_window": settled,
             "above_log_hw_window": above_hw,
+            "comparison": cmp,
+            "position": pos,
+        });
+        Ok(DqReport {
+            id: None,
+            sync_table_id: spec.sync_table_id,
+            table: spec.table_name.clone(),
+            check_kind: CheckKind::CdcVsLog,
+            ran_at: Utc::now(),
+            status,
+            at_position: Some(pos.to_position_string()),
+            summary,
+            detail_ref: None,
+        })
+    }
+
+    async fn exec_time_cdc_vs_log(&self, spec: &TableDqSpec) -> Result<DqReport> {
+        let binding = spec.time_reconcile_binding()?;
+        let tc = spec.effective_time_cdc();
+        let bucket_secs = dse_source_oracle::sql::TIME_CDC_BUCKET_SECS;
+        let pos = self.capture_position(spec, None).await?;
+        let bounds = if tc.time_window.is_some() {
+            (None, None)
+        } else {
+            self.oracle.cdc_time_bounds(&binding).await?
+        };
+        let Some((range, window_truncated)) =
+            resolve_time_cdc_window(tc.time_window, bounds, bucket_secs, tc.max_buckets)
+        else {
+            return Ok(DqReport {
+                id: None,
+                sync_table_id: spec.sync_table_id,
+                table: spec.table_name.clone(),
+                check_kind: CheckKind::CdcVsLog,
+                ran_at: Utc::now(),
+                status: DqStatus::Inconclusive,
+                at_position: Some(pos.to_position_string()),
+                summary: json!({
+                    "table": spec.table_name,
+                    "capture_mode": "time",
+                    "empty_cdc_window": true,
+                    "reason": "the time-capture CDC table is empty and no explicit window was given; nothing was compared",
+                    "position": pos,
+                }),
+                detail_ref: None,
+            });
+        };
+
+        let (ora_buckets, dor_buckets) = tokio::try_join!(
+            self.oracle
+                .time_cdc_bucket_counts(&binding, range, bucket_secs),
+            self.doris
+                .log_time_cdc_buckets(&binding, range, bucket_secs),
+        )?;
+        let (status, cmp) = classify_time_cdc_vs_log(
+            &ora_buckets,
+            &dor_buckets,
+            bucket_secs,
+            &pos,
+            window_truncated,
+            tc.max_buckets,
+        );
+        let summary = json!({
+            "table": spec.table_name,
+            "capture_mode": "time",
+            "window": [range.lo_micros, range.hi_micros],
+            "window_truncated": window_truncated,
             "comparison": cmp,
             "position": pos,
         });

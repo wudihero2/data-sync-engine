@@ -9,6 +9,7 @@ it = []
 
 [dependencies]
 dse-core = { path = "../dse-core" }
+dse-reconcile = { path = "../dse-reconcile" }
 dse-source-oracle = { path = "../dse-source-oracle" }
 mysql_async = { version = "0.36", default-features = false, features = ["minimal-rust"] }
 oracle = { version = "0.6", features = ["chrono"] }

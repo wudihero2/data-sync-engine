@@ -1187,6 +1187,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dse-core",
+ "dse-reconcile",
  "dse-source-oracle",
  "md-5 0.10.6",
  "mysql_async",

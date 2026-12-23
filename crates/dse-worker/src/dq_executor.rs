@@ -191,10 +191,25 @@ impl CdcPositionProvider for StateStorePositionProvider {
                 .get("hw_ts_micros_min")
                 .and_then(serde_json::Value::as_i64)
                 .or(hw_ts_micros);
-            let unsettled_buckets = tc
-                .get("ledger")
-                .and_then(serde_json::Value::as_object)
-                .map_or(0, |m| m.len());
+            let ledger_map = tc.get("ledger").and_then(serde_json::Value::as_object);
+            let unsettled_buckets = ledger_map.map_or(0, |m| m.len());
+            let mut unsettled_bucket_keys = Vec::new();
+            let mut unsettled_buckets_truncated = false;
+            if let Some(map) = ledger_map {
+                for k in map.keys() {
+                    if let Ok(ts) = k.parse::<i64>() {
+                        if unsettled_bucket_keys.len() >= MAX_EXPANDED_OPEN_HOLES {
+                            unsettled_buckets_truncated = true;
+                            break;
+                        }
+                        unsettled_bucket_keys.push(ts);
+                    }
+                }
+            }
+            let settle_window_secs = cp
+                .state
+                .get("settle_window_secs")
+                .and_then(serde_json::Value::as_u64);
             let time_capture_paused = tc.get("paused_reason").is_some_and(|v| !v.is_null());
             let time_lag_seconds = cp
                 .state
@@ -211,6 +226,9 @@ impl CdcPositionProvider for StateStorePositionProvider {
                 hw_ts_micros_min,
                 time_lag_seconds,
                 unsettled_buckets,
+                unsettled_bucket_keys,
+                unsettled_buckets_truncated,
+                settle_window_secs,
                 time_capture_paused,
                 ..CdcPosition::default()
             }));
@@ -535,6 +553,7 @@ impl DynamicDqExecutor {
             },
             meta_columns,
             capture_mode: tbl.cdc_capture.mode,
+            time_cdc: None,
         };
 
         if spec.capture_mode == dse_core::time_capture::CdcCaptureMode::Serial

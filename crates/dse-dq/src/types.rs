@@ -3,8 +3,11 @@
 
 use crate::normalize::{DqColumn, NormOptions};
 use chrono::{DateTime, SecondsFormat, Utc};
-use dse_core::meta_columns::MetaColumnNames;
+use dse_core::meta_columns::{MetaColumn, MetaColumnNames};
 use dse_core::time_capture::CdcCaptureMode;
+use dse_core::{Error, Result};
+use dse_reconcile::TimeReconcileBinding;
+use dse_source_oracle::OracleColumnType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -174,6 +177,16 @@ pub struct CdcPosition {
     /// Number of unsettled time-capture ledger buckets (time mode).
     #[serde(default)]
     pub unsettled_buckets: usize,
+    /// Unsettled bucket start timestamps in native coordinate microseconds (from `time_capture.ledger`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsettled_bucket_keys: Vec<i64>,
+    /// True when the unsettled bucket list was truncated by a cap; DQ must never confirm Diff
+    /// (reports Inconclusive instead, matching `open_holes_truncated`).
+    #[serde(default)]
+    pub unsettled_buckets_truncated: bool,
+    /// Time-capture settle window in seconds (`settle_window_secs` from checkpoint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle_window_secs: Option<u64>,
     /// True when time capture is paused (e.g. `DSE-013` rows deleted inside settle window).
     #[serde(default)]
     pub time_capture_paused: bool,
@@ -247,6 +260,49 @@ impl CdcPosition {
         )
     }
 
+    /// Exclusive cutoff in native coordinate microseconds below which buckets are settled
+    /// (`hw_ts_micros - settle_window_secs`). Returns `None` if `hw_ts_micros` is absent.
+    pub fn settled_cutoff_micros(&self) -> Option<i64> {
+        let hw = self.hw_ts_micros?;
+        match self.settle_window_secs {
+            Some(sw) => {
+                let sw_us = i64::try_from(sw)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1_000_000);
+                Some(hw.saturating_sub(sw_us))
+            }
+            None => Some(hw),
+        }
+    }
+
+    /// True if `bucket_key_micros` (aligned 60 s bucket start in native coordinates) is still
+    /// unsettled (in the active ledger, inside the settle window, or at/above `hw_ts_micros`).
+    pub fn is_bucket_unsettled(&self, bucket_key_micros: i64, bucket_secs: u64) -> bool {
+        if self.unsettled_bucket_keys.contains(&bucket_key_micros) {
+            return true;
+        }
+        let bucket_us = i64::try_from(bucket_secs)
+            .unwrap_or(60)
+            .saturating_mul(1_000_000);
+        if let Some(hw) = self.hw_ts_micros {
+            // The bucket containing `hw` (or any bucket above `hw`) is not complete/settled yet.
+            if bucket_key_micros.saturating_add(bucket_us) > hw {
+                return true;
+            }
+            if let Some(sw) = self.settle_window_secs {
+                let floor = hw.saturating_sub(
+                    i64::try_from(sw)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(1_000_000),
+                );
+                if bucket_key_micros > floor {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// True if the source CDC table has events beyond `log_hw_serial` / open holes (serial)
     /// or non-zero time lag / unsettled buckets (time mode, when not paused).
     pub fn has_uningested_range(&self) -> bool {
@@ -263,6 +319,37 @@ impl CdcPosition {
             (self.oracle_max_serial, self.log_hw_serial),
             (Some(ora), Some(log_hw)) if ora > log_hw
         )
+    }
+}
+
+/// Default maximum number of 60 s time-capture buckets compared in one `cdc_vs_log` run
+/// (matches `MAX_EXPANDED_OPEN_HOLES` = 10_000).
+pub const DEFAULT_MAX_TIME_CDC_BUCKETS: usize = 10_000;
+
+/// Time-capture specific settings for `cdc_vs_log`.
+#[derive(Debug, Clone)]
+pub struct TimeCdcDqSpec {
+    /// Queue-table timestamp column (default `CDC_CREATED_AT`).
+    pub created_at_col: String,
+    /// Oracle column type of `created_at_col` (selects native vs UTC bucket keying).
+    pub created_at_type: OracleColumnType,
+    /// Optional explicit `(lo_micros, hi_micros]` window in native coordinate microseconds.
+    pub time_window: Option<(i64, i64)>,
+    /// Optional Doris log epoch filter.
+    pub log_epoch: Option<i64>,
+    /// Maximum number of 60 s buckets compared in one run (exceeding it truncates -> Inconclusive).
+    pub max_buckets: usize,
+}
+
+impl Default for TimeCdcDqSpec {
+    fn default() -> Self {
+        Self {
+            created_at_col: "CDC_CREATED_AT".to_string(),
+            created_at_type: OracleColumnType::Timestamp { scale: 6 },
+            time_window: None,
+            log_epoch: None,
+            max_buckets: DEFAULT_MAX_TIME_CDC_BUCKETS,
+        }
     }
 }
 
@@ -296,6 +383,8 @@ pub struct TableDqSpec {
     pub meta_columns: MetaColumnNames,
     /// CDC capture mode (`serial` default, or `time`).
     pub capture_mode: CdcCaptureMode,
+    /// Optional time-capture settings for `cdc_vs_log` (defaults when `None`).
+    pub time_cdc: Option<TimeCdcDqSpec>,
 }
 
 impl TableDqSpec {
@@ -305,5 +394,38 @@ impl TableDqSpec {
         cols.extend(self.uk_columns.iter().cloned());
         cols.extend(self.value_columns.iter().cloned());
         cols
+    }
+
+    /// Effective time-capture DQ settings (uses [`TimeCdcDqSpec::default`] when `time_cdc` is `None`).
+    pub fn effective_time_cdc(&self) -> TimeCdcDqSpec {
+        self.time_cdc.clone().unwrap_or_default()
+    }
+
+    /// Build a [`dse_reconcile::TimeReconcileBinding`] reusing this table's metadata names and
+    /// timezone configuration.
+    pub fn time_reconcile_binding(&self) -> Result<TimeReconcileBinding> {
+        let oracle_cdc_table = self.oracle_cdc_table.clone().ok_or_else(|| {
+            Error::InvalidInput("oracle_cdc_table is required for cdc_vs_log".into())
+        })?;
+        let doris_db = self
+            .doris_log_db
+            .clone()
+            .ok_or_else(|| Error::InvalidInput("doris_log_db is required for cdc_vs_log".into()))?;
+        let doris_log_table = self.doris_log_table.clone().ok_or_else(|| {
+            Error::InvalidInput("doris_log_table is required for cdc_vs_log".into())
+        })?;
+        let tc = self.effective_time_cdc();
+        Ok(TimeReconcileBinding {
+            oracle_owner: self.oracle_owner.clone(),
+            oracle_cdc_table,
+            oracle_created_at_col: tc.created_at_col,
+            oracle_created_at_type: tc.created_at_type,
+            source_timezone: self.norm_opts.source_timezone.clone(),
+            doris_db,
+            doris_log_table,
+            meta_names: self.meta_columns.clone(),
+            doris_rowid_column: self.meta_columns.name(MetaColumn::CdcRowid).to_string(),
+            log_epoch: tc.log_epoch,
+        })
     }
 }
