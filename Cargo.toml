@@ -49,6 +49,14 @@ incremental = false
 [profile.dev.package."*"]
 debug = false
 
+# Password hashing dominates console and server tests that log in many times (each login and
+# user creation runs Argon2id). Optimise only the hashing crates; the algorithm parameters in
+# production code are unchanged.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+
 [profile.test]
 debug = "line-tables-only"
 incremental = false
