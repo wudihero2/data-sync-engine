@@ -16,12 +16,12 @@ use chrono::{DateTime, Utc};
 use dse_core::time_capture::TIME_CAPTURE_BUCKET;
 use dse_core::traits::{SecretProvider, Source, SourceCapabilities};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
-use dse_engine::{EngineSource, TimeProbe, TimeRowidPage};
+use dse_engine::{EngineSource, MAX_PROBE_GROUP, ProbeMax, ProbeRequest, TimeProbe, TimeRowidPage};
 use dse_source_oracle::config::quote_ident;
 use dse_source_oracle::tz::oracle_timestamp_to_utc;
 use dse_source_oracle::{
-    OracleClient, OracleConfig, OracleConnector, OracleSource, PlanRequest, SourceSchema,
-    TimeCdcBatch,
+    ChangeProbeTarget, OracleClient, OracleConfig, OracleConnector, OracleSource, PlanRequest,
+    SourceSchema, TimeCdcBatch, TimeChangeProbeTarget,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -47,6 +47,8 @@ pub struct OracleEngineSource {
     name: String,
     client: OracleClient,
     tables: Tables,
+    /// The source's `change_probe` flag: idle streams of this source share grouped probes.
+    grouped_probe: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OracleEngineSource {
@@ -55,7 +57,15 @@ impl OracleEngineSource {
             name: client.connector().config().source_name.clone(),
             client,
             tables: Arc::default(),
+            grouped_probe: Arc::default(),
         }
+    }
+
+    /// Enable (the source's `change_probe` flag) the grouped change probe for idle streams.
+    pub fn with_grouped_probe(self, on: bool) -> Self {
+        self.grouped_probe
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+        self
     }
 
     /// Build the client from a config whose password is resolved through `secrets`.
@@ -335,6 +345,52 @@ impl EngineSource for OracleEngineSource {
 
     fn current_time_ms(&self) -> i64 {
         Utc::now().timestamp_millis()
+    }
+
+    fn supports_grouped_probe(&self) -> bool {
+        self.grouped_probe
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn probe_changes(&self, tables: &[ProbeRequest]) -> Result<BTreeMap<String, ProbeMax>> {
+        let mut serial = Vec::new();
+        let mut time = Vec::new();
+        for req in tables {
+            let t = self.table(&req.table)?;
+            let cdc = t.schema.cdc_table()?;
+            if req.time_mode != cdc.is_time_mode() {
+                return Err(Error::InvalidInput(format!(
+                    "table {} changed its capture mode; probe again",
+                    req.table
+                )));
+            }
+            if req.time_mode {
+                time.push(TimeChangeProbeTarget::new(
+                    req.table.clone(),
+                    cdc.owner.clone(),
+                    cdc.table.clone(),
+                    cdc.columns.created_at.clone(),
+                    cdc.created_at_type.clone(),
+                ));
+            } else {
+                let mut target =
+                    ChangeProbeTarget::new(req.table.clone(), cdc.owner.clone(), cdc.table.clone());
+                target.serial_column = cdc.columns.serial_id.clone();
+                serial.push(target);
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (tag, max) in self.client.change_probe(&serial, MAX_PROBE_GROUP).await? {
+            out.insert(tag, ProbeMax::Serial(max));
+        }
+        for (tag, max) in self
+            .client
+            .time_change_probe(&time, MAX_PROBE_GROUP)
+            .await?
+        {
+            out.insert(tag, ProbeMax::Time(max));
+        }
+        Ok(out)
     }
 
     fn time_column(&self, table: &str) -> Result<Option<dse_engine::TimeColumn>> {

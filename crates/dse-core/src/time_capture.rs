@@ -278,6 +278,36 @@ pub struct TimeCaptureState {
     /// reconcile then never creates a watermark, so the time-mode purge stays refused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_micros: Option<i64>,
+    /// Settled queue rows a reconcile found missing from the log, to be fetched by ROWID and
+    /// written by the stream (at most [`MAX_TIME_REPAIR_ROWS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<TimeRepair>,
+    /// The last repair the stream finished (for the audit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_repair: Option<TimeRepairDone>,
+}
+
+/// Most ROWIDs one time-mode reconcile repair re-fetches; above it the reconcile alerts and
+/// recommends DataInit instead.
+pub const MAX_TIME_REPAIR_ROWS: usize = 10_000;
+
+/// A queued repair of settled rows missing from the log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRepair {
+    pub id: u64,
+    pub rowids: Vec<String>,
+}
+
+/// Result of a finished [`TimeRepair`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeRepairDone {
+    pub id: u64,
+    /// ROWIDs asked for.
+    pub requested: u64,
+    /// Rows found in the queue (a ROWID gone since the reconcile is skipped).
+    pub fetched: u64,
+    /// Rows written to the log.
+    pub written: u64,
 }
 
 impl TimeCaptureState {
@@ -289,7 +319,23 @@ impl TimeCaptureState {
             last_sweep_ms: None,
             paused_reason: None,
             start_micros: Some(hw_ts_micros),
+            repair: None,
+            last_repair: None,
         }
+    }
+
+    /// Where capture of this epoch began. A checkpoint written before `start_micros` existed
+    /// gets `hw_ts - settle_window`: never later than any ledger bucket (each lies in
+    /// `(hw - settle, hw]`), and every row created after it was read by the fast path or is
+    /// still tracked by the sweep. Rows older than it are simply never reconciled.
+    pub fn effective_start_micros(&self, cfg: &TimeCaptureConfig) -> i64 {
+        let derived = self.hw_ts_micros.saturating_sub(cfg.settle_micros());
+        let oldest = self
+            .ledger
+            .keys()
+            .next()
+            .map_or(derived, |&b| b.saturating_sub(1));
+        self.start_micros.unwrap_or(derived.min(oldest))
     }
 
     /// Check a state restored from a checkpoint against the invariants for `cfg`.
@@ -306,6 +352,13 @@ impl TimeCaptureState {
         }
         if self.ledger.len() > cfg.max_ledger_entries() {
             return Err(Error::InvalidInput("ledger exceeds its bound".into()));
+        }
+        if self
+            .repair
+            .as_ref()
+            .is_some_and(|r| r.rowids.len() > MAX_TIME_REPAIR_ROWS)
+        {
+            return Err(Error::InvalidInput("repair list exceeds its bound".into()));
         }
         Ok(())
     }

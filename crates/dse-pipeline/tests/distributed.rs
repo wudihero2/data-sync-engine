@@ -39,9 +39,9 @@ use std::time::{Duration, Instant};
 use support::{Cluster, CoordStores, Mirror, T, diff};
 use tokio::task::JoinHandle;
 
-fn settings(c: &mut Cluster) {
+fn settings(c: &mut Cluster, lease_ttl: Duration) {
     let s = &mut c.settings;
-    s.lease_ttl = Duration::from_secs(2);
+    s.lease_ttl = lease_ttl;
     s.checkpoint_interval = Duration::from_millis(50);
     s.poll_interval = Duration::from_millis(5);
     s.control_poll = Duration::from_millis(10);
@@ -110,7 +110,10 @@ fn spawn_owner(ctx: PipelineContext) -> JoinHandle<Result<StreamStats>> {
 }
 
 async fn wait_owner(ctx: &PipelineContext) -> Arc<CdcHandle> {
-    for _ in 0..2000 {
+    // A deadline, not a tight count: a crashed owner's lease takes a TTL to hand over, and a
+    // loaded host stretches every step.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
         if let Some(h) = ctx.stream(T) {
             return h;
         }
@@ -136,14 +139,14 @@ async fn converge(c: &Cluster, src: &FakeOracle, within: Duration) {
     }
 }
 
-async fn scenario(stores: CoordStores) {
+async fn scenario(stores: CoordStores, lease_ttl: Duration) {
     let clock: Arc<dyn Clock> = Arc::new(WallClock);
     let m = Arc::new(Mirror::on(Arc::clone(&clock)));
     for i in 0..200 {
         m.insert(&format!("K{i:03}"), i);
     }
     let mut c = Cluster::new(Arc::clone(&clock), stores, vec![m.a.clone(), m.b.clone()]);
-    settings(&mut c);
+    settings(&mut c, lease_ttl);
 
     // w1 owns the stream; w2 only runs jobs.
     let w1 = c.worker("w1");
@@ -286,7 +289,11 @@ async fn scenario(stores: CoordStores) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workers_share_only_stores_local() {
-    scenario(CoordStores::local(Arc::new(WallClock))).await;
+    scenario(
+        CoordStores::local(Arc::new(WallClock)),
+        Duration::from_secs(2),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -598,7 +605,17 @@ mod pg {
             inspector: None,
         };
         // In a task so a failed assertion still drops the schema.
-        let res = tokio::spawn(scenario(stores)).await;
+        // The lease TTL follows the observed store latency: renewals run every TTL/3 and each
+        // is a few round trips, so on a loaded host a fixed short TTL can lapse under a live owner
+        // (and DataInit then finds no owner). 200 round trips of headroom, never below 5 s.
+        let t = Instant::now();
+        for _ in 0..5 {
+            sqlx::query("SELECT 1").execute(&pool).await.unwrap();
+        }
+        let rtt = t.elapsed() / 5;
+        let ttl = (rtt * 200).clamp(Duration::from_secs(5), Duration::from_secs(20));
+        eprintln!("pg round trip {rtt:?}, lease ttl {ttl:?}");
+        let res = tokio::spawn(scenario(stores, ttl)).await;
         pool.close().await;
         sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
             .execute(&admin)

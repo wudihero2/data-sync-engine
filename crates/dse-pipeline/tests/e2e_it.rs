@@ -502,6 +502,7 @@ impl Fx {
                 self.secrets.clone(),
             )
             .unwrap()
+            .with_grouped_probe(true)
         };
         let (mfga, mfgb) = (
             src("MFGA", &self.env.a, "mfga"),

@@ -338,7 +338,9 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
         OracleConfig::new("MFGA", &env.dsn, &env.user, "mfga", &tz),
         secrets.clone(),
     )
-    .unwrap();
+    .unwrap()
+    // Idle streams share one grouped probe (serial and time tables alike).
+    .with_grouped_probe(true);
     let settings = PipelineSettings {
         poll_interval: Duration::from_millis(200),
         max_wait: Duration::from_millis(300),
@@ -720,6 +722,239 @@ async fn data_init_body(env: Arc<Env>, doris: Doris, db: String, tz: String, td:
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    h.stop();
+    stream.await.unwrap().unwrap();
+    h.shutdown(&ctx).await.unwrap();
+}
+
+/// Reconcile repair of a time-capture table (docs/cdc-time-capture.md 7.8): 30 queue rows the
+/// stream can never see (stamped 400 s back, written after the stream passed that time, the
+/// source rows inserted with the trigger disabled) are found by the reconcile, re-fetched by
+/// ROWID through the running stream, applied to raw, audited, and then the watermark passes
+/// them. Runs in the `oracle-reconcile` chunk. Budget: about 30 s.
+#[tokio::test]
+async fn time_reconcile_repairs_missed_settled_rows() {
+    let Some(env) = env() else { return };
+    let env = Arc::new(env);
+    let started = Instant::now();
+    let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
+    let tr = format!("TR_{suffix}");
+    let db = format!("dse_it_{}", uuid::Uuid::new_v4().simple());
+    eprintln!("Oracle table {tr}; Doris database {db}");
+    let (e2, tr2) = (Arc::clone(&env), tr.clone());
+    let tz = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        create_time_table(&c, &tr2, &e2.user, false);
+        server_tz(&c)
+    })
+    .await
+    .unwrap();
+    let doris = Doris::new(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        &env.doris_password,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+    )
+    .unwrap();
+    let be = env.be_host.clone();
+    doris
+        .discover(move |h, p| format!("http://{}:{p}", be.as_deref().unwrap_or(h)))
+        .await
+        .unwrap();
+    for d in [db.clone(), format!("{db}_v")] {
+        doris
+            .query(&format!("CREATE DATABASE `{d}`"))
+            .await
+            .unwrap();
+    }
+    let (env2, doris2, db2, tr2) = (Arc::clone(&env), doris.clone(), db.clone(), tr.clone());
+    let result = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(90),
+            repair_body(env2, doris2, db2, tz, tr2),
+        )
+        .await
+        .expect("test timed out");
+    })
+    .await;
+    for d in [format!("{db}_v"), db.clone()] {
+        let _ = doris
+            .query(&format!("DROP DATABASE IF EXISTS `{d}` FORCE"))
+            .await;
+    }
+    let e2 = Arc::clone(&env);
+    let _ = tokio::task::spawn_blocking(move || drop_time_table(&owner_conn(&e2), &tr)).await;
+    eprintln!("total {:?}", started.elapsed());
+    if let Err(e) = result {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+async fn repair_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: String) {
+    use dse_engine::EngineSource;
+    use dse_pipeline::time_reconcile::{load_time_repair_audit, run_reconcile_time};
+    let (ctx, src, notifier) = live_ctx(&env, &doris, &tz).await;
+    let ctx = ctx.with_reconcile(Arc::new(dse_pipeline::context::OracleDorisSides {
+        sources: HashMap::from([("MFGA".to_string(), src.clone())]),
+        doris: doris.clone(),
+    }));
+    let table = tr.to_lowercase();
+    let spec = TableSpec {
+        table: table.clone(),
+        owner: env.owner.clone(),
+        source_table: tr.clone(),
+        cdc_table: Some((format!("{tr}_CDC"), CdcColumnNames::default())),
+        mode: SyncMode::Cdc,
+        meta: Default::default(),
+        meta_version: Some(1),
+        schema_options: SourceSchemaOptions::default(),
+        doris: DorisLocation::new(&table, &db, &db, &format!("{db}_v")),
+        ddl_options: DdlOptions {
+            buckets: Some(1),
+            replication_num: Some(1),
+        },
+        max_wait_ms: None,
+        cdc_capture: capture(),
+        accept_dst_fallback_risk: false,
+    };
+    bootstrap_into(&ctx, &src, &[], &doris, &spec)
+        .await
+        .unwrap();
+    // Capture starts 10 minutes back, so the reconcile has settled buckets right away.
+    let now = src.time_probe(&table).await.unwrap().db_now_micros;
+    dse_pipeline::stream::edit_checkpoint(&ctx, &table, "MFGA", |s| {
+        s.time_capture = Some(dse_core::time_capture::TimeCaptureState::new(
+            now - 600_000_000,
+        ));
+        s.settle_window_secs = Some(120);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let h = CdcHandle::start(&ctx, &table, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let (h2, ctx2) = (Arc::clone(&h), ctx.clone());
+    let stream = tokio::spawn(async move { h2.run(&ctx2).await });
+    let (e2, t2) = (Arc::clone(&env), tr.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        for i in 0..10_i64 {
+            c.execute(&sql(INS, &t2), &[&i, &"LOT", &"NEW", &i])
+                .unwrap();
+        }
+        c.commit().unwrap();
+    })
+    .await
+    .unwrap();
+    // Wait until the stream passed 400 s back by more than the settle window.
+    let caught_up = Instant::now();
+    loop {
+        let cp = ctx.checkpoint(&table).await.unwrap();
+        if cp
+            .time_capture
+            .as_ref()
+            .is_some_and(|s| s.hw_ts_micros > now - 60_000_000)
+        {
+            break;
+        }
+        assert!(caught_up.elapsed() < Duration::from_secs(30), "no catch-up");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // 30 rows the stream never sees: source rows without the trigger, queue rows stamped
+    // 400 s back (below hw - settle, so neither the fast path nor the sweep reads them).
+    let before_insert = src.time_probe(&table).await.unwrap().db_now_micros;
+    let (e2, t2) = (Arc::clone(&env), tr.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        c.execute(&format!("ALTER TRIGGER {t2}_TRG DISABLE"), &[])
+            .unwrap();
+        for i in 900..930_i64 {
+            c.execute(&sql(INS, &t2), &[&i, &"MISSED", &"MISSED", &i])
+                .unwrap();
+        }
+        c.execute(
+            &format!(
+                "INSERT INTO {t2}_CDC (CDC_CREATED_AT, OP_TYPE, {LIST}) \
+                 SELECT CAST(SYSTIMESTAMP AS TIMESTAMP(6)) - NUMTODSINTERVAL(400, 'SECOND'), \
+                 'I', {LIST} FROM {t2} WHERE ORDER_ID >= :1"
+            ),
+            &[&900_i64],
+        )
+        .unwrap();
+        c.commit().unwrap();
+        c.execute(&format!("ALTER TRIGGER {t2}_TRG ENABLE"), &[])
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    let after_insert = src.time_probe(&table).await.unwrap().db_now_micros;
+    let (stamp_lo, stamp_hi) = (before_insert - 400_000_000, after_insert - 400_000_000);
+
+    let out = run_reconcile_time(&ctx, &table, &dse_jobs::ReconcileParams::default())
+        .await
+        .unwrap();
+    eprintln!("first reconcile: {}", out.summary);
+    assert_eq!((out.missing_rowids, out.repair_queued), (30, 30), "{out:?}");
+    let stopped = out.reconciled_through_micros.expect("watermark");
+    assert!(
+        stopped <= stamp_lo,
+        "watermark {stopped} must stop before {stamp_lo}"
+    );
+
+    let view = format!("`{db}_v`.`{table}`");
+    let start = Instant::now();
+    loop {
+        let (e2, t2) = (Arc::clone(&env), tr.clone());
+        let want = tokio::task::spawn_blocking(move || oracle_rows(&owner_conn(&e2), &t2))
+            .await
+            .unwrap();
+        let got = doris_rows(&doris, &view).await;
+        let cp = ctx.checkpoint(&table).await.unwrap();
+        let repaired = cp
+            .time_capture
+            .as_ref()
+            .is_some_and(|s| s.repair.is_none() && s.last_repair.is_some());
+        if want == got && repaired {
+            eprintln!(
+                "{tr}: repaired, {} rows after {:?}",
+                want.len(),
+                start.elapsed()
+            );
+            let done = cp.time_capture.unwrap().last_repair.unwrap();
+            assert_eq!((done.requested, done.fetched, done.written), (30, 30, 30));
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{tr} not repaired: oracle {} rows, doris {}; alerts {:?}",
+            want.len(),
+            got.len(),
+            notifier.alerts()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let again = run_reconcile_time(&ctx, &table, &dse_jobs::ReconcileParams::default())
+        .await
+        .unwrap();
+    eprintln!("second reconcile: {}", again.summary);
+    assert!(again.clean && again.missing_rowids == 0, "{again:?}");
+    assert!(again.reconciled_through_micros.unwrap() > stamp_hi);
+    let (_, audit) = load_time_repair_audit(ctx.control.config().as_ref(), &table)
+        .await
+        .unwrap();
+    let last = audit.last().unwrap();
+    assert_eq!(
+        (
+            last.status.as_str(),
+            last.missing,
+            last.fetched,
+            last.written
+        ),
+        ("written", 30, Some(30), Some(30))
+    );
     h.stop();
     stream.await.unwrap().unwrap();
     h.shutdown(&ctx).await.unwrap();

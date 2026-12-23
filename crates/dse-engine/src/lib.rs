@@ -63,9 +63,10 @@ pub use switch::{
 };
 pub use traits::{
     ApplyReceipt, ApplyRequest, BackupRetention, CdcOp, DEFAULT_ROWID_RANGE_LIMIT, EngineSource,
-    LogBatch, LogSink, LogWriteReceipt, MAX_ROWID_RANGE_LIMIT, OOM_ERROR_TAG,
-    ROWID_RANGE_TRUNCATED_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, ShadowMarker,
-    SwapReceipt, SwapTarget, TimeProbe, TimeRowidPage, is_oom_error, is_rowid_range_truncated,
+    LogBatch, LogSink, LogWriteReceipt, MAX_PROBE_GROUP, MAX_ROWID_RANGE_LIMIT, OOM_ERROR_TAG,
+    ProbeMax, ProbePosition, ProbeRequest, ROWID_RANGE_TRUNCATED_TAG, RawApplier, RawTarget,
+    RawWriteBatch, RawWriter, ShadowMarker, SwapReceipt, SwapTarget, TimeProbe, TimeRowidPage,
+    is_oom_error, is_rowid_range_truncated,
 };
 pub use write_gate::{
     DEFAULT_WRITE_GATE_SLOTS, ExclusiveWritePermit, SharedWritePermit, WriteGate, write_gate_scope,

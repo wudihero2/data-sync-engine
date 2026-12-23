@@ -370,3 +370,31 @@ async fn late_rows_cost_one_rowid_list_per_bucket_and_chunked_fetches() {
     let s = h.run(&mut job, Duration::from_secs(60)).await;
     assert_eq!(count(&s, |x| matches!(x, Stmt::Rowids { .. })), 0, "{s:?}");
 }
+
+/// The hooks the pipeline's grouped probe uses: a quiet time table reports its fast-path
+/// position and always wakes by itself for the next sweep (a late commit does not move
+/// `MAX(created_at)`, so the sweep is never left to the probe); a new commit moves the probe's
+/// answer past the position.
+#[tokio::test]
+async fn idle_time_job_reports_position_and_sweep_deadline() {
+    use dse_engine::{ProbeMax, ProbePosition};
+    let h = Harness::new();
+    let mut job = h.start().await;
+    h.run(&mut job, Duration::from_secs(5)).await;
+    let Some(pos @ ProbePosition::Time { hw_ts_micros }) = job.probe_position() else {
+        panic!("a quiet time table must report a time position");
+    };
+    // The sweep interval is 15 s: the job must ask to step again no later than that.
+    let due = job.idle_wake_delay().expect("a sweep is scheduled");
+    assert!(due <= tc_cfg().sweep_interval, "{due:?}");
+    // Nothing newer than the position: no wake; a fresh commit: wake.
+    assert!(!pos.is_behind(ProbeMax::Time(Some(hw_ts_micros))));
+    assert!(!pos.is_behind(ProbeMax::Time(None)));
+    h.clock.advance(Duration::from_secs(1));
+    h.oracle.insert(T, "L_NEW", 1).unwrap();
+    let max = h.oracle.time_probe(T).await.unwrap().max_created_micros;
+    assert!(pos.is_behind(ProbeMax::Time(max)));
+    // After the sweep deadline passes the delay is zero, whatever the probe says.
+    h.clock.advance(Duration::from_secs(20));
+    assert_eq!(job.idle_wake_delay(), Some(Duration::ZERO));
+}
