@@ -58,6 +58,24 @@ struct CheckpointStatus {
     source_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rewind_apply_barrier: Option<u64>,
+    #[serde(default)]
+    capture_mode: dse_core::CdcCaptureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hw_ts_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hw_ts_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsettled_buckets: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sweep_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_sweep_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    time_paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconciled_through_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconciled_through_display: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,10 +112,187 @@ struct TableItem {
     two_phase_commit: bool,
     #[serde(default)]
     max_wait_ms: Option<u64>,
+    #[serde(default)]
+    cdc_capture: dse_core::time_capture::CdcCaptureSpec,
+    #[serde(default)]
+    accept_dst_fallback_risk: bool,
     paused: bool,
     checkpoint: CheckpointStatus,
     #[serde(default)]
     bootstrap: Option<BootstrapStatusItem>,
+}
+
+impl TableItem {
+    fn is_time_capture(&self) -> bool {
+        self.cdc_capture.mode == dse_core::CdcCaptureMode::Time
+            || self.checkpoint.capture_mode == dse_core::CdcCaptureMode::Time
+    }
+}
+
+fn format_table_list_row(t: &TableItem) -> Vec<String> {
+    let is_time = t.is_time_capture();
+    let mode = if is_time {
+        if t.accept_dst_fallback_risk {
+            format!("{}(time,dst-risk)", t.mode)
+        } else {
+            format!("{}(time)", t.mode)
+        }
+    } else {
+        t.mode.clone()
+    };
+    let status = if let Some(reason) = &t.checkpoint.time_paused_reason {
+        if reason.contains("DSE-013") {
+            "paused(DSE-013)".into()
+        } else {
+            "paused(time)".into()
+        }
+    } else if t.paused {
+        "paused".into()
+    } else {
+        "active".into()
+    };
+    let hw = if !t.checkpoint.has_checkpoint {
+        "-".into()
+    } else if is_time {
+        t.checkpoint
+            .hw_ts_display
+            .clone()
+            .unwrap_or_else(|| "-".into())
+    } else {
+        t.checkpoint.high_watermark.to_string()
+    };
+    let holes_or_unsettled = if is_time {
+        format!("unsettled={}", t.checkpoint.unsettled_buckets.unwrap_or(0))
+    } else {
+        format!(
+            "{}/{}",
+            t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
+        )
+    };
+    let batch = if t.checkpoint.has_checkpoint {
+        t.checkpoint.last_batch_id.to_string()
+    } else {
+        "-".into()
+    };
+    vec![
+        t.name.clone(),
+        t.source.clone(),
+        mode,
+        status,
+        hw,
+        holes_or_unsettled,
+        batch,
+        t.checkpoint.lag_display.clone(),
+    ]
+}
+
+fn format_table_show_rows(t: &TableItem) -> Vec<Vec<String>> {
+    let is_time = t.is_time_capture();
+    let mut rows = vec![
+        vec!["name".into(), t.name.clone()],
+        vec!["version".into(), t.version.to_string()],
+        vec!["source".into(), t.source.clone()],
+        vec!["mode".into(), t.mode.clone()],
+        vec!["src_table".into(), t.src_table.clone()],
+        vec![
+            "cdc_table".into(),
+            t.cdc_table.clone().unwrap_or_else(|| "-".into()),
+        ],
+        vec!["uk_cols".into(), t.uk_cols.join(",")],
+        vec![
+            "seq_column".into(),
+            t.seq_column.clone().unwrap_or_else(|| "-".into()),
+        ],
+        vec!["group_commit".into(), t.group_commit.clone()],
+        vec!["two_phase_commit".into(), t.two_phase_commit.to_string()],
+        vec![
+            "max_wait_ms".into(),
+            t.max_wait_ms
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| "-".into()),
+        ],
+        vec!["paused".into(), t.paused.to_string()],
+    ];
+    if is_time {
+        rows.push(vec!["cdc_capture.mode".into(), "time".into()]);
+        if let Some(scn) = &t.cdc_capture.scn_column {
+            rows.push(vec!["cdc_capture.scn_column".into(), scn.clone()]);
+        }
+        rows.push(vec![
+            "accept_dst_fallback_risk".into(),
+            t.accept_dst_fallback_risk.to_string(),
+        ]);
+        rows.push(vec![
+            "checkpoint.has_checkpoint".into(),
+            t.checkpoint.has_checkpoint.to_string(),
+        ]);
+        rows.push(vec![
+            "checkpoint.hw_ts".into(),
+            t.checkpoint
+                .hw_ts_display
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+        ]);
+        let lag = match t.checkpoint.lag_seconds {
+            Some(s) => format!("{s}s ({})", t.checkpoint.lag_display),
+            None => t.checkpoint.lag_display.clone(),
+        };
+        rows.push(vec!["checkpoint.lag".into(), lag]);
+        rows.push(vec![
+            "checkpoint.unsettled_buckets".into(),
+            t.checkpoint.unsettled_buckets.unwrap_or(0).to_string(),
+        ]);
+        rows.push(vec![
+            "checkpoint.last_sweep".into(),
+            t.checkpoint
+                .last_sweep_display
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+        ]);
+        rows.push(vec![
+            "checkpoint.paused_reason".into(),
+            t.checkpoint
+                .time_paused_reason
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+        ]);
+        rows.push(vec![
+            "checkpoint.reconciled_through".into(),
+            t.checkpoint
+                .reconciled_through_display
+                .clone()
+                .unwrap_or_else(|| "-".into()),
+        ]);
+        rows.push(vec![
+            "checkpoint.last_batch_id".into(),
+            t.checkpoint.last_batch_id.to_string(),
+        ]);
+    } else {
+        rows.push(vec![
+            "checkpoint.has_checkpoint".into(),
+            t.checkpoint.has_checkpoint.to_string(),
+        ]);
+        rows.push(vec![
+            "checkpoint.high_watermark".into(),
+            t.checkpoint.high_watermark.to_string(),
+        ]);
+        rows.push(vec![
+            "checkpoint.holes".into(),
+            format!(
+                "{} (suspect={})",
+                t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
+            ),
+        ]);
+        rows.push(vec![
+            "checkpoint.last_batch_id".into(),
+            t.checkpoint.last_batch_id.to_string(),
+        ]);
+        rows.push(vec![
+            "checkpoint.lag".into(),
+            t.checkpoint.lag_display.clone(),
+        ]);
+    }
+    rows
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -707,34 +902,7 @@ async fn execute(
                 if cli.json {
                     write_json(out, &items).map_err(io_err)?;
                 } else {
-                    let rows: Vec<Vec<String>> = items
-                        .into_iter()
-                        .map(|t| {
-                            let hw = if t.checkpoint.has_checkpoint {
-                                t.checkpoint.high_watermark.to_string()
-                            } else {
-                                "-".into()
-                            };
-                            let batch = if t.checkpoint.has_checkpoint {
-                                t.checkpoint.last_batch_id.to_string()
-                            } else {
-                                "-".into()
-                            };
-                            vec![
-                                t.name,
-                                t.source,
-                                t.mode,
-                                if t.paused { "paused" } else { "active" }.into(),
-                                hw,
-                                format!(
-                                    "{}/{}",
-                                    t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
-                                ),
-                                batch,
-                                t.checkpoint.lag_display,
-                            ]
-                        })
-                        .collect();
+                    let rows: Vec<Vec<String>> = items.iter().map(format_table_list_row).collect();
                     write_table(
                         out,
                         &[
@@ -743,7 +911,7 @@ async fn execute(
                             "MODE",
                             "STATUS",
                             "HW",
-                            "HOLES/SUSPECT",
+                            "HOLES/UNSETTLED",
                             "LAST_BATCH",
                             "LAG",
                         ],
@@ -758,51 +926,7 @@ async fn execute(
                 if cli.json {
                     write_json(out, &t).map_err(io_err)?;
                 } else {
-                    let rows = vec![
-                        vec!["name".into(), t.name],
-                        vec!["version".into(), t.version.to_string()],
-                        vec!["source".into(), t.source],
-                        vec!["mode".into(), t.mode],
-                        vec!["src_table".into(), t.src_table],
-                        vec![
-                            "cdc_table".into(),
-                            t.cdc_table.unwrap_or_else(|| "-".into()),
-                        ],
-                        vec!["uk_cols".into(), t.uk_cols.join(",")],
-                        vec![
-                            "seq_column".into(),
-                            t.seq_column.unwrap_or_else(|| "-".into()),
-                        ],
-                        vec!["group_commit".into(), t.group_commit],
-                        vec!["two_phase_commit".into(), t.two_phase_commit.to_string()],
-                        vec![
-                            "max_wait_ms".into(),
-                            t.max_wait_ms
-                                .map(|ms| format!("{ms} ms"))
-                                .unwrap_or_else(|| "-".into()),
-                        ],
-                        vec!["paused".into(), t.paused.to_string()],
-                        vec![
-                            "checkpoint.has_checkpoint".into(),
-                            t.checkpoint.has_checkpoint.to_string(),
-                        ],
-                        vec![
-                            "checkpoint.high_watermark".into(),
-                            t.checkpoint.high_watermark.to_string(),
-                        ],
-                        vec![
-                            "checkpoint.holes".into(),
-                            format!(
-                                "{} (suspect={})",
-                                t.checkpoint.hole_count, t.checkpoint.suspect_hole_count
-                            ),
-                        ],
-                        vec![
-                            "checkpoint.last_batch_id".into(),
-                            t.checkpoint.last_batch_id.to_string(),
-                        ],
-                        vec!["checkpoint.lag".into(), t.checkpoint.lag_display],
-                    ];
+                    let rows = format_table_show_rows(&t);
                     write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
                 }
             }
@@ -2140,6 +2264,104 @@ mod tests {
                 "x",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn formats_serial_and_time_capture_tables_for_list_and_show() {
+        let serial: TableItem = serde_json::from_value(json!({
+            "version": 1,
+            "name": "orders_serial",
+            "source": "ora_mfga",
+            "mode": "cdc",
+            "src_table": "MFGA.ORDERS",
+            "cdc_table": "MFGA.ORDERS_CDC",
+            "uk_cols": ["ORDER_ID"],
+            "seq_column": null,
+            "group_commit": "off",
+            "two_phase_commit": false,
+            "paused": false,
+            "checkpoint": {
+                "has_checkpoint": true,
+                "token": 1,
+                "epoch": 1,
+                "high_watermark": 900,
+                "hole_count": 2,
+                "suspect_hole_count": 1,
+                "last_batch_id": 50,
+                "applied_batch_id": 50,
+                "lag_seconds": 5,
+                "lag_display": "5s"
+            }
+        }))
+        .unwrap();
+        let s_row = format_table_list_row(&serial);
+        assert_eq!(s_row[2], "cdc");
+        assert_eq!(s_row[4], "900");
+        assert_eq!(s_row[5], "2/1");
+
+        let time: TableItem = serde_json::from_value(json!({
+            "version": 2,
+            "name": "orders_time",
+            "source": "ora_mfga",
+            "mode": "cdc",
+            "src_table": "MFGA.ORDERS",
+            "cdc_table": "MFGA.ORDERS_CDC",
+            "uk_cols": ["ORDER_ID"],
+            "seq_column": null,
+            "group_commit": "off",
+            "two_phase_commit": false,
+            "paused": false,
+            "cdc_capture": { "mode": "time" },
+            "accept_dst_fallback_risk": true,
+            "checkpoint": {
+                "has_checkpoint": true,
+                "token": 3,
+                "epoch": 2,
+                "high_watermark": 0,
+                "hole_count": 0,
+                "suspect_hole_count": 0,
+                "last_batch_id": 88,
+                "applied_batch_id": 88,
+                "lag_seconds": 18,
+                "lag_display": "18s",
+                "capture_mode": "time",
+                "hw_ts_micros": 1766448000000000i64,
+                "hw_ts_display": "2026-12-23T00:00:00Z",
+                "unsettled_buckets": 3,
+                "last_sweep_ms": 1766448050000i64,
+                "last_sweep_display": "2026-12-23T00:00:50Z",
+                "time_paused_reason": "DSE-013: rows deleted in bucket 2026-12-23T00:00:00Z (oracle=1, ledger=4)",
+                "reconciled_through_micros": 1766444400000000i64,
+                "reconciled_through_display": "2026-12-22T23:00:00Z"
+            }
+        }))
+        .unwrap();
+        let t_row = format_table_list_row(&time);
+        assert_eq!(t_row[2], "cdc(time,dst-risk)");
+        assert_eq!(t_row[3], "paused(DSE-013)");
+        assert_eq!(t_row[4], "2026-12-23T00:00:00Z");
+        assert_eq!(t_row[5], "unsettled=3");
+        assert_eq!(t_row[7], "18s");
+
+        let show_rows = format_table_show_rows(&time);
+        let find = |k: &str| {
+            show_rows
+                .iter()
+                .find(|r| r[0] == k)
+                .map(|r| r[1].as_str())
+                .unwrap_or("")
+        };
+        assert_eq!(find("cdc_capture.mode"), "time");
+        assert_eq!(find("accept_dst_fallback_risk"), "true");
+        assert_eq!(find("checkpoint.hw_ts"), "2026-12-23T00:00:00Z");
+        assert_eq!(find("checkpoint.lag"), "18s (18s)");
+        assert_eq!(find("checkpoint.unsettled_buckets"), "3");
+        assert_eq!(find("checkpoint.last_sweep"), "2026-12-23T00:00:50Z");
+        assert!(find("checkpoint.paused_reason").contains("DSE-013"));
+        assert_eq!(
+            find("checkpoint.reconciled_through"),
+            "2026-12-22T23:00:00Z"
         );
     }
 }

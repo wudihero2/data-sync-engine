@@ -406,6 +406,7 @@ fn lot_hist_spec(owner: &str, doris_db: &str, max_diff_keys: usize) -> TableDqSp
             source_timezone: "Asia/Taipei".to_string(),
         },
         meta_columns: MetaColumnNames::defaults(),
+        capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
     }
 }
 
@@ -445,6 +446,7 @@ fn work_order_spec(owner: &str, doris_db: &str) -> TableDqSpec {
         cdc_window: None,
         norm_opts: NormOptions::default(),
         meta_columns: work_order_meta(),
+        capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
     }
 }
 
@@ -673,6 +675,7 @@ async fn dq_classifies_unapplied_cdc_tail_as_lag_across_all_three_checks() {
                     applied_hw_serial: Some(5),
                     open_holes: vec![],
                     open_holes_truncated: false,
+                    ..CdcPosition::default()
                 },
             ));
             let engine = DqEngine::new(
@@ -895,6 +898,7 @@ async fn doris_dq_queries_succeed_with_non_default_meta_column_names() {
                 cdc_window: None,
                 norm_opts: NormOptions::default(),
                 meta_columns: meta,
+                capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
             };
 
             let doris = DorisDqClient::new(pool.clone());

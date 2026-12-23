@@ -426,6 +426,10 @@ pub struct ApiSource {
     pub source: SourceConfig,
 }
 
+fn is_serial_capture(mode: &dse_core::CdcCaptureMode) -> bool {
+    *mode == dse_core::CdcCaptureMode::Serial
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiCheckpointStatus {
     pub has_checkpoint: bool,
@@ -442,10 +446,29 @@ pub struct ApiCheckpointStatus {
     pub source_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewind_apply_barrier: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_serial_capture")]
+    pub capture_mode: dse_core::CdcCaptureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_ts_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_ts_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsettled_buckets: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sweep_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sweep_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_through_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconciled_through_display: Option<String>,
 }
 
 impl From<CheckpointSummary> for ApiCheckpointStatus {
     fn from(s: CheckpointSummary) -> Self {
+        let is_time = s.capture_mode == dse_core::CdcCaptureMode::Time;
         Self {
             has_checkpoint: s.has_checkpoint,
             token: s.token,
@@ -459,6 +482,15 @@ impl From<CheckpointSummary> for ApiCheckpointStatus {
             lag_display: s.lag_display,
             source_name: s.source_name,
             rewind_apply_barrier: s.rewind_apply_barrier,
+            capture_mode: s.capture_mode,
+            hw_ts_micros: s.hw_ts_micros,
+            hw_ts_display: s.hw_ts_display,
+            unsettled_buckets: is_time.then_some(s.unsettled_buckets),
+            last_sweep_ms: s.last_sweep_ms,
+            last_sweep_display: s.last_sweep_display,
+            time_paused_reason: s.time_paused_reason,
+            reconciled_through_micros: s.reconciled_through_micros,
+            reconciled_through_display: s.reconciled_through_display,
         }
     }
 }
