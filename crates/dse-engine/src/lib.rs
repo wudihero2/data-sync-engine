@@ -30,6 +30,7 @@ pub mod checkpoint;
 pub mod clock;
 pub mod fakes;
 pub mod jobs;
+pub mod native_time;
 pub mod ops_metrics;
 pub mod payload;
 pub mod row;

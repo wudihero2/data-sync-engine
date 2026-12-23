@@ -171,6 +171,10 @@ pub struct TableSchema {
     /// How the CDC queue table is captured (`Serial` unless set with
     /// [`Self::with_capture_mode`]).
     pub capture_mode: CdcCaptureMode,
+    /// Time zone of a TZ-naive time-capture `CDC_CREATED_AT` column: the reader's native
+    /// coordinates are this zone's wall clock (`None`: UTC, an explicit-TZ column). See
+    /// [`crate::native_time`].
+    pub created_at_tz: Option<chrono_tz::Tz>,
 }
 
 impl TableSchema {
@@ -189,6 +193,7 @@ impl TableSchema {
             meta,
             watermark_column: None,
             capture_mode: CdcCaptureMode::Serial,
+            created_at_tz: None,
         };
         s.validate()?;
         Ok(s)
@@ -197,6 +202,16 @@ impl TableSchema {
     pub fn with_capture_mode(mut self, mode: CdcCaptureMode) -> Self {
         self.capture_mode = mode;
         self
+    }
+
+    pub fn with_created_at_tz(mut self, tz: Option<chrono_tz::Tz>) -> Self {
+        self.created_at_tz = tz;
+        self
+    }
+
+    /// Native micros (see [`crate::native_time`]) of the UTC instant `utc_us`.
+    pub fn native_created_us(&self, utc_us: i64) -> i64 {
+        crate::native_time::utc_to_native(self.created_at_tz, utc_us)
     }
 
     pub fn is_time_mode(&self) -> bool {

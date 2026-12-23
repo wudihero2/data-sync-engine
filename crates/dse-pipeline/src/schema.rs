@@ -30,6 +30,13 @@ pub fn engine_schema(
         })
         .unwrap_or_default();
     let capture_mode = source.cdc.as_ref().map(|c| c.mode).unwrap_or_default();
+    // The time-capture reader works in native created-at coordinates: the source time zone's
+    // wall clock for a TZ-naive column, UTC otherwise.
+    let created_at_tz = source
+        .cdc
+        .as_ref()
+        .filter(|c| !c.created_at_type.has_explicit_tz())
+        .map(|_| source.timezone);
     let schema = TableSchema::new(
         table,
         source
@@ -40,7 +47,8 @@ pub fn engine_schema(
         cdc,
         meta,
     )?
-    .with_capture_mode(capture_mode);
+    .with_capture_mode(capture_mode)
+    .with_created_at_tz(created_at_tz);
     match watermark {
         Some(w) => {
             let name = source

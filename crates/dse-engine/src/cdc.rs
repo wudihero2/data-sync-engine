@@ -544,6 +544,12 @@ impl CdcStreamJob {
                 .time
                 .as_ref()
                 .map(|_| self.cfg.time_capture.settle_window.as_secs()),
+            hw_ts_micros_min: self.time.as_ref().and_then(|t| t.state.as_ref()).map(|st| {
+                crate::native_time::native_bound_to_utc(
+                    self.cfg.schema.created_at_tz,
+                    st.hw_ts_micros,
+                )
+            }),
         };
         state.capture_tracker(&self.tracker);
         let cp = Checkpoint {

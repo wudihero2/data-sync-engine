@@ -606,7 +606,7 @@ impl FakeOracle {
         &self,
         table: &str,
         f: impl FnOnce(&OracleTableState, Vec<&CdcEntry>) -> Result<T>,
-        keep: impl Fn(&CdcEntry) -> bool,
+        keep: impl Fn(i64, &CdcEntry) -> bool,
     ) -> Result<T> {
         let g = self.inner.lock().unwrap();
         let tbl = g.tables.get(table).ok_or(Error::NotFound)?;
@@ -615,7 +615,12 @@ impl FakeOracle {
                 "{table} is not a time-capture table"
             )));
         }
-        let rows: Vec<&CdcEntry> = tbl.cdc_rows.iter().filter(|r| keep(r)).collect();
+        // `keep` sees the native created-at (see `native_time`), as the Oracle reader filters.
+        let rows: Vec<&CdcEntry> = tbl
+            .cdc_rows
+            .iter()
+            .filter(|r| keep(tbl.schema.native_created_us(r.created_us), r))
+            .collect();
         f(tbl, rows)
     }
 
@@ -756,8 +761,17 @@ fn time_cdc_batch(schema: &TableSchema, rows: &[&CdcEntry]) -> Result<RecordBatc
         rows.iter().map(|r| r.op.as_str()),
     )));
     cols.push(std::sync::Arc::new(
-        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.created_us))
-            .with_timezone("UTC"),
+        // A TZ-naive column stores the local wall clock; the reader returns its earliest UTC
+        // instant (an hour early for the second pass of a fall-back hour).
+        TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| {
+            let tz = schema.created_at_tz;
+            crate::native_time::native_to_utc_earliest(
+                tz,
+                crate::native_time::utc_to_native(tz, r.created_us),
+            )
+            .unwrap_or(r.created_us)
+        }))
+        .with_timezone("UTC"),
     ));
     if schema.cdc.scn.is_some() {
         cols.push(std::sync::Arc::new(Int64Array::from_iter_values(
@@ -994,12 +1008,15 @@ impl EngineSource for FakeOracle {
         let now = self.now_ms().saturating_mul(1000);
         let g = self.inner.lock().unwrap();
         let offset = g.clock_offset_us;
-        let max = g
-            .tables
-            .get(table)
-            .and_then(|t| t.cdc_rows.iter().map(|r| r.created_us).max());
+        let tz = g.tables.get(table).and_then(|t| t.schema.created_at_tz);
+        let max = g.tables.get(table).and_then(|t| {
+            t.cdc_rows
+                .iter()
+                .map(|r| t.schema.native_created_us(r.created_us))
+                .max()
+        });
         Ok(crate::traits::TimeProbe {
-            db_now_micros: now.saturating_add(offset),
+            db_now_micros: crate::native_time::utc_to_native(tz, now.saturating_add(offset)),
             max_created_micros: max,
         })
     }
@@ -1014,7 +1031,7 @@ impl EngineSource for FakeOracle {
                     Ok(vec![time_cdc_batch(&t.schema, &rows)?])
                 }
             },
-            |r| r.created_us > lo && r.created_us <= hi,
+            |n, _| n > lo && n <= hi,
         )
     }
 
@@ -1022,7 +1039,7 @@ impl EngineSource for FakeOracle {
         self.time_rows(
             table,
             |_, rows| Ok((rows.len() as u64).min(cap)),
-            |r| r.created_us > lo && r.created_us <= hi,
+            |n, _| n > lo && n <= hi,
         )
     }
 
@@ -1034,15 +1051,16 @@ impl EngineSource for FakeOracle {
     ) -> Result<BTreeMap<i64, u64>> {
         self.time_rows(
             table,
-            |_, rows| {
+            |t, rows| {
                 let mut out = BTreeMap::new();
                 for r in rows {
-                    *out.entry(r.created_us.div_euclid(60_000_000) * 60_000_000)
+                    let n = t.schema.native_created_us(r.created_us);
+                    *out.entry(n.div_euclid(60_000_000) * 60_000_000)
                         .or_insert(0) += 1;
                 }
                 Ok(out)
             },
-            |r| r.created_us > lo && r.created_us <= hi,
+            |n, _| n > lo && n <= hi,
         )
     }
 
@@ -1062,7 +1080,7 @@ impl EngineSource for FakeOracle {
                     truncated,
                 })
             },
-            |r| r.created_us > lo && r.created_us <= hi,
+            |n, _| n > lo && n <= hi,
         )
     }
 
@@ -1077,7 +1095,7 @@ impl EngineSource for FakeOracle {
                     Ok(vec![time_cdc_batch(&t.schema, &rows)?])
                 }
             },
-            |r| want.contains(r.rowid.as_str()),
+            |_, r| want.contains(r.rowid.as_str()),
         )
     }
 }

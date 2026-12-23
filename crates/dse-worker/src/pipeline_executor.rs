@@ -1114,6 +1114,7 @@ impl DynamicPipelineLoader {
             ddl_options: self.ddl_options.clone(),
             max_wait_ms: tbl.max_wait_ms,
             cdc_capture: tbl.cdc_capture.clone(),
+            accept_dst_fallback_risk: tbl.accept_dst_fallback_risk,
         };
         let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
             .iter()

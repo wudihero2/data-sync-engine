@@ -139,7 +139,7 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 
 每一步：
 
-1. 探測：一條語句同時讀 `SYS_EXTRACT_UTC(SYSTIMESTAMP)` 和 `MAX(CDC_CREATED_AT)`，沒有 bind。這也是 change probe。
+1. 探測：一條語句同時讀 Oracle 現在時間和 `MAX(CDC_CREATED_AT)`（都是原生座標，見 7.7），沒有 bind。這也是 change probe。
 2. `MAX(created) ≤ hw_ts` 時不讀資料，直接把空範圍推到 `db_now − safety`。
 3. 否則先做有上限的索引估計（上限 `parallel_split_size × MAX_SPLITS`），用 `split_range` 切成最多 `MAX_SPLITS` 段，每段不超過 `max_span`，逐段讀進暫存。
 4. 依 flush 觸發條件（列數、位元組、`max_wait`）和 AIMD 寫進 log。log 的 `cdc_rowid` 有值，`__seq` 用時間順序值，`serial_id` 一律是 0。
@@ -175,6 +175,37 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 
 - **Purge / Reconcile**：時間版的 Oracle purge（`dse-source-oracle::purge`、worker `purge_executor`）和時間版對帳（`dse-reconcile::time_mode`）由另一個工作（3930857）加入。purge 的安全下限是 `min(hw_ts − settle_window, reconciled_through)`：本工作讓 CDC checkpoint 額外存頂層 `settle_window_secs`，purge 也會讀 `time_capture.hw_ts_micros`。`reconciled_through_micros` 要由時間版對帳寫入；在那之前 purge 會拒絕執行（fail closed），不會刪到結算窗口內的列。對帳排程與 checkpoint 的銜接還沒接上。
 - **DQ / 主控台**：仍是號碼版，time 表的顯示（時間、未結算桶數）還沒做；目前看 `dse_cdc_time_*` 指標。
-- **DST**：`CDC_CREATED_AT` 用不帶時區的 `TIMESTAMP`，而資料庫時區有日光節約時，秋天回撥那一小時的時間無法唯一換成 UTC。reader 會記警告，但那一小時的順序可能錯。建議用 `TIMESTAMP WITH TIME ZONE` 或 UTC 時區的資料庫。
+- **DST**：見 7.7。
 - **時鐘回跳**：見 3.3。
 - **多世代 rebaseline 的重複**：rebaseline 會重抓一整個結算窗口（預設 2 小時）的變更，負載等同一次追平，請在低峰做。
+
+### 7.7 原生座標與 DST（tc-dst、tc-dst2）
+
+- **原生座標**：reader 的範圍上下界、分鐘桶、ROWID 清單、估計和探測，都用 `CDC_CREATED_AT` 的原生微秒：
+  - 不帶時區的 `TIMESTAMP`／`DATE`：來源時區的牆上時間；
+  - `TIMESTAMP WITH [LOCAL] TIME ZONE`：UTC。
+- 引擎的 `hw_ts`、ledger 的桶、結算窗口和 `db_now` 都在同一個原生座標裡：
+  - `TableSchema::created_at_tz` 記住時區，由 pipeline 的 `engine_schema` 依欄位型別和來源時區設定；
+  - 探測用 `CAST(SYSTIMESTAMP AS TIMESTAMP)` 取原生的 `db_now`。
+- 只有 `__seq`（`time_seq`，無 SCN 時）和 log 的 `created_at` 用 UTC：reader 回傳的 UTC。
+- 不帶時區的值換成 UTC 時，有歧義（秋天回撥）就取**較早**的那個時間點。這個對應是單調的，所以補抓時，原生的桶上下界可以用 `native_time::native_bound_to_utc` 換成 log `created_at` 的 UTC 範圍；落在春天跳過那一小時的界，換成跳躍時間點的前一微秒。
+- **checkpoint**：
+  - `time_capture.hw_ts_micros` 是原生座標。
+  - checkpoint 另外在頂層存 `hw_ts_micros_min`：`hw_ts` 換成 UTC，有歧義時取較早的時間點，是保守值。
+  - 時間版 Oracle purge 優先讀 `hw_ts_micros_min`，再自己把 cutoff 換回來源的牆上時間去 bind。
+- **秋天回撥**：
+  - 牆上時間倒退一小時後，原生的 `db_now` 會小於 `hw_ts`。快速路徑停住，直到時間再超過 `hw_ts`。
+  - 重複那一小時裡 commit 的列，全靠結算掃描補抓；掃描範圍是往前 `settle_window`，從 `hw_ts` 算起。
+  - 因此不帶時區的欄位，加上有日光節約的來源時區時，bootstrap preflight 要求 `settle_window_secs ≥ 4500`（75 分鐘），常數是 `MIN_SETTLE_WINDOW_DST_SECS`；有 `CDC_SCN` 也一樣，因為讀取是依時間。
+  - 重複那一小時裡，晚 commit 的容忍度是 `settle_window − 1 小時`。
+- **順序**：重複那一小時的第二輪列，回傳的 UTC 會早一小時。沒有 `CDC_SCN` 時，同一個 key 跨回撥的兩次變更可能排反。
+  - preflight 呼叫 `SourceSchema::validate_time_capture_dst_safety(accept_dst_fallback_risk)`，下列情況視為安全：
+    - 欄位帶時區；
+    - 有 `CDC_SCN`；
+    - 來源時區沒有日光節約。
+  - 其他情況拒絕，除非表設定 `accept_dst_fallback_risk = true`。設定後記警告，server 依設定輸出 `dse_table_dst_fallback_risk_accepted` gauge。
+  - `accept_dst_fallback_risk` 是 identity 等級的欄位：從 `cdc-capture` API／CLI（`--accept-dst-fallback-risk`）改動都要雙人覆核。
+- 測試：
+  - `dse-engine/tests/time_capture.rs::naive_local_created_at_across_the_fall_back_hour_converges`：America/Los_Angeles，2026-11-01，有 SCN，三小時的流量。驗證每列只送一次、hot key 順序正確、沒有 `DSE-013`。
+  - `native_time` 的單元測試（回撥、春天跳過）。
+  - `check_dst_settle_window` 的單元測試。

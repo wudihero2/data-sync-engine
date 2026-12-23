@@ -52,7 +52,11 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let clock = Arc::new(ManualClock::new(START_MS));
+        Self::new_at(START_MS)
+    }
+
+    fn new_at(start_ms: u64) -> Self {
+        let clock = Arc::new(ManualClock::new(start_ms));
         Self {
             oracle: FakeOracle::new("MFGA", Arc::clone(&clock) as _),
             doris: FakeDoris::new(),
@@ -399,6 +403,70 @@ async fn database_clock_stepping_back_is_settled_by_the_sweep() {
         lot_raw_v(&h.doris, T)["S1"].value,
         50,
         "SCN orders the update last"
+    );
+}
+
+/// A TZ-naive `CDC_CREATED_AT` in America/Los_Angeles across the autumn fall-back
+/// (2026-11-01, 01:00..02:00 local happens twice). The reader works in local wall-clock micros
+/// and returns the earliest UTC instant; the engine keeps `hw_ts`, the ledger and the sweep in
+/// local micros, so rows of the repeated hour land below `hw_ts` and are found by the sweep.
+/// With `CDC_SCN` every row ships exactly once and same-key updates keep their order.
+#[tokio::test]
+async fn naive_local_created_at_across_the_fall_back_hour_converges() {
+    const LA: chrono_tz::Tz = chrono_tz::America::Los_Angeles;
+    // 2026-11-01 07:30 UTC = 00:30 PDT; the clock falls back at 09:00 UTC (02:00 PDT).
+    const START: u64 = 1_793_518_200_000;
+    const FALL_BACK_US: i64 = 1_793_523_600_000_000;
+    let h = Harness::new_at(START);
+    let schema = Arc::new((*time_schema(T, true)).clone().with_created_at_tz(Some(LA)));
+    h.oracle.create_table(Arc::clone(&schema));
+    let mut cfg = h.cfg(Arc::clone(&schema));
+    cfg.time_capture.settle_window = Duration::from_secs(2 * 3600);
+    let mut job = h.start(cfg).await;
+    h.oracle.insert(T, "HOT", -1).unwrap();
+    // Three hours of traffic, one minute apart: new keys, a hot key updated every minute and
+    // a delete every tenth minute.
+    for i in 0..180i64 {
+        h.oracle.insert(T, format!("N{i}"), i).unwrap();
+        h.oracle.update(T, "HOT", "HOT", i).unwrap();
+        if i % 10 == 9 {
+            h.oracle.delete(T, &format!("N{}", i - 5)).unwrap();
+        }
+        h.run(&mut job, Duration::from_secs(60), Duration::from_secs(2))
+            .await;
+    }
+    h.run(&mut job, Duration::from_secs(120), Duration::from_secs(2))
+        .await;
+    h.assert_converged(T);
+    assert_eq!(
+        lot_raw_v(&h.doris, T)["HOT"].value,
+        179,
+        "SCN keeps the order"
+    );
+    let queue = h.oracle.queue_rows(T);
+    let repeated = queue
+        .iter()
+        .filter(|(c, _, _)| (FALL_BACK_US..FALL_BACK_US + 3_600_000_000).contains(c))
+        .count();
+    assert!(
+        repeated >= 100,
+        "the repeated hour carried traffic ({repeated})"
+    );
+    for (_, rowid, _) in &queue {
+        assert_eq!(h.log_copies(T, rowid), 1, "{rowid} shipped more than once");
+    }
+    let st = job.time_capture_state().expect("time mode");
+    assert!(
+        st.paused_reason.is_none(),
+        "never paused: {:?}",
+        st.paused_reason
+    );
+    let alerts = h.notifier.alerts();
+    assert!(
+        !alerts
+            .iter()
+            .any(|(s, m)| s.contains("DSE-013") || m.contains("DSE-013")),
+        "no DSE-013: {alerts:?}"
     );
 }
 

@@ -50,6 +50,11 @@ pub struct TableCheckpointState {
     /// cutoff by `time_capture.hw_ts_micros - settle_window_secs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle_window_secs: Option<u64>,
+    /// `time_capture.hw_ts_micros` as a UTC instant (the earliest one of an ambiguous wall
+    /// clock time). `hw_ts_micros` is in the column's native coordinates (source-local for a
+    /// TZ-naive column); the Oracle purge reads this UTC value first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_ts_micros_min: Option<i64>,
 }
 
 /// How many [`SwitchHoleAudit`] records a checkpoint keeps.
@@ -189,6 +194,7 @@ mod tests {
         let v = s.to_json().unwrap();
         assert!(v.get("time_capture").is_none());
         assert!(v.get("settle_window_secs").is_none());
+        assert!(v.get("hw_ts_micros_min").is_none());
         let mut t = TableCheckpointState::default();
         let mut st = TimeCaptureState::new(120_000_000);
         st.ledger.insert(60_000_000, 3);

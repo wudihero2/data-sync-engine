@@ -45,7 +45,10 @@ pub const BACKFILL_FETCH_CHUNK: usize = 256;
 #[derive(Debug, Clone)]
 struct TimeRow {
     op: CdcOp,
+    /// UTC instant (`__seq`, log `created_at`).
     created_us: i64,
+    /// Native coordinate (ranges, buckets; see [`crate::native_time`]).
+    native_us: i64,
     scn: Option<u64>,
     rowid: String,
     batch: usize,
@@ -72,7 +75,8 @@ impl TimeRows {
         *self = Self::default();
     }
 
-    /// Add every row of `batch`; each `CDC_CREATED_AT` must satisfy `in_range`.
+    /// Add every row of `batch`; each `CDC_CREATED_AT`, in native micros, must satisfy
+    /// `in_range`.
     fn absorb(
         &mut self,
         schema: &TableSchema,
@@ -86,15 +90,18 @@ impl TimeRows {
         let b = self.batches.len();
         for i in 0..batch.num_rows() {
             let created_us = view.created_us(i);
-            if !in_range(created_us) {
+            let native_us = schema.native_created_us(created_us);
+            if !in_range(native_us) {
                 return Err(Error::Backend(format!(
-                    "{}: time CDC row created at {created_us} us is outside the requested range",
+                    "{}: time CDC row created at {native_us} us (native) is outside the \
+                     requested range",
                     schema.table
                 )));
             }
             self.rows.push(TimeRow {
                 op: view.op(i)?,
                 created_us,
+                native_us,
                 scn: view.scn(i)?,
                 rowid: view.rowid(i)?.to_string(),
                 batch: b,
@@ -163,8 +170,10 @@ impl TimeRun {
                         cfg.table
                     ))
                 })?;
-                let hw = coverage
-                    .saturating_mul(1000)
+                // The serial coverage point is a UTC instant; `hw_ts` is native.
+                let hw = cfg
+                    .schema
+                    .native_created_us(coverage.saturating_mul(1000))
                     .saturating_sub(tcfg.settle_micros());
                 let epoch = saved.epoch.checked_add(1).ok_or(Error::Overflow)?;
                 tracing::info!(
@@ -254,7 +263,7 @@ impl CdcStreamJob {
                     table = %self.cfg.table,
                     step_back_ms = (prev.db_now_micros - probe.db_now_micros) / 1000,
                     scn_ordered = self.cfg.schema.cdc.scn.is_some(),
-                    "database clock stepped back (time capture)"
+                    "database clock stepped back (time capture; an NTP step, or the DST fall-back of a TZ-naive created-at)"
                 );
             }
             run.last_probe = Some(probe);
@@ -356,7 +365,7 @@ impl CdcStreamJob {
                 }
                 for r in &run.pending.rows[first..] {
                     *counts
-                        .entry(tc::bucket_of(r.created_us, &run.cfg))
+                        .entry(tc::bucket_of(r.native_us, &run.cfg))
                         .or_insert(0u64) += 1;
                 }
             }
@@ -430,9 +439,16 @@ impl CdcStreamJob {
             );
             return Ok(Some((0, 0)));
         }
+        // `log.created_at` holds the reader's UTC instants; map the native bucket bounds onto
+        // them (monotonic, see `native_time`).
+        let tz = self.cfg.schema.created_at_tz;
+        let (ulo, uhi) = (
+            crate::native_time::native_bound_to_utc(tz, lo),
+            crate::native_time::native_bound_to_utc(tz, hi),
+        );
         let logged = match self
             .log_sink
-            .log_rowids_in_range(&table, lo, hi, BACKFILL_ROWID_LIMIT)
+            .log_rowids_in_range(&table, ulo, uhi, BACKFILL_ROWID_LIMIT)
             .await
         {
             Ok(v) => v,
@@ -679,7 +695,7 @@ impl CdcStreamJob {
                     table = %self.cfg.table,
                     step_back_ms = (prev.db_now_micros - probe.db_now_micros) / 1000,
                     scn_ordered = self.cfg.schema.cdc.scn.is_some(),
-                    "database clock stepped back (time capture)"
+                    "database clock stepped back (time capture; an NTP step, or the DST fall-back of a TZ-naive created-at)"
                 );
             }
             run.last_probe = Some(probe);

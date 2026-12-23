@@ -829,6 +829,9 @@ async fn execute(
                 if let Some(reason) = &args.reason {
                     payload["reason"] = json!(reason);
                 }
+                if args.accept_dst_fallback_risk {
+                    payload["accept_dst_fallback_risk"] = json!(true);
+                }
                 // 200: the table (applied); 202: an approval request (identity-level change).
                 let v: Value = api
                     .post_json(&format!("/api/v1/tables/{seg}/cdc-capture"), &payload)

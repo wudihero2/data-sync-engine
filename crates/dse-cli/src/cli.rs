@@ -239,6 +239,10 @@ pub struct TableCdcCaptureArgs {
     /// settle window); such a change is filed as an approval request.
     #[arg(long)]
     pub reason: Option<String>,
+    /// Accept the autumn DST fall-back ordering risk (TZ-naive created-at column in a DST
+    /// zone without an SCN column); needs approval.
+    #[arg(long, default_value_t = false)]
+    pub accept_dst_fallback_risk: bool,
 }
 
 #[derive(Debug, Args)]

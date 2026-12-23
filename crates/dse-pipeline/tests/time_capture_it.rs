@@ -384,6 +384,7 @@ async fn body(env: Arc<Env>, doris: Doris, db: String, tz: String, tu: String, t
             },
             max_wait_ms: None,
             cdc_capture: capture(),
+            accept_dst_fallback_risk: false,
         };
         let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)
             .await

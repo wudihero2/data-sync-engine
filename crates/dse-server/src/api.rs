@@ -2751,6 +2751,9 @@ pub struct ApiCdcCaptureRequest {
     pub capture: dse_core::CdcCaptureSpec,
     #[serde(default)]
     pub reason: Option<String>,
+    /// Set `accept_dst_fallback_risk` with the change (identity-level: needs approval).
+    #[serde(default)]
+    pub accept_dst_fallback_risk: Option<bool>,
 }
 
 /// Set a CDC table's capture mode and time-capture knobs.
@@ -2801,7 +2804,10 @@ async fn api_tables_cdc_capture(
     }
     let mut next = table.clone();
     next.cdc_capture = body.capture;
-    if next.cdc_capture == table.cdc_capture {
+    if let Some(accept) = body.accept_dst_fallback_risk {
+        next.accept_dst_fallback_risk = accept;
+    }
+    if next == table {
         let item = build_api_table(&state, current.version, table, Utc::now()).await;
         return (StatusCode::OK, Json(item)).into_response();
     }
@@ -3026,6 +3032,7 @@ mod cdc_capture_tests {
             meta_columns_version: 1,
             max_wait_ms: None,
             cdc_capture: CdcCaptureSpec::default(),
+            accept_dst_fallback_risk: false,
         }
     }
 
