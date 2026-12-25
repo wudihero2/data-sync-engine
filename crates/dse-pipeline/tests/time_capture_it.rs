@@ -1331,6 +1331,9 @@ fn dba_swap_trigger(c: &oracle::Connection, t: &str) {
 
 /// The DBA's last step, after the switch is verified: the serial column and the sequence go.
 fn dba_drop_serial(c: &oracle::Connection, t: &str) {
+    // A DBA runs this while the app still writes: wait for row locks instead of ORA-00054.
+    c.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 30", &[])
+        .expect("set DDL_LOCK_TIMEOUT");
     for sql in [
         format!("DROP INDEX {t}_CDC_SER"),
         format!("ALTER TABLE {t}_CDC DROP COLUMN SERIAL_ID"),
