@@ -74,9 +74,9 @@ impl KeyTable {
         }
         if let Some(d) = date_from {
             parts.push(format!(
-                "{} >= '{}'",
+                "{} >= {}",
                 quote_doris(b.meta_names.name(MetaColumn::CdcDate))?,
-                d.format("%Y-%m-%d")
+                dse_core::sql_literal::date_literal(&d)
             ));
         }
         let filter = if parts.is_empty() {
