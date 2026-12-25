@@ -32,6 +32,7 @@ pub mod clock;
 pub mod fakes;
 pub mod gss;
 pub mod jobs;
+pub mod memory;
 pub mod native_time;
 pub mod ops_metrics;
 pub mod payload;

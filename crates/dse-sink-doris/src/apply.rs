@@ -508,7 +508,8 @@ pub(crate) fn map_missing(e: mysql_async::Error) -> Error {
     if text.contains("does not exist") || text.contains("Unknown table") {
         Error::NotFound
     } else {
-        Error::Backend(text)
+        // Tag `MEM_LIMIT_EXCEEDED` / `-235` so the engine halves the apply range (GA-L2).
+        crate::log_sink::map_load_error(Error::Backend(text))
     }
 }
 

@@ -112,6 +112,12 @@ impl ClusterSlotGuard {
         })
     }
 
+    /// Whether the background renewal is still running (it stops after a failed renew, when
+    /// the slot may already belong to someone else).
+    pub fn is_renewing(&self) -> bool {
+        self.renew_task.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     /// Deterministically release the slot and stop its renewal task.
     pub async fn release(mut self) {
         if let Some(task) = self.renew_task.take() {
@@ -1056,6 +1062,7 @@ impl DynamicPipelineLoader {
         if !ctx.remove_table(table_name).await.unwrap_or(false) {
             return false;
         }
+        self.doris.set_log_group_commit_sync(table_name, false);
         {
             let sources = self.sources.lock().await;
             for src in sources.values() {
@@ -1091,6 +1098,14 @@ impl DynamicPipelineLoader {
             .await?
             .ok_or_else(|| Error::InvalidInput(format!("unknown table '{table_name}'")))?
             .item;
+        // GA-L1: `group_commit = "sync"` loads this table's log with group commit sync_mode
+        // (no label, no 2PC); `off` keeps the labelled two-phase load. The config refuses
+        // sync + 2PC, and a stored pair like that still loads with 2PC here. Re-applied on
+        // every (re)load, so a config change takes effect at the next log write.
+        self.doris.set_log_group_commit_sync(
+            &tbl.name,
+            tbl.group_commit == "sync" && !tbl.two_phase_commit,
+        );
         let primary_src = self
             .config_repo
             .get_source(&tbl.source)

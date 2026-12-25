@@ -25,6 +25,12 @@ pub struct TableCheckpointState {
     pub holes: Vec<SavedHole>,
     pub last_batch_id: u64,
     pub applied_batch_id: u64,
+    /// Logged batches above `applied_batch_id` as `(batch_id, rows)`, ascending: each entry
+    /// covers the batches after the previous entry up to `batch_id`. Bounded (adjacent entries
+    /// are merged) so a restarted stream applies its backlog in capped chunks. Absent in older
+    /// checkpoints and when caught up.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apply_backlog: Vec<(u64, u64)>,
     /// Source poll time backed by this epoch's durable CDC state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_ms: Option<i64>,

@@ -37,7 +37,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod apply_cap;
 mod idle_wake;
+pub use apply_cap::{
+    APPLY_CAP_GROW_AFTER, DEFAULT_APPLY_MAX_BATCHES, DEFAULT_APPLY_MAX_ROWS,
+    MAX_APPLY_CHUNKS_PER_STEP, MAX_PERSISTED_APPLY_ENTRIES,
+};
 pub mod time_mode;
 
 /// Shared dual-apply directive toggled by [`crate::jobs::DataInitCdcSession`] during DataInit (design 8.1).
@@ -79,6 +84,13 @@ pub struct CdcStreamConfig {
     /// Time-capture knobs, used when `schema.capture_mode` is `Time` (the schema decides the
     /// mode; serial tables ignore this).
     pub time_capture: TimeCaptureConfig,
+    /// Most log batches one `log -> raw` apply covers (halved on `MEM_LIMIT_EXCEEDED`).
+    pub apply_max_batches: u64,
+    /// Most logged rows one `log -> raw` apply covers (halved on `MEM_LIMIT_EXCEEDED`).
+    pub apply_max_rows: u64,
+    /// Engine memory reading; above the high-water mark the AIMD batch size halves before the
+    /// next log write (`None`: no limit known, nothing happens).
+    pub memory_probe: Option<Arc<dyn crate::memory::MemoryProbe>>,
 }
 
 impl CdcStreamConfig {
@@ -110,6 +122,9 @@ impl CdcStreamConfig {
             aimd_floor_backoff: DEFAULT_OOM_FLOOR_BACKOFF,
             notify_oom_pause: true,
             time_capture: TimeCaptureConfig::default(),
+            apply_max_batches: DEFAULT_APPLY_MAX_BATCHES,
+            apply_max_rows: DEFAULT_APPLY_MAX_ROWS,
+            memory_probe: crate::memory::system_memory_probe(),
         }
     }
 }
@@ -242,6 +257,8 @@ pub struct CdcStreamJob {
     epoch: u32,
     last_batch_id: u64,
     applied_batch_id: u64,
+    /// Logged-but-unapplied batches and the apply cap.
+    apply_backlog: apply_cap::ApplyBacklog,
     last_checkpoint_at: Duration,
     last_flush_at: Duration,
     checkpoint_dirty: bool,
@@ -252,6 +269,9 @@ pub struct CdcStreamJob {
     /// rows buffered since was read at or after it (holes the flush creates count as read).
     last_poll_at: Option<Duration>,
     rewind_apply_barrier: Option<u64>,
+    /// The high watermark has reached `rewind_apply_barrier`; the barrier stays set until the
+    /// one uncapped apply of the rewind window has committed.
+    rewind_barrier_reached: bool,
     /// Start (clock ms) of the last step after which every change committed before it on the
     /// source was in `log` (see [`Self::coverage_ms`]).
     coverage_ms: Option<i64>,
@@ -340,6 +360,11 @@ impl CdcStreamJob {
             epoch,
             last_batch_id: saved.last_batch_id,
             applied_batch_id: saved.applied_batch_id,
+            apply_backlog: apply_cap::ApplyBacklog::restored(
+                saved.applied_batch_id,
+                saved.last_batch_id,
+                &saved.apply_backlog,
+            ),
             last_checkpoint_at: now,
             last_flush_at: now,
             checkpoint_dirty: time_dirty,
@@ -348,6 +373,7 @@ impl CdcStreamJob {
             pending_buffer: PendingRows::default(),
             last_poll_at: None,
             rewind_apply_barrier: saved.rewind_apply_barrier,
+            rewind_barrier_reached: false,
             coverage_ms: saved.coverage_ms,
             saved_coverage_ms: saved.coverage_ms,
             switch_hole: saved.switch_hole,
@@ -363,12 +389,20 @@ impl CdcStreamJob {
     /// so the 30-minute rewind is applied in one deduplicated pass without transient regression).
     pub fn set_rewind_apply_barrier(&mut self, target_serial: u64) {
         self.rewind_apply_barrier = Some(target_serial);
+        self.rewind_barrier_reached = false;
         self.checkpoint_dirty = true;
     }
 
     /// Return the currently active `SwitchSource` rewind apply barrier, if any.
     pub fn rewind_apply_barrier(&self) -> Option<u64> {
         self.rewind_apply_barrier
+    }
+
+    /// Whether a `SwitchSource` rewind is still being re-read (barrier set, high watermark not
+    /// there yet). Once reached the barrier stays set until the one uncapped apply of the
+    /// window commits (it may wait for the write gate), but the re-read itself is complete.
+    pub fn rewind_in_progress(&self) -> bool {
+        self.rewind_apply_barrier.is_some() && !self.rewind_barrier_reached
     }
 
     pub fn table(&self) -> &str {
@@ -538,6 +572,7 @@ impl CdcStreamJob {
             holes: Vec::new(),
             last_batch_id: self.last_batch_id,
             applied_batch_id: self.applied_batch_id,
+            apply_backlog: self.apply_backlog.persisted(self.applied_batch_id),
             coverage_ms: self.coverage_ms,
             incr_watermark_ms: None,
             rewind_apply_barrier: self.rewind_apply_barrier,
@@ -688,6 +723,8 @@ impl CdcStreamJob {
             return Ok(CdcStepOutcome::Idle);
         }
 
+        self.shrink_on_memory_pressure();
+
         // Sort by (serial_id, op_sub_order) so B always precedes U and batch_ends stays exact
         let mut to_flush = std::mem::take(&mut self.pending_buffer);
         to_flush.sort();
@@ -727,7 +764,7 @@ impl CdcStreamJob {
                 Ok(receipt) => {
                     self.aimd.success();
                     self.log_write_succeeded = true;
-                    self.last_batch_id = next_batch_id;
+                    self.note_logged(next_batch_id, receipt.rows_written);
                     rows_logged += receipt.rows_written;
                     batches_written += 1;
 
@@ -792,20 +829,10 @@ impl CdcStreamJob {
         // 4. Apply log -> raw (and dual-apply to shadow if DataInit active) under shared WriteGate.
         //    If a SwitchSource rewind barrier is active, wait until `hw >= barrier` so the full
         //    rewind window is collapsed per-key in one `apply_log_to_raw` call (zero regression).
-        let barrier_cleared = match self.rewind_apply_barrier {
-            Some(target) if self.tracker.high_watermark() < target => false,
-            Some(_) => {
-                self.rewind_apply_barrier = None;
-                self.checkpoint_dirty = true;
-                true
-            }
-            None => true,
-        };
-        let applied_to_raw = if barrier_cleared && self.applied_batch_id < self.last_batch_id {
-            self.apply_pending_batches().await?
-        } else {
-            false
-        };
+        let barrier_reached = self
+            .rewind_apply_barrier
+            .is_some_and(|target| self.tracker.high_watermark() >= target);
+        let applied_to_raw = self.apply_after_barrier(barrier_reached).await?;
 
         // 5. Periodic StateStore checkpoint snapshot
         let mut checkpoint_saved = false;
@@ -967,7 +994,7 @@ impl CdcStreamJob {
         let receipt = self.log_sink.write_log(&log_batch).await?;
         self.check_owner()?;
         self.log_write_succeeded = true;
-        self.last_batch_id = batch_id;
+        self.note_logged(batch_id, receipt.rows_written);
         let ids: Vec<u64> = rows.rows.iter().map(|r| r.serial).collect();
         self.tracker.observe(&ids, now);
         self.checkpoint_dirty = true;
@@ -1015,57 +1042,142 @@ impl CdcStreamJob {
         Ok(())
     }
 
-    async fn apply_pending_batches(&mut self) -> Result<bool> {
-        let timer = crate::timing::Timer::start(crate::timing::Stage::DorisGateWait);
-        let Some(permit) = self
-            .write_gate
-            .try_acquire_shared(&self.cfg.table, &self.cfg.worker_id)
-            .await?
-        else {
-            // Gate is closed for a shadow swap; retry on the next tick after swap opens the gate.
+    /// Apply what is pending unless a rewind barrier holds it. `barrier_reached`: a barrier is
+    /// set and the high watermark has reached it; that first apply covers the whole rewind
+    /// window in one statement, and the barrier is cleared only once it has committed.
+    async fn apply_after_barrier(&mut self, barrier_reached: bool) -> Result<bool> {
+        self.rewind_barrier_reached = barrier_reached;
+        if self.rewind_apply_barrier.is_some() && !barrier_reached {
             return Ok(false);
-        };
-
-        drop(timer);
-        if self.lease.is_lost() {
-            let _ = permit.release().await;
-            return Err(Error::StaleToken);
         }
-        let from_batch = self.applied_batch_id + 1;
-        let to_batch = self.last_batch_id;
-        let live_req = ApplyRequest {
-            table: self.cfg.table.clone(),
-            target: RawTarget::Live,
-            batch_id_from: from_batch,
-            batch_id_to: to_batch,
-            epoch_filter: None,
-            min_serial_exclusive: None,
-            job_id: self.cfg.job_id,
+        let applied = if self.applied_batch_id < self.last_batch_id {
+            self.apply_pending_batches(barrier_reached).await?
+        } else {
+            false
         };
-        let dual = self.dual_apply.lock().map(|g| *g).unwrap_or_default();
-        let shadow_req = dual.active.then(|| ApplyRequest {
-            table: self.cfg.table.clone(),
-            target: RawTarget::Shadow,
-            batch_id_from: from_batch,
-            batch_id_to: to_batch,
-            epoch_filter: Some(dual.epoch),
-            min_serial_exclusive: Some(dual.min_serial_exclusive),
-            job_id: self.cfg.job_id,
-        });
-        let res = apply_guarded(
-            self.raw_applier.as_ref(),
-            permit.guard(),
-            &live_req,
-            shadow_req.as_ref(),
-        )
-        .await;
+        if barrier_reached && self.applied_batch_id == self.last_batch_id {
+            self.rewind_apply_barrier = None;
+            self.rewind_barrier_reached = false;
+            self.checkpoint_dirty = true;
+        }
+        Ok(applied)
+    }
 
-        let _ = permit.release().await;
+    /// Remember a batch that is now in `log`.
+    fn note_logged(&mut self, batch_id: u64, rows: u64) {
+        self.last_batch_id = batch_id;
+        self.apply_backlog.logged(batch_id, rows);
+    }
 
-        res?;
-        self.applied_batch_id = to_batch;
-        self.checkpoint_dirty = true;
-        Ok(true)
+    /// GA-L3: halve the AIMD batch size while the engine is above its memory high-water mark.
+    fn shrink_on_memory_pressure(&mut self) {
+        if let Some(probe) = &self.cfg.memory_probe
+            && probe.over_high_water()
+        {
+            let before = self.aimd.size();
+            self.aimd.shrink();
+            tracing::warn!(
+                table = %self.cfg.table,
+                used = probe.used_fraction().unwrap_or_default(),
+                before,
+                after = self.aimd.size(),
+                "engine memory above high-water mark; halving the log batch size"
+            );
+        }
+    }
+
+    /// Current AIMD log batch size (rows).
+    pub fn batch_size(&self) -> u64 {
+        self.aimd.size()
+    }
+
+    /// Apply logged batches to raw in bounded chunks until caught up (see [`apply_cap`]).
+    /// `whole`: one uncapped apply to `last_batch_id` (the rewind window after a barrier).
+    async fn apply_pending_batches(&mut self, whole: bool) -> Result<bool> {
+        let mut applied_any = false;
+        for _ in 0..MAX_APPLY_CHUNKS_PER_STEP {
+            if self.applied_batch_id >= self.last_batch_id {
+                break;
+            }
+            let timer = crate::timing::Timer::start(crate::timing::Stage::DorisGateWait);
+            let Some(permit) = self
+                .write_gate
+                .try_acquire_shared(&self.cfg.table, &self.cfg.worker_id)
+                .await?
+            else {
+                // Gate is closed for a shadow swap; retry on the next tick after swap opens the gate.
+                return Ok(applied_any);
+            };
+            drop(timer);
+            if self.lease.is_lost() {
+                let _ = permit.release().await;
+                return Err(Error::StaleToken);
+            }
+            let from_batch = self.applied_batch_id + 1;
+            let (to_batch, single_entry) = if whole {
+                (self.last_batch_id, true)
+            } else {
+                self.apply_backlog.next_chunk(
+                    self.applied_batch_id,
+                    self.last_batch_id,
+                    self.cfg.apply_max_batches,
+                    self.cfg.apply_max_rows,
+                )
+            };
+            let live_req = ApplyRequest {
+                table: self.cfg.table.clone(),
+                target: RawTarget::Live,
+                batch_id_from: from_batch,
+                batch_id_to: to_batch,
+                epoch_filter: None,
+                min_serial_exclusive: None,
+                job_id: self.cfg.job_id,
+            };
+            let dual = self.dual_apply.lock().map(|g| *g).unwrap_or_default();
+            let shadow_req = dual.active.then(|| ApplyRequest {
+                table: self.cfg.table.clone(),
+                target: RawTarget::Shadow,
+                batch_id_from: from_batch,
+                batch_id_to: to_batch,
+                epoch_filter: Some(dual.epoch),
+                min_serial_exclusive: Some(dual.min_serial_exclusive),
+                job_id: self.cfg.job_id,
+            });
+            let res = apply_guarded(
+                self.raw_applier.as_ref(),
+                permit.guard(),
+                &live_req,
+                shadow_req.as_ref(),
+            )
+            .await;
+
+            let _ = permit.release().await;
+
+            match res {
+                Ok(()) => {
+                    self.applied_batch_id = to_batch;
+                    self.apply_backlog.applied(to_batch);
+                    self.checkpoint_dirty = true;
+                    applied_any = true;
+                    if whole {
+                        break;
+                    }
+                }
+                Err(e) if is_oom_error(&e) && !whole && self.apply_backlog.shrink(single_entry) => {
+                    // Smaller range on the next step; the stream's poll interval spaces retries.
+                    tracing::warn!(
+                        table = %self.cfg.table,
+                        from_batch,
+                        to_batch,
+                        level = self.apply_backlog.level(),
+                        "apply hit Doris memory limit; halving the apply range"
+                    );
+                    return Ok(applied_any);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(applied_any)
     }
 
     /// Execute one parallel backlog split pulled by a [`crate::runtime::ReaderRuntime`] worker,
@@ -1101,7 +1213,7 @@ impl CdcStreamJob {
         let receipt = self.log_sink.write_log(&log_batch).await?;
         self.check_owner()?;
         self.log_write_succeeded = true;
-        self.last_batch_id = next_batch_id;
+        self.note_logged(next_batch_id, receipt.rows_written);
         self.tracker.observe(&ids, now);
         self.checkpoint_dirty = true;
         Ok(receipt.rows_written)

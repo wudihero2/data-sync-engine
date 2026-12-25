@@ -843,9 +843,9 @@ impl DataInitCdcSession {
                     .max_serial_for_epoch(&self.cfg.table, self.epoch)
                     .await?;
                 let caught_up_serial = cdc.high_watermark().max(log_max_serial);
-                if cdc.rewind_apply_barrier().is_some()
-                    || caught_up_serial < self.snapshot_max_serial
-                {
+                // A reached barrier whose uncapped apply still waits (e.g. for the write gate)
+                // does not block: that apply runs as a dual apply once enabled below.
+                if cdc.rewind_in_progress() || caught_up_serial < self.snapshot_max_serial {
                     return Ok(self.phase);
                 }
                 // Apply all log batches up to max(cdc.last_batch_id, log.max_batch_id) with
