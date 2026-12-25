@@ -602,6 +602,8 @@ pub const DORIS_BUILDERS: &[SqlFn] = &[
     b(SINK_LOG, "max_serial_sql"),
     b(SINK_LOG, "batch_ids_since_sql"),
     b(SINK_LOG, "log_rowids_in_range_sql"),
+    b(SINK_LOG, "log_range_stats_sql"),
+    b(SINK_SWAP, "archived_backups_sql"),
     // dse-purge-doris
     b(PURGE_SQL, "build_show_partitions_sql"),
     b(PURGE_SQL, "build_show_create_table_sql"),
