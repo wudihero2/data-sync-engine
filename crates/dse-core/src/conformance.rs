@@ -327,6 +327,25 @@ async fn config_store_progress_keys<S: ConfigStore + ?Sized>(s: &S) {
         before,
         "table requests must not bump"
     );
+    let cancel_key = format!("{JOB_CANCEL_KEY_PREFIX}4242");
+    let c1 = s
+        .put(&cancel_key, None, json!({"state": "requested"}))
+        .await
+        .unwrap();
+    s.put(&cancel_key, Some(c1.version), json!({"state": "applied"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_many(std::slice::from_ref(&cancel_key)).await.unwrap()[0]
+            .as_ref()
+            .map(|e| e.value["state"].clone()),
+        Some(json!("applied"))
+    );
+    assert_eq!(
+        s.config_version().await.unwrap(),
+        before,
+        "job cancel records must not bump"
+    );
     s.put("conformance-ordinary", None, json!(1)).await.unwrap();
     assert!(s.config_version().await.unwrap() > before);
 }

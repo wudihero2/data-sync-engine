@@ -182,3 +182,56 @@ async fn console_shows_cancel_only_to_operators_on_active_cancellable_jobs() {
             .any(|e| e.action == "job.cancel" && e.target == "9301" && e.actor == "oper1")
     );
 }
+
+/// The server's maintenance task (session pruner) expires resolved cancel records older than
+/// 7 days and keeps pending and recent ones.
+#[tokio::test]
+async fn maintenance_task_expires_old_resolved_cancel_records() {
+    let env = TestEnv::new().await;
+    let store = env.state.config_repo.raw_store_arc();
+    let old = chrono::Utc::now() - chrono::Duration::days(8);
+    for id in [1u64, 2, 3] {
+        dse_jobs::request_cancel(store.as_ref(), id, "oper1", "", old)
+            .await
+            .unwrap();
+    }
+    dse_jobs::cancel::resolve_cancel(store.as_ref(), 1, CancelState::Applied, "w", "", old)
+        .await
+        .unwrap();
+    dse_jobs::cancel::resolve_cancel(
+        store.as_ref(),
+        2,
+        CancelState::Applied,
+        "w",
+        "",
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let version = store.config_version().await.unwrap();
+    let handle = env.state.sessions.spawn_maintenance(
+        dse_server::SessionPruneConfig {
+            interval: Duration::from_millis(20),
+            batch_limit: 10,
+        },
+        Some(std::sync::Arc::clone(&store)),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.shutdown().await;
+    assert_eq!(record(&env, 1).await, None, "old applied record expired");
+    assert_eq!(
+        record(&env, 2).await,
+        Some(CancelState::Applied),
+        "recent kept"
+    );
+    assert_eq!(
+        record(&env, 3).await,
+        Some(CancelState::Requested),
+        "pending kept"
+    );
+    assert_eq!(
+        store.config_version().await.unwrap(),
+        version,
+        "no config bump"
+    );
+}

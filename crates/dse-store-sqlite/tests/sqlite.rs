@@ -401,3 +401,38 @@ async fn sqlite_store_keeps_dq_results() {
     let dir = tempfile::tempdir().unwrap();
     dse_dq::sink::conformance(std::sync::Arc::new(fresh(dir.path()).config_store())).await;
 }
+
+/// A job cancel (request, worker resolution, a second request, rerun clear) never bumps the
+/// global `config_version`: workers must not reload configuration (or disturb CDC streams)
+/// because of a cancel. They learn about it only from their own poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_job_cancel_leaves_config_version_unchanged() {
+    use dse_jobs::cancel::{CancelState, request_cancel, resolve_cancel};
+    let dir = tempfile::tempdir().unwrap();
+    let store = fresh(dir.path()).config_store();
+    store
+        .put("table:lot_hist", None, json!({"x": 1}))
+        .await
+        .unwrap();
+    let before = store.config_version().await.unwrap();
+    let now = chrono::Utc::now();
+    request_cancel(&store, 7, "alice", "overlap", now)
+        .await
+        .unwrap();
+    resolve_cancel(&store, 7, CancelState::Applied, "w1", "stopped", now)
+        .await
+        .unwrap()
+        .unwrap();
+    request_cancel(&store, 7, "bob", "", now).await.unwrap();
+    dse_jobs::clear_cancel(&store, 7, "carol", now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(store.config_version().await.unwrap(), before);
+    // Ordinary configuration still bumps.
+    store
+        .put("table:lot_hist2", None, json!({"x": 2}))
+        .await
+        .unwrap();
+    assert!(store.config_version().await.unwrap() > before);
+}

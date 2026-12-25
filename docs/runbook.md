@@ -38,12 +38,12 @@ operator 以上的角色可以取消排隊中或執行中的 BatchIncr、Full、
 - API：`POST /api/v1/jobs/{id}/cancel`，body 可省略或帶 `{"reason": "..."}`，回 `202`。找不到排隊中或執行中的作業回 `404`；CdcStream、SwitchSource、Replay、RenameMetaColumns 不能這樣取消，回 `400`。
 - CLI：`dse jobs cancel <id> [--reason ...]`。
 
-取消要求存在 ConfigStore 的 `job_cancel:{id}`（PG、SQLite、Kubernetes、S3 都一樣）。每個 worker 每 5 秒（`DSE_CANCEL_POLL_INTERVAL_MS`）用一次批次讀取檢查它正在跑的作業；沒有作業在跑時不讀。作業只在安全點停止：split 之間、批次之間、換表之前，絕不在寫入或換表的中途。停止後的結果：
+取消要求存在 ConfigStore 的單一項目 `job_cancel:records`（PG、SQLite、Kubernetes、S3 都一樣），寫入不會遞增全域設定版本，所以不會讓 worker 重載設定或干擾 CDC stream。每個 worker 每 5 秒（`DSE_CANCEL_POLL_INTERVAL_MS`）讀一次這個項目；沒有作業在跑時不讀。作業只在安全點停止：split 之間、批次之間、換表之前，絕不在寫入或換表的中途。停止後的結果：
 
 - 工作項目變成 `failed`，原因以 `cancelled:` 開頭，不會重試，也不發 `DSE-012` 告警。
 - BatchIncr 的 watermark 只推進到已完成的連續視窗為止；Full 與 DataInit 不換表，Live 不受影響；Reconcile 不存 watermark、不排補讀；Purge 在動資料之前已記下界線，停在批次之間是保守的。
 - 已經開始換表的作業會等換表完成再結束（作業成功），取消要求記成 `moot`。
-- 紀錄狀態：`requested` →（worker 停下）`applied`，或（來不及）`moot`；重跑同一個工作項目會把還沒套用的要求改成 `cleared`。API、主控台寫 `job.cancel` 稽核紀錄。
+- 紀錄狀態：`requested` →（worker 停下）`applied`，或（來不及）`moot`；重跑同一個工作項目會把還沒套用的要求改成 `cleared`。已結束的紀錄保留 7 天，由 server 的維護回合刪除；最多 1000 筆，未處理的要求已滿 1000 筆時新的取消會被拒絕。API、主控台寫 `job.cancel` 稽核紀錄。
 
 排程的 `overlap_policy: cancel_old` 呼叫同一個函式 `dse_jobs::request_cancel`。
 

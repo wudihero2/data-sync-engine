@@ -13,8 +13,8 @@ pub use approval::{
 };
 
 pub use cancel::{
-    CancelRecord, CancelState, CancelWatcher, cancel_record_key, clear_cancel, ensure_cancellable,
-    is_cancellable, request_cancel,
+    CancelRecord, CancelState, CancelWatcher, clear_cancel, ensure_cancellable, is_cancellable,
+    prune_cancel_records, request_cancel,
 };
 
 use chrono::{DateTime, Utc};

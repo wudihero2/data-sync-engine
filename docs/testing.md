@@ -196,9 +196,10 @@ Cooperative cancel (runbook section 1.2.1) is covered by these offline tests. Ea
 * `cargo test --offline -p dse-source-oracle --lib delete_batches_stop`: the Oracle purge stops between committed delete batches.
 * `cargo test --offline -p dse-worker --lib dq_checks_stop`: DQ stops between checks.
 * `cargo test --offline -p dse-worker --test job_cancel` (paused time): through the worker runtime, a running job stops within one poll and fails as cancelled. A queued one stops before any work. A wrapped error after a cancel is still terminal. A job with no safe point left completes and its record is `moot`. Nothing is retried or alerted, and a rerun runs normally.
-* `cargo test --offline -p dse-jobs --lib cancel`: record lifecycle, one `get_many` per poll, and the cancellable kinds.
+* `cargo test --offline -p dse-jobs --lib cancel`: record lifecycle, one `get` per worker poll, a concurrent cancel and resolve both kept (CAS retry), expiry dropping only resolved records older than 7 days, the 1000-record cap refusing rather than evicting pending requests, and the cancellable kinds.
+* `cargo test --offline -p dse-store-sqlite --test sqlite sqlite_job_cancel`: a whole cancel lifecycle leaves `config_version` unchanged; the shared `config_store` conformance suite checks the same on every backend (PG in Tier 1).
 * `cargo test --offline -p dse-core --lib cancel`: the token and its task scope.
-* `cargo test --offline -p dse-server --test job_cancel` (3 tests): the API returns 202, 403, 404 and 400, writes audit records, keeps the first request, clears it on rerun, and the console button is shown to operators only. `console_acceptance` covers `/jobs/{id}/cancel` for every role.
+* `cargo test --offline -p dse-server --test job_cancel` (4 tests): the API returns 202, 403, 404 and 400, writes audit records, keeps the first request, clears it on rerun, and the console button is shown to operators only. The server maintenance task expires old resolved records without a config bump. `console_acceptance` covers `/jobs/{id}/cancel` for every role.
 * `cargo test --offline -p dse-cli --test e2e jobs_cancel`: `dse jobs cancel`.
 
 ### Doris chunked metadata payloads (Tier 0 & Tier 1)

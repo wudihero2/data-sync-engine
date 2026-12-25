@@ -159,7 +159,9 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 
 ### 作業取消（cooperative cancel）
 
-- 讀取：每個 worker 每 `5` 秒（`DSE_CANCEL_POLL_INTERVAL_MS`，最小 100 ms）對它正在跑的非 CDC 作業做 `ConfigStore::get_many`（`job_cancel:{id}`），每 `256` 個作業一次，實際上就是一次（每個 worker 同時跑的作業遠少於 256）；沒有作業在跑時完全不讀。速率約 $W / 5\,\mathrm{s}$，與表數 $T$ 無關。另外每個作業開始時讀一次自己的 key（排隊中就被取消的作業因此不做任何事）。
-- 寫入：每個取消要求最多三次 `put`（要求、worker 的 `applied`/`moot`、重跑時的 `cleared`），都會遞增全域 `config_version`（和審核紀錄一樣；取消是少見的人工或排程動作）。
+- 儲存：所有取消紀錄放在**一個** ConfigStore 項目 `job_cancel:records`（作業 id → 小紀錄：id、狀態、要求者、理由最多 200 字、時間）。`job_cancel:` 開頭的 key 和 DQ 結果一樣**不遞增**全域 `config_version`，所以取消不會讓任何 worker 或 server 重載設定，也不會干擾執行中的 CDC stream。
+- 讀取：每個 worker 每 `5` 秒（`DSE_CANCEL_POLL_INTERVAL_MS`，最小 100 ms）一次 `get`，與作業數無關；沒有作業在跑時完全不讀。速率約 $W / 5\,\mathrm{s}$，與表數 $T$ 無關。每個作業開始時再讀一次（排隊中就被取消的作業因此不做任何事）。
+- 寫入：每個取消要求最多三次 CAS `put`（要求、worker 的 `applied`/`moot`、重跑時的 `cleared`），版本衝突最多重試 8 次後回傳 `Conflict`。
+- 上限：每次寫入與每次 server 維護回合（session pruner，預設每 10 分鐘，一次 `get`，有過期才寫）刪掉 7 天前已結束（`applied`、`moot`、`cleared`）的紀錄。最多 `1000` 筆：超過時先刪最舊的已結束紀錄；全是未處理的要求時拒絕新的取消（明確錯誤），絕不踢掉未處理的要求。
 - API：每次取消要求掃一次進行中的工作項目（`list_active_work_items`，不含已完成的歷史），和 rebalance tick 相同。
-- 測試：`dse-jobs` `cancel::tests::poll_reads_are_bounded`（閒置 0 次讀取；300 個作業時每次 poll 兩次 `get_many`，每次最多 256 個 key，第 300 個作業也會被取消）。
+- 測試：`dse-jobs` `cancel::tests`（`a_worker_poll_is_one_get`、`concurrent_cancel_and_resolve_keep_both_updates`、`expiry_drops_only_old_resolved_records`、`cap_drops_oldest_resolved_then_refuses_instead_of_evicting`）；`dse-core` conformance `config_store`（SQLite 在 Tier 0，PG 在 Tier 1）與 `dse-store-sqlite` `sqlite_job_cancel_leaves_config_version_unchanged` 確認版本不變；`dse-server` `maintenance_task_expires_old_resolved_cancel_records`。

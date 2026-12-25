@@ -1471,6 +1471,7 @@ dependencies = [
  "chrono",
  "dse-core",
  "dse-dq",
+ "dse-jobs",
  "serde_json",
  "sqlx",
  "tempfile",

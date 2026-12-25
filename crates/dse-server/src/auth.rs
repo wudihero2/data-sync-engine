@@ -366,6 +366,17 @@ impl SessionManager {
     /// Spawn a background task that prunes expired sessions in bounded batches on `cfg.interval`.
     /// Safe to run on multiple server pods simultaneously (`FOR UPDATE SKIP LOCKED` in PG).
     pub fn spawn_pruner(&self, cfg: SessionPruneConfig) -> SessionPrunerHandle {
+        self.spawn_maintenance(cfg, None)
+    }
+
+    /// [`Self::spawn_pruner`] plus, when `config_store` is given, the cancel record expiry
+    /// ([`dse_jobs::prune_cancel_records`]: one `get` per round, a write only if something
+    /// expired) on the same interval.
+    pub fn spawn_maintenance(
+        &self,
+        cfg: SessionPruneConfig,
+        config_store: Option<Arc<dyn dse_core::traits::ConfigStore>>,
+    ) -> SessionPrunerHandle {
         let store = Arc::clone(&self.store);
         let interval_dur = cfg.interval.max(Duration::from_millis(10));
         let batch_limit = cfg.batch_limit.max(1);
@@ -385,6 +396,17 @@ impl SessionManager {
                             Ok(_) => {}
                             Err(e) => {
                                 tracing::warn!(error = %e, "session prune round failed");
+                            }
+                        }
+                        if let Some(cs) = &config_store {
+                            match dse_jobs::prune_cancel_records(cs.as_ref(), Utc::now()).await {
+                                Ok(n) if n > 0 => {
+                                    tracing::debug!(pruned = n, "pruned resolved cancel records");
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "cancel record prune failed");
+                                }
                             }
                         }
                     }
