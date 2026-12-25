@@ -64,6 +64,18 @@ pub trait SinkAdmin: Send + Sync {
     ) -> Result<Vec<dse_sink_doris::swap::BackupDrop>> {
         Ok(Vec::new())
     }
+    /// Plan the drops of expired backups only (automatic expiry), at most `max_drops`.
+    async fn plan_backup_expiry(
+        &self,
+        _table: &str,
+        _max_drops: usize,
+    ) -> Result<dse_sink_doris::swap::BackupRotation> {
+        Ok(Default::default())
+    }
+    /// The comment of the live raw table (kept across a RestoreBackup).
+    async fn live_comment(&self, _table: &str) -> Result<String> {
+        Ok(String::new())
+    }
     /// Reconcile a planned backup drop that has no receipt. Sinks without backups keep it.
     async fn reconcile_backup_drop(
         &self,
@@ -125,6 +137,16 @@ impl SinkAdmin for DorisAdmin {
         record: &dse_sink_doris::swap::BackupDrop,
     ) -> Result<dse_sink_doris::swap::ReconcileOutcome> {
         self.swap.reconcile_backup_drop(record).await
+    }
+    async fn plan_backup_expiry(
+        &self,
+        table: &str,
+        max_drops: usize,
+    ) -> Result<dse_sink_doris::swap::BackupRotation> {
+        self.swap.plan_backup_expiry(table, max_drops).await
+    }
+    async fn live_comment(&self, table: &str) -> Result<String> {
+        self.swap.live_comment(table).await
     }
 
     fn bind(&self, ddl: &TableDdl) -> Result<()> {
@@ -440,6 +462,9 @@ pub struct PipelineSettings {
     /// Snapshot guided self-scheduling cuts (design 7.2): stepped reads, and idle readers take
     /// the unread tail of running pieces. Off: one statement per split, big splits first.
     pub snapshot_gss: bool,
+    /// How often a stream owner drops its table's expired DataInit/Full backups (GO-03);
+    /// zero turns the automatic expiry off.
+    pub backup_expiry_interval: Duration,
 }
 
 impl Default for PipelineSettings {
@@ -473,6 +498,7 @@ impl Default for PipelineSettings {
             op_timeout: Duration::from_secs(600),
             catchup_timeout: Duration::from_secs(3600),
             snapshot_gss: true,
+            backup_expiry_interval: Duration::from_secs(600),
         }
     }
 }
@@ -504,6 +530,8 @@ pub struct PipelineContext {
     streams: Arc<RwLock<HashMap<String, std::sync::Weak<CdcHandle>>>>,
     /// Grouped change probes of the idle streams of this context.
     pub(crate) probes: crate::probe::ProbeCoordinator,
+    /// Per table: when this context last ran the automatic backup expiry (engine ms).
+    expiry_checked: Arc<std::sync::Mutex<HashMap<String, i64>>>,
 }
 
 /// Coordination backends of a [`PipelineContext`].
@@ -566,6 +594,7 @@ impl PipelineContext {
             tables: Arc::default(),
             streams: Arc::default(),
             probes: crate::probe::ProbeCoordinator::default(),
+            expiry_checked: Arc::default(),
         }
     }
 
@@ -726,6 +755,27 @@ impl PipelineContext {
             self.shutdown.clone(),
         );
         (queue, reader)
+    }
+
+    /// Whether the automatic backup expiry of `table` is due (and if so, marks it run): at
+    /// most once per `backup_expiry_interval` per table in this context, the first one an
+    /// interval after the table was first seen. Never with a zero interval.
+    pub(crate) fn backup_expiry_due(&self, table: &str) -> bool {
+        let interval =
+            i64::try_from(self.settings.backup_expiry_interval.as_millis()).unwrap_or(i64::MAX);
+        if interval <= 0 {
+            return false;
+        }
+        let now = i64::try_from(self.clock.now().as_millis()).unwrap_or(i64::MAX);
+        let Ok(mut g) = self.expiry_checked.lock() else {
+            return false;
+        };
+        let last = *g.entry(table.to_string()).or_insert(now);
+        if now.saturating_sub(last) < interval {
+            return false;
+        }
+        g.insert(table.to_string(), now);
+        true
     }
 
     pub(crate) fn now_ms(&self) -> u64 {

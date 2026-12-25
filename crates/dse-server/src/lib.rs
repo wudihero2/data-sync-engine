@@ -55,7 +55,9 @@ pub use auth::{
     SessionPruneConfig, SessionPrunerHandle, SessionRecord, SessionStore, UserService,
     generate_signing_key, hash_password, hash_session_token, login_limit_key, verify_password,
 };
-pub use bootstrap::{PipelineTableBootstrapper, TableBootstrapStatus, TableBootstrapper};
+pub use bootstrap::{
+    PipelineTableBootstrapper, TableBootstrapStatus, TableBootstrapper, table_spec_for_config,
+};
 pub use i18n::{Lang, Strings};
 pub use meta::{
     ConfigMetaRevisionStore, LocalMetaRevisionStore, MetaColumnEntryView, MetaRenameChange,

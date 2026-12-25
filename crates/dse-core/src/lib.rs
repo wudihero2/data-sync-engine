@@ -5,6 +5,7 @@ pub mod chunking;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 pub mod console;
+pub mod identity;
 pub mod meta_columns;
 pub mod meta_lock;
 pub mod migrate_plan;

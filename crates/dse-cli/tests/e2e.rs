@@ -173,6 +173,7 @@ impl RunningServer {
                     cdc_capture: Default::default(),
                     accept_dst_fallback_risk: false,
                     accept_tied_order_risk: false,
+                    number_overrides: Default::default(),
                 },
                 None,
             )

@@ -26,8 +26,7 @@ use dse_pipeline::bootstrap::bootstrap_into;
 use dse_pipeline::schema::DorisLocation;
 use dse_pipeline::{
     Hooks, MetaNamesStore, OracleEngineSource, PipelineContext, PipelineSettings, PurgeGuard,
-    PurgedBounds, ReconcileSides, Sinks, Stores, SyncMode, TableEntry, TableSpec, WallClock,
-    run_job,
+    PurgedBounds, ReconcileSides, Sinks, Stores, TableEntry, WallClock, run_job,
 };
 use dse_purge_doris::load_purge_guard;
 use dse_reconcile::{
@@ -37,9 +36,7 @@ use dse_reconcile::{
 use dse_server::{ConfigRepo, MetaRevisionStore};
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::BucketPolicy;
-use dse_source_oracle::{
-    CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
-};
+use dse_source_oracle::{CdcColumnNames, OracleClient, OracleConfig, OracleConnector};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -833,6 +830,25 @@ pub struct DynamicPipelineLoader {
     cluster_slots: Option<ClusterSlotConfig>,
     doris_job_limit: usize,
     datainit_limit: usize,
+    /// Identity of each table as last bootstrapped here ([`identity_fingerprint`]): a reload
+    /// whose configured identity differs takes the full bootstrap (GA-C3: an approved
+    /// `cdc_table`, `src_table`, `mode` or `source` change is picked up without a restart).
+    loaded_identity: Arc<std::sync::Mutex<HashMap<String, String>>>,
+}
+
+/// The identity fields of `tbl` that decide what bootstrap registers (source, mode, tables,
+/// key, column mapping). The capture mode has its own check in the fast path.
+fn identity_fingerprint(tbl: &dse_server::SyncTableConfig) -> String {
+    serde_json::json!({
+        "source": tbl.source,
+        "mode": tbl.mode,
+        "src_table": tbl.src_table,
+        "cdc_table": tbl.cdc_table,
+        "uk_cols": tbl.uk_cols,
+        "seq_column": tbl.seq_column,
+        "number_overrides": tbl.number_overrides,
+    })
+    .to_string()
 }
 
 impl DynamicPipelineLoader {
@@ -862,6 +878,7 @@ impl DynamicPipelineLoader {
             oracle_pool_limit: 32,
             cluster_slots: None,
             doris_job_limit: DEFAULT_DORIS_JOB_CONCURRENCY,
+            loaded_identity: Arc::default(),
             datainit_limit: DEFAULT_DATAINIT_CONCURRENCY,
         }
     }
@@ -1121,9 +1138,29 @@ impl DynamicPipelineLoader {
             loaded_mirrors.push((peer_ora, peer_owner));
         }
 
+        let schema_options = tbl.schema_options();
+        let fingerprint = identity_fingerprint(&tbl);
+        let same_identity = {
+            let mut loaded = self
+                .loaded_identity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match loaded.get(table_name) {
+                Some(f) => *f == fingerprint,
+                None => {
+                    // Registered by someone else (tests, older code path): take it as is.
+                    if ctx.table(table_name).is_ok() {
+                        loaded.insert(table_name.to_string(), fingerprint.clone());
+                    }
+                    true
+                }
+            }
+        };
         // A capture-mode change re-reads the queue table description (time capture has no
-        // SERIAL_ID and needs the created-at index), so it takes the full bootstrap below.
-        if let Ok(mut existing) = ctx.table(table_name)
+        // SERIAL_ID and needs the created-at index), and an identity change (approved
+        // UpdateTableIdentity) a different table, source or key: both take the full bootstrap.
+        if same_identity
+            && let Ok(mut existing) = ctx.table(table_name)
             && existing.cdc_capture == tbl.cdc_capture
         {
             let mut changed = false;
@@ -1165,7 +1202,7 @@ impl DynamicPipelineLoader {
                                         created_at: c.created_at.clone(),
                                         scn: tbl.cdc_capture.scn_column.clone(),
                                     },
-                                    &SourceSchemaOptions::default(),
+                                    &schema_options,
                                 )
                                 .await
                         }
@@ -1176,7 +1213,7 @@ impl DynamicPipelineLoader {
                                     mirror_owner,
                                     &source_table,
                                     cdc_arg.clone(),
-                                    &SourceSchemaOptions::default(),
+                                    &schema_options,
                                 )
                                 .await
                         }
@@ -1210,52 +1247,19 @@ impl DynamicPipelineLoader {
             return Ok(());
         }
 
-        let mode = match tbl.mode.as_str() {
-            "cdc" => SyncMode::Cdc,
-            "batch_incr" => SyncMode::Incremental {
-                watermark_column: tbl.seq_column.clone().ok_or_else(|| {
-                    Error::InvalidInput(format!(
-                        "batch_incr table '{}' requires seq_column",
-                        tbl.name
-                    ))
-                })?,
-            },
-            "batch_full" => SyncMode::Incremental {
-                watermark_column: tbl.seq_column.clone().unwrap_or_default(),
-            },
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "unsupported sync mode '{other}' for table '{}'",
-                    tbl.name
-                )));
-            }
-        };
-        let spec = TableSpec {
-            table: tbl.name.clone(),
-            owner,
-            source_table,
-            cdc_table,
-            mode,
-            meta: tbl.meta_columns.clone(),
-            meta_version: Some(tbl.meta_columns_version),
-            schema_options: SourceSchemaOptions::default(),
-            doris: DorisLocation {
+        let spec = dse_server::table_spec_for_config(
+            &tbl,
+            DorisLocation {
                 log_db: self.log_db.clone(),
                 log_table: tbl.name.clone(),
                 raw_db: self.raw_db.clone(),
                 raw_table: tbl.name.clone(),
                 raw_v_db: self.raw_v_db.clone(),
             },
-            ddl_options: self
-                .bucket_policy
+            self.bucket_policy
                 .options_for(&tbl.name, self.replication_num),
-            max_wait_ms: tbl.max_wait_ms,
-            tuning: tbl.tuning.clone(),
             hole_suspect_after,
-            cdc_capture: tbl.cdc_capture.clone(),
-            accept_dst_fallback_risk: tbl.accept_dst_fallback_risk,
-            accept_tied_order_risk: tbl.accept_tied_order_risk,
-        };
+        )?;
         let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
             .iter()
             .map(|(m, o)| (m, o.as_str()))
@@ -1268,6 +1272,10 @@ impl DynamicPipelineLoader {
         }
         oracle_slot.release().await;
         let _report = res?;
+        self.loaded_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(table_name.to_string(), fingerprint);
         Ok(())
     }
 }
@@ -1652,6 +1660,7 @@ async fn verify_pipeline_approval(store: &dyn ConfigStore, spec: &JobSpec) -> Re
             | JobAction::SwitchSource(_)
             | JobAction::Replay(_)
             | JobAction::RenameMetaColumns(_)
+            | JobAction::RestoreBackup(_)
     ) {
         dse_jobs::verify_approved_job(store, spec).await?;
     }
@@ -1809,8 +1818,10 @@ mod tests {
     use chrono::DateTime;
     use dse_coord_local::Local;
     use dse_core::meta_columns::MetaColumn;
+    use dse_pipeline::SyncMode;
     use dse_purge_doris::{DorisPurgeLayer, LayerPurgeBound, record_purge_bound};
     use dse_server::{LocalMetaRevisionStore, SyncTableConfig};
+    use dse_source_oracle::SourceSchemaOptions;
 
     #[tokio::test]
     async fn purge_guard_serials_are_epoch_scoped() {
@@ -1847,6 +1858,7 @@ mod tests {
                 expected_version: 1,
                 target: dse_jobs::MetaRenameTarget::Names(MetaColumnNames::default()),
             }),
+            JobAction::RestoreBackup(Default::default()),
         ] {
             let spec = JobSpec::new("lot_hist", action).with_approval_id(42);
             let error = verify_pipeline_approval(&local, &spec).await.unwrap_err();
@@ -1924,6 +1936,7 @@ mod tests {
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
+                number_overrides: Default::default(),
             },
             None,
         )

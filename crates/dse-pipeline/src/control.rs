@@ -16,6 +16,7 @@
 //!   lease and executes the operation itself.
 
 use dse_core::batching::OomPauseState;
+use dse_core::identity::{REINIT_FIELD, ReinitRequired};
 use dse_core::meta_columns::MetaColumnNames;
 use dse_core::traits::{ConfigEntry, ConfigStore};
 use dse_core::{Error, Result};
@@ -38,6 +39,8 @@ pub(crate) struct PolledControl {
     pub(crate) control: TableControl,
     pub(crate) paused: Option<bool>,
     pub(crate) oom_pause: Option<OomPauseState>,
+    /// Re-initialization marker of an approved identity change (see [`dse_core::identity`]).
+    pub(crate) reinit: Option<ReinitRequired>,
 }
 
 #[derive(Default)]
@@ -169,6 +172,10 @@ pub enum OpRequest {
         #[serde(default)]
         from_time: Option<chrono::DateTime<chrono::Utc>>,
     },
+    /// Re-initialization after an approved identity change (GC-02): reload the table from its
+    /// configuration, then start a new epoch on `source` at serial 0 (the new queue table is
+    /// read from its start; nothing of the old position is kept).
+    Reinit { source: String },
     /// Rename the metadata columns under the exclusive write gate.
     Rename {
         next: MetaColumnNames,
@@ -186,6 +193,7 @@ impl OpRequest {
             Self::Rewind { .. } => "rewind",
             Self::AddHoles { .. } => "add_holes",
             Self::RepairTimeRows { .. } => "repair_time_rows",
+            Self::Reinit { .. } => "reinit",
             Self::Rename { .. } => "rename",
         }
     }
@@ -400,17 +408,19 @@ impl ControlStore {
                 .into_iter();
             let (_, control) = decode_control(table, entries.next().flatten())?;
             let entry = entries.next().flatten();
-            let (paused, oom_pause) = match entry {
+            let (paused, oom_pause, reinit) = match entry {
                 Some(entry) => (
                     Some(decode_paused(table, &entry.value)?),
                     decode_oom_pause(&entry.value)?,
+                    decode_reinit(&entry.value)?,
                 ),
-                None => (None, None),
+                None => (None, None, None),
             };
             Ok(PolledControl {
                 control,
                 paused,
                 oom_pause,
+                reinit,
             })
         })
         .await
@@ -515,6 +525,65 @@ impl ControlStore {
         .map(|_| ())
     }
 
+    /// The table's re-initialization marker, read directly (never from the poll cache).
+    pub async fn load_reinit(&self, table: &str) -> Result<Option<ReinitRequired>> {
+        match self.config.get(&sync_table_config_key(table)).await? {
+            Some(entry) => decode_reinit(&entry.value),
+            None => Ok(None),
+        }
+    }
+
+    /// Compare-and-set the table's re-initialization marker: `f` gets the current marker and
+    /// returns the new one (`None` clears it); an error aborts without writing. Other fields of
+    /// the table configuration are preserved. Returns the marker now stored (`None` also when
+    /// the table has no configuration record).
+    pub async fn update_reinit(
+        &self,
+        table: &str,
+        f: impl Fn(Option<ReinitRequired>) -> Result<Option<ReinitRequired>>,
+    ) -> Result<Option<ReinitRequired>> {
+        let key = sync_table_config_key(table);
+        for _ in 0..8 {
+            let Some(mut entry) = self.config.get(&key).await? else {
+                return Ok(None);
+            };
+            let current = decode_reinit(&entry.value)?;
+            let next = f(current.clone())?;
+            if next == current {
+                return Ok(next);
+            }
+            let Some(fields) = entry.value.as_object_mut() else {
+                return Err(Error::Backend(format!(
+                    "table configuration of {table} is not an object"
+                )));
+            };
+            match &next {
+                Some(m) => {
+                    fields.insert(
+                        REINIT_FIELD.to_string(),
+                        serde_json::to_value(m).map_err(|e| Error::Backend(e.to_string()))?,
+                    );
+                }
+                None => {
+                    fields.remove(REINIT_FIELD);
+                }
+            }
+            match self
+                .config
+                .put(&key, Some(entry.version), entry.value)
+                .await
+            {
+                Ok(_) => {
+                    self.invalidate_poll(table).await;
+                    return Ok(next);
+                }
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
     async fn update_oom_config(
         &self,
         table: &str,
@@ -598,6 +667,16 @@ fn decode_paused(table: &str, value: &Value) -> Result<bool> {
             "invalid paused flag in table configuration of {table}"
         ))
     })
+}
+
+/// The re-initialization marker of a table configuration record (`None`: absent).
+pub fn decode_reinit(value: &Value) -> Result<Option<ReinitRequired>> {
+    match value.get(REINIT_FIELD) {
+        None | Some(Value::Null) => Ok(None),
+        Some(m) => serde_json::from_value(m.clone())
+            .map(Some)
+            .map_err(|err| Error::Backend(format!("invalid re-initialization marker: {err}"))),
+    }
 }
 
 fn decode_oom_pause(value: &Value) -> Result<Option<OomPauseState>> {

@@ -15,9 +15,7 @@ use dse_pipeline::{
 pub use dse_pipeline::{PreflightItem, PreflightOutcome};
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::{BucketPolicy, DdlOptions, LayoutDiff, ObjectState};
-use dse_source_oracle::{
-    CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
-};
+use dse_source_oracle::{CdcColumnNames, OracleClient, OracleConfig, OracleConnector};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -119,6 +117,63 @@ fn split_owner_table(raw: &str, default_owner: Option<&str>) -> Result<(String, 
     Err(Error::InvalidInput(format!(
         "Oracle table '{raw}' must include schema owner (OWNER.TABLE)"
     )))
+}
+
+/// The bootstrap spec of a configured table: the one place a [`SyncTableConfig`] becomes a
+/// [`TableSpec`] (server bootstrap and the worker loader both use it), so `uk_cols` and
+/// `number_overrides` reach the Oracle description everywhere (GC-01, GO-07).
+pub fn table_spec_for_config(
+    table: &SyncTableConfig,
+    doris: DorisLocation,
+    ddl_options: DdlOptions,
+    hole_suspect_after: Option<std::time::Duration>,
+) -> Result<TableSpec> {
+    let (owner, source_table) = split_owner_table(&table.src_table, None)?;
+    let cdc_table = match &table.cdc_table {
+        Some(raw) if !raw.trim().is_empty() => {
+            let (_cdc_owner, cdc_tbl) = split_owner_table(raw, Some(&owner))?;
+            Some((cdc_tbl, CdcColumnNames::default()))
+        }
+        _ => None,
+    };
+    let mode = match table.mode.as_str() {
+        "cdc" => SyncMode::Cdc,
+        "batch_incr" => SyncMode::Incremental {
+            watermark_column: table.seq_column.clone().ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "batch_incr table '{}' requires seq_column",
+                    table.name
+                ))
+            })?,
+        },
+        "batch_full" => SyncMode::Incremental {
+            watermark_column: table.seq_column.clone().unwrap_or_default(),
+        },
+        other => {
+            return Err(Error::InvalidInput(format!(
+                "unsupported sync mode '{other}' for table '{}'",
+                table.name
+            )));
+        }
+    };
+    Ok(TableSpec {
+        table: table.name.clone(),
+        owner,
+        source_table,
+        cdc_table,
+        mode,
+        meta: table.meta_columns.clone(),
+        meta_version: Some(table.meta_columns_version),
+        schema_options: table.schema_options(),
+        doris,
+        ddl_options,
+        max_wait_ms: table.max_wait_ms,
+        tuning: table.tuning.clone(),
+        hole_suspect_after,
+        cdc_capture: table.cdc_capture.clone(),
+        accept_dst_fallback_risk: table.accept_dst_fallback_risk,
+        accept_tied_order_risk: table.accept_tied_order_risk,
+    })
 }
 
 /// Pluggable hook executed when a sync table is created in `dse-server`.
@@ -299,65 +354,23 @@ impl PipelineTableBootstrapper {
             )));
         }
 
-        let (owner, source_table) = split_owner_table(&table.src_table, None)?;
-        let cdc_table = match &table.cdc_table {
-            Some(raw) if !raw.trim().is_empty() => {
-                let (_cdc_owner, cdc_tbl) = split_owner_table(raw, Some(&owner))?;
-                Some((cdc_tbl, CdcColumnNames::default()))
-            }
-            _ => None,
-        };
-        let mode = match table.mode.as_str() {
-            "cdc" => SyncMode::Cdc,
-            "batch_incr" => SyncMode::Incremental {
-                watermark_column: table.seq_column.clone().ok_or_else(|| {
-                    Error::InvalidInput(format!(
-                        "batch_incr table '{}' requires seq_column",
-                        table.name
-                    ))
-                })?,
-            },
-            "batch_full" => SyncMode::Incremental {
-                watermark_column: table.seq_column.clone().unwrap_or_default(),
-            },
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "unsupported sync mode '{other}' for bootstrap"
-                )));
-            }
-        };
-
         let ora_source = self.oracle_source_for(src).await?;
-
-        let spec = TableSpec {
-            table: table.name.clone(),
-            owner,
-            source_table,
-            cdc_table,
-            mode,
-            meta: table.meta_columns.clone(),
-            meta_version: Some(table.meta_columns_version),
-            schema_options: SourceSchemaOptions::default(),
-            doris: DorisLocation {
+        let spec = table_spec_for_config(
+            table,
+            DorisLocation {
                 log_db: self.log_db.clone(),
                 log_table: table.name.clone(),
                 raw_db: self.raw_db.clone(),
                 raw_table: table.name.clone(),
                 raw_v_db: self.raw_v_db.clone(),
             },
-            ddl_options: match &self.bucket_policy {
+            match &self.bucket_policy {
                 Some((p, r)) => p.options_for(&table.name, *r),
                 None => self.ddl_options.clone(),
             },
-            max_wait_ms: table.max_wait_ms,
-            tuning: table.tuning.clone(),
-            hole_suspect_after: src
-                .hole_suspect_after_secs
+            src.hole_suspect_after_secs
                 .map(std::time::Duration::from_secs),
-            cdc_capture: table.cdc_capture.clone(),
-            accept_dst_fallback_risk: table.accept_dst_fallback_risk,
-            accept_tied_order_risk: table.accept_tied_order_risk,
-        };
+        )?;
         Ok((ora_source, spec))
     }
 }

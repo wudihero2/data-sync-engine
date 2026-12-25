@@ -82,6 +82,15 @@ pub enum JobAction {
     Dq(DqParams),
     Purge(PurgeParams),
     RenameMetaColumns(RenameMetaColumnsParams),
+    /// Swap the retained DataInit/Full backup back and replay the later log batches.
+    RestoreBackup(RestoreBackupParams),
+}
+
+/// RestoreBackup takes no knobs: the backup and its restore point are found by the worker.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RestoreBackupParams {
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub extra: Value,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -351,6 +360,7 @@ impl JobAction {
             Self::Dq(_) => "dq",
             Self::Purge(_) => "purge",
             Self::RenameMetaColumns(_) => "rename_meta_columns",
+            Self::RestoreBackup(_) => "restore_backup",
         }
     }
 
@@ -363,6 +373,7 @@ impl JobAction {
                 | Self::Replay(_)
                 | Self::Purge(_)
                 | Self::RenameMetaColumns(_)
+                | Self::RestoreBackup(_)
         )
     }
 }
@@ -415,7 +426,8 @@ impl JobSpec {
             JobAction::DataInit(_)
             | JobAction::SwitchSource(_)
             | JobAction::Replay(_)
-            | JobAction::RenameMetaColumns(_) => {
+            | JobAction::RenameMetaColumns(_)
+            | JobAction::RestoreBackup(_) => {
                 if self.approval_id.is_none() {
                     return Err(Error::InvalidInput(format!(
                         "job action '{}' requires an approval_id",
@@ -576,6 +588,9 @@ impl JobSpec {
                     |e| Error::InvalidInput(format!("bad RenameMetaColumns params: {e}")),
                 )?)
             }
+            "RestoreBackup" | "restore_backup" => JobAction::RestoreBackup(RestoreBackupParams {
+                extra: params.clone(),
+            }),
             other => {
                 return Err(Error::InvalidInput(format!(
                     "unsupported approval action '{other}'"
@@ -754,6 +769,20 @@ mod tests {
         }
         let ok = JobSpec::from_approval(1, "RenameMetaColumns", "t", &changes).unwrap();
         assert!(matches!(ok.action, JobAction::RenameMetaColumns(p) if p.expected_version == 3));
+    }
+
+    /// RestoreBackup comes only from an approval and is refused without one.
+    #[test]
+    fn restore_backup_needs_an_approval() {
+        for name in ["RestoreBackup", "restore_backup"] {
+            let spec = JobSpec::from_approval(9, name, "t", &json!({})).unwrap();
+            assert!(matches!(spec.action, JobAction::RestoreBackup(_)));
+            assert_eq!(spec.approval_id, Some(9));
+            assert_eq!(spec.action.kind_name(), "restore_backup");
+            spec.validate().unwrap();
+        }
+        let bare = JobSpec::new("t", JobAction::RestoreBackup(Default::default()));
+        assert!(bare.validate().is_err());
     }
 
     #[test]

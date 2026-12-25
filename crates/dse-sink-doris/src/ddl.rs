@@ -546,6 +546,20 @@ impl TableDdl {
             .await
             .map_err(err)?;
         let create = create.map(|c| c.1).unwrap_or_default();
+        // GC-01: the raw key is identity. An existing raw table whose UNIQUE KEY differs from
+        // the configured key is reported; bootstrap refuses it (never altered here).
+        if let Some(actual_key) = parse_unique_key(&create) {
+            let expected_key = &self.binding.schema.unique_key;
+            if !same_key(expected_key, &actual_key) {
+                diffs.push(LayoutDiff {
+                    object: format!("{}.{}", b.raw_db, b.raw_table),
+                    column: None,
+                    what: UNIQUE_KEY_DIFF.into(),
+                    expected: expected_key.join(","),
+                    actual: actual_key.join(","),
+                });
+            }
+        }
         let want = format!(
             "\"function_column.sequence_col\" = \"{}\"",
             self.meta(MetaColumn::Seq)
@@ -594,6 +608,34 @@ impl TableDdl {
             diffs,
         })
     }
+}
+
+/// [`LayoutDiff::what`] of a raw table whose `UNIQUE KEY` differs from the expected key.
+pub const UNIQUE_KEY_DIFF: &str = "unique key";
+
+/// The `UNIQUE KEY(...)` columns of a `SHOW CREATE TABLE` text (`None`: not a unique-key
+/// table or not parseable).
+pub fn parse_unique_key(create: &str) -> Option<Vec<String>> {
+    let upper = create.to_ascii_uppercase();
+    let at = upper.find("UNIQUE KEY(")? + "UNIQUE KEY(".len();
+    let end = at + create[at..].find(')')?;
+    let cols: Vec<String> = create[at..end]
+        .split(',')
+        .map(|c| c.trim().trim_matches('`').trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    (!cols.is_empty()).then_some(cols)
+}
+
+/// Same key columns, ignoring case and order (a reordered `uk_cols` names the same key; the
+/// column order itself is reported as a `position` difference).
+fn same_key(expected: &[String], actual: &[String]) -> bool {
+    let norm = |v: &[String]| {
+        let mut v: Vec<String> = v.iter().map(|c| c.to_ascii_uppercase()).collect();
+        v.sort();
+        v
+    };
+    norm(expected) == norm(actual)
 }
 
 async fn exists(db: &str, table: &str, doris: &Doris) -> Result<ObjectState> {
@@ -831,6 +873,30 @@ mod tests {
                 .iter()
                 .all(|c| !c.starts_with("__"))
         );
+    }
+
+    #[test]
+    fn unique_key_is_parsed_from_show_create_table() {
+        let create = "CREATE TABLE `lot` (\n  `LOT_ID` varchar(64) NOT NULL,\n  `SEQ_NO` bigint NOT NULL\n) ENGINE=OLAP\nUNIQUE KEY(`LOT_ID`, `SEQ_NO`)\nDISTRIBUTED BY HASH(`LOT_ID`, `SEQ_NO`) BUCKETS 8";
+        assert_eq!(
+            parse_unique_key(create),
+            Some(vec!["LOT_ID".to_string(), "SEQ_NO".to_string()])
+        );
+        assert_eq!(
+            parse_unique_key("CREATE TABLE t (a int) DUPLICATE KEY(`a`)"),
+            None
+        );
+        assert_eq!(parse_unique_key(""), None);
+        assert!(same_key(&["lot_id".into()], &["LOT_ID".into()]));
+        assert!(same_key(
+            &["SEQ_NO".into(), "LOT_ID".into()],
+            &["LOT_ID".into(), "SEQ_NO".into()]
+        ));
+        assert!(!same_key(&["SEQ_NO".into()], &["LOT_ID".into()]));
+        assert!(!same_key(
+            &["LOT_ID".into()],
+            &["LOT_ID".into(), "SEQ_NO".into()]
+        ));
     }
 
     #[test]

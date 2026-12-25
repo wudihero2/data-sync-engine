@@ -35,7 +35,7 @@ use dse_core::{Error, Result, meta_columns::MetaColumn};
 use dse_engine::{
     TableSchema,
     traits::{
-        LogBatch, LogSink, LogWriteReceipt, OOM_ERROR_TAG, check_rowid_range_limit,
+        LogBatch, LogRangeStats, LogSink, LogWriteReceipt, OOM_ERROR_TAG, check_rowid_range_limit,
         rowid_range_truncated,
     },
 };
@@ -644,6 +644,27 @@ pub fn batch_ids_since_sql(b: &TableBinding, since_ms: i64) -> Result<String> {
     ))
 }
 
+/// [`LogSink::log_range_stats`]: one aggregate row over a `__batch_id` range. Fixed shape with
+/// three bind parameters, in order: the epoch, the exclusive and the inclusive batch bound.
+pub fn log_range_stats_sql(b: &TableBinding) -> Result<String> {
+    let batch = col(b, MetaColumn::BatchId)?;
+    Ok(format!(
+        "SELECT COUNT(*), CAST(MIN({at}) AS STRING), MIN(CASE WHEN {ep} = ? THEN {serial} END) \
+         FROM {} WHERE {batch} > ? AND {batch} <= ?",
+        b.log()?,
+        at = col(b, MetaColumn::CdcCreatedAt)?,
+        ep = col(b, MetaColumn::Epoch)?,
+        serial = col(b, MetaColumn::SerialId)?,
+    ))
+}
+
+/// Parse a Doris `DATETIME` text (UTC) into epoch milliseconds.
+pub fn doris_utc_ms(text: &str) -> Result<i64> {
+    NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M:%S%.f")
+        .map(|t| t.and_utc().timestamp_millis())
+        .map_err(|e| Error::Backend(format!("unexpected DATETIME '{text}' in log: {e}")))
+}
+
 /// Distinct `cdc_rowid` values of log rows of `epoch` with `cdc_created_at` in `(lo, hi]`
 /// (UTC micros).
 ///
@@ -784,6 +805,29 @@ impl LogSink for DorisLogSink {
             return Err(rowid_range_truncated(table, limit));
         }
         Ok(rows)
+    }
+
+    async fn log_range_stats(
+        &self,
+        table: &str,
+        from_exclusive: u64,
+        to_inclusive: u64,
+        epoch: u32,
+    ) -> Result<LogRangeStats> {
+        let sql = log_range_stats_sql(&self.bindings.get(table)?)?;
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let row: Option<(Option<u64>, Option<String>, Option<u64>)> = conn
+            .exec_first(sql, (epoch, from_exclusive, to_inclusive))
+            .await
+            .map_err(err)?;
+        let Some((rows, min_at, min_serial)) = row else {
+            return Ok(LogRangeStats::default());
+        };
+        Ok(LogRangeStats {
+            rows: rows.unwrap_or(0),
+            min_created_ms: min_at.as_deref().map(doris_utc_ms).transpose()?,
+            min_serial,
+        })
     }
 
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>> {
@@ -989,6 +1033,26 @@ mod tests {
             "SELECT DISTINCT `chg_batch` FROM `log`.`lot` WHERE `__cdc_date` >= '1970-01-02' \
              AND `chg_at` >= '1970-01-02 00:00:00.123000' ORDER BY `chg_batch`"
         );
+    }
+
+    /// RestoreBackup's purge check: one aggregate row, every value a bind parameter.
+    #[test]
+    fn log_range_stats_is_one_bound_aggregate() {
+        let r = TableBinding::new(lot_schema_with_meta("lot", renamed_meta()), "log", "raw");
+        let sql = log_range_stats_sql(&r).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT COUNT(*), CAST(MIN(`chg_at`) AS STRING), MIN(CASE WHEN `chg_epoch` = ? THEN \
+             `chg_serial` END) FROM `log`.`lot` WHERE `chg_batch` > ? AND `chg_batch` <= ?"
+        );
+        assert_eq!(sql.matches('?').count(), 3);
+        assert!(!sql.contains("GROUP BY"), "one row, never one per group");
+        assert_eq!(
+            doris_utc_ms("1970-01-02 00:00:00.123000").unwrap(),
+            86_400_123
+        );
+        assert_eq!(doris_utc_ms("1970-01-01 00:00:01").unwrap(), 1_000);
+        assert!(doris_utc_ms("yesterday").is_err());
     }
 
     #[test]

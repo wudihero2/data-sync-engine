@@ -797,6 +797,213 @@ async fn data_init_body(env: Arc<Env>, doris: Doris, db: String, tz: String, td:
     h.shutdown(&ctx).await.unwrap();
 }
 
+/// RestoreBackup of a time-capture table (runbook 2.1.1, G01): DataInit swaps, CDC batches
+/// land on the rebuilt table, the rebuilt table loses a row, and the approved restore swaps the
+/// backup back under the write gate and replays every log batch after the swap's boundary
+/// while the source keeps writing. raw_v must equal the source, the lost row included.
+/// Budget: under 60 s.
+#[tokio::test]
+async fn time_capture_restore_backup_replays_later_batches() {
+    let Some(env) = env() else { return };
+    let env = Arc::new(env);
+    let started = Instant::now();
+    let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
+    let tr = format!("TR_{suffix}");
+    let db = format!("dse_it_{}", uuid::Uuid::new_v4().simple());
+    eprintln!("Oracle table {tr}; Doris database {db}");
+
+    let (e2, tr2) = (Arc::clone(&env), tr.clone());
+    let tz = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        create_time_table(&c, &tr2, &e2.user, false, false);
+        for i in 0..60_i64 {
+            c.execute(
+                &sql(INS, &tr2),
+                &[&i, &format!("LOT{i}"), &"SEED", &(i * 10)],
+            )
+            .unwrap();
+        }
+        c.commit().unwrap();
+        server_tz(&c)
+    })
+    .await
+    .unwrap();
+
+    let doris = Doris::new(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        &env.doris_password,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+    )
+    .unwrap();
+    let be = env.be_host.clone();
+    doris
+        .discover(move |h, p| format!("http://{}:{p}", be.as_deref().unwrap_or(h)))
+        .await
+        .unwrap();
+    for d in [db.clone(), format!("{db}_v")] {
+        doris
+            .query(&format!("CREATE DATABASE `{d}`"))
+            .await
+            .unwrap();
+    }
+    let (env2, doris2, db2, tr2) = (Arc::clone(&env), doris.clone(), db.clone(), tr.clone());
+    let result = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(90),
+            restore_body(env2, doris2, db2, tz, tr2),
+        )
+        .await
+        .expect("test timed out");
+    })
+    .await;
+    for d in [format!("{db}_v"), db.clone()] {
+        let _ = doris
+            .query(&format!("DROP DATABASE IF EXISTS `{d}` FORCE"))
+            .await;
+    }
+    let e2 = Arc::clone(&env);
+    let _ = tokio::task::spawn_blocking(move || drop_time_table(&owner_conn(&e2), &tr)).await;
+    eprintln!("total {:?}", started.elapsed());
+    if let Err(e) = result {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+/// Wait until `view` equals the source table `t` (at most `within` seconds).
+async fn converge(env: &Arc<Env>, doris: &Doris, view: &str, t: &str, within: u64) -> Rows {
+    let start = Instant::now();
+    loop {
+        let (e2, t2) = (Arc::clone(env), t.to_string());
+        let want = tokio::task::spawn_blocking(move || oracle_rows(&owner_conn(&e2), &t2))
+            .await
+            .unwrap();
+        let got = doris_rows(doris, view).await;
+        if want == got {
+            eprintln!("{t}: {} rows equal after {:?}", got.len(), start.elapsed());
+            return got;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(within),
+            "{t} did not converge: oracle {} rows, doris {} rows",
+            want.len(),
+            got.len()
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn restore_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: String) {
+    let (ctx, src, _notifier) = live_ctx(&env, &doris, &tz).await;
+    let table = tr.to_lowercase();
+    let spec = TableSpec {
+        table: table.clone(),
+        owner: env.owner.clone(),
+        source_table: tr.clone(),
+        cdc_table: Some((format!("{tr}_CDC"), CdcColumnNames::default())),
+        mode: SyncMode::Cdc,
+        meta: Default::default(),
+        meta_version: Some(1),
+        schema_options: SourceSchemaOptions::default(),
+        doris: DorisLocation::new(&table, &db, &db, &format!("{db}_v")),
+        ddl_options: DdlOptions {
+            buckets: Some(1),
+            replication_num: Some(1),
+        },
+        max_wait_ms: None,
+        cdc_capture: capture(),
+        accept_dst_fallback_risk: false,
+        accept_tied_order_risk: false,
+        tuning: Default::default(),
+        hole_suspect_after: None,
+    };
+    bootstrap_into(&ctx, &src, &[], &doris, &spec)
+        .await
+        .unwrap();
+    let h = CdcHandle::start(&ctx, &table, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let (h2, ctx2) = (Arc::clone(&h), ctx.clone());
+    let stream = tokio::spawn(async move { h2.run(&ctx2).await });
+    let view = format!("`{db}_v`.`{table}`");
+    converge(&env, &doris, &view, &tr, 30).await;
+
+    let t0 = Instant::now();
+    let out = dse_pipeline::runners::run_data_init(
+        &ctx,
+        &table,
+        &dse_jobs::DataInitParams::default(),
+        77,
+    )
+    .await
+    .unwrap();
+    eprintln!("DataInit {out:?} in {:?}", t0.elapsed());
+
+    // CDC batches applied to the rebuilt table after the swap.
+    let (e2, tr2) = (Arc::clone(&env), tr.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        for i in 0..10_i64 {
+            c.execute(&sql(UPD, &tr2), &[&"AFTER", &(i * 7 + 1), &(10 + i)])
+                .unwrap();
+            c.execute(&sql(INS, &tr2), &[&(100 + i), &"NEW", &"NEW", &i])
+                .unwrap();
+            c.commit().unwrap();
+        }
+        for i in 50..55_i64 {
+            c.execute(&sql(DEL, &tr2), &[&i]).unwrap();
+        }
+        c.commit().unwrap();
+    })
+    .await
+    .unwrap();
+    converge(&env, &doris, &view, &tr, 30).await;
+
+    // The rebuilt table loses a row no later change touches (the reason to restore).
+    doris
+        .query(&format!("DELETE FROM `{db}`.`{table}` WHERE ORDER_ID = 3"))
+        .await
+        .unwrap();
+    assert!(!doris_rows(&doris, &view).await.contains_key(&3));
+
+    // The source keeps writing while the restore runs.
+    let (e2, tr2) = (Arc::clone(&env), tr.clone());
+    let writer = std::thread::spawn(move || {
+        let c = owner_conn(&e2);
+        for i in 0..8_i64 {
+            c.execute(&sql(UPD, &tr2), &[&"DURING", &(i + 500), &(20 + i)])
+                .unwrap();
+            c.execute(&sql(INS, &tr2), &[&(200 + i), &"DUR", &"DUR", &i])
+                .unwrap();
+            c.commit().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+    let t0 = Instant::now();
+    let restored = dse_pipeline::restore::run_restore_backup(&ctx, &table, 78)
+        .await
+        .unwrap();
+    eprintln!("RestoreBackup {restored:?} in {:?}", t0.elapsed());
+    assert!(restored.replay_from.is_some() && restored.rows_replayed > 0);
+    tokio::task::spawn_blocking(move || writer.join().unwrap())
+        .await
+        .unwrap();
+    let got = converge(&env, &doris, &view, &tr, 30).await;
+    assert!(got.contains_key(&3), "the backup's row is back");
+    assert_eq!(
+        got[&10].0.as_deref(),
+        Some("AFTER"),
+        "a batch after the swap"
+    );
+    assert!(!got.contains_key(&50), "a delete after the swap");
+
+    h.stop();
+    stream.await.unwrap().unwrap();
+    h.shutdown(&ctx).await.unwrap();
+}
+
 /// Reconcile repair of a time-capture table (docs/cdc-time-capture.md 7.8): 30 queue rows the
 /// stream can never see (stamped 400 s back, written after the stream passed that time, the
 /// source rows inserted with the trigger disabled) are found by the reconcile, re-fetched by

@@ -110,7 +110,20 @@
    - 引擎自動執行：記錄切點 `P`（當前 `MAX(SERIAL_ID)`）→ 建立 `raw.{table}__shadow` → 平行掃描 Oracle 寫入 shadow（快照 `__seq` 順序值為 0）→ 追平 `> P` 的 CDC 變更 → 取得獨佔寫入閘門 → `ALTER TABLE raw.{table} REPLACE WITH TABLE {table}__shadow PROPERTIES ('swap' = 'true')` 原子交換。
 4. **驗證與回滾**：
    - 驗證 `raw_v.{table}` 筆數與 DQ 檢查（`source_vs_raw_count` / `source_vs_raw_fingerprint`）皆為 `pass`。
-   - 舊表會保留為 `raw.{table}__shadow` 達設定保留時數；若發現異常，可於保留期間內立即執行反向 `REPLACE WITH TABLE` 換回。
+   - 舊表會保留為 `raw.{table}__shadow` 達設定保留時數（`keep_old_hours`）；到期後由引擎自動刪除並寫入稽核（見 2.1.1）。
+   - **禁止手動在 Doris 執行反向 `REPLACE WITH TABLE` 換回。** 手動 DDL 不經寫入閘門，換表當下正在寫入的批次會遺失；而且備份只含換表當時的資料，CDC 的 `applied_batch_id` 不會倒退，換表之後已套用的批次不會再套進換回來的表，raw 會永久缺這段變更。
+   - 要換回請走 2.1.1 的 `RestoreBackup` 覆核作業。
+
+#### 2.1.1 RestoreBackup（換回 DataInit／Full 的備份表）
+
+**適用情境**：DataInit 或 Full 換表後發現新表有問題，需在保留期間內換回舊表。
+
+1. 進入 `/approvals`，選擇動作 `RestoreBackup`、目標表 `{table}`、原因，先「預覽影響」。預覽說明作業內容與目前 checkpoint 的批次；備份是否存在、換表時記錄的批次邊界（`applied_batch_id`，時間模式表也用同一個批次座標）與 log 是否仍保留所需範圍，都在執行時檢查，不符即拒絕（見第 3 點）。也可用 CLI：`dse tables restore-backup {table} --reason ...`（或 API `POST /api/v1/tables/{table}/restore-backup`）。
+2. 另一位 `approver` / `admin` 核准後，引擎依序：取得該表獨佔寫入閘門 → `REPLACE WITH TABLE` 把備份換回正式表 → 從換表時記錄的批次邊界之後重播 log（等同 `Replay` 從 `applied_batch_id + 1` 開始；套用到備份已含的批次無害，raw 每個 key 保留最高 `__seq`）→ 釋放閘門。結果為「換表前快照 + 換表後所有批次」。
+   - **batch_incr（增量）表**沒有 log 可重播：引擎在換表前先取得該表的 enumerator lease（期間不會有 BatchIncr 輪次），換回備份後把增量水位設成「換表時記錄的水位 − overlap」，再釋放 lease；之後的 BatchIncr 輪次會重讀這段時間以來所有變更的資料列。若換表時沒有記錄增量水位（BatchIncr 從未完成任何一輪），直接拒絕。注意 BatchIncr 看不到刪除：重建前已在來源刪除、但被重建清掉的資料列，會隨備份回來（跟沒有重建時一樣），之後跑一次 Full 才會清掉。
+3. 系統會拒絕執行的情況：備份表已不存在或已過保留期（已過期刪除或已被 Purge）、找不到換表邊界紀錄（舊版引擎換的表，或 RestoreBackup 自己換出的表）、換表後來源 epoch 已改變（SwitchSource）、batch_incr 表沒有記錄增量水位、或 log 已被 purge 到邊界之後（`purge_guard` 的批次、serial 或時間界線，或該批次範圍的筆數與換表時不符）。此時只能重新執行 DataInit。
+4. 稽核：申請、核准、執行結果都寫入 `dse_audit`；稽核寫入失敗時作業不執行（fail-closed）。
+5. 備份到期：保留時數（`keep_old_hours`，未指定時用 worker 設定的保留時數）到期後，即使沒有手動建立 Purge 排程，表的 CDC stream 擁有者（增量表由 BatchIncr 輪次）約每 10 分鐘檢查一次並自動刪除到期備份（`__shadow` 與歸檔），每輪最多 4 個；每筆刪除前先寫 `backup-drop` 稽核紀錄，寫入失敗即不刪。
 
 ### 2.2 SwitchSource（來源切換：MFGA 與 MFGB 互換）
 
@@ -185,9 +198,53 @@
 3. 可重複執行：欄位已存在就什麼都不做；當機後重送同一個申請，會辨識為已套用，只補發佈修訂。
 4. 驗證：`dse meta history {table}` 看到新版次；`TableDdl::ensure` 回報乾淨（沒有 `missing column`）。
 
+### 2.6 身分欄位變更（`UpdateTableIdentity`）與重新初始化
+
+**適用情境**：要改一張已在同步的表的 `source`、`mode`、`src_table`、`cdc_table`、`uk_cols`、`seq_column` 或 `number_overrides`。這些欄位是「身分層級」，一個人不能直接改，要走雙人覆核（主控台 `/tables/{name}/edit`、`dse tables identity-change {name} --set FIELD=VALUE --reason "…"`，或 `POST /api/v1/tables/{name}/identity-change`）。
+
+**為什麼要重新初始化**：checkpoint 的高水位（hw）是「舊的」queue table、來源或模式裡的位置。換了 `cdc_table` 之後新 queue table 的 `SERIAL_ID` 從 1 開始，如果從舊 hw 繼續讀，所有 `SERIAL_ID <= 舊 hw` 的變更都會被跳過（資料遺失）。換模式時，增量模式的 `__seq` 是微秒時間戳，遠大於同一世代的 CDC serial，舊模式的列會在 raw 裡蓋過新列。所以核准後**不能**從舊 checkpoint 繼續。
+
+**核准時系統做什麼**：核准時，新設定和一個重新初始化標記（表設定裡的 `reinit` 欄位，狀態 `required`）在**同一次寫入**存進去，不會出現有新身分卻沒有標記的狀態。只要標記是 `required`：
+
+- 該表的 CDC stream 會自動暫停，不讀任何資料，也不會從舊 hw 繼續，並發出一次 `DSE-016`（critical）告警。
+- `BatchIncr`、`Full` 會被拒絕，錯誤訊息帶 `DSE-016`。
+- 改設定的一般操作（調 `max_wait_ms`、暫停 / 恢復、匯入設定）都會保留標記。只有 DataInit 或 SwitchSource（見下表）能清掉它。
+- 標記被清掉之前又核准了一次身分變更：欄位會累加，以最新的 `source` 為準。如果 DataInit 已經重設過位置，標記會回到 `required`。
+
+**各欄位的處理方式**：
+
+| 變更的欄位 | 需要重新初始化 | 怎麼解除 |
+|---|---|---|
+| `cdc_table` | 是 | DataInit |
+| `src_table` | 是 | DataInit |
+| `mode` | 是 | DataInit |
+| `source`（只改這一個） | 是 | DataInit，或 SwitchSource 到新來源（SwitchSource 會開新世代並往回重讀一段） |
+| `source` 加上其他欄位 | 是 | DataInit（SwitchSource 會被拒絕） |
+| `uk_cols`、`number_overrides` | 是 | 先重建 raw 表（見下方說明），再跑 DataInit |
+| `seq_column` | 否 | 不需要（不影響讀取位置） |
+| `cdc_capture.*` | 否 | 有自己的重新建立基準流程（第 7 章、`docs/cdc-time-capture.md`） |
+
+**DataInit 怎麼解除**（`run_data_init`）：
+
+1. 先以控制作業（`OpRequest::Reinit`，由 stream 的擁有者執行）重新載入表的設定，然後在設定的來源上開新世代（epoch + 1），位置清空：`hw = 0`、沒有缺號、沒有增量水位、沒有 rewind barrier。只保留 batch id 計數器和 switch-hole 稽核紀錄。新世代的每個 `__seq` 都大於舊世代的，所以舊模式或舊來源的列不可能蓋過新列。
+2. 標記改成 `position_reset`，stream 恢復，從新 queue table 的第一筆開始讀（包括 `SERIAL_ID <= 舊 hw` 的列）。
+3. DataInit 照常用快照重建 raw 並換表。成功後才清除標記。DataInit 失敗時標記留在 `position_reset`，重送 DataInit 即可（位置不會再重設一次）。
+
+**`uk_cols` 與 `number_overrides`**：
+
+- `uk_cols` 就是 raw 表的 `UNIQUE KEY`。欄位必須存在、不可重複、必須是 `NOT NULL`，而且要對到主鍵、unique constraint 或 unique index，否則 bootstrap 會拒絕並說明原因。沒設 `uk_cols` 時用主鍵。
+- `number_overrides` 是每個欄位的 `NUMBER` / `FLOAT` 對應，例如 `{"QTY":{"kind":"decimal","precision":38,"scale":18}}`，`kind` 可以是 `int64`、`decimal`、`float64`。沒設時，沒有精度的 `NUMBER` 對應 `DECIMAL(38,10)`。CLI 用 `--set 'number_overrides={…}'`，空值會清掉全部覆寫。
+- server bootstrap、worker 載入、mirror 與 DQ 都透過同一個函式（`SyncTableConfig::schema_options`、`table_spec_for_config`）解析，所以每個地方用的 key 都一樣。
+- **既有 raw 表不會被改**：如果既有 raw 表的 `UNIQUE KEY` 和 `uk_cols` 不同，或有覆寫的欄位型別不同，bootstrap（包括 DataInit 的重新載入）會拒絕，錯誤訊息會指到本節。DataInit 的 shadow 表是 `CREATE TABLE … LIKE` 正式表，所以光跑 DataInit 改不了 key。處理步驟：核准變更 → 確認 stream 已暫停（`DSE-016`）→ DBA 把 raw 表改名（建議，留作回滾）或刪除 → 送審 DataInit。DataInit 第一步會重新載入表的設定，bootstrap 會用新的 layout 建立 raw 並重建 `raw_v`，之後照常從快照重建。
+- 升級注意：以前的版本會忽略 `uk_cols`。升級後，如果某張表設定的 `uk_cols` 和它實際的 raw key 不同，bootstrap 會用上面的錯誤拒絕載入這張表，不會偷偷換 key。請把 `uk_cols` 改回實際的 key（走覆核），或照上面的步驟重建。
+
+**驗證**：`DSE-016` 不再出現；`/overview` 顯示新世代的 `HW` 在前進；跑一次 DQ（`source_vs_raw_count`）。
+
+**對應的測試**（Tier 0，`scripts/check.sh`）：`dse-pipeline/tests/fake_pipeline.rs` 的 `cdc_table_change_never_resumes_from_the_old_high_watermark`、`source_only_identity_change_is_resolved_by_switch_source`；`dse-server/tests/identity_approval.rs` 的 `approved_position_changes_require_reinitialization`；`dse-core` 的 `identity` 單元測試；`dse-source-oracle` 的 key 解析測試；`dse-pipeline` 的 `identity_layout_tests`；`dse-sink-doris` 的 `unique_key_is_parsed_from_show_create_table`；`dse-cli` 的 `identity_sets_parse_number_overrides_and_uk_cols`。
+
 ---
 
-## 3. 告警代碼對照表（`DSE-001` ~ `DSE-015`）
+## 3. 告警代碼對照表（`DSE-001` ~ `DSE-016`）
 
 所有系統告警皆定義於 `dse-ops` 的統一目錄，可於主控台 `/notifications` 或 `GET /api/v1/alerts/catalogue` 查閱，並透過 Webhook（帶 `X-Dse-Signature` HMAC-SHA256 簽章與 `X-Dse-Alert-Code` / `X-Dse-Severity` 標頭）或 SMTP（STARTTLS）送出。設定新通道後請務必點擊「發送測試告警（Send Test Alert）」（免覆核、會寫入 `notification.test` 稽核）驗證端對端連通。
 
@@ -208,6 +265,7 @@
 | `DSE-013` | `critical` | 時間擷取佇列列被刪除（Time Capture Rows Deleted） | 時間擷取（`cdc_capture.mode = time`）的結算掃描發現某個時間桶在 Oracle 佇列表的列數少於已寫入 log 的列數 | 有人在結算窗口內刪除佇列列（含 purge 腳本）、`ALTER TABLE ... MOVE` / `SHRINK SPACE` 改變了 ROWID | 該表的時間擷取已暫停；確認佇列表沒有被刪除或搬移，必要時用 DQ 比對 raw 與來源；排除原因後依 `docs/cdc-time-capture.md` 重新建立基準 |
 | `DSE-014` | `critical` | 時間擷取資料庫時鐘倒退（Time Capture Clock Stepped Back） | 探測時資料庫時鐘低於時間擷取高水位 `hw_ts` 超過 `settle_window / 2`（不帶時區的欄位再加一小時） | 資料庫時鐘曾往前跳又被校正（NTP 設定錯誤、手動改時間），`hw_ts` 跟著跑到前面 | 該表的時間擷取已暫停；確認資料庫時鐘正確後重新建立基準（rebaseline），擷取會從偵測當時的時鐘往前一個結算窗口重新開始 |
 | `DSE-015` | `warning` | 時間擷取 `__seq` 平手（Time Capture __seq Tie） | 同一批 log 裡同一個 key 有多筆變更的 `__seq` 完全相同 | 沒有 `CDC_SCN` 而 created-at 精度不到微秒（`DATE`、`TIMESTAMP(3)`，且設了 `accept_tied_order_risk`），或同一微秒內的兩次變更 | 已用佇列 ROWID 固定順序（可重現，但不一定是交易順序）；看 `dse_cdc_time_seq_ties_total`；根本解法是把 created-at 改成 `TIMESTAMP(6)` 或加上 `CDC_SCN` |
+| `DSE-016` | `critical` | 身分欄位已變更，需重新初始化（Re-initialization Required） | 核准的 `UpdateTableIdentity` 改了 `source`、`mode`、`src_table`、`cdc_table`、`uk_cols` 或 `number_overrides` | 計畫性的身分變更（換 queue table、換來源、換模式、換 key） | 該表的 CDC stream 已暫停，不會從舊高水位繼續；依第 2.6 節送審 DataInit（只改 `source` 時也可用 SwitchSource），完成後自動恢復 |
 
 ### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
 

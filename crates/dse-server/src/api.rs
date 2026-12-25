@@ -126,6 +126,10 @@ pub fn api_router() -> Router<AppState> {
             post(api_meta_table_rename_submit),
         )
         .route(
+            "/api/v1/tables/{name}/restore-backup",
+            post(api_tables_restore_backup),
+        )
+        .route(
             "/api/v1/meta/tables/{name}/add-missing",
             post(api_meta_table_add_missing_submit),
         )
@@ -813,6 +817,11 @@ pub struct ApiMetaTableResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiRestoreBackupRequest {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiMetaRenameRequest {
     #[serde(default)]
     pub overrides: BTreeMap<String, String>,
@@ -1136,7 +1145,8 @@ async fn api_table_identity_change(
 
 /// Optional table fields that are absent from the serialized config when `None`.
 fn is_optional_identity_field(field: &str) -> bool {
-    matches!(field, "cdc_table" | "seq_column")
+    // `number_overrides` is omitted from the stored JSON while empty.
+    matches!(field, "cdc_table" | "seq_column" | "number_overrides")
 }
 
 async fn api_schedules_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -2750,6 +2760,61 @@ async fn api_meta_table_add_missing_submit(
     }
 }
 
+/// Request a two-person approval to swap the table's retained DataInit/Full backup back
+/// (`RestoreBackup`, runbook 2.1.1). The worker takes the write gate, swaps, replays the log
+/// batches applied after the original swap and refuses when the backup is gone or the log was
+/// purged past the needed point. Never swap the backup back by hand.
+async fn api_tables_restore_backup(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ApiRestoreBackupRequest>,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/tables/{name}/restore-backup",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    if let Err(resp) = require_self_minted(&auth) {
+        return resp;
+    }
+    let table = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v.item,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    match state
+        .approvals
+        .request(
+            &auth.username,
+            auth.role,
+            DangerousAction::RestoreBackup,
+            &table.name,
+            json!({}),
+            &body.reason,
+        )
+        .await
+    {
+        Ok(req) => (StatusCode::CREATED, Json::<ApprovalRequest>(req)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
 /// Approval params of an add-missing-columns request against metadata names `version`.
 pub fn add_missing_job_params(version: u64) -> dse_core::Result<Value> {
     serde_json::to_value(dse_jobs::RenameMetaColumnsParams {
@@ -3579,6 +3644,7 @@ mod cdc_capture_tests {
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            number_overrides: Default::default(),
         }
     }
 
