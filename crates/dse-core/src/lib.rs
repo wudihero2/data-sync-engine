@@ -8,6 +8,7 @@ pub mod console;
 pub mod meta_columns;
 pub mod meta_lock;
 pub mod migrate_plan;
+pub mod rowid;
 pub mod schedule;
 pub mod seq;
 pub mod snowflake;

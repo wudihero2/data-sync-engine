@@ -410,6 +410,9 @@ pub struct PipelineSettings {
     pub op_timeout: Duration,
     /// How long DataInit waits for the stream to reach the snapshot.
     pub catchup_timeout: Duration,
+    /// Snapshot guided self-scheduling cuts (design 7.2): stepped reads, and idle readers take
+    /// the unread tail of running pieces. Off: one statement per split, big splits first.
+    pub snapshot_gss: bool,
 }
 
 impl Default for PipelineSettings {
@@ -442,6 +445,7 @@ impl Default for PipelineSettings {
             config_watch_interval: Duration::from_secs(30),
             op_timeout: Duration::from_secs(600),
             catchup_timeout: Duration::from_secs(3600),
+            snapshot_gss: true,
         }
     }
 }

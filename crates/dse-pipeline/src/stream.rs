@@ -128,6 +128,9 @@ impl EngineSource for PrefetchSource {
     async fn plan_snapshot_splits(&self, job: u64, table: &str, n: usize) -> Result<Vec<Split>> {
         self.inner.plan_snapshot_splits(job, table, n).await
     }
+    async fn split_cuts(&self, table: &str) -> Result<dse_engine::SplitCuts> {
+        self.inner.split_cuts(table).await
+    }
     async fn reconcile_cdc_distinct_count(&self, table: &str, a: u64, b: u64) -> Result<u64> {
         self.inner.reconcile_cdc_distinct_count(table, a, b).await
     }

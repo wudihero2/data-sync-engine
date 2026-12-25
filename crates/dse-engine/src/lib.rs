@@ -29,6 +29,7 @@ pub mod cdc;
 pub mod checkpoint;
 pub mod clock;
 pub mod fakes;
+pub mod gss;
 pub mod jobs;
 pub mod native_time;
 pub mod ops_metrics;
@@ -46,6 +47,7 @@ pub use checkpoint::{
 };
 pub use clock::ManualClock;
 pub use fakes::{FakeDoris, FakeOracle, FakeRawRow, InFlightWriteBarrier, LogEntry, OracleRow};
+pub use gss::{GssConfig, GssLease, GssScheduler, GssStats, SplitCuts, Subdivision};
 pub use jobs::{
     BatchIncrConfig, BatchIncrJob, BatchIncrResult, DataInitCdcConfig, DataInitCdcSession,
     DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, SwitchSourceResult,

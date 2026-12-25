@@ -21,6 +21,9 @@ tokio.workspace = true
 tracing = "0.1"
 
 [dev-dependencies]
+# GSS live test (oracle_it.rs) drives the engine's snapshot scheduler; dse-engine does not
+# depend on this crate.
+dse-engine = { path = "../dse-engine" }
 proptest.workspace = true
 
 [lints]

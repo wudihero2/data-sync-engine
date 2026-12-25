@@ -129,6 +129,7 @@ async fn build_executor(
         oracle_readers: cfg.oracle_concurrency_limit.max(1),
         doris_writers: cfg.doris_concurrency_limit.max(1),
         switch,
+        snapshot_gss: d.snapshot_gss,
         ..Default::default()
     };
     if let Some(ms) = d.control_poll_ms {

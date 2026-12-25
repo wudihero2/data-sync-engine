@@ -49,6 +49,7 @@
 - `dse_dq_status{table,check}`（`0` pass、`1` lag、`2` diff、`3` error、`4` inconclusive；worker 的 `/metrics`，只列出在該 worker 上跑過的表與檢查）
 - `dse_approvals_emergency_total`（緊急單人覆寫次數，應保持為 0，增加時須事後複核）
 - `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
+- `dse_gss_subdivisions_total`、`dse_gss_steps_total`、`dse_gss_pieces_in_flight`（worker 的 `/metrics`）：DataInit 快照的 GSS（設計 7.2）。`subdivisions` 是空閒 reader 接手進行中大塊未讀後半段的次數，`steps` 是發出的快照 SQL 數，`pieces_in_flight` 是正在讀的塊數。快照尾端只剩一兩個 reader 在跑、`subdivisions` 卻不增加時，通常是剩下的塊太小（接手者估計不到 `2 × fetch 批次` 筆）、無法細切（開放端、字串鍵、跨分區），或已達上限（每快照 `4 × reader 數` 次）。每次細切有一行 info 日誌 `GSS: an idle reader took the unread tail of a running snapshot piece`（含 `victim`、`thief`、`est_rows`），快照結束時 `DataInit snapshot written` 記 `pieces`、`subdivisions`、`statements`。懷疑 GSS 有問題時可設 `DSE_PIPELINE_SNAPSHOT_GSS=false` 回到每塊一條 SQL（仍大塊先發）。
 
 **階段耗時判讀**（平均值 = `rate(dse_stage_seconds_sum[5m]) / rate(dse_stage_seconds_count[5m])`；括號內是 300 表基準的平均值，出處 `docs/bench/scale-300-oracle8-2026-12-18.md`）：
 

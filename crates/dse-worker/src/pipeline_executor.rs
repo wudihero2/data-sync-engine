@@ -651,6 +651,15 @@ impl EngineSource for BoundedEngineSource {
         res
     }
 
+    async fn split_cuts(&self, table: &str) -> Result<dse_engine::SplitCuts> {
+        // Usually answered from the metadata cache the plan just filled; a miss reads the
+        // dictionary, so it takes a slot like every other Oracle call.
+        let slot = self.acquire_slot().await?;
+        let res = self.inner.split_cuts(table).await;
+        slot.release().await;
+        res
+    }
+
     async fn plan_snapshot_splits(
         &self,
         job_id: u64,

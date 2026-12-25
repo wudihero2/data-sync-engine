@@ -286,6 +286,9 @@ pub struct DorisPipelineConfig {
     /// Extend small CDC flush intervals under Doris publish pressure.
     #[serde(default = "default_true")]
     pub adaptive_flush: bool,
+    /// Snapshot GSS tail cuts and stepped reads (`DSE_PIPELINE_SNAPSHOT_GSS`, design 7.2).
+    #[serde(default = "default_true")]
+    pub snapshot_gss: bool,
 }
 
 /// Complete configuration for one `dse-worker` pod.
@@ -610,6 +613,7 @@ impl WorkerConfig {
                     oom_cooldown_secs: None,
                     oom_max_pauses: None,
                     adaptive_flush: true,
+                    snapshot_gss: true,
                 });
             entry.mysql_host = host;
         }
@@ -665,6 +669,11 @@ impl WorkerConfig {
             if let Some(v) = get("DSE_PIPELINE_ADAPTIVE_FLUSH") {
                 entry.adaptive_flush = v.parse().map_err(|_| {
                     Error::InvalidInput("DSE_PIPELINE_ADAPTIVE_FLUSH must be true or false".into())
+                })?;
+            }
+            if let Some(v) = get("DSE_PIPELINE_SNAPSHOT_GSS") {
+                entry.snapshot_gss = v.parse().map_err(|_| {
+                    Error::InvalidInput("DSE_PIPELINE_SNAPSHOT_GSS must be true or false".into())
                 })?;
             }
             if let Some(v) = get("DSE_PIPELINE_MAX_WAIT_MS") {
@@ -1104,6 +1113,7 @@ tables:
             ("DSE_PIPELINE_OOM_COOLDOWN_SECS", "90"),
             ("DSE_PIPELINE_OOM_MAX_PAUSES", "7"),
             ("DSE_PIPELINE_ADAPTIVE_FLUSH", "false"),
+            ("DSE_PIPELINE_SNAPSHOT_GSS", "false"),
         ]);
         cfg.apply_env_with(|k| env.get(k).map(|s| (*s).to_string()))
             .unwrap();
@@ -1126,6 +1136,7 @@ tables:
         assert_eq!(dp.oom_cooldown_secs, Some(90));
         assert_eq!(dp.oom_max_pauses, Some(7));
         assert!(!dp.adaptive_flush);
+        assert!(!dp.snapshot_gss);
         cfg.validate().unwrap();
     }
 

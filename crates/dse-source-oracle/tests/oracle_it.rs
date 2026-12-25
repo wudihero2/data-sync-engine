@@ -1128,3 +1128,236 @@ async fn hole_reads_and_planning_reuse_oracle_cursors() {
     assert!(loads <= 21, "unexpected shared-pool cursor loads: {loads}");
     assert!(parses <= 4, "unexpected warm-session hard parses: {parses}");
 }
+
+/// GSS (design 7.2) on a real table: a skewed ROWID plan (one split holds ~80% of the blocks),
+/// four readers interleaved deterministically, idle readers take the unread tail of the big
+/// split. Reads the exact row set once, with only the existing bound-only snapshot shapes, and
+/// a bounded statement count (checked in `V$SQL`).
+#[tokio::test]
+async fn gss_tail_cuts_read_the_exact_row_set_with_bounded_statements() {
+    use dse_core::rowid::RowIdCoord;
+    use dse_core::{Split, SplitPayload};
+    use dse_engine::{GssConfig, GssScheduler, SplitCuts};
+
+    let Some(env) = load_env() else { return };
+    let started = std::time::Instant::now();
+    let owner = owner_connect(&env);
+    let table = "GSS_SKEW";
+    let _ = owner.execute(&format!("DROP TABLE {table} PURGE"), &[]);
+    owner
+        .execute(
+            &format!(
+                "CREATE TABLE {table} (ID NUMBER(18) NOT NULL PRIMARY KEY, PAD VARCHAR2(200)) PCTFREE 0"
+            ),
+            &[],
+        )
+        .unwrap();
+    let total: i64 = 6_000;
+    owner
+        .execute(
+            &format!(
+                "INSERT INTO {table} SELECT LEVEL, RPAD('x', 150, 'x') FROM dual CONNECT BY LEVEL <= :1"
+            ),
+            &[&total],
+        )
+        .unwrap();
+    // Delete a few rows so the expected set is not a dense range.
+    owner
+        .execute(&format!("DELETE FROM {table} WHERE MOD(ID, 97) = 0"), &[])
+        .unwrap();
+    owner.commit().unwrap();
+    // Stats, so the optimizer does not add dynamic-sampling SQL to the V$SQL check.
+    owner
+        .execute(
+            "BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, :1); END;",
+            &[&table],
+        )
+        .unwrap();
+    let reader_ident = dse_source_oracle::config::quote_ident(&env.reader_user).unwrap();
+    owner
+        .execute(&format!("GRANT SELECT ON {table} TO {reader_ident}"), &[])
+        .unwrap();
+    let mut want: Vec<i64> = owner
+        .query_as::<i64>(&format!("SELECT ID FROM {table}"), &[])
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    want.sort_unstable();
+    // Test-side layout: data object and the occupied blocks (linear numbers, ascending).
+    let blocks: Vec<(u64, u64)> = owner
+        .query_as::<(i64, i64)>(
+            &format!(
+                "SELECT DISTINCT DBMS_ROWID.ROWID_OBJECT(ROWID), \
+                 DBMS_ROWID.ROWID_RELATIVE_FNO(ROWID) * 4194304 + DBMS_ROWID.ROWID_BLOCK_NUMBER(ROWID) \
+                 FROM {table}"
+            ),
+            &[],
+        )
+        .unwrap()
+        .map(|r| {
+            let (o, l) = r.unwrap();
+            (o as u64, l as u64)
+        })
+        .collect();
+    let obj = blocks[0].0;
+    assert!(blocks.iter().all(|(o, _)| *o == obj), "one data object");
+    let mut linear: Vec<u64> = blocks.iter().map(|(_, l)| *l).collect();
+    linear.sort_unstable();
+    assert!(linear.len() >= 40, "need enough blocks: {}", linear.len());
+
+    // Plan: open-ended guards (empty, unsteppable), one split with 80% of the blocks, eight
+    // small ones. Estimates follow block counts, as a sampled plan would.
+    let rows_per_block = want.len() as u64 / linear.len() as u64;
+    let bound = |l: u64| RowIdCoord::block_start(obj, l).encode();
+    let first = linear[0];
+    let end = linear[linear.len() - 1] + 1;
+    let big_end = linear[linear.len() * 8 / 10];
+    let mut cuts = vec![first, big_end];
+    let small = (end - big_end).div_ceil(8);
+    let mut b = big_end + small;
+    while b < end {
+        cuts.push(b);
+        b += small;
+    }
+    cuts.push(end);
+    let mk = |id: u64, lower: Option<String>, upper: Option<String>, blocks: u64| Split {
+        id,
+        job_id: 1,
+        table: table.into(),
+        partition: None,
+        payload: SplitPayload::RowId { lower, upper },
+        estimated_rows: Some(blocks * rows_per_block),
+    };
+    let mut splits = vec![
+        mk(1, None, Some(bound(first)), 0),
+        mk(2, Some(bound(end)), None, 0),
+    ];
+    for (i, w) in cuts.windows(2).enumerate() {
+        let n = linear.iter().filter(|l| **l >= w[0] && **l < w[1]).count() as u64;
+        splits.push(mk(i as u64 + 3, Some(bound(w[0])), Some(bound(w[1])), n));
+    }
+    let n_splits = splits.len();
+
+    let client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 256);
+    let meta = client.table_metadata(&env.owner_user, table).await.unwrap();
+    let schema = SourceSchema::from_table_meta(
+        &meta,
+        client.connector().timezone(),
+        &SourceSchemaOptions::default(),
+    )
+    .unwrap();
+    let readers = 4;
+    let mut cfg = GssConfig::for_readers(readers, 64);
+    cfg.min_piece_rows = 64;
+    let steps_per_piece = cfg.steps_per_piece as usize;
+    let max_subdivisions = cfg.max_subdivisions;
+    let sched = GssScheduler::new(splits, SplitCuts::RowId, cfg);
+
+    // Readers on a virtual clock (rows read): the reader that is least busy acts next, so a
+    // reader of a big step stays busy longer, as in real time, but deterministically. A reader
+    // that acquires nothing exits, as DataInit's writer tasks do.
+    let mut clock = vec![0u64; readers];
+    let mut held: Vec<Option<u64>> = vec![None; readers];
+    let mut live = vec![true; readers];
+    let mut got: Vec<i64> = Vec::new();
+    let mut statements = 0usize;
+    while let Some(r) = (0..readers)
+        .filter(|r| live[*r])
+        .min_by_key(|r| (clock[*r], *r))
+    {
+        match held[r] {
+            None => match sched.acquire() {
+                Some(l) => held[r] = Some(l.id),
+                None => live[r] = false,
+            },
+            Some(id) => match sched.next_step(id) {
+                Some(step) => {
+                    statements += 1;
+                    clock[r] += 1;
+                    let mut src = OracleSource::new(client.clone(), schema.clone());
+                    while let Some(batch) = src.read(&step).await.unwrap() {
+                        let ids = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("ID is Int64");
+                        clock[r] += ids.len() as u64;
+                        got.extend(ids.iter().map(|v| v.unwrap()));
+                    }
+                }
+                None => {
+                    sched.finish(id);
+                    held[r] = None;
+                }
+            },
+        }
+    }
+    let stats = sched.stats();
+    got.sort_unstable();
+    let dups = got.windows(2).filter(|w| w[0] == w[1]).count();
+    got.dedup();
+    assert_eq!(dups, 0, "no row read twice");
+    assert_eq!(got.len(), want.len(), "no row lost");
+    assert_eq!(got, want);
+    assert!(stats.subdivisions >= 1, "the big split was cut: {stats:?}");
+    assert!(stats.subdivisions <= max_subdivisions);
+    assert_eq!(stats.pieces, n_splits + stats.subdivisions);
+    assert!(
+        statements <= stats.pieces * steps_per_piece,
+        "{statements} statements for {} pieces",
+        stats.pieces
+    );
+
+    // V$SQL: only the three bound-only ROWID shapes (both, lower-only, upper-only), and every
+    // execution is one of the statements counted above.
+    let pattern = format!("%\"{}\".\"{table}\"%", env.owner_user);
+    let username = env.reader_user.clone();
+    // The reader parses the snapshot statements; the DBA reader may see V$SQL.
+    let dba = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 64);
+    let rows: Vec<(String, u64, String)> = dba
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(move |conn| {
+            let rows = conn
+                .query_as(
+                    "SELECT sql_id, executions, sql_text FROM v$sql \
+                     WHERE parsing_schema_name = :1 AND sql_text LIKE :2",
+                    &[&username, &pattern],
+                )
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            rows.map(|row| row.map_err(|e| Error::Backend(e.to_string())))
+                .collect()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    // Optimizer recursive SQL (dynamic sampling) is Oracle's, not ours.
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, _, t)| !t.contains("OPT_DYN_SAMP"))
+        .collect();
+    let ids: std::collections::BTreeSet<_> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
+    let executions: u64 = rows.iter().map(|(_, n, _)| n).sum();
+    let _ = owner.execute(&format!("DROP TABLE {table} PURGE"), &[]);
+    eprintln!(
+        "GSS live: {} rows, {} splits, {} cuts, {statements} statements, {} SQL IDs, {executions} executions, {:?}",
+        want.len(),
+        n_splits,
+        stats.subdivisions,
+        ids.len(),
+        started.elapsed()
+    );
+    assert!(ids.len() <= 3, "bound-only ROWID shapes only: {rows:?}");
+    assert!(
+        rows.iter()
+            .all(|(_, _, t)| t.contains("ROWID") && t.contains("CHARTOROWID(:1)")),
+        "{rows:?}"
+    );
+    assert!(
+        executions as usize <= statements,
+        "{executions} > {statements}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
