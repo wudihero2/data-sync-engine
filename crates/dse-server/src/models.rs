@@ -163,6 +163,86 @@ pub struct SyncTableConfig {
     /// (approval); applied to a new raw table only (an existing raw table is never altered).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub number_overrides: BTreeMap<String, NumberMapping>,
+    /// Key reconcile with delete repair (`batch_incr` tables only; off by default). Enabling or
+    /// changing it is identity-level (two-person approval): it lets the engine soft-delete rows.
+    #[serde(default, skip_serializing_if = "KeyReconcileSpec::is_default")]
+    pub key_reconcile: KeyReconcileSpec,
+}
+
+/// Most slices per key reconcile coverage cycle (`dse_dq::keyrecon::MAX_SLICES`).
+pub const KEY_RECONCILE_MAX_SLICES: u32 = 366;
+/// Largest key reconcile `mass_delete_max` (`dse_dq::keyrecon::MAX_REPAIR_PER_RUN`).
+pub const KEY_RECONCILE_MAX_REPAIR: u64 = 10_000;
+
+/// Per-table key reconcile settings (docs/runbook.md "Key reconcile"; `dse_dq::keyrecon`).
+///
+/// `batch_incr` cannot see Oracle deletes. A scheduled `key_reconcile` job compares the PK
+/// index with the live `raw` keys over a rolling slice and soft-deletes keys Oracle no longer
+/// has (re-confirmed right before the write). Recommended: nightly key reconcile + weekly Full.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyReconcileSpec {
+    /// Allow `key_reconcile` jobs on this table.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Slices per coverage cycle (default 7: the whole key space once a week of nightly runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slices: Option<u32>,
+    /// Guard: candidates above this per mille of the slice's keys stop the repair (default 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_delete_per_mille: Option<u32>,
+    /// Guard: candidates above this count stop the repair (default and maximum 10,000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_delete_max: Option<u64>,
+    /// Report only, never write.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report_only: bool,
+    /// Re-pull keys Oracle has and `raw` lacks (default off). Reserved: validation refuses
+    /// `true` until the re-pull exists; missing keys are reported.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair_missing: bool,
+}
+
+impl KeyReconcileSpec {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Bounds; `mode` is the table's sync mode (only `batch_incr` may enable it).
+    pub fn validate(&self, mode: &str) -> Result<()> {
+        if self.enabled && mode != "batch_incr" {
+            return Err(Error::InvalidInput(format!(
+                "key_reconcile is for batch_incr tables (mode is '{mode}'); cdc tables already receive deletes, batch_full tables are replaced by each Full"
+            )));
+        }
+        if self.repair_missing {
+            return Err(Error::InvalidInput(
+                "key_reconcile.repair_missing is not available yet: keys missing in raw are reported (dq_result, DSE-001); re-pull them with a Full or a BatchIncr window".into(),
+            ));
+        }
+        if let Some(s) = self.slices
+            && !(1..=KEY_RECONCILE_MAX_SLICES).contains(&s)
+        {
+            return Err(Error::InvalidInput(format!(
+                "key_reconcile.slices must be 1..={KEY_RECONCILE_MAX_SLICES}"
+            )));
+        }
+        if let Some(p) = self.mass_delete_per_mille
+            && !(1..=1000).contains(&p)
+        {
+            return Err(Error::InvalidInput(
+                "key_reconcile.mass_delete_per_mille must be 1..=1000".into(),
+            ));
+        }
+        if let Some(m) = self.mass_delete_max
+            && !(1..=KEY_RECONCILE_MAX_REPAIR).contains(&m)
+        {
+            return Err(Error::InvalidInput(format!(
+                "key_reconcile.mass_delete_max must be 1..={KEY_RECONCILE_MAX_REPAIR}"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Table config fields a single operator may change directly. Every other field (`source`,
@@ -374,6 +454,7 @@ impl SyncTableConfig {
             }
             mapping.arrow_type()?;
         }
+        self.key_reconcile.validate(&self.mode)?;
         if self.is_time_capture() && self.mode != "cdc" {
             return Err(Error::InvalidInput(
                 "cdc_capture mode 'time' needs mode 'cdc'".into(),
@@ -423,7 +504,7 @@ pub fn log_retention_schedule_name(table: &str) -> String {
 pub struct ScheduleConfig {
     pub name: String,
     pub sync_table: Option<String>,
-    /// `batch_incr`, `full`, `reconcile`, `dq`, `purge`
+    /// `batch_incr`, `full`, `reconcile`, `dq`, `purge`, `key_reconcile`
     pub job_kind: String,
     pub cron: String,
     pub timezone: String,
@@ -444,7 +525,7 @@ impl ScheduleConfig {
         validate_slug("schedule name", &self.name)?;
         if !matches!(
             self.job_kind.as_str(),
-            "cdc_stream" | "batch_incr" | "full" | "reconcile" | "dq" | "purge"
+            "cdc_stream" | "batch_incr" | "full" | "reconcile" | "dq" | "purge" | "key_reconcile"
         ) {
             return Err(Error::InvalidInput(format!(
                 "invalid job_kind '{}'",
@@ -524,6 +605,11 @@ impl ScheduleConfig {
                     }
                     if let Some(lim) = params.get("sample_limit").and_then(Value::as_u64) {
                         dq.sample_limit = Some(lim as usize);
+                    }
+                }
+                dse_jobs::JobAction::KeyReconcile(kr) => {
+                    if let Some(d) = params.get("dry_run").and_then(Value::as_bool) {
+                        kr.dry_run = d;
                     }
                 }
                 dse_jobs::JobAction::Reconcile(rec) => {
@@ -1536,6 +1622,61 @@ mod tests {
         );
     }
 
+    /// Key reconcile: off by default, batch_incr only, bounded, and identity-level.
+    #[test]
+    fn key_reconcile_is_batch_incr_only_and_needs_approval() {
+        let base: SyncTableConfig = serde_json::from_value(serde_json::json!({
+            "name": "orders", "source": "ora", "mode": "batch_incr", "seq_column": "UPDATED_AT",
+            "src_table": "APP.ORDERS", "uk_cols": ["ID"], "group_commit": "off",
+            "two_phase_commit": false, "paused": false
+        }))
+        .unwrap();
+        assert!(!base.key_reconcile.enabled, "off by default");
+        assert!(
+            serde_json::to_value(&base)
+                .unwrap()
+                .get("key_reconcile")
+                .is_none()
+        );
+        let mut on = base.clone();
+        on.key_reconcile.enabled = true;
+        on.validate().unwrap();
+        assert_eq!(identity_changes(&base, &on), vec!["key_reconcile"]);
+        assert!(requires_approval("key_reconcile"));
+        let mut cdc = on.clone();
+        cdc.mode = "cdc".into();
+        cdc.cdc_table = Some("APP.ORDERS_CDC".into());
+        let err = cdc.validate().unwrap_err().to_string();
+        assert!(err.contains("cdc tables already receive deletes"), "{err}");
+        for bad in [
+            KeyReconcileSpec {
+                slices: Some(0),
+                ..on.key_reconcile.clone()
+            },
+            KeyReconcileSpec {
+                mass_delete_per_mille: Some(1001),
+                ..on.key_reconcile.clone()
+            },
+            KeyReconcileSpec {
+                mass_delete_max: Some(KEY_RECONCILE_MAX_REPAIR + 1),
+                ..on.key_reconcile.clone()
+            },
+            KeyReconcileSpec {
+                repair_missing: true,
+                ..on.key_reconcile.clone()
+            },
+        ] {
+            assert!(bad.validate("batch_incr").is_err(), "{bad:?}");
+        }
+        assert!(
+            serde_json::from_value::<KeyReconcileSpec>(
+                serde_json::json!({"enabled": true, "hard_delete": true})
+            )
+            .is_err(),
+            "unknown fields (no hard delete) are rejected"
+        );
+    }
+
     #[tokio::test]
     async fn table_edit_preserves_oom_state_but_explicit_pause_revokes_auto_resume() {
         let store = Arc::new(dse_coord_local::Local::default());
@@ -1597,6 +1738,7 @@ mod tests {
             accept_tied_order_risk: false,
             layout: Default::default(),
             number_overrides: Default::default(),
+            key_reconcile: Default::default(),
         };
         assert!(base.validate().is_err());
 
@@ -1963,6 +2105,7 @@ mod tests {
             accept_tied_order_risk: false,
             layout: Default::default(),
             number_overrides: Default::default(),
+            key_reconcile: Default::default(),
         }
     }
 

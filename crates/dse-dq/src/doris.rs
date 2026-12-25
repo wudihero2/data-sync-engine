@@ -52,7 +52,7 @@ fn backend_err(e: impl std::fmt::Display) -> Error {
     Error::Backend(e.to_string())
 }
 
-fn mysql_val_to_string(v: MySqlValue) -> String {
+pub(crate) fn mysql_val_to_string(v: MySqlValue) -> String {
     match v {
         MySqlValue::NULL => "N".to_string(),
         MySqlValue::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),

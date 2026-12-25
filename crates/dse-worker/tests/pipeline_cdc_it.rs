@@ -280,6 +280,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             number_overrides: Default::default(),
             tuning: Default::default(),
             layout: Default::default(),
+            key_reconcile: Default::default(),
         };
         let bs_status = bootstrapper
             .bootstrap(&tbl_cfg, Some(&src_cfg))

@@ -16,11 +16,17 @@ use crate::runtime::{JobExecutor, StubJobExecutor, WorkerAlertRouter};
 use async_trait::async_trait;
 use dse_core::traits::{ConcurrencyLimiter, SecretProvider, StateStore};
 use dse_core::{Error, Result, Split};
+use dse_dq::CheckKind;
+use dse_dq::keyrecon::{
+    DeleteStamp, DorisKeySide, KeyReconCursor, KeyReconLimits, KeyReconReport, KeyReconSpec,
+    OracleKeySide, run_key_reconcile,
+};
 use dse_dq::{
     CdcPosition, CdcPositionProvider, DorisDqClient, DqColumn, DqColumnType, DqEngine, DqReport,
     DqResultSink, DqStatus, NormOptions, OracleDqClient, StringTrimRule, TableDqSpec,
 };
-use dse_jobs::{DqCheckKind, DqParams, JobAction, JobSpec};
+use dse_engine::WriteGate;
+use dse_jobs::{DqCheckKind, DqParams, JobAction, JobSpec, KeyReconcileParams};
 use dse_ops::{AlertContext, AlertKind, AlertLang};
 use dse_pipeline::ControlStore;
 use dse_purge_doris::load_purge_guard;
@@ -374,6 +380,8 @@ pub struct DynamicDqExecutor {
     alert_lang: AlertLang,
     loader: Option<DynamicPipelineLoader>,
     cluster_slots: Option<(ClusterSlotConfig, usize)>,
+    /// Table write gate and worker id for key reconcile repairs (`None`: repairs refused).
+    write_gate: Option<(WriteGate, String)>,
 }
 
 impl DynamicDqExecutor {
@@ -400,7 +408,15 @@ impl DynamicDqExecutor {
             alert_lang: AlertLang::ZhTw,
             loader: None,
             cluster_slots: None,
+            write_gate: None,
         }
+    }
+
+    /// The table write gate (shared with the pipeline runners) that key reconcile repairs go
+    /// through, and this worker's id (the permit owner and the `worker` stamped on repairs).
+    pub fn with_write_gate(mut self, gate: WriteGate, worker_id: impl Into<String>) -> Self {
+        self.write_gate = Some((gate, worker_id.into()));
+        self
     }
 
     /// Share [`DynamicPipelineLoader`]'s per-source `OracleClient` pool and Oracle concurrency
@@ -433,12 +449,32 @@ impl DynamicDqExecutor {
         table_name: &str,
         params: &DqParams,
     ) -> Result<(DqEngine, Option<crate::pipeline_executor::OracleSlotGuard>)> {
+        let built = self.build_spec_for(table_name, params).await?;
+        let doris_dq = DorisDqClient::new(self.doris_pool.clone());
+        let positions = Arc::new(StateStorePositionProvider {
+            state_store: Arc::clone(&self.state_store),
+        });
+        Ok((
+            DqEngine::new(
+                built.ora_dq,
+                doris_dq,
+                vec![built.spec],
+                Arc::clone(&self.sink),
+            )
+            .with_position_provider(positions),
+            built.oracle_slot,
+        ))
+    }
+
+    /// The table's DQ spec, its Oracle clients and the Oracle slot held for the job.
+    async fn build_spec_for(&self, table_name: &str, params: &DqParams) -> Result<BuiltSpec> {
         let tbl = self
             .config_repo
             .get_table(table_name)
             .await?
             .ok_or_else(|| Error::InvalidInput(format!("unknown table '{table_name}' for DQ")))?
             .item;
+        let tbl_for_spec = tbl.clone();
 
         let cp = self.state_store.load(table_name).await?;
         let active_source_name = cp
@@ -480,14 +516,17 @@ impl DynamicDqExecutor {
             .and_then(|c| c.meta_names.clone())
             .unwrap_or(tbl.meta_columns);
 
-        let (oracle_slot, client, ora_dq) = if let Some(ref loader) = self.loader {
+        let (oracle_slot, client, (ora_dq, connector)) = if let Some(ref loader) = self.loader {
             let slot = loader.acquire_oracle_slot(&active_source_name).await?;
             let shared_source = loader.get_or_load_source(&active_source_name).await?;
             let shared_connector = Arc::new(shared_source.client().connector().clone());
             (
                 Some(slot),
                 shared_source.client().clone(),
-                OracleDqClient::from_connector(shared_connector),
+                (
+                    OracleDqClient::from_connector(Arc::clone(&shared_connector)),
+                    shared_connector,
+                ),
             )
         } else {
             let ora_cfg = OracleConfig::new(
@@ -502,7 +541,10 @@ impl DynamicDqExecutor {
             (
                 None,
                 OracleClient::new(connector),
-                OracleDqClient::from_connector(shared_connector),
+                (
+                    OracleDqClient::from_connector(Arc::clone(&shared_connector)),
+                    shared_connector,
+                ),
             )
         };
         let schema = if tbl.cdc_capture.mode == dse_core::time_capture::CdcCaptureMode::Time
@@ -543,6 +585,7 @@ impl DynamicDqExecutor {
             .collect();
         let mut uk_columns = Vec::new();
         let mut value_columns = Vec::new();
+        let mut key_types = Vec::new();
         for col in &schema.columns {
             let dq_col = DqColumn::new(
                 col.name.clone(),
@@ -550,6 +593,7 @@ impl DynamicDqExecutor {
                 col.nullable,
             );
             if uk_set.contains(&col.name.to_ascii_uppercase()) {
+                key_types.push((col.name.clone(), col.oracle_type.clone()));
                 uk_columns.push(dq_col);
             } else {
                 value_columns.push(dq_col);
@@ -616,16 +660,274 @@ impl DynamicDqExecutor {
             }
         }
 
-        let doris_dq = DorisDqClient::new(self.doris_pool.clone());
-        let positions = Arc::new(StateStorePositionProvider {
-            state_store: Arc::clone(&self.state_store),
-        });
-        Ok((
-            DqEngine::new(ora_dq, doris_dq, vec![spec], Arc::clone(&self.sink))
-                .with_position_provider(positions),
+        Ok(BuiltSpec {
+            spec,
+            ora_dq,
+            connector,
             oracle_slot,
-        ))
+            tbl: tbl_for_spec,
+            key_types,
+        })
     }
+}
+
+/// `ConfigStore` key of a table's key reconcile cursor (a progress key: it does not bump the
+/// global config version).
+pub fn key_reconcile_cursor_key(table: &str) -> String {
+    format!(
+        "{}key-reconcile:{table}",
+        dse_core::traits::PROGRESS_KEY_PREFIX
+    )
+}
+
+/// Run limits from the table config and the job parameters.
+pub fn key_reconcile_limits(
+    cfg: &dse_server::KeyReconcileSpec,
+    params: &KeyReconcileParams,
+) -> Result<KeyReconLimits> {
+    let d = KeyReconLimits::default();
+    let limits = KeyReconLimits {
+        slices: cfg.slices.unwrap_or(d.slices),
+        mass_delete_fraction: cfg
+            .mass_delete_per_mille
+            .map_or(d.mass_delete_fraction, |p| f64::from(p) / 1000.0),
+        mass_delete_max: cfg.mass_delete_max.unwrap_or(d.mass_delete_max),
+        dry_run: cfg.report_only || params.dry_run,
+        preview: params.dry_run,
+        repair_missing: cfg.repair_missing,
+    };
+    limits.validate()?;
+    Ok(limits)
+}
+
+/// Key reconcile binds key values and bounds ranges on them, so only `NUMBER` and
+/// `VARCHAR2` / `NVARCHAR2` key columns qualify. `RAW` (and unsupported types) map to a DQ
+/// string for full-row checks, where binding text against the column and Oracle's implicit
+/// `RAWTOHEX` would not round-trip.
+fn check_key_oracle_types(key_types: &[(String, OracleColumnType)]) -> Result<()> {
+    for (name, ty) in key_types {
+        match ty {
+            OracleColumnType::Number { .. }
+            | OracleColumnType::Varchar2 { .. }
+            | OracleColumnType::NVarchar2 { .. } => {}
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "key reconcile supports NUMBER and VARCHAR2/NVARCHAR2 key columns; {name} is {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Key columns in the configured `uk_cols` order (the PK index column order).
+fn key_columns_in_uk_order(uk_cols: &[String], cols: &[DqColumn]) -> Result<Vec<DqColumn>> {
+    uk_cols
+        .iter()
+        .map(|name| {
+            cols.iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name.trim()))
+                .cloned()
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!("key column {name} not found in the Oracle table"))
+                })
+        })
+        .collect()
+}
+
+/// The cursor value to store after a run, or `None` when nothing may be written.
+/// A one-off dry run (`preview`) writes nothing: even an unchanged cursor would
+/// bump the stored version and make a concurrent real run fail its CAS (and on a
+/// new table it would create an empty cursor).
+pub fn key_reconcile_cursor_write(
+    limits: &KeyReconLimits,
+    next: &KeyReconCursor,
+) -> Result<Option<serde_json::Value>> {
+    if limits.preview {
+        return Ok(None);
+    }
+    serde_json::to_value(next)
+        .map(Some)
+        .map_err(|e| Error::Backend(e.to_string()))
+}
+
+/// DQ status of a key reconcile run: repaired deletes alone are a pass.
+pub fn key_reconcile_status(rep: &KeyReconReport) -> DqStatus {
+    let needs_attention =
+        rep.guard.is_some() || !rep.unresolved.is_empty() || rep.missing_in_raw > 0;
+    // A dry run with candidates found deletes it did not repair.
+    if needs_attention || (rep.dry_run && rep.candidates > 0) {
+        DqStatus::Diff
+    } else {
+        DqStatus::Pass
+    }
+}
+
+/// The alert of a key reconcile run, if any: `DSE-017` for a guard trip, `DSE-001` for
+/// unresolved ranges or keys missing in raw.
+pub fn key_reconcile_alert(
+    rep: &KeyReconReport,
+    limits: &KeyReconLimits,
+    lang: AlertLang,
+) -> Option<dse_ops::AlertEvent> {
+    if let Some(g) = &rep.guard {
+        // Routed like every engine alert (docs/runbook.md section 3).
+        let (kind, _) = crate::pipeline_executor::route_engine_alert(
+            dse_core::alert::EngineAlert::KeyReconcileMassDelete,
+        );
+        return Some(kind.render(
+            lang,
+            &AlertContext {
+                table: Some(rep.table.clone()),
+                action: Some("key_reconcile".into()),
+                metric_value: Some(g.candidates.to_string()),
+                threshold: Some(format!(
+                    "max {} or {:.1}% of {} keys",
+                    limits.mass_delete_max,
+                    limits.mass_delete_fraction * 100.0,
+                    g.slice_keys
+                )),
+                detail: Some(format!("{}; {}", g.reason, rep.summary())),
+                ..Default::default()
+            },
+        ));
+    }
+    if key_reconcile_status(rep) == DqStatus::Diff {
+        return Some(AlertKind::DqDiff.render(
+            lang,
+            &AlertContext {
+                table: Some(rep.table.clone()),
+                action: Some("key_reconcile".into()),
+                detail: Some(rep.summary()),
+                ..Default::default()
+            },
+        ));
+    }
+    None
+}
+
+impl DynamicDqExecutor {
+    /// One key reconcile slice of a `batch_incr` table: compare, repair, persist, alert.
+    async fn run_key_reconcile(
+        &self,
+        job: &JobSpec,
+        params: &KeyReconcileParams,
+        job_id: u64,
+    ) -> Result<KeyReconReport> {
+        let table = &job.table;
+        let built = self.build_spec_for(table, &DqParams::default()).await?;
+        let out = self.key_reconcile_with(job, params, job_id, &built).await;
+        if let Some(s) = built.oracle_slot {
+            s.release().await;
+        }
+        out
+    }
+
+    async fn key_reconcile_with(
+        &self,
+        job: &JobSpec,
+        params: &KeyReconcileParams,
+        job_id: u64,
+        built: &BuiltSpec,
+    ) -> Result<KeyReconReport> {
+        let table = &job.table;
+        let cfg = &built.tbl.key_reconcile;
+        if !cfg.enabled {
+            return Err(Error::InvalidInput(format!(
+                "key_reconcile is not enabled for table '{table}' (set key_reconcile.enabled; identity-level, needs approval)"
+            )));
+        }
+        if built.tbl.mode != "batch_incr" {
+            return Err(Error::InvalidInput(format!(
+                "key_reconcile runs on batch_incr tables only ('{table}' is {})",
+                built.tbl.mode
+            )));
+        }
+        let limits = key_reconcile_limits(cfg, params)?;
+        let mut dq = built.spec.clone();
+        check_key_oracle_types(&built.key_types)?;
+        dq.uk_columns = key_columns_in_uk_order(&built.tbl.uk_cols, &built.spec.all_columns())?;
+        let kspec = KeyReconSpec::from_dq_spec(&dq)?;
+        let Some((gate, worker)) = self.write_gate.as_ref() else {
+            return Err(Error::InvalidInput(
+                "key_reconcile needs the table write gate (worker without a pipeline context)"
+                    .into(),
+            ));
+        };
+        let store = self.config_repo.raw_store_arc();
+        let cursor_key = key_reconcile_cursor_key(table);
+        let stored = store.get(&cursor_key).await?;
+        let cursor: KeyReconCursor = match &stored {
+            Some(e) => serde_json::from_value(e.value.clone()).unwrap_or_default(),
+            None => KeyReconCursor::default(),
+        };
+        let source = OracleKeySide::new(Arc::clone(&built.connector), &kspec);
+        let raw = DorisKeySide::new(self.doris_pool.clone(), &kspec);
+        let stamp = DeleteStamp {
+            deleted_at_us: chrono::Utc::now().timestamp_micros(),
+            job_id,
+            worker: worker.clone(),
+            worker_no: dse_engine::worker_no(worker),
+        };
+        let (rep, next) =
+            run_key_reconcile(&kspec, &source, &raw, gate, &stamp, &limits, &cursor).await?;
+        if let Some(value) = key_reconcile_cursor_write(&limits, &next)?
+            && let Err(e) = store
+                .put(&cursor_key, stored.as_ref().map(|e| e.version), value)
+                .await
+        {
+            warn!(table = %table, error = %e, "key reconcile cursor not saved; the slice runs again");
+        }
+        let status = key_reconcile_status(&rep);
+        dse_engine::ops_metrics::record_key_reconcile(
+            table,
+            rep.keys_checked,
+            rep.candidates,
+            rep.deleted,
+            rep.guard.is_some(),
+        );
+        dse_engine::ops_metrics::set_dq_status(
+            table,
+            CheckKind::KeyReconcile.as_str(),
+            status.metric_code(),
+        );
+        let report = DqReport {
+            id: None,
+            sync_table_id: None,
+            table: table.clone(),
+            check_kind: CheckKind::KeyReconcile,
+            ran_at: chrono::Utc::now(),
+            status,
+            at_position: Some(format!(
+                "cycle={} slice={}/{}",
+                rep.cycle,
+                rep.slice + 1,
+                rep.slices
+            )),
+            summary: serde_json::to_value(&rep).map_err(|e| Error::Backend(e.to_string()))?,
+            detail_ref: None,
+        };
+        if let Err(e) = self.sink.record(&report).await {
+            warn!(table = %table, error = %e, "key reconcile result not persisted");
+        }
+        info!(table = %table, status = status.as_str(), summary = %rep.summary(), "key reconcile completed");
+        if let Some(event) = key_reconcile_alert(&rep, &limits, self.alert_lang) {
+            warn!(table = %table, code = %event.code, "key reconcile needs attention; emitting alert");
+            self.alerts.emit(&event).await;
+        }
+        Ok(rep)
+    }
+}
+
+/// What [`DynamicDqExecutor::build_spec_for`] resolves for one job.
+struct BuiltSpec {
+    spec: TableDqSpec,
+    ora_dq: OracleDqClient,
+    connector: Arc<dse_source_oracle::OracleConnector>,
+    oracle_slot: Option<crate::pipeline_executor::OracleSlotGuard>,
+    tbl: dse_server::SyncTableConfig,
+    /// Oracle types of the table's UK columns (key reconcile accepts only some of them).
+    key_types: Vec<(String, OracleColumnType)>,
 }
 
 #[async_trait]
@@ -635,6 +937,19 @@ impl JobExecutor for DynamicDqExecutor {
             return Ok(0);
         };
         let spec = decoded?;
+        if let JobAction::KeyReconcile(ref params) = spec.action {
+            let dq_slot = match &self.cluster_slots {
+                Some((cfg, limit)) => {
+                    Some(ClusterSlotGuard::acquire(cfg, DORIS_DQ_SCOPE, *limit).await?)
+                }
+                None => None,
+            };
+            let res = self.run_key_reconcile(&spec, params, split.job_id).await;
+            if let Some(s) = dq_slot {
+                s.release().await;
+            }
+            return res.map(|r| r.deleted);
+        }
         let JobAction::Dq(ref params) = spec.action else {
             return Ok(0);
         };
@@ -696,7 +1011,6 @@ fn dq_alert(report: &DqReport, lang: AlertLang) -> Option<dse_ops::AlertEvent> {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use dse_dq::CheckKind;
     use serde_json::json;
 
     fn report(status: DqStatus) -> DqReport {
@@ -879,5 +1193,111 @@ mod tests {
             OracleColumnType::TimestampTz { scale: 6 }
         );
         assert_eq!(spec.log_epoch, Some(2));
+    }
+
+    #[test]
+    fn key_reconcile_limits_status_and_alerts() {
+        let cfg = dse_server::KeyReconcileSpec {
+            enabled: true,
+            slices: Some(3),
+            mass_delete_per_mille: Some(20),
+            mass_delete_max: Some(500),
+            report_only: false,
+            repair_missing: false,
+        };
+        let l = key_reconcile_limits(&cfg, &KeyReconcileParams::default()).unwrap();
+        assert_eq!((l.slices, l.mass_delete_max), (3, 500));
+        assert!((l.mass_delete_fraction - 0.02).abs() < 1e-9);
+        assert!(!l.dry_run);
+        let once = key_reconcile_limits(&cfg, &KeyReconcileParams { dry_run: true }).unwrap();
+        assert!(
+            once.dry_run && once.preview,
+            "a one-off dry run holds the cursor"
+        );
+        let report_only = dse_server::KeyReconcileSpec {
+            report_only: true,
+            ..cfg.clone()
+        };
+        let sched = key_reconcile_limits(&report_only, &KeyReconcileParams::default()).unwrap();
+        assert!(
+            sched.dry_run && !sched.preview,
+            "report_only walks the slices"
+        );
+        let next = KeyReconCursor::default();
+        assert!(
+            key_reconcile_cursor_write(&once, &next).unwrap().is_none(),
+            "a one-off dry run writes no cursor"
+        );
+        assert!(key_reconcile_cursor_write(&sched, &next).unwrap().is_some());
+        assert!(key_reconcile_cursor_write(&l, &next).unwrap().is_some());
+        let mut rep = KeyReconReport {
+            table: "orders".into(),
+            candidates: 3,
+            deleted: 3,
+            ..Default::default()
+        };
+        assert_eq!(
+            key_reconcile_status(&rep),
+            DqStatus::Pass,
+            "repaired deletes pass"
+        );
+        assert!(key_reconcile_alert(&rep, &l, AlertLang::En).is_none());
+        rep.missing_in_raw = 1;
+        assert_eq!(key_reconcile_status(&rep), DqStatus::Diff);
+        assert_eq!(
+            key_reconcile_alert(&rep, &l, AlertLang::En).unwrap().code,
+            "DSE-001"
+        );
+        rep.guard = Some(dse_dq::keyrecon::GuardTrip {
+            candidates: 900,
+            slice_keys: 1_000,
+            reason: "too many".into(),
+        });
+        let ev = key_reconcile_alert(&rep, &l, AlertLang::En).unwrap();
+        assert_eq!(ev.code, "DSE-017");
+        assert!(ev.message.contains("900"), "{}", ev.message);
+        assert_eq!(
+            key_reconcile_cursor_key("orders"),
+            "schedule-progress:key-reconcile:orders"
+        );
+        let cols = vec![
+            DqColumn::new("A", DqColumnType::Integer, false),
+            DqColumn::new("B", DqColumnType::Integer, false),
+        ];
+        let ordered = key_columns_in_uk_order(&["b".into(), "A".into()], &cols).unwrap();
+        assert_eq!(ordered[0].name, "B");
+        assert!(key_columns_in_uk_order(&["C".into()], &cols).is_err());
+    }
+
+    /// Review rv-delrep #5: RAW and unsupported key columns are refused before any SQL.
+    #[test]
+    fn key_reconcile_refuses_raw_and_unsupported_key_columns() {
+        let ok = [
+            (
+                "ID".to_string(),
+                OracleColumnType::Number {
+                    precision: Some(18),
+                    scale: Some(0),
+                },
+            ),
+            (
+                "CODE".to_string(),
+                OracleColumnType::Varchar2 { byte_len: 32 },
+            ),
+            (
+                "NAME".to_string(),
+                OracleColumnType::NVarchar2 { char_len: 32 },
+            ),
+        ];
+        check_key_oracle_types(&ok).unwrap();
+        for bad in [
+            OracleColumnType::Raw { byte_len: 16 },
+            OracleColumnType::Unsupported("UROWID".into()),
+        ] {
+            let err = check_key_oracle_types(&[("K".to_string(), bad.clone())])
+                .expect_err(&format!("{bad:?} must be refused"))
+                .to_string();
+            assert!(err.contains("K"), "{err}");
+        }
     }
 }

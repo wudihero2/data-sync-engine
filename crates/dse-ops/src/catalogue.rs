@@ -84,11 +84,12 @@ pub enum AlertKind {
     TimeCaptureClockStep,
     TimeCaptureSeqTie,
     TableReinitRequired,
+    KeyReconcileMassDelete,
 }
 
 impl AlertKind {
     /// Complete catalogue of all system alerts in stable code order.
-    pub const ALL: [AlertKind; 16] = [
+    pub const ALL: [AlertKind; 17] = [
         Self::DqDiff,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -105,6 +106,7 @@ impl AlertKind {
         Self::TimeCaptureClockStep,
         Self::TimeCaptureSeqTie,
         Self::TableReinitRequired,
+        Self::KeyReconcileMassDelete,
     ];
 
     /// Stable, immutable alert code (referenced in `docs/runbook.md` and webhook/SMTP headers).
@@ -126,6 +128,7 @@ impl AlertKind {
             Self::TimeCaptureClockStep => "DSE-014",
             Self::TimeCaptureSeqTie => "DSE-015",
             Self::TableReinitRequired => "DSE-016",
+            Self::KeyReconcileMassDelete => "DSE-017",
         }
     }
 
@@ -142,7 +145,8 @@ impl AlertKind {
             | Self::WorkItemFailed
             | Self::TimeCaptureRowsDeleted
             | Self::TimeCaptureClockStep
-            | Self::TableReinitRequired => AlertSeverity::Critical,
+            | Self::TableReinitRequired
+            | Self::KeyReconcileMassDelete => AlertSeverity::Critical,
             Self::SuspectHole
             | Self::LagOverThreshold
             | Self::AimdFloorPause
@@ -198,6 +202,12 @@ impl AlertKind {
             }
             (Self::TableReinitRequired, AlertLang::En) => {
                 "Identity Changed: Re-initialization Required (Paused)"
+            }
+            (Self::KeyReconcileMassDelete, AlertLang::ZhTw) => {
+                "Key reconcile 大量刪除防護觸發（未修復）"
+            }
+            (Self::KeyReconcileMassDelete, AlertLang::En) => {
+                "Key Reconcile Mass-Delete Guard Tripped (No Repair)"
             }
         }
     }
@@ -395,6 +405,22 @@ impl AlertKind {
                 format!("[{}] Re-initialization Required on {}", self.code(), table),
                 format!(
                     "An approved identity change of {table} (source {source}) changed a field the read position depends on, so the old checkpoint is void. The CDC stream is paused and will not continue from the old high watermark. Details: {detail}. Request a DataInit (a source-only change may use SwitchSource to the new source instead); it starts a new epoch and resumes the stream."
+                ),
+            ),
+            (Self::KeyReconcileMassDelete, AlertLang::ZhTw) => (
+                format!("[{}] Key reconcile 大量刪除防護: {}", self.code(), table),
+                format!(
+                    "表 {table}（來源 {source}）的 key reconcile 發現 raw 裡有大量 Oracle 已不存在的 key（{metric}，門檻 {threshold}），超過大量刪除防護，已停止修復，沒有寫入任何刪除。詳情：{detail}。可能是來源表被清空、連到錯的來源或大量刪除；請先確認 Oracle 端，再依 runbook 跑 Full 重建。"
+                ),
+            ),
+            (Self::KeyReconcileMassDelete, AlertLang::En) => (
+                format!(
+                    "[{}] Key Reconcile Mass-Delete Guard on {}",
+                    self.code(),
+                    table
+                ),
+                format!(
+                    "Key reconcile of {table} (source {source}) found many raw keys that Oracle no longer has ({metric}, threshold {threshold}). The mass-delete guard stopped the repair; nothing was deleted. Details: {detail}. The source table may have been truncated, the wrong source configured, or a mass delete run; check Oracle first, then run a Full per runbook."
                 ),
             ),
             (Self::ApprovalPending, AlertLang::ZhTw) => (
@@ -655,6 +681,10 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_gss_steps_total",
     "dse_gss_pieces_in_flight",
     "dse_oom_paused",
+    "dse_key_reconcile_keys_checked_total",
+    "dse_key_reconcile_candidates_total",
+    "dse_key_reconcile_deleted_total",
+    "dse_key_reconcile_guard_trips_total",
     // dse-coord-k8s through dse-engine ops_metrics (k8s and s3 coordination modes)
     "dse_leader",
     "dse_leader_term",
@@ -676,6 +706,12 @@ pub struct PrometheusAlert {
 /// Alerts evaluated by Prometheus on the exported metrics, complementing the notifications the
 /// engine sends itself ([`AlertKind`]). Kept in sync with the chart by a unit test.
 pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
+    PrometheusAlert {
+        name: "DseKeyReconcileMassDeleteGuard",
+        kind: Some(AlertKind::KeyReconcileMassDelete),
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_key_reconcile_guard_trips_total"],
+    },
     PrometheusAlert {
         name: "DseTableLagHigh",
         kind: Some(AlertKind::LagOverThreshold),
@@ -831,7 +867,7 @@ mod tests {
             assert!(!en.message.is_empty());
             assert_ne!(zh.subject, en.subject);
         }
-        assert_eq!(codes.len(), 16);
+        assert_eq!(codes.len(), 17);
     }
 
     #[test]

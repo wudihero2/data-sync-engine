@@ -83,6 +83,16 @@ groups:
           summary: "Time-capture stream paused on {{ $labels.table }} (DSE-013 / DSE-014)"
           description: "Time-capture stream paused because Oracle counted fewer queue rows than the ledger inside the settle window (DSE-013) or the database clock stepped back far below hw_ts (DSE-014); inspect purge/DDL or NTP clock activity and re-baseline (docs/cdc-time-capture.md 7.4)."
 
+      # DSE-017: Key reconcile found too many raw keys missing in Oracle and stopped without deleting.
+      - alert: DseKeyReconcileMassDeleteGuard
+        expr: max by (table) (increase(dse_key_reconcile_guard_trips_total[1d])) > 0
+        labels:
+          severity: critical
+          dse_code: DSE-017
+        annotations:
+          summary: "Key reconcile mass-delete guard tripped on {{ $labels.table }} (DSE-017)"
+          description: "Too many raw keys are missing in Oracle; the repair stopped without deleting. Check the Oracle source, then run a Full (docs/runbook.md 3, DSE-017)."
+
       # SwitchSource grace hole remaining open past max_transaction_duration (3600 s) + 900 s margin.
       - alert: DseSwitchHoleNotClosed
         expr: max by (table) (dse_switch_hole_open_seconds) > 4500

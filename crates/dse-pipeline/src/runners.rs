@@ -127,10 +127,12 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
             };
             outcome(spec, summary, o)
         }
-        JobAction::Dq(_) | JobAction::Purge(_) => Err(Error::InvalidInput(format!(
-            "{} jobs are not run by dse-pipeline",
-            spec.kind_name()
-        ))),
+        JobAction::Dq(_) | JobAction::Purge(_) | JobAction::KeyReconcile(_) => {
+            Err(Error::InvalidInput(format!(
+                "{} jobs are not run by dse-pipeline",
+                spec.kind_name()
+            )))
+        }
     }
 }
 

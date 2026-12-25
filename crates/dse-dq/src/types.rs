@@ -67,6 +67,8 @@ pub enum CheckKind {
     SourceVsRawCount,
     SourceVsRawFingerprint,
     CdcVsLog,
+    /// Key-only reconcile with delete repair (`batch_incr` tables, [`crate::keyrecon`]).
+    KeyReconcile,
 }
 
 impl CheckKind {
@@ -75,6 +77,7 @@ impl CheckKind {
             Self::SourceVsRawCount => "source_vs_raw_count",
             Self::SourceVsRawFingerprint => "source_vs_raw_fingerprint",
             Self::CdcVsLog => "cdc_vs_log",
+            Self::KeyReconcile => "key_reconcile",
         }
     }
 
@@ -83,6 +86,7 @@ impl CheckKind {
             "source_vs_raw_count" => Some(Self::SourceVsRawCount),
             "source_vs_raw_fingerprint" => Some(Self::SourceVsRawFingerprint),
             "cdc_vs_log" => Some(Self::CdcVsLog),
+            "key_reconcile" => Some(Self::KeyReconcile),
             _ => None,
         }
     }

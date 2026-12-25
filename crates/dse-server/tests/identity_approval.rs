@@ -39,6 +39,7 @@ fn table() -> SyncTableConfig {
         accept_tied_order_risk: false,
         layout: Default::default(),
         number_overrides: Default::default(),
+        key_reconcile: Default::default(),
     }
 }
 
