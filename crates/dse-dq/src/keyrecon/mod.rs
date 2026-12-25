@@ -84,10 +84,11 @@ pub const MAX_ORACLE_STATEMENTS_PER_RUN: usize =
 /// confirmation rows.
 pub const MAX_ORACLE_ROWS_PER_RUN: usize =
     MAX_DEPTH * MAX_RANGES_PER_LEVEL * FANOUT + MAX_LEAVES * (LEAF_KEYS + 1) + MAX_REPAIR_PER_RUN;
-/// Doris statements of one run, at most: live count, cycle boundaries, the raw column list,
-/// per range boundaries and fingerprints, leaf key fetches, soft-delete statements.
-pub const MAX_DORIS_STATEMENTS_PER_RUN: usize = 3
-    + 2 * MAX_DEPTH * MAX_RANGES_PER_LEVEL
+/// Doris statements of one run, at most: live count, cycle boundaries (2 with the exact
+/// retry), the raw column list, per range boundaries (2 with the retry) and fingerprints,
+/// leaf key fetches, soft-delete statements.
+pub const MAX_DORIS_STATEMENTS_PER_RUN: usize = 4
+    + 3 * MAX_DEPTH * MAX_RANGES_PER_LEVEL
     + MAX_LEAVES
     + MAX_REPAIR_PER_RUN.div_ceil(SOFT_DELETE_BATCH);
 
@@ -358,20 +359,28 @@ pub struct DeleteStamp {
     pub worker_no: u16,
 }
 
+/// Boundary values of [`KeyRawSide::boundaries`] and the statements it took.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cuts {
+    pub values: Vec<KeyVal>,
+    pub statements: u64,
+}
+
 /// The Doris side: live rows of `raw`.
 #[async_trait]
 pub trait KeyRawSide: Send + Sync {
     /// Live rows of the whole table.
     async fn live_count(&self) -> Result<u64>;
     /// About `parts - 1` leading-key values cutting `range` into parts of equal live row
-    /// counts (sorted, distinct), one statement. `est_rows` (the range's live rows, if known)
-    /// selects exact or sampled boundaries.
+    /// counts (sorted, distinct). `est_rows` (the range's live rows, if known) selects exact
+    /// or sampled boundaries; one statement, two when a sample comes back with under two rows
+    /// (the range is far smaller than estimated) and is redone exactly.
     async fn boundaries(
         &self,
         range: &KeyRange,
         parts: usize,
         est_rows: Option<u64>,
-    ) -> Result<Vec<KeyVal>>;
+    ) -> Result<Cuts>;
     /// Fingerprints of `range` cut at `bounds` (`bounds.len() + 1` entries), one statement.
     async fn fingerprints(&self, range: &KeyRange, bounds: &[KeyVal]) -> Result<Vec<RangeFp>>;
     /// Up to `limit + 1` live keys of `range` with their stored `seq`.

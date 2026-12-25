@@ -156,10 +156,11 @@ async fn run_slice(
         let total = raw.live_count().await?;
         rep.doris_statements += 1;
         let bounds = if limits.slices > 1 && total > 0 {
-            rep.doris_statements += 1;
-            let mut b = raw
+            let cuts = raw
                 .boundaries(&KeyRange::ALL, limits.slices as usize, Some(total))
                 .await?;
+            rep.doris_statements += cuts.statements;
+            let mut b = cuts.values;
             b.sort();
             b.dedup();
             b.truncate(limits.slices as usize - 1);
@@ -207,8 +208,9 @@ async fn run_slice(
                 });
                 continue;
             }
-            rep.doris_statements += 1;
-            let bounds = padded_bounds(&range, raw.boundaries(&range, FANOUT, est).await?);
+            let cuts = raw.boundaries(&range, FANOUT, est).await?;
+            rep.doris_statements += cuts.statements;
+            let bounds = padded_bounds(&range, cuts.values);
             let subs = range.split(&bounds);
             rep.oracle_statements += 1;
             let ofp = expect_len(

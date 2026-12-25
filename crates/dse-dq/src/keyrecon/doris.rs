@@ -5,8 +5,8 @@ use super::sql::{
     doris_raw_columns_sql, doris_soft_delete_sql,
 };
 use super::{
-    DeleteStamp, EXACT_BOUNDARY_MAX_ROWS, KeyRange, KeyRawSide, KeyReconSpec, KeyVal, RangeFp,
-    RawKey,
+    Cuts, DeleteStamp, EXACT_BOUNDARY_MAX_ROWS, KeyRange, KeyRawSide, KeyReconSpec, KeyVal,
+    RangeFp, RawKey,
 };
 use crate::doris::mysql_val_to_string;
 use async_trait::async_trait;
@@ -59,6 +59,15 @@ pub fn sample_mod(rows: Option<u64>) -> Option<u64> {
     }
 }
 
+/// A sampled boundary query that returned under two rows (NTILE groups) sampled a range far
+/// smaller than its estimate (a stale slice estimate after the table shrank): redo it exactly.
+/// That range holds about `rows < 2 × sample modulus` keys, so the exact query stays small.
+/// Two or more sampled rows are kept even without a cut (one leading value holds them all;
+/// the exact query could not cut either).
+pub fn needs_exact_retry(sample_mod: Option<u64>, groups: usize) -> bool {
+    sample_mod.is_some_and(|m| m > 1) && groups < 2
+}
+
 #[async_trait]
 impl KeyRawSide for DorisKeySide {
     async fn live_count(&self) -> Result<u64> {
@@ -73,10 +82,17 @@ impl KeyRawSide for DorisKeySide {
         range: &KeyRange,
         parts: usize,
         est_rows: Option<u64>,
-    ) -> Result<Vec<KeyVal>> {
-        let sql = doris_boundaries_sql(&self.spec, range, parts, sample_mod(est_rows))?;
+    ) -> Result<Cuts> {
+        let sample = sample_mod(est_rows);
+        let sql = doris_boundaries_sql(&self.spec, range, parts, sample)?;
         let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
-        let rows: Vec<Option<String>> = conn.query(sql).await.map_err(backend_err)?;
+        let mut rows: Vec<Option<String>> = conn.query(sql).await.map_err(backend_err)?;
+        let mut statements = 1;
+        if needs_exact_retry(sample, rows.len()) {
+            let sql = doris_boundaries_sql(&self.spec, range, parts, None)?;
+            rows = conn.query(sql).await.map_err(backend_err)?;
+            statements += 1;
+        }
         let kind = self.spec.leading_kind();
         let mut out = Vec::with_capacity(rows.len());
         // The first group's minimum is the range's first key, not a cut.
@@ -85,7 +101,10 @@ impl KeyRawSide for DorisKeySide {
         }
         out.sort();
         out.dedup();
-        Ok(out)
+        Ok(Cuts {
+            values: out,
+            statements,
+        })
     }
 
     async fn fingerprints(&self, range: &KeyRange, bounds: &[KeyVal]) -> Result<Vec<RangeFp>> {
@@ -154,5 +173,26 @@ impl KeyRawSide for DorisKeySide {
         guard.check()?;
         conn.query_drop(sql).await.map_err(backend_err)?;
         Ok(conn.affected_rows())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_with_under_two_rows_is_redone_exactly() {
+        assert!(
+            needs_exact_retry(Some(72), 0),
+            "empty sample of a shrunken slice"
+        );
+        assert!(needs_exact_retry(Some(72), 1));
+        assert!(
+            !needs_exact_retry(Some(72), 2),
+            "enough rows: keep the sample"
+        );
+        assert!(!needs_exact_retry(None, 0), "already exact");
+        assert_eq!(sample_mod(Some(EXACT_BOUNDARY_MAX_ROWS)), None);
+        assert_eq!(sample_mod(Some(14_300_000)), Some(72));
     }
 }

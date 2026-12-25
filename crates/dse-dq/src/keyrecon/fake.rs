@@ -4,7 +4,7 @@
 //! only when its `seq` is at least the stored `seq`.
 
 use super::{
-    DeleteStamp, KeyRange, KeyRawSide, KeyReconSpec, KeySourceSide, KeyVal, RangeFp, RawKey,
+    Cuts, DeleteStamp, KeyRange, KeyRawSide, KeyReconSpec, KeySourceSide, KeyVal, RangeFp, RawKey,
     SOFT_DELETE_BATCH, key_hash,
 };
 use async_trait::async_trait;
@@ -224,7 +224,7 @@ impl KeyRawSide for FakeRaw {
         range: &KeyRange,
         parts: usize,
         _est_rows: Option<u64>,
-    ) -> Result<Vec<KeyVal>> {
+    ) -> Result<Cuts> {
         let rows = self.rows.lock().unwrap();
         let lead: Vec<&KeyVal> = rows
             .iter()
@@ -251,7 +251,10 @@ impl KeyRawSide for FakeRaw {
         c.statements += 1;
         c.rows_scanned += n as u64;
         c.rows_returned += out.len() as u64 + u64::from(n > 0);
-        Ok(out)
+        Ok(Cuts {
+            values: out,
+            statements: 1,
+        })
     }
 
     async fn fingerprints(&self, range: &KeyRange, bounds: &[KeyVal]) -> Result<Vec<RangeFp>> {

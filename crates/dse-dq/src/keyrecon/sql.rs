@@ -269,9 +269,9 @@ pub fn doris_boundaries_sql(
     let k = quote_doris_ident(&spec.key_columns[0].name)?;
     let mut w = doris_range_where(spec, range)?;
     if let Some(m) = sample_mod.filter(|m| *m > 1) {
-        w.push_str(&format!(
-            " AND ABS(MURMUR_HASH3_32(CAST({k} AS STRING))) % {m} = 0"
-        ));
+        // Hash the whole canonical key: per row, not all-or-nothing per leading value.
+        let payload = doris_payload_sql(&spec.key_columns, &spec.norm_opts)?;
+        w.push_str(&format!(" AND ABS(MURMUR_HASH3_32({payload})) % {m} = 0"));
     }
     let parts = parts.clamp(1, super::MAX_SLICES as usize);
     Ok(format!(
@@ -605,6 +605,26 @@ mod tests {
             "one id per row"
         );
         assert!(doris_soft_delete_sql(&s, &cols[..2], &rows, &stamp, &[1, 2]).is_err());
+    }
+
+    /// Review rv-delrep #2: the boundary sample hashes the whole key, so a low-cardinality
+    /// leading column of a composite key does not sample all-or-nothing per value.
+    #[test]
+    fn sampled_boundaries_hash_every_key_column() {
+        let s = spec(&[
+            ("TENANT", DqColumnType::Integer),
+            ("ORDER_NO", DqColumnType::String { fixed_char: false }),
+        ]);
+        let b = doris_boundaries_sql(&s, &KeyRange::ALL, 16, Some(50)).unwrap();
+        let hash = &b[b.find("MURMUR_HASH3_32").expect("sampled")..];
+        assert!(
+            hash.contains("`TENANT`") && hash.contains("`ORDER_NO`"),
+            "both key columns feed the sample hash: {b}"
+        );
+        assert!(
+            b.contains("NTILE(16) OVER (ORDER BY `TENANT`)"),
+            "cuts stay on the leading column: {b}"
+        );
     }
 
     /// Review rv-delrep #4: every soft-delete batch of a run carries its own write ids (two
