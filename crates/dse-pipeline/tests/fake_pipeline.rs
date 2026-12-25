@@ -1413,6 +1413,8 @@ async fn numeric_batch_incr_backfill_without_upper_bound_keeps_the_watermark_in_
         h.raw_v().keys().any(|k| format!("{k:?}").contains("K3")),
         "K3 reached raw"
     );
+}
+
 /// Review rv-ops3: the Doris `cdc_date` bounds of a scheduled serial reconcile come from the
 /// `CREATED_AT` of the data, not the worker clock. A stream days behind Oracle that catches up
 /// between runs must not get a bound newer than the rows it just ingested (false missing keys,

@@ -1394,6 +1394,7 @@ async fn serial_reconcile_body(env: Arc<Env>, doris: Doris, db: String, tz: Stri
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        accept_late_commit_risk: false,
         tuning: Default::default(),
         hole_suspect_after: None,
         raw_partition: None,
