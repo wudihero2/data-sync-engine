@@ -651,10 +651,7 @@ impl CdcStreamJob {
                 .unwrap_or(usize::MAX)
                 .max(1);
             let end = offset.saturating_add(target).min(rows.rows.len());
-            let batch_id = self
-                .snowflake
-                .next(now_ms)?
-                .max(self.last_batch_id.saturating_add(1));
+            let batch_id = self.snowflake.next_above(now_ms, self.last_batch_id)?;
             self.attempt_counter += 1;
             let label = format!(
                 "{}_{kind}_{}_{}",
