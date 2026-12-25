@@ -19,6 +19,7 @@ pub mod purge_executor;
 pub mod runtime;
 pub mod scheduler;
 mod snapshot;
+pub mod source_health;
 pub mod stores;
 
 pub use config::{

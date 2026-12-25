@@ -82,6 +82,16 @@ impl SharedSnowflake {
         self.guard()?.next(now_ms)
     }
 
+    /// Next id strictly greater than `floor_id`, still from THIS generator (own worker bits).
+    /// Never use `floor_id + 1` instead: that value belongs to the worker number that issued
+    /// `floor_id` (e.g. a crashed predecessor), whose generator may already have handed it out.
+    pub fn next_above(&self, now_ms: u64, floor_id: u64) -> Result<u64> {
+        let floor_ms = (floor_id >> 22).checked_add(1).ok_or(Error::Overflow)?;
+        let id = self.next(now_ms.max(floor_ms))?;
+        debug_assert!(id > floor_id);
+        Ok(id)
+    }
+
     pub fn next_n(&self, now_ms: u64, n: usize) -> Result<Vec<u64>> {
         check_deadline()?;
         let mut g = self.guard()?;
@@ -259,6 +269,23 @@ mod tests {
         let mut x = Snowflake::new(5).unwrap();
         let mut y = Snowflake::new(5).unwrap();
         assert_eq!(x.next(10).unwrap(), y.next(10).unwrap());
+    }
+
+    #[test]
+    fn next_above_stays_in_own_worker_space_and_above_floor() {
+        // A predecessor (worker 1000) ran ahead; this generator (worker 902) lags behind it.
+        let mut pred = Snowflake::new(1000).unwrap();
+        let floor = pred.next(5_000_000).unwrap();
+        let pred_next = pred.next(5_000_000).unwrap(); // == floor + 1
+        let g = shared(902).unwrap();
+        let mut last = 0;
+        for _ in 0..10_000 {
+            let id = g.next_above(1_000, floor).unwrap();
+            assert!(id > floor && id > last && id != pred_next);
+            assert_eq!((id >> 12) & 0x3ff, 902);
+            last = id;
+        }
+        assert!(g.next_above(0, (((1u64 << 41) - 1) << 22) | 4095).is_err());
     }
 
     #[test]

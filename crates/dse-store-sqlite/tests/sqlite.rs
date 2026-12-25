@@ -394,3 +394,10 @@ async fn item_state_and_cancel_pending_are_keyed_and_spare_running_work() {
         assert!(!plan.contains("SCAN"), "{sql}: {plan}");
     }
 }
+
+/// DQ results persist in the SQLite meta store (bounded ring per table, no config bump).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_store_keeps_dq_results() {
+    let dir = tempfile::tempdir().unwrap();
+    dse_dq::sink::conformance(std::sync::Arc::new(fresh(dir.path()).config_store())).await;
+}

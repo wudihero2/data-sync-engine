@@ -24,7 +24,8 @@ pub use notify::{
     ChannelDeliveryReport, DeliveryOutcome, DeliveryPolicy, FanOutNotifier, GuardedNotifier,
     RichNotifier, SmtpConfig, SmtpNotifier, SmtpTlsMode, WEBHOOK_CODE_HEADER,
     WEBHOOK_SEVERITY_HEADER, WEBHOOK_SIG_HEADER, WEBHOOK_TS_HEADER, WebhookConfig, WebhookNotifier,
-    compute_webhook_signature, verify_webhook_signature,
+    WebhookPayloadFormat, compute_webhook_signature, format_teams_payload,
+    verify_webhook_signature,
 };
 pub use secrets::{
     ChainSecretProvider, ENV_ALLOW_EMPTY_PREFIX, EnvSecretProvider, FileSecretProvider,

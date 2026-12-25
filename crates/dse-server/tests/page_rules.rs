@@ -433,6 +433,7 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
         "/meta",
         "/sources",
         "/schedules",
+        "/dq",
         "/jobs",
         "/cluster",
         "/approvals",
