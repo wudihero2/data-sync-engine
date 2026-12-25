@@ -11,7 +11,7 @@ use dse_jobs::{
 };
 use dse_pipeline::hooks::StaticPurgeBounds;
 use dse_pipeline::runners::{
-    run_data_init, run_full, run_reconcile, run_replay, run_switch_source,
+    run_batch_incr, run_data_init, run_full, run_reconcile, run_replay, run_switch_source,
 };
 use dse_pipeline::{CdcHandle, Hooks, PipelineContext, ReconcileSides, TableEntry, WallClock};
 use dse_reconcile::KeySide;
@@ -1277,5 +1277,122 @@ async fn replay_and_reconcile_are_refused_while_reinit_is_required_after_approva
             .err()
             .is_none_or(|e| !e.to_string().contains("DSE-016")),
         "{e:?}"
+    );
+}
+
+/// A BatchIncr job on a NUMBER watermark without `tuning.incr_overlap_units` is refused
+/// before reading the source; with it (or with `accept_late_commit_risk`) the round runs and
+/// re-reads the overlap (review of GC-04).
+#[tokio::test]
+async fn numeric_watermark_batch_incr_is_refused_without_an_overlap() {
+    use dse_engine::testkit::ROW_VERSION;
+    use dse_pipeline::SyncMode;
+    use dse_sink_doris::{apply::TableBinding, ddl::TableDdl};
+    let h = harness();
+    let schema = Arc::new(
+        (*lot_schema(T))
+            .clone()
+            .with_watermark(ROW_VERSION)
+            .unwrap(),
+    );
+    h.oracle.create_table(Arc::clone(&schema));
+    for i in 0..3 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let mut entry = h.ctx.table(T).unwrap();
+    entry.ddl = TableDdl::new(
+        TableBinding::new(Arc::clone(&schema), "log", "raw"),
+        "raw_v",
+    );
+    entry.mode = SyncMode::Incremental {
+        watermark_column: ROW_VERSION.into(),
+    };
+    h.ctx.put_table(entry.clone()).unwrap();
+    let params = dse_jobs::BatchIncrParams::default();
+
+    let err = run_batch_incr(&h.ctx, T, &params, 1).await.unwrap_err();
+    assert!(
+        matches!(&err, dse_core::Error::InvalidInput(m) if m.contains("incr_overlap_units")),
+        "{err:?}"
+    );
+    assert!(h.raw_v().is_empty(), "nothing read or written");
+
+    tuned(&h, |t| t.incr_overlap_units = Some(1));
+    let out = run_batch_incr(&h.ctx, T, &params, 2).await.unwrap();
+    assert_eq!(out.rows_written, 3);
+    let out = run_batch_incr(&h.ctx, T, &params, 3).await.unwrap();
+    assert_eq!(out.rows_written, 1, "re-reads the overlap unit below MAX");
+
+    tuned(&h, |t| t.incr_overlap_units = None);
+    let mut e = h.ctx.table(T).unwrap();
+    e.accept_late_commit_risk = true;
+    h.ctx.put_table(e).unwrap();
+    let out = run_batch_incr(&h.ctx, T, &params, 4).await.unwrap();
+    assert_eq!(out.rows_written, 0, "accepted risk: overlap 0, nothing new");
+}
+
+/// Review rv-incr #1: a manual BatchIncr on a NUMBER watermark with only `lower_bound` reads to
+/// the source top (not to "now" in epoch milliseconds), so the saved watermark stays in value
+/// units and later rows are still read; an RFC 3339 bound on a numeric table is refused.
+#[tokio::test]
+async fn numeric_batch_incr_backfill_without_upper_bound_keeps_the_watermark_in_value_units() {
+    use dse_engine::testkit::ROW_VERSION;
+    use dse_pipeline::SyncMode;
+    use dse_sink_doris::{apply::TableBinding, ddl::TableDdl};
+    let h = harness();
+    let schema = Arc::new(
+        (*lot_schema(T))
+            .clone()
+            .with_watermark(ROW_VERSION)
+            .unwrap(),
+    );
+    h.oracle.create_table(Arc::clone(&schema));
+    for i in 0..3 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let mut entry = h.ctx.table(T).unwrap();
+    entry.ddl = TableDdl::new(
+        TableBinding::new(Arc::clone(&schema), "log", "raw"),
+        "raw_v",
+    );
+    entry.mode = SyncMode::Incremental {
+        watermark_column: ROW_VERSION.into(),
+    };
+    entry.tuning.incr_overlap_units = Some(1);
+    h.ctx.put_table(entry).unwrap();
+
+    let scheduled = dse_jobs::BatchIncrParams::default();
+    assert_eq!(
+        run_batch_incr(&h.ctx, T, &scheduled, 1)
+            .await
+            .unwrap()
+            .rows_written,
+        3
+    );
+
+    let rfc = dse_jobs::BatchIncrParams {
+        lower_bound: Some(serde_json::json!("2026-12-17T00:00:00Z")),
+        ..Default::default()
+    };
+    let err = run_batch_incr(&h.ctx, T, &rfc, 2).await.unwrap_err();
+    assert!(matches!(err, dse_core::Error::InvalidInput(_)), "{err:?}");
+
+    let backfill = dse_jobs::BatchIncrParams {
+        lower_bound: Some(serde_json::json!(0)),
+        ..Default::default()
+    };
+    let out = run_batch_incr(&h.ctx, T, &backfill, 3).await.unwrap();
+    assert_eq!(out.rows_written, 3, "re-reads (0, top]");
+    assert!(
+        out.to_ms <= 3,
+        "the top is MAX(ROW_VERSION), not now in ms: {out:?}"
+    );
+
+    h.oracle.insert(T, "K3", 3).unwrap();
+    let out = run_batch_incr(&h.ctx, T, &scheduled, 4).await.unwrap();
+    assert!(out.rows_written >= 1, "the new row is read: {out:?}");
+    assert!(
+        h.raw_v().keys().any(|k| format!("{k:?}").contains("K3")),
+        "K3 reached raw"
     );
 }

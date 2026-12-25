@@ -166,8 +166,14 @@ pub struct TableSchema {
     pub unique_key: Vec<String>,
     pub cdc: CdcColumns,
     pub meta: MetaColumnNames,
-    /// Watermark column for `BatchIncr` (timestamp, date or integer milliseconds).
+    /// Watermark column for `BatchIncr`: a timestamp or date (positions are UTC epoch
+    /// milliseconds) or an exact number of at most 18 digits (positions are the value scaled
+    /// to an integer, see [`WatermarkKind`]).
     pub watermark_column: Option<String>,
+    /// Time zone of a TZ-naive (`DATE` / `TIMESTAMP`) watermark column: the source zone the
+    /// wall clock is read in. `None` for an explicit-TZ column, a number, or an unknown source.
+    /// Used by the DST overlap guard (`dse_pipeline::runners::check_incr_dst_overlap`).
+    pub watermark_tz: Option<chrono_tz::Tz>,
     /// How the CDC queue table is captured (`Serial` unless set with
     /// [`Self::with_capture_mode`]).
     pub capture_mode: CdcCaptureMode,
@@ -178,6 +184,65 @@ pub struct TableSchema {
     /// Source type of the time-capture `CDC_CREATED_AT` column (e.g. `TIMESTAMP(6)`), when
     /// known; SwitchSource compares it across sources ([`TimeColumn`]).
     pub created_at_type: Option<String>,
+}
+
+/// How a `BatchIncr` watermark column orders rows and maps into `__seq`.
+///
+/// Positions (window bounds, the checkpoint's `incr_watermark_ms`, `max_watermark`) are `i64`:
+/// UTC epoch milliseconds for [`WatermarkKind::Time`], the value times `10^scale` for
+/// [`WatermarkKind::Number`] (exact: at most 18 digits, so `|position| < 10^18`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatermarkKind {
+    /// `DATE` / `TIMESTAMP*` (Arrow `Timestamp` or `Date32`).
+    Time,
+    /// Oracle `NUMBER(p, s)`, `p <= 18` (Arrow `Int64`, scale 0, or `Decimal128(p, s)`).
+    Number { precision: u8, scale: u32 },
+}
+
+/// Largest-plus-one magnitude of a numeric watermark position (18 digits).
+pub const NUMBER_WATERMARK_LIMIT: i64 = 1_000_000_000_000_000_000;
+
+impl WatermarkKind {
+    pub fn of(dt: &DataType) -> Result<Self> {
+        match dt {
+            DataType::Timestamp(..) | DataType::Date32 => Ok(Self::Time),
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
+                Ok(Self::Number {
+                    precision: 18,
+                    scale: 0,
+                })
+            }
+            DataType::Decimal128(p, s) if *s < 0 => Err(Error::InvalidInput(format!(
+                "NUMBER({p}, {s}) has a negative scale"
+            ))),
+            DataType::Decimal128(p, s) if *p <= 18 => Ok(Self::Number {
+                precision: *p,
+                scale: *s as u32,
+            }),
+            DataType::Decimal128(p, _) => Err(Error::InvalidInput(format!(
+                "NUMBER of {p} digits: a sequence NUMBER must have at most 18 digits"
+            ))),
+            DataType::Utf8 | DataType::LargeUtf8 => {
+                dse_core::seq::map_string("").map(|_| Self::Time)
+            }
+            other => Err(Error::InvalidInput(format!(
+                "{other} is not a DATE, TIMESTAMP or exact NUMBER(p <= 18)"
+            ))),
+        }
+    }
+
+    pub fn is_number(self) -> bool {
+        matches!(self, Self::Number { .. })
+    }
+
+    /// A position below every value of this kind (the open lower bound of a first round).
+    pub fn floor(self) -> i64 {
+        match self {
+            // Before any realistic watermark (1900-01-01).
+            Self::Time => -2_208_988_800_000,
+            Self::Number { .. } => -NUMBER_WATERMARK_LIMIT,
+        }
+    }
 }
 
 /// The coordinates of a time-capture created-at column on one source: its zone (`None`: an
@@ -235,6 +300,7 @@ impl TableSchema {
             cdc,
             meta,
             watermark_column: None,
+            watermark_tz: None,
             capture_mode: CdcCaptureMode::Serial,
             created_at_tz: None,
             created_at_type: None,
@@ -290,7 +356,36 @@ impl TableSchema {
     pub fn with_watermark(mut self, column: impl Into<String>) -> Result<Self> {
         self.watermark_column = Some(column.into());
         self.validate()?;
+        self.watermark_kind()?;
         Ok(self)
+    }
+
+    /// Mark the watermark column as TZ-naive wall clock in `tz` (see [`Self::watermark_tz`]).
+    pub fn with_watermark_tz(mut self, tz: Option<chrono_tz::Tz>) -> Self {
+        self.watermark_tz = tz;
+        self
+    }
+
+    /// How the watermark (and `seq_column`) values order: time or an exact number
+    /// (docs/open-questions.md, 2026-12-17 third discussion 3b). Refused: strings, floats,
+    /// decimals of more than 18 digits or with a negative scale.
+    pub fn watermark_kind(&self) -> Result<WatermarkKind> {
+        let col = self
+            .watermark_column
+            .as_deref()
+            .ok_or_else(|| Error::InvalidInput(format!("{}: no watermark column", self.table)))?;
+        let i = self.column_index(col).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{}: watermark column {col} is not a column",
+                self.table
+            ))
+        })?;
+        WatermarkKind::of(&self.columns[i].data_type).map_err(|e| {
+            Error::InvalidInput(format!(
+                "table {}: watermark / seq_column {col} cannot be used: {e}",
+                self.table
+            ))
+        })
     }
 
     pub fn validate(&self) -> Result<()> {

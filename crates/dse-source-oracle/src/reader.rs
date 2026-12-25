@@ -18,15 +18,15 @@ use crate::session::{
 use crate::sql::{
     BindValue, ChangeProbeTarget, TimeChangeProbeTarget, build_cdc_exact_serial_query,
     build_cdc_holes_queries, build_cdc_serial_range_query, build_cdc_tail_query,
-    build_change_probe_queries, build_current_scn_query, build_incremental_query,
-    build_serial_minmax_query, build_serial_probe_query, build_snapshot_query,
-    build_time_cdc_bucket_count_query, build_time_cdc_change_probe_queries,
+    build_change_probe_queries, build_current_scn_query, build_incremental_number_query,
+    build_incremental_query, build_serial_minmax_query, build_serial_probe_query,
+    build_snapshot_query, build_time_cdc_bucket_count_query, build_time_cdc_change_probe_queries,
     build_time_cdc_fetch_by_rowid_queries, build_time_cdc_probe_query,
     build_time_cdc_range_estimate_query, build_time_cdc_range_query,
     build_time_cdc_rowid_list_query,
 };
 use crate::types::OracleColumnType;
-use crate::tz::{DstAmbiguityWarning, oracle_timestamp_to_utc, utc_to_source_naive};
+use crate::tz::{DstAmbiguityWarning, incremental_time_binds, oracle_timestamp_to_utc};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -656,6 +656,7 @@ impl OracleClient {
                 wm.oracle_type
             )));
         }
+        let wm_type = wm.oracle_type.clone();
         let conn = self.connector.checkout().await?.read_only();
         let tables = schema_tables(schema);
         let schema = schema.clone();
@@ -684,14 +685,14 @@ impl OracleClient {
                     return Ok((Vec::new(), hi_utc, Vec::new()));
                 }
 
-                let lo_naive = utc_to_source_naive(lo_utc, tz);
-                let hi_naive = utc_to_source_naive(hi_utc, tz);
+                let (lo_naive, hi_naive) = incremental_time_binds(&wm_type, lo_utc, hi_utc, tz);
 
                 let sql = build_incremental_query(
                     &schema.owner,
                     &schema.table,
                     &schema.read_columns(),
                     &watermark_col,
+                    &wm_type,
                 )?;
 
                 let mut stmt = conn
@@ -728,6 +729,164 @@ impl OracleClient {
                     warnings.extend(w);
                 }
                 Ok((batches, hi_utc, warnings))
+            })
+            .await
+            .map_err(|e| Error::Backend(format!("incremental reader task join error: {e}")))?;
+        self.invalidate_on_schema_error(&tables, r)
+    }
+
+    /// Read a batch-incremental window on an exact-NUMBER watermark: `lower < wm <= upper`,
+    /// both as integer positions (the value times `10^scale`, see
+    /// [`number_watermark_scale`]).
+    pub async fn read_incremental_number_window(
+        &self,
+        schema: &SourceSchema,
+        watermark_col: &str,
+        lower: i64,
+        upper: i64,
+    ) -> Result<Vec<RecordBatch>> {
+        let out = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&out);
+        self.read_incremental_number_window_each(schema, watermark_col, lower, upper, move |b| {
+            sink.lock().expect("batch sink").push(b);
+            Ok(())
+        })
+        .await?;
+        Ok(std::mem::take(&mut *out.lock().expect("batch sink")))
+    }
+
+    /// [`Self::read_incremental_number_window`], streaming: `on_batch` gets each batch of at
+    /// most `batch_size` rows as it is fetched (nothing is collected).
+    pub async fn read_incremental_number_window_each<F>(
+        &self,
+        schema: &SourceSchema,
+        watermark_col: &str,
+        lower: i64,
+        upper: i64,
+        on_batch: F,
+    ) -> Result<()>
+    where
+        F: FnMut(RecordBatch) -> Result<()> + Send + 'static,
+    {
+        let watermark_col = validate_ident(watermark_col)?;
+        let wm = schema.column(&watermark_col).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "watermark column {watermark_col} not found on {}.{}",
+                schema.owner, schema.table
+            ))
+        })?;
+        let divisor = 10i64
+            .checked_pow(number_watermark_scale(&wm.arrow_type)?)
+            .ok_or(Error::Overflow)?;
+        if upper <= lower {
+            return Ok(());
+        }
+        let sql = build_incremental_number_query(
+            &schema.owner,
+            &schema.table,
+            &schema.read_columns(),
+            &watermark_col,
+        )?;
+        self.incremental_rows_each(
+            schema,
+            sql,
+            IncrBinds::Number(lower, divisor, upper),
+            on_batch,
+        )
+        .await
+    }
+
+    /// Streaming read of a time watermark window `lower < wm <= upper` (UTC instants; bound in
+    /// UTC for a zoned column, in the source zone for a TZ-naive one, see
+    /// [`incremental_time_binds`]).
+    pub async fn read_incremental_time_range_each<F>(
+        &self,
+        schema: &SourceSchema,
+        watermark_col: &str,
+        lower: DateTime<Utc>,
+        upper: DateTime<Utc>,
+        on_batch: F,
+    ) -> Result<()>
+    where
+        F: FnMut(RecordBatch) -> Result<()> + Send + 'static,
+    {
+        let watermark_col = validate_ident(watermark_col)?;
+        let wm_type = schema
+            .column(&watermark_col)
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "watermark column {watermark_col} not found on {}.{}",
+                    schema.owner, schema.table
+                ))
+            })?
+            .oracle_type
+            .clone();
+        if upper <= lower {
+            return Ok(());
+        }
+        let sql = build_incremental_query(
+            &schema.owner,
+            &schema.table,
+            &schema.read_columns(),
+            &watermark_col,
+            &wm_type,
+        )?;
+        let (lo, hi) = incremental_time_binds(&wm_type, lower, upper, schema.timezone);
+        self.incremental_rows_each(schema, sql, IncrBinds::Time(lo, hi), on_batch)
+            .await
+    }
+
+    /// Run one incremental statement and hand its rows to `on_batch` in batches of
+    /// `batch_size` (bounded memory: one batch at a time).
+    async fn incremental_rows_each<F>(
+        &self,
+        schema: &SourceSchema,
+        sql: String,
+        binds: IncrBinds,
+        mut on_batch: F,
+    ) -> Result<()>
+    where
+        F: FnMut(RecordBatch) -> Result<()> + Send + 'static,
+    {
+        let conn = self.connector.checkout().await?.read_only();
+        let tables = schema_tables(schema);
+        let schema = schema.clone();
+        let cfg = self.connector.config().clone();
+        let tz = schema.timezone;
+        let r = conn
+            .spawn(move |conn| {
+                let fetch_rows = effective_fetch_array_size(
+                    cfg.fetch_array_size,
+                    schema.columns.iter().map(|c| &c.oracle_type),
+                );
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(fetch_rows)
+                    .prefetch_rows(cfg.prefetch_rows)
+                    .build()
+                    .map_err(|e| Error::Backend(format!("prepare incremental query: {e}")))?;
+                let rows = match &binds {
+                    IncrBinds::Number(lo, div, hi) => stmt.query(&[lo, div, hi, div]),
+                    IncrBinds::Time(lo, hi) => stmt.query(&[lo, hi]),
+                }
+                .map_err(|e| Error::Backend(format!("execute incremental query: {e}")))?;
+                let mut builder = RecordBatchBuilder::new(
+                    schema.read_columns(),
+                    schema.arrow_schema(),
+                    tz,
+                    cfg.batch_size,
+                )?;
+                for r in rows {
+                    let r = r.map_err(|e| Error::Backend(format!("fetch incremental row: {e}")))?;
+                    builder.append_row(&r)?;
+                    if builder.len() >= cfg.batch_size {
+                        on_batch(builder.finish()?.0)?;
+                    }
+                }
+                if !builder.is_empty() {
+                    on_batch(builder.finish()?.0)?;
+                }
+                Ok(())
             })
             .await
             .map_err(|e| Error::Backend(format!("incremental reader task join error: {e}")))?;
@@ -1325,23 +1484,28 @@ impl OracleSource {
                                 "watermark_column must be configured for Watermark split".into(),
                             )
                         })?;
+                        // Integer bounds: an exact-NUMBER watermark (positions). Both reads
+                        // stream batch by batch into the bounded channel.
+                        let tx_rows = tx.clone();
+                        let send = move |b| {
+                            tx_rows
+                                .blocking_send(Ok(b))
+                                .map_err(|_| Error::Backend("incremental reader closed".into()))
+                        };
+                        if let (Some(lo), Some(hi)) = (
+                            lower.as_ref().and_then(serde_json::Value::as_i64),
+                            upper.as_ref().and_then(serde_json::Value::as_i64),
+                        ) {
+                            client
+                                .read_incremental_number_window_each(&meta, col, lo, hi, send)
+                                .await?;
+                            return Ok(());
+                        }
                         let lo = parse_json_utc(lower.as_ref())?;
                         let hi = parse_json_utc(upper.as_ref())?;
-                        let (batches, _, _) = client
-                            .read_incremental_window(
-                                &meta,
-                                col,
-                                lo,
-                                Duration::ZERO,
-                                Duration::ZERO,
-                                Some(hi),
-                            )
+                        client
+                            .read_incremental_time_range_each(&meta, col, lo, hi, send)
                             .await?;
-                        for b in batches {
-                            if tx.send(Ok(b)).await.is_err() {
-                                break;
-                            }
-                        }
                     }
                 }
                 Ok(())
@@ -1642,6 +1806,27 @@ fn bind_values_to_sql(binds: &[BindValue]) -> Vec<&dyn ToSql> {
             BindValue::Timestamp(t) => t as &dyn ToSql,
         })
         .collect()
+}
+
+/// Bind values of one incremental statement.
+enum IncrBinds {
+    /// `(lower position, 10^scale, upper position)` for `wm > :1 / :2 AND wm <= :3 / :4`.
+    Number(i64, i64, i64),
+    /// Source-zone wall clock bounds for `wm > :1 AND wm <= :2`.
+    Time(chrono::NaiveDateTime, chrono::NaiveDateTime),
+}
+
+/// Decimal scale of an exact-NUMBER watermark column (`Int64`: 0, `Decimal128(p <= 18, s)`:
+/// `s`); other types are refused (a `seq_column` NUMBER has at most 18 digits).
+pub fn number_watermark_scale(dt: &arrow::datatypes::DataType) -> Result<u32> {
+    use arrow::datatypes::DataType as D;
+    match dt {
+        D::Int8 | D::Int16 | D::Int32 | D::Int64 => Ok(0),
+        D::Decimal128(p, s) if *p <= 18 && *s >= 0 => Ok(*s as u32),
+        other => Err(Error::InvalidInput(format!(
+            "watermark column type {other} is not an exact NUMBER of at most 18 digits"
+        ))),
+    }
 }
 
 fn parse_json_utc(val: Option<&serde_json::Value>) -> Result<DateTime<Utc>> {

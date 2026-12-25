@@ -1015,7 +1015,14 @@ struct ApiIdentityDiff {
 /// Fields that `identity-change` may set: identity-level (see `requires_approval`) and not
 /// owned by another workflow (`name`, the metadata names of `dse meta rename`, and the capture
 /// settings of `dse tables cdc-capture`, which runs the time-capture preflight first).
-fn identity_change_allowed(field: &str) -> bool {
+///
+/// `accept_dst_fallback_risk` belongs to `cdc-capture` on a CDC table, but a `batch_incr` table
+/// has no capture settings and uses the flag for the BatchIncr DST overlap guard
+/// (`runners::check_incr_dst_overlap`), so there it is set here, like `accept_late_commit_risk`.
+fn identity_change_allowed(table: &SyncTableConfig, field: &str) -> bool {
+    if field == "accept_dst_fallback_risk" {
+        return table.mode == "batch_incr";
+    }
     crate::models::requires_approval(field)
         && !matches!(
             field,
@@ -1075,7 +1082,7 @@ async fn api_table_identity_change(
     }
     let mut value = serde_json::to_value(&current.item).unwrap_or(Value::Null);
     for (field, new) in &body.changes {
-        if !identity_change_allowed(field)
+        if !identity_change_allowed(&current.item, field)
             || value.get(field).is_none() && !new.is_null() && !is_optional_identity_field(field)
         {
             return api_error(
@@ -1160,8 +1167,15 @@ async fn api_table_identity_change(
 
 /// Optional table fields that are absent from the serialized config when `None`.
 fn is_optional_identity_field(field: &str) -> bool {
-    // `number_overrides` is omitted from the stored JSON while empty.
-    matches!(field, "cdc_table" | "seq_column" | "number_overrides")
+    // `number_overrides` and the false risk flags are omitted from the stored JSON.
+    matches!(
+        field,
+        "cdc_table"
+            | "seq_column"
+            | "number_overrides"
+            | "accept_late_commit_risk"
+            | "accept_dst_fallback_risk"
+    )
 }
 
 async fn api_schedules_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1982,6 +1996,9 @@ async fn api_config_import(
             }
             t.meta_columns_version = ex.item.meta_columns_version.max(1);
         } else {
+            if let Err(resp) = refuse_risk_flags_on_new_table(&t) {
+                return resp;
+            }
             // New table inherits global meta_profile overlaid with its own overrides and freezes them.
             t.meta_columns = match effective_global_profile.overlay(&t.meta_columns) {
                 Ok(m) => m,
@@ -3113,6 +3130,7 @@ async fn create_sync_table_via_api(
         .overlay(&body.meta_columns)
         .map_err(map_core_error)?;
     body.meta_columns_version = body.meta_columns_version.max(1);
+    refuse_risk_flags_on_new_table(&body)?;
     body.validate().map_err(map_core_error)?;
     let saved = state
         .config_repo
@@ -3140,6 +3158,34 @@ async fn create_sync_table_via_api(
     )
     .await;
     Ok(build_api_table(state, saved.version, saved.item, Utc::now()).await)
+}
+
+/// The risk acknowledgements are identity-level (two-person approval). A new table may not be
+/// created with one set, from the API or a config import: that would let one operator accept
+/// the risk alone. Create it without, then file an identity change.
+fn refuse_risk_flags_on_new_table(t: &SyncTableConfig) -> std::result::Result<(), Response> {
+    let set: Vec<&str> = [
+        ("accept_late_commit_risk", t.accept_late_commit_risk),
+        ("accept_dst_fallback_risk", t.accept_dst_fallback_risk),
+        ("accept_tied_order_risk", t.accept_tied_order_risk),
+    ]
+    .into_iter()
+    .filter_map(|(f, on)| on.then_some(f))
+    .collect();
+    if set.is_empty() {
+        return Ok(());
+    }
+    Err(api_error(
+        StatusCode::BAD_REQUEST,
+        "risk_flag_requires_approval",
+        format!(
+            "table '{}': [{}] cannot be set when the table is created; create it without, then \
+             submit an identity change (POST /api/v1/tables/{}/identity-change) for approval",
+            t.name,
+            set.join(","),
+            t.name
+        ),
+    ))
 }
 
 async fn api_tables_create(
@@ -3989,6 +4035,7 @@ mod cdc_capture_tests {
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            accept_late_commit_risk: false,
             layout: Default::default(),
             number_overrides: Default::default(),
             key_reconcile: Default::default(),

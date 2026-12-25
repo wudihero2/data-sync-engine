@@ -341,7 +341,30 @@ pub fn build_cdc_holes_queries(
 /// Omits `ORDER BY` to avoid Oracle TEMP sorts; Doris MOW merges rows by the sequence meta column
 /// and `BatchIncrJob` only advances the watermark after every split in the window
 /// has been written.
+///
+/// The predicate follows the watermark type like [`time_cdc_range_predicate`]: UTC for
+/// `TIMESTAMP WITH [LOCAL] TIME ZONE` (binds from [`crate::tz::incremental_time_binds`]),
+/// source wall clock for `DATE` / `TIMESTAMP`.
 pub fn build_incremental_query(
+    owner: &str,
+    table: &str,
+    columns: &[ReadColumn],
+    watermark_col: &str,
+    watermark_type: &OracleColumnType,
+) -> Result<String> {
+    let select_cols = format_select_list(columns)?;
+    let from_ref = format_table_ref(owner, table, None)?;
+    let pred = time_cdc_range_predicate(watermark_col, watermark_type)?;
+    Ok(format!("SELECT {select_cols} FROM {from_ref} WHERE {pred}"))
+}
+
+/// Incremental read on an exact-NUMBER watermark: `wm > :1 / :2 AND wm <= :3 / :4`.
+///
+/// Bounds are bound as integer positions (the value times `10^scale`) with the divisor
+/// `10^scale`: Oracle `NUMBER` division by a power of ten is exact, the expression is on the
+/// bind side only (the watermark index still drives a range scan), and one text serves every
+/// scale.
+pub fn build_incremental_number_query(
     owner: &str,
     table: &str,
     columns: &[ReadColumn],
@@ -352,8 +375,20 @@ pub fn build_incremental_query(
     let wm = quote_ident(watermark_col)?;
     Ok(format!(
         "SELECT {select_cols} FROM {from_ref} \
-         WHERE {wm} > :1 AND {wm} <= :2"
+         WHERE {wm} > :1 / :2 AND {wm} <= :3 / :4"
     ))
+}
+
+/// `MAX` of an exact-NUMBER watermark as an integer position: `SELECT MAX(wm) * :1 FROM t`
+/// (`:1` = `10^scale`).
+pub fn build_number_watermark_max_query(
+    owner: &str,
+    table: &str,
+    watermark_col: &str,
+) -> Result<String> {
+    let from_ref = format_table_ref(owner, table, None)?;
+    let wm = quote_ident(watermark_col)?;
+    Ok(format!("SELECT MAX({wm}) * :1 FROM {from_ref}"))
 }
 
 /// Build `SAMPLE BLOCK (p)` + `NTILE(n)` query for computing split boundaries (design 7.3).
@@ -1172,12 +1207,21 @@ mod tests {
     fn incremental_query_and_identifier_safety() {
         let cols = rc(&["ID", "LAST_UPDATE_TIME"]);
         assert_eq!(
-            build_incremental_query("mfg", "eqp_param", &cols, "last_update_time").unwrap(),
+            build_incremental_query(
+                "mfg",
+                "eqp_param",
+                &cols,
+                "last_update_time",
+                &OracleColumnType::Date
+            )
+            .unwrap(),
             "SELECT \"ID\", \"LAST_UPDATE_TIME\" FROM \"MFG\".\"EQP_PARAM\" \
              WHERE \"LAST_UPDATE_TIME\" > :1 AND \"LAST_UPDATE_TIME\" <= :2"
         );
-        assert!(build_incremental_query("mfg", "t", &cols, "a b").is_err());
-        assert!(build_incremental_query("mfg", "t", &[], "a").is_err());
+        assert!(
+            build_incremental_query("mfg", "t", &cols, "a b", &OracleColumnType::Date).is_err()
+        );
+        assert!(build_incremental_query("mfg", "t", &[], "a", &OracleColumnType::Date).is_err());
         assert!(
             build_snapshot_query(
                 "mfg",
@@ -1198,7 +1242,14 @@ mod tests {
     #[test]
     fn incremental_sql_omits_order_by() {
         let cols = rc(&["ID", "LAST_UPDATE_TIME"]);
-        let sql = build_incremental_query("mfg", "eqp_param", &cols, "last_update_time").unwrap();
+        let sql = build_incremental_query(
+            "mfg",
+            "eqp_param",
+            &cols,
+            "last_update_time",
+            &OracleColumnType::Date,
+        )
+        .unwrap();
         assert!(
             !sql.to_ascii_uppercase().contains("ORDER BY"),
             "incremental query must not sort in Oracle TEMP: {sql}"

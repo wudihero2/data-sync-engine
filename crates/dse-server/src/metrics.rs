@@ -18,6 +18,7 @@ pub struct TableMetricRow {
     pub suspect_holes: u64,
     pub accept_dst_fallback_risk: bool,
     pub accept_tied_order_risk: bool,
+    pub accept_late_commit_risk: bool,
 }
 
 /// Snapshot of runtime store metrics rendered alongside HTTP counters on `/metrics`.
@@ -216,6 +217,18 @@ impl Metrics {
             ));
         }
 
+        out.push_str(
+            "# HELP dse_table_late_commit_risk_accepted 1 when operator accepted BatchIncr on a NUMBER watermark without an overlap (late-committed lower values are missed).\n",
+        );
+        out.push_str("# TYPE dse_table_late_commit_risk_accepted gauge\n");
+        for row in &snap.tables {
+            let tbl = escape_label(&row.table);
+            let val = u8::from(row.accept_late_commit_risk);
+            out.push_str(&format!(
+                "dse_table_late_commit_risk_accepted{{table=\"{tbl}\"}} {val}\n"
+            ));
+        }
+
         out
     }
 }
@@ -247,6 +260,7 @@ mod tests {
                 suspect_holes: 1,
                 accept_dst_fallback_risk: true,
                 accept_tied_order_risk: true,
+                accept_late_commit_risk: true,
             }],
         });
 
@@ -261,5 +275,7 @@ mod tests {
         assert!(text.contains("dse_table_dst_fallback_risk_accepted{table=\"lot_hist\"} 1\n"));
         assert!(text.contains("# TYPE dse_table_tied_order_risk_accepted gauge\n"));
         assert!(text.contains("dse_table_tied_order_risk_accepted{table=\"lot_hist\"} 1\n"));
+        assert!(text.contains("# TYPE dse_table_late_commit_risk_accepted gauge\n"));
+        assert!(text.contains("dse_table_late_commit_risk_accepted{table=\"lot_hist\"} 1\n"));
     }
 }

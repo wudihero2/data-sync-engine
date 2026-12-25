@@ -178,6 +178,7 @@ async fn seed_all_pages(env: &TestEnv) {
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
+                accept_late_commit_risk: false,
                 layout: TableLayout {
                     raw_partition: Some(RawPartition::new("TX_TIME", PartitionGranularity::Day)),
                     log_retention_days: Some(30),

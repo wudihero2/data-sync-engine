@@ -643,9 +643,13 @@ async fn scenario_k_batch_incr_overlap_and_sequence_column_monotonicity() {
             epoch: 0,
             lease_ttl: Duration::from_secs(30),
             overlap: Duration::from_secs(60),
+            numeric_overlap: 0,
             safety_buffer: Duration::from_secs(5),
             max_split_window: Duration::from_secs(30),
             max_splits: 16,
+            watermark_indexed: true,
+            flush_rows: 10_000,
+            flush_bytes: 64 << 20,
         };
 
         // A row two hours older than everything else: the first round (no watermark yet) must
@@ -694,7 +698,7 @@ async fn scenario_k_batch_incr_overlap_and_sequence_column_monotonicity() {
             &reader,
             &h.gate,
             RawTarget::Live,
-            Some((big_from, big_to)),
+            Some((big_from, Some(big_to))),
         )
         .await
         .unwrap();
@@ -744,6 +748,376 @@ async fn scenario_k_batch_incr_overlap_and_sequence_column_monotonicity() {
 
         h.assert_raw_v_matches("orders_incr", &h.oracle);
         assert_eq!(lot_raw_v(&h.doris, "orders_incr")["O2"].value, 200);
+    })
+    .await;
+}
+
+/// Scenario K2: BatchIncr on an exact-NUMBER watermark (`ROW_VERSION`, Int64): the window top
+/// is `MAX(watermark)` (no clock), bounds are integer positions, `__seq` follows the number,
+/// and an empty table reads nothing and saves no watermark.
+#[tokio::test]
+async fn scenario_k2_batch_incr_on_a_numeric_watermark() {
+    use dse_engine::testkit::ROW_VERSION;
+    with_timeout(async {
+        let h = Harness::new("MFGA");
+        let reader = h.reader("incr-worker");
+        let schema = Arc::new(
+            (*lot_schema("ver_incr"))
+                .clone()
+                .with_watermark(ROW_VERSION)
+                .unwrap(),
+        );
+        assert!(schema.watermark_kind().unwrap().is_number());
+        h.oracle.create_table(Arc::clone(&schema));
+        let mut cfg = BatchIncrConfig {
+            table: "ver_incr".into(),
+            schema,
+            worker_id: "incr-1".into(),
+            job_id: 1,
+            epoch: 0,
+            lease_ttl: Duration::from_secs(30),
+            overlap: Duration::from_secs(3600),
+            numeric_overlap: 1,
+            safety_buffer: Duration::from_secs(5),
+            max_split_window: Duration::from_secs(30),
+            max_splits: 4,
+            watermark_indexed: true,
+            flush_rows: 10_000,
+            flush_bytes: 64 << 20,
+        };
+        let round = |cfg: BatchIncrConfig| {
+            let h = &h;
+            let reader = &reader;
+            async move {
+                BatchIncrJob::run_round(
+                    &cfg,
+                    Arc::clone(&h.coord) as _,
+                    Arc::clone(&h.oracle) as _,
+                    Arc::clone(&h.doris) as _,
+                    Arc::clone(&h.coord) as _,
+                    Arc::clone(&h.coord) as _,
+                    reader,
+                    &h.gate,
+                    RawTarget::Live,
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Empty table: nothing read, no watermark saved.
+        let r0 = round(cfg.clone()).await;
+        assert_eq!((r0.splits_executed, r0.rows_written), (0, 0));
+
+        for (i, v) in [10, 20, 30].into_iter().enumerate() {
+            h.oracle.insert("ver_incr", format!("V{i}"), v).unwrap();
+        }
+        // No clock advance: a numeric window does not wait for the safety buffer.
+        cfg.job_id = 2;
+        let r1 = round(cfg.clone()).await;
+        assert_eq!(r1.rows_written, 3);
+        assert_eq!(r1.to_ms, 3, "top = MAX(ROW_VERSION)");
+        h.assert_raw_v_matches("ver_incr", &h.oracle);
+
+        // Nothing new: W - overlap = 2 < MAX = 3 re-reads only the overlap row.
+        cfg.job_id = 3;
+        let r2 = round(cfg.clone()).await;
+        assert_eq!((r2.from_ms, r2.to_ms, r2.rows_written), (Some(2), 3, 1));
+
+        // Updates raise the version; a wide window splits by max_splits only.
+        h.oracle.update("ver_incr", "V0", "V0", 11).unwrap();
+        for i in 3..20 {
+            h.oracle.insert("ver_incr", format!("V{i}"), i).unwrap();
+        }
+        cfg.job_id = 4;
+        let r3 = round(cfg.clone()).await;
+        assert_eq!((r3.from_ms, r3.to_ms), (Some(2), 21));
+        assert!(r3.splits_executed <= 4 && r3.splits_executed >= 2, "{r3:?}");
+        h.assert_raw_v_matches("ver_incr", &h.oracle);
+
+        // A stale write of V0 with a lower version loses to the raw row (__seq by number).
+        h.doris
+            .write_raw(
+                &lot_raw_batch(
+                    &cfg.schema,
+                    RawTarget::Live,
+                    "stale_ver",
+                    &[("V0", 1, 1, 0)],
+                    1,
+                    0,
+                    "MFGA",
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lot_raw_v(&h.doris, "ver_incr")["V0"].value, 11);
+    })
+    .await;
+}
+
+/// Scenario K3: a late commit on a NUMBER watermark (review of GC-04). Session A takes
+/// version 4 but commits after session B's version 5 and after a round read `MAX = 5`. The
+/// next round reads `(5 - overlap, ...]`, so the overlap must be larger than the gap (1): with
+/// 0 or 1 the row is lost for good, with 2 it is captured.
+#[tokio::test]
+async fn scenario_k3_numeric_watermark_late_commit_needs_an_overlap() {
+    use dse_engine::testkit::ROW_VERSION;
+    async fn run(overlap_units: u64) -> bool {
+        let h = Harness::new("MFGA");
+        let reader = h.reader("incr-worker");
+        let table = "late_incr";
+        let schema = Arc::new(
+            (*lot_schema(table))
+                .clone()
+                .with_watermark(ROW_VERSION)
+                .unwrap(),
+        );
+        h.oracle.create_table(Arc::clone(&schema));
+        let cfg = |job_id| BatchIncrConfig {
+            table: table.into(),
+            schema: Arc::clone(&schema),
+            worker_id: "incr-1".into(),
+            job_id,
+            epoch: 0,
+            lease_ttl: Duration::from_secs(30),
+            overlap: Duration::from_secs(3600),
+            numeric_overlap: overlap_units,
+            safety_buffer: Duration::from_secs(5),
+            max_split_window: Duration::from_secs(30),
+            max_splits: 4,
+            watermark_indexed: true,
+            flush_rows: 10_000,
+            flush_bytes: 64 << 20,
+        };
+        let round = |job_id| {
+            let (h, reader, cfg) = (&h, &reader, cfg(job_id));
+            async move {
+                BatchIncrJob::run_round(
+                    &cfg,
+                    Arc::clone(&h.coord) as _,
+                    Arc::clone(&h.oracle) as _,
+                    Arc::clone(&h.doris) as _,
+                    Arc::clone(&h.coord) as _,
+                    Arc::clone(&h.coord) as _,
+                    reader,
+                    &h.gate,
+                    RawTarget::Live,
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        for i in 0..3 {
+            h.oracle.insert(table, format!("K{i}"), i).unwrap(); // versions 1..=3
+        }
+        let tx = h.oracle.begin_tx(table);
+        h.oracle.tx_insert(tx, "LATE", 40).unwrap(); // version 4, not committed yet
+        h.oracle.insert(table, "K3", 3).unwrap(); // version 5, committed first
+        let r1 = round(1).await;
+        assert_eq!(
+            (r1.to_ms, r1.rows_written),
+            (5, 4),
+            "LATE is invisible to round 1"
+        );
+        h.oracle.commit_tx(tx).unwrap();
+        let r2 = round(2).await;
+        assert_eq!(r2.from_ms, Some(5 - overlap_units as i64));
+        lot_raw_v(&h.doris, table).contains_key("LATE")
+    }
+    with_timeout(async {
+        assert!(!run(0).await, "overlap 0 loses the late commit");
+        assert!(
+            !run(1).await,
+            "the lower bound is exclusive: overlap = gap still loses it"
+        );
+        assert!(run(2).await, "an overlap larger than the gap captures it");
+    })
+    .await;
+}
+
+/// Counts raw writes (one per streamed piece of a split).
+struct CountingWriter(Arc<FakeDoris>, std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl RawWriter for CountingWriter {
+    async fn write_raw(&self, batch: &dse_engine::RawWriteBatch) -> dse_core::Result<u64> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.write_raw(batch).await
+    }
+}
+
+/// Scenario K4: round shapes and their load budget (design 6). Without a usable watermark
+/// index a round is one statement: a number reads `wm > W - overlap` with no `MAX` query and
+/// takes the new `W` from the rows read (unchanged when nothing is read, never the lower
+/// bound); the read streams into raw writes of at most `flush_rows`. With an index: one
+/// `MAX` plus range splits, as before.
+#[tokio::test]
+async fn scenario_k4_round_shape_and_load_budget_by_watermark_index() {
+    use dse_engine::testkit::ROW_VERSION;
+    with_timeout(async {
+        for indexed in [false, true] {
+            let h = Harness::new("MFGA");
+            let reader = h.reader("incr-worker");
+            let table = "shape_incr";
+            let schema = Arc::new(
+                (*lot_schema(table))
+                    .clone()
+                    .with_watermark(ROW_VERSION)
+                    .unwrap(),
+            );
+            h.oracle.create_table(Arc::clone(&schema));
+            let writer = Arc::new(CountingWriter(
+                Arc::clone(&h.doris),
+                std::sync::atomic::AtomicUsize::new(0),
+            ));
+            let cfg = |job_id| BatchIncrConfig {
+                table: table.into(),
+                schema: Arc::clone(&schema),
+                worker_id: "incr-1".into(),
+                job_id,
+                epoch: 0,
+                lease_ttl: Duration::from_secs(30),
+                overlap: Duration::from_secs(3600),
+                numeric_overlap: 2,
+                safety_buffer: Duration::from_secs(5),
+                max_split_window: Duration::from_secs(30),
+                max_splits: 8,
+                watermark_indexed: indexed,
+                flush_rows: 4,
+                flush_bytes: 64 << 20,
+            };
+            let round = |job_id| {
+                let (h, reader, cfg, writer) = (&h, &reader, cfg(job_id), Arc::clone(&writer));
+                async move {
+                    BatchIncrJob::run_round(
+                        &cfg,
+                        Arc::clone(&h.coord) as _,
+                        Arc::clone(&h.oracle) as _,
+                        writer as _,
+                        Arc::clone(&h.coord) as _,
+                        Arc::clone(&h.coord) as _,
+                        reader,
+                        &h.gate,
+                        RawTarget::Live,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                }
+            };
+            let writes = || writer.1.load(std::sync::atomic::Ordering::Relaxed);
+
+            // Empty table.
+            let r0 = round(1).await;
+            assert_eq!(r0.rows_written, 0);
+            for i in 0..10 {
+                h.oracle.insert(table, format!("K{i}"), i).unwrap(); // versions 1..=10
+            }
+            let r1 = round(2).await;
+            assert_eq!(r1.rows_written, 10);
+            assert_eq!(r1.new_watermark_ms, 10, "W = MAX = largest value read");
+            h.assert_raw_v_matches(table, &h.oracle);
+            // Nothing new: re-reads the overlap (values 9, 10), W unchanged.
+            let r2 = round(3).await;
+            assert_eq!(
+                (r2.from_ms, r2.rows_written, r2.new_watermark_ms),
+                (Some(8), 2, 10)
+            );
+            if indexed {
+                assert_eq!(h.oracle.max_watermark_calls(), 3, "one MAX per round");
+                assert!(
+                    r1.splits_executed == 1 && r2.splits_executed == 2,
+                    "{r1:?} {r2:?}"
+                );
+            } else {
+                assert_eq!(h.oracle.max_watermark_calls(), 0, "no MAX query");
+                assert_eq!((r1.splits_executed, r2.splits_executed), (1, 1));
+                // 10 rows streamed in pieces of at most 4 rows (FakeOracle reads one batch
+                // per split, so pieces follow its batches: at least one write per round).
+                assert!(writes() >= 2, "{}", writes());
+                assert_eq!(r1.to_ms, 10);
+            }
+            // A wide window of new rows: still one statement without an index.
+            for i in 10..40 {
+                h.oracle.insert(table, format!("K{i}"), i).unwrap(); // versions 11..=40
+            }
+            let r3 = round(4).await;
+            assert_eq!((r3.rows_written, r3.new_watermark_ms), (32, 40));
+            assert_eq!(r3.splits_executed, if indexed { 8 } else { 1 });
+            h.assert_raw_v_matches(table, &h.oracle);
+        }
+    })
+    .await;
+}
+
+/// A late commit on an unindexed NUMBER watermark (single-read round, W from the rows read):
+/// the overlap rule is the same as with `MAX` (lost with overlap 1, captured with 2).
+#[tokio::test]
+async fn scenario_k4b_single_read_late_commit_follows_the_overlap_rule() {
+    use dse_engine::testkit::ROW_VERSION;
+    async fn run(overlap_units: u64) -> bool {
+        let h = Harness::new("MFGA");
+        let reader = h.reader("incr-worker");
+        let table = "late_single";
+        let schema = Arc::new(
+            (*lot_schema(table))
+                .clone()
+                .with_watermark(ROW_VERSION)
+                .unwrap(),
+        );
+        h.oracle.create_table(Arc::clone(&schema));
+        let cfg = |job_id| BatchIncrConfig {
+            table: table.into(),
+            schema: Arc::clone(&schema),
+            worker_id: "incr-1".into(),
+            job_id,
+            epoch: 0,
+            lease_ttl: Duration::from_secs(30),
+            overlap: Duration::from_secs(3600),
+            numeric_overlap: overlap_units,
+            safety_buffer: Duration::from_secs(5),
+            max_split_window: Duration::from_secs(30),
+            max_splits: 8,
+            watermark_indexed: false,
+            flush_rows: 10_000,
+            flush_bytes: 64 << 20,
+        };
+        let round = |job_id| {
+            let (h, reader, cfg) = (&h, &reader, cfg(job_id));
+            async move {
+                BatchIncrJob::run_round(
+                    &cfg,
+                    Arc::clone(&h.coord) as _,
+                    Arc::clone(&h.oracle) as _,
+                    Arc::clone(&h.doris) as _,
+                    Arc::clone(&h.coord) as _,
+                    Arc::clone(&h.coord) as _,
+                    reader,
+                    &h.gate,
+                    RawTarget::Live,
+                    None,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        for i in 0..3 {
+            h.oracle.insert(table, format!("K{i}"), i).unwrap();
+        }
+        let tx = h.oracle.begin_tx(table);
+        h.oracle.tx_insert(tx, "LATE", 40).unwrap(); // version 4, uncommitted
+        h.oracle.insert(table, "K3", 3).unwrap(); // version 5
+        assert_eq!(round(1).await.new_watermark_ms, 5);
+        h.oracle.commit_tx(tx).unwrap();
+        round(2).await;
+        lot_raw_v(&h.doris, table).contains_key("LATE")
+    }
+    with_timeout(async {
+        assert!(!run(1).await, "overlap = gap loses it, as with MAX");
+        assert!(run(2).await, "overlap > gap captures it");
     })
     .await;
 }
@@ -1161,9 +1535,13 @@ async fn runtime_pause_resume_graceful_shutdown_parallel_backlog_and_datainit_in
             epoch: 0,
             lease_ttl: Duration::from_secs(30),
             overlap: Duration::from_secs(60),
+            numeric_overlap: 0,
             safety_buffer: Duration::from_secs(1),
             max_split_window: Duration::from_secs(300),
             max_splits: 16,
+            watermark_indexed: true,
+            flush_rows: 10_000,
+            flush_bytes: 64 << 20,
         };
         let full_cfg = FullJobConfig {
             table: "incr_di".into(),
@@ -1700,4 +2078,330 @@ async fn datainit_waits_for_cdc_to_reach_snapshot_max_serial_preventing_regressi
         assert_eq!(lot_raw_v(&h.doris, "lot_hist")["K1"].value, 30);
     })
     .await;
+}
+
+/// A raw write that takes `steps x 5 s` on both clocks (the coordination `ManualClock` and
+/// paused tokio time, which drives lease renewal); at the end another worker tries to take the
+/// table's enumerator lease.
+struct SlowWriter {
+    doris: Arc<FakeDoris>,
+    clock: Arc<ManualClock>,
+    coord: Arc<Local>,
+    table: &'static str,
+    steps: u32,
+    intruder_got_lease: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RawWriter for SlowWriter {
+    async fn write_raw(&self, batch: &dse_engine::RawWriteBatch) -> dse_core::Result<u64> {
+        for _ in 0..self.steps {
+            self.clock.advance(Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let other = dse_engine::runtime::EnumeratorLease::acquire(
+            Arc::clone(&self.coord) as _,
+            self.table,
+            "intruder",
+            Duration::from_secs(30),
+        )
+        .await?;
+        self.intruder_got_lease
+            .store(other.is_some(), std::sync::atomic::Ordering::SeqCst);
+        self.doris.write_raw(batch).await
+    }
+}
+
+/// Review rv-incr #3: a streamed round longer than every lease TTL (45 s against a 30 s
+/// enumerator lease, a 10 s split lease and 30 s concurrency slots) keeps its leases: no
+/// second worker can take the table meanwhile, the split completes (no `StaleToken`, no
+/// re-read loop) and the watermark advances.
+#[tokio::test(start_paused = true)]
+async fn scenario_k4c_long_streamed_round_keeps_its_leases() {
+    use dse_engine::testkit::ROW_VERSION;
+    let h = Harness::new("MFGA");
+    let reader = h.reader("incr-worker");
+    let table = "slow_incr";
+    let schema = Arc::new(
+        (*lot_schema(table))
+            .clone()
+            .with_watermark(ROW_VERSION)
+            .unwrap(),
+    );
+    h.oracle.create_table(Arc::clone(&schema));
+    for i in 0..12 {
+        h.oracle.insert(table, format!("K{i}"), i).unwrap(); // versions 1..=12
+    }
+    let writer = Arc::new(SlowWriter {
+        doris: Arc::clone(&h.doris),
+        clock: Arc::clone(&h.clock),
+        coord: Arc::clone(&h.coord),
+        table,
+        steps: 9,
+        intruder_got_lease: std::sync::atomic::AtomicBool::new(false),
+    });
+    let cfg = BatchIncrConfig {
+        table: table.into(),
+        schema: Arc::clone(&schema),
+        worker_id: "incr-1".into(),
+        job_id: 1,
+        epoch: 0,
+        lease_ttl: Duration::from_secs(30),
+        overlap: Duration::from_secs(3600),
+        numeric_overlap: 2,
+        safety_buffer: Duration::from_secs(5),
+        max_split_window: Duration::from_secs(30),
+        max_splits: 8,
+        watermark_indexed: false,
+        flush_rows: 10_000,
+        flush_bytes: 64 << 20,
+    };
+    let r = BatchIncrJob::run_round(
+        &cfg,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.oracle) as _,
+        Arc::clone(&writer) as _,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.coord) as _,
+        &reader,
+        &h.gate,
+        RawTarget::Live,
+        None,
+    )
+    .await;
+    assert!(
+        !writer
+            .intruder_got_lease
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the enumerator lease is renewed while the round runs"
+    );
+    let r = r.expect("a long round completes");
+    assert_eq!(
+        (r.rows_written, r.splits_executed, r.new_watermark_ms),
+        (12, 1, 12)
+    );
+    h.assert_raw_v_matches(table, &h.oracle);
+}
+
+/// First raw write fails (retryable) after deleting the source row with the highest version,
+/// so the retried attempt reads a smaller maximum.
+struct FailOnceWriter {
+    doris: Arc<FakeDoris>,
+    oracle: Arc<FakeOracle>,
+    table: &'static str,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl RawWriter for FailOnceWriter {
+    async fn write_raw(&self, batch: &dse_engine::RawWriteBatch) -> dse_core::Result<u64> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            self.oracle.delete(self.table, "K9").unwrap();
+            return Err(Error::Backend("stream load timed out".into()));
+        }
+        self.doris.write_raw(batch).await
+    }
+}
+
+/// Review rv-incr #6: an open-top single read takes the new `W` from the rows of the attempt
+/// that completed; the maximum of a failed attempt does not leak into it.
+#[tokio::test(start_paused = true)]
+async fn scenario_k4d_single_read_watermark_comes_from_the_completed_attempt() {
+    use dse_engine::testkit::ROW_VERSION;
+    let h = Harness::new("MFGA");
+    let reader = h.reader("incr-worker");
+    let table = "retry_incr";
+    let schema = Arc::new(
+        (*lot_schema(table))
+            .clone()
+            .with_watermark(ROW_VERSION)
+            .unwrap(),
+    );
+    h.oracle.create_table(Arc::clone(&schema));
+    for i in 0..10 {
+        h.oracle.insert(table, format!("K{i}"), i).unwrap(); // versions 1..=10, K9 = 10
+    }
+    let writer = Arc::new(FailOnceWriter {
+        doris: Arc::clone(&h.doris),
+        oracle: Arc::clone(&h.oracle),
+        table,
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let cfg = BatchIncrConfig {
+        table: table.into(),
+        schema: Arc::clone(&schema),
+        worker_id: "incr-1".into(),
+        job_id: 1,
+        epoch: 0,
+        lease_ttl: Duration::from_secs(30),
+        overlap: Duration::from_secs(3600),
+        numeric_overlap: 2,
+        safety_buffer: Duration::from_secs(5),
+        max_split_window: Duration::from_secs(30),
+        max_splits: 8,
+        watermark_indexed: false,
+        flush_rows: 10_000,
+        flush_bytes: 64 << 20,
+    };
+    let r = BatchIncrJob::run_round(
+        &cfg,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.oracle) as _,
+        Arc::clone(&writer) as _,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.coord) as _,
+        &reader,
+        &h.gate,
+        RawTarget::Live,
+        None,
+    )
+    .await
+    .expect("the retried split completes");
+    assert_eq!(
+        writer.calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one retry"
+    );
+    assert_eq!(
+        (r.rows_written, r.new_watermark_ms),
+        (9, 9),
+        "W is the largest value of the completed read"
+    );
+}
+
+/// Lease store whose enumerator-lease renewals fail once `broken` is set (a coordination-store
+/// outage for that key only: split leases and slots keep renewing).
+struct EnumRenewFails {
+    inner: Arc<Local>,
+    broken: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl LeaseStore for EnumRenewFails {
+    async fn acquire(
+        &self,
+        key: &str,
+        owner: &str,
+        ttl: Duration,
+    ) -> dse_core::Result<Option<dse_core::traits::Lease>> {
+        self.inner.acquire(key, owner, ttl).await
+    }
+    async fn renew(&self, lease: &dse_core::traits::Lease, ttl: Duration) -> dse_core::Result<()> {
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst)
+            && lease
+                .key
+                .ends_with(&dse_engine::enumerator_lease_key("lost_incr"))
+        {
+            return Err(Error::StaleToken);
+        }
+        LeaseStore::renew(self.inner.as_ref(), lease, ttl).await
+    }
+    async fn release(&self, lease: &dse_core::traits::Lease) -> dse_core::Result<()> {
+        LeaseStore::release(self.inner.as_ref(), lease).await
+    }
+}
+
+/// On its first flush, breaks the enumerator-lease renewal and waits (tokio time) past a
+/// renewal tick, so the background renewal fails and marks the lease lost.
+struct LeaseThiefWriter {
+    doris: Arc<FakeDoris>,
+    broken: Arc<std::sync::atomic::AtomicBool>,
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl RawWriter for LeaseThiefWriter {
+    async fn write_raw(&self, batch: &dse_engine::RawWriteBatch) -> dse_core::Result<u64> {
+        if self
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            self.broken.store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(11)).await;
+        }
+        self.doris.write_raw(batch).await
+    }
+}
+/// Review rv-incr2 minor: once the enumerator lease is lost (renewal failed, another worker
+/// owns the table), the round stops at the next flush or split instead of reading and writing
+/// the rest of the window: one write only, `StaleToken`, and the watermark is not saved.
+#[tokio::test(start_paused = true)]
+async fn scenario_k4e_round_stops_when_its_lease_is_lost() {
+    use dse_engine::testkit::ROW_VERSION;
+    let h = Harness::new("MFGA");
+    // One reader, so the splits run one after the other.
+    let reader = ReaderRuntime::new(
+        "incr-worker",
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.coord) as _,
+        ReaderConcurrency::for_endpoints("MFGA", 1, "DORIS_MAIN", 1, Duration::from_secs(30)),
+        Duration::from_secs(10),
+        h.shutdown.clone(),
+    );
+    let table = "lost_incr";
+    let schema = Arc::new(
+        (*lot_schema(table))
+            .clone()
+            .with_watermark(ROW_VERSION)
+            .unwrap(),
+    );
+    h.oracle.create_table(Arc::clone(&schema));
+    for i in 0..10 {
+        h.oracle.insert(table, format!("K{i}"), i).unwrap();
+    }
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let leases = Arc::new(EnumRenewFails {
+        inner: Arc::clone(&h.coord),
+        broken: Arc::clone(&broken),
+    });
+    let writer = Arc::new(LeaseThiefWriter {
+        doris: Arc::clone(&h.doris),
+        broken,
+        writes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let cfg = BatchIncrConfig {
+        table: table.into(),
+        schema: Arc::clone(&schema),
+        worker_id: "incr-1".into(),
+        job_id: 1,
+        epoch: 0,
+        lease_ttl: Duration::from_secs(30),
+        overlap: Duration::from_secs(3600),
+        numeric_overlap: 2,
+        safety_buffer: Duration::from_secs(5),
+        max_split_window: Duration::from_secs(30),
+        max_splits: 8,
+        watermark_indexed: true,
+        flush_rows: 10_000,
+        flush_bytes: 64 << 20,
+    };
+    // An explicit window of 10 values in 8 range splits: several splits follow the first.
+    let err = BatchIncrJob::run_round(
+        &cfg,
+        leases as _,
+        Arc::clone(&h.oracle) as _,
+        Arc::clone(&writer) as _,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.coord) as _,
+        &reader,
+        &h.gate,
+        RawTarget::Live,
+        Some((0, Some(10))),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::StaleToken), "{err:?}");
+    assert_eq!(
+        writer.writes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no write after the lease was lost"
+    );
+    assert!(
+        dse_core::traits::StateStore::load(h.coord.as_ref(), table)
+            .await
+            .unwrap()
+            .is_none(),
+        "no watermark saved by the worker that lost the lease"
+    );
 }

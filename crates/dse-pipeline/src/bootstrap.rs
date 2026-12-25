@@ -51,6 +51,10 @@ pub struct TableSpec {
     /// the same unit tie (review TC-2); otherwise it is refused
     /// (`SourceSchema::validate_time_capture_order_precision`). Identity-level: needs approval.
     pub accept_tied_order_risk: bool,
+    /// Operator acknowledgement that a BatchIncr table on a NUMBER watermark runs without
+    /// `tuning.incr_overlap_units` (late commits of lower values are missed; design 6).
+    /// Identity-level: needs approval.
+    pub accept_late_commit_risk: bool,
     /// Raw partitioning (`SyncTableConfig::layout.raw_partition`); `None`: unpartitioned.
     pub raw_partition: Option<dse_core::RawPartition>,
 }
@@ -80,6 +84,9 @@ pub struct BootstrapReport {
     pub report: DdlReport,
     /// Advisory warnings for missing leading Oracle indexes on `SERIAL_ID` or `watermark_column`.
     pub index_warnings: Vec<String>,
+    /// Incremental tables: whether the source has a leading index on the watermark column
+    /// (read once here from the dictionary; picks the BatchIncr round shape). `None` for CDC.
+    pub watermark_indexed: Option<bool>,
 }
 
 /// Smallest settle window for a TZ-naive time-capture column in a DST time zone. After the
@@ -259,6 +266,7 @@ pub async fn bootstrap_table(
         SyncMode::Incremental { watermark_column } => Some(watermark_column.as_str()),
         SyncMode::Cdc => None,
     };
+    let watermark_indexed = watermark.map(|w| has_leading_index(&src_meta, w));
     let schema = Arc::new(engine_schema(
         &source_schema,
         &spec.table,
@@ -291,6 +299,7 @@ pub async fn bootstrap_table(
         ddl,
         report,
         index_warnings,
+        watermark_indexed,
     })
 }
 
@@ -476,6 +485,9 @@ impl BootstrapReport {
             tuning: spec.tuning.clone(),
             hole_suspect_after: spec.hole_suspect_after,
             cdc_capture: spec.cdc_capture.clone(),
+            accept_dst_fallback_risk: spec.accept_dst_fallback_risk,
+            accept_late_commit_risk: spec.accept_late_commit_risk,
+            watermark_indexed: self.watermark_indexed,
         }
     }
 }
@@ -660,6 +672,7 @@ mod mirror_error_tests {
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            accept_late_commit_risk: false,
             raw_partition: None,
         };
 
@@ -721,6 +734,7 @@ mod identity_layout_tests {
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            accept_late_commit_risk: false,
             raw_partition: None,
         }
     }

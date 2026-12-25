@@ -152,6 +152,12 @@ pub struct SyncTableConfig {
     /// recorded in audit and surfaced via `dse_table_tied_order_risk_accepted`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_tied_order_risk: bool,
+    /// Explicit operator acknowledgement that a BatchIncr table on an exact-NUMBER watermark
+    /// runs without `tuning.incr_overlap_units`: a row whose value is below the saved MAX but
+    /// commits after the read is never captured (design 6). Identity-level (approval), recorded
+    /// in audit and surfaced via `dse_table_late_commit_risk_accepted`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_late_commit_risk: bool,
     /// Physical layout fixed at creation: raw partition column (a unique key column) and log
     /// retention days (creates the log purge schedule). Identity-level (approval); a changed
     /// raw partition takes effect at the next DataInit.
@@ -1736,6 +1742,7 @@ mod tests {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            accept_late_commit_risk: false,
             layout: Default::default(),
             number_overrides: Default::default(),
             key_reconcile: Default::default(),
@@ -1755,6 +1762,22 @@ mod tests {
             serde_json::to_value(&base)
                 .unwrap()
                 .get("accept_tied_order_risk")
+                .is_none()
+        );
+
+        // Accepting the NUMBER-watermark late-commit risk is identity-level too, and settable
+        // through identity-change although absent from the stored JSON while false.
+        let mut late = base.clone();
+        late.accept_late_commit_risk = true;
+        assert_eq!(
+            identity_changes(&base, &late),
+            vec!["accept_late_commit_risk"]
+        );
+        assert!(requires_approval("accept_late_commit_risk"));
+        assert!(
+            serde_json::to_value(&base)
+                .unwrap()
+                .get("accept_late_commit_risk")
                 .is_none()
         );
 
@@ -2103,6 +2126,7 @@ mod tests {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            accept_late_commit_risk: false,
             layout: Default::default(),
             number_overrides: Default::default(),
             key_reconcile: Default::default(),

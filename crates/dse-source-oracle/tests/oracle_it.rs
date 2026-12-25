@@ -2110,3 +2110,381 @@ impl SqlLoad {
         out
     }
 }
+
+/// BatchIncr on an exact-NUMBER watermark (review GC-04): bounds bind as integer positions
+/// (value times `10^scale`) with the divisor bound too, for `NUMBER(12)` (scale 0) and
+/// `NUMBER(18, 6)` with negative and fractional values; `MAX(wm) * 10^scale` reads the top.
+#[tokio::test]
+async fn number_watermark_incremental_window() {
+    use arrow::array::Decimal128Array;
+    let Some(env) = load_env() else { return };
+    // (PARAM_ID, PARAM_VALUE in millionths): -1.5, 0.000001, 2.25, 7.
+    let rows: [(i64, i64); 4] = [
+        (9101, -1_500_000),
+        (9102, 1),
+        (9103, 2_250_000),
+        (9104, 7_000_000),
+    ];
+    {
+        let conn = owner_connect(&env);
+        let lut = NaiveDate::from_ymd_opt(2026, 6, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        // Rerun-safe: drop leftovers of an earlier interrupted run first.
+        conn.execute(
+            "DELETE FROM EQP_PARAM WHERE PARAM_ID BETWEEN :1 AND :2",
+            &[&9101i64, &9104i64],
+        )
+        .unwrap();
+        for (id, micro) in &rows {
+            conn.execute(
+                "INSERT INTO EQP_PARAM (PARAM_ID, EQP_ID, PARAM_NAME, PARAM_VALUE, UNIT, \
+                 LAST_UPDATE_TIME) VALUES (:1, :2, :3, :4 / :5, :6, :7)",
+                &[id, &"EQP-NUM", &"WM", micro, &1_000_000i64, &"C", &lut],
+            )
+            .unwrap();
+        }
+        conn.commit().unwrap();
+    }
+    let client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 100);
+    let schema = client
+        .source_schema(
+            &env.owner_user,
+            "EQP_PARAM",
+            None,
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // NUMBER(12) -> Int64, scale 0: (9100, 9103] holds exactly 9101..=9103.
+    let batches = client
+        .read_incremental_number_window(&schema, "PARAM_ID", 9100, 9103)
+        .await
+        .unwrap();
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let a = b
+                .column_by_name("PARAM_ID")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .clone();
+            (0..a.len()).map(move |i| a.value(i))
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![9101, 9102, 9103]);
+
+    // NUMBER(18, 6), scale 6: (-1.5, 2.25] as positions (-1_500_000, 2_250_000].
+    let batches = client
+        .read_incremental_number_window(&schema, "PARAM_VALUE", -1_500_000, 2_250_000)
+        .await
+        .unwrap();
+    let mut got: Vec<(i64, i128)> = Vec::new();
+    for b in &batches {
+        let ids = b
+            .column_by_name("PARAM_ID")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let vals = b
+            .column_by_name("PARAM_VALUE")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        for i in 0..b.num_rows() {
+            if (9101..=9104).contains(&ids.value(i)) {
+                got.push((ids.value(i), vals.value(i)));
+            }
+        }
+    }
+    got.sort_unstable();
+    assert_eq!(got, vec![(9102, 1), (9103, 2_250_000)]);
+
+    // MAX as an integer position through the reader account.
+    let max_sql = dse_source_oracle::sql::build_number_watermark_max_query(
+        &env.owner_user,
+        "EQP_PARAM",
+        "PARAM_VALUE",
+    )
+    .unwrap();
+    let conn = client.connector().checkout().await.unwrap().read_only();
+    let max: Option<i64> = conn
+        .spawn(move |c| {
+            c.query_row_as::<Option<i64>>(&max_sql, &[&1_000_000i64])
+                .map_err(|e| Error::Backend(e.to_string()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(max.is_some_and(|m| m >= 7_000_000), "{max:?}");
+    let conn = owner_connect(&env);
+    conn.execute(
+        "DELETE FROM EQP_PARAM WHERE PARAM_ID BETWEEN :1 AND :2",
+        &[&9101i64, &9104i64],
+    )
+    .unwrap();
+    conn.commit().unwrap();
+}
+
+/// Single-read BatchIncr round on an unindexed NUMBER watermark (design 6, round shapes):
+/// the open-top window the engine sends (`lower` = W - overlap, `upper` = the 18-digit limit)
+/// is one statement that reads the table once, and it streams in `batch_size` batches instead
+/// of collecting the window.
+#[tokio::test]
+async fn unindexed_number_watermark_round_is_one_streamed_table_read() {
+    let Some(env) = load_env() else { return };
+    let owner = owner_connect(&env);
+    owner
+        .execute(
+            "CREATE TABLE INCR_NOIDX (ID NUMBER(12) PRIMARY KEY, VER NUMBER(12) NOT NULL, \
+             PAD VARCHAR2(100))",
+            &[],
+        )
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO INCR_NOIDX SELECT LEVEL, LEVEL, RPAD('x', 100, 'x') FROM DUAL \
+             CONNECT BY LEVEL <= :1",
+            &[&20_000i64],
+        )
+        .unwrap();
+    owner.commit().unwrap();
+    owner
+        .execute(
+            "BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, :1); END;",
+            &[&"INCR_NOIDX"],
+        )
+        .unwrap();
+    let blocks: i64 = owner
+        .query_row_as(
+            "SELECT blocks FROM user_tables WHERE table_name = :1",
+            &[&"INCR_NOIDX"],
+        )
+        .unwrap();
+    let grantee = dse_source_oracle::config::quote_ident(&env.dba_user).unwrap();
+    owner
+        .execute(&format!("GRANT SELECT ON INCR_NOIDX TO {grantee}"), &[])
+        .unwrap();
+
+    let client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 1024);
+    let schema = client
+        .source_schema(
+            &env.owner_user,
+            "INCR_NOIDX",
+            None,
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut src = OracleSource::new(client.clone(), schema).with_watermark_column("VER");
+    // A first round (lower open, sent as the negative limit) and a later one (W - overlap).
+    let limit = 1_000_000_000_000_000_000i64;
+    for (id, lower, want_rows) in [(1u64, -limit, 20_000usize), (2, 19_000, 1_000)] {
+        let split = dse_core::Split {
+            id,
+            job_id: 1,
+            table: "incr_noidx".into(),
+            partition: None,
+            payload: dse_core::SplitPayload::Watermark {
+                lower: Some(serde_json::json!(lower)),
+                upper: Some(serde_json::json!(limit)),
+            },
+            estimated_rows: None,
+        };
+        let (mut rows, mut batches) = (0usize, 0usize);
+        while let Some(b) = src.read(&split).await.unwrap() {
+            assert!(b.num_rows() <= 1024, "batches stay at batch_size");
+            rows += b.num_rows();
+            batches += 1;
+        }
+        assert_eq!(rows, want_rows);
+        assert!(batches >= want_rows / 1024, "streamed: {batches} batches");
+    }
+
+    // V$SQL: one statement text over the table, one execution per round, one full read each.
+    let pattern = format!("%\"{}\".\"INCR_NOIDX\"%", env.owner_user);
+    let username = env.dba_user.clone();
+    let rows: Vec<(String, i64, i64, String)> = client
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(move |conn| {
+            let rows = conn
+                .query_as(
+                    "SELECT s.sql_id, s.executions, s.buffer_gets, \
+                     (SELECT LISTAGG(p.operation || ' ' || p.options || ' ') WITHIN GROUP (ORDER BY p.id) \
+                        FROM v$sql_plan p WHERE p.sql_id = s.sql_id AND p.child_number = s.child_number) \
+                     FROM v$sql s WHERE s.parsing_schema_name = :1 AND s.sql_text LIKE :2 \
+                     AND s.command_type = :3",
+                    &[&username, &pattern, &3i64],
+                )
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
+                .collect()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    eprintln!("unindexed single read: blocks={blocks} v$sql={rows:?}");
+    assert_eq!(rows.len(), 1, "one statement shape: {rows:?}");
+    let (_, execs, gets, plan) = &rows[0];
+    assert_eq!(*execs, 2, "one execution per round");
+    assert!(plan.contains("TABLE ACCESS FULL"), "{plan}");
+    assert!(
+        *gets <= 2 * (blocks + blocks / 2 + 64),
+        "each round reads the table about once: {gets} gets for {blocks} blocks"
+    );
+    owner.execute("DROP TABLE INCR_NOIDX PURGE", &[]).unwrap();
+}
+
+/// Review rv-incr #2: a `TIMESTAMP WITH [LOCAL] TIME ZONE` watermark window read with a
+/// session in `America/Los_Angeles` across the 2026-11-01 fall-back. The window
+/// `(08:40Z, 09:15Z]` is `(01:40 PDT, 01:15 PST]` in wall clock: bound in the source zone it
+/// was empty; bound in UTC it returns exactly the rows inside it.
+#[tokio::test]
+async fn zoned_time_watermark_window_across_dst_fall_back_reads_the_utc_range() {
+    let Some(env) = load_env() else { return };
+    let owner = owner_connect(&env);
+    let grantee = dse_source_oracle::config::quote_ident(&env.dba_user).unwrap();
+    let at = |h, m| {
+        NaiveDate::from_ymd_opt(2026, 11, 1)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+    };
+    let rows = [
+        (1i64, at(8, 30)),
+        (2, at(8, 50)),
+        (3, at(9, 0)),
+        (4, at(9, 15)),
+        (5, at(9, 20)),
+    ];
+    let client = make_client(
+        &env.dsn,
+        &env.dba_user,
+        &env.dba_pass,
+        "America/Los_Angeles",
+        100,
+    );
+    for (table, ty) in [
+        ("INCR_TSTZ", "TIMESTAMP(6) WITH TIME ZONE"),
+        ("INCR_TSLTZ", "TIMESTAMP(6) WITH LOCAL TIME ZONE"),
+    ] {
+        owner
+            .execute(
+                &format!("CREATE TABLE {table} (ID NUMBER(12) PRIMARY KEY, WM {ty} NOT NULL)"),
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute(&format!("CREATE INDEX {table}_WM ON {table} (WM)"), &[])
+            .unwrap();
+        for (id, utc) in &rows {
+            owner
+                .execute(
+                    &format!("INSERT INTO {table} (ID, WM) VALUES (:1, FROM_TZ(:2, 'UTC'))"),
+                    &[id, utc],
+                )
+                .unwrap();
+        }
+        owner.commit().unwrap();
+        owner
+            .execute(&format!("GRANT SELECT ON {table} TO {grantee}"), &[])
+            .unwrap();
+        let schema = client
+            .source_schema(
+                &env.owner_user,
+                table,
+                None,
+                &SourceSchemaOptions::default(),
+            )
+            .await
+            .unwrap();
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&got);
+        client
+            .read_incremental_time_range_each(
+                &schema,
+                "WM",
+                at(8, 40).and_utc(),
+                at(9, 15).and_utc(),
+                move |b| {
+                    let ids = b
+                        .column_by_name("ID")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    sink.lock().unwrap().extend(ids.iter().flatten());
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        let mut got = got.lock().unwrap().clone();
+        got.sort_unstable();
+        owner
+            .execute(&format!("DROP TABLE {table} PURGE"), &[])
+            .unwrap();
+        assert_eq!(got, vec![2, 3, 4], "{table}: (08:40Z, 09:15Z]");
+    }
+}
+
+/// Review rv-incr #7: an INVISIBLE index is not reported (the optimizer ignores it, so a
+/// watermark on it gets the unindexed one-read round, not range splits of full scans); made
+/// VISIBLE it is.
+#[tokio::test]
+async fn invisible_index_is_not_reported_as_usable() {
+    let Some(env) = load_env() else { return };
+    let owner = owner_connect(&env);
+    owner
+        .execute(
+            "CREATE TABLE INCR_INVIS (ID NUMBER(12) PRIMARY KEY, VER NUMBER(12) NOT NULL)",
+            &[],
+        )
+        .unwrap();
+    owner
+        .execute(
+            "CREATE INDEX INCR_INVIS_VER ON INCR_INVIS (VER) INVISIBLE",
+            &[],
+        )
+        .unwrap();
+    let grantee = dse_source_oracle::config::quote_ident(&env.dba_user).unwrap();
+    owner
+        .execute(&format!("GRANT SELECT ON INCR_INVIS TO {grantee}"), &[])
+        .unwrap();
+    let client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
+    let names = |m: &dse_source_oracle::TableMeta| {
+        m.indexes.iter().map(|i| i.name.clone()).collect::<Vec<_>>()
+    };
+    let hidden = client
+        .table_metadata_fresh(&env.owner_user, "INCR_INVIS")
+        .await
+        .unwrap();
+    owner
+        .execute("ALTER INDEX INCR_INVIS_VER VISIBLE", &[])
+        .unwrap();
+    let shown = client
+        .table_metadata_fresh(&env.owner_user, "INCR_INVIS")
+        .await
+        .unwrap();
+    owner.execute("DROP TABLE INCR_INVIS PURGE", &[]).unwrap();
+    assert!(
+        !names(&hidden).contains(&"INCR_INVIS_VER".to_string()),
+        "{:?}",
+        names(&hidden)
+    );
+    assert!(
+        names(&shown).contains(&"INCR_INVIS_VER".to_string()),
+        "{:?}",
+        names(&shown)
+    );
+}

@@ -77,7 +77,15 @@ fn source_oracle_builders_pass_the_runtime_guard() {
             check(&q);
         }
     }
-    check(&sql::build_incremental_query("mfg", "lot_hist", &cols, "UPDATED_AT").unwrap());
+    for ty in [
+        OracleColumnType::Date,
+        OracleColumnType::TimestampTz { scale: 6 },
+        OracleColumnType::TimestampLtz { scale: 6 },
+    ] {
+        check(&sql::build_incremental_query("mfg", "lot_hist", &cols, "UPDATED_AT", &ty).unwrap());
+    }
+    check(&sql::build_incremental_number_query("mfg", "lot_hist", &cols, "VERSION_NO").unwrap());
+    check(&sql::build_number_watermark_max_query("mfg", "lot_hist", "VERSION_NO").unwrap());
     for pct in [0.0001, 0.37, 12.0, 100.0] {
         check(
             &sql::build_sample_block_ntile_sql("mfg", "lot_hist", None, "\"LOT_ID\"", pct, 7, 8)

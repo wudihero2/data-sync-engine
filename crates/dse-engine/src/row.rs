@@ -203,6 +203,51 @@ pub fn datum_epoch_ms(d: &Datum, data_type: &DataType) -> Option<i64> {
     }
 }
 
+/// Position of a watermark value (see [`crate::WatermarkKind`]): UTC epoch milliseconds for a
+/// time, the value times `10^scale` for a number. `None` for NULL or a value of another kind.
+pub fn datum_watermark_pos(
+    d: &Datum,
+    data_type: &DataType,
+    kind: crate::WatermarkKind,
+) -> Option<i64> {
+    match (kind, d) {
+        (crate::WatermarkKind::Time, Datum::Timestamp(_) | Datum::Date(_)) => {
+            datum_epoch_ms(d, data_type)
+        }
+        (crate::WatermarkKind::Number { scale, .. }, Datum::Int(v)) => {
+            i64::try_from(i128::from(*v).checked_mul(10i128.checked_pow(scale)?)?).ok()
+        }
+        (crate::WatermarkKind::Number { scale, .. }, Datum::Decimal { value, scale: s }) => {
+            let s = u32::try_from(*s).ok()?;
+            let v = if s <= scale {
+                value.checked_mul(10i128.checked_pow(scale - s)?)?
+            } else {
+                let d = 10i128.checked_pow(s - scale)?;
+                if value % d != 0 {
+                    return None;
+                }
+                value / d
+            };
+            i64::try_from(v).ok()
+        }
+        _ => None,
+    }
+}
+
+/// UTC epoch microseconds of a timestamp or date value (the time `seq_column` order).
+pub fn datum_epoch_us(d: &Datum, data_type: &DataType) -> Option<i64> {
+    match (d, data_type) {
+        (Datum::Timestamp(v), DataType::Timestamp(unit, _)) => match unit {
+            TimeUnit::Second => v.checked_mul(1_000_000),
+            TimeUnit::Millisecond => v.checked_mul(1000),
+            TimeUnit::Microsecond => Some(*v),
+            TimeUnit::Nanosecond => Some(v.div_euclid(1000)),
+        },
+        (Datum::Date(d), _) => i64::from(*d).checked_mul(86_400_000_000),
+        _ => None,
+    }
+}
+
 /// Text encoding of a key whose byte order equals the key order (for range split bounds).
 /// Every component is a type tag plus big-endian bytes (sign bit flipped for signed values);
 /// strings are escaped so `0x00` only ends them.

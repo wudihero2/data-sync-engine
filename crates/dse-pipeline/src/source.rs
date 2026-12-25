@@ -182,11 +182,29 @@ fn ms_to_rfc3339(ms: i64) -> Result<Value> {
     Ok(Value::String(t.to_rfc3339()))
 }
 
-/// Turn the engine's millisecond watermark bounds into RFC 3339 strings.
-fn translate(split: &Split) -> Result<Split> {
+/// Turn the engine's millisecond watermark bounds into RFC 3339 strings; a numeric watermark
+/// (`numeric`) keeps integer positions, with `None` bounds set to the 18-digit limits.
+fn translate(split: &Split, numeric: bool) -> Result<Split> {
     let SplitPayload::Watermark { lower, upper } = &split.payload else {
         return Ok(split.clone());
     };
+    if numeric {
+        let bound = |v: &Option<Value>, default: i64| -> Result<Value> {
+            match v {
+                None | Some(Value::Null) => Ok(Value::from(default)),
+                Some(Value::Number(n)) if n.as_i64().is_some() => Ok(Value::Number(n.clone())),
+                Some(other) => Err(Error::InvalidInput(format!(
+                    "numeric watermark bound must be an integer position, got {other}"
+                ))),
+            }
+        };
+        let mut out = split.clone();
+        out.payload = SplitPayload::Watermark {
+            lower: Some(bound(lower, -dse_engine::NUMBER_WATERMARK_LIMIT)?),
+            upper: Some(bound(upper, dse_engine::NUMBER_WATERMARK_LIMIT)?),
+        };
+        return Ok(out);
+    }
     let bound = |v: &Option<Value>, default: i64| -> Result<Value> {
         match v {
             None | Some(Value::Null) => ms_to_rfc3339(default),
@@ -210,7 +228,8 @@ fn translate(split: &Split) -> Result<Split> {
 struct Reader {
     client: OracleClient,
     tables: Tables,
-    current: Option<(String, OracleSource)>,
+    /// The table being read, its reader, and whether its watermark is numeric.
+    current: Option<(String, OracleSource, bool)>,
 }
 
 #[async_trait]
@@ -226,7 +245,11 @@ impl Source for Reader {
     }
 
     async fn read(&mut self, split: &Split) -> Result<Option<RecordBatch>> {
-        if self.current.as_ref().is_none_or(|(t, _)| t != &split.table) {
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|(t, _, _)| t != &split.table)
+        {
             let t = self
                 .tables
                 .read()
@@ -234,14 +257,20 @@ impl Source for Reader {
                 .get(&split.table)
                 .cloned()
                 .ok_or_else(|| Error::InvalidInput(format!("unknown table {}", split.table)))?;
+            let numeric = t
+                .watermark
+                .as_deref()
+                .and_then(|w| t.schema.column(w))
+                .and_then(|c| dse_engine::WatermarkKind::of(&c.arrow_type).ok())
+                .is_some_and(dse_engine::WatermarkKind::is_number);
             let mut src = OracleSource::new(self.client.clone(), t.schema);
             if let Some(w) = t.watermark {
                 src = src.with_watermark_column(w);
             }
-            self.current = Some((split.table.clone(), src));
+            self.current = Some((split.table.clone(), src, numeric));
         }
-        let split = translate(split)?;
-        let (_, src) = self.current.as_mut().expect("reader initialized");
+        let (_, src, numeric) = self.current.as_mut().expect("reader initialized");
+        let split = translate(split, *numeric)?;
         src.read(&split).await
     }
 }
@@ -291,6 +320,22 @@ impl EngineSource for OracleEngineSource {
             .column(&col_name)
             .ok_or_else(|| Error::InvalidInput(format!("{table}: no column {col_name}")))?
             .clone();
+        if dse_engine::WatermarkKind::of(&col.arrow_type)?.is_number() {
+            let scale = dse_source_oracle::reader::number_watermark_scale(&col.arrow_type)?;
+            let factor = 10i64.checked_pow(scale).ok_or(Error::Overflow)?;
+            let sql = dse_source_oracle::sql::build_number_watermark_max_query(
+                &t.schema.owner,
+                &t.schema.table,
+                &col.name,
+            )?;
+            // `MAX(wm) * 10^scale` is an integer below 10^18 for a NUMBER(p <= 18, scale).
+            return self
+                .with_conn(move |c| {
+                    let v: Option<i64> = c.query_row_as(&sql, &[&factor]).map_err(err)?;
+                    Ok(v)
+                })
+                .await;
+        }
         let has_tz = col.oracle_type.has_explicit_tz();
         let tz = t.schema.timezone;
         let sql = format!(
@@ -559,10 +604,13 @@ mod tests {
 
     #[test]
     fn watermark_ms_become_rfc3339() {
-        let s = translate(&split(SplitPayload::Watermark {
-            lower: Some(json!(1_766_000_000_000_i64)),
-            upper: Some(json!(1_766_000_060_000_i64)),
-        }))
+        let s = translate(
+            &split(SplitPayload::Watermark {
+                lower: Some(json!(1_766_000_000_000_i64)),
+                upper: Some(json!(1_766_000_060_000_i64)),
+            }),
+            false,
+        )
         .unwrap();
         assert_eq!(
             s.payload,
@@ -571,10 +619,13 @@ mod tests {
                 upper: Some(json!("2025-12-17T19:34:20+00:00")),
             }
         );
-        let open = translate(&split(SplitPayload::Watermark {
-            lower: None,
-            upper: Some(json!(0)),
-        }))
+        let open = translate(
+            &split(SplitPayload::Watermark {
+                lower: None,
+                upper: Some(json!(0)),
+            }),
+            false,
+        )
         .unwrap();
         assert_eq!(
             open.payload,
@@ -587,7 +638,52 @@ mod tests {
             lower: Some(1),
             upper: None,
         });
-        assert_eq!(translate(&serial).unwrap(), serial);
+        assert_eq!(translate(&serial, false).unwrap(), serial);
+    }
+
+    #[test]
+    fn numeric_watermark_bounds_stay_integer_positions() {
+        let s = translate(
+            &split(SplitPayload::Watermark {
+                lower: Some(json!(-1_250)),
+                upper: Some(json!(98_765)),
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            s.payload,
+            SplitPayload::Watermark {
+                lower: Some(json!(-1_250)),
+                upper: Some(json!(98_765)),
+            }
+        );
+        let open = translate(
+            &split(SplitPayload::Watermark {
+                lower: None,
+                upper: Some(json!(7)),
+            }),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            open.payload,
+            SplitPayload::Watermark {
+                lower: Some(json!(-dse_engine::NUMBER_WATERMARK_LIMIT)),
+                upper: Some(json!(7)),
+            }
+        );
+        // A time bound on a numeric table is refused, never guessed.
+        assert!(
+            translate(
+                &split(SplitPayload::Watermark {
+                    lower: Some(json!("2026-01-01T00:00:00Z")),
+                    upper: None,
+                }),
+                true,
+            )
+            .is_err()
+        );
     }
 }
 

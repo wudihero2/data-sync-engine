@@ -17,7 +17,7 @@
 //! of any schema registered with [`FakeOracle::create_table`].
 
 use crate::payload::{TableSchema, meta_datum};
-use crate::row::{Datum, Row, RowKey, datum_at, datum_epoch_ms, datums_to_array, sortable_key};
+use crate::row::{Datum, Row, RowKey, datum_at, datums_to_array, sortable_key};
 use crate::testkit::{LotView, lot_key, lot_row, lot_schema, lot_view};
 use crate::traits::BackupRetention;
 use crate::traits::{
@@ -125,10 +125,12 @@ impl OracleTableState {
         self.key_idx.iter().map(|i| row[*i].clone()).collect()
     }
 
-    fn watermark_ms(&self, row: &[Datum]) -> Option<i64> {
+    /// Watermark position of `row` (see [`crate::WatermarkKind`]).
+    fn watermark_pos(&self, row: &[Datum]) -> Option<i64> {
         let w = self.schema.watermark_column.as_deref()?;
         let i = self.schema.column_index(w)?;
-        datum_epoch_ms(&row[i], &self.schema.columns[i].data_type)
+        let dt = &self.schema.columns[i].data_type;
+        crate::row::datum_watermark_pos(&row[i], dt, crate::WatermarkKind::of(dt).ok()?)
     }
 }
 
@@ -239,6 +241,8 @@ pub struct FakeOracle {
     clock: Arc<dyn Clock>,
     inner: Arc<Mutex<FakeOracleInner>>,
     mirrors: Mutex<Vec<Arc<FakeOracle>>>,
+    /// `max_watermark` calls (each is a `MAX(wm)` query on a real source).
+    max_watermark_calls: std::sync::atomic::AtomicU64,
 }
 
 impl FakeOracle {
@@ -266,7 +270,14 @@ impl FakeOracle {
                 scn_per_tx: false,
             })),
             mirrors: Mutex::new(Vec::new()),
+            max_watermark_calls: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// How many `MAX(watermark)` reads were made (load-budget tests).
+    pub fn max_watermark_calls(&self) -> u64 {
+        self.max_watermark_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Make reads of exactly `SplitPayload::Serial { lower: Some(lo), upper: Some(hi) }` fail
@@ -953,7 +964,7 @@ impl Source for FakeOracleReader {
                 let lo = lower.as_ref().and_then(|v| v.as_i64());
                 let hi = upper.as_ref().and_then(|v| v.as_i64());
                 data(&|_, r| {
-                    tbl.watermark_ms(r)
+                    tbl.watermark_pos(r)
                         .is_some_and(|w| lo.is_none_or(|l| w > l) && hi.is_none_or(|h| w <= h))
                 })
             }
@@ -1022,11 +1033,13 @@ impl EngineSource for FakeOracle {
     }
 
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
+        self.max_watermark_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let g = self.inner.lock().unwrap();
         Ok(g.tables.get(table).and_then(|t| {
             t.source_rows
                 .values()
-                .filter_map(|r| t.watermark_ms(r))
+                .filter_map(|r| t.watermark_pos(r))
                 .max()
         }))
     }

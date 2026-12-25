@@ -1401,6 +1401,15 @@ impl DynamicPipelineLoader {
                 existing.max_wait_ms = tbl.max_wait_ms;
                 changed = true;
             }
+            // An approved change of the acknowledgement applies to the next BatchIncr round.
+            if existing.accept_dst_fallback_risk != tbl.accept_dst_fallback_risk {
+                existing.accept_dst_fallback_risk = tbl.accept_dst_fallback_risk;
+                changed = true;
+            }
+            if existing.accept_late_commit_risk != tbl.accept_late_commit_risk {
+                existing.accept_late_commit_risk = tbl.accept_late_commit_risk;
+                changed = true;
+            }
             if existing.tuning != tbl.tuning {
                 existing.tuning = tbl.tuning.clone();
                 ora_source.set_chunk_override(table_name, &tbl.tuning);
@@ -2171,6 +2180,7 @@ mod tests {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            accept_late_commit_risk: false,
             layout: Default::default(),
             number_overrides: Default::default(),
             key_reconcile: Default::default(),
@@ -2212,6 +2222,7 @@ mod tests {
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
+                accept_late_commit_risk: false,
                 layout: Default::default(),
                 number_overrides: Default::default(),
                 key_reconcile: Default::default(),
@@ -2613,6 +2624,9 @@ mod tests {
             hole_suspect_after: None,
             tuning: Default::default(),
             cdc_capture: Default::default(),
+            accept_dst_fallback_risk: false,
+            accept_late_commit_risk: false,
+            watermark_indexed: None,
         })
         .unwrap();
         ora_src.register("mfg__lot_hist", src_schema, None);

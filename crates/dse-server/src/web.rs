@@ -689,6 +689,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
 
     let mut dst_risk_tables = std::collections::BTreeSet::new();
     let mut tied_risk_tables = std::collections::BTreeSet::new();
+    let mut late_risk_tables = std::collections::BTreeSet::new();
     if let Ok(cfg_tables) = state.config_repo.list_tables().await {
         for t in cfg_tables {
             if t.item.accept_dst_fallback_risk {
@@ -696,6 +697,9 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             }
             if t.item.accept_tied_order_risk {
                 tied_risk_tables.insert(t.item.name.clone());
+            }
+            if t.item.accept_late_commit_risk {
+                late_risk_tables.insert(t.item.name.clone());
             }
             table_source.insert(t.item.name.clone(), t.item.source.clone());
             table_names.insert(t.item.name);
@@ -749,6 +753,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
         };
         let accept_dst_fallback_risk = dst_risk_tables.contains(&table);
         let accept_tied_order_risk = tied_risk_tables.contains(&table);
+        let accept_late_commit_risk = late_risk_tables.contains(&table);
         tables.push(TableMetricRow {
             table,
             pending_splits,
@@ -758,6 +763,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             suspect_holes: sum.suspect_hole_count as u64,
             accept_dst_fallback_risk,
             accept_tied_order_risk,
+            accept_late_commit_risk,
         });
     }
 
@@ -1760,6 +1766,11 @@ fn tuning_fields(t: &dse_core::TableTuning) -> Vec<TuningFieldView> {
         ),
         f("incr_overlap_secs", num(t.incr_overlap_secs), "300"),
         f("incr_safety_secs", num(t.incr_safety_secs), "5"),
+        f(
+            "incr_overlap_units",
+            num(t.incr_overlap_units),
+            "required for a NUMBER watermark",
+        ),
     ]
 }
 
@@ -1784,6 +1795,8 @@ struct TuningForm {
     incr_overlap_secs: Option<String>,
     #[serde(default)]
     incr_safety_secs: Option<String>,
+    #[serde(default)]
+    incr_overlap_units: Option<String>,
 }
 
 impl TuningForm {
@@ -1800,6 +1813,7 @@ impl TuningForm {
             chunk_column: opt_non_empty(self.chunk_column),
             incr_overlap_secs: parse_opt_u64("incr_overlap_secs", self.incr_overlap_secs)?,
             incr_safety_secs: parse_opt_u64("incr_safety_secs", self.incr_safety_secs)?,
+            incr_overlap_units: parse_opt_u64("incr_overlap_units", self.incr_overlap_units)?,
         };
         t.validate()?;
         Ok(t)
@@ -1995,6 +2009,7 @@ async fn tables_create(
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        accept_late_commit_risk: false,
         layout,
         number_overrides: Default::default(),
         key_reconcile: Default::default(),
@@ -2185,6 +2200,7 @@ async fn tables_edit(
         cdc_capture: existing.item.cdc_capture,
         accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
         accept_tied_order_risk: existing.item.accept_tied_order_risk,
+        accept_late_commit_risk: existing.item.accept_late_commit_risk,
         // Identity-level: any change flows through request_identity_change below.
         layout,
         number_overrides: existing.item.number_overrides,
@@ -6716,6 +6732,7 @@ async fn requests_convert(
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        accept_late_commit_risk: false,
         layout: Default::default(),
         number_overrides: Default::default(),
         key_reconcile: Default::default(),
