@@ -2,6 +2,8 @@
 
 `docs/bench/oracle-load-baseline.json` is the reference for `scripts/oracle-load-diff.py` and for `scripts/it.sh --oracle-profile` (see [testing](../testing.md), "Oracle load profile and baseline diff"). It combines two runs each of `oracle-source`, `oracle-reconcile`, `oracle-dq` and `pipeline-time` (`DSE_IT_SHORT=1`, standard fixture data, Oracle 23ai Free in Colima). The branch is `ora-load`, which adds session tagging (`MODULE 'dse'`, `ACTION <job kind>`, `CLIENT_IDENTIFIER <worker id>`).
 
+**Refreshed (second version)** on the `ora-load` tree with `integ-failed` merged and the time-capture index hint (see "Settle query plan flip", "Fix"). Reviewed reason: the hint and the `INVISIBLE`-index filter change the text of the four time-capture range statements and of the index metadata query, and the merge brought statements from `integ-failed` (time reconcile, `TD_*`/`TR_*` tests) that showed as `NEW`. A single new run of `oracle-source` or `pipeline-time` against it shows 0 `NEW` and 0 flags. The sections below up to "Per-statement diff" describe the first version (before the merge); "Index hint: live before and after" compares the two versions.
+
 ## Session tagging: before and after
 
 Before means the base `integ-failed` (6611934) with the harness only; after means the same plus session tagging. There were two runs per side, and each profile is the per-cursor `V$SQL` delta of the step. *Private* statements carry the run's own owner in their text, so their cursors are new in every run. The others are on public objects (`DUAL`, `V$` and `DBA_` views) and share cursors, and their hard-parse counts move with shared-pool churn: two runs of the base code gave 262 and 478 loads in `oracle-source`.
@@ -37,7 +39,7 @@ Profile cost: each read takes about 1 s (at most 3,000 child cursors; about 350 
 
 ## Settle query plan flip
 
-**Statement** (`sql:917b1980ba6bd5ac`, `build_time_cdc_bucket_count_query` in `dse-source-oracle` `sql.rs`, called once per `sweep_interval` (60 s) per time-capture table through `time_bucket_counts`):
+**Statement** (`sql:917b1980ba6bd5ac` before the fix below, `build_time_cdc_bucket_count_query` in `dse-source-oracle` `sql.rs`, called once per `sweep_interval` (60 s) per time-capture table through `time_bucket_counts`):
 
 ```sql
 SELECT TRUNC("CDC_CREATED_AT", 'MI') AS bucket_ts, COUNT(*) AS row_cnt
@@ -66,9 +68,125 @@ SELECT TRUNC("CDC_CREATED_AT", 'MI') AS bucket_ts, COUNT(*) AS row_cnt
 
 With every statistics state, a cursor parsed for a normal 2 h window picks the range scan. The bad case is a hard parse while the window covers (nearly) the whole table: a newly created or migrated queue table, a table a purge emptied, or a restart right after such a period. The cursor then keeps the fast full scan as the table grows. Every 60 s sweep then reads the whole index, about 30× the gets here, and growing with the table. A busy queue table with millions of rows means tens of thousands of gets per table per minute. Adaptive cursor sharing did not correct it: after 12 more executions the cursor was still `IS_BIND_SENSITIVE = Y`, `IS_BIND_AWARE = N`. A gather or aging of the cursor would end it eventually. The test sees the same mechanism, only on a 3-row table where it costs nothing.
 
-**Proposed fix (not applied; product SQL unchanged pending review).** Give the settle query a fixed access path: `SELECT /*+ INDEX_RS_ASC(q ("CDC_CREATED_AT")) */ … FROM "<owner>"."<queue>" q WHERE …` (the column-list form needs no index name). Measured above, the hint gave 14 to 15.7 gets/exec on the 2 h window in every statistics state, against 16.7 to 46.3 for the default plan. Over a window covering the whole table it gave 482 against 488 for the fast full scan, so a range scan never costs more gets than the fast full scan. For `TIMESTAMP WITH TIME ZONE` columns the predicate is on `SYS_EXTRACT_UTC(col)`, so the hint has to be `INDEX_RS_ASC(q)` (any range scan) or name the function-based index; that variant is not measured yet. The text changes once per table (one hard parse), and the literal-variation check is unaffected. A statistics precondition does not help: with every statistics state the plan still follows the binds peeked at hard parse. `build_time_cdc_rowid_list_query` and `build_time_cdc_range_query` share the predicate and are run with narrow fast-path windows (`max_span` 5 min); a hard parse during a wide catch-up has the reverse risk and needs the same review.
+### Fix: index range-scan hint on the four time-capture range statements
 
-The diff tool keeps flagging this flip. It is not only a tiny-table effect, so treating the fast full scan as a known alternative would hide a real production risk.
+The four statements that read the queue table by a `created_at` window now carry a fixed hint that pins the range scan on the `created_at` index (`time_cdc_index_hint` in `dse-source-oracle` `sql.rs`; the table gets alias `q`):
+
+| Statement | Builder | Window |
+|---|---|---|
+| A settle bucket counts (`sql:917b1980ba6bd5ac` before) | `build_time_cdc_bucket_count_query` | whole settle window (2 h) every `sweep_interval` |
+| B ROWID list, `ROWNUM <= :3` | `build_time_cdc_rowid_list_query` | settle backfill of one bucket |
+| C fast range read | `build_time_cdc_range_query` | at most `max_span` (5 min) |
+| D range estimate, `ROWNUM <= :3` | `build_time_cdc_range_estimate_query` | oversized fast window, before a split |
+
+| `created_at` type | Hint | Why |
+|---|---|---|
+| `TIMESTAMP`, `DATE` | `/*+ INDEX_RS_ASC(q ("CDC_CREATED_AT")) */` | column-list form, so the index name does not matter |
+| `TIMESTAMP WITH TIME ZONE` | `/*+ INDEX_RS_ASC(q) */` | the index key is Oracle's hidden `SYS_NCnnnnn$` column (`SYS_EXTRACT_UTC(col)`). Oracle silently ignores a column-list hint here (measured: with it, a wide-peeked cursor still went to a full table scan). The generic form asks for a range scan of a usable index; only the `created_at` index matches the predicate. |
+| `TIMESTAMP WITH LOCAL TIME ZONE` | none | see "LTZ queue tables" below |
+
+Each statement keeps one text per table and column type (binds only); the Tier 0 test `time_cdc_range_statements_carry_created_at_index_hint` checks the hint in all four builders for every type, and the exact-text tests pin the full statements.
+
+**Measured** on the disposable 150,000-row, 3-day queue table (`DSE_IT_*_PF`, dropped afterwards) for each statistics state (fresh, none, stale at 3 rows, stale at 2 h of rows, gathered at 0 rows). Windows: A 2 h, B/C/D 5 min (B capped at 10,001 rows). *Wide-peeked* means the cursor was first parsed with a window covering the whole table and then run 3 times with the normal window. *Whole table* means the window itself covers all 150,000 rows. Gets per execution, range over the five statistics states:
+
+| Stmt | Type | Normal window: default → hint | Wide-peeked: default → hint | Whole table: hint vs forced full / fast full scan |
+|---|---|---|---|---|
+| A | TIMESTAMP | 14.3–46 → 14–14.7 | 14–**483** (IFFS) → 14 | 433–435 vs IFFS 483–485 |
+| A | TSTZ | 14.7–46.7 → 14.7–46.7 | 14–**2140** (FTS) → 14 | 435–437 vs FTS 2141+ |
+| B | TIMESTAMP | 3.3–32.3 → 3–3.7 | 3 → 3 | 30–32 vs IFFS 46–48 |
+| B | TSTZ | 4–29.7 → 3.7–29.7 | 3 → 3 | 32–34 vs IFFS 49+ |
+| C | TIMESTAMP | 7–9 → 7–7.7 | 7–**2131** (FTS) → 7 | **2517–2519** vs FTS 2130–2133 |
+| C | TSTZ | 6.7–8.7 → 6.7–13.3 | 6–**2140** (FTS) → 6 | **2548–2550** vs FTS 2139–2144 |
+| D | TIMESTAMP | 3.3–32.3 → 3–3.7 | 3 → 3 | 30–32 vs IFFS 47–49 |
+| D | TSTZ | 4–33 → 3.7–4.3 | 3 → 3 | 32–34 vs IFFS 50–52 |
+
+(The upper ends near 30–47 in the normal-window columns are the "no statistics" state, where dynamic sampling adds its own gets to the first execution.)
+
+Results:
+
+* With the hint every statement uses `INDEX RANGE SCAN` in every case, and a wide-peeked cursor no longer flips: A stays at 14 gets instead of 483 (TIMESTAMP) or 2,140 (TSTZ) for every later sweep, C at 7 instead of 2,131.
+* A, B and D never use more gets than the fast full scan, also over the whole table.
+* **One exception: C over a window covering the whole table** costs about 18% more gets than a full table scan (2,517 vs 2,130), because it reads every row through the index. C's window is capped at `max_span` (5 min), so this needs a queue table holding no more than 5 minutes of rows, where the absolute cost is small. Without the hint the same full-table window, if it is the first parse, fixes a full scan for every later 5-minute read (2,131 vs 7 gets here). The hint is kept on C.
+* D (range estimate) shares the predicate and a production caller (`estimate_time_range` in `dse-pipeline`), so it got the same hint and was measured the same way (third experiment).
+
+**Precondition.** The hint needs a visible, usable index leading on `created_at`. Attach refuses a time-capture table without one: `SourceSchema::with_time_cdc_table` (`dse-source-oracle` `schema.rs`) returns `requires a usable index with leading column CDC_CREATED_AT: without a visible, usable index … every settle sweep … and every fast range read scans the whole queue table, and the statements' index hint cannot help`. The dry run (`time_cdc_dry_run`) reports the same check as `created_at_index` in `bootstrap` `time_preflight_checks` and in `migrate-plan` (`PREFLIGHT_CHECKS`, "the queue table has an index starting with CDC_CREATED_AT"). The index metadata read now also leaves out `INVISIBLE` indexes (it already left out `UNUSABLE` ones), because the optimizer and the hint ignore them; before, an invisible index passed the check.
+
+**LTZ queue tables (finding, not changed).** For `TIMESTAMP WITH LOCAL TIME ZONE` the predicate `"COL" > FROM_TZ(:1, 'UTC')` compares the column as a zoned value, so Oracle converts the column and can never range-scan the index. Every statement reads the whole index or table in every case: A and B 433–505 gets (fast full or full index scan), C 2,130 (full table scan), for a 2 h or 5 min window. A range-scan hint makes it worse (A and B 482–2,130, full table scan), so LTZ gets no hint. Writing the bound as `"COL" > CAST(FROM_TZ(:1, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)` lets the index work: with the column-list hint A 14, B 3, C 7 gets in every statistics state and wide-peeked, and over the whole table A 433 vs 499, B 30 vs 47, C 2,517 vs 2,139 (the same C exception). That is a predicate change with its own correctness review (session time zone, DST), so it is recommended and not applied here.
+
+The diff tool flags any `FULLSCAN` on these statements. With the hint a fast full or full scan on them is a regression (for example a missing or invisible index), not the old flip.
+
+## Index hint: live before and after
+
+First baseline version (`b`, before the merge, no hint) against the refreshed one (`n`, two runs each; `oracle-reconcile` from the two passing runs). Rows are the hinted statements paired by text without the hint and alias; `(no base)` rows are tests from the `integ-failed` merge. Gets, CPU and rows are per execution; executions follow the CDC polling time.
+
+#### oracle-source
+
+| stmt | old key → new key | exec o/n | gets/exec o/n | CPU us/exec o/n | rows/exec o/n | plan o → n |
+|---|---|---|---|---|---|---|
+| D estimate TS | `sql:6bc53ebeb4782d3f` → `sql:32f9c65ba1f87168` | 4/4 | 2.0/2.0 | 218/302 | 1.0/1.0 | IRS → IRS |
+| C range TS | `sql:cd7befb79078fe3e` → `sql:3ae6c0f0cbaad1b1` | 2/2 | 59.5/48.0 | 2656/4384 | 3.0/3.0 | FTS → TABR+IRS |
+| C range TS | `sql:78b1d62484d09b8a` → `sql:b47ff11a4e754760` | 2/2 | 62.0/51.5 | 3484/2958 | 2.0/2.0 | FTS → TABR+IRS |
+| C range TS | `sql:0c4762daf09687ff` → `sql:6f2b65c8831ddce6` | 6/6 | 25.3/18.5 | 1001/1219 | 2.7/2.7 | FTS → TABR+IRS |
+| C range TS | `sql:1fd09e2cf8f9d20c` → `sql:983af98f66b27791` | 4/4 | 35.5/27.5 | 1667/1390 | 3.5/3.5 | FTS → TABR+IRS |
+| B rowid TS | `sql:718cebed34e33a32` → `sql:4561dea846de0328` | 2/2 | 11.0/11.0 | 383/549 | 2.0/2.0 | IRS → IRS |
+| B rowid TS | `sql:68094f20acb88bf6` → `sql:77ba40a6db4f4f45` | 6/6 | 2.3/2.3 | 114/12 | 4.0/4.0 | IRS → IRS |
+| A bucket TS | `sql:c456e532fe99d4e5` → `sql:6631add2ed00950d` | 2/2 | 10.0/10.0 | 390/600 | 2.0/2.0 | IRS → IRS |
+| A bucket TS | `sql:a06ac69ea92d8c7b` → `sql:3c725520bddb92d1` | 2/2 | 18.0/18.0 | 313/510 | 4.0/4.0 | IRS → IRS |
+| A bucket TS | `sql:8f21b7eb7db08cad` → `sql:0d4263be0bb21d35` | 6/6 | 4.7/4.7 | 346/187 | 1.0/1.0 | IRS → IRS |
+| C range TSTZ | `sql:efd1f0868f78226f` → `sql:80de835f8720369f` | 2/2 | 71.0/66.0 | 2612/3022 | 2.0/2.0 | FTS → TABR+IRS |
+| A bucket TSTZ | `sql:1d2637bdc92843f4` → `sql:63f49ec64f9579bf` | 2/2 | 18.5/12.0 | 404/680 | 2.0/2.0 | FTS → IRS |
+| A bucket TSTZ | `sql:35d06153ad4dee4c` → `sql:8378c906dee89e2d` | 2/2 | 17.0/9.0 | 1342/1810 | 121.0/121.0 | FTS → IRS |
+
+#### pipeline-time
+
+| stmt | old key → new key | exec o/n | gets/exec o/n | CPU us/exec o/n | rows/exec o/n | plan o → n |
+|---|---|---|---|---|---|---|
+| D estimate TS | `sql:722ae6f65a341810` → `sql:f81150d4f656cc50` | 4/5 | 6.0/5.0 | 1294/2028 | 1.0/1.0 | IRS → IRS |
+| D estimate TS | `sql:da6db3fa4438a245` → `sql:006b3cd4b6702fcd` | 85/59 | 1.6/1.8 | 152/192 | 1.0/1.0 | IRS → IRS |
+| D estimate TS | `sql:e86aff874e419ab2` → `sql:890fb44ab969e6ca` | 64/55 | 2.8/2.9 | 244/443 | 1.0/1.0 | IRS → IRS |
+| D estimate TS | (no base) → `sql:af74227e27f83f65` | -/28 | -/1.7 | -/349 | -/1.0 | - → IRS |
+| D estimate TS | `sql:58e4cbc805313205` → `sql:57034db66fb07c78` | 7/4 | 3.9/6.0 | 874/1910 | 1.0/1.0 | IRS → IRS |
+| D estimate TS | `sql:12c438e5e5a92234` → `sql:44e9a4256ef842cd` | 10/8 | 5.8/6.5 | 668/1512 | 1.0/1.0 | IRS → IRS |
+| C range TS | `sql:02aaa6340b4dc454` → `sql:4ed4740dc1eb22b4` | 7/4 | 31.7/41.5 | 1101/1363 | 28.6/50.0 | FTS → TABR+IRS |
+| C range TS | `sql:c32fb20b0fd8c56d` → `sql:95e897a280c06bd1` | 2/3 | 91.0/54.3 | 3688/2426 | 93.0/62.0 | FTS → TABR+IRS |
+| C range TS | `sql:06764b747d0bb096` → `sql:84fb5d19b42c6f61` | 75/50 | 9.6/5.5 | 220/186 | 2.4/3.6 | FTS → TABR+IRS |
+| C range TS | `sql:e5e14c9b772ceef2` → `sql:304bf0201d7544c8` | 52/44 | 8.2/4.8 | 277/471 | 25.1/29.4 | FTS / TABR+IRS → TABR+IRS |
+| C range TS | (no base) → `sql:bbe83893a594d7c5` | -/17 | -/11.2 | -/720 | -/11.9 | - → TABR+IRS |
+| C range TS | `sql:ac070a6898ce3521` → `sql:8d8f2296aaa638b8` | 8/5 | 31.0/37.0 | 872/5856 | 19.0/30.4 | FTS → TABR+IRS |
+| B rowid TS | (no base) → `sql:d253e21cb3360822` | -/1 | -/11.0 | -/1237 | -/30.0 | - → IRS |
+| B rowid TS | `sql:e209fdb3f800a8ec` → `sql:dd590a75a1731e77` | 2/2 | 14.0/7.0 | 1764/2182 | 77.0/77.0 | IFFS → IRS |
+| A bucket TS | `sql:48c6eaf6db771d90` → `sql:06294996e90caa82` | 12/7 | 1.3/2.7 | 337/854 | 0.2/0.3 | IRS → IRS |
+| A bucket TS | `sql:610308cb17a2c5b9` → `sql:f7e847235cca660a` | 6/6 | 1.7/10.3 | 481/1629 | 0.0/0.3 | IRS → IRS |
+| A bucket TS | `sql:917b1980ba6bd5ac` → `sql:72c21f4ed2d2244b` | 4/5 | 24.0/17.8 | 2612/3292 | 0.2/0.8 | IRS → IRS |
+| A bucket TS | (no base) → `sql:e415583e32694ef3` | -/6 | -/7.7 | -/5808 | -/0.0 | - → IRS |
+| A bucket TS | `sql:3280e509b06eb0c9` → `sql:593893d72642b038` | 12/8 | 1.3/2.5 | 570/464 | 0.2/0.4 | IRS → IRS |
+| A bucket TS | `sql:f34d5f2160af1041` → `sql:3fdab618c07377d6` | 12/7 | 1.7/3.0 | 316/892 | 0.2/0.3 | IRS → IRS |
+
+#### oracle-reconcile
+
+| stmt | old key → new key | exec o/n | gets/exec o/n | CPU us/exec o/n | rows/exec o/n | plan o → n |
+|---|---|---|---|---|---|---|
+| D estimate TS | `sql:d0dab91184058c14` → `sql:af74227e27f83f65` | 6/6 | 4.3/4.3 | 491/641 | 1.0/1.0 | IRS → IRS |
+| C range TS | `sql:38f7a32526f8040e` → `sql:bbe83893a594d7c5` | 2/2 | 92.0/84.0 | 2426/15125 | 10.0/10.0 | FTS → TABR+IRS |
+| B rowid TS | `sql:2ab2b114ef74056c` → `sql:33dcf36f52c2620b` | 2/2 | 12.0/12.0 | 1573/2239 | 30.0/30.0 | IRS → IRS |
+| A bucket TS | `sql:4e75f6db7f077a3a` → `sql:e415583e32694ef3` | 11/11 | 4.6/4.9 | 607/1423 | 0.4/0.4 | IRS → IRS |
+| B rowid TSTZ | `sql:583eba93219b2d9a` → `sql:cbe1c68de9a529b1` | 8/8 | 4.8/4.8 | 391/591 | 2.0/2.0 | IRS → IRS |
+| A bucket TSTZ | `sql:c4b81512937041e6` → `sql:3026fc374cf18e21` | 4/4 | 25.0/19.2 | 1960/8577 | 3.0/3.0 | FTS → IRS |
+
+#### oracle-dq
+
+| stmt | old key → new key | exec o/n | gets/exec o/n | CPU us/exec o/n | rows/exec o/n | plan o → n |
+|---|---|---|---|---|---|---|
+| A bucket TS | `sql:dd4b6927fc5bf835` → `sql:249765623b9eb325` | 8/8 | 10.5/6.0 | 1358/757 | 2.5/2.5 | IFFS → IRS |
+
+Results:
+
+* No statement changed to a full scan. Every hinted statement uses `INDEX RANGE SCAN`. On these small test tables the fast range read (C) went from `TABLE ACCESS FULL` to an index range scan with table access by ROWID, with fewer gets (for example 9.6 to 5.5, 91 to 54). The TSTZ bucket counts went from a full scan to a range scan (18.5 to 12, 25 to 19.2). The `oracle-dq` bucket count went from a fast full scan to a range scan (10.5 to 6).
+* Gets rising above 2×: two settle bucket counts on near-empty tables, 1.3 to 2.7 and 1.7 to 10.3 gets per execution (0.2 to 0.3 rows). They stay under the 50-gets flag floor. CPU per execution rising above 3×: a range read with 8 and 5 executions (0.9 to 5.9 ms), under the 10 ms floor. Statements run 2 to 8 times on this VM vary that much between identical runs (see "Session tagging"), and neither is flagged by the diff tool.
+* The index metadata query (`… AND i.visibility = 'VISIBLE'`) keeps its gets (65 to 78 before, 68.5 to 83 after) and the same adaptive dictionary plans. Its CPU per execution rose (pipeline-time 1.1 to 5.7 ms, `oracle-reconcile` 18.9 to 56.8 ms) with hard parses: test DDL invalidates the cursor, and in `oracle-reconcile` 7 executions made 25 loads. CPU per load is similar (about 12 to 16 ms).
+* Test stability: 1 of 7 `oracle-reconcile` runs on this tree failed `time_reconcile_repairs_missed_settled_rows` with `no catch-up` (the stream must pass `now − 60 s` within 30 s; that run made 10 probes in 30 s against 14 to 17 in passing runs). The other 6 runs passed, and so did both `pipeline-time` runs. The hint does not change any result (only the access path), so this is treated as a timing flake of the test's 30 s limit.
+* Hard parses: one per new text and table, as before. There is no new literal pattern and no `LITERAL` flag.
+* Outside product SQL: the test helper `SELECT m.sid, m.value FROM v$mystat …` (a shared cursor on a public view) shows `GETS` 16 to 234 in `oracle-source` with 2 executions and a reload; its text and the product SQL around it are unchanged.
 
 ## Per-statement diff (base → this branch)
 
