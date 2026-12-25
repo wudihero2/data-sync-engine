@@ -1216,3 +1216,217 @@ async fn hole_reads_and_planning_reuse_oracle_cursors() {
     assert!(loads <= 21, "unexpected shared-pool cursor loads: {loads}");
     assert!(parses <= 4, "unexpected warm-session hard parses: {parses}");
 }
+
+#[tokio::test]
+async fn table_preflight_live_and_vsql_profile() {
+    let Some(env) = load_env() else {
+        return;
+    };
+    let owner = oracle::Connection::connect(&env.owner_user, &env.owner_pass, &env.dsn)
+        .expect("owner connect");
+    let _ = owner.execute("DROP TABLE PREFLIGHT_IT_TBL PURGE", &[]);
+    owner
+        .execute(
+            "CREATE TABLE PREFLIGHT_IT_TBL ( \
+               ID NUMBER(18) NOT NULL PRIMARY KEY, \
+               CODE VARCHAR2(32) NOT NULL UNIQUE, \
+               UPDATED_AT TIMESTAMP(6) NOT NULL, \
+               NOTE VARCHAR2(64) \
+             )",
+            &[],
+        )
+        .unwrap();
+    owner
+        .execute(
+            "CREATE INDEX IDX_PF_UPDATED_AT ON PREFLIGHT_IT_TBL (UPDATED_AT)",
+            &[],
+        )
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO PREFLIGHT_IT_TBL SELECT LEVEL, 'C' || LEVEL, SYSTIMESTAMP, 'ok' \
+             FROM dual CONNECT BY LEVEL <= :1",
+            &[&10],
+        )
+        .unwrap();
+    owner.commit().unwrap();
+    owner
+        .execute(
+            "BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, :1); END;",
+            &[&"PREFLIGHT_IT_TBL"],
+        )
+        .unwrap();
+    let grantee = dse_source_oracle::config::quote_ident(&env.reader_user).unwrap();
+    owner
+        .execute(
+            &format!("GRANT SELECT ON PREFLIGHT_IT_TBL TO {grantee}"),
+            &[],
+        )
+        .unwrap();
+
+    let reader_client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 100);
+    let owner_name = env.owner_user.clone();
+
+    // Run preflight twice on existing table + once on missing table to verify cursor reuse
+    let mut reports = Vec::new();
+    for _ in 0..2 {
+        let o = owner_name.clone();
+        let rep = reader_client
+            .connector()
+            .checkout()
+            .await
+            .unwrap()
+            .spawn(move |conn| {
+                dse_source_oracle::run_table_preflight(conn, &o, "PREFLIGHT_IT_TBL", chrono_tz::UTC)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        reports.push(rep);
+    }
+    let missing = {
+        let o = owner_name.clone();
+        reader_client
+            .connector()
+            .checkout()
+            .await
+            .unwrap()
+            .spawn(move |conn| {
+                dse_source_oracle::run_table_preflight(
+                    conn,
+                    &o,
+                    "PREFLIGHT_IT_MISSING",
+                    chrono_tz::UTC,
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let rep = &reports[0];
+    assert!(rep.exists, "expected PREFLIGHT_IT_TBL to exist");
+    assert_eq!(rep.num_rows, Some(10));
+    assert!(rep.last_analyzed.is_some());
+    assert_eq!(rep.primary_key, vec!["ID".to_string()]);
+    assert_eq!(rep.unique_keys, vec![vec!["CODE".to_string()]]);
+    assert!(rep.has_usable_watermark_index);
+    assert!(
+        rep.watermark_index_candidates
+            .iter()
+            .any(|c| c.column_name == "UPDATED_AT"),
+        "expected UPDATED_AT in watermark_index_candidates: {:?}",
+        rep.watermark_index_candidates
+    );
+    assert!(!missing.exists, "missing table must report exists=false");
+
+    // Collect V$SQL and V$SQL_PLAN metrics for all 3 fixed-shape preflight statements
+    let dba_client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
+    let reader_schema = env.reader_user.to_ascii_uppercase();
+    let specs: [(&str, &str); 3] = [
+        ("ALL_TABLES", dse_source_oracle::PREFLIGHT_TABLE_SQL),
+        (
+            "ALL_CONSTRAINTS",
+            dse_source_oracle::PREFLIGHT_CONSTRAINTS_SQL,
+        ),
+        (
+            "ALL_IND_COLUMNS",
+            dse_source_oracle::PREFLIGHT_LEADING_INDEXES_SQL,
+        ),
+    ];
+
+    eprintln!(
+        "\n=== V$SQL PREFLIGHT LOAD PROFILE (schema={reader_schema}) ===\n\
+         | Statement | SQL_ID | Execs | ParseCalls | BufferGets/Exec | CPU_us/Exec | Rows/Exec | Plan Operations |"
+    );
+    for (label, sql_exact) in specs {
+        let schema_bind = reader_schema.clone();
+        let sql_bind = sql_exact.to_string();
+        let stats: Vec<(String, u64, u64, u64, u64, u64)> = dba_client
+            .connector()
+            .checkout()
+            .await
+            .unwrap()
+            .spawn(move |conn| {
+                let rows = conn
+                    .query_as(
+                        "SELECT sql_id, executions, parse_calls, buffer_gets, cpu_time, rows_processed \
+                         FROM v$sql \
+                         WHERE parsing_schema_name = :1 AND sql_fulltext LIKE :2",
+                        &[&schema_bind, &sql_bind],
+                    )
+                    .map_err(|e| Error::Backend(e.to_string()))?;
+                rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
+                    .collect()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+        let sql_ids: std::collections::BTreeSet<_> =
+            stats.iter().map(|(id, ..)| id.clone()).collect();
+        assert_eq!(
+            sql_ids.len(),
+            1,
+            "expected exactly 1 SQL_ID (fixed shape, no literal variation) for {label}, got {stats:?}"
+        );
+        let sql_id = sql_ids.into_iter().next().unwrap();
+        let execs: u64 = stats.iter().map(|r| r.1).sum();
+        let parses: u64 = stats.iter().map(|r| r.2).sum();
+        let gets: u64 = stats.iter().map(|r| r.3).sum();
+        let cpu: u64 = stats.iter().map(|r| r.4).sum();
+        let rows_proc: u64 = stats.iter().map(|r| r.5).sum();
+        let gets_per_exec = gets / execs.max(1);
+        let cpu_per_exec = cpu / execs.max(1);
+        let rows_per_exec = rows_proc / execs.max(1);
+
+        let sid_bind = sql_id.clone();
+        let plan_ops: Vec<(String, Option<String>, Option<String>)> = dba_client
+            .connector()
+            .checkout()
+            .await
+            .unwrap()
+            .spawn(move |conn| {
+                let rows = conn
+                    .query_as(
+                        "SELECT operation, options, object_name \
+                         FROM v$sql_plan \
+                         WHERE sql_id = :1 AND child_number = 0 \
+                         ORDER BY id",
+                        &[&sid_bind],
+                    )
+                    .map_err(|e| Error::Backend(e.to_string()))?;
+                rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
+                    .collect()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let ops_summary: String = plan_ops
+            .iter()
+            .filter(|(op, _, _)| op != "SELECT STATEMENT")
+            .take(8)
+            .map(|(op, opt, obj)| match (opt, obj) {
+                (Some(o), Some(n)) => format!("{op} {o}({n})"),
+                (Some(o), None) => format!("{op} {o}"),
+                (None, Some(n)) => format!("{op}({n})"),
+                (None, None) => op.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(" -> ");
+
+        eprintln!(
+            "| {label} | {sql_id} | {execs} | {parses} | {gets_per_exec} | {cpu_per_exec} | {rows_per_exec} | {ops_summary} |"
+        );
+        assert!(
+            execs >= 2,
+            "expected >=2 executions for {label}, got {execs}"
+        );
+        assert!(
+            rows_per_exec <= dse_source_oracle::PREFLIGHT_ROW_LIMIT as u64,
+            "unbounded rows/exec for {label}: {rows_per_exec}"
+        );
+    }
+
+    let _ = owner.execute("DROP TABLE PREFLIGHT_IT_TBL PURGE", &[]);
+}
