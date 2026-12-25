@@ -575,6 +575,10 @@ fn time_batches(table: &str, batches: Vec<TimeCdcBatch>) -> Vec<RecordBatch> {
         .into_iter()
         .map(|b| {
             if !b.dst_warnings.is_empty() {
+                dse_engine::ops_metrics::record_time_dst_ambiguous(
+                    table,
+                    b.dst_warnings.len() as u64,
+                );
                 tracing::warn!(
                     table,
                     rows = b.dst_warnings.len(),
