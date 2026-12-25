@@ -267,6 +267,10 @@ pub const ALLOWED_STRINGS: &[(&str, &str)] = &[
     ),
     ("U", "ALL_CONSTRAINTS.CONSTRAINT_TYPE unique key"),
     ("ENABLED", "ALL_CONSTRAINTS.STATUS"),
+    (
+        "BINARY",
+        "session init NLS_COMP / NLS_SORT (byte-order string comparison, config.rs)",
+    ),
 ];
 
 /// Numeric format model (`'FM9990.00'`, `'TM9'`, `'XXXXXXXX'`).

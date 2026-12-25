@@ -101,19 +101,24 @@ impl OracleConfig {
 }
 
 /// Build the deterministic session-initialization DDL statements so DATE,
-/// TIMESTAMP, and numeric decimal separators are read unambiguously.
+/// TIMESTAMP, and numeric decimal separators are read unambiguously, and string
+/// comparison and sorting are byte order (`BINARY`) like Doris, whatever the
+/// instance default (`LINGUISTIC` would order key ranges differently and stop
+/// range predicates from using a binary PK index).
 pub fn session_init_statements(tz: Tz) -> Vec<String> {
     vec![
         "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS'".into(),
         "ALTER SESSION SET NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6'".into(),
         "ALTER SESSION SET NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF6 TZH:TZM'".into(),
         "ALTER SESSION SET NLS_NUMERIC_CHARACTERS = '.,'".into(),
+        "ALTER SESSION SET NLS_COMP = 'BINARY'".into(),
+        "ALTER SESSION SET NLS_SORT = 'BINARY'".into(),
         format!("ALTER SESSION SET TIME_ZONE = '{tz}'"),
     ]
 }
 
-/// The five session statements as ONE anonymous PL/SQL block: one round trip
-/// (and one parse) per physical session instead of five.
+/// The session statements as ONE anonymous PL/SQL block: one round trip
+/// (and one parse) per physical session instead of one per statement.
 pub fn session_init_block(tz: Tz) -> String {
     let mut out = String::from("BEGIN\n");
     for stmt in session_init_statements(tz) {
@@ -610,10 +615,12 @@ mod tests {
     fn session_init_includes_nls_and_timezone() {
         let tz = parse_iana_tz("America/Los_Angeles").unwrap();
         let stmts = session_init_statements(tz);
-        assert_eq!(stmts.len(), 5);
+        assert_eq!(stmts.len(), 7);
         let block = session_init_block(tz);
         assert!(block.starts_with("BEGIN") && block.ends_with("END;"));
-        assert_eq!(block.matches("EXECUTE IMMEDIATE").count(), 5);
+        assert_eq!(block.matches("EXECUTE IMMEDIATE").count(), 7);
+        assert!(block.contains("NLS_COMP = ''BINARY''"), "{block}");
+        assert!(block.contains("NLS_SORT = ''BINARY''"), "{block}");
         assert!(block.contains("NLS_DATE_FORMAT = ''YYYY-MM-DD HH24:MI:SS''"));
         assert!(
             stmts
