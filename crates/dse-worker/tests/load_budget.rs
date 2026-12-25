@@ -116,6 +116,14 @@ impl WorkQueue for Counting {
         self.hit("WorkQueue::fail")?;
         self.inner.fail(lease, retryable).await
     }
+    async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
+        self.hit("WorkQueue::item_state")?;
+        self.inner.item_state(split_id).await
+    }
+    async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
+        self.hit("WorkQueue::cancel_pending")?;
+        self.inner.cancel_pending(split_id, reason).await
+    }
 }
 
 #[async_trait]
