@@ -154,6 +154,10 @@ pub struct SourceCreateArgs {
     /// Optional default Oracle schema owner when acting as a mirror in a source group.
     #[arg(long)]
     pub default_owner: Option<String>,
+    /// Age in seconds after which a CDC hole of a table fed by this source is flagged suspect
+    /// (60..=604800, default 3600). Set it above the source's longest transaction.
+    #[arg(long)]
+    pub hole_suspect_after_secs: Option<u64>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -195,6 +199,51 @@ pub struct TableCreateArgs {
     /// Optional metadata column name overrides (`KEY=PHYSICAL_NAME`, repeatable).
     #[arg(long = "meta", value_name = "KEY=NAME")]
     pub meta_overrides: Vec<String>,
+    #[command(flatten)]
+    pub tuning: TuningArgs,
+}
+
+/// Per-table tuning (empty = worker default); bounds are checked by the server.
+#[derive(Debug, Args, Default)]
+pub struct TuningArgs {
+    /// DataInit rewind before the snapshot, seconds (60..=604800, default 1800).
+    #[arg(long)]
+    pub rewind_window_secs: Option<u64>,
+    /// CDC flush row limit (100..=1000000, default: worker batch size).
+    #[arg(long)]
+    pub max_rows: Option<u64>,
+    /// CDC flush byte limit (1 MiB..=1 GiB, default 64 MiB).
+    #[arg(long)]
+    pub max_bytes: Option<u64>,
+    /// Minimum CDC poll interval in ms (200..=60000); a running stream applies it without a restart.
+    #[arg(long)]
+    pub poll_interval_ms: Option<u64>,
+    /// Ceiling of the idle backoff of a quiet stream in ms (default 5000, up to 300000).
+    #[arg(long)]
+    pub poll_max_ms: Option<u64>,
+    /// Snapshot chunk method: `sample_block`, `extents`, `histogram` or `index_ffs`.
+    #[arg(long)]
+    pub chunk_method: Option<String>,
+    /// Column to chunk the snapshot on (IOT, view, poorly sampled table).
+    #[arg(long)]
+    pub chunk_column: Option<String>,
+    /// Batch-incremental overlap re-read before the watermark, seconds (default 300).
+    #[arg(long)]
+    pub incr_overlap_secs: Option<u64>,
+    /// Batch-incremental safety buffer behind now, seconds (default 5).
+    #[arg(long)]
+    pub incr_safety_secs: Option<u64>,
+}
+
+#[derive(Debug, Args)]
+pub struct TableTuningArgs {
+    pub name: String,
+    #[command(flatten)]
+    pub tuning: TuningArgs,
+    /// Start from the worker defaults instead of the table's current tuning (fields not given
+    /// are cleared).
+    #[arg(long, default_value_t = false)]
+    pub reset: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -221,6 +270,11 @@ pub enum TablesAction {
     /// to `time` runs the preflight (created-at index, log `cdc_rowid`) and refuses on failure;
     /// a running CDC stream restarts itself with the new settings within about 30 s.
     CdcCapture(TableCdcCaptureArgs),
+    /// Set per-table tuning (rewind window, flush rows/bytes, poll interval, chunk method and
+    /// column, batch-incremental overlap). Fields not given keep their current value
+    /// (`--reset` clears them). Single-operator; a running stream picks up the poll interval
+    /// within about 30 s without a restart.
+    Tuning(TableTuningArgs),
     /// Dry run of moving a serial CDC table to time capture: runs the checks of the
     /// `cdc-capture` preflight (created-at index, `cdc_rowid`, DST guard, settle window),
     /// reads the serial lag and open holes, and prints the ordered steps with their commands.

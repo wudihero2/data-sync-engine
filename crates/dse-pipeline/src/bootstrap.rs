@@ -35,6 +35,10 @@ pub struct TableSpec {
     pub ddl_options: DdlOptions,
     /// Optional per-table CDC flush `max_wait` override in milliseconds (200..=60000).
     pub max_wait_ms: Option<u64>,
+    /// Per-table tuning overrides (`SyncTableConfig::tuning`).
+    pub tuning: dse_core::TableTuning,
+    /// Suspect-hole threshold of the table's source (`SourceConfig::hole_suspect_after_secs`).
+    pub hole_suspect_after: Option<std::time::Duration>,
     /// How the CDC queue table is captured (serial `SERIAL_ID` or time capture) and the
     /// time-capture knobs.
     pub cdc_capture: CdcCaptureSpec,
@@ -264,6 +268,7 @@ pub async fn bootstrap_table(
         source_schema.clone(),
         schema.watermark_column.clone(),
     );
+    source.set_chunk_override(&spec.table, &spec.tuning);
     let ddl = table_ddl(
         &source_schema,
         Arc::clone(&schema),
@@ -413,6 +418,8 @@ impl BootstrapReport {
             meta_version: spec.meta_version,
             epoch_start_serial: None,
             max_wait_ms: spec.max_wait_ms,
+            tuning: spec.tuning.clone(),
+            hole_suspect_after: spec.hole_suspect_after,
             cdc_capture: spec.cdc_capture.clone(),
         }
     }
@@ -471,6 +478,7 @@ pub async fn bootstrap_into(
             )));
         }
         m.register(&spec.table, ms.clone(), rep.schema.watermark_column.clone());
+        m.set_chunk_override(&spec.table, &spec.tuning);
         if let Some(c) = &ms.cdc {
             entry.cdc_tables.insert(
                 dse_engine::EngineSource::source_name(*m).to_string(),
@@ -592,6 +600,8 @@ mod mirror_error_tests {
             },
             ddl_options: DdlOptions::default(),
             max_wait_ms: None,
+            hole_suspect_after: None,
+            tuning: Default::default(),
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,

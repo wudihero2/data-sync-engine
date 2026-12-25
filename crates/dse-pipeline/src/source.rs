@@ -33,6 +33,25 @@ pub struct SourceTable {
     pub schema: SourceSchema,
     /// Watermark column for BatchIncr, if the table is synced incrementally.
     pub watermark: Option<String>,
+    /// The table's chunk method and column override for snapshot planning
+    /// (`TableTuning::chunk_method`, `chunk_column`).
+    pub chunk: ChunkOverride,
+}
+
+/// Per-table snapshot chunk override (`None` fields: the planner's default order).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChunkOverride {
+    pub method: Option<dse_source_oracle::ChunkMethod>,
+    pub column: Option<String>,
+}
+
+impl ChunkOverride {
+    pub fn from_tuning(t: &dse_core::TableTuning) -> Self {
+        Self {
+            method: t.chunk_method.map(Into::into),
+            column: t.chunk_column.clone(),
+        }
+    }
 }
 
 type Tables = Arc<RwLock<HashMap<String, SourceTable>>>;
@@ -82,7 +101,24 @@ impl OracleEngineSource {
     /// Register (or replace) `table` with its source description.
     pub fn register(&self, table: &str, schema: SourceSchema, watermark: Option<String>) {
         if let Ok(mut g) = self.tables.write() {
-            g.insert(table.to_string(), SourceTable { schema, watermark });
+            let chunk = g.get(table).map(|t| t.chunk.clone()).unwrap_or_default();
+            g.insert(
+                table.to_string(),
+                SourceTable {
+                    schema,
+                    watermark,
+                    chunk,
+                },
+            );
+        }
+    }
+
+    /// Set the snapshot chunk method and column of a registered `table` (from its tuning).
+    pub fn set_chunk_override(&self, table: &str, tuning: &dse_core::TableTuning) {
+        if let Ok(mut g) = self.tables.write()
+            && let Some(t) = g.get_mut(table)
+        {
+            t.chunk = ChunkOverride::from_tuning(tuning);
         }
     }
 
@@ -303,6 +339,11 @@ impl EngineSource for OracleEngineSource {
             table,
             target_splits.max(1),
             timeout,
+        );
+        let requests = dse_source_oracle::planner::apply_chunk_override(
+            requests,
+            t.chunk.method,
+            t.chunk.column.as_deref(),
         );
         let mut splits = run_plan_fallbacks(table, &meta, &requests, |req| {
             let client = self.client.clone();

@@ -45,3 +45,12 @@ for mode in pg k8s; do
     fi
     promtool test rules "${tests[@]}"
 done
+
+# Standalone (non-Helm) files: the general file must never fire DseLeaderMissing without
+# dse_leader series (pg/local); the k8s-only file must fire when no leader reports.
+echo "[alerts-check] standalone"
+cp "$repo/deploy/monitoring/prometheus-rules.yaml" "$tmp/standalone-rules.yaml"
+cp "$repo/deploy/monitoring/prometheus-rules-k8s.yaml" "$tmp/standalone-k8s-rules.yaml"
+chmod 644 "$tmp"/standalone-*.yaml
+promtool check rules standalone-rules.yaml standalone-k8s-rules.yaml
+promtool test rules standalone-pg.yaml standalone-k8s.yaml

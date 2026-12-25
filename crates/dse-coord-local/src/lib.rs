@@ -273,6 +273,41 @@ impl WorkQueue for Local {
         rec.failure_reason = None;
         Ok(())
     }
+    async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
+        let now = self.clock.now();
+        let d = self.data.lock().await;
+        Ok(d.work.get(&split_id).map(|r| {
+            if r.done {
+                WorkItemState::Done
+            } else if r.failed {
+                WorkItemState::Failed
+            } else if d
+                .leases
+                .get(&format!("work:{split_id}"))
+                .is_some_and(|h| h.until > now)
+            {
+                WorkItemState::Leased
+            } else {
+                WorkItemState::Pending
+            }
+        }))
+    }
+    async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
+        let now = self.clock.now();
+        let mut d = self.data.lock().await;
+        let leased = d
+            .leases
+            .get(&format!("work:{split_id}"))
+            .is_some_and(|h| h.until > now);
+        match d.work.get_mut(&split_id) {
+            Some(rec) if !rec.is_terminal() && !leased => {
+                rec.failed = true;
+                rec.failure_reason = Some(reason.to_string());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 #[async_trait]
 impl TriggerDedup for Local {

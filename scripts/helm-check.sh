@@ -284,6 +284,15 @@ assert "ScaledObject" in keda_kinds, "keda enabled mode must render ScaledObject
 so = [d for d in keda_docs if doc_kind(d) == "ScaledObject"][0]
 assert "apiVersion: keda.sh/v1alpha1" in so
 assert "dse_work_queue_depth" in so, "KEDA ScaledObject must scale on dse_work_queue_depth"
+# Every server replica exports the same backlog gauge; summing across pods would count the
+# backlog once per replica and over-scale workers (load safety). Take max, never sum.
+m = re.search(r"(?m)^\s+query:\s*(.+)$", so)
+assert m, "KEDA ScaledObject must carry a Prometheus query"
+query = m.group(1)
+assert "max(dse_work_queue_depth" in query, f"KEDA query must use max(): {query}"
+assert not re.search(r"\bsum\s*(by\s*\([^)]*\)\s*)?\(\s*dse_work_queue_depth", query), (
+    f"KEDA query must not sum across server pods: {query}"
+)
 assert "dse-keda-dse-worker" in so or "dse-keda-worker" in so
 
 # 5. Ingress + TLS + OIDC

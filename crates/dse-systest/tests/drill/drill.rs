@@ -659,6 +659,7 @@ fn common_env(cmd: &mut Command, ctx_env: &ChaosEnv, log_db: &str, raw_db: &str,
         .env("DSE_DORIS_RAW_DB", raw_db)
         .env("DSE_DORIS_RAW_V_DB", v_db)
         .env("DSE_DORIS_REPLICATION_NUM", "1")
+        .env("DSE_DORIS_BUCKETS", "1")
         .env("DSE_ORACLE_PASSWORD", &ctx_env.mfga.password)
         .env("DSE_ORACLE_MFGB_PASSWORD", &ctx_env.mfgb.password);
     if let Some(be) = &ctx_env.doris_be_host {

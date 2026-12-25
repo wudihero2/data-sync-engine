@@ -33,6 +33,7 @@ fn table() -> SyncTableConfig {
         meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
         meta_columns_version: 1,
         max_wait_ms: None,
+        tuning: Default::default(),
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,

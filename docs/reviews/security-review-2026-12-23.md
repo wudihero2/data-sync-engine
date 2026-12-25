@@ -29,7 +29,7 @@ Follow-up to `2026-12-19-security-server-cli.md`. Method: read every route and i
 - `api_tokens_list` is unbounded (admin only). `/metrics` is unauthenticated and exposes table names.
 - Console error pages still render `Backend` error text (residual of #1; authenticated users only).
 - CLI does not check token file permissions.
-- Scheduled purge jobs carry no cutoff and always error, which is safe.
+- *(Corrected 2026-12-25)* Scheduled purge jobs derive their cutoff from `scheduled_fire_at - retention_days` (`crates/dse-worker/src/purge_executor.rs:345-352`) rather than carrying no cutoff; only approved purges require a fixed `before_time` / `before_serial` at approval time.
 - SyncTableConfig identifiers are validated later in the SQL builders (open since the 2026-12-19 review).
 
 ## Follow-up (sec-follow)

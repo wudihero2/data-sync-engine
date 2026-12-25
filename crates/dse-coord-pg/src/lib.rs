@@ -14,6 +14,10 @@ pub const COORD_TX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// failed history is never read (tested).
 #[doc(hidden)]
 pub const LEASE_POLL_SQL: &str = "SELECT w.id,w.split FROM dse_work w WHERE NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) ORDER BY est_rows DESC,id LIMIT $1 FOR UPDATE OF w SKIP LOCKED";
+/// One keyed row: the scheduler's `overlap_policy` probe (primary key lookups only).
+pub const ITEM_STATE_SQL: &str = "SELECT w.done,w.failed,EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) AS leased FROM dse_work w WHERE w.id=$1";
+/// Cancels at most one row, and only while it is pending (not leased, not terminal).
+pub const CANCEL_PENDING_SQL: &str = "UPDATE dse_work w SET failed=true,failure_reason=$1 WHERE w.id=$2 AND NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now())";
 /// Most leases renewed by one statement; 3,000 leases take 12 statements.
 pub const RENEW_BATCH: usize = 256;
 #[derive(Clone)]
@@ -392,6 +396,49 @@ impl WorkQueue for PgCoord {
         .await
         .map_err(err)?;
         tx.commit().await.map_err(err)
+    }
+    async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
+        let row = sqlx::query(ITEM_STATE_SQL)
+            .bind(split_id.to_string())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(row.map(|r| {
+            let (done, failed, leased): (bool, bool, bool) =
+                (r.get("done"), r.get("failed"), r.get("leased"));
+            if done {
+                WorkItemState::Done
+            } else if failed {
+                WorkItemState::Failed
+            } else if leased {
+                WorkItemState::Leased
+            } else {
+                WorkItemState::Pending
+            }
+        }))
+    }
+    async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
+        let id = split_id.to_string();
+        let mut tx = self.begin_tx().await?;
+        // Lock the row first: a concurrent `lease` holds it `FOR UPDATE` until its lease row
+        // commits, so the next statement (a fresh snapshot) sees that lease.
+        let locked = sqlx::query("SELECT 1 FROM dse_work WHERE id=$1 FOR UPDATE")
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(err)?;
+        if locked.is_none() {
+            return Ok(false);
+        }
+        let n = sqlx::query(CANCEL_PENDING_SQL)
+            .bind(reason)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?
+            .rows_affected();
+        tx.commit().await.map_err(err)?;
+        Ok(n == 1)
     }
 }
 #[async_trait]

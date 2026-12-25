@@ -182,43 +182,24 @@ WHERE b.__op = 'B' AND b.__batch_id BETWEEN {a} AND {b}
 
 ## 4. 中繼資料：PG 實作
 
-> 這是 `LeaseStore`、`WorkQueue`、`TriggerDedup`、`ConcurrencyLimiter`、`StateStore` 的 **PG 實作**所用的表。Doris / MinIO 實作的 StateStore 存的是同樣的內容（第 4.3 節的 `checkpoint`），格式依各自實作。
+> 這是 `ConfigStore`、`LeaseStore`、`WorkQueue`、`TriggerDedup`、`ConcurrencyLimiter`、`StateStore` 的 **PG 實作**所用的表（定義見 `crates/dse-coord-pg/migrations/` 與 `crates/dse-state-pg/migrations/`，完整儲存對照見 [system-guide.md](system-guide.md) 1～3 節）。Doris / S3 / SQLite 實作存的是同樣的邏輯資料，格式依各自實作。
 
-### 4.1 設定
+### 4.1 設定（ConfigStore）
+
+來源（`source:{名稱}`）、同步表（`sync_table:{名稱}`）、排程（`schedule:{名稱}`）、通知管道（`notify_channel:{名稱}`）、全域中繼資料命名（`meta_columns:global_profile`）、帳號與控制紀錄等設定統一以 key-value JSONB 存於 `dse_config`，搭配 `dse_config_version` 讓各 worker 輪詢偵測變更：
 
 ```sql
-CREATE TABLE source (
-    name            text PRIMARY KEY,              -- MFGA / MFGB / MES / DORIS_MAIN
-    kind            text NOT NULL,                 -- oracle / doris
-    source_group    text,                          -- mfg / mes（Oracle 才有）
-    dsn             text NOT NULL,
-    username        text NOT NULL,
-    secret_ref      text NOT NULL,                 -- 交給 SecretProvider
-    timezone        text,                          -- IANA，例如 Asia/Taipei（Oracle 才有）
-    dict_level      text,                          -- 偵測到的字典視圖層級：DBA / ALL / USER
-    max_sessions    int  NOT NULL DEFAULT 8,       -- 全域並行上限
-    hole_suspect_after interval NOT NULL DEFAULT '1 hour',
-    change_probe    boolean NOT NULL DEFAULT false, -- 變更偵測，預設關閉
-    enabled         boolean NOT NULL DEFAULT true
+CREATE TABLE dse_config (
+    key             text PRIMARY KEY,              -- 例如 source:MFGA、sync_table:mfg__mfg_lot_hist、schedule:...
+    version         bigint NOT NULL,               -- 樂觀鎖版本號
+    value           jsonb NOT NULL
 );
 
-CREATE TABLE sync_table (
-    id              bigserial PRIMARY KEY,
-    name            text UNIQUE NOT NULL,          -- mfg__mfg_lot_hist
-    source          text NOT NULL REFERENCES source,   -- 目前綁定的來源
-    mode            text NOT NULL,                 -- cdc / batch_incr / batch_full
-    epoch           int  NOT NULL DEFAULT 0,       -- 世代
-    src_table       text NOT NULL,                 -- MFG.LOT_HIST
-    cdc_table       text,                          -- MFG.LOT_HIST_CDC
-    uk_cols         text[] NOT NULL,
-    cfg             jsonb NOT NULL DEFAULT '{}',   -- 批次條件、輪詢間隔、切塊方法、水位欄位、seq_column、
-                                                   -- 重疊時間、log 保留天數、purge 方式、transform 清單、
-                                                   -- 凍結的中繼資料欄位映射（meta_columns）與版次（meta_columns_version）……
-    paused          boolean NOT NULL DEFAULT false,
-    updated_at      timestamptz NOT NULL DEFAULT now()
+CREATE TABLE dse_config_version (
+    singleton       boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    version         bigint NOT NULL
 );
 
--- 全域中繼資料命名組態存於 ConfigStore key `meta_columns:global_profile`（樂觀鎖版次控管）。
 -- 單表中繼資料欄位映射修訂歷史（只新增不修改，由 DB trigger 禁止 UPDATE / DELETE）：
 CREATE TABLE dse_meta_column_revision (
     table_name      text NOT NULL,
@@ -226,126 +207,83 @@ CREATE TABLE dse_meta_column_revision (
     names           jsonb NOT NULL,                -- 該版次凍結的 MetaColumnNames 覆寫對照
     changed_by      text NOT NULL,
     changed_at_ms   bigint NOT NULL,
-    reason          text NOT NULL,
+    reason          text,
     PRIMARY KEY (table_name, version)
 );
-
-CREATE TABLE schedule (
-    id              bigserial PRIMARY KEY,
-    sync_table_id   bigint REFERENCES sync_table,  -- NULL = 來源層級（例如 Purge）
-    job_kind        text NOT NULL,                 -- batch_incr / full / reconcile / dq / purge
-    cron            text NOT NULL,
-    tz              text NOT NULL,                 -- IANA
-    misfire_policy  text NOT NULL DEFAULT 'run_once',  -- run_once / skip
-    overlap_policy  text NOT NULL DEFAULT 'skip',      -- skip / queue / cancel_old
-    next_fire_at    timestamptz NOT NULL,
-    last_fire_at    timestamptz,
-    paused          boolean NOT NULL DEFAULT false
-);
-CREATE INDEX schedule_due ON schedule (next_fire_at) WHERE NOT paused;
-
--- TriggerDedup：同一個排程的同一個觸發時間只會有一筆
-CREATE TABLE schedule_fire (
-    schedule_id     bigint REFERENCES schedule,
-    fire_at         timestamptz,
-    job_id          bigint,
-    PRIMARY KEY (schedule_id, fire_at)
-);
 ```
+
+實際的排程進度存在 ConfigStore 的 `schedule-progress:{名稱}`（不會改動全域設定版本）：`schedule_version`、`through`（已評估到的時間），以及 `overlap_policy` 用的 `last_fire`（最近一次入列的觸發，工作 ID 由它算出）和 `queued`（最多一筆等上一輪結束的觸發）。兩個新欄位沒有值時不寫出，舊資料不需要搬移。`cancel_old` 只能取消還在排隊的上一輪（`WorkQueue::cancel_pending`）；上一輪已在執行時降級為 `queue`，並記入 `dse_schedule_overlap_total{outcome="cancel_downgraded"}`，詳見 runbook 1.5。
+
+主控台操作紀錄另存四張表：`dse_audit`（只新增 trigger，禁止 `UPDATE`／`DELETE`／`TRUNCATE`）、`dse_approval`、`dse_session`、`dse_api_token`。
 
 ### 4.2 協調
 
 ```sql
--- LeaseStore：以 key 為單位的租約（例如 'enum:mfg__mfg_lot_hist'、'leader'）
-CREATE TABLE lease (
+-- 全域遞增的 fencing token 序號
+CREATE SEQUENCE dse_fence;
+
+-- LeaseStore：以 key 為單位的租約（leader、work:{id}、lease:enum:{表}、table:{表}:maintenance、slot:...）
+CREATE TABLE dse_lease (
     key             text PRIMARY KEY,
-    owner           text,                          -- pod 名稱
-    lease_until     timestamptz,
-    token           bigint NOT NULL DEFAULT 0      -- fencing token，每次被取得 +1
+    owner           text NOT NULL,
+    token           bigint NOT NULL,
+    expires         timestamptz NOT NULL
 );
 
--- 工作（一次 DataInit、一次 Full、一次 Replay……）
-CREATE TABLE job (
-    id              bigserial PRIMARY KEY,
-    kind            text NOT NULL,
-    sync_table_id   bigint REFERENCES sync_table,
-    state           text NOT NULL DEFAULT 'pending',  -- pending / running / paused / done / failed / cancelled
-    params          jsonb NOT NULL DEFAULT '{}',
-    requested_by    text,
-    approved_by     text,                          -- 雙人覆核
-    created_at      timestamptz NOT NULL DEFAULT now(),
-    finished_at     timestamptz
+-- WorkQueue：工作與 split 項目（大塊先發索引）
+CREATE TABLE dse_work (
+    id              text PRIMARY KEY,
+    split           jsonb NOT NULL,
+    est_rows        numeric(20,0) NOT NULL,
+    done            boolean NOT NULL DEFAULT false,
+    failed          boolean NOT NULL DEFAULT false,
+    failure_reason  text
+);
+CREATE INDEX dse_work_pending ON dse_work (est_rows DESC, id) WHERE NOT done AND NOT failed;
+
+-- TriggerDedup：同一個排程的同一個觸發時間只會有一筆
+CREATE TABLE dse_fire (
+    schedule_id     text NOT NULL,
+    fire_at         timestamptz NOT NULL,
+    PRIMARY KEY (schedule_id, fire_at)
 );
 
--- WorkQueue：split
-CREATE TABLE split (
-    id              bigserial PRIMARY KEY,
-    job_id          bigint NOT NULL REFERENCES job,
-    payload         jsonb NOT NULL,                -- ROWID / index / 號碼 / 水位區間
-    est_rows        bigint,
-    state           text NOT NULL DEFAULT 'pending',  -- pending / leased / done / failed
-    owner           text,
-    lease_until     timestamptz,
-    token           bigint NOT NULL DEFAULT 0,
-    attempts        int  NOT NULL DEFAULT 0,
-    rows_written    bigint
-);
-CREATE INDEX split_pick ON split (job_id, est_rows DESC) WHERE state = 'pending';  -- 大塊先發（GSS）
-
--- ConcurrencyLimiter：全域上限
-CREATE TABLE concurrency_slot (
-    scope           text,                          -- 'oracle:MFGA' / 'doris:DORIS_MAIN' / 'datainit'
-    slot            int,
-    owner           text,
-    lease_until     timestamptz,
-    PRIMARY KEY (scope, slot)
+-- ConcurrencyLimiter：寫入閘門（table:{表}:write）、來源／叢集並行上限、meta:write 鎖
+CREATE TABLE dse_scope (
+    scope           text PRIMARY KEY,
+    slots           bigint NOT NULL
 );
 
-CREATE TABLE worker (
-    name            text PRIMARY KEY,
-    started_at      timestamptz NOT NULL,
-    heartbeat_at    timestamptz NOT NULL,
-    worker_no       int UNIQUE,                    -- 雪花 ID 的 worker 編號
-    version         text
+-- Worker 註冊與心跳
+CREATE TABLE dse_worker (
+    id              text PRIMARY KEY,
+    host            text NOT NULL,
+    version         text NOT NULL,
+    capabilities    jsonb NOT NULL DEFAULT '[]'::jsonb,
+    started_at      timestamptz NOT NULL DEFAULT now(),
+    heartbeat_at    timestamptz NOT NULL DEFAULT now(),
+    expires_at      timestamptz NOT NULL
 );
+CREATE INDEX dse_worker_expires ON dse_worker (expires_at);
 ```
 
 ### 4.3 狀態與紀錄
 
 ```sql
--- StateStore（PG 實作）：一張表一列，state 是 JSON
-CREATE TABLE checkpoint (
-    sync_table_id   bigint PRIMARY KEY REFERENCES sync_table,
-    token           bigint NOT NULL,               -- 寫入時 WHERE token <= :token
-    state           jsonb NOT NULL,                -- {hw, holes:[{id, first_seen}], log_batch, applied_batch,
-                                                   --  incr_watermark, datainit:{phase, P, W}, batch_size_now…}
-    updated_at      timestamptz NOT NULL DEFAULT now()
+-- StateStore（PG 實作）：一張表一列，寫入時比對 (token, write_seq) 擋掉舊持有者與遲到寫入
+CREATE TABLE dse_checkpoint (
+    table_name      text PRIMARY KEY,
+    token           numeric(20,0) NOT NULL,
+    write_seq       bigint NOT NULL DEFAULT 0,
+    state           jsonb NOT NULL
 );
 -- 引擎目前寫的 state 欄位（TableCheckpointState，新欄位都有預設值，舊 checkpoint 照常載入）：
 --   source_name, epoch, hw, holes:[{start, end, first_seen_ms}], last_batch_id, applied_batch_id,
---   incr_watermark_ms, rewind_apply_barrier（SwitchSource 套用屏障）,
+--   coverage_ms, incr_watermark_ms, rewind_apply_barrier（SwitchSource 套用屏障）,
 --   switch_hole:{start, end, switched_at_ms, close_after_ms}（Q56：切換留下、待關閉的範圍）,
 --   switch_hole_audit:[{table, source_name, epoch, start, end, rows_read, open_spans,
---                       switched_at_ms, closed_at_ms}]（已關閉的切換 hole，保留最近 16 筆）
-
-CREATE TABLE job_run (                             -- 每一次執行（主控台的工作頁、趨勢圖）
-    id              bigserial PRIMARY KEY,
-    job_id          bigint,
-    sync_table_id   bigint,
-    kind            text NOT NULL,
-    worker          text NOT NULL,
-    started_at      timestamptz NOT NULL,
-    finished_at     timestamptz,
-    status          text NOT NULL,                 -- running / ok / failed / cancelled
-    rows_read       bigint,
-    rows_written    bigint,
-    rows_by_op      jsonb,
-    from_pos        text,
-    to_pos          text,
-    stats           jsonb,
-    error           text
-);
-CREATE INDEX ON job_run (sync_table_id, started_at DESC);
+--                       switched_at_ms, closed_at_ms}]（已關閉的切換 hole，保留最近 16 筆）,
+--   time_capture, settle_window_secs, hw_ts_micros_min（time capture 模式專用，serial 表省略）
 
 CREATE TABLE dq_result (
     id              bigserial PRIMARY KEY,
@@ -359,7 +297,7 @@ CREATE TABLE dq_result (
 );
 ```
 
-帳號、角色、稽核、雙人覆核紀錄參考 cdc-console 和 pitr-console 的設計（稽核表只能新增，不能修改）。
+> 工作佇列與歷史目前直接從 `dse_work` 讀取（尚未獨立建 `job_run` 表）。帳號、角色、稽核、雙人覆核紀錄存於上述 `dse_config` 與 `dse_audit`／`dse_approval`／`dse_session`／`dse_api_token`。
 
 ## 5. Oracle 端需要的東西
 
@@ -370,3 +308,7 @@ CREATE TABLE dq_result (
 | 字典視圖（`DBA_` 或 `ALL_`） | 統計、index、分區資訊 | 必要（至少 `ALL_`） |
 | `DBA_EXTENTS` | 切塊方法 `extents` | 選配（目前假設沒有） |
 | CDC 表的 DELETE / TRUNCATE PARTITION | Purge | 選配（DBA 會給，建議用 TRUNCATE PARTITION） |
+
+### 4.1.1 每表調校欄位
+
+表設定（`TableConfig`）的 `tuning` 欄位（可為空）存每表的調校：`rewind_window_secs`、`max_rows`、`max_bytes`、`poll_interval_ms`、`poll_max_ms`、`chunk_method`、`chunk_column`、`incr_overlap_secs`、`incr_safety_secs`。缺值＝worker 預設。來源的 `hole_suspect_after` 可由 `hole_suspect_after_secs` 覆寫（預設 1 小時）。範圍與用法見 `docs/runbook.md` 第 8 節。

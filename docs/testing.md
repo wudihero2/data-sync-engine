@@ -58,11 +58,11 @@ Every Rust integration test target (`crates/*/tests/*.rs` and `[[test]]` entries
 - **Tier 1 (`scripts/it.sh`, `scripts/matrix.sh`, `scripts/it-artifacts.py`)**: every live test target (`#[cfg(feature = "it")]` or live env-var gated) must be wired into a Tier 1 chunk or a Tier 2 runner, and `scripts/it.sh` and `scripts/it-artifacts.py` must agree on the exact set of Tier 1 targets.
 - **Tier 2 (`scripts/systest.sh`, `scripts/matrix.sh --k8s`, `scripts/coordination-sim.sh`, `docs/quickstart.md`)**: long-running, high-scale, or cluster-specific live tests.
 
-Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-23, all **86** top-level integration test targets are mapped with zero unmapped targets:
+Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-25, all **94** top-level integration test targets are mapped with zero unmapped targets:
 
 | Tier | Count | Chunks / Entry Points |
 |---|---:|---|
-| Tier 0 (offline) | 40 | `scripts/check.sh` — all offline integration targets across `dse-cli`, `dse-coord-k8s`, `dse-coord-local`, `dse-engine` (including `rowid_range`), `dse-pipeline` (including `swap_receipt`), `dse-reconcile`, `dse-server`, `dse-source-oracle`, `dse-state-s3`, `dse-store-sqlite`, `dse-worker` |
+| Tier 0 (offline) | 47 | `scripts/check.sh` — all offline integration targets across `dse-cli`, `dse-coord-k8s`, `dse-coord-local`, `dse-engine` (including `rowid_range`), `dse-pipeline` (including `swap_receipt`), `dse-reconcile`, `dse-server`, `dse-source-oracle`, `dse-state-s3`, `dse-store-sqlite`, `dse-worker` |
 | Tier 1 (live) | 43 | Host chunks (`coord-pg` 4, `state-pg` 2, `state-s3` 2, `state-doris` 1, `purge-doris` 1, `server` 6, `sink-doris` 7, `storage-matrix` 1) + Oracle container chunks (`oracle-source` 4 including `time_capture_it` and time-mode `oracle_purge_it`, `oracle-dq` 1, `oracle-reconcile` 2 including time-mode reconcile and the repair test `time_reconcile_repairs_missed_settled_rows` (dse-pipeline `time_capture_it`, about 30 s), `oracle-bench` 2, `worker-all` 5, `pipeline` 2, `chaos` 1, `scale-out` 1, `systest` 1) |
 | Tier 2 (manual) | 4 | `dse-systest/scale_it` (`scripts/systest.sh --scale`), `dse-systest/tc_soak_it` (`scripts/systest.sh --tc-soak`), `dse-systest/quickstart_it` (`docs/quickstart.md`, `DSE_IT_QUICKSTART=1`), `dse-worker/k8s_e2e_it` (`scripts/matrix.sh --k8s`); plus `#[ignore]` `pg_3000_table_coordination` in `dse-coord-pg/coordination_scale` (`scripts/coordination-sim.sh`) |
 
@@ -77,6 +77,8 @@ Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 
 | `server` (`dse-server/*_it`) | 67.9 s | 273 s | Six live PG/Doris server integration binaries |
 
 ### CDC time capture (Tier 0 and Tier 1)
+
+Automatic ROWID-vs-index axis (design 7.2): Tier 0 unit tests `auto_axis_decision_table`, `extents_keeps_rowid_for_ordered_heap_and_snapshot_requests_never_mismatch` and `select_axis_precedence_override_iot_and_auto` in `dse-source-oracle` cover every branch of the decision with an injected clock. Tier 1 `oracle-source` extends `planner_coverage_sum_of_chunks_equals_count_star` with an ordered-insert 20,000-row table (expects the PK index axis) and a shuffled one (expects ROWID); both plans must read every row. The extension adds about 2 s.
 
 Time capture (`cdc_capture.mode = time`, see [CDC time capture](cdc-time-capture.md)) has three test layers, all wired into the tiers above:
 
@@ -111,6 +113,18 @@ Runbook 2.1.1 (G01, GO-02, GO-03). Tier 0, all offline:
 * `cargo test --offline -p dse-server --test security_review` (the RestoreBackup route files a pending two-person approval, and delegated and viewer tokens are refused) and `cargo test --offline -p dse-jobs --lib restore_backup_needs_an_approval`.
 
 Tier 1: `time_capture_restore_backup_replays_later_batches` in `crates/dse-pipeline/tests/time_capture_it.rs` runs in the `pipeline-time` chunk with a budget under 60 s. It runs a live DataInit on a time-capture table, then CDC writes, then deletes a row from raw. The restore then runs while the source keeps writing, and `raw_v` must equal Oracle with the deleted row back.
+
+### Job completeness (Tier 0)
+
+`cargo test --offline -p dse-engine --test job_completeness` (7 tests, about 0.05 s, in-memory fakes with 1 ms backoff) covers design gap review items GA-C1, GA-C2 and GA-L6. Job loops now drain their splits through `ReaderRuntime::drain_splits`. That function retries a split at most `SplitRetryPolicy::split_attempts` times (3) and waits at most `max_waits` times in a row, with doubling backoff, while the reader is saturated or idle. The tests:
+
+* Review appendix A: every Oracle slot is taken during a BatchIncr round. The round fails and the watermark stays, so `O1` reaches raw in the next round.
+* A BatchIncr window that keeps failing stops the watermark at the end of the completed prefix of windows. A non-retryable failure of the first window keeps the watermark unchanged. A transient failure is retried within the round.
+* A Full job with one `InvalidInput` split fails with no swap, and live is untouched. The same holds for a split that keeps failing with retryable errors: it is read exactly 3 times.
+* Under saturation a drain polls exactly `max_waits + 1` times and backs off between polls.
+* A DataInit of a BatchIncr table with a failing snapshot split fails before the catch-up and the swap (the old loop spun forever). The retried job swaps in all rows.
+
+The unit test `jobs::tests::watermark_stops_at_first_unread_window` checks the prefix rule.
 
 ### Doris chunked metadata payloads (Tier 0 & Tier 1)
 

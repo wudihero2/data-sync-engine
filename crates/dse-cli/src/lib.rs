@@ -26,6 +26,31 @@ use std::io::Write;
 // Wire DTOs matching `dse-server`'s `/api/v1/*` payloads
 // ---------------------------------------------------------------------------
 
+/// `base` with the tuning flags that were given applied over it.
+fn tuning_from_args(
+    a: &crate::cli::TuningArgs,
+    base: dse_core::TableTuning,
+) -> Result<dse_core::TableTuning, CliError> {
+    let mut t = base;
+    t.rewind_window_secs = a.rewind_window_secs.or(t.rewind_window_secs);
+    t.max_rows = a.max_rows.or(t.max_rows);
+    t.max_bytes = a.max_bytes.or(t.max_bytes);
+    t.poll_interval_ms = a.poll_interval_ms.or(t.poll_interval_ms);
+    t.poll_max_ms = a.poll_max_ms.or(t.poll_max_ms);
+    if let Some(m) = &a.chunk_method {
+        t.chunk_method = Some(
+            dse_core::ChunkMethodSetting::parse(m)
+                .map_err(|e| CliError::bad_input(e.to_string()))?,
+        );
+    }
+    t.chunk_column = a.chunk_column.clone().or(t.chunk_column);
+    t.incr_overlap_secs = a.incr_overlap_secs.or(t.incr_overlap_secs);
+    t.incr_safety_secs = a.incr_safety_secs.or(t.incr_safety_secs);
+    t.validate()
+        .map_err(|e| CliError::bad_input(e.to_string()))?;
+    Ok(t)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SourceItem {
     version: u64,
@@ -40,6 +65,8 @@ struct SourceItem {
     enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hole_suspect_after_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,6 +141,8 @@ struct TableItem {
     two_phase_commit: bool,
     #[serde(default)]
     max_wait_ms: Option<u64>,
+    #[serde(default)]
+    tuning: dse_core::TableTuning,
     #[serde(default)]
     cdc_capture: dse_core::time_capture::CdcCaptureSpec,
     #[serde(default)]
@@ -221,6 +250,14 @@ fn format_table_show_rows(t: &TableItem) -> Vec<Vec<String>> {
         ],
         vec!["paused".into(), t.paused.to_string()],
     ];
+    if let Ok(serde_json::Value::Object(m)) = serde_json::to_value(&t.tuning) {
+        for (k, v) in m {
+            rows.push(vec![
+                format!("tuning.{k}"),
+                v.to_string().trim_matches('"').into(),
+            ]);
+        }
+    }
     if is_time {
         rows.push(vec!["cdc_capture.mode".into(), "time".into()]);
         if let Some(scn) = &t.cdc_capture.scn_column {
@@ -893,6 +930,7 @@ async fn execute(
                     "change_probe": args.change_probe,
                     "enabled": !args.disabled,
                     "default_owner": args.default_owner,
+                    "hole_suspect_after_secs": args.hole_suspect_after_secs,
                 });
                 let item: SourceItem = api.post_json("/api/v1/sources", &payload).await?;
                 if cli.json {
@@ -963,6 +1001,7 @@ async fn execute(
                     "two_phase_commit": args.two_phase_commit,
                     "paused": args.paused,
                     "max_wait_ms": args.max_wait_ms,
+                    "tuning": tuning_from_args(&args.tuning, dse_core::TableTuning::default())?,
                     "meta_columns": meta_columns,
                     "meta_columns_version": 1,
                 });
@@ -1013,6 +1052,30 @@ async fn execute(
                     write_json(out, &plan).map_err(io_err)?;
                 } else {
                     write!(out, "{}", dse_core::migrate_plan::render(&plan)).map_err(io_err)?;
+                }
+            }
+            TablesAction::Tuning(args) => {
+                let seg = validate_path_segment("table name", &args.name)?;
+                let base = if args.reset {
+                    dse_core::TableTuning::default()
+                } else {
+                    let current: TableItem = api.get_json(&format!("/api/v1/tables/{seg}")).await?;
+                    current.tuning
+                };
+                let tuning = tuning_from_args(&args.tuning, base)?;
+                let v: Value = api
+                    .post_json(&format!("/api/v1/tables/{seg}/tuning"), &tuning)
+                    .await?;
+                if cli.json {
+                    write_json(out, &v).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "table '{seg}' tuning set (version={}); a running CDC stream applies a \
+                         new poll interval within about 30 s without a restart",
+                        v.get("version").and_then(Value::as_u64).unwrap_or_default()
+                    )
+                    .map_err(io_err)?;
                 }
             }
             TablesAction::CdcCapture(args) => {

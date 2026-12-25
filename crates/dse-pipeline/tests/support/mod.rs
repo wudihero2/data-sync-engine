@@ -218,6 +218,8 @@ impl Cluster {
             meta_version: Some(1),
             epoch_start_serial: None,
             max_wait_ms: None,
+            hole_suspect_after: None,
+            tuning: Default::default(),
             cdc_capture: Default::default(),
         })
         .unwrap();

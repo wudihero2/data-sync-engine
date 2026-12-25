@@ -41,6 +41,7 @@ pub use context::{
 pub use control::{ControlStore, TableControl};
 pub use hooks::{
     Hooks, MemoryNamesStore, MetaNamesStore, NoPurge, PurgeGuard, PurgedBounds, TableConfigWatch,
+    WatchedConfig,
 };
 pub use runners::{JobOutcome, run_job};
 pub use source::OracleEngineSource;
