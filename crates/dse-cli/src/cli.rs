@@ -243,6 +243,10 @@ pub struct TableCreateArgs {
     pub two_phase_commit: bool,
     #[arg(long, default_value_t = false)]
     pub paused: bool,
+    /// Do not create the default Reconcile schedules (5-minute window every 5 minutes, plus a
+    /// daily full-day window) for a CDC table.
+    #[arg(long, default_value_t = false)]
+    pub no_default_reconcile: bool,
     /// Optional per-table CDC flush max wait in milliseconds (200..=60000).
     #[arg(long)]
     pub max_wait_ms: Option<u64>,

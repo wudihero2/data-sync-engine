@@ -539,6 +539,66 @@ async fn e2e_tables_pause_and_resume_are_audited() {
 }
 
 #[tokio::test]
+async fn e2e_cdc_table_create_adds_default_reconcile_schedules_unless_opted_out() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let create = |name: &'static str, extra: Option<&'static str>| {
+        let mut v = vec![
+            "dse",
+            "--server",
+            "",
+            "tables",
+            "create",
+            "--name",
+            name,
+            "--source",
+            "ora_mfga",
+            "--mode",
+            "cdc",
+            "--src-table",
+            "MFGA.RECON_T",
+            "--cdc-table",
+            "MFGA.RECON_T_CDC",
+            "--uk",
+            "ID",
+        ];
+        if let Some(e) = extra {
+            v.push(e);
+        }
+        v
+    };
+    for (name, extra, want) in [
+        ("recon_a", None, 2usize),
+        ("recon_b", Some("--no-default-reconcile"), 0),
+    ] {
+        let mut argv = create(name, extra);
+        argv[2] = &srv.base_url;
+        let (code, _, err) = run_cli(&argv, Some(&oper)).await;
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        let scheds = srv.state.config_repo.list_schedules().await.unwrap();
+        let mine: Vec<_> = scheds
+            .iter()
+            .filter(|s| s.item.sync_table.as_deref() == Some(name))
+            .collect();
+        assert_eq!(mine.len(), want, "{name}: {mine:?}");
+        for s in mine {
+            assert_eq!(s.item.job_kind, "reconcile");
+            assert!(!s.item.paused);
+        }
+    }
+    let a = srv
+        .state
+        .config_repo
+        .get_schedule("recon_a_reconcile_daily")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.item.params.unwrap()["window_minutes"], 1440);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn e2e_replay_preview_submit_and_two_person_approval_flow() {
     let srv = RunningServer::start().await;
     srv.seed_sample_data().await;

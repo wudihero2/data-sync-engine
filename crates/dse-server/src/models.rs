@@ -506,6 +506,10 @@ pub fn log_retention_schedule_name(table: &str) -> String {
     format!("{table}-log-retention")
 }
 
+/// `(name suffix, cron, window_minutes)` of the schedules created with a CDC table.
+pub const DEFAULT_RECONCILE_SCHEDULES: &[(&str, &str, u64)] =
+    &[("5m", "*/5 * * * *", 5), ("daily", "17 3 * * *", 1440)];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleConfig {
     pub name: String,
@@ -1019,6 +1023,44 @@ impl ConfigRepo {
             item,
             version: entry.version,
         })
+    }
+
+    /// Create the default Reconcile schedules of a CDC table (GO-12 / GA-O7): a 5-minute window
+    /// every 5 minutes and a full-day window (1440 min) once a day. Idempotent: a schedule that
+    /// already exists (also one an operator edited or paused) is left alone. Returns the names
+    /// created. Other modes get none.
+    pub async fn ensure_default_reconcile_schedules(
+        &self,
+        table: &SyncTableConfig,
+    ) -> Result<Vec<String>> {
+        if table.mode != "cdc" {
+            return Ok(Vec::new());
+        }
+        let mut created = Vec::new();
+        for (suffix, cron, window) in DEFAULT_RECONCILE_SCHEDULES {
+            let name = format!("{}_reconcile_{suffix}", table.name);
+            if self.get_schedule(&name).await?.is_some() {
+                continue;
+            }
+            let item = ScheduleConfig {
+                name: name.clone(),
+                sync_table: Some(table.name.clone()),
+                job_kind: "reconcile".into(),
+                cron: (*cron).into(),
+                timezone: "UTC".into(),
+                misfire_policy: "skip".into(),
+                overlap_policy: "skip".into(),
+                paused: false,
+                params: Some(serde_json::json!({"window_minutes": window})),
+            };
+            match self.put_schedule(item, None).await {
+                Ok(_) => created.push(name),
+                // Lost a race with a concurrent create: the schedule exists, which is the goal.
+                Err(Error::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(created)
     }
 
     pub async fn config_version(&self) -> Result<u64> {
@@ -1681,6 +1723,56 @@ mod tests {
             .is_err(),
             "unknown fields (no hard delete) are rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn default_reconcile_schedules_are_created_once_for_cdc_tables_only() {
+        let repo = ConfigRepo::new(Arc::new(dse_coord_local::Local::default()));
+        let cdc: SyncTableConfig = serde_json::from_value(serde_json::json!({
+            "name": "lot", "source": "ora", "mode": "cdc", "src_table": "O.T",
+            "cdc_table": "O.T_CDC", "uk_cols": ["ID"], "group_commit": "off",
+            "two_phase_commit": false, "paused": false
+        }))
+        .unwrap();
+        let created = repo.ensure_default_reconcile_schedules(&cdc).await.unwrap();
+        assert_eq!(created, vec!["lot_reconcile_5m", "lot_reconcile_daily"]);
+        let five = repo
+            .get_schedule("lot_reconcile_5m")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(five.item.params.as_ref().unwrap()["window_minutes"], 5);
+        assert_eq!(five.item.sync_table.as_deref(), Some("lot"));
+        // Operator edits survive a second call (idempotent, never overwrites).
+        let mut edited = five.item.clone();
+        edited.paused = true;
+        repo.put_schedule(edited, Some(five.version)).await.unwrap();
+        assert!(
+            repo.ensure_default_reconcile_schedules(&cdc)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.get_schedule("lot_reconcile_5m")
+                .await
+                .unwrap()
+                .unwrap()
+                .item
+                .paused
+        );
+        let mut batch = cdc.clone();
+        batch.name = "b".into();
+        batch.mode = "batch_full".into();
+        assert!(
+            repo.ensure_default_reconcile_schedules(&batch)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for (_, cron, _) in DEFAULT_RECONCILE_SCHEDULES {
+            assert!(next_fire(cron, "UTC", Utc::now()).is_ok(), "{cron}");
+        }
     }
 
     #[tokio::test]

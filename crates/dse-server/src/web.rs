@@ -2026,6 +2026,13 @@ async fn tables_create(
                 reason: Some("initial table binding".to_string()),
             };
             let _ = state.meta_revisions.append(&rev).await;
+            if let Err(e) = state
+                .config_repo
+                .ensure_default_reconcile_schedules(&saved.item)
+                .await
+            {
+                tracing::warn!(table = %saved.item.name, error = %e, "default reconcile schedules not created");
+            }
             let bootstrap_status = if let Some(ref bootstrapper) = state.bootstrapper {
                 let source_cfg = state
                     .config_repo

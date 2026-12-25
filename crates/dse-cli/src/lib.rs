@@ -1033,7 +1033,12 @@ async fn execute(
                     "meta_columns": meta_columns,
                     "meta_columns_version": 1,
                 });
-                let item: TableItem = api.post_json("/api/v1/tables", &payload).await?;
+                let path = if args.no_default_reconcile {
+                    "/api/v1/tables?default_reconcile=false"
+                } else {
+                    "/api/v1/tables"
+                };
+                let item: TableItem = api.post_json(path, &payload).await?;
                 if cli.json {
                     write_json(out, &item).map_err(io_err)?;
                 } else {

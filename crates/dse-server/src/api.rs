@@ -3116,11 +3116,19 @@ pub(crate) async fn ensure_log_retention(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ApiTableCreateQuery {
+    /// `false` skips the default Reconcile schedules of a CDC table.
+    #[serde(default)]
+    default_reconcile: Option<bool>,
+}
+
 async fn create_sync_table_via_api(
     state: &AppState,
     auth: &ApiAuthUser,
     mut body: SyncTableConfig,
     revision_reason: &str,
+    default_reconcile: bool,
 ) -> std::result::Result<ApiTable, Response> {
     let global_profile = state
         .config_repo
@@ -3149,6 +3157,34 @@ async fn create_sync_table_via_api(
         reason: Some(revision_reason.to_string()),
     };
     let _ = state.meta_revisions.append(&rev).await;
+    if default_reconcile {
+        // Best effort: the table exists either way; the schedules can be added later.
+        match state
+            .config_repo
+            .ensure_default_reconcile_schedules(&saved.item)
+            .await
+        {
+            Ok(names) => {
+                for n in names {
+                    write_audit(
+                        state.audit.as_ref(),
+                        auth,
+                        "schedule.create",
+                        &n,
+                        None,
+                        None,
+                        "ok",
+                    )
+                    .await;
+                }
+            }
+            Err(e) => tracing::warn!(
+                table = %saved.item.name,
+                error = %e,
+                "default reconcile schedules not created"
+            ),
+        }
+    }
     write_audit(
         state.audit.as_ref(),
         auth,
@@ -3193,6 +3229,7 @@ fn refuse_risk_flags_on_new_table(t: &SyncTableConfig) -> std::result::Result<()
 async fn api_tables_create(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ApiTableCreateQuery>,
     Json(body): Json<SyncTableConfig>,
 ) -> Response {
     let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/tables").await {
@@ -3202,7 +3239,15 @@ async fn api_tables_create(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
-    match create_sync_table_via_api(&state, &auth, body, "initial table binding (api)").await {
+    match create_sync_table_via_api(
+        &state,
+        &auth,
+        body,
+        "initial table binding (api)",
+        query.default_reconcile.unwrap_or(true),
+    )
+    .await
+    {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(resp) => resp,
     }
@@ -4033,6 +4078,7 @@ async fn api_requests_convert(
         &auth,
         body.table,
         &format!("initial table binding (converted from request #{id})"),
+        true,
     )
     .await
     {

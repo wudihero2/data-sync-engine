@@ -190,6 +190,7 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 | 暫停：`POST /tables/{name}/pause` | 用 CAS 把暫停旗標寫進 `sync_table:{名稱}`（並清掉自動恢復時間），寫稽核。k8s/s3 模式轉給 leader |
 | 恢復：`POST /tables/{name}/resume` | 清掉暫停旗標，寫稽核 |
 | API 暫停／恢復：`POST /api/v1/tables/{name}/pause`、`/resume`（CLI：`dse tables pause|resume`） | 與主控台按鈕相同語意（operator 以上），稽核 `table.pause`／`table.resume` |
+| 建 CDC 表時的預設對帳排程 | 建表（主控台、`POST /api/v1/tables`、`dse tables create`）時為 `cdc` 模式的表建立 `{表}_reconcile_5m`（每 5 分鐘、`window_minutes=5`）與 `{表}_reconcile_daily`（每天 03:17 UTC、`window_minutes=1440`）。已存在的排程不會被覆蓋（可重複執行）；API 加 `?default_reconcile=false`、CLI 加 `--no-default-reconcile` 可關閉 |
 | 查看：`GET /api/v1/tables`、`GET /api/v1/tables/{name}` | 讀設定、`table_bootstrap:{名稱}`、checkpoint（stateStore）、租約持有者 |
 
 註：CDC 表的 `cdc_stream` 工作由對應的排程（`schedule:{名稱}`）或 k8s/s3 換主時的 `CdcTableReconciler` 負責入列，建表／編輯本身不會直接入列工作。每張表可選擇設定 `max_wait_ms`（200 ms～60 秒），控制 CDC 小批次寫進 Doris 的最長等待時間；解析優先順序為單表 `max_wait_ms` > worker 全域環境變數 `DSE_PIPELINE_MAX_WAIT_MS` > 預設 2000 ms（2 秒）。
