@@ -193,7 +193,9 @@ async fn rewind_live(
     let (Some(&lo), Some(&hi)) = (batch_ids.first(), batch_ids.last()) else {
         return Ok(0);
     };
-    let permit = ctx.write_gate.acquire_shared(table, &ctx.worker_id).await?;
+    // Wait for a slot: the stream applies concurrently and holds one during each apply (a
+    // single non-waiting attempt failed the job with Busy after its swap had committed).
+    let permit = crate::runners::shared_permit(ctx, table).await?;
     let r = ctx
         .sinks
         .applier

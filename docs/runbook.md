@@ -119,7 +119,8 @@
 
 1. 進入 `/approvals`，選擇動作 `RestoreBackup`、目標表 `{table}`、原因，先「預覽影響」。預覽說明作業內容與目前 checkpoint 的批次；備份是否存在、換表時記錄的批次邊界（`applied_batch_id`，時間模式表也用同一個批次座標）與 log 是否仍保留所需範圍，都在執行時檢查，不符即拒絕（見第 3 點）。也可用 CLI：`dse tables restore-backup {table} --reason ...`（或 API `POST /api/v1/tables/{table}/restore-backup`）。
 2. 另一位 `approver` / `admin` 核准後，引擎依序：取得該表獨佔寫入閘門 → `REPLACE WITH TABLE` 把備份換回正式表 → 從換表時記錄的批次邊界之後重播 log（等同 `Replay` 從 `applied_batch_id + 1` 開始；套用到備份已含的批次無害，raw 每個 key 保留最高 `__seq`）→ 釋放閘門。結果為「換表前快照 + 換表後所有批次」。
-3. 系統會拒絕執行的情況：備份表已不存在或已過保留期（已過期刪除或已被 Purge）、找不到換表邊界紀錄（舊版引擎換的表，或 RestoreBackup 自己換出的表）、換表後來源 epoch 已改變（SwitchSource）、或 log 已被 purge 到邊界之後（`purge_guard` 的批次、serial 或時間界線，或該批次範圍的筆數與換表時不符）。此時只能重新執行 DataInit。
+   - **batch_incr（增量）表**沒有 log 可重播：引擎在換表前先取得該表的 enumerator lease（期間不會有 BatchIncr 輪次），換回備份後把增量水位設成「換表時記錄的水位 − overlap」，再釋放 lease；之後的 BatchIncr 輪次會重讀這段時間以來所有變更的資料列。若換表時沒有記錄增量水位（BatchIncr 從未完成任何一輪），直接拒絕。注意 BatchIncr 看不到刪除：重建前已在來源刪除、但被重建清掉的資料列，會隨備份回來（跟沒有重建時一樣），之後跑一次 Full 才會清掉。
+3. 系統會拒絕執行的情況：備份表已不存在或已過保留期（已過期刪除或已被 Purge）、找不到換表邊界紀錄（舊版引擎換的表，或 RestoreBackup 自己換出的表）、換表後來源 epoch 已改變（SwitchSource）、batch_incr 表沒有記錄增量水位、或 log 已被 purge 到邊界之後（`purge_guard` 的批次、serial 或時間界線，或該批次範圍的筆數與換表時不符）。此時只能重新執行 DataInit。
 4. 稽核：申請、核准、執行結果都寫入 `dse_audit`；稽核寫入失敗時作業不執行（fail-closed）。
 5. 備份到期：保留時數（`keep_old_hours`，未指定時用 worker 設定的保留時數）到期後，即使沒有手動建立 Purge 排程，表的 CDC stream 擁有者（增量表由 BatchIncr 輪次）約每 10 分鐘檢查一次並自動刪除到期備份（`__shadow` 與歸檔），每輪最多 4 個；每筆刪除前先寫 `backup-drop` 稽核紀錄，寫入失敗即不刪。
 

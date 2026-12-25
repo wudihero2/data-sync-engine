@@ -12,8 +12,9 @@
 //!   [`LogRangeStats`] of the log batches in `(B, M]`, the low watermark `L`, the time and a
 //!   late-row window. Time-capture tables use the same batch coordinate; their serial is 0, so
 //!   only the time and the count checks apply.
-//! * Incremental tables: the saved incremental watermark (the backup holds the rows read up to
-//!   it).
+//! * Incremental tables (BatchIncr writes raw directly; there is no log to replay): the
+//!   checkpoint's incremental watermark `W` before the rebuild. The watermark only moves forward,
+//!   so the backup holds every row BatchIncr read up to `W`. A restore without it is refused.
 //!
 //! **The restore** (approval-gated job, table maintenance lease held):
 //!
@@ -28,8 +29,11 @@
 //!    batches `B + 1 ..= max_batch_id` to Live, release. Re-applying a batch the backup already
 //!    holds is harmless (the raw table keeps the highest `__seq` per key). The stream resumes
 //!    from its own `applied_batch_id` afterwards; anything it re-applies is idempotent too.
-//!    Incremental tables: swap, then the checkpoint's incremental watermark goes back to the
-//!    recorded one, so the next BatchIncr re-reads everything since.
+//!    Incremental tables: the table's enumerator lease is held from before the gate until the
+//!    checkpoint's incremental watermark is set to `W - overlap`, so no round runs in between;
+//!    the next rounds re-read everything changed since. BatchIncr never sees deletes, so a row
+//!    deleted at the source before the rebuild comes back with the backup (as it would have
+//!    stayed without the rebuild); a later Full removes it.
 //!
 //! The result is "backup + every later batch", the same rows the stream would have produced
 //! had the swap never happened. A restore record (`restore-receipts:{table}`) is written before
@@ -46,7 +50,6 @@ use dse_engine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// What a restore of the backup made by one swap needs (recorded at that swap).
@@ -406,6 +409,16 @@ async fn check_point(
 ) -> Result<()> {
     let table = entry.ddl.binding.schema.table.as_str();
     match (point, &entry.mode) {
+        (
+            RestorePoint::Incremental {
+                incr_watermark_ms: None,
+            },
+            SyncMode::Incremental { .. },
+        ) => Err(refuse(
+            table,
+            "no incremental watermark was recorded at the swap (BatchIncr had never completed a \
+             round), so the rows the backup lacks cannot be bounded",
+        )),
         (RestorePoint::Incremental { .. }, SyncMode::Incremental { .. }) => Ok(()),
         (
             RestorePoint::Log {
@@ -486,7 +499,13 @@ async fn restore_with_lease(
         retention_ms: record.retention_ms,
         live_comment: record.live_comment.clone(),
     };
-    let permit = ctx
+    // Incremental tables: hold the table's enumerator lease from before the swap until the
+    // watermark is reset, so no BatchIncr round runs between the two.
+    let incr_lease = match &record.point {
+        RestorePoint::Incremental { .. } => Some(crate::stream::acquire_lease(ctx, table).await?),
+        RestorePoint::Log { .. } => None,
+    };
+    let permit = match ctx
         .write_gate
         .acquire_exclusive(
             table,
@@ -494,7 +513,16 @@ async fn restore_with_lease(
             ctx.settings.drain_timeout,
             Duration::from_millis(20),
         )
-        .await?;
+        .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            if let Some(l) = incr_lease {
+                let _ = l.release().await;
+            }
+            return Err(e);
+        }
+    };
     let gated = async {
         lease.renew_now().await?;
         permit.guard().check()?;
@@ -529,15 +557,21 @@ async fn restore_with_lease(
     }
     .await;
     let _ = permit.release().await;
-    let (receipt, (replay_from, replay_to, rows_replayed)) = gated?;
-    let mut incr_watermark_ms = None;
-    if let RestorePoint::Incremental {
-        incr_watermark_ms: w,
-    } = &record.point
-    {
-        reset_incr_watermark(ctx, &entry, *w).await?;
-        incr_watermark_ms = *w;
+    let reset = match (&gated, &record.point, &incr_lease) {
+        (
+            Ok(_),
+            RestorePoint::Incremental {
+                incr_watermark_ms: Some(w),
+            },
+            Some(l),
+        ) => Some(reset_incr_watermark(ctx, &entry, l, *w).await),
+        _ => None,
+    };
+    if let Some(l) = incr_lease {
+        let _ = l.release().await;
     }
+    let (receipt, (replay_from, replay_to, rows_replayed)) = gated?;
+    let incr_watermark_ms = reset.transpose()?;
     let outcome = RestoreOutcome {
         of_swapped_at_ms: record.of_swapped_at_ms,
         restored_at_ms: record.restored_at_ms,
@@ -562,37 +596,34 @@ async fn restore_with_lease(
     Ok(outcome)
 }
 
-/// Point the checkpoint's incremental watermark at `w` (the backup's).
+/// The watermark a restored incremental table resumes from: the one recorded for the backup
+/// minus the table's overlap. A round reads from `watermark - overlap`, so the first round
+/// after the restore re-reads everything changed since `w - 2 * overlap`: a superset of what
+/// the backup lacks, and re-reading a row is idempotent.
+pub fn incr_restore_watermark(w: i64, overlap: Duration) -> i64 {
+    w.saturating_sub(i64::try_from(overlap.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Point the checkpoint's incremental watermark at the backup's `w` minus the overlap, under
+/// the table's enumerator `lease`. Returns the watermark saved.
 async fn reset_incr_watermark(
     ctx: &PipelineContext,
     entry: &TableEntry,
-    w: Option<i64>,
-) -> Result<()> {
+    lease: &dse_engine::EnumeratorLease,
+    w: i64,
+) -> Result<i64> {
     let table = entry.ddl.binding.schema.table.as_str();
-    let Some(lease) = dse_engine::EnumeratorLease::acquire(
-        Arc::clone(&ctx.leases),
-        table,
-        &ctx.worker_id,
-        ctx.settings.lease_ttl,
-    )
-    .await?
-    else {
-        return Err(Error::Busy);
-    };
-    let res = async {
-        let mut saved = load_checkpoint(ctx, table, &entry.source).await?;
-        saved.incr_watermark_ms = w;
-        ctx.state
-            .save_batch(&[dse_core::traits::Checkpoint {
-                table: table.to_string(),
-                token: lease.fencing_token(),
-                state: saved.to_json()?,
-            }])
-            .await
-    }
-    .await;
-    let _ = lease.release().await;
-    res
+    let watermark = incr_restore_watermark(w, entry.incr_overlap(&ctx.settings));
+    let mut saved = load_checkpoint(ctx, table, &entry.source).await?;
+    saved.incr_watermark_ms = Some(watermark);
+    ctx.state
+        .save_batch(&[dse_core::traits::Checkpoint {
+            table: table.to_string(),
+            token: lease.fencing_token(),
+            state: saved.to_json()?,
+        }])
+        .await?;
+    Ok(watermark)
 }
 
 /// Automatic backup expiry of `table` (GO-03), when no other maintenance holds the table.

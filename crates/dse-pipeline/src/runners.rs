@@ -130,7 +130,10 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-async fn shared_permit(ctx: &PipelineContext, table: &str) -> Result<SharedWritePermit> {
+/// A shared write slot, waiting with backoff (at most `drain_timeout`) while the gate is full
+/// or closing: a running stream holds a slot during each apply, so a single non-waiting
+/// attempt races it.
+pub(crate) async fn shared_permit(ctx: &PipelineContext, table: &str) -> Result<SharedWritePermit> {
     let deadline = tokio::time::Instant::now() + ctx.settings.drain_timeout;
     let mut wait = crate::stream::spin_backoff(&format!("{}:{table}", ctx.worker_id));
     loop {

@@ -373,3 +373,150 @@ async fn maintenance_waits_only_for_an_expiry_pass() {
     assert!(start.elapsed() < Duration::from_secs(1));
     job.release().await.unwrap();
 }
+
+/// Switch the harness table to batch-incremental (no stream, no log; BatchIncr writes raw).
+fn incremental(h: &H) {
+    let schema = lot_schema(T);
+    let column = schema
+        .watermark_column
+        .clone()
+        .expect("lot has a watermark");
+    let mut e = h.ctx.table(T).unwrap();
+    e.mode = dse_pipeline::SyncMode::Incremental {
+        watermark_column: column,
+    };
+    h.ctx.put_table(e).unwrap();
+}
+
+/// Overlap of the incremental harness; the test waits past it so a round that resumed from
+/// the current watermark would miss the changes made after the swap.
+const OVERLAP_MS: u64 = 50;
+
+fn incr_harness() -> H {
+    let h = harness(|c| {
+        c.settings.incr_safety_buffer = Duration::ZERO;
+        c.settings.incr_overlap = Duration::from_millis(OVERLAP_MS);
+    });
+    incremental(&h);
+    h
+}
+
+async fn incr_round(h: &H, job: u64) {
+    dse_pipeline::runners::run_batch_incr(&h.ctx, T, &Default::default(), job)
+        .await
+        .unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Rebuild {
+    Full,
+    DataInit,
+}
+
+async fn rebuild(h: &H, how: Rebuild, job: u64) {
+    match how {
+        Rebuild::Full => {
+            dse_pipeline::runners::run_full(&h.ctx, T, &Default::default(), job)
+                .await
+                .unwrap();
+        }
+        Rebuild::DataInit => {
+            run_data_init(&h.ctx, T, &DataInitParams::default(), job)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// A batch_incr table has no log to replay: the restore swaps the backup back and resets the
+/// incremental watermark to the one recorded for the backup minus the overlap, so the next
+/// rounds re-read every change since. raw then equals the source, the lost row included.
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_restore_rereads_every_change_since_the_backup() {
+    for how in [Rebuild::Full, Rebuild::DataInit] {
+        let h = incr_harness();
+        for i in 0..30 {
+            h.oracle.insert(T, format!("K{i:02}"), i).unwrap();
+        }
+        incr_round(&h, 1).await;
+        assert_eq!(h.raw_v(), h.oracle.rows(T), "{how:?}");
+        let w0 = dse_pipeline::stream::load_checkpoint(&h.ctx, T, "MFGA")
+            .await
+            .unwrap()
+            .incr_watermark_ms
+            .expect("a completed round sets the watermark");
+
+        rebuild(&h, how, 7).await;
+        assert_eq!(h.raw_v(), h.oracle.rows(T), "{how:?}");
+        let backup = h.shadow();
+
+        // Changes the rounds write to the rebuilt table after the swap.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        for i in 0..10 {
+            let k = format!("K{:02}", 20 + i);
+            h.oracle.update(T, &k, &k, 5_000 + i).unwrap();
+            h.oracle.insert(T, format!("N{i:02}"), i).unwrap();
+        }
+        // Round 2 ends well past the overlap after these changes: a round resuming from its
+        // watermark would not re-read them, only the watermark reset does.
+        tokio::time::sleep(Duration::from_millis(3 * OVERLAP_MS)).await;
+        incr_round(&h, 2).await;
+        assert_eq!(h.raw_v(), h.oracle.rows(T), "{how:?}");
+        assert_ne!(
+            backup,
+            h.oracle.rows(T),
+            "the backup alone lacks the later changes"
+        );
+        // The rebuilt table loses a row no later change touches.
+        assert!(h.cluster.doris.remove_live_row(T, &lot_key("K05")));
+
+        let out = run_restore_backup(&h.ctx, T, 31).await.unwrap();
+        assert_eq!(out.replay_from, None, "{how:?}: nothing to replay");
+        assert_eq!(
+            out.incr_watermark_ms,
+            Some(w0 - OVERLAP_MS as i64),
+            "{how:?}"
+        );
+        let cp = dse_pipeline::stream::load_checkpoint(&h.ctx, T, "MFGA")
+            .await
+            .unwrap();
+        assert_eq!(
+            cp.incr_watermark_ms,
+            Some(w0 - OVERLAP_MS as i64),
+            "{how:?}"
+        );
+        // Right after the swap raw is the backup: the later changes are not there yet.
+        assert_eq!(h.raw_v(), backup, "{how:?}");
+
+        h.oracle.insert(T, "AFTER_RESTORE", 1).unwrap();
+        incr_round(&h, 3).await;
+        incr_round(&h, 4).await;
+        assert_eq!(
+            h.raw_v(),
+            h.oracle.rows(T),
+            "{how:?}: backup + every later change"
+        );
+        assert!(h.raw_v().contains_key(&lot_key("K05")), "{how:?}");
+        assert_eq!(h.cluster.doris.unsynchronized_swaps(), 0, "{how:?}");
+    }
+}
+
+/// Without a recorded incremental watermark (BatchIncr never completed a round before the
+/// rebuild) the restore is refused before anything is swapped.
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_restore_without_a_watermark_is_refused() {
+    let h = incr_harness();
+    for i in 0..10 {
+        h.oracle.insert(T, format!("K{i:02}"), i).unwrap();
+    }
+    rebuild(&h, Rebuild::Full, 7).await;
+    let live = h.raw_v();
+    let swaps = h.cluster.doris.swaps_committed();
+    let e = run_restore_backup(&h.ctx, T, 31)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no incremental watermark"), "{e}");
+    assert_eq!(h.raw_v(), live);
+    assert_eq!(h.cluster.doris.swaps_committed(), swaps);
+}
