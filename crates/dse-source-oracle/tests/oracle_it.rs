@@ -1217,6 +1217,45 @@ async fn hole_reads_and_planning_reuse_oracle_cursors() {
     assert!(parses <= 4, "unexpected warm-session hard parses: {parses}");
 }
 
+/// One `V$SQL` child: `(sql_id, loads, executions, parse_calls, buffer_gets, cpu_time,
+/// rows_processed)`.
+type VsqlChild = (String, u64, u64, u64, u64, u64, u64);
+
+/// Per-child `V$SQL` counters of one exact statement text (any parsing schema), keyed by
+/// `CHILD_ADDRESS`. Exact match: `LIKE` would treat every `_` in the text as a wildcard.
+async fn vsql_children(
+    dba: &OracleClient,
+    sql_exact: &str,
+) -> std::collections::BTreeMap<String, VsqlChild> {
+    let text = sql_exact.to_string();
+    let rows: Vec<(String, VsqlChild)> = dba
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(move |conn| {
+            let rows = conn
+                .query_as(
+                    "SELECT RAWTOHEX(child_address), sql_id, loads, executions, parse_calls, \
+                     buffer_gets, cpu_time, rows_processed \
+                     FROM v$sql \
+                     WHERE sql_text = SUBSTR(:1, 1, 1000) \
+                     AND DBMS_LOB.COMPARE(sql_fulltext, TO_CLOB(:2)) = 0",
+                    &[&text, &text],
+                )
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            rows.map(|r| {
+                r.map(|(a, id, l, e, p, g, c, rp)| (a, (id, l, e, p, g, c, rp)))
+                    .map_err(|e| Error::Backend(e.to_string()))
+            })
+            .collect()
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    rows.into_iter().collect()
+}
+
 #[tokio::test]
 async fn table_preflight_live_and_vsql_profile() {
     let Some(env) = load_env() else {
@@ -1266,6 +1305,32 @@ async fn table_preflight_live_and_vsql_profile() {
 
     let reader_client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 100);
     let owner_name = env.owner_user.clone();
+
+    // The three fixed-shape preflight statements and how often this test runs each: twice on the
+    // existing table, once more (ALL_TABLES only) on the missing one.
+    let specs: [(&str, &str, u64); 3] = [
+        ("ALL_TABLES", dse_source_oracle::PREFLIGHT_TABLE_SQL, 3),
+        (
+            "ALL_CONSTRAINTS",
+            dse_source_oracle::PREFLIGHT_CONSTRAINTS_SQL,
+            2,
+        ),
+        (
+            "ALL_IND_COLUMNS",
+            dse_source_oracle::PREFLIGHT_LEADING_INDEXES_SQL,
+            2,
+        ),
+    ];
+    // Counters before the calls. The texts touch only public dictionary views, so their cursors
+    // are shared by every schema and a child keeps the name of the schema that loaded it: an
+    // earlier run's or another chunk's reader that still exists. Filtering on this run's
+    // `parsing_schema_name` then misses this run's executions (integ34). So: every child of the
+    // exact text, before and after.
+    let dba_client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
+    let mut before = Vec::new();
+    for (_, sql_exact, _) in specs {
+        before.push(vsql_children(&dba_client, sql_exact).await);
+    }
 
     // Run preflight twice on existing table + once on missing table to verify cursor reuse
     let mut reports = Vec::new();
@@ -1320,62 +1385,38 @@ async fn table_preflight_live_and_vsql_profile() {
     );
     assert!(!missing.exists, "missing table must report exists=false");
 
-    // Collect V$SQL and V$SQL_PLAN metrics for all 3 fixed-shape preflight statements
-    let dba_client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
+    // V$SQL and V$SQL_PLAN metrics of the 3 fixed-shape preflight statements: this run's share
+    // per child is `after - before`, or all of `after` when the child was (re)loaded since
+    // (`LOADS` moved, or it is new: a reload resets the counters, and it happens at this run's
+    // first execution on that child, so nothing of this run is lost).
     let reader_schema = env.reader_user.to_ascii_uppercase();
-    let specs: [(&str, &str); 3] = [
-        ("ALL_TABLES", dse_source_oracle::PREFLIGHT_TABLE_SQL),
-        (
-            "ALL_CONSTRAINTS",
-            dse_source_oracle::PREFLIGHT_CONSTRAINTS_SQL,
-        ),
-        (
-            "ALL_IND_COLUMNS",
-            dse_source_oracle::PREFLIGHT_LEADING_INDEXES_SQL,
-        ),
-    ];
-
     eprintln!(
         "\n=== V$SQL PREFLIGHT LOAD PROFILE (schema={reader_schema}) ===\n\
          | Statement | SQL_ID | Execs | ParseCalls | BufferGets/Exec | CPU_us/Exec | Rows/Exec | Plan Operations |"
     );
-    for (label, sql_exact) in specs {
-        let schema_bind = reader_schema.clone();
-        let sql_bind = sql_exact.to_string();
-        let stats: Vec<(String, u64, u64, u64, u64, u64)> = dba_client
-            .connector()
-            .checkout()
-            .await
-            .unwrap()
-            .spawn(move |conn| {
-                let rows = conn
-                    .query_as(
-                        "SELECT sql_id, executions, parse_calls, buffer_gets, cpu_time, rows_processed \
-                         FROM v$sql \
-                         WHERE parsing_schema_name = :1 AND sql_fulltext LIKE :2",
-                        &[&schema_bind, &sql_bind],
-                    )
-                    .map_err(|e| Error::Backend(e.to_string()))?;
-                rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
-                    .collect()
-            })
-            .await
-            .unwrap()
-            .unwrap();
-
+    for ((label, sql_exact, calls), before) in specs.into_iter().zip(before) {
+        let after = vsql_children(&dba_client, sql_exact).await;
         let sql_ids: std::collections::BTreeSet<_> =
-            stats.iter().map(|(id, ..)| id.clone()).collect();
+            after.values().map(|(id, ..)| id.clone()).collect();
         assert_eq!(
             sql_ids.len(),
             1,
-            "expected exactly 1 SQL_ID (fixed shape, no literal variation) for {label}, got {stats:?}"
+            "expected exactly 1 SQL_ID (fixed shape, no literal variation) for {label}, got {after:?}"
         );
         let sql_id = sql_ids.into_iter().next().unwrap();
-        let execs: u64 = stats.iter().map(|r| r.1).sum();
-        let parses: u64 = stats.iter().map(|r| r.2).sum();
-        let gets: u64 = stats.iter().map(|r| r.3).sum();
-        let cpu: u64 = stats.iter().map(|r| r.4).sum();
-        let rows_proc: u64 = stats.iter().map(|r| r.5).sum();
+        let (mut execs, mut parses, mut gets, mut cpu, mut rows_proc) =
+            (0u64, 0u64, 0u64, 0u64, 0u64);
+        for (addr, (_, loads, e, p, g, c, r)) in &after {
+            let base = match before.get(addr) {
+                Some((_, l0, e0, p0, g0, c0, r0)) if l0 == loads => (*e0, *p0, *g0, *c0, *r0),
+                _ => (0, 0, 0, 0, 0),
+            };
+            execs += e.saturating_sub(base.0);
+            parses += p.saturating_sub(base.1);
+            gets += g.saturating_sub(base.2);
+            cpu += c.saturating_sub(base.3);
+            rows_proc += r.saturating_sub(base.4);
+        }
         let gets_per_exec = gets / execs.max(1);
         let cpu_per_exec = cpu / execs.max(1);
         let rows_per_exec = rows_proc / execs.max(1);
@@ -1419,8 +1460,8 @@ async fn table_preflight_live_and_vsql_profile() {
             "| {label} | {sql_id} | {execs} | {parses} | {gets_per_exec} | {cpu_per_exec} | {rows_per_exec} | {ops_summary} |"
         );
         assert!(
-            execs >= 2,
-            "expected >=2 executions for {label}, got {execs}"
+            execs >= calls,
+            "expected >={calls} executions for {label} (this run's calls), got {execs}: before {before:?}, after {after:?}"
         );
         assert!(
             rows_per_exec <= dse_source_oracle::PREFLIGHT_ROW_LIMIT as u64,
