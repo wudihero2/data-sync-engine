@@ -585,6 +585,7 @@ impl DynamicDqExecutor {
             .collect();
         let mut uk_columns = Vec::new();
         let mut value_columns = Vec::new();
+        let mut key_types = Vec::new();
         for col in &schema.columns {
             let dq_col = DqColumn::new(
                 col.name.clone(),
@@ -592,6 +593,7 @@ impl DynamicDqExecutor {
                 col.nullable,
             );
             if uk_set.contains(&col.name.to_ascii_uppercase()) {
+                key_types.push((col.name.clone(), col.oracle_type.clone()));
                 uk_columns.push(dq_col);
             } else {
                 value_columns.push(dq_col);
@@ -664,6 +666,7 @@ impl DynamicDqExecutor {
             connector,
             oracle_slot,
             tbl: tbl_for_spec,
+            key_types,
         })
     }
 }
@@ -695,6 +698,26 @@ pub fn key_reconcile_limits(
     };
     limits.validate()?;
     Ok(limits)
+}
+
+/// Key reconcile binds key values and bounds ranges on them, so only `NUMBER` and
+/// `VARCHAR2` / `NVARCHAR2` key columns qualify. `RAW` (and unsupported types) map to a DQ
+/// string for full-row checks, where binding text against the column and Oracle's implicit
+/// `RAWTOHEX` would not round-trip.
+fn check_key_oracle_types(key_types: &[(String, OracleColumnType)]) -> Result<()> {
+    for (name, ty) in key_types {
+        match ty {
+            OracleColumnType::Number { .. }
+            | OracleColumnType::Varchar2 { .. }
+            | OracleColumnType::NVarchar2 { .. } => {}
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "key reconcile supports NUMBER and VARCHAR2/NVARCHAR2 key columns; {name} is {other:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Key columns in the configured `uk_cols` order (the PK index column order).
@@ -802,6 +825,7 @@ impl DynamicDqExecutor {
         }
         let limits = key_reconcile_limits(cfg, params)?;
         let mut dq = built.spec.clone();
+        check_key_oracle_types(&built.key_types)?;
         dq.uk_columns = key_columns_in_uk_order(&built.tbl.uk_cols, &built.spec.all_columns())?;
         let kspec = KeyReconSpec::from_dq_spec(&dq)?;
         let Some((gate, worker)) = self.write_gate.as_ref() else {
@@ -882,6 +906,8 @@ struct BuiltSpec {
     connector: Arc<dse_source_oracle::OracleConnector>,
     oracle_slot: Option<crate::pipeline_executor::OracleSlotGuard>,
     tbl: dse_server::SyncTableConfig,
+    /// Oracle types of the table's UK columns (key reconcile accepts only some of them).
+    key_types: Vec<(String, OracleColumnType)>,
 }
 
 #[async_trait]
@@ -1214,5 +1240,37 @@ mod tests {
         let ordered = key_columns_in_uk_order(&["b".into(), "A".into()], &cols).unwrap();
         assert_eq!(ordered[0].name, "B");
         assert!(key_columns_in_uk_order(&["C".into()], &cols).is_err());
+    }
+
+    /// Review rv-delrep #5: RAW and unsupported key columns are refused before any SQL.
+    #[test]
+    fn key_reconcile_refuses_raw_and_unsupported_key_columns() {
+        let ok = [
+            (
+                "ID".to_string(),
+                OracleColumnType::Number {
+                    precision: Some(18),
+                    scale: Some(0),
+                },
+            ),
+            (
+                "CODE".to_string(),
+                OracleColumnType::Varchar2 { byte_len: 32 },
+            ),
+            (
+                "NAME".to_string(),
+                OracleColumnType::NVarchar2 { char_len: 32 },
+            ),
+        ];
+        check_key_oracle_types(&ok).unwrap();
+        for bad in [
+            OracleColumnType::Raw { byte_len: 16 },
+            OracleColumnType::Unsupported("UROWID".into()),
+        ] {
+            let err = check_key_oracle_types(&[("K".to_string(), bad.clone())])
+                .expect_err(&format!("{bad:?} must be refused"))
+                .to_string();
+            assert!(err.contains("K"), "{err}");
+        }
     }
 }
