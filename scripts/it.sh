@@ -8,11 +8,30 @@ export DSE_IT_CONTAINER_MEMORY="${DSE_IT_CONTAINER_MEMORY:-2g}"
 source scripts/guard.sh
 dse_guard "$PWD" 'Another build or live runner is active'
 chunk=
-if [[ ${1:-} == --chunk ]]; then
-    [[ $# == 2 && -n $2 ]] || { echo 'Usage: scripts/it.sh --chunk SUITE' >&2; exit 2; }
-    chunk=$2
-    shift 2
+# --oracle-profile: after each Oracle step, read V$SQL once for the step's reader users
+# (scripts/oracle-load-profile.sh), write $DSE_IT_LOG_DIR/oracle-profile-<chunk>.json and
+# diff it against docs/bench/oracle-load-baseline.json (report only; --strict fails the run
+# on flagged statements). See docs/testing.md, "Oracle load profile and baseline diff".
+oracle_profile=0
+profile_strict=0
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --chunk)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || { echo 'Usage: scripts/it.sh --chunk SUITE [--oracle-profile [--strict]]' >&2; exit 2; }
+            chunk=$2
+            shift 2 ;;
+        --oracle-profile) oracle_profile=1; shift ;;
+        --strict) profile_strict=1; shift ;;
+        *) break ;;
+    esac
+done
+if [[ $profile_strict == 1 && $oracle_profile == 0 ]]; then
+    echo '--strict needs --oracle-profile' >&2; exit 2
 fi
+PROFILE_DIR="${DSE_IT_LOG_DIR:-logs}"
+PROFILE_BASELINE="${DSE_ORACLE_PROFILE_BASELINE:-docs/bench/oracle-load-baseline.json}"
+PROFILE_PARTS=()
+PROFILE_FLAGGED=0
 started_at=$SECONDS
 RESULT_SECONDS=()
 RESULT_NAMES=()
@@ -23,7 +42,17 @@ run_step() {
     shift
     if [[ -n $chunk && $chunk != "$name" ]]; then return 0; fi
     echo "Starting $name"
-    "$@" || code=$?
+    if [[ $oracle_profile == 1 ]]; then
+        # Consumed only by with-oracle-users.sh (Oracle steps); host steps ignore it.
+        local part
+        part="$PROFILE_DIR/oracle-profile-$name.part${#RESULT_NAMES[@]}.json"
+        mkdir -p "$PROFILE_DIR"
+        rm -f "$part"
+        PROFILE_PARTS+=("$name=$part")
+        DSE_IT_ORACLE_PROFILE="$part" "$@" || code=$?
+    else
+        "$@" || code=$?
+    fi
     RESULT_SECONDS[${#RESULT_NAMES[@]}]=$((SECONDS-start))
     echo "Finished $name exit=$code seconds=$((SECONDS-start))"
     RESULT_NAMES+=("$name")
@@ -44,7 +73,39 @@ summary() {
     printf 'Total wall seconds=%s\n' "$((SECONDS-started_at))"
     if [[ $status -ne 0 || $FAILED -ne 0 ]]; then echo 'Integration run FAILED'; else echo 'Integration run PASSED'; fi
 }
-trap 'summary; dse_guard_release' EXIT
+# Combine the step profiles of each chunk and diff them against the baseline.
+oracle_profile_report() {
+    [[ $oracle_profile == 1 && ${#PROFILE_PARTS[@]} -gt 0 ]] || return 0
+    local names=() entry name part parts out rc
+    for entry in "${PROFILE_PARTS[@]}"; do
+        name=${entry%%=*}
+        [[ " ${names[*]-} " == *" $name "* ]] || names+=("$name")
+    done
+    for name in "${names[@]}"; do
+        parts=()
+        for entry in "${PROFILE_PARTS[@]}"; do
+            part=${entry#*=}
+            if [[ ${entry%%=*} == "$name" && -s $part ]]; then parts+=("$part"); fi
+        done
+        [[ ${#parts[@]} -gt 0 ]] || continue
+        out="$PROFILE_DIR/oracle-profile-$name.json"
+        python3 scripts/oracle_load_profile.py combine --name "$name" "${parts[@]}" >"$out" && rm -f "${parts[@]}"
+        echo "Oracle load profile: $out"
+        if [[ ! -f $PROFILE_BASELINE ]] || ! python3 -c 'import json,sys; sys.exit(0 if sys.argv[2] in json.load(open(sys.argv[1])).get("chunks",{}) else 1)' "$PROFILE_BASELINE" "$name"; then
+            echo "Oracle load diff: no baseline for $name in $PROFILE_BASELINE"
+            continue
+        fi
+        rc=0
+        python3 scripts/oracle-load-diff.py "$PROFILE_BASELINE" "$out" --chunk "$name" | tee "$PROFILE_DIR/oracle-profile-$name.diff.md" || rc=${PIPESTATUS[0]}
+        if [[ $rc -ne 0 && $profile_strict == 1 ]]; then
+            echo "Oracle load diff: $name flagged statements (--strict)" >&2
+            FAILED=1
+            PROFILE_FLAGGED=1
+        fi
+    done
+}
+# The report runs after the steps (the run's exit status is kept; --strict turns flags into 1).
+trap 'it_status=$?; oracle_profile_report; (exit "$it_status"); summary; dse_guard_release; if [[ $PROFILE_FLAGGED == 1 ]]; then exit 1; fi' EXIT
 [[ -f dev/.env ]] || { echo 'Required dev/.env is missing' >&2; exit 1; }
 set -a
 source dev/.env

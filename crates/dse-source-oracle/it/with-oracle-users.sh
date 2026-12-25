@@ -20,6 +20,10 @@
 #                            (one FORCE_MATCHING_SIGNATURE, several SQL_IDs) in
 #                            statements parsed by the reader users
 #   DSE_IT_VSQL_MAX_SQL_IDS  with the check, also fail above this many distinct SQL_IDs
+#   DSE_IT_ORACLE_PROFILE=F  after the command, write the Oracle load profile of the reader
+#                            users to F (scripts/oracle-load-profile.sh, one V$SQL read).
+#                            Nested invocations (as-mfgb.sh) do not see it: only the
+#                            outermost users are profiled.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -147,10 +151,19 @@ export DSE_ORACLE_USER="${READER}" DSE_ORACLE_PASSWORD="${READER_PW}"
 export DSE_ORACLE_DBA_USER="${READER_DBA}" DSE_ORACLE_DBA_PASSWORD="${READER_DBA_PW}"
 export DSE_ORACLE_OWNER="${OWNER}" DSE_ORACLE_OWNER_PASSWORD="${OWNER_PW}"
 
+profile_out="${DSE_IT_ORACLE_PROFILE:-}"
+unset DSE_IT_ORACLE_PROFILE
 set +e
 "$@"
 rc=$?
 set -e
+# Before the users are dropped: the profile is keyed by their PARSING_SCHEMA_NAME.
+if [[ -n "${profile_out}" ]]; then
+    DSE_IT_ORACLE_CONTAINER="${CONTAINER}" DSE_IT_ORACLE_PDB="${PDB}" \
+        "${REPO_DIR}/scripts/oracle-load-profile.sh" --schemas "${READER},${READER_DBA}" \
+        --chunk "$(basename "${profile_out}" .json)" --out "${profile_out}" \
+        || echo "[oracle-users] WARNING: Oracle load profile failed" >&2
+fi
 if ! vsql_check && [[ ${rc} -eq 0 ]]; then
     rc=1
 fi
