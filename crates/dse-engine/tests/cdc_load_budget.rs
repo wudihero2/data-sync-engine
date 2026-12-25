@@ -11,12 +11,15 @@
 
 use async_trait::async_trait;
 use dse_coord_local::Local;
-use dse_core::{Result, Split, SplitPayload};
+use dse_core::{Error, Result, Split, SplitPayload};
 use dse_engine::testkit::{lot_raw_v, lot_row, lot_schema};
 use dse_engine::{
-    CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState, EngineSource, FakeDoris,
-    FakeOracle, ManualClock, MemoryNotifier, PauseController, ShutdownSignal, WriteGate,
+    ApplyReceipt, ApplyRequest, CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState,
+    EngineSource, FakeDoris, FakeOracle, LogBatch, LogSink, LogWriteReceipt, ManualClock,
+    MemoryNotifier, PauseController, RawApplier, ShutdownSignal, WriteGate,
 };
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -103,10 +106,28 @@ impl Harness {
 
     async fn start(&self, cfg: CdcStreamConfig) -> CdcStreamJob {
         let coord = Arc::new(Local::new(Arc::clone(&self.clock) as _));
+        self.start_with(
+            cfg,
+            &coord,
+            Arc::clone(&self.doris) as _,
+            Arc::clone(&self.doris) as _,
+        )
+        .await
+    }
+
+    /// Start on a given coordination store (state survives a restart) with custom log and
+    /// apply sinks over `self.doris`.
+    async fn start_with(
+        &self,
+        cfg: CdcStreamConfig,
+        coord: &Arc<Local>,
+        log: Arc<dyn LogSink>,
+        applier: Arc<dyn RawApplier>,
+    ) -> CdcStreamJob {
         let notifier = Arc::new(MemoryNotifier::new());
         let gate = WriteGate::new(
-            Arc::clone(&coord) as _,
-            Arc::clone(&coord) as _,
+            Arc::clone(coord) as _,
+            Arc::clone(coord) as _,
             Arc::clone(&notifier) as _,
             Arc::clone(&self.clock) as _,
             4,
@@ -114,12 +135,12 @@ impl Harness {
         );
         CdcStreamJob::start(
             cfg,
-            Arc::clone(&coord) as _,
+            Arc::clone(coord) as _,
             Arc::clone(&self.source) as _,
-            Arc::clone(&self.doris) as _,
-            Arc::clone(&self.doris) as _,
-            Arc::clone(&coord) as _,
-            Arc::clone(&coord) as _,
+            log,
+            applier,
+            Arc::clone(coord) as _,
+            Arc::clone(coord) as _,
             gate,
             notifier as _,
             PauseController::new(),
@@ -293,4 +314,318 @@ async fn wide_rows_flush_at_real_arrow_bytes() {
             assert_eq!(lot_raw_v(&h.doris, T).len(), 20);
         }
     }
+}
+
+/// Records every apply range and can fail the next applies with Doris `MEM_LIMIT_EXCEEDED`
+/// (or any other error) without touching raw.
+struct RecordingApplier {
+    inner: Arc<FakeDoris>,
+    ranges: Mutex<Vec<(u64, u64)>>,
+    oom_next: AtomicUsize,
+    fail_all: std::sync::atomic::AtomicBool,
+}
+
+impl RecordingApplier {
+    fn new(inner: Arc<FakeDoris>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            ranges: Mutex::default(),
+            oom_next: AtomicUsize::new(0),
+            fail_all: Default::default(),
+        })
+    }
+    fn take(&self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut *self.ranges.lock().unwrap())
+    }
+}
+
+#[async_trait]
+impl RawApplier for RecordingApplier {
+    async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
+        if self.fail_all.load(Ordering::SeqCst) {
+            return Err(Error::Backend("FE unavailable".into()));
+        }
+        if self
+            .oom_next
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .is_ok()
+        {
+            return Err(Error::Backend(
+                "MEM_LIMIT_EXCEEDED: errCode = 2, detailMessage = query memory exceeded".into(),
+            ));
+        }
+        self.ranges
+            .lock()
+            .unwrap()
+            .push((req.batch_id_from, req.batch_id_to));
+        self.inner.apply_log_to_raw(req).await
+    }
+}
+
+/// Distinct log batches with an id in `from..=to`.
+fn batches_in(doris: &FakeDoris, from: u64, to: u64) -> usize {
+    doris
+        .log_rows(T)
+        .iter()
+        .map(|r| r.batch_id)
+        .filter(|b| (from..=to).contains(b))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+fn assert_raw_matches_oracle(h: &Harness) {
+    let expected = h.oracle.rows(T);
+    let actual: std::collections::BTreeMap<_, _> = h
+        .doris
+        .raw_v(T)
+        .into_iter()
+        .map(|(k, r)| (k, r.row))
+        .collect();
+    assert_eq!(actual, expected, "raw_v diverged from Oracle");
+}
+
+/// GA-L2: a backlog of 40 one-row batches is applied in chunks of at most
+/// `apply_max_batches = 4` (one statement each), all in the same step; a `MEM_LIMIT_EXCEEDED`
+/// on an apply halves the chunk to 2 batches, and clean applies grow it back. Raw ends equal
+/// to Oracle.
+#[tokio::test(start_paused = true)]
+async fn apply_range_is_capped_and_halves_on_mem_limit() {
+    let h = Harness::new();
+    let applier = RecordingApplier::new(Arc::clone(&h.doris));
+    let coord = Arc::new(Local::new(Arc::clone(&h.clock) as _));
+    let mut cfg = h.cfg();
+    (cfg.aimd_initial, cfg.aimd_floor, cfg.aimd_ceiling) = (1, 1, 1);
+    cfg.apply_max_batches = 4;
+    let mut cdc = h
+        .start_with(
+            cfg,
+            &coord,
+            Arc::clone(&h.doris) as _,
+            Arc::clone(&applier) as _,
+        )
+        .await;
+
+    for i in 0..40 {
+        h.oracle.insert(T, format!("LOT_{i:03}"), i).unwrap();
+    }
+    cdc.step_once(false).await.unwrap();
+    assert_eq!(
+        cdc.applied_batch_id(),
+        cdc.last_batch_id(),
+        "caught up in one step"
+    );
+    let ranges = applier.take();
+    assert_eq!(ranges.len(), 10, "40 batches in chunks of 4: {ranges:?}");
+    for &(from, to) in &ranges {
+        assert!(batches_in(&h.doris, from, to) <= 4, "{from}..={to}");
+    }
+    assert_raw_matches_oracle(&h);
+
+    // An apply hits the Doris memory limit: nothing is lost, the range halves.
+    for i in 40..80 {
+        h.oracle
+            .update(T, &format!("LOT_{:03}", i - 40), format!("LOT_{i:03}"), i)
+            .unwrap();
+    }
+    applier.oom_next.store(1, Ordering::SeqCst);
+    h.clock.advance(Duration::from_secs(1));
+    cdc.step_once(false).await.unwrap();
+    assert!(applier.take().is_empty(), "the OOM step applies nothing");
+    assert!(cdc.applied_batch_id() < cdc.last_batch_id());
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        h.clock.advance(Duration::from_secs(1));
+        cdc.step_once(false).await.unwrap();
+        seen.extend(applier.take());
+        if cdc.applied_batch_id() == cdc.last_batch_id() {
+            break;
+        }
+    }
+    assert_eq!(cdc.applied_batch_id(), cdc.last_batch_id());
+    let sizes: Vec<usize> = seen
+        .iter()
+        .map(|&(f, t)| batches_in(&h.doris, f, t))
+        .collect();
+    // 8 clean applies at 2 batches, then the cap is back to 4.
+    let grow = dse_engine::cdc::APPLY_CAP_GROW_AFTER as usize;
+    assert!(sizes[..grow].iter().all(|&n| n <= 2), "{sizes:?}");
+    assert!(sizes[grow..].iter().all(|&n| n <= 4), "{sizes:?}");
+    assert!(sizes[grow..].contains(&4), "cap grows back: {sizes:?}");
+    assert_raw_matches_oracle(&h);
+}
+
+/// GA-L2 after a restart: the old owner logged 10 batches it could not apply; the checkpoint
+/// carries the unapplied-batch list, so the new owner applies the backlog in chunks of at
+/// most `apply_max_batches = 3` (no query against `log`) and catches up.
+#[tokio::test(start_paused = true)]
+async fn restarted_stream_applies_the_checkpointed_backlog_in_capped_chunks() {
+    let h = Harness::new();
+    let coord = Arc::new(Local::new(Arc::clone(&h.clock) as _));
+    let failing = RecordingApplier::new(Arc::clone(&h.doris));
+    failing.fail_all.store(true, Ordering::SeqCst);
+    let mut cfg = h.cfg();
+    (cfg.aimd_initial, cfg.aimd_floor, cfg.aimd_ceiling) = (1, 1, 1);
+    cfg.apply_max_batches = 3;
+    let mut cdc = h
+        .start_with(
+            cfg.clone(),
+            &coord,
+            Arc::clone(&h.doris) as _,
+            Arc::clone(&failing) as _,
+        )
+        .await;
+    for i in 0..10 {
+        h.oracle.insert(T, format!("LOT_{i:03}"), i).unwrap();
+        assert!(cdc.step_once(false).await.is_err());
+        h.clock.advance(Duration::from_secs(30));
+    }
+    cdc.save_checkpoint_now().await.unwrap();
+    assert_eq!(cdc.applied_batch_id(), 0);
+    cdc.graceful_shutdown().await.unwrap();
+
+    let applier = RecordingApplier::new(Arc::clone(&h.doris));
+    let mut cdc = h
+        .start_with(
+            cfg,
+            &coord,
+            Arc::clone(&h.doris) as _,
+            Arc::clone(&applier) as _,
+        )
+        .await;
+    cdc.step_once(false).await.unwrap();
+    assert_eq!(cdc.applied_batch_id(), cdc.last_batch_id());
+    let ranges = applier.take();
+    assert_eq!(ranges.len(), 4, "10 batches in chunks of 3: {ranges:?}");
+    for &(from, to) in &ranges {
+        assert!(batches_in(&h.doris, from, to) <= 3, "{from}..={to}");
+    }
+    assert_raw_matches_oracle(&h);
+}
+
+/// Answers like a group-commit `sync_mode` load whose response was lost: the rows are in
+/// `log`, the caller sees an error (GA-L1).
+struct LostAnswerLog {
+    inner: Arc<FakeDoris>,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl LogSink for LostAnswerLog {
+    async fn write_log(&self, batch: &LogBatch) -> Result<LogWriteReceipt> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let receipt = self.inner.write_log(batch).await?;
+        if n % 3 == 1 {
+            return Err(Error::Backend("connection reset by peer".into()));
+        }
+        Ok(receipt)
+    }
+    async fn max_batch_id(&self, t: &str) -> Result<u64> {
+        self.inner.max_batch_id(t).await
+    }
+    async fn max_serial_for_epoch(&self, t: &str, e: u32) -> Result<u64> {
+        self.inner.max_serial_for_epoch(t, e).await
+    }
+    async fn batch_ids_since(&self, t: &str, since: i64) -> Result<Vec<u64>> {
+        self.inner.batch_ids_since(t, since).await
+    }
+    async fn log_rowids_in_range(
+        &self,
+        t: &str,
+        e: u32,
+        lo: i64,
+        hi: i64,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.inner.log_rowids_in_range(t, e, lo, hi, limit).await
+    }
+}
+
+/// GA-L1: a `group_commit = "sync"` log load has no label and no 2PC, so a load whose answer
+/// is lost may still have committed. Every third load here commits and then fails; the
+/// stream re-sends the rows under a new batch id. Inserts, updates (with key changes) and
+/// deletes end exactly equal to Oracle: the duplicates carry the same `seq` and the apply
+/// keeps one, and nothing is lost.
+#[tokio::test(start_paused = true)]
+async fn lost_sync_load_answers_resend_without_loss_or_corruption() {
+    let h = Harness::new();
+    let log = Arc::new(LostAnswerLog {
+        inner: Arc::clone(&h.doris),
+        calls: AtomicUsize::new(0),
+    });
+    let coord = Arc::new(Local::new(Arc::clone(&h.clock) as _));
+    let mut cfg = h.cfg();
+    (cfg.aimd_initial, cfg.aimd_floor, cfg.aimd_ceiling) = (3, 1, 3);
+    let mut cdc = h
+        .start_with(cfg, &coord, log.clone() as _, Arc::clone(&h.doris) as _)
+        .await;
+    let mut errors = 0;
+    for round in 0..12i64 {
+        for i in 0..5 {
+            h.oracle
+                .insert(T, format!("R{round}_{i}"), round * 10 + i)
+                .unwrap();
+        }
+        if round > 0 {
+            let p = round - 1;
+            h.oracle
+                .update(T, &format!("R{p}_0"), format!("R{p}_0"), 1_000 + round)
+                .unwrap();
+            h.oracle
+                .update(T, &format!("R{p}_1"), format!("K{p}_1"), 2_000 + round)
+                .unwrap();
+            h.oracle.delete(T, &format!("R{p}_2")).unwrap();
+        }
+        for _ in 0..20 {
+            h.clock.advance(Duration::from_millis(500));
+            match cdc.step_once(false).await {
+                Ok(_) => {}
+                Err(_) => errors += 1,
+            }
+            if cdc.applied_batch_id() == cdc.last_batch_id() && cdc.open_holes().is_empty() {
+                break;
+            }
+        }
+    }
+    for _ in 0..5 {
+        h.clock.advance(Duration::from_secs(1));
+        let _ = cdc.step_once(false).await;
+    }
+    assert!(errors > 0, "some loads lost their answer");
+    let logged = h.doris.log_rows(T);
+    let distinct: BTreeSet<_> = logged.iter().map(|r| (r.serial_id, r.op)).collect();
+    assert!(
+        logged.len() > distinct.len(),
+        "the log holds re-sent duplicates"
+    );
+    assert_raw_matches_oracle(&h);
+}
+
+/// GA-L3: above the engine memory high-water mark the AIMD batch size halves before the next
+/// log write; below it nothing changes.
+#[tokio::test(start_paused = true)]
+async fn engine_memory_pressure_halves_the_batch_size() {
+    let h = Harness::new();
+    let probe = Arc::new(dse_engine::memory::FixedMemoryProbe::default());
+    let mut cfg = h.cfg();
+    (cfg.aimd_initial, cfg.aimd_ceiling) = (100, 100);
+    cfg.memory_probe = Some(probe.clone() as _);
+    let mut cdc = h.start(cfg).await;
+    probe.set(Some(0.5));
+    h.oracle.insert(T, "A", 1).unwrap();
+    cdc.step_once(false).await.unwrap();
+    assert_eq!(cdc.batch_size(), 100);
+    probe.set(Some(0.9));
+    h.oracle.insert(T, "B", 2).unwrap();
+    h.clock.advance(Duration::from_secs(1));
+    cdc.step_once(false).await.unwrap();
+    assert_eq!(cdc.batch_size(), 50);
+    h.oracle.insert(T, "C", 3).unwrap();
+    h.clock.advance(Duration::from_secs(1));
+    cdc.step_once(false).await.unwrap();
+    assert_eq!(cdc.batch_size(), 25);
+    // No data to write: no shrink.
+    h.clock.advance(Duration::from_secs(1));
+    cdc.step_once(false).await.unwrap();
+    assert_eq!(cdc.batch_size(), 25);
+    assert_raw_matches_oracle(&h);
 }

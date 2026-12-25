@@ -152,6 +152,16 @@ async fn build_executor(
         None,
     )
     .map_err(|e| format!("failed to initialize Doris sinks: {e}"))?;
+    // GA-L7: every log load, apply and raw load holds a cluster-wide `doris:write` slot.
+    let write_slots = dse_worker::doris_write_cap::DorisWriteSlots::new(
+        dse_worker::pipeline_executor::ClusterSlotConfig {
+            limiter: Arc::clone(&stores.concurrency_limiter),
+            owner: cfg.worker_id.clone(),
+            ttl: cfg.lease_ttl(),
+        },
+        cfg.doris_write_concurrency_limit,
+    );
+    let sinks = dse_worker::doris_write_cap::cap_doris_writes(sinks, &write_slots);
 
     let mut switch = SwitchSettings::default();
     if d.switch_rewind_secs.is_some() || d.switch_max_txn_secs.is_some() {

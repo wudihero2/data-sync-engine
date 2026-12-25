@@ -343,6 +343,10 @@ pub struct WorkerConfig {
     /// default 2). Every worker must use the same value.
     #[serde(default = "default_datainit_concurrency_limit")]
     pub datainit_concurrency_limit: usize,
+    /// Cluster-wide concurrent Doris data writes (log loads, applies, raw loads) over all
+    /// workers: the `doris:write` limiter scope (GA-L7). Every worker must use the same value.
+    #[serde(default = "default_doris_write_concurrency_limit")]
+    pub doris_write_concurrency_limit: usize,
     /// Number of concurrent Reader split loops inside this worker (default 4).
     #[serde(default = "default_reader_concurrency")]
     pub reader_concurrency: usize,
@@ -402,6 +406,7 @@ impl Default for WorkerConfig {
             oracle_concurrency_limit: default_concurrency_limit(),
             doris_concurrency_limit: default_doris_concurrency_limit(),
             datainit_concurrency_limit: default_datainit_concurrency_limit(),
+            doris_write_concurrency_limit: default_doris_write_concurrency_limit(),
             reader_concurrency: default_reader_concurrency(),
             secrets_dir: None,
             coordination: CoordinationConfig::default(),
@@ -489,6 +494,10 @@ impl WorkerConfig {
         if let Some(v) = get("DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT") {
             self.datainit_concurrency_limit =
                 parse_u64("DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT", &v)? as usize;
+        }
+        if let Some(v) = get("DSE_WORKER_DORIS_WRITE_CONCURRENCY_LIMIT") {
+            self.doris_write_concurrency_limit =
+                parse_u64("DSE_WORKER_DORIS_WRITE_CONCURRENCY_LIMIT", &v)? as usize;
         }
         if let Some(v) = get("DSE_SECRETS_DIR") {
             self.secrets_dir = Some(PathBuf::from(v));
@@ -775,6 +784,11 @@ impl WorkerConfig {
                 "datainit_concurrency_limit must be > 0".into(),
             ));
         }
+        if self.doris_write_concurrency_limit == 0 {
+            return Err(Error::InvalidInput(
+                "doris_write_concurrency_limit must be > 0".into(),
+            ));
+        }
 
         match self.coordination.mode {
             CoordMode::Local => {}
@@ -984,6 +998,10 @@ fn default_datainit_concurrency_limit() -> usize {
 
 fn default_doris_concurrency_limit() -> usize {
     32
+}
+
+fn default_doris_write_concurrency_limit() -> usize {
+    crate::doris_write_cap::DEFAULT_DORIS_WRITE_CONCURRENCY
 }
 
 fn default_concurrency_limit() -> usize {

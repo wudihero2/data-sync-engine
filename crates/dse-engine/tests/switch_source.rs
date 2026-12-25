@@ -861,3 +861,217 @@ async fn no_switch_hole_when_the_start_serial_follows_the_predecessor() {
     let (job, _) = e.switch(job, &m.b, policy(60, 45)).await.unwrap();
     assert_eq!(job.switch_hole(), None);
 }
+
+/// `(rows read from log for the statement's keys, key_bucket)` of one apply.
+type ApplySeen = (usize, Option<(u32, u32)>);
+
+/// Records every apply and checks after each one that raw still equals the source: during a
+/// rewind replay raw already holds the final values, so any apply that shows an older value
+/// for a key (a batch-id chunk of the window) is a transient regression.
+struct RewindWatch {
+    doris: Arc<FakeDoris>,
+    want: BTreeMap<RowKey, Row>,
+    applies: Mutex<Vec<ApplySeen>>,
+    regressions: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl dse_engine::RawApplier for RewindWatch {
+    async fn apply_log_to_raw(
+        &self,
+        req: &dse_engine::ApplyRequest,
+    ) -> dse_core::Result<dse_engine::ApplyReceipt> {
+        let rows = self
+            .doris
+            .log_rows(T)
+            .iter()
+            .filter(|r| (req.batch_id_from..=req.batch_id_to).contains(&r.batch_id))
+            .filter(|r| {
+                req.key_bucket
+                    .is_none_or(|(b, n)| dse_engine::fakes::key_bucket_of(&r.key, n) == b)
+            })
+            .count();
+        self.applies.lock().unwrap().push((rows, req.key_bucket));
+        let receipt = self.doris.apply_log_to_raw(req).await?;
+        let got: BTreeMap<RowKey, Row> = self
+            .doris
+            .raw_v(T)
+            .into_iter()
+            .map(|(k, r)| (k, r.row))
+            .collect();
+        let d = diff(&self.want, &got);
+        if !d.is_empty() {
+            self.regressions.lock().unwrap().push(d.join(","));
+        }
+        Ok(receipt)
+    }
+}
+
+/// GA-L2 review: a large SwitchSource rewind window is applied as a key bucket sweep under
+/// the barrier. Every statement stays within `apply_max_rows`, raw never shows an older value
+/// for any key while the sweep runs, and the barrier clears only after the last bucket.
+#[tokio::test]
+async fn large_rewind_is_applied_in_capped_key_buckets_without_regression() {
+    const CAP: u64 = 40;
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    for i in 0..200 {
+        m.insert(&format!("K{i:03}"), i);
+    }
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    m.tick(Duration::from_secs(3600));
+    // Inside the rewind window: every key changes once, half of them twice, some keys change
+    // (B/U pairs) and some are deleted.
+    for i in 0..200 {
+        m.update(&format!("K{i:03}"), &format!("K{i:03}"), 1_000 + i);
+        m.tick(Duration::from_millis(200));
+    }
+    for i in (0..200).step_by(2) {
+        m.update(&format!("K{i:03}"), &format!("K{i:03}"), 2_000 + i);
+    }
+    for i in (1..60).step_by(6) {
+        m.update(&format!("K{i:03}"), &format!("N{i:03}"), 3_000 + i);
+    }
+    for i in (3..60).step_by(6) {
+        m.delete(&format!("K{i:03}"));
+    }
+    m.tick(Duration::from_secs(5));
+    drain(&mut job).await;
+    let want = m.b.rows(T);
+    assert_eq!(diff(&want, &e.raw_v()), Vec::<String>::new());
+
+    let watch = Arc::new(RewindWatch {
+        doris: Arc::clone(&e.doris),
+        want: want.clone(),
+        applies: Mutex::default(),
+        regressions: Mutex::default(),
+    });
+    let mut cfg = Engine::cfg("pod-2");
+    cfg.apply_max_rows = CAP;
+    cfg.max_poll_serials = Some(64);
+    let (mut job, sw) = switch_source_light(
+        job,
+        cfg,
+        policy(600, 300),
+        Arc::clone(&e.coord) as _,
+        Arc::clone(&m.b) as _,
+        Arc::clone(&e.doris) as _,
+        Arc::clone(&watch) as _,
+        Arc::clone(&e.coord) as _,
+        Arc::clone(&e.coord) as _,
+        e.gate.clone(),
+        Arc::clone(&e.notifier) as _,
+        e.pause.clone(),
+        e.shutdown.clone(),
+        Arc::clone(&e.clock) as _,
+        Arc::clone(&e.dual_apply),
+    )
+    .await
+    .unwrap();
+    assert!(job.rewind_apply_barrier().is_some(), "{sw:?}");
+    for _ in 0..200 {
+        let _ = job.step_once(false).await.unwrap();
+        if job.rewind_apply_barrier().is_none() && job.applied_batch_id() == job.last_batch_id() {
+            break;
+        }
+        m.tick(Duration::from_millis(100));
+    }
+    assert!(
+        job.rewind_apply_barrier().is_none(),
+        "barrier cleared after the sweep"
+    );
+    let applies = watch.applies.lock().unwrap().clone();
+    let total: usize = e
+        .doris
+        .log_rows(T)
+        .iter()
+        .filter(|r| r.epoch == job.epoch())
+        .count();
+    assert!(
+        total as u64 > 4 * CAP,
+        "a rewind window several caps wide: {total} rows"
+    );
+    let buckets = applies.iter().filter(|a| a.1.is_some()).count();
+    assert!(buckets >= 2, "split into key buckets: {applies:?}");
+    for (rows, bucket) in &applies {
+        assert!(
+            *rows as u64 <= CAP,
+            "{rows} rows in one apply ({bucket:?}): {applies:?}"
+        );
+    }
+    assert_eq!(
+        watch.regressions.lock().unwrap().clone(),
+        Vec::<String>::new(),
+        "raw regressed during the rewind sweep"
+    );
+    assert_eq!(diff(&want, &e.raw_v()), Vec::<String>::new());
+}
+
+/// Review rv-dload #3: a rewind sweep that needs several steps while new rows keep arriving.
+/// The barrier must clear in the step the sweep's last bucket commits, even though batches
+/// logged after the sweep started are still unapplied; they then go through normal capped
+/// applies instead of another whole-range sweep.
+#[tokio::test]
+async fn rewind_barrier_clears_when_the_sweep_finishes_under_new_writes() {
+    const CAP: u64 = 4;
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    for i in 0..120 {
+        m.insert(&format!("K{i:03}"), i);
+    }
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    m.tick(Duration::from_secs(3600));
+    for i in 0..120 {
+        m.update(&format!("K{i:03}"), &format!("K{i:03}"), 1_000 + i);
+        m.tick(Duration::from_millis(200));
+    }
+    m.tick(Duration::from_secs(5));
+    drain(&mut job).await;
+    let mut cfg = Engine::cfg("pod-2");
+    cfg.apply_max_rows = CAP;
+    cfg.max_poll_serials = Some(64);
+    let (mut job, _) = switch_source_light(
+        job,
+        cfg,
+        policy(600, 300),
+        Arc::clone(&e.coord) as _,
+        Arc::clone(&m.b) as _,
+        Arc::clone(&e.doris) as _,
+        Arc::clone(&e.doris) as _,
+        Arc::clone(&e.coord) as _,
+        Arc::clone(&e.coord) as _,
+        e.gate.clone(),
+        Arc::clone(&e.notifier) as _,
+        e.pause.clone(),
+        e.shutdown.clone(),
+        Arc::clone(&e.clock) as _,
+        Arc::clone(&e.dual_apply),
+    )
+    .await
+    .unwrap();
+    let start_applied = job.applied_batch_id();
+    let mut finished_at = None;
+    for step in 0..400 {
+        // A new change on the new source every step.
+        m.b.insert(T, format!("NEW{step:03}"), step).unwrap();
+        m.tick(Duration::from_millis(100));
+        let barrier_before = job.rewind_apply_barrier();
+        let _ = job.step_once(false).await.unwrap();
+        if barrier_before.is_some() && job.applied_batch_id() > start_applied {
+            finished_at = Some(step);
+            assert!(
+                job.rewind_apply_barrier().is_none(),
+                "step {step}: the rewind sweep committed (applied {} of {}) but the barrier \
+                 is still set",
+                job.applied_batch_id(),
+                job.last_batch_id()
+            );
+            break;
+        }
+    }
+    assert!(finished_at.is_some(), "the rewind sweep finished");
+    drain(&mut job).await;
+    assert_eq!(diff(&m.b.rows(T), &e.raw_v()), Vec::<String>::new());
+}

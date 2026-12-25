@@ -32,6 +32,7 @@ pub mod clock;
 pub mod fakes;
 pub mod gss;
 pub mod jobs;
+pub mod memory;
 pub mod native_time;
 pub mod ops_metrics;
 pub mod payload;
@@ -42,7 +43,10 @@ pub mod testkit;
 pub mod traits;
 pub mod write_gate;
 
-pub use cdc::{CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DualApplyState};
+pub use cdc::{
+    CdcStepOutcome, CdcStreamConfig, CdcStreamJob, DEFAULT_APPLY_MAX_ROWS, DualApplyState,
+    apply_range_capped,
+};
 pub use checkpoint::{
     SWITCH_HOLE_AUDIT_KEEP, SavedHole, SwitchHoleAudit, SwitchHoleRange, TableCheckpointState,
 };

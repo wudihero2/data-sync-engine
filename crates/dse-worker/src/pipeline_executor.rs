@@ -67,6 +67,100 @@ pub struct ClusterSlotConfig {
     pub ttl: Duration,
 }
 
+/// Largest stored slot count [`resolve_scope_limit`] probes for.
+pub const MAX_PROBED_SCOPE_LIMIT: usize = 1024;
+
+/// Stored slot count per `(limiter, scope)` when it differs from this worker's configured one.
+fn scope_limit_overrides() -> &'static std::sync::Mutex<HashMap<(usize, String), usize>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, String), usize>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn limiter_key(cfg: &ClusterSlotConfig, scope: &str) -> (usize, String) {
+    (
+        Arc::as_ptr(&cfg.limiter) as *const () as usize,
+        scope.to_string(),
+    )
+}
+
+type ProbeLocks = std::sync::Mutex<HashMap<(usize, String), Arc<Mutex<()>>>>;
+
+/// One async lock per `(limiter, scope)`: only one task probes for the stored count at a time.
+fn scope_probe_lock(cfg: &ClusterSlotConfig, scope: &str) -> Arc<Mutex<()>> {
+    static M: std::sync::OnceLock<ProbeLocks> = std::sync::OnceLock::new();
+    let mut m = M
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(m.entry(limiter_key(cfg, scope)).or_default())
+}
+
+/// The slot count to ask for: the stored one learned after a mismatch, else `configured`.
+fn effective_scope_limit(cfg: &ClusterSlotConfig, scope: &str, configured: usize) -> usize {
+    let effective = scope_limit_overrides()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&limiter_key(cfg, scope)).copied())
+        .unwrap_or(configured);
+    crate::metrics::set_cluster_slot_limit(scope, configured, effective);
+    effective
+}
+
+/// The limiter refused `tried` (this worker's `configured` count, or a stored count learned
+/// earlier that has changed since) because the scope holds another slot count. Find the stored
+/// count (every limiter answers `Conflict` for any other count), remember it, warn, and return
+/// it with the slot the matching probe may already have granted. Costs at most
+/// [`MAX_PROBED_SCOPE_LIMIT`] limiter calls once per worker and scope, nearest counts first;
+/// concurrent callers share one walk ([`scope_probe_lock`]).
+async fn resolve_scope_limit(
+    cfg: &ClusterSlotConfig,
+    scope: &str,
+    configured: usize,
+    tried: usize,
+    ttl: Duration,
+) -> Result<(usize, Option<Lease>)> {
+    // Single flight: a burst of tasks meeting the same mismatch waits for the first probe
+    // walk and reuses its answer instead of walking the candidates once each.
+    let lock = scope_probe_lock(cfg, scope);
+    let _probing = lock.lock().await;
+    if let Some(known) = scope_limit_overrides()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&limiter_key(cfg, scope)).copied())
+        && known != tried
+    {
+        return Ok((known, None));
+    }
+    let mut candidates: Vec<usize> = (1..=MAX_PROBED_SCOPE_LIMIT)
+        .filter(|&n| n != tried)
+        .collect();
+    candidates.sort_by_key(|&n| (n.abs_diff(tried), n));
+    for n in candidates {
+        match cfg.limiter.acquire(scope, &cfg.owner, n, ttl).await {
+            Ok(granted) => {
+                tracing::warn!(
+                    scope,
+                    configured,
+                    stored = n,
+                    "concurrency scope was registered with another slot count; using the stored \
+                     count (set the same limit on every worker)"
+                );
+                if let Ok(mut m) = scope_limit_overrides().lock() {
+                    m.insert(limiter_key(cfg, scope), n);
+                }
+                crate::metrics::set_cluster_slot_limit(scope, configured, n);
+                return Ok((n, granted));
+            }
+            Err(Error::Conflict) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::InvalidInput(format!(
+        "concurrency scope {scope} holds a slot count above {MAX_PROBED_SCOPE_LIMIT}"
+    )))
+}
+
 /// Held distributed [`ConcurrencyLimiter`] slot with background lease renewal and release-on-drop.
 pub struct ClusterSlotGuard {
     limiter: Arc<dyn ConcurrencyLimiter>,
@@ -82,9 +176,21 @@ impl ClusterSlotGuard {
         let ttl = cfg.ttl.max(Duration::from_millis(200));
         let mut backoff_ms: u64 = 50;
         let mut attempt: u64 = 0;
+        let configured = limit;
+        let mut limit = effective_scope_limit(cfg, scope, configured);
         let lease = loop {
-            if let Some(lease) = cfg.limiter.acquire(scope, &cfg.owner, limit, ttl).await? {
-                break lease;
+            match cfg.limiter.acquire(scope, &cfg.owner, limit, ttl).await {
+                Ok(Some(lease)) => break lease,
+                Ok(None) => {}
+                // The scope was registered with another slot count (a rolling config change,
+                // or one worker configured differently): use the stored count, never fail.
+                Err(Error::Conflict) => {
+                    match resolve_scope_limit(cfg, scope, configured, limit, ttl).await? {
+                        (_, Some(lease)) => break lease,
+                        (stored, None) => limit = stored,
+                    }
+                }
+                Err(e) => return Err(e),
             }
             attempt = attempt.saturating_add(1);
             // Deterministic lightweight jitter in [0.75, 1.25] of backoff_ms.
@@ -111,6 +217,12 @@ impl ClusterSlotGuard {
             lease: Some(lease),
             renew_task: Some(renew_task),
         })
+    }
+
+    /// Whether the background renewal is still running (it stops after a failed renew, when
+    /// the slot may already belong to someone else).
+    pub fn is_renewing(&self) -> bool {
+        self.renew_task.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// Deterministically release the slot and stop its renewal task.
@@ -1157,6 +1269,7 @@ impl DynamicPipelineLoader {
         if !ctx.remove_table(table_name).await.unwrap_or(false) {
             return false;
         }
+        self.doris.set_log_group_commit_sync(table_name, false);
         {
             let sources = self.sources.lock().await;
             for src in sources.values() {
@@ -1192,6 +1305,14 @@ impl DynamicPipelineLoader {
             .await?
             .ok_or_else(|| Error::InvalidInput(format!("unknown table '{table_name}'")))?
             .item;
+        // GA-L1: `group_commit = "sync"` loads this table's log with group commit sync_mode
+        // (no label, no 2PC); `off` keeps the labelled two-phase load. The config refuses
+        // sync + 2PC, and a stored pair like that still loads with 2PC here. Re-applied on
+        // every (re)load, so a config change takes effect at the next log write.
+        self.doris.set_log_group_commit_sync(
+            &tbl.name,
+            tbl.group_commit == "sync" && !tbl.two_phase_commit,
+        );
         let primary_src = self
             .config_repo
             .get_source(&tbl.source)
@@ -2945,5 +3066,114 @@ mod alert_routing_tests {
             assert!(bridge.first_in_window(&format!("k{i}")));
         }
         assert!(bridge.recent.lock().unwrap().len() <= BRIDGE_DEDUP_KEYS);
+#[cfg(test)]
+mod cluster_slot_limit_tests {
+    use super::*;
+    use dse_coord_local::Local;
+
+    /// Counts every `acquire` call (probes included).
+    struct CountingLimiter {
+        inner: Arc<Local>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ConcurrencyLimiter for CountingLimiter {
+        async fn acquire(
+            &self,
+            scope: &str,
+            owner: &str,
+            limit: usize,
+            ttl: Duration,
+        ) -> Result<Option<Lease>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // A real store is a network round trip: let other tasks run in between.
+            tokio::task::yield_now().await;
+            self.inner.acquire(scope, owner, limit, ttl).await
+        }
+        async fn renew(&self, l: &Lease, ttl: Duration) -> Result<()> {
+            self.inner.renew(l, ttl).await
+        }
+        async fn release(&self, l: &Lease) -> Result<()> {
+            self.inner.release(l).await
+        }
+    }
+
+    /// Review rv-dload #1: a burst of tasks that all meet the mismatch probes for the stored
+    /// count once (single flight), not once per task.
+    #[tokio::test]
+    async fn concurrent_mismatch_probes_the_stored_count_once() {
+        const SCOPE: &str = "test:slot-limit-burst";
+        let local = Arc::new(Local::default());
+        // Stored with 2 slots.
+        let seed = local
+            .acquire(SCOPE, "seed", 2, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        local.release(&seed).await.unwrap();
+        let counting = Arc::new(CountingLimiter {
+            inner: Arc::clone(&local),
+            calls: Default::default(),
+        });
+        let cfg = ClusterSlotConfig {
+            limiter: Arc::clone(&counting) as _,
+            owner: "w".into(),
+            ttl: Duration::from_secs(30),
+        };
+        let mut tasks = Vec::new();
+        for _ in 0..10 {
+            let cfg = cfg.clone();
+            tasks.push(tokio::spawn(async move {
+                let g = ClusterSlotGuard::acquire(&cfg, SCOPE, 50).await.unwrap();
+                g.release().await;
+            }));
+        }
+        for t in tasks {
+            tokio::time::timeout(Duration::from_secs(20), t)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let calls = counting.calls.load(std::sync::atomic::Ordering::SeqCst);
+        // One probe walk from 50 down to 2 is ~96 calls; ten walks would be ~960.
+        assert!(calls < 250, "{calls} limiter calls for one mismatch");
+    }
+
+    /// A worker whose configured slot count differs from the one stored for the scope adopts
+    /// the stored count, logs it once and shows both on the `dse_cluster_slot_limit` gauge.
+    #[tokio::test]
+    async fn mismatched_scope_limit_adopts_the_stored_count_and_sets_the_gauge() {
+        const SCOPE: &str = "test:slot-limit-mismatch";
+        let local = Arc::new(Local::default());
+        let cfg = |owner: &str| ClusterSlotConfig {
+            limiter: Arc::clone(&local) as _,
+            owner: owner.into(),
+            ttl: Duration::from_secs(30),
+        };
+        let first = ClusterSlotGuard::acquire(&cfg("a"), SCOPE, 1)
+            .await
+            .unwrap();
+        assert_eq!(crate::metrics::cluster_slot_limit(SCOPE), Some((1, 1)));
+        // Configured 4, stored 1: waits for the one slot instead of failing.
+        let b = cfg("b");
+        let waiter = tokio::spawn(async move { ClusterSlotGuard::acquire(&b, SCOPE, 4).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!waiter.is_finished(), "only the stored single slot exists");
+        assert_eq!(crate::metrics::cluster_slot_limit(SCOPE), Some((4, 1)));
+        first.release().await;
+        let second = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        second.release().await;
+        let text = crate::metrics::WorkerMetrics::new("w").render_prometheus();
+        assert!(
+            text.contains(&format!(
+                "dse_cluster_slot_limit{{scope=\"{SCOPE}\",kind=\"effective\"}} 1"
+            )),
+            "{text}"
+        );
     }
 }

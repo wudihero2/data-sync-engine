@@ -543,12 +543,11 @@ async fn restore_with_lease(
         {
             let latest = ctx.sinks.log.max_batch_id(table).await?;
             if latest > *applied_batch_id {
-                lease.renew_now().await?;
-                permit.guard().check()?;
-                let r = ctx
-                    .sinks
-                    .applier
-                    .apply_log_to_raw(&ApplyRequest {
+                // A long replay range is applied in key buckets of at most
+                // DEFAULT_APPLY_MAX_ROWS log rows each (docs/load-safety.md).
+                let r = dse_engine::apply_range_capped(
+                    ctx.sinks.applier.as_ref(),
+                    &ApplyRequest {
                         table: table.to_string(),
                         target: RawTarget::Live,
                         batch_id_from: applied_batch_id + 1,
@@ -556,8 +555,15 @@ async fn restore_with_lease(
                         epoch_filter: None,
                         min_serial_exclusive: None,
                         job_id,
-                    })
-                    .await?;
+                        key_bucket: None,
+                    },
+                    dse_engine::DEFAULT_APPLY_MAX_ROWS,
+                    || async {
+                        lease.renew_now().await?;
+                        permit.guard().check()
+                    },
+                )
+                .await?;
                 replay = (Some(applied_batch_id + 1), Some(latest), r.rows_applied);
             }
         }

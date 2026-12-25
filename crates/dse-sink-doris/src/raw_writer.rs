@@ -7,9 +7,9 @@
 //! against rows already present, so a rerun with the same `seq` is idempotent. Columns the
 //! batch does not carry (`ingested_at`, `written_at`) take their defaults.
 use crate::{
-    Doris,
+    Doris, LoadMode,
     apply::Bindings,
-    log_sink::{encode_flat_async, estimate_json_bytes, load_2pc_encoded},
+    log_sink::{encode_flat_async, load_batch},
 };
 use async_trait::async_trait;
 use dse_core::{Error, Result};
@@ -58,17 +58,18 @@ impl DorisRawWriter {
             return Ok(0);
         }
         let table = b.target_table(batch.target);
-        let data = batch.data.clone();
-        let est = estimate_json_bytes(&data);
         // The batch id only feeds the label; raw writes have none, so use the row count.
-        load_2pc_encoded(
+        // Splits larger than one Stream Load's row/byte bound go as several labelled 2PC loads;
+        // a rerun after a partial failure rewrites the same rows with the same `seq`.
+        load_batch(
             &self.doris,
             &b.raw_db,
             &table,
             batch.num_rows() as u64,
-            est,
+            LoadMode::TwoPhase,
             guard,
-            move || encode_flat_async(data),
+            &batch.data,
+            encode_flat_async,
         )
         .await?;
         Ok(batch.num_rows() as u64)

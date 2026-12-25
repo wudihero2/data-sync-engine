@@ -122,6 +122,13 @@ impl Aimd {
         self.size = (self.size / 2).max(self.floor);
         OomAction::Retry
     }
+    /// Halve the batch size (never below the floor) for engine-side memory pressure. Unlike
+    /// [`Self::oom`] it never pauses the table or asks for a delay: the worker is not failing,
+    /// it only sends smaller bodies until memory comes back down.
+    pub fn shrink(&mut self) {
+        self.successes = 0;
+        self.size = (self.size / 2).max(self.floor);
+    }
     pub fn success(&mut self) {
         self.reset_floor_retries();
         self.successes += 1;

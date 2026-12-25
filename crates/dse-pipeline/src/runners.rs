@@ -1086,10 +1086,10 @@ async fn replay_cdc_bounded(
     let mut applied = None;
     if !params.log_only {
         let permit = shared_permit(ctx, table).await?;
-        let res = ctx
-            .sinks
-            .applier
-            .apply_log_to_raw(&ApplyRequest {
+        // Capped like the doris_log Replay: key buckets of at most DEFAULT_APPLY_MAX_ROWS rows.
+        let res = dse_engine::apply_range_capped(
+            ctx.sinks.applier.as_ref(),
+            &ApplyRequest {
                 table: table.to_string(),
                 target: RawTarget::Live,
                 batch_id_from: first,
@@ -1097,8 +1097,12 @@ async fn replay_cdc_bounded(
                 epoch_filter: Some(epoch),
                 min_serial_exclusive: None,
                 job_id,
-            })
-            .await;
+                key_bucket: None,
+            },
+            dse_engine::DEFAULT_APPLY_MAX_ROWS,
+            || async { permit.guard().check() },
+        )
+        .await;
         let _ = permit.release().await;
         applied = Some(res?.rows_applied);
     }
@@ -1201,10 +1205,11 @@ async fn run_replay_inner(
                 None => cdc_position(ctx, &entry).await?.0,
             };
             let permit = shared_permit(ctx, table).await?;
-            let res = ctx
-                .sinks
-                .applier
-                .apply_log_to_raw(&ApplyRequest {
+            // Key buckets of at most DEFAULT_APPLY_MAX_ROWS log rows each, so an operator
+            // replay of a long range cannot exceed the apply cap (docs/load-safety.md).
+            let res = dse_engine::apply_range_capped(
+                ctx.sinks.applier.as_ref(),
+                &ApplyRequest {
                     table: table.to_string(),
                     target: RawTarget::Live,
                     batch_id_from: from,
@@ -1212,8 +1217,12 @@ async fn run_replay_inner(
                     epoch_filter: Some(epoch),
                     min_serial_exclusive: None,
                     job_id,
-                })
-                .await;
+                    key_bucket: None,
+                },
+                dse_engine::DEFAULT_APPLY_MAX_ROWS,
+                || async { permit.guard().check() },
+            )
+            .await;
             let _ = permit.release().await;
             let r = res?;
             Ok(ReplayOutcome {

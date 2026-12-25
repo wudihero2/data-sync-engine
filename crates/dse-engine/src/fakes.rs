@@ -1765,6 +1765,24 @@ impl LogSink for FakeDoris {
 
 #[async_trait]
 impl RawApplier for FakeDoris {
+    async fn count_log_rows(&self, req: &ApplyRequest) -> Result<Option<u64>> {
+        let g = self.tables.lock().unwrap();
+        Ok(Some(g.get(&req.table).map_or(0, |t| {
+            t.log
+                .iter()
+                .filter(|r| {
+                    r.batch_id >= req.batch_id_from
+                        && r.batch_id <= req.batch_id_to
+                        && req.epoch_filter.is_none_or(|e| r.epoch == e)
+                        && req.min_serial_exclusive.is_none_or(|p| r.serial_id > p)
+                        && req
+                            .key_bucket
+                            .is_none_or(|(b, n)| key_bucket_of(&r.key, n) == b)
+                })
+                .count() as u64
+        })))
+    }
+
     async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
         let start_gen = self.live_generation.load(Ordering::SeqCst);
         if req.target == RawTarget::Live {
@@ -1777,6 +1795,10 @@ impl RawApplier for FakeDoris {
             let tbl = g.entry(req.table.clone()).or_default();
 
             // Select matching log rows (filtering batch_id, optional epoch, optional SERIAL_ID > P)
+            let in_bucket = |r: &LogEntry| {
+                req.key_bucket
+                    .is_none_or(|(b, n)| key_bucket_of(&r.key, n) == b)
+            };
             let filtered: Vec<LogEntry> = tbl
                 .log
                 .iter()
@@ -1816,8 +1838,9 @@ impl RawApplier for FakeDoris {
             // change leaves the old key deleted (docs/cdc-time-capture.md section 2).
             let mut winners: BTreeMap<RowKey, &LogEntry> = BTreeMap::new();
             for row in filtered.iter().filter(|r| {
-                matches!(r.op, CdcOp::Insert | CdcOp::Update | CdcOp::Delete)
-                    || (r.op == CdcOp::BeforeUpdate && r.cdc_rowid.is_some())
+                in_bucket(r)
+                    && (matches!(r.op, CdcOp::Insert | CdcOp::Update | CdcOp::Delete)
+                        || (r.op == CdcOp::BeforeUpdate && r.cdc_rowid.is_some()))
             }) {
                 match winners.get(&row.key) {
                     Some(prev) if row.seq < prev.seq => {}
@@ -1852,6 +1875,7 @@ impl RawApplier for FakeDoris {
             for ((epoch, serial_id), b_row) in b_by_serial {
                 if let Some(u_row) = u_by_serial.get(&(epoch, serial_id))
                     && b_row.key != u_row.key
+                    && in_bucket(b_row)
                 {
                     FakeDoris::upsert_mow(target_map, raw_from_log(b_row, true));
                     applied += 1;
@@ -1868,6 +1892,17 @@ impl RawApplier for FakeDoris {
         }
         res
     }
+}
+
+/// Key bucket of `key` among `buckets` for [`ApplyRequest::key_bucket`] in the fake (any
+/// stable partition of the key space works; Doris uses `murmur_hash3_32`).
+pub fn key_bucket_of(key: &crate::row::RowKey, buckets: u32) -> u32 {
+    let text = format!("{key:?}");
+    let mut h: u32 = 0x811c_9dc5;
+    for b in text.bytes() {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    h % buckets.max(1)
 }
 
 #[async_trait]

@@ -223,6 +223,12 @@ pub struct ApplyRequest {
     /// Optional `SERIAL_ID > P` lower bound (used during DataInit catch-up per design 8.1).
     pub min_serial_exclusive: Option<u64>,
     pub job_id: u64,
+    /// `Some((bucket, buckets))`: apply only unique keys whose key hash falls in `bucket` of
+    /// `buckets` (`0 <= bucket < buckets`). A SwitchSource rewind window is applied in several
+    /// key buckets, each over the whole window, so no statement exceeds the apply cap and no
+    /// key shows an older value in between. A key-changing `B` row belongs to its own (old)
+    /// key's bucket; its paired `U` row is joined from the whole range.
+    pub key_bucket: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -234,6 +240,14 @@ pub struct ApplyReceipt {
 #[async_trait]
 pub trait RawApplier: Send + Sync {
     async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt>;
+
+    /// Log rows `req` covers (an upper bound on the rows an apply reads), or `None` when this
+    /// applier cannot tell. Lets one-off applies over an arbitrary range (restore replay,
+    /// operator `doris_log` Replay) split themselves into capped key buckets
+    /// ([`crate::cdc::apply_range_capped`]).
+    async fn count_log_rows(&self, _req: &ApplyRequest) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 /// Batch of rows written directly to `raw` or `shadow` (BatchIncr, Full, DataInit snapshots).

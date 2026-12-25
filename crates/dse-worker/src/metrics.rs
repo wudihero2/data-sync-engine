@@ -16,6 +16,8 @@
 //! - `dse_source_up{source}` (last connection/probe success per source; 1=up, 0=down)
 //! - `dse_job_duration_seconds{kind}` (histogram of worker job execution durations)
 //! - `dse_job_last_success_timestamp{kind,table}` (unix timestamp of last successful job)
+//! - `dse_cluster_slot_limit{scope,kind}` (`configured` vs `effective` cluster-wide slot count
+//!   of a `ConcurrencyLimiter` scope; they differ when workers are configured differently)
 
 use chrono::Utc;
 use std::collections::BTreeMap;
@@ -42,6 +44,24 @@ pub(crate) fn record_oracle_split(rows: u64) {
     if rows == 0 {
         ORACLE_EMPTY_SPLITS.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// `(configured, effective)` slot count per `ConcurrencyLimiter` scope used by this worker.
+static CLUSTER_SLOT_LIMITS: RwLock<BTreeMap<String, (usize, usize)>> = RwLock::new(BTreeMap::new());
+
+pub(crate) fn set_cluster_slot_limit(scope: &str, configured: usize, effective: usize) {
+    let unchanged = CLUSTER_SLOT_LIMITS
+        .read()
+        .ok()
+        .is_some_and(|m| m.get(scope) == Some(&(configured, effective)));
+    if !unchanged && let Ok(mut m) = CLUSTER_SLOT_LIMITS.write() {
+        m.insert(scope.to_string(), (configured, effective));
+    }
+}
+
+/// `(configured, effective)` slot count of `scope`, if this worker used it.
+pub fn cluster_slot_limit(scope: &str) -> Option<(usize, usize)> {
+    CLUSTER_SLOT_LIMITS.read().ok()?.get(scope).copied()
 }
 
 /// `overlap_policy` decisions by this worker's scheduler, indexed by [`OverlapOutcome`].
@@ -429,6 +449,18 @@ impl WorkerMetrics {
             }
         }
 
+        if let Ok(limits) = CLUSTER_SLOT_LIMITS.read()
+            && !limits.is_empty()
+        {
+            out.push_str("# HELP dse_cluster_slot_limit Cluster-wide slot count of a concurrency scope: configured on this worker and effective (stored in the coordination store).\n");
+            out.push_str("# TYPE dse_cluster_slot_limit gauge\n");
+            for (scope, (configured, effective)) in limits.iter() {
+                let scope = escape_label(scope);
+                out.push_str(&format!(
+                    "dse_cluster_slot_limit{{scope=\"{scope}\",kind=\"configured\"}} {configured}\ndse_cluster_slot_limit{{scope=\"{scope}\",kind=\"effective\"}} {effective}\n"
+                ));
+            }
+        }
         out.push_str(&dse_engine::timing::render_prometheus());
         out
     }

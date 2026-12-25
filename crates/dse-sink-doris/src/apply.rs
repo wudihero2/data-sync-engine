@@ -231,7 +231,28 @@ fn pick(p: &str, aliases: &[String]) -> String {
 
 /// First row per `(epoch, serial)` of op `op_val` in the `base` CTE. In time
 /// mode only serial-keyed rows (no `__dse_rowid`) pair by serial.
-fn dedup(alias: &str, op_val: &str, time_mode: bool) -> String {
+/// `p.<alias>` for each alias.
+fn qualify(p: &str, aliases: &[String]) -> Vec<String> {
+    aliases.iter().map(|a| format!("{p}.{a}")).collect()
+}
+
+/// ` AND <key hash bucket> = bucket` over the key expressions `keys` (each one a key
+/// column's typed value), or nothing without a `key_bucket`. NULL key parts hash as ''.
+fn bucket_pred(key_bucket: Option<(u32, u32)>, keys: &[String]) -> String {
+    let Some(kb) = key_bucket else {
+        return String::new();
+    };
+    let (bucket, buckets): (u32, u32) = kb;
+    let hashed = keys
+        .iter()
+        .map(|k| format!("IFNULL(CAST({k} AS STRING), '')"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(" AND PMOD(CAST(murmur_hash3_32({hashed}) AS BIGINT), {buckets}) = {bucket}")
+}
+
+/// `extra` is appended to the filter (a key bucket on `B`, the bucket's pairs on `U`).
+fn dedup(alias: &str, op_val: &str, time_mode: bool, extra: &str) -> String {
     let serial_only = if time_mode {
         format!(" AND {alias}.`__dse_rowid` IS NULL")
     } else {
@@ -240,7 +261,7 @@ fn dedup(alias: &str, op_val: &str, time_mode: bool) -> String {
     format!(
         "SELECT {alias}.*, ROW_NUMBER() OVER (PARTITION BY {alias}.`__dse_epoch`, {alias}.`__dse_serial` \
          ORDER BY {alias}.`__dse_batch` ASC, {alias}.`__dse_log_id` ASC) AS `__dse_dup` \
-         FROM base {alias} WHERE {alias}.`__dse_op` = {}{serial_only}",
+         FROM base {alias} WHERE {alias}.`__dse_op` = {}{serial_only}{extra}",
         sql_string(op_val)
     )
 }
@@ -262,6 +283,13 @@ fn log_filter(b: &TableBinding, req: &ApplyRequest) -> Result<String> {
             req.batch_id_from, req.batch_id_to
         )));
     }
+    if let Some((bucket, buckets)) = req.key_bucket
+        && (buckets == 0 || bucket >= buckets)
+    {
+        return Err(Error::InvalidInput(format!(
+            "key bucket {bucket} of {buckets} is out of range"
+        )));
+    }
     let mut f = format!(
         "l.{} BETWEEN {} AND {}",
         b.meta(MetaColumn::BatchId)?,
@@ -279,10 +307,26 @@ fn log_filter(b: &TableBinding, req: &ApplyRequest) -> Result<String> {
 
 /// `SELECT COUNT(*)` of the log rows a request covers (an upper bound on rows written).
 pub fn count_sql(b: &TableBinding, req: &ApplyRequest) -> Result<String> {
+    // With a `key_bucket` only the bucket's rows count (the same key hash as `apply_sql`, over
+    // the typed key values), so each bucket of a sweep reserves `write_id` space for its own
+    // rows, not the whole range's (review rv-dload #5).
+    let mut keys = Vec::new();
+    if req.key_bucket.is_some() {
+        let payload = b.meta(MetaColumn::JsonPayload)?;
+        for i in b.schema.key_indices() {
+            let c = &b.schema.columns[i];
+            keys.push(format!(
+                "CAST(l.{payload}[{}] AS {})",
+                sql_string(&c.name),
+                doris_type(&c.data_type)?
+            ));
+        }
+    }
     Ok(format!(
-        "SELECT COUNT(*) FROM {} l WHERE {}",
+        "SELECT COUNT(*) FROM {} l WHERE {}{}",
         b.log()?,
-        log_filter(b, req)?
+        log_filter(b, req)?,
+        bucket_pred(req.key_bucket, &keys)
     ))
 }
 
@@ -338,6 +382,13 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         .chain(std::iter::once(format!("`{EXTRACTED_ALIAS}`")))
         .collect();
     let key_aliases: Vec<String> = schema.key_indices().into_iter().map(src_alias).collect();
+    // `key_bucket`: keep only keys hashing into one bucket (rewind replay split by key; see
+    // `ApplyRequest::key_bucket`). NULL key parts hash as '' (same bucket, never dropped).
+    // `key_bucket`: keep only keys hashing into one bucket (rewind replay split by key; see
+    // `ApplyRequest::key_bucket`).
+    let bucket_x = bucket_pred(req.key_bucket, &qualify("x", &key_aliases));
+    let bucket_b = bucket_pred(req.key_bucket, &qualify("b", &key_aliases));
+    let bucket_k = bucket_pred(req.key_bucket, &qualify("k", &key_aliases));
 
     // I / U / D: one winner per key by seq; duplicates resolved toward the latest write.
     let (del_ops, win_ops) = if time_mode {
@@ -351,13 +402,14 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
     let winners = format!(
         "SELECT {}, IF(w.`__dse_op` {del_ops}, 1, 0) AS `__dse_del` FROM (\
          SELECT x.*, ROW_NUMBER() OVER (PARTITION BY {} ORDER BY x.`__dse_seq` DESC, x.`__dse_batch` DESC, x.`__dse_log_id` DESC) AS `__dse_win` \
-         FROM base x WHERE {win_ops}) w WHERE w.`__dse_win` = 1",
+         FROM base x WHERE {win_ops}{}) w WHERE w.`__dse_win` = 1",
         pick("w", &all_aliases),
         key_aliases
             .iter()
             .map(|a| format!("x.{a}"))
             .collect::<Vec<_>>()
             .join(", "),
+        bucket_x,
     );
     // B rows whose key differs from the paired U row: tombstone the old key.
     let same_key = key_aliases
@@ -365,13 +417,25 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         .map(|a| format!("bb.{a} <=> uu.{a}"))
         .collect::<Vec<_>>()
         .join(" AND ");
+    // With a key bucket both sides shrink with it (review rv-dload #2): `B` rows are filtered
+    // by their own (old) key, which every duplicate of one `(epoch, serial)` shares, and `U`
+    // rows to the `(epoch, serial)` pairs of those `B` rows, whatever bucket their new key
+    // falls in. Both filters keep or drop whole `ROW_NUMBER` partitions.
+    let u_pairs = if req.key_bucket.is_some() {
+        format!(
+            " AND EXISTS (SELECT 1 FROM base k WHERE k.`__dse_op` = 'B' \
+             AND k.`__dse_epoch` = u.`__dse_epoch` AND k.`__dse_serial` = u.`__dse_serial`{bucket_k})"
+        )
+    } else {
+        String::new()
+    };
     let tombstones = format!(
         "SELECT {}, 1 AS `__dse_del` FROM ({}) bb JOIN ({}) uu \
          ON bb.`__dse_epoch` = uu.`__dse_epoch` AND bb.`__dse_serial` = uu.`__dse_serial` AND uu.`__dse_dup` = 1 \
          WHERE bb.`__dse_dup` = 1 AND NOT ({same_key})",
         pick("bb", &all_aliases),
-        dedup("b", "B", time_mode),
-        dedup("u", "U", time_mode),
+        dedup("b", "B", time_mode, &bucket_b),
+        dedup("u", "U", time_mode, &u_pairs),
     );
 
     let mut columns: Vec<String> = schema
@@ -508,7 +572,8 @@ pub(crate) fn map_missing(e: mysql_async::Error) -> Error {
     if text.contains("does not exist") || text.contains("Unknown table") {
         Error::NotFound
     } else {
-        Error::Backend(text)
+        // Tag `MEM_LIMIT_EXCEEDED` / `-235` so the engine halves the apply range (GA-L2).
+        crate::log_sink::map_load_error(Error::Backend(text))
     }
 }
 
@@ -518,6 +583,12 @@ impl RawApplier for DorisRawApplier {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::ApplySql);
         let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
         self.apply_with_exec(req, &mut conn).await
+    }
+
+    async fn count_log_rows(&self, req: &ApplyRequest) -> Result<Option<u64>> {
+        let b = self.bindings.get(&req.table)?;
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        Ok(Some(conn.query_count(count_sql(&b, req)?).await?))
     }
 }
 
@@ -535,6 +606,7 @@ mod tests {
             epoch_filter: None,
             min_serial_exclusive: None,
             job_id: 7,
+            key_bucket: None,
         }
     }
     fn stamp() -> ApplyStamp {
@@ -607,6 +679,62 @@ mod tests {
             "SELECT COUNT(*) FROM `log`.`lot` l WHERE l.`chg_batch` BETWEEN 10 AND 20 \
              AND l.`chg_epoch` = 2 AND l.`chg_serial` > 99"
         );
+    }
+
+    /// A rewind replay split by key: the bucket predicate filters the winners by their key
+    /// and the key-change tombstones by the old (`B`) key; the `U` side stays unfiltered.
+    #[test]
+    fn key_bucket_filters_winners_and_tombstones_by_key() {
+        let b = TableBinding::new(lot_schema("lot"), "log", "raw");
+        let mut r = req();
+        r.key_bucket = Some((3, 8));
+        let sql = apply_sql(&b, &r, &stamp()).unwrap();
+        assert_eq!(
+            sql.matches("PMOD(CAST(murmur_hash3_32(").count(),
+            3,
+            "{sql}"
+        );
+        assert!(
+            sql.contains("AS BIGINT), 8) = 3) w WHERE w.`__dse_win` = 1"),
+            "{sql}"
+        );
+        assert!(sql.contains("IFNULL(CAST(x."), "{sql}");
+        // rv-dload #2: the bucket bounds both dedup windows of the tombstone join: B by its
+        // own key inside the window's FROM, U by the bucket's B pairs.
+        assert!(
+            sql.contains("FROM base b WHERE b.`__dse_op` = 'B' AND PMOD("),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(
+                "FROM base u WHERE u.`__dse_op` = 'U' AND EXISTS (SELECT 1 FROM base k \
+                 WHERE k.`__dse_op` = 'B' AND k.`__dse_epoch` = u.`__dse_epoch` \
+                 AND k.`__dse_serial` = u.`__dse_serial` AND PMOD("
+            ),
+            "{sql}"
+        );
+        assert!(
+            !sql.contains("IFNULL(CAST(uu.") && !sql.contains("IFNULL(CAST(bb."),
+            "{sql}"
+        );
+        // rv-dload #5: the count covers only the bucket's rows.
+        let count = count_sql(&b, &r).unwrap();
+        assert!(count.contains("AS BIGINT), 8) = 3"), "{count}");
+        assert!(
+            count.contains("IFNULL(CAST(CAST(l.`json_payload`["),
+            "{count}"
+        );
+        assert!(!count_sql(&b, &req()).unwrap().contains("murmur"));
+        // Without a bucket the statement is unchanged (golden tests).
+        assert!(
+            !apply_sql(&b, &req(), &stamp())
+                .unwrap()
+                .contains("murmur_hash3_32")
+        );
+        for bad in [(0, 0), (8, 8)] {
+            r.key_bucket = Some(bad);
+            assert!(apply_sql(&b, &r, &stamp()).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -782,6 +910,7 @@ mod tests {
             epoch_filter: None,
             min_serial_exclusive: None,
             job_id: 9,
+            key_bucket: None,
         };
         let mut exec = RecordingExec {
             statements: Vec::new(),

@@ -116,6 +116,13 @@ pub struct LoadResult {
 /// Default worker-wide in-flight Stream Load JSON body byte budget (384 MiB).
 pub const DEFAULT_STREAM_LOAD_BYTE_BUDGET: usize = 384 * 1024 * 1024;
 
+/// Most rows in one Stream Load body (GA-L2). Larger raw batches (a whole BatchIncr, Full or
+/// Replay split) and larger log batches are sent as several loads of at most this many rows.
+pub const MAX_STREAM_LOAD_ROWS: usize = 200_000;
+/// Most estimated JSON bytes in one Stream Load body (GA-L2), well under the worker byte
+/// budget so several tables can load at once.
+pub const MAX_STREAM_LOAD_BYTES: usize = 128 * 1024 * 1024;
+
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct EncodeTracker {
@@ -258,6 +265,9 @@ pub struct Doris {
     backends: Arc<RwLock<Vec<String>>>,
     next: Arc<AtomicUsize>,
     gates: Arc<Mutex<BTreeMap<String, Arc<RwLock<()>>>>>,
+    /// Engine tables whose log loads use `group_commit: sync_mode` (table config
+    /// `group_commit = "sync"`); every other table loads its log with two-phase commit.
+    sync_group_commit: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     #[cfg(test)]
     pub(crate) encode_tracker: Option<Arc<EncodeTracker>>,
 }
@@ -351,6 +361,7 @@ impl Doris {
             backends: Arc::new(RwLock::new(Vec::new())),
             next: Arc::new(AtomicUsize::new(0)),
             gates: Arc::new(Mutex::new(BTreeMap::new())),
+            sync_group_commit: Arc::default(),
             #[cfg(test)]
             encode_tracker: None,
         })
@@ -367,6 +378,27 @@ impl Doris {
         self.stream_load_byte_budget = budget;
         Ok(self)
     }
+    /// Set how `table`'s log is loaded: `sync = true` for the table config
+    /// `group_commit = "sync"` (group commit `sync_mode`, no label, no two-phase commit),
+    /// `false` for `off` (a labelled two-phase load per batch, the default).
+    pub fn set_log_group_commit_sync(&self, table: &str, sync: bool) {
+        if let Ok(mut g) = self.sync_group_commit.write() {
+            if sync {
+                g.insert(table.to_string());
+            } else {
+                g.remove(table);
+            }
+        }
+    }
+
+    /// Whether `table`'s log loads use group commit `sync_mode`.
+    pub fn log_group_commit_sync(&self, table: &str) -> bool {
+        self.sync_group_commit
+            .read()
+            .map(|g| g.contains(table))
+            .unwrap_or(false)
+    }
+
     /// Toggle CDC flush pacing without changing the transaction or request limits.
     pub fn with_adaptive_flush(mut self, enabled: bool) -> Self {
         self.adaptive_flush = enabled;

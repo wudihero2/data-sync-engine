@@ -414,15 +414,76 @@ pub(crate) fn estimate_json_bytes(data: &RecordBatch) -> usize {
         .max(1)
 }
 
+/// Row ranges `(offset, len)` that split `data` into Stream Loads of at most `max_rows` rows
+/// and about `max_bytes` estimated JSON bytes each (GA-L2). One range when it already fits.
+pub(crate) fn load_chunks(
+    data: &RecordBatch,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Vec<(usize, usize)> {
+    let rows = data.num_rows();
+    if rows == 0 {
+        return Vec::new();
+    }
+    let per_row = estimate_json_bytes(data).div_ceil(rows).max(1);
+    let step = max_rows.min(max_bytes / per_row).max(1);
+    (0..rows)
+        .step_by(step)
+        .map(|offset| (offset, step.min(rows - offset)))
+        .collect()
+}
+
+/// Stream Load `data` in [`load_chunks`] of at most [`crate::MAX_STREAM_LOAD_ROWS`] rows and
+/// [`crate::MAX_STREAM_LOAD_BYTES`] bytes, each one encoded only after its permits are held.
+/// A failure after some chunks committed returns the error; the caller retries the whole
+/// batch, which is safe because log rows are deduplicated by the apply and raw rows by the
+/// merge-on-write sequence column.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_batch<F, Fut>(
+    doris: &Doris,
+    db: &str,
+    table: &str,
+    batch_id: u64,
+    mode: LoadMode,
+    guard: Option<&dse_engine::write_gate::WriteGuard>,
+    data: &RecordBatch,
+    encode: F,
+) -> Result<()>
+where
+    F: Fn(RecordBatch) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>>>,
+{
+    let rows = data.num_rows();
+    let total = estimate_json_bytes(data);
+    for (offset, len) in load_chunks(
+        data,
+        crate::MAX_STREAM_LOAD_ROWS,
+        crate::MAX_STREAM_LOAD_BYTES,
+    ) {
+        let chunk = data.slice(offset, len);
+        // A slice reports its parent's buffers, so scale the parent's estimate instead.
+        let est = (total / rows.max(1)).saturating_mul(len).max(1);
+        load_encoded(doris, db, table, batch_id, est, mode, guard, || {
+            encode(chunk)
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 /// Acquire `doris.transactions` and the worker-wide `stream_load_bytes` budget **before**
-/// encoding, then Stream Load into a table with two-phase commit; aborts the transaction if
-/// the commit fails.
-pub(crate) async fn load_2pc_encoded<F, Fut>(
+/// encoding, then Stream Load into a table. [`LoadMode::TwoPhase`]: labelled load, precommit,
+/// commit (aborted if the commit fails or `guard` is lost), wait until visible.
+/// [`LoadMode::Sync`]: group commit `sync_mode`, no label and no 2PC; Doris answers once the
+/// group transaction is committed and visible (a `Publish Timeout` answer waits for it).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_encoded<F, Fut>(
     doris: &Doris,
     db: &str,
     table: &str,
     batch_id: u64,
     estimated_bytes: usize,
+    mode: LoadMode,
     guard: Option<&dse_engine::write_gate::WriteGuard>,
     encode: F,
 ) -> Result<()>
@@ -430,6 +491,17 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<Vec<u8>>>,
 {
+    if !matches!(mode, LoadMode::TwoPhase | LoadMode::Sync) {
+        return Err(Error::InvalidInput(format!(
+            "unsupported load mode {mode:?} for {db}.{table}"
+        )));
+    }
+    if matches!(mode, LoadMode::Sync) && guard.is_some() {
+        // A guarded write must be able to abort before commit, which needs 2PC.
+        return Err(Error::InvalidInput(
+            "group commit sync loads cannot be guarded".into(),
+        ));
+    }
     let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::DorisGateWait);
     // Keep a slot from before encoding through visibility or terminal error so at most
     // `doris_concurrency_limit` JSON bodies exist in RAM concurrently.
@@ -455,20 +527,26 @@ where
 
     let timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::StreamLoad);
     let res = doris
-        .load(
-            db,
-            table,
-            batch_id,
-            Format::JsonLines,
-            LoadMode::TwoPhase,
-            body,
-        )
+        .load(db, table, batch_id, Format::JsonLines, mode, body)
         .await
         .map_err(map_load_error)?;
     #[cfg(test)]
     drop(_track);
     drop(byte_permit);
     drop(timer);
+    if matches!(mode, LoadMode::Sync) {
+        if res.response["Status"].as_str() == Some("Success") {
+            return Ok(());
+        }
+        // Committed but not published yet: wait like a two-phase load does.
+        let txn = res.transaction.ok_or_else(|| {
+            err(format!(
+                "group commit load into {db}.{table} not visible and returned no TxnId: {}",
+                res.response
+            ))
+        })?;
+        return wait_visible(doris, db, txn).await;
+    }
     let txn = res
         .transaction
         .ok_or_else(|| err(format!("two-phase load {} returned no TxnId", res.label)))?;
@@ -731,17 +809,26 @@ impl LogSink for DorisLogSink {
         }
         let clean_first_attempt = self.doris.begin_batch_write(&batch.table, batch.batch_id);
         if rows_written > 0 {
+            // `group_commit = "sync"` tables: no label and no 2PC. A failed attempt may still
+            // have committed (group commit WAL); the engine re-sends its rows under a new
+            // batch id, the duplicates carry the same `seq` and the apply keeps one, and the
+            // failed batch id is marked ambiguous so its apply counts rows instead of trusting
+            // `rows_written` (tests `sync_load_*`).
+            let mode = if self.doris.log_group_commit_sync(&batch.table) {
+                LoadMode::Sync
+            } else {
+                LoadMode::TwoPhase
+            };
             let schema = Arc::clone(&batch.schema);
-            let data = batch.data.clone();
-            let est = estimate_json_bytes(&data);
-            if let Err(e) = load_2pc_encoded(
+            if let Err(e) = load_batch(
                 &self.doris,
                 &b.log_db,
                 &b.log_table,
                 batch.batch_id,
-                est,
+                mode,
                 None,
-                move || encode_log_async(schema, data),
+                &batch.data,
+                move |chunk| encode_log_async(Arc::clone(&schema), chunk),
             )
             .await
             {
@@ -1663,5 +1750,214 @@ mod tests {
             1,
             "oversized batch relative to budget must run serially without deadlocking"
         );
+    }
+
+    /// One-row log batch for the HTTP header tests.
+    fn header_test_batch(schema: &Arc<TableSchema>) -> RecordBatch {
+        let rows = vec![dse_engine::testkit::lot_row("A", 4, 1_766_000_000_000, 1)];
+        let src = dse_engine::testkit::rows_to_batch(schema, &rows).unwrap();
+        schema
+            .build_log_batch(
+                src.columns().to_vec(),
+                &dse_engine::payload::LogMeta {
+                    serial_ids: &[7],
+                    ops: &[dse_engine::CdcOp::Insert],
+                    created_us: &[1_766_000_000_000_000],
+                    seqs: &[dse_core::seq::encode(1, 7, 1).unwrap()],
+                    log_ids: &[9],
+                    src: "MFGA",
+                    epoch: 1,
+                    batch_id: 5,
+                    split_id: None,
+                    job_id: 2,
+                    worker: "w",
+                    label: "l",
+                    extracted_at_us: 0,
+                    cdc_rowids: None,
+                },
+            )
+            .unwrap()
+    }
+
+    /// Fake Stream Load endpoint: records each request's header block (lowercased) and answers
+    /// every request with `answer`.
+    async fn header_recording_server(
+        answer: &'static str,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") else {
+                            break;
+                        };
+                        let headers = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                        let content_len: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                (k == "content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let mut have = n - (end + 4);
+                        while have < content_len {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(m) => have += m,
+                            }
+                        }
+                        seen.lock().unwrap().push(headers);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{answer}",
+                            answer.len()
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), seen, server)
+    }
+
+    async fn header_test_sink(endpoint: String) -> (Doris, DorisLogSink, Arc<TableSchema>) {
+        let schema = lot_schema("lot");
+        let client = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            4,
+        )
+        .unwrap();
+        *client.backends.write().await = vec![endpoint];
+        let bindings = Bindings::default();
+        bindings
+            .insert(TableBinding::new(Arc::clone(&schema), "log", "raw"))
+            .unwrap();
+        let sink = DorisLogSink::new(client.clone(), bindings);
+        (client, sink, schema)
+    }
+
+    fn header_test_log_batch(schema: &Arc<TableSchema>, batch_id: u64) -> LogBatch {
+        let data = header_test_batch(schema);
+        LogBatch {
+            table: "lot".into(),
+            schema: Arc::clone(schema),
+            batch_id,
+            label: format!("lot_{batch_id}"),
+            bytes_len: data.get_array_memory_size() as u64,
+            data,
+        }
+    }
+
+    /// GA-L1: a `group_commit = "sync"` table loads its log with `group_commit: sync_mode`, no
+    /// label and no `two_phase_commit`, in exactly one HTTP request (no 2PC commit call). The
+    /// clean answer records the exact row count for the apply.
+    #[tokio::test]
+    async fn sync_load_sends_group_commit_sync_mode_without_label_or_2pc() {
+        let (endpoint, seen, server) =
+            header_recording_server(r#"{"Status":"Success","TxnId":11}"#).await;
+        let (client, sink, schema) = header_test_sink(endpoint).await;
+        client.set_log_group_commit_sync("lot", true);
+        let receipt = sink
+            .write_log(&header_test_log_batch(&schema, 41))
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(receipt.rows_written, 1);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one Stream Load and nothing else: {seen:?}");
+        let h = &seen[0];
+        assert!(h.contains("/api/log/lot/_stream_load"), "{h}");
+        assert!(h.contains("\ngroup_commit: sync_mode"), "{h}");
+        assert!(!h.contains("\nlabel:"), "sync loads carry no label: {h}");
+        assert!(
+            !h.contains("two_phase_commit"),
+            "sync loads are not 2PC: {h}"
+        );
+        assert_eq!(client.known_batch_rows("lot", 41), Some(1));
+    }
+
+    /// GA-L1: a failed sync load may still have committed (no label to dedup by), so the batch
+    /// is marked ambiguous and its apply counts rows instead of trusting `rows_written`.
+    #[tokio::test]
+    async fn sync_load_failure_marks_the_batch_ambiguous() {
+        let (endpoint, seen, server) =
+            header_recording_server(r#"{"Status":"Fail","Message":"injected"}"#).await;
+        let (client, sink, schema) = header_test_sink(endpoint).await;
+        client.set_log_group_commit_sync("lot", true);
+        assert!(
+            sink.write_log(&header_test_log_batch(&schema, 42))
+                .await
+                .is_err()
+        );
+        server.abort();
+        assert_eq!(seen.lock().unwrap().len(), 1, "no retry inside the sink");
+        assert_eq!(client.known_batch_rows("lot", 42), None);
+    }
+
+    /// GA-L1: an `off` table (the default, and after `set_log_group_commit_sync(false)`) keeps
+    /// the labelled two-phase load.
+    #[tokio::test]
+    async fn off_table_keeps_labelled_two_phase_load() {
+        // Fail the load so the test stops before the 2PC commit / visibility calls.
+        let (endpoint, seen, server) =
+            header_recording_server(r#"{"Status":"Fail","Message":"stop"}"#).await;
+        let (client, sink, schema) = header_test_sink(endpoint).await;
+        client.set_log_group_commit_sync("lot", true);
+        client.set_log_group_commit_sync("lot", false);
+        assert!(!client.log_group_commit_sync("lot"));
+        let _ = sink.write_log(&header_test_log_batch(&schema, 43)).await;
+        server.abort();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let h = &seen[0];
+        assert!(h.contains("\ngroup_commit: off_mode"), "{h}");
+        assert!(h.contains("\ntwo_phase_commit: true"), "{h}");
+        assert!(h.contains("\nlabel: lot_43_"), "{h}");
+    }
+
+    /// GA-L2: raw and log Stream Loads are split at the row and byte bounds.
+    #[test]
+    fn load_chunks_respect_row_and_byte_bounds() {
+        let schema = lot_schema("lot");
+        let rows: Vec<_> = (0..10)
+            .map(|i| dse_engine::testkit::lot_row(&format!("L{i}"), i, 1_766_000_000_000, 1))
+            .collect();
+        let data = dse_engine::testkit::rows_to_batch(&schema, &rows).unwrap();
+        assert_eq!(load_chunks(&data, 100, usize::MAX), vec![(0, 10)]);
+        assert_eq!(
+            load_chunks(&data, 4, usize::MAX),
+            vec![(0, 4), (4, 4), (8, 2)]
+        );
+        let per_row = estimate_json_bytes(&data).div_ceil(10);
+        let chunks = load_chunks(&data, 100, per_row * 3);
+        assert!(chunks.iter().all(|&(_, n)| n <= 3), "{chunks:?}");
+        assert_eq!(chunks.iter().map(|c| c.1).sum::<usize>(), 10);
+        // A bound smaller than one row still makes progress, one row per load.
+        assert_eq!(load_chunks(&data, 100, 1).len(), 10);
+        assert!(load_chunks(&data.slice(0, 0), 4, 4).is_empty());
+        const { assert!(crate::MAX_STREAM_LOAD_BYTES < crate::DEFAULT_STREAM_LOAD_BYTE_BUDGET) };
     }
 }

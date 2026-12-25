@@ -259,6 +259,36 @@ mod tests {
         }
     }
 
+    /// Review of GA-L1: a `group_commit = "sync"` log load has no label, so a retried load
+    /// can leave duplicate `(serial, op)` rows in `log`. Every Doris reconcile query reads
+    /// distinct keys before it counts or sums, so duplicates never show up as a mismatch.
+    #[test]
+    fn doris_queries_count_distinct_keys_so_log_duplicates_never_mismatch() {
+        let t = KeyTable::doris(&binding()).unwrap();
+        let probes: Vec<Probe> = (0..10)
+            .map(|i| Probe {
+                range: SerialRange::new(i * 100, i * 100 + 100),
+                width: 10,
+            })
+            .collect();
+        for sql in t.doris_digest_queries(&probes) {
+            let branches = sql.split(" UNION ALL ").count();
+            assert_eq!(sql.matches("COUNT(*)").count(), branches, "{sql}");
+            assert_eq!(
+                sql.matches("FROM (SELECT DISTINCT `chg_serial` AS ks, `chg_op` AS ko FROM ")
+                    .count(),
+                branches,
+                "each COUNT(*) is over distinct keys: {sql}"
+            );
+        }
+        for sql in t.doris_key_queries(&[SerialRange::new(1, 5), SerialRange::new(9, 10)]) {
+            assert!(
+                sql.starts_with("SELECT DISTINCT `chg_serial`, `chg_op` FROM "),
+                "{sql}"
+            );
+        }
+    }
+
     #[test]
     fn oracle_sql_uses_cdc_column_names() {
         let t = KeyTable::oracle(&binding()).unwrap();

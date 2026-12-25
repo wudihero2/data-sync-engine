@@ -11,6 +11,7 @@
 //! - Alert routing (`DSE-006` lease lost, `DSE-004` shutdown timeout) through `dse-ops`
 
 pub mod config;
+pub mod doris_write_cap;
 pub mod dq_executor;
 pub mod http;
 pub mod metrics;
