@@ -358,6 +358,23 @@ impl ReconcileReport {
         );
     }
 
+    /// Drop the part of the missing and unresolved ranges below `serial`: a second read of
+    /// the log verified every Oracle key there. `budget_exhausted` is cleared once no
+    /// unresolved range is left.
+    pub fn trim_verified_below(&mut self, serial: u64) {
+        for v in [&mut self.missing_ranges, &mut self.unresolved] {
+            v.retain(|r| r.range.end > serial);
+            for r in v.iter_mut() {
+                if r.range.start < serial {
+                    r.range = SerialRange::new(serial, r.range.end);
+                }
+            }
+        }
+        if self.unresolved.is_empty() {
+            self.budget_exhausted = false;
+        }
+    }
+
     pub fn queries(&self) -> u32 {
         self.oracle_queries + self.log_queries
     }
@@ -499,5 +516,29 @@ mod high_serial_regression {
                 op: 'I'
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn trimming_verified_ranges_clears_an_exhausted_budget_only_when_nothing_is_left() {
+        let rc = |a, b| RangeCount {
+            range: SerialRange::new(a, b),
+            oracle_keys: 1,
+            log_keys: 0,
+        };
+        let mut rep = ReconcileReport {
+            unresolved: vec![rc(10, 20), rc(30, 40)],
+            budget_exhausted: true,
+            ..Default::default()
+        };
+        rep.trim_verified_below(15);
+        assert_eq!(rep.unresolved[0].range, SerialRange::new(15, 20));
+        assert!(rep.budget_exhausted);
+        rep.trim_verified_below(41);
+        assert!(rep.unresolved.is_empty() && !rep.budget_exhausted);
     }
 }

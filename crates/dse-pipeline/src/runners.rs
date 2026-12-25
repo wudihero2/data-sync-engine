@@ -1562,6 +1562,32 @@ fn log_date_lower_bound(start_ms: i64) -> Option<chrono::NaiveDate> {
         .map(|t| t.date_naive() - chrono::Days::new(LOG_DATE_SLACK_DAYS as u64))
 }
 
+/// Statements of the unpruned re-check of keys a date-pruned run reported missing (each at
+/// most `DORIS_KEY_RANGES_PER_QUERY` serial ranges); keys beyond it are not queued.
+const MAX_RECHECK_QUERIES: usize = 4;
+
+/// Keys a date-pruned run materializes when the schedule sets no `max_keys`.
+const DEFAULT_PRUNED_MAX_KEYS: u64 = 10_000;
+
+/// How many of the sorted candidate keys fit into `MAX_RECHECK_QUERIES` statements: the
+/// longest prefix whose merged consecutive-serial ranges stay within the cap.
+fn recheck_prefix(keys: &[dse_reconcile::Key]) -> usize {
+    let cap = MAX_RECHECK_QUERIES * dse_reconcile::sql::DORIS_KEY_RANGES_PER_QUERY;
+    let (mut ranges, mut last) = (0usize, None::<u64>);
+    for (i, k) in keys.iter().enumerate() {
+        if last != Some(k.serial) {
+            if last.is_none_or(|l| k.serial != l + 1) {
+                ranges += 1;
+                if ranges > cap {
+                    return i;
+                }
+            }
+            last = Some(k.serial);
+        }
+    }
+    keys.len()
+}
+
 /// Longest stretch of log history (by `CREATED_AT`) one scheduled reconcile run reads, so a
 /// table whose range start is stuck far behind cannot open months of partitions every run.
 const MAX_RECONCILE_LOG_SPAN_MS: i64 = 7 * 24 * 3_600_000;
@@ -1797,7 +1823,13 @@ pub async fn run_reconcile(
             .collect(),
     );
     let mut truncated = false;
-    match params.max_keys {
+    let pruned = dates.from.is_some() || dates.to.is_some();
+    // A date-pruned run that may have to re-check missing keys never materializes an
+    // unbounded key set, whatever the schedule's `max_keys`.
+    let max_keys = params
+        .max_keys
+        .or(pruned.then_some(DEFAULT_PRUNED_MAX_KEYS));
+    match max_keys {
         Some(max) => {
             let keep = usize::try_from(max).unwrap_or(usize::MAX);
             if keys.len() > keep {
@@ -1824,33 +1856,84 @@ pub async fn run_reconcile(
         }
     }
     rep.keys_truncated = truncated;
+    // Everything below this serial that is in a missing or unresolved range was verified by
+    // the second read; `None`: nothing limits the verified part.
+    let mut verified_below: Option<u64> = None;
+    if truncated && let Some(last) = keys.last() {
+        // A B/U pair shares one serial: after a `B` its `U` may be cut off.
+        verified_below = Some(if last.op == 'B' {
+            last.serial
+        } else {
+            last.serial + 1
+        });
+    }
     // Correctness must not depend on CREATED_AT following SERIAL_ID: keys a date-pruned read
     // reported missing are looked up once more in the whole log (only those keys, the
-    // registered key statement, in bounded chunks). Only keys still missing are queued. A
-    // clean run costs nothing extra.
-    if (dates.from.is_some() || dates.to.is_some()) && !keys.is_empty() {
-        let log = sides.log_side(&entry, epoch, LogDates::default()).await?;
+    // registered key statement, at most `MAX_RECHECK_QUERIES` statements). Only keys still
+    // missing are queued; keys beyond the cap are not queued, stay in the report and hold the
+    // watermark. A clean run costs nothing extra.
+    if pruned && !keys.is_empty() {
+        // Nothing below needs the Oracle side (and its slot) any more.
+        drop(oracle);
+        drop(log);
+        let candidates: Vec<dse_reconcile::Key> = keys.iter().copied().collect();
+        let checked_n = recheck_prefix(&candidates);
+        let (checked, unchecked) = candidates.split_at(checked_n);
         let ranges = merge_ranges(
-            keys.iter()
+            checked
+                .iter()
                 .map(|k| SerialRange::new(k.serial, k.serial + 1))
                 .collect(),
         );
+        let log = sides.log_side(&entry, epoch, LogDates::default()).await?;
         let present: BTreeSet<dse_reconcile::Key> = log.keys(&ranges).await?.into_iter().collect();
-        let found: BTreeSet<dse_reconcile::Key> = keys.intersection(&present).copied().collect();
+        let found: BTreeSet<dse_reconcile::Key> = checked
+            .iter()
+            .filter(|k| present.contains(k))
+            .copied()
+            .collect();
+        if !unchecked.is_empty() {
+            truncated = true;
+            rep.keys_truncated = true;
+            dse_engine::ops_metrics::record_reconcile_recheck_capped(table);
+            tracing::warn!(
+                table,
+                unchecked = unchecked.len(),
+                max_statements = MAX_RECHECK_QUERIES,
+                "date-pruned reconcile re-check hit its statement cap; the remaining keys are not queued and hold the watermark"
+            );
+        }
         if !found.is_empty() {
             tracing::warn!(
                 table,
                 found = found.len(),
                 "date-pruned reconcile reported keys missing that the log holds outside the date bounds"
             );
-            keys.retain(|k| !found.contains(k));
-            rep.missing_keys.retain(|k| !found.contains(k));
-            if keys.is_empty() && !truncated {
+        }
+        let still_missing: BTreeSet<dse_reconcile::Key> = checked
+            .iter()
+            .filter(|k| !found.contains(k))
+            .copied()
+            .collect();
+        // Verified: everything below the first key that is still missing or not checked.
+        let first_open = still_missing
+            .first()
+            .map(|k| k.serial)
+            .into_iter()
+            .chain(unchecked.first().map(|k| k.serial))
+            .chain(verified_below)
+            .min();
+        keys = still_missing;
+        rep.missing_keys.retain(|k| !found.contains(k));
+        match first_open {
+            None => {
                 rep.missing_ranges.clear();
                 rep.unresolved.clear();
+                rep.budget_exhausted = false;
             }
-            rep.recompute_reconciled_through(&req.open_holes, hw);
+            Some(below) => rep.trim_verified_below(below),
         }
+        rep.recompute_reconciled_through(&req.open_holes, hw);
     }
     let serials: BTreeSet<u64> = keys.iter().map(|k| k.serial).collect();
     if !serials.is_empty() {

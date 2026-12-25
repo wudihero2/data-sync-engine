@@ -23,6 +23,9 @@
 //! - `dse_cdc_time_dst_ambiguous_total{table}`: naive local created-at values read in the DST
 //!   fall-back hour (ambiguous wall-clock time; the earlier instant is used and the sweep
 //!   re-checks the bucket, GA-O11).
+//! - `dse_reconcile_recheck_capped_total{table}`: date-pruned Reconcile runs whose unpruned
+//!   re-check of keys reported missing hit its statement cap; the unchecked keys were not
+//!   queued and the watermark stays before them.
 //! - `dse_dq_status{table,check}`: latest DQ result this process produced for the pair
 //!   (`0` pass, `1` lag, `2` diff, `3` error, `4` inconclusive). Labels are bounded to the tables
 //!   and checks whose DQ jobs ran in this process.
@@ -85,6 +88,7 @@ static TIME_CAPTURE: Mutex<BTreeMap<String, (f64, u64, bool)>> = Mutex::new(BTre
 /// `table -> ambiguous (DST fall-back) local created-at values read` of time-capture streams.
 /// `table -> rows the shadow held fewer than the snapshot wrote` at the last pre-swap check.
 static SHADOW_SHORTFALL: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static RECONCILE_RECHECK_CAPPED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static TIME_DST_AMBIGUOUS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static TIME_SEQ_TIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 /// `table -> AIMD state` of the CDC streams running in this process.
@@ -379,6 +383,25 @@ pub fn record_time_dst_ambiguous(table: &str, n: u64) {
         .or_insert(0) += n;
 }
 
+/// Count one date-pruned Reconcile run of `table` whose unpruned re-check hit its cap.
+pub fn record_reconcile_recheck_capped(table: &str) {
+    *RECONCILE_RECHECK_CAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(table.to_string())
+        .or_insert(0) += 1;
+}
+
+/// Capped re-checks counted for `table`.
+pub fn reconcile_recheck_capped_total(table: &str) -> u64 {
+    RECONCILE_RECHECK_CAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Ambiguous local times counted for `table`.
 pub fn time_dst_ambiguous_total(table: &str) -> u64 {
     TIME_DST_AMBIGUOUS
@@ -414,6 +437,10 @@ pub fn forget_table(table: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(table);
     TIME_DST_AMBIGUOUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
+    RECONCILE_RECHECK_CAPPED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(table);
@@ -636,6 +663,24 @@ pub fn render_prometheus() -> String {
             ));
         }
     }
+    let capped: Vec<(String, u64)> = RECONCILE_RECHECK_CAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !capped.is_empty() {
+        out.push_str(
+            "# HELP dse_reconcile_recheck_capped_total Date-pruned reconcile runs whose unpruned re-check of missing keys hit its statement cap.\n",
+        );
+        out.push_str("# TYPE dse_reconcile_recheck_capped_total counter\n");
+        for (table, n) in &capped {
+            out.push_str(&format!(
+                "dse_reconcile_recheck_capped_total{{table=\"{}\"}} {n}\n",
+                escape_label(table)
+            ));
+        }
+    }
     let dq: Vec<((String, String), u8)> = DQ_STATUS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -767,6 +812,19 @@ mod tests {
             line_value(&text, &format!("dse_cdc_time_paused{t}")),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn reconcile_recheck_capped_counter_is_typed_and_per_table() {
+        record_reconcile_recheck_capped("rc_cap_metric_test");
+        record_reconcile_recheck_capped("rc_cap_metric_test");
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_reconcile_recheck_capped_total counter\n"));
+        assert!(
+            text.contains("dse_reconcile_recheck_capped_total{table=\"rc_cap_metric_test\"} 2")
+        );
+        forget_table("rc_cap_metric_test");
+        assert_eq!(reconcile_recheck_capped_total("rc_cap_metric_test"), 0);
     }
 
     #[test]

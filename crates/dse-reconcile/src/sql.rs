@@ -11,7 +11,7 @@ use dse_source_oracle::config::quote_ident as quote_oracle;
 
 /// Leaves room below Doris FE's default expression-depth limit even for a
 /// left-deep OR tree and the epoch filter.
-pub(crate) const DORIS_KEY_RANGES_PER_QUERY: usize = dse_core::sql_literal::MAX_SQL_LIST_ITEMS;
+pub const DORIS_KEY_RANGES_PER_QUERY: usize = dse_core::sql_literal::MAX_SQL_LIST_ITEMS;
 
 /// Maximum `UNION ALL` branches in one Doris digest query (bounded <= 16 for FE parse load).
 pub const DORIS_DIGEST_MAX_PROBES: usize = 8;

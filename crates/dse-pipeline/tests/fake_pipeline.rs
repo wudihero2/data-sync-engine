@@ -1732,6 +1732,28 @@ mod out_of_order_created_at {
         log: Vec<(Key, chrono::NaiveDate)>,
         seen: Mutex<Vec<LogDates>>,
         rechecks: Mutex<u32>,
+        /// Serial ranges of every re-check statement batch (merged), per `keys` call.
+        recheck_ranges: Arc<Mutex<Vec<usize>>>,
+    }
+
+    struct CountingOwned {
+        inner: MemSide,
+        calls: Arc<Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl KeySide for CountingOwned {
+        async fn digests(
+            &self,
+            p: &[dse_reconcile::Probe],
+        ) -> Result<Vec<dse_reconcile::BucketDigest>> {
+            self.inner.digests(p).await
+        }
+        async fn keys(&self, r: &[dse_reconcile::SerialRange]) -> Result<Vec<Key>> {
+            let merged = dse_reconcile::merge_ranges(r.to_vec());
+            self.calls.lock().unwrap().push(merged.len());
+            self.inner.keys(&merged).await
+        }
     }
 
     impl Pruning {
@@ -1770,14 +1792,25 @@ mod out_of_order_created_at {
         async fn log_side(&self, _: &TableEntry, _: u32, d: LogDates) -> Result<Box<dyn KeySide>> {
             assert_eq!(d, LogDates::default(), "the re-check is not date pruned");
             *self.rechecks.lock().unwrap() += 1;
-            Ok(Box::new(MemSide::new(self.log_keys(d))))
+            Ok(Box::new(CountingOwned {
+                inner: MemSide::new(self.log_keys(d)),
+                calls: Arc::clone(&self.recheck_ranges),
+            }))
         }
     }
 
     /// 20 rows whose `CREATED_AT` is `days_ago[serial - 1]` days old.
     async fn run(
-        days_ago: [i64; 20],
+        days_ago: Vec<i64>,
         drop_from_log: Option<u64>,
+    ) -> (Pruning, dse_pipeline::runners::ReconcileOutcome) {
+        run_with(days_ago, drop_from_log, ReconcileParams::default()).await
+    }
+
+    async fn run_with(
+        days_ago: Vec<i64>,
+        drop_from_log: Option<u64>,
+        params: ReconcileParams,
     ) -> (Pruning, dse_pipeline::runners::ReconcileOutcome) {
         let h = harness();
         let mut offset = 0_i64;
@@ -1793,7 +1826,9 @@ mod out_of_order_created_at {
         h.drain(&stream).await;
         stream.shutdown(&h.ctx).await.unwrap();
         let today = chrono::Utc::now().date_naive();
-        let keys: Vec<Key> = (1..=20).map(|s| Key { serial: s, op: 'I' }).collect();
+        let keys: Vec<Key> = (1..=days_ago.len() as u64)
+            .map(|s| Key { serial: s, op: 'I' })
+            .collect();
         let log = keys
             .iter()
             .filter(|k| Some(k.serial) != drop_from_log)
@@ -1809,11 +1844,10 @@ mod out_of_order_created_at {
             log,
             seen: Mutex::new(Vec::new()),
             rechecks: Mutex::new(0),
+            recheck_ranges: Arc::new(Mutex::new(Vec::new())),
         });
         let ctx = h.ctx.clone().with_reconcile(sides.clone());
-        let out = run_reconcile(&ctx, T, &ReconcileParams::default(), 1)
-            .await
-            .unwrap();
+        let out = run_reconcile(&ctx, T, &params, 1).await.unwrap();
         drop(ctx);
         (Arc::try_unwrap(sides).ok().expect("sides"), out)
     }
@@ -1821,7 +1855,7 @@ mod out_of_order_created_at {
     #[tokio::test]
     async fn an_older_serial_inside_the_range_is_not_reported_missing() {
         // Serial 5 is 20 days old, its neighbours 5: the lower bound (5 + 2 days) hides it.
-        let mut days = [5; 20];
+        let mut days = vec![5; 20];
         days[4] = 20;
         let (sides, out) = run(days, None).await;
         assert!(out.clean, "{}", out.summary);
@@ -1837,7 +1871,7 @@ mod out_of_order_created_at {
 
     #[tokio::test]
     async fn a_serial_that_is_really_missing_is_still_reported_after_the_recheck() {
-        let mut days = [5; 20];
+        let mut days = vec![5; 20];
         days[4] = 20;
         let (_, out) = run(days, Some(5)).await;
         assert_eq!(out.missing_keys, 1, "{}", out.summary);
@@ -1847,7 +1881,7 @@ mod out_of_order_created_at {
     #[tokio::test]
     async fn a_first_serial_newer_than_the_high_watermark_hides_nothing() {
         // The first serial is from today, the rest from 5 days ago (RAC cache drift).
-        let mut days = [5; 20];
+        let mut days = vec![5; 20];
         days[0] = 0;
         let (sides, out) = run(days, None).await;
         assert!(out.clean, "{}", out.summary);
@@ -1856,5 +1890,67 @@ mod out_of_order_created_at {
         let five = chrono::Utc::now().date_naive() - chrono::Days::new(5);
         assert!(d.from.unwrap() <= five, "{d:?}");
         assert_eq!(d.to, None, "no upper bound below the high watermark cap");
+    }
+
+    /// A bound that hides thousands of interleaved serials: the re-check stays within its
+    /// statement cap, nothing unverified is queued and the watermark does not pass them.
+    #[tokio::test]
+    async fn a_bound_hiding_thousands_of_interleaved_serials_stays_within_the_recheck_cap() {
+        let n = 3_000_usize;
+        // Even serials are 20 days old, odd ones 5; the endpoints are 5, so every even serial
+        // in between is hidden by the lower bound: 1,499 single-serial ranges.
+        let days: Vec<i64> = (1..=n)
+            .map(|s| if s % 2 == 0 && s != n { 20 } else { 5 })
+            .collect();
+        let (sides, out) = run(days, None).await;
+        let calls = sides.recheck_ranges.lock().unwrap().clone();
+        let cap = 4 * dse_reconcile::sql::DORIS_KEY_RANGES_PER_QUERY;
+        assert_eq!(calls.len(), 1, "one batch call");
+        assert!(calls[0] <= cap, "{} ranges re-checked, cap {cap}", calls[0]);
+        // No hole is queued for a key that is in the log, and none for the unchecked rest.
+        assert!(out.reread_serials.is_empty(), "{}", out.summary);
+        assert!(out.truncated && !out.clean, "{}", out.summary);
+        let through = out.report.as_ref().unwrap().reconciled_through;
+        // The verified part (the first `cap` hidden serials, 2 .. 2 * cap) is passed, the
+        // first unchecked serial is not.
+        assert_eq!(through, 2 * cap as u64 + 2, "watermark");
+        assert!(dse_engine::ops_metrics::reconcile_recheck_capped_total(T) >= 1);
+    }
+
+    /// `max_keys` truncating a run whose hidden keys are all in the log still moves the
+    /// watermark past the verified prefix (it used to re-check the same first keys forever).
+    #[tokio::test]
+    async fn max_keys_truncation_advances_past_the_verified_keys() {
+        let mut days = vec![5; 20];
+        for s in [5, 7, 9] {
+            days[s - 1] = 20;
+        }
+        let params = ReconcileParams {
+            max_keys: Some(2),
+            ..Default::default()
+        };
+        let (_, out) = run_with(days, None, params).await;
+        assert!(out.reread_serials.is_empty(), "{}", out.summary);
+        assert!(out.truncated, "{}", out.summary);
+        let through = out.report.as_ref().unwrap().reconciled_through;
+        assert_eq!(
+            through, 9,
+            "past 5 and 7, held at the unchecked 9: {}",
+            out.summary
+        );
+    }
+
+    /// Everything the second read verified clears an exhausted query budget too.
+    #[tokio::test]
+    async fn a_fully_verified_run_is_clean_even_after_the_query_budget_ran_out() {
+        // Many hidden serials narrow badly; whatever the report left over is verified.
+        let days: Vec<i64> = (1..=200)
+            .map(|s| if s % 3 == 0 && s != 200 { 20 } else { 5 })
+            .collect();
+        let (_, out) = run(days, None).await;
+        assert!(out.clean, "{}", out.summary);
+        let rep = out.report.unwrap();
+        assert!(!rep.budget_exhausted && rep.unresolved.is_empty());
+        assert_eq!(rep.reconciled_through, 201);
     }
 }
