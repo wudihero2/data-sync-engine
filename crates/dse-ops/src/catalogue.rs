@@ -145,7 +145,7 @@ impl AlertKind {
             | Self::WorkItemFailed
             | Self::TimeCaptureRowsDeleted
             | Self::TimeCaptureClockStep
-            | Self::TableReinitRequired => AlertSeverity::Critical,
+            | Self::TableReinitRequired
             | Self::KeyReconcileMassDelete => AlertSeverity::Critical,
             Self::SuspectHole
             | Self::LagOverThreshold
