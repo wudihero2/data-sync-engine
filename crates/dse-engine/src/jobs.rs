@@ -38,7 +38,7 @@ pub fn worker_no(worker_id: &str) -> u16 {
 }
 
 /// `n` raw `write_id`s from the process-wide generator of this worker's number.
-fn next_write_ids(worker_id: &str, n: usize, now_ms: i64) -> Result<Vec<u64>> {
+pub fn next_write_ids(worker_id: &str, n: usize, now_ms: i64) -> Result<Vec<u64>> {
     let now = u64::try_from(now_ms).unwrap_or(0);
     dse_core::snowflake::shared(worker_no(worker_id))?.next_n(now, n)
 }

@@ -142,7 +142,14 @@ impl KeyRawSide for DorisKeySide {
         guard: &WriteGuard,
     ) -> Result<u64> {
         let cols = self.columns().await?.clone();
-        let sql = doris_soft_delete_sql(&self.spec, &cols, rows, stamp)?;
+        // Fresh ids from the worker's generator for every batch (unique across the run's
+        // batches and against concurrent batch_incr writes of this worker).
+        let ids = dse_engine::next_write_ids(
+            &stamp.worker,
+            rows.len(),
+            chrono::Utc::now().timestamp_millis(),
+        )?;
+        let sql = doris_soft_delete_sql(&self.spec, &cols, rows, stamp, &ids)?;
         let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
         guard.check()?;
         conn.query_drop(sql).await.map_err(backend_err)?;

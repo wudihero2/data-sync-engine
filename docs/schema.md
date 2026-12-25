@@ -344,4 +344,4 @@ CREATE TABLE dq_result (
 
 ### 4.1.2 刪除修復（`key_reconcile`）
 
-表設定的 `key_reconcile` 欄位（預設不出現＝關閉）：`enabled`、`slices`、`mass_delete_per_mille`、`mass_delete_max`、`report_only`、`repair_missing`（保留欄位，本版只接受 false），只限 `batch_incr` 表，屬 identity-level（變更需雙人覆核）。滾動覆蓋的游標存在 ConfigStore 的 `schedule-progress:key-reconcile:<表>`（不遞增全域設定版本）：`{cycle, slices, boundaries, next_slice, kinds, configured_slices, live_rows}`。修復寫入的 raw 列 `__mode = 'key_repair'`、`__op = 'D'`、`__is_deleted = 1`、`__seq` 為原列加 1。結果存 `dq_result`（`check_kind = key_reconcile`）。見 `docs/runbook.md` 第 9 節。
+表設定的 `key_reconcile` 欄位（預設不出現＝關閉）：`enabled`、`slices`、`mass_delete_per_mille`、`mass_delete_max`、`report_only`、`repair_missing`（保留欄位，本版只接受 false），只限 `batch_incr` 表，屬 identity-level（變更需雙人覆核）。滾動覆蓋的游標存在 ConfigStore 的 `schedule-progress:key-reconcile:<表>`（不遞增全域設定版本）：`{cycle, slices, boundaries, next_slice, kinds, configured_slices, live_rows}`。修復寫入的 raw 列 `__mode = 'key_repair'`、`__op = 'D'`、`__is_deleted = 1`、`__seq` 為原列加 1、每列一個新的 `__write_id`（與 batch_incr 共用該 worker 的雪花產生器）、`__written_at` 為寫入當下。結果存 `dq_result`（`check_kind = key_reconcile`）。見 `docs/runbook.md` 第 9 節。

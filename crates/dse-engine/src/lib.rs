@@ -54,7 +54,7 @@ pub use gss::{GssConfig, GssLease, GssScheduler, GssStats, SplitCuts, Subdivisio
 pub use jobs::{
     BatchIncrConfig, BatchIncrJob, BatchIncrResult, DataInitCdcConfig, DataInitCdcSession,
     DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, SwitchSourceResult,
-    switch_source_light, worker_no,
+    next_write_ids, switch_source_light, worker_no,
 };
 pub use payload::{CdcColumns, ColumnDef, TableSchema, TimeColumn, check_switch_time_column};
 pub use row::{Datum, Row, RowKey};

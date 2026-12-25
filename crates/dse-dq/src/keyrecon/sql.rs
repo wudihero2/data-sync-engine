@@ -340,7 +340,8 @@ pub fn doris_raw_columns_sql(spec: &KeyReconSpec) -> Result<String> {
 
 /// Soft delete of at most [`SOFT_DELETE_BATCH`] rows: `INSERT INTO raw SELECT` of each stored
 /// live row whose key and `seq` still match, with `is_deleted = 1`, `deleted_at`, `op = 'D'`,
-/// `mode = 'key_repair'`, `seq + 1`, a fresh `write_id`, this job and worker. All other
+/// `mode = 'key_repair'`, `seq + 1`, one reserved `write_id` per row (`write_ids`, from the
+/// worker's generator), `written_at = CURRENT_TIMESTAMP(6)`, this job and worker. All other
 /// columns (source values, `serial_id`, `epoch`, ...) are copied unchanged. A row that changed
 /// since it was read (another `seq`) matches nothing, and a version written later with a
 /// higher `seq` replaces the delete (Doris sequence column).
@@ -349,15 +350,20 @@ pub fn doris_soft_delete_sql(
     raw_columns: &[String],
     rows: &[RawKey],
     stamp: &DeleteStamp,
+    write_ids: &[u64],
 ) -> Result<String> {
+    if write_ids.len() != rows.len() {
+        return Err(Error::InvalidInput(format!(
+            "soft delete needs one write id per row ({} ids, {} rows)",
+            write_ids.len(),
+            rows.len()
+        )));
+    }
     if rows.is_empty() || rows.len() > SOFT_DELETE_BATCH {
         return Err(Error::InvalidInput(format!(
             "soft delete takes 1..={SOFT_DELETE_BATCH} rows, got {}",
             rows.len()
         )));
-    }
-    if stamp.worker_no >= 1024 {
-        return Err(Error::InvalidInput("worker_no must be < 1024".into()));
     }
     let fqn = doris_fqn(&spec.doris_raw_db, &spec.doris_raw_table)?;
     let m = &spec.meta_columns;
@@ -369,9 +375,25 @@ pub fn doris_soft_delete_sql(
     if stamp.deleted_at_us < 0 {
         return Err(Error::Overflow);
     }
-    let write_ms: u64 = (stamp.deleted_at_us / 1000) as u64;
-    let worker_no: u64 = u64::from(stamp.worker_no);
-    let id_base: u64 = (write_ms << 22) | (worker_no << 12);
+    let key_cols = spec
+        .key_columns
+        .iter()
+        .map(|c| quote_doris_ident(&c.name))
+        .collect::<Result<Vec<_>>>()?;
+    let mut ors = Vec::with_capacity(rows.len());
+    for r in rows.iter().take(SOFT_DELETE_BATCH) {
+        if r.key.len() != key_cols.len() {
+            return Err(Error::InvalidInput("key width mismatch".into()));
+        }
+        let mut conj: Vec<String> = key_cols
+            .iter()
+            .zip(&r.key)
+            .map(|(c, v)| format!("{c} = {}", doris_key_literal(v)))
+            .collect();
+        let stored_seq: i128 = r.seq;
+        conj.push(format!("{seq} = {stored_seq}"));
+        ors.push(format!("({})", conj.join(" AND ")));
+    }
     let mut cols = Vec::with_capacity(raw_columns.len());
     let mut exprs = Vec::with_capacity(raw_columns.len());
     let mut seen_seq = false;
@@ -396,7 +418,17 @@ pub fn doris_soft_delete_sql(
         } else if lc == name(MetaColumn::Worker) {
             string_literal(&stamp.worker)
         } else if lc == name(MetaColumn::WriteId) {
-            format!("{id_base} + ROW_NUMBER() OVER (ORDER BY {seq}) - 1")
+            // One reserved snowflake id per row (the worker's generator, shared with
+            // batch_incr), matched by the same condition that selects the row.
+            let mut case = String::from("CASE");
+            for (cond, id) in ors.iter().zip(write_ids) {
+                let id: u64 = *id;
+                case.push_str(&format!(" WHEN {cond} THEN {id}"));
+            }
+            case.push_str(" END");
+            case
+        } else if lc == name(MetaColumn::WrittenAt) {
+            "CURRENT_TIMESTAMP(6)".to_string()
         } else {
             q.clone()
         };
@@ -408,25 +440,6 @@ pub fn doris_soft_delete_sql(
             "raw table {}.{} has no seq or is_deleted column",
             spec.doris_raw_db, spec.doris_raw_table
         )));
-    }
-    let key_cols = spec
-        .key_columns
-        .iter()
-        .map(|c| quote_doris_ident(&c.name))
-        .collect::<Result<Vec<_>>>()?;
-    let mut ors = Vec::with_capacity(rows.len());
-    for r in rows.iter().take(SOFT_DELETE_BATCH) {
-        if r.key.len() != key_cols.len() {
-            return Err(Error::InvalidInput("key width mismatch".into()));
-        }
-        let mut conj: Vec<String> = key_cols
-            .iter()
-            .zip(&r.key)
-            .map(|(c, v)| format!("{c} = {}", doris_key_literal(v)))
-            .collect();
-        let stored_seq: i128 = r.seq;
-        conj.push(format!("{seq} = {stored_seq}"));
-        ors.push(format!("({})", conj.join(" AND ")));
     }
     Ok(format!(
         "INSERT INTO {fqn} ({}) SELECT {} FROM {fqn} WHERE {} = 0 AND ({})",
@@ -567,7 +580,11 @@ mod tests {
                 seq: 100 + i as i128,
             })
             .collect();
-        let del = doris_soft_delete_sql(&s, &cols, &rows, &stamp).unwrap();
+        let del = doris_soft_delete_sql(&s, &cols, &rows, &stamp, &[1, 2]).unwrap();
+        assert!(
+            del.contains("CASE WHEN (`CODE` = 'k0' AND `__seq` = 100) THEN 1 WHEN (`CODE` = 'k1' AND `__seq` = 101) THEN 2 END"),
+            "{del}"
+        );
         assert!(del.starts_with("INSERT INTO `raw_db`.`tab` (`CODE`, `VAL`, `__seq`"));
         assert!(del.contains("`__seq` + 1"), "{del}");
         assert!(
@@ -581,7 +598,57 @@ mod tests {
                 seq: 1,
             })
             .collect();
-        assert!(doris_soft_delete_sql(&s, &cols, &too_many, &stamp).is_err());
-        assert!(doris_soft_delete_sql(&s, &cols[..2], &rows, &stamp).is_err());
+        let many_ids: Vec<u64> = (0..too_many.len() as u64).collect();
+        assert!(doris_soft_delete_sql(&s, &cols, &too_many, &stamp, &many_ids).is_err());
+        assert!(
+            doris_soft_delete_sql(&s, &cols, &rows, &stamp, &[1]).is_err(),
+            "one id per row"
+        );
+        assert!(doris_soft_delete_sql(&s, &cols[..2], &rows, &stamp, &[1, 2]).is_err());
+    }
+
+    /// Review rv-delrep #4: every soft-delete batch of a run carries its own write ids (two
+    /// batches with one stamp used to get the same ids) and refreshes `__written_at`.
+    #[test]
+    fn soft_delete_batches_get_distinct_write_ids_and_a_fresh_written_at() {
+        let s = spec(&[("ID", DqColumnType::Integer)]);
+        let cols: Vec<String> = ["ID", "__seq", "__is_deleted", "__write_id", "__written_at"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        let stamp = DeleteStamp {
+            deleted_at_us: 1_766_000_000_000_000,
+            job_id: 9,
+            worker: "w1".into(),
+            worker_no: 3,
+        };
+        let batch = |from: i64| -> Vec<RawKey> {
+            (from..from + 2)
+                .map(|i| RawKey {
+                    key: vec![KeyVal::Int(i)],
+                    seq: 7,
+                })
+                .collect()
+        };
+        let ids = |sql: &str| -> String {
+            let at = sql.find("SELECT").unwrap();
+            sql[at..].split(", ").nth(3).unwrap().to_string()
+        };
+        // The caller (`DorisKeySide::soft_delete`) reserves ids per batch from the worker's
+        // generator, as here.
+        let now = 1_766_000_000_000;
+        let ids_a = dse_engine::next_write_ids("w1", 2, now).unwrap();
+        let ids_b = dse_engine::next_write_ids("w1", 2, now).unwrap();
+        let a = doris_soft_delete_sql(&s, &cols, &batch(0), &stamp, &ids_a).unwrap();
+        let b = doris_soft_delete_sql(&s, &cols, &batch(10), &stamp, &ids_b).unwrap();
+        assert_ne!(
+            ids(&a),
+            ids(&b),
+            "write ids of two batches differ:\n{a}\n{b}"
+        );
+        assert!(
+            a.contains("CURRENT_TIMESTAMP(6)"),
+            "__written_at is refreshed: {a}"
+        );
     }
 }
