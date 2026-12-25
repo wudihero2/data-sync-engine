@@ -2036,9 +2036,21 @@ async fn migrate_body(
                 .unwrap()
         }
     };
-    let oracle_count = |q: String| {
-        let e2 = Arc::clone(&env);
-        tokio::task::spawn_blocking(move || owner_conn(&e2).query_row_as::<i64>(&q, &[]).unwrap())
+    // Queue rows, or only those without a serial id; the table name is the only formatted part.
+    let oracle_count = |null_serial_only: bool| {
+        let (e2, t2) = (Arc::clone(&env), tm.clone());
+        tokio::task::spawn_blocking(move || {
+            let c = owner_conn(&e2);
+            if null_serial_only {
+                c.query_row_as::<i64>(
+                    &format!("SELECT COUNT(*) FROM {t2}_CDC WHERE SERIAL_ID IS NULL"),
+                    &[],
+                )
+            } else {
+                c.query_row_as::<i64>(&format!("SELECT COUNT(*) FROM {t2}_CDC"), &[])
+            }
+            .unwrap()
+        })
     };
 
     // Wait until serial capture has replicated initial rows into both Doris log and raw_v.
@@ -2080,23 +2092,13 @@ async fn migrate_body(
         on_oracle(dba_drop_serial).await.unwrap();
     }
     // Wait until the new trigger has written rows that only time capture can read.
-    let before_cdc = oracle_count(format!("SELECT COUNT(*) FROM {tm}_CDC"))
-        .await
-        .unwrap();
+    let before_cdc = oracle_count(false).await.unwrap();
     let t0 = Instant::now();
     loop {
         let ready = if drop_at_swap {
-            oracle_count(format!("SELECT COUNT(*) FROM {tm}_CDC"))
-                .await
-                .unwrap()
-                >= before_cdc + 15
+            oracle_count(false).await.unwrap() >= before_cdc + 15
         } else {
-            oracle_count(format!(
-                "SELECT COUNT(*) FROM {tm}_CDC WHERE SERIAL_ID IS NULL"
-            ))
-            .await
-            .unwrap()
-                >= 15
+            oracle_count(true).await.unwrap() >= 15
         };
         if ready {
             break;
