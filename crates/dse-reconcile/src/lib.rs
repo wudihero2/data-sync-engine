@@ -323,6 +323,41 @@ pub struct ReconcileReport {
 }
 
 impl ReconcileReport {
+    /// Recompute `reconciled_through` after missing keys or ranges were removed from the report
+    /// (found in the log by a second, unpruned read): the same blockers as the engine, i.e.
+    /// the lowest open hole or `hw + 1`, anything missing, pending or unresolved, and the end
+    /// of the compared range.
+    pub fn recompute_reconciled_through(&mut self, open_holes: &[(u64, u64)], hw: u64) {
+        let first = |v: &[RangeCount]| v.iter().map(|r| r.range.start).min().unwrap_or(u64::MAX);
+        let lowest_pending = open_holes
+            .iter()
+            .map(|h| h.0)
+            .chain([hw.saturating_add(1)])
+            .min()
+            .unwrap_or(u64::MAX);
+        let low = [
+            self.compared.end,
+            lowest_pending,
+            self.missing_keys.first().map_or(u64::MAX, |k| k.serial),
+            self.pending_keys.first().map_or(u64::MAX, |k| k.serial),
+            first(&self.missing_ranges),
+            first(&self.pending_ranges),
+            first(&self.unresolved),
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(self.compared.end);
+        self.reconciled_through = low.max(self.compared.start);
+        self.repull = merge_ranges(
+            self.missing_keys
+                .iter()
+                .map(|k| SerialRange::new(k.serial, k.serial + 1))
+                .chain(self.missing_ranges.iter().map(|r| r.range))
+                .chain(self.unresolved.iter().map(|r| r.range))
+                .collect(),
+        );
+    }
+
     pub fn queries(&self) -> u32 {
         self.oracle_queries + self.log_queries
     }

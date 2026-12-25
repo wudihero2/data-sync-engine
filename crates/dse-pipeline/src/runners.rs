@@ -1588,10 +1588,13 @@ fn plan_log_window(from_ms: i64, to_ms: i64) -> LogWindow {
     } else {
         to_ms
     };
+    // An upper date bound only where the run stops below the high watermark: at the stream
+    // tip the log has no newer partitions to prune, and a timestamp spike inside the range
+    // (a serial whose CREATED_AT is far newer than its neighbours) would be hidden by it.
     LogWindow {
         dates: LogDates {
             from: log_date_lower_bound(from_ms),
-            to: upper(end),
+            to: if capped { upper(end) } else { None },
         },
         cap_at_ms: capped.then_some(end),
     }
@@ -1761,7 +1764,8 @@ pub async fn run_reconcile(
         let hw_at = source.created_at_ms_at_or_after_serial(table, hw).await?;
         match (from_at, hw_at) {
             (Some(a), Some(b)) => {
-                let plan = plan_log_window(a, b.max(a));
+                // The two probes need not be in time order (RAC caches, backfills): use both.
+                let plan = plan_log_window(a.min(b), a.max(b));
                 dates = plan.dates;
                 if let Some(cap) = plan.cap_at_ms {
                     match source.binary_search_serial_by_time(table, cap).await? {
@@ -1784,7 +1788,7 @@ pub async fn run_reconcile(
     let (oracle, log) = sides.sides_from(&entry, epoch, dates).await?;
     let mut rep = reconcile(oracle.as_ref(), log.as_ref(), &req).await?;
 
-    let mut serials: BTreeSet<u64> = rep.missing_keys.iter().map(|k| k.serial).collect();
+    let mut keys: BTreeSet<dse_reconcile::Key> = rep.missing_keys.iter().copied().collect();
     let whole: Vec<SerialRange> = merge_ranges(
         rep.missing_ranges
             .iter()
@@ -1796,30 +1800,59 @@ pub async fn run_reconcile(
     match params.max_keys {
         Some(max) => {
             let keep = usize::try_from(max).unwrap_or(usize::MAX);
-            if serials.len() > keep {
+            if keys.len() > keep {
                 truncated = true;
-                serials = serials.into_iter().take(keep).collect();
+                keys = keys.into_iter().take(keep).collect();
             } else if !whole.is_empty() {
-                let remaining = keep - serials.len();
+                let remaining = keep - keys.len();
                 let (fetched, hit_limit) = oracle.keys_limited(&whole, Some(remaining)).await?;
                 if hit_limit {
                     truncated = true;
                 }
-                serials.extend(fetched.into_iter().map(|k| k.serial));
-                if serials.len() > keep {
+                keys.extend(fetched);
+                if keys.len() > keep {
                     truncated = true;
-                    serials = serials.into_iter().take(keep).collect();
+                    keys = keys.into_iter().take(keep).collect();
                 }
             }
         }
         None => {
             if !whole.is_empty() {
                 let (fetched, _) = oracle.keys_limited(&whole, None).await?;
-                serials.extend(fetched.into_iter().map(|k| k.serial));
+                keys.extend(fetched);
             }
         }
     }
     rep.keys_truncated = truncated;
+    // Correctness must not depend on CREATED_AT following SERIAL_ID: keys a date-pruned read
+    // reported missing are looked up once more in the whole log (only those keys, the
+    // registered key statement, in bounded chunks). Only keys still missing are queued. A
+    // clean run costs nothing extra.
+    if (dates.from.is_some() || dates.to.is_some()) && !keys.is_empty() {
+        let log = sides.log_side(&entry, epoch, LogDates::default()).await?;
+        let ranges = merge_ranges(
+            keys.iter()
+                .map(|k| SerialRange::new(k.serial, k.serial + 1))
+                .collect(),
+        );
+        let present: BTreeSet<dse_reconcile::Key> = log.keys(&ranges).await?.into_iter().collect();
+        let found: BTreeSet<dse_reconcile::Key> = keys.intersection(&present).copied().collect();
+        if !found.is_empty() {
+            tracing::warn!(
+                table,
+                found = found.len(),
+                "date-pruned reconcile reported keys missing that the log holds outside the date bounds"
+            );
+            keys.retain(|k| !found.contains(k));
+            rep.missing_keys.retain(|k| !found.contains(k));
+            if keys.is_empty() && !truncated {
+                rep.missing_ranges.clear();
+                rep.unresolved.clear();
+            }
+            rep.recompute_reconciled_through(&req.open_holes, hw);
+        }
+    }
+    let serials: BTreeSet<u64> = keys.iter().map(|k| k.serial).collect();
     if !serials.is_empty() {
         run_op(
             ctx,
@@ -2030,7 +2063,8 @@ mod tests {
         // A stream days behind: the bounds follow the rows' CREATED_AT, not today.
         let w = plan_log_window(dec20, dec20 + day);
         assert_eq!(w.dates.from.unwrap().to_string(), "2026-12-18");
-        assert_eq!(w.dates.to.unwrap().to_string(), "2026-12-23");
+        // No upper bound unless the run is capped below the high watermark.
+        assert_eq!(w.dates.to, None);
         assert_eq!(w.cap_at_ms, None);
         // Stuck months behind: the run stops a span after its start.
         let w = plan_log_window(dec20, dec20 + 90 * day);

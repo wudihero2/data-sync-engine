@@ -1456,14 +1456,90 @@ async fn serial_reconcile_body(env: Arc<Env>, doris: Doris, db: String, tz: Stri
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    for job in [2, 3] {
-        let next = run_reconcile(&ctx, &table, &params, job).await.unwrap();
-        eprintln!("run {job}: {}", next.summary);
-        assert!(next.clean && next.missing_keys == 0, "{}", next.summary);
+    // The row lands in Doris before the stream saves the checkpoint that closes the hole, so
+    // wait for the hole to go: a run before that still treats the serial as pending.
+    let closed = Instant::now();
+    loop {
+        let cp = ctx.checkpoint(&table).await.unwrap();
+        if cp.holes.is_empty() {
+            break;
+        }
+        assert!(
+            closed.elapsed() < Duration::from_secs(30),
+            "hole never closed: {:?}",
+            cp.holes
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    eprintln!("hole closed {:?} after the row was back", closed.elapsed());
+    // Run 2 compares through the old hole to the high watermark.
+    let second = run_reconcile(&ctx, &table, &params, 2).await.unwrap();
+    eprintln!("run 2: {}", second.summary);
+    assert!(
+        second.clean && second.missing_keys == 0,
+        "{}",
+        second.summary
+    );
+    assert_eq!(
+        second.report.as_ref().unwrap().reconciled_through,
+        301,
+        "{}",
+        second.summary
+    );
+    // 50 more rows, again with five-day-old queue rows (one transaction, so the stream never
+    // sees them with today's time), and wait until the stream has them: run 3 then reads
+    // rows of the date the stream is catching up on, which the old wall-clock bound hid.
+    let (e2, ts2) = (Arc::clone(&env), ts.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        c.execute(
+            &format!(
+                "INSERT INTO {ts2} (ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT) \
+                 SELECT 300 + LEVEL, 'LOT', 'NEW', LEVEL, SYSTIMESTAMP FROM DUAL \
+                 CONNECT BY LEVEL <= :1"
+            ),
+            &[&50_i64],
+        )
+        .unwrap();
+        c.execute(
+            &format!(
+                "UPDATE {ts2}_CDC SET CDC_CREATED_AT = CDC_CREATED_AT - NUMTODSINTERVAL(5, 'DAY') \
+                 WHERE SERIAL_ID > :1"
+            ),
+            &[&300_i64],
+        )
+        .unwrap();
+        c.commit().unwrap();
+    })
+    .await
+    .unwrap();
+    let start = Instant::now();
+    loop {
+        let hw = ctx.checkpoint(&table).await.unwrap().hw;
+        if hw >= 350 && count(total_sql.clone()).await >= 350 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(40),
+            "stream did not reach 350 (hw {hw})"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let third = run_reconcile(&ctx, &table, &params, 3).await.unwrap();
+    eprintln!("run 3: {}", third.summary);
+    assert!(third.clean && third.missing_keys == 0, "{}", third.summary);
+    assert_eq!(third.compared, (301, 351), "{}", third.summary);
+    assert_eq!(
+        third.report.as_ref().unwrap().reconciled_through,
+        351,
+        "{}",
+        third.summary
+    );
 
     let five_days_ago = chrono::Utc::now().date_naive() - chrono::Days::new(5);
-    let seen = sides.seen.lock().unwrap().clone();
+    let mut seen = sides.seen.lock().unwrap().clone();
+    // The unpruned re-check of run 1 goes through `log_side`, which the recorder forwards.
+    seen.retain(|d| *d != LogDates::default());
     assert_eq!(seen.len(), 3, "{seen:?}");
     for d in &seen {
         let from = d.from.expect("lower date bound");
@@ -1471,7 +1547,7 @@ async fn serial_reconcile_body(env: Arc<Env>, doris: Doris, db: String, tz: Stri
             from <= five_days_ago && from >= five_days_ago - chrono::Days::new(3),
             "{from} vs rows of {five_days_ago}"
         );
-        assert!(d.to.expect("upper date bound") < chrono::Utc::now().date_naive());
+        assert_eq!(d.to, None, "uncapped run: no upper bound");
     }
     h.stop();
     stream.await.unwrap().unwrap();
