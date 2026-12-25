@@ -14,7 +14,7 @@ use dse_pipeline::{
 };
 pub use dse_pipeline::{PreflightItem, PreflightOutcome};
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::{DdlOptions, LayoutDiff, ObjectState};
+use dse_sink_doris::ddl::{BucketPolicy, DdlOptions, LayoutDiff, ObjectState};
 use dse_source_oracle::{CdcColumnNames, OracleClient, OracleConfig, OracleConnector};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -126,6 +126,7 @@ pub fn table_spec_for_config(
     table: &SyncTableConfig,
     doris: DorisLocation,
     ddl_options: DdlOptions,
+    hole_suspect_after: Option<std::time::Duration>,
 ) -> Result<TableSpec> {
     let (owner, source_table) = split_owner_table(&table.src_table, None)?;
     let cdc_table = match &table.cdc_table {
@@ -167,6 +168,8 @@ pub fn table_spec_for_config(
         doris,
         ddl_options,
         max_wait_ms: table.max_wait_ms,
+        tuning: table.tuning.clone(),
+        hole_suspect_after,
         cdc_capture: table.cdc_capture.clone(),
         accept_dst_fallback_risk: table.accept_dst_fallback_risk,
         accept_tied_order_risk: table.accept_tied_order_risk,
@@ -234,6 +237,7 @@ pub struct PipelineTableBootstrapper {
     raw_db: String,
     raw_v_db: String,
     ddl_options: DdlOptions,
+    bucket_policy: Option<(BucketPolicy, Option<u16>)>,
     sources: Arc<Mutex<HashMap<String, (CachedSourceKey, OracleEngineSource)>>>,
     ddl_limiter: Option<DdlLimiter>,
 }
@@ -247,6 +251,7 @@ impl PipelineTableBootstrapper {
             raw_db: "raw".into(),
             raw_v_db: "raw_v".into(),
             ddl_options: DdlOptions::default(),
+            bucket_policy: None,
             sources: Arc::new(Mutex::new(HashMap::new())),
             ddl_limiter: None,
         }
@@ -266,6 +271,16 @@ impl PipelineTableBootstrapper {
 
     pub fn with_ddl_options(mut self, opts: DdlOptions) -> Self {
         self.ddl_options = opts;
+        self
+    }
+
+    /// Per-table bucket policy (default plus overrides); takes precedence over `with_ddl_options`.
+    pub fn with_bucket_policy(
+        mut self,
+        policy: BucketPolicy,
+        replication_num: Option<u16>,
+    ) -> Self {
+        self.bucket_policy = Some((policy, replication_num));
         self
     }
 
@@ -349,7 +364,12 @@ impl PipelineTableBootstrapper {
                 raw_table: table.name.clone(),
                 raw_v_db: self.raw_v_db.clone(),
             },
-            self.ddl_options.clone(),
+            match &self.bucket_policy {
+                Some((p, r)) => p.options_for(&table.name, *r),
+                None => self.ddl_options.clone(),
+            },
+            src.hole_suspect_after_secs
+                .map(std::time::Duration::from_secs),
         )?;
         Ok((ora_source, spec))
     }

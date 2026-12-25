@@ -61,6 +61,69 @@ pub struct DdlOptions {
     pub replication_num: Option<u16>,
 }
 
+/// Largest explicit `BUCKETS` count accepted from configuration.
+pub const MAX_BUCKETS: u32 = 1024;
+
+/// Bucket count policy for new log/raw tables: a global default plus per-table overrides.
+///
+/// `None` means `BUCKETS AUTO` (production default). Single-BE dev/test setups set `1`
+/// explicitly (`DSE_DORIS_BUCKETS=1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BucketPolicy {
+    default: Option<u32>,
+    per_table: BTreeMap<String, Option<u32>>,
+}
+
+impl BucketPolicy {
+    /// Parse `"auto"` or a count in `1..=MAX_BUCKETS`.
+    pub fn parse_buckets(raw: &str) -> Result<Option<u32>> {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+        match t.parse::<u32>() {
+            Ok(n) if (1..=MAX_BUCKETS).contains(&n) => Ok(Some(n)),
+            _ => Err(Error::InvalidInput(format!(
+                "invalid buckets '{raw}': expected 'auto' or 1..={MAX_BUCKETS}"
+            ))),
+        }
+    }
+
+    /// `default`: `"auto"`/count (absent = AUTO). `overrides`: `table=auto|N` pairs, comma separated.
+    pub fn parse(default: Option<&str>, overrides: Option<&str>) -> Result<Self> {
+        let default = match default.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => Self::parse_buckets(d)?,
+            None => None,
+        };
+        let mut per_table = BTreeMap::new();
+        for pair in overrides.unwrap_or("").split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (table, n) = pair.split_once('=').ok_or_else(|| {
+                Error::InvalidInput(format!("invalid table buckets '{pair}': expected table=N"))
+            })?;
+            let table = table.trim();
+            if table.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "invalid table buckets '{pair}': empty table name"
+                )));
+            }
+            per_table.insert(table.to_string(), Self::parse_buckets(n)?);
+        }
+        Ok(Self { default, per_table })
+    }
+
+    /// Physical options for `table`.
+    pub fn options_for(&self, table: &str, replication_num: Option<u16>) -> DdlOptions {
+        DdlOptions {
+            buckets: self.per_table.get(table).copied().unwrap_or(self.default),
+            replication_num,
+        }
+    }
+}
+
 /// One expected column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedColumn {
@@ -734,6 +797,37 @@ mod tests {
                 .unwrap()
                 .join(";\n\n"),
         );
+    }
+
+    #[test]
+    fn bucket_policy_defaults_to_auto_and_overrides_per_table() {
+        let p = BucketPolicy::parse(None, None).unwrap();
+        assert_eq!(p.options_for("T", Some(3)).buckets, None);
+        let auto_sql = ddl(false)
+            .with_options(p.options_for("LOT", Some(3)))
+            .log_sql()
+            .unwrap();
+        assert!(auto_sql.contains("BUCKETS AUTO"), "{auto_sql}");
+
+        let p = BucketPolicy::parse(Some("1"), Some("BIG=16, other=auto")).unwrap();
+        assert_eq!(p.options_for("X", None).buckets, Some(1));
+        assert_eq!(p.options_for("BIG", None).buckets, Some(16));
+        assert_eq!(p.options_for("other", None).buckets, None);
+        let sql = ddl(false)
+            .with_options(p.options_for("BIG", None))
+            .raw_sql()
+            .unwrap();
+        assert!(sql.contains("BUCKETS 16"), "{sql}");
+    }
+
+    #[test]
+    fn bucket_policy_rejects_bad_values() {
+        for bad in ["0", "-1", "1025", "x", ""] {
+            assert!(BucketPolicy::parse_buckets(bad).is_err(), "{bad}");
+        }
+        assert!(BucketPolicy::parse(None, Some("t")).is_err());
+        assert!(BucketPolicy::parse(None, Some("=4")).is_err());
+        assert!(BucketPolicy::parse(Some("abc"), None).is_err());
     }
 
     #[test]

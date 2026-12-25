@@ -157,6 +157,7 @@ kubectl -n "$NS" create secret generic dse-doris-secret \
     --from-literal=DSE_DORIS_RAW_DB="dse_it_k8s_${TAG}_raw" \
     --from-literal=DSE_DORIS_RAW_V_DB="dse_it_k8s_${TAG}_v" \
     --from-literal=DSE_DORIS_REPLICATION_NUM=1 \
+    --from-literal=DSE_DORIS_BUCKETS=1 \
     --from-literal=DSE_PG_SCHEMA="$DSE_PG_SCHEMA" \
     --from-literal=RUST_LOG=info >/dev/null
 

@@ -366,6 +366,7 @@ mod tests {
             meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            tuning: Default::default(),
             cdc_capture: CdcCaptureSpec {
                 mode: capture,
                 ..Default::default()

@@ -261,6 +261,27 @@ pub struct WorkRerunReq {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct WorkItemStateReq {
+    pub split_id: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkItemStateResp {
+    pub state: Option<WorkItemState>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkCancelPendingReq {
+    pub split_id: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkCancelPendingResp {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TriggerClaimReq {
     pub schedule: String,
     pub fire_at: DateTime<Utc>,
@@ -532,6 +553,11 @@ pub fn build_internal_router(state: RpcServerState) -> Router {
         .route("/internal/v1/work/complete", post(handle_work_complete))
         .route("/internal/v1/work/fail", post(handle_work_fail))
         .route("/internal/v1/work/rerun", post(handle_work_rerun))
+        .route("/internal/v1/work/state", post(handle_work_state))
+        .route(
+            "/internal/v1/work/cancel-pending",
+            post(handle_work_cancel_pending),
+        )
         .route("/internal/v1/trigger/claim", post(handle_trigger_claim))
         .route("/internal/v1/limit/acquire", post(handle_limit_acquire))
         .route("/internal/v1/limit/renew", post(handle_limit_renew))
@@ -819,6 +845,36 @@ async fn handle_work_rerun(
     };
     match st.work_rerun(req.split_id).await {
         Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
+    }
+}
+
+async fn handle_work_state(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+    Json(req): Json<WorkItemStateReq>,
+) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.work_item_state(req.split_id).await {
+        Ok(v) => ok_json_term(term, WorkItemStateResp { state: v }),
+        Err(e) => err_response(Some(term), e),
+    }
+}
+
+async fn handle_work_cancel_pending(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+    Json(req): Json<WorkCancelPendingReq>,
+) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.work_cancel_pending(req.split_id, &req.reason).await {
+        Ok(v) => ok_json_term(term, WorkCancelPendingResp { cancelled: v }),
         Err(e) => err_response(Some(term), e),
     }
 }
@@ -1179,7 +1235,56 @@ async fn decode_response<Resp: DeserializeOwned>(
     if status == StatusCode::SERVICE_UNAVAILABLE {
         return Err(LeaderOpError::NotLeader);
     }
+    // Every known route answers errors with an `RpcErrorBody`; a bare 404 means the leader runs
+    // an older release without this route (rolling upgrade). Callers may degrade on it.
+    if status == StatusCode::NOT_FOUND {
+        return Err(LeaderOpError::Core(
+            dse_core::traits::unsupported_operation(&format!(
+                "leader has no route for this internal RPC (HTTP 404: {text})"
+            )),
+        ));
+    }
     Err(LeaderOpError::Core(Error::Backend(format!(
         "internal RPC HTTP {status}: {text}"
     ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_core::traits::is_unsupported_operation;
+
+    fn reply(status: u16, body: &'static str) -> reqwest::Response {
+        reqwest::Response::from(
+            http::Response::builder()
+                .status(status)
+                .header(HEADER_LEADER_TERM, "1")
+                .body(body)
+                .unwrap(),
+        )
+    }
+
+    /// Rolling upgrade: a leader from an older release answers a route it does not know with
+    /// axum's bare 404, which callers can tell apart (and degrade on); a known route's
+    /// `not_found` error body stays `NotFound`.
+    #[tokio::test]
+    async fn bare_404_from_an_older_leader_is_an_unsupported_operation() {
+        let err = decode_response::<serde_json::Value>(reply(404, ""), 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, LeaderOpError::Core(ref e) if is_unsupported_operation(e)),
+            "{err:?}"
+        );
+        let err = decode_response::<serde_json::Value>(
+            reply(404, r#"{"code":"not_found","message":"no such item"}"#),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, LeaderOpError::Core(Error::NotFound)),
+            "{err:?}"
+        );
+    }
 }

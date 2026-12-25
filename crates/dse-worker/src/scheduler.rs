@@ -18,10 +18,28 @@
 //! interrupted before the cursor write) is enqueued under the same deterministic
 //! [`dse_jobs::scheduled_job_id`], which the queue rejects as a duplicate, and its
 //! `TriggerDedup` claim succeeds only once.
+//!
+//! `overlap_policy` (what to do when a fire comes while the previous run of the same schedule
+//! is still pending or running) is decided from shared state, not process memory: the progress
+//! key also records `last_fire` (the newest fire that was enqueued) and `queued` (at most one
+//! deferred fire). Whether the previous run is still active is one keyed
+//! [`WorkQueue::item_state`] lookup of its deterministic job id. Concurrent workers may decide
+//! the same fire differently only if the previous run finished in between; the progress merge
+//! keeps the newest `last_fire`, so the cluster still agrees on one active run.
+//! - `skip` (default): the fire is dropped.
+//! - `queue`: the fire is recorded as `queued` (a newer fire replaces it, so nothing piles up)
+//!   and enqueued once the previous run is done; workers recheck every [`QUEUE_RECHECK`].
+//! - `cancel_old`: a previous run that is still pending is cancelled
+//!   ([`WorkQueue::cancel_pending`]) and the fire starts. A previous run that is already
+//!   running has no safe cancel point, so the fire is queued instead (logged and counted as
+//!   `dse_schedule_overlap_total{outcome="cancel_downgraded"}`).
 
+use crate::metrics::{OverlapOutcome, record_schedule_overlap};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use dse_core::schedule::{MisfirePolicy, next_fire};
-use dse_core::traits::{TriggerDedup, WorkQueue};
+use dse_core::schedule::{Action, MisfirePolicy, OverlapPolicy, next_fire};
+use dse_core::traits::{
+    RuntimeInspector, TriggerDedup, WorkItemState, WorkQueue, is_unsupported_operation,
+};
 use dse_core::{Error, Result};
 use dse_jobs::scheduled_job_id;
 use dse_server::ConfigRepo;
@@ -33,6 +51,9 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 const MAX_FIRES_PER_EVAL: usize = 10_000;
+/// How often a worker checks whether a `queued` fire can start (one progress read and one
+/// keyed queue lookup per queued schedule).
+pub const QUEUE_RECHECK: Duration = Duration::from_secs(5);
 // Keep a full hour between the widest scheduler scan and the leader's durable
 // retirement fence, including retries and normal inter-node clock skew.
 const MAX_LOOKBACK: Duration =
@@ -70,6 +91,8 @@ pub struct SchedulerTickReport {
     pub claimed_fires: Vec<(String, DateTime<Utc>, u64)>,
     pub skipped_paused: usize,
     pub skipped_misfires: usize,
+    /// Fires this worker did not start because the previous run was still active, by outcome.
+    pub overlaps: Vec<(String, DateTime<Utc>, OverlapOutcome)>,
 }
 
 type ScheduleSnapshot = (
@@ -77,10 +100,62 @@ type ScheduleSnapshot = (
     Arc<Vec<dse_server::Versioned<dse_server::ScheduleConfig>>>,
 );
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ScheduleProgress {
     schedule_version: u64,
     through: DateTime<Utc>,
+    /// Newest fire that was enqueued (its job id is `scheduled_job_id(name, last_fire)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_fire: Option<DateTime<Utc>>,
+    /// At most one fire deferred by `overlap_policy` until the `last_fire` run is done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queued: Option<DateTime<Utc>>,
+}
+
+impl ScheduleProgress {
+    /// Fire whose run the next fire may overlap: `last_fire`, or `through` when `last_fire`
+    /// is missing. Old and new workers both persist `through` as the last due fire, so this
+    /// still finds the previous run after an older worker rewrote the progress without the
+    /// `overlap_policy` fields (rolling upgrade). A `through` that is not a fire has no job
+    /// and reads as idle.
+    fn previous_fire(&self) -> Option<DateTime<Utc>> {
+        self.last_fire.or(Some(self.through))
+    }
+
+    fn new(schedule_version: u64, through: DateTime<Utc>) -> Self {
+        Self {
+            schedule_version,
+            through,
+            last_fire: None,
+            queued: None,
+        }
+    }
+
+    /// Commutative, monotonic merge of two workers' views. A newer schedule version starts a
+    /// new window (its `through` and `queued` win), but the newest enqueued fire always
+    /// survives, because that run may still be active. A queued fire at or before `last_fire`
+    /// has been superseded.
+    fn merge(self, other: Self) -> Self {
+        let (mut out, other) = match self.schedule_version.cmp(&other.schedule_version) {
+            std::cmp::Ordering::Less => (other, self),
+            std::cmp::Ordering::Greater => (self, other),
+            std::cmp::Ordering::Equal => {
+                let mut out = self;
+                out.through = self.through.max(other.through);
+                out.queued = self.queued.max(other.queued);
+                (out, other)
+            }
+        };
+        out.last_fire = out.last_fire.max(other.last_fire);
+        if out.queued.is_some() && out.queued <= out.last_fire {
+            out.queued = None;
+        }
+        out
+    }
+}
+
+fn progress_key(schedule: &str) -> String {
+    format!("{}{schedule}", dse_core::traits::PROGRESS_KEY_PREFIX)
 }
 
 /// Leaderless scheduler running inside every worker pod.
@@ -92,6 +167,22 @@ pub struct LeaderlessScheduler {
     cfg: SchedulerConfig,
     schedules: Arc<Mutex<Option<ScheduleSnapshot>>>,
     cursors: Arc<Mutex<HashMap<String, ScheduleProgress>>>,
+    queue_checks: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
+    /// Used only when the work queue cannot answer [`WorkQueue::item_state`] (an older
+    /// Kubernetes/S3 leader during a rolling upgrade): the pre-`overlap_policy` lease check.
+    inspector: Option<Arc<dyn RuntimeInspector>>,
+}
+
+/// What the scheduler knows about the previous run of a schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviousRun {
+    /// None, or finished (done or failed).
+    Idle,
+    /// Pending or leased.
+    Active,
+    /// The queue cannot report item state (older leader). `leased` comes from the active
+    /// work listing that older leaders do serve.
+    Unknown { leased: bool },
 }
 
 impl LeaderlessScheduler {
@@ -108,7 +199,16 @@ impl LeaderlessScheduler {
             cfg,
             schedules: Arc::default(),
             cursors: Arc::new(Mutex::new(HashMap::new())),
+            queue_checks: Arc::default(),
+            inspector: None,
         }
+    }
+
+    /// Runtime inspector for the rolling-upgrade fallback (see [`PreviousRun::Unknown`]).
+    /// Without one, a fire whose state cannot be probed is enqueued, as before `overlap_policy`.
+    pub fn with_inspector(mut self, inspector: Arc<dyn RuntimeInspector>) -> Self {
+        self.inspector = Some(inspector);
+        self
     }
 
     pub fn config(&self) -> &SchedulerConfig {
@@ -118,43 +218,236 @@ impl LeaderlessScheduler {
     /// Explicitly seed the evaluation cursor for a schedule (useful for deterministic tests
     /// simulating restarts, clock jumps, and DST transitions).
     pub async fn seed_cursor(&self, schedule_name: &str, cursor: DateTime<Utc>) {
-        self.cursors.lock().await.insert(
-            schedule_name.to_string(),
-            ScheduleProgress {
-                schedule_version: 0,
-                through: cursor,
-            },
-        );
+        self.cursors
+            .lock()
+            .await
+            .insert(schedule_name.to_string(), ScheduleProgress::new(0, cursor));
     }
 
+    /// Merge `progress` into the stored progress. Returns the merged value and whether this
+    /// call wrote it (`false` when the store already held everything in `progress`).
     async fn save_progress(
         &self,
         schedule: &str,
         progress: ScheduleProgress,
-    ) -> Result<ScheduleProgress> {
-        let key = format!("{}{schedule}", dse_core::traits::PROGRESS_KEY_PREFIX);
+    ) -> Result<(ScheduleProgress, bool)> {
+        let key = progress_key(schedule);
         let store = self.config_repo.raw_store();
-        let value = serde_json::to_value(progress).map_err(|e| Error::Backend(e.to_string()))?;
         for _ in 0..8 {
             let previous = store.get(&key).await?;
-            if let Some(ref row) = previous {
-                let saved = decode_progress(row.value.clone())?;
-                if (saved.schedule_version, saved.through)
-                    >= (progress.schedule_version, progress.through)
-                {
-                    return Ok(saved);
+            let (merged, expected) = match previous {
+                Some(row) => {
+                    let saved = decode_progress(row.value)?;
+                    let merged = saved.merge(progress);
+                    if merged == saved {
+                        return Ok((saved, false));
+                    }
+                    (merged, Some(row.version))
                 }
-            }
-            match store
-                .put(&key, previous.map(|row| row.version), value.clone())
-                .await
-            {
-                Ok(_) => return Ok(progress),
+                None => (progress, None),
+            };
+            let value = serde_json::to_value(merged).map_err(|e| Error::Backend(e.to_string()))?;
+            match store.put(&key, expected, value).await {
+                Ok(_) => return Ok((merged, true)),
                 Err(Error::Conflict) => continue,
                 Err(err) => return Err(err),
             }
         }
         Err(Error::Conflict)
+    }
+
+    async fn load_progress(&self, schedule: &str) -> Result<Option<ScheduleProgress>> {
+        self.config_repo
+            .raw_store()
+            .get(&progress_key(schedule))
+            .await?
+            .map(|row| decode_progress(row.value))
+            .transpose()
+    }
+
+    /// State of the run enqueued for `fire`: one keyed [`WorkQueue::item_state`] lookup. When
+    /// the queue does not implement it (an older leader), falls back to the active work listing
+    /// to tell whether that run is leased.
+    async fn previous_run(
+        &self,
+        schedule: &str,
+        fire: Option<DateTime<Utc>>,
+    ) -> Result<PreviousRun> {
+        let Some(fire) = fire else {
+            return Ok(PreviousRun::Idle);
+        };
+        let job_id = scheduled_job_id(schedule, fire);
+        match self.work_queue.item_state(job_id).await {
+            Ok(Some(WorkItemState::Pending | WorkItemState::Leased)) => Ok(PreviousRun::Active),
+            Ok(_) => Ok(PreviousRun::Idle),
+            Err(e) if is_unsupported_operation(&e) => {
+                let leased = match &self.inspector {
+                    Some(inspector) => inspector
+                        .list_active_work_items(0)
+                        .await?
+                        .iter()
+                        .any(|w| w.split.id == job_id && w.state == WorkItemState::Leased),
+                    None => false,
+                };
+                Ok(PreviousRun::Unknown { leased })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Enqueue `fire` under its deterministic job id and claim it (both idempotent).
+    async fn start_fire(
+        &self,
+        sch: &dse_server::ScheduleConfig,
+        target_table: &str,
+        fire_at: DateTime<Utc>,
+        report: &mut SchedulerTickReport,
+    ) -> Result<()> {
+        let spec = sch.build_job_spec(target_table, Some(fire_at))?;
+        let job_id = scheduled_job_id(&sch.name, fire_at);
+        let split = spec.into_split(job_id, job_id)?;
+        match self.work_queue.enqueue(split).await {
+            Ok(()) | Err(Error::Conflict) => {}
+            Err(e) => return Err(e),
+        }
+        if self.trigger_dedup.claim(&sch.name, fire_at).await? {
+            info!(
+                schedule = %sch.name,
+                table = %target_table,
+                job_kind = spec.kind_name(),
+                job_id,
+                fire_at = %fire_at,
+                "scheduled job enqueued"
+            );
+            report
+                .claimed_fires
+                .push((sch.name.clone(), fire_at, job_id));
+        }
+        Ok(())
+    }
+
+    /// Apply `overlap_policy` to `fires` (ascending; empty = only try the queued fire) against
+    /// the shared progress. Returns the new state (its `through` is the caller's) and the
+    /// outcomes to count once the state is saved. `None`: the stored progress belongs to a
+    /// newer schedule version than this worker's snapshot; retry on the next tick.
+    async fn apply_overlap(
+        &self,
+        sch: &dse_server::ScheduleConfig,
+        target_table: &str,
+        mut st: ScheduleProgress,
+        fires: &[DateTime<Utc>],
+        report: &mut SchedulerTickReport,
+    ) -> Result<Option<(ScheduleProgress, Vec<(DateTime<Utc>, OverlapOutcome)>)>> {
+        let policy = parse_overlap_policy(&sch.overlap_policy);
+        let mut decided_through = None;
+        if let Some(fresh) = self.load_progress(&sch.name).await? {
+            if fresh.schedule_version > st.schedule_version {
+                return Ok(None);
+            }
+            if fresh.schedule_version == st.schedule_version {
+                decided_through = Some(fresh.through);
+            }
+            st = st.merge(fresh);
+        }
+        let mut outcomes = Vec::new();
+        if fires.is_empty() {
+            if let Some(q) = st.queued
+                && !matches!(
+                    self.previous_run(&sch.name, st.previous_fire()).await?,
+                    PreviousRun::Active | PreviousRun::Unknown { leased: true }
+                )
+            {
+                self.start_fire(sch, target_table, q, report).await?;
+                st.last_fire = Some(q);
+                st.queued = None;
+            }
+            return Ok(Some((st, outcomes)));
+        }
+        for &fire_at in fires {
+            // Another worker already decided this fire (and recorded its outcome).
+            if decided_through.is_some_and(|t| fire_at <= t) || st.last_fire >= Some(fire_at) {
+                continue;
+            }
+            let previous = self.previous_run(&sch.name, st.previous_fire()).await?;
+            if let PreviousRun::Unknown { leased } = previous {
+                // Rolling upgrade: decide as before `overlap_policy` existed.
+                warn!(schedule = %sch.name, fire_at = %fire_at, previous_fire = ?st.previous_fire(),
+                    previous_leased = leased,
+                    "coordination leader cannot report work item state (older release); \
+                     overlap_policy falls back to skipping only while the previous run is leased");
+                outcomes.push((fire_at, OverlapOutcome::Fallback));
+                if leased {
+                    continue;
+                }
+                self.start_fire(sch, target_table, fire_at, report).await?;
+                st.last_fire = Some(fire_at);
+                if st.queued <= st.last_fire {
+                    st.queued = None;
+                }
+                continue;
+            }
+            let running = previous == PreviousRun::Active;
+            let mut action = policy.action(running);
+            // An enqueue that was interrupted before its progress write: the fire already
+            // has a job, so it is the newest run whatever the previous one is doing.
+            if action != Action::Start
+                && self
+                    .work_queue
+                    .item_state(scheduled_job_id(&sch.name, fire_at))
+                    .await?
+                    .is_some()
+            {
+                action = Action::Start;
+            }
+            if action == Action::CancelOldThenStart {
+                let prev = st.previous_fire().expect("running implies a previous fire");
+                let prev_job = scheduled_job_id(&sch.name, prev);
+                let reason = format!(
+                    "cancelled by overlap_policy=cancel_old: schedule {} fired again at {fire_at}",
+                    sch.name
+                );
+                if self.work_queue.cancel_pending(prev_job, &reason).await? {
+                    warn!(schedule = %sch.name, cancelled_job_id = prev_job, previous_fire = %prev,
+                        fire_at = %fire_at, "overlap_policy=cancel_old cancelled the pending previous run");
+                    outcomes.push((fire_at, OverlapOutcome::CancelledPending));
+                    action = Action::Start;
+                } else if self.previous_run(&sch.name, st.previous_fire()).await?
+                    != PreviousRun::Active
+                {
+                    action = Action::Start;
+                } else {
+                    warn!(schedule = %sch.name, running_job_id = prev_job, previous_fire = %prev,
+                        fire_at = %fire_at,
+                        "overlap_policy=cancel_old: previous run is already running and cannot be \
+                         cancelled safely; this fire is queued until it finishes");
+                    outcomes.push((fire_at, OverlapOutcome::CancelDowngraded));
+                    st.queued = st.queued.max(Some(fire_at));
+                    continue;
+                }
+            }
+            match action {
+                Action::Start => {
+                    self.start_fire(sch, target_table, fire_at, report).await?;
+                    st.last_fire = Some(fire_at);
+                    if st.queued <= st.last_fire {
+                        st.queued = None;
+                    }
+                }
+                Action::Skip => {
+                    info!(schedule = %sch.name, fire_at = %fire_at, previous_fire = ?st.last_fire,
+                        "previous run still active; fire skipped (overlap_policy=skip)");
+                    outcomes.push((fire_at, OverlapOutcome::Skipped));
+                }
+                Action::Queue => {
+                    info!(schedule = %sch.name, fire_at = %fire_at, previous_fire = ?st.last_fire,
+                        "previous run still active; fire queued (overlap_policy=queue)");
+                    outcomes.push((fire_at, OverlapOutcome::Queued));
+                    st.queued = st.queued.max(Some(fire_at));
+                }
+                Action::CancelOldThenStart => unreachable!("resolved above"),
+            }
+        }
+        Ok(Some((st, outcomes)))
     }
 
     async fn cursor(
@@ -172,38 +465,26 @@ impl LeaderlessScheduler {
                 ..progress
             });
         }
-        let key = format!("{}{schedule}", dse_core::traits::PROGRESS_KEY_PREFIX);
-        let saved = self
-            .config_repo
-            .raw_store()
-            .get(&key)
-            .await?
-            .map(|row| decode_progress(row.value))
-            .transpose()?;
+        let saved = self.load_progress(schedule).await?;
         match saved {
             Some(progress) if progress.schedule_version >= version => Ok(progress),
             // A configuration revision starts a new evaluation window. This also excludes
             // the paused interval when the scheduler was down during pause and resume.
-            Some(_) => {
-                self.save_progress(
+            // `last_fire` carries over (that run may still be active); `queued` does not.
+            Some(old) => Ok(self
+                .save_progress(
                     schedule,
                     ScheduleProgress {
-                        schedule_version: version,
-                        through: now,
+                        last_fire: old.last_fire,
+                        ..ScheduleProgress::new(version, now)
                     },
                 )
-                .await
-            }
-            None => {
-                self.save_progress(
-                    schedule,
-                    ScheduleProgress {
-                        schedule_version: version,
-                        through: now - init_step,
-                    },
-                )
-                .await
-            }
+                .await?
+                .0),
+            None => Ok(self
+                .save_progress(schedule, ScheduleProgress::new(version, now - init_step))
+                .await?
+                .0),
         }
     }
 
@@ -240,6 +521,8 @@ impl LeaderlessScheduler {
             .unwrap_or_else(|_| ChronoDuration::hours(1));
         let init_step = ChronoDuration::from_std(self.cfg.tick_interval)
             .unwrap_or_else(|_| ChronoDuration::seconds(1));
+        let recheck_step = ChronoDuration::from_std(QUEUE_RECHECK.max(self.cfg.tick_interval))
+            .unwrap_or_else(|_| ChronoDuration::seconds(5));
 
         for entry in schedules.iter() {
             let sch = &entry.item;
@@ -292,7 +575,33 @@ impl LeaderlessScheduler {
             };
 
             if due_fires.is_empty() {
-                self.cursors.lock().await.insert(sch.name.clone(), advanced);
+                let recheck = progress.queued.is_some() && {
+                    let mut checks = self.queue_checks.lock().await;
+                    let due = checks.get(&sch.name).is_none_or(|at| now >= *at);
+                    if due {
+                        checks.insert(sch.name.clone(), now + recheck_step);
+                    }
+                    due
+                };
+                if !recheck {
+                    self.cursors.lock().await.insert(sch.name.clone(), advanced);
+                    continue;
+                }
+                let target_table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
+                let Some((state, _)) = self
+                    .apply_overlap(sch, &target_table, progress, &[], &mut report)
+                    .await?
+                else {
+                    continue;
+                };
+                let (saved, _) = self.save_progress(&sch.name, state).await?;
+                self.cursors.lock().await.insert(
+                    sch.name.clone(),
+                    ScheduleProgress {
+                        through: saved.through.max(now),
+                        ..saved
+                    },
+                );
                 continue;
             }
 
@@ -339,41 +648,32 @@ impl LeaderlessScheduler {
             }
 
             let target_table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
-
-            for fire_at in selected {
-                let spec = sch.build_job_spec(&target_table, Some(fire_at))?;
-                let job_id = scheduled_job_id(&sch.name, fire_at);
-                let split = spec.into_split(job_id, job_id)?;
-                match self.work_queue.enqueue(split).await {
-                    Ok(()) | Err(Error::Conflict) => {}
-                    Err(e) => return Err(e),
-                }
-                if self.trigger_dedup.claim(&sch.name, fire_at).await? {
-                    info!(
-                        schedule = %sch.name,
-                        table = %target_table,
-                        job_kind = spec.kind_name(),
-                        job_id,
-                        fire_at = %fire_at,
-                        "scheduled job enqueued"
-                    );
-                    report
-                        .claimed_fires
-                        .push((sch.name.clone(), fire_at, job_id));
-                }
-            }
+            let Some((state, outcomes)) = self
+                .apply_overlap(sch, &target_table, progress, &selected, &mut report)
+                .await?
+            else {
+                continue;
+            };
             // Persist only through the last due fire, not `now`: every worker that handled the
             // same fires writes the same value, so after the first write the others see an
             // equal cursor and skip theirs (one write per fire cluster-wide, not per worker).
             let durable = ScheduleProgress {
                 through: last_due,
-                ..progress
+                ..state
             };
-            let saved = self.save_progress(&sch.name, durable).await?;
-            let cursor = if saved.schedule_version == advanced.schedule_version
-                && saved.through < advanced.through
-            {
-                advanced
+            let (saved, wrote) = self.save_progress(&sch.name, durable).await?;
+            // Count each decision once per cluster: only the worker whose write recorded it.
+            for (fire_at, outcome) in outcomes {
+                if wrote {
+                    record_schedule_overlap(outcome);
+                }
+                report.overlaps.push((sch.name.clone(), fire_at, outcome));
+            }
+            let cursor = if saved.schedule_version == advanced.schedule_version {
+                ScheduleProgress {
+                    through: saved.through.max(advanced.through),
+                    ..saved
+                }
             } else {
                 saved
             };
@@ -387,6 +687,15 @@ impl LeaderlessScheduler {
 fn decode_progress(value: serde_json::Value) -> Result<ScheduleProgress> {
     serde_json::from_value(value)
         .map_err(|e| Error::Backend(format!("invalid schedule progress: {e}")))
+}
+
+fn parse_overlap_policy(raw: &str) -> OverlapPolicy {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "queue" => OverlapPolicy::Queue,
+        "cancel_old" => OverlapPolicy::CancelOld,
+        // `skip` is the documented default; validation rejects anything else.
+        _ => OverlapPolicy::Skip,
+    }
 }
 
 fn parse_misfire_policy(raw: &str, default_policy: MisfirePolicy) -> MisfirePolicy {

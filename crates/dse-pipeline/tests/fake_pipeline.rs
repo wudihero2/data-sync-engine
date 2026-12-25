@@ -813,3 +813,161 @@ async fn source_only_identity_change_is_resolved_by_switch_source() {
     assert_eq!(h.raw_v(), mfgb.rows(T));
     s.shutdown(&h.ctx).await.unwrap();
 }
+
+fn tuned(h: &H, f: impl FnOnce(&mut dse_core::TableTuning)) -> TableEntry {
+    let mut entry = h.ctx.table(T).unwrap();
+    f(&mut entry.tuning);
+    h.ctx.put_table(entry.clone()).unwrap();
+    entry
+}
+
+#[test]
+fn table_tuning_reaches_the_cdc_engine_config() {
+    let mut h = harness();
+    h.ctx.settings = dse_pipeline::PipelineSettings::default();
+    let schema = h.ctx.table(T).unwrap().schema();
+    let params = CdcStreamParams::default();
+    let cfg = |h: &H| dse_pipeline::stream::cdc_config(&h.ctx, Arc::clone(&schema), &params, 1);
+
+    // No tuning: worker defaults.
+    let base = cfg(&h);
+    assert_eq!(base.trigger.max_rows, h.ctx.settings.batch_rows);
+    assert_eq!(base.trigger.max_bytes, 64 * 1024 * 1024);
+    assert_eq!(base.hole_suspect_after, Duration::from_secs(3600));
+
+    tuned(&h, |t| {
+        t.max_rows = Some(321);
+        t.max_bytes = Some(5 * 1024 * 1024);
+    });
+    let mut entry = h.ctx.table(T).unwrap();
+    entry.hole_suspect_after = Some(Duration::from_secs(7200));
+    h.ctx.put_table(entry).unwrap();
+    let c = cfg(&h);
+    assert_eq!(c.trigger.max_rows, 321);
+    assert_eq!(c.aimd_initial, 321);
+    assert_eq!(c.trigger.max_bytes, 5 * 1024 * 1024);
+    assert_eq!(c.hole_suspect_after, Duration::from_secs(7200));
+    // The table's setting beats the job parameter.
+    let with_param = CdcStreamParams {
+        batch_size: Some(50),
+        ..Default::default()
+    };
+    let c = dse_pipeline::stream::cdc_config(&h.ctx, Arc::clone(&schema), &with_param, 1);
+    assert_eq!(c.trigger.max_rows, 321);
+}
+
+#[test]
+fn table_tuning_resolves_rewind_overlap_and_safety_over_worker_settings() {
+    let mut h = harness();
+    h.ctx.settings = dse_pipeline::PipelineSettings::default();
+    let s = h.ctx.settings.clone();
+    let e = h.ctx.table(T).unwrap();
+    assert_eq!(e.rewind_window(&s), Duration::from_secs(30 * 60));
+    assert_eq!(e.incr_overlap(&s), Duration::from_secs(300));
+    assert_eq!(e.incr_safety_buffer(&s), Duration::from_secs(5));
+    let e = tuned(&h, |t| {
+        t.rewind_window_secs = Some(7200);
+        t.incr_overlap_secs = Some(900);
+        t.incr_safety_secs = Some(0);
+    });
+    assert_eq!(e.rewind_window(&s), Duration::from_secs(7200));
+    assert_eq!(e.incr_overlap(&s), Duration::from_secs(900));
+    assert_eq!(e.incr_safety_buffer(&s), Duration::ZERO);
+}
+
+#[test]
+fn chunk_override_follows_the_table_tuning() {
+    use dse_pipeline::source::ChunkOverride;
+    let t = dse_core::TableTuning {
+        chunk_method: Some(dse_core::ChunkMethodSetting::IndexFfs),
+        chunk_column: Some("LOT_ID".into()),
+        ..Default::default()
+    };
+    let o = ChunkOverride::from_tuning(&t);
+    assert_eq!(o.method, Some(dse_source_oracle::ChunkMethod::IndexFfs));
+    assert_eq!(o.column.as_deref(), Some("LOT_ID"));
+    assert_eq!(
+        ChunkOverride::from_tuning(&Default::default()),
+        ChunkOverride::default()
+    );
+}
+
+/// Follows the table's configuration like the worker's watch does.
+struct TuningWatch(std::sync::Mutex<dse_core::TableTuning>);
+
+#[async_trait::async_trait]
+impl dse_pipeline::TableConfigWatch for TuningWatch {
+    async fn cdc_capture(&self, _: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
+        Ok(Some(Default::default()))
+    }
+
+    async fn config(&self, _: &str) -> Result<Option<dse_pipeline::WatchedConfig>> {
+        Ok(Some(dse_pipeline::WatchedConfig {
+            tuning: self.0.lock().unwrap().clone(),
+            ..Default::default()
+        }))
+    }
+
+    async fn reload(&self, _: &PipelineContext, _: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A changed poll interval / idle ceiling takes effect without restarting the stream: the
+/// running loop sleeps by the new values from its next step on.
+#[tokio::test]
+async fn changed_poll_interval_takes_effect_without_a_restart() {
+    let h = harness();
+    let watch = Arc::new(TuningWatch(std::sync::Mutex::new(dse_core::TableTuning {
+        poll_interval_ms: Some(200),
+        poll_max_ms: Some(200),
+        ..Default::default()
+    })));
+    tuned(&h, |t| *t = watch.0.lock().unwrap().clone());
+    let mut ctx = h.ctx.clone().with_config_watch(watch.clone() as _);
+    ctx.settings.config_watch_interval = Duration::ZERO;
+    let stream = CdcHandle::start(&ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        stream.poll_settings(),
+        (Duration::from_millis(200), Duration::from_millis(200))
+    );
+    let runner = {
+        let (s, c) = (stream.clone(), ctx.clone());
+        tokio::spawn(async move { s.run(&c).await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        stream.stats().steps >= 2,
+        "a 200 ms poll steps several times in 700 ms: {}",
+        stream.stats().steps
+    );
+
+    *watch.0.lock().unwrap() = dse_core::TableTuning {
+        poll_interval_ms: Some(30_000),
+        poll_max_ms: Some(60_000),
+        ..Default::default()
+    };
+    for _ in 0..150 {
+        if stream.poll_settings().0 == Duration::from_secs(30) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        stream.poll_settings(),
+        (Duration::from_secs(30), Duration::from_secs(60))
+    );
+    assert_eq!(stream.config_restarts(), 0, "no restart for a poll change");
+    let steps = stream.stats().steps;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        stream.stats().steps <= steps + 1,
+        "the stream keeps polling at the old interval: {} -> {}",
+        steps,
+        stream.stats().steps
+    );
+    runner.abort();
+    stream.shutdown(&ctx).await.unwrap();
+}

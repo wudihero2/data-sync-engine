@@ -278,6 +278,7 @@ const ROUTES: &[RouteCase] = &[
         Perm::Operate,
         &[],
     ),
+    page("/dq", "/dq", Perm::Any),
     page("/jobs", "/jobs", Perm::Any),
     form("/jobs/{id}/rerun", "/jobs/90001/rerun", Perm::Operate, &[]),
     page("/cluster", "/cluster", Perm::Any),
@@ -427,6 +428,7 @@ async fn seed(env: &TestEnv) -> Fixture {
             change_probe: true,
             enabled: true,
             default_owner: None,
+            hole_suspect_after_secs: None,
         },
         None,
     )
@@ -448,6 +450,7 @@ async fn seed(env: &TestEnv) -> Fixture {
             meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            tuning: Default::default(),
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,

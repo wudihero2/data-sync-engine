@@ -123,6 +123,29 @@ class MonitoringMetricsConsistencyTest(unittest.TestCase):
                 f"dashboard {loc} references unknown metric(s) {unknown} in `{expr}`",
             )
 
+# Names that docs mention only to say they do NOT exist (add here, with the doc that says so).
+DOC_NONEXISTENT_METRICS: set[str] = set()
+# A doc token counts as a metric reference when it has a metric-style suffix or a label selector;
+# plain dse_* tokens are also table, crate and env names (dse_lease, dse_core, dse_it_*).
+DOC_METRIC_SUFFIXES = ("_seconds", "_total", "_bytes", "_depth", "_holes", "_status", "_age_seconds")
+DOC_METRIC_RE = re.compile(r"\b(dse_[a-z0-9_]+)(\{)?")
+
+
+class DocsMetricNamesTest(unittest.TestCase):
+    def test_docs_only_name_exported_metrics(self):
+        valid = valid_metric_series_names(exported_metrics())
+        self.assertTrue(valid)
+        bad: list[str] = []
+        for md in sorted((ROOT / "docs").glob("*.md")):  # docs/reviews/ quotes old names on purpose
+            for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), 1):
+                for m in DOC_METRIC_RE.finditer(line):
+                    name, selector = m.group(1), m.group(2)
+                    if not (selector or name.endswith(DOC_METRIC_SUFFIXES)):
+                        continue
+                    if name not in valid and name not in DOC_NONEXISTENT_METRICS:
+                        bad.append(f"{md.name}:{lineno}: {name}")
+        self.assertEqual(bad, [], "docs reference metrics that are not exported")
+
 
 if __name__ == "__main__":
     unittest.main()

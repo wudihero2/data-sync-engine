@@ -27,7 +27,7 @@
   - `leased`：已被某個 worker pod 領取執行中，顯示 `owner`、`token`（fencing token）與 `expires_at`。若某 split 長期停在 `leased` 直到過期重試，檢查該 pod 日誌與 Oracle / Doris 查詢耗時。
   - `done`：已完成的近期切塊。
 - **Leases（協調租約）**：
-  - 常見鍵值：`leader`（Leader / Rebalancer 租約）、`enum:{table}`（單表 CDC Enumerator 黏著租約）、`write_gate:{table}`（獨佔寫入閘門租約）。
+  - 常見鍵值：`leader`（Leader / Rebalancer 租約）、`lease:enum:{table}`（單表 CDC Enumerator 黏著租約）、`table:{table}:write`（寫入閘門的並行名額）與 `table:{table}:write:swap`（換表協調鎖）。
   - 每次接手租約，`token`（fencing token）必嚴格遞增；舊 pod 即使殘留也無法覆寫較高 `token` 的檢查點。
 
 ### 1.3 叢集頁（Cluster `/cluster`）
@@ -42,20 +42,21 @@
 
 日常建議於 Grafana 監控以下核心指標：
 
-- `dse_cdc_lag_seconds{table}`、`dse_cdc_lag_rows{table}`
-- `dse_cdc_holes{table}`、`dse_cdc_holes_suspect{table}`
-- `dse_work_queue_pending`、`dse_work_queue_leased`
-- `dse_batch_size_current{table}`、`dse_backoff_total{table}`
+- `dse_table_lag_seconds{table}`
+- `dse_table_holes{table}`、`dse_table_suspect_holes{table}`
+- `dse_work_queue_depth{state}`（`pending`、`leased` 等）
+- `dse_batch_size_current{table}`
 - `dse_dq_status{table,check}`（`0` pass、`1` lag、`2` diff、`3` error、`4` inconclusive；worker 的 `/metrics`，只列出在該 worker 上跑過的表與檢查）
 - `dse_approvals_emergency_total`（緊急單人覆寫次數，應保持為 0，增加時須事後複核）
 - `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
+- `dse_schedule_overlap_total{outcome}`（worker 的 `/metrics`）：排程觸發時上一輪還沒跑完的次數，依 `overlap_policy` 的處理結果分成 `skipped`、`queued`、`cancelled_pending`、`cancel_downgraded`、`fallback`（leader 是舊版、查不到工作狀態，見 deploy.md 滾動升級順序）。每個決定只由寫入排程進度的那個 worker 計一次，所以叢集總數用 `sum`。`cancel_downgraded` 增加代表 `cancel_old` 沒有真的取消（見 1.5）。
 
 **階段耗時判讀**（平均值 = `rate(dse_stage_seconds_sum[5m]) / rate(dse_stage_seconds_count[5m])`；括號內是 300 表基準的平均值，出處 `docs/bench/scale-300-oracle8-2026-12-18.md`）：
 
 | stage | 基準 | 偏高時先查 |
 |---|---|---|
-| `oracle_permit_wait` | 6.38 s | Oracle 名額不夠：提高 `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` 或加 worker，同時注意 Oracle 負載 |
-| `oracle_read` | 0.53 s | Oracle 端慢查詢、缺號查詢太多（`dse_cdc_holes`） |
+| `oracle_permit_wait` | 6.38 s | Oracle 名額不夠：提高 `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT`，同時注意 Oracle 負載（這個值同時是每個來源全叢集 `oracle:{source}` 的名額上限，加 worker 不會提高單一來源的 Oracle 並行） |
+| `oracle_read` | 0.53 s | Oracle 端慢查詢、缺號查詢太多（`dse_table_holes`） |
 | `doris_gate_wait` | 6 ms | 是否有 DataInit 或 Full 正在排空寫入閘門（見 4.2） |
 | `stream_load` | 0.27 s | Doris BE CPU、記憶體，批次大小 |
 | `commit_2pc` | 0.077 s | Doris FE 負載 |
@@ -65,6 +66,24 @@
 | `control_read` | 3 ms | PG 延遲、`DSE_PIPELINE_CONTROL_POLL_MS` 是否太小 |
 
 基準下端到端延遲 p50 約 18 s、p95 約 64 s，大部分是 `oracle_permit_wait`。某一段比基準高出一個數量級，就從那一段查起。
+
+### 1.5 排程重疊（`overlap_policy`）
+
+排程到時間，而同一排程的上一輪工作還在排隊（pending）或執行中（leased）時，依 `overlap_policy` 處理：
+
+| 設定 | 行為 |
+|---|---|
+| `skip`（預設） | 這次觸發直接略過，之後也不補跑。 |
+| `queue` | 記下這次觸發，上一輪結束後才入列。最多只記一筆：較新的觸發會取代還在等的那一筆，不會越積越多。各 worker 每 5 秒檢查一次上一輪是否結束。 |
+| `cancel_old` | 上一輪**還在排隊**時，把它標成 failed（原因 `cancelled by overlap_policy=cancel_old ...`），然後啟動這一輪。 |
+
+**已知限制：`cancel_old` 不會中斷執行中的工作。** DQ、Purge、Full、BatchIncr、Reconcile 都沒有可以安全中斷的檢查點，硬中斷可能留下寫到一半的 Doris 資料。所以上一輪已經在執行時，`cancel_old` 會降級成 `queue`：這次觸發等上一輪結束後才入列，同時記 warn log（`overlap_policy=cancel_old: previous run is already running ...`）並遞增 `dse_schedule_overlap_total{outcome="cancel_downgraded"}`。如果真的必須停掉執行中的工作，只能停掉執行它的 worker，讓工作回到佇列後再處理。
+
+狀態存在排程進度（ConfigStore 的 `schedule-progress:{名稱}`：`last_fire` 是最近一次入列的觸發，`queued` 是在等的觸發），所以換 worker、重啟或多個 worker 同時評估都會得到同樣的結果；上一輪是否還在跑是用它的工作 ID 在工作佇列查一筆。滾動升級的順序與舊版 leader、舊版 worker 並存時的行為見 [deploy.md 的滾動升級順序](deploy.md#滾動升級順序與排程-overlap_policy)：leader 還是舊版時改用「上一輪在執行就略過，否則入列」的判斷，記為 `outcome="fallback"`。
+
+### 1.6 DataInit 與 SwitchSource 的叢集名額
+
+同時執行的 `DataInit` 與 `SwitchSource` 合計受叢集級名額 `doris:datainit` 限制，預設 `2`，用 `DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT`（或設定檔 `datainit_concurrency_limit`）調整，所有 worker 要設一樣的值。超過名額的工作不會失敗：它維持被租用並持續續租，等到有名額才開始讀快照。等待中的工作仍占用該 worker 的一般作業名額（`oracle:default`、`doris:default`），大量 DataInit 排隊時，同一 worker 上的其他一次性工作可能要等。
 
 ---
 
@@ -104,20 +123,20 @@
 3. **覆核與執行**：
    - 另一位覆核人核准後，引擎依序：排空舊來源讀寫（write gate）→ 將 `epoch` 遞增 1 → 依回捲時間二分搜尋新來源的起始 `SERIAL_ID` → 切換表綁定並恢復 CDC（同 key 新世代 `__seq` 恆大於舊世代，確保順序不倒退）。
 4. **驗證**：
-   - 收到 `DSE-008`（SwitchSource 完成）通知後，於 `/overview` 確認新來源的 `HW` 持續前進、`Lag` 回落，並排程跑一次 DQ 驗證。
+   - 收到 `DSE-008`（SwitchSource 完成）通知後，於 `/`（總覽頁） 確認新來源的 `HW` 持續前進、`Lag` 回落，並排程跑一次 DQ 驗證。
 5. **切換留下的 hole（Q56）**：
-   - 新來源起點以下還沒提交的號碼會變成 hole，切換後短時間內 `dse_cdc_holes` 上升是正常的，起點是 0 時會看到一個從 1 開始的大 hole。
+   - 新來源起點以下還沒提交的號碼會變成 hole，切換後短時間內 `dse_table_holes` 上升是正常的，起點是 0 時會看到一個從 1 開始的大 hole。
    - 從切換完成算起超過 `max_transaction_duration` 後，引擎會對這段範圍最後讀一次、套用讀到的資料，然後關閉 hole，並發出通知 `SwitchSource hole closed: {table}`，內容包含範圍、關閉前還開著的區段、最後一次讀到的筆數、切換時間與關閉時間；同一份紀錄存在該表 checkpoint 的 `switch_hole_audit`（保留最近 16 筆）。
    - 過了 `max_transaction_duration` 仍沒有這則通知：查 worker log 中的 `final read of the SwitchSource hole failed`，常見原因是新來源連不上或讀取逾時；引擎每一輪都會重試，排除來源問題後會自動關閉。
    - 一般 CDC 缺號不會被這條規則關閉，仍依 4.4 處理。
-   - 目前只有引擎的 `CdcStreamJob` 會關閉這段 hole；dse-pipeline 串流執行器接上之前，透過它切換的表看不到這則通知，hole 會一直留著，DataInit 的起點也會停在 hole 之前。
+   - dse-pipeline 串流執行器已接上 Q56（`plan_switch` 產生 `switch_hole`，由 `CdcStreamJob` 執行），透過它切換的表同樣會關閉 hole 並發出這則通知。
 
 ### 2.3 Replay（重播 log 至 raw）
 
 **適用情境**：修正資料轉換規則、補套先前遺漏區間、或驗證某時間點後的 CDC 套用結果。
 
 1. **前置檢查（極重要）**：
-   - 確認目標重播起點仍在 Doris `log.{table}` 動態分區保留範圍內。
+   - 確認目標重播起點的資料仍在 Doris `log.{table}` 中（log 用 AUTO PARTITION，沒有 dynamic partition 自動刪除；資料只會被 `dse-purge-doris` 的 Purge 清掉，並受 `purge_guard` 保護）。
    - **檢查 `raw` 是否曾以 `TRUNCATE` / `DROP PARTITION` 清理過資料**：若 `raw` 曾分區清除，重播起點**不可早於被清除區間**，否則缺少 `__seq` 刪除標記會導致已刪除列「復活」。
 2. **預覽與送審（主控台或 CLI）**：
    - CLI 預覽：`dse replay preview --table {table} --reason "{原因}" --params '{"from_batch": 1200}'`
@@ -134,7 +153,7 @@
    - 確認該來源下所有同步表的 `HW` 與 `Holes` 安全低水位皆已高於欲清理區間，且無未決的可疑缺號（`Suspect Holes = 0`）。
    - 若清理 Oracle CDC 表，確認 DBA 已授予 `TRUNCATE PARTITION`（建議）或 `DELETE` 權限。
 2. **預覽與送審**：
-   - 於 `/approvals` 選擇 `Purge`，帶入目標表／來源與清理條件（例如 `{"layer": "oracle_cdc", "before_date": "2026-11-01", "method": "truncate_partition"}`），預覽後送出雙人覆核。
+   - 於 `/approvals` 選擇 `Purge`，帶入目標表／來源與清理條件（例如 `{"layer": "oracle_cdc", "before_time": "2026-11-01T00:00:00Z", "method": "truncate_partition"}`），預覽後送出雙人覆核。
 3. **覆核與驗證**：
    - 覆核執行完成後會收到 `DSE-009`（Purge 完成）告警，確認空間釋放且同步 `HW` 正常推進。
 
@@ -144,7 +163,7 @@
 
 1. **規則確認（Doris 4.1.5 實測限制）**：
    - `cdc_date`（`log` 層分區鍵）為 **creation-only**，建表後不可更名，系統會於預覽階段直接拒絕。
-   - 其餘 20 個中繼資料欄位（包含 `seq`，Doris 4.1.5 會自動同步更新 `function_column.sequence_col`）皆可更名。
+   - 其餘 21 個中繼資料欄位（包含 `seq`，Doris 4.1.5 會自動同步更新 `function_column.sequence_col`）皆可更名。
    - 新名稱必須符合 Doris 識別字規則、不可使用 `__doris_` 前綴、不可與其他中繼欄位或來源欄位（`uk_cols`、`seq_column`、`source_columns`）撞名。
    - 若僅需調整**未來新建表**的預設命名，請改至 `/meta` 或執行 `dse meta set-profile`，不需更名既有表。
 2. **預覽與送審（主控台或 CLI）**：
@@ -219,12 +238,12 @@
 |---|---|---|---|---|---|
 | `DSE-001` | `critical` | 資料品質比對異常（DQ Diff） | DQ 排程檢查 `source_vs_raw_count`、`source_vs_raw_fingerprint` 或 `cdc_vs_log` 回報 `diff` | 遺漏補抓、異常中斷後未重套、來源表直接被繞過 trigger 修改 | 依第 4.3 節排查；確認非延遲後決定 Reconcile、Replay 或 DataInit |
 | `DSE-002` | `warning` | CDC 可疑缺號逾時（Suspect Hole） | 某 `SERIAL_ID` 缺號停留超過 `hole_suspect_after`（預設 1 小時） | Oracle 長交易未 commit、交易 rollback 留下永久空號、或 trigger 異常 | 依第 4.4 節查 Oracle `V$TRANSACTION` 並確認是否為 rollback 空號 |
-| `DSE-003` | `warning` | 同步延遲超過門檻（Lag Over Threshold） | 表的同步延遲超過設定門檻（Prometheus 端看 `dse_table_lag_seconds`，見 3.1） | 來源大批量寫入、Doris compaction 壓力、Reader 副本不足或卡住 | 檢查 `/overview`、`Jobs` 佇列深度與 Doris BE 負載；必要時擴容或檢查 AIMD 退避 |
+| `DSE-003` | `warning` | 同步延遲超過門檻（Lag Over Threshold） | 表的同步延遲超過設定門檻（Prometheus 端看 `dse_table_lag_seconds`，見 3.1） | 來源大批量寫入、Doris compaction 壓力、Reader 副本不足或卡住 | 檢查 `/`（總覽頁）、`Jobs` 佇列深度與 Doris BE 負載；必要時擴容或檢查 AIMD 退避 |
 | `DSE-004` | `critical` | 寫入閘門排空逾時（Write Gate Drain Timeout） | `DataInit` / `SwitchSource` / `RenameMetaColumns` 申請獨佔寫入閘門時無法於期限內排空既有寫入 | 長時間執行的 Doris Stream Load / Apply SQL、殭屍 pod 持有未過期租約 | 依第 4.2 節排查卡住的 reader 或 lease，排除阻塞後再重試 |
-| `DSE-005` | `warning` | AIMD 退避達下限暫停（AIMD Floor Pause） | Doris 連續回報寫入過載（如 `-235` version limit），AIMD 批次大小降至下限並自動暫停保護 | Doris BE compaction 落後、tablet 數過少、或同時寫入過多表 | 檢查 Doris BE compaction score 與磁碟 I/O；可調大單表 `max_wait_ms`（200 ms～60 秒，預設 2000 ms）或全域 `DSE_PIPELINE_MAX_WAIT_MS` 減少小批次版本數，待 Doris 壓力緩解後恢復表同步 |
+| `DSE-005` | `warning` | AIMD 退避達下限暫停（AIMD Floor Pause） | Doris 回報 `MEM_LIMIT_EXCEEDED`（OOM），AIMD 批次大小降到下限仍失敗，串流暫停保護（`-235` version limit 不走這條：它只讓該表退避重試並降低載入速率，並以 `DSE-003` 的 CDC error 通知） | Doris BE compaction 落後、tablet 數過少、或同時寫入過多表 | 檢查 Doris BE compaction score 與磁碟 I/O；可調大單表 `max_wait_ms`（200 ms～60 秒，預設 2000 ms）或全域 `DSE_PIPELINE_MAX_WAIT_MS` 減少小批次版本數，待 Doris 壓力緩解後恢復表同步 |
 | `DSE-006` | `warning` | 工作租約遺失（Lease Lost） | Enumerator 或 Leader 續約失敗、或遭更高 fencing token 接手 | Pod 遭遇 OOM / GC 停頓 / 網路瞬斷、PG 或 K8s API 短暫逾時 | 檢查 `/cluster` 確認新 pod 已接手；若頻繁發生，檢查 pod 資源上限與網路延遲 |
 | `DSE-007` | `critical` | DataInit 初始化失敗（DataInit Failure） | `DataInit` 建表、平行抽數、追平或換表任一步驟失敗 | Oracle 連線中斷、Doris 磁碟滿、型別轉換錯誤或權限不足 | 確認正式 `raw` 表未受影響；檢視錯誤日誌與 `dse_audit`，修復後清理殘留 `__shadow` 再重新送審 |
-| `DSE-008` | `info` | SwitchSource 來源切換完成 | 來源切換成功並開始由新來源推進 | 計畫性或故障切換完成 | 確認 `/overview` 新來源 `HW` 正常推進並執行一次 DQ 驗證 |
+| `DSE-008` | `info` | SwitchSource 來源切換完成 | 來源切換成功並開始由新來源推進 | 計畫性或故障切換完成 | 確認 `/`（總覽頁） 新來源 `HW` 正常推進並執行一次 DQ 驗證 |
 | `DSE-009` | `info` | Purge 資料清理完成 | 排程或手動 Purge 作業完成 | 定期保留窗口清理 | 留存紀錄，必要時檢視清理筆數與磁碟水位 |
 | `DSE-010` | `warning` | 高風險作業待雙人覆核（Approval Pending） | 有新的 `DataInit` / `SwitchSource` / `Replay` / `Purge` / `RenameMetaColumns` 申請單進入 `Pending` | 操作員於主控台或 CLI 送出高風險變更 | 另一位 `approver` / `admin` 登入 `/approvals` 檢視影響預覽並核准或駁回 |
 | `DSE-011` | `warning` | 資料品質比對無法判定（DQ Inconclusive） | DQ 檢查回報 `inconclusive`：沒有比對到任何資料（例如 `cdc_vs_log` 時 CDC 表是空的），所以不算通過 | CDC 表映射錯誤或來源已清空、比對窗口內沒有資料、指紋設定不符 | 看告警詳情的 `summary` 原因；依第 4.3 節確認 CDC 表映射與指紋設定後重跑檢查，確認來源真的沒有資料時才可忽略 |
@@ -236,19 +255,22 @@
 
 ### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
 
-上表是引擎自己送出的通知。另外，Helm chart 可產生 `PrometheusRule`（`monitoring.prometheusRule.enabled=true`，預設關閉），在 Prometheus 上依匯出的指標判斷。要讓 worker 的告警生效，也要開 `monitoring.podMonitor.enabled`（抓 worker health port 上的 `/metrics`）。門檻都是 values，預設值依 300 表基準（`docs/bench/scale-300-oracle8-2026-12-18.md`）推得，說明寫在 `values.yaml` 的註解裡；上線後請用目標叢集的規模測試結果重新設定。告警名稱同步列在 `dse-ops` 的 `PROMETHEUS_ALERTS`，單元測試會檢查兩邊一致、且只用到實際匯出的指標。
+上表是引擎自己送出的通知。另外，Helm chart 可產生 `PrometheusRule`（`monitoring.prometheusRule.enabled=true`，預設關閉），在 Prometheus 上依匯出的指標判斷。要讓 worker 的告警生效，也要開 `monitoring.podMonitor.enabled`（抓 worker health port 上的 `/metrics`）。門檻都是 values，預設值依 300 表基準（`docs/bench/scale-300-oracle8-2026-12-18.md`）推得，說明寫在 `values.yaml` 的註解裡；上線後請用目標叢集的規模測試結果重新設定。Helm 的 PrometheusRule 共 18 條（`coordination.mode=k8s` 時；其他模式沒有 `DseLeaderMissing`，為 17 條）。告警名稱同步列在 `dse-ops` 的 `PROMETHEUS_ALERTS`，單元測試會檢查兩邊一致、且只用到實際匯出的指標。
 
 | 告警 | 等級 | 對應代碼 | 條件（預設） | 處置 |
 |---|---|---|---|---|
 | `DseTableLagHigh` | `warning` | `DSE-003` | `dse_table_lag_seconds` 大於 600 s 持續 15 分鐘（基準端到端最大值 226 s） | 用 1.4 節的階段耗時找出慢的階段；看 WorkQueue 深度、Doris BE 負載 |
 | `DseTableStuck` | `critical` | | 1 小時內 lag 從未低於 3600 s，即這段時間沒有套用任何批次 | 先確認來源表是否真的沒有變更（安靜的表加進 `stuckExcludeTables`）；有變更時檢查該表是否被暫停、`/cluster` 上是否有 worker 持有它的租約、worker log 是否有重複錯誤 |
 | `DseSuspectHoles` | `warning` | `DSE-002` | `dse_table_suspect_holes` 大於 0 持續 30 分鐘 | 依 4.4 節處理；切換來源後的 hole 會在 `max_transaction_duration` 後自動關閉，不在此列 |
+| `DseTimeCaptureUnsettledBuckets` | `warning` | | `dse_cdc_time_unsettled_buckets` 大於 0 持續 `suspectHolesFor`（與 `DseSuspectHoles` 相同） | 時間擷取的桶連續多輪掃描都沒結算：查晚提交的交易與 sweep log（docs/cdc-time-capture.md 第 7 節） |
+| `DseTimeCapturePaused` | `critical` | `DSE-013` | `dse_cdc_time_paused` 大於 0 持續 1 分鐘 | 結算窗內 Oracle 算到的 queue 列數比帳本少，串流已暫停：查 purge／DDL 活動後依 docs/cdc-time-capture.md 7.4 重設基準 |
+| `DseLeaderSnapshotLoading` | `critical` | | `dse_leader_snapshot_loading` 大於 0 持續 `leaderSnapshotLoadingFor`（預設 2 分鐘） | 已選出 leader 但仍在讀佇列快照，派工關閉：依下方 DseLeaderSnapshotLoading 步驟處理 |
 | `DseSplitFailures` | `warning` | | 單一 worker 15 分鐘內 split 失敗超過 3 次（基準 0 次） | 查 worker log 的 Oracle 或 Doris 錯誤；Doris 寫入過載時看 `DSE-005` |
 | `DseEnumeratorLeaseLost` | `warning` | `DSE-006` | 15 分鐘內所有 worker 合計遺失超過 5 個表租約 | 查 PG 延遲與連線數（`DSE_PG_MAX_CONNECTIONS`）、worker CPU 是否被限流導致續約來不及 |
 | `DseWorkerHeartbeatStale` | `critical` | | 某 worker 的 `dse_worker_heartbeat_age_seconds` 大於 60 s 持續 2 分鐘 | 該 worker 連不到協調層；查 PG 或 K8s API；它的表會在租約到期後由其他 worker 接手（基準約 40 s） |
 | `DseWorkerMissing` | `critical` | | 回報指標的 worker 數少於 `minWorkers`（預設 `worker.replicas`，開 KEDA 時為 `keda.minReplicaCount`）持續 5 分鐘 | `kubectl get pods` 看是否 CrashLoop、OOMKilled 或被驅逐；也可能是 PodMonitor 沒被 Prometheus 選到 |
 | `DseServerMetricsAbsent` | `critical` | | 5 分鐘內沒有任何 dse-server 指標 | dse-server 掛了或沒被抓取；此時表層級的告警也無法觸發，優先處理 |
-| `DseOraclePermitWaitHigh` | `warning` | | `oracle_permit_wait` p95 大於 45 s 持續 15 分鐘（基準 p95 約 29 s） | Oracle 讀取名額不足：Oracle 有餘裕時調高 `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` 或加 worker |
+| `DseOraclePermitWaitHigh` | `warning` | | `oracle_permit_wait` p95 大於 45 s 持續 15 分鐘（基準 p95 約 29 s） | Oracle 讀取名額不足：Oracle 有餘裕時調高 `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT`（同時是每個來源全叢集的上限，加 worker 沒有效果） |
 | `DseDorisWaitVisibleHigh` | `warning` | | `wait_visible` p95 大於 5 s 持續 15 分鐘（基準 p95 約 2 s） | Doris publish 變慢：查 BE 負載、compaction 積壓、FE 交易數 |
 | `DseSwitchHoleNotClosed` | `warning` | | `dse_switch_hole_open_seconds` 大於 `maxTransactionDurationSeconds` 加 `switchHoleMarginSeconds`（預設 3600 + 900 s）持續 5 分鐘 | 依 2.2 節第 5 步：看 `dse_switch_hole_close_failures_total` 與 worker log 的 `final read of the SwitchSource hole failed`，排除新來源連線問題後引擎會自動重試關閉；`maxTransactionDurationSeconds` 要和該來源群組的 `max_transaction_duration` 一致 |
 | `DseLeaderMissing` | `critical` | | 只在 `coordination.mode=k8s` 產生：所有 worker 的 `dse_leader{mode="k8s"}` 總和為 0（或沒有任何 worker 回報）持續 2 分鐘（`leaderMissingFor`；正常選主在一個 lease 週期 15 s 內完成） | k8s 模式下租約、WorkQueue 與 checkpoint 都由 leader 提供，沒有 leader 時分派停止。`kubectl get lease <coordination.k8s.leaseName>` 看持有者與更新時間；查 worker log 的選主錯誤、K8s API 是否可達、worker 的 ServiceAccount 是否仍能更新 Lease |
@@ -256,7 +278,7 @@
 | `DseDqInconclusive` | `warning` | `DSE-011` | 某表某檢查最近一次的 `dse_dq_status` 為 4（inconclusive） | 與引擎送出的 `DSE-011` 相同；確認 CDC 表映射與指紋設定後重跑檢查 |
 | `DseWriteGuardLost` | `warning` | | 15 分鐘內 `dse_write_guard_lost_total` 加 `dse_stale_token_total`（各 site 合計）增加超過 2 | 寫入名額續約失敗或寫入被 fencing 拒絕（`guarded_write`：直接寫 raw 在 load 前被拒或 2PC 在 commit 前 abort；`cdc_apply`：CDC 套用沒送出；`checkpoint_save`：checkpoint 被 fencing 擋下）。這些寫入會自動重試；持續增加時依 4.2 節查 PG 延遲與 `DSE_PG_MAX_CONNECTIONS` |
 
-`dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。目前只有引擎的 `CdcStreamJob` 會回報 switch hole；dse-pipeline 串流執行器接上 Q56 之前，經由它切換的表不會出現這兩個指標，`DseSwitchHoleNotClosed` 也不會對它們觸發。
+`dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。switch hole 由 `CdcStreamJob` 回報，dse-pipeline 串流執行器也已接上 Q56，所以經由它切換的表一樣會出現這兩個指標。
 
 `dse_leader`、`dse_leader_term` 與 `dse_leader_snapshot_loading` 隨 worker 的 `/metrics` 輸出，含 `mode="k8s"` 或 `mode="s3"`。最後一個指標為 1 表示已選出 leader，但仍在讀取佇列快照。正常的派工寬限期不會觸發此指標。
 
@@ -271,7 +293,7 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
 
 ### 3.2 獨立監控資產對應（`deploy/monitoring/`）
 
-非 Helm 環境可直接套用 [prometheus-rules.yaml](../deploy/monitoring/prometheus-rules.yaml) 與 [grafana-dashboard.json](../deploy/monitoring/grafana-dashboard.json)（Tier 0 單元測試 `scripts/tests/test_monitoring_metrics.py` 會在 `scripts/check.sh` 驗證所有指標名稱與程式碼匯出一致）。各告警對應的既有處置章節如下：
+非 Helm 環境可直接套用 [prometheus-rules.yaml](../deploy/monitoring/prometheus-rules.yaml)（`coordination.mode=k8s` 時再加上 [prometheus-rules-k8s.yaml](../deploy/monitoring/prometheus-rules-k8s.yaml)，內含只在 k8s 模式有意義的 `DseLeaderMissing`；pg／local 不要套用，否則會一直誤報）與 [grafana-dashboard.json](../deploy/monitoring/grafana-dashboard.json)（Tier 0 單元測試 `scripts/tests/test_monitoring_metrics.py` 會在 `scripts/check.sh` 驗證所有指標名稱與程式碼匯出一致）。各告警對應的既有處置章節如下：
 
 | 告警名稱 | 代碼 | 對應處置章節 |
 |---|---|---|
@@ -302,20 +324,20 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
    - **Leader 當機**：PG 模式下不影響資料同步；K8s 模式下約 10–15 秒內選出新 leader 並重建狀態。
 3. **事後檢查**：
    - 檢視 K8s `kubectl describe pod` / 上一輪容器日誌（OOMKill、Instant Client 錯誤、panic）。
-   - 於 `/overview` 確認所有受影響表的 `HW` 恢復推進且 `Lag` 回落。
+   - 於 `/`（總覽頁） 確認所有受影響表的 `HW` 恢復推進且 `Lag` 回落。
 
 ### 4.2 Write Gate 卡住（`DSE-004`）
 
 `DataInit` 換表、`SwitchSource` 與 `RenameMetaColumns` 均需取得該表的獨佔寫入閘門並等待既有 in-flight 寫入排空。若發生排空逾時：
 
 1. **定位阻塞來源**：
-   - 於 `/jobs` 檢視該表的 `write_gate:{table}`、`enum:{table}` 與所有狀態為 `leased` 的 split，記下 `owner`（pod 名稱）與 `expires_at`。
+   - 於 `/jobs` 檢視該表的 `table:{table}:write` 名額、`table:{table}:write:swap`、`lease:enum:{table}` 與所有狀態為 `leased` 的 split，記下 `owner`（pod 名稱）與 `expires_at`。
    - 檢查該 `owner` pod 是否仍在 `/cluster` 中持續回報心跳；若 pod 已失聯，等待租約 TTL 自然到期即可。
 2. **檢查 Doris 端長查詢**：
    - 若 `owner` pod 仍存活但卡住，檢查 Doris FE 是否有長時間未結束的 `INSERT INTO raw.{table} ... SELECT FROM log.{table}` 或未提交的 Stream Load 交易（`SHOW PROC '/current_queries'`、`SHOW TRANSACTION`）。
    - 若單一異常查詢阻塞超過預期且無進展，先確認無資料損毀風險後於 Doris 端 `KILL QUERY` 或重啟卡死的單一 worker pod（優雅停機或強制驅逐讓租約釋放）。
 3. **恢復與重試**：
-   - 確認 `/jobs` 中該表已無卡死的 `leased` split 與過期 `write_gate` 租約。
+   - 確認 `/jobs` 中該表已無卡死的 `leased` split 與過期的寫入閘門名額／租約。
    - 檢查表狀態是否仍為 `paused`（若是，確認原因後恢復），必要時重新預覽並提交高風險操作。
 
 **寫入名額失效（`StaleToken`）**：寫入閘門的名額每 TTL/3 續約一次，續約失敗（PG 斷線、名額過期）時該次寫入會以 `StaleToken` 結束：CDC 套用不送出 SQL、下一輪重拿名額再套；直接寫 raw 的兩階段 Stream Load 會在 commit 前 abort（`SHOW TRANSACTION` 顯示 `ABORTED`，不會有資料）。偶發一次不需處理；持續出現時先查 PG 連線與延遲（`checkpoint_write`、`control_read` 是否同時變慢）和 `DSE_PG_MAX_CONNECTIONS` 是否太小。
@@ -325,7 +347,7 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
 DQ 檢查採**只告警、不自動修復**原則，避免在原因未明前覆蓋正確資料。收到 `DSE-001` 時依序判斷：
 
 1. **第一步：排除單純延遲（Lag vs Diff）**：
-   - 檢視 DQ 報告中的 `at_position` 與當時 `/overview` 的 `HW` / `Lag` / `applied_batch`。
+   - 檢視 DQ 報告中的 `at_position` 與當時 `/`（總覽頁） 的 `HW` / `Lag` / `applied_batch`。
    - 若差異列皆屬於最近數秒內剛寫入、尚未套用至 `raw` 的批次，屬暫時延遲而非真差異；待 `Lag` 歸零後重跑一次 DQ 確認。
 2. **第二步：定位差異類型與範圍**：
    - 檢視 `source_vs_raw_fingerprint` 回報的不一致 UK 區段（缺少列、多出列、欄位值不同）。
@@ -515,3 +537,41 @@ DBA   5. 觀察幾天都乾淨之後，才 DROP SERIAL_ID 與 sequence
 - `cargo test --offline -p dse-server --lib migrate_plan`、`cargo test --offline -p dse-cli --test e2e migrate_plan`：`migrate-plan` 的檢查、步驟順序與乾跑不改任何東西。
 - `scripts/it.sh --chunk pipeline-time`：`serial_table_migrates_to_time_capture_under_writes`（約 45 秒）與 `serial_table_migrates_when_serial_id_is_dropped_with_the_trigger_swap`（約 35 秒）。
 
+
+## 8. 每表／每來源調校（tuning）
+
+以下設定原本寫死在 worker 裡，現在可逐表（或逐來源）設定。**未設定＝沿用原預設，既有設定不變**；範圍由伺服器驗證，超出範圍會被拒絕。調校只影響成本與延遲，不影響擷取的內容。
+
+| 設定 | 範圍 | 預設 | 作用 |
+|---|---|---|---|
+| `rewind_window_secs` | 60..604800 | 1800 | DataInit 在快照前回溯的時間（GO-04） |
+| `max_rows` | 100..500000 | worker 批次大小 | CDC 每次 flush 的列數上限（GO-09） |
+| `max_bytes` | 1 MiB..256 MiB | 64 MiB | CDC 每次 flush 的位元組上限（GO-09） |
+| `poll_interval_ms` | 200..60000 | worker 預設 | CDC 輪詢下限；**執行中的 stream 不需重啟**，約 30 秒內套用（GA-O6） |
+| `poll_max_ms` | 200..300000，且 ≥ poll_interval_ms | 5000 | 閒置退避上限（GA-O6） |
+| `chunk_method` | `sample_block` / `extents` / `histogram` / `index_ffs` | 預設順序 | 快照切塊方法，失敗時仍退回預設順序（GO-06） |
+| `chunk_column` | 欄位名 | 自動 | 快照切塊所依的欄位（IOT、view、取樣不佳的表）（GA-N2） |
+| `incr_overlap_secs` | 0..604800 | 300 | batch_incr 在水位前重讀的重疊時間（GA-O9） |
+| `incr_safety_secs` | 0..3600 | 5 | batch_incr 距「現在」的安全緩衝（GA-O9） |
+| 來源 `hole_suspect_after_secs` | 60..604800 | 3600 | CDC 缺號多久後標為可疑；應大於該來源最長交易（GO-05、G14、GA-O5） |
+
+設定方式：
+
+- CLI：`dse tables create … --rewind-window-secs 3600 --max-rows 5000 …`；既有表用 `dse tables tuning <name> --poll-interval-ms 500`（未給的欄位保留原值，`--reset` 清除）；來源用 `dse sources create … --hole-suspect-after-secs 7200`。
+- API：`POST /api/v1/tables/{name}/tuning`（稽核事件 `table.tuning`）。
+- Console：表與來源頁的表單。
+
+設定存於表的 `tuning`（JSON）與來源的 `hole_suspect_after_secs`，由各 worker 既有的 `config_version` 機制讀取，沒有額外的逐 stream 輪詢。
+
+測試：`cargo test --offline -p dse-core tuning`、`-p dse-pipeline --test fake_pipeline`（每項設定都到達 engine；改 poll 間隔不重啟生效）、`-p dse-worker --test load_budget`、`-p dse-cli --test e2e`。
+
+## 9. 資料品質頁、來源字典層級與總覽
+
+- **DQ 結果持久化（所有後端）**：worker 把每次 DQ 結果寫進 meta 的 ConfigStore（Doris、S3、SQLite、k8s、PG、local 都一樣），key 為 `dq-result:<table>`，每表只留最近 `DQ_RESULTS_PER_TABLE`（10）筆，`summary` 超過 16 KiB 會換成截斷標記；寫入用 CAS 重試，不會讓 `config_version` 變動，因此 worker 不會因此重新載入設定。PG 模式另外照舊寫 `dq_result` 表。重啟後仍讀得到。
+- **API**：`GET /api/v1/dq?page=&per_page=`（依表名排序，`per_page` 1..100，預設 50；每表每種檢查只回最新一筆）、`GET /api/v1/dq/{table}?limit=`（該表最近結果，最多 10 筆）。
+- **Console**：側邊欄「資料品質」（`/dq`）：每表每種檢查的最新狀態、時間、`at_position`，展開可看差異明細（`summary` JSON，例如不一致的 UK 範圍，顯示上限 4 KiB）。
+- **來源頁**：顯示字典層級（`DBA` / `ALL` / `USER`）與各表 `LAST_ANALYZED`、`NUM_ROWS`。資料來自 worker 發佈的 `source-health:<source>`（每個來源只有一個發佈者，內容變動才寫，否則每 10 分鐘一次心跳；每 60 秒只檢查記憶體；預算見 `docs/load-safety.md`）（只讀 worker 記憶體裡已有的字典快取，不會對 Oracle 多下任何 SQL；最多 500 張表）；超過 10 分鐘沒更新會標示「已過時」。API：`GET /api/v1/sources/{name}/health`。尚無 worker 讀過字典時顯示 `-`。
+- **總覽**：新增來源狀態（字典層級與最近回報時間）和最近 5 筆失敗的工作。工作取消不在此範圍。
+- 來源「測試連線」動作未實作。
+
+測試：`cargo test --offline -p dse-dq sink`、`-p dse-store-sqlite --test sqlite sqlite_store_keeps_dq_results`、`-p dse-state-s3 --test meta memory_meta_store_keeps_dq_results`、`-p dse-server --test dq_console`、`-p dse-worker --lib publishes_source_health`（皆為 tier 0，毫秒等級）。

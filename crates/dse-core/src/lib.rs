@@ -12,12 +12,16 @@ pub mod migrate_plan;
 pub mod schedule;
 pub mod seq;
 pub mod snowflake;
+pub mod source_health;
 pub mod sql_literal;
 pub mod time_capture;
 pub mod traits;
+pub mod tuning;
 pub mod types;
 pub use arrow::record_batch::RecordBatch;
+pub use source_health::{SourceHealth, TableAnalyzed};
 pub use time_capture::{CdcCaptureMode, CdcCaptureSpec};
+pub use tuning::{ChunkMethodSetting, TableTuning};
 pub use types::*;
 
 #[derive(Debug, thiserror::Error)]

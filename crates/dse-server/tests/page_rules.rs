@@ -148,6 +148,7 @@ async fn seed_all_pages(env: &TestEnv) {
                 change_probe: true,
                 enabled: true,
                 default_owner: None,
+                hole_suspect_after_secs: None,
             },
             None,
         )
@@ -172,6 +173,7 @@ async fn seed_all_pages(env: &TestEnv) {
                     .unwrap(),
                 meta_columns_version: 1,
                 max_wait_ms: None,
+                tuning: Default::default(),
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
@@ -432,6 +434,7 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
         "/meta",
         "/sources",
         "/schedules",
+        "/dq",
         "/jobs",
         "/cluster",
         "/approvals",

@@ -22,6 +22,7 @@ pub mod approval;
 pub mod audit;
 pub mod auth;
 pub mod bootstrap;
+pub mod dq_view;
 pub mod i18n;
 pub mod meta;
 pub mod metrics;

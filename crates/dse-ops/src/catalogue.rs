@@ -633,6 +633,9 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_oracle_rows_total",
     "dse_oracle_max_checks_total",
     "dse_oracle_max_unchanged_total",
+    "dse_source_up",
+    "dse_job_duration_seconds",
+    "dse_job_last_success_timestamp",
     "dse_stage_seconds",
     // dse-engine ops_metrics (rendered by the worker with the stage histograms)
     "dse_write_guard_lost_total",
@@ -682,6 +685,12 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         kind: Some(AlertKind::SuspectHole),
         severity: AlertSeverity::Warning,
         metrics: &["dse_table_suspect_holes"],
+    },
+    PrometheusAlert {
+        name: "DseTableHolesHigh",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_table_holes"],
     },
     PrometheusAlert {
         name: "DseTimeCaptureUnsettledBuckets",
@@ -836,6 +845,8 @@ mod tests {
     const RULE_TEMPLATE: &str =
         include_str!("../../../deploy/helm/dse/templates/prometheusrule.yaml");
     const STANDALONE_RULES: &str = include_str!("../../../deploy/monitoring/prometheus-rules.yaml");
+    const STANDALONE_K8S_RULES: &str =
+        include_str!("../../../deploy/monitoring/prometheus-rules-k8s.yaml");
 
     /// `(alert name, rule body up to the next alert)` pairs from a Prometheus rule YAML.
     fn parse_rules(src: &str) -> Vec<(String, String)> {
@@ -902,6 +913,7 @@ mod tests {
         for (source, rules) in [
             ("helm", template_rules()),
             ("standalone", parse_rules(STANDALONE_RULES)),
+            ("standalone-k8s", parse_rules(STANDALONE_K8S_RULES)),
         ] {
             for (name, body) in rules {
                 let expr = body
@@ -924,5 +936,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn standalone_leader_rule_is_k8s_only() {
+        let general: Vec<String> = parse_rules(STANDALONE_RULES)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!(!general.iter().any(|n| n == "DseLeaderMissing"));
+        let k8s: Vec<String> = parse_rules(STANDALONE_K8S_RULES)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(k8s, ["DseLeaderMissing"]);
     }
 }

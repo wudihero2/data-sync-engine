@@ -473,3 +473,62 @@ async fn drained_cdc_is_immediately_leasable_after_shutdown() {
 async fn completed_datainit_during_shutdown_is_not_requeued() {
     shutdown_completion_case(false).await;
 }
+
+struct ResultByTableExecutor;
+
+#[async_trait]
+impl JobExecutor for ResultByTableExecutor {
+    async fn execute_split(&self, split: &Split) -> Result<u64> {
+        if split.table == "bad_table" {
+            return Err(Error::InvalidInput("boom".into()));
+        }
+        Ok(1)
+    }
+}
+
+#[tokio::test]
+async fn job_duration_and_last_success_metrics_recorded_by_runtime() {
+    let local = Arc::new(Local::default());
+    let alerts = WorkerAlertRouter::new(
+        ConfigRepo::new(local.clone()),
+        vec![],
+        Arc::new(EnvSecretProvider::new()),
+    );
+    let worker = RunningWorker::start(
+        test_worker_config("metrics-w", vec![]),
+        WorkerStores::from_local(local.clone()),
+        Arc::new(ResultByTableExecutor),
+        alerts,
+    )
+    .await
+    .unwrap();
+
+    let ok_spec =
+        dse_jobs::JobSpec::new("orders", dse_jobs::JobAction::BatchIncr(Default::default()));
+    let err_spec =
+        dse_jobs::JobSpec::new("bad_table", dse_jobs::JobAction::Full(Default::default()));
+    local
+        .enqueue(ok_spec.into_split(1001, 10).unwrap())
+        .await
+        .unwrap();
+    local
+        .enqueue(err_spec.into_split(1002, 11).unwrap())
+        .await
+        .unwrap();
+
+    let done = wait_until(Duration::from_secs(3), || async {
+        let m = worker.metrics().render_prometheus();
+        m.contains("dse_job_duration_seconds_count{kind=\"batch_incr\"} 1")
+            && m.contains("dse_job_duration_seconds_count{kind=\"full\"} 1")
+    })
+    .await;
+    assert!(done, "worker runtime must record job duration histograms");
+
+    let text = worker.metrics().render_prometheus();
+    assert!(text.contains("dse_job_last_success_timestamp{kind=\"batch_incr\",table=\"orders\"} "));
+    assert!(
+        !text.contains("dse_job_last_success_timestamp{kind=\"full\",table=\"bad_table\"}"),
+        "failed jobs must not update last_success_timestamp"
+    );
+    assert!(worker.shutdown().await.unwrap());
+}

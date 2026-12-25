@@ -175,5 +175,23 @@ async fn idle_poll_active_view_and_slot_acquire_are_bounded() {
     let used = counter.load(Ordering::Relaxed) - before;
     // Per acquire: begin, SET LOCAL, scope SELECT FOR UPDATE, slot INSERT, commit.
     assert!(used <= 12, "{used} statements for two full-scope acquires");
+    // overlap_policy probes: one keyed row each, never a scan of dse_work (4,200 rows here).
+    for sql in [
+        dse_coord_pg::ITEM_STATE_SQL.replace("$1", "'600'"),
+        dse_coord_pg::CANCEL_PENDING_SQL
+            .replace("$1", "'r'")
+            .replace("$2", "'600'"),
+    ] {
+        let plan: (serde_json::Value,) = sqlx::query_as(&format!("EXPLAIN (FORMAT JSON) {sql}"))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let text = plan.0.to_string();
+        assert!(!text.contains("Seq Scan"), "{sql}: {text}");
+    }
+    assert_eq!(
+        coord.item_state(600).await.unwrap(),
+        Some(WorkItemState::Pending)
+    );
     support::cleanup(admin, pool, schema).await;
 }

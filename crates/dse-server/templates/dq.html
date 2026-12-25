@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_dq }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_dq }}</li>
+    </ol>
+  </nav>
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel mb-3" data-tour="1" data-tour-title="{{ t.nav_dq }}" data-tour-text="{{ t.tour_dq }}">
+  <div class="cc-panel-head d-flex align-items-center justify-content-between px-3 py-2 border-bottom">
+    <span class="fw-semibold">{{ t.dq_title }}</span>
+    <span class="cc-muted cc-mono">{{ t.dq_page }} {{ page }} / {{ pages }}</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <thead>
+        <tr>
+          <th>{{ t.tbl_name }}</th>
+          <th>{{ t.dq_check }}</th>
+          <th>{{ t.status }}</th>
+          <th>{{ t.dq_ran_at }}</th>
+          <th>{{ t.dq_position }}</th>
+          <th>{{ t.dq_details }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if rows.is_empty() %}
+        <tr><td colspan="6" class="text-center cc-muted py-4">{{ t.dq_no_results }}</td></tr>
+        {% else %}
+        {% for row in rows %}
+        <tr>
+          <td class="cc-name cc-mono">{{ row.table }}</td>
+          <td class="cc-mono">{{ row.kind }}</td>
+          <td><span class="cc-tag {{ row.tag }}">{{ row.status }}</span></td>
+          <td class="cc-mono">{{ row.ran_at }}</td>
+          <td class="cc-mono">{{ row.at_position }}</td>
+          <td><details><summary class="cc-muted">{{ t.dq_details }}</summary><pre class="cc-mono small mb-0">{{ row.summary }}</pre></details></td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+  <div class="px-3 py-2 d-flex gap-2">
+    {% if page > 1 %}<a class="btn btn-sm btn-outline-secondary" href="/dq?page={{ page - 1 }}">{{ t.dq_prev }}</a>{% endif %}
+    {% if page < pages %}<a class="btn btn-sm btn-outline-secondary" href="/dq?page={{ page + 1 }}">{{ t.dq_next }}</a>{% endif %}
+  </div>
+</div>
+{% endblock %}

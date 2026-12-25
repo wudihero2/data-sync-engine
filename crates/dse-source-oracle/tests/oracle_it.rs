@@ -384,6 +384,94 @@ async fn planner_coverage_sum_of_chunks_equals_count_star() {
         read_all_splits(&dba_client, &wo_meta, &fallback).await as i64,
         wo_expected
     );
+
+    // 5. Automatic axis by CLUSTERING_FACTOR (design 7.2): a table inserted in key order picks
+    // the PK index, a shuffled copy of the same rows picks ROWID, and both plans cover every row.
+    // Two 20,000-row tables (about 2.5 MB each), dropped at the end; takes a few seconds.
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos()
+        % 1_000_000;
+    let ord = format!("DSE_IT_CFO_{suffix}");
+    let shuf = format!("DSE_IT_CFS_{suffix}");
+    let reader = dse_source_oracle::config::quote_ident(&env.reader_user).unwrap();
+    let owner = owner_connect(&env);
+    for (name, order) in [(&ord, "ID"), (&shuf, "DBMS_RANDOM.VALUE")] {
+        owner
+            .execute(
+                &format!("CREATE TABLE {name} (ID NUMBER(10) NOT NULL, PAD VARCHAR2(100))"),
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute(
+                &format!("ALTER TABLE {name} ADD CONSTRAINT {name}_PK PRIMARY KEY (ID)"),
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute(
+                &format!(
+                    "INSERT INTO {name} SELECT ID, RPAD('x', 100, 'x') FROM \
+                     (SELECT LEVEL AS ID FROM DUAL CONNECT BY LEVEL <= 20000) ORDER BY {order}"
+                ),
+                &[],
+            )
+            .unwrap();
+        owner.commit().unwrap();
+        owner
+            .execute(
+                &format!(
+                    "BEGIN DBMS_STATS.GATHER_TABLE_STATS(ownname => USER, tabname => '{name}'); END;"
+                ),
+                &[],
+            )
+            .unwrap();
+        owner
+            .execute(&format!("GRANT SELECT ON {name} TO {reader}"), &[])
+            .unwrap();
+    }
+    let outcome = async {
+        let mut axes = Vec::new();
+        for name in [&ord, &shuf] {
+            let meta = all_client
+                .table_metadata(&env.owner_user, name)
+                .await
+                .unwrap();
+            let d = dse_source_oracle::planner::select_chunk_axis_at(
+                &meta,
+                ChunkMethod::SampleBlock,
+                None,
+                Utc::now(),
+            )
+            .unwrap();
+            let req = PlanRequest::new(20, name.as_str(), 2);
+            let splits = all_client.plan_chunks(&meta, &req).await.unwrap();
+            let got = read_all_splits(&all_client, &meta, &splits).await;
+            axes.push((d, got, meta.stats.blocks, meta.indexes[0].clustering_factor));
+        }
+        axes
+    }
+    .await;
+    for name in [&ord, &shuf] {
+        owner
+            .execute(&format!("DROP TABLE {name} PURGE"), &[])
+            .unwrap();
+    }
+    let (ord_d, ord_rows, ob, ocf) = &outcome[0];
+    let (shuf_d, shuf_rows, sb, scf) = &outcome[1];
+    assert_eq!(*ord_rows, 20_000);
+    assert_eq!(*shuf_rows, 20_000);
+    assert!(
+        matches!(ord_d.axis, dse_source_oracle::ChunkAxis::Index { .. }),
+        "ordered: {ord_d:?} blocks={ob:?} cf={ocf:?}"
+    );
+    assert_eq!(
+        shuf_d.axis,
+        dse_source_oracle::ChunkAxis::RowId,
+        "shuffled: {shuf_d:?} blocks={sb:?} cf={scf:?}"
+    );
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ use dse_reconcile::{
 };
 use dse_server::{ConfigRepo, MetaRevisionStore};
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::DdlOptions;
+use dse_sink_doris::ddl::BucketPolicy;
 use dse_source_oracle::{CdcColumnNames, OracleClient, OracleConfig, OracleConnector};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -50,6 +50,11 @@ const META_REVISIONS_KEY_PREFIX: &str = "meta_columns:revisions:";
 pub const DORIS_DQ_SCOPE: &str = "doris:dq";
 pub const DORIS_RECONCILE_SCOPE: &str = "doris:reconcile";
 pub const DORIS_DDL_SCOPE: &str = "doris:ddl";
+/// Cluster-wide scope held for the whole of a `DataInit` or `SwitchSource` job (snapshot read
+/// plus raw/shadow dual apply), so a burst of them cannot multiply that load.
+pub const DORIS_DATAINIT_SCOPE: &str = "doris:datainit";
+/// Default cluster-wide cap on concurrent `DataInit` + `SwitchSource` jobs.
+pub const DEFAULT_DATAINIT_CONCURRENCY: usize = 2;
 /// Default cluster-wide concurrency cap for DQ, Reconcile, and DDL/Purge/Bootstrap jobs.
 pub const DEFAULT_DORIS_JOB_CONCURRENCY: usize = 4;
 
@@ -470,6 +475,7 @@ fn split_owner_table(raw: &str, default_owner: Option<&str>) -> Result<(String, 
 /// error, or `Drop` (never released between batches while the underlying Oracle cursor stays open).
 /// Field order ensures `inner` drops (closing the Oracle session) before permits are released.
 struct BoundedSource {
+    source_name: String,
     inner: Box<dyn Source>,
     permits: Arc<Semaphore>,
     cluster: Option<(ClusterSlotConfig, String, usize)>,
@@ -479,11 +485,13 @@ struct BoundedSource {
 
 impl BoundedSource {
     fn new(
+        source_name: String,
         inner: Box<dyn Source>,
         permits: Arc<Semaphore>,
         cluster: Option<(ClusterSlotConfig, String, usize)>,
     ) -> Self {
         Self {
+            source_name,
             inner,
             permits,
             cluster,
@@ -519,6 +527,11 @@ impl Source for BoundedSource {
         }
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let result = self.inner.read(split).await;
+        match &result {
+            Ok(_) => crate::metrics::record_source_up(&self.source_name, true),
+            Err(Error::Backend(_)) => crate::metrics::record_source_up(&self.source_name, false),
+            Err(_) => {}
+        }
         match &result {
             Ok(Some(_)) => {
                 // Keep the permit held while the streaming cursor remains open for subsequent batches.
@@ -581,6 +594,16 @@ impl BoundedEngineSource {
             _cluster: cluster,
         })
     }
+
+    fn record_source_health<T>(&self, res: &Result<T>) {
+        match res {
+            Ok(_) => crate::metrics::record_source_up(self.inner.source_name(), true),
+            Err(Error::Backend(_)) => {
+                crate::metrics::record_source_up(self.inner.source_name(), false)
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 #[async_trait]
@@ -593,6 +616,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let batches = self.inner.read_split_all(split).await;
         slot.release().await;
+        self.record_source_health(&batches);
         let batches = batches?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -604,6 +628,7 @@ impl EngineSource for BoundedEngineSource {
 
     fn open_reader(&self) -> Box<dyn Source> {
         Box::new(BoundedSource::new(
+            self.inner.source_name().to_owned(),
             self.inner.open_reader(),
             Arc::clone(&self.permits),
             self.cluster.clone(),
@@ -615,6 +640,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.max_serial_id(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         let max = res?;
         let unchanged = self
             .observed_max
@@ -637,6 +663,7 @@ impl EngineSource for BoundedEngineSource {
             .binary_search_serial_by_time(table, target_time_ms)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -645,6 +672,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.max_watermark(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -661,6 +689,7 @@ impl EngineSource for BoundedEngineSource {
             .plan_snapshot_splits(job_id, table, target_splits)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -677,6 +706,7 @@ impl EngineSource for BoundedEngineSource {
             .reconcile_cdc_distinct_count(table, from_serial, to_serial)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -697,6 +727,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.probe_changes(tables).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -706,6 +737,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_probe(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -714,6 +746,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.read_time_range(table, lo, hi).await;
         slot.release().await;
+        self.record_source_health(&res);
         let batches = res?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -724,6 +757,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.estimate_time_range(table, lo, hi, cap).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -737,6 +771,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_bucket_counts(table, lo, hi).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -751,6 +786,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_rowids(table, lo, hi, limit).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -759,6 +795,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.read_time_rowids(table, rowids).await;
         slot.release().await;
+        self.record_source_health(&res);
         let batches = res?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -775,13 +812,15 @@ pub struct DynamicPipelineLoader {
     log_db: String,
     raw_db: String,
     raw_v_db: String,
-    ddl_options: DdlOptions,
+    bucket_policy: BucketPolicy,
+    replication_num: Option<u16>,
     sources: Arc<Mutex<HashMap<String, OracleEngineSource>>>,
     bounded_sources: Arc<Mutex<HashMap<String, BoundedEngineSource>>>,
     oracle_permits: Arc<Semaphore>,
     oracle_pool_limit: usize,
     cluster_slots: Option<ClusterSlotConfig>,
     doris_job_limit: usize,
+    datainit_limit: usize,
     /// Identity of each table as last bootstrapped here ([`identity_fingerprint`]): a reload
     /// whose configured identity differs takes the full bootstrap (GA-C3: an approved
     /// `cdc_table`, `src_table`, `mode` or `source` change is picked up without a restart).
@@ -804,6 +843,7 @@ fn identity_fingerprint(tbl: &dse_server::SyncTableConfig) -> String {
 }
 
 impl DynamicPipelineLoader {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_repo: ConfigRepo,
         doris: Doris,
@@ -811,7 +851,8 @@ impl DynamicPipelineLoader {
         log_db: impl Into<String>,
         raw_db: impl Into<String>,
         raw_v_db: impl Into<String>,
-        ddl_options: DdlOptions,
+        bucket_policy: BucketPolicy,
+        replication_num: Option<u16>,
     ) -> Self {
         Self {
             config_repo,
@@ -820,7 +861,8 @@ impl DynamicPipelineLoader {
             log_db: log_db.into(),
             raw_db: raw_db.into(),
             raw_v_db: raw_v_db.into(),
-            ddl_options,
+            bucket_policy,
+            replication_num,
             sources: Arc::new(Mutex::new(HashMap::new())),
             bounded_sources: Arc::new(Mutex::new(HashMap::new())),
             oracle_permits: Arc::new(Semaphore::new(32)),
@@ -828,6 +870,7 @@ impl DynamicPipelineLoader {
             cluster_slots: None,
             doris_job_limit: DEFAULT_DORIS_JOB_CONCURRENCY,
             loaded_identity: Arc::default(),
+            datainit_limit: DEFAULT_DATAINIT_CONCURRENCY,
         }
     }
 
@@ -858,6 +901,23 @@ impl DynamicPipelineLoader {
     pub fn with_doris_job_concurrency(mut self, limit: usize) -> Self {
         self.doris_job_limit = limit.max(1);
         self
+    }
+
+    /// Override the cluster-wide cap on concurrent `DataInit` + `SwitchSource` jobs (default 2).
+    pub fn with_datainit_concurrency(mut self, limit: usize) -> Self {
+        self.datainit_limit = limit.max(1);
+        self
+    }
+
+    /// Acquire a cluster-wide `"doris:datainit"` slot (if a limiter is configured). Waits with
+    /// backoff while the cap is full; the work item stays leased and renewed, never failed.
+    pub async fn acquire_datainit_slot(&self) -> Result<Option<ClusterSlotGuard>> {
+        match &self.cluster_slots {
+            Some(cfg) => Ok(Some(
+                ClusterSlotGuard::acquire(cfg, DORIS_DATAINIT_SCOPE, self.datainit_limit).await?,
+            )),
+            None => Ok(None),
+        }
     }
 
     /// Acquire both the local worker Oracle semaphore permit and (if configured) a distributed
@@ -902,6 +962,19 @@ impl DynamicPipelineLoader {
             )),
             None => Ok(None),
         }
+    }
+
+    /// What each loaded source knows (dictionary level, `LAST_ANALYZED`), from memory only; the
+    /// rate-bounded publishing is in [`crate::source_health::SourceHealthPublisher`].
+    pub async fn source_health_snapshots(
+        &self,
+        worker_id: &str,
+    ) -> Vec<(String, dse_core::SourceHealth)> {
+        let guard = self.sources.lock().await;
+        guard
+            .iter()
+            .map(|(n, s)| (n.clone(), s.client().health_snapshot(worker_id)))
+            .collect()
     }
 
     pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
@@ -1039,6 +1112,7 @@ impl DynamicPipelineLoader {
         }
 
         let ora_source = self.ensure_source_loaded(ctx, &tbl.source).await?;
+        let hole_suspect_after = primary_src.hole_suspect_after_secs.map(Duration::from_secs);
         let (owner, source_table) = split_owner_table(&tbl.src_table, None)?;
         let cdc_table = match &tbl.cdc_table {
             Some(raw) if !raw.trim().is_empty() => {
@@ -1083,6 +1157,18 @@ impl DynamicPipelineLoader {
             let mut changed = false;
             if existing.max_wait_ms != tbl.max_wait_ms {
                 existing.max_wait_ms = tbl.max_wait_ms;
+                changed = true;
+            }
+            if existing.tuning != tbl.tuning {
+                existing.tuning = tbl.tuning.clone();
+                ora_source.set_chunk_override(table_name, &tbl.tuning);
+                for (mirror_ora, _) in &loaded_mirrors {
+                    mirror_ora.set_chunk_override(table_name, &tbl.tuning);
+                }
+                changed = true;
+            }
+            if existing.hole_suspect_after != hole_suspect_after {
+                existing.hole_suspect_after = hole_suspect_after;
                 changed = true;
             }
             let cdc_arg = cdc_table.as_ref().map(|(t, c)| (t.as_str(), c.clone()));
@@ -1161,7 +1247,9 @@ impl DynamicPipelineLoader {
                 raw_table: tbl.name.clone(),
                 raw_v_db: self.raw_v_db.clone(),
             },
-            self.ddl_options.clone(),
+            self.bucket_policy
+                .options_for(&tbl.name, self.replication_num),
+            hole_suspect_after,
         )?;
         let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
             .iter()
@@ -1241,7 +1329,7 @@ struct CaptureCacheState {
     checked_at: Option<tokio::time::Instant>,
     version: Option<u64>,
     /// Tables some stream asked about; `None`: not loaded yet (or deleted).
-    captures: BTreeMap<String, Option<dse_core::CdcCaptureSpec>>,
+    captures: BTreeMap<String, Option<dse_pipeline::WatchedConfig>>,
     /// A table was added since the last load.
     dirty: bool,
 }
@@ -1257,6 +1345,12 @@ impl CaptureConfigCache {
 
     /// The configured capture of `table`, at most `interval` stale (`None`: not known yet).
     pub async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
+        Ok(self.config(table).await?.map(|c| c.cdc_capture))
+    }
+
+    /// The configuration of `table` a stream follows (capture, tuning, suspect-hole threshold
+    /// of its source), at most `interval` stale (`None`: not known yet).
+    pub async fn config(&self, table: &str) -> Result<Option<dse_pipeline::WatchedConfig>> {
         let mut st = self.state.lock().await;
         if !st.captures.contains_key(table) {
             st.captures.insert(table.to_string(), None);
@@ -1277,6 +1371,7 @@ impl CaptureConfigCache {
 
     async fn reload(&self, st: &mut CaptureCacheState) -> Result<()> {
         let names: Vec<String> = st.captures.keys().cloned().collect();
+        let mut tables: BTreeMap<String, Option<dse_server::SyncTableConfig>> = BTreeMap::new();
         for chunk in names.chunks(CAPTURE_CACHE_BATCH) {
             let keys: Vec<String> = chunk
                 .iter()
@@ -1284,16 +1379,47 @@ impl CaptureConfigCache {
                 .collect();
             let entries = self.store.get_many(&keys).await?;
             for (name, entry) in chunk.iter().zip(entries) {
-                let capture = match entry {
+                let table = match entry {
                     Some(e) => Some(
                         serde_json::from_value::<dse_server::SyncTableConfig>(e.value)
-                            .map_err(|e| Error::Backend(e.to_string()))?
-                            .cdc_capture,
+                            .map_err(|e| Error::Backend(e.to_string()))?,
                     ),
                     None => None,
                 };
-                st.captures.insert(name.clone(), capture);
+                tables.insert(name.clone(), table);
             }
+        }
+        // The suspect-hole threshold lives on the source: one more batched read for the
+        // distinct sources of all watched tables (a handful, not one per table).
+        let mut sources: Vec<String> = tables
+            .values()
+            .flatten()
+            .map(|t| t.source.clone())
+            .collect();
+        sources.sort();
+        sources.dedup();
+        let mut suspect: BTreeMap<String, Option<Duration>> = BTreeMap::new();
+        for chunk in sources.chunks(CAPTURE_CACHE_BATCH) {
+            let keys: Vec<String> = chunk.iter().map(|n| format!("source:{n}")).collect();
+            for (n, e) in chunk.iter().zip(self.store.get_many(&keys).await?) {
+                let secs = match e {
+                    Some(e) => {
+                        serde_json::from_value::<dse_server::SourceConfig>(e.value)
+                            .map_err(|e| Error::Backend(e.to_string()))?
+                            .hole_suspect_after_secs
+                    }
+                    None => None,
+                };
+                suspect.insert(n.clone(), secs.map(Duration::from_secs));
+            }
+        }
+        for (name, table) in tables {
+            let watched = table.map(|t| dse_pipeline::WatchedConfig {
+                hole_suspect_after: suspect.get(&t.source).copied().flatten(),
+                cdc_capture: t.cdc_capture,
+                tuning: t.tuning,
+            });
+            st.captures.insert(name, watched);
         }
         Ok(())
     }
@@ -1323,6 +1449,10 @@ impl LoaderConfigWatch {
 impl dse_pipeline::TableConfigWatch for LoaderConfigWatch {
     async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
         self.cache.cdc_capture(table).await
+    }
+
+    async fn config(&self, table: &str) -> Result<Option<dse_pipeline::WatchedConfig>> {
+        self.cache.config(table).await
     }
 
     async fn reload(&self, ctx: &PipelineContext, table: &str) -> Result<()> {
@@ -1580,7 +1710,9 @@ impl JobExecutor for PipelineJobExecutor {
                     return Ok(outcome_row_count(&outcome.detail));
                 }
                 JobAction::SwitchSource(params) => {
+                    let mut slot = None;
                     if let Some(ref loader) = self.loader {
+                        slot = loader.acquire_datainit_slot().await?;
                         loader
                             .ensure_table_loaded_with_mirrors(&self.ctx, &spec.table, true)
                             .await?;
@@ -1588,7 +1720,11 @@ impl JobExecutor for PipelineJobExecutor {
                             loader.ensure_source_loaded(&self.ctx, target).await?;
                         }
                     }
-                    let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
+                    let outcome = run_job(&self.ctx, &spec, split.job_id).await;
+                    if let Some(s) = slot {
+                        s.release().await;
+                    }
+                    let outcome = outcome?;
                     info!(
                         job_id = split.job_id,
                         kind = outcome.kind,
@@ -1620,10 +1756,18 @@ impl JobExecutor for PipelineJobExecutor {
                     return Ok(outcome_row_count(&outcome.detail));
                 }
                 _ => {
+                    let mut slot = None;
                     if let Some(ref loader) = self.loader {
+                        if matches!(spec.action, JobAction::DataInit(_)) {
+                            slot = loader.acquire_datainit_slot().await?;
+                        }
                         loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
                     }
-                    let outcome = run_job(&self.ctx, &spec, split.job_id).await?;
+                    let outcome = run_job(&self.ctx, &spec, split.job_id).await;
+                    if let Some(s) = slot {
+                        s.release().await;
+                    }
+                    let outcome = outcome?;
                     info!(
                         job_id = split.job_id,
                         kind = outcome.kind,
@@ -1777,6 +1921,7 @@ mod tests {
                 meta_columns: MetaColumnNames::defaults(),
                 meta_columns_version: 1,
                 max_wait_ms: None,
+                tuning: Default::default(),
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
@@ -1911,6 +2056,7 @@ mod tests {
             let peak = Arc::clone(&peak);
             join.spawn(async move {
                 let mut src = BoundedSource::new(
+                    "MFGA".to_string(),
                     Box::new(CountingMultiBatchSource::new(3, active, peak)),
                     permits,
                     cluster,
@@ -1954,7 +2100,8 @@ mod tests {
             "log",
             "raw",
             "raw_v",
-            DdlOptions::default(),
+            BucketPolicy::default(),
+            None,
         )
         .with_oracle_concurrency(CAP)
         .with_concurrency_limiter(
@@ -1992,6 +2139,70 @@ mod tests {
         );
     }
 
+    /// The snapshot carries the dictionary level a source resolved (memory only, no Oracle).
+    #[tokio::test]
+    async fn snapshots_source_health_from_memory() {
+        use dse_source_oracle::{DictLevel, DictView};
+        let local = Arc::new(Local::default());
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let secrets: Arc<dyn SecretProvider> = Arc::new(dse_ops::EnvSecretProvider::new());
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let loader = DynamicPipelineLoader::new(
+            repo,
+            doris,
+            Arc::clone(&secrets),
+            "log",
+            "raw",
+            "raw_v",
+            BucketPolicy::default(),
+            None,
+        );
+        let mk = |name: &str| {
+            OracleEngineSource::new(OracleClient::new(
+                OracleConnector::new(
+                    OracleConfig::new(name, "127.0.0.1:1521/X", "U", "env:P", "UTC"),
+                    Arc::clone(&secrets),
+                )
+                .unwrap(),
+            ))
+        };
+        let known = mk("MFGA");
+        known
+            .client()
+            .dict_resolver()
+            .insert_cached(DictView::Tables, DictLevel::All);
+        loader.sources.lock().await.insert("MFGA".into(), known);
+        loader
+            .sources
+            .lock()
+            .await
+            .insert("MFGB".into(), mk("MFGB"));
+
+        let snaps = loader.source_health_snapshots("w1").await;
+        let with_level: Vec<_> = snaps
+            .iter()
+            .filter(|(_, h)| h.dict_level.is_some())
+            .collect();
+        assert_eq!(
+            with_level.len(),
+            1,
+            "only the source that read the dictionary has a level"
+        );
+        assert_eq!(with_level[0].0, "MFGA");
+        assert_eq!(with_level[0].1.dict_level.as_deref(), Some("ALL"));
+        assert_eq!(with_level[0].1.worker_id, "w1");
+        let _ = local;
+    }
+
     #[tokio::test]
     async fn stream_handoff_evicts_table_caches() {
         let local = Arc::new(Local::default());
@@ -2027,7 +2238,8 @@ mod tests {
             "log",
             "raw",
             "raw_v",
-            DdlOptions::default(),
+            BucketPolicy::default(),
+            None,
         );
 
         // Register a source and table across all 5 caches.
@@ -2099,7 +2311,7 @@ mod tests {
                 raw_table: "mfg__lot_hist".into(),
                 raw_v_db: "raw_v".into(),
             },
-            DdlOptions::default(),
+            dse_sink_doris::ddl::DdlOptions::default(),
         );
         ctx.put_table(TableEntry {
             ddl,
@@ -2109,6 +2321,8 @@ mod tests {
             meta_version: Some(1),
             epoch_start_serial: None,
             max_wait_ms: None,
+            hole_suspect_after: None,
+            tuning: Default::default(),
             cdc_capture: Default::default(),
         })
         .unwrap();
@@ -2230,5 +2444,81 @@ mod tests {
             "dq peak {} exceeded {DEFAULT_DORIS_JOB_CONCURRENCY}",
             dq_peak.load(Ordering::SeqCst)
         );
+    }
+
+    /// GL-02: 20 DataInit/SwitchSource jobs arriving at once on two workers run at most
+    /// `DEFAULT_DATAINIT_CONCURRENCY` (2) at a time cluster-wide; the rest wait for a slot
+    /// (their work items stay leased and renewed) and all of them finish, none fails.
+    #[tokio::test(start_paused = true)]
+    async fn datainit_burst_respects_cluster_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let local = Arc::new(Local::default());
+        let loader_on = |local: &Arc<Local>, owner: &str| {
+            let doris = Doris::with_connection_limit(
+                "127.0.0.1",
+                9030,
+                "root",
+                "",
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+                4,
+            )
+            .unwrap();
+            DynamicPipelineLoader::new(
+                ConfigRepo::new(Arc::clone(local) as _),
+                doris,
+                Arc::new(dse_ops::EnvSecretProvider::new()),
+                "log",
+                "raw",
+                "raw_v",
+                BucketPolicy::default(),
+                None,
+            )
+            .with_concurrency_limiter(
+                Arc::clone(local) as _,
+                owner,
+                Duration::from_secs(10),
+            )
+        };
+        let workers = [loader_on(&local, "worker-1"), loader_on(&local, "worker-2")];
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+        let mut join = tokio::task::JoinSet::new();
+        for i in 0..20 {
+            let loader = workers[i % 2].clone();
+            let (active, peak, done) = (Arc::clone(&active), Arc::clone(&peak), Arc::clone(&done));
+            join.spawn(async move {
+                let slot = loader.acquire_datainit_slot().await.unwrap().unwrap();
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                slot.release().await;
+                done.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+        while let Some(res) = join.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(done.load(Ordering::SeqCst), 20);
+        assert_eq!(peak.load(Ordering::SeqCst), DEFAULT_DATAINIT_CONCURRENCY);
+
+        // Configurable: a cap of 3 admits exactly 3 at once. (A fresh store: a live scope
+        // rejects a different limit, since every worker must use the same value.)
+        let wide = loader_on(&Arc::new(Local::default()), "worker-1").with_datainit_concurrency(3);
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(wide.acquire_datainit_slot().await.unwrap().unwrap());
+        }
+        let fourth = tokio::time::timeout(Duration::from_secs(1), wide.acquire_datainit_slot());
+        assert!(
+            fourth.await.is_err(),
+            "a 4th DataInit must wait while 3 hold the scope"
+        );
+        for s in held {
+            s.release().await;
+        }
     }
 }

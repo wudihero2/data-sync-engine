@@ -23,6 +23,7 @@ async fn seed_fixtures(env: &TestEnv) {
                 change_probe: true,
                 enabled: true,
                 default_owner: None,
+                hole_suspect_after_secs: None,
             },
             None,
         )
@@ -47,6 +48,7 @@ async fn seed_fixtures(env: &TestEnv) {
                 meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
                 meta_columns_version: 1,
                 max_wait_ms: None,
+                tuning: Default::default(),
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
@@ -150,6 +152,13 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
         ),
         (
             "/schedules",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/dq",
             StatusCode::OK,
             StatusCode::OK,
             StatusCode::OK,
