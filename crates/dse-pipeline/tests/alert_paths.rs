@@ -249,4 +249,24 @@ async fn switch_source_job_alerts_dse_008_and_failed_data_init_dse_007() {
             .is_err()
     );
     assert_eq!(count(&notifier, "DSE-007"), 1, "{:?}", notifier.alerts());
+    // Review rv-alerts 5: the subject names the job, so a new job's failure is not taken for
+    // a retry of the old one by the 5-minute dedup.
+    assert!(
+        run_job(&ctx, &data_init("not_configured"), 5)
+            .await
+            .is_err()
+    );
+    let subjects: Vec<String> = notifier
+        .alerts()
+        .into_iter()
+        .map(|(s, _)| s)
+        .filter(|s| s.starts_with("[DSE-007] "))
+        .collect();
+    assert_eq!(
+        subjects,
+        vec![
+            "[DSE-007] DataInit failed: not_configured (job 4)".to_string(),
+            "[DSE-007] DataInit failed: not_configured (job 5)".to_string(),
+        ]
+    );
 }

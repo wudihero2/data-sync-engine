@@ -119,6 +119,22 @@ async fn suspect_hole_alerts_once_per_hole() {
     h.clock.advance(Duration::from_secs(3601));
     cdc.step_once(false).await.unwrap();
     assert_eq!(h.count("DSE-002"), 2);
+    // Review rv-alerts 2: distinct holes have distinct subjects, so the worker's 5-minute
+    // dedup on (code, table, subject) never drops the second hole.
+    let subjects: Vec<String> = h
+        .notifier
+        .alerts()
+        .into_iter()
+        .map(|(s, _)| s)
+        .filter(|s| s.starts_with("[DSE-002] "))
+        .collect();
+    assert_eq!(
+        subjects,
+        vec![
+            format!("[DSE-002] CDC suspect hole: {T} ({open}..={late})"),
+            format!("[DSE-002] CDC suspect hole: {T} ({second}..={second})"),
+        ]
+    );
     let last = h.notifier.alerts().last().unwrap().1.clone();
     assert!(last.contains(&format!("{second}..={second}")), "{last}");
     assert!(!last.contains(&format!("{open}..={open}")), "{last}");
@@ -159,4 +175,44 @@ async fn lag_alerts_once_per_excursion() {
     h.clock.advance(Duration::from_secs(601));
     cdc.step_once(false).await.unwrap();
     assert_eq!(h.count("DSE-003"), 2);
+    // Review rv-alerts 2: each excursion has its own subject, so the worker's dedup on
+    // (code, table, subject) does not drop the second one.
+    let subjects: Vec<String> = h
+        .notifier
+        .alerts()
+        .into_iter()
+        .map(|(s, _)| s)
+        .filter(|s| s.starts_with("[DSE-003] "))
+        .collect();
+    assert_eq!(subjects.len(), 2);
+    assert_ne!(subjects[0], subjects[1]);
+}
+
+/// Review rv-alerts 1: a permanent rolled-back hole is re-read only every 15 minutes once it
+/// is suspect, which holds the coverage point back up to 15 minutes. That is not lag: a stream
+/// that keeps up with new writes must not raise DSE-003 every 15 minutes.
+#[tokio::test(start_paused = true)]
+async fn permanent_rollback_hole_does_not_raise_lag_alerts() {
+    let h = Harness::new();
+    let mut cfg = h.cfg();
+    cfg.lag_alert_after = Some(Duration::from_secs(600));
+    let mut cdc = h.start(cfg).await;
+    let tx = h.oracle.begin_tx(T);
+    h.oracle.tx_insert(tx, "LOT_RB", 1).unwrap();
+    h.oracle.insert(T, "LOT_OK", 2).unwrap();
+    cdc.step_once(false).await.unwrap();
+    h.oracle.rollback_tx(tx).unwrap();
+    // Three hours of steady writes, one step every 31 s.
+    for i in 0..350 {
+        h.clock.advance(Duration::from_secs(31));
+        h.oracle.insert(T, format!("LOT_N{i}"), 10 + i).unwrap();
+        cdc.step_once(false).await.unwrap();
+    }
+    assert_eq!(
+        cdc.open_holes().len(),
+        1,
+        "the rolled-back serial stays a hole"
+    );
+    assert_eq!(h.count("DSE-002"), 1);
+    assert_eq!(h.count("DSE-003"), 0, "{:?}", h.notifier.alerts());
 }

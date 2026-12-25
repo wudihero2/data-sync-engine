@@ -196,6 +196,21 @@ pub fn route_engine_alert(kind: EngineAlert) -> (AlertKind, AlertSeverity) {
             (AlertKind::TimeCaptureClockStep, AlertSeverity::Critical)
         }
         EngineAlert::TimeCaptureSeqTie => (AlertKind::TimeCaptureSeqTie, AlertSeverity::Warning),
+        EngineAlert::ReinitRequired => (AlertKind::TableReinitRequired, AlertSeverity::Critical),
+    }
+}
+
+/// Kind and severity of a free-text alert. Only a subject that starts with exactly
+/// `[DSE-nnn] ` names its code: an engine kind routes as [`route_engine_alert`], any other
+/// catalogue code (for example `DSE-009`..`DSE-011`) at its catalogue default severity.
+/// Anything else is `DSE-012` at `warning`, never guessed from words.
+pub fn route_text_subject(subject: &str) -> (AlertKind, AlertSeverity) {
+    if let Some(k) = EngineAlert::from_subject_prefix(subject) {
+        return route_engine_alert(k);
+    }
+    match dse_core::alert::subject_code_prefix(subject).and_then(AlertKind::from_code) {
+        Some(kind) => (kind, kind.default_severity()),
+        None => (AlertKind::WorkItemFailed, AlertSeverity::Warning),
     }
 }
 
@@ -328,13 +343,10 @@ impl Notifier for WorkerNotifierBridge {
     /// Free text: only a subject that starts with exactly `[DSE-0xx] ` names its code;
     /// anything else is reported as DSE-012 (warning) rather than guessed from words.
     async fn notify(&self, subject: &str, message: &str) -> Result<()> {
-        let (kind, severity) = match EngineAlert::from_subject_prefix(subject) {
-            Some(k) => route_engine_alert(k),
-            None => {
-                tracing::warn!(subject, "unstructured alert without a [DSE-0xx] prefix");
-                (AlertKind::WorkItemFailed, AlertSeverity::Warning)
-            }
-        };
+        if dse_core::alert::subject_code_prefix(subject).is_none() {
+            tracing::warn!(subject, "unstructured alert without a [DSE-0xx] prefix");
+        }
+        let (kind, severity) = route_text_subject(subject);
         self.emit_routed(kind, severity, None, subject, message)
             .await;
         Ok(())
@@ -2654,28 +2666,87 @@ mod alert_routing_tests {
                 );
             }
         }
-        assert_eq!(out.len(), 15, "runbook section 3 lists DSE-001..015");
+        for kind in AlertKind::ALL {
+            assert!(
+                out.contains_key(kind.code()),
+                "runbook section 3 lacks {}",
+                kind.code()
+            );
+        }
         out
     }
 
+    /// The runbook default severity of every catalogue code equals the `dse-ops` default
+    /// (`/notifications`, `GET /api/v1/alerts/catalogue`), and every engine kind routes to the
+    /// runbook code and severity. The one documented exception: a CDC stream step error
+    /// (`StepFailed`) is retried by the stream, so it is sent as `DSE-012` at `warning` while
+    /// the `DSE-012` default (a terminal work item failure) is `critical`.
     #[test]
     fn every_engine_alert_routes_to_the_runbook_code_and_severity() {
         let runbook = runbook_severities();
+        for kind in AlertKind::ALL {
+            assert_eq!(
+                runbook.get(kind.code()).map(String::as_str),
+                Some(kind.default_severity().as_str()),
+                "{}: runbook section 3 severity differs from the dse-ops catalogue",
+                kind.code()
+            );
+        }
         for kind in EngineAlert::ALL {
             let (alert, severity) = route_engine_alert(kind);
             assert_eq!(alert.code(), kind.code(), "{kind:?}");
-            assert_eq!(
-                runbook.get(kind.code()).map(String::as_str),
-                Some(severity.as_str()),
-                "{kind:?}: severity differs from runbook section 3"
-            );
+            let expected = if kind == EngineAlert::StepFailed {
+                "warning"
+            } else {
+                runbook[kind.code()].as_str()
+            };
+            assert_eq!(severity.as_str(), expected, "{kind:?}");
         }
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbook.md"),
+        )
+        .unwrap();
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("| `DSE-012` "))
+            .unwrap();
+        assert!(row.contains("`warning`") && row.contains("CDC"), "{row}");
     }
 
     /// Subject or kind -> code and severity, including the subjects G03 found misrouted.
     #[test]
     fn subject_and_kind_table() {
-        let cases: [(Option<EngineAlert>, &str, &str, AlertSeverity); 9] = [
+        let cases: [(Option<EngineAlert>, &str, &str, AlertSeverity); 14] = [
+            (
+                None,
+                "[DSE-016] re-initialization required: t",
+                "DSE-016",
+                AlertSeverity::Critical,
+            ),
+            (
+                Some(EngineAlert::ReinitRequired),
+                "re-initialization required: t",
+                "DSE-016",
+                AlertSeverity::Critical,
+            ),
+            (
+                None,
+                "[DSE-009] purge done: t",
+                "DSE-009",
+                AlertSeverity::Info,
+            ),
+            (
+                None,
+                "[DSE-011] dq inconclusive: t",
+                "DSE-011",
+                AlertSeverity::Warning,
+            ),
+            (
+                None,
+                "[DSE-099] unknown code",
+                "DSE-012",
+                AlertSeverity::Warning,
+            ),
             (
                 None,
                 "[DSE-014] time capture clock stepped back: t",
@@ -2729,10 +2800,7 @@ mod alert_routing_tests {
         for (kind, subject, code, severity) in cases {
             let routed = match kind {
                 Some(k) => route_engine_alert(k),
-                None => EngineAlert::from_subject_prefix(subject).map_or(
-                    (AlertKind::WorkItemFailed, AlertSeverity::Warning),
-                    route_engine_alert,
-                ),
+                None => route_text_subject(subject),
             };
             assert_eq!((routed.0.code(), routed.1), (code, severity), "{subject}");
         }

@@ -139,7 +139,8 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
 // ---------------------------------------------------------------------------------------------
 
 /// DSE-007 when a DataInit job fails. `Busy` (another operation holds the table) is not a
-/// failure: the work item is retried.
+/// failure: the work item is retried. The subject names the job, so retries of one job
+/// deduplicate while a newly submitted job alerts again.
 async fn alert_data_init_failed(ctx: &PipelineContext, table: &str, job_id: u64, e: &Error) {
     if matches!(e, Error::Busy) {
         return;
@@ -149,7 +150,7 @@ async fn alert_data_init_failed(ctx: &PipelineContext, table: &str, job_id: u64,
         .alert(
             dse_core::alert::EngineAlert::DataInitFailure,
             table,
-            &format!("DataInit failed: {table}"),
+            &format!("DataInit failed: {table} (job {job_id})"),
             &format!(
                 "DataInit job {job_id} of '{table}' failed: {e}. The live raw table is \
                  swapped only at the end, so it is unaffected unless the swap itself failed; \

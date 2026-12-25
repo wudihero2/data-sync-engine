@@ -1187,7 +1187,12 @@ impl RunningWorker {
                                     | Error::NotFound
                                     | Error::InvalidInput(_)),
                                 )) => {
-                                    lock_std(&leases).remove(&split_id);
+                                    // Already unregistered: the item completed or was handed
+                                    // off while this renewal was in flight, so the rejection is
+                                    // expected and nothing was lost (no DSE-006, no count).
+                                    if lock_std(&leases).remove(&split_id).is_none() {
+                                        continue;
+                                    }
                                     let was_stream = lock_std(&streams)
                                         .get_mut(&split_id)
                                         .map(|r| r.lease_lost = true)

@@ -123,6 +123,23 @@ impl Tracker {
         }
         Some(oldest)
     }
+    /// [`Self::holes_read_since`] over the holes open less than `suspect_after` only. Suspect
+    /// holes (usually permanent rollback gaps) are re-read every 15 minutes and would hold it
+    /// back that long; this is the coverage of the live tail, used for lag alerts only.
+    pub fn fresh_holes_read_since(
+        &self,
+        now: Duration,
+        suspect_after: Duration,
+    ) -> Option<Duration> {
+        let mut oldest = Duration::MAX;
+        for (start, h) in &self.holes {
+            if now.saturating_sub(h.first_seen) >= suspect_after {
+                continue;
+            }
+            oldest = oldest.min(*self.read_at.get(start)?);
+        }
+        Some(oldest)
+    }
     /// Merge holes whose spans touch (`end + 1 == next start`) into one entry. The set of
     /// missing serials is unchanged; the merged hole keeps the older `first_seen` and the
     /// older read time (or none).

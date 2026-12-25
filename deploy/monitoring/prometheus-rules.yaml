@@ -203,7 +203,7 @@ groups:
         expr: sum by (worker) (increase(dse_worker_work_items_failed_total[15m])) > 0
         for: 1m
         labels:
-          severity: warning
+          severity: critical
           dse_code: DSE-012
         annotations:
           summary: "Worker {{ $labels.worker }} recorded {{ $value | humanize }} failed work items in 15 m"

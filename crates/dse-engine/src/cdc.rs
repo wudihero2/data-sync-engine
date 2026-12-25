@@ -288,6 +288,9 @@ pub struct CdcStreamJob {
     alerted_holes: Vec<(u64, u64)>,
     /// DSE-003 was raised and the lag has not dropped below half the threshold since.
     lag_alerted: bool,
+    /// Like `coverage_ms`, but ignoring suspect holes (re-read only every 15 minutes): the
+    /// DSE-003 lag base. In memory only.
+    tail_coverage_ms: Option<i64>,
     /// Drops this table's switch-hole metrics when the stream is dropped.
     _metrics_scope: TableMetricsScope,
 }
@@ -381,6 +384,7 @@ impl CdcStreamJob {
             alerts_checked_at: None,
             alerted_holes: Vec::new(),
             lag_alerted: false,
+            tail_coverage_ms: None,
             _metrics_scope: scope,
         }))
     }
@@ -453,15 +457,24 @@ impl CdcStreamJob {
     /// of `step_start` and the oldest hole read: a hole skipped by this step still counts
     /// only from when it was last read.
     fn mark_covered(&mut self, step_start: Duration, max_serial: Option<u64>) {
+        if !self.pending_buffer.is_empty()
+            || self.tracker.high_watermark() < max_serial.unwrap_or(0)
+        {
+            return;
+        }
+        let to_ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+        if let Some(fresh) = self
+            .tracker
+            .fresh_holes_read_since(self.clock.now(), self.cfg.hole_suspect_after)
+        {
+            let ms = to_ms(step_start.min(fresh));
+            self.tail_coverage_ms = Some(self.tail_coverage_ms.map_or(ms, |c| c.max(ms)));
+        }
         let Some(holes_read) = self.tracker.holes_read_since() else {
             return;
         };
-        if self.pending_buffer.is_empty()
-            && self.tracker.high_watermark() >= max_serial.unwrap_or(0)
-        {
-            let ms = i64::try_from(step_start.min(holes_read).as_millis()).unwrap_or(i64::MAX);
-            self.coverage_ms = Some(self.coverage_ms.map_or(ms, |c| c.max(ms)));
-        }
+        let ms = to_ms(step_start.min(holes_read));
+        self.coverage_ms = Some(self.coverage_ms.map_or(ms, |c| c.max(ms)));
     }
 
     pub fn schema(&self) -> &Arc<TableSchema> {
@@ -670,7 +683,10 @@ impl CdcStreamJob {
                 .alert(
                     dse_core::alert::EngineAlert::SuspectHole,
                     &self.cfg.table,
-                    &format!("CDC suspect hole: {}", self.cfg.table),
+                    &format!(
+                        "CDC suspect hole: {} ({}..={})",
+                        self.cfg.table, fresh[0].0, fresh[0].1
+                    ),
                     &format!(
                         "Table '{}' on {}: {} serial hole(s) stayed open longer than {:?} \
                          (first: {}). Check for long-running or rolled-back transactions \
@@ -693,7 +709,7 @@ impl CdcStreamJob {
             ops_metrics::time_capture_state(&self.cfg.table)
                 .map(|(secs, _, _)| Duration::from_secs_f64(secs.max(0.0)))
         } else {
-            let base = self.coverage_ms.map_or(self.started_at, |c| {
+            let base = self.tail_coverage_ms.map_or(self.started_at, |c| {
                 Duration::from_millis(u64::try_from(c).unwrap_or(0))
             });
             Some(now.saturating_sub(base))
@@ -710,7 +726,14 @@ impl CdcStreamJob {
                 .alert(
                     dse_core::alert::EngineAlert::LagOverThreshold,
                     &self.cfg.table,
-                    &format!("CDC lag over threshold: {}", self.cfg.table),
+                    // One subject per excursion (engine clock of the alert), so the worker's
+                    // 5-minute dedup never hides a new excursion; the hysteresis above bounds
+                    // it to one alert per excursion.
+                    &format!(
+                        "CDC lag over threshold: {} (at {} s)",
+                        self.cfg.table,
+                        now.as_secs()
+                    ),
                     &format!(
                         "Table '{}' on {}: the stream is {} s behind (threshold {} s). This \
                          alert repeats only after the lag drops below half the threshold.",

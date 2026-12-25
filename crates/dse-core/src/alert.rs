@@ -33,11 +33,14 @@ pub enum EngineAlert {
     TimeCaptureClockStep,
     /// `DSE-015`: two changes of one key share a `__seq`.
     TimeCaptureSeqTie,
+    /// `DSE-016`: an approved identity change voided the checkpoint; the stream is paused
+    /// until the table is re-initialized.
+    ReinitRequired,
 }
 
 impl EngineAlert {
     /// Every kind, in code order.
-    pub const ALL: [EngineAlert; 12] = [
+    pub const ALL: [EngineAlert; 13] = [
         Self::DataMismatch,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -50,6 +53,7 @@ impl EngineAlert {
         Self::TimeCaptureRowsDeleted,
         Self::TimeCaptureClockStep,
         Self::TimeCaptureSeqTie,
+        Self::ReinitRequired,
     ];
 
     /// The stable `DSE-0xx` code (`dse_ops::AlertKind::code`).
@@ -67,19 +71,28 @@ impl EngineAlert {
             Self::TimeCaptureRowsDeleted => "DSE-013",
             Self::TimeCaptureClockStep => "DSE-014",
             Self::TimeCaptureSeqTie => "DSE-015",
+            Self::ReinitRequired => crate::identity::REINIT_ALERT_CODE,
         }
     }
 
     /// The kind of a subject that starts with exactly `[DSE-0xx] ` (legacy text alerts).
     /// Anything else, including a code elsewhere in the subject, is `None`.
     pub fn from_subject_prefix(subject: &str) -> Option<Self> {
-        let rest = subject.strip_prefix('[')?;
-        let (code, tail) = rest.split_once(']')?;
-        if !tail.starts_with(' ') && !tail.is_empty() {
-            return None;
-        }
+        let code = subject_code_prefix(subject)?;
         Self::ALL.into_iter().find(|k| k.code() == code)
     }
+}
+
+/// The code of a subject that starts with exactly `[DSE-nnn] ` (or is just `[DSE-nnn]`), for
+/// any code, engine or not. Anything else is `None`.
+pub fn subject_code_prefix(subject: &str) -> Option<&str> {
+    let rest = subject.strip_prefix('[')?;
+    let (code, tail) = rest.split_once(']')?;
+    if !tail.starts_with(' ') && !tail.is_empty() {
+        return None;
+    }
+    let digits = code.strip_prefix("DSE-")?;
+    (digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(code)
 }
 
 #[cfg(test)]
@@ -105,6 +118,14 @@ mod tests {
             "CDC error: t",
         ] {
             assert_eq!(EngineAlert::from_subject_prefix(s), None, "{s}");
+        }
+        assert_eq!(subject_code_prefix("[DSE-009] purge done"), Some("DSE-009"));
+        assert_eq!(
+            EngineAlert::from_subject_prefix("[DSE-009] purge done"),
+            None
+        );
+        for s in ["[DSE-9] x", "[DSE-0099] x", "[DSE-01a] x", "[XYZ-001] x"] {
+            assert_eq!(subject_code_prefix(s), None, "{s}");
         }
     }
 }
