@@ -237,7 +237,7 @@ CREATE TABLE schedule (
     cron            text NOT NULL,
     tz              text NOT NULL,                 -- IANA
     misfire_policy  text NOT NULL DEFAULT 'run_once',  -- run_once / skip
-    overlap_policy  text NOT NULL DEFAULT 'skip',      -- skip / queue / cancel_old
+    overlap_policy  text NOT NULL DEFAULT 'skip',      -- skip / queue / cancel_old（cancel_old 只取消還在排隊的上一輪；執行中則降級為 queue，見 runbook 1.5）
     next_fire_at    timestamptz NOT NULL,
     last_fire_at    timestamptz,
     paused          boolean NOT NULL DEFAULT false
@@ -252,6 +252,8 @@ CREATE TABLE schedule_fire (
     PRIMARY KEY (schedule_id, fire_at)
 );
 ```
+
+實際的排程進度存在 ConfigStore 的 `schedule-progress:{名稱}`（不會改動全域設定版本）：`schedule_version`、`through`（已評估到的時間），以及 `overlap_policy` 用的 `last_fire`（最近一次入列的觸發，工作 ID 由它算出）和 `queued`（最多一筆等上一輪結束的觸發）。兩個新欄位沒有值時不寫出，舊資料不需要搬移。`cancel_old` 只能取消還在排隊的上一輪（`WorkQueue::cancel_pending`）；上一輪已在執行時降級為 `queue`，並記入 `dse_schedule_overlap_total{outcome="cancel_downgraded"}`，詳見 runbook 1.5。
 
 ### 4.2 協調
 

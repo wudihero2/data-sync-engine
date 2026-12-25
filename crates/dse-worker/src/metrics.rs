@@ -8,6 +8,7 @@
 //! - `dse_worker_lease_lost_total{worker}`
 //! - `dse_worker_shutdown_timeout_total{worker}`
 //! - `dse_batch_size_current{table}` (per-table AIMD batch size when available)
+//! - `dse_schedule_overlap_total{outcome}` (`overlap_policy` decisions; see [`OverlapOutcome`])
 
 use chrono::Utc;
 use std::collections::BTreeMap;
@@ -33,6 +34,48 @@ pub(crate) fn record_oracle_split(rows: u64) {
     if rows == 0 {
         ORACLE_EMPTY_SPLITS.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// `overlap_policy` decisions by this worker's scheduler, indexed by [`OverlapOutcome`].
+static SCHEDULE_OVERLAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// What the scheduler did with a fire whose previous run was still pending or running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlapOutcome {
+    /// `skip`: the fire was dropped.
+    Skipped = 0,
+    /// `queue` (or a downgraded `cancel_old`): the fire waits for the previous run.
+    Queued = 1,
+    /// `cancel_old`: the previous run was still pending and was cancelled.
+    CancelledPending = 2,
+    /// `cancel_old` on a running job: no safe cancel point, so the fire was queued instead.
+    CancelDowngraded = 3,
+}
+
+impl OverlapOutcome {
+    const ALL: [Self; 4] = [
+        Self::Skipped,
+        Self::Queued,
+        Self::CancelledPending,
+        Self::CancelDowngraded,
+    ];
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::Queued => "queued",
+            Self::CancelledPending => "cancelled_pending",
+            Self::CancelDowngraded => "cancel_downgraded",
+        }
+    }
+}
+
+pub(crate) fn record_schedule_overlap(outcome: OverlapOutcome) {
+    SCHEDULE_OVERLAP[outcome as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Process-wide count of `outcome` (tests and `/metrics`).
+pub fn schedule_overlap_total(outcome: OverlapOutcome) -> u64 {
+    SCHEDULE_OVERLAP[outcome as usize].load(Ordering::Relaxed)
 }
 
 #[derive(Debug)]
@@ -228,6 +271,15 @@ impl WorkerMetrics {
 
         out.push_str(&format!("# TYPE dse_oracle_splits_total counter\ndse_oracle_splits_total {}\n# TYPE dse_oracle_empty_splits_total counter\ndse_oracle_empty_splits_total {}\n# TYPE dse_oracle_rows_total counter\ndse_oracle_rows_total {}\n", ORACLE_SPLITS.load(Ordering::Relaxed), ORACLE_EMPTY_SPLITS.load(Ordering::Relaxed), ORACLE_ROWS.load(Ordering::Relaxed)));
         out.push_str(&format!("# TYPE dse_oracle_max_checks_total counter\ndse_oracle_max_checks_total {}\n# TYPE dse_oracle_max_unchanged_total counter\ndse_oracle_max_unchanged_total {}\n", ORACLE_MAX_CHECKS.load(Ordering::Relaxed), ORACLE_MAX_UNCHANGED.load(Ordering::Relaxed)));
+        out.push_str("# HELP dse_schedule_overlap_total Scheduled fires that met a still pending or running previous run, by overlap_policy outcome.\n");
+        out.push_str("# TYPE dse_schedule_overlap_total counter\n");
+        for o in OverlapOutcome::ALL {
+            out.push_str(&format!(
+                "dse_schedule_overlap_total{{outcome=\"{}\"}} {}\n",
+                o.as_str(),
+                schedule_overlap_total(o)
+            ));
+        }
         out.push_str(&dse_engine::timing::render_prometheus());
         out
     }

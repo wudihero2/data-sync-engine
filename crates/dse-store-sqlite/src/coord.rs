@@ -353,7 +353,51 @@ impl WorkQueue for SqliteCoord {
             .map_err(err)?;
         tx.commit().await.map_err(err)
     }
+    async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
+        let row = sqlx::query(ITEM_STATE_SQL)
+            .bind(self.now_us())
+            .bind(split_id.to_string())
+            .fetch_optional(&self.db.pool)
+            .await
+            .map_err(err)?;
+        Ok(row.map(|r| {
+            let (done, failed, leased): (bool, bool, bool) =
+                (r.get("done"), r.get("failed"), r.get("leased"));
+            if done {
+                WorkItemState::Done
+            } else if failed {
+                WorkItemState::Failed
+            } else if leased {
+                WorkItemState::Leased
+            } else {
+                WorkItemState::Pending
+            }
+        }))
+    }
+    async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
+        let mut tx = self.db.begin_write().await?;
+        let n = sqlx::query(CANCEL_PENDING_SQL)
+            .bind(reason)
+            .bind(split_id.to_string())
+            .bind(self.now_us())
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?
+            .rows_affected();
+        tx.commit().await.map_err(err)?;
+        Ok(n == 1)
+    }
 }
+
+/// One keyed row: the scheduler's `overlap_policy` probe (primary key lookups only).
+#[doc(hidden)]
+pub const ITEM_STATE_SQL: &str = "SELECT w.done, w.failed, EXISTS (SELECT 1 FROM dse_lease l \
+     WHERE l.key = 'work:' || w.id AND l.expires_us > ?) AS leased FROM dse_work w WHERE w.id = ?";
+/// Cancels at most one row, and only while it is pending (not leased, not terminal).
+#[doc(hidden)]
+pub const CANCEL_PENDING_SQL: &str = "UPDATE dse_work SET failed = 1, failure_reason = ? \
+     WHERE id = ? AND done = 0 AND failed = 0 AND NOT EXISTS (SELECT 1 FROM dse_lease l \
+     WHERE l.key = 'work:' || dse_work.id AND l.expires_us > ?)";
 
 #[async_trait]
 impl TriggerDedup for SqliteCoord {

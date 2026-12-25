@@ -261,6 +261,27 @@ pub struct WorkRerunReq {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct WorkItemStateReq {
+    pub split_id: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkItemStateResp {
+    pub state: Option<WorkItemState>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkCancelPendingReq {
+    pub split_id: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkCancelPendingResp {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TriggerClaimReq {
     pub schedule: String,
     pub fire_at: DateTime<Utc>,
@@ -532,6 +553,11 @@ pub fn build_internal_router(state: RpcServerState) -> Router {
         .route("/internal/v1/work/complete", post(handle_work_complete))
         .route("/internal/v1/work/fail", post(handle_work_fail))
         .route("/internal/v1/work/rerun", post(handle_work_rerun))
+        .route("/internal/v1/work/state", post(handle_work_state))
+        .route(
+            "/internal/v1/work/cancel-pending",
+            post(handle_work_cancel_pending),
+        )
         .route("/internal/v1/trigger/claim", post(handle_trigger_claim))
         .route("/internal/v1/limit/acquire", post(handle_limit_acquire))
         .route("/internal/v1/limit/renew", post(handle_limit_renew))
@@ -819,6 +845,36 @@ async fn handle_work_rerun(
     };
     match st.work_rerun(req.split_id).await {
         Ok(()) => ok_empty_term(term),
+        Err(e) => err_response(Some(term), e),
+    }
+}
+
+async fn handle_work_state(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+    Json(req): Json<WorkItemStateReq>,
+) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.work_item_state(req.split_id).await {
+        Ok(v) => ok_json_term(term, WorkItemStateResp { state: v }),
+        Err(e) => err_response(Some(term), e),
+    }
+}
+
+async fn handle_work_cancel_pending(
+    State(state): State<RpcServerState>,
+    headers: HeaderMap,
+    Json(req): Json<WorkCancelPendingReq>,
+) -> Response {
+    let (st, term) = match state.authorize_leader_call(&headers).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match st.work_cancel_pending(req.split_id, &req.reason).await {
+        Ok(v) => ok_json_term(term, WorkCancelPendingResp { cancelled: v }),
         Err(e) => err_response(Some(term), e),
     }
 }

@@ -49,6 +49,7 @@
 - `dse_dq_status{table,check}`（`0` pass、`1` lag、`2` diff、`3` error、`4` inconclusive；worker 的 `/metrics`，只列出在該 worker 上跑過的表與檢查）
 - `dse_approvals_emergency_total`（緊急單人覆寫次數，應保持為 0，增加時須事後複核）
 - `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
+- `dse_schedule_overlap_total{outcome}`（worker 的 `/metrics`）：排程觸發時上一輪還沒跑完的次數，依 `overlap_policy` 的處理結果分成 `skipped`、`queued`、`cancelled_pending`、`cancel_downgraded`。每個決定只由寫入排程進度的那個 worker 計一次，所以叢集總數用 `sum`。`cancel_downgraded` 增加代表 `cancel_old` 沒有真的取消（見 1.5）。
 
 **階段耗時判讀**（平均值 = `rate(dse_stage_seconds_sum[5m]) / rate(dse_stage_seconds_count[5m])`；括號內是 300 表基準的平均值，出處 `docs/bench/scale-300-oracle8-2026-12-18.md`）：
 
@@ -65,6 +66,24 @@
 | `control_read` | 3 ms | PG 延遲、`DSE_PIPELINE_CONTROL_POLL_MS` 是否太小 |
 
 基準下端到端延遲 p50 約 18 s、p95 約 64 s，大部分是 `oracle_permit_wait`。某一段比基準高出一個數量級，就從那一段查起。
+
+### 1.5 排程重疊（`overlap_policy`）
+
+排程到時間，而同一排程的上一輪工作還在排隊（pending）或執行中（leased）時，依 `overlap_policy` 處理：
+
+| 設定 | 行為 |
+|---|---|
+| `skip`（預設） | 這次觸發直接略過，之後也不補跑。 |
+| `queue` | 記下這次觸發，上一輪結束後才入列。最多只記一筆：較新的觸發會取代還在等的那一筆，不會越積越多。各 worker 每 5 秒檢查一次上一輪是否結束。 |
+| `cancel_old` | 上一輪**還在排隊**時，把它標成 failed（原因 `cancelled by overlap_policy=cancel_old ...`），然後啟動這一輪。 |
+
+**已知限制：`cancel_old` 不會中斷執行中的工作。** DQ、Purge、Full、BatchIncr、Reconcile 都沒有可以安全中斷的檢查點，硬中斷可能留下寫到一半的 Doris 資料。所以上一輪已經在執行時，`cancel_old` 會降級成 `queue`：這次觸發等上一輪結束後才入列，同時記 warn log（`overlap_policy=cancel_old: previous run is already running ...`）並遞增 `dse_schedule_overlap_total{outcome="cancel_downgraded"}`。如果真的必須停掉執行中的工作，只能停掉執行它的 worker，讓工作回到佇列後再處理。
+
+狀態存在排程進度（ConfigStore 的 `schedule-progress:{名稱}`：`last_fire` 是最近一次入列的觸發，`queued` 是在等的觸發），所以換 worker、重啟或多個 worker 同時評估都會得到同樣的結果；上一輪是否還在跑是用它的工作 ID 在工作佇列查一筆。滾動升級期間如果還有舊版 worker，舊版改寫進度時不會保留這兩個欄位，重疊保護在升級完成前只能盡力而為；k8s／s3 協調要等 leader 也升級後，新 worker 的查詢才會成功（之前該排程的觸發會在每次評估時報錯並重試）。
+
+### 1.6 DataInit 與 SwitchSource 的叢集名額
+
+同時執行的 `DataInit` 與 `SwitchSource` 合計受叢集級名額 `doris:datainit` 限制，預設 `2`，用 `DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT`（或設定檔 `datainit_concurrency_limit`）調整，所有 worker 要設一樣的值。超過名額的工作不會失敗：它維持被租用並持續續租，等到有名額才開始讀快照。等待中的工作仍占用該 worker 的一般作業名額（`oracle:default`、`doris:default`），大量 DataInit 排隊時，同一 worker 上的其他一次性工作可能要等。
 
 ---
 

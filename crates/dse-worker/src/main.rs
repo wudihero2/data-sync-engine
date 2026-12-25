@@ -168,6 +168,7 @@ async fn build_executor(
         ddl_options,
     )
     .with_oracle_concurrency(cfg.oracle_concurrency_limit.max(1))
+    .with_datainit_concurrency(cfg.datainit_concurrency_limit)
     .with_concurrency_limiter(
         Arc::clone(&stores.concurrency_limiter),
         cfg.worker_id.clone(),

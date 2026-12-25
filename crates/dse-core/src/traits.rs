@@ -120,6 +120,25 @@ pub trait WorkQueue: Send + Sync {
             "rerun not supported by this work queue".into(),
         ))
     }
+    /// Point lookup of one item's state by `split_id` (`None` when absent or already compacted).
+    /// One bounded keyed read; the scheduler uses it to apply `overlap_policy` without listing
+    /// the queue. Backends must override; the default reports the operation as unsupported.
+    async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
+        let _ = split_id;
+        Err(crate::Error::Backend(
+            "item_state not supported by this work queue".into(),
+        ))
+    }
+    /// Cancel an item that is still [`WorkItemState::Pending`]: it becomes terminal
+    /// [`WorkItemState::Failed`] with `reason`. Returns `true` when this call cancelled it and
+    /// `false` when it is absent, leased (running) or already terminal. A running item is
+    /// never touched.
+    async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
+        let _ = (split_id, reason);
+        Err(crate::Error::Backend(
+            "cancel_pending not supported by this work queue".into(),
+        ))
+    }
 }
 #[async_trait]
 pub trait TriggerDedup: Send + Sync {

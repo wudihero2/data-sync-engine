@@ -14,7 +14,8 @@ use crate::lease::{K8sLeaseConfig, K8sLeaseElection, LeaderRecord};
 use crate::rpc::{
     LeaseAcquireReq, LeaseOnlyReq, LeaseRenewReq, LimitAcquireReq, RpcClient, RpcServerState,
     TriggerClaimReq, TriggerClaimResp, WireLease, WireLeaseInfo, WireLeasedSplit, WireWorkItemInfo,
-    WireWorkerRecord, WorkEnqueueReq, WorkFailReq, WorkLeaseReq, WorkRerunReq, WorkResubmitReq,
+    WireWorkerRecord, WorkCancelPendingReq, WorkCancelPendingResp, WorkEnqueueReq, WorkFailReq,
+    WorkItemStateReq, WorkItemStateResp, WorkLeaseReq, WorkRerunReq, WorkResubmitReq,
     WorkerDeregisterReq, WorkerHeartbeatReq, WorkerRegisterReq, build_internal_router,
 };
 use crate::secret::SharedSecret;
@@ -24,7 +25,7 @@ use chrono::{DateTime, Utc};
 use dse_core::traits::{
     Checkpoint, ConcurrencyLimiter, ConfigStore, LeaderElection, Lease, LeaseInfo, LeaseStore,
     LeasedSplit, RuntimeInspector, SecretProvider, StateStore, TriggerDedup, WorkItemInfo,
-    WorkQueue, WorkerInfo, WorkerRecord, WorkerRegistry,
+    WorkItemState, WorkQueue, WorkerInfo, WorkerRecord, WorkerRegistry,
 };
 use dse_core::{Error, FencingToken, Result, Split};
 use kube::Client;
@@ -1181,6 +1182,49 @@ impl WorkQueue for K8sCoordNode {
                     )
                     .await?;
                 Ok(((), resp_term))
+            },
+        )
+        .await
+    }
+
+    async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
+        self.route_op(
+            |st| async move { st.work_item_state(split_id).await },
+            |rpc, addr, term| async move {
+                let (res, resp_term): (WorkItemStateResp, u64) = rpc
+                    .post_json(
+                        &addr,
+                        "/internal/v1/work/state",
+                        term,
+                        &WorkItemStateReq { split_id },
+                    )
+                    .await?;
+                Ok((res.state, resp_term))
+            },
+        )
+        .await
+    }
+
+    async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
+        let reason = reason.to_string();
+        self.route_op(
+            |st| {
+                let reason = reason.clone();
+                async move { st.work_cancel_pending(split_id, &reason).await }
+            },
+            |rpc, addr, term| {
+                let reason = reason.clone();
+                async move {
+                    let (res, resp_term): (WorkCancelPendingResp, u64) = rpc
+                        .post_json(
+                            &addr,
+                            "/internal/v1/work/cancel-pending",
+                            term,
+                            &WorkCancelPendingReq { split_id, reason },
+                        )
+                        .await?;
+                    Ok((res.cancelled, resp_term))
+                }
             },
         )
         .await
