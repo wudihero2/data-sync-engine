@@ -607,14 +607,15 @@ mod pg {
         // In a task so a failed assertion still drops the schema.
         // The lease TTL follows the observed store latency: renewals run every TTL/3 and each
         // is a few round trips, so on a loaded host a fixed short TTL can lapse under a live owner
-        // (and DataInit then finds no owner). 40 round trips of headroom, clamped to 2..=5 s so
-        // the abandoned-owner takeover does not burn 10..20 s waiting for expiry.
+        // (and DataInit then finds no owner). 40 round trips of headroom, clamped to 4..=6 s: short enough that the
+        // abandoned-owner takeover does not burn 10..20 s, long enough not to lapse under a
+        // live owner on a loaded host.
         let t = Instant::now();
         for _ in 0..5 {
             sqlx::query("SELECT 1").execute(&pool).await.unwrap();
         }
         let rtt = t.elapsed() / 5;
-        let ttl = (rtt * 40).clamp(Duration::from_secs(2), Duration::from_secs(5));
+        let ttl = (rtt * 40).clamp(Duration::from_secs(4), Duration::from_secs(6));
         eprintln!("pg round trip {rtt:?}, lease ttl {ttl:?}");
         let res = tokio::spawn(scenario(stores, ttl)).await;
         pool.close().await;
