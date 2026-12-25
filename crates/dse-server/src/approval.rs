@@ -1126,6 +1126,7 @@ impl ApprovalService {
 
     /// Emergency single-person execution (Admin ONLY; requires a reason and an incident id;
     /// flagged in audit, which stores the incident id).
+    #[allow(clippy::too_many_arguments)]
     pub async fn emergency_execute(
         &self,
         actor: &str,
@@ -1227,6 +1228,23 @@ impl ApprovalService {
 
         Ok(saved)
     }
+}
+
+/// Incident id of an emergency execution: 1..=64 visible characters, no whitespace or control
+/// characters (it is stored in the audit record and shown in the audit page).
+pub(crate) fn validate_incident_id(raw: &str) -> Result<&str> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err(Error::InvalidInput(
+            "emergency execution requires an incident id".into(),
+        ));
+    }
+    if id.chars().count() > 64 || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::InvalidInput(
+            "incident id must be at most 64 characters without whitespace".into(),
+        ));
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -1556,21 +1574,4 @@ mod tests {
         let spec = leased_spec(&local).await;
         dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
     }
-}
-
-/// Incident id of an emergency execution: 1..=64 visible characters, no whitespace or control
-/// characters (it is stored in the audit record and shown in the audit page).
-pub(crate) fn validate_incident_id(raw: &str) -> Result<&str> {
-    let id = raw.trim();
-    if id.is_empty() {
-        return Err(Error::InvalidInput(
-            "emergency execution requires an incident id".into(),
-        ));
-    }
-    if id.chars().count() > 64 || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(Error::InvalidInput(
-            "incident id must be at most 64 characters without whitespace".into(),
-        ));
-    }
-    Ok(id)
 }

@@ -732,6 +732,33 @@ fn shadow_generation(cfg: &FullJobConfig) -> String {
     format!("{}-{token}-{nanos}-{seq}", cfg.job_id)
 }
 
+/// What the shadow table must hold before a Full swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowExpectation {
+    /// A fresh shadow filled completely by one run: count equals the rows written.
+    Exactly(u64),
+    /// A resumed run (earlier chunks were written by another process): at least this many.
+    AtLeast(u64),
+}
+
+/// Pure comparison behind [`FullJob::check_shadow_before_swap`].
+pub fn verify_shadow_count(
+    table: &str,
+    shadow_rows: u64,
+    expected: ShadowExpectation,
+) -> Result<()> {
+    let ok = match expected {
+        ShadowExpectation::Exactly(n) => shadow_rows == n,
+        ShadowExpectation::AtLeast(n) => shadow_rows >= n,
+    };
+    if ok {
+        return Ok(());
+    }
+    Err(Error::Backend(format!(
+        "FullFinalize count check failed for '{table}': shadow has {shadow_rows} rows, expected {expected:?}; swap refused, the live raw table is untouched"
+    )))
+}
+
 pub struct FullJob;
 
 impl FullJob {
@@ -1100,6 +1127,21 @@ impl FullJob {
         Ok((receipt, retention))
     }
 
+    /// Pre-swap count check (GO-13), kept apart from [`Self::finalize`] so the swap path stays
+    /// small. Compares the shadow row count with what the plan says it must hold and refuses
+    /// the swap (an error the job runner turns into a failure alert) on any mismatch.
+    pub async fn check_shadow_before_swap(
+        cfg: &FullJobConfig,
+        swap_target: &dyn SwapTarget,
+        expected: ShadowExpectation,
+    ) -> Result<u64> {
+        let shadow_rows = swap_target
+            .count_rows(&cfg.table, RawTarget::Shadow)
+            .await?;
+        verify_shadow_count(&cfg.table, shadow_rows, expected)?;
+        Ok(shadow_rows)
+    }
+
     /// Convenience helper running `plan_and_enqueue` -> all chunks -> `finalize`.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_to_completion(
@@ -1119,6 +1161,14 @@ impl FullJob {
         let label = format!("Full {} job {}", cfg.table, cfg.job_id);
         let total_rows =
             Self::run_all_chunks(cfg, &snap, &source, &raw_writer, reader, &label).await?;
+        // The shadow was prepared empty by `plan_and_enqueue` and every split ran in this call,
+        // so its count must equal the rows written exactly (a resumed run uses `AtLeast`).
+        Self::check_shadow_before_swap(
+            cfg,
+            swap_target.as_ref(),
+            ShadowExpectation::Exactly(total_rows),
+        )
+        .await?;
         let (swap_receipt, retention) =
             Self::finalize(cfg, total_rows, swap_target.as_ref(), write_gate, clock).await?;
         if let Some(log) = &snap.log {

@@ -753,6 +753,32 @@ impl<'a> ApprovalParams<'a> {
     }
 }
 
+/// Submit-time check (G17): a Purge of the Oracle CDC table or the Doris log needs a fixed
+/// cutoff (`before_time`, or `retention_days` which is resolved to `before_time` at approval
+/// time; the log also accepts `before_serial`). Without it
+/// the executor would refuse the approved job later, after two people already signed off.
+fn require_purge_cutoff(
+    target: PurgeTarget,
+    before_time: Option<DateTime<Utc>>,
+    before_serial: Option<u64>,
+) -> Result<()> {
+    match target {
+        PurgeTarget::OracleCdc if before_time.is_none() => Err(Error::InvalidInput(
+            "Purge of oracle_cdc needs a cutoff: set before_time (RFC 3339, e.g. \"2026-11-01T00:00:00Z\") or retention_days"
+                .into(),
+        )),
+        PurgeTarget::Log
+            if before_time.is_none() && before_serial.is_none() =>
+        {
+            Err(Error::InvalidInput(
+                "Purge of log needs a cutoff: set before_time (RFC 3339), before_serial or retention_days"
+                    .into(),
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -776,7 +802,9 @@ mod tests {
             json!({"target": "raw", "allow_raw_purge": true}),
         ];
         for p in ok {
-            JobSpec::from_approval(1, "Purge", "t", &p).expect(&p.to_string());
+            if let Err(e) = JobSpec::from_approval(1, "Purge", "t", &p) {
+                panic!("{p}: {e}");
+            }
         }
     }
 
@@ -1271,31 +1299,5 @@ mod tests {
         assert_eq!(json["action"]["dry_run"], true);
         let back: JobSpec = serde_json::from_value(json).unwrap();
         assert_eq!(back, dry);
-    }
-}
-
-/// Submit-time check (G17): a Purge of the Oracle CDC table or the Doris log needs a fixed
-/// cutoff (`before_time`, or `retention_days` which is resolved to `before_time` at approval
-/// time; the log also accepts `before_serial`). Without it
-/// the executor would refuse the approved job later, after two people already signed off.
-fn require_purge_cutoff(
-    target: PurgeTarget,
-    before_time: Option<DateTime<Utc>>,
-    before_serial: Option<u64>,
-) -> Result<()> {
-    match target {
-        PurgeTarget::OracleCdc if before_time.is_none() => Err(Error::InvalidInput(
-            "Purge of oracle_cdc needs a cutoff: set before_time (RFC 3339, e.g. \"2026-11-01T00:00:00Z\") or retention_days"
-                .into(),
-        )),
-        PurgeTarget::Log
-            if before_time.is_none() && before_serial.is_none() =>
-        {
-            Err(Error::InvalidInput(
-                "Purge of log needs a cutoff: set before_time (RFC 3339), before_serial or retention_days"
-                    .into(),
-            ))
-        }
-        _ => Ok(()),
     }
 }

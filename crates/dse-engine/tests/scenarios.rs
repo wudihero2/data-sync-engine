@@ -611,6 +611,38 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
         assert_eq!(completed, 4);
         assert_eq!(total_rows, 20);
 
+        // GO-13: the pre-swap count check accepts the exact count and refuses a mismatch in
+        // either direction without touching the live table.
+        assert_eq!(
+            FullJob::check_shadow_before_swap(
+                &cfg,
+                h.doris.as_ref(),
+                dse_engine::ShadowExpectation::Exactly(total_rows)
+            )
+            .await
+            .unwrap(),
+            20
+        );
+        for wrong in [19, 21] {
+            let err = FullJob::check_shadow_before_swap(
+                &cfg,
+                h.doris.as_ref(),
+                dse_engine::ShadowExpectation::Exactly(wrong),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("swap refused"), "{err}");
+        }
+        assert!(
+            dse_engine::verify_shadow_count("t", 5, dse_engine::ShadowExpectation::AtLeast(5))
+                .is_ok()
+        );
+        assert!(
+            dse_engine::verify_shadow_count("t", 4, dse_engine::ShadowExpectation::AtLeast(5))
+                .is_err()
+        );
+        assert!(lot_raw_v(&h.doris, "full_tbl").contains_key("PRE_EXISTING"));
+
         let (receipt, retention) = FullJob::finalize(
             &cfg,
             total_rows,
