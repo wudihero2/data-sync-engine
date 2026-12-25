@@ -311,6 +311,24 @@ impl EngineSource for OracleEngineSource {
         .await
     }
 
+    /// ROWID splits are always cuttable (bounds are extended ROWIDs of one data object, and
+    /// GSS cuts at block starts). Integer index splits only on the leading primary-key column
+    /// of an index-organized table, whose key range scan is cheap per step; a view, a secondary
+    /// index or a user-chosen column could scan the whole table per step.
+    async fn split_cuts(&self, table: &str) -> Result<dse_engine::SplitCuts> {
+        let t = self.table(table)?;
+        let meta = self
+            .client
+            .table_metadata(&t.schema.owner, &t.schema.table)
+            .await?;
+        Ok(match meta.primary_key.first() {
+            Some(pk) if meta.is_iot => {
+                dse_engine::SplitCuts::RowIdAndIntIndex { column: pk.clone() }
+            }
+            _ => dse_engine::SplitCuts::RowId,
+        })
+    }
+
     async fn plan_snapshot_splits(
         &self,
         job_id: u64,

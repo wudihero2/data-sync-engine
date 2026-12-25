@@ -388,6 +388,20 @@ pub trait EngineSource: Send + Sync {
         target_splits: usize,
     ) -> Result<Vec<Split>>;
 
+    /// Whether this source itself takes (and renews) the `oracle:{source}` limiter slot around
+    /// every read. Readers must then not take that slot again: holding one and waiting for a
+    /// second one deadlocks once all slots are held by readers. Wrappers must forward it.
+    fn gates_oracle_slots(&self) -> bool {
+        false
+    }
+
+    /// Which snapshot split bounds of `table` the GSS scheduler may cut ([`crate::gss`]).
+    /// Wrappers must forward it; the default keeps every split one statement.
+    async fn split_cuts(&self, table: &str) -> Result<crate::gss::SplitCuts> {
+        let _ = table;
+        Ok(crate::gss::SplitCuts::None)
+    }
+
     /// Source-side distinct `(SERIAL_ID, OP_TYPE)` count over `[from_serial, to_serial]`
     /// (used by lightweight Reconcile verification, design 2.3).
     async fn reconcile_cdc_distinct_count(

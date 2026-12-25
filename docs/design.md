@@ -215,8 +215,25 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 - 區間「左閉右開」，第一塊和最後一塊不設邊界，保證不重疊、不遺漏。
 - index 切塊另外多一塊 `k IS NULL`。
 - 分區表每個分區各自切。
-- 執行時用 GSS 動態細切（大塊先發，尾端切小），吸收切點不準造成的大小差異。
+- 執行時用 GSS 動態細切（大塊先發，尾端切小），吸收切點不準造成的大小差異，做法見下方「GSS 怎麼運作」。
 - **要過度切分**：實測 `sample_block` 切 32 塊時，各塊大小差異很大（CV 0.94，最大塊是平均的 2.9 倍），所以切點數要是 reader 數的 4～8 倍，再配合 GSS。有 `DBA_EXTENTS` 時改用 `extents`。
+
+#### GSS 怎麼運作（`crates/dse-engine/src/gss.rs`）
+
+快照（DataInit 的 CDC 快照、BatchIncr 表的 DataInit 快照，以及 Full 工作）由同一個 process 裡的 `parallelism` 個寫入工作一起讀，所以排程器是這個 process 內的一個 `GssScheduler`，每次交接都在同一把 mutex 的臨界區內完成，不寫進 StateStore。process 掛掉時整個快照重來（shadow 表重新準備），和原本一樣，所以不需要跨 pod 的交接協定，也沒有「已持久化的 split 被縮小」這種狀態要恢復。Full 和 BatchIncr 表的 DataInit 快照走 `FullJob::run_all_chunks` → `ReaderRuntime::drain_pieces`：reader 數取 `parallelism`，再以該來源的 `oracle:{source}` 名額上限封頂；每個 reader 讀一塊時持有一個 Doris 名額，Oracle 名額只取一層：來源自己會取（worker 的 bounded source 每個語句都取 `oracle:{source}` 並續約，`EngineSource::gates_oracle_slots`）時 reader 不再取，否則由 reader 取（否則 reader 數等於上限時，每個 reader 都持有一個名額又在等第二個，要等到名額 TTL 才動）；reader 持有的名額每 TTL/3 續約一次，drain 被丟棄（逾時、task 中止）時立刻釋放；每一段以 `load_rows` 列為單位串流寫入 shadow（Stream Load 標籤 `{table}_full_{piece}_s{step}_c{chunk}_a{attempt}`），記憶體約為 reader 數 × `load_rows`；每塊最多重試 `split_attempts` 次（指數退避），`InvalidInput` 立即失敗，關機在下一段之前就停；等不到名額時最多等 `max_waits` 次，若還有其他 reader 在讀就退出（剩下的由它們讀完，含細切），否則整個工作失敗（「no reader slot」）；任何失敗都讓其他 reader 在下一段前停下並釋放名額。只有排程器裡所有塊都讀完才交換 shadow（fix-jobs 的保證不變）。快照不再經過 WorkQueue，所以 BatchIncr DataInit 追趕回合的佇列裡只有它自己的視窗 split。
+
+1. **大塊先發**：無法細切的 split（有一端不設邊界、字串或日期鍵、`IS NULL` 塊、跨兩個 data object 的 ROWID）最先發，因為之後沒人能分擔；其餘依估計筆數由大到小，再依區間寬度。
+2. **分段讀（step）**：可細切的 split 不用一條 SQL 讀完，而是依序讀相連的半開區間 `[cur, cur + step)`，每段一條 SQL 讀到底（每塊預設 8 段）。各段剛好拼成整塊。用的是原本的快照 SQL 形狀（`ROWID >= CHARTOROWID(:1) AND ROWID < CHARTOROWID(:2)`、`k >= :1 AND k < :2`），只換綁定值，沒有新的 SQL。
+   - 為什麼要分段而不是「讀到某個 ROWID 就停」：ROWID range scan 依 extent map 的順序回傳，不保證依 ROWID 排序，單條 SQL 中途停在某個 ROWID 可能漏列。分段後，切點永遠在段的邊界，不需要任何回傳順序。
+3. **尾端細切**：沒有待發的 split 時，閒下來的 reader 向排程器要工作，排程器挑「剩下估計筆數最多」的進行中 split，把它尚未讀的後半段 `[cut, upper)` 交給這個 reader，原 reader 的上界縮成 `cut`。`cut` 取剩餘區間中點，且不小於正在讀的那一段的終點，所以原 reader 已經發出的 SQL 不會跨過切點：`[lower, cut)` 的每一列由原 reader 讀，`[cut, upper)` 的每一列由接手者讀，不重複也不遺漏。縮界、建新塊、計數都在同一個臨界區內完成。
+4. **切點怎麼算（不讀表）**：
+   - ROWID：解出 extended ROWID 的 data object、相對檔號、block 號（`dse_core::rowid`，Oracle base64 字母順序），把 `檔號 × 2^22 + block` 當成線性 block 號，在兩端之間取中點，切點是該 block 的第 0 列（`block_start`）。這個 ROWID 不大於該 block 的任何一列，所以是合法的半開邊界；block 不屬於這張表也沒關係，range scan 只是在那裡找不到列。只有上下界同一個 data object（同一分區）才切。
+   - 整數 index：切點是鍵值本身，原 reader 讀 `k < :cut`，接手者讀 `k >= :cut`，重複鍵一定落在同一邊。只對 IOT 的 PK 第一個欄位開放（range scan 便宜）；view、次要 index 或使用者指定欄位每段都可能掃整張表，所以不切。
+5. **上限**：要有空閒 reader 且沒有待發的 split；接手者估計至少 `2 × fetch 批次` 筆；同一塊最多連續切 3 層（最多 8 塊）；整個快照最多 `4 × reader 數` 次細切。每塊最多 8 段（重試時重讀一次），所以一次快照的 SQL 數最多 `(split 數 + 細切次數) × 8`，測試有檢查。
+6. **重試**：某塊失敗時從它的下界重讀到它「目前的」上界，已經切走的部分不受影響；重讀的列用相同鍵和序號覆寫（和原本一樣是 at-least-once，套用後無重複）。
+7. **可觀測性**：`dse_gss_subdivisions_total`、`dse_gss_steps_total`、`dse_gss_pieces_in_flight`，每次細切一行 info 日誌，快照結束時日誌記 split 數、細切次數、SQL 數。`DSE_PIPELINE_SNAPSHOT_GSS=false` 可關掉分段和細切（只保留大塊先發）。見 runbook 1.4。
+
+和 7.1 一樣，沒有 `FLASHBACK`：分段讓一塊變成多條 SQL，但整個快照本來就不是同一個時間點，讀取期間 ROWID 被改掉的少數列由 CDC 追趕或下一次整表修正，風險不變。
 
 ### 7.3 怎麼算切點（第七次討論）
 

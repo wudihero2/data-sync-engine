@@ -5,9 +5,10 @@
 //!
 //! 1. `P` = low watermark and the epoch of the **saved** checkpoint (it lags the running job,
 //!    so `P` is lower: more log is replayed onto Shadow, never less).
-//! 2. Snapshot into Shadow at sequence `(epoch, 0, 0)`: up to `parallelism` splits at a time,
-//!    each streamed batch by batch into Stream Loads of at most [`load_rows`] rows, so memory
-//!    is bounded by parallelism times one load. A failed split is retried from its start with
+//! 2. Snapshot into Shadow at sequence `(epoch, 0, 0)`: up to `parallelism` pieces at a time,
+//!    scheduled by GSS (design 7.2: big first, idle writers take the unread tail of running
+//!    pieces, read in steps), each streamed batch by batch into Stream Loads of at most
+//!    [`load_rows`] rows, so memory is bounded by parallelism times one load. A failed split is retried from its start with
 //!    new labels; rows it loaded before failing are rewritten with the same key and sequence,
 //!    which the unique-key raw table merges (at-least-once, no duplicates after apply).
 //! 3. Catch up once the log holds every serial up to the snapshot's `MAX(SERIAL_ID)`
@@ -46,11 +47,10 @@ use dse_core::{Error, Result, Split};
 use dse_engine::payload::RawMeta;
 use dse_engine::traits::retention_deadline_ms;
 use dse_engine::{
-    ApplyRequest, EngineSource, EnumeratorLease, RawTarget, RawWriteBatch, SwapTarget,
-    TableCheckpointState, TableSchema, worker_no,
+    ApplyRequest, EngineSource, EnumeratorLease, GssConfig, GssLease, GssScheduler, RawTarget,
+    RawWriteBatch, SwapTarget, TableCheckpointState, TableSchema, worker_no,
 };
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Attempts per snapshot split before the DataInit fails.
@@ -605,7 +605,8 @@ struct SnapshotJob {
     ctx: PipelineContext,
     schema: Arc<TableSchema>,
     source: Arc<dyn EngineSource>,
-    queue: Mutex<VecDeque<Split>>,
+    /// Hands out pieces and their steps (design 7.2, [`dse_engine::gss`]).
+    gss: GssScheduler,
     /// One generator for all tasks: two generators with the same worker number could hand out
     /// the same id within one millisecond.
     ids: SharedSnowflake,
@@ -615,8 +616,9 @@ struct SnapshotJob {
     load_rows: usize,
 }
 
-/// Write `splits` to Shadow with up to `parallelism` splits in flight. Returns rows written
-/// (rows of retried attempts count once).
+/// Write `splits` to Shadow with up to `parallelism` pieces in flight, scheduled by GSS: big
+/// pieces first, and a writer that runs out of pieces takes the unread tail of the largest
+/// running one. Returns rows written (rows of retried attempts count once).
 #[allow(clippy::too_many_arguments)]
 async fn write_snapshot(
     ctx: &PipelineContext,
@@ -629,11 +631,21 @@ async fn write_snapshot(
     job_id: u64,
 ) -> Result<u64> {
     let tasks = parallelism.max(1).min(splits.len());
+    // Cuts are an optimisation: if the source cannot say, read every split with one statement.
+    let cuts = match source.split_cuts(&schema.table).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(table = %schema.table, error = %e, "GSS: split cuts unknown; not cutting");
+            dse_engine::SplitCuts::None
+        }
+    };
+    let mut cfg = GssConfig::for_readers(tasks, ctx.settings.batch_rows);
+    cfg.cuts = ctx.settings.snapshot_gss;
     let job = Arc::new(SnapshotJob {
         ctx: ctx.clone(),
         schema: Arc::clone(schema),
         source: Arc::clone(source),
-        queue: Mutex::new(splits.into()),
+        gss: GssScheduler::new(splits, cuts.clone(), cfg),
         ids: dse_core::snowflake::shared(worker_no(&ctx.worker_id))?,
         epoch,
         seq,
@@ -645,17 +657,19 @@ async fn write_snapshot(
         let job = Arc::clone(&job);
         set.spawn(dse_source_oracle::inherit(async move {
             let mut rows = 0u64;
-            loop {
-                let next = job
-                    .queue
-                    .lock()
-                    .map_err(|_| Error::Backend("snapshot queue poisoned".into()))?
-                    .pop_front();
-                let Some(split) = next else {
-                    return Ok::<u64, Error>(rows);
-                };
-                rows += write_split(&job, &split).await?;
+            while let Some(piece) = job.gss.acquire() {
+                match write_piece(&job, &piece).await {
+                    Ok(n) => {
+                        job.gss.finish(piece.id);
+                        rows += n;
+                    }
+                    Err(e) => {
+                        job.gss.release(piece.id);
+                        return Err(e);
+                    }
+                }
             }
+            Ok::<u64, Error>(rows)
         }));
     }
     let mut total = 0u64;
@@ -664,30 +678,42 @@ async fn write_snapshot(
         // shadow is prepared afresh by the next attempt.
         total += joined.map_err(|e| Error::Backend(format!("snapshot writer: {e}")))??;
     }
+    let stats = job.gss.stats();
+    tracing::info!(
+        table = %schema.table,
+        job_id,
+        rows = total,
+        pieces = stats.pieces,
+        subdivisions = stats.subdivisions,
+        statements = stats.steps,
+        ?cuts,
+        "DataInit snapshot written"
+    );
     Ok(total)
 }
 
-/// One split with retries. Every attempt re-reads the split from its start with
-/// exponential jittered backoff between retries.
-async fn write_split(job: &SnapshotJob, split: &Split) -> Result<u64> {
+/// One piece with retries. Every attempt re-reads the piece from its lower end (up to its
+/// current upper end) with exponential jittered backoff between retries.
+async fn write_piece(job: &SnapshotJob, piece: &GssLease) -> Result<u64> {
     let mut attempt = 1;
     let mut backoff = crate::stream::RetryBackoff::new(
-        &format!("{}:split-{}", job.schema.table, split.id),
+        &format!("{}:split-{}", job.schema.table, piece.id),
         job.ctx.settings.poll_interval,
     );
     loop {
-        match write_split_attempt(job, split, attempt).await {
+        match write_piece_attempt(job, piece.id, attempt).await {
             Ok(rows) => return Ok(rows),
             Err(e) if attempt < SPLIT_ATTEMPTS && !matches!(e, Error::Conflict) => {
                 let delay = backoff.next_for(&e);
                 tracing::warn!(
                     table = %job.schema.table,
-                    split = split.id,
+                    split = piece.id,
                     attempt,
                     delay_ms = delay.as_millis() as u64,
                     error = %e,
                     "DataInit snapshot split failed; retrying it from the start"
                 );
+                job.gss.restart(piece.id);
                 tokio::time::sleep(delay).await;
                 attempt += 1;
             }
@@ -696,28 +722,34 @@ async fn write_split(job: &SnapshotJob, split: &Split) -> Result<u64> {
     }
 }
 
-async fn write_split_attempt(job: &SnapshotJob, split: &Split, attempt: u32) -> Result<u64> {
-    let mut reader = job.source.open_reader();
+/// Read the piece step by step (each step one statement, read to its end by a fresh reader)
+/// and load it in Stream Loads of at most `load_rows` rows.
+async fn write_piece_attempt(job: &SnapshotJob, piece: u64, attempt: u32) -> Result<u64> {
     let mut parts: Vec<RecordBatch> = Vec::new();
     let mut buffered = 0usize;
     let mut chunk = 0u32;
     let mut written = 0u64;
-    loop {
-        let batch = reader.read(split).await?;
-        let done = batch.is_none();
-        if let Some(b) = batch.filter(|b| b.num_rows() > 0) {
+    let mut last: Option<Split> = None;
+    while let Some(step) = job.gss.next_step(piece) {
+        let mut reader = job.source.open_reader();
+        while let Some(b) = reader.read(&step).await? {
+            if b.num_rows() == 0 {
+                continue;
+            }
             buffered += b.num_rows();
-            parts.push(raw_batch(job, split, &b)?);
+            parts.push(raw_batch(job, &step, &b)?);
+            if buffered >= job.load_rows {
+                written += load(job, &step, attempt, chunk, std::mem::take(&mut parts)).await?;
+                buffered = 0;
+                chunk += 1;
+            }
         }
-        if buffered > 0 && (done || buffered >= job.load_rows) {
-            written += load(job, split, attempt, chunk, std::mem::take(&mut parts)).await?;
-            buffered = 0;
-            chunk += 1;
-        }
-        if done {
-            return Ok(written);
-        }
+        last = Some(step);
     }
+    if let (true, Some(step)) = (buffered > 0, last.as_ref()) {
+        written += load(job, step, attempt, chunk, parts).await?;
+    }
+    Ok(written)
 }
 
 /// Source batch -> raw layout with the snapshot sequence and fresh write ids.
@@ -884,6 +916,7 @@ mod backup_reconcile_tests {
         reconcile_action,
     };
     use std::collections::BTreeMap;
+    use std::sync::Mutex;
 
     const NOW: u64 = 1_000;
 
@@ -1059,6 +1092,7 @@ mod split_retry_backoff_tests {
     use dse_engine::{FakeDoris, MemoryNotifier};
     use dse_sink_doris::ddl::TableDdl;
     use dse_sink_doris::swap::{BackupDrop, BackupRotation};
+    use std::sync::Mutex;
 
     struct NoSecrets;
     #[async_trait::async_trait]
@@ -1176,17 +1210,6 @@ mod split_retry_backoff_tests {
         );
         ctx.add_source(Arc::clone(&source_a)).unwrap();
         let schema = lot_schema("lot");
-        let job = SnapshotJob {
-            ctx,
-            schema,
-            source: source_a,
-            queue: Mutex::new(VecDeque::new()),
-            ids: dse_core::snowflake::shared(1).unwrap(),
-            epoch: 1,
-            seq: 1,
-            job_id: 99,
-            load_rows: 100,
-        };
         let split_1 = Split {
             id: 1,
             job_id: 99,
@@ -1202,8 +1225,26 @@ mod split_retry_backoff_tests {
             id: 2,
             ..split_1.clone()
         };
+        let job = SnapshotJob {
+            ctx,
+            schema,
+            source: source_a,
+            gss: GssScheduler::new(
+                vec![split_1, split_2],
+                dse_engine::SplitCuts::None,
+                GssConfig::for_readers(1, 100),
+            ),
+            ids: dse_core::snowflake::shared(1).unwrap(),
+            epoch: 1,
+            seq: 1,
+            job_id: 99,
+            load_rows: 100,
+        };
+        let piece_1 = job.gss.acquire().unwrap();
+        let piece_2 = job.gss.acquire().unwrap();
+        assert_eq!((piece_1.id, piece_2.id), (1, 2));
 
-        let err = write_split(&job, &split_1).await.unwrap_err();
+        let err = write_piece(&job, &piece_1).await.unwrap_err();
         assert!(err.to_string().contains("transient oracle error"));
         let ts1 = times_a.lock().unwrap().clone();
         assert_eq!(ts1.len(), SPLIT_ATTEMPTS as usize);
@@ -1224,7 +1265,7 @@ mod split_retry_backoff_tests {
 
         // A sibling split gets a different jittered delay (no thundering herd).
         times_a.lock().unwrap().clear();
-        let _ = write_split(&job, &split_2).await.unwrap_err();
+        let _ = write_piece(&job, &piece_2).await.unwrap_err();
         let ts2 = times_a.lock().unwrap().clone();
         let d1_sibling = ts2[1].duration_since(ts2[0]);
         assert_ne!(d1, d1_sibling, "sibling splits should jitter independently");

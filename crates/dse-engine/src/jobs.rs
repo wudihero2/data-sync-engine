@@ -269,6 +269,9 @@ impl BatchIncrJob {
         let ids: Vec<u64> = split_ids.iter().map(|(id, _)| *id).collect();
         let label = format!("BatchIncr {} job {}", cfg.table, cfg.job_id);
 
+        let reader = &reader
+            .clone()
+            .with_source_gated_oracle(source.gates_oracle_slots());
         let drain = reader
             .drain_splits(&label, &ids, || {
                 let source_c = Arc::clone(&source);
@@ -399,6 +402,15 @@ pub struct FullJobConfig {
     pub target_splits: usize,
     pub drain_timeout: Duration,
     pub backup_retention: Duration,
+    /// Concurrent in-process snapshot readers (capped by the `oracle:{source}` slot limit).
+    pub readers: usize,
+    /// GSS stepped reads and tail cuts (design 7.2); off: one statement per split, big first.
+    pub snapshot_gss: bool,
+    /// Source fetch batch rows (a GSS cut leaves the thief at least two batches).
+    pub fetch_rows: u64,
+    /// Rows per shadow Stream Load: a step is streamed and loaded in chunks of this size, so
+    /// memory stays at about `readers` x `load_rows` rows whatever the split size.
+    pub load_rows: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -412,17 +424,28 @@ pub struct FullJobResult {
 pub struct FullJob;
 
 impl FullJob {
-    /// Plan snapshot splits, prepare shadow table, and enqueue all `FullChunk` splits.
+    /// Prepare the shadow table and plan the snapshot splits (read in process by
+    /// [`Self::run_all_chunks`]; nothing is enqueued).
+    pub async fn plan(
+        cfg: &FullJobConfig,
+        source: &dyn EngineSource,
+        swap_target: &dyn SwapTarget,
+    ) -> Result<Vec<Split>> {
+        swap_target.prepare_shadow(&cfg.table).await?;
+        source
+            .plan_snapshot_splits(cfg.job_id, &cfg.table, cfg.target_splits.max(1))
+            .await
+    }
+
+    /// [`Self::plan`] and enqueue all `FullChunk` splits (for queue-driven readers,
+    /// [`Self::run_one_chunk`]).
     pub async fn plan_and_enqueue(
         cfg: &FullJobConfig,
         source: &dyn EngineSource,
         swap_target: &dyn SwapTarget,
         work_queue: &dyn WorkQueue,
     ) -> Result<Vec<Split>> {
-        swap_target.prepare_shadow(&cfg.table).await?;
-        let splits = source
-            .plan_snapshot_splits(cfg.job_id, &cfg.table, cfg.target_splits.max(1))
-            .await?;
+        let splits = Self::plan(cfg, source, swap_target).await?;
         for s in &splits {
             work_queue.enqueue(s.clone()).await?;
         }
@@ -443,9 +466,10 @@ impl FullJob {
             .await
     }
 
-    /// Run every planned `FullChunk` split to completion (bounded waits and attempts, see
-    /// [`ReaderRuntime::drain_splits`]). Errors unless all of `splits` completed; returns the
-    /// shadow row total.
+    /// Read every planned split into the shadow with up to `cfg.readers` in-process readers
+    /// scheduled by GSS (design 7.2: big first, stepped reads, idle readers take the unread
+    /// tail of running pieces), under the bounds of [`ReaderRuntime::drain_pieces`]. Errors
+    /// unless every split was read; returns the shadow row total.
     pub async fn run_all_chunks(
         cfg: &FullJobConfig,
         splits: &[Split],
@@ -454,24 +478,101 @@ impl FullJob {
         reader: &ReaderRuntime,
         label: &str,
     ) -> Result<u64> {
-        let ids: Vec<u64> = splits.iter().map(|s| s.id).collect();
-        let drain = reader
-            .drain_splits(label, &ids, || {
-                Self::chunk_handler(cfg, Arc::clone(source), Arc::clone(raw_writer))
-            })
-            .await;
+        // Cuts are an optimisation: if the source cannot say, read each split in one statement.
+        let cuts = match source.split_cuts(&cfg.table).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(table = %cfg.table, error = %e, "GSS: split cuts unknown; not cutting");
+                crate::gss::SplitCuts::None
+            }
+        };
+        let readers = cfg.readers.max(1).min(splits.len().max(1));
+        let mut gss = crate::gss::GssConfig::for_readers(readers, cfg.fetch_rows);
+        gss.cuts = cfg.snapshot_gss;
+        let sched = crate::gss::GssScheduler::new(splits.to_vec(), cuts.clone(), gss);
+        let epoch = cfg.epoch;
+        let src_name = source.source_name().to_string();
+        let snapshot_seq = cfg.schema.snapshot_seq(epoch)?;
+        let load_rows = cfg.load_rows.max(1);
+        let step = |split: Split, attempt: u32, index: u32| {
+            let (source, raw_writer) = (Arc::clone(source), Arc::clone(raw_writer));
+            let src_name = src_name.clone();
+            async move {
+                let w = DirectWrite {
+                    schema: &cfg.schema,
+                    target: RawTarget::Shadow,
+                    mode: "batch_full",
+                    epoch,
+                    src: &src_name,
+                    job_id: cfg.job_id,
+                    worker: &cfg.worker_id,
+                    now_ms: source.current_time_ms(),
+                };
+                // Streamed in loads of about `load_rows` rows: memory stays bounded whatever
+                // the step size (an unsteppable split is a whole split). A fresh label per
+                // attempt, step and chunk: a retried piece rewrites its rows with the same key
+                // and sequence, which the unique-key raw table merges.
+                let mut reader = source.open_reader();
+                let (mut parts, mut buffered, mut chunk, mut written) = (Vec::new(), 0, 0u32, 0);
+                let mut eof = false;
+                while !eof {
+                    match reader.read(&split).await? {
+                        Some(b) if b.num_rows() == 0 => continue,
+                        Some(b) => {
+                            buffered += b.num_rows();
+                            parts.push(b);
+                            if buffered < load_rows {
+                                continue;
+                            }
+                        }
+                        None => eof = true,
+                    }
+                    let label = format!(
+                        "{}_full_{}_s{index}_c{chunk}_a{attempt}",
+                        cfg.table, split.id
+                    );
+                    let batches = std::mem::take(&mut parts);
+                    buffered = 0;
+                    if let Some(batch) = w.build(label, Some(split.id), &batches, |b| {
+                        Ok(vec![snapshot_seq; b.num_rows()])
+                    })? {
+                        written += raw_writer.write_raw(&batch).await?;
+                        chunk += 1;
+                    }
+                }
+                Ok(written)
+            }
+        };
+        // A source that takes the `oracle:{source}` slot itself must not get a second one
+        // from the readers (readers == limit would wait for each other until the slot TTL).
+        let reader = &reader
+            .clone()
+            .with_source_gated_oracle(source.gates_oracle_slots());
+        let drain = reader.drain_pieces(label, &sched, readers, step).await;
+        let stats = sched.stats();
         if let Some(e) = &drain.failure {
             tracing::error!(
                 table = %cfg.table,
                 job_id = cfg.job_id,
                 completed = drain.completed.len(),
+                pieces = stats.pieces,
                 splits = splits.len(),
                 error = %e,
                 "{label}: snapshot incomplete; shadow is NOT swapped, live is untouched"
             );
         }
         let drain = drain.into_result()?;
-        debug_assert_eq!(drain.completed.len(), splits.len());
+        tracing::info!(
+            table = %cfg.table,
+            job_id = cfg.job_id,
+            rows = drain.rows(),
+            readers,
+            pieces = stats.pieces,
+            subdivisions = stats.subdivisions,
+            statements = stats.steps,
+            ?cuts,
+            "{label}: snapshot written"
+        );
         Ok(drain.rows())
     }
 
@@ -567,13 +668,9 @@ impl FullJob {
         write_gate: &WriteGate,
         clock: &dyn Clock,
     ) -> Result<FullJobResult> {
-        let splits = Self::plan_and_enqueue(
-            cfg,
-            source.as_ref(),
-            swap_target.as_ref(),
-            work_queue.as_ref(),
-        )
-        .await?;
+        // Splits are read in process (GSS); the queue is not used for the snapshot.
+        let _ = work_queue;
+        let splits = Self::plan(cfg, source.as_ref(), swap_target.as_ref()).await?;
         // GA-C2: finalize (and swap) only if every split completed.
         let label = format!("Full {} job {}", cfg.table, cfg.job_id);
         let total_rows =
@@ -903,13 +1000,8 @@ impl DataInitIncrJob {
         let captured_w = source.max_watermark(&full_cfg.table).await?.unwrap_or(0);
 
         // 2. Snapshot source into Shadow
-        let splits = FullJob::plan_and_enqueue(
-            full_cfg,
-            source.as_ref(),
-            swap_target.as_ref(),
-            work_queue.as_ref(),
-        )
-        .await?;
+        // Read in process (GSS): the queue stays free for the catch-up round's window splits.
+        let splits = FullJob::plan(full_cfg, source.as_ref(), swap_target.as_ref()).await?;
         // Every split must complete before the catch-up and swap (GA-C2).
         let label = format!("DataInit {} job {}", full_cfg.table, full_cfg.job_id);
         let snapshot_rows =

@@ -1396,6 +1396,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "dse-core",
+ "dse-engine",
  "oracle",
  "proptest",
  "serde",

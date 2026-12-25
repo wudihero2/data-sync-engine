@@ -24,13 +24,17 @@
 //!   leadership (`1`/`0`) and the highest leader term it observed, set by the coordination
 //!   backend (`dse-coord-k8s` sets `mode="k8s"` after every election step). Absent until set.
 //!
+//! - `dse_gss_subdivisions_total` / `dse_gss_steps_total` / `dse_gss_pieces_in_flight`: snapshot
+//!   guided self-scheduling ([`crate::gss`]): cuts that gave an idle reader the tail of a
+//!   running piece, snapshot statements (steps) handed out, and pieces being read now.
+//!
 //! Counters are relaxed atomics. Per-table state sits behind a mutex touched once per stream
 //! step only while a switch hole is open, and only for tables whose stream runs in this process:
 //! a stream removes its table when it is dropped, which bounds the label set.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 /// Where a write was refused with `StaleToken`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +51,9 @@ const SITES: [(StaleTokenSite, &str); 3] = [
 ];
 
 static WRITE_GUARD_LOST: AtomicU64 = AtomicU64::new(0);
+static GSS_SUBDIVISIONS: AtomicU64 = AtomicU64::new(0);
+static GSS_STEPS: AtomicU64 = AtomicU64::new(0);
+static GSS_PIECES_IN_FLIGHT: AtomicI64 = AtomicI64::new(0);
 static STALE_TOKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -140,6 +147,33 @@ pub fn dq_status(table: &str, check: &str) -> Option<u8> {
 /// A write-gate permit's renewal failed and its guard is now lost.
 pub fn record_write_guard_lost() {
     WRITE_GUARD_LOST.fetch_add(1, Ordering::Relaxed);
+}
+
+/// GSS cut a running snapshot piece for an idle reader.
+pub fn record_gss_subdivision() {
+    GSS_SUBDIVISIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// GSS handed out one snapshot statement (step).
+pub fn record_gss_step() {
+    GSS_STEPS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Pieces being read changed by `delta`.
+pub fn add_gss_pieces_in_flight(delta: i64) {
+    GSS_PIECES_IN_FLIGHT.fetch_add(delta, Ordering::Relaxed);
+}
+
+pub fn gss_subdivisions_total() -> u64 {
+    GSS_SUBDIVISIONS.load(Ordering::Relaxed)
+}
+
+pub fn gss_steps_total() -> u64 {
+    GSS_STEPS.load(Ordering::Relaxed)
+}
+
+pub fn gss_pieces_in_flight() -> i64 {
+    GSS_PIECES_IN_FLIGHT.load(Ordering::Relaxed)
 }
 
 /// A write was refused with `StaleToken` at `site`.
@@ -279,6 +313,23 @@ pub fn render_prometheus() -> String {
             stale_token_total(site)
         ));
     }
+    out.push_str(
+        "# HELP dse_gss_subdivisions_total Snapshot pieces cut so an idle reader could take their unread tail.\n",
+    );
+    out.push_str("# TYPE dse_gss_subdivisions_total counter\n");
+    out.push_str(&format!(
+        "dse_gss_subdivisions_total {}\n",
+        gss_subdivisions_total()
+    ));
+    out.push_str("# HELP dse_gss_steps_total Snapshot statements (GSS steps) handed to readers.\n");
+    out.push_str("# TYPE dse_gss_steps_total counter\n");
+    out.push_str(&format!("dse_gss_steps_total {}\n", gss_steps_total()));
+    out.push_str("# HELP dse_gss_pieces_in_flight Snapshot pieces being read now.\n");
+    out.push_str("# TYPE dse_gss_pieces_in_flight gauge\n");
+    out.push_str(&format!(
+        "dse_gss_pieces_in_flight {}\n",
+        gss_pieces_in_flight().max(0)
+    ));
     let holes: Vec<(String, SwitchHoleState)> =
         with_holes(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
     out.push_str("# HELP dse_switch_hole_open_seconds Age of a still-open SwitchSource hole.\n");
@@ -424,6 +475,23 @@ mod tests {
         text.lines()
             .find_map(|l| l.strip_prefix(prefix))
             .and_then(|v| v.trim().parse().ok())
+    }
+
+    #[test]
+    fn gss_metrics_are_typed_and_count() {
+        // Counters are process-global and other tests may bump them: compare deltas.
+        let (sub, steps) = (gss_subdivisions_total(), gss_steps_total());
+        record_gss_subdivision();
+        record_gss_step();
+        record_gss_step();
+        assert!(gss_subdivisions_total() > sub);
+        assert!(gss_steps_total() >= steps + 2);
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_gss_subdivisions_total counter\n"));
+        assert!(text.contains("# TYPE dse_gss_steps_total counter\n"));
+        assert!(text.contains("# TYPE dse_gss_pieces_in_flight gauge\n"));
+        assert!(line_value(&text, "dse_gss_subdivisions_total ").unwrap() >= 1.0);
+        assert!(line_value(&text, "dse_gss_pieces_in_flight ").unwrap() >= 0.0);
     }
 
     #[test]

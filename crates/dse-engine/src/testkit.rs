@@ -322,3 +322,230 @@ pub fn lot_log_batch_with_rowids_in_epoch(
         bytes_len: 0,
     }
 }
+
+/// Snapshot fake for GSS tests ([`crate::gss`]): lot rows stored at Oracle ROWIDs.
+///
+/// `RowId` splits select rows by Oracle's ROWID order. Each statement (one `read` sequence of
+/// a split, up to `None`) returns its rows in a scrambled order, like a ROWID range scan that
+/// visits extents out of ROWID order, in batches of `batch_rows`, sleeping `row_cost` per row
+/// (tokio time, so paused-clock tests measure makespan). `statements` counts statements.
+pub struct RowIdSource {
+    pub schema: Arc<TableSchema>,
+    rows: Arc<Vec<(String, Row)>>,
+    cuts: crate::gss::SplitCuts,
+    row_cost: std::time::Duration,
+    batch_rows: usize,
+    pub statements: Arc<std::sync::atomic::AtomicUsize>,
+    plan: Vec<dse_core::Split>,
+    gate: Option<OracleGate>,
+}
+
+/// A source-side `oracle:{source}` slot, taken per statement (as the worker's bounded source).
+#[derive(Clone)]
+struct OracleGate {
+    limiter: Arc<dyn dse_core::traits::ConcurrencyLimiter>,
+    owner: String,
+    limit: usize,
+    ttl: std::time::Duration,
+}
+
+impl OracleGate {
+    /// Waits (polling) until a slot is free, as the worker's bounded source does.
+    async fn acquire(&self) -> Result<dse_core::traits::Lease> {
+        loop {
+            if let Some(l) = self
+                .limiter
+                .acquire("oracle:ROWID_FAKE", &self.owner, self.limit, self.ttl)
+                .await?
+            {
+                return Ok(l);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl RowIdSource {
+    /// Every statement takes an `oracle:ROWID_FAKE` slot of `limiter` itself (released at its
+    /// end) and [`crate::traits::EngineSource::gates_oracle_slots`] says so.
+    pub fn with_oracle_gate(
+        mut self,
+        limiter: Arc<dyn dse_core::traits::ConcurrencyLimiter>,
+        owner: &str,
+        limit: usize,
+        ttl: std::time::Duration,
+    ) -> Self {
+        self.gate = Some(OracleGate {
+            limiter,
+            owner: owner.into(),
+            limit,
+            ttl,
+        });
+        self
+    }
+
+    /// `plan_snapshot_splits` returns `splits` (for jobs that plan through the source).
+    pub fn with_plan(mut self, splits: Vec<dse_core::Split>) -> Self {
+        self.plan = splits;
+        self
+    }
+
+    /// `rows`: `(rowid, uk)`; each row is `lot_row(uk, i, 0, 1)` for its position `i`.
+    pub fn new(
+        schema: Arc<TableSchema>,
+        rows: &[(String, String)],
+        cuts: crate::gss::SplitCuts,
+        row_cost: std::time::Duration,
+        batch_rows: usize,
+    ) -> Self {
+        Self {
+            schema,
+            rows: Arc::new(
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, (rid, uk))| (rid.clone(), lot_row(uk, i as i64, 0, 1)))
+                    .collect(),
+            ),
+            cuts,
+            row_cost,
+            batch_rows: batch_rows.max(1),
+            statements: Arc::default(),
+            plan: Vec::new(),
+            gate: None,
+        }
+    }
+
+    pub fn statements(&self) -> usize {
+        self.statements.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+struct RowIdReader {
+    schema: Arc<TableSchema>,
+    rows: Arc<Vec<(String, Row)>>,
+    row_cost: std::time::Duration,
+    batch_rows: usize,
+    statements: Arc<std::sync::atomic::AtomicUsize>,
+    queue: Option<std::collections::VecDeque<Row>>,
+    gate: Option<OracleGate>,
+    slot: Option<dse_core::traits::Lease>,
+}
+
+fn rowid_in(payload: &dse_core::SplitPayload, rid: &str) -> Result<bool> {
+    use dse_core::rowid::cmp_rowid_text;
+    use std::cmp::Ordering;
+    let dse_core::SplitPayload::RowId { lower, upper } = payload else {
+        return Err(dse_core::Error::InvalidInput(format!(
+            "RowIdSource reads RowId splits only, not {payload:?}"
+        )));
+    };
+    Ok(lower
+        .as_deref()
+        .is_none_or(|l| cmp_rowid_text(rid, l) != Ordering::Less)
+        && upper
+            .as_deref()
+            .is_none_or(|h| cmp_rowid_text(rid, h) == Ordering::Less))
+}
+
+#[async_trait::async_trait]
+impl dse_core::traits::Source for RowIdReader {
+    fn capabilities(&self) -> dse_core::traits::SourceCapabilities {
+        dse_core::traits::SourceCapabilities {
+            chunking: true,
+            ..Default::default()
+        }
+    }
+
+    async fn read(&mut self, split: &dse_core::Split) -> Result<Option<RecordBatch>> {
+        if self.queue.is_none() {
+            if let Some(g) = &self.gate {
+                self.slot = Some(g.acquire().await?);
+            }
+            let n = self
+                .statements
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut hit = Vec::new();
+            for (rid, row) in self.rows.iter() {
+                if rowid_in(&split.payload, rid)? {
+                    hit.push(row.clone());
+                }
+            }
+            // Scramble deterministically: rows of one statement come in no particular order.
+            let mut state = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            for i in (1..hit.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                hit.swap(i, (state % (i as u64 + 1)) as usize);
+            }
+            self.queue = Some(hit.into());
+        }
+        let q = self.queue.as_mut().expect("statement open");
+        if q.is_empty() {
+            self.queue = None;
+            if let (Some(g), Some(l)) = (&self.gate, self.slot.take()) {
+                g.limiter.release(&l).await?;
+            }
+            return Ok(None);
+        }
+        let take = q.len().min(self.batch_rows);
+        let rows: Vec<Row> = q.drain(..take).collect();
+        if !self.row_cost.is_zero() {
+            tokio::time::sleep(self.row_cost * take as u32).await;
+        }
+        rows_to_batch(&self.schema, &rows).map(Some)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::traits::EngineSource for RowIdSource {
+    fn source_name(&self) -> &str {
+        "ROWID_FAKE"
+    }
+    fn open_reader(&self) -> Box<dyn dse_core::traits::Source> {
+        Box::new(RowIdReader {
+            schema: Arc::clone(&self.schema),
+            rows: Arc::clone(&self.rows),
+            row_cost: self.row_cost,
+            batch_rows: self.batch_rows,
+            statements: Arc::clone(&self.statements),
+            queue: None,
+            gate: self.gate.clone(),
+            slot: None,
+        })
+    }
+    fn gates_oracle_slots(&self) -> bool {
+        self.gate.is_some()
+    }
+    async fn split_cuts(&self, _: &str) -> Result<crate::gss::SplitCuts> {
+        Ok(self.cuts.clone())
+    }
+    async fn max_serial_id(&self, _: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    async fn binary_search_serial_by_time(&self, _: &str, _: i64) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    async fn max_watermark(&self, _: &str) -> Result<Option<i64>> {
+        Ok(None)
+    }
+    async fn plan_snapshot_splits(
+        &self,
+        _: u64,
+        _: &str,
+        _: usize,
+    ) -> Result<Vec<dse_core::Split>> {
+        if self.plan.is_empty() {
+            return Err(dse_core::Error::InvalidInput(
+                "RowIdSource takes its splits from the test".into(),
+            ));
+        }
+        Ok(self.plan.clone())
+    }
+    async fn reconcile_cdc_distinct_count(&self, _: &str, _: u64, _: u64) -> Result<u64> {
+        Ok(0)
+    }
+    fn current_time_ms(&self) -> i64 {
+        0
+    }
+}

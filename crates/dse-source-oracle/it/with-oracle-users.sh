@@ -26,6 +26,10 @@
 #                            the command runs and one after, as a per-cursor delta).
 #                            Nested invocations (as-mfgb.sh) do not see it: only the
 #                            outermost users are profiled.
+#   DSE_IT_LOAD_REPORT=FILE  after the command, write one line per SQL_ID parsed by the
+#                            reader users (sql_id|executions|buffer_gets|cpu_us|rows|plan
+#                            access operations|text) for the Oracle load diff
+#                            (docs/oracle-sql-audit.md, "Load diff")
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -105,6 +109,38 @@ SQL
         return 1
     fi
     echo "[vsql] OK: no literal variation" >&2
+}
+
+# Per-statement load of the reader users (docs/oracle-sql-audit.md, "Load diff").
+load_report() {
+    [[ -n "${DSE_IT_LOAD_REPORT:-}" ]] || return 0
+    sysdba >"${DSE_IT_LOAD_REPORT}" <<SQL || { echo "[load] ERROR: report query failed" >&2; return 1; }
+SET PAGESIZE 0 FEEDBACK OFF HEADING OFF LINESIZE 32767 TRIMSPOOL ON TAB OFF VERIFY OFF
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+ALTER SESSION SET CONTAINER = ${PDB};
+WITH s AS (
+  SELECT sql_id, SUM(executions) ex, SUM(buffer_gets) bg, SUM(cpu_time) cpu,
+         SUM(rows_processed) rp,
+         MAX(REPLACE(REPLACE(SUBSTR(sql_text, 1, 160), CHR(10), ' '), CHR(13), ' ')) txt
+    FROM v\$sql
+   WHERE parsing_schema_name IN ('${READER}', '${READER_DBA}')
+     AND command_type IN (2, 3, 6, 7, 47, 189)
+     AND sql_text NOT LIKE '%OPT_DYN_SAMP%'
+   GROUP BY sql_id
+), p AS (
+  SELECT sql_id, LISTAGG(DISTINCT operation || ' ' || options, '; ')
+         WITHIN GROUP (ORDER BY operation || ' ' || options) ops
+    FROM v\$sql_plan
+   WHERE sql_id IN (SELECT sql_id FROM s)
+     AND (operation LIKE 'TABLE ACCESS%' OR operation LIKE 'INDEX%')
+   GROUP BY sql_id
+)
+SELECT s.sql_id || '|' || s.ex || '|' || s.bg || '|' || s.cpu || '|' || s.rp || '|' || p.ops || '|' || s.txt
+  FROM s LEFT JOIN p ON p.sql_id = s.sql_id
+ ORDER BY s.bg DESC;
+EXIT
+SQL
+    echo "[load] $(wc -l <"${DSE_IT_LOAD_REPORT}" | tr -d ' ') statements -> ${DSE_IT_LOAD_REPORT}" >&2
 }
 
 cleanup() {
@@ -196,4 +232,5 @@ fi
 if ! vsql_check && [[ ${rc} -eq 0 ]]; then
     rc=1
 fi
+load_report || true
 exit "${rc}"
