@@ -478,8 +478,8 @@ DBA   5. 觀察幾天都乾淨之後，才 DROP SERIAL_ID 與 sequence
 | 設定 | 範圍 | 預設 | 作用 |
 |---|---|---|---|
 | `rewind_window_secs` | 60..604800 | 1800 | DataInit 在快照前回溯的時間（GO-04） |
-| `max_rows` | 100..1000000 | worker 批次大小 | CDC 每次 flush 的列數上限（GO-09） |
-| `max_bytes` | 1 MiB..1 GiB | 64 MiB | CDC 每次 flush 的位元組上限（GO-09） |
+| `max_rows` | 100..500000 | worker 批次大小 | CDC 每次 flush 的列數上限（GO-09） |
+| `max_bytes` | 1 MiB..256 MiB | 64 MiB | CDC 每次 flush 的位元組上限（GO-09） |
 | `poll_interval_ms` | 200..60000 | worker 預設 | CDC 輪詢下限；**執行中的 stream 不需重啟**，約 30 秒內套用（GA-O6） |
 | `poll_max_ms` | 200..300000，且 ≥ poll_interval_ms | 5000 | 閒置退避上限（GA-O6） |
 | `chunk_method` | `sample_block` / `extents` / `histogram` / `index_ffs` | 預設順序 | 快照切塊方法，失敗時仍退回預設順序（GO-06） |

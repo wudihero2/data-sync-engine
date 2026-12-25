@@ -9,9 +9,9 @@ use std::time::Duration;
 pub const MIN_REWIND_WINDOW_SECS: u64 = 60;
 pub const MAX_REWIND_WINDOW_SECS: u64 = 7 * 24 * 3600;
 pub const MIN_MAX_ROWS: u64 = 100;
-pub const MAX_MAX_ROWS: u64 = 1_000_000;
+pub const MAX_MAX_ROWS: u64 = 500_000;
 pub const MIN_MAX_BYTES: u64 = 1024 * 1024;
-pub const MAX_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// Floor of a stream's poll interval (every step queries the source at least once).
 pub const MIN_POLL_INTERVAL_MS: u64 = 200;
 pub const MAX_POLL_INTERVAL_MS: u64 = 60_000;
