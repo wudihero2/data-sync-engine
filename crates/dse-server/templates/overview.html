@@ -103,4 +103,40 @@
     </table>
   </div>
 </div>
+
+<div class="row g-3 mt-1">
+  <div class="col-lg-6">
+    <div class="cc-panel">
+      <div class="cc-panel-head px-3 py-2 border-bottom fw-semibold">{{ t.ov_sources_health }}</div>
+      <table class="table cc-table align-middle mb-0">
+        <thead><tr><th>{{ t.src_name }}</th><th>{{ t.src_dict_level }}</th><th>{{ t.ov_seen_by }}</th></tr></thead>
+        <tbody>
+          {% if source_health.is_empty() %}
+          <tr><td colspan="3" class="text-center cc-muted py-3">{{ t.empty }}</td></tr>
+          {% else %}
+          {% for s in source_health %}
+          <tr><td class="cc-mono">{{ s.name }}</td><td class="cc-mono">{{ s.dict_level }}</td><td class="cc-mono">{% if s.seen.is_empty() %}{{ t.src_no_health }}{% else %}{{ s.seen }}{% endif %}{% if s.stale && !s.seen.is_empty() %} <span class="cc-tag cc-tag-warning">{{ t.src_stale }}</span>{% endif %}</td></tr>
+          {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="col-lg-6">
+    <div class="cc-panel">
+      <div class="cc-panel-head px-3 py-2 border-bottom fw-semibold">{{ t.ov_failed_jobs }}</div>
+      <table class="table cc-table align-middle mb-0">
+        <tbody>
+          {% if failed_jobs.is_empty() %}
+          <tr><td class="text-center cc-muted py-3">{{ t.ov_no_failed_jobs }}</td></tr>
+          {% else %}
+          {% for j in failed_jobs %}
+          <tr><td class="cc-mono">{{ j.job_id }}</td><td class="cc-mono">{{ j.table }}</td><td>{{ j.failure_reason }}</td></tr>
+          {% endfor %}
+          {% endif %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
 {% endblock %}

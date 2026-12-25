@@ -208,3 +208,9 @@ mod live {
         cleanup(&s, &root).await;
     }
 }
+
+/// DQ results persist in the S3 meta store (bounded ring per table, no config bump).
+#[tokio::test]
+async fn memory_meta_store_keeps_dq_results() {
+    dse_dq::sink::conformance(std::sync::Arc::new(memory().config_store())).await;
+}

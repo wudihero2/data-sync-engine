@@ -915,6 +915,19 @@ impl DynamicPipelineLoader {
         }
     }
 
+    /// What each loaded source knows (dictionary level, `LAST_ANALYZED`), from memory only; the
+    /// rate-bounded publishing is in [`crate::source_health::SourceHealthPublisher`].
+    pub async fn source_health_snapshots(
+        &self,
+        worker_id: &str,
+    ) -> Vec<(String, dse_core::SourceHealth)> {
+        let guard = self.sources.lock().await;
+        guard
+            .iter()
+            .map(|(n, s)| (n.clone(), s.client().health_snapshot(worker_id)))
+            .collect()
+    }
+
     pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
         {
             let guard = self.sources.lock().await;
@@ -2080,6 +2093,69 @@ mod tests {
             "peak active Oracle sessions {} exceeded cap {CAP}",
             peak.load(Ordering::SeqCst)
         );
+    }
+
+    /// The snapshot carries the dictionary level a source resolved (memory only, no Oracle).
+    #[tokio::test]
+    async fn snapshots_source_health_from_memory() {
+        use dse_source_oracle::{DictLevel, DictView};
+        let local = Arc::new(Local::default());
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let secrets: Arc<dyn SecretProvider> = Arc::new(dse_ops::EnvSecretProvider::new());
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let loader = DynamicPipelineLoader::new(
+            repo,
+            doris,
+            Arc::clone(&secrets),
+            "log",
+            "raw",
+            "raw_v",
+            DdlOptions::default(),
+        );
+        let mk = |name: &str| {
+            OracleEngineSource::new(OracleClient::new(
+                OracleConnector::new(
+                    OracleConfig::new(name, "127.0.0.1:1521/X", "U", "env:P", "UTC"),
+                    Arc::clone(&secrets),
+                )
+                .unwrap(),
+            ))
+        };
+        let known = mk("MFGA");
+        known
+            .client()
+            .dict_resolver()
+            .insert_cached(DictView::Tables, DictLevel::All);
+        loader.sources.lock().await.insert("MFGA".into(), known);
+        loader
+            .sources
+            .lock()
+            .await
+            .insert("MFGB".into(), mk("MFGB"));
+
+        let snaps = loader.source_health_snapshots("w1").await;
+        let with_level: Vec<_> = snaps
+            .iter()
+            .filter(|(_, h)| h.dict_level.is_some())
+            .collect();
+        assert_eq!(
+            with_level.len(),
+            1,
+            "only the source that read the dictionary has a level"
+        );
+        assert_eq!(with_level[0].0, "MFGA");
+        assert_eq!(with_level[0].1.dict_level.as_deref(), Some("ALL"));
+        assert_eq!(with_level[0].1.worker_id, "w1");
+        let _ = local;
     }
 
     #[tokio::test]

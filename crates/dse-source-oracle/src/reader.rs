@@ -122,6 +122,35 @@ impl OracleClient {
         &self.connector
     }
 
+    /// Dictionary level and `LAST_ANALYZED` of the tables held in the caches. Reads memory only:
+    /// no Oracle statement is issued.
+    pub fn health_snapshot(&self, worker_id: &str) -> dse_core::SourceHealth {
+        let level = |l: crate::DictLevel| l.prefix().trim_end_matches('_').to_string();
+        dse_core::SourceHealth {
+            published_at: chrono::Utc::now(),
+            worker_id: worker_id.to_string(),
+            dict_level: self.resolver.summary_level().map(level),
+            dict_views: self
+                .resolver
+                .cached_levels()
+                .into_iter()
+                .map(|(v, l)| (format!("{v:?}"), level(l)))
+                .collect(),
+            tables: self
+                .meta_cache
+                .peek_all()
+                .into_iter()
+                .map(|m| dse_core::TableAnalyzed {
+                    owner: m.owner,
+                    table: m.table_name,
+                    last_analyzed: m.stats.last_analyzed,
+                    num_rows: m.stats.num_rows,
+                })
+                .collect(),
+        }
+        .bound()
+    }
+
     pub fn dict_resolver(&self) -> &Arc<DictResolver> {
         &self.resolver
     }

@@ -19,6 +19,7 @@ serde.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
+dse-dq = { path = "../dse-dq" }
 dse-core = { path = "../dse-core", features = ["conformance"] }
 proptest.workspace = true
 
