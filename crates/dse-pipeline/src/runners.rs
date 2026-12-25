@@ -81,11 +81,18 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
             outcome(spec, format!("{} rows swapped in", o.rows_written), o)
         }
         JobAction::DataInit(p) => {
-            let o = run_data_init(ctx, t, p, job_id).await?;
+            let o = match run_data_init(ctx, t, p, job_id).await {
+                Ok(o) => o,
+                Err(e) => {
+                    alert_data_init_failed(ctx, t, job_id, &e).await;
+                    return Err(e);
+                }
+            };
             outcome(spec, format!("swapped, {} live rows", o.live_rows), o)
         }
         JobAction::SwitchSource(p) => {
             let o = run_switch_source(ctx, t, p, job_id).await?;
+            alert_switch_done(ctx, t, job_id, &o).await;
             outcome(
                 spec,
                 format!("now on {} epoch {}", o.new_source, o.new_epoch),
@@ -130,6 +137,61 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
+
+/// DSE-007 when a DataInit job fails. `Busy` (another operation holds the table) is not a
+/// failure: the work item is retried. The subject names the job, so retries of one job
+/// deduplicate while a newly submitted job alerts again.
+async fn alert_data_init_failed(ctx: &PipelineContext, table: &str, job_id: u64, e: &Error) {
+    if matches!(e, Error::Busy) {
+        return;
+    }
+    let _ = ctx
+        .notifier
+        .alert(
+            dse_core::alert::EngineAlert::DataInitFailure,
+            table,
+            &format!("DataInit failed: {table} (job {job_id})"),
+            &format!(
+                "DataInit job {job_id} of '{table}' failed: {e}. The live raw table is \
+                 swapped only at the end, so it is unaffected unless the swap itself failed; \
+                 check the job log and dse_audit, clean up any leftover __shadow table, then \
+                 resubmit."
+            ),
+        )
+        .await;
+}
+
+/// DSE-008 when a SwitchSource job returns. A retried job of the same switch reports the same
+/// epoch; receivers deduplicate on the subject.
+async fn alert_switch_done(
+    ctx: &PipelineContext,
+    table: &str,
+    job_id: u64,
+    o: &SwitchSourceOutcome,
+) {
+    let _ = ctx
+        .notifier
+        .alert(
+            dse_core::alert::EngineAlert::SwitchSourceDone,
+            table,
+            &format!(
+                "SwitchSource done: {table} now on {} epoch {}",
+                o.new_source, o.new_epoch
+            ),
+            &format!(
+                "SwitchSource job {job_id} of '{table}' switched from {} (epoch {}) to {} \
+                 (epoch {}); the new source is re-read from serial {} (rewind start {} ms). \
+                 Check that its HW advances and run a DQ check.",
+                o.old_source,
+                o.old_epoch,
+                o.new_source,
+                o.new_epoch,
+                o.start_serial_hw,
+                o.rewind_start_ms
+            ),
+        )
+        .await;
+}
 
 /// A shared write slot, waiting with backoff (at most `drain_timeout`) while the gate is full
 /// or closing: a running stream holds a slot during each apply, so a single non-waiting

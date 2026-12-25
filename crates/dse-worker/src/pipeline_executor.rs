@@ -14,6 +14,7 @@ use crate::runtime::{JobExecutor, StubJobExecutor, WorkerAlertRouter};
 use crate::stores::WorkerStores;
 use async_trait::async_trait;
 use chrono::Utc;
+use dse_core::alert::EngineAlert;
 use dse_core::meta_columns::{MetaColumnNames, MetaColumnNamesRevision};
 use dse_core::traits::{
     ConcurrencyLimiter, ConfigStore, Lease, Notifier, SecretProvider, Source, SourceCapabilities,
@@ -156,14 +157,124 @@ impl OracleSlotGuard {
 
 /// Adapts [`WorkerAlertRouter`] (which routes structured `dse-ops` alerts) to the engine's
 /// [`dse_core::traits::Notifier`] trait expected by [`PipelineContext`].
+///
+/// Engine and pipeline code raise [`Notifier::alert`] with an [`EngineAlert`]; the code and
+/// severity come from [`route_engine_alert`] (the runbook section 3 table), never from the
+/// subject text. Identical alerts (same code, table and subject) within
+/// [`BRIDGE_DEDUP_WINDOW`] are sent once.
 #[derive(Clone)]
 pub struct WorkerNotifierBridge {
     alerts: WorkerAlertRouter,
+    recent: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
+}
+
+/// Window in which the bridge sends an identical alert once (a retried job or a stream
+/// that keeps failing the same way).
+pub const BRIDGE_DEDUP_WINDOW: Duration = Duration::from_secs(300);
+/// Dedup keys remembered by the bridge; expired keys are dropped first, then the oldest.
+const BRIDGE_DEDUP_KEYS: usize = 1024;
+
+/// `dse-ops` kind and severity of an engine alert, as documented in `docs/runbook.md`
+/// section 3.
+pub fn route_engine_alert(kind: EngineAlert) -> (AlertKind, AlertSeverity) {
+    match kind {
+        EngineAlert::DataMismatch => (AlertKind::DqDiff, AlertSeverity::Critical),
+        EngineAlert::SuspectHole => (AlertKind::SuspectHole, AlertSeverity::Warning),
+        EngineAlert::LagOverThreshold => (AlertKind::LagOverThreshold, AlertSeverity::Warning),
+        EngineAlert::WriteGateDrainTimeout => {
+            (AlertKind::WriteGateDrainTimeout, AlertSeverity::Critical)
+        }
+        EngineAlert::DorisOverload => (AlertKind::AimdFloorPause, AlertSeverity::Warning),
+        EngineAlert::LeaseLost => (AlertKind::LeaseLost, AlertSeverity::Warning),
+        EngineAlert::DataInitFailure => (AlertKind::DataInitFailure, AlertSeverity::Critical),
+        EngineAlert::SwitchSourceDone => (AlertKind::SwitchSourceDone, AlertSeverity::Info),
+        EngineAlert::StepFailed => (AlertKind::WorkItemFailed, AlertSeverity::Warning),
+        EngineAlert::TimeCaptureRowsDeleted => {
+            (AlertKind::TimeCaptureRowsDeleted, AlertSeverity::Critical)
+        }
+        EngineAlert::TimeCaptureClockStep => {
+            (AlertKind::TimeCaptureClockStep, AlertSeverity::Critical)
+        }
+        EngineAlert::TimeCaptureSeqTie => (AlertKind::TimeCaptureSeqTie, AlertSeverity::Warning),
+        EngineAlert::ReinitRequired => (AlertKind::TableReinitRequired, AlertSeverity::Critical),
+    }
+}
+
+/// Kind and severity of a free-text alert. Only a subject that starts with exactly
+/// `[DSE-nnn] ` names its code: an engine kind routes as [`route_engine_alert`], any other
+/// catalogue code (for example `DSE-009`..`DSE-011`) at its catalogue default severity.
+/// Anything else is `DSE-012` at `warning`, never guessed from words.
+pub fn route_text_subject(subject: &str) -> (AlertKind, AlertSeverity) {
+    if let Some(k) = EngineAlert::from_subject_prefix(subject) {
+        return route_engine_alert(k);
+    }
+    match dse_core::alert::subject_code_prefix(subject).and_then(AlertKind::from_code) {
+        Some(kind) => (kind, kind.default_severity()),
+        None => (AlertKind::WorkItemFailed, AlertSeverity::Warning),
+    }
 }
 
 impl WorkerNotifierBridge {
     pub fn new(alerts: WorkerAlertRouter) -> Self {
-        Self { alerts }
+        Self {
+            alerts,
+            recent: Arc::default(),
+        }
+    }
+
+    /// `true` when `key` was not sent within [`BRIDGE_DEDUP_WINDOW`] (and records it).
+    fn first_in_window(&self, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        if recent
+            .get(key)
+            .is_some_and(|at| now.duration_since(*at) < BRIDGE_DEDUP_WINDOW)
+        {
+            return false;
+        }
+        if recent.len() >= BRIDGE_DEDUP_KEYS {
+            recent.retain(|_, at| now.duration_since(*at) < BRIDGE_DEDUP_WINDOW);
+            if recent.len() >= BRIDGE_DEDUP_KEYS
+                && let Some(oldest) = recent
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(k, _)| k.clone())
+            {
+                recent.remove(&oldest);
+            }
+        }
+        recent.insert(key.to_owned(), now);
+        true
+    }
+
+    async fn emit_routed(
+        &self,
+        kind: AlertKind,
+        severity: AlertSeverity,
+        table: Option<&str>,
+        subject: &str,
+        message: &str,
+    ) {
+        let dedup_key = format!(
+            "pipeline:{}:{}:{subject}",
+            kind.code(),
+            table.unwrap_or("-")
+        );
+        if !self.first_in_window(&dedup_key) {
+            return;
+        }
+        let event = AlertEvent {
+            code: kind.code().to_string(),
+            kind: Some(kind),
+            severity,
+            subject: subject.to_string(),
+            message: message.to_string(),
+            table: table.map(str::to_owned),
+            metadata: BTreeMap::new(),
+            occurred_at: Utc::now(),
+            dedup_key,
+        };
+        self.alerts.emit(&event).await;
     }
 }
 
@@ -216,38 +327,28 @@ impl Notifier for WorkerNotifierBridge {
         Ok(())
     }
 
-    async fn notify(&self, subject: &str, message: &str) -> Result<()> {
-        let lower = subject.to_ascii_lowercase();
-        let (kind, severity) = if lower.contains("dse-013") {
-            (AlertKind::TimeCaptureRowsDeleted, AlertSeverity::Critical)
-        } else if lower.contains("datainit") && lower.contains("fail") {
-            (AlertKind::DataInitFailure, AlertSeverity::Critical)
-        } else if lower.contains("switch") {
-            (AlertKind::SwitchSourceDone, AlertSeverity::Info)
-        } else if lower.contains("drain") || lower.contains("write gate") {
-            (AlertKind::WriteGateDrainTimeout, AlertSeverity::Critical)
-        } else if lower.contains("hole") {
-            (AlertKind::SuspectHole, AlertSeverity::Warning)
-        } else if lower.contains("lease") {
-            (AlertKind::LeaseLost, AlertSeverity::Warning)
-        } else if lower.contains("aimd") || lower.contains("floor") {
-            (AlertKind::AimdFloorPause, AlertSeverity::Warning)
-        } else {
-            (AlertKind::LagOverThreshold, AlertSeverity::Warning)
-        };
+    async fn alert(
+        &self,
+        kind: EngineAlert,
+        table: &str,
+        subject: &str,
+        message: &str,
+    ) -> Result<()> {
+        let (kind, severity) = route_engine_alert(kind);
+        self.emit_routed(kind, severity, Some(table), subject, message)
+            .await;
+        Ok(())
+    }
 
-        let event = AlertEvent {
-            code: kind.code().to_string(),
-            kind: Some(kind),
-            severity,
-            subject: subject.to_string(),
-            message: message.to_string(),
-            table: None,
-            metadata: BTreeMap::new(),
-            occurred_at: Utc::now(),
-            dedup_key: format!("pipeline:{}:{subject}", kind.code()),
-        };
-        self.alerts.emit(&event).await;
+    /// Free text: only a subject that starts with exactly `[DSE-0xx] ` names its code;
+    /// anything else is reported as DSE-012 (warning) rather than guessed from words.
+    async fn notify(&self, subject: &str, message: &str) -> Result<()> {
+        if dse_core::alert::subject_code_prefix(subject).is_none() {
+            tracing::warn!(subject, "unstructured alert without a [DSE-0xx] prefix");
+        }
+        let (kind, severity) = route_text_subject(subject);
+        self.emit_routed(kind, severity, None, subject, message)
+            .await;
         Ok(())
     }
 }
@@ -2582,5 +2683,267 @@ mod tests {
         for s in held {
             s.release().await;
         }
+    }
+}
+
+/// G03: engine alerts route by kind to the code and severity of `docs/runbook.md` section 3.
+#[cfg(test)]
+mod alert_routing_tests {
+    use super::*;
+    use dse_coord_local::Local;
+    use dse_ops::{DeliveryOutcome, EnvSecretProvider, RichNotifier};
+    use std::path::Path;
+
+    /// `code -> severity` of the runbook's section 3 table.
+    fn runbook_severities() -> HashMap<String, String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbook.md");
+        let text = std::fs::read_to_string(path).unwrap();
+        let start = text.find("## 3. ").expect("runbook section 3");
+        let end = text[start..].find("### 3.1").unwrap() + start;
+        let mut out = HashMap::new();
+        for line in text[start..end].lines() {
+            let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cells.len() > 3 && cells[1].starts_with("`DSE-") {
+                out.insert(
+                    cells[1].trim_matches('`').to_string(),
+                    cells[2].trim_matches('`').to_string(),
+                );
+            }
+        }
+        for kind in AlertKind::ALL {
+            assert!(
+                out.contains_key(kind.code()),
+                "runbook section 3 lacks {}",
+                kind.code()
+            );
+        }
+        out
+    }
+
+    /// The runbook default severity of every catalogue code equals the `dse-ops` default
+    /// (`/notifications`, `GET /api/v1/alerts/catalogue`), and every engine kind routes to the
+    /// runbook code and severity. The one documented exception: a CDC stream step error
+    /// (`StepFailed`) is retried by the stream, so it is sent as `DSE-012` at `warning` while
+    /// the `DSE-012` default (a terminal work item failure) is `critical`.
+    #[test]
+    fn every_engine_alert_routes_to_the_runbook_code_and_severity() {
+        let runbook = runbook_severities();
+        for kind in AlertKind::ALL {
+            assert_eq!(
+                runbook.get(kind.code()).map(String::as_str),
+                Some(kind.default_severity().as_str()),
+                "{}: runbook section 3 severity differs from the dse-ops catalogue",
+                kind.code()
+            );
+        }
+        for kind in EngineAlert::ALL {
+            let (alert, severity) = route_engine_alert(kind);
+            assert_eq!(alert.code(), kind.code(), "{kind:?}");
+            let expected = if kind == EngineAlert::StepFailed {
+                "warning"
+            } else {
+                runbook[kind.code()].as_str()
+            };
+            assert_eq!(severity.as_str(), expected, "{kind:?}");
+        }
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/runbook.md"),
+        )
+        .unwrap();
+        let row = text
+            .lines()
+            .find(|l| l.starts_with("| `DSE-012` "))
+            .unwrap();
+        assert!(row.contains("`warning`") && row.contains("CDC"), "{row}");
+    }
+
+    /// Subject or kind -> code and severity, including the subjects G03 found misrouted.
+    #[test]
+    fn subject_and_kind_table() {
+        let cases: [(Option<EngineAlert>, &str, &str, AlertSeverity); 14] = [
+            (
+                None,
+                "[DSE-016] re-initialization required: t",
+                "DSE-016",
+                AlertSeverity::Critical,
+            ),
+            (
+                Some(EngineAlert::ReinitRequired),
+                "re-initialization required: t",
+                "DSE-016",
+                AlertSeverity::Critical,
+            ),
+            (
+                None,
+                "[DSE-009] purge done: t",
+                "DSE-009",
+                AlertSeverity::Info,
+            ),
+            (
+                None,
+                "[DSE-011] dq inconclusive: t",
+                "DSE-011",
+                AlertSeverity::Warning,
+            ),
+            (
+                None,
+                "[DSE-099] unknown code",
+                "DSE-012",
+                AlertSeverity::Warning,
+            ),
+            (
+                None,
+                "[DSE-014] time capture clock stepped back: t",
+                "DSE-014",
+                AlertSeverity::Critical,
+            ),
+            (
+                None,
+                "[DSE-015] time capture __seq tie: t",
+                "DSE-015",
+                AlertSeverity::Warning,
+            ),
+            (None, "CDC error: t", "DSE-012", AlertSeverity::Warning),
+            (
+                None,
+                "DSE time-mode reconcile: t needs DataInit",
+                "DSE-012",
+                AlertSeverity::Warning,
+            ),
+            (
+                None,
+                "lease switch hole drain (no prefix)",
+                "DSE-012",
+                AlertSeverity::Warning,
+            ),
+            (
+                Some(EngineAlert::DataMismatch),
+                "DSE time-mode reconcile: t needs DataInit",
+                "DSE-001",
+                AlertSeverity::Critical,
+            ),
+            (
+                Some(EngineAlert::DorisOverload),
+                "CDC write overload (Doris -235 too many versions): t",
+                "DSE-005",
+                AlertSeverity::Warning,
+            ),
+            (
+                Some(EngineAlert::StepFailed),
+                "CDC error: t",
+                "DSE-012",
+                AlertSeverity::Warning,
+            ),
+            (
+                Some(EngineAlert::TimeCaptureClockStep),
+                "time capture clock stepped back: t",
+                "DSE-014",
+                AlertSeverity::Critical,
+            ),
+        ];
+        for (kind, subject, code, severity) in cases {
+            let routed = match kind {
+                Some(k) => route_engine_alert(k),
+                None => route_text_subject(subject),
+            };
+            assert_eq!((routed.0.code(), routed.1), (code, severity), "{subject}");
+        }
+    }
+
+    /// Engine and pipeline code must raise structured alerts: no free-text `.notify(` calls.
+    #[test]
+    fn engine_and_pipeline_never_send_free_text_alerts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut offenders = Vec::new();
+        let mut stack = vec![root.join("dse-engine/src"), root.join("dse-pipeline/src")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let code = text.split("#[cfg(test)]").next().unwrap_or("");
+                    for (i, line) in code.lines().enumerate() {
+                        let call = line.trim_start();
+                        if call.starts_with(".notify(") || line.contains("notifier.notify(") {
+                            offenders.push(format!("{}:{}", path.display(), i + 1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "free-text notify calls: {offenders:?}"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Recording(Arc<std::sync::Mutex<Vec<AlertEvent>>>);
+
+    #[async_trait]
+    impl RichNotifier for Recording {
+        fn channel_name(&self) -> &str {
+            "recording"
+        }
+        async fn send_alert(&self, event: &AlertEvent) -> Result<DeliveryOutcome> {
+            self.0.lock().unwrap().push(event.clone());
+            Ok(DeliveryOutcome::Sent { attempts: 1 })
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_sends_the_routed_event_once_per_window() {
+        let rec = Recording::default();
+        let router = WorkerAlertRouter::new(
+            ConfigRepo::new(Arc::new(Local::default())),
+            vec![],
+            Arc::new(EnvSecretProvider::new()),
+        )
+        .with_extra_notifier(Arc::new(rec.clone()));
+        let bridge = WorkerNotifierBridge::new(router);
+        for _ in 0..3 {
+            bridge
+                .alert(
+                    EngineAlert::DataInitFailure,
+                    "t1",
+                    "DataInit failed: t1",
+                    "x",
+                )
+                .await
+                .unwrap();
+        }
+        bridge
+            .alert(
+                EngineAlert::DataInitFailure,
+                "t2",
+                "DataInit failed: t2",
+                "x",
+            )
+            .await
+            .unwrap();
+        bridge
+            .notify("[DSE-014] time capture clock stepped back: t1", "y")
+            .await
+            .unwrap();
+        let events = rec.0.lock().unwrap().clone();
+        let got: Vec<(&str, AlertSeverity, Option<&str>)> = events
+            .iter()
+            .map(|e| (e.code.as_str(), e.severity, e.table.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("DSE-007", AlertSeverity::Critical, Some("t1")),
+                ("DSE-007", AlertSeverity::Critical, Some("t2")),
+                ("DSE-014", AlertSeverity::Critical, None),
+            ]
+        );
+        // The dedup map stays bounded.
+        for i in 0..(BRIDGE_DEDUP_KEYS + 10) {
+            assert!(bridge.first_in_window(&format!("k{i}")));
+        }
+        assert!(bridge.recent.lock().unwrap().len() <= BRIDGE_DEDUP_KEYS);
     }
 }

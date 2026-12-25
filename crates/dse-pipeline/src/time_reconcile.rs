@@ -316,7 +316,9 @@ pub async fn run_reconcile_time(
             );
             let _ = ctx
                 .notifier
-                .notify(
+                .alert(
+                    dse_core::alert::EngineAlert::DataMismatch,
+                    table,
                     &format!("DSE time-mode reconcile: {table} needs DataInit"),
                     &format!(
                         "{missing} settled queue rows of {table} (epoch {epoch}) are missing from \

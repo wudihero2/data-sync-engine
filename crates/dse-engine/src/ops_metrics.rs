@@ -20,6 +20,12 @@
 //! - `dse_dq_status{table,check}`: latest DQ result this process produced for the pair
 //!   (`0` pass, `1` lag, `2` diff, `3` error, `4` inconclusive). Labels are bounded to the tables
 //!   and checks whose DQ jobs ran in this process.
+//! - `dse_aimd_backoff_total{table}`: AIMD backoffs after a Doris `MEM_LIMIT_EXCEEDED` (each
+//!   halving, floor retry or floor pause counts once), and `dse_oom_paused{table}`: `1` while
+//!   the table is paused after an OOM at the AIMD floor (DSE-005). The current AIMD batch size
+//!   ([`aimd_batch_sizes`]) is rendered by the worker as `dse_batch_size_current{table}`.
+//! - [`stream_lease_lost_total`]: CDC streams of this process that lost their table lease;
+//!   the worker adds it to `dse_worker_lease_lost_total`.
 //! - `dse_leader{mode}` / `dse_leader_term{mode}`: whether this process holds the coordination
 //!   leadership (`1`/`0`) and the highest leader term it observed, set by the coordination
 //!   backend (`dse-coord-k8s` sets `mode="k8s"` after every election step). Absent until set.
@@ -66,6 +72,68 @@ static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTree
 /// `table -> (lag seconds, unsettled buckets, paused)` of time-capture streams in this process.
 static TIME_CAPTURE: Mutex<BTreeMap<String, (f64, u64, bool)>> = Mutex::new(BTreeMap::new());
 static TIME_SEQ_TIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+/// `table -> AIMD state` of the CDC streams running in this process.
+static AIMD: Mutex<BTreeMap<String, AimdMetrics>> = Mutex::new(BTreeMap::new());
+static STREAM_LEASE_LOST: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Default, Clone, Copy)]
+struct AimdMetrics {
+    batch_size: Option<u64>,
+    backoffs: u64,
+    oom_paused: bool,
+}
+
+fn with_aimd<R>(f: impl FnOnce(&mut BTreeMap<String, AimdMetrics>) -> R) -> R {
+    let mut g = AIMD.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut g)
+}
+
+/// The current AIMD batch size of `table`'s stream.
+pub fn set_aimd_batch_size(table: &str, size: u64) {
+    with_aimd(|m| {
+        let e = m.entry(table.to_string()).or_default();
+        if e.batch_size != Some(size) {
+            e.batch_size = Some(size);
+        }
+    });
+}
+
+/// `table`'s stream backed off after a Doris OOM.
+pub fn record_aimd_backoff(table: &str) {
+    with_aimd(|m| m.entry(table.to_string()).or_default().backoffs += 1);
+}
+
+/// Whether `table` is paused after an OOM at the AIMD floor.
+pub fn set_oom_paused(table: &str, paused: bool) {
+    with_aimd(|m| m.entry(table.to_string()).or_default().oom_paused = paused);
+}
+
+/// `(batch size, backoffs, oom paused)` of `table`, if its stream reported any.
+pub fn aimd_state(table: &str) -> Option<(Option<u64>, u64, bool)> {
+    with_aimd(|m| {
+        m.get(table)
+            .map(|a| (a.batch_size, a.backoffs, a.oom_paused))
+    })
+}
+
+/// Current AIMD batch size per table (streams of this process).
+pub fn aimd_batch_sizes() -> Vec<(String, u64)> {
+    with_aimd(|m| {
+        m.iter()
+            .filter_map(|(t, a)| a.batch_size.map(|b| (t.clone(), b)))
+            .collect()
+    })
+}
+
+/// A CDC stream of this process lost its table lease.
+pub fn record_stream_lease_lost() {
+    STREAM_LEASE_LOST.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn stream_lease_lost_total() -> u64 {
+    STREAM_LEASE_LOST.load(Ordering::Relaxed)
+}
+
 static DQ_STATUS: Mutex<BTreeMap<(String, String), u8>> = Mutex::new(BTreeMap::new());
 /// `(mode, node id) -> (is_leader, observed term, snapshot loading)`; one node per worker in production, several
 /// in tests that run many nodes in one process.
@@ -271,6 +339,9 @@ pub fn forget_table(table: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(table);
+    with_aimd(|m| {
+        m.remove(table);
+    });
 }
 
 /// `(open_seconds, close_failures)` reported for `table`, if any.
@@ -411,6 +482,32 @@ pub fn render_prometheus() -> String {
             out.push_str(&format!(
                 "dse_cdc_time_seq_ties_total{{table=\"{}\"}} {n}\n",
                 escape_label(table)
+            ));
+        }
+    }
+    let aimd: Vec<(String, AimdMetrics)> =
+        with_aimd(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect());
+    if !aimd.is_empty() {
+        out.push_str(
+            "# HELP dse_aimd_backoff_total AIMD backoffs after a Doris MEM_LIMIT_EXCEEDED per table.\n",
+        );
+        out.push_str("# TYPE dse_aimd_backoff_total counter\n");
+        for (table, a) in &aimd {
+            out.push_str(&format!(
+                "dse_aimd_backoff_total{{table=\"{}\"}} {}\n",
+                escape_label(table),
+                a.backoffs
+            ));
+        }
+        out.push_str(
+            "# HELP dse_oom_paused Table paused after an OOM at the AIMD floor (1/0, DSE-005).\n",
+        );
+        out.push_str("# TYPE dse_oom_paused gauge\n");
+        for (table, a) in &aimd {
+            out.push_str(&format!(
+                "dse_oom_paused{{table=\"{}\"}} {}\n",
+                escape_label(table),
+                u8::from(a.oom_paused)
             ));
         }
     }
@@ -655,6 +752,37 @@ mod tests {
         }
         assert_eq!(switch_hole_state(t), None);
         assert!(line_value(&render_prometheus(), fails).is_none());
+    }
+
+    #[test]
+    fn aimd_series_are_typed_per_table_and_forgotten_with_the_stream() {
+        let t = "ops_aimd_test";
+        set_aimd_batch_size(t, 500);
+        record_aimd_backoff(t);
+        record_aimd_backoff(t);
+        set_oom_paused(t, true);
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_aimd_backoff_total counter\n"));
+        assert!(text.contains("# TYPE dse_oom_paused gauge\n"));
+        assert_eq!(
+            line_value(&text, "dse_aimd_backoff_total{table=\"ops_aimd_test\"} "),
+            Some(2.0)
+        );
+        assert_eq!(
+            line_value(&text, "dse_oom_paused{table=\"ops_aimd_test\"} "),
+            Some(1.0)
+        );
+        assert!(aimd_batch_sizes().contains(&(t.to_string(), 500)));
+        set_oom_paused(t, false);
+        assert_eq!(aimd_state(t), Some((Some(500), 2, false)));
+        {
+            let _scope = TableMetricsScope(t.to_string());
+        }
+        assert_eq!(aimd_state(t), None);
+        assert!(!render_prometheus().contains("ops_aimd_test"));
+        let lost = stream_lease_lost_total();
+        record_stream_lease_lost();
+        assert!(stream_lease_lost_total() > lost);
     }
 
     #[test]

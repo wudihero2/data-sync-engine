@@ -76,6 +76,10 @@ pub struct CdcStreamConfig {
     pub aimd_floor_backoff: Duration,
     /// The distributed stream emits the alert after saving the pause and its recovery state.
     pub notify_oom_pause: bool,
+    /// Raise DSE-003 once when the stream falls this far behind (serial: clock minus the
+    /// coverage point; time capture: `dse_cdc_time_lag_seconds`). It re-arms after the lag
+    /// drops below half of it. `None` disables the alert.
+    pub lag_alert_after: Option<Duration>,
     /// Time-capture knobs, used when `schema.capture_mode` is `Time` (the schema decides the
     /// mode; serial tables ignore this).
     pub time_capture: TimeCaptureConfig,
@@ -109,10 +113,20 @@ impl CdcStreamConfig {
             aimd_floor_retries: DEFAULT_OOM_FLOOR_RETRIES,
             aimd_floor_backoff: DEFAULT_OOM_FLOOR_BACKOFF,
             notify_oom_pause: true,
+            lag_alert_after: Some(DEFAULT_LAG_ALERT_AFTER),
             time_capture: TimeCaptureConfig::default(),
         }
     }
 }
+
+/// Default DSE-003 threshold (matches the Prometheus rule `DseTableLagHigh`).
+pub const DEFAULT_LAG_ALERT_AFTER: Duration = Duration::from_secs(600);
+/// Suspect-hole and lag alerts are evaluated at most this often (engine clock).
+const STREAM_ALERT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// Hole spans already alerted (DSE-002) that are remembered; older ones are forgotten first.
+const MAX_ALERTED_HOLES: usize = 1024;
+/// Hole spans listed in one DSE-002 message.
+const ALERT_HOLES_LISTED: usize = 5;
 
 /// One polled CDC row: its CDC columns plus where its source columns live.
 #[derive(Debug, Clone, Copy)]
@@ -266,6 +280,17 @@ pub struct CdcStreamJob {
     time: Option<Box<time_mode::TimeRun>>,
     /// Engine clock of the last DSE-015 (`__seq` tie) alert; at most one per hour.
     time_tie_alerted_at: Option<Duration>,
+    /// Engine clock when this job started (lag base before the first coverage point).
+    started_at: Duration,
+    /// Engine clock of the last suspect-hole / lag evaluation.
+    alerts_checked_at: Option<Duration>,
+    /// Hole spans already reported as suspect (DSE-002), oldest first.
+    alerted_holes: Vec<(u64, u64)>,
+    /// DSE-003 was raised and the lag has not dropped below half the threshold since.
+    lag_alerted: bool,
+    /// Like `coverage_ms`, but ignoring suspect holes (re-read only every 15 minutes): the
+    /// DSE-003 lag base. In memory only.
+    tail_coverage_ms: Option<i64>,
     /// Drops this table's switch-hole metrics when the stream is dropped.
     _metrics_scope: TableMetricsScope,
 }
@@ -355,6 +380,11 @@ impl CdcStreamJob {
             switch_hole_error: None,
             time,
             time_tie_alerted_at: None,
+            started_at: now,
+            alerts_checked_at: None,
+            alerted_holes: Vec::new(),
+            lag_alerted: false,
+            tail_coverage_ms: None,
             _metrics_scope: scope,
         }))
     }
@@ -427,15 +457,24 @@ impl CdcStreamJob {
     /// of `step_start` and the oldest hole read: a hole skipped by this step still counts
     /// only from when it was last read.
     fn mark_covered(&mut self, step_start: Duration, max_serial: Option<u64>) {
+        if !self.pending_buffer.is_empty()
+            || self.tracker.high_watermark() < max_serial.unwrap_or(0)
+        {
+            return;
+        }
+        let to_ms = |d: Duration| i64::try_from(d.as_millis()).unwrap_or(i64::MAX);
+        if let Some(fresh) = self
+            .tracker
+            .fresh_holes_read_since(self.clock.now(), self.cfg.hole_suspect_after)
+        {
+            let ms = to_ms(step_start.min(fresh));
+            self.tail_coverage_ms = Some(self.tail_coverage_ms.map_or(ms, |c| c.max(ms)));
+        }
         let Some(holes_read) = self.tracker.holes_read_since() else {
             return;
         };
-        if self.pending_buffer.is_empty()
-            && self.tracker.high_watermark() >= max_serial.unwrap_or(0)
-        {
-            let ms = i64::try_from(step_start.min(holes_read).as_millis()).unwrap_or(i64::MAX);
-            self.coverage_ms = Some(self.coverage_ms.map_or(ms, |c| c.max(ms)));
-        }
+        let ms = to_ms(step_start.min(holes_read));
+        self.coverage_ms = Some(self.coverage_ms.map_or(ms, |c| c.max(ms)));
     }
 
     pub fn schema(&self) -> &Arc<TableSchema> {
@@ -590,6 +629,131 @@ impl CdcStreamJob {
     /// Set `skip_checkpoint_save = true` in tests/simulations to simulate a pod crash right
     /// after writing Doris and before persisting the checkpoint (Scenario C).
     pub async fn step_once(&mut self, skip_checkpoint_save: bool) -> Result<CdcStepOutcome> {
+        let out = self.step_inner(skip_checkpoint_save).await;
+        ops_metrics::set_aimd_batch_size(&self.cfg.table, self.aimd.size());
+        match &out {
+            Ok(CdcStepOutcome::PausedOnOom) => ops_metrics::set_oom_paused(&self.cfg.table, true),
+            Ok(CdcStepOutcome::Processed { .. }) => {
+                ops_metrics::set_oom_paused(&self.cfg.table, false);
+                self.check_stream_alerts().await;
+            }
+            Ok(CdcStepOutcome::Idle | CdcStepOutcome::EnqueuedBacklogSplits(_)) => {
+                self.check_stream_alerts().await;
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// DSE-002 once per hole that turned suspect and DSE-003 once per lag excursion, evaluated
+    /// at most every [`STREAM_ALERT_CHECK_INTERVAL`] (in-memory state only, no I/O but the
+    /// alert itself).
+    async fn check_stream_alerts(&mut self) {
+        let now = self.clock.now();
+        if self
+            .alerts_checked_at
+            .is_some_and(|at| now >= at && now - at < STREAM_ALERT_CHECK_INTERVAL)
+        {
+            return;
+        }
+        self.alerts_checked_at = Some(now);
+        let overlaps = |a: (u64, u64), b: (u64, u64)| a.0 <= b.1 && b.0 <= a.1;
+
+        // Holes: forget alerted spans that closed, report suspect spans not reported yet.
+        let open = self.tracker.holes();
+        self.alerted_holes
+            .retain(|&a| open.iter().any(|(&s, h)| overlaps(a, (s, h.end))));
+        let fresh: Vec<(u64, u64)> = self
+            .tracker
+            .suspect(now, self.cfg.hole_suspect_after)
+            .into_iter()
+            .filter(|&h| !self.alerted_holes.iter().any(|&a| overlaps(a, h)))
+            .collect();
+        if !fresh.is_empty() {
+            self.alerted_holes.extend(fresh.iter().copied());
+            let excess = self.alerted_holes.len().saturating_sub(MAX_ALERTED_HOLES);
+            self.alerted_holes.drain(..excess);
+            let listed: Vec<String> = fresh
+                .iter()
+                .take(ALERT_HOLES_LISTED)
+                .map(|(a, b)| format!("{a}..={b}"))
+                .collect();
+            let _ = self
+                .notifier
+                .alert(
+                    dse_core::alert::EngineAlert::SuspectHole,
+                    &self.cfg.table,
+                    &format!(
+                        "CDC suspect hole: {} ({}..={})",
+                        self.cfg.table, fresh[0].0, fresh[0].1
+                    ),
+                    &format!(
+                        "Table '{}' on {}: {} serial hole(s) stayed open longer than {:?} \
+                         (first: {}). Check for long-running or rolled-back transactions \
+                         (runbook 4.4). Each hole is reported once.",
+                        self.cfg.table,
+                        self.source.source_name(),
+                        fresh.len(),
+                        self.cfg.hole_suspect_after,
+                        listed.join(", ")
+                    ),
+                )
+                .await;
+        }
+
+        // Lag.
+        let Some(threshold) = self.cfg.lag_alert_after else {
+            return;
+        };
+        let lag = if self.time.is_some() {
+            ops_metrics::time_capture_state(&self.cfg.table)
+                .map(|(secs, _, _)| Duration::from_secs_f64(secs.max(0.0)))
+        } else {
+            let base = self.tail_coverage_ms.map_or(self.started_at, |c| {
+                Duration::from_millis(u64::try_from(c).unwrap_or(0))
+            });
+            Some(now.saturating_sub(base))
+        };
+        let Some(lag) = lag else {
+            return;
+        };
+        if lag <= threshold / 2 {
+            self.lag_alerted = false;
+        } else if lag > threshold && !self.lag_alerted {
+            self.lag_alerted = true;
+            let _ = self
+                .notifier
+                .alert(
+                    dse_core::alert::EngineAlert::LagOverThreshold,
+                    &self.cfg.table,
+                    // One subject per excursion (engine clock of the alert), so the worker's
+                    // 5-minute dedup never hides a new excursion; the hysteresis above bounds
+                    // it to one alert per excursion.
+                    &format!(
+                        "CDC lag over threshold: {} (at {} s)",
+                        self.cfg.table,
+                        now.as_secs()
+                    ),
+                    &format!(
+                        "Table '{}' on {}: the stream is {} s behind (threshold {} s). This \
+                         alert repeats only after the lag drops below half the threshold.",
+                        self.cfg.table,
+                        self.source.source_name(),
+                        lag.as_secs(),
+                        threshold.as_secs()
+                    ),
+                )
+                .await;
+        }
+    }
+
+    /// One AIMD reaction to a Doris OOM, counted in `dse_aimd_backoff_total{table}`.
+    fn aimd_oom(&mut self) -> OomAction {
+        ops_metrics::record_aimd_backoff(&self.cfg.table);
+        self.aimd.oom()
+    }
+
+    async fn step_inner(&mut self, skip_checkpoint_save: bool) -> Result<CdcStepOutcome> {
         if self.shutdown.is_shutdown() {
             return Ok(CdcStepOutcome::Shutdown);
         }
@@ -741,7 +905,7 @@ impl CdcStreamJob {
                     offset += chunk_len;
                 }
                 Err(err) if is_oom_error(&err) => {
-                    match self.aimd.oom() {
+                    match self.aimd_oom() {
                         OomAction::Retry => {
                             // Re-slice from same `offset` with halved AIMD batch size!
                             continue;
@@ -901,7 +1065,9 @@ impl CdcStreamJob {
         );
         let _ = self
             .notifier
-            .notify(
+            .alert(
+                dse_core::alert::EngineAlert::SwitchSourceDone,
+                &audit.table,
                 &format!("SwitchSource hole closed: {}", audit.table),
                 &format!(
                     "Table '{}' on {} (epoch {}): closed serials {}..={} (open spans {:?}) \

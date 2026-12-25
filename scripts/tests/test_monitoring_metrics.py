@@ -123,6 +123,20 @@ class MonitoringMetricsConsistencyTest(unittest.TestCase):
                 f"dashboard {loc} references unknown metric(s) {unknown} in `{expr}`",
             )
 
+    def test_dse_ops_catalogue_lists_every_exported_metric(self):
+        """`dse_ops::EXPORTED_METRICS` (the catalogue the Helm rule test checks against) must
+        name exactly the metrics with a `# TYPE` line in the source."""
+        src = (ROOT / "crates" / "dse-ops" / "src" / "catalogue.rs").read_text(encoding="utf-8")
+        start = src.index("pub const EXPORTED_METRICS")
+        block = src[start : src.index("];", start)]
+        listed = set(re.findall(r'"(dse_[a-z0-9_]+)"', block))
+        exported = set(exported_metrics())
+        self.assertEqual(sorted(exported - listed), [], "exported but not in the catalogue")
+        self.assertEqual(sorted(listed - exported), [], "in the catalogue but not exported")
+        for name in ("dse_aimd_backoff_total", "dse_oom_paused", "dse_batch_size_current"):
+            self.assertIn(name, exported)
+
+
 # Names that docs mention only to say they do NOT exist (add here, with the doc that says so).
 DOC_NONEXISTENT_METRICS: set[str] = set()
 # A doc token counts as a metric reference when it has a metric-style suffix or a label selector;

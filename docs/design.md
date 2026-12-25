@@ -398,7 +398,7 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 | `dse_table_holes{table}` / `dse_table_suspect_holes{table}` | 目前缺號數 / 可疑缺號數（serial 表） |
 | `dse_cdc_time_lag_seconds` / `dse_cdc_time_unsettled_buckets` / `dse_cdc_time_paused` / `dse_cdc_time_seq_ties_total` | time capture 表的延遲、未結算 bucket 數、暫停狀態與 `__seq` 平手次數（見 [cdc-time-capture.md](cdc-time-capture.md)） |
 | `dse_oracle_rows_total` | 從 Oracle 讀取的筆數 |
-| `dse_batch_size_current{table}` | 目前 AIMD 批次大小 |
+| `dse_batch_size_current{table}` / `dse_aimd_backoff_total{table}` / `dse_oom_paused{table}` | 目前 AIMD 批次大小 / OOM 退避次數 / OOM 暫停中 |
 | `dse_worker_work_items_failed_total` | worker 工作項目失敗次數 |
 | `dse_dq_status{table,check}` | 0 通過、1 延遲、2 有差異、3 失敗、4 無法判定（沒有比對到資料，不算通過，發 `DSE-011`） |
 | `dse_stage_seconds{stage}` | 各階段耗時直方圖（worker 的 `/metrics`），見 13.3 |

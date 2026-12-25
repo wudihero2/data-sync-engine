@@ -18,6 +18,7 @@ use crate::context::{PipelineContext, PipelineSettings, TableEntry};
 use crate::control::{OpState, PendingOomPause, TableControl};
 use crate::probe::MAX_IDLE_INTERVAL;
 use dse_coord_local::Local;
+use dse_core::alert::EngineAlert;
 use dse_core::traits::{Checkpoint, LeaseStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split};
 use dse_engine::{
@@ -251,6 +252,40 @@ pub(crate) fn resolve_poll_ms(
         .unwrap_or_else(|| u64::try_from(IDLE_MAX_BACKOFF.as_millis()).unwrap_or(5000))
         .max(base);
     (base, ceiling)
+}
+
+/// The alert of a failed CDC step: Doris `-235` (too many versions) is a write overload
+/// (DSE-005, the stream backs off for compaction); anything else is a retried step failure
+/// (DSE-012).
+pub(crate) fn step_error_alert(table: &str, too_many_versions: bool) -> (EngineAlert, String) {
+    if too_many_versions {
+        (
+            EngineAlert::DorisOverload,
+            format!("CDC write overload (Doris -235 too many versions): {table}"),
+        )
+    } else {
+        (EngineAlert::StepFailed, format!("CDC error: {table}"))
+    }
+}
+
+/// Step-error alerts of one failure streak: each kind (DSE-005 for `-235`, DSE-012 for any
+/// other error) is raised once until a step succeeds, so one kind never hides the other.
+#[derive(Debug, Default)]
+pub(crate) struct StepAlerts(Vec<EngineAlert>);
+
+impl StepAlerts {
+    /// `true` the first time `kind` fails in this streak.
+    pub(crate) fn first(&mut self, kind: EngineAlert) -> bool {
+        if self.0.contains(&kind) {
+            return false;
+        }
+        self.0.push(kind);
+        true
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.0.clear();
+    }
 }
 
 fn ms(d: Duration) -> i64 {
@@ -570,6 +605,10 @@ impl CdcHandle {
         if reinit_block.is_some() {
             paused = Some(true);
         }
+        dse_engine::ops_metrics::set_oom_paused(
+            &self.table,
+            paused == Some(true) && snapshot.oom_pause.is_some(),
+        );
         if let Some(paused) = paused
             && paused != self.ctx.pause.is_paused(&self.table)
         {
@@ -677,12 +716,10 @@ impl CdcHandle {
                     let _ = self
                         .ctx
                         .notifier
-                        .notify(
-                            &format!(
-                                "[{}] re-initialization required: {}",
-                                dse_core::identity::REINIT_ALERT_CODE,
-                                self.table
-                            ),
+                        .alert(
+                            EngineAlert::ReinitRequired,
+                            &self.table,
+                            &format!("re-initialization required: {}", self.table),
                             &text,
                         )
                         .await;
@@ -881,7 +918,7 @@ impl CdcHandle {
         let mut ceiling = self.idle_ceiling();
         let mut backoff = RetryBackoff::new(&self.table, poll);
         let mut idle_backoff = idle_backoff(&self.table, poll, ceiling);
-        let mut alerted = false;
+        let mut alerted = StepAlerts::default();
         while !self.is_stopped() && !ctx.shutdown.is_shutdown() {
             let step = self.step().await;
             // `step` runs the configuration watch: a changed poll interval or ceiling takes
@@ -896,12 +933,12 @@ impl CdcHandle {
                 Ok(CdcStepOutcome::Processed { .. } | CdcStepOutcome::EnqueuedBacklogSplits(_)) => {
                     backoff.reset();
                     idle_backoff.reset();
-                    alerted = false;
+                    alerted.reset();
                 }
                 Ok(CdcStepOutcome::Shutdown) => break,
                 Ok(outcome) => {
                     backoff.reset();
-                    alerted = false;
+                    alerted.reset();
                     if !matches!(outcome, CdcStepOutcome::Idle) {
                         idle_backoff.reset();
                     }
@@ -948,6 +985,21 @@ impl CdcHandle {
                     };
                     if lost {
                         tracing::warn!(table = %self.table, "stream lease lost");
+                        dse_engine::ops_metrics::record_stream_lease_lost();
+                        let _ = ctx
+                            .notifier
+                            .alert(
+                                EngineAlert::LeaseLost,
+                                &self.table,
+                                &format!("CDC stream lease lost: {}", self.table),
+                                &format!(
+                                    "Worker {} lost the enumerator lease of '{}' (fenced or \
+                                     renewal failed); the stream stopped here and another \
+                                     worker takes the table over.",
+                                    ctx.worker_id, self.table
+                                ),
+                            )
+                            .await;
                     }
                     let delay = backoff.next_non_oom().max(ctx.settings.lease_ttl / 10);
                     tokio::time::sleep(delay).await;
@@ -960,11 +1012,11 @@ impl CdcHandle {
                         error = %e,
                         "CDC step failed"
                     );
-                    if !alerted {
-                        alerted = true;
+                    let (kind, subject) = step_error_alert(&self.table, too_many_versions);
+                    if alerted.first(kind) {
                         let _ = ctx
                             .notifier
-                            .notify(&format!("CDC error: {}", self.table), &e.to_string())
+                            .alert(kind, &self.table, &subject, &e.to_string())
                             .await;
                     }
                     let delay = backoff.next_for(&e);
@@ -1465,5 +1517,30 @@ mod backoff_tests {
             max_delay >= Duration::from_secs(12),
             "backoff should escalate toward 30 s cap, max seen {max_delay:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod step_alert_tests {
+    use super::*;
+
+    /// Review rv-alerts 6: a `-235` (DSE-005) must not hide a later different error (DSE-012)
+    /// in the same failure streak, and the reverse; each is raised once per streak.
+    #[test]
+    fn each_step_error_kind_alerts_once_per_streak() {
+        let mut a = StepAlerts::default();
+        let (k235, s235) = step_error_alert("t", true);
+        let (kerr, serr) = step_error_alert("t", false);
+        assert_eq!(
+            (k235, kerr),
+            (EngineAlert::DorisOverload, EngineAlert::StepFailed)
+        );
+        assert!(s235.contains("-235") && serr == "CDC error: t");
+        assert!(a.first(k235));
+        assert!(a.first(kerr), "DSE-012 after DSE-005 in one streak");
+        assert!(!a.first(k235));
+        assert!(!a.first(kerr));
+        a.reset();
+        assert!(a.first(kerr));
     }
 }
