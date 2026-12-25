@@ -34,6 +34,7 @@ pub mod purge_preview;
 pub mod replay_estimate;
 pub mod store_select;
 pub mod stores;
+pub mod table_request;
 pub mod tokens;
 pub mod web;
 
@@ -81,6 +82,12 @@ pub use stores::{
     DorisStateSettings, PgApiTokenStore, PgApprovalStore, PgAuditStore, PgSessionStore,
     S3StateSettings, StateStoreConfig, StateStoreMode, StoreBundle, StoreConfig, StoreMode,
     run_console_migrations,
+};
+pub use table_request::{
+    DesiredSyncMode, MAX_BUSINESS_REASON_CHARS, MAX_OPEN_REQUESTS_PER_REQUESTER,
+    MAX_OPEN_REQUESTS_TOTAL, NewTableRequest, OraclePreflightRunner, PREFLIGHT_CACHE_TTL_SECS,
+    PreflightResult, TablePreflightRunner, TableRequest, TableRequestFilter, TableRequestService,
+    TableRequestStatus,
 };
 pub use tokens::{
     API_TOKEN_PREFIX, ApiTokenConfig, ApiTokenRecord, ApiTokenService, ApiTokenStore, ApiTokenView,

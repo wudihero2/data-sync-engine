@@ -350,3 +350,37 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 - **Doris 語句數與點查詢預算**（見 [load-safety.md](load-safety.md)）：Tier 0 測試驗證閒置 CDC 輪詢對 Doris 為 `0` 寫入（`dse-pipeline/tests/cdc_idle_budget.rs`）、單批 `apply` 為 `<= 1` 條 SQL（重試或未知批次安全回退為 `<= 2` 條，`dse-sink-doris/src/apply.rs`）、300 表 checkpoint 批次寫入為 `<= 5` 條 `INSERT`（`dse-state-doris/src/lib.rs`）；Tier 1（`dse-state-doris/tests/doris_it.rs`）以 `EXPLAIN` 驗證 6 張點查詢表走 `SHORT-CIRCUIT` 與舊表冪等升級。
 - **自動化測試分層守門**：`scripts/tier-guard.py`（隨 `scripts/check.sh` 執行，並由 `scripts/tests/test_tier_guard.py` 測試）檢查所有 `crates/*/tests/*.rs`、`[[test]]` 與 live-gated 測試皆明確歸屬 Tier 0／1／2，並檢查 `scripts/it.sh` 與 `scripts/it-artifacts.py` 無漂移（見 [testing.md](testing.md)）。
 - **時間窗浸泡測試（Tier 2）**：`crates/dse-systest/tests/tc_soak_it.rs`（`scripts/systest.sh --tc-soak`）以無 sequence 的 U-only 與條件式 B+U trigger 驅動併發 Oracle 負載（長交易、rollback、PK 變更、突發流量），對照 Doris `raw_v` 做分塊 key+hash 驗證，並提供可選混沌掛鉤（worker 重啟、Oracle session 中斷、`doris-be` 短暫暫停）。
+
+## 自助式資料表同步申請（申請頁）
+
+任何已登入主控台的使用者（包含 `viewer` 唯讀角色）都可以提出資料表同步申請，不需直接擁有設定同步表的權限；維運人員審核通過後會透過既有建表流程建立同步表。
+
+### 提出申請（Web 主控台）
+1. 在左側導覽列點選 **同步申請**（`/requests`），再點選 **提出同步申請**（`/requests/new`）。
+2. 從下拉選單選擇已設定的 Oracle **來源（Source）**。
+3. 填寫 **Oracle Schema (Owner)** 與 **Oracle 資料表名稱**（僅接受合法 Oracle 識別字，不可輸入 SQL）。
+4. 選擇 **期望同步模式**（`cdc`、`batch_incr`、`full` 或「不確定（交由維運評估）」），填寫 **期望資料即時性**、選填的 **目標 Doris 資料庫**、必填的 **業務用途與申請原因**（最多 1000 字）與 **聯絡方式**。
+5. 點選 **送出申請**。每人最多同時保有 20 筆未結案申請（全系統上限 500 筆）。
+
+### 追蹤與撤回申請
+- 在 `/requests` 可檢視自己的所有申請與目前狀態（`已送出`、`已核准`、`已建表`、`已駁回`、`已撤回`）。
+- 申請尚未審核（狀態為 `已送出`）時，可進入明細頁 `/requests/{id}` 點選 **撤回申請**。
+- 維運人員核准並轉為同步表後，狀態會更新為 `已建表`，並於明細頁顯示連往該同步表的按鈕。
+
+### CLI 用法（`dse requests`）
+```bash
+# 提出申請
+dse requests new --source ora_mfga --owner MFGA --table LOT_HIST \
+  --mode cdc --freshness "< 5 min" --doris-db ods_mfg \
+  --reason "良率即時看板" --contact "alice@example.com"
+
+# 列出自己的申請（維運人員可加 --status / --source / --requester）
+dse requests list
+
+# 檢視單筆申請明細
+dse requests show 1
+
+# 撤回自己的申請
+dse requests withdraw 1
+```
+

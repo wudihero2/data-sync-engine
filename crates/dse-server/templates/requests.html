@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}{{ t.nav_requests }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.nav_requests }}</li>
+    </ol>
+  </nav>
+  <div class="cc-pagebar-actions">
+    <a class="btn btn-primary btn-sm" href="/requests/new" data-tour="2" data-tour-title="{{ t.req_new }}" data-tour-text="{{ t.tour_requests_new }}">{{ t.req_new }}</a>
+  </div>
+</div>
+{% endblock %}
+{% block content %}
+{% if can_operate %}
+<div class="cc-panel mb-3">
+  <form method="get" action="/requests" class="d-flex flex-wrap align-items-center gap-2">
+    <select class="form-select form-select-sm w-auto" name="status" aria-label="{{ t.status }}">
+      <option value="">{{ t.req_all_statuses }}</option>
+      <option value="submitted"{% if filter_status == "submitted" %} selected{% endif %}>{{ t.req_status_submitted }}</option>
+      <option value="approved"{% if filter_status == "approved" %} selected{% endif %}>{{ t.req_status_approved }}</option>
+      <option value="created"{% if filter_status == "created" %} selected{% endif %}>{{ t.req_status_created }}</option>
+      <option value="rejected"{% if filter_status == "rejected" %} selected{% endif %}>{{ t.req_status_rejected }}</option>
+      <option value="withdrawn"{% if filter_status == "withdrawn" %} selected{% endif %}>{{ t.req_status_withdrawn }}</option>
+    </select>
+    <select class="form-select form-select-sm w-auto" name="source" aria-label="{{ t.tbl_source }}">
+      <option value="">{{ t.req_all_sources }}</option>
+      {% for src in sources %}
+      <option value="{{ src }}"{% if filter_source == *src %} selected{% endif %}>{{ src }}</option>
+      {% endfor %}
+    </select>
+    <input class="form-control form-control-sm w-auto" name="requester" value="{{ filter_requester }}" placeholder="{{ t.req_requester }}">
+    <label class="form-check-label d-flex align-items-center gap-1 small">
+      <input class="form-check-input" type="checkbox" name="mine_only" value="true"{% if filter_mine_only %} checked{% endif %}>
+      <span>{{ t.req_mine_only }}</span>
+    </label>
+    <button type="submit" class="btn btn-sm btn-outline-primary">{{ t.req_filter }}</button>
+    <a class="btn btn-sm btn-outline-secondary" href="/requests">{{ t.req_clear_filter }}</a>
+  </form>
+</div>
+{% endif %}
+
+<div class="cc-panel" data-tour="1" data-tour-title="{{ t.nav_requests }}" data-tour-text="{{ t.tour_requests_list }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>{{ t.tbl_source }}</th>
+          <th>{{ t.tbl_src_table }}</th>
+          <th>{{ t.req_desired_mode }}</th>
+          <th>{{ t.req_requester }}</th>
+          <th>{{ t.status }}</th>
+          <th>{{ t.req_created_at }}</th>
+          <th class="cc-w-act">{{ t.actions }}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% if items.is_empty() %}
+        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        {% else %}
+        {% for row in items %}
+        <tr>
+          <td class="cc-num">#{{ row.id }}</td>
+          <td>{{ row.source }}</td>
+          <td class="cc-mono">{{ row.src_table }}</td>
+          <td><span class="cc-tag cc-tag-info">{{ row.desired_mode }}</span></td>
+          <td>{{ row.requester }}</td>
+          <td><span class="cc-status {{ row.status_class }}">{{ row.status_label }}</span></td>
+          <td class="cc-mono small">{{ row.created_at }}</td>
+          <td>
+            <div class="d-flex gap-1">
+              <a class="btn btn-sm btn-outline-secondary" href="/requests/{{ row.id }}">{{ t.req_view }}</a>
+              {% if !row.resulting_table.is_empty() %}
+              <a class="btn btn-sm btn-outline-primary" href="/tables/{{ row.resulting_table }}/meta">{{ row.resulting_table }}</a>
+              {% endif %}
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

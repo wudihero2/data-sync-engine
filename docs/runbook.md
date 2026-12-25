@@ -601,3 +601,22 @@ DBA   5. 觀察幾天都乾淨之後，才 DROP SERIAL_ID 與 sequence
 - 來源「測試連線」動作未實作。
 
 測試：`cargo test --offline -p dse-dq sink`、`-p dse-store-sqlite --test sqlite sqlite_store_keeps_dq_results`、`-p dse-state-s3 --test meta memory_meta_store_keeps_dq_results`、`-p dse-server --test dq_console`、`-p dse-worker --lib publishes_source_health`（皆為 tier 0，毫秒等級）。
+
+## 10. Reviewing Self-Service Table Sync Requests（審核同步申請）
+
+Any authenticated user (including `viewer`) can submit a table sync request via `/requests/new` or `dse requests new`. Only `operator` and `admin` roles can view all requests, run preflight, reject, or convert a request into a live `SyncTableConfig`.
+
+### Operator Review Checklist
+1. Open `/requests` and filter by `status=submitted` (or source / requester).
+2. Open `/requests/{id}` and review the business reason, source, `OWNER.TABLE`, desired mode, desired freshness, and target Doris database hint.
+3. **(Optional) Run Oracle Preflight**: click **Run Preflight** (`POST /requests/{id}/preflight`).
+   - Preflight runs fixed-shape, bind-only queries against `ALL_TABLES`, `ALL_CONSTRAINTS` / `ALL_CONS_COLUMNS`, and `ALL_IND_COLUMNS` (bounded to 200 rows per query).
+   - Results are cached for **10 minutes per request** and rate limited to **10 live queries per operator per minute** (HTTP `429` when exceeded).
+   - Inspect whether the table exists, its PK/UK, approximate `NUM_ROWS` / `LAST_ANALYZED`, and whether a usable leading index exists for a likely watermark column (for `batch_incr`).
+4. **Reject or Convert**:
+   - **Reject**: click **Reject** and record a clear `review_note`. Transitions the request to `rejected` and writes `request.reject` to the audit log.
+   - **Convert to Table**: click **Convert to Table**. The modal pre-fills `name`, `source`, `mode`, `src_table`, and (when preflight is cached) `uk_cols` and `seq_column`. Adjust technical fields (mode, CDC table, UK columns, watermark column, tuning, meta overrides) and submit.
+   - **Two-person / self-approval guard**: a requester may **never** approve or convert their own request (canonical username match). Another operator or admin must perform the conversion.
+   - Conversion executes the standard table create path (`config_repo.put_table`, log retention schedule, initial `MetaColumnNamesRevision`, optional bootstrap, and `table.create` audit), then transitions the request to `created` with a link to the table and writes `request.convert` to the audit log.
+5. **Open-request bounds**: open (`submitted` / `approved`) requests are capped at **500 total** and **20 per requester**. If a user hits the cap, ask them to withdraw obsolete requests or review/reject stale ones.
+

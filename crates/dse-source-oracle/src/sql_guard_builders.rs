@@ -115,6 +115,9 @@ fn source_oracle_builders_pass_the_runtime_guard() {
     for (q, _) in sql::build_change_probe_queries(&targets, 32).unwrap() {
         check(&q);
     }
+    check(crate::preflight::PREFLIGHT_TABLE_SQL);
+    check(crate::preflight::PREFLIGHT_CONSTRAINTS_SQL);
+    check(crate::preflight::PREFLIGHT_LEADING_INDEXES_SQL);
 }
 
 #[test]

@@ -21,6 +21,10 @@ use crate::models::{
 use crate::notify::NotificationDispatcher;
 use crate::purge_preview::ComputedPurgePreview;
 use crate::stores::{StoreBundle, StoreMode};
+use crate::table_request::{
+    DesiredSyncMode, NewTableRequest, OraclePreflightRunner, PreflightResult, TableRequest,
+    TableRequestFilter, TableRequestService, TableRequestStatus,
+};
 use crate::tokens::{ApiTokenConfig, ApiTokenService};
 use askama::Template;
 use axum::Extension;
@@ -70,6 +74,7 @@ pub struct AppState {
     pub meta_revisions: Arc<dyn MetaRevisionStore>,
     pub users: UserService,
     pub approvals: ApprovalService,
+    pub table_requests: TableRequestService,
     pub notifications: NotificationDispatcher,
     pub audit: Arc<dyn AuditStore>,
     pub sessions: SessionManager,
@@ -165,7 +170,13 @@ impl AppState {
         let config_repo = ConfigRepo::new(Arc::clone(&bundle.config_store));
         let users = UserService::new(Arc::clone(&bundle.config_store));
         let secrets: Arc<dyn SecretProvider> = Arc::new(ChainSecretProvider::default_standard());
-        let notifications = NotificationDispatcher::new(config_repo.clone(), secrets);
+        let notifications = NotificationDispatcher::new(config_repo.clone(), Arc::clone(&secrets));
+        let table_requests = TableRequestService::new(
+            Arc::clone(&bundle.config_store),
+            config_repo.clone(),
+            Arc::clone(&audit_store),
+            Arc::new(OraclePreflightRunner::new(Arc::clone(&secrets))),
+        );
         let approvals = ApprovalService::with_runtime(
             Arc::clone(&bundle.approval_store),
             Arc::clone(&audit_store),
@@ -194,6 +205,7 @@ impl AppState {
             meta_revisions: bundle.meta_revision_store,
             users,
             approvals,
+            table_requests,
             notifications,
             audit: audit_store,
             sessions,
@@ -243,6 +255,42 @@ impl AppState {
     pub fn with_metrics_refresh(mut self, every: Duration) -> Self {
         self.metrics_refresh = every;
         self
+    }
+
+    /// Replace the Oracle preflight runner (primarily for tests).
+    pub fn with_preflight_runner(
+        mut self,
+        runner: Arc<dyn crate::table_request::TablePreflightRunner>,
+    ) -> Self {
+        self.table_requests = self.table_requests.with_preflight_runner(runner);
+        self
+    }
+
+    /// Fire-and-forget deduplicated notification when a table sync request is submitted.
+    pub(crate) fn notify_table_request_submitted(&self, req: &TableRequest) {
+        let notifications = self.notifications.clone();
+        let mut event = dse_ops::AlertEvent::custom(
+            "table_request.submitted",
+            dse_ops::AlertSeverity::Info,
+            format!(
+                "[DSE] Table sync request #{}: {}.{} ({})",
+                req.id, req.oracle_owner, req.oracle_table, req.source
+            ),
+            format!(
+                "Requester: {}\nSource: {}\nTable: {}.{}\nMode hint: {}\nReason: {}",
+                req.requester,
+                req.source,
+                req.oracle_owner,
+                req.oracle_table,
+                req.desired_mode.as_str(),
+                req.business_reason
+            ),
+        );
+        event.dedup_key = format!("table_request:submitted:{}", req.id);
+        event.table = Some(req.qualified_src_table());
+        tokio::spawn(async move {
+            let _ = notifications.dispatch_alert(&event).await;
+        });
     }
 
     pub(crate) fn next_manual_run_id(&self) -> u64 {
@@ -339,6 +387,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/notifications/{name}/edit", post(notifications_edit))
         .route("/notifications/{name}/toggle", post(notifications_toggle))
         .route("/notifications/{name}/test", post(notifications_test))
+        .route("/requests", get(requests_page).post(requests_create))
+        .route("/requests/new", get(requests_new_page))
+        .route("/requests/{id}", get(requests_detail_page))
+        .route("/requests/{id}/withdraw", post(requests_withdraw))
+        .route("/requests/{id}/reject", post(requests_reject))
+        .route("/requests/{id}/preflight", post(requests_preflight))
+        .route("/requests/{id}/convert", post(requests_convert))
         // JSON API for dse-cli
         .merge(crate::api::api_router())
         .layer(middleware::from_fn_with_state(
@@ -478,6 +533,11 @@ fn check_csrf(expected: &str, provided: &str) -> Result<(), Response> {
 
 async fn build_nav(state: &AppState, auth: &AuthUser) -> NavContext {
     let pending_approvals = state.approvals.pending_count().await.unwrap_or(0);
+    let open_requests = if auth.role.can_operate() {
+        state.table_requests.open_count().await.unwrap_or(0)
+    } else {
+        0
+    };
     let initial = auth
         .session
         .username
@@ -492,6 +552,7 @@ async fn build_nav(state: &AppState, auth: &AuthUser) -> NavContext {
         role: auth.role.as_str(),
         csrf: auth.session.csrf_token.clone(),
         pending_approvals,
+        open_requests,
         can_view_audit: auth.role.can_view_audit(),
         can_admin: auth.role.can_admin(),
     }
@@ -775,6 +836,7 @@ struct NavContext {
     role: &'static str,
     csrf: String,
     pending_approvals: usize,
+    open_requests: usize,
     can_view_audit: bool,
     can_admin: bool,
 }
@@ -5683,6 +5745,898 @@ async fn notifications_test(
                 lang,
                 StatusCode::BAD_REQUEST,
                 Some(e.to_string()),
+                None,
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-service table sync requests (申請頁)
+// ---------------------------------------------------------------------------
+
+struct RequestRowView {
+    id: u64,
+    requester: String,
+    created_at: String,
+    source: String,
+    src_table: String,
+    desired_mode: String,
+    desired_freshness: String,
+    target_doris_db: String,
+    business_reason: String,
+    contact: String,
+    status_label: &'static str,
+    status_class: &'static str,
+    reviewer: String,
+    review_note: String,
+    resulting_table: String,
+}
+
+fn request_status_display(
+    status: TableRequestStatus,
+    t: &'static Strings,
+) -> (&'static str, &'static str) {
+    match status {
+        TableRequestStatus::Submitted => (t.req_status_submitted, "cc-status-warn"),
+        TableRequestStatus::Approved => (t.req_status_approved, "cc-status-on"),
+        TableRequestStatus::Created => (t.req_status_created, "cc-status-on"),
+        TableRequestStatus::Rejected => (t.req_status_rejected, "cc-status-off"),
+        TableRequestStatus::Withdrawn => (t.req_status_withdrawn, "cc-status-off"),
+    }
+}
+
+fn to_request_row_view(r: &TableRequest, t: &'static Strings) -> RequestRowView {
+    let (status_label, status_class) = request_status_display(r.status, t);
+    let desired_mode = match r.desired_mode {
+        DesiredSyncMode::NotSure => t.req_mode_not_sure.to_string(),
+        other => other.as_str().to_string(),
+    };
+    RequestRowView {
+        id: r.id,
+        requester: r.requester.clone(),
+        created_at: r.created_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+        source: r.source.clone(),
+        src_table: r.qualified_src_table(),
+        desired_mode,
+        desired_freshness: if r.desired_freshness.is_empty() {
+            "—".to_string()
+        } else {
+            r.desired_freshness.clone()
+        },
+        target_doris_db: r.target_doris_db.clone().unwrap_or_else(|| "—".to_string()),
+        business_reason: r.business_reason.clone(),
+        contact: if r.contact.is_empty() {
+            "—".to_string()
+        } else {
+            r.contact.clone()
+        },
+        status_label,
+        status_class,
+        reviewer: r.reviewer.clone().unwrap_or_default(),
+        review_note: r.review_note.clone().unwrap_or_default(),
+        resulting_table: r.resulting_table.clone().unwrap_or_default(),
+    }
+}
+
+struct PreflightView {
+    exists: bool,
+    num_rows: String,
+    last_analyzed: String,
+    primary_key: String,
+    unique_keys: String,
+    leading_indexes: String,
+    has_usable_watermark_index: bool,
+    watermark_candidates: String,
+    cached: bool,
+}
+
+fn to_preflight_view(pf: &PreflightResult) -> PreflightView {
+    let r = &pf.report;
+    let uk_str = if r.unique_keys.is_empty() {
+        "—".to_string()
+    } else {
+        r.unique_keys
+            .iter()
+            .map(|cols| format!("({})", cols.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let leading_str = if r.leading_indexes.is_empty() {
+        "—".to_string()
+    } else {
+        r.leading_indexes
+            .iter()
+            .map(|i| format!("{}:{}", i.index_name, i.column_name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let wm_str = r
+        .watermark_index_candidates
+        .iter()
+        .map(|i| format!("{} ({})", i.column_name, i.index_name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    PreflightView {
+        exists: r.exists,
+        num_rows: r
+            .num_rows
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "—".to_string()),
+        last_analyzed: r
+            .last_analyzed
+            .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_else(|| "—".to_string()),
+        primary_key: if r.primary_key.is_empty() {
+            "—".to_string()
+        } else {
+            r.primary_key.join(", ")
+        },
+        unique_keys: uk_str,
+        leading_indexes: leading_str,
+        has_usable_watermark_index: r.has_usable_watermark_index,
+        watermark_candidates: wm_str,
+        cached: pf.cached,
+    }
+}
+
+#[derive(Template)]
+#[template(path = "requests.html")]
+struct RequestsTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    can_operate: bool,
+    sources: Vec<String>,
+    filter_status: String,
+    filter_source: String,
+    filter_requester: String,
+    filter_mine_only: bool,
+    items: Vec<RequestRowView>,
+}
+
+#[derive(Template)]
+#[template(path = "request_new.html")]
+struct RequestNewTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    csrf: String,
+    sources: Vec<String>,
+    form_source: String,
+    form_owner: String,
+    form_table: String,
+    form_mode: String,
+    form_freshness: String,
+    form_doris_db: String,
+    form_reason: String,
+    form_contact: String,
+}
+
+#[derive(Template)]
+#[template(path = "request_detail.html")]
+struct RequestDetailTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    csrf: String,
+    req: RequestRowView,
+    can_operate: bool,
+    can_withdraw: bool,
+    can_reject: bool,
+    can_convert: bool,
+    self_approve_blocked: bool,
+    preflight: Option<PreflightView>,
+    prefill_table_name: String,
+    prefill_mode: String,
+    prefill_uk_cols: String,
+    prefill_seq_col: String,
+    tuning_blank: Vec<TuningFieldView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RequestsFilterQuery {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    requester: String,
+    #[serde(default)]
+    mine_only: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RequestCreateForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    oracle_owner: String,
+    #[serde(default)]
+    oracle_table: String,
+    #[serde(default)]
+    desired_mode: String,
+    #[serde(default)]
+    desired_freshness: String,
+    #[serde(default)]
+    target_doris_db: Option<String>,
+    #[serde(default)]
+    business_reason: String,
+    #[serde(default)]
+    contact: String,
+}
+
+#[derive(Deserialize)]
+struct RequestActionCsrfForm {
+    #[serde(default)]
+    _csrf: String,
+}
+
+#[derive(Deserialize)]
+struct RequestRejectForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    review_note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RequestConvertForm {
+    #[serde(default)]
+    _csrf: String,
+    name: String,
+    source: String,
+    mode: String,
+    src_table: String,
+    #[serde(default)]
+    cdc_table: Option<String>,
+    uk_cols: String,
+    #[serde(default)]
+    seq_column: Option<String>,
+    #[serde(default = "default_off")]
+    group_commit: String,
+    #[serde(default)]
+    two_phase_commit: Option<String>,
+    #[serde(default)]
+    max_wait_ms: Option<String>,
+    #[serde(flatten)]
+    tuning: TuningForm,
+    #[serde(default)]
+    source_columns: Option<String>,
+    #[serde(default)]
+    meta_overrides: Option<String>,
+    #[serde(default)]
+    review_note: Option<String>,
+}
+
+async fn requests_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<RequestsFilterQuery>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let status = if query.status.trim().is_empty() {
+        None
+    } else {
+        TableRequestStatus::parse(&query.status).ok()
+    };
+    let mine_only = parse_checkbox(&query.mine_only);
+    let filter = TableRequestFilter {
+        status,
+        source: opt_non_empty(Some(query.source.clone())),
+        requester: opt_non_empty(Some(query.requester.clone())),
+        mine_only,
+    };
+    let rows = state
+        .table_requests
+        .list(&auth.session.username, auth.role, &filter)
+        .await
+        .unwrap_or_default();
+    let sources: Vec<String> = state
+        .config_repo
+        .list_sources()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.item.name)
+        .collect();
+    let nav = build_nav(&state, &auth).await;
+    let tmpl = RequestsTemplate {
+        t,
+        nav: Some(nav),
+        active: "requests",
+        flash_error: None,
+        flash_ok: None,
+        can_operate: auth.role.can_operate(),
+        sources,
+        filter_status: query.status,
+        filter_source: query.source,
+        filter_requester: query.requester,
+        filter_mine_only: mine_only,
+        items: rows.iter().map(|r| to_request_row_view(r, t)).collect(),
+    };
+    render_template(StatusCode::OK, &tmpl)
+}
+
+async fn render_request_new_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    status: StatusCode,
+    flash_error: Option<String>,
+    form: Option<&RequestCreateForm>,
+) -> Response {
+    let sources: Vec<String> = state
+        .config_repo
+        .list_sources()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.item.name)
+        .collect();
+    let nav = build_nav(state, auth).await;
+    let tmpl = RequestNewTemplate {
+        t,
+        nav: Some(nav),
+        active: "requests",
+        flash_error,
+        flash_ok: None,
+        csrf: auth.session.csrf_token.clone(),
+        sources,
+        form_source: form.map(|f| f.source.clone()).unwrap_or_default(),
+        form_owner: form.map(|f| f.oracle_owner.clone()).unwrap_or_default(),
+        form_table: form.map(|f| f.oracle_table.clone()).unwrap_or_default(),
+        form_mode: form
+            .map(|f| f.desired_mode.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "not_sure".to_string()),
+        form_freshness: form
+            .map(|f| f.desired_freshness.clone())
+            .unwrap_or_default(),
+        form_doris_db: form
+            .and_then(|f| f.target_doris_db.clone())
+            .unwrap_or_default(),
+        form_reason: form.map(|f| f.business_reason.clone()).unwrap_or_default(),
+        form_contact: form.map(|f| f.contact.clone()).unwrap_or_default(),
+    };
+    render_template(status, &tmpl)
+}
+
+async fn requests_new_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    render_request_new_page(&state, &auth, t, StatusCode::OK, None, None).await
+}
+
+async fn requests_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<RequestCreateForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let input = NewTableRequest {
+        source: form.source.clone(),
+        oracle_owner: form.oracle_owner.clone(),
+        oracle_table: form.oracle_table.clone(),
+        desired_mode: form.desired_mode.clone(),
+        desired_freshness: form.desired_freshness.clone(),
+        target_doris_db: form.target_doris_db.clone(),
+        business_reason: form.business_reason.clone(),
+        contact: form.contact.clone(),
+    };
+    match state
+        .table_requests
+        .submit(&auth.session.username, auth.role, input)
+        .await
+    {
+        Ok(req) => {
+            state.notify_table_request_submitted(&req);
+            Redirect::to(&format!("/requests/{}", req.id)).into_response()
+        }
+        Err(e) => {
+            render_request_new_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                Some(&form),
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_request_detail_page(
+    state: &AppState,
+    auth: &AuthUser,
+    t: &'static Strings,
+    req: &TableRequest,
+    status: StatusCode,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    preflight: Option<PreflightResult>,
+) -> Response {
+    let can_operate = auth.role.can_operate();
+    let is_owner = req.is_owned_by(&auth.session.username);
+    let can_withdraw = is_owner && req.status == TableRequestStatus::Submitted;
+    let can_reject = can_operate && req.status.can_transition_to(TableRequestStatus::Rejected);
+    let self_approve_blocked = can_operate && is_owner && req.status.is_open();
+    let can_convert =
+        can_operate && !is_owner && req.status.can_transition_to(TableRequestStatus::Created);
+
+    let pf = match preflight {
+        Some(p) if can_operate => Some(p),
+        None if can_operate => state.table_requests.cached_preflight(req.id).await,
+        _ => None,
+    };
+
+    let prefill_uk_cols = pf
+        .as_ref()
+        .map(|p| {
+            if !p.report.primary_key.is_empty() {
+                p.report.primary_key.join(",")
+            } else if let Some(first_uk) = p.report.unique_keys.first() {
+                first_uk.join(",")
+            } else {
+                String::new()
+            }
+        })
+        .unwrap_or_default();
+    let prefill_seq_col = pf
+        .as_ref()
+        .and_then(|p| p.report.watermark_index_candidates.first())
+        .map(|c| c.column_name.clone())
+        .unwrap_or_default();
+
+    let nav = build_nav(state, auth).await;
+    let tmpl = RequestDetailTemplate {
+        t,
+        nav: Some(nav),
+        active: "requests",
+        flash_error,
+        flash_ok,
+        csrf: auth.session.csrf_token.clone(),
+        req: to_request_row_view(req, t),
+        can_operate,
+        can_withdraw,
+        can_reject,
+        can_convert,
+        self_approve_blocked,
+        preflight: pf.as_ref().map(to_preflight_view),
+        prefill_table_name: req.suggested_table_name(),
+        prefill_mode: req.desired_mode.suggested_table_mode().to_string(),
+        prefill_uk_cols,
+        prefill_seq_col,
+        tuning_blank: tuning_fields(&dse_core::TableTuning::default()),
+    };
+    render_template(status, &tmpl)
+}
+
+async fn requests_detail_page(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let req = match state.table_requests.get(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if !auth.role.can_operate() && !req.is_owned_by(&auth.session.username) {
+        return (StatusCode::FORBIDDEN, t.err_forbidden).into_response();
+    }
+    render_request_detail_page(&state, &auth, t, &req, StatusCode::OK, None, None, None).await
+}
+
+async fn requests_withdraw(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<RequestActionCsrfForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let existing = match state.table_requests.get(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if !existing.is_owned_by(&auth.session.username) {
+        return (StatusCode::FORBIDDEN, t.err_forbidden).into_response();
+    }
+    match state
+        .table_requests
+        .withdraw(id, &auth.session.username, auth.role)
+        .await
+    {
+        Ok(_) => Redirect::to(&format!("/requests/{id}")).into_response(),
+        Err(e) => {
+            render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &existing,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn requests_reject(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<RequestRejectForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    match state
+        .table_requests
+        .reject(
+            id,
+            &auth.session.username,
+            auth.role,
+            form.review_note.as_deref(),
+        )
+        .await
+    {
+        Ok(_) => Redirect::to(&format!("/requests/{id}")).into_response(),
+        Err(Error::NotFound) => (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(e) => {
+            let Some(existing) = state.table_requests.get(id).await.ok().flatten() else {
+                return (StatusCode::NOT_FOUND, "not found").into_response();
+            };
+            render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &existing,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn requests_preflight(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<RequestActionCsrfForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let req = match state.table_requests.get(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    match state
+        .table_requests
+        .run_preflight(id, &auth.session.username, auth.role)
+        .await
+    {
+        Ok(pf) => {
+            render_request_detail_page(&state, &auth, t, &req, StatusCode::OK, None, None, Some(pf))
+                .await
+        }
+        Err(Error::Busy) => {
+            render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &req,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("preflight rate limit exceeded; retry shortly".into()),
+                None,
+                None,
+            )
+            .await
+        }
+        Err(e) => {
+            render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &req,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await
+        }
+    }
+}
+
+async fn requests_convert(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<RequestConvertForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let existing = match state
+        .table_requests
+        .validate_convertible(id, &auth.session.username, auth.role)
+        .await
+    {
+        Ok(r) => r,
+        Err(Error::NotFound) => return (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(e) => {
+            let Some(cur) = state.table_requests.get(id).await.ok().flatten() else {
+                return (StatusCode::NOT_FOUND, "not found").into_response();
+            };
+            return render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &cur,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await;
+        }
+    };
+
+    let global_profile = match state.config_repo.get_global_meta_profile().await {
+        Ok(v) => v.item,
+        Err(e) => {
+            return render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &existing,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await;
+        }
+    };
+    let per_table_overrides =
+        match parse_overrides_text(form.meta_overrides.as_deref().unwrap_or(""), None) {
+            Ok(v) => v,
+            Err(e) => {
+                return render_request_detail_page(
+                    &state,
+                    &auth,
+                    t,
+                    &existing,
+                    StatusCode::BAD_REQUEST,
+                    Some(e.to_string()),
+                    None,
+                    None,
+                )
+                .await;
+            }
+        };
+    let effective_meta = match global_profile.overlay(&per_table_overrides) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &existing,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await;
+        }
+    };
+    let max_wait_ms = match parse_opt_u64("max_wait_ms", form.max_wait_ms) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &existing,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await;
+        }
+    };
+    let tuning = match form.tuning.into_tuning() {
+        Ok(v) => v,
+        Err(e) => {
+            return render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &existing,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+                None,
+            )
+            .await;
+        }
+    };
+
+    let cfg = SyncTableConfig {
+        name: form.name.trim().to_string(),
+        source: form.source.trim().to_string(),
+        mode: form.mode.trim().to_string(),
+        src_table: form.src_table.trim().to_string(),
+        cdc_table: opt_non_empty(form.cdc_table),
+        uk_cols: parse_uk_cols(&form.uk_cols),
+        seq_column: opt_non_empty(form.seq_column),
+        group_commit: form.group_commit.trim().to_string(),
+        two_phase_commit: parse_checkbox(&form.two_phase_commit),
+        paused: false,
+        source_columns: parse_uk_cols(form.source_columns.as_deref().unwrap_or("")),
+        meta_columns: effective_meta,
+        meta_columns_version: 1,
+        max_wait_ms,
+        tuning,
+        cdc_capture: Default::default(),
+        accept_dst_fallback_risk: false,
+        accept_tied_order_risk: false,
+        layout: Default::default(),
+        number_overrides: Default::default(),
+    };
+
+    match state.config_repo.put_table(cfg, None).await {
+        Ok(saved) => {
+            crate::api::ensure_log_retention(&state.config_repo, &saved.item).await;
+            let rev = MetaColumnNamesRevision {
+                table: saved.item.name.clone(),
+                version: saved.item.meta_columns_version,
+                names: saved.item.meta_columns.clone(),
+                changed_by: auth.session.username.clone(),
+                changed_at_ms: Utc::now().timestamp_millis(),
+                reason: Some(format!(
+                    "initial table binding (converted from request #{id})"
+                )),
+            };
+            let _ = state.meta_revisions.append(&rev).await;
+            let bootstrap_status = if let Some(ref bootstrapper) = state.bootstrapper {
+                let source_cfg = state
+                    .config_repo
+                    .get_source(&saved.item.source)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|v| v.item);
+                let status = match bootstrapper
+                    .bootstrap(&saved.item, source_cfg.as_ref())
+                    .await
+                {
+                    Ok(st) => st,
+                    Err(e) => TableBootstrapStatus::from_error(e.to_string(), Utc::now()),
+                };
+                let _ = state
+                    .config_repo
+                    .put_table_bootstrap(&saved.item.name, &status)
+                    .await;
+                Some(status)
+            } else {
+                None
+            };
+            let mut after_val = serde_json::to_value(&saved.item).unwrap_or(Value::Null);
+            if let (Some(obj), Some(bs)) = (after_val.as_object_mut(), bootstrap_status) {
+                obj.insert(
+                    "bootstrap".to_string(),
+                    serde_json::to_value(&bs).unwrap_or(Value::Null),
+                );
+            }
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &auth.session.username,
+                    role: auth.role,
+                    action: "table.create",
+                    target: &saved.item.name,
+                    before: None,
+                    after: Some(after_val),
+                    result: "ok",
+                },
+            )
+            .await;
+
+            let _ = state
+                .table_requests
+                .mark_created(
+                    id,
+                    &auth.session.username,
+                    auth.role,
+                    &saved.item.name,
+                    form.review_note.as_deref(),
+                )
+                .await;
+
+            Redirect::to(&format!("/requests/{id}")).into_response()
+        }
+        Err(e) => {
+            render_request_detail_page(
+                &state,
+                &auth,
+                t,
+                &existing,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
                 None,
             )
             .await

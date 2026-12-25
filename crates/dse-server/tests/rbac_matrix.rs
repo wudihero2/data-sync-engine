@@ -215,6 +215,21 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
             StatusCode::OK,
             StatusCode::OK,
         ),
+        // Self-service table sync requests: every role may list own and open the form.
+        (
+            "/requests",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/requests/new",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
     ];
 
     for &(path, exp_v, exp_o, exp_ap, exp_ad) in matrix {
@@ -259,6 +274,26 @@ async fn rbac_matrix_post_config_routes() {
     let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
     let (appr_c, appr_csrf) = env.login_as("appr1", "Pass1234!").await;
     let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
+
+    // Seed a viewer-owned table request for operator-only POST route checks
+    env.state
+        .table_requests
+        .submit(
+            "viewer1",
+            Role::Viewer,
+            dse_server::NewTableRequest {
+                source: "ora_mfga".into(),
+                oracle_owner: "MFGA".into(),
+                oracle_table: "REQ_TBL".into(),
+                desired_mode: "cdc".into(),
+                desired_freshness: "< 5 min".into(),
+                target_doris_db: Some("ods_mfg".into()),
+                business_reason: "rbac test".into(),
+                contact: "v1@example.com".into(),
+            },
+        )
+        .await
+        .unwrap();
 
     // Operator + Admin allowed; Viewer + Approver forbidden
     let routes: Vec<(&str, Vec<(&str, &str)>)> = vec![
@@ -379,6 +414,19 @@ async fn rbac_matrix_post_config_routes() {
             vec![("expected_version", "1")],
         ),
         ("/notifications/ops_hook/test", vec![]),
+        ("/requests/1/reject", vec![("review_note", "no")]),
+        ("/requests/1/preflight", vec![]),
+        (
+            "/requests/1/convert",
+            vec![
+                ("name", "mfga_req_tbl"),
+                ("source", "ora_mfga"),
+                ("mode", "batch_full"),
+                ("src_table", "MFGA.REQ_TBL"),
+                ("uk_cols", "ID"),
+                ("group_commit", "off"),
+            ],
+        ),
     ];
 
     for (path, fields) in &routes {

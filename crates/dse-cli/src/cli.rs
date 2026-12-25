@@ -112,6 +112,56 @@ pub enum Command {
         #[command(subcommand)]
         action: UsersAction,
     },
+    /// Submit and inspect self-service table sync requests.
+    Requests {
+        #[command(subcommand)]
+        action: RequestsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RequestsAction {
+    /// List table sync requests (own requests for viewers; all with filters for operators).
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        requester: Option<String>,
+        #[arg(long, default_value_t = false)]
+        mine_only: bool,
+    },
+    /// Show details of a table sync request.
+    Show { id: u64 },
+    /// Submit a new self-service table sync request.
+    New {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        table: String,
+        /// Desired sync mode hint: cdc, batch_incr, full, or not_sure.
+        #[arg(long, default_value = "not_sure")]
+        mode: String,
+        #[arg(long, default_value = "")]
+        freshness: String,
+        #[arg(long)]
+        doris_db: Option<String>,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value = "")]
+        contact: String,
+    },
+    /// Withdraw your own submitted request.
+    Withdraw { id: u64 },
+    /// Reject a request (operator/admin only).
+    Reject {
+        id: u64,
+        #[arg(long)]
+        note: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

@@ -38,6 +38,10 @@
         <nav class="cc-nav">
           <a class="cc-nav-link{% if active == "overview" %} active{% endif %}" href="/">{{ t.nav_overview }}</a>
           <a class="cc-nav-link{% if active == "tables" %} active{% endif %}" href="/tables">{{ t.nav_tables }}</a>
+          <a class="cc-nav-link{% if active == "requests" %} active{% endif %}" href="/requests">
+            <span>{{ t.nav_requests }}</span>
+            {% if nav.open_requests > 0 %}<span class="cc-nav-badge">{{ nav.open_requests }}</span>{% endif %}
+          </a>
           <a class="cc-nav-link{% if active == "meta" %} active{% endif %}" href="/meta">{{ t.nav_meta }}</a>
           <a class="cc-nav-link{% if active == "sources" %} active{% endif %}" href="/sources">{{ t.nav_sources }}</a>
           <a class="cc-nav-link{% if active == "schedules" %} active{% endif %}" href="/schedules">{{ t.nav_schedules }}</a>
