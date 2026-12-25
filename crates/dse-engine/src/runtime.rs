@@ -833,9 +833,31 @@ impl ReaderRuntime {
         F: Fn(Split, u32, u32) -> Fut,
         Fut: std::future::Future<Output = Result<u64>>,
     {
+        let done = |_: crate::gss::GssDone, _: u64| std::future::ready(());
+        self.drain_pieces_with(label, sched, readers, step, done)
+            .await
+    }
+
+    /// [`Self::drain_pieces`], calling `on_done(range, rows)` for every finished piece after
+    /// its last step returned (every write of the piece acknowledged), before the piece counts
+    /// as completed.
+    pub async fn drain_pieces_with<F, Fut, D, DFut>(
+        &self,
+        label: &str,
+        sched: &crate::gss::GssScheduler,
+        readers: usize,
+        step: F,
+        on_done: D,
+    ) -> SplitDrain
+    where
+        F: Fn(Split, u32, u32) -> Fut,
+        Fut: std::future::Future<Output = Result<u64>>,
+        D: Fn(crate::gss::GssDone, u64) -> DFut,
+        DFut: std::future::Future<Output = ()>,
+    {
         let readers = readers.max(1).min(self.concurrency.oracle_limit.max(1));
         let st = PieceDrainState::default();
-        let one = |_reader: usize| self.piece_reader(label, sched, &st, &step);
+        let one = |_reader: usize| self.piece_reader(label, sched, &st, &step, &on_done);
         futures_util::future::join_all((0..readers).map(one)).await;
         let completed = st.completed.into_inner().unwrap_or_else(|e| e.into_inner());
         let mut failure = st.failure.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -894,15 +916,18 @@ impl ReaderRuntime {
         }
     }
 
-    async fn piece_reader<F, Fut>(
+    async fn piece_reader<F, Fut, D, DFut>(
         &self,
         label: &str,
         sched: &crate::gss::GssScheduler,
         st: &PieceDrainState,
         step: &F,
+        on_done: &D,
     ) where
         F: Fn(Split, u32, u32) -> Fut,
         Fut: std::future::Future<Output = Result<u64>>,
+        D: Fn(crate::gss::GssDone, u64) -> DFut,
+        DFut: std::future::Future<Output = ()>,
     {
         let policy = self.retry;
         let next_backoff = |b: Duration| b.saturating_mul(2).min(policy.max_backoff);
@@ -961,7 +986,9 @@ impl ReaderRuntime {
             // that sees neither progress nor a running reader fails the drain.
             let done = match (&lease, &res) {
                 (Some(l), Some(Ok(rows))) => {
-                    sched.finish(l.id);
+                    if let Some(range) = sched.finish(l.id) {
+                        on_done(range, *rows).await;
+                    }
                     st.completed
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())

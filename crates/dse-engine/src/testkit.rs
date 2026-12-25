@@ -336,6 +336,8 @@ pub struct RowIdSource {
     row_cost: std::time::Duration,
     batch_rows: usize,
     pub statements: Arc<std::sync::atomic::AtomicUsize>,
+    /// The range of every statement, in order.
+    pub reads: Arc<std::sync::Mutex<Vec<dse_core::SplitPayload>>>,
     plan: Vec<dse_core::Split>,
     gate: Option<OracleGate>,
 }
@@ -410,6 +412,7 @@ impl RowIdSource {
             row_cost,
             batch_rows: batch_rows.max(1),
             statements: Arc::default(),
+            reads: Arc::default(),
             plan: Vec::new(),
             gate: None,
         }
@@ -426,6 +429,7 @@ struct RowIdReader {
     row_cost: std::time::Duration,
     batch_rows: usize,
     statements: Arc<std::sync::atomic::AtomicUsize>,
+    reads: Arc<std::sync::Mutex<Vec<dse_core::SplitPayload>>>,
     queue: Option<std::collections::VecDeque<Row>>,
     gate: Option<OracleGate>,
     slot: Option<dse_core::traits::Lease>,
@@ -464,6 +468,9 @@ impl dse_core::traits::Source for RowIdReader {
             let n = self
                 .statements
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(mut r) = self.reads.lock() {
+                r.push(split.payload.clone());
+            }
             let mut hit = Vec::new();
             for (rid, row) in self.rows.iter() {
                 if rowid_in(&split.payload, rid)? {
@@ -509,6 +516,7 @@ impl crate::traits::EngineSource for RowIdSource {
             row_cost: self.row_cost,
             batch_rows: self.batch_rows,
             statements: Arc::clone(&self.statements),
+            reads: Arc::clone(&self.reads),
             queue: None,
             gate: self.gate.clone(),
             slot: None,

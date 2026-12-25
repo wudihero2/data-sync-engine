@@ -411,6 +411,24 @@ pub struct FullJobConfig {
     /// Rows per shadow Stream Load: a step is streamed and loaded in chunks of this size, so
     /// memory stays at about `readers` x `load_rows` rows whatever the split size.
     pub load_rows: usize,
+    /// Durable progress (resume after a crash with the same `job_id`); `None`: a retry reads
+    /// the whole snapshot again.
+    pub resume: Option<crate::snapshot_resume::SnapshotResume>,
+}
+
+/// A snapshot ready to read ([`FullJob::prepare`]): the job's plan and what is left of it.
+pub struct SnapshotPlan {
+    /// The job's split plan (a resumed job keeps the plan of its first attempt).
+    pub plan: Vec<Split>,
+    /// `(planned split id, piece)` still to read: the whole plan, or its unread ranges.
+    pub pieces: Vec<(u64, Split)>,
+    /// The shadow and the finished ranges of an earlier attempt were kept.
+    pub resumed: bool,
+    /// Rows the kept ranges wrote (part of the finalize row-count check).
+    pub resumed_rows: u64,
+    /// The watermark the first attempt captured (BatchIncr DataInit), else the one given.
+    pub captured_watermark_ms: Option<i64>,
+    pub log: Option<Arc<crate::snapshot_resume::ProgressLog>>,
 }
 
 #[derive(Debug, Clone)]
@@ -435,6 +453,99 @@ impl FullJob {
         source
             .plan_snapshot_splits(cfg.job_id, &cfg.table, cfg.target_splits.max(1))
             .await
+    }
+
+    /// Prepare the shadow and the plan of snapshot job `cfg.job_id`. With `cfg.resume` and an
+    /// unfinished progress record of this job whose tagged shadow still exists, the shadow is
+    /// kept and only the unread ranges of the recorded plan are returned; otherwise the shadow
+    /// is recreated, the source is planned, and the new plan replaces any older record (an
+    /// abandoned job's progress is dropped here).
+    pub async fn prepare(
+        cfg: &FullJobConfig,
+        source: &dyn EngineSource,
+        swap_target: &dyn SwapTarget,
+        captured_watermark_ms: Option<i64>,
+    ) -> Result<SnapshotPlan> {
+        use crate::snapshot_resume::{ProgressLog, SnapshotProgress};
+        let stored = match &cfg.resume {
+            Some(r) => crate::snapshot_resume::load(r, &cfg.table, cfg.job_id).await,
+            None => None,
+        };
+        let resumable = stored.as_ref().is_some_and(|s| s.resumable(cfg.job_id));
+        let kept = swap_target
+            .prepare_shadow_for_job(&cfg.table, cfg.job_id, resumable)
+            .await?;
+        let Some(r) = &cfg.resume else {
+            let plan = source
+                .plan_snapshot_splits(cfg.job_id, &cfg.table, cfg.target_splits.max(1))
+                .await?;
+            return Ok(SnapshotPlan {
+                pieces: plan.iter().map(|s| (s.id, s.clone())).collect(),
+                plan,
+                resumed: false,
+                resumed_rows: 0,
+                captured_watermark_ms,
+                log: None,
+            });
+        };
+        // Never write below a token already stored (the maintenance lease excludes others).
+        let token = r.token.max(stored.as_ref().map_or(0, |s| s.token));
+        if let (true, true, Some(s)) = (resumable, kept, &stored) {
+            let p = s.progress.clone();
+            let pieces = p.unread();
+            tracing::warn!(
+                table = %cfg.table,
+                job_id = cfg.job_id,
+                splits = p.plan.len(),
+                finished_ranges = p.done_ranges(),
+                finished_rows = p.rows,
+                unread_pieces = pieces.len(),
+                "snapshot resumed: the shadow and the finished ranges of the last attempt are kept"
+            );
+            return Ok(SnapshotPlan {
+                plan: p.plan.clone(),
+                pieces,
+                resumed: true,
+                resumed_rows: p.rows,
+                captured_watermark_ms: p.captured_watermark_ms.or(captured_watermark_ms),
+                log: Some(Arc::new(ProgressLog::new(
+                    Arc::clone(&r.store),
+                    &cfg.table,
+                    token,
+                    p,
+                ))),
+            });
+        }
+        if resumable {
+            tracing::warn!(
+                table = %cfg.table,
+                job_id = cfg.job_id,
+                "snapshot progress found but the tagged shadow is gone; reading the whole snapshot"
+            );
+        }
+        let plan = source
+            .plan_snapshot_splits(cfg.job_id, &cfg.table, cfg.target_splits.max(1))
+            .await?;
+        let log = Arc::new(ProgressLog::new(
+            Arc::clone(&r.store),
+            &cfg.table,
+            token,
+            SnapshotProgress {
+                job_id: cfg.job_id,
+                plan: plan.clone(),
+                captured_watermark_ms,
+                ..SnapshotProgress::default()
+            },
+        ));
+        log.save().await;
+        Ok(SnapshotPlan {
+            pieces: plan.iter().map(|s| (s.id, s.clone())).collect(),
+            plan,
+            resumed: false,
+            resumed_rows: 0,
+            captured_watermark_ms,
+            log: Some(log),
+        })
     }
 
     /// [`Self::plan`] and enqueue all `FullChunk` splits (for queue-driven readers,
@@ -472,7 +583,7 @@ impl FullJob {
     /// unless every split was read; returns the shadow row total.
     pub async fn run_all_chunks(
         cfg: &FullJobConfig,
-        splits: &[Split],
+        snap: &SnapshotPlan,
         source: &Arc<dyn EngineSource>,
         raw_writer: &Arc<dyn RawWriter>,
         reader: &ReaderRuntime,
@@ -486,10 +597,10 @@ impl FullJob {
                 crate::gss::SplitCuts::None
             }
         };
-        let readers = cfg.readers.max(1).min(splits.len().max(1));
+        let readers = cfg.readers.max(1).min(snap.pieces.len().max(1));
         let mut gss = crate::gss::GssConfig::for_readers(readers, cfg.fetch_rows);
         gss.cuts = cfg.snapshot_gss;
-        let sched = crate::gss::GssScheduler::new(splits.to_vec(), cuts.clone(), gss);
+        let sched = crate::gss::GssScheduler::with_roots(snap.pieces.clone(), cuts.clone(), gss);
         let epoch = cfg.epoch;
         let src_name = source.source_name().to_string();
         let snapshot_seq = cfg.schema.snapshot_seq(epoch)?;
@@ -548,7 +659,18 @@ impl FullJob {
         let reader = &reader
             .clone()
             .with_source_gated_oracle(source.gates_oracle_slots());
-        let drain = reader.drain_pieces(label, &sched, readers, step).await;
+        // Recorded after the piece's last load was acknowledged.
+        let on_done = |range: crate::gss::GssDone, rows: u64| {
+            let log = snap.log.clone();
+            async move {
+                if let Some(log) = log {
+                    log.record(&range, rows).await;
+                }
+            }
+        };
+        let drain = reader
+            .drain_pieces_with(label, &sched, readers, step, on_done)
+            .await;
         let stats = sched.stats();
         if let Some(e) = &drain.failure {
             tracing::error!(
@@ -556,9 +678,11 @@ impl FullJob {
                 job_id = cfg.job_id,
                 completed = drain.completed.len(),
                 pieces = stats.pieces,
-                splits = splits.len(),
+                splits = snap.plan.len(),
+                resumed = snap.resumed,
                 error = %e,
-                "{label}: snapshot incomplete; shadow is NOT swapped, live is untouched"
+                "{label}: snapshot incomplete; shadow is NOT swapped, live is untouched \
+                 (finished ranges are kept for a retry of this job)"
             );
         }
         let drain = drain.into_result()?;
@@ -570,10 +694,12 @@ impl FullJob {
             pieces = stats.pieces,
             subdivisions = stats.subdivisions,
             statements = stats.steps,
+            resumed = snap.resumed,
+            resumed_rows = snap.resumed_rows,
             ?cuts,
             "{label}: snapshot written"
         );
-        Ok(drain.rows())
+        Ok(drain.rows().saturating_add(snap.resumed_rows))
     }
 
     fn chunk_handler(
@@ -670,15 +796,18 @@ impl FullJob {
     ) -> Result<FullJobResult> {
         // Splits are read in process (GSS); the queue is not used for the snapshot.
         let _ = work_queue;
-        let splits = Self::plan(cfg, source.as_ref(), swap_target.as_ref()).await?;
+        let snap = Self::prepare(cfg, source.as_ref(), swap_target.as_ref(), None).await?;
         // GA-C2: finalize (and swap) only if every split completed.
         let label = format!("Full {} job {}", cfg.table, cfg.job_id);
         let total_rows =
-            Self::run_all_chunks(cfg, &splits, &source, &raw_writer, reader, &label).await?;
+            Self::run_all_chunks(cfg, &snap, &source, &raw_writer, reader, &label).await?;
         let (swap_receipt, retention) =
             Self::finalize(cfg, total_rows, swap_target.as_ref(), write_gate, clock).await?;
+        if let Some(log) = &snap.log {
+            log.finish().await;
+        }
         Ok(FullJobResult {
-            splits_completed: splits.len(),
+            splits_completed: snap.plan.len(),
             rows_written_to_shadow: total_rows,
             swap_receipt,
             retention,
@@ -996,17 +1125,24 @@ impl DataInitIncrJob {
         write_gate: &WriteGate,
         clock: &dyn Clock,
     ) -> Result<(SwapReceipt, BackupRetention)> {
-        // 1. Capture W before snapshot
-        let captured_w = source.max_watermark(&full_cfg.table).await?.unwrap_or(0);
+        // 1. Capture W before snapshot (a resumed snapshot keeps its first attempt's W: the
+        //    ranges it already read were read after that W, not after a new one).
+        let fresh_w = source.max_watermark(&full_cfg.table).await?.unwrap_or(0);
 
         // 2. Snapshot source into Shadow
         // Read in process (GSS): the queue stays free for the catch-up round's window splits.
-        let splits = FullJob::plan(full_cfg, source.as_ref(), swap_target.as_ref()).await?;
+        let snap = FullJob::prepare(
+            full_cfg,
+            source.as_ref(),
+            swap_target.as_ref(),
+            Some(fresh_w),
+        )
+        .await?;
+        let captured_w = snap.captured_watermark_ms.unwrap_or(fresh_w);
         // Every split must complete before the catch-up and swap (GA-C2).
         let label = format!("DataInit {} job {}", full_cfg.table, full_cfg.job_id);
         let snapshot_rows =
-            FullJob::run_all_chunks(full_cfg, &splits, &source, &raw_writer, reader, &label)
-                .await?;
+            FullJob::run_all_chunks(full_cfg, &snap, &source, &raw_writer, reader, &label).await?;
 
         // 3. Catch up Shadow from (W - overlap) to source_now
         let overlap_ms = i64::try_from(incr_cfg.overlap.as_millis()).unwrap_or(0);
@@ -1035,6 +1171,9 @@ impl DataInitIncrJob {
             clock,
         )
         .await?;
+        if let Some(log) = &snap.log {
+            log.finish().await;
+        }
 
         if let Some(lease) = EnumeratorLease::acquire(
             leases,

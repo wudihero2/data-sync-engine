@@ -93,6 +93,14 @@ impl GssConfig {
     }
 }
 
+/// A finished piece: the planned split it belongs to and the exact range it read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GssDone {
+    pub root: u64,
+    pub piece: u64,
+    pub payload: SplitPayload,
+}
+
 /// One cut, for logs and tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Subdivision {
@@ -261,6 +269,8 @@ impl Steps {
 
 #[derive(Debug, Clone)]
 struct Piece {
+    /// The planned split this piece is part of (a thief inherits its victim's).
+    root: u64,
     split: Split,
     steps: Option<Steps>,
     /// Unsteppable pieces: the single statement was handed out.
@@ -268,7 +278,7 @@ struct Piece {
 }
 
 impl Piece {
-    fn new(split: Split, cuts: &SplitCuts, cfg: &GssConfig) -> Self {
+    fn new(root: u64, split: Split, cuts: &SplitCuts, cfg: &GssConfig) -> Self {
         let steps = cfg
             .cuts
             .then(|| Steps::of(&split, cuts))
@@ -278,6 +288,7 @@ impl Piece {
                 s
             });
         Self {
+            root,
             split,
             steps,
             issued: false,
@@ -324,11 +335,25 @@ impl GssScheduler {
     /// Schedule `splits` (one snapshot). `cuts` is what the source allows to cut. Thief pieces
     /// get ids above every planned id.
     pub fn new(splits: Vec<Split>, cuts: SplitCuts, cfg: GssConfig) -> Self {
-        let table = splits.first().map(|s| s.table.clone()).unwrap_or_default();
-        let next_id = splits.iter().map(|s| s.id).max().map_or(1, |m| m + 1);
-        let mut pending: Vec<Piece> = splits
+        Self::with_roots(splits.into_iter().map(|s| (s.id, s)).collect(), cuts, cfg)
+    }
+
+    /// Schedule `(root, piece)` pairs: pieces of planned splits (a resumed snapshot schedules
+    /// only the unread ranges of its plan). Piece ids must be unique; [`GssDone::root`] names
+    /// the planned split a finished piece belongs to.
+    pub fn with_roots(pieces: Vec<(u64, Split)>, cuts: SplitCuts, cfg: GssConfig) -> Self {
+        let table = pieces
+            .first()
+            .map(|(_, s)| s.table.clone())
+            .unwrap_or_default();
+        let next_id = pieces
+            .iter()
+            .map(|(r, s)| s.id.max(*r))
+            .max()
+            .map_or(1, |m| m + 1);
+        let mut pending: Vec<Piece> = pieces
             .into_iter()
-            .map(|s| Piece::new(s, &cuts, &cfg))
+            .map(|(root, s)| Piece::new(root, s, &cuts, &cfg))
             .collect();
         pending.sort_by_key(Piece::order_key);
         pending.reverse(); // pop() from the back takes the first in lease order
@@ -430,6 +455,7 @@ impl GssScheduler {
         split.payload = thief_payload.clone();
         split.estimated_rows = est_thief;
         let thief = Piece {
+            root: victim.root,
             split: split.clone(),
             steps: Some(thief_steps),
             issued: false,
@@ -499,10 +525,16 @@ impl GssScheduler {
         out
     }
 
-    /// Piece `id` is read and loaded: release it. Until then a failed final load can still
-    /// [`Self::restart`] it.
-    pub fn finish(&self, id: u64) {
-        self.release(id);
+    /// Piece `id` is read and loaded: release it and return the range it covered (cuts
+    /// applied). Until then a failed final load can still [`Self::restart`] it.
+    pub fn finish(&self, id: u64) -> Option<GssDone> {
+        let piece = self.lock().active.remove(&id)?;
+        crate::ops_metrics::add_gss_pieces_in_flight(-1);
+        Some(GssDone {
+            root: piece.root,
+            piece: id,
+            payload: piece.current_split().payload,
+        })
     }
 
     /// A failed attempt of piece `id` re-reads it from its lower end (rows it already loaded

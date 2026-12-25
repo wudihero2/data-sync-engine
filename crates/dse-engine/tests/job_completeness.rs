@@ -181,6 +181,7 @@ fn full_cfg(table: &str, job_id: u64) -> FullJobConfig {
         snapshot_gss: true,
         fetch_rows: 1,
         load_rows: 50,
+        resume: None,
     }
 }
 

@@ -302,6 +302,16 @@ pub trait SwapTarget: Send + Sync {
     /// Create or truncate the shadow table for `table`.
     async fn prepare_shadow(&self, table: &str) -> Result<()>;
 
+    /// Prepare the shadow of `table` for snapshot job `job_id`. With `resume`, a shadow tagged
+    /// for this job is kept and `true` returned; otherwise the shadow is recreated as by
+    /// [`Self::prepare_shadow`] (and tagged for `job_id` where supported) and `false`
+    /// returned. The default never keeps a shadow. Wrappers must forward it.
+    async fn prepare_shadow_for_job(&self, table: &str, job_id: u64, resume: bool) -> Result<bool> {
+        let _ = (job_id, resume);
+        self.prepare_shadow(table).await?;
+        Ok(false)
+    }
+
     /// Count live (`__is_deleted = 0`) rows in `Live` or `Shadow`.
     async fn count_rows(&self, table: &str, target: RawTarget) -> Result<u64>;
 

@@ -438,6 +438,19 @@ fn full_config(
         snapshot_gss: ctx.settings.snapshot_gss,
         fetch_rows: ctx.settings.batch_rows,
         load_rows: crate::datainit::load_rows(ctx),
+        resume: None,
+    }
+}
+
+/// Durable snapshot progress of a Full or BatchIncr DataInit job, written with the table
+/// maintenance lease's token (a retry of the job resumes from the ranges it finished).
+fn snapshot_resume(
+    ctx: &PipelineContext,
+    token: u64,
+) -> dse_engine::snapshot_resume::SnapshotResume {
+    dse_engine::snapshot_resume::SnapshotResume {
+        store: Arc::clone(&ctx.state),
+        token,
     }
 }
 
@@ -456,7 +469,7 @@ pub async fn run_full(
         ctx.settings.lease_ttl,
     )
     .await?;
-    let result = run_full_with_lease(ctx, table, params, job_id).await;
+    let result = run_full_with_lease(ctx, table, params, job_id, lease.fencing_token()).await;
     let _ = lease.release().await;
     result
 }
@@ -466,6 +479,7 @@ async fn run_full_with_lease(
     table: &str,
     params: &FullParams,
     job_id: u64,
+    token: u64,
 ) -> Result<FullOutcome> {
     if let Some(done) = recover_swap(ctx, table, job_id).await? {
         return Ok(FullOutcome {
@@ -477,7 +491,7 @@ async fn run_full_with_lease(
     }
     let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
-    let cfg = full_config(
+    let mut cfg = full_config(
         ctx,
         &entry,
         params.parallelism,
@@ -485,6 +499,7 @@ async fn run_full_with_lease(
         job_id,
         epoch,
     );
+    cfg.resume = Some(snapshot_resume(ctx, token));
     let source = ctx.source(&entry.source)?;
     let (queue, reader) = ctx.private_reader(&entry.source);
     let point = crate::restore::point_before_rebuild(ctx, &entry).await;
@@ -720,7 +735,7 @@ async fn run_data_init_with_lease(
             let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
             let point = crate::restore::point_before_rebuild(ctx, &entry).await;
             let incr = incr_config(ctx, &entry, &BatchIncrParams::default(), job_id, epoch)?;
-            let full = full_config(
+            let mut full = full_config(
                 ctx,
                 &entry,
                 params.parallelism,
@@ -728,6 +743,7 @@ async fn run_data_init_with_lease(
                 job_id,
                 epoch,
             );
+            full.resume = Some(snapshot_resume(ctx, lease.fencing_token()));
             crate::datainit::rotate_backups(
                 ctx.sinks.admin.as_ref(),
                 ctx.control.config().as_ref(),
@@ -737,7 +753,15 @@ async fn run_data_init_with_lease(
             .await?;
             // The job reads W itself a moment later, so this one is never larger: resuming
             // from it re-reads at least the job's catch-up window.
-            let w = source.max_watermark(table).await?.unwrap_or(0);
+            let mut w = source.max_watermark(table).await?.unwrap_or(0);
+            // A resumed snapshot catches up from its first attempt's (older) W.
+            if let Some(r) = &full.resume
+                && let Some(st) = dse_engine::snapshot_resume::load(r, table, job_id).await
+                && st.resumable(job_id)
+                && let Some(first) = st.progress.captured_watermark_ms
+            {
+                w = w.min(first);
+            }
             let overlap = i64::try_from(incr.overlap.as_millis()).unwrap_or(0);
             let swap = receipt_swap(
                 ctx,

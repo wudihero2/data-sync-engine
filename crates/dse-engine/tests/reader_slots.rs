@@ -111,6 +111,7 @@ fn full_cfg(job_id: u64, readers: usize, load_rows: usize) -> FullJobConfig {
         snapshot_gss: true,
         fetch_rows: 10,
         load_rows,
+        resume: None,
     }
 }
 

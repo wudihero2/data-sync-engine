@@ -248,6 +248,11 @@ pub fn prepare_shadow_sql(b: &TableBinding) -> Result<String> {
         b.raw(RawTarget::Live)?
     ))
 }
+/// Comment that tags a prepared shadow as the one of snapshot job `job_id` (a resumed job keeps
+/// only a shadow carrying its own tag; a swap overwrites the comment).
+pub fn shadow_job_comment(table: &str, job_id: u64) -> String {
+    format!("dse-snapshot-job:{table}:{job_id}")
+}
 pub fn swap_sql(b: &TableBinding) -> Result<String> {
     Ok(format!(
         "ALTER TABLE {} REPLACE WITH TABLE {} PROPERTIES('swap' = 'true')",
@@ -780,6 +785,26 @@ impl SwapTarget for DorisSwapTarget {
         self.exec(prepare_shadow_sql(&b)?).await
     }
 
+    async fn prepare_shadow_for_job(&self, table: &str, job_id: u64, resume: bool) -> Result<bool> {
+        let b = self.bindings.get(table)?;
+        let tag = shadow_job_comment(&b.raw_table, job_id);
+        if resume {
+            self.recover_live_comment(&b).await?;
+            if self
+                .table_comment(&b.raw_db, &b.shadow_table())
+                .await?
+                .as_deref()
+                == Some(&tag)
+            {
+                return Ok(true);
+            }
+        }
+        self.prepare_shadow(table).await?;
+        // A crash before the tag leaves an untagged shadow: the retry recreates it.
+        self.exec(comment_sql(&b, RawTarget::Shadow, &tag)?).await?;
+        Ok(false)
+    }
+
     async fn count_rows(&self, table: &str, target: RawTarget) -> Result<u64> {
         let b = self.bindings.get(table)?;
         self.first_u64(count_live_sql(&b, target)?).await
@@ -959,6 +984,14 @@ mod tests {
             "ALTER TABLE `raw`.`lot__shadow` MODIFY COMMENT 'it''s'"
         );
         assert_eq!(shadow_name(&b).unwrap(), "`raw`.`lot__shadow`");
+    }
+
+    #[test]
+    fn shadow_job_tag_is_no_backup_marker() {
+        let tag = shadow_job_comment("lot_hist", 42);
+        assert_eq!(tag, "dse-snapshot-job:lot_hist:42");
+        assert!(parse_backup_comment(&tag).is_none());
+        assert!(shadow_marker_of(&tag, "lot_hist").is_none());
     }
 
     #[test]

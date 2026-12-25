@@ -287,6 +287,9 @@ impl LeaderMemoryState {
     pub async fn recovered_checkpoints(&self) -> Result<BTreeMap<String, Checkpoint>> {
         let mut out = BTreeMap::new();
         for table in self.table_lister.list_tables().await? {
+            if dse_core::is_snapshot_progress_key(&table) {
+                continue; // a snapshot progress record, not a table checkpoint
+            }
             if let Some(cp) = self.state_store.load(&table).await? {
                 out.insert(table, cp);
             }
@@ -702,6 +705,9 @@ impl LeaderMemoryState {
         self.ensure_active().await?;
         let mut names = BTreeSet::new();
         for t in self.table_lister.list_tables().await? {
+            if dse_core::is_snapshot_progress_key(&t) {
+                continue;
+            }
             if self.state_store.load(&t).await?.is_some() {
                 names.insert(t);
             }

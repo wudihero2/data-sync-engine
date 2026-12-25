@@ -641,8 +641,11 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
         }
     }
     if let Ok(cp_tables) = state.inspector.list_checkpoint_tables().await {
+        // Snapshot progress records share the StateStore; they are not tables.
         for t in cp_tables {
-            table_names.insert(t);
+            if !dse_core::is_snapshot_progress_key(&t) {
+                table_names.insert(t);
+            }
         }
     }
 
@@ -1380,7 +1383,7 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         .await
         .unwrap_or_default()
     {
-        if !seen_tables.insert(cp_table.clone()) {
+        if dse_core::is_snapshot_progress_key(&cp_table) || !seen_tables.insert(cp_table.clone()) {
             continue;
         }
         let cp = state.state_store.load(&cp_table).await.ok().flatten();

@@ -45,6 +45,20 @@ pub enum SplitPayload {
     },
 }
 
+/// Suffix of snapshot progress keys in the `StateStore` (a `.` never appears in a table name).
+pub const SNAPSHOT_PROGRESS_SUFFIX: &str = ".snapshot-progress";
+
+/// `StateStore` key of `table`'s snapshot progress record (resume of a Full or DataInit
+/// snapshot), kept apart from the table's checkpoint record.
+pub fn snapshot_progress_key(table: &str) -> String {
+    format!("{table}{SNAPSHOT_PROGRESS_SUFFIX}")
+}
+
+/// Whether a `StateStore` key is a snapshot progress record, not a table checkpoint.
+pub fn is_snapshot_progress_key(key: &str) -> bool {
+    key.ends_with(SNAPSHOT_PROGRESS_SUFFIX)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Split {
     pub id: u64,
