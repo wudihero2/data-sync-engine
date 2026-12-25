@@ -2,7 +2,7 @@
 
 `docs/bench/oracle-load-baseline.json` is the reference for `scripts/oracle-load-diff.py` and for `scripts/it.sh --oracle-profile` (see [testing](../testing.md), "Oracle load profile and baseline diff"). It combines two runs each of `oracle-source`, `oracle-reconcile`, `oracle-dq` and `pipeline-time` (`DSE_IT_SHORT=1`, standard fixture data, Oracle 23ai Free in Colima). The branch is `ora-load`, which adds session tagging (`MODULE 'dse'`, `ACTION <job kind>`, `CLIENT_IDENTIFIER <worker id>`).
 
-**Refreshed (second version)** on the `ora-load` tree with `integ-failed` merged and the time-capture index hint (see "Settle query plan flip", "Fix"). Reviewed reason: the hint and the `INVISIBLE`-index filter change the text of the four time-capture range statements and of the index metadata query, and the merge brought statements from `integ-failed` (time reconcile, `TD_*`/`TR_*` tests) that showed as `NEW`. A single new run of `oracle-source` or `pipeline-time` against it shows 0 `NEW` and 0 flags. The sections below up to "Per-statement diff" describe the first version (before the merge); "Index hint: live before and after" compares the two versions.
+**Refreshed (second version)** on the `ora-load` tree with `integ-failed` merged and the time-capture index hint (see "Settle query plan flip", "Fix"). Reviewed reason: the hint and the `INVISIBLE`-index filter change the text of the four time-capture range statements and of the index metadata query, and the merge brought statements from `integ-failed` (time reconcile, `TD_*`/`TR_*` tests) that showed as `NEW`. A single new run of `oracle-source` or `pipeline-time` against it shows 0 `NEW` and 0 flags. **Third version:** only the `oracle-source` chunk was regenerated (two runs) after the LTZ bound change. Reviewed reason: the new LTZ equivalence test adds its statements, in both the previous and the new form, to that chunk; no other chunk runs LTZ SQL, so the other chunks are unchanged. The sections below up to "Per-statement diff" describe the first version (before the merge); "Index hint: live before and after" compares the two versions.
 
 ## Session tagging: before and after
 
@@ -81,9 +81,8 @@ The four statements that read the queue table by a `created_at` window now carry
 
 | `created_at` type | Hint | Why |
 |---|---|---|
-| `TIMESTAMP`, `DATE` | `/*+ INDEX_RS_ASC(q ("CDC_CREATED_AT")) */` | column-list form, so the index name does not matter |
+| `TIMESTAMP`, `DATE`, `TIMESTAMP WITH LOCAL TIME ZONE` | `/*+ INDEX_RS_ASC(q ("CDC_CREATED_AT")) */` | column-list form, so the index name does not matter (LTZ: with LTZ bounds, see "LTZ queue tables" below) |
 | `TIMESTAMP WITH TIME ZONE` | `/*+ INDEX_RS_ASC(q) */` | the index key is Oracle's hidden `SYS_NCnnnnn$` column (`SYS_EXTRACT_UTC(col)`). Oracle silently ignores a column-list hint here (measured: with it, a wide-peeked cursor still went to a full table scan). The generic form asks for a range scan of a usable index; only the `created_at` index matches the predicate. |
-| `TIMESTAMP WITH LOCAL TIME ZONE` | none | see "LTZ queue tables" below |
 
 Each statement keeps one text per table and column type (binds only); the Tier 0 test `time_cdc_range_statements_carry_created_at_index_hint` checks the hint in all four builders for every type, and the exact-text tests pin the full statements.
 
@@ -111,7 +110,34 @@ Results:
 
 **Precondition.** The hint needs a visible, usable index leading on `created_at`. Attach refuses a time-capture table without one: `SourceSchema::with_time_cdc_table` (`dse-source-oracle` `schema.rs`) returns `requires a usable index with leading column CDC_CREATED_AT: without a visible, usable index … every settle sweep … and every fast range read scans the whole queue table, and the statements' index hint cannot help`. The dry run (`time_cdc_dry_run`) reports the same check as `created_at_index` in `bootstrap` `time_preflight_checks` and in `migrate-plan` (`PREFLIGHT_CHECKS`, "the queue table has an index starting with CDC_CREATED_AT"). The index metadata read now also leaves out `INVISIBLE` indexes (it already left out `UNUSABLE` ones), because the optimizer and the hint ignore them; before, an invisible index passed the check.
 
-**LTZ queue tables (finding, not changed).** For `TIMESTAMP WITH LOCAL TIME ZONE` the predicate `"COL" > FROM_TZ(:1, 'UTC')` compares the column as a zoned value, so Oracle converts the column and can never range-scan the index. Every statement reads the whole index or table in every case: A and B 433–505 gets (fast full or full index scan), C 2,130 (full table scan), for a 2 h or 5 min window. A range-scan hint makes it worse (A and B 482–2,130, full table scan), so LTZ gets no hint. Writing the bound as `"COL" > CAST(FROM_TZ(:1, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)` lets the index work: with the column-list hint A 14, B 3, C 7 gets in every statistics state and wide-peeked, and over the whole table A 433 vs 499, B 30 vs 47, C 2,517 vs 2,139 (the same C exception). That is a predicate change with its own correctness review (session time zone, DST), so it is recommended and not applied here.
+**LTZ queue tables (fixed).** For `TIMESTAMP WITH LOCAL TIME ZONE` the bounds used to be `"COL" > FROM_TZ(:1, 'UTC')`. That compares the column as `TIMESTAMP WITH TIME ZONE`, so Oracle converted every column value and could never range-scan the index: every statement read the whole index or table. The bounds are now `CAST(FROM_TZ(:n, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)` (`ltz_utc_bound` in `sql.rs`), the four range statements carry the column-list hint, and the time-mode purge COUNT and DELETE batch (`time_cdc_created_lt_predicate`) use the same bound, with no hint and still capped by `ROWNUM <= :2`.
+
+*Why the result cannot change.* Oracle stores an LTZ value as an absolute instant normalised to `DBTIMEZONE` and compares LTZ values by that instant; the session time zone only affects display and conversion to or from zoneless types. `FROM_TZ(:n, 'UTC')` is an absolute instant, and the `CAST` to LTZ keeps it (it normalises to `DBTIMEZONE`; it does not pass through the session's wall clock), so a DST gap or overlap cannot shift it. Binds are microsecond UTC instants, so the default LTZ precision (6) does not round them.
+
+*Tested* by `time_capture_ltz_bounds_select_the_same_rows_across_dst` (`dse-source-oracle` `tests/time_capture_it.rs`, Tier 1 `oracle-source`, about 1 s): 316 rows every 5 minutes for 3 h either side of four DST transitions, plus rows on the transition, on the edges of the repeated or skipped local hour and ±1 µs around them. The transitions are America/New_York fall-back 2026-11-01 and spring-forward 2026-03-08, and Asia/Taipei's last DST, spring-forward 1979-07-01 and fall-back 1979-10-01 (Oracle's time zone file v46 and IANA agree). For session time zones America/New_York and Asia/Taipei, through the product client (session init) and raw sessions, it checks 288 windows: the ROWID list and the fast range read on every window, and the bucket counts and capped estimate on every third. Purge COUNT and the DELETE batch (uncapped and capped at 3, rolled back) run at 20 cutoffs. All of them select exactly the same rows in the previous form, in the new form, and in a ground truth computed only from the inserted UTC instants. Every row also reads back as its inserted UTC instant in both session zones, and the session offset changes at each zone's transitions. This instance runs with `DBTIMEZONE = +00:00` (the test asserts it). **A run with a non-UTC `DBTIMEZONE` is still open**: it needs a database restart or a separate PDB, which the shared development instance does not allow.
+
+*Measured* on a disposable 150,000-row, 3-day LTZ queue table (same five statistics states and windows as above; session zone Asia/Taipei). Purge: the cutoff removes the oldest day (50,000 rows); *small step* is a cutoff 10 minutes in (347 rows); the DELETE batch is capped at 1,000 rows and rolled back. Gets per execution (CPU per execution), range over the statistics states:
+
+| Stmt | Case | Previous form | New form |
+|---|---|---|---|
+| A bucket counts | 2 h window | 433–526, IFFS/IFS (42–45 ms) | 14–38.7, IRS (1.6–2.3 ms) |
+| A | wide-peeked | 433–499 | 14 |
+| A | whole table | 434–501 (127–131 ms) | 433–435 (53–54 ms) |
+| B ROWID list | 5 min | 433–521, IFFS/IFS (41–42 ms) | 3–25.7, IRS (0.3–0.5 ms) |
+| B | whole table (10,001 cap) | 31–46 | 30–32 |
+| C range read | 5 min | 2,139–2,146, FTS (46–50 ms) | 7–7.7, IRS (0.4 ms) |
+| C | wide-peeked | 2,139–2,140 | 7 |
+| C | whole table | 2,139–2,142 (172–175 ms) | **2,517–2,519** (95–98 ms) |
+| D estimate | 5 min | 433–500, IFFS/IFS (39–44 ms) | 3–3.7, IRS (0.3 ms) |
+| D | whole table (10,001 cap) | 31–46 | 30–32 |
+| Purge COUNT | oldest day | 433–521, IFS/IFFS (39–43 ms) | 145 IRS (no or stale stats) / 498–526 IFFS (fresh or none) (0.9–2.6 ms) |
+| Purge COUNT | small step | 433–521 (39–45 ms) | 2.3–24.3, IRS (0.2–0.3 ms) |
+| Purge COUNT | whole table | 434–501 (40–43 ms) | 434–501 (2.9–3.9 ms) |
+| Purge DELETE batch | oldest day, 1,000 rows | 3,144–3,161 (3.6–5.0 ms) | 3,144–3,159 (3.3–4.3 ms) |
+| Purge DELETE batch | small step, 347 rows | 1,523–1,592 (42–46 ms) | 1,092–1,097 (1.4–2.1 ms) |
+| Purge DELETE batch | whole table, 1,000 rows | 3,144–3,158 | 3,145–3,170 |
+
+Results: the new form never takes more gets than the previous one beyond noise, with the same C exception as the other types. The purge COUNT with no statistics is 526 against 521 (+1%), and the DELETE batches differ by under 0.5%: deleting 1,000 rows costs the same index maintenance and undo in both forms. CPU drops in every case, because the column is no longer converted row by row (about 40 ms per execution on 150,000 rows before, rising with the table). The C exception: over a window covering the whole table the range scan costs 18% more gets than a full scan, with lower CPU (95 ms vs 172 ms); C's window is capped at `max_span`.
 
 The diff tool flags any `FULLSCAN` on these statements. With the hint a fast full or full scan on them is a regression (for example a missing or invisible index), not the old flip.
 

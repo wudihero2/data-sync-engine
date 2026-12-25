@@ -258,6 +258,7 @@ pub const BUILDERS: &[SqlFn] = &[
     b(SRC_SQL, "time_cdc_range_predicate"),
     b(SRC_SQL, "time_cdc_bucket_expr"),
     b(SRC_SQL, "time_cdc_index_hint"),
+    b(SRC_SQL, "ltz_utc_bound"),
     b(SRC_SQL, "time_cdc_max_expr"),
     b(SRC_SQL, "time_cdc_created_lt_predicate"),
     b(SRC_SQL, "build_time_cdc_range_query"),
@@ -314,6 +315,13 @@ pub const BUILDERS: &[SqlFn] = &[
     // Fixture builders (tests and harness crates; fixture rules apply).
     b("crates/dse-bench/src/cdc.rs", "ddl"),
     bp("crates/dse-pipeline/tests/e2e_it.rs", "sql", &["tpl"]),
+    // The previous LTZ form of a builder's statement (bounds as FROM_TZ(:n, 'UTC')), to prove
+    // both forms select the same rows; callers pass builder output.
+    bp(
+        "crates/dse-source-oracle/tests/time_capture_it.rs",
+        "ltz_previous_form",
+        &["new_sql"],
+    ),
 ];
 
 /// Functions that forward SQL text to the `oracle` crate. Callers must pass

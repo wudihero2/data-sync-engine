@@ -1621,5 +1621,18 @@ mod tests {
             build_time_partition_stats_sql(&tz, "P_OLD").unwrap(),
             "SELECT COUNT(*), MAX(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\")) FROM \"MFG\".\"LOT_HIST_CDC\" PARTITION (\"P_OLD\")"
         );
+
+        // LTZ: the bound is an LTZ value (an absolute instant), so the created_at index can be
+        // range-scanned; the batch stays bounded by ROWNUM <= :2.
+        let mut ltz = cdc(OracleColumnType::TimestampLtz { scale: 6 });
+        ltz.mode = crate::schema::CdcCaptureMode::Time;
+        assert_eq!(
+            build_time_delete_batch_sql(&ltz).unwrap(),
+            "DELETE FROM \"MFG\".\"LOT_HIST_CDC\" WHERE \"CDC_CREATED_AT\" < CAST(FROM_TZ(:1, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE) AND ROWNUM <= :2"
+        );
+        assert_eq!(
+            build_time_purge_count_sql(&ltz).unwrap(),
+            "SELECT COUNT(*) FROM \"MFG\".\"LOT_HIST_CDC\" WHERE \"CDC_CREATED_AT\" < CAST(FROM_TZ(:1, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)"
+        );
     }
 }
