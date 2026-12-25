@@ -329,6 +329,10 @@ monitoring:
       # dse_table_suspect_holes: holes older than hole_suspect_after (default 1 h). Any suspect
       # hole needs a look (runbook 4.4, DSE-002).
       suspectHolesFor: 30m
+      # dse_table_holes: total open CDC holes per table. A large backlog of open holes indicates
+      # stalled hole backfill or many concurrent long-running transactions.
+      tableHolesHigh: 100
+      tableHolesHighFor: 15m
       # increase(dse_worker_splits_total{outcome="failed"}[15m]). The baseline had 0 failures.
       splitFailuresPer15m: 3
       # increase(dse_worker_lease_lost_total[15m]) summed over workers: enumerator leases lost or

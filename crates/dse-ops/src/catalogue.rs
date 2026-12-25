@@ -665,6 +665,12 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         metrics: &["dse_table_suspect_holes"],
     },
     PrometheusAlert {
+        name: "DseTableHolesHigh",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_table_holes"],
+    },
+    PrometheusAlert {
         name: "DseTimeCaptureUnsettledBuckets",
         kind: None,
         severity: AlertSeverity::Warning,

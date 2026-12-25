@@ -49,6 +49,17 @@ groups:
           summary: "Table {{ $labels.table }} has {{ $value }} suspect CDC holes"
           description: "Check Oracle V$TRANSACTION for long-running or rolled-back transactions before purging (docs/runbook.md 4.4)."
 
+      # Total open CDC holes above threshold indicates stalled hole backfill or many concurrent
+      # long-running transactions.
+      - alert: DseTableHolesHigh
+        expr: max by (table) (dse_table_holes) > 100
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Table {{ $labels.table }} has {{ $value }} open CDC holes"
+          description: "dse_table_holes exceeded 100 for 15 m. Check worker logs and Oracle V$TRANSACTION (docs/runbook.md 4.4)."
+
       # Time-capture unsettled buckets persisting across sweeps.
       - alert: DseTimeCaptureUnsettledBuckets
         expr: max by (table) (dse_cdc_time_unsettled_buckets) > 0
