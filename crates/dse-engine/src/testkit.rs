@@ -336,9 +336,16 @@ pub struct RowIdSource {
     row_cost: std::time::Duration,
     batch_rows: usize,
     pub statements: Arc<std::sync::atomic::AtomicUsize>,
+    plan: Vec<dse_core::Split>,
 }
 
 impl RowIdSource {
+    /// `plan_snapshot_splits` returns `splits` (for jobs that plan through the source).
+    pub fn with_plan(mut self, splits: Vec<dse_core::Split>) -> Self {
+        self.plan = splits;
+        self
+    }
+
     /// `rows`: `(rowid, uk)`; each row is `lot_row(uk, i, 0, 1)` for its position `i`.
     pub fn new(
         schema: Arc<TableSchema>,
@@ -359,6 +366,7 @@ impl RowIdSource {
             row_cost,
             batch_rows: batch_rows.max(1),
             statements: Arc::default(),
+            plan: Vec::new(),
         }
     }
 
@@ -469,9 +477,12 @@ impl crate::traits::EngineSource for RowIdSource {
         _: &str,
         _: usize,
     ) -> Result<Vec<dse_core::Split>> {
-        Err(dse_core::Error::InvalidInput(
-            "RowIdSource takes its splits from the test".into(),
-        ))
+        if self.plan.is_empty() {
+            return Err(dse_core::Error::InvalidInput(
+                "RowIdSource takes its splits from the test".into(),
+            ));
+        }
+        Ok(self.plan.clone())
     }
     async fn reconcile_cdc_distinct_count(&self, _: &str, _: u64, _: u64) -> Result<u64> {
         Ok(0)

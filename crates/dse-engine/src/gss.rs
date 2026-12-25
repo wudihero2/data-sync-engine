@@ -508,6 +508,12 @@ impl GssScheduler {
         }
     }
 
+    /// Nothing pending and no piece being read: every planned split has been read.
+    pub fn is_drained(&self) -> bool {
+        let st = self.lock();
+        st.pending.is_empty() && st.active.is_empty()
+    }
+
     pub fn stats(&self) -> GssStats {
         self.lock().stats
     }

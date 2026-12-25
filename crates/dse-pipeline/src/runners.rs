@@ -398,17 +398,23 @@ fn full_config(
     epoch: u32,
 ) -> FullJobConfig {
     let schema = entry.schema();
+    let parallelism = parallelism.map_or(ctx.settings.target_splits, |p| p as usize);
     FullJobConfig {
         table: schema.table.clone(),
         schema,
         worker_id: ctx.worker_id.clone(),
         job_id,
         epoch,
-        target_splits: parallelism.map_or(ctx.settings.target_splits, |p| p as usize),
+        target_splits: parallelism,
         drain_timeout: ctx.settings.drain_timeout,
         backup_retention: keep_old_hours.map_or(ctx.settings.backup_retention, |h| {
             Duration::from_secs(u64::from(h) * 3600)
         }),
+        // As the DataInit snapshot: one reader per requested split (the planner oversplits),
+        // capped by the source's Oracle reader slots in `ReaderRuntime::drain_pieces`.
+        readers: parallelism,
+        snapshot_gss: ctx.settings.snapshot_gss,
+        fetch_rows: ctx.settings.batch_rows,
     }
 }
 

@@ -177,6 +177,9 @@ fn full_cfg(table: &str, job_id: u64) -> FullJobConfig {
         target_splits: 4,
         drain_timeout: Duration::from_secs(5),
         backup_retention: Duration::from_secs(3600),
+        readers: 4,
+        snapshot_gss: true,
+        fetch_rows: 1,
     }
 }
 

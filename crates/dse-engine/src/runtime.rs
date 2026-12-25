@@ -441,7 +441,35 @@ impl Default for SplitRetryPolicy {
     }
 }
 
-/// Result of [`ReaderRuntime::drain_splits`].
+/// Shared state of the readers of one [`ReaderRuntime::drain_pieces`].
+#[derive(Default)]
+struct PieceDrainState {
+    completed: Mutex<std::collections::BTreeMap<u64, u64>>,
+    failure: Mutex<Option<Error>>,
+    stop: AtomicBool,
+    /// Readers holding slots now.
+    running: AtomicUsize,
+    /// Pieces completed (resets the slot-wait count of waiting readers).
+    progress: AtomicU64,
+    polls: AtomicU64,
+}
+
+impl PieceDrainState {
+    /// Record the first failure and stop the other readers.
+    fn fail(&self, e: Error) {
+        let mut f = self.failure.lock().unwrap_or_else(|e| e.into_inner());
+        if f.is_none() {
+            *f = Some(e);
+        }
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn completed_len(&self) -> usize {
+        self.completed.lock().map(|c| c.len()).unwrap_or(0)
+    }
+}
+
+/// Result of [`ReaderRuntime::drain_splits`] and [`ReaderRuntime::drain_pieces`].
 #[derive(Debug)]
 pub struct SplitDrain {
     /// Rows per completed split id (only ids that were asked for).
@@ -701,6 +729,234 @@ impl ReaderRuntime {
                     split_id,
                     retryable,
                 })
+            }
+        }
+    }
+
+    /// Read every piece of `sched` with up to `readers` concurrent readers (design 7.2, GSS),
+    /// with the bounds of [`Self::drain_splits`] (GA-C1, GA-C2, GA-L6):
+    ///
+    /// - `readers` is capped at the Oracle scope limit; each reader holds one Oracle and one
+    ///   Doris slot while it reads a piece, so the `oracle:{source}` limit bounds the job;
+    /// - a reader that cannot get slots waits with doubling backoff; after `max_waits` waits in
+    ///   a row (no piece completed meanwhile) it retires if a sibling is still reading (the
+    ///   siblings drain the rest, GSS cuts included), else the drain fails ("no reader slot");
+    /// - a piece is retried from its lower end after a retryable error, at most
+    ///   `split_attempts` attempts; `Error::InvalidInput` or a shutdown fails the drain at once;
+    /// - a failure stops the other readers at their next step and every slot is released
+    ///   before this returns (no slot is left to expire).
+    ///
+    /// `step` reads and writes one step (`(step, attempt, step index)`) and returns its rows.
+    /// The result lists rows per completed piece; `failure` is `None` only if the scheduler is
+    /// drained (every planned split read).
+    pub async fn drain_pieces<F, Fut>(
+        &self,
+        label: &str,
+        sched: &crate::gss::GssScheduler,
+        readers: usize,
+        step: F,
+    ) -> SplitDrain
+    where
+        F: Fn(Split, u32, u32) -> Fut,
+        Fut: std::future::Future<Output = Result<u64>>,
+    {
+        let readers = readers.max(1).min(self.concurrency.oracle_limit.max(1));
+        let st = PieceDrainState::default();
+        let one = |_reader: usize| self.piece_reader(label, sched, &st, &step);
+        futures_util::future::join_all((0..readers).map(one)).await;
+        let completed = st.completed.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut failure = st.failure.into_inner().unwrap_or_else(|e| e.into_inner());
+        if failure.is_none() && !sched.is_drained() {
+            failure = Some(Error::Backend(format!(
+                "{label}: readers stopped with {} of {} pieces completed, job aborted",
+                completed.len(),
+                sched.stats().pieces
+            )));
+        }
+        SplitDrain {
+            completed,
+            polls: st.polls.load(Ordering::Relaxed),
+            failure,
+        }
+    }
+
+    async fn acquire_reader_slots(&self) -> Result<Option<(Lease, Lease)>> {
+        let c = &self.concurrency;
+        let Some(ora) = self
+            .limiter
+            .acquire(&c.oracle_scope, &self.worker_id, c.oracle_limit, c.slot_ttl)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match self
+            .limiter
+            .acquire(&c.doris_scope, &self.worker_id, c.doris_limit, c.slot_ttl)
+            .await
+        {
+            Ok(Some(dor)) => Ok(Some((ora, dor))),
+            Ok(None) => {
+                let _ = self.limiter.release(&ora).await;
+                Ok(None)
+            }
+            Err(e) => {
+                let _ = self.limiter.release(&ora).await;
+                Err(e)
+            }
+        }
+    }
+
+    async fn piece_reader<F, Fut>(
+        &self,
+        label: &str,
+        sched: &crate::gss::GssScheduler,
+        st: &PieceDrainState,
+        step: &F,
+    ) where
+        F: Fn(Split, u32, u32) -> Fut,
+        Fut: std::future::Future<Output = Result<u64>>,
+    {
+        let policy = self.retry;
+        let next_backoff = |b: Duration| b.saturating_mul(2).min(policy.max_backoff);
+        let mut waits = 0u32;
+        let mut backoff = policy.initial_backoff;
+        let mut seen = st.progress.load(Ordering::SeqCst);
+        loop {
+            if st.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            if self.shutdown.is_shutdown() {
+                st.fail(Error::Backend(format!(
+                    "{label}: shutdown with {} pieces completed",
+                    st.completed_len()
+                )));
+                return;
+            }
+            st.polls.fetch_add(1, Ordering::Relaxed);
+            let (ora, dor) = match self.acquire_reader_slots().await {
+                Err(e) => {
+                    st.fail(e);
+                    return;
+                }
+                Ok(Some(slots)) => slots,
+                Ok(None) => {
+                    let now = st.progress.load(Ordering::SeqCst);
+                    if now != seen {
+                        (seen, waits, backoff) = (now, 0, policy.initial_backoff);
+                    }
+                    waits += 1;
+                    if waits > policy.max_waits {
+                        if st.running.load(Ordering::SeqCst) > 0 {
+                            return; // siblings hold slots and drain the rest
+                        }
+                        st.fail(Error::Backend(format!(
+                            "{label}: no reader slot after {} waits; {} of {} pieces \
+                             completed, job aborted",
+                            policy.max_waits,
+                            st.completed_len(),
+                            sched.stats().pieces
+                        )));
+                        return;
+                    }
+                    tokio::time::sleep(backoff).await;
+                    backoff = next_backoff(backoff);
+                    continue;
+                }
+            };
+            st.running.fetch_add(1, Ordering::SeqCst);
+            let lease = sched.acquire();
+            let res = match &lease {
+                None => None,
+                Some(l) => Some(self.read_piece(label, sched, st, l, step).await),
+            };
+            let _ = self.limiter.release(&dor).await;
+            let _ = self.limiter.release(&ora).await;
+            st.running.fetch_sub(1, Ordering::SeqCst);
+            let (Some(l), Some(res)) = (lease, res) else {
+                return; // nothing left to read or cut
+            };
+            match res {
+                Ok(rows) => {
+                    sched.finish(l.id);
+                    st.completed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(l.id, rows);
+                    st.progress.fetch_add(1, Ordering::SeqCst);
+                    (waits, backoff) = (0, policy.initial_backoff);
+                }
+                Err(e) => {
+                    sched.release(l.id);
+                    st.fail(e);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// One piece, step by step, with bounded retries from its lower end.
+    async fn read_piece<F, Fut>(
+        &self,
+        label: &str,
+        sched: &crate::gss::GssScheduler,
+        st: &PieceDrainState,
+        lease: &crate::gss::GssLease,
+        step: &F,
+    ) -> Result<u64>
+    where
+        F: Fn(Split, u32, u32) -> Fut,
+        Fut: std::future::Future<Output = Result<u64>>,
+    {
+        let policy = self.retry;
+        let mut backoff = policy.initial_backoff;
+        let mut attempt = 1u32;
+        loop {
+            let mut rows = 0u64;
+            let mut index = 0u32;
+            let res: Result<()> = async {
+                while let Some(s) = sched.next_step(lease.id) {
+                    if st.stop.load(Ordering::SeqCst) {
+                        return Err(Error::Backend(format!("{label}: stopped")));
+                    }
+                    rows += step(s, attempt, index).await?;
+                    index += 1;
+                }
+                Ok(())
+            }
+            .await;
+            match res {
+                Ok(()) => return Ok(rows),
+                Err(_) if st.stop.load(Ordering::SeqCst) => {
+                    return Err(Error::Backend(format!("{label}: stopped")));
+                }
+                Err(e @ Error::InvalidInput(_)) => {
+                    return Err(Error::Backend(format!(
+                        "{label}: split {} failed with a non-retryable error ({e}); {} pieces \
+                         completed, job aborted",
+                        lease.id,
+                        st.completed_len()
+                    )));
+                }
+                Err(e) if attempt >= policy.split_attempts.max(1) => {
+                    return Err(Error::Backend(format!(
+                        "{label}: split {} failed {attempt} times ({e}); {} pieces completed, \
+                         job aborted",
+                        lease.id,
+                        st.completed_len()
+                    )));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        piece = lease.id,
+                        attempt,
+                        error = %e,
+                        "{label}: snapshot piece failed; retrying it from its lower end"
+                    );
+                    sched.restart(lease.id);
+                    tokio::time::sleep(backoff).await;
+                    backoff = backoff.saturating_mul(2).min(policy.max_backoff);
+                    attempt += 1;
+                }
             }
         }
     }
