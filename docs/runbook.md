@@ -116,6 +116,7 @@
    - 舊表會保留為 `raw.{table}__shadow` 達設定保留時數（`keep_old_hours`）；到期後由引擎自動刪除並寫入稽核（見 2.1.1）。
    - **禁止手動在 Doris 執行反向 `REPLACE WITH TABLE` 換回。** 手動 DDL 不經寫入閘門，換表當下正在寫入的批次會遺失；而且備份只含換表當時的資料，CDC 的 `applied_batch_id` 不會倒退，換表之後已套用的批次不會再套進換回來的表，raw 會永久缺這段變更。
    - 要換回請走 2.1.1 的 `RestoreBackup` 覆核作業。
+   - 快照中途 worker 當機時，同一工作重試會從已讀完的區段續跑（增量表與 `Full`），見 4.1.1。
 
 #### 2.1.1 RestoreBackup（換回 DataInit／Full 的備份表）
 
@@ -366,6 +367,26 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
 3. **事後檢查**：
    - 檢視 K8s `kubectl describe pod` / 上一輪容器日誌（OOMKill、Instant Client 錯誤、panic）。
    - 於 `/`（總覽頁） 確認所有受影響表的 `HW` 恢復推進且 `Lag` 回落。
+
+### 4.1.1 Full／DataInit 快照中途當機後的續跑
+
+**適用範圍**：`Full` 工作與增量（BatchIncr）表的 `DataInit` 快照。CDC 表的 DataInit 快照不續跑，當機後整個快照重來（它的切點 `P` 和追平邏輯綁在單次快照上，見設計 7.2）。
+
+**當機後看到什麼**：
+- 工作失敗或租約到期後，同一個工作（同一個 `job_id`）由工作佇列重試（或在 `/jobs` 對失敗的工作按重跑）。重試時 worker 日誌有一行 warn `snapshot resumed: the shadow and the finished ranges of the last attempt are kept`，欄位：`splits`（原計畫的 split 數）、`finished_ranges`（已讀完並記錄的區段數，合併後）、`finished_rows`（這些區段寫入的列數）、`unread_pieces`（這次要讀的片段數）。
+- 續跑只讀上次沒讀完的區段：已讀完並記錄的區段不再查 Oracle。上次當機時正在讀的片段整段重讀（進度以「整塊讀完、它的每次 Stream Load 都已確認」為單位記錄）；重讀寫入的列與 shadow 裡已有的列同鍵同 `__seq`，由 UNIQUE KEY 合併，不會重複。
+- `raw.{table}__shadow` 保留不刪（表註解是 `dse-snapshot-job:{table}:{generation}`，generation 是建立這個 shadow 時新產生、不會重複的 id，進度紀錄裡記著同一個值；兩者一致才續跑，所以重建過的 shadow 永遠不會被拿去配舊的進度）；換表前的筆數檢查把上次已寫入的列算進去。
+- 增量表的 DataInit 續跑時用第一次嘗試記下的水位 `W` 與這次新讀的 `W` 中較小者（追平從那裡減 `overlap` 開始），因為已讀完的區段是在第一次的 `W` 之後讀的。
+- 已讀完的區段反映的是當時讀取的來源內容；續跑距離第一次越久，快照越不是同一時間點的。增量表的 DataInit 由追平補上這段期間的變更；`Full`（沒有追平）若在意這點，請照下方強制從頭開始。
+- 快照結束時的 `snapshot written` 日誌多了 `resumed`、`resumed_rows`；失敗時 `snapshot incomplete` 註明已讀完的區段保留給同一工作重試。
+
+**另一個 worker 接手時**：進度紀錄用表維護租約的 fencing token 寫。紀錄上的 token 比自己的大（別的 worker 已經拿到這個表）時，工作在動 shadow 之前就以 `StaleToken` 失敗；執行中某次進度寫入被拒（`snapshot progress write fenced`，error）也會讓工作立即停止、不換表。這是正常的保護，由持有新租約的 worker 繼續。
+
+**進度存在哪**：`StateStore` 裡每個表一筆，鍵為 `{table}.snapshot-progress`（與該表的檢查點分開，不互相爭用，也不會遞增 `config_version`）。內容：`job_id`、該工作的 split 計畫、每個 split 已讀完的合併區段、已寫入列數、增量 DataInit 的 `W`。有上限：計畫最多 512 個 split、最多 1024 個區段、序列化後最多 256 KiB；超過時該次更新不寫（重試只會多讀，不會少讀），並有 warn `snapshot progress not saved`。換表成功後改寫成只有 `job_id` 與 `finished: true` 的墓碑。總覽頁與 K8s leader 的檢查點清單不會把這個鍵當成表。
+
+**強制從頭開始**（不續跑）：
+- 送一個新的 `Full`／`DataInit` 工作（新的 `job_id`）：新工作看到別的工作的進度時，會重建 shadow、重新規劃，並覆寫掉舊進度（被放棄的工作的進度就此刪除）。
+- 或在重跑同一個工作之前，先刪掉 `raw.{table}__shadow`（確認它不是保留中的備份：備份的表註解以 `dse:backup` 開頭）。沒有帶本工作標記的 shadow 時，續跑會改為整個快照重讀（日誌 `snapshot progress found but the tagged shadow is gone`）。
 
 ### 4.2 Write Gate 卡住（`DSE-004`）
 

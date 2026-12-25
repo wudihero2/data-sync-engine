@@ -38,6 +38,7 @@ pub mod ops_metrics;
 pub mod payload;
 pub mod row;
 pub mod runtime;
+pub mod snapshot_resume;
 pub mod switch;
 pub mod testkit;
 pub mod traits;
@@ -54,7 +55,7 @@ pub use clock::ManualClock;
 pub use fakes::{
     FakeDoris, FakeOracle, FakeRawRow, InFlightWriteBarrier, LogEntry, OracleRow, SplitReadFault,
 };
-pub use gss::{GssConfig, GssLease, GssScheduler, GssStats, SplitCuts, Subdivision};
+pub use gss::{GssConfig, GssDone, GssLease, GssScheduler, GssStats, SplitCuts, Subdivision};
 pub use jobs::{
     BatchIncrConfig, BatchIncrJob, BatchIncrResult, DataInitCdcConfig, DataInitCdcSession,
     DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, SwitchSourceResult,

@@ -1664,6 +1664,273 @@ async fn gss_tail_cuts_read_the_exact_row_set_with_bounded_statements() {
     assert!(started.elapsed() < Duration::from_secs(60));
 }
 
+/// Snapshot resume (design 7.2) on a real table: a GSS read records each finished piece in a
+/// progress record and is stopped after a few pieces (the worker died); the resumed read
+/// schedules only the unread ranges of the recorded plan. `V$SQL` before/after each pass: the
+/// resumed pass processes exactly the rows no finished piece read, so finished ranges are not
+/// read again, and the two passes together read every row once.
+#[tokio::test]
+async fn resumed_snapshot_reads_only_the_unfinished_ranges() {
+    use dse_core::rowid::RowIdCoord;
+    use dse_core::{Split, SplitPayload};
+    use dse_engine::snapshot_resume::{ProgressLog, SnapshotProgress};
+    use dse_engine::{GssConfig, GssScheduler, SplitCuts};
+
+    let Some(env) = load_env() else { return };
+    let started = std::time::Instant::now();
+    let owner = owner_connect(&env);
+    let table = "GSS_RESUME";
+    let _ = owner.execute(&format!("DROP TABLE {table} PURGE"), &[]);
+    owner
+        .execute(
+            &format!(
+                "CREATE TABLE {table} (ID NUMBER(18) NOT NULL PRIMARY KEY, PAD VARCHAR2(200)) PCTFREE 0"
+            ),
+            &[],
+        )
+        .unwrap();
+    let total: i64 = 6_000;
+    owner
+        .execute(
+            &format!(
+                "INSERT INTO {table} SELECT LEVEL, RPAD('x', 150, 'x') FROM dual CONNECT BY LEVEL <= :1"
+            ),
+            &[&total],
+        )
+        .unwrap();
+    owner.commit().unwrap();
+    owner
+        .execute(
+            "BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, :1); END;",
+            &[&table],
+        )
+        .unwrap();
+    let reader_ident = dse_source_oracle::config::quote_ident(&env.reader_user).unwrap();
+    owner
+        .execute(&format!("GRANT SELECT ON {table} TO {reader_ident}"), &[])
+        .unwrap();
+    let mut want: Vec<i64> = owner
+        .query_as::<i64>(&format!("SELECT ID FROM {table}"), &[])
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    want.sort_unstable();
+    let blocks: Vec<(u64, u64)> = owner
+        .query_as::<(i64, i64)>(
+            &format!(
+                "SELECT DISTINCT DBMS_ROWID.ROWID_OBJECT(ROWID), \
+                 DBMS_ROWID.ROWID_RELATIVE_FNO(ROWID) * 4194304 + DBMS_ROWID.ROWID_BLOCK_NUMBER(ROWID) \
+                 FROM {table}"
+            ),
+            &[],
+        )
+        .unwrap()
+        .map(|r| {
+            let (o, l) = r.unwrap();
+            (o as u64, l as u64)
+        })
+        .collect();
+    let obj = blocks[0].0;
+    assert!(blocks.iter().all(|(o, _)| *o == obj), "one data object");
+    let mut linear: Vec<u64> = blocks.iter().map(|(_, l)| *l).collect();
+    linear.sort_unstable();
+    assert!(linear.len() >= 40, "need enough blocks: {}", linear.len());
+
+    // Eight bounded splits of equal block counts plus the two open-ended guards.
+    let rows_per_block = want.len() as u64 / linear.len() as u64;
+    let bound = |l: u64| RowIdCoord::block_start(obj, l).encode();
+    let (first, end) = (linear[0], linear[linear.len() - 1] + 1);
+    let mut edges: Vec<u64> = (0..8).map(|i| linear[i * linear.len() / 8]).collect();
+    edges.push(end);
+    let mk = |id: u64, lower: Option<String>, upper: Option<String>, blocks: u64| Split {
+        id,
+        job_id: 1,
+        table: table.into(),
+        partition: None,
+        payload: SplitPayload::RowId { lower, upper },
+        estimated_rows: Some(blocks * rows_per_block),
+    };
+    let mut plan = vec![
+        mk(1, None, Some(bound(first)), 0),
+        mk(2, Some(bound(end)), None, 0),
+    ];
+    for (i, w) in edges.windows(2).enumerate() {
+        let n = linear.iter().filter(|l| **l >= w[0] && **l < w[1]).count() as u64;
+        plan.push(mk(i as u64 + 3, Some(bound(w[0])), Some(bound(w[1])), n));
+    }
+
+    let client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 256);
+    let meta = client.table_metadata(&env.owner_user, table).await.unwrap();
+    let schema = SourceSchema::from_table_meta(
+        &meta,
+        client.connector().timezone(),
+        &SourceSchemaOptions::default(),
+    )
+    .unwrap();
+    let readers = 4;
+    let cfg = || {
+        let mut c = GssConfig::for_readers(readers, 64);
+        c.min_piece_rows = 64;
+        c
+    };
+    let store = Arc::new(dse_coord_local::Local::new(Arc::new(
+        dse_engine::ManualClock::new(1_700_000_000_000),
+    )));
+    let log = ProgressLog::new(
+        Arc::clone(&store) as _,
+        "gss_resume",
+        1,
+        SnapshotProgress {
+            job_id: 1,
+            shadow: Some("live-1".into()),
+            plan: plan.clone(),
+            ..SnapshotProgress::default()
+        },
+    );
+    log.save().await.unwrap();
+
+    let dba = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 64);
+    let pattern = format!("%\"{}\".\"{table}\"%", env.owner_user);
+    let before = SqlLoad::snapshot(&dba, &env.reader_user, &pattern).await;
+    // Attempt 1: stopped once 4 pieces finished.
+    let sched = GssScheduler::new(plan.clone(), SplitCuts::RowId, cfg());
+    let first_pass = resume_read_pass(&client, &schema, &sched, readers, &log, Some(4)).await;
+    drop(sched);
+    let after_first = SqlLoad::snapshot(&dba, &env.reader_user, &pattern).await;
+
+    // Attempt 2: only the unread ranges of the recorded plan.
+    let cp =
+        dse_core::traits::StateStore::load(&*store, &dse_core::snapshot_progress_key("gss_resume"))
+            .await
+            .unwrap()
+            .expect("progress record");
+    let progress: SnapshotProgress = serde_json::from_value(cp.state).unwrap();
+    assert_eq!(progress.plan, plan);
+    assert!(progress.done_ranges() >= 1);
+    let pieces = progress.unread();
+    let sched = GssScheduler::with_roots(pieces, SplitCuts::RowId, cfg());
+    let second_pass = resume_read_pass(&client, &schema, &sched, readers, &log, None).await;
+    assert!(sched.is_drained());
+    let after_second = SqlLoad::snapshot(&dba, &env.reader_user, &pattern).await;
+    let (d1, d2) = (after_first.minus(&before), after_second.minus(&after_first));
+    let _ = owner.execute(&format!("DROP TABLE {table} PURGE"), &[]);
+
+    let finished_rows = first_pass.finished_rows.len() as u64;
+    assert_eq!(
+        finished_rows, progress.rows,
+        "the record counts the finished rows"
+    );
+    assert!(finished_rows > 0 && finished_rows < want.len() as u64);
+    // Every row exactly once over the finished pieces of attempt 1 and all of attempt 2.
+    let mut rows = first_pass.finished_rows.clone();
+    rows.extend(&second_pass.all_rows);
+    rows.sort_unstable();
+    let dups = rows.windows(2).filter(|w| w[0] == w[1]).count();
+    assert_eq!(dups, 0, "a finished row was read again");
+    assert_eq!(rows, want, "exact row set");
+
+    let (t1, t2) = (d1.total(), d2.total());
+    eprintln!(
+        "snapshot resume on {} rows: attempt 1 (stopped after 4 pieces): execs={} rows={} \
+         buffer_gets={} cpu_us={}; resume: execs={} rows={} buffer_gets={} cpu_us={}; \
+         finished rows kept {finished_rows}; elapsed {:?}",
+        want.len(),
+        t1.executions,
+        t1.rows,
+        t1.buffer_gets,
+        t1.cpu_us,
+        t2.executions,
+        t2.rows,
+        t2.buffer_gets,
+        t2.cpu_us,
+        started.elapsed()
+    );
+    // V$SQL: the resumed pass ran exactly its statements and processed only unread rows.
+    assert_eq!(t1.executions as usize, first_pass.statements);
+    assert_eq!(t2.executions as usize, second_pass.statements);
+    assert_eq!(t2.rows, want.len() as u64 - finished_rows);
+    assert_eq!(t1.rows, first_pass.all_rows.len() as u64);
+    assert!(
+        d2.by_id
+            .values()
+            .all(|l| l.text.contains("ROWID") && l.text.contains("CHARTOROWID(:1)")),
+        "bound-only ROWID shapes only: {d2:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+}
+
+/// Rows of one [`resume_read_pass`].
+struct ResumePass {
+    /// Rows of pieces that finished (and were recorded).
+    finished_rows: Vec<i64>,
+    /// Every row read, finished pieces or not.
+    all_rows: Vec<i64>,
+    statements: usize,
+}
+
+/// [`gss_read_pass`] that records every finished piece in `log` and stops (as a dying worker)
+/// once `stop_after` pieces finished.
+async fn resume_read_pass(
+    client: &OracleClient,
+    schema: &SourceSchema,
+    sched: &dse_engine::GssScheduler,
+    readers: usize,
+    log: &dse_engine::snapshot_resume::ProgressLog,
+    stop_after: Option<usize>,
+) -> ResumePass {
+    let mut clock = vec![0u64; readers];
+    let mut held: Vec<Option<(u64, Vec<i64>)>> = vec![None; readers];
+    let mut live = vec![true; readers];
+    let mut out = ResumePass {
+        finished_rows: Vec::new(),
+        all_rows: Vec::new(),
+        statements: 0,
+    };
+    let mut finished = 0usize;
+    while let Some(r) = (0..readers)
+        .filter(|r| live[*r])
+        .min_by_key(|r| (clock[*r], *r))
+    {
+        if stop_after.is_some_and(|n| finished >= n) {
+            break;
+        }
+        match held[r].take() {
+            None => match sched.acquire() {
+                Some(l) => held[r] = Some((l.id, Vec::new())),
+                None => live[r] = false,
+            },
+            Some((id, mut rows)) => match sched.next_step(id) {
+                Some(step) => {
+                    out.statements += 1;
+                    clock[r] += 1;
+                    let mut src = OracleSource::new(client.clone(), schema.clone());
+                    while let Some(batch) = src.read(&step).await.unwrap() {
+                        let ids = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("ID is Int64");
+                        clock[r] += ids.len() as u64;
+                        rows.extend(ids.iter().map(|v| v.unwrap()));
+                    }
+                    held[r] = Some((id, rows));
+                }
+                None => {
+                    let done = sched.finish(id).expect("an active piece");
+                    log.record(&done, rows.len() as u64).await.unwrap();
+                    finished += 1;
+                    out.finished_rows.extend(&rows);
+                }
+            },
+        }
+    }
+    for (_, rows) in held.into_iter().flatten() {
+        out.all_rows.extend(rows);
+    }
+    out.all_rows.extend(&out.finished_rows.clone());
+    out
+}
+
 /// One read of a GSS plan by `readers` readers on a virtual clock (rows read): the least busy
 /// reader acts next, so a reader of a big step stays busy longer, as in real time, but
 /// deterministically. A reader that acquires nothing exits, as DataInit's writer tasks do.

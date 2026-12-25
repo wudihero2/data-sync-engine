@@ -200,6 +200,127 @@ async fn shadow_lifecycle_swap_and_backup_marker() {
     .await;
 }
 
+/// Snapshot resume: a prepared shadow carries its generation tag; a prepare that keeps that
+/// generation keeps the shadow with its rows, any other prepare recreates it under the new
+/// generation, and a swap replaces the tag (the old live becomes the tag-free backup).
+#[tokio::test(flavor = "multi_thread")]
+async fn shadow_job_tag_keeps_or_recreates_the_shadow() {
+    with_db(|doris, db| async move {
+        let b = binding(lot_schema("lot_resume"), &db);
+        create_tables(&doris, &b).await;
+        let swap = target(&doris, &b, TxnDecision::Abort, Duration::from_secs(3600));
+        let rows: Vec<String> = (0..5).map(|i| format!("R{i}")).collect();
+        let tag = |g: &str| dse_sink_doris::swap::shadow_job_comment(&b.raw_table, g);
+
+        assert!(
+            !swap
+                .prepare_shadow_for_job("lot_resume", Some("g0"), "g1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            swap.table_comment(&db, &b.shadow_table()).await.unwrap(),
+            Some(tag("g1"))
+        );
+        doris
+            .load(
+                &db,
+                &b.shadow_table(),
+                1,
+                Format::JsonLines,
+                LoadMode::Off,
+                raw_rows(&b, &rows, 0),
+            )
+            .await
+            .unwrap();
+        // Resuming generation g1 keeps the shadow and its rows.
+        assert!(
+            swap.prepare_shadow_for_job("lot_resume", Some("g1"), "g2")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            swap.count_rows("lot_resume", RawTarget::Shadow)
+                .await
+                .unwrap(),
+            5
+        );
+        // Not resuming: recreated empty under a new generation.
+        assert!(
+            !swap
+                .prepare_shadow_for_job("lot_resume", None, "g3")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            swap.count_rows("lot_resume", RawTarget::Shadow)
+                .await
+                .unwrap(),
+            0
+        );
+        doris
+            .load(
+                &db,
+                &b.shadow_table(),
+                1,
+                Format::JsonLines,
+                LoadMode::Off,
+                raw_rows(&b, &rows, 0),
+            )
+            .await
+            .unwrap();
+        // An older generation (a stale record): never kept, recreated under g4.
+        assert!(
+            !swap
+                .prepare_shadow_for_job("lot_resume", Some("g1"), "g4")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            swap.count_rows("lot_resume", RawTarget::Shadow)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            swap.table_comment(&db, &b.shadow_table()).await.unwrap(),
+            Some(tag("g4"))
+        );
+        doris
+            .load(
+                &db,
+                &b.shadow_table(),
+                1,
+                Format::JsonLines,
+                LoadMode::Off,
+                raw_rows(&b, &rows, 0),
+            )
+            .await
+            .unwrap();
+        swap.swap_shadow("lot_resume").await.unwrap();
+        assert_eq!(
+            keys(&doris, &b, RawTarget::Live).await,
+            rows.iter().cloned().collect()
+        );
+        let backup = swap
+            .table_comment(&db, &b.shadow_table())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(parse_backup_comment(&backup).is_some(), "{backup}");
+        let live = swap.table_comment(&db, &b.raw_table).await.unwrap();
+        assert_ne!(live, Some(tag("g4")), "the tag does not travel to live");
+        // The backup is no shadow of g4: a resume cannot keep it (and must not drop a
+        // retained backup).
+        assert!(
+            swap.prepare_shadow_for_job("lot_resume", Some("g4"), "g5")
+                .await
+                .is_err()
+        );
+    })
+    .await;
+}
+
 /// Precommitted 2PC loads on either table are settled before the swap.
 #[tokio::test(flavor = "multi_thread")]
 async fn swap_settles_precommitted_transactions() {

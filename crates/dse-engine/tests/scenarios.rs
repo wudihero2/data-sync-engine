@@ -546,6 +546,7 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
             snapshot_gss: true,
             fetch_rows: 1,
             load_rows: 50,
+            resume: None,
         };
         let splits =
             FullJob::plan_and_enqueue(&cfg, h.oracle.as_ref(), h.doris.as_ref(), h.coord.as_ref())
@@ -1177,6 +1178,7 @@ async fn runtime_pause_resume_graceful_shutdown_parallel_backlog_and_datainit_in
             snapshot_gss: true,
             fetch_rows: 1,
             load_rows: 50,
+            resume: None,
         };
         let (receipt, _) = DataInitIncrJob::run(
             &incr_cfg,

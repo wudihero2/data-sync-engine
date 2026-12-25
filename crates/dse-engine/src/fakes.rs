@@ -1250,6 +1250,9 @@ struct DorisTableState {
     shadow_marker: Option<ShadowMarker>,
     /// `restore_of_ms` of the marker on Shadow: set by [`SwapTarget::restore_backup`].
     shadow_restore_of: Option<u64>,
+    /// Generation tag of the Shadow ([`SwapTarget::prepare_shadow_for_job`]); cleared when
+    /// the Shadow is replaced, swapped or dropped.
+    shadow_job: Option<String>,
 }
 
 impl DorisTableState {
@@ -1955,8 +1958,31 @@ impl SwapTarget for FakeDoris {
         tbl.shadow = Some(BTreeMap::new());
         tbl.shadow_marker = None;
         tbl.shadow_restore_of = None;
+        tbl.shadow_job = None;
         self.shadows_prepared.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    async fn prepare_shadow_for_job(
+        &self,
+        table: &str,
+        keep: Option<&str>,
+        generation: &str,
+    ) -> Result<bool> {
+        {
+            let g = self.tables.lock().unwrap();
+            if let Some(keep) = keep
+                && let Some(tbl) = g.get(table)
+                && tbl.shadow.is_some()
+                && tbl.shadow_job.as_deref() == Some(keep)
+            {
+                return Ok(true);
+            }
+        }
+        self.prepare_shadow(table).await?;
+        let mut g = self.tables.lock().unwrap();
+        g.entry(table.to_string()).or_default().shadow_job = Some(generation.to_string());
+        Ok(false)
     }
 
     async fn count_rows(&self, table: &str, target: RawTarget) -> Result<u64> {
@@ -1993,6 +2019,7 @@ impl SwapTarget for FakeDoris {
         let live_rows = tbl.live.values().filter(|r| !r.is_deleted).count() as u64;
         let backup_rows = shadow_map.values().filter(|r| !r.is_deleted).count() as u64;
         tbl.shadow = Some(shadow_map);
+        tbl.shadow_job = None;
         tbl.shadow_marker = Some(ShadowMarker {
             retention: BackupRetention {
                 table: table.to_string(),
@@ -2015,6 +2042,7 @@ impl SwapTarget for FakeDoris {
         if let Some(tbl) = g.get_mut(table) {
             tbl.shadow = None;
             tbl.shadow_marker = None;
+            tbl.shadow_job = None;
             tbl.shadow_restore_of = None;
         }
         Ok(())
@@ -2044,6 +2072,7 @@ impl SwapTarget for FakeDoris {
             let mut shadow_map = tbl.shadow.take().ok_or(Error::NotFound)?;
             std::mem::swap(&mut tbl.live, &mut shadow_map);
             tbl.shadow = Some(shadow_map);
+            tbl.shadow_job = None;
             tbl.shadow_marker = Some(ShadowMarker {
                 retention: BackupRetention {
                     table: req.table.clone(),

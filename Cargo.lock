@@ -1396,6 +1396,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "chrono-tz",
+ "dse-coord-local",
  "dse-core",
  "dse-engine",
  "oracle",

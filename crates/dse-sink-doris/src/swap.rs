@@ -248,6 +248,11 @@ pub fn prepare_shadow_sql(b: &TableBinding) -> Result<String> {
         b.raw(RawTarget::Live)?
     ))
 }
+/// Comment that tags a prepared shadow with its snapshot generation (a resumed snapshot keeps
+/// only a shadow carrying the generation its progress record names; a swap overwrites it).
+pub fn shadow_job_comment(table: &str, generation: &str) -> String {
+    format!("dse-snapshot-job:{table}:{generation}")
+}
 pub fn swap_sql(b: &TableBinding) -> Result<String> {
     Ok(format!(
         "ALTER TABLE {} REPLACE WITH TABLE {} PROPERTIES('swap' = 'true')",
@@ -780,6 +785,32 @@ impl SwapTarget for DorisSwapTarget {
         self.exec(prepare_shadow_sql(&b)?).await
     }
 
+    async fn prepare_shadow_for_job(
+        &self,
+        table: &str,
+        keep: Option<&str>,
+        generation: &str,
+    ) -> Result<bool> {
+        let b = self.bindings.get(table)?;
+        if let Some(keep) = keep {
+            self.recover_live_comment(&b).await?;
+            let want = shadow_job_comment(&b.raw_table, keep);
+            if self
+                .table_comment(&b.raw_db, &b.shadow_table())
+                .await?
+                .as_deref()
+                == Some(&want)
+            {
+                return Ok(true);
+            }
+        }
+        self.prepare_shadow(table).await?;
+        // A crash before the tag leaves an untagged shadow: the retry recreates it.
+        let tag = shadow_job_comment(&b.raw_table, generation);
+        self.exec(comment_sql(&b, RawTarget::Shadow, &tag)?).await?;
+        Ok(false)
+    }
+
     async fn count_rows(&self, table: &str, target: RawTarget) -> Result<u64> {
         let b = self.bindings.get(table)?;
         self.first_u64(count_live_sql(&b, target)?).await
@@ -959,6 +990,14 @@ mod tests {
             "ALTER TABLE `raw`.`lot__shadow` MODIFY COMMENT 'it''s'"
         );
         assert_eq!(shadow_name(&b).unwrap(), "`raw`.`lot__shadow`");
+    }
+
+    #[test]
+    fn shadow_job_tag_is_no_backup_marker() {
+        let tag = shadow_job_comment("lot_hist", "42-7-1700000000000000000");
+        assert_eq!(tag, "dse-snapshot-job:lot_hist:42-7-1700000000000000000");
+        assert!(parse_backup_comment(&tag).is_none());
+        assert!(shadow_marker_of(&tag, "lot_hist").is_none());
     }
 
     #[test]

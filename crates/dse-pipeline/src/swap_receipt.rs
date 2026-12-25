@@ -216,6 +216,17 @@ impl SwapTarget for ReceiptSwap {
         self.inner.prepare_shadow(table).await
     }
 
+    async fn prepare_shadow_for_job(
+        &self,
+        table: &str,
+        keep: Option<&str>,
+        generation: &str,
+    ) -> Result<bool> {
+        self.inner
+            .prepare_shadow_for_job(table, keep, generation)
+            .await
+    }
+
     async fn count_rows(&self, table: &str, target: RawTarget) -> Result<u64> {
         self.inner.count_rows(table, target).await
     }
