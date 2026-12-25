@@ -1,10 +1,11 @@
 # Standalone Prometheus alerting rules for Doris Sync Engine (DSE).
 #
-# Covers every catalogue alert (crates/dse-ops/src/catalogue.rs, DSE-001..DSE-012)
+# Covers every catalogue alert (crates/dse-ops/src/catalogue.rs, DSE-001..DSE-016)
 # backed by an exported Prometheus metric, plus core worker/stage health alerts.
 # Event-only notifications without continuous gauges (DSE-007 DataInitFailure,
-# DSE-008 SwitchSourceDone, DSE-009 PurgeDone, DSE-010 ApprovalPending) are
-# emitted directly by dse-ops webhooks/SMTP.
+# DSE-008 SwitchSourceDone, DSE-009 PurgeDone, DSE-010 ApprovalPending,
+# DSE-015 TimeCaptureSeqTie, DSE-016 TableReinitRequired) are emitted directly
+# by dse-ops webhooks/SMTP (DSE-013 and DSE-014 both set dse_cdc_time_paused=1).
 #
 # Threshold baselines derive from the 300-table benchmark
 # (docs/bench/scale-300-oracle8-2026-12-18.md). Tune per deployment.
@@ -70,7 +71,8 @@ groups:
           summary: "Table {{ $labels.table }} has {{ $value }} unsettled time-capture buckets"
           description: "dse_cdc_time_unsettled_buckets stayed above 0 for 30 m; inspect late commits and sweep logs (docs/cdc-time-capture.md 7)."
 
-      # DSE-013: Queue rows deleted or moved inside the time-capture settle window.
+      # DSE-013 / DSE-014: Time-capture stream paused because queue rows were deleted
+      # inside the settle window (DSE-013) or the database clock stepped back far below hw_ts (DSE-014).
       - alert: DseTimeCapturePaused
         expr: max by (table) (dse_cdc_time_paused) > 0
         for: 1m
@@ -78,8 +80,8 @@ groups:
           severity: critical
           dse_code: DSE-013
         annotations:
-          summary: "Time-capture stream paused on {{ $labels.table }} (DSE-013)"
-          description: "Oracle counted fewer queue rows than the ledger inside the settle window; inspect purge/DDL activity and re-baseline (docs/cdc-time-capture.md 7.4)."
+          summary: "Time-capture stream paused on {{ $labels.table }} (DSE-013 / DSE-014)"
+          description: "Time-capture stream paused because Oracle counted fewer queue rows than the ledger inside the settle window (DSE-013) or the database clock stepped back far below hw_ts (DSE-014); inspect purge/DDL or NTP clock activity and re-baseline (docs/cdc-time-capture.md 7.4)."
 
       # SwitchSource grace hole remaining open past max_transaction_duration (3600 s) + 900 s margin.
       - alert: DseSwitchHoleNotClosed

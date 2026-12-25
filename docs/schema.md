@@ -294,7 +294,7 @@ CREATE TABLE dq_result (
     sync_table_id   bigint,
     check_kind      text NOT NULL,                 -- source_vs_raw_count / source_vs_raw_fingerprint / cdc_vs_log
     ran_at          timestamptz NOT NULL DEFAULT now(),
-    status          text NOT NULL,                 -- pass / lag / diff / error
+    status          text NOT NULL,                 -- pass / lag / diff / error / inconclusive
     at_position     text,
     summary         jsonb,
     detail_ref      text

@@ -160,6 +160,79 @@ class DocsMetricNamesTest(unittest.TestCase):
                         bad.append(f"{md.name}:{lineno}: {name}")
         self.assertEqual(bad, [], "docs reference metrics that are not exported")
 
+    def test_catalogue_exported_metrics_matches_rust_exporters(self):
+        catalogue_rs = (ROOT / "crates" / "dse-ops" / "src" / "catalogue.rs").read_text(
+            encoding="utf-8"
+        )
+        m = re.search(
+            r"pub const EXPORTED_METRICS:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+            catalogue_rs,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, "EXPORTED_METRICS not found in catalogue.rs")
+        listed = set(re.findall(r'"(dse_[a-z0-9_]+)"', m.group(1)))
+        exported = set(exported_metrics().keys())
+        self.assertEqual(
+            listed,
+            exported,
+            f"EXPORTED_METRICS drift: missing={sorted(exported - listed)}, extra={sorted(listed - exported)}",
+        )
+
+    def test_runbook_alert_codes_and_helm_alerts_match_catalogue(self):
+        catalogue_rs = (ROOT / "crates" / "dse-ops" / "src" / "catalogue.rs").read_text(
+            encoding="utf-8"
+        )
+        runbook = (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8")
+
+        # Parse AlertKind -> code and AlertKind -> default_severity from catalogue.rs.
+        code_pairs = re.findall(r"Self::(\w+)\s*=>\s*\"(DSE-\d{3})\"", catalogue_rs)
+        self.assertGreaterEqual(len(code_pairs), 16)
+        sev_block = re.search(
+            r"pub const fn default_severity\(self\) -> AlertSeverity \{(.*?)\n    \}",
+            catalogue_rs,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(sev_block, "default_severity not found in catalogue.rs")
+        kind_to_sev: dict[str, str] = {}
+        for arm in re.finditer(
+            r"(Self::[\w\s|:]+)=>\s*AlertSeverity::(Info|Warning|Critical)",
+            sev_block.group(1),
+        ):
+            sev = arm.group(2).lower()
+            for k in re.findall(r"Self::(\w+)", arm.group(1)):
+                kind_to_sev[k] = sev
+        expected_codes = {code: kind_to_sev[kind] for kind, code in code_pairs}
+
+        # Parse Section 3 table in docs/runbook.md: | `DSE-NNN` | `severity` | ...
+        doc_codes = dict(
+            re.findall(
+                r"^\|\s*`(DSE-\d{3})`\s*\|\s*`(info|warning|critical)`\s*\|",
+                runbook,
+                re.MULTILINE,
+            )
+        )
+        self.assertEqual(
+            doc_codes,
+            expected_codes,
+            "docs/runbook.md Section 3 alert codes or severities differ from catalogue.rs",
+        )
+
+        # Every PROMETHEUS_ALERTS entry must be documented in docs/runbook.md Section 3.1.
+        prom_block = re.search(
+            r"pub const PROMETHEUS_ALERTS:\s*&\[PrometheusAlert\]\s*=\s*&\[(.*?)\n\];",
+            catalogue_rs,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(prom_block, "PROMETHEUS_ALERTS not found in catalogue.rs")
+        prom_names = re.findall(r'name:\s*"(Dse\w+)"', prom_block.group(1))
+        sec_31 = runbook.split("### 3.1", 1)[1].split("### 3.2", 1)[0]
+        missing_31 = [n for n in prom_names if f"`{n}`" not in sec_31]
+        self.assertEqual(
+            missing_31,
+            [],
+            f"docs/runbook.md Section 3.1 missing PROMETHEUS_ALERTS: {missing_31}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

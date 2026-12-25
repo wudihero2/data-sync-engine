@@ -33,8 +33,10 @@ spec:
             description: "dse_table_lag_seconds above {{ $t.tableLagSeconds }} s. Check dse_stage_seconds for the slow stage (runbook 1.4)."
         - alert: DseTableStuck
           expr: min by (table) (min_over_time(dse_table_lag_seconds{table!~{{ $t.stuckExcludeTables | quote }}}[{{ $t.tableStuckSeconds }}s])) > {{ $t.tableStuckSeconds }}
+          for: 5m
           labels:
             severity: critical
+            dse_code: DSE-003
           annotations:
             summary: {{`"Table {{ $labels.table }} applied nothing for the whole window"`}}
             description: "Lag never dropped below {{ $t.tableStuckSeconds }} s, so no batch was applied in that time: stuck stream, paused table or lost owner. Quiet source tables also match; exclude them with monitoring.prometheusRule.thresholds.stuckExcludeTables."
@@ -70,14 +72,15 @@ spec:
             severity: critical
             dse_code: DSE-013
           annotations:
-            summary: {{`"Time-capture stream paused on {{ $labels.table }} (DSE-013)"`}}
-            description: "Oracle counted fewer queue rows than the ledger inside the settle window; inspect purge/DDL activity and re-baseline (docs/cdc-time-capture.md 7.4)."
+            summary: {{`"Time-capture stream paused on {{ $labels.table }} (DSE-013 / DSE-014)"`}}
+            description: "Time-capture stream paused because Oracle counted fewer queue rows than the ledger inside the settle window (DSE-013) or the database clock stepped back far below hw_ts (DSE-014); inspect purge/DDL or NTP clock activity and re-baseline (docs/cdc-time-capture.md 7.4)."
     - name: dse.workers
       rules:
         - alert: DseSplitFailures
           expr: sum by (worker) (increase(dse_worker_splits_total{outcome="failed"}[15m])) > {{ $t.splitFailuresPer15m }}
           labels:
             severity: warning
+            dse_code: DSE-005
           annotations:
             summary: {{`"Worker {{ $labels.worker }} failed {{ $value | humanize }} splits in 15 min"`}}
             description: "Reader splits failing repeatedly; check the worker log for the Oracle or Doris error."
@@ -94,6 +97,7 @@ spec:
           for: 2m
           labels:
             severity: critical
+            dse_code: DSE-006
           annotations:
             summary: {{`"Worker {{ $labels.worker }} heartbeat is {{ $value | humanizeDuration }} old"`}}
             description: "The worker cannot reach the coordination store; its tables move to other workers when its leases expire."
@@ -125,6 +129,7 @@ spec:
           expr: (sum(increase(dse_write_guard_lost_total[15m])) + sum(increase(dse_stale_token_total[15m]))) > {{ $t.writeGuardLostPer15m }}
           labels:
             severity: warning
+            dse_code: DSE-004
           annotations:
             summary: {{`"{{ $value | humanize }} writes refused or aborted for lost fencing in 15 min"`}}
             description: "Write-gate permits failed to renew or writes hit StaleToken (sites guarded_write, cdc_apply, checkpoint_save). Writes are retried; check PG latency and DSE_PG_MAX_CONNECTIONS (runbook 4.2)."
@@ -142,6 +147,7 @@ spec:
           for: {{ $t.leaderMissingFor }}
           labels:
             severity: critical
+            dse_code: DSE-006
           annotations:
             summary: "No dse worker holds the K8s coordination leadership"
             description: "sum(dse_leader{mode=\"k8s\"}) is 0: leases, the work queue and checkpoints are served by the leader, so dispatch stops until one is elected. Check the Lease {{ .Values.coordination.k8s.leaseName }} and the worker logs (runbook 3.1)."
@@ -179,6 +185,7 @@ spec:
           for: {{ $t.stageP95For }}
           labels:
             severity: warning
+            dse_code: DSE-005
           annotations:
             summary: {{`"Doris wait_visible p95 is {{ $value | humanizeDuration }}"`}}
             description: "Committed loads take long to become VISIBLE (baseline p95 about 2 s): Doris publish or compaction is backing up."

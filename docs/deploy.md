@@ -321,7 +321,12 @@ export DSE_SQLITE_PATH=/var/lib/dse/dse.sqlite
 | `dse_table_holes` | gauge | `table` | 單表目前尚未補齊的 CDC 缺號數 |
 | `dse_table_suspect_holes` | gauge | `table` | 單表逾時疑似遺漏的 CDC 缺號數 |
 | `dse_http_requests_total` | counter | `method`, `path`, `status` | Console / API HTTP 請求計數；`path` 是路由樣板（例如 `/api/v1/tables/{name}`），沒有對應路由的請求一律記為 `<unmatched>` |
+| `dse_http_login_failures_total` | counter | 無 | Console / API 登入失敗總次數 |
+| `dse_approvals_emergency_total` | counter | 無 | 緊急單人覆寫（Emergency Execute）總次數 |
+| `dse_audit_append_failures_total` | counter | 無 | 稽核寫入失敗總次數（高風險操作會 fail-closed） |
 | `dse_audit_entries_total` | counter | 無 | Append-only 稽核紀錄總數 |
+| `dse_table_dst_fallback_risk_accepted` | gauge | `table` | 接受秋季 DST 回撥排序風險的時間擷取表標記（`1`） |
+| `dse_table_tied_order_risk_accepted` | gauge | `table` | 接受低於微秒精度平手排序風險的時間擷取表標記（`1`） |
 
 `/metrics` 不需要登入，所以佇列、各表 checkpoint 與稽核筆數等執行期數值最多每 15 秒重新掃描一次，期間的 scrape 都回傳快取的快照（同時到達的 scrape 只會觸發一次掃描）；`dse_http_requests_total` 等計數器則是即時值。Prometheus 的 `scrape_interval` 設為 15 秒以上即可。
 
@@ -341,7 +346,7 @@ keda:
   activationThreshold: "1"
 ```
 
-啟用 `keda.enabled=true` 時，`worker` `Deployment` 不再寫死 `spec.replicas`，改由 `ScaledObject` 依據 `sum(dse_work_queue_depth{namespace="dse",state="pending"})` 動態擴縮 Worker 副本數；同時 `worker.terminationGracePeriodSeconds: 120` 確保縮容時正在執行的批次可安全完成後再釋放租約。
+啟用 `keda.enabled=true` 時，`worker` `Deployment` 不再寫死 `spec.replicas`，改由 `ScaledObject` 依據 `max(dse_work_queue_depth{namespace="dse",state="pending"})`（每個 `dse-server` 副本回報相同數值，切勿使用 `sum()`）動態擴縮 Worker 副本數；同時 `worker.terminationGracePeriodSeconds: 120` 確保縮容時正在執行的批次可安全完成後再釋放租約。
 
 ---
 
@@ -484,7 +489,7 @@ SELECT st.sql_id, SUM(st.buffer_gets_delta) AS gets, SUM(st.executions_delta) AS
 
 ## 7. 效能與併發調校（環境變數）
 
-以下預設值取自 `crates/dse-worker/src/config.rs` 與 `crates/dse-worker/src/main.rs`。數值小於 1 時一律當作 1。`DSE_PIPELINE_*` 只有在設定了 Doris pipeline（`DSE_DORIS_MYSQL_HOST`）時才會讀取。
+以下預設值取自 `crates/dse-worker/src/config.rs` 與 `crates/dse-worker/src/main.rs`。驗證與夾限規則因變數而異：`DSE_PIPELINE_POLL_INTERVAL_MS`、`DSE_PIPELINE_CONTROL_POLL_MS`、`DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS` 在數值小於 1 時夾限為 `1`；`DSE_WORKER_ORACLE_CONCURRENCY_LIMIT`、`DSE_WORKER_DORIS_CONCURRENCY_LIMIT`、`DSE_WORKER_DORIS_WRITE_CONCURRENCY_LIMIT`、`DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT`、`DSE_PG_MAX_CONNECTIONS` 設為 `0` 會於啟動驗證失敗；`DSE_WORKER_POLL_INTERVAL_MS` 須 `>= 10`；`DSE_PIPELINE_MAX_WAIT_MS` 須在 `200..=60000` 範圍內。`DSE_PIPELINE_*` 只有在設定了 Doris pipeline（`DSE_DORIS_MYSQL_HOST`）時才會讀取。
 
 | 環境變數 | 預設 | 作用 | 調整方向 |
 |---|---|---|---|
@@ -506,7 +511,12 @@ SELECT st.sql_id, SUM(st.buffer_gets_delta) AS gets, SUM(st.executions_delta) AS
 
 ### 7.1 worker 的 `/metrics`
 
-worker 的 `/metrics`（預設 `127.0.0.1:8081`，與 `/healthz`、`/readyz` 同一個位址）除了工作指標，還輸出各階段耗時直方圖 `dse_stage_seconds{stage}`，stage 有 `oracle_permit_wait`、`oracle_read`、`doris_gate_wait`、`stream_load`、`commit_2pc`、`wait_visible`、`apply_sql`、`checkpoint_write`、`control_read`。各階段的意義與 300 表基準值見 `docs/design.md` 13.3 與 `docs/runbook.md` 1.4。調整上表的參數前後，比較這些階段的平均值，比只看端到端延遲更容易找到瓶頸。
+worker 的 `/metrics`（預設 `127.0.0.1:8081`，與 `/healthz`、`/readyz` 同一個位址）輸出以下指標：
+
+- **階段耗時**：`dse_stage_seconds{stage}` 直方圖（stage 有 `oracle_permit_wait`、`oracle_read`、`doris_gate_wait`、`stream_load`、`commit_2pc`、`wait_visible`、`apply_sql`、`checkpoint_write`、`control_read`）。各階段的意義與 300 表基準值見 `docs/design.md` 13.3 與 `docs/runbook.md` 1.4。調整上表的參數前後，比較這些階段的平均值，比只看端到端延遲更容易找到瓶頸。
+- **Worker 執行期與工作**：`dse_worker_leases_held{worker}`、`dse_worker_jobs_running{worker}`、`dse_worker_heartbeat_age_seconds{worker}`、`dse_worker_splits_total{worker,outcome}`、`dse_worker_work_items_failed_total{worker}`、`dse_worker_lease_lost_total{worker}`、`dse_worker_shutdown_timeout_total{worker}`、`dse_batch_size_current{table}`、`dse_schedule_overlap_total{outcome}`、`dse_job_duration_seconds{kind}`（直方圖）、`dse_job_last_success_timestamp{kind,table}`。
+- **Oracle 讀取與來源狀態**：`dse_source_up{source}`（`1`=up、`0`=down）、`dse_oracle_splits_total`、`dse_oracle_empty_splits_total`、`dse_oracle_rows_total`、`dse_oracle_max_checks_total`、`dse_oracle_max_unchanged_total`。
+- **引擎運維、時間擷取、快照 GSS 與選主**：`dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}`、`dse_cdc_time_lag_seconds{table}`、`dse_cdc_time_unsettled_buckets{table}`、`dse_cdc_time_paused{table}`、`dse_cdc_time_seq_ties_total{table}`、`dse_aimd_backoff_total{table,reason}`、`dse_gss_subdivisions_total`、`dse_gss_steps_total`、`dse_gss_pieces_in_flight`、`dse_oom_paused{table}`、`dse_leader{mode}`、`dse_leader_term{mode}`、`dse_leader_snapshot_loading{mode}`。
 
 ### 7.2 寫入閘門與協調層
 
@@ -521,6 +531,41 @@ worker 的 `/metrics`（預設 `127.0.0.1:8081`，與 `/healthz`、`/readyz` 同
 - **leader 還是舊版時**，新版 worker 查不到工作狀態（舊 leader 沒有 `/internal/v1/work/state`，回傳不帶錯誤內容的 HTTP 404）。排程不會報錯，而是改用升級前的判斷：上一輪工作還在執行（leased）就略過這次觸發，否則照常入列。這段期間 `queue`、`cancel_old` 都按這個規則處理，不會記下排隊的觸發；每次這樣決定都會遞增 `dse_schedule_overlap_total{outcome="fallback"}`，並記一筆 warn log。leader 換成新版後，這個計數就不應該再增加。
 - **舊版 worker 還在時**：舊版改寫排程進度（ConfigStore `schedule-progress:{名稱}`）時，會丟掉新版的 `last_fire` 和 `queued` 欄位。兩個欄位都是選填：沒有 `queued` 就當作沒有排隊的觸發（那次觸發就不會補跑）；沒有 `last_fire` 時，新版用 `through`（最後一次到期的觸發）找上一輪工作，所以重疊保護仍然有效。舊版 worker 自己不檢查重疊，所以全部升級完成前，由舊版 worker 入列的觸發仍可能和上一輪重疊。
 - PostgreSQL 與 SQLite 協調沒有 leader，只受上一點影響；任何順序都可以。
+
+### 7.3 其他環境變數參考
+
+除上表與各章節已說明的核心變數外，以下列出 `dse-server`、`dse-worker` 與 `dse` CLI 支援的其餘正式環境變數：
+
+| 群組 | 環境變數 | 說明（預設值） |
+|---|---|---|
+| **Server** | `DSE_BIND` | HTTP 監聽位址（`127.0.0.1:8080`） |
+| | `DSE_BOOTSTRAP_ADMIN` | 首次啟動建立的管理員帳號（搭配 `DSE_BOOTSTRAP_ADMIN_PASSWORD`） |
+| | `DSE_SESSION_PRUNE_INTERVAL_SECS` / `DSE_SESSION_PRUNE_BATCH_LIMIT` | 過期 session 清理間隔（`600` 秒）與單批上限（`1000`） |
+| **PG / Secret** | `DSE_PG_SCHEMA` | PostgreSQL schema 名稱（未設時使用預設 schema） |
+| | `DSE_PG_URL_SECRET_REF` | Worker 讀取 PG URL 的 SecretProvider 參照（`env:DSE_PG_URL`） |
+| | `DSE_SECRETS_DIR` | 檔案型 secret 目錄（`file:` provider 根目錄） |
+| **K8s / S3 協調** | `DSE_K8S_NAMESPACE` / `DSE_K8S_LEASE_NAME` | K8s Lease 命名空間（或 `POD_NAMESPACE`）與 Lease 名稱 |
+| | `DSE_K8S_LEASE_DURATION_SECS` / `DSE_K8S_RENEW_DEADLINE_SECS` / `DSE_K8S_RETRY_PERIOD_SECS` | K8s 選主租約時間參數（須滿足 `0 < retry < renew < duration`） |
+| | `DSE_K8S_RPC_SECRET_REF` | Leader 內部 RPC 共用密鑰的 SecretProvider 參照 |
+| **Worker** | `DSE_WORKER_CONFIG` | Worker YAML 設定檔路徑 |
+| | `DSE_WORKER_HOST` / `DSE_WORKER_HEALTH_BIND` | Worker 宣告主機位址（`127.0.0.1` 或 `POD_IP`）與健康檢查／`/metrics` 綁定位址（`127.0.0.1:8081`） |
+| | `DSE_WORKER_SHUTDOWN_DEADLINE_SECS` | 優雅停機排空期限（`30` 秒） |
+| | `DSE_WORKER_HEARTBEAT_INTERVAL_SECS` / `DSE_WORKER_HEARTBEAT_TTL_SECS` | Worker 心跳間隔（`5` 秒）與存活 TTL（`20` 秒） |
+| | `DSE_WORKER_LEASE_TTL_SECS` / `DSE_WORKER_LEASE_RENEW_INTERVAL_SECS` | 工作／表租約 TTL（`15` 秒）與續約間隔（`5` 秒） |
+| | `DSE_WORKER_READER_CONCURRENCY` | Worker 內並行 Reader 任務數 |
+| | `DSE_WORKER_REBALANCE` / `DSE_WORKER_REBALANCE_COOLDOWN_SECS` | 是否啟用表負載重平衡（`true`）與冷卻秒數（`30` 秒） |
+| **Doris** | `DSE_DORIS_BE_HOST` | 指定 Doris BE HTTP 主機（覆寫 FE 重導向） |
+| | `DSE_DORIS_LOG_DB` / `DSE_DORIS_RAW_DB` / `DSE_DORIS_RAW_V_DB` | Doris `log` / `raw` / `raw_v` 資料庫名稱 |
+| | `DSE_DORIS_REPLICATION_NUM` | 建表預設副本數 |
+| | `DSE_DORIS_BUCKETS` / `DSE_DORIS_TABLE_BUCKETS` | 全域與逐表 Doris bucket 數設定 |
+| | `DSE_DORIS_MAX_ARCHIVED_BACKUPS` | 單表保留的 DataInit／Full 歸檔備份上限 |
+| **Pipeline** | `DSE_PIPELINE_MAX_POLL_SERIALS` | 單輪 CDC 尾端最多掃描的序號跨距 |
+| | `DSE_PIPELINE_SWITCH_REWIND_SECS` / `DSE_PIPELINE_SWITCH_MAX_TXN_SECS` | SwitchSource 回捲秒數與最長交易秒數上限 |
+| | `DSE_PIPELINE_RECONCILE_BUCKET_SIZE` | Serial Reconcile 預設分桶大小 |
+| | `DSE_PIPELINE_AIMD_FLOOR_RETRIES` / `DSE_PIPELINE_AIMD_FLOOR_BACKOFF_SECS` | AIMD 達下限後的重試次數與退避秒數 |
+| | `DSE_PIPELINE_OOM_COOLDOWN_SECS` / `DSE_PIPELINE_OOM_MAX_PAUSES` | OOM 自動恢復冷卻秒數（`600`）與最大自動暫停次數（`4`） |
+| | `DSE_PIPELINE_SNAPSHOT_PLAN_TIMEOUT_SECS` | Oracle snapshot 切塊規劃查詢逾時（`120` 秒，須 `> 0`） |
+| **CLI (`dse`)** | `DSE_SERVER` / `DSE_USERNAME` | CLI 預設 `--server` URL（`http://127.0.0.1:8080`）與 `token create --username` 帳號 |
 - 降級（新版換回舊版）時，舊版會忽略這兩個欄位，不需要手動處理。
 
 ### CDC 與 Kubernetes 快照升級注意事項

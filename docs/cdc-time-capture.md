@@ -63,7 +63,7 @@ bit       0   子順序          B → 0，U → 1，I / D → 0
 
 - `hw_ts`：快速路徑已經讀到的時間。
 - `ledger`：結算窗口內每個時間桶（預設 1 分鐘）已經寫進 log 的筆數。
-- `settle_window`：結算窗口，預設 2 小時（最長交易 1 小時再加上餘裕），每個來源可以設定。
+- `settle_window`：結算窗口，預設 2 小時（最長交易 1 小時再加上餘裕），每張表可以設定（`SyncTableConfig.cdc_capture.settle_window_secs`）。
 
 ### 3.1 快速路徑（每輪輪詢）
 
