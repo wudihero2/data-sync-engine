@@ -157,6 +157,15 @@ pub struct ReplayParams {
     pub from_serial: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_time: Option<DateTime<Utc>>,
+    /// Last serial of an `oracle_cdc` Replay (inclusive). With it (or with `log_only`) the
+    /// Replay re-reads only `from..=to_serial` into new log batches instead of rewinding the
+    /// stream; serial tables only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_serial: Option<u64>,
+    /// `oracle_cdc` target: write the re-read rows to `log` only, without applying them to
+    /// raw (params `target: "log_only"`; default `log_and_apply`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_only: bool,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub extra: Value,
 }
@@ -542,6 +551,16 @@ impl JobSpec {
                 to_batch: p.u64("to_batch")?,
                 from_serial: p.u64("from_serial")?,
                 from_time: p.time("from_time")?,
+                to_serial: p.u64("to_serial")?,
+                log_only: match p.string("target")?.as_deref() {
+                    None | Some("log_and_apply") => false,
+                    Some("log_only") => true,
+                    Some(other) => {
+                        return Err(Error::InvalidInput(format!(
+                            "replay target must be log_and_apply or log_only (got {other})"
+                        )));
+                    }
+                },
                 extra: params.clone(),
             }),
             "Purge" | "purge" => {
@@ -893,6 +912,8 @@ mod tests {
                     from_serial: None,
                     from_time: None,
                     extra: json!({}),
+                    log_only: false,
+                    to_serial: None,
                 }),
             )
             .with_approval_id(12),
@@ -1085,6 +1106,46 @@ mod tests {
             .is_ok()
         );
         assert!(JobSpec::from_approval(1, "Replay", "t", &json!({})).is_ok());
+    }
+
+    #[test]
+    fn replay_end_and_target_are_parsed_from_the_approval() {
+        let spec = JobSpec::from_approval(
+            1,
+            "Replay",
+            "t",
+            &json!({"mode": "oracle_cdc", "from_serial": 3, "to_serial": 7, "target": "log_only"}),
+        )
+        .unwrap();
+        let JobAction::Replay(r) = &spec.action else {
+            panic!()
+        };
+        assert_eq!(
+            (r.from_serial, r.to_serial, r.log_only),
+            (Some(3), Some(7), true)
+        );
+        // The job payload keeps both across the queue.
+        let back: JobSpec = serde_json::from_value(serde_json::to_value(&spec).unwrap()).unwrap();
+        assert_eq!(back, spec);
+        let JobAction::Replay(r) =
+            JobSpec::from_approval(1, "Replay", "t", &json!({"target": "log_and_apply"}))
+                .unwrap()
+                .action
+        else {
+            panic!()
+        };
+        assert_eq!((r.to_serial, r.log_only), (None, false));
+        for bad in [
+            json!({"target": "raw_only"}),
+            json!({"target": 1}),
+            json!({"to_serial": "7"}),
+            json!({"to_serial": -1}),
+        ] {
+            assert!(
+                JobSpec::from_approval(1, "Replay", "t", &bad).is_err(),
+                "{bad} should be rejected"
+            );
+        }
     }
 
     #[test]

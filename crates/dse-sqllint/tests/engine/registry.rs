@@ -590,6 +590,7 @@ pub const DORIS_BUILDERS: &[SqlFn] = &[
     b(SINK_APPLY, "count_sql"),
     b(SINK_APPLY, "apply_sql"),
     b(SINK_SWAP, "prepare_shadow_sql"),
+    b(SINK_SWAP, "ShadowLayout::relayout_sql"),
     b(SINK_SWAP, "swap_sql"),
     b(SINK_SWAP, "comment_sql"),
     b(SINK_SWAP, "count_live_sql"),

@@ -937,6 +937,113 @@ fn refuse(what: &str, from: impl std::fmt::Display, bound: impl std::fmt::Displa
     ))
 }
 
+/// An `oracle_cdc` Replay with an end (`to_serial`) or a log-only target re-reads only that
+/// serial range into new log batches ([`replay_cdc_bounded`]); without either it rewinds the
+/// stream (which then re-reads up to the newest row and applies).
+fn is_bounded_cdc_replay(p: &ReplayParams) -> bool {
+    p.to_serial.is_some() || p.log_only
+}
+
+/// Bounded `oracle_cdc` Replay of `start..=to_serial` (default: the stream's applied high
+/// watermark). The range may not pass that watermark: rows above it are still ahead of the
+/// stream, which reads them itself. The stream's checkpoint is not touched. Unless the target
+/// is `log_only`, the written batches (and only those, with the current epoch) are then
+/// applied to raw, where the stream's own `seq` keeps a newer raw version.
+async fn replay_cdc_bounded(
+    ctx: &PipelineContext,
+    table: &str,
+    entry: &TableEntry,
+    params: &ReplayParams,
+    job_id: u64,
+    start: u64,
+) -> Result<ReplayOutcome> {
+    use dse_engine::cdc_replay::{
+        CdcRangeReplay, DEFAULT_REPLAY_CHUNK_SERIALS, check_replay_range, replay_cdc_range,
+    };
+    let (epoch, hw, _) = cdc_position(ctx, entry).await?;
+    let to = params.to_serial.unwrap_or(hw);
+    if to > hw {
+        return Err(Error::InvalidInput(format!(
+            "to_serial {to} is beyond the stream's applied high watermark {hw} for {table}; \
+             rows above it are still ahead of the stream"
+        )));
+    }
+    let chunk = params
+        .extra
+        .get("chunk_serials")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_REPLAY_CHUNK_SERIALS);
+    check_replay_range(start, to, chunk)?;
+    let source = ctx.source(&entry.source)?;
+    let now_ms = ctx.now_ms();
+    let report = replay_cdc_range(&CdcRangeReplay {
+        schema: entry.schema(),
+        source: source.as_ref(),
+        log_sink: ctx.sinks.log.as_ref(),
+        epoch,
+        from: start,
+        to,
+        chunk_serials: chunk,
+        job_id,
+        worker_id: &ctx.worker_id,
+        worker_no: worker_no(&ctx.worker_id),
+        now_ms,
+        extracted_at_us: i64::try_from(now_ms)
+            .unwrap_or(i64::MAX / 1000)
+            .saturating_mul(1000),
+    })
+    .await?;
+    let target = if params.log_only {
+        "log only"
+    } else {
+        "log, then applied"
+    };
+    let Some((first, last)) = report.batch_range() else {
+        return Ok(ReplayOutcome {
+            mode: ReplayMode::OracleCdc,
+            summary: format!(
+                "no CDC rows in serials {start}..={to} ({} reads)",
+                report.reads
+            ),
+            from: Some(start),
+            to: Some(to),
+            rows: 0,
+        });
+    };
+    let mut applied = None;
+    if !params.log_only {
+        let permit = shared_permit(ctx, table).await?;
+        let res = ctx
+            .sinks
+            .applier
+            .apply_log_to_raw(&ApplyRequest {
+                table: table.to_string(),
+                target: RawTarget::Live,
+                batch_id_from: first,
+                batch_id_to: last,
+                epoch_filter: Some(epoch),
+                min_serial_exclusive: None,
+                job_id,
+            })
+            .await;
+        let _ = permit.release().await;
+        applied = Some(res?.rows_applied);
+    }
+    Ok(ReplayOutcome {
+        mode: ReplayMode::OracleCdc,
+        summary: format!(
+            "re-read CDC serials {start}..={to} (epoch {epoch}) in {} reads into log batches \
+             {first}..={last}: {} rows, {target}{}",
+            report.reads,
+            report.rows,
+            applied.map_or(String::new(), |n| format!(" ({n} rows applied)"))
+        ),
+        from: Some(start),
+        to: Some(to),
+        rows: report.rows,
+    })
+}
+
 pub async fn run_replay(
     ctx: &PipelineContext,
     table: &str,
@@ -944,8 +1051,9 @@ pub async fn run_replay(
     job_id: u64,
 ) -> Result<ReplayOutcome> {
     let mode = ReplayMode::of(params)?;
-    // Oracle CDC Replay queues a control operation whose executor takes this same lease.
-    if mode == ReplayMode::OracleCdc {
+    // Oracle CDC Replay (unbounded) queues a control operation whose executor takes this same
+    // lease; the bounded one (`to_serial` / `log_only`) writes log batches itself.
+    if mode == ReplayMode::OracleCdc && !is_bounded_cdc_replay(params) {
         return run_replay_inner(ctx, table, params, job_id, mode).await;
     }
     let lease = acquire_table_maintenance(
@@ -1044,6 +1152,13 @@ async fn run_replay_inner(
             })
         }
         ReplayMode::OracleCdc => {
+            // Checked before anything reads the queue table: time capture has no SERIAL_ID.
+            if entry.schema().is_time_mode() {
+                return Err(Error::InvalidInput(format!(
+                    "oracle_cdc replay works on serial-capture tables only; {table} uses time \
+                     capture (repair it with Reconcile, or re-read it with DataInit)"
+                )));
+            }
             let start = match (params.from_serial, params.from_time) {
                 (Some(s), _) => s,
                 (None, Some(t)) => source
@@ -1068,6 +1183,9 @@ async fn run_replay_inner(
                 && start < b
             {
                 return Err(refuse("replay", start, b));
+            }
+            if is_bounded_cdc_replay(params) {
+                return replay_cdc_bounded(ctx, table, &entry, params, job_id, start).await;
             }
             let v = run_op(
                 ctx,

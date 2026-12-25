@@ -29,8 +29,10 @@ pub const REINIT_FIELD: &str = "reinit";
 pub const REINIT_ALERT_CODE: &str = "DSE-016";
 
 /// Identity fields whose change voids the read position and needs a re-initialization.
-/// Other identity fields (`seq_column`, risk acknowledgements, capture knobs) do not move the
-/// position; `cdc_capture.mode` has its own rebaseline path (`docs/cdc-time-capture.md`).
+/// Other identity fields (`seq_column`, risk acknowledgements, capture knobs, `layout`) do not
+/// move the position; `cdc_capture.mode` has its own rebaseline path
+/// (`docs/cdc-time-capture.md`). A `layout` change (raw partition, log retention) keeps the
+/// stream running: the new raw partition is applied by the next manually submitted DataInit.
 pub const REINIT_FIELDS: &[&str] = &[
     "source",
     "mode",

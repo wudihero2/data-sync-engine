@@ -412,6 +412,19 @@ async fn main() {
             d.log_db.clone(),
             d.raw_db.clone(),
         );
+        // Replay previews: bounded log counts on a small separate pool.
+        let estimate_pool = mysql_async::Pool::new(dse_purge_doris::doris_pool_opts(
+            d.mysql_host.clone(),
+            d.mysql_port,
+            d.user.clone(),
+            Some(d.password.clone()),
+        ));
+        state = state.with_replay_estimator(
+            Arc::new(dse_server::replay_estimate::DorisReplayEstimator::new(
+                estimate_pool,
+            )),
+            d.log_db.clone(),
+        );
         let bootstrapper = PipelineTableBootstrapper::new(doris, secrets)
             .with_databases(d.log_db, d.raw_db, d.raw_v_db)
             .with_bucket_policy(d.bucket_policy, Some(d.replication_num));

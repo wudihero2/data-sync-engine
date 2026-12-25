@@ -51,6 +51,8 @@ pub struct TableSpec {
     /// the same unit tie (review TC-2); otherwise it is refused
     /// (`SourceSchema::validate_time_capture_order_precision`). Identity-level: needs approval.
     pub accept_tied_order_risk: bool,
+    /// Raw partitioning (`SyncTableConfig::layout.raw_partition`); `None`: unpartitioned.
+    pub raw_partition: Option<dse_core::RawPartition>,
 }
 
 impl TableSpec {
@@ -274,7 +276,8 @@ pub async fn bootstrap_table(
         Arc::clone(&schema),
         &spec.doris,
         spec.ddl_options.clone(),
-    );
+    )
+    .with_raw_partition(spec.raw_partition.clone());
     let report = ddl.ensure(doris).await?;
     check_identity_layout(spec, &report, &source_schema)?;
     if spec.is_time_capture() {
@@ -657,6 +660,7 @@ mod mirror_error_tests {
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            raw_partition: None,
         };
 
         // CDC without leading SERIAL_ID index -> warns (even if SERIAL_ID is 2nd column).
@@ -717,6 +721,7 @@ mod identity_layout_tests {
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            raw_partition: None,
         }
     }
 

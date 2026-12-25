@@ -19,6 +19,7 @@
 use crate::{
     Doris,
     apply::{Bindings, TableBinding, map_missing},
+    ddl::{TableDdl, auto_partition_clause, same_partition},
     sql::qualified,
 };
 use async_trait::async_trait;
@@ -383,6 +384,35 @@ pub struct DorisSwapTarget {
     resolver: Arc<dyn TxnResolver>,
     retention: Duration,
     settle_timeout: Duration,
+    layouts: Arc<std::sync::RwLock<std::collections::HashMap<String, ShadowLayout>>>,
+}
+
+/// The configured raw layout of one table, registered when its DDL is bound
+/// ([`DorisSwapTarget::register_layout`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowLayout {
+    /// `CREATE TABLE <shadow> (...)` with the configured layout ([`TableDdl::shadow_sql`]).
+    pub create_sql: String,
+    /// The configured `AUTO PARTITION` clause (`None`: unpartitioned).
+    pub partition: Option<String>,
+}
+
+impl ShadowLayout {
+    pub fn of(ddl: &TableDdl) -> Result<Self> {
+        Ok(Self {
+            create_sql: ddl.shadow_sql()?,
+            partition: ddl.raw_partition_clause()?,
+        })
+    }
+
+    /// The statement that creates the shadow for a live table whose `SHOW CREATE TABLE` is
+    /// `live_create`: `None` (use `CREATE TABLE ... LIKE`) when the live partitioning already
+    /// matches, else [`Self::create_sql`], which re-lays the table out at this DataInit.
+    pub fn relayout_sql(&self, live_create: &str) -> Option<String> {
+        let have = auto_partition_clause(live_create);
+        (!same_partition(self.partition.as_deref(), have.as_deref()))
+            .then(|| self.create_sql.clone())
+    }
 }
 
 impl DorisSwapTarget {
@@ -398,7 +428,23 @@ impl DorisSwapTarget {
             resolver,
             retention,
             settle_timeout: Duration::from_secs(60),
+            layouts: Arc::default(),
         }
+    }
+
+    /// Record the configured raw layout of `ddl`'s table; [`SwapTarget::prepare_shadow`] uses
+    /// it when the live table is partitioned differently.
+    pub fn register_layout(&self, ddl: &TableDdl) -> Result<()> {
+        let layout = ShadowLayout::of(ddl)?;
+        self.layouts
+            .write()
+            .map_err(|_| err("layouts poisoned"))?
+            .insert(ddl.binding.schema.table.clone(), layout);
+        Ok(())
+    }
+
+    fn layout(&self, table: &str) -> Option<ShadowLayout> {
+        self.layouts.read().ok()?.get(table).cloned()
     }
 
     pub fn with_settle_timeout(mut self, timeout: Duration) -> Self {
@@ -716,6 +762,21 @@ impl SwapTarget for DorisSwapTarget {
     async fn prepare_shadow(&self, table: &str) -> Result<()> {
         let b = self.bindings.get(table)?;
         self.drop_unretained(&b).await?;
+        if let Some(layout) = self.layout(table) {
+            let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+            let live: Option<(String, String)> = conn
+                .query_first(format!("SHOW CREATE TABLE {}", b.raw(RawTarget::Live)?))
+                .await
+                .map_err(map_missing)?;
+            drop(conn);
+            let relayout = live.and_then(|(_, create)| layout.relayout_sql(&create));
+            if let Some(sql) = relayout {
+                tracing::warn!(table, partition = ?layout.partition,
+                    "raw partitioning differs from the configured layout; this DataInit \
+                     creates the shadow with the configured layout");
+                return self.exec(sql).await;
+            }
+        }
         self.exec(prepare_shadow_sql(&b)?).await
     }
 
@@ -845,6 +906,31 @@ pub fn shadow_name(b: &TableBinding) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A configured partitioning the live table lacks (or a removed one) makes DataInit
+    /// create the shadow from the configured DDL; a matching one keeps `CREATE TABLE LIKE`.
+    #[test]
+    fn shadow_relayout_only_when_partitioning_differs() {
+        let part = ShadowLayout {
+            create_sql: "CREATE TABLE `raw`.`t__shadow` (...)".into(),
+            partition: Some("AUTO PARTITION BY RANGE (date_trunc(`TX`, 'day')) ()".into()),
+        };
+        let plain_live = "CREATE TABLE `t` (`TX` datetime NOT NULL) ENGINE=OLAP\nUNIQUE KEY(`TX`)\nDISTRIBUTED BY HASH(`TX`) BUCKETS 1";
+        let day_live = "CREATE TABLE `t` (`TX` datetime NOT NULL) ENGINE=OLAP\nUNIQUE KEY(`TX`)\nAUTO PARTITION BY RANGE (date_trunc(`TX`, 'day'))\n(PARTITION p1 VALUES [('2026-01-01 00:00:00'), ('2026-01-02 00:00:00')))\nDISTRIBUTED BY HASH(`TX`) BUCKETS 1";
+        assert_eq!(part.relayout_sql(plain_live), Some(part.create_sql.clone()));
+        assert_eq!(part.relayout_sql(day_live), None);
+        let month = ShadowLayout {
+            partition: Some("AUTO PARTITION BY RANGE (date_trunc(`TX`, 'month')) ()".into()),
+            ..part.clone()
+        };
+        assert!(month.relayout_sql(day_live).is_some());
+        let unpartitioned = ShadowLayout {
+            partition: None,
+            ..part.clone()
+        };
+        assert_eq!(unpartitioned.relayout_sql(plain_live), None);
+        assert!(unpartitioned.relayout_sql(day_live).is_some());
+    }
+
     use super::*;
     use dse_engine::testkit::{lot_schema, lot_schema_with_meta, renamed_meta};
 

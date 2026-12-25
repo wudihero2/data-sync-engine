@@ -173,6 +173,7 @@ pub fn table_spec_for_config(
         cdc_capture: table.cdc_capture.clone(),
         accept_dst_fallback_risk: table.accept_dst_fallback_risk,
         accept_tied_order_risk: table.accept_tied_order_risk,
+        raw_partition: table.layout.raw_partition.clone(),
     })
 }
 

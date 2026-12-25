@@ -1588,6 +1588,11 @@ async fn api_replay_preview(
     {
         return map_core_error(e);
     }
+    let range = crate::replay_estimate::estimate_range(
+        &params,
+        cp_sum.has_checkpoint.then_some(cp_sum.high_watermark),
+        cp_sum.has_checkpoint.then_some(cp_sum.last_batch_id),
+    );
     match ApprovalService::build_preview(
         DangerousAction::Replay,
         target,
@@ -1596,7 +1601,41 @@ async fn api_replay_preview(
         table_cfg.as_ref(),
         Some(&cp_sum),
     ) {
-        Ok(preview) => (StatusCode::OK, Json::<ApprovalPreview>(preview)).into_response(),
+        Ok(mut preview) => {
+            if let (Some((estimator, log_db)), Some((basis, from, to)), Some(cfg), true) = (
+                &state.replay_estimator,
+                range,
+                table_cfg.as_ref(),
+                cp_sum.has_checkpoint,
+            ) {
+                let req = crate::replay_estimate::ReplayEstimateRequest {
+                    log_db: log_db.clone(),
+                    log_table: cfg.name.clone(),
+                    meta: cfg.meta_columns.clone(),
+                    epoch: cp_sum.epoch,
+                    basis,
+                    from,
+                    to,
+                    cap: crate::replay_estimate::DEFAULT_ESTIMATE_CAP,
+                };
+                // An estimate failure leaves the preview usable without one.
+                match estimator.count(&req).await {
+                    Ok(rows) => {
+                        preview.replay_estimate = Some(crate::replay_estimate::ReplayEstimate {
+                            rows,
+                            capped: rows >= req.cap,
+                            basis,
+                            from,
+                            to,
+                            epoch: req.epoch,
+                        });
+                    }
+                    Err(e) => tracing::warn!(table = %target, error = %e,
+                        "replay preview: row estimate failed"),
+                }
+            }
+            (StatusCode::OK, Json::<ApprovalPreview>(preview)).into_response()
+        }
         Err(e) => map_core_error(e),
     }
 }
@@ -2073,6 +2112,7 @@ async fn api_config_import(
                 Ok(saved) => {
                     applied_count += 1;
                     if action == "create" {
+                        ensure_log_retention(&state.config_repo, &saved.item).await;
                         let rev = MetaColumnNamesRevision {
                             table: saved.item.name.clone(),
                             version: saved.item.meta_columns_version,
@@ -3028,6 +3068,20 @@ async fn api_sources_create(
     }
 }
 
+/// Create a new table's log retention schedule (`layout.log_retention_days`). A failure is
+/// logged and leaves the table created; the schedule can be added by hand.
+pub(crate) async fn ensure_log_retention(
+    repo: &crate::models::ConfigRepo,
+    table: &SyncTableConfig,
+) {
+    match repo.ensure_log_retention_schedule(table, false).await {
+        Ok(Some(true)) => tracing::info!(table = %table.name, "log retention schedule created"),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(table = %table.name, error = %e,
+            "table created, but its log retention schedule could not be created"),
+    }
+}
+
 async fn api_tables_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3054,6 +3108,7 @@ async fn api_tables_create(
     }
     match state.config_repo.put_table(body, None).await {
         Ok(saved) => {
+            ensure_log_retention(&state.config_repo, &saved.item).await;
             let rev = MetaColumnNamesRevision {
                 table: saved.item.name.clone(),
                 version: saved.item.meta_columns_version,
@@ -3644,6 +3699,7 @@ mod cdc_capture_tests {
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            layout: Default::default(),
             number_overrides: Default::default(),
         }
     }

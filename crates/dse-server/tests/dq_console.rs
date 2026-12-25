@@ -36,6 +36,7 @@ fn table(name: &str) -> SyncTableConfig {
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
         number_overrides: Default::default(),
+        layout: Default::default(),
     }
 }
 

@@ -339,6 +339,34 @@ async fn reconcile_watermark_covers_settled_buckets_and_repairs_a_missed_row() {
     s.shutdown(&w1).await.unwrap();
 }
 
+/// GC-05: an `oracle_cdc` Replay of a time-capture table is refused up front (the queue
+/// table has no SERIAL_ID), with or without an end, and the checkpoint is unchanged.
+#[tokio::test]
+async fn oracle_cdc_replay_of_a_time_table_is_refused() {
+    let h = H::new();
+    let w = h.worker("w1");
+    let before = format!("{:?}", w.state.load(T).await.unwrap());
+    for p in [
+        dse_jobs::ReplayParams {
+            from_serial: Some(1),
+            ..Default::default()
+        },
+        dse_jobs::ReplayParams {
+            from_serial: Some(1),
+            to_serial: Some(5),
+            log_only: true,
+            ..Default::default()
+        },
+    ] {
+        let e = dse_pipeline::runners::run_replay(&w, T, &p, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, dse_core::Error::InvalidInput(_)), "{e}");
+        assert!(e.to_string().contains("serial-capture tables only"), "{e}");
+    }
+    assert_eq!(format!("{:?}", w.state.load(T).await.unwrap()), before);
+}
+
 #[tokio::test]
 async fn reconcile_refuses_to_repair_more_than_the_bound_and_alerts() {
     let h = H::new();

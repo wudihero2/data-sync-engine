@@ -152,6 +152,11 @@ pub struct SyncTableConfig {
     /// recorded in audit and surfaced via `dse_table_tied_order_risk_accepted`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_tied_order_risk: bool,
+    /// Physical layout fixed at creation: raw partition column (a unique key column) and log
+    /// retention days (creates the log purge schedule). Identity-level (approval); a changed
+    /// raw partition takes effect at the next DataInit.
+    #[serde(default, skip_serializing_if = "dse_core::TableLayout::is_default")]
+    pub layout: dse_core::TableLayout,
     /// Per-column `NUMBER` / `FLOAT` type overrides keyed by Oracle column name
     /// (case-insensitive), e.g. `{"QTY": {"kind": "decimal", "precision": 38, "scale": 18}}`.
     /// Without one, an unconstrained `NUMBER` maps to `DECIMAL(38,10)`. Identity-level
@@ -377,8 +382,41 @@ impl SyncTableConfig {
         let src_cols = self.all_source_columns();
         let src_refs: Vec<&str> = src_cols.iter().map(String::as_str).collect();
         self.meta_columns.validate(&src_refs)?;
+        self.layout.validate(&self.uk_cols)?;
+        if self.layout.log_retention_days.is_some() {
+            validate_slug(
+                "log retention schedule name (table name too long)",
+                &log_retention_schedule_name(&self.name),
+            )?;
+        }
         Ok(())
     }
+
+    /// The log purge schedule `layout.log_retention_days` asks for (`None` without one): daily
+    /// at 03:17 UTC, `drop_partition` of log partitions older than the retention.
+    pub fn log_retention_schedule(&self) -> Option<ScheduleConfig> {
+        let days = self.layout.log_retention_days?;
+        Some(ScheduleConfig {
+            name: log_retention_schedule_name(&self.name),
+            sync_table: Some(self.name.clone()),
+            job_kind: "purge".into(),
+            cron: "17 3 * * *".into(),
+            timezone: "UTC".into(),
+            misfire_policy: "run_once".into(),
+            overlap_policy: "skip".into(),
+            paused: false,
+            params: Some(serde_json::json!({
+                "target": "log",
+                "method": "drop_partition",
+                "retention_days": days,
+            })),
+        })
+    }
+}
+
+/// Name of the log purge schedule created for a table's `layout.log_retention_days`.
+pub fn log_retention_schedule_name(table: &str) -> String {
+    format!("{table}-log-retention")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +468,10 @@ impl ScheduleConfig {
         }
         // Validate cron expression + IANA timezone via dse_core::schedule::next_fire
         let _ = next_fire(&self.cron, &self.timezone, Utc::now())?;
+        if self.job_kind == "purge" && self.params.is_some() {
+            let table = self.sync_table.as_deref().unwrap_or(&self.name);
+            self.build_job_spec(table, None)?;
+        }
         Ok(())
     }
 
@@ -490,6 +532,41 @@ impl ScheduleConfig {
                     }
                     if let Some(m) = params.get("max_keys").and_then(Value::as_u64) {
                         rec.max_keys = Some(m);
+                    }
+                }
+                // Scheduled purges are log partition retention only; raw, Oracle CDC and
+                // backup purges go through two-person approval.
+                dse_jobs::JobAction::Purge(p) => {
+                    let target = match params.get("target").and_then(Value::as_str) {
+                        Some(t) => dse_jobs::PurgeTarget::parse(t)?,
+                        None => dse_jobs::PurgeTarget::Log,
+                    };
+                    if target != dse_jobs::PurgeTarget::Log {
+                        return Err(Error::InvalidInput(format!(
+                            "scheduled purge supports target log only (got {}); other \
+                             purges need an approved request",
+                            target.as_str()
+                        )));
+                    }
+                    p.target = target;
+                    if let Some(v) = params.get("retention_days") {
+                        let days = v
+                            .as_u64()
+                            .and_then(|d| u32::try_from(d).ok())
+                            .filter(|d| (1..=dse_core::layout::MAX_LOG_RETENTION_DAYS).contains(d))
+                            .ok_or_else(|| {
+                                Error::InvalidInput(format!("invalid retention_days {v}"))
+                            })?;
+                        p.retention_days = Some(days);
+                    }
+                    if let Some(m) = params.get("method").and_then(Value::as_str) {
+                        if !matches!(m, "drop_partition" | "truncate_partition") {
+                            return Err(Error::InvalidInput(format!(
+                                "scheduled log purge method must be drop_partition or \
+                                 truncate_partition (got {m})"
+                            )));
+                        }
+                        p.method = Some(m.to_string());
                     }
                 }
                 _ => {}
@@ -790,6 +867,48 @@ impl ConfigRepo {
             item,
             version: entry.version,
         }))
+    }
+
+    /// Create the log purge schedule of `table.layout.log_retention_days` if it does not exist
+    /// yet. Idempotent and create-only: an existing schedule (possibly edited by an operator)
+    /// keeps its cron and pause state. With `update_retention` (an approved change of the
+    /// retention) an existing schedule of that name gets the new `retention_days`. Returns
+    /// `None` without a retention, else whether this call wrote the schedule.
+    pub async fn ensure_log_retention_schedule(
+        &self,
+        table: &SyncTableConfig,
+        update_retention: bool,
+    ) -> Result<Option<bool>> {
+        let Some(schedule) = table.log_retention_schedule() else {
+            return Ok(None);
+        };
+        let want = schedule.params.clone();
+        match self.put_schedule(schedule, None).await {
+            Ok(_) => Ok(Some(true)),
+            Err(Error::Conflict) if update_retention => {
+                let Some(mut current) = self
+                    .get_schedule(&log_retention_schedule_name(&table.name))
+                    .await?
+                else {
+                    return Ok(Some(false));
+                };
+                let days = want.as_ref().and_then(|p| p.get("retention_days")).cloned();
+                let params = current
+                    .item
+                    .params
+                    .get_or_insert_with(|| serde_json::json!({}));
+                if current.item.job_kind != "purge" || params.get("retention_days") == days.as_ref()
+                {
+                    return Ok(Some(false));
+                }
+                params["retention_days"] = days.unwrap_or(Value::Null);
+                self.put_schedule(current.item, Some(current.version))
+                    .await?;
+                Ok(Some(true))
+            }
+            Err(Error::Conflict) => Ok(Some(false)),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn put_schedule(
@@ -1476,6 +1595,7 @@ mod tests {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            layout: Default::default(),
             number_overrides: Default::default(),
         };
         assert!(base.validate().is_err());
@@ -1819,6 +1939,154 @@ mod tests {
         assert!(src.validate().is_err());
         src.hole_suspect_after_secs = Some(8 * 24 * 3600);
         assert!(src.validate().is_err());
+    }
+
+    fn layout_table() -> SyncTableConfig {
+        SyncTableConfig {
+            name: "lot_hist".into(),
+            source: "ora_mfga".into(),
+            mode: "batch_incr".into(),
+            src_table: "MFGA.LOT_HIST".into(),
+            cdc_table: None,
+            uk_cols: vec!["LOT_ID".into(), "TX_TIME".into()],
+            seq_column: Some("UPDATED_AT".into()),
+            group_commit: "off".into(),
+            two_phase_commit: false,
+            paused: false,
+            source_columns: vec![],
+            meta_columns: MetaColumnNames::defaults(),
+            meta_columns_version: 1,
+            max_wait_ms: None,
+            tuning: Default::default(),
+            cdc_capture: Default::default(),
+            accept_dst_fallback_risk: false,
+            accept_tied_order_risk: false,
+            layout: Default::default(),
+            number_overrides: Default::default(),
+        }
+    }
+
+    /// GO-08 / G21: the raw partition column must be a key column, and the layout is
+    /// identity-level (changing it needs approval; it takes effect at the next DataInit).
+    #[test]
+    fn table_layout_is_validated_and_identity_level() {
+        use dse_core::{PartitionGranularity, RawPartition};
+        let base = layout_table();
+        base.validate().unwrap();
+        assert!(serde_json::to_value(&base).unwrap().get("layout").is_none());
+        let mut part = base.clone();
+        part.layout.raw_partition = Some(RawPartition::new("tx_time", PartitionGranularity::Day));
+        part.validate().unwrap();
+        assert_eq!(identity_changes(&base, &part), vec!["layout"]);
+        assert!(requires_approval("layout"));
+        let mut month = part.clone();
+        month.layout.raw_partition =
+            Some(RawPartition::new("TX_TIME", PartitionGranularity::Month));
+        assert_eq!(identity_changes(&part, &month), vec!["layout"]);
+        let mut bad = base.clone();
+        bad.layout.raw_partition = Some(RawPartition::new("QTY", PartitionGranularity::Day));
+        assert!(
+            bad.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("unique key")
+        );
+        let mut ret = base.clone();
+        ret.layout.log_retention_days = Some(0);
+        assert!(ret.validate().is_err());
+        ret.layout.log_retention_days = Some(30);
+        ret.validate().unwrap();
+        assert_eq!(identity_changes(&base, &ret), vec!["layout"]);
+        let mut long = ret.clone();
+        long.name = "x".repeat(90);
+        assert!(
+            long.validate().is_err(),
+            "schedule name would exceed 96 chars"
+        );
+    }
+
+    /// The retention schedule is a daily log `drop_partition` purge, created once (an existing
+    /// one, possibly edited by an operator, is left alone) and updated only on an approved
+    /// retention change. Scheduled purges accept log targets only.
+    #[tokio::test]
+    async fn log_retention_schedule_is_created_idempotently() {
+        let store = Arc::new(dse_coord_local::Local::default());
+        let repo = ConfigRepo::new(store);
+        let plain = layout_table();
+        assert_eq!(
+            repo.ensure_log_retention_schedule(&plain, false)
+                .await
+                .unwrap(),
+            None
+        );
+        let mut t = layout_table();
+        t.layout.log_retention_days = Some(30);
+        assert_eq!(
+            repo.ensure_log_retention_schedule(&t, false).await.unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            repo.ensure_log_retention_schedule(&t, false).await.unwrap(),
+            Some(false)
+        );
+        let sch = repo
+            .get_schedule("lot_hist-log-retention")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sch.item.job_kind, "purge");
+        assert_eq!(sch.item.sync_table.as_deref(), Some("lot_hist"));
+        let spec = sch.item.build_job_spec("lot_hist", None).unwrap();
+        let dse_jobs::JobAction::Purge(p) = spec.action else {
+            panic!("purge expected")
+        };
+        assert_eq!(p.target, dse_jobs::PurgeTarget::Log);
+        assert_eq!(p.retention_days, Some(30));
+        assert_eq!(p.method.as_deref(), Some("drop_partition"));
+
+        // An operator pause survives; a plain re-ensure changes nothing.
+        let mut paused = sch.item.clone();
+        paused.paused = true;
+        let v = repo
+            .put_schedule(paused, Some(sch.version))
+            .await
+            .unwrap()
+            .version;
+        t.layout.log_retention_days = Some(7);
+        assert_eq!(
+            repo.ensure_log_retention_schedule(&t, false).await.unwrap(),
+            Some(false)
+        );
+        // An approved retention change updates the days and keeps the pause.
+        assert_eq!(
+            repo.ensure_log_retention_schedule(&t, true).await.unwrap(),
+            Some(true)
+        );
+        let sch = repo
+            .get_schedule("lot_hist-log-retention")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(sch.version > v && sch.item.paused);
+        assert_eq!(sch.item.params.as_ref().unwrap()["retention_days"], 7);
+        assert_eq!(
+            repo.ensure_log_retention_schedule(&t, true).await.unwrap(),
+            Some(false)
+        );
+
+        // Scheduled purges are log retention only.
+        let mut raw = sch.item.clone();
+        raw.params = Some(serde_json::json!({"target": "raw", "retention_days": 30}));
+        assert!(
+            raw.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("target log only")
+        );
+        raw.params = Some(serde_json::json!({"target": "log", "method": "delete"}));
+        assert!(raw.validate().is_err());
+        raw.params = Some(serde_json::json!({"retention_days": 0}));
+        assert!(raw.validate().is_err());
     }
 
     #[test]
