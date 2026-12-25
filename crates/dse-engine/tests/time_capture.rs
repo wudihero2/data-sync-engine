@@ -387,6 +387,50 @@ async fn burst_over_max_span_after_an_outage_is_split_and_caught_up() {
     h.assert_converged(T);
 }
 
+/// fix-flake: a stream that still has a full `max_span` to read is catching up, not idle. With a
+/// row near `now` the probe cannot skip the empty spans, so each step reads one 30 s span. Such a
+/// step used to report `Idle`, and the stream loop then backed off (200 ms doubling to 5 s, then
+/// the 5 s grouped probe), so catching up 15 minutes took minutes. It must report progress
+/// until less than one span is left, then go idle.
+#[tokio::test]
+async fn catching_up_over_empty_spans_is_not_idle() {
+    let h = Harness::new();
+    h.oracle.create_table(time_schema(T, false));
+    h.oracle.insert(T, "K0001", 1).unwrap();
+    let cfg = h.cfg(time_schema(T, false));
+    let span = i64::try_from(cfg.time_capture.max_span.as_micros()).unwrap();
+    let lag = i64::try_from(cfg.time_capture.safety_lag.as_micros()).unwrap();
+    let mut job = h.start(cfg).await;
+    let now_us = || i64::try_from(START_MS).unwrap() * 1000;
+    let mut steps = 0;
+    loop {
+        let out = job.step_once(false).await.unwrap();
+        steps += 1;
+        let hw = job.time_capture_state().unwrap().hw_ts_micros;
+        let behind = now_us() - lag - hw;
+        if behind >= span {
+            assert_ne!(
+                out,
+                CdcStepOutcome::Idle,
+                "step {steps}: {behind} us still behind, reported idle"
+            );
+        } else {
+            break;
+        }
+        assert!(
+            steps <= 31,
+            "900 s of 30 s spans takes 30 steps, not {steps}"
+        );
+    }
+    // Past the safety lag the rest (under one span, holding the row) is read; then idle.
+    h.tick(Duration::from_secs(3));
+    for _ in 0..3 {
+        job.step_once(false).await.unwrap();
+    }
+    assert_eq!(job.step_once(false).await.unwrap(), CdcStepOutcome::Idle);
+    h.assert_converged(T);
+}
+
 #[tokio::test]
 async fn deleted_queue_row_pauses_and_never_settles_until_rebaselined() {
     let h = Harness::new();

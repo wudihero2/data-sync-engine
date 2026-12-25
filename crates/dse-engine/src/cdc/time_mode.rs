@@ -395,6 +395,18 @@ impl CdcStreamJob {
             .is_some_and(|target| hw_now >= i64::try_from(target).unwrap_or(i64::MAX));
         let applied_to_raw = self.apply_after_barrier(barrier_reached).await?;
         if batches_written == 0 && !applied_to_raw {
+            // Still a full `max_span` behind (an empty span was read, more follow): this is
+            // catch-up, not a quiet table. `Idle` would make the stream loop back off
+            // (200 ms doubling to 5 s, then the grouped probe), one span per sleep. The burst
+            // is bounded: at most `gap / max_span` steps of one probe plus one capped estimate.
+            if !retrying && run.pending.is_empty() && run.catching_up() {
+                return Ok(CdcStepOutcome::Processed {
+                    rows_logged: 0,
+                    batches_written: 0,
+                    applied_to_raw: false,
+                    checkpoint_saved: false,
+                });
+            }
             return Ok(CdcStepOutcome::Idle);
         }
         Ok(CdcStepOutcome::Processed {
@@ -1011,6 +1023,17 @@ impl TimeRun {
         Some(crate::traits::ProbePosition::Time {
             hw_ts_micros: state.hw_ts_micros,
         })
+    }
+
+    /// Whether a full `max_span` is still unread behind the last probe's clock (minus the
+    /// safety lag): the next step reads a capped span, so the stream must not sleep.
+    fn catching_up(&self) -> bool {
+        let (Some(state), Some(probe)) = (self.state.as_ref(), self.last_probe) else {
+            return false;
+        };
+        let span = i64::try_from(self.cfg.max_span.as_micros()).unwrap_or(i64::MAX);
+        tc::next_fast_range(state, probe.db_now_micros, &self.cfg)
+            .is_some_and(|(lo, hi)| hi.saturating_sub(lo) >= span)
     }
 
     /// Time until the next sweep is due (`ZERO` when due), `None` before the first probe.
