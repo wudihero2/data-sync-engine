@@ -3066,6 +3066,9 @@ mod alert_routing_tests {
             assert!(bridge.first_in_window(&format!("k{i}")));
         }
         assert!(bridge.recent.lock().unwrap().len() <= BRIDGE_DEDUP_KEYS);
+    }
+}
+
 #[cfg(test)]
 mod cluster_slot_limit_tests {
     use super::*;
