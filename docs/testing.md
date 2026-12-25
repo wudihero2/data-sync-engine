@@ -78,6 +78,8 @@ Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 
 
 ### CDC time capture (Tier 0 and Tier 1)
 
+Automatic ROWID-vs-index axis (design 7.2): Tier 0 unit tests `auto_axis_decision_table`, `extents_keeps_rowid_for_ordered_heap_and_snapshot_requests_never_mismatch` and `select_axis_precedence_override_iot_and_auto` in `dse-source-oracle` cover every branch of the decision with an injected clock. Tier 1 `oracle-source` extends `planner_coverage_sum_of_chunks_equals_count_star` with an ordered-insert 20,000-row table (expects the PK index axis) and a shuffled one (expects ROWID); both plans must read every row. The extension adds about 2 s.
+
 Time capture (`cdc_capture.mode = time`, see [CDC time capture](cdc-time-capture.md)) has three test layers, all wired into the tiers above:
 
 * Tier 0 simulation: `cargo test --offline -p dse-engine --test time_capture` (about 1 to 4 s). It covers a fresh table, a late commit captured exactly once, a crash between the log write and the checkpoint, a burst wider than `max_span` after an outage, a deleted queue row that pauses the table with `DSE-013`, tables with and without B rows and with `CDC_SCN`, the serial to time rebaseline (and the refusals), a database clock stepping back, and a seeded random workload (4 seeds × B rows on/off, with late commits, crashes, outages and SCN-ordered clock steps).
@@ -100,6 +102,18 @@ Each lint takes about 2 seconds. See [Doris and sqlx SQL audit](doris-sql-audit.
 ### Swap receipts (Tier 0)
 
 `crates/dse-pipeline/tests/swap_receipt.rs` runs offline with FakeOracle and FakeDoris under `cargo test`. It was added after the audit above and is not in its count. It covers a DataInit whose swap commits but whose acknowledgement is lost: the retry completes with no second rebuild and the same backup count. A crash before the swap makes the retry rebuild and swap exactly once. An older backup on `X__shadow` is never taken as this job's swap. A Full with a lost acknowledgement also completes on retry. The unit tests in `crates/dse-pipeline/src/swap_receipt.rs` check the match rule and the per-table bound, and `crates/dse-sink-doris/src/swap.rs` checks the marker parsing.
+
+### Job completeness (Tier 0)
+
+`cargo test --offline -p dse-engine --test job_completeness` (7 tests, about 0.05 s, in-memory fakes with 1 ms backoff) covers design gap review items GA-C1, GA-C2 and GA-L6. Job loops now drain their splits through `ReaderRuntime::drain_splits`. That function retries a split at most `SplitRetryPolicy::split_attempts` times (3) and waits at most `max_waits` times in a row, with doubling backoff, while the reader is saturated or idle. The tests:
+
+* Review appendix A: every Oracle slot is taken during a BatchIncr round. The round fails and the watermark stays, so `O1` reaches raw in the next round.
+* A BatchIncr window that keeps failing stops the watermark at the end of the completed prefix of windows. A non-retryable failure of the first window keeps the watermark unchanged. A transient failure is retried within the round.
+* A Full job with one `InvalidInput` split fails with no swap, and live is untouched. The same holds for a split that keeps failing with retryable errors: it is read exactly 3 times.
+* Under saturation a drain polls exactly `max_waits + 1` times and backs off between polls.
+* A DataInit of a BatchIncr table with a failing snapshot split fails before the catch-up and the swap (the old loop spun forever). The retried job swaps in all rows.
+
+The unit test `jobs::tests::watermark_stops_at_first_unread_window` checks the prefix rule.
 
 ### Doris chunked metadata payloads (Tier 0 & Tier 1)
 

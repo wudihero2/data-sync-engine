@@ -182,8 +182,10 @@ async fn rewind_live(
     swap_ms: i64,
     job_id: u64,
 ) -> Result<usize> {
-    let since =
-        swap_ms.saturating_sub(i64::try_from(ctx.settings.rewind_window.as_millis()).unwrap_or(0));
+    let window = ctx.table(table).map_or(ctx.settings.rewind_window, |e| {
+        e.rewind_window(&ctx.settings)
+    });
+    let since = swap_ms.saturating_sub(i64::try_from(window.as_millis()).unwrap_or(0));
     let batch_ids = ctx.sinks.log.batch_ids_since(table, since).await?;
     let (Some(&lo), Some(&hi)) = (batch_ids.first(), batch_ids.last()) else {
         return Ok(0);

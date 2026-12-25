@@ -408,6 +408,64 @@ pub enum ReaderStepOutcome {
     Failed { split_id: u64, retryable: bool },
 }
 
+/// How [`ReaderRuntime::drain_splits`] waits and retries (GA-L6): bounded exponential backoff
+/// while the concurrency scopes are saturated (or the queue has nothing leasable yet), and a
+/// per-split attempt cap for retryable failures. Exceeding either bound fails the drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SplitRetryPolicy {
+    /// Attempts per split (retryable failures included) before the drain fails.
+    pub split_attempts: u32,
+    /// First wait after a saturated / idle poll or a retryable failure.
+    pub initial_backoff: Duration,
+    /// Cap of the doubling backoff.
+    pub max_backoff: Duration,
+    /// Saturated or idle polls in a row (no split completed in between) before the drain fails.
+    pub max_waits: u32,
+}
+
+impl SplitRetryPolicy {
+    /// Attempts per split, as for the DataInit CDC snapshot (`SPLIT_ATTEMPTS`).
+    pub const DEFAULT_SPLIT_ATTEMPTS: u32 = 3;
+}
+
+impl Default for SplitRetryPolicy {
+    /// About 4.5 minutes of waiting for a slot (0.2 s doubling to 5 s, 60 waits) before a job
+    /// gives up; a failed job is retried later from its unchanged checkpoint.
+    fn default() -> Self {
+        Self {
+            split_attempts: Self::DEFAULT_SPLIT_ATTEMPTS,
+            initial_backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_secs(5),
+            max_waits: 60,
+        }
+    }
+}
+
+/// Result of [`ReaderRuntime::drain_splits`].
+#[derive(Debug)]
+pub struct SplitDrain {
+    /// Rows per completed split id (only ids that were asked for).
+    pub completed: std::collections::BTreeMap<u64, u64>,
+    /// `poll_once` calls made.
+    pub polls: u64,
+    /// Why the drain stopped before every split completed (`None`: all completed).
+    pub failure: Option<Error>,
+}
+
+impl SplitDrain {
+    pub fn rows(&self) -> u64 {
+        self.completed.values().sum()
+    }
+
+    /// `Ok(())` only if every split completed.
+    pub fn into_result(self) -> Result<Self> {
+        match self.failure {
+            None => Ok(self),
+            Some(e) => Err(e),
+        }
+    }
+}
+
 /// Reader worker pulling splits from [`WorkQueue`], bounding concurrency via
 /// [`ConcurrencyLimiter`] (Oracle source + Doris cluster scopes), and reporting
 /// `complete` / `fail`.
@@ -419,6 +477,7 @@ pub struct ReaderRuntime {
     concurrency: ReaderConcurrency,
     lease_ttl: Duration,
     shutdown: ShutdownSignal,
+    retry: SplitRetryPolicy,
 }
 
 impl ReaderRuntime {
@@ -437,7 +496,123 @@ impl ReaderRuntime {
             concurrency,
             lease_ttl,
             shutdown,
+            retry: SplitRetryPolicy::default(),
         }
+    }
+
+    /// Replace the wait / retry bounds of [`Self::drain_splits`].
+    pub fn with_retry_policy(mut self, retry: SplitRetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    pub fn retry_policy(&self) -> SplitRetryPolicy {
+        self.retry
+    }
+
+    /// Poll until every split in `split_ids` has completed, or a bound is hit (GA-C1, GA-C2,
+    /// GA-L6). Never returns early with splits silently skipped: the caller gets the completed
+    /// set and, unless all completed, the reason in [`SplitDrain::failure`].
+    ///
+    /// - saturated / idle polls wait with doubling backoff, at most `max_waits` in a row;
+    /// - a retryable failure is retried after a backoff, at most `split_attempts` attempts;
+    /// - a non-retryable failure or a shutdown stops the drain at once.
+    ///
+    /// `label` names the job in error messages; `handler` makes one split handler per poll.
+    pub async fn drain_splits<H, F, Fut>(
+        &self,
+        label: &str,
+        split_ids: &[u64],
+        handler: H,
+    ) -> SplitDrain
+    where
+        H: Fn() -> F,
+        F: FnOnce(Split) -> Fut,
+        Fut: std::future::Future<Output = Result<u64>>,
+    {
+        let policy = self.retry;
+        let mut pending: HashSet<u64> = split_ids.iter().copied().collect();
+        let mut out = SplitDrain {
+            completed: std::collections::BTreeMap::new(),
+            polls: 0,
+            failure: None,
+        };
+        let mut attempts: HashMap<u64, u32> = HashMap::new();
+        let mut waits = 0u32;
+        let mut backoff = policy.initial_backoff;
+        let next_backoff = |b: Duration| b.saturating_mul(2).min(policy.max_backoff);
+        while !pending.is_empty() {
+            out.polls += 1;
+            let outcome = match self.poll_once(handler(), false).await {
+                Ok(o) => o,
+                Err(e) => {
+                    out.failure = Some(e);
+                    break;
+                }
+            };
+            match outcome {
+                ReaderStepOutcome::Completed { split_id, rows } => {
+                    if pending.remove(&split_id) {
+                        out.completed.insert(split_id, rows);
+                    }
+                    waits = 0;
+                    backoff = policy.initial_backoff;
+                    continue;
+                }
+                ReaderStepOutcome::Failed {
+                    split_id,
+                    retryable: false,
+                } => {
+                    out.failure = Some(Error::Backend(format!(
+                        "{label}: split {split_id} failed with a non-retryable error; \
+                         {} of {} splits completed, job aborted",
+                        out.completed.len(),
+                        split_ids.len()
+                    )));
+                    break;
+                }
+                ReaderStepOutcome::Failed {
+                    split_id,
+                    retryable: true,
+                } => {
+                    let n = attempts.entry(split_id).or_insert(0);
+                    *n += 1;
+                    if *n >= policy.split_attempts.max(1) {
+                        out.failure = Some(Error::Backend(format!(
+                            "{label}: split {split_id} failed {n} times; \
+                             {} of {} splits completed, job aborted",
+                            out.completed.len(),
+                            split_ids.len()
+                        )));
+                        break;
+                    }
+                }
+                ReaderStepOutcome::ConcurrencySaturated | ReaderStepOutcome::Idle => {
+                    waits += 1;
+                    if waits > policy.max_waits {
+                        out.failure = Some(Error::Backend(format!(
+                            "{label}: no reader slot or leasable split after {} waits; \
+                             {} of {} splits completed, job aborted",
+                            policy.max_waits,
+                            out.completed.len(),
+                            split_ids.len()
+                        )));
+                        break;
+                    }
+                }
+                ReaderStepOutcome::Shutdown => {
+                    out.failure = Some(Error::Backend(format!(
+                        "{label}: shutdown with {} of {} splits completed",
+                        out.completed.len(),
+                        split_ids.len()
+                    )));
+                    break;
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = next_backoff(backoff);
+        }
+        out
     }
 
     /// Pull at most 1 split from `WorkQueue`, run `handler` while holding Oracle & Doris

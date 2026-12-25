@@ -372,3 +372,7 @@ CREATE TABLE dq_result (
 | 字典視圖（`DBA_` 或 `ALL_`） | 統計、index、分區資訊 | 必要（至少 `ALL_`） |
 | `DBA_EXTENTS` | 切塊方法 `extents` | 選配（目前假設沒有） |
 | CDC 表的 DELETE / TRUNCATE PARTITION | Purge | 選配（DBA 會給，建議用 TRUNCATE PARTITION） |
+
+### 4.1.1 每表調校欄位
+
+表設定（`TableConfig`）的 `tuning` 欄位（可為空）存每表的調校：`rewind_window_secs`、`max_rows`、`max_bytes`、`poll_interval_ms`、`poll_max_ms`、`chunk_method`、`chunk_column`、`incr_overlap_secs`、`incr_safety_secs`。缺值＝worker 預設。來源的 `hole_suspect_after` 可由 `hole_suspect_after_secs` 覆寫（預設 1 小時）。範圍與用法見 `docs/runbook.md` 第 8 節。

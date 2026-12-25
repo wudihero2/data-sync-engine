@@ -1046,6 +1046,7 @@ impl DynamicPipelineLoader {
         }
 
         let ora_source = self.ensure_source_loaded(ctx, &tbl.source).await?;
+        let hole_suspect_after = primary_src.hole_suspect_after_secs.map(Duration::from_secs);
         let (owner, source_table) = split_owner_table(&tbl.src_table, None)?;
         let cdc_table = match &tbl.cdc_table {
             Some(raw) if !raw.trim().is_empty() => {
@@ -1070,6 +1071,18 @@ impl DynamicPipelineLoader {
             let mut changed = false;
             if existing.max_wait_ms != tbl.max_wait_ms {
                 existing.max_wait_ms = tbl.max_wait_ms;
+                changed = true;
+            }
+            if existing.tuning != tbl.tuning {
+                existing.tuning = tbl.tuning.clone();
+                ora_source.set_chunk_override(table_name, &tbl.tuning);
+                for (mirror_ora, _) in &loaded_mirrors {
+                    mirror_ora.set_chunk_override(table_name, &tbl.tuning);
+                }
+                changed = true;
+            }
+            if existing.hole_suspect_after != hole_suspect_after {
+                existing.hole_suspect_after = hole_suspect_after;
                 changed = true;
             }
             let cdc_arg = cdc_table.as_ref().map(|(t, c)| (t.as_str(), c.clone()));
@@ -1177,6 +1190,8 @@ impl DynamicPipelineLoader {
             },
             ddl_options: self.ddl_options.clone(),
             max_wait_ms: tbl.max_wait_ms,
+            tuning: tbl.tuning.clone(),
+            hole_suspect_after,
             cdc_capture: tbl.cdc_capture.clone(),
             accept_dst_fallback_risk: tbl.accept_dst_fallback_risk,
             accept_tied_order_risk: tbl.accept_tied_order_risk,
@@ -1255,7 +1270,7 @@ struct CaptureCacheState {
     checked_at: Option<tokio::time::Instant>,
     version: Option<u64>,
     /// Tables some stream asked about; `None`: not loaded yet (or deleted).
-    captures: BTreeMap<String, Option<dse_core::CdcCaptureSpec>>,
+    captures: BTreeMap<String, Option<dse_pipeline::WatchedConfig>>,
     /// A table was added since the last load.
     dirty: bool,
 }
@@ -1271,6 +1286,12 @@ impl CaptureConfigCache {
 
     /// The configured capture of `table`, at most `interval` stale (`None`: not known yet).
     pub async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
+        Ok(self.config(table).await?.map(|c| c.cdc_capture))
+    }
+
+    /// The configuration of `table` a stream follows (capture, tuning, suspect-hole threshold
+    /// of its source), at most `interval` stale (`None`: not known yet).
+    pub async fn config(&self, table: &str) -> Result<Option<dse_pipeline::WatchedConfig>> {
         let mut st = self.state.lock().await;
         if !st.captures.contains_key(table) {
             st.captures.insert(table.to_string(), None);
@@ -1291,6 +1312,7 @@ impl CaptureConfigCache {
 
     async fn reload(&self, st: &mut CaptureCacheState) -> Result<()> {
         let names: Vec<String> = st.captures.keys().cloned().collect();
+        let mut tables: BTreeMap<String, Option<dse_server::SyncTableConfig>> = BTreeMap::new();
         for chunk in names.chunks(CAPTURE_CACHE_BATCH) {
             let keys: Vec<String> = chunk
                 .iter()
@@ -1298,16 +1320,47 @@ impl CaptureConfigCache {
                 .collect();
             let entries = self.store.get_many(&keys).await?;
             for (name, entry) in chunk.iter().zip(entries) {
-                let capture = match entry {
+                let table = match entry {
                     Some(e) => Some(
                         serde_json::from_value::<dse_server::SyncTableConfig>(e.value)
-                            .map_err(|e| Error::Backend(e.to_string()))?
-                            .cdc_capture,
+                            .map_err(|e| Error::Backend(e.to_string()))?,
                     ),
                     None => None,
                 };
-                st.captures.insert(name.clone(), capture);
+                tables.insert(name.clone(), table);
             }
+        }
+        // The suspect-hole threshold lives on the source: one more batched read for the
+        // distinct sources of all watched tables (a handful, not one per table).
+        let mut sources: Vec<String> = tables
+            .values()
+            .flatten()
+            .map(|t| t.source.clone())
+            .collect();
+        sources.sort();
+        sources.dedup();
+        let mut suspect: BTreeMap<String, Option<Duration>> = BTreeMap::new();
+        for chunk in sources.chunks(CAPTURE_CACHE_BATCH) {
+            let keys: Vec<String> = chunk.iter().map(|n| format!("source:{n}")).collect();
+            for (n, e) in chunk.iter().zip(self.store.get_many(&keys).await?) {
+                let secs = match e {
+                    Some(e) => {
+                        serde_json::from_value::<dse_server::SourceConfig>(e.value)
+                            .map_err(|e| Error::Backend(e.to_string()))?
+                            .hole_suspect_after_secs
+                    }
+                    None => None,
+                };
+                suspect.insert(n.clone(), secs.map(Duration::from_secs));
+            }
+        }
+        for (name, table) in tables {
+            let watched = table.map(|t| dse_pipeline::WatchedConfig {
+                hole_suspect_after: suspect.get(&t.source).copied().flatten(),
+                cdc_capture: t.cdc_capture,
+                tuning: t.tuning,
+            });
+            st.captures.insert(name, watched);
         }
         Ok(())
     }
@@ -1337,6 +1390,10 @@ impl LoaderConfigWatch {
 impl dse_pipeline::TableConfigWatch for LoaderConfigWatch {
     async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
         self.cache.cdc_capture(table).await
+    }
+
+    async fn config(&self, table: &str) -> Result<Option<dse_pipeline::WatchedConfig>> {
+        self.cache.config(table).await
     }
 
     async fn reload(&self, ctx: &PipelineContext, table: &str) -> Result<()> {
@@ -1803,6 +1860,7 @@ mod tests {
                 meta_columns: MetaColumnNames::defaults(),
                 meta_columns_version: 1,
                 max_wait_ms: None,
+                tuning: Default::default(),
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
@@ -2134,6 +2192,8 @@ mod tests {
             meta_version: Some(1),
             epoch_start_serial: None,
             max_wait_ms: None,
+            hole_suspect_after: None,
+            tuning: Default::default(),
             cdc_capture: Default::default(),
         })
         .unwrap();
