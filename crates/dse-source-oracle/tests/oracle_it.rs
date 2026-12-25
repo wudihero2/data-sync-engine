@@ -1535,8 +1535,8 @@ impl SqlLoad {
                         "SELECT sql_id, SUM(executions), SUM(buffer_gets), SUM(cpu_time), \
                          SUM(rows_processed), MAX(SUBSTR(sql_text, 1, 200)) FROM v$sql \
                          WHERE parsing_schema_name = :1 AND sql_text LIKE :2 \
-                         AND sql_text NOT LIKE '%OPT_DYN_SAMP%' GROUP BY sql_id",
-                        &[&user, &pattern],
+                         AND sql_text NOT LIKE :3 GROUP BY sql_id",
+                        &[&user, &pattern, &"%OPT_DYN_SAMP%"],
                     )
                     .map_err(|e| Error::Backend(e.to_string()))?;
                 rows.map(|row| row.map_err(|e| Error::Backend(e.to_string())))
@@ -1614,9 +1614,8 @@ impl SqlLoad {
                     let rows = conn
                         .query_as(
                             "SELECT DISTINCT operation || ' ' || options FROM v$sql_plan \
-                             WHERE sql_id = :1 AND (operation LIKE 'TABLE ACCESS%' \
-                             OR operation LIKE 'INDEX%')",
-                            &[&key],
+                             WHERE sql_id = :1 AND (operation LIKE :2 OR operation LIKE :3)",
+                            &[&key, &"TABLE ACCESS%", &"INDEX%"],
                         )
                         .map_err(|e| Error::Backend(e.to_string()))?;
                     rows.map(|row| row.map_err(|e| Error::Backend(e.to_string())))

@@ -460,7 +460,7 @@ dse --server https://dse.example.com token create --id-token-file ./id_token --n
 | `DSE_PIPELINE_CONTROL_POLL_MS` | 200 ms | 串流擁有者多久讀一次該表的控制紀錄（暫停、DataInit、SwitchSource 等排隊操作） | 表很多時調大可降低 PG 讀取（`control_read`），操作開始執行會慢一點 |
 | `DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS` | 1 秒與 worker 租約 TTL 一半取小者（TTL 預設 15 s，所以是 1 s） | checkpoint 寫回 StateStore 的間隔 | 調大可降低 PG 寫入（`checkpoint_write`），重啟後要重讀的範圍會變大（log 允許重複，不會掉資料） |
 | `DSE_PIPELINE_ADAPTIVE_FLUSH` | `true` | 每個 worker 依共用 Doris client 的可見性等待時間調整各表的小批次寫入間隔 | 等待時間移動平均超過 500 ms 時，取該平均值（上限 2 秒）與原設定中較大者。從上次批次開始計時，包含載入、提交及等待可見的時間。達到筆數或位元組門檻仍立即寫入。設為 `false` 可比較固定間隔，2PC 上限與租約續期不受影響。 |
-| `DSE_PIPELINE_SNAPSHOT_GSS` | `true` | DataInit 快照的 GSS（設計 7.2）：可細切的塊分段讀，空閒 reader 接手進行中大塊的未讀後半段 | 只用原本的快照 SQL 形狀，SQL 數最多 `(split 數 + 細切次數) × 8`。設為 `false` 時每塊一條 SQL、只保留大塊先發，可用來比較或排除問題。 |
+| `DSE_PIPELINE_SNAPSHOT_GSS` | `true` | DataInit 快照與 Full 工作的 GSS（設計 7.2）：可細切的塊分段讀，空閒 reader 接手進行中大塊的未讀後半段 | 只用原本的快照 SQL 形狀，SQL 數最多 `(split 數 + 細切次數) × 8`。設為 `false` 時每塊一條 SQL、只保留大塊先發，可用來比較或排除問題。 |
 | `DSE_PIPELINE_MAX_WAIT_MS` | 2000 ms（有效範圍 200～60000 ms） | CDC 小批次寫進 log 的全域等待上限；單表 `max_wait_ms` 可覆寫此值（優先順序：單表 > 全域 > 預設 2000 ms） | 調大批次較大、Doris 交易與版本數較少，延遲增加 |
 | `DSE_WORKER_ORACLE_CONCURRENCY_LIMIT` | 8 | 每個 worker 同時進行的 Oracle 讀取數；拿不到名額的等待計入 `dse_stage_seconds{stage="oracle_permit_wait"}` | `oracle_permit_wait` 偏高時調大，前提是 Oracle 撐得住 |
 | `DSE_WORKER_DORIS_CONCURRENCY_LIMIT` | 32 | 每個 worker 的共用 Doris client 分別以此限制 SQL 連線、HTTP 請求及進行中的 2PC（從載入到可見或失敗） | Doris BE 負載低、`stream_load` 正常而寫入排隊時調大；BE 記憶體吃緊時調小 |

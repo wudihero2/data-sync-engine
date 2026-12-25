@@ -18,7 +18,8 @@
 //! **Bounds.** A cut needs an empty pending queue, leaves the thief at least
 //! [`GssConfig::min_piece_rows`] estimated rows, stays below [`GssConfig::max_depth`] cuts per
 //! lineage and [`GssConfig::max_subdivisions`] per snapshot. Each piece issues at most
-//! [`GssConfig::steps_per_piece`] steps (plus one after a restart's re-read), so the statements
+//! [`GssConfig::steps_per_piece`] steps (fewer for small pieces, [`GssConfig::min_step_rows`];
+//! plus one after a restart's re-read), so the statements
 //! of one snapshot are at most `(splits + max_subdivisions) * steps_per_piece` per attempt,
 //! all with the existing bound-only snapshot SQL shapes.
 //!
@@ -60,6 +61,11 @@ pub struct GssConfig {
     pub max_subdivisions: usize,
     /// Smallest estimated row count a thief may take.
     pub min_piece_rows: u64,
+    /// Smallest estimated rows per step: a piece is read in `min(steps_per_piece,
+    /// est / min_step_rows)` steps (at least one), so small pieces stay one statement. Each
+    /// ROWID range statement costs a few buffer gets of its own (segment header and extent
+    /// map, about 7 measured), which tiny steps would multiply.
+    pub min_step_rows: u64,
 }
 
 impl GssConfig {
@@ -72,7 +78,18 @@ impl GssConfig {
             max_depth: 3,
             max_subdivisions: readers.max(1).saturating_mul(4),
             min_piece_rows: fetch_rows.saturating_mul(2).max(1),
+            min_step_rows: fetch_rows.saturating_mul(2).max(1),
         }
+    }
+
+    /// Steps for a piece of `est` estimated rows (unknown: `steps_per_piece`).
+    fn steps_for(&self, est: Option<u64>) -> u32 {
+        let max = self.steps_per_piece.max(1);
+        est.map_or(max, |rows| {
+            u32::try_from(rows / self.min_step_rows.max(1))
+                .unwrap_or(max)
+                .clamp(1, max)
+        })
     }
 }
 
@@ -257,7 +274,7 @@ impl Piece {
             .then(|| Steps::of(&split, cuts))
             .flatten()
             .map(|mut s| {
-                s.set_step(cfg.steps_per_piece);
+                s.set_step(cfg.steps_for(split.estimated_rows));
                 s
             });
         Self {
@@ -401,8 +418,8 @@ impl GssScheduler {
             density: s.density,
             depth: s.depth,
         };
-        thief_steps.set_step(self.cfg.steps_per_piece);
         let est_thief = s.estimate(thief_units);
+        thief_steps.set_step(self.cfg.steps_for(est_thief));
         if let (Some(total), Some(t)) = (victim.split.estimated_rows, est_thief) {
             victim.split.estimated_rows = Some(total.saturating_sub(t).max(1));
         }
@@ -645,6 +662,32 @@ mod tests {
         );
         assert_eq!(victim_steps.len(), 4);
         assert_eq!(s.stats().subdivisions, 1);
+    }
+
+    #[test]
+    fn small_pieces_stay_one_statement_big_ones_step() {
+        // Two fetch batches of 100 rows per step at least.
+        let c = GssConfig::for_readers(4, 100);
+        let s = GssScheduler::new(
+            vec![
+                rowid_split(1, (0, 0), (64, 0), 150),
+                rowid_split(2, (64, 0), (128, 0), 1000),
+                rowid_split(3, (128, 0), (192, 0), 100_000),
+            ],
+            SplitCuts::RowId,
+            c,
+        );
+        let mut steps = BTreeMap::new();
+        for _ in 0..3 {
+            let l = s.acquire().unwrap();
+            let mut n = 0;
+            while s.next_step(l.id).is_some() {
+                n += 1;
+            }
+            s.finish(l.id);
+            steps.insert(l.id, n);
+        }
+        assert_eq!(steps, BTreeMap::from([(1, 1), (2, 5), (3, 8)]));
     }
 
     #[test]

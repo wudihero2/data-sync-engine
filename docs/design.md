@@ -220,7 +220,7 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 
 #### GSS 怎麼運作（`crates/dse-engine/src/gss.rs`）
 
-快照（DataInit 的 Full / CDC 快照）由同一個 process 裡的 `parallelism` 個寫入工作一起讀，所以排程器是這個 process 內的一個 `GssScheduler`，每次交接都在同一把 mutex 的臨界區內完成，不寫進 StateStore。process 掛掉時整個快照重來（shadow 表重新準備），和原本一樣，所以不需要跨 pod 的交接協定，也沒有「已持久化的 split 被縮小」這種狀態要恢復。Full 工作目前一次只讀一塊，只受益於大塊先發。
+快照（DataInit 的 CDC 快照、BatchIncr 表的 DataInit 快照，以及 Full 工作）由同一個 process 裡的 `parallelism` 個寫入工作一起讀，所以排程器是這個 process 內的一個 `GssScheduler`，每次交接都在同一把 mutex 的臨界區內完成，不寫進 StateStore。process 掛掉時整個快照重來（shadow 表重新準備），和原本一樣，所以不需要跨 pod 的交接協定，也沒有「已持久化的 split 被縮小」這種狀態要恢復。Full 和 BatchIncr 表的 DataInit 快照走 `FullJob::run_all_chunks` → `ReaderRuntime::drain_pieces`：reader 數取 `parallelism`，再以該來源的 `oracle:{source}` 名額上限封頂；每個 reader 讀一塊時持有一個 Oracle 名額和一個 Doris 名額；每塊最多重試 `split_attempts` 次（指數退避），`InvalidInput` 或關機立即失敗；等不到名額時最多等 `max_waits` 次，若還有其他 reader 在讀就退出（剩下的由它們讀完，含細切），否則整個工作失敗（「no reader slot」）；任何失敗都讓其他 reader 在下一段前停下並釋放名額。只有排程器裡所有塊都讀完才交換 shadow（fix-jobs 的保證不變）。快照不再經過 WorkQueue，所以 BatchIncr DataInit 追趕回合的佇列裡只有它自己的視窗 split。
 
 1. **大塊先發**：無法細切的 split（有一端不設邊界、字串或日期鍵、`IS NULL` 塊、跨兩個 data object 的 ROWID）最先發，因為之後沒人能分擔；其餘依估計筆數由大到小，再依區間寬度。
 2. **分段讀（step）**：可細切的 split 不用一條 SQL 讀完，而是依序讀相連的半開區間 `[cur, cur + step)`，每段一條 SQL 讀到底（每塊預設 8 段）。各段剛好拼成整塊。用的是原本的快照 SQL 形狀（`ROWID >= CHARTOROWID(:1) AND ROWID < CHARTOROWID(:2)`、`k >= :1 AND k < :2`），只換綁定值，沒有新的 SQL。
