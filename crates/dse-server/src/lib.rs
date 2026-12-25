@@ -30,6 +30,7 @@ pub mod models;
 pub mod notify;
 pub mod oidc;
 pub mod purge_preview;
+pub mod replay_estimate;
 pub mod store_select;
 pub mod stores;
 pub mod tokens;

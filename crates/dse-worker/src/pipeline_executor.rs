@@ -1195,6 +1195,7 @@ impl DynamicPipelineLoader {
             cdc_capture: tbl.cdc_capture.clone(),
             accept_dst_fallback_risk: tbl.accept_dst_fallback_risk,
             accept_tied_order_risk: tbl.accept_tied_order_risk,
+            raw_partition: tbl.layout.raw_partition.clone(),
         };
         let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
             .iter()
@@ -1864,6 +1865,7 @@ mod tests {
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
+                layout: Default::default(),
             },
             None,
         )

@@ -50,6 +50,10 @@ pub struct ApprovalPreview {
     /// clamp, epoch scope); only set by [`ApprovalService::with_computed_purge_preview`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computed_purge_preview: Option<Value>,
+    /// Estimated rows a Replay affects (bounded Doris log count); see
+    /// [`crate::replay_estimate`]. `None` when it cannot be estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_estimate: Option<crate::replay_estimate::ReplayEstimate>,
 }
 
 /// Default time a request may stay pending before it can no longer be approved.
@@ -515,7 +519,11 @@ impl ApprovalService {
                 "meta column changes need the 'dse meta rename' workflow".into(),
             ));
         }
-        repo.put_table(table, Some(expected)).await?;
+        let saved = repo.put_table(table, Some(expected)).await?;
+        if let Err(e) = repo.ensure_log_retention_schedule(&saved.item, true).await {
+            tracing::warn!(table = %saved.item.name, error = %e,
+                "approved table change saved, but its log retention schedule was not updated");
+        }
         Ok(())
     }
 
@@ -783,6 +791,7 @@ impl ApprovalService {
             impact_summary,
             purge_preview,
             computed_purge_preview: None,
+            replay_estimate: None,
         })
     }
 

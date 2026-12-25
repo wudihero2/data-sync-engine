@@ -480,3 +480,160 @@ async fn interrupted_backup_drop_reconciliation() {
     })
     .await;
 }
+
+/// A raw table partitioned on a date key column (gap-b G21): the configured DDL creates it with
+/// `AUTO PARTITION`, the DataInit shadow keeps the layout through `CREATE TABLE ... LIKE`, rows
+/// spread over day partitions on load, and a changed layout is applied by the next shadow
+/// (re-laid out from the configured DDL) and swap, with the rows intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn partitioned_raw_survives_shadow_swap_and_relayout() {
+    use arrow::datatypes::{DataType, TimeUnit};
+    use dse_core::{PartitionGranularity, RawPartition};
+    use dse_engine::payload::{CdcColumns, ColumnDef, TableSchema};
+    use dse_sink_doris::ddl::auto_partition_clause;
+
+    with_db(|doris, db| async move {
+        let cols = vec![
+            ColumnDef::new("LOT_ID", DataType::Utf8, false),
+            ColumnDef::new(
+                "TX_AT",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            ColumnDef::new("QTY", DataType::Decimal128(18, 3), true),
+        ];
+        let schema = TableSchema::new(
+            "lot_part",
+            cols,
+            ["LOT_ID", "TX_AT"],
+            CdcColumns::default(),
+            dse_core::meta_columns::MetaColumnNames::defaults(),
+        )
+        .unwrap();
+        let b = binding(Arc::new(schema), &db);
+        let ddl = |g| table_ddl(&b).with_raw_partition(Some(RawPartition::new("TX_AT", g)));
+        let day = ddl(PartitionGranularity::Day);
+        let report = day.ensure(&doris).await.unwrap();
+        assert!(report.is_clean(), "{:?}", report.diffs);
+        let show = |t: String| {
+            let doris = doris.clone();
+            let db = db.clone();
+            async move {
+                let mut conn = doris.sql.get_conn().await.unwrap();
+                let row: (String, String) = conn
+                    .query_first(format!("SHOW CREATE TABLE `{db}`.`{t}`"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                row.1
+            }
+        };
+        let part_of = |create: &str| auto_partition_clause(create).unwrap_or_default();
+        assert!(part_of(&show(b.raw_table.clone()).await).contains("'day'"));
+
+        let rows = |keys: &[(&str, i64)]| {
+            let n = |c| b.schema.meta_name(c).to_string();
+            let mut body = Vec::new();
+            for (k, day) in keys {
+                // Fixed days: 2026-03-02 + day (0..=2 in March, 40..=41 in April).
+                let at = ts_text(1_772_409_600_000_000 + day * 86_400_000_000);
+                let mut o = Map::new();
+                o.insert("LOT_ID".into(), json!(k));
+                o.insert("TX_AT".into(), json!(at));
+                o.insert("QTY".into(), json!("1.000"));
+                o.insert(n(MetaColumn::Src), json!("MFGA"));
+                o.insert(n(MetaColumn::Epoch), json!(1));
+                o.insert(n(MetaColumn::Seq), json!("1"));
+                o.insert(n(MetaColumn::Mode), json!("datainit"));
+                o.insert(n(MetaColumn::JobId), json!(1));
+                o.insert(n(MetaColumn::Worker), json!("it"));
+                o.insert(n(MetaColumn::ExtractedAt), json!(at));
+                o.insert(n(MetaColumn::IsDeleted), json!(0));
+                o.insert(n(MetaColumn::WriteId), json!(1));
+                serde_json::to_writer(&mut body, &Value::Object(o)).unwrap();
+                body.push(b'\n');
+            }
+            body
+        };
+        let partitions = |t: String| {
+            let doris = doris.clone();
+            let db = db.clone();
+            async move {
+                let mut conn = doris.sql.get_conn().await.unwrap();
+                conn.query_iter(format!("SHOW PARTITIONS FROM `{db}`.`{t}`"))
+                    .await
+                    .unwrap()
+                    .collect::<mysql_async::Row>()
+                    .await
+                    .unwrap()
+                    .len()
+            }
+        };
+
+        // DataInit with an unchanged layout: the shadow is LIKE live and keeps the partitioning.
+        // No backup retention: the second DataInit below may drop the first one's backup.
+        let swap = target(&doris, &b, TxnDecision::Abort, Duration::ZERO);
+        swap.register_layout(&day).unwrap();
+        swap.prepare_shadow("lot_part").await.unwrap();
+        assert!(part_of(&show(b.shadow_table()).await).contains("'day'"));
+        doris
+            .load(
+                &db,
+                &b.shadow_table(),
+                1,
+                Format::JsonLines,
+                LoadMode::Off,
+                rows(&[("A", 0), ("B", 1), ("C", 2), ("D", 40)]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partitions(b.shadow_table()).await, 4);
+        swap.swap_shadow("lot_part").await.unwrap();
+        assert_eq!(
+            swap.count_rows("lot_part", RawTarget::Live).await.unwrap(),
+            4
+        );
+        assert!(part_of(&show(b.raw_table.clone()).await).contains("'day'"));
+
+        // The configured layout changes to monthly (an approved identity change): ensure only
+        // reports it, the next DataInit re-lays the shadow out and the swap applies it.
+        let month = ddl(PartitionGranularity::Month);
+        let report = month.ensure(&doris).await.unwrap();
+        assert!(
+            report
+                .diffs
+                .iter()
+                .any(|d| format!("{d:?}").contains("raw partition")),
+            "{:?}",
+            report.diffs
+        );
+        assert!(part_of(&show(b.raw_table.clone()).await).contains("'day'"));
+        swap.register_layout(&month).unwrap();
+        swap.prepare_shadow("lot_part").await.unwrap();
+        assert!(part_of(&show(b.shadow_table()).await).contains("'month'"));
+        doris
+            .load(
+                &db,
+                &b.shadow_table(),
+                1,
+                Format::JsonLines,
+                LoadMode::Off,
+                rows(&[("A", 0), ("B", 1), ("C", 2), ("D", 40), ("E", 41)]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partitions(b.shadow_table()).await, 2);
+        swap.swap_shadow("lot_part").await.unwrap();
+        assert!(part_of(&show(b.raw_table.clone()).await).contains("'month'"));
+        assert_eq!(
+            keys(&doris, &b, RawTarget::Live).await,
+            ["A", "B", "C", "D", "E"]
+                .map(String::from)
+                .into_iter()
+                .collect()
+        );
+        // The backup (old live) keeps the daily layout until it is dropped.
+        assert!(part_of(&show(b.shadow_table()).await).contains("'day'"));
+    })
+    .await;
+}

@@ -5,6 +5,7 @@ pub mod chunking;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 pub mod console;
+pub mod layout;
 pub mod meta_columns;
 pub mod meta_lock;
 pub mod migrate_plan;
@@ -17,6 +18,7 @@ pub mod traits;
 pub mod tuning;
 pub mod types;
 pub use arrow::record_batch::RecordBatch;
+pub use layout::{PartitionGranularity, RawPartition, TableLayout};
 pub use time_capture::{CdcCaptureMode, CdcCaptureSpec};
 pub use tuning::{ChunkMethodSetting, TableTuning};
 pub use types::*;

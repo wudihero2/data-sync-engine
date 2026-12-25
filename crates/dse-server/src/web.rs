@@ -86,6 +86,8 @@ pub struct AppState {
     pub metrics_refresh: Duration,
     metrics_cache: MetricsCache,
     manual_run_seq: Arc<AtomicU64>,
+    /// Estimates a Replay's affected rows from the Doris log (and the log database).
+    pub replay_estimator: Option<(Arc<dyn crate::replay_estimate::ReplayEstimator>, String)>,
 }
 
 /// Last runtime snapshot served by `/metrics` and when it was taken.
@@ -204,7 +206,18 @@ impl AppState {
             metrics_refresh: DEFAULT_METRICS_REFRESH,
             metrics_cache: Arc::new(tokio::sync::Mutex::new(None)),
             manual_run_seq: Arc::new(AtomicU64::new(seed_seq.max(1))),
+            replay_estimator: None,
         }
+    }
+
+    /// Show an estimated affected row count in Replay previews (bounded Doris log counts).
+    pub fn with_replay_estimator(
+        mut self,
+        estimator: Arc<dyn crate::replay_estimate::ReplayEstimator>,
+        log_db: impl Into<String>,
+    ) -> Self {
+        self.replay_estimator = Some((estimator, log_db.into()));
+        self
     }
 
     /// Enable OIDC single sign-on.
@@ -1771,9 +1784,11 @@ async fn tables_create(
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        layout: Default::default(),
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
+            crate::api::ensure_log_retention(&state.config_repo, &saved.item).await;
             let rev = MetaColumnNamesRevision {
                 table: saved.item.name.clone(),
                 version: saved.item.meta_columns_version,
@@ -1947,6 +1962,8 @@ async fn tables_edit(
         cdc_capture: existing.item.cdc_capture,
         accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
         accept_tied_order_risk: existing.item.accept_tied_order_risk,
+        // Not on the form: changed through the API (identity-level, approval).
+        layout: existing.item.layout,
     };
     // Identity-level fields (source, mode, src_table, cdc_table, uk_cols, seq_column, ...) are
     // never applied by one operator: they go through two-person approval.

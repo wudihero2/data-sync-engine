@@ -418,6 +418,7 @@ async fn body(
             accept_tied_order_risk: false,
             tuning: Default::default(),
             hole_suspect_after: None,
+            raw_partition: None,
         };
         let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)
             .await
@@ -710,6 +711,7 @@ async fn data_init_body(env: Arc<Env>, doris: Doris, db: String, tz: String, td:
         accept_tied_order_risk: false,
         tuning: Default::default(),
         hole_suspect_after: None,
+        raw_partition: None,
     };
     bootstrap_into(&ctx, &src, &[], &doris, &spec)
         .await
@@ -891,6 +893,7 @@ async fn repair_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: St
         accept_tied_order_risk: false,
         tuning: Default::default(),
         hole_suspect_after: None,
+        raw_partition: None,
     };
     bootstrap_into(&ctx, &src, &[], &doris, &spec)
         .await
@@ -1350,6 +1353,7 @@ async fn migrate_body(
         accept_tied_order_risk: false,
         tuning: Default::default(),
         hole_suspect_after: None,
+        raw_partition: None,
     };
     // 1. Serial capture with the old trigger.
     let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)

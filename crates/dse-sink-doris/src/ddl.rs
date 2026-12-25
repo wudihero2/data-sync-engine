@@ -7,7 +7,12 @@
 //!   Oracle CDC rows, still loads). Retention belongs to the purge job (dse-purge-doris,
 //!   drop/truncate of partitions below a cutoff); do not enable `dynamic_partition` on log.
 //! * `raw`: merge-on-write UNIQUE KEY on the composite unique key (key columns first, in key
-//!   order), `function_column.sequence_col` = the `seq` column.
+//!   order), `function_column.sequence_col` = the `seq` column. With a per-table
+//!   [`RawPartition`] (a DATE/DATETIME unique key column) it is created with
+//!   `AUTO PARTITION BY RANGE (date_trunc(<column>, 'day'|'month'))` so raw retention can drop
+//!   partitions; the shadow (`CREATE TABLE ... LIKE`) keeps it. An existing raw table is never
+//!   altered: when its partitioning differs from the configured one, `ensure` reports it and
+//!   the next DataInit creates the shadow from [`TableDdl::shadow_sql`] instead of `LIKE`.
 //! * `raw_v`: the source columns of `raw` where `is_deleted = 0`.
 //!
 //! Every metadata column is named through the table's `MetaColumnNames` and carries
@@ -24,7 +29,7 @@ use crate::{
     sql::{identifier, qualified},
 };
 use dse_core::sql_literal::property_literal;
-use dse_core::{Error, Result, meta_columns::MetaColumn};
+use dse_core::{Error, RawPartition, Result, meta_columns::MetaColumn};
 use dse_engine::RawTarget;
 use mysql_async::prelude::Queryable;
 use std::collections::BTreeMap;
@@ -130,6 +135,8 @@ pub struct TableDdl {
     pub raw_v_db: String,
     pub source_types: BTreeMap<String, String>,
     pub options: DdlOptions,
+    /// Per-table raw partitioning (`None`: unpartitioned raw).
+    pub raw_partition: Option<RawPartition>,
 }
 
 const RAW_META_LAYOUT: [(MetaColumn, &str, bool, Option<&str>); 18] = [
@@ -220,7 +227,52 @@ impl TableDdl {
             raw_v_db: raw_v_db.into(),
             source_types: BTreeMap::new(),
             options: DdlOptions::default(),
+            raw_partition: None,
         }
+    }
+
+    /// Partition `raw` (and its shadow) by a unique key column (see the module docs).
+    pub fn with_raw_partition(mut self, partition: Option<RawPartition>) -> Self {
+        self.raw_partition = partition;
+        self
+    }
+
+    /// `AUTO PARTITION BY RANGE (date_trunc(`col`, 'day'))` for the configured raw partition,
+    /// or `None` when raw is unpartitioned. The column must be a unique key column of a DATE or
+    /// DATETIME type (Doris partitions a UNIQUE KEY table only by key columns).
+    pub fn raw_partition_clause(&self) -> Result<Option<String>> {
+        let Some(p) = &self.raw_partition else {
+            return Ok(None);
+        };
+        let s = &self.binding.schema;
+        let key = s
+            .unique_key
+            .iter()
+            .find(|k| k.eq_ignore_ascii_case(p.column.trim()))
+            .ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "raw partition column {} of {} is not a unique key column ({})",
+                    p.column,
+                    s.table,
+                    s.unique_key.join(", ")
+                ))
+            })?;
+        let col = self
+            .source_columns()?
+            .into_iter()
+            .find(|c| &c.name == key)
+            .ok_or_else(|| Error::InvalidInput(format!("no column {key} in {}", s.table)))?;
+        if !col.sql_type.to_ascii_uppercase().starts_with("DATE") {
+            return Err(Error::InvalidInput(format!(
+                "raw partition column {key} of {} has type {}; it must be DATE or DATETIME",
+                s.table, col.sql_type
+            )));
+        }
+        Ok(Some(format!(
+            "AUTO PARTITION BY RANGE (date_trunc({}, '{}')) ()",
+            identifier(key)?,
+            p.granularity.as_str()
+        )))
     }
 
     /// Doris type of one source column, e.g. from dse-source-oracle's `SourceColumn::doris_type`.
@@ -377,6 +429,17 @@ impl TableDdl {
     }
 
     pub fn raw_sql(&self) -> Result<String> {
+        self.raw_sql_for(RawTarget::Live, true)
+    }
+
+    /// `CREATE TABLE` of the shadow with the configured layout (no `IF NOT EXISTS`: like
+    /// `CREATE TABLE ... LIKE`, it fails when a shadow exists). DataInit uses it instead of
+    /// `LIKE` when the live table's partitioning differs from the configured one.
+    pub fn shadow_sql(&self) -> Result<String> {
+        self.raw_sql_for(RawTarget::Shadow, false)
+    }
+
+    fn raw_sql_for(&self, target: RawTarget, if_not_exists: bool) -> Result<String> {
         let s = &self.binding.schema;
         let keys = s
             .unique_key
@@ -397,10 +460,15 @@ impl TableDdl {
         if let Some(r) = self.options.replication_num {
             props.push(("replication_num".into(), r.to_string()));
         }
+        let partition = self
+            .raw_partition_clause()?
+            .map(|c| format!("{c}\n"))
+            .unwrap_or_default();
         Ok(format!(
-            "CREATE TABLE IF NOT EXISTS {} (\n{}\n)\nUNIQUE KEY({keys})\n\
+            "CREATE TABLE {}{} (\n{}\n)\nUNIQUE KEY({keys})\n{partition}\
              DISTRIBUTED BY HASH({keys}) BUCKETS {}{}",
-            self.binding.raw(RawTarget::Live)?,
+            if if_not_exists { "IF NOT EXISTS " } else { "" },
+            self.binding.raw(target)?,
             Self::defs(&self.raw_columns()?)?,
             self.buckets(),
             properties(&props)
@@ -504,6 +572,19 @@ impl TableDdl {
                 });
             }
         }
+        let want_partition = self.raw_partition_clause()?;
+        let have_partition = auto_partition_clause(&create);
+        if raw_state == ObjectState::Existing
+            && !same_partition(want_partition.as_deref(), have_partition.as_deref())
+        {
+            diffs.push(LayoutDiff {
+                object: format!("{}.{}", b.raw_db, b.raw_table),
+                column: None,
+                what: "raw partition (applied by the next DataInit)".into(),
+                expected: want_partition.unwrap_or_else(|| "unpartitioned".into()),
+                actual: have_partition.unwrap_or_else(|| "unpartitioned".into()),
+            });
+        }
         let log_create: Option<(String, String)> = conn
             .query_first(format!("SHOW CREATE TABLE {}", b.log()?))
             .await
@@ -530,6 +611,46 @@ impl TableDdl {
             raw_v: view_state,
             diffs,
         })
+    }
+}
+
+/// The `AUTO PARTITION BY RANGE (...)` clause of a `SHOW CREATE TABLE` text, if any.
+pub fn auto_partition_clause(create: &str) -> Option<String> {
+    const HEAD: &str = "AUTO PARTITION BY RANGE";
+    let at = create.find(HEAD)?;
+    let rest = &create[at + HEAD.len()..];
+    let open = rest.find('(')?;
+    let mut depth = 0usize;
+    for (i, ch) in rest.char_indices().skip(open) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(format!("{HEAD} {}", rest[open..=i].trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether two partition clauses mean the same partitioning (whitespace, case and a trailing
+/// `()` of explicit partitions ignored).
+pub fn same_partition(want: Option<&str>, have: Option<&str>) -> bool {
+    let norm = |s: &str| {
+        let n: String = s
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '`')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        n.strip_suffix("()").map(str::to_string).unwrap_or(n)
+    };
+    match (want, have) {
+        (None, None) => true,
+        (Some(a), Some(b)) => norm(a) == norm(b),
+        _ => false,
     }
 }
 
@@ -781,6 +902,110 @@ mod tests {
         ] {
             assert!(kinds.contains(&k), "{k} in {kinds:?}");
         }
+    }
+
+    /// Lot columns keyed by (`LOT_ID`, `UPDATED_AT`), so the datetime can partition raw.
+    fn partitioned(p: Option<RawPartition>) -> TableDdl {
+        use arrow::datatypes::{DataType, TimeUnit};
+        use dse_engine::payload::{CdcColumns, ColumnDef, TableSchema};
+        let cols = vec![
+            ColumnDef::new("LOT_ID", DataType::Utf8, false),
+            ColumnDef::new(
+                "UPDATED_AT",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+            ),
+            ColumnDef::new("QTY", DataType::Decimal128(18, 3), false),
+        ];
+        let schema = TableSchema::new(
+            "mfg__lot_hist",
+            cols,
+            ["LOT_ID", "UPDATED_AT"],
+            CdcColumns::default(),
+            dse_core::meta_columns::MetaColumnNames::defaults(),
+        )
+        .unwrap();
+        TableDdl::new(
+            TableBinding::new(std::sync::Arc::new(schema), "log", "raw"),
+            "raw_v",
+        )
+        .with_source_type("LOT_ID", "VARCHAR(192)")
+        .with_raw_partition(p)
+    }
+
+    #[test]
+    fn ddl_golden_partitioned_raw() {
+        use dse_core::PartitionGranularity::{Day, Month};
+        let d = partitioned(Some(RawPartition::new("updated_at", Day)));
+        let raw = d.raw_sql().unwrap();
+        golden("ddl_raw_partitioned.sql", &raw);
+        assert!(raw.contains(
+            "UNIQUE KEY(`LOT_ID`, `UPDATED_AT`)\nAUTO PARTITION BY RANGE \
+             (date_trunc(`UPDATED_AT`, 'day')) ()\nDISTRIBUTED BY"
+        ));
+        // The shadow gets the same layout, without IF NOT EXISTS (it must not exist yet).
+        let shadow = d.shadow_sql().unwrap();
+        assert!(shadow.starts_with("CREATE TABLE `raw`.`mfg__lot_hist__shadow` ("));
+        assert_eq!(
+            shadow.replace("CREATE TABLE `raw`.`mfg__lot_hist__shadow`", ""),
+            raw.replace("CREATE TABLE IF NOT EXISTS `raw`.`mfg__lot_hist`", "")
+        );
+        let month = partitioned(Some(RawPartition::new("UPDATED_AT", Month)));
+        assert!(
+            month
+                .raw_sql()
+                .unwrap()
+                .contains("date_trunc(`UPDATED_AT`, 'month')")
+        );
+        // Unpartitioned tables are unchanged.
+        let plain = partitioned(None).raw_sql().unwrap();
+        assert!(!plain.contains("PARTITION"));
+        assert_eq!(partitioned(None).raw_partition_clause().unwrap(), None);
+    }
+
+    #[test]
+    fn raw_partition_column_must_be_a_date_key_column() {
+        use dse_core::PartitionGranularity::Day;
+        let not_key = partitioned(Some(RawPartition::new("QTY", Day)));
+        assert!(
+            not_key
+                .raw_sql()
+                .unwrap_err()
+                .to_string()
+                .contains("unique key")
+        );
+        let not_date = partitioned(Some(RawPartition::new("LOT_ID", Day)));
+        assert!(not_date.raw_sql().unwrap_err().to_string().contains("DATE"));
+    }
+
+    #[test]
+    fn partition_clause_is_read_back_from_show_create() {
+        let create = "CREATE TABLE `lot` (\n  `LOT_ID` varchar(192) NOT NULL\n) ENGINE=OLAP\n\
+            UNIQUE KEY(`LOT_ID`, `UPDATED_AT`)\n\
+            AUTO PARTITION BY RANGE (date_trunc(`UPDATED_AT`, 'day'))\n\
+            (PARTITION p20260101000000 VALUES [('2026-01-01 00:00:00'), ('2026-01-02 00:00:00')))\n\
+            DISTRIBUTED BY HASH(`LOT_ID`) BUCKETS 1";
+        let have = auto_partition_clause(create).unwrap();
+        assert_eq!(
+            have,
+            "AUTO PARTITION BY RANGE (date_trunc(`UPDATED_AT`, 'day'))"
+        );
+        let want = partitioned(Some(RawPartition::new(
+            "UPDATED_AT",
+            dse_core::PartitionGranularity::Day,
+        )))
+        .raw_partition_clause()
+        .unwrap();
+        assert!(same_partition(want.as_deref(), Some(&have)));
+        assert!(!same_partition(
+            Some("AUTO PARTITION BY RANGE (date_trunc(`UPDATED_AT`, 'month')) ()"),
+            Some(&have)
+        ));
+        assert!(!same_partition(None, Some(&have)));
+        assert!(same_partition(
+            None,
+            auto_partition_clause("CREATE TABLE t (a int)").as_deref()
+        ));
     }
 
     #[test]
