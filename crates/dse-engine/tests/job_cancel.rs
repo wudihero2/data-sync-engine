@@ -223,9 +223,13 @@ fn incr_cfg(table: &str) -> BatchIncrConfig {
         epoch: 0,
         lease_ttl: Duration::from_secs(30),
         overlap: Duration::from_secs(60),
+        numeric_overlap: 0,
         safety_buffer: Duration::from_secs(5),
         max_split_window: Duration::from_secs(30),
         max_splits: 16,
+        watermark_indexed: true,
+        flush_rows: 10_000,
+        flush_bytes: 64 << 20,
     }
 }
 

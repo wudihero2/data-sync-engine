@@ -2404,6 +2404,7 @@ async fn scenario_k4e_round_stops_when_its_lease_is_lost() {
             .is_none(),
         "no watermark saved by the worker that lost the lease"
     );
+}
 
 async fn step_di(
     h: &Harness,
