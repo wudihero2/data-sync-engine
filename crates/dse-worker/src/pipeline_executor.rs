@@ -1058,6 +1058,39 @@ pub struct DynamicPipelineLoader {
     loaded_identity: Arc<std::sync::Mutex<HashMap<String, String>>>,
 }
 
+/// True when a source column registered for `table` changed its Oracle type (or is gone)
+/// since bootstrap ([`dse_pipeline::bootstrap::source_column_type_changes`]). A metadata read
+/// error keeps the loaded table (the next read fails on its own if the table is gone).
+async fn source_column_types_changed(
+    source: &OracleEngineSource,
+    table: &str,
+    owner: &str,
+    source_table: &str,
+) -> bool {
+    let Ok(registered) = source.table(table) else {
+        return false;
+    };
+    match source.client().table_metadata(owner, source_table).await {
+        Ok(meta) => {
+            let changes =
+                dse_pipeline::bootstrap::source_column_type_changes(&registered.schema, &meta);
+            if changes.is_empty() {
+                return false;
+            }
+            tracing::warn!(
+                table = %table,
+                changes = ?changes,
+                "source column types changed since bootstrap; re-bootstrapping the table"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!(table = %table, error = %e, "source column type check skipped");
+            false
+        }
+    }
+}
+
 /// The identity fields of `tbl` that decide what bootstrap registers (source, mode, tables,
 /// key, column mapping, raw partition). The capture mode has its own check in the fast path.
 fn identity_fingerprint(tbl: &dse_server::SyncTableConfig) -> String {
@@ -1389,10 +1422,18 @@ impl DynamicPipelineLoader {
                 }
             }
         };
+        // The identity fingerprint holds configuration only; an in-place column type DDL at
+        // the source (VARCHAR2 <-> NVARCHAR2) changes no configuration. Compare the registered
+        // source columns with the table metadata (cached up to TABLE_META_TTL, so at most one
+        // dictionary read per table per 15 minutes); a change re-bootstraps with fresh
+        // metadata, so split bounds are never bound by a stale type (review rv-cursor2 L2).
+        let types_changed = same_identity
+            && source_column_types_changed(&ora_source, table_name, &owner, &source_table).await;
         // A capture-mode change re-reads the queue table description (time capture has no
         // SERIAL_ID and needs the created-at index), and an identity change (approved
         // UpdateTableIdentity) a different table, source or key: both take the full bootstrap.
         if same_identity
+            && !types_changed
             && let Ok(mut existing) = ctx.table(table_name)
             && existing.cdc_capture == tbl.cdc_capture
         {

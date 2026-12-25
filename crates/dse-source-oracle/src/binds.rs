@@ -103,8 +103,20 @@ impl ToSql for NTextBind<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct RowidBind<'a>(pub &'a str);
 
-impl RowidBind<'_> {
+impl<'a> RowidBind<'a> {
     pub const ORACLE_TYPE: OracleType = OracleType::Varchar2(ROWID_BIND_CHARS);
+
+    /// A ROWID bind; errs when `rowid` is longer than [`ROWID_BIND_MAX_BYTES`] (a UROWID of an
+    /// IOT can be), instead of failing the bind with `DPI-1019`.
+    pub fn new(rowid: &'a str) -> Result<Self> {
+        if rowid.len() > ROWID_BIND_MAX_BYTES {
+            return Err(Error::InvalidInput(format!(
+                "ROWID string of {} bytes is longer than the {ROWID_BIND_MAX_BYTES}-byte bind",
+                rowid.len()
+            )));
+        }
+        Ok(Self(rowid))
+    }
 }
 
 impl ToSql for RowidBind<'_> {
@@ -125,6 +137,23 @@ pub fn is_national(ty: &OracleColumnType) -> bool {
     )
 }
 
+/// `[+-]digits[.digits][E[+-]digits]` (or `.digits`): Oracle's text form of a number.
+fn is_decimal_text(s: &str) -> bool {
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let (mantissa, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    let mantissa_ok = digits(int) && digits(frac) && !(int.is_empty() && frac.is_empty());
+    let exp_ok = exp.is_none_or(|e| {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        !e.is_empty() && digits(e)
+    });
+    mantissa_ok && exp_ok
+}
+
 /// `Err` naming `table`.`column` when `value` does not fit a data bind (never truncated).
 pub fn check_text_len(value: &str, table: &str, column: &str) -> Result<()> {
     if value.len() > TEXT_BIND_MAX_BYTES {
@@ -140,30 +169,74 @@ pub fn check_text_len(value: &str, table: &str, column: &str) -> Result<()> {
 
 impl BindValue {
     /// The bind of a string value of a column of type `ty`: [`BindValue::NString`] for
-    /// `NVARCHAR2` / `NCHAR`, else [`BindValue::String`]. Errs (naming `table`.`column`) when the
-    /// value does not fit the bind.
+    /// `NVARCHAR2` / `NCHAR`, [`BindValue::String`] for `VARCHAR2` / `CHAR`. Any other type is
+    /// refused (never bound as a guess), and so is a value that does not fit the bind; the error
+    /// names `table`.`column` (and the type).
     pub fn text_for(
         ty: &OracleColumnType,
         value: String,
         table: &str,
         column: &str,
     ) -> Result<Self> {
+        let national = match ty {
+            OracleColumnType::Varchar2 { .. } | OracleColumnType::Char { .. } => false,
+            OracleColumnType::NVarchar2 { .. } | OracleColumnType::NChar { .. } => true,
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "{table}.{column}: a string value cannot be bound for Oracle column type \
+                     {other:?} (only VARCHAR2, CHAR, NVARCHAR2 and NCHAR take a string bind)"
+                )));
+            }
+        };
         check_text_len(&value, table, column)?;
-        Ok(if is_national(ty) {
+        Ok(if national {
             Self::NString(value)
         } else {
             Self::String(value)
         })
     }
 
-    /// A ROWID string bind; errs when it is longer than [`ROWID_BIND_MAX_BYTES`].
-    pub fn rowid(value: String) -> Result<Self> {
-        if value.len() > ROWID_BIND_MAX_BYTES {
+    /// A numeric column's value carried as decimal text (a `NUMBER` too wide or not integral
+    /// for `i64`, fetched as text by the boundary query). It is bound as `VARCHAR2` text and
+    /// Oracle converts the bind side (`TO_NUMBER`, `NLS_NUMERIC_CHARACTERS = '.,'` from the
+    /// session init), so no precision is lost and the index stays usable. Errs (naming
+    /// `table`.`column` and the type) unless `ty` is numeric and `value` is a decimal number.
+    pub fn number_text(
+        ty: &OracleColumnType,
+        value: String,
+        table: &str,
+        column: &str,
+    ) -> Result<Self> {
+        let binary = matches!(
+            ty,
+            OracleColumnType::BinaryFloat | OracleColumnType::BinaryDouble
+        );
+        let numeric = binary
+            || matches!(
+                ty,
+                OracleColumnType::Number { .. } | OracleColumnType::Float { .. }
+            );
+        if !numeric {
             return Err(Error::InvalidInput(format!(
-                "ROWID string of {} bytes is longer than the {ROWID_BIND_MAX_BYTES}-byte bind",
-                value.len()
+                "{table}.{column}: a number cannot be bound for Oracle column type {ty:?}"
             )));
         }
+        let special = binary
+            && ["inf", "-inf", "nan"]
+                .iter()
+                .any(|w| value.eq_ignore_ascii_case(w));
+        if !(special || is_decimal_text(&value)) {
+            return Err(Error::InvalidInput(format!(
+                "{table}.{column}: bound '{value}' of Oracle column type {ty:?} is not a number"
+            )));
+        }
+        check_text_len(&value, table, column)?;
+        Ok(Self::String(value))
+    }
+
+    /// A ROWID string bind; errs when it is longer than [`ROWID_BIND_MAX_BYTES`].
+    pub fn rowid(value: String) -> Result<Self> {
+        RowidBind::new(&value)?;
         Ok(Self::Rowid(value))
     }
 
@@ -206,19 +279,40 @@ impl ToSql for BindValue {
     }
 }
 
-/// Byte ranges of the `&[` .. `]` bind slices of `src` with all whitespace removed, so a slice
-/// that wraps over lines (`&[\n    &owner\n]`) reads `&[&owner]`.
+/// The `&[` .. `]` bind slices of `src` with all whitespace removed, so a slice that wraps over
+/// lines (`&[\n    &owner\n]`) reads `&[&owner]`. Brackets are matched by depth, so an indexed
+/// element (`&[&arr[0], &owner]`) does not end the slice early.
 #[cfg(test)]
 pub(crate) fn bind_slices(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = src;
     while let Some(i) = rest.find("&[") {
         let span = &rest[i..];
-        let end = span.find(']').map_or(span.len(), |e| e + 1);
+        let mut depth = 0usize;
+        let mut end = span.len();
+        for (j, b) in span.bytes().enumerate().skip(1) {
+            match b {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = j + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
         out.push(span[..end].chars().filter(|c| !c.is_whitespace()).collect());
-        rest = &span[end.max(2)..];
+        rest = &span[2..];
     }
     out
+}
+
+/// `src` without whitespace, so a guard's pattern also matches a statement wrapped over lines.
+#[cfg(test)]
+pub(crate) fn squeeze(src: &str) -> String {
+    src.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// Product code of a source file: the text before its `#[cfg(test)]` module.
@@ -270,13 +364,16 @@ mod tests {
         );
     }
 
-    /// The guard's own blind spots (review L1): a wrapped slice without a trailing comma.
+    /// The guard's own blind spots (reviews rv-cursor / rv-cursor2 L1): a wrapped slice without
+    /// a trailing comma, and an indexed element before an identifier.
     #[test]
     fn bind_slices_join_wrapped_slices() {
-        let src = "q(&sql, &[\n    &owner\n]);\nq(&sql, &[&a, &table_name ]);\nq(&[])";
+        let src = "q(&sql, &[\n    &owner\n]);\nq(&sql, &[&a, &table_name ]);\nq(&[])\n\
+                   q(&[&arr[0], &owner])";
+        let slices = bind_slices(src);
         assert_eq!(
-            bind_slices(src),
-            vec!["&[&owner]", "&[&a,&table_name]", "&[]"]
+            slices,
+            vec!["&[&owner]", "&[&a,&table_name]", "&[]", "&[&arr[0],&owner]"]
         );
     }
 
@@ -329,23 +426,26 @@ mod tests {
         assert!(BindValue::rowid("A".repeat(ROWID_BIND_MAX_BYTES + 1)).is_err());
     }
 
-    /// Guard (review C1/C2): every source data string bind of this crate goes through the
-    /// type-choosing constructors. `BindValue::String(` / `NString(` / `Rowid(` are built only in
-    /// `binds.rs`; the snapshot builder uses `BindValue::text_for` and `BindValue::rowid`; the
-    /// time CDC ROWID list binds `RowidBind`; no plain `String` is cast to `&dyn ToSql`.
+    /// Guard (review C1/C2, rv-cursor2 L1): every source data string bind of this crate goes
+    /// through the type-choosing constructors. Over every product source file of the crate
+    /// (read at test time, whitespace removed so wrapped statements match too):
+    /// `BindValue::String(` / `NString(` / `Rowid(` and `TextBind(` / `NTextBind(` are built
+    /// only in `binds.rs`; and every cast to `&dyn ToSql` is one of the reviewed bind lists
+    /// (`BindValue`s, `i64`s, typed tags, `RowidBind`s). A new cast fails here until reviewed.
     #[test]
     fn source_data_strings_bind_by_column_type() {
-        let files = [
-            ("sql.rs", include_str!("sql.rs")),
-            ("reader.rs", include_str!("reader.rs")),
-            ("planner.rs", include_str!("planner.rs")),
-            ("metadata.rs", include_str!("metadata.rs")),
-            ("preflight.rs", include_str!("preflight.rs")),
-            ("purge.rs", include_str!("purge.rs")),
-            ("session.rs", include_str!("session.rs")),
-        ];
-        for (file, src) in files {
-            let code = product_code(src);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut casts: Vec<(String, String)> = Vec::new();
+        let mut files = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if !name.ends_with(".rs") || name == "binds.rs" || name == "sql_guard_builders.rs" {
+                continue;
+            }
+            files += 1;
+            let src = std::fs::read_to_string(&path).unwrap();
+            let code = squeeze(product_code(&src));
             for ctor in [
                 "BindValue::String(",
                 "BindValue::NString(",
@@ -355,27 +455,123 @@ mod tests {
             ] {
                 assert!(
                     !code.contains(ctor),
-                    "{file}: `{ctor}` outside binds.rs: choose the bind with \
-                     BindValue::text_for(column type, ..) or BindValue::rowid"
+                    "{name}: `{ctor}` outside binds.rs: choose the bind with \
+                     BindValue::text_for(column type, ..), number_text or rowid"
                 );
             }
+            // `<list>.iter().map(|x| x as &dyn ToSql)`: record the list each cast binds.
+            let mut rest = code.as_str();
+            while let Some(i) = rest.find("as&dynToSql") {
+                let before = &rest[..i];
+                let list = before
+                    .rfind(".iter().map(")
+                    .map(|j| {
+                        let head = &before[..j];
+                        let start = head
+                            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .map_or(0, |k| k + 1);
+                        head[start..].to_string()
+                    })
+                    .unwrap_or_default();
+                casts.push((name.clone(), list));
+                rest = &rest[i + 1..];
+            }
         }
-        let sql = product_code(include_str!("sql.rs"));
+        assert!(files >= 15, "read {files} source files");
+        casts.sort();
+        let reviewed: Vec<(String, String)> = [
+            ("reader.rs", "bind_i64s"),
+            ("reader.rs", "bind_i64s"),
+            ("reader.rs", "binds"),
+            ("reader.rs", "typed"),
+            ("reader.rs", "typed"),
+            ("reader.rs", "typed"),
+        ]
+        .iter()
+        .map(|(f, l)| (f.to_string(), l.to_string()))
+        .collect();
+        assert_eq!(
+            casts, reviewed,
+            "casts to &dyn ToSql changed: review the new bind (a String must go through \
+             BindValue::text_for / RowidBind), then update this list"
+        );
+        let reader = squeeze(product_code(include_str!("reader.rs")));
+        assert!(reader.contains("fnbind_values_to_sql(binds:&[BindValue])"));
         assert!(
-            sql.contains("BindValue::index_bound(lo, ty,")
-                && sql.contains("BindValue::index_bound(hi, ty,")
-                && sql.contains("Self::text_for(ty, text, table, column)"),
+            reader.contains(".map(|s|RowidBind::new(s))"),
+            "time CDC ROWID list binds RowidBind::new (length checked)"
+        );
+        assert_eq!(
+            reader
+                .matches("lettyped:Vec<_>=tags.iter().map(|tag|(tag,&tag_type))")
+                .count(),
+            2,
+            "change probe tags bind with the fixed tag type"
+        );
+        let sql = squeeze(product_code(include_str!("sql.rs")));
+        assert!(
+            sql.contains("BindValue::index_bound(lo,ty,")
+                && sql.contains("BindValue::index_bound(hi,ty,")
+                && sql.contains("Self::text_for(ty,text,table,column)"),
             "snapshot index bounds bind by the split column type"
         );
         assert!(sql.contains("BindValue::rowid("), "snapshot ROWID bounds");
-        let reader = product_code(include_str!("reader.rs"));
+    }
+
+    /// Review rv-cursor2 M1: a type that takes no string bind is refused with the table,
+    /// column and type; numeric text must be a number of a numeric column.
+    #[test]
+    fn unknown_or_non_string_types_are_refused() {
+        for ty in [
+            OracleColumnType::Unsupported("XMLTYPE".into()),
+            OracleColumnType::Raw { byte_len: 16 },
+            OracleColumnType::Date,
+            OracleColumnType::Number {
+                precision: Some(10),
+                scale: Some(0),
+            },
+        ] {
+            let err = BindValue::text_for(&ty, "x".into(), "MFG.LOT", "K")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("MFG.LOT.K") && err.contains(&format!("{ty:?}")),
+                "{err}"
+            );
+        }
+        let num = OracleColumnType::Number {
+            precision: None,
+            scale: None,
+        };
+        for ok in ["12345678901234567890", "-1.5", ".5", "1E+20", "+3.25e-7"] {
+            assert_eq!(
+                BindValue::number_text(&num, ok.into(), "T", "C").unwrap(),
+                BindValue::String(ok.into()),
+                "{ok}"
+            );
+        }
+        for bad in ["", "abc", "1.2.3", "1e", "Inf", "1,5", "--1"] {
+            assert!(
+                BindValue::number_text(&num, bad.into(), "T", "C").is_err(),
+                "{bad}"
+            );
+        }
         assert!(
-            reader.contains("RowidBind("),
-            "time CDC ROWID list binds RowidBind"
+            BindValue::number_text(&OracleColumnType::BinaryDouble, "Inf".into(), "T", "C").is_ok()
         );
+        let err = BindValue::number_text(
+            &OracleColumnType::Varchar2 { byte_len: 4 },
+            "1".into(),
+            "MFG.LOT",
+            "K",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
-            !reader.contains("rids.iter().map(|s| s as &dyn ToSql)"),
-            "time CDC ROWID list must not bind plain Strings"
+            err.contains("MFG.LOT.K") && err.contains("Varchar2"),
+            "{err}"
         );
+        assert!(RowidBind::new(&"A".repeat(ROWID_BIND_MAX_BYTES + 1)).is_err());
+        assert!(RowidBind::new("AAAS1aAAEAAAAADAAA").is_ok());
     }
 }

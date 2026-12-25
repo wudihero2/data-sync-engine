@@ -602,39 +602,76 @@ mod tests {
         assert!(oracle_key_fingerprint_sql(&s, &r1, &bounds[..3]).is_err());
     }
 
-    /// Guard (review C1): the key reconcile's Oracle binds are built only by `oracle_key_bind`
-    /// (strings by the key column's Oracle type) or as integers; `oracle.rs` binds the
-    /// builders' `BindValue`s as they are and builds no string bind of its own.
+    /// Guard (review C1, rv-cursor2 L1): the key reconcile's Oracle binds are built only by
+    /// `oracle_key_bind` (strings by the key column's Oracle type) or as integers, and
+    /// `oracle.rs` binds the builders' `BindValue`s as they are. Whitespace is removed first,
+    /// so a statement wrapped over lines (`binds\n    .push(..)`) is checked too; `KeyBinds` is
+    /// `Vec<BindValue>`, so a `KeyVal` cannot be pushed without a conversion.
     #[test]
     fn oracle_key_binds_go_through_the_typed_chooser() {
-        fn product(src: &str) -> &str {
-            src.find("#[cfg(test)]\nmod tests")
-                .map_or(src, |i| &src[..i])
+        fn product(src: &str) -> String {
+            let code = src
+                .find("#[cfg(test)]\nmod tests")
+                .map_or(src, |i| &src[..i]);
+            code.chars().filter(|c| !c.is_whitespace()).collect()
         }
-        let sql = product(include_str!("sql.rs"));
+        let files = [
+            ("sql.rs", product(include_str!("sql.rs"))),
+            ("oracle.rs", product(include_str!("oracle.rs"))),
+            ("mod.rs", product(include_str!("mod.rs"))),
+            ("engine.rs", product(include_str!("engine.rs"))),
+            ("doris.rs", product(include_str!("doris.rs"))),
+            ("fake.rs", product(include_str!("fake.rs"))),
+        ];
+        for (file, code) in &files {
+            for banned in [
+                "BindValue::String(",
+                "BindValue::NString(",
+                "BindValue::Rowid(",
+                "BindValue::from_json(",
+                "BindValue::index_bound(",
+                "BindValue::number_text(",
+                "TextBind(",
+                "Box::new(",
+            ] {
+                assert!(!code.contains(banned), "{file}: `{banned}`");
+            }
+        }
+        let sql = &files[0].1;
+        assert!(sql.contains("pubtypeKeyBinds=Vec<BindValue>;"));
+        assert_eq!(
+            sql.matches("BindValue::text_for(").count(),
+            1,
+            "only oracle_key_bind chooses a string bind"
+        );
         let mut pushes = 0;
-        for line in sql.lines().filter(|l| l.contains("binds.push(")) {
+        for (i, _) in sql.match_indices(".push(") {
+            let arg = &sql[i + ".push(".len()..];
+            let recv = &sql[..i];
+            if !recv.ends_with("binds") {
+                continue;
+            }
             pushes += 1;
             assert!(
-                line.contains("oracle_key_bind(") || line.contains("BindValue::Int("),
-                "untyped Oracle key bind: {line}"
+                arg.starts_with("oracle_key_bind(") || arg.starts_with("BindValue::Int("),
+                "untyped Oracle key bind: binds.push({})",
+                &arg[..arg.len().min(60)]
             );
         }
         assert!(pushes >= 8, "expected the bind pushes, found {pushes}");
-        assert!(
-            !sql.contains("binds.extend("),
-            "bind each key value via oracle_key_bind"
-        );
-        let oracle = product(include_str!("oracle.rs"));
-        for banned in [
-            "TextBind(",
-            "BindValue::String(",
-            "BindValue::NString(",
-            "Box::new(",
-        ] {
-            assert!(!oracle.contains(banned), "oracle.rs: `{banned}`");
+        for (file, code) in &files {
+            assert!(
+                !code.contains("binds.extend("),
+                "{file}: bind each value via oracle_key_bind"
+            );
         }
-        assert!(oracle.contains("fn binds(values: &[BindValue])"));
+        let oracle = &files[1].1;
+        assert!(oracle.contains("fnbinds(values:&[BindValue])"));
+        assert_eq!(
+            oracle.matches("as&dynToSql").count(),
+            1,
+            "oracle.rs casts only the builders' BindValues"
+        );
     }
 
     #[test]

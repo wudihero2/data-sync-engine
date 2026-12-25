@@ -573,6 +573,97 @@ pub fn mirror_schema_error(
     }
 }
 
+/// Registered source columns whose Oracle type in `meta` differs (or that `meta` no longer
+/// has), as `COLUMN: old -> new`. A warm worker keeps the `SourceSchema` read at bootstrap, and
+/// binds split bounds by it: after an in-place `VARCHAR2` <-> `NVARCHAR2` DDL the stale type
+/// would bind the wrong string type (review rv-cursor2 L2). The loader re-bootstraps the table
+/// when this is non-empty.
+pub fn source_column_type_changes(schema: &SourceSchema, meta: &TableMeta) -> Vec<String> {
+    schema
+        .columns
+        .iter()
+        .filter_map(|c| match meta.column(&c.name) {
+            Some(m) if m.oracle_type == c.oracle_type => None,
+            Some(m) => Some(format!(
+                "{}: {:?} -> {:?}",
+                c.name, c.oracle_type, m.oracle_type
+            )),
+            None => Some(format!("{}: {:?} -> (gone)", c.name, c.oracle_type)),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod column_type_change_tests {
+    use super::*;
+    use dse_source_oracle::metadata::{ColumnMeta, TableStats};
+    use dse_source_oracle::types::OracleColumnType;
+
+    fn meta(cols: &[(&str, OracleColumnType)]) -> TableMeta {
+        TableMeta {
+            owner: "MFG".into(),
+            table_name: "LOT".into(),
+            is_view: false,
+            is_iot: false,
+            partitioned: false,
+            columns: cols
+                .iter()
+                .enumerate()
+                .map(|(i, (n, t))| ColumnMeta {
+                    name: (*n).into(),
+                    oracle_type: t.clone(),
+                    nullable: false,
+                    column_id: i as u32 + 1,
+                })
+                .collect(),
+            primary_key: vec!["K".into()],
+            unique_keys: Vec::new(),
+            indexes: Vec::new(),
+            partitions: Vec::new(),
+            stats: TableStats::default(),
+        }
+    }
+
+    /// Review rv-cursor2 L2: an in-place `VARCHAR2` -> `NVARCHAR2` change of a registered
+    /// column (or a dropped column) is detected, so the warm worker re-bootstraps instead of
+    /// binding the old type; an unchanged table is not.
+    #[test]
+    fn varchar2_to_nvarchar2_ddl_is_a_column_type_change() {
+        let before = meta(&[
+            ("K", OracleColumnType::Varchar2 { byte_len: 20 }),
+            (
+                "V",
+                OracleColumnType::Number {
+                    precision: Some(6),
+                    scale: Some(0),
+                },
+            ),
+        ]);
+        let schema =
+            SourceSchema::from_table_meta(&before, chrono_tz::UTC, &SourceSchemaOptions::default())
+                .unwrap();
+        assert!(source_column_type_changes(&schema, &before).is_empty());
+        let after = meta(&[
+            ("K", OracleColumnType::NVarchar2 { char_len: 20 }),
+            (
+                "V",
+                OracleColumnType::Number {
+                    precision: Some(6),
+                    scale: Some(0),
+                },
+            ),
+        ]);
+        let changes = source_column_type_changes(&schema, &after);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert!(changes[0].starts_with("K: Varchar2") && changes[0].contains("NVarchar2"));
+        let dropped = meta(&[("K", OracleColumnType::Varchar2 { byte_len: 20 })]);
+        assert_eq!(
+            source_column_type_changes(&schema, &dropped),
+            vec!["V: Number { precision: Some(6), scale: Some(0) } -> (gone)".to_string()]
+        );
+    }
+}
+
 #[cfg(test)]
 mod dst_settle_tests {
     use super::*;

@@ -77,56 +77,71 @@ pub enum BindValue {
 }
 
 impl BindValue {
-    /// An index split bound of a column of type `ty`. A string column's bound is bound as a
-    /// string of the column's kind ([`BindValue::text_for`]: `NVARCHAR2` for `NVARCHAR2` /
-    /// `NCHAR`), never parsed as a timestamp or number; other columns use [`Self::from_json`].
+    /// An index split bound of a column of type `ty`, bound by that type; errs (naming
+    /// `table`.`column` and the type) instead of guessing:
+    /// * `VARCHAR2` / `CHAR` / `NVARCHAR2` / `NCHAR`: a string of the column's kind
+    ///   ([`BindValue::text_for`]), never parsed as a timestamp or number;
+    /// * `NUMBER` / `FLOAT` / `BINARY_*`: a JSON number by its type, or decimal text
+    ///   ([`BindValue::number_text`]);
+    /// * `DATE` / `TIMESTAMP*`: an ISO-8601 timestamp;
+    /// * `RAW` and unsupported types: refused.
     pub fn index_bound(
         v: &Value,
         ty: &OracleColumnType,
         table: &str,
         column: &str,
     ) -> Result<Self> {
-        let string_column = matches!(
-            ty,
-            OracleColumnType::Varchar2 { .. }
-                | OracleColumnType::NVarchar2 { .. }
-                | OracleColumnType::Char { .. }
-                | OracleColumnType::NChar { .. }
-        );
-        if !string_column {
-            return Self::from_json(v);
-        }
-        let text = match v {
-            Value::String(s) => s.clone(),
-            Value::Number(n) => n.to_string(),
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "unsupported bound for string split column {table}.{column}: {other}"
-                )));
-            }
+        let refuse = || {
+            Error::InvalidInput(format!(
+                "index split bound {v} of {table}.{column} cannot be bound for Oracle column \
+                 type {ty:?}"
+            ))
         };
-        Self::text_for(ty, text, table, column)
+        match ty {
+            OracleColumnType::Varchar2 { .. }
+            | OracleColumnType::NVarchar2 { .. }
+            | OracleColumnType::Char { .. }
+            | OracleColumnType::NChar { .. } => {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => return Err(refuse()),
+                };
+                Self::text_for(ty, text, table, column)
+            }
+            OracleColumnType::Number { .. }
+            | OracleColumnType::Float { .. }
+            | OracleColumnType::BinaryFloat
+            | OracleColumnType::BinaryDouble => match v {
+                Value::Number(_) => Self::from_json(v),
+                Value::String(s) => Self::number_text(ty, s.clone(), table, column),
+                _ => Err(refuse()),
+            },
+            OracleColumnType::Date
+            | OracleColumnType::Timestamp { .. }
+            | OracleColumnType::TimestampTz { .. }
+            | OracleColumnType::TimestampLtz { .. } => match v {
+                Value::String(s) => parse_naive_timestamp(s)
+                    .map(Self::Timestamp)
+                    .ok_or_else(refuse),
+                _ => Err(refuse()),
+            },
+            OracleColumnType::Raw { .. } | OracleColumnType::Unsupported(_) => Err(refuse()),
+        }
     }
 
-    /// A bound of a non-string column: numbers by their JSON type, ISO-8601 strings as
-    /// timestamps. A string that is not a timestamp is a `VARCHAR2` string.
+    /// A JSON number by its type, or an ISO-8601 timestamp string. Any other string is refused
+    /// (string bounds need the column type: [`Self::index_bound`]).
     pub fn from_json(v: &Value) -> Result<Self> {
         match v {
-            Value::String(s) => {
-                // Attempt ISO-8601 naive timestamp parse for Date/Timestamp index keys
-                if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
-                    return Ok(Self::Timestamp(ndt));
-                }
-                if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
-                    return Ok(Self::Timestamp(ndt));
-                }
-                Self::text_for(
-                    &OracleColumnType::Varchar2 { byte_len: 4000 },
-                    s.clone(),
-                    "(index split)",
-                    "(bound)",
-                )
-            }
+            Value::String(s) => parse_naive_timestamp(s)
+                .map(Self::Timestamp)
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "string bound '{s}' is not a timestamp; string bounds are bound by \
+                         their column type"
+                    ))
+                }),
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     Ok(Self::Int(i))
@@ -143,6 +158,13 @@ impl BindValue {
             ))),
         }
     }
+}
+
+/// `YYYY-MM-DDTHH:MI:SS[.f]` or `YYYY-MM-DD HH:MI:SS[.f]` (the boundary query's format).
+fn parse_naive_timestamp(s: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f"))
+        .ok()
 }
 
 /// Format `"OWNER"."TABLE"` with optional `PARTITION ("PART")`.
@@ -1342,7 +1364,7 @@ mod tests {
             &SplitPayload::Index {
                 column: "UPDATED_AT".into(),
                 lower: Some(json!("2026-03-08T02:30:00")),
-                upper: Some(json!("LOT-9")),
+                upper: Some(json!("2026-03-09 00:00:00")),
             },
         )
         .unwrap();
@@ -1351,7 +1373,7 @@ mod tests {
             "SELECT \"A\", \"UPDATED_AT\" FROM \"MFG\".\"T\" WHERE \"UPDATED_AT\" >= :1 AND \"UPDATED_AT\" < :2"
         );
         assert!(matches!(binds[0], BindValue::Timestamp(_)));
-        assert_eq!(binds[1], BindValue::String("LOT-9".into()));
+        assert!(matches!(binds[1], BindValue::Timestamp(_)));
         assert_eq!(
             BindValue::from_json(&json!(1.5)).unwrap(),
             BindValue::Float(1.5)
@@ -1361,6 +1383,10 @@ mod tests {
             BindValue::Uint(u64::MAX)
         );
         assert!(BindValue::from_json(&json!(null)).is_err());
+        assert!(
+            BindValue::from_json(&json!("LOT-9")).is_err(),
+            "a string that is not a timestamp needs its column type"
+        );
         assert!(BindValue::from_json(&json!([1])).is_err());
     }
 
@@ -1428,6 +1454,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rid, vec![BindValue::Rowid("AAAS1aAAEAAAAADAAA".into())]);
+    }
+
+    /// Review rv-cursor2 M1: index split bounds of types without a matching bind are refused
+    /// with the table, column and type; numeric text stays exact (`VARCHAR2` text, converted
+    /// on the bind side); a date bound must be a timestamp.
+    #[test]
+    fn index_split_bounds_refuse_types_without_a_bind() {
+        let num = OracleColumnType::Number {
+            precision: None,
+            scale: None,
+        };
+        assert_eq!(
+            BindValue::index_bound(&json!("12345678901234567890.5"), &num, "MFG.T", "K").unwrap(),
+            BindValue::String("12345678901234567890.5".into())
+        );
+        assert_eq!(
+            BindValue::index_bound(&json!(42), &num, "MFG.T", "K").unwrap(),
+            BindValue::Int(42)
+        );
+        for (v, ty) in [
+            (json!("x"), OracleColumnType::Raw { byte_len: 16 }),
+            (json!("x"), OracleColumnType::Unsupported("XMLTYPE".into())),
+            (json!("LOT-9"), OracleColumnType::Date),
+            (json!(5), OracleColumnType::Timestamp { scale: 6 }),
+            (json!("abc"), num.clone()),
+            (json!([1]), OracleColumnType::Varchar2 { byte_len: 4 }),
+        ] {
+            let err = BindValue::index_bound(&v, &ty, "MFG.T", "K")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("MFG.T.K") || err.contains("MFG.T") && err.contains("K"),
+                "{err}"
+            );
+            assert!(err.contains(&format!("{ty:?}")), "{err}");
+        }
     }
 
     #[test]

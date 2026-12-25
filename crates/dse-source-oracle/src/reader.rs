@@ -1249,7 +1249,10 @@ impl OracleClient {
                             Error::Backend(format!("prepare time CDC fetch-by-rowid query: {e}"))
                         })?;
                     // `VARCHAR2(64 CHAR)` whatever the ROWID length: one bind shape.
-                    let typed: Vec<RowidBind<'_>> = rids.iter().map(|s| RowidBind(s)).collect();
+                    let typed = rids
+                        .iter()
+                        .map(|s| RowidBind::new(s))
+                        .collect::<Result<Vec<_>>>()?;
                     let refs: Vec<&dyn ToSql> = typed.iter().map(|b| b as &dyn ToSql).collect();
                     let rows = stmt.query(&refs).map_err(|e| {
                         Error::Backend(format!("execute time CDC fetch-by-rowid query: {e}"))
