@@ -102,6 +102,15 @@ pub async fn load(
         .and_then(|e| parse(&e.value).into_iter().find(|r| r.job_id == job_id)))
 }
 
+/// Every record kept for `table` (at most [`KEEP`]).
+pub async fn all(config: &dyn ConfigStore, table: &str) -> Result<Vec<SwapRecord>> {
+    Ok(config
+        .get(&receipts_key(table))
+        .await?
+        .map(|e| parse(&e.value))
+        .unwrap_or_default())
+}
+
 /// Insert or replace `record` (by job id), keeping the [`KEEP`] most recent records.
 pub async fn store(config: &dyn ConfigStore, record: &SwapRecord) -> Result<()> {
     let key = receipts_key(&record.table);

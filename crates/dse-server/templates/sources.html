@@ -28,13 +28,14 @@
           <th>{{ t.src_secret_ref }}</th>
           <th>{{ t.src_tz }}</th>
           <th>{{ t.src_change_probe }}</th>
+          <th>{{ t.src_dict_level }}</th>
           <th>{{ t.version }}</th>
           {% if can_operate %}<th class="cc-w-act-sm">{{ t.actions }}</th>{% endif %}
         </tr>
       </thead>
       <tbody>
         {% if items.is_empty() %}
-        <tr><td colspan="9" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        <tr><td colspan="10" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
         {% else %}
         {% for row in items %}
         <tr>
@@ -45,6 +46,7 @@
           <td class="cc-mono">{{ row.secret_ref }}</td>
           <td class="cc-mono">{{ row.timezone }}</td>
           <td>{% if row.change_probe %}<span class="cc-yes-pill">{{ t.enabled }}</span>{% else %}<span class="cc-no-text">{{ t.disabled }}</span>{% endif %}</td>
+          <td class="cc-mono">{{ row.dict_level }}{% if row.health_stale %} <span class="cc-tag cc-tag-warning" title="{{ row.health_seen }}">{{ t.src_stale }}</span>{% endif %}</td>
           <td class="cc-num">v{{ row.version }}</td>
           {% if can_operate %}
           <td><button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-edit-source-{{ row.idx }}">{{ t.edit }}</button></td>
@@ -56,6 +58,24 @@
     </table>
   </div>
 </div>
+
+{% for row in items %}{% if !row.analyzed.is_empty() %}
+<div class="cc-panel mt-3">
+  <details>
+    <summary class="cc-panel-head px-3 py-2 fw-semibold">{{ row.name }} — {{ t.src_analyzed_title }} <span class="cc-muted cc-mono">({{ t.src_health }}: {{ row.health_seen }})</span></summary>
+    <div class="table-responsive">
+      <table class="table cc-table align-middle mb-0">
+        <thead><tr><th>{{ t.src_owner_table }}</th><th>{{ t.src_last_analyzed }}</th><th>{{ t.src_num_rows }}</th></tr></thead>
+        <tbody>
+          {% for a in row.analyzed %}
+          <tr><td class="cc-mono">{{ a.name }}</td><td class="cc-mono">{{ a.last_analyzed }}</td><td class="cc-num">{{ a.num_rows }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+</div>
+{% endif %}{% endfor %}
 
 {% if can_operate %}
 <div class="modal fade" id="modal-create-source" tabindex="-1" aria-hidden="true">

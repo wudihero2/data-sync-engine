@@ -52,6 +52,7 @@ async fn seed_fixtures(env: &TestEnv) {
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
+                number_overrides: Default::default(),
             },
             None,
         )
@@ -151,6 +152,13 @@ async fn rbac_matrix_get_routes_for_all_roles_and_anonymous() {
         ),
         (
             "/schedules",
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::OK,
+        ),
+        (
+            "/dq",
             StatusCode::OK,
             StatusCode::OK,
             StatusCode::OK,

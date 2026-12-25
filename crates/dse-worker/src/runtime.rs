@@ -500,18 +500,17 @@ impl dse_coord_k8s::QueueReconciler for CdcTableReconciler {
     }
 }
 
-/// `ACTION` of the Oracle sessions a split runs on: the job kind, or `split` for splits
-/// that carry no `JobSpec`.
-fn split_job_kind(split: &Split) -> &'static str {
-    dse_jobs::JobSpec::from_split(split)
-        .and_then(std::result::Result::ok)
-        .map_or("split", |spec| spec.action.kind_name())
-}
-
 fn is_cdc_stream_split(split: &Split) -> bool {
     dse_jobs::JobSpec::from_split(split)
         .and_then(std::result::Result::ok)
         .is_some_and(|spec| matches!(spec.action, dse_jobs::JobAction::CdcStream(_)))
+}
+
+fn job_kind_for_split(split: &Split) -> &'static str {
+    dse_jobs::JobSpec::from_split(split)
+        .and_then(std::result::Result::ok)
+        .map(|spec| spec.kind_name())
+        .unwrap_or("split")
 }
 
 /// Register in `WorkerRegistry`, retrying transient errors. With k8s coordination a pod that
@@ -662,23 +661,31 @@ fn build_static_notifier(
     secrets: Arc<dyn SecretProvider>,
 ) -> Result<Arc<dyn RichNotifier>> {
     let inner: Arc<dyn RichNotifier> = match cfg.kind.as_str() {
-        "webhook" => {
+        "webhook" | "teams" => {
             let url = cfg
                 .webhook_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| Error::InvalidInput("missing webhook_url".into()))?;
-            Arc::new(WebhookNotifier::new(
-                WebhookConfig {
-                    name: cfg.name.clone(),
-                    url: url.to_string(),
-                    secret_ref: cfg.webhook_secret_ref.clone(),
-                    timeout_ms: 10_000,
-                    extra_headers: BTreeMap::new(),
-                },
-                secrets,
-            )?)
+            let format = if cfg.kind == "teams" {
+                dse_ops::WebhookPayloadFormat::Teams
+            } else {
+                dse_ops::WebhookPayloadFormat::Generic
+            };
+            Arc::new(
+                WebhookNotifier::new(
+                    WebhookConfig {
+                        name: cfg.name.clone(),
+                        url: url.to_string(),
+                        secret_ref: cfg.webhook_secret_ref.clone(),
+                        timeout_ms: 10_000,
+                        extra_headers: BTreeMap::new(),
+                    },
+                    secrets,
+                )?
+                .with_payload_format(format),
+            )
         }
         "smtp" => {
             let host = cfg
@@ -836,12 +843,15 @@ impl RunningWorker {
 
         // 3b. Background leaderless scheduler loop (cron + IANA tz + TriggerDedup -> WorkQueue)
         let sched_task = {
-            let scheduler = LeaderlessScheduler::new(
+            let mut scheduler = LeaderlessScheduler::new(
                 ConfigRepo::new(Arc::clone(&stores.config_store)),
                 Arc::clone(&stores.trigger_dedup),
                 Arc::clone(&stores.work_queue),
                 SchedulerConfig::default(),
             );
+            if let Some(inspector) = &stores.inspector {
+                scheduler = scheduler.with_inspector(Arc::clone(inspector));
+            }
             let shutdown = shutdown.clone();
             let worker_id = cfg.worker_id.clone();
             let tick_interval = scheduler.config().tick_interval;
@@ -1447,13 +1457,16 @@ impl RunningWorker {
                                     },
                                 );
                             }
+                            let job_kind = job_kind_for_split(&item.split);
+                            let job_started = Instant::now();
                             metrics.inc_jobs_running();
                             // Oracle sessions of this job report MODULE 'dse', ACTION
                             // '<job kind>' and CLIENT_IDENTIFIER '<worker id>'.
-                            let label = SessionLabel::new(split_job_kind(&item.split), &worker_id);
+                            let label = SessionLabel::new(job_kind, &worker_id);
                             let res =
                                 with_session_label(label, executor.execute_split(&item.split))
                                     .await;
+                            let job_elapsed = job_started.elapsed();
                             let drained_on_shutdown = shutdown.is_shutdown();
                             metrics.dec_jobs_running();
                             let handed_off = is_cdc_stream
@@ -1483,8 +1496,15 @@ impl RunningWorker {
                                     }
                                     let _ = stores.work_queue.complete(&item.lease).await;
                                     metrics.inc_splits_completed();
+                                    metrics.observe_job_duration(job_kind, job_elapsed);
+                                    metrics.record_job_last_success(
+                                        job_kind,
+                                        &item.split.table,
+                                        Utc::now().timestamp(),
+                                    );
                                 }
                                 Err(e) => {
+                                    metrics.observe_job_duration(job_kind, job_elapsed);
                                     let retryable = matches!(
                                         e,
                                         Error::Backend(_)

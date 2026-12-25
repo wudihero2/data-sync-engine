@@ -80,6 +80,19 @@ pub struct LeasedSplit {
     pub split: Split,
     pub lease: Lease,
 }
+/// Message prefix of the error a backend returns for an operation it does not implement, for
+/// example a Kubernetes/S3 leader from an older release that has no route for a newer RPC.
+/// Callers that can degrade (the scheduler's `overlap_policy` probe) test it with
+/// [`is_unsupported_operation`].
+pub const UNSUPPORTED_OPERATION: &str = "unsupported coordination operation";
+/// The error for an operation this backend (or its leader) does not implement.
+pub fn unsupported_operation(op: &str) -> crate::Error {
+    crate::Error::Backend(format!("{UNSUPPORTED_OPERATION}: {op}"))
+}
+/// `true` for errors built by [`unsupported_operation`].
+pub fn is_unsupported_operation(e: &crate::Error) -> bool {
+    matches!(e, crate::Error::Backend(m) if m.starts_with(UNSUPPORTED_OPERATION))
+}
 #[async_trait]
 pub trait WorkQueue: Send + Sync {
     /// Duplicate split IDs must return Conflict, never replace existing work.
@@ -125,9 +138,7 @@ pub trait WorkQueue: Send + Sync {
     /// the queue. Backends must override; the default reports the operation as unsupported.
     async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
         let _ = split_id;
-        Err(crate::Error::Backend(
-            "item_state not supported by this work queue".into(),
-        ))
+        Err(unsupported_operation("item_state"))
     }
     /// Cancel an item that is still [`WorkItemState::Pending`]: it becomes terminal
     /// [`WorkItemState::Failed`] with `reason`. Returns `true` when this call cancelled it and
@@ -135,9 +146,7 @@ pub trait WorkQueue: Send + Sync {
     /// never touched.
     async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
         let _ = (split_id, reason);
-        Err(crate::Error::Backend(
-            "cancel_pending not supported by this work queue".into(),
-        ))
+        Err(unsupported_operation("cancel_pending"))
     }
 }
 #[async_trait]
@@ -251,9 +260,16 @@ pub struct ConfigEntry {
 /// config cache each time. Nothing derives configuration from them.
 pub const PROGRESS_KEY_PREFIX: &str = "schedule-progress:";
 
+/// Key prefix of persisted DQ results (`dq-result:<table>`, a bounded ring per table). They are
+/// written after every DQ run and nothing derives configuration from them, so like progress
+/// cursors they do not bump the global `config_version`.
+pub const DQ_RESULT_KEY_PREFIX: &str = "dq-result:";
+
 /// Whether a successful `put` of `key` increments the global `config_version`.
 pub fn bumps_config_version(key: &str) -> bool {
     !key.starts_with(PROGRESS_KEY_PREFIX)
+        && !key.starts_with(DQ_RESULT_KEY_PREFIX)
+        && !key.starts_with(crate::source_health::SOURCE_HEALTH_KEY_PREFIX)
 }
 
 #[async_trait]

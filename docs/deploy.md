@@ -66,6 +66,21 @@ helm package deploy/helm/dse -d ./dist
 # 產出 dist/dse-0.1.0.tgz，與映像 tar 一併搬移至內網即可離線安裝
 ```
 
+### 1.4 單檔離線安裝包（self-extracting bundle）
+
+在可連網、且 Cargo registry 快取完整的機器上（先 `cargo fetch`）產生一個自解壓的 `.sh`：
+
+```sh
+scripts/make-offline-bundle.sh --ref v0.1.0 --out dist                      # 不含映像
+scripts/make-offline-bundle.sh --ref v0.1.0 --out dist --with-images reg/dse:0.1.0,reg/oracle-ic:19   # 選配：docker save 本機已有的映像
+# 輸出 dist/dse-bundle-v0.1.0.sh，並印出 payload 與整檔的 sha256
+```
+
+- 內容：該 git ref 的原始碼（`git archive`，只含已追蹤檔案，不含 `.git`、`target`、`dev/.env`、任何 secret；建置時若發現 `.env`、`*.pem`、`*.key`、`credentials*` 會直接失敗）、`cargo vendor` 的 crates 與 `source/.cargo/config.toml`（建置時使用 `--offline --locked`，用 `CARGO_HOME` 或 repo 內的 `.cargo-home` 快取；`--no-vendor` 可略過）、打包好的 Helm chart（有 `helm` 用 `helm package`，否則放 chart 目錄）、`INSTALL.txt` 與 `MANIFEST.sha256`。
+- 預設不抓取任何東西；只有加 `--with-images` 才會對**本機已存在**的映像執行 `docker save`（不存在就失敗，不會 pull）。
+- 內網解開：`sh dse-bundle-v0.1.0.sh --target /opt/dse`。解開前會驗證內嵌的 payload sha256（不符就中止、什麼都不解開）；目標目錄必須不存在或為空，否則拒絕；只解壓縮檔案，不會執行 payload 內的任何程式。`--verify-only` 只驗證。把印出的 sha256 另外用安全管道傳給內網端比對。
+- 測試：`scripts/tests/test_offline_bundle.py`（以小型暫存 repo 建包，約十幾秒，`scripts/check.sh` 會執行；`DSE_BUNDLE_TEST_HEAD=1` 另測真實 HEAD）。
+
 ---
 
 ## 2. 預先建立 Kubernetes Secrets（嚴禁明文寫入 values）
@@ -496,6 +511,16 @@ worker 的 `/metrics`（預設 `127.0.0.1:8081`，與 `/healthz`、`/readyz` 同
 
 寫入閘門的名額存在協調層的 `ConcurrencyLimiter`（pg 模式就是 PG），持有期間每 TTL/3 續約一次。協調層長時間連不上時續約會失敗，正在寫的批次會以 `StaleToken` 結束（CDC 套用不送出、兩階段 Stream Load 在 commit 前 abort），恢復後下一輪自動重試，不需要人工處理。pg 模式下，PG 的延遲與連線數要預留給這些續約。
 
+
+### 滾動升級順序與排程 `overlap_policy`
+
+建議順序：**先升級 server，再升級 leader，最後升級其他 worker。**
+
+- **K8s Lease 與 S3 選主**：leader 是由 worker 選出來的（server 不參選）。開始滾動更新前，先用 `kubectl get lease <coordination.k8s.leaseName> -o jsonpath='{.spec.holderIdentity}'` 找出目前的 leader pod，第一個換掉它，讓新版 pod 接手 leader，再更新其餘 worker。S3 選主的實體機部署也一樣，先重啟目前的 leader 節點。
+- **leader 還是舊版時**，新版 worker 查不到工作狀態（舊 leader 沒有 `/internal/v1/work/state`，回傳不帶錯誤內容的 HTTP 404）。排程不會報錯，而是改用升級前的判斷：上一輪工作還在執行（leased）就略過這次觸發，否則照常入列。這段期間 `queue`、`cancel_old` 都按這個規則處理，不會記下排隊的觸發；每次這樣決定都會遞增 `dse_schedule_overlap_total{outcome="fallback"}`，並記一筆 warn log。leader 換成新版後，這個計數就不應該再增加。
+- **舊版 worker 還在時**：舊版改寫排程進度（ConfigStore `schedule-progress:{名稱}`）時，會丟掉新版的 `last_fire` 和 `queued` 欄位。兩個欄位都是選填：沒有 `queued` 就當作沒有排隊的觸發（那次觸發就不會補跑）；沒有 `last_fire` 時，新版用 `through`（最後一次到期的觸發）找上一輪工作，所以重疊保護仍然有效。舊版 worker 自己不檢查重疊，所以全部升級完成前，由舊版 worker 入列的觸發仍可能和上一輪重疊。
+- PostgreSQL 與 SQLite 協調沒有 leader，只受上一點影響；任何順序都可以。
+- 降級（新版換回舊版）時，舊版會忽略這兩個欄位，不需要手動處理。
 
 ### CDC 與 Kubernetes 快照升級注意事項
 

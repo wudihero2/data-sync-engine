@@ -72,7 +72,7 @@ SELECT ROWIDTOCHAR(ROWID), ... FROM Q
  WHERE CDC_CREATED_AT > :hw AND CDC_CREATED_AT <= :hi
 ```
 
-- `hi = Oracle 目前時間 − safety`（預設 2 秒），而且 `hi − hw` 不超過 `max_span`。如果估計筆數太多，就把時間範圍切半（切成平行 split），不用 `ORDER BY`，也不用 `FETCH FIRST`。
+- `hi = Oracle 目前時間 − safety`（預設 2 秒），而且 `hi − hw` 不超過 `max_span`。如果估計筆數太多，就用 `split_range` 把時間範圍切成多段逐段讀取（詳見第 7.2 節），不用 `ORDER BY`，也不用 `FETCH FIRST`。
 - 讀到的列寫進 log，然後在 ledger 對應的時間桶加上筆數，並推進 `hw_ts = hi`。ledger 和 `hw_ts` 一起寫進 checkpoint。
 
 ### 3.2 結算掃描（預設每 60 秒）

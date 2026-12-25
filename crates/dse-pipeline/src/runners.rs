@@ -16,7 +16,7 @@ use crate::ops::{job_op_id, run_job_op, run_op};
 use crate::stream::{CdcHandle, StreamStats, acquire_table_maintenance, load_checkpoint};
 use crate::switch::SwitchRecord;
 use chrono::{DateTime, Utc};
-use dse_core::snowflake::Snowflake;
+use dse_core::identity::ReinitState;
 use dse_core::{Error, Result, Split, SplitPayload};
 use dse_engine::checkpoint::SavedHole;
 use dse_engine::payload::RawMeta;
@@ -109,6 +109,17 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
             let o = run_rename_meta_columns(ctx, t, p, job_id).await?;
             outcome(spec, o.summary.clone(), o)
         }
+        JobAction::RestoreBackup(_) => {
+            let o = crate::restore::run_restore_backup(ctx, t, job_id).await?;
+            let summary = match (o.replay_from, o.replay_to) {
+                (Some(a), Some(b)) => format!(
+                    "backup of {} ms restored, log batches {a}..={b} replayed ({} rows)",
+                    o.of_swapped_at_ms, o.rows_replayed
+                ),
+                _ => format!("backup of {} ms restored", o.of_swapped_at_ms),
+            };
+            outcome(spec, summary, o)
+        }
         JobAction::Dq(_) | JobAction::Purge(_) => Err(Error::InvalidInput(format!(
             "{} jobs are not run by dse-pipeline",
             spec.kind_name()
@@ -120,7 +131,10 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-async fn shared_permit(ctx: &PipelineContext, table: &str) -> Result<SharedWritePermit> {
+/// A shared write slot, waiting with backoff (at most `drain_timeout`) while the gate is full
+/// or closing: a running stream holds a slot during each apply, so a single non-waiting
+/// attempt races it.
+pub(crate) async fn shared_permit(ctx: &PipelineContext, table: &str) -> Result<SharedWritePermit> {
     let deadline = tokio::time::Instant::now() + ctx.settings.drain_timeout;
     let mut wait = crate::stream::spin_backoff(&format!("{}:{table}", ctx.worker_id));
     loop {
@@ -172,7 +186,7 @@ pub(crate) async fn write_source_split(
     let table = schema.table.as_str();
     let batches = source.read_split_all(split).await?;
     let now_ms = ctx.now_ms();
-    let mut ids = Snowflake::new(worker_no(&ctx.worker_id))?;
+    let ids = dse_core::snowflake::shared(worker_no(&ctx.worker_id))?;
     let mut parts = Vec::new();
     for b in batches.iter().filter(|b| b.num_rows() > 0) {
         let n = b.num_rows();
@@ -341,6 +355,7 @@ pub async fn run_batch_incr(
     params: &BatchIncrParams,
     job_id: u64,
 ) -> Result<BatchIncrOutcome> {
+    refuse_while_reinit_required(ctx, table, "BatchIncr").await?;
     let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
     let cfg = incr_config(ctx, &entry, params, job_id, epoch)?;
@@ -374,6 +389,12 @@ pub async fn run_batch_incr(
         window,
     )
     .await?;
+    // Incremental tables have no stream owner: their rounds run the automatic expiry.
+    if ctx.backup_expiry_due(table)
+        && let Err(e) = crate::restore::expire_backups_now(ctx, table).await
+    {
+        tracing::warn!(table, error = %e, "automatic backup expiry failed; retrying next interval");
+    }
     Ok(BatchIncrOutcome {
         from_ms: r.from_ms,
         to_ms: r.to_ms,
@@ -420,6 +441,7 @@ pub async fn run_full(
     params: &FullParams,
     job_id: u64,
 ) -> Result<FullOutcome> {
+    refuse_while_reinit_required(ctx, table, "Full").await?;
     let lease = acquire_table_maintenance(
         ctx.leases.clone(),
         table,
@@ -458,7 +480,13 @@ async fn run_full_with_lease(
     );
     let source = ctx.source(&entry.source)?;
     let (queue, reader) = ctx.private_reader(&entry.source);
-    let swap = receipt_swap(ctx, job_id, cfg.backup_retention, Value::Null);
+    let point = crate::restore::point_before_rebuild(ctx, &entry).await;
+    let swap = receipt_swap(
+        ctx,
+        job_id,
+        cfg.backup_retention,
+        crate::restore::with_point(Value::Null, point.as_ref()),
+    );
     let r = FullJob::run_to_completion(
         &cfg,
         source,
@@ -585,6 +613,46 @@ pub async fn run_data_init(
     params: &DataInitParams,
     job_id: u64,
 ) -> Result<DataInitOutcome> {
+    // Re-initialization after an identity change (GC-02): reset the position to a new epoch
+    // before the rebuild, so the snapshot and the catch-up belong to the new epoch. The reset
+    // runs as a control operation (the stream owner executes it and takes the table
+    // maintenance lease itself), so it comes before this job takes that lease.
+    let reinit = ctx.control.load_reinit(table).await?;
+    if let Some(m) = reinit.as_ref().filter(|m| m.blocks_stream()) {
+        let res = run_job_op(
+            ctx,
+            table,
+            job_id,
+            OpRequest::Reinit {
+                source: m.source.clone(),
+            },
+        )
+        .await?;
+        let epoch = res
+            .get("epoch")
+            .and_then(Value::as_u64)
+            .and_then(|e| u32::try_from(e).ok());
+        let fields = m.fields.clone();
+        ctx.control
+            .update_reinit(table, |cur| {
+                Ok(cur.map(|mut c| {
+                    // A newer approval changed other fields meanwhile: keep it required.
+                    if c.fields == fields {
+                        c.state = ReinitState::PositionReset;
+                        c.reset_by_job = Some(job_id);
+                        c.reset_epoch = epoch;
+                    }
+                    c
+                }))
+            })
+            .await?;
+        tracing::info!(
+            table,
+            job_id,
+            ?epoch,
+            "re-initialization: position reset, rebuilding raw"
+        );
+    }
     let lease = acquire_table_maintenance(
         ctx.leases.clone(),
         table,
@@ -594,7 +662,33 @@ pub async fn run_data_init(
     .await?;
     let result = run_data_init_with_lease(ctx, table, params, job_id, &lease).await;
     let _ = lease.release().await;
+    if result.is_ok() {
+        // Clear only the marker this job reset (a newer approval stays required).
+        ctx.control
+            .update_reinit(table, |cur| {
+                Ok(cur.filter(|c| {
+                    !(c.state == ReinitState::PositionReset && c.reset_by_job == Some(job_id))
+                }))
+            })
+            .await?;
+    }
     result
+}
+
+/// Refuse `what` while an approved identity change waits for re-initialization: it would run
+/// from the void position of the old configuration.
+async fn refuse_while_reinit_required(
+    ctx: &PipelineContext,
+    table: &str,
+    what: &str,
+) -> Result<()> {
+    match ctx.control.load_reinit(table).await? {
+        Some(m) if m.blocks_stream() => Err(Error::InvalidInput(format!(
+            "{what} refused: {}",
+            m.describe(table)
+        ))),
+        _ => Ok(()),
+    }
 }
 
 async fn run_data_init_with_lease(
@@ -617,6 +711,7 @@ async fn run_data_init_with_lease(
                 return finish_swapped_incr(ctx, table, &entry.source, &done).await;
             }
             let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
+            let point = crate::restore::point_before_rebuild(ctx, &entry).await;
             let incr = incr_config(ctx, &entry, &BatchIncrParams::default(), job_id, epoch)?;
             let full = full_config(
                 ctx,
@@ -641,7 +736,10 @@ async fn run_data_init_with_lease(
                 ctx,
                 job_id,
                 full.backup_retention,
-                serde_json::json!({ "watermark_ms": w.saturating_sub(overlap) }),
+                crate::restore::with_point(
+                    serde_json::json!({ "watermark_ms": w.saturating_sub(overlap) }),
+                    point.as_ref(),
+                ),
             );
             let (queue, reader) = ctx.private_reader(&entry.source);
             let (receipt, ret) = DataInitIncrJob::run(
@@ -720,6 +818,15 @@ pub async fn run_switch_source(
         .target_source
         .clone()
         .ok_or_else(|| Error::InvalidInput("SwitchSource needs target_source".into()))?;
+    let reinit = ctx.control.load_reinit(table).await?;
+    if let Some(m) = reinit.as_ref().filter(|m| m.blocks_stream())
+        && !m.switch_source_resolves(&target)
+    {
+        return Err(Error::InvalidInput(format!(
+            "SwitchSource to {target} refused: {}",
+            m.describe(table)
+        )));
+    }
     let entry = ctx.refresh_table(table).await?;
     if entry.source == target {
         let id = job_op_id("switch", job_id);
@@ -760,6 +867,16 @@ pub async fn run_switch_source(
     let SwitchRecord { plan, .. } =
         serde_json::from_value(v).map_err(|e| Error::Backend(format!("bad switch result: {e}")))?;
     ctx.refresh_table(table).await?;
+    if reinit.is_some() {
+        // A source-only identity change is resolved by this switch (new epoch on the new
+        // source): clear the marker unless a newer change needs more.
+        let new_source = plan.new_source.clone();
+        ctx.control
+            .update_reinit(table, |cur| {
+                Ok(cur.filter(|c| !c.switch_source_resolves(&new_source)))
+            })
+            .await?;
+    }
     Ok(SwitchSourceOutcome {
         old_source: plan.old_source,
         new_source: plan.new_source,

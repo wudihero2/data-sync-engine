@@ -38,6 +38,12 @@ helm template dse-keda "${CHART_DIR}" -n dse \
     --set keda.enabled=true \
     > "${TMP_DIR}/keda.yaml"
 
+helm template dse-keda-lag "${CHART_DIR}" -n dse \
+    -f "${CHART_DIR}/values-pg.example.yaml" \
+    --set keda.enabled=true \
+    --set keda.cdcLag.enabled=true \
+    > "${TMP_DIR}/keda-lag.yaml"
+
 helm template dse-mon "${CHART_DIR}" -n dse \
     --set monitoring.podMonitor.enabled=true \
     --set monitoring.prometheusRule.enabled=true \
@@ -136,12 +142,12 @@ if helm template x "${CHART_DIR}" --set server.cookieSecure=maybe >/dev/null 2>&
 fi
 
 echo "[helm-check] 5/5 asserting manifest invariants (no inline secrets, securityContext, k8s RBAC/NetworkPolicy, KEDA)"
-python3 - "${TMP_DIR}/pg.yaml" "${TMP_DIR}/k8s.yaml" "${TMP_DIR}/keda.yaml" "${TMP_DIR}/sso.yaml" "${TMP_DIR}/cookie.yaml" "${TMP_DIR}/monitoring.yaml" <<'PY'
+python3 - "${TMP_DIR}/pg.yaml" "${TMP_DIR}/k8s.yaml" "${TMP_DIR}/keda.yaml" "${TMP_DIR}/sso.yaml" "${TMP_DIR}/cookie.yaml" "${TMP_DIR}/monitoring.yaml" "${TMP_DIR}/keda-lag.yaml" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-pg_path, k8s_path, keda_path, sso_path, cookie_path, mon_path = [Path(p) for p in sys.argv[1:7]]
+pg_path, k8s_path, keda_path, sso_path, cookie_path, mon_path, keda_lag_path = [Path(p) for p in sys.argv[1:8]]
 
 def split_docs(text: str):
     docs = []
@@ -284,7 +290,28 @@ assert "ScaledObject" in keda_kinds, "keda enabled mode must render ScaledObject
 so = [d for d in keda_docs if doc_kind(d) == "ScaledObject"][0]
 assert "apiVersion: keda.sh/v1alpha1" in so
 assert "dse_work_queue_depth" in so, "KEDA ScaledObject must scale on dse_work_queue_depth"
+# Every server replica exports the same backlog gauge; summing across pods would count the
+# backlog once per replica and over-scale workers (load safety). Take max, never sum.
+m = re.search(r"(?m)^\s+query:\s*(.+)$", so)
+assert m, "KEDA ScaledObject must carry a Prometheus query"
+query = m.group(1)
+assert "max(dse_work_queue_depth" in query, f"KEDA query must use max(): {query}"
+assert not re.search(r"\bsum\s*(by\s*\([^)]*\)\s*)?\(\s*dse_work_queue_depth", query), (
+    f"KEDA query must not sum across server pods: {query}"
+)
+assert "dse_table_lag_seconds" not in so, "KEDA CDC lag trigger must be off by default"
 assert "dse-keda-dse-worker" in so or "dse-keda-worker" in so
+
+keda_lag_docs = split_docs(keda_lag_path.read_text())
+assert_common_invariants("keda-lag", keda_lag_docs)
+so_lag = [d for d in keda_lag_docs if doc_kind(d) == "ScaledObject"][0]
+assert 'metricName: dse_table_lag_seconds' in so_lag, "KEDA CDC lag trigger missing metricName"
+assert 'max(dse_table_lag_seconds{namespace=\\"dse\\"})' in so_lag, (
+    "KEDA CDC lag trigger must aggregate with max(), never sum(), across server replicas"
+)
+assert "sum(dse_table_lag_seconds" not in so_lag, (
+    "KEDA CDC lag trigger must never use sum() across server replicas"
+)
 
 # 5. Ingress + TLS + OIDC
 sso_docs = split_docs(sso_path.read_text())

@@ -269,6 +269,10 @@ async fn delegated_tokens_cannot_submit_dangerous_action_requests() {
             "/api/v1/meta/tables/orders/rename",
             json!({"overrides": {"op": "op_x"}, "reason": "x"}),
         ),
+        (
+            "/api/v1/tables/orders/restore-backup",
+            json!({"reason": "x"}),
+        ),
     ];
     for (uri, body) in submits {
         let (status, resp) = api_post(&env, uri, Some(&deleg), body, None).await;
@@ -787,4 +791,73 @@ fn secret_flags_print_a_warning() {
     );
     assert!(!stderr.contains("not-a-real-password"), "{stderr}");
     assert_eq!(out.status.code(), Some(2), "{stderr}");
+}
+
+/// RestoreBackup (runbook 2.1.1) is filed as a two-person approval; it is never run directly.
+#[tokio::test]
+async fn restore_backup_files_a_pending_two_person_approval() {
+    let env = TestEnv::new().await;
+    let own = self_token(&env, "oper1").await;
+    let (status, body) = api_post(
+        &env,
+        "/api/v1/tables/lot_hist/restore-backup",
+        Some(&own),
+        json!({"reason": "rebuilt table lost rows"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    env.state
+        .config_repo
+        .put_table(
+            dse_server::SyncTableConfig {
+                name: "lot_hist".into(),
+                source: "ora_mfga".into(),
+                mode: "cdc".into(),
+                src_table: "MFGA.LOT_HIST".into(),
+                cdc_table: Some("MFGA.LOT_HIST_CDC".into()),
+                uk_cols: vec!["LOT_ID".into()],
+                seq_column: None,
+                group_commit: "off".into(),
+                two_phase_commit: false,
+                paused: false,
+                source_columns: vec![],
+                meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
+                meta_columns_version: 1,
+                max_wait_ms: None,
+                cdc_capture: Default::default(),
+                accept_dst_fallback_risk: false,
+                accept_tied_order_risk: false,
+                tuning: Default::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let (status, body) = api_post(
+        &env,
+        "/api/v1/tables/lot_hist/restore-backup",
+        Some(&own),
+        json!({"reason": "rebuilt table lost rows"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["action"], "RestoreBackup", "{body}");
+    assert_eq!(body["target_table"], "lot_hist", "{body}");
+    assert_eq!(body["status"], "Pending", "{body}");
+    assert_eq!(
+        DangerousAction::parse("restore_backup").unwrap(),
+        DangerousAction::RestoreBackup
+    );
+    let viewer = viewer_token(&env).await;
+    let (status, _) = api_post(
+        &env,
+        "/api/v1/tables/lot_hist/restore-backup",
+        Some(&viewer),
+        json!({"reason": "x"}),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }

@@ -14,7 +14,9 @@ pub use dse_core::console::{ApiTokenRecord, ApiTokenStore, ApiTokenView};
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 pub const API_TOKEN_PREFIX: &str = "dse_tok_";
@@ -100,12 +102,54 @@ impl ApiTokenStore for InMemoryApiTokenStore {
     }
 }
 
+/// Minimum interval between persisted `last_used_at` writes (and between role-difference audit
+/// entries) for one token, so API request volume does not become store/audit write volume.
+pub const TOKEN_USE_WRITE_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Upper bound on tracked tokens per throttle map; beyond it expired entries are dropped.
+const THROTTLE_MAX_ENTRIES: usize = 4096;
+
+/// Per-key "at most once per interval" gate (process-local, monotonic clock).
+#[derive(Debug, Default)]
+struct WriteThrottle {
+    last: Mutex<HashMap<u64, Instant>>,
+}
+
+impl WriteThrottle {
+    /// True when the caller may write now (and records the write).
+    fn allow(&self, key: u64, now: Instant, interval: Duration) -> bool {
+        let Ok(mut m) = self.last.lock() else {
+            return true;
+        };
+        if let Some(prev) = m.get(&key)
+            && now.saturating_duration_since(*prev) < interval
+        {
+            return false;
+        }
+        if m.len() >= THROTTLE_MAX_ENTRIES {
+            m.retain(|_, t| now.saturating_duration_since(*t) < interval);
+        }
+        m.insert(key, now);
+        true
+    }
+
+    /// Forget `key` so the next call writes (used when a write failed).
+    fn forget(&self, key: u64) {
+        if let Ok(mut m) = self.last.lock() {
+            m.remove(&key);
+        }
+    }
+}
+
 /// High-level API token lifecycle service enforcing role caps, TTL limits, and auditing.
 #[derive(Clone)]
 pub struct ApiTokenService {
     store: Arc<dyn ApiTokenStore>,
     audit: Arc<dyn AuditStore>,
     cfg: ApiTokenConfig,
+    touch_throttle: Arc<WriteThrottle>,
+    audit_throttle: Arc<WriteThrottle>,
+    write_interval: Duration,
 }
 
 impl ApiTokenService {
@@ -114,7 +158,20 @@ impl ApiTokenService {
         audit: Arc<dyn AuditStore>,
         cfg: ApiTokenConfig,
     ) -> Self {
-        Self { store, audit, cfg }
+        Self {
+            store,
+            audit,
+            cfg,
+            touch_throttle: Arc::default(),
+            audit_throttle: Arc::default(),
+            write_interval: TOKEN_USE_WRITE_MIN_INTERVAL,
+        }
+    }
+
+    /// Override the per-token write throttle interval (tests).
+    pub fn with_write_interval(mut self, interval: Duration) -> Self {
+        self.write_interval = interval;
+        self
     }
 
     pub fn config(&self) -> ApiTokenConfig {
@@ -314,7 +371,14 @@ impl ApiTokenService {
         if rec.revoked_at.is_some() || rec.expires_at <= now {
             return Ok(None);
         }
-        self.store.touch_last_used(rec.id, now).await?;
+        if self
+            .touch_throttle
+            .allow(rec.id, Instant::now(), self.write_interval)
+            && let Err(e) = self.store.touch_last_used(rec.id, now).await
+        {
+            self.touch_throttle.forget(rec.id);
+            return Err(e);
+        }
         let mut updated = rec;
         updated.last_used_at = Some(now);
         Ok(Some(updated))
@@ -330,6 +394,12 @@ impl ApiTokenService {
         path: &str,
     ) {
         if token.role == account_role {
+            return;
+        }
+        if !self
+            .audit_throttle
+            .allow(token.id, Instant::now(), self.write_interval)
+        {
             return;
         }
         let _ = self
@@ -458,5 +528,99 @@ mod tests {
         // Plaintext token NEVER appears anywhere in audit!
         let audit_json = serde_json::to_string(&audits).unwrap();
         assert!(!audit_json.contains(&created.plaintext));
+    }
+
+    /// Store that counts `touch_last_used` calls.
+    struct CountingStore {
+        inner: InMemoryApiTokenStore,
+        touches: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ApiTokenStore for CountingStore {
+        async fn insert(&self, r: ApiTokenRecord) -> Result<ApiTokenRecord> {
+            self.inner.insert(r).await
+        }
+        async fn list(&self) -> Result<Vec<ApiTokenRecord>> {
+            self.inner.list().await
+        }
+        async fn get_by_id(&self, id: u64) -> Result<Option<ApiTokenRecord>> {
+            self.inner.get_by_id(id).await
+        }
+        async fn get_by_hash(&self, h: &str) -> Result<Option<ApiTokenRecord>> {
+            self.inner.get_by_hash(h).await
+        }
+        async fn touch_last_used(&self, id: u64, at: DateTime<Utc>) -> Result<()> {
+            self.touches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.touch_last_used(id, at).await
+        }
+        async fn revoke(&self, id: u64, at: DateTime<Utc>) -> Result<ApiTokenRecord> {
+            self.inner.revoke(id, at).await
+        }
+    }
+
+    async fn counting_service(
+        interval: Duration,
+    ) -> (
+        ApiTokenService,
+        Arc<CountingStore>,
+        Arc<InMemoryAuditStore>,
+        String,
+    ) {
+        let store = Arc::new(CountingStore {
+            inner: InMemoryApiTokenStore::new(),
+            touches: Default::default(),
+        });
+        let audit = Arc::new(InMemoryAuditStore::new());
+        let svc = ApiTokenService::new(
+            Arc::clone(&store) as _,
+            Arc::clone(&audit) as _,
+            ApiTokenConfig {
+                default_ttl_days: 90,
+                max_ttl_days: 180,
+            },
+        )
+        .with_write_interval(interval);
+        let created = svc
+            .create("admin1", Role::Admin, "oper1", "bot", Role::Operator, None)
+            .await
+            .unwrap();
+        (svc, store, audit, created.plaintext)
+    }
+
+    #[tokio::test]
+    async fn hundred_api_calls_touch_last_used_at_most_once() {
+        let (svc, store, _audit, plain) = counting_service(TOKEN_USE_WRITE_MIN_INTERVAL).await;
+        for _ in 0..100 {
+            assert!(svc.authenticate(&plain).await.unwrap().is_some());
+        }
+        assert_eq!(store.touches.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn touch_resumes_after_interval() {
+        let (svc, store, _audit, plain) = counting_service(Duration::from_millis(30)).await;
+        svc.authenticate(&plain).await.unwrap();
+        svc.authenticate(&plain).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        svc.authenticate(&plain).await.unwrap();
+        assert_eq!(store.touches.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn role_difference_audit_once_per_token_per_interval() {
+        let (svc, _store, audit, plain) = counting_service(TOKEN_USE_WRITE_MIN_INTERVAL).await;
+        let tok = svc.authenticate(&plain).await.unwrap().unwrap();
+        for _ in 0..100 {
+            svc.audit_role_difference(&tok, Role::Viewer, "GET", "/api/v1/x")
+                .await;
+        }
+        let entries = audit.list(1000).await.unwrap();
+        let n = entries
+            .iter()
+            .filter(|e| e.action == "token.use_different_role")
+            .count();
+        assert_eq!(n, 1);
     }
 }

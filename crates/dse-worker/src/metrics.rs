@@ -9,11 +9,15 @@
 //! - `dse_worker_shutdown_timeout_total{worker}`
 //! - `dse_batch_size_current{table}` (per-table AIMD batch size when available)
 //! - `dse_schedule_overlap_total{outcome}` (`overlap_policy` decisions; see [`OverlapOutcome`])
+//! - `dse_source_up{source}` (last connection/probe success per source; 1=up, 0=down)
+//! - `dse_job_duration_seconds{kind}` (histogram of worker job execution durations)
+//! - `dse_job_last_success_timestamp{kind,table}` (unix timestamp of last successful job)
 
 use chrono::Utc;
 use std::collections::BTreeMap;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::Duration;
 
 static ORACLE_MAX_CHECKS: AtomicU64 = AtomicU64::new(0);
 static ORACLE_MAX_UNCHANGED: AtomicU64 = AtomicU64::new(0);
@@ -37,7 +41,7 @@ pub(crate) fn record_oracle_split(rows: u64) {
 }
 
 /// `overlap_policy` decisions by this worker's scheduler, indexed by [`OverlapOutcome`].
-static SCHEDULE_OVERLAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SCHEDULE_OVERLAP: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// What the scheduler did with a fire whose previous run was still pending or running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,14 +54,19 @@ pub enum OverlapOutcome {
     CancelledPending = 2,
     /// `cancel_old` on a running job: no safe cancel point, so the fire was queued instead.
     CancelDowngraded = 3,
+    /// The coordination leader is older and cannot answer the state probe (rolling upgrade):
+    /// the fire was decided the pre-`overlap_policy` way (skipped only while the previous run
+    /// is leased, otherwise enqueued).
+    Fallback = 4,
 }
 
 impl OverlapOutcome {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Skipped,
         Self::Queued,
         Self::CancelledPending,
         Self::CancelDowngraded,
+        Self::Fallback,
     ];
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -65,6 +74,7 @@ impl OverlapOutcome {
             Self::Queued => "queued",
             Self::CancelledPending => "cancelled_pending",
             Self::CancelDowngraded => "cancel_downgraded",
+            Self::Fallback => "fallback",
         }
     }
 }
@@ -76,6 +86,48 @@ pub(crate) fn record_schedule_overlap(outcome: OverlapOutcome) {
 /// Process-wide count of `outcome` (tests and `/metrics`).
 pub fn schedule_overlap_total(outcome: OverlapOutcome) -> u64 {
     SCHEDULE_OVERLAP[outcome as usize].load(Ordering::Relaxed)
+}
+
+/// Last observed connection/probe health per source (`true` = 1, `false` = 0).
+static SOURCE_UP: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+/// Record whether the latest connection or probe to `source` succeeded.
+pub fn record_source_up(source: &str, up: bool) {
+    SOURCE_UP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(source.to_string(), up);
+}
+
+/// Last recorded health for `source`, if any probe or connection has occurred.
+pub fn source_up(source: &str) -> Option<bool> {
+    SOURCE_UP
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(source)
+        .copied()
+}
+
+const JOB_DURATION_BOUNDS: [f64; 9] = [0.1, 0.5, 1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 3600.0];
+
+#[derive(Debug, Default, Clone)]
+struct JobDurationHistogram {
+    buckets: [u64; 10],
+    sum_secs: f64,
+    count: u64,
+}
+
+impl JobDurationHistogram {
+    fn observe(&mut self, secs: f64) {
+        let secs = secs.max(0.0);
+        let idx = JOB_DURATION_BOUNDS
+            .iter()
+            .position(|b| secs <= *b)
+            .unwrap_or(JOB_DURATION_BOUNDS.len());
+        self.buckets[idx] += 1;
+        self.sum_secs += secs;
+        self.count += 1;
+    }
 }
 
 #[derive(Debug)]
@@ -91,6 +143,8 @@ pub struct WorkerMetrics {
     last_heartbeat_unix_ms: AtomicI64,
     ready: AtomicBool,
     aimd_batch_sizes: RwLock<BTreeMap<String, u64>>,
+    job_durations: RwLock<BTreeMap<String, JobDurationHistogram>>,
+    job_last_success_unix: RwLock<BTreeMap<(String, String), i64>>,
 }
 
 impl WorkerMetrics {
@@ -107,6 +161,8 @@ impl WorkerMetrics {
             last_heartbeat_unix_ms: AtomicI64::new(0),
             ready: AtomicBool::new(false),
             aimd_batch_sizes: RwLock::new(BTreeMap::new()),
+            job_durations: RwLock::new(BTreeMap::new()),
+            job_last_success_unix: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -185,6 +241,23 @@ impl WorkerMetrics {
     pub fn remove_aimd_batch_size(&self, table: &str) {
         if let Ok(mut guard) = self.aimd_batch_sizes.write() {
             guard.remove(table);
+        }
+    }
+
+    /// Observe the wall-clock duration of a finished worker job of `kind`.
+    pub fn observe_job_duration(&self, kind: &str, duration: Duration) {
+        if let Ok(mut guard) = self.job_durations.write() {
+            guard
+                .entry(kind.to_string())
+                .or_default()
+                .observe(duration.as_secs_f64());
+        }
+    }
+
+    /// Record the unix timestamp (seconds) of the last successful worker job for `(kind, table)`.
+    pub fn record_job_last_success(&self, kind: &str, table: &str, unix_secs: i64) {
+        if let Ok(mut guard) = self.job_last_success_unix.write() {
+            guard.insert((kind.to_string(), table.to_string()), unix_secs);
         }
     }
 
@@ -280,6 +353,67 @@ impl WorkerMetrics {
                 schedule_overlap_total(o)
             ));
         }
+
+        out.push_str(
+            "# HELP dse_source_up Whether the last connection or probe to an Oracle source succeeded (1=up, 0=down).\n",
+        );
+        out.push_str("# TYPE dse_source_up gauge\n");
+        let sources: Vec<(String, bool)> = SOURCE_UP
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        for (src, up) in sources {
+            out.push_str(&format!(
+                "dse_source_up{{source=\"{}\"}} {}\n",
+                escape_label(&src),
+                if up { 1 } else { 0 }
+            ));
+        }
+
+        out.push_str(
+            "# HELP dse_job_duration_seconds Duration of worker job executions by kind.\n",
+        );
+        out.push_str("# TYPE dse_job_duration_seconds histogram\n");
+        if let Ok(guard) = self.job_durations.read() {
+            for (kind, h) in guard.iter() {
+                let k = escape_label(kind);
+                let mut cumulative = 0u64;
+                for (i, count) in h.buckets.iter().enumerate() {
+                    cumulative += *count;
+                    let le = JOB_DURATION_BOUNDS
+                        .get(i)
+                        .map_or_else(|| "+Inf".to_string(), |b| b.to_string());
+                    out.push_str(&format!(
+                        "dse_job_duration_seconds_bucket{{kind=\"{k}\",le=\"{le}\"}} {cumulative}\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    "dse_job_duration_seconds_sum{{kind=\"{k}\"}} {:.6}\n",
+                    h.sum_secs
+                ));
+                out.push_str(&format!(
+                    "dse_job_duration_seconds_count{{kind=\"{k}\"}} {}\n",
+                    h.count
+                ));
+            }
+        }
+
+        out.push_str(
+            "# HELP dse_job_last_success_timestamp Unix timestamp of the last successful worker job by kind and table.\n",
+        );
+        out.push_str("# TYPE dse_job_last_success_timestamp gauge\n");
+        if let Ok(guard) = self.job_last_success_unix.read() {
+            for ((kind, table), ts) in guard.iter() {
+                out.push_str(&format!(
+                    "dse_job_last_success_timestamp{{kind=\"{}\",table=\"{}\"}} {ts}\n",
+                    escape_label(kind),
+                    escape_label(table)
+                ));
+            }
+        }
+
         out.push_str(&dse_engine::timing::render_prometheus());
         out
     }
@@ -289,4 +423,45 @@ fn escape_label(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_source_up_and_job_metrics() {
+        let m = WorkerMetrics::new("w-test");
+        record_source_up("ora_mfga_unit", true);
+        assert_eq!(source_up("ora_mfga_unit"), Some(true));
+        record_source_up("ora_mfgb_unit", false);
+        assert_eq!(source_up("ora_mfgb_unit"), Some(false));
+
+        m.observe_job_duration("batch_incr", Duration::from_millis(250));
+        m.observe_job_duration("batch_incr", Duration::from_secs(3));
+        m.record_job_last_success("batch_incr", "orders", 1_700_000_000);
+
+        let text = m.render_prometheus();
+        assert!(text.contains("# TYPE dse_source_up gauge\n"));
+        assert!(text.contains("dse_source_up{source=\"ora_mfga_unit\"} 1\n"));
+        assert!(text.contains("dse_source_up{source=\"ora_mfgb_unit\"} 0\n"));
+
+        assert!(text.contains("# TYPE dse_job_duration_seconds histogram\n"));
+        assert!(
+            text.contains("dse_job_duration_seconds_bucket{kind=\"batch_incr\",le=\"0.1\"} 0\n")
+        );
+        assert!(
+            text.contains("dse_job_duration_seconds_bucket{kind=\"batch_incr\",le=\"0.5\"} 1\n")
+        );
+        assert!(text.contains("dse_job_duration_seconds_bucket{kind=\"batch_incr\",le=\"5\"} 2\n"));
+        assert!(
+            text.contains("dse_job_duration_seconds_bucket{kind=\"batch_incr\",le=\"+Inf\"} 2\n")
+        );
+        assert!(text.contains("dse_job_duration_seconds_count{kind=\"batch_incr\"} 2\n"));
+
+        assert!(text.contains("# TYPE dse_job_last_success_timestamp gauge\n"));
+        assert!(text.contains(
+            "dse_job_last_success_timestamp{kind=\"batch_incr\",table=\"orders\"} 1700000000\n"
+        ));
+    }
 }

@@ -41,7 +41,7 @@ use crate::context::{PipelineContext, TableEntry};
 use crate::ops::owner_exists;
 use crate::runners::DataInitOutcome;
 use arrow::record_batch::RecordBatch;
-use dse_core::snowflake::Snowflake;
+use dse_core::snowflake::SharedSnowflake;
 use dse_core::{Error, Result, Split};
 use dse_engine::payload::RawMeta;
 use dse_engine::traits::retention_deadline_ms;
@@ -136,6 +136,9 @@ struct CdcResume {
     /// A time-capture table: its log rows have no serial, so no `SERIAL_ID > P` filter.
     #[serde(default)]
     time_mode: bool,
+    /// What a RestoreBackup of this swap's backup replays (see [`crate::restore`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<crate::restore::RestorePoint>,
 }
 
 /// The `SERIAL_ID > P` filter of the catch-up applies: none for a time-capture table (its
@@ -190,7 +193,9 @@ async fn rewind_live(
     let (Some(&lo), Some(&hi)) = (batch_ids.first(), batch_ids.last()) else {
         return Ok(0);
     };
-    let permit = ctx.write_gate.acquire_shared(table, &ctx.worker_id).await?;
+    // Wait for a slot: the stream applies concurrently and holds one during each apply (a
+    // single non-waiting attempt failed the job with Busy after its swap had committed).
+    let permit = crate::runners::shared_permit(ctx, table).await?;
     let r = ctx
         .sinks
         .applier
@@ -328,6 +333,39 @@ pub(crate) async fn rotate_backups(
 ) -> Result<()> {
     reconcile_pending_drops(admin, config, table).await?;
     let rotation = admin.plan_backup_rotation(table).await?;
+    execute_audited(admin, config, table, job_id, &rotation)
+        .await
+        .map(|_| ())
+}
+
+/// Drops at most this many expired backups of one table per automatic expiry pass.
+pub const EXPIRY_MAX_DROPS: usize = 4;
+
+/// Automatic backup expiry (GO-03): drop the expired backups of `table` (Shadow and archives,
+/// at most [`EXPIRY_MAX_DROPS`]) with the same durable intent and receipt records as the
+/// rotation before a DataInit. Never archives, never touches an unexpired backup. The caller
+/// holds the table maintenance lease. Returns the drops made.
+pub async fn expire_backups(
+    admin: &dyn crate::context::SinkAdmin,
+    config: &dyn dse_core::traits::ConfigStore,
+    table: &str,
+    pass_id: u64,
+) -> Result<Vec<dse_sink_doris::swap::BackupDrop>> {
+    reconcile_pending_drops(admin, config, table).await?;
+    let plan = admin.plan_backup_expiry(table, EXPIRY_MAX_DROPS).await?;
+    if plan.drops.is_empty() {
+        return Ok(Vec::new());
+    }
+    execute_audited(admin, config, table, pass_id, &plan).await
+}
+
+async fn execute_audited(
+    admin: &dyn crate::context::SinkAdmin,
+    config: &dyn dse_core::traits::ConfigStore,
+    table: &str,
+    job_id: u64,
+    rotation: &dse_sink_doris::swap::BackupRotation,
+) -> Result<Vec<dse_sink_doris::swap::BackupDrop>> {
     if !rotation.drops.is_empty() {
         // The list first: a crash after it but before a record leaves an entry that
         // still carries its own record.
@@ -346,9 +384,9 @@ pub(crate) async fn rotate_backups(
             .await?;
         }
     }
-    let dropped = admin.execute_backup_rotation(&rotation).await?;
+    let dropped = admin.execute_backup_rotation(rotation).await?;
     let mut done = Vec::new();
-    for record in dropped {
+    for record in &dropped {
         let key = drop_key(job_id, table, &record.archive);
         put_value(
             config,
@@ -361,7 +399,7 @@ pub(crate) async fn rotate_backups(
     if !done.is_empty() {
         update_pending(config, table, &done, Vec::new()).await?;
     }
-    Ok(())
+    Ok(dropped)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,11 +536,20 @@ async fn steps(
         .await?;
     let swapped = async {
         lease.renew_now().await?;
-        same_epoch(ctx, table, epoch).await?;
+        let cp = same_epoch(ctx, table, epoch).await?;
         let latest = log.max_batch_id(table).await?;
         if latest > 0 {
             applier.apply_log_to_raw(&shadow(latest)).await?;
         }
+        // The gate is closed: the saved `applied_batch_id` is at most what Live (the backup
+        // after the swap) holds.
+        let restore = match crate::restore::log_point(ctx, entry, &cp, latest).await {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!(table, error = %e, "restore point not recorded: a later RestoreBackup of this swap will be refused");
+                None
+            }
+        };
         lease.renew_now().await?;
         permit.guard().check()?;
         let resume = CdcResume {
@@ -510,6 +557,7 @@ async fn steps(
             p,
             swap_source_ms: source.current_time_ms(),
             time_mode,
+            restore,
         };
         crate::swap_receipt::ReceiptSwap::new(
             Arc::clone(swap),
@@ -560,7 +608,7 @@ struct SnapshotJob {
     queue: Mutex<VecDeque<Split>>,
     /// One generator for all tasks: two generators with the same worker number could hand out
     /// the same id within one millisecond.
-    ids: Mutex<Snowflake>,
+    ids: SharedSnowflake,
     epoch: u32,
     seq: i128,
     job_id: u64,
@@ -586,7 +634,7 @@ async fn write_snapshot(
         schema: Arc::clone(schema),
         source: Arc::clone(source),
         queue: Mutex::new(splits.into()),
-        ids: Mutex::new(Snowflake::new(worker_no(&ctx.worker_id))?),
+        ids: dse_core::snowflake::shared(worker_no(&ctx.worker_id))?,
         epoch,
         seq,
         job_id,
@@ -676,13 +724,7 @@ async fn write_split_attempt(job: &SnapshotJob, split: &Split, attempt: u32) -> 
 fn raw_batch(job: &SnapshotJob, split: &Split, b: &RecordBatch) -> Result<RecordBatch> {
     let n = b.num_rows();
     let now_ms = job.ctx.now_ms();
-    let write_ids: Vec<u64> = {
-        let mut ids = job
-            .ids
-            .lock()
-            .map_err(|_| Error::Backend("snowflake poisoned".into()))?;
-        (0..n).map(|_| ids.next(now_ms)).collect::<Result<_>>()?
-    };
+    let write_ids: Vec<u64> = job.ids.next_n(now_ms, n)?;
     job.schema.build_raw_batch(
         b,
         &RawMeta {
@@ -764,6 +806,10 @@ mod backup_audit_tests {
                 ..Default::default()
             })
         }
+        async fn plan_backup_expiry(&self, table: &str, max: usize) -> Result<BackupRotation> {
+            assert_eq!(max, EXPIRY_MAX_DROPS);
+            self.plan_backup_rotation(table).await
+        }
         async fn execute_backup_rotation(&self, plan: &BackupRotation) -> Result<Vec<BackupDrop>> {
             let audit = self
                 .config
@@ -778,6 +824,29 @@ mod backup_audit_tests {
             Ok(plan.drops.clone())
         }
     }
+    /// GO-03: the automatic expiry audits each drop before it (fail-closed) and completes it.
+    #[tokio::test]
+    async fn automatic_expiry_audits_every_drop() {
+        for fail in [false, true] {
+            let config = Arc::new(Local::new(Arc::new(WallClock)));
+            let admin = Admin {
+                config: config.clone(),
+                fail,
+            };
+            let result = expire_backups(&admin, config.as_ref(), "lot", 7).await;
+            assert_eq!(result.as_ref().map(Vec::len).ok(), (!fail).then_some(1));
+            let audit = config
+                .get("backup-drop:7:lot:old_archive")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                audit.value["status"],
+                if fail { "planned" } else { "completed" }
+            );
+        }
+    }
+
     #[tokio::test]
     async fn drop_intent_precedes_io_and_survives_failure() {
         for fail in [false, true] {
@@ -1112,7 +1181,7 @@ mod split_retry_backoff_tests {
             schema,
             source: source_a,
             queue: Mutex::new(VecDeque::new()),
-            ids: Mutex::new(Snowflake::new(1).unwrap()),
+            ids: dse_core::snowflake::shared(1).unwrap(),
             epoch: 1,
             seq: 1,
             job_id: 99,

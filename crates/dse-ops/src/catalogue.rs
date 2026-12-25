@@ -83,11 +83,12 @@ pub enum AlertKind {
     TimeCaptureRowsDeleted,
     TimeCaptureClockStep,
     TimeCaptureSeqTie,
+    TableReinitRequired,
 }
 
 impl AlertKind {
     /// Complete catalogue of all system alerts in stable code order.
-    pub const ALL: [AlertKind; 15] = [
+    pub const ALL: [AlertKind; 16] = [
         Self::DqDiff,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -103,6 +104,7 @@ impl AlertKind {
         Self::TimeCaptureRowsDeleted,
         Self::TimeCaptureClockStep,
         Self::TimeCaptureSeqTie,
+        Self::TableReinitRequired,
     ];
 
     /// Stable, immutable alert code (referenced in `docs/runbook.md` and webhook/SMTP headers).
@@ -123,6 +125,7 @@ impl AlertKind {
             Self::TimeCaptureRowsDeleted => "DSE-013",
             Self::TimeCaptureClockStep => "DSE-014",
             Self::TimeCaptureSeqTie => "DSE-015",
+            Self::TableReinitRequired => "DSE-016",
         }
     }
 
@@ -138,7 +141,8 @@ impl AlertKind {
             | Self::DataInitFailure
             | Self::WorkItemFailed
             | Self::TimeCaptureRowsDeleted
-            | Self::TimeCaptureClockStep => AlertSeverity::Critical,
+            | Self::TimeCaptureClockStep
+            | Self::TableReinitRequired => AlertSeverity::Critical,
             Self::SuspectHole
             | Self::LagOverThreshold
             | Self::AimdFloorPause
@@ -189,6 +193,12 @@ impl AlertKind {
             }
             (Self::TimeCaptureSeqTie, AlertLang::ZhTw) => "時間擷取：同一個 key 的 __seq 相同",
             (Self::TimeCaptureSeqTie, AlertLang::En) => "Time Capture __seq Tie on One Key",
+            (Self::TableReinitRequired, AlertLang::ZhTw) => {
+                "身分欄位已變更，需重新初始化（已暫停）"
+            }
+            (Self::TableReinitRequired, AlertLang::En) => {
+                "Identity Changed: Re-initialization Required (Paused)"
+            }
         }
     }
 
@@ -373,6 +383,18 @@ impl AlertKind {
                 format!("[{}] Time Capture __seq Tie on {}", self.code(), table),
                 format!(
                     "In one log batch of {table} (source {source}) several changes of one key share the same __seq, so their order is unknown; the tie was broken by the queue ROWID (deterministic, but not necessarily the transaction order). Details: {detail}. Use a TIMESTAMP(6) created-at column or add CDC_SCN."
+                ),
+            ),
+            (Self::TableReinitRequired, AlertLang::ZhTw) => (
+                format!("[{}] 需要重新初始化: {}", self.code(), table),
+                format!(
+                    "表 {table}（來源 {source}）核准的身分變更改了讀取位置相關的欄位，舊的 checkpoint 已作廢，CDC stream 已暫停、不會從舊的高水位繼續。詳情：{detail}。請送審 DataInit（只改 source 時也可以用 SwitchSource 切到新來源），完成後會開新的 epoch 並自動恢復。"
+                ),
+            ),
+            (Self::TableReinitRequired, AlertLang::En) => (
+                format!("[{}] Re-initialization Required on {}", self.code(), table),
+                format!(
+                    "An approved identity change of {table} (source {source}) changed a field the read position depends on, so the old checkpoint is void. The CDC stream is paused and will not continue from the old high watermark. Details: {detail}. Request a DataInit (a source-only change may use SwitchSource to the new source instead); it starts a new epoch and resumes the stream."
                 ),
             ),
             (Self::ApprovalPending, AlertLang::ZhTw) => (
@@ -611,6 +633,9 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_oracle_rows_total",
     "dse_oracle_max_checks_total",
     "dse_oracle_max_unchanged_total",
+    "dse_source_up",
+    "dse_job_duration_seconds",
+    "dse_job_last_success_timestamp",
     "dse_stage_seconds",
     // dse-engine ops_metrics (rendered by the worker with the stage histograms)
     "dse_write_guard_lost_total",
@@ -660,6 +685,12 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         kind: Some(AlertKind::SuspectHole),
         severity: AlertSeverity::Warning,
         metrics: &["dse_table_suspect_holes"],
+    },
+    PrometheusAlert {
+        name: "DseTableHolesHigh",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_table_holes"],
     },
     PrometheusAlert {
         name: "DseTimeCaptureUnsettledBuckets",
@@ -792,7 +823,7 @@ mod tests {
             assert!(!en.message.is_empty());
             assert_ne!(zh.subject, en.subject);
         }
-        assert_eq!(codes.len(), 15);
+        assert_eq!(codes.len(), 16);
     }
 
     #[test]
@@ -814,6 +845,8 @@ mod tests {
     const RULE_TEMPLATE: &str =
         include_str!("../../../deploy/helm/dse/templates/prometheusrule.yaml");
     const STANDALONE_RULES: &str = include_str!("../../../deploy/monitoring/prometheus-rules.yaml");
+    const STANDALONE_K8S_RULES: &str =
+        include_str!("../../../deploy/monitoring/prometheus-rules-k8s.yaml");
 
     /// `(alert name, rule body up to the next alert)` pairs from a Prometheus rule YAML.
     fn parse_rules(src: &str) -> Vec<(String, String)> {
@@ -880,6 +913,7 @@ mod tests {
         for (source, rules) in [
             ("helm", template_rules()),
             ("standalone", parse_rules(STANDALONE_RULES)),
+            ("standalone-k8s", parse_rules(STANDALONE_K8S_RULES)),
         ] {
             for (name, body) in rules {
                 let expr = body
@@ -902,5 +936,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn standalone_leader_rule_is_k8s_only() {
+        let general: Vec<String> = parse_rules(STANDALONE_RULES)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!(!general.iter().any(|n| n == "DseLeaderMissing"));
+        let k8s: Vec<String> = parse_rules(STANDALONE_K8S_RULES)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(k8s, ["DseLeaderMissing"]);
     }
 }

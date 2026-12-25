@@ -515,7 +515,25 @@ impl ApprovalService {
                 "meta column changes need the 'dse meta rename' workflow".into(),
             ));
         }
-        repo.put_table(table, Some(expected)).await?;
+        // GC-02 / GA-C3: a change of where or how the table is read voids its checkpoint. The
+        // same write stores a re-initialization marker; the stream stays paused (DSE-016) until
+        // a DataInit (or, for a source-only change, a SwitchSource) starts a new epoch.
+        let changes = crate::models::identity_changes(&current.item, &table);
+        let fields = dse_core::identity::ReinitRequired::fields_needing_reinit(&changes);
+        if fields.is_empty() {
+            repo.put_table(table, Some(expected)).await?;
+        } else {
+            let marker = dse_core::identity::ReinitRequired {
+                state: dse_core::identity::ReinitState::Required,
+                fields,
+                source: table.source.clone(),
+                approval_id: Some(req.id),
+                requested_at: Some(Utc::now().to_rfc3339()),
+                reset_by_job: None,
+                reset_epoch: None,
+            };
+            repo.put_table_with_reinit(table, expected, marker).await?;
+        }
         Ok(())
     }
 
@@ -763,6 +781,12 @@ impl ApprovalService {
                     sync_mode.as_deref().unwrap_or("-")
                 )
             }
+            DangerousAction::RestoreBackup => format!(
+                "Swap the retained DataInit/Full backup {target}__shadow back into raw.{target} under the exclusive write gate, then replay the log batches after the batch boundary recorded at the original swap (last_batch={}); refused when the backup is gone or expired, no restore point was recorded, the epoch changed, or the log was purged past the needed point",
+                checkpoint_last_batch
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ),
             DangerousAction::RenameMetaColumns => format!(
                 "Rename metadata columns on {} under exclusive write gate (ALTER TABLE RENAME COLUMN + recreate raw_v + append revision); params={}",
                 target, params

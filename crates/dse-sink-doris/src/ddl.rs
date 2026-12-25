@@ -61,6 +61,69 @@ pub struct DdlOptions {
     pub replication_num: Option<u16>,
 }
 
+/// Largest explicit `BUCKETS` count accepted from configuration.
+pub const MAX_BUCKETS: u32 = 1024;
+
+/// Bucket count policy for new log/raw tables: a global default plus per-table overrides.
+///
+/// `None` means `BUCKETS AUTO` (production default). Single-BE dev/test setups set `1`
+/// explicitly (`DSE_DORIS_BUCKETS=1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BucketPolicy {
+    default: Option<u32>,
+    per_table: BTreeMap<String, Option<u32>>,
+}
+
+impl BucketPolicy {
+    /// Parse `"auto"` or a count in `1..=MAX_BUCKETS`.
+    pub fn parse_buckets(raw: &str) -> Result<Option<u32>> {
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+        match t.parse::<u32>() {
+            Ok(n) if (1..=MAX_BUCKETS).contains(&n) => Ok(Some(n)),
+            _ => Err(Error::InvalidInput(format!(
+                "invalid buckets '{raw}': expected 'auto' or 1..={MAX_BUCKETS}"
+            ))),
+        }
+    }
+
+    /// `default`: `"auto"`/count (absent = AUTO). `overrides`: `table=auto|N` pairs, comma separated.
+    pub fn parse(default: Option<&str>, overrides: Option<&str>) -> Result<Self> {
+        let default = match default.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => Self::parse_buckets(d)?,
+            None => None,
+        };
+        let mut per_table = BTreeMap::new();
+        for pair in overrides.unwrap_or("").split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (table, n) = pair.split_once('=').ok_or_else(|| {
+                Error::InvalidInput(format!("invalid table buckets '{pair}': expected table=N"))
+            })?;
+            let table = table.trim();
+            if table.is_empty() {
+                return Err(Error::InvalidInput(format!(
+                    "invalid table buckets '{pair}': empty table name"
+                )));
+            }
+            per_table.insert(table.to_string(), Self::parse_buckets(n)?);
+        }
+        Ok(Self { default, per_table })
+    }
+
+    /// Physical options for `table`.
+    pub fn options_for(&self, table: &str, replication_num: Option<u16>) -> DdlOptions {
+        DdlOptions {
+            buckets: self.per_table.get(table).copied().unwrap_or(self.default),
+            replication_num,
+        }
+    }
+}
+
 /// One expected column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedColumn {
@@ -483,6 +546,20 @@ impl TableDdl {
             .await
             .map_err(err)?;
         let create = create.map(|c| c.1).unwrap_or_default();
+        // GC-01: the raw key is identity. An existing raw table whose UNIQUE KEY differs from
+        // the configured key is reported; bootstrap refuses it (never altered here).
+        if let Some(actual_key) = parse_unique_key(&create) {
+            let expected_key = &self.binding.schema.unique_key;
+            if !same_key(expected_key, &actual_key) {
+                diffs.push(LayoutDiff {
+                    object: format!("{}.{}", b.raw_db, b.raw_table),
+                    column: None,
+                    what: UNIQUE_KEY_DIFF.into(),
+                    expected: expected_key.join(","),
+                    actual: actual_key.join(","),
+                });
+            }
+        }
         let want = format!(
             "\"function_column.sequence_col\" = \"{}\"",
             self.meta(MetaColumn::Seq)
@@ -531,6 +608,34 @@ impl TableDdl {
             diffs,
         })
     }
+}
+
+/// [`LayoutDiff::what`] of a raw table whose `UNIQUE KEY` differs from the expected key.
+pub const UNIQUE_KEY_DIFF: &str = "unique key";
+
+/// The `UNIQUE KEY(...)` columns of a `SHOW CREATE TABLE` text (`None`: not a unique-key
+/// table or not parseable).
+pub fn parse_unique_key(create: &str) -> Option<Vec<String>> {
+    let upper = create.to_ascii_uppercase();
+    let at = upper.find("UNIQUE KEY(")? + "UNIQUE KEY(".len();
+    let end = at + create[at..].find(')')?;
+    let cols: Vec<String> = create[at..end]
+        .split(',')
+        .map(|c| c.trim().trim_matches('`').trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect();
+    (!cols.is_empty()).then_some(cols)
+}
+
+/// Same key columns, ignoring case and order (a reordered `uk_cols` names the same key; the
+/// column order itself is reported as a `position` difference).
+fn same_key(expected: &[String], actual: &[String]) -> bool {
+    let norm = |v: &[String]| {
+        let mut v: Vec<String> = v.iter().map(|c| c.to_ascii_uppercase()).collect();
+        v.sort();
+        v
+    };
+    norm(expected) == norm(actual)
 }
 
 async fn exists(db: &str, table: &str, doris: &Doris) -> Result<ObjectState> {
@@ -695,6 +800,37 @@ mod tests {
     }
 
     #[test]
+    fn bucket_policy_defaults_to_auto_and_overrides_per_table() {
+        let p = BucketPolicy::parse(None, None).unwrap();
+        assert_eq!(p.options_for("T", Some(3)).buckets, None);
+        let auto_sql = ddl(false)
+            .with_options(p.options_for("LOT", Some(3)))
+            .log_sql()
+            .unwrap();
+        assert!(auto_sql.contains("BUCKETS AUTO"), "{auto_sql}");
+
+        let p = BucketPolicy::parse(Some("1"), Some("BIG=16, other=auto")).unwrap();
+        assert_eq!(p.options_for("X", None).buckets, Some(1));
+        assert_eq!(p.options_for("BIG", None).buckets, Some(16));
+        assert_eq!(p.options_for("other", None).buckets, None);
+        let sql = ddl(false)
+            .with_options(p.options_for("BIG", None))
+            .raw_sql()
+            .unwrap();
+        assert!(sql.contains("BUCKETS 16"), "{sql}");
+    }
+
+    #[test]
+    fn bucket_policy_rejects_bad_values() {
+        for bad in ["0", "-1", "1025", "x", ""] {
+            assert!(BucketPolicy::parse_buckets(bad).is_err(), "{bad}");
+        }
+        assert!(BucketPolicy::parse(None, Some("t")).is_err());
+        assert!(BucketPolicy::parse(None, Some("=4")).is_err());
+        assert!(BucketPolicy::parse(Some("abc"), None).is_err());
+    }
+
+    #[test]
     fn ddl_golden_renamed_names() {
         let d = ddl(true).with_options(DdlOptions {
             buckets: Some(4),
@@ -737,6 +873,30 @@ mod tests {
                 .iter()
                 .all(|c| !c.starts_with("__"))
         );
+    }
+
+    #[test]
+    fn unique_key_is_parsed_from_show_create_table() {
+        let create = "CREATE TABLE `lot` (\n  `LOT_ID` varchar(64) NOT NULL,\n  `SEQ_NO` bigint NOT NULL\n) ENGINE=OLAP\nUNIQUE KEY(`LOT_ID`, `SEQ_NO`)\nDISTRIBUTED BY HASH(`LOT_ID`, `SEQ_NO`) BUCKETS 8";
+        assert_eq!(
+            parse_unique_key(create),
+            Some(vec!["LOT_ID".to_string(), "SEQ_NO".to_string()])
+        );
+        assert_eq!(
+            parse_unique_key("CREATE TABLE t (a int) DUPLICATE KEY(`a`)"),
+            None
+        );
+        assert_eq!(parse_unique_key(""), None);
+        assert!(same_key(&["lot_id".into()], &["LOT_ID".into()]));
+        assert!(same_key(
+            &["SEQ_NO".into(), "LOT_ID".into()],
+            &["LOT_ID".into(), "SEQ_NO".into()]
+        ));
+        assert!(!same_key(&["SEQ_NO".into()], &["LOT_ID".into()]));
+        assert!(!same_key(
+            &["LOT_ID".into()],
+            &["LOT_ID".into(), "SEQ_NO".into()]
+        ));
     }
 
     #[test]

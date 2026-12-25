@@ -6,6 +6,7 @@ tests:
     input_series:
       - {series: 'dse_table_lag_seconds{table="orders"}', values: '30x65'}
       - {series: 'dse_table_suspect_holes{table="orders"}', values: '0x65'}
+      - {series: 'dse_table_holes{table="orders"}', values: '10x65'}
       - {series: 'dse_switch_hole_open_seconds{table="orders"}', values: '120x65'}
       - {series: 'dse_worker_heartbeat_age_seconds{worker="w1"}', values: '3x65'}
       - {series: 'dse_worker_heartbeat_age_seconds{worker="w2"}', values: '5x65'}
@@ -33,6 +34,7 @@ tests:
     input_series:
       - {series: 'dse_table_lag_seconds{table="orders"}', values: '4200x65'}
       - {series: 'dse_table_suspect_holes{table="orders"}', values: '2x65'}
+      - {series: 'dse_table_holes{table="orders"}', values: '150x65'}
       - {series: 'dse_switch_hole_open_seconds{table="orders"}', values: '4800x65'}
       - {series: 'dse_worker_heartbeat_age_seconds{worker="w1"}', values: '90x65'}
       - {series: 'dse_worker_splits_total{worker="w1",outcome="failed"}', values: '0+1x65'}
@@ -57,6 +59,8 @@ tests:
           - labels: 'ALERTS{alertname="DseTableStuck",alertstate="firing",severity="critical",table="orders"}'
             value: 1
           - labels: 'ALERTS{alertname="DseSuspectHoles",alertstate="firing",severity="warning",dse_code="DSE-002",table="orders"}'
+            value: 1
+          - labels: 'ALERTS{alertname="DseTableHolesHigh",alertstate="firing",severity="warning",table="orders"}'
             value: 1
           - labels: 'ALERTS{alertname="DseSplitFailures",alertstate="firing",severity="warning",worker="w1"}'
             value: 1

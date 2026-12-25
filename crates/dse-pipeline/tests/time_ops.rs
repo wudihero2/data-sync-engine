@@ -152,6 +152,13 @@ impl H {
         );
         // The manual clock jumps: keep leases and gate slots alive across the jumps.
         cluster.settings.lease_ttl = Duration::from_secs(24 * 3600);
+        // The write-gate drain deadline counts this clock too (`WriteGate::acquire_exclusive`),
+        // and the tests advance it 1 s per step of a few real milliseconds. The default 5 s was
+        // about 12 ms of real time, less than one 20 ms drain poll: a DataInit swap racing the
+        // stream's applies on another worker failed with Busy unless its first poll found
+        // every slot free. Ten minutes of this clock is a few real seconds; the wall bound
+        // and each test's own step limit still end a stuck drain.
+        cluster.settings.drain_timeout = Duration::from_secs(600);
         cluster.settings.config_watch_interval = Duration::ZERO;
         let sides = Arc::new(FakeSides {
             oracle: Mutex::new(a.clone()),

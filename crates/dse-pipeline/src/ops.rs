@@ -391,6 +391,7 @@ async fn execute_with_lease(
             .await?;
             Ok(json!({"repair_id": id, "rowids": rowids.len(), "epoch": s.epoch}))
         }
+        OpRequest::Reinit { source } => reinit_checkpoint(ctx, table, id, source, lease).await,
         OpRequest::Rename {
             next,
             from_version,
@@ -530,4 +531,94 @@ pub(crate) async fn owner_exists(ctx: &PipelineContext, table: &str) -> Result<b
 #[allow(dead_code)]
 pub(crate) async fn lease_for(ctx: &PipelineContext, table: &str) -> Result<EnumeratorLease> {
     acquire_lease(ctx, table).await
+}
+
+/// Re-initialization (see [`OpRequest::Reinit`]): reload the table from its configuration (so a
+/// new `cdc_table`, `src_table`, `mode` or `source` is registered without a worker restart),
+/// then start epoch `old + 1` on `source` with an empty position: `hw = 0`, no holes, no
+/// time-capture state, no incremental watermark, no rewind barrier. Every `__seq` of the new
+/// epoch is above every `__seq` of the old one, so rows of the old mode or source can never win
+/// over new rows in raw (GA-C3). Idempotent: a re-run of the same operation id finds its epoch.
+async fn reinit_checkpoint(
+    ctx: &PipelineContext,
+    table: &str,
+    id: &str,
+    source: &str,
+    lease: &EnumeratorLease,
+) -> Result<Value> {
+    if let Some(watch) = ctx.config_watch.clone() {
+        watch.reload(ctx, table).await?;
+    }
+    ctx.source(source)?;
+    let entry = ctx.table(table)?;
+    let cp = crate::stream::load_checkpoint(ctx, table, &entry.source).await?;
+    let ctl = ctx.control.load(table).await?;
+    if ctl
+        .epochs
+        .get(&cp.epoch)
+        .is_some_and(|e| e.op.as_deref() == Some(id))
+    {
+        ctx.refresh_table(table).await?;
+        return Ok(json!({"epoch": cp.epoch, "source": source, "already_done": true}));
+    }
+    let old_epoch = cp.epoch;
+    let new_epoch = old_epoch
+        .checked_add(1)
+        .ok_or_else(|| Error::InvalidInput(format!("{table}: epoch overflow")))?;
+    // The control record first (like SwitchSource): a crash before the checkpoint save leaves
+    // an entry for an epoch the table never reached, which a re-run overwrites.
+    let op = id.to_string();
+    let src = source.to_string();
+    ctx.control
+        .update(table, |c| {
+            c.epochs.insert(
+                new_epoch,
+                crate::control::EpochStart {
+                    source: src.clone(),
+                    start_serial: 1,
+                    op: Some(op.clone()),
+                },
+            );
+            c.coverage = None;
+            c.dual_apply = None;
+            Ok(())
+        })
+        .await?;
+    let s = edit_checkpoint_with(ctx, table, source, lease, |s| {
+        *s = reset_position(s, source, new_epoch);
+        Ok(())
+    })
+    .await?;
+    ctx.refresh_table(table).await?;
+    tracing::warn!(
+        table,
+        old_epoch,
+        new_epoch,
+        source,
+        "re-initialization: the old checkpoint is void; the stream restarts from serial 0"
+    );
+    Ok(json!({
+        "old_epoch": old_epoch,
+        "epoch": s.epoch,
+        "source": source,
+        "hw": s.hw,
+        "already_done": false,
+    }))
+}
+
+/// A fresh position on `source` in `epoch`. Only the per-table batch id counters (log batch ids
+/// must never repeat) and the switch-hole audit trail survive.
+pub(crate) fn reset_position(
+    old: &TableCheckpointState,
+    source: &str,
+    epoch: u32,
+) -> TableCheckpointState {
+    TableCheckpointState {
+        source_name: source.to_string(),
+        epoch,
+        last_batch_id: old.last_batch_id,
+        applied_batch_id: old.applied_batch_id,
+        switch_hole_audit: old.switch_hole_audit.clone(),
+        ..TableCheckpointState::default()
+    }
 }

@@ -278,6 +278,7 @@ const ROUTES: &[RouteCase] = &[
         Perm::Operate,
         &[],
     ),
+    page("/dq", "/dq", Perm::Any),
     page("/jobs", "/jobs", Perm::Any),
     form("/jobs/{id}/rerun", "/jobs/90001/rerun", Perm::Operate, &[]),
     page("/cluster", "/cluster", Perm::Any),
@@ -453,6 +454,7 @@ async fn seed(env: &TestEnv) -> Fixture {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            number_overrides: Default::default(),
         },
         None,
     )

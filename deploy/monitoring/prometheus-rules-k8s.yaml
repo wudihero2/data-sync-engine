@@ -1,0 +1,15 @@
+# Apply ONLY when coordination.mode=k8s, next to prometheus-rules.yaml.
+# pg/local deployments export no dse_leader series, so this rule would fire forever there;
+# the Helm chart renders it under the same condition.
+groups:
+  - name: dse.leader_k8s
+    rules:
+      - alert: DseLeaderMissing
+        expr: (sum(dse_leader{mode="k8s"}) or vector(0)) == 0
+        for: 2m
+        labels:
+          severity: critical
+          dse_code: DSE-006
+        annotations:
+          summary: "No dse worker holds the K8s coordination leadership"
+          description: "sum(dse_leader{mode=\"k8s\"}) is 0: leases, the work queue and checkpoints are served by the leader, so dispatch stops until one is elected. Check the Lease object and the worker logs (docs/runbook.md 3.1)."
