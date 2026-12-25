@@ -522,7 +522,16 @@ async fn overview_jobs_cluster_render_live_state_and_schedule_run_now_enqueues_w
     let v2 = env.state.config_repo.config_version().await.unwrap();
     let audit2 = env.state.audit.count().await.unwrap();
     assert!(v2 > v1, "creating table must bump config_version");
-    assert_eq!(audit2, audit1 + 1);
+    // The table plus its two default reconcile schedules, each audited.
+    assert_eq!(audit2, audit1 + 3);
+    let entries = env.state.audit.list(10).await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.action == "schedule.create" && e.target.starts_with("lot_hist_reconcile_"))
+            .count(),
+        2
+    );
 
     // Create schedule -> bumps config_version & writes audit
     let sch_form = form_encode(&[

@@ -198,6 +198,10 @@ pub struct ReconcileParams {
     pub window_minutes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_keys: Option<u64>,
+    /// With `window_minutes`: start at the purged bound instead of refusing a window that
+    /// reaches before it (the default daily schedule, when retention is under one day).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clamp_to_retention: bool,
 }
 
 /// DQ check kinds selectable inside [`DqParams`].
@@ -1002,6 +1006,7 @@ mod tests {
                 JobAction::Reconcile(ReconcileParams {
                     window_minutes: Some(60),
                     max_keys: Some(10_000),
+                    clamp_to_retention: false,
                 }),
             )
             .with_schedule("reconcile_5m", Some(now)),

@@ -25,7 +25,9 @@ struct NoSides;
 #[async_trait::async_trait]
 impl ReconcileSides for NoSides {
     async fn sides(&self, _: &TableEntry, _: u32) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
-        panic!("reconcile must be refused before reading anything")
+        Err(dse_core::Error::InvalidInput(
+            "reconcile sides reached".into(),
+        ))
     }
 }
 
@@ -392,6 +394,21 @@ async fn replay_modes_and_purge_guard() {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("purged bound"), "{e}");
+    // The default daily schedule clamps to the bound instead of failing every day: it gets
+    // past the refusal and only stops at the (absent) sides.
+    let e = run_reconcile(
+        &h.ctx,
+        T,
+        &ReconcileParams {
+            window_minutes: Some(600),
+            clamp_to_retention: true,
+            ..Default::default()
+        },
+        9,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("sides reached"), "{e}");
     // From the bound on is allowed.
     let ctx = h.ctx.clone();
     stepping(&s, async move {
@@ -716,6 +733,7 @@ async fn reconcile_persists_last_reconciled_serial_and_marks_max_keys_truncated_
         &ReconcileParams {
             window_minutes: None,
             max_keys: Some(5),
+            ..Default::default()
         },
         12,
     )

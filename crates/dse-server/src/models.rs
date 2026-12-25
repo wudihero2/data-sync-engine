@@ -514,19 +514,26 @@ fn stable_name_hash(name: &str) -> u64 {
     })
 }
 
-/// `(name suffix, cron with seconds, window_minutes)` of the default Reconcile schedules of a
-/// CDC table, staggered per table so N tables do not hit Oracle and Doris in the same second:
+/// `(name suffix, cron with seconds, params)` of the default Reconcile schedules of a CDC table.
+/// The 5-minute one has no `window_minutes`: it resumes from the persisted reconcile watermark,
+/// which only a non-windowed run creates and advances (time-mode Oracle CDC purge waits on it).
+/// The daily one re-checks the last 24 hours, clamped to the purged bound (retention may be
+/// shorter than a day). Staggered per table, staggered per table so N tables do not hit Oracle and Doris in the same second:
 /// the 5-minute one fires at minute `o` of every 5 (o in 0..5) and second `s` (0..60); the daily
 /// one at a minute in 03:00-03:59 and a second, all derived from a stable hash of the name.
-pub fn default_reconcile_schedules(table: &str) -> [(&'static str, String, u64); 2] {
+pub fn default_reconcile_schedules(table: &str) -> [(&'static str, String, Option<Value>); 2] {
     let h = stable_name_hash(table);
     let offset = h % 5;
     let sec = (h / 5) % 60;
     let daily_min = (h / 300) % 60;
     let daily_sec = (h / 18_000) % 60;
     [
-        ("5m", format!("{sec} {offset}-59/5 * * * *"), 5),
-        ("daily", format!("{daily_sec} {daily_min} 3 * * *"), 1440),
+        ("5m", format!("{sec} {offset}-59/5 * * * *"), None),
+        (
+            "daily",
+            format!("{daily_sec} {daily_min} 3 * * *"),
+            Some(serde_json::json!({"window_minutes": 1440, "clamp_to_retention": true})),
+        ),
     ]
 }
 
@@ -648,6 +655,9 @@ impl ScheduleConfig {
                     }
                     if let Some(m) = params.get("max_keys").and_then(Value::as_u64) {
                         rec.max_keys = Some(m);
+                    }
+                    if let Some(c) = params.get("clamp_to_retention").and_then(Value::as_bool) {
+                        rec.clamp_to_retention = c;
                     }
                 }
                 // Scheduled purges are log partition retention only; raw, Oracle CDC and
@@ -1057,7 +1067,7 @@ impl ConfigRepo {
             return Ok(Vec::new());
         }
         let mut created = Vec::new();
-        for (suffix, cron, window) in default_reconcile_schedules(&table.name) {
+        for (suffix, cron, params) in default_reconcile_schedules(&table.name) {
             let name = format!("{}_reconcile_{suffix}", table.name);
             if self.get_schedule(&name).await?.is_some() {
                 continue;
@@ -1071,7 +1081,7 @@ impl ConfigRepo {
                 misfire_policy: "skip".into(),
                 overlap_policy: "skip".into(),
                 paused: false,
-                params: Some(serde_json::json!({"window_minutes": window})),
+                params,
             };
             match self.put_schedule(item, None).await {
                 Ok(_) => created.push(name),
@@ -1761,7 +1771,20 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(five.item.params.as_ref().unwrap()["window_minutes"], 5);
+        // Not windowed: only such a run creates the reconcile watermark (purge waits on it).
+        assert!(five.item.params.is_none());
+        let spec = five.item.build_job_spec("lot", None).unwrap();
+        assert!(
+            matches!(spec.action, dse_jobs::JobAction::Reconcile(ref r) if r.window_minutes.is_none())
+        );
+        let daily = repo
+            .get_schedule("lot_reconcile_daily")
+            .await
+            .unwrap()
+            .unwrap();
+        let spec = daily.item.build_job_spec("lot", None).unwrap();
+        assert!(matches!(spec.action, dse_jobs::JobAction::Reconcile(ref r)
+            if r.window_minutes == Some(1440) && r.clamp_to_retention));
         assert_eq!(five.item.sync_table.as_deref(), Some("lot"));
         // Operator edits survive a second call (idempotent, never overwrites).
         let mut edited = five.item.clone();
@@ -1805,8 +1828,8 @@ mod tests {
         );
         for i in 0..300 {
             let t = format!("tbl_{i}");
-            let [(_, five, w5), (_, daily, w1440)] = default_reconcile_schedules(&t);
-            assert_eq!((w5, w1440), (5, 1440));
+            let [(_, five, p5), (_, daily, p1440)] = default_reconcile_schedules(&t);
+            assert!(p5.is_none() && p1440.is_some());
             let f1 = next_fire(&five, "UTC", from).unwrap();
             let f2 = next_fire(&five, "UTC", f1).unwrap();
             assert_eq!((f2 - f1).num_seconds(), 300, "{five}");

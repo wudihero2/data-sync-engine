@@ -732,13 +732,23 @@ fn shadow_generation(cfg: &FullJobConfig) -> String {
     format!("{}-{token}-{nanos}-{seq}", cfg.job_id)
 }
 
-/// What the shadow table must hold before a Full swap.
+/// What the shadow table must hold before a swap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowExpectation {
-    /// A fresh shadow filled completely by one run: count equals the rows written.
-    Exactly(u64),
+    /// A fresh shadow filled by one run that wrote `written` rows (the sum the writer
+    /// reported). The shadow is a unique-key table: a row read twice (moved or deleted and
+    /// re-inserted between two splits of a non-flashback snapshot) merges into one, so a
+    /// shortfall of up to [`snapshot_dup_slack`] rows is normal; more rows than written are
+    /// normal too (a split whose load committed but was retried after the live row changed).
+    /// A larger shortfall means rows are missing.
+    Snapshot { written: u64 },
     /// A resumed run (earlier chunks were written by another process): at least this many.
     AtLeast(u64),
+}
+
+/// Rows a unique-key shadow may hold fewer than were written (`0.01 %`, at least 16).
+pub fn snapshot_dup_slack(written: u64) -> u64 {
+    (written / 10_000).max(16)
 }
 
 /// Pure comparison behind [`FullJob::check_shadow_before_swap`].
@@ -748,15 +758,38 @@ pub fn verify_shadow_count(
     expected: ShadowExpectation,
 ) -> Result<()> {
     let ok = match expected {
-        ShadowExpectation::Exactly(n) => shadow_rows == n,
+        ShadowExpectation::Snapshot { written } => {
+            shadow_rows.saturating_add(snapshot_dup_slack(written)) >= written
+        }
         ShadowExpectation::AtLeast(n) => shadow_rows >= n,
     };
     if ok {
         return Ok(());
     }
     Err(Error::Backend(format!(
-        "FullFinalize count check failed for '{table}': shadow has {shadow_rows} rows, expected {expected:?}; swap refused, the live raw table is untouched"
+        "shadow count check failed for '{table}': shadow has {shadow_rows} rows, expected {expected:?}; swap refused, the live raw table is untouched"
     )))
+}
+
+/// Count the shadow of `table`, compare it with `expected`, and refuse an empty shadow over a
+/// non-empty live table (a source read that returned nothing must not wipe the table). Returns
+/// the shadow row count.
+pub async fn check_shadow_count(
+    table: &str,
+    swap_target: &dyn SwapTarget,
+    expected: ShadowExpectation,
+) -> Result<u64> {
+    let shadow_rows = swap_target.count_rows(table, RawTarget::Shadow).await?;
+    verify_shadow_count(table, shadow_rows, expected)?;
+    if shadow_rows == 0 {
+        let live = swap_target.count_rows(table, RawTarget::Live).await?;
+        if live > 0 {
+            return Err(Error::Backend(format!(
+                "shadow count check failed for '{table}': the shadow is empty but live holds {live} rows; swap refused, the live raw table is untouched"
+            )));
+        }
+    }
+    Ok(shadow_rows)
 }
 
 pub struct FullJob;
@@ -1089,7 +1122,7 @@ impl FullJob {
     /// Note: `finalize` is handed only a lower bound (`expected_min_rows`); it cannot know the
     /// exact written count because the chunks may have been written by other processes or by an
     /// earlier attempt. Callers that ran every chunk themselves (`run_to_completion`, the
-    /// DataInit Full+Incr path) call [`Self::check_shadow_before_swap`] with `Exactly(n)` first.
+    /// DataInit Full+Incr path) call [`Self::check_shadow_before_swap`] with `Snapshot { written }` first.
     /// `FullFinalize`: verify shadow completeness against expected row count, acquire exclusive
     /// `WriteGate`, perform atomic shadow swap, release gate, and return backup retention record.
     pub async fn finalize(
@@ -1139,11 +1172,7 @@ impl FullJob {
         swap_target: &dyn SwapTarget,
         expected: ShadowExpectation,
     ) -> Result<u64> {
-        let shadow_rows = swap_target
-            .count_rows(&cfg.table, RawTarget::Shadow)
-            .await?;
-        verify_shadow_count(&cfg.table, shadow_rows, expected)?;
-        Ok(shadow_rows)
+        check_shadow_count(&cfg.table, swap_target, expected).await
     }
 
     /// Convenience helper running `plan_and_enqueue` -> all chunks -> `finalize`.
@@ -1165,16 +1194,18 @@ impl FullJob {
         let label = format!("Full {} job {}", cfg.table, cfg.job_id);
         let total_rows =
             Self::run_all_chunks(cfg, &snap, &source, &raw_writer, reader, &label).await?;
-        // The shadow was prepared empty by `plan_and_enqueue` and every split ran in this call,
-        // so its count must equal the rows written exactly (a resumed run uses `AtLeast`).
+        // The shadow was prepared empty by `plan_and_enqueue` and every split ran in this call.
+        // `finalize` gets no lower bound: the tolerant check above already decided.
         Self::check_shadow_before_swap(
             cfg,
             swap_target.as_ref(),
-            ShadowExpectation::Exactly(total_rows),
+            ShadowExpectation::Snapshot {
+                written: total_rows,
+            },
         )
         .await?;
         let (swap_receipt, retention) =
-            Self::finalize(cfg, total_rows, swap_target.as_ref(), write_gate, clock).await?;
+            Self::finalize(cfg, 0, swap_target.as_ref(), write_gate, clock).await?;
         if let Some(log) = &snap.log {
             log.finish().await;
         }
@@ -1226,6 +1257,8 @@ pub struct DataInitCdcSession {
     snapshot_max_serial: u64,
     epoch: u32,
     pending_splits: Vec<Split>,
+    /// Rows the snapshot writer reported so far (checked against the shadow before catch-up).
+    snapshot_rows: u64,
     dual_apply: Arc<Mutex<DualApplyState>>,
     swap_time_ms: Option<i64>,
     swap_receipt: Option<SwapReceipt>,
@@ -1254,6 +1287,7 @@ impl DataInitCdcSession {
             snapshot_max_serial: 0,
             epoch,
             pending_splits,
+            snapshot_rows: 0,
             dual_apply: cdc.dual_apply_handle(),
             swap_time_ms: None,
             swap_receipt: None,
@@ -1323,11 +1357,20 @@ impl DataInitCdcSession {
                         &batches,
                         |b| Ok(vec![snapshot_seq; b.num_rows()]),
                     )? {
-                        raw_writer.write_raw(&batch).await?;
+                        self.snapshot_rows += raw_writer.write_raw(&batch).await?;
                     }
                     self.pending_splits.pop();
                 }
                 if self.pending_splits.is_empty() {
+                    // The shadow holds only the snapshot now: it must not be short or empty.
+                    check_shadow_count(
+                        &self.cfg.table,
+                        swap_target,
+                        ShadowExpectation::Snapshot {
+                            written: self.snapshot_rows,
+                        },
+                    )
+                    .await?;
                     self.snapshot_max_serial =
                         source.max_serial_id(&self.cfg.table).await?.unwrap_or(0);
                     self.phase = DataInitPhase::CatchUp;
@@ -1523,13 +1566,15 @@ impl DataInitIncrJob {
         let label = format!("DataInit {} job {}", full_cfg.table, full_cfg.job_id);
         let snapshot_rows =
             FullJob::run_all_chunks(full_cfg, &snap, &source, &raw_writer, reader, &label).await?;
-        // The shadow was just prepared empty and holds only the snapshot here, so its count
-        // must equal the rows written. After the catch-up round it cannot be compared any
-        // more (catch-up upserts add keys and soft-delete others), hence the check is here.
+        // The shadow was just prepared empty and holds only the snapshot here. After the
+        // catch-up round it cannot be compared any more (catch-up upserts add keys and
+        // soft-delete others), hence the check is here and `finalize` below gets no bound.
         FullJob::check_shadow_before_swap(
             full_cfg,
             swap_target.as_ref(),
-            ShadowExpectation::Exactly(snapshot_rows),
+            ShadowExpectation::Snapshot {
+                written: snapshot_rows,
+            },
         )
         .await?;
 
@@ -1557,7 +1602,7 @@ impl DataInitIncrJob {
         // 4. Exclusive WriteGate -> swap -> record retention -> set watermark = W - overlap
         let (receipt, retention) = FullJob::finalize(
             full_cfg,
-            snapshot_rows,
+            0,
             swap_target.as_ref(),
             write_gate,
             clock,

@@ -42,9 +42,18 @@ pub struct DorisLogSide {
 
 impl DorisLogSide {
     pub fn new(pool: Pool, binding: &ReconcileBinding) -> Result<Self> {
+        Self::new_from(pool, binding, None)
+    }
+
+    /// Only log rows dated `date_from` or later are read (partition pruning).
+    pub fn new_from(
+        pool: Pool,
+        binding: &ReconcileBinding,
+        date_from: Option<chrono::NaiveDate>,
+    ) -> Result<Self> {
         Ok(Self {
             pool,
-            table: KeyTable::doris(binding)?,
+            table: KeyTable::doris_from(binding, date_from)?,
         })
     }
 }

@@ -1537,6 +1537,22 @@ struct ReconcileWatermark {
     epoch: u32,
     /// Exclusive: every serial `< reconciled_through` in `epoch` has been reconciled.
     reconciled_through: u64,
+    /// Source clock (ms) when the watermark was last advanced: serials from `reconciled_through`
+    /// on were created after (roughly) this time, which bounds the log `cdc_date` partitions
+    /// the next run has to read. Absent in watermarks written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at_ms: Option<i64>,
+}
+
+/// Days of slack below the known start time of a reconcile range when it is turned into a
+/// `__cdc_date` lower bound (late commits and clock skew); a row older than this is only
+/// reported as missing and re-read, never lost.
+const LOG_DATE_SLACK_DAYS: i64 = 2;
+
+/// The `__cdc_date` lower bound for log rows created at or after `start_ms`.
+fn log_date_lower_bound(start_ms: i64) -> Option<chrono::NaiveDate> {
+    DateTime::<Utc>::from_timestamp_millis(start_ms)
+        .map(|t| t.date_naive() - chrono::Days::new(LOG_DATE_SLACK_DAYS as u64))
 }
 
 fn reconcile_watermark_key(table: &str) -> String {
@@ -1566,6 +1582,7 @@ async fn save_reconcile_watermark(
     epoch: u32,
     rep: &ReconcileReport,
     explicit_window: bool,
+    now_ms: i64,
 ) -> Result<()> {
     let key = reconcile_watermark_key(table);
     for attempt in 0..2 {
@@ -1578,6 +1595,7 @@ async fn save_reconcile_watermark(
                 ReconcileWatermark {
                     epoch,
                     reconciled_through: rep.reconciled_through,
+                    at_ms: Some(now_ms),
                 }
             }
             Some(prev) => {
@@ -1589,6 +1607,12 @@ async fn save_reconcile_watermark(
                     ReconcileWatermark {
                         epoch,
                         reconciled_through: rep.reconciled_through,
+                        // A regression keeps the older time so the next run reads back that far.
+                        at_ms: if regression_found {
+                            prev.at_ms
+                        } else {
+                            Some(now_ms)
+                        },
                     }
                 } else {
                     return Ok(());
@@ -1648,7 +1672,7 @@ pub async fn run_reconcile(
     let (epoch, hw, holes) = cdc_position(ctx, &entry).await?;
     let bounds = ctx.hooks.purge.bounds_for_epoch(table, epoch).await?;
     let floor = entry.epoch_start_serial.unwrap_or(1).max(1);
-    let requested_time = params.window_minutes.map(|m| {
+    let mut requested_time = params.window_minutes.map(|m| {
         source
             .current_time_ms()
             .saturating_sub(i64::try_from(m.saturating_mul(60_000)).unwrap_or(i64::MAX))
@@ -1656,7 +1680,10 @@ pub async fn run_reconcile(
     if let (Some(start), Some(bound)) = (requested_time, bounds.log_time_ms)
         && start < bound
     {
-        return Err(refuse("reconcile window", start, bound));
+        if !params.clamp_to_retention {
+            return Err(refuse("reconcile window", start, bound));
+        }
+        requested_time = Some(bound);
     }
     let from_time_ms = requested_time.or(bounds.log_time_ms);
     let base_from = match from_time_ms {
@@ -1666,6 +1693,7 @@ pub async fn run_reconcile(
                 .await?
                 .unwrap_or(hw + 1);
             if requested_time.is_some()
+                && !params.clamp_to_retention
                 && let Some(b) = bounds.cdc_serial
                 && s < b
             {
@@ -1675,13 +1703,21 @@ pub async fn run_reconcile(
         }
         None => bounds.cdc_serial.unwrap_or(1).max(floor),
     };
+    let mut watermark_at_ms = None;
     let from = if requested_time.is_none() {
         let (_, wm) = load_reconcile_watermark(ctx, table).await?;
-        wm.filter(|w| w.epoch == epoch)
-            .map_or(base_from, |w| base_from.max(w.reconciled_through))
+        let wm = wm.filter(|w| w.epoch == epoch);
+        watermark_at_ms = wm.and_then(|w| w.at_ms);
+        wm.map_or(base_from, |w| base_from.max(w.reconciled_through))
     } else {
         base_from
     };
+    // Doris prunes the log's daily partitions only with a `cdc_date` bound: use the window
+    // start, else the time the watermark was advanced, else the purged bound; none: no bound.
+    let log_date_from = requested_time
+        .or(watermark_at_ms)
+        .or(from_time_ms)
+        .and_then(log_date_lower_bound);
     let mut req = ReconcileRequest::new(
         SerialRange::new(from.min(hw + 1), hw + 1),
         ctx.settings.reconcile_bucket_size,
@@ -1689,7 +1725,7 @@ pub async fn run_reconcile(
     );
     req.open_holes = holes;
     req.purge_bound = bounds.cdc_serial;
-    let (oracle, log) = sides.sides(&entry, epoch).await?;
+    let (oracle, log) = sides.sides_from(&entry, epoch, log_date_from).await?;
     let mut rep = reconcile(oracle.as_ref(), log.as_ref(), &req).await?;
 
     let mut serials: BTreeSet<u64> = rep.missing_keys.iter().map(|k| k.serial).collect();
@@ -1740,7 +1776,15 @@ pub async fn run_reconcile(
         )
         .await?;
     }
-    save_reconcile_watermark(ctx, table, epoch, &rep, requested_time.is_some()).await?;
+    save_reconcile_watermark(
+        ctx,
+        table,
+        epoch,
+        &rep,
+        requested_time.is_some(),
+        source.current_time_ms(),
+    )
+    .await?;
     let clean = rep.is_clean() && !truncated;
     Ok(ReconcileOutcome {
         summary: format!(
@@ -1918,6 +1962,17 @@ mod tests {
         .unwrap();
         check_incr_dst_overlap(&incr_schema(DataType::Int64, Some(la)), short, false, 2026)
             .unwrap();
+    }
+
+    #[test]
+    fn log_date_bound_leaves_slack_and_watermarks_stay_compatible() {
+        // 2026-12-25T10:00:00Z minus two days.
+        let ms = 1_798_192_800_000;
+        assert_eq!(log_date_lower_bound(ms).unwrap().to_string(), "2026-12-23");
+        // A watermark written before `at_ms` existed still decodes (no pruning then).
+        let old: ReconcileWatermark =
+            serde_json::from_str(r#"{"epoch":1,"reconciled_through":9}"#).unwrap();
+        assert_eq!(old.at_ms, None);
     }
 
     #[test]

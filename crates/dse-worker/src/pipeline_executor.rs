@@ -1758,6 +1758,15 @@ impl ReconcileSides for DynamicReconcileSides {
         entry: &TableEntry,
         epoch: u32,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+        self.sides_from(entry, epoch, None).await
+    }
+
+    async fn sides_from(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+        log_date_from: Option<chrono::NaiveDate>,
+    ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
         let source = self.loader.get_or_load_source(&entry.source).await?;
         let (owner, cdc, cols) = entry.cdc_tables.get(&entry.source).ok_or_else(|| {
             Error::InvalidInput(format!(
@@ -1778,7 +1787,7 @@ impl ReconcileSides for DynamicReconcileSides {
         let reconcile_slot = self.loader.acquire_doris_reconcile_slot().await?;
         let oracle_slot = self.loader.acquire_oracle_slot(&entry.source).await?;
         let oracle = OracleCdcSide::connect(source.client().connector(), &binding).await?;
-        let log = DorisLogSide::new(self.doris.sql.clone(), &binding)?;
+        let log = DorisLogSide::new_from(self.doris.sql.clone(), &binding, log_date_from)?;
         Ok((
             Box::new(GuardedKeySide {
                 inner: Box::new(oracle),

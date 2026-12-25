@@ -433,7 +433,7 @@ async fn steps(
         .plan_snapshot_splits(job_id, table, target_splits.max(1))
         .await?;
     let snapshot_seq = schema.snapshot_seq(epoch)?;
-    write_snapshot(
+    let snapshot_rows = write_snapshot(
         ctx,
         &schema,
         &source,
@@ -442,6 +442,16 @@ async fn steps(
         epoch,
         snapshot_seq,
         job_id,
+    )
+    .await?;
+    // The shadow holds only the snapshot so far: refuse to go on (and later swap) if it is
+    // short of what was written, or empty over a populated live table.
+    dse_engine::check_shadow_count(
+        table,
+        swap.as_ref(),
+        dse_engine::ShadowExpectation::Snapshot {
+            written: snapshot_rows,
+        },
     )
     .await?;
     // Catch-up target. Serial: the snapshot's MAX(SERIAL_ID). Time capture: the source clock
