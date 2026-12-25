@@ -1121,11 +1121,8 @@ async fn repair_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: St
     })
     .await
     .unwrap();
-    let h = CdcHandle::start(&ctx, &table, CdcStreamParams::default(), 1)
-        .await
-        .unwrap();
-    let (h2, ctx2) = (Arc::clone(&h), ctx.clone());
-    let stream = tokio::spawn(async move { h2.run(&ctx2).await });
+    // Rows near now before the stream starts: its first probe sees them, so it cannot skip the
+    // empty spans in one step and must read every 30 s span (the path that used to stall).
     let (e2, t2) = (Arc::clone(&env), tr.clone());
     tokio::task::spawn_blocking(move || {
         let c = owner_conn(&e2);
@@ -1137,15 +1134,38 @@ async fn repair_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: St
     })
     .await
     .unwrap();
-    // Wait until the stream passed 400 s back by more than the settle window.
+    let h = CdcHandle::start(&ctx, &table, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let (h2, ctx2) = (Arc::clone(&h), ctx.clone());
+    let stream = tokio::spawn(async move { h2.run(&ctx2).await });
+    // Wait until the saved checkpoint passed 400 s back by more than the settle window. Bound:
+    // 18 spans of 30 s (max_span) from now - 600 s, each one probe plus one capped estimate,
+    // back to back because a catching-up step is not idle (well under a second in memory), then
+    // the checkpoint save: every `checkpoint_interval` (5 s), on a step that may sit one idle
+    // back-off (at most 5 s) later. About 11 s at worst; 30 s leaves room for a loaded container.
+    // Before the fix each empty span cost an idle back-off of up to 5 s (minutes in total).
     let caught_up = Instant::now();
+    let mut in_memory = None;
     loop {
+        if in_memory.is_none()
+            && h.lock().await.as_ref().is_some_and(|j| {
+                j.time_capture_state()
+                    .is_some_and(|s| s.hw_ts_micros > now - 60_000_000)
+            })
+        {
+            in_memory = Some(caught_up.elapsed());
+        }
         let cp = ctx.checkpoint(&table).await.unwrap();
         if cp
             .time_capture
             .as_ref()
             .is_some_and(|s| s.hw_ts_micros > now - 60_000_000)
         {
+            eprintln!(
+                "{tr}: caught up after {:?} (in memory after {in_memory:?})",
+                caught_up.elapsed()
+            );
             break;
         }
         assert!(caught_up.elapsed() < Duration::from_secs(30), "no catch-up");

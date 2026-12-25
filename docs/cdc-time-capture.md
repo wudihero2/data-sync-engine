@@ -74,6 +74,7 @@ SELECT ROWIDTOCHAR(ROWID), ... FROM Q
 
 - `hi = Oracle 目前時間 − safety`（預設 2 秒），而且 `hi − hw` 不超過 `max_span`。如果估計筆數太多，就用 `split_range` 把時間範圍切成多段逐段讀取（詳見第 7.2 節），不用 `ORDER BY`，也不用 `FETCH FIRST`。
 - 讀到的列寫進 log，然後在 ledger 對應的時間桶加上筆數，並推進 `hw_ts = hi`。ledger 和 `hw_ts` 一起寫進 checkpoint。
+- 追進度（2026-12-26 修正）：如果推進後離 `Oracle 目前時間 − safety` 還差一整個 `max_span`，這一步回報「有進度」而不是 Idle，stream 立刻讀下一段，不做 idle 退避（200 ms 加倍到 5 s，再等 grouped probe）。以前每段空的範圍都要等一次退避，落後 10 分鐘、`max_span` 30 秒就要幾十秒到幾分鐘才追上。每一步仍只有一次 probe 加一次有上限的估計，總步數是 `落後時間 / max_span`。
 
 ### 3.2 結算掃描（預設每 60 秒）
 
