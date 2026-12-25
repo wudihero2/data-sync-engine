@@ -31,9 +31,44 @@ Results:
 * `oracle-source` shows 2 more private statements per run, with 11 more executions and 11 more parse calls. These are the batched purge DELETEs (`DELETE FROM … DSE_PURGE_HEAP_CDC` and `… DSE_TPURGE_HEAP_CDC`, 8 and 3 executions). The test runs them as the schema owner, which the profile excludes, so they were invisible before. With tagging they report `MODULE 'dse'` and are now counted. Their SQL did not change.
 * `MODULE` is `dse` on every statement after the change (before: the test binary name, recorded as `other`).
 * The diff of the combined before and after profiles raises no `GETS`, `CPU`, `FULLSCAN` or `LITERAL` flag. The only flags are the two `NEW` purge DELETEs above.
-* Two runs of identical code gave 0 flags in `oracle-dq`, `oracle-reconcile` and `oracle-source`. `pipeline-time` gave one real plan flip: a time-bucket count on a 3-row test table used an index range scan in one run and an index fast full scan in the other. The baseline holds both plans.
+* Two runs of identical code gave 0 flags in `oracle-dq`, `oracle-reconcile` and `oracle-source`. `pipeline-time` gave one real plan flip, in 1 of the 4 runs. The baseline was built from the two after runs, which both chose the range scan, so it holds only that plan. See "Settle query plan flip" below.
 
 Profile cost: each read takes about 1 s (at most 3,000 child cursors; about 350 to 1,400 rows in `V$SQL` here). Each step makes one read before it starts, one every 15 s while it runs and one at the end, so `pipeline-time` makes about 10. Chunk wall time stays within the runs' normal spread (`oracle-source` 13 to 45 s, `pipeline-time` 109 to 146 s).
+
+## Settle query plan flip
+
+**Statement** (`sql:917b1980ba6bd5ac`, `build_time_cdc_bucket_count_query` in `dse-source-oracle` `sql.rs`, called once per `sweep_interval` (60 s) per time-capture table through `time_bucket_counts`):
+
+```sql
+SELECT TRUNC("CDC_CREATED_AT", 'MI') AS bucket_ts, COUNT(*) AS row_cnt
+  FROM "<owner>"."<queue table>"
+ WHERE "CDC_CREATED_AT" > :1 AND "CDC_CREATED_AT" <= :2
+ GROUP BY TRUNC("CDC_CREATED_AT", 'MI')
+```
+
+**Plans** (both index-only, on the `CDC_CREATED_AT` index):
+
+* `HASH GROUP BY; FILTER; INDEX RANGE SCAN <queue>_TS`: chosen in 7 of 8 profiles.
+* `HASH GROUP BY; FILTER; INDEX FAST FULL SCAN <queue>_TS`: chosen in 1 of 4 base runs, with 3 executions and 20 gets/exec on a table with 3 rows.
+
+**Why it flips.** The `:1`/`:2` window is always the whole settle window (`sweep_window`: 2 h by default, back from `max(db_now, hw)`). In `serial_table_migrates_*` the `TM_*` queue table is new and holds a few rows. The DBA-step index gets its statistics at `CREATE INDEX`, and the cost of a range scan (1) and a fast full scan (2) is nearly the same. The plan is fixed at hard parse from the **peeked binds**. When the window covers the whole tiny table, a fast full scan is as cheap as a range scan, and either can win. Missing table statistics and dynamic sampling only decide the near-tie; adaptive plans are not involved, because the plan has no adaptive step.
+
+**Can it pick the worse plan on a large table?** Yes, through bind peeking. A disposable `DSE_IT_*_PF` schema held a 150,000-row queue table spanning 3 days, so the 2 h window is about 4,170 rows (2.8%). Gets per execution were the average of 3 executions:
+
+| Statistics on the queue table | Default plan, 2 h window | Gets/exec, default | Forced range scan (`INDEX_RS_ASC`) | Forced fast full scan |
+|---|---|---|---|---|
+| Fresh `GATHER_TABLE_STATS` | INDEX RANGE SCAN | 17.7 | 15 | 490 |
+| None (dynamic sampling) | INDEX RANGE SCAN | 46.3 | 15.7 | 492 |
+| Stale: gathered at 3 rows (index created on a new table) | INDEX RANGE SCAN | 16.7 | 14 | 506 |
+| Stale: gathered when the table held only 2 h of rows | INDEX RANGE SCAN | 16.7 | 14 | 576 |
+| Empty: gathered at 0 rows, never regathered (as with locked queue-table stats) | INDEX RANGE SCAN | 16.7 | 14 | 506 |
+| Fresh, but the cursor was **first parsed with a window covering the whole table** | **INDEX FAST FULL SCAN** | **≈489** for every later 2 h sweep (13 executions) | ≈15 for every later 2 h sweep | n/a |
+
+With every statistics state, a cursor parsed for a normal 2 h window picks the range scan. The bad case is a hard parse while the window covers (nearly) the whole table: a newly created or migrated queue table, a table a purge emptied, or a restart right after such a period. The cursor then keeps the fast full scan as the table grows. Every 60 s sweep then reads the whole index, about 30× the gets here, and growing with the table. A busy queue table with millions of rows means tens of thousands of gets per table per minute. Adaptive cursor sharing did not correct it: after 12 more executions the cursor was still `IS_BIND_SENSITIVE = Y`, `IS_BIND_AWARE = N`. A gather or aging of the cursor would end it eventually. The test sees the same mechanism, only on a 3-row table where it costs nothing.
+
+**Proposed fix (not applied; product SQL unchanged pending review).** Give the settle query a fixed access path: `SELECT /*+ INDEX_RS_ASC(q ("CDC_CREATED_AT")) */ … FROM "<owner>"."<queue>" q WHERE …` (the column-list form needs no index name). Measured above, the hint gave 14 to 15.7 gets/exec on the 2 h window in every statistics state, against 16.7 to 46.3 for the default plan. Over a window covering the whole table it gave 482 against 488 for the fast full scan, so a range scan never costs more gets than the fast full scan. For `TIMESTAMP WITH TIME ZONE` columns the predicate is on `SYS_EXTRACT_UTC(col)`, so the hint has to be `INDEX_RS_ASC(q)` (any range scan) or name the function-based index; that variant is not measured yet. The text changes once per table (one hard parse), and the literal-variation check is unaffected. A statistics precondition does not help: with every statistics state the plan still follows the binds peeked at hard parse. `build_time_cdc_rowid_list_query` and `build_time_cdc_range_query` share the predicate and are run with narrow fast-path windows (`max_span` 5 min); a hard parse during a wide catch-up has the reverse risk and needs the same review.
+
+The diff tool keeps flagging this flip. It is not only a tiny-table effect, so treating the fast full scan as a known alternative would hide a real production risk.
 
 ## Per-statement diff (base → this branch)
 
