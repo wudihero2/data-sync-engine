@@ -51,6 +51,7 @@
 - `dse_audit_append_failures_total`（稽核寫入失敗次數，高風險操作會 fail-closed，應保持為 0）
 - `dse_http_login_failures_total`（Console / API 登入失敗次數）
 - `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
+- `dse_shadow_count_shortfall_rows{table}`（worker 的 `/metrics`）：最近一次 Full／DataInit 換表前檢查中，寫入筆數減去 shadow 筆數（0 表示沒有短少）。大於 0 時要在換表後用 Reconcile 或 DQ 確認（見 2.1 第 4 點）。
 - `dse_gss_subdivisions_total`、`dse_gss_steps_total`、`dse_gss_pieces_in_flight`（worker 的 `/metrics`）：DataInit 快照與 Full 工作的 GSS（設計 7.2）。`subdivisions` 是空閒 reader 接手進行中大塊未讀後半段的次數，`steps` 是發出的快照 SQL 數，`pieces_in_flight` 是正在讀的塊數。快照尾端只剩一兩個 reader 在跑、`subdivisions` 卻不增加時，通常是剩下的塊太小（接手者估計不到 `2 × fetch 批次` 筆）、無法細切（開放端、字串鍵、跨分區），或已達上限（每快照 `4 × reader 數` 次）。每次細切有一行 info 日誌 `GSS: an idle reader took the unread tail of a running snapshot piece`（含 `victim`、`thief`、`est_rows`），快照結束時 `DataInit snapshot written` 記 `pieces`、`subdivisions`、`statements`。懷疑 GSS 有問題時可設 `DSE_PIPELINE_SNAPSHOT_GSS=false` 回到每塊一條 SQL（仍大塊先發）。
 - `dse_schedule_overlap_total{outcome}`（worker 的 `/metrics`）：排程觸發時上一輪還沒跑完的次數，依 `overlap_policy` 的處理結果分成 `skipped`、`queued`、`cancelled_pending`、`cancel_downgraded`、`fallback`（leader 是舊版、查不到工作狀態，見 deploy.md 滾動升級順序）。每個決定只由寫入排程進度的那個 worker 計一次，所以叢集總數用 `sum`。`cancel_downgraded` 增加代表 `cancel_old` 沒有真的取消（見 1.5）。
 - 其他 worker 執行期指標（完整清單見 `docs/deploy.md` 第 5.1、7.1 節）：`dse_source_up{source}`、`dse_worker_leases_held{worker}`、`dse_worker_jobs_running{worker}`、`dse_worker_splits_total{worker,outcome}`、`dse_worker_lease_lost_total{worker}`、`dse_worker_shutdown_timeout_total{worker}`、`dse_oracle_splits_total`、`dse_oracle_empty_splits_total`、`dse_oracle_max_checks_total`、`dse_oracle_max_unchanged_total`、`dse_job_duration_seconds{kind}`、`dse_job_last_success_timestamp{kind,table}`。
@@ -113,6 +114,7 @@
    - 引擎自動執行：記錄切點 `P`（當前 `MAX(SERIAL_ID)`）→ 建立 `raw.{table}__shadow` → 平行掃描 Oracle 寫入 shadow（快照 `__seq` 順序值為 0）→ 追平 `> P` 的 CDC 變更 → 取得獨佔寫入閘門 → `ALTER TABLE raw.{table} REPLACE WITH TABLE {table}__shadow PROPERTIES ('swap' = 'true')` 原子交換。
 4. **驗證與回滾**：
    - 驗證 `raw_v.{table}` 筆數與 DQ 檢查（`source_vs_raw_count` / `source_vs_raw_fingerprint`）皆為 `pass`。
+   - **換表前的 shadow 筆數檢查與短少筆數**：快照寫完後（追平之前）引擎比對 shadow 筆數與寫入筆數。shadow 是 unique-key 表，沒有 flashback 的快照可能把同一個 key 讀兩次（列在讀取期間搬移、刪除再插入），重試的載入也可能多出筆數，所以允許短少 `floor(寫入筆數 × 0.0001)` 筆（不足 10,000 筆的表為 0，沒有固定下限，少一筆就拒絕），超過就拒絕換表；寫入筆數大於 0 而 shadow 為 0 筆一律拒絕（live 不動）；shadow 為空而 live 有資料也拒絕。**允許範圍內的短少不是零時不能直接當作正常**：它可能是合法的重複讀取，也可能是真的少了幾筆。短少筆數有三處可查：指標 `dse_shadow_count_shortfall_rows{table}`（最近一次檢查）、warn 日誌 `shadow holds fewer rows than the snapshot wrote`（含 table 與 job_id）、工作結果的 `shadow_shortfall_rows`（Full 與 DataInit）。**短少不為零時，換表後必須跑一次 Reconcile 或 DQ（`source_vs_raw_count` / `source_vs_raw_fingerprint`）確認為 `pass`**；有差異就依 4.3／4.4 處理，必要時在保留期內走 2.1.1 `RestoreBackup`。
    - 舊表會保留為 `raw.{table}__shadow` 達設定保留時數（`keep_old_hours`）；到期後由引擎自動刪除並寫入稽核（見 2.1.1）。
    - **禁止手動在 Doris 執行反向 `REPLACE WITH TABLE` 換回。** 手動 DDL 不經寫入閘門，換表當下正在寫入的批次會遺失；而且備份只含換表當時的資料，CDC 的 `applied_batch_id` 不會倒退，換表之後已套用的批次不會再套進換回來的表，raw 會永久缺這段變更。
    - 要換回請走 2.1.1 的 `RestoreBackup` 覆核作業。

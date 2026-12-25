@@ -520,7 +520,11 @@ fn shadow_count_check_tolerates_merges_and_retries_but_not_missing_rows() {
     assert!(verify_shadow_count("t", 10_000, snap(10_000)).is_ok());
     assert!(
         verify_shadow_count("t", 9_999, snap(10_000)).is_ok(),
-        "one merged duplicate"
+        "one merged duplicate of 10,000"
+    );
+    assert!(
+        verify_shadow_count("t", 9_998, snap(10_000)).is_err(),
+        "slack is floor(0.01 %) = 1"
     );
     assert!(
         verify_shadow_count("t", 10_001, snap(9_999)).is_ok(),
@@ -528,7 +532,17 @@ fn shadow_count_check_tolerates_merges_and_retries_but_not_missing_rows() {
     );
     assert!(verify_shadow_count("t", 5, snap(5)).is_ok());
     assert!(verify_shadow_count("t", 0, snap(0)).is_ok());
-    // 0.01 % (at least 16 rows) of a large snapshot may merge; 1 % missing may not.
+    // Review rv-ops2: no fixed floor, a small table may not lose rows.
+    assert!(
+        verify_shadow_count("t", 19, snap(20)).is_err(),
+        "20 rows missing 1"
+    );
+    assert!(verify_shadow_count("t", 1, snap(17)).is_err());
+    assert!(verify_shadow_count("t", 0, snap(16)).is_err());
+    assert!(verify_shadow_count("t", 20, snap(30)).is_err());
+    assert_eq!(dse_engine::snapshot_dup_slack(9_999), 0);
+    assert_eq!(dse_engine::snapshot_dup_slack(10_000), 1);
+    // 0.01 % of a large snapshot may merge; 1 % missing may not.
     assert!(verify_shadow_count("t", 9_999_000, snap(10_000_000)).is_ok());
     assert!(verify_shadow_count("t", 9_900_000, snap(10_000_000)).is_err());
     assert!(verify_shadow_count("t", 0, snap(100)).is_err());

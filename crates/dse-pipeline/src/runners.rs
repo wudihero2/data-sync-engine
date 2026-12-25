@@ -601,6 +601,9 @@ pub async fn run_batch_incr(
 pub struct FullOutcome {
     pub splits: usize,
     pub rows_written: u64,
+    /// Rows written beyond what the shadow held at the pre-swap count check (0: none; see
+    /// `dse_engine::ShadowCheck`). Non-zero must be confirmed by a Reconcile or DQ run.
+    pub shadow_shortfall_rows: u64,
     pub live_rows: u64,
     pub backup_retain_until_ms: u64,
 }
@@ -679,6 +682,7 @@ async fn run_full_with_lease(
         return Ok(FullOutcome {
             splits: 0,
             rows_written: 0,
+            shadow_shortfall_rows: 0,
             live_rows: done.receipt().live_rows_after_swap,
             backup_retain_until_ms: done.retain_until_ms,
         });
@@ -717,6 +721,7 @@ async fn run_full_with_lease(
     Ok(FullOutcome {
         splits: r.splits_completed,
         rows_written: r.rows_written_to_shadow,
+        shadow_shortfall_rows: r.shadow_shortfall_rows,
         live_rows: r.swap_receipt.live_rows_after_swap,
         backup_retain_until_ms: r.retention.retain_until_ms,
     })
@@ -797,6 +802,7 @@ async fn finish_swapped_incr(
     Ok(DataInitOutcome {
         target: "incremental",
         captured_serial: None,
+        shadow_shortfall_rows: 0,
         live_rows: receipt.live_rows_after_swap,
         backup_rows: receipt.backup_rows_in_shadow,
         rewind_batches: 0,
@@ -813,6 +819,10 @@ pub struct DataInitOutcome {
     /// `cdc` or `incremental`.
     pub target: &'static str,
     pub captured_serial: Option<u64>,
+    /// Rows the snapshot wrote beyond what the shadow held at the pre-swap count check (0: none;
+    /// 0 also when the swap was recovered from a receipt). Non-zero must be confirmed by a
+    /// Reconcile or DQ run.
+    pub shadow_shortfall_rows: u64,
     pub live_rows: u64,
     pub backup_rows: u64,
     pub rewind_batches: usize,
@@ -964,7 +974,7 @@ async fn run_data_init_with_lease(
                 ),
             );
             let (queue, reader) = ctx.private_reader(&entry.source);
-            let (receipt, ret) = DataInitIncrJob::run(
+            let (receipt, ret, shortfall) = DataInitIncrJob::run_reporting(
                 &incr,
                 &full,
                 Arc::clone(&ctx.leases),
@@ -981,6 +991,7 @@ async fn run_data_init_with_lease(
             Ok(DataInitOutcome {
                 target: "incremental",
                 captured_serial: None,
+                shadow_shortfall_rows: shortfall,
                 live_rows: receipt.live_rows_after_swap,
                 backup_rows: receipt.backup_rows_in_shadow,
                 rewind_batches: 0,
@@ -1537,9 +1548,12 @@ struct ReconcileWatermark {
     epoch: u32,
     /// Exclusive: every serial `< reconciled_through` in `epoch` has been reconciled.
     reconciled_through: u64,
-    /// Source clock (ms) when the watermark was last advanced: serials from `reconciled_through`
-    /// on were created after (roughly) this time, which bounds the log `cdc_date` partitions
-    /// the next run has to read. Absent in watermarks written before this field existed.
+    /// Source clock (ms) at which a run found the table fully caught up (clean, through the
+    /// high watermark, no open holes): serials from `reconciled_through` on were created after
+    /// (roughly) this time, which bounds the log `cdc_date` partitions the next run reads. It
+    /// is never set from the wall clock alone: a run that is behind, unclean, regressed or that
+    /// found missing keys through a pruned read clears it (the bound then comes from the data
+    /// position, the purged bound). Absent in watermarks written before this field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     at_ms: Option<i64>,
 }
@@ -1553,6 +1567,21 @@ const LOG_DATE_SLACK_DAYS: i64 = 2;
 fn log_date_lower_bound(start_ms: i64) -> Option<chrono::NaiveDate> {
     DateTime::<Utc>::from_timestamp_millis(start_ms)
         .map(|t| t.date_naive() - chrono::Days::new(LOG_DATE_SLACK_DAYS as u64))
+}
+
+/// The `ReconcileWatermark.at_ms` a run may record: the source clock only when everything up
+/// to the high watermark `hw` is reconciled and clean with no open holes, and the read was not
+/// pruned and still found missing keys; else `None`, so the `cdc_date` bound never moves
+/// ahead of the oldest row that still has to be compared (the log partition of a row is the
+/// date of its `CREATED_AT`, not of the time it was ingested).
+fn caught_up_at_ms(
+    rep: &ReconcileReport,
+    hw: u64,
+    had_open_holes: bool,
+    now_ms: i64,
+) -> Option<i64> {
+    // `is_clean` also covers a pruned read that found missing keys or ranges.
+    (rep.is_clean() && rep.reconciled_through > hw && !had_open_holes).then_some(now_ms)
 }
 
 fn reconcile_watermark_key(table: &str) -> String {
@@ -1582,7 +1611,7 @@ async fn save_reconcile_watermark(
     epoch: u32,
     rep: &ReconcileReport,
     explicit_window: bool,
-    now_ms: i64,
+    at_ms: Option<i64>,
 ) -> Result<()> {
     let key = reconcile_watermark_key(table);
     for attempt in 0..2 {
@@ -1595,7 +1624,7 @@ async fn save_reconcile_watermark(
                 ReconcileWatermark {
                     epoch,
                     reconciled_through: rep.reconciled_through,
-                    at_ms: Some(now_ms),
+                    at_ms,
                 }
             }
             Some(prev) => {
@@ -1607,12 +1636,14 @@ async fn save_reconcile_watermark(
                     ReconcileWatermark {
                         epoch,
                         reconciled_through: rep.reconciled_through,
-                        // A regression keeps the older time so the next run reads back that far.
-                        at_ms: if regression_found {
-                            prev.at_ms
-                        } else {
-                            Some(now_ms)
-                        },
+                        // Not caught up, or a regression: no time bound, read from the data position.
+                        at_ms: if regression_found { None } else { at_ms },
+                    }
+                } else if prev.at_ms.is_some() && at_ms.is_none() {
+                    // No advance, but the run was not caught up: drop the stale time bound.
+                    ReconcileWatermark {
+                        at_ms: None,
+                        ..prev
                     }
                 } else {
                     return Ok(());
@@ -1723,6 +1754,7 @@ pub async fn run_reconcile(
         ctx.settings.reconcile_bucket_size,
         hw,
     );
+    let holes_at_start = holes.clone();
     req.open_holes = holes;
     req.purge_bound = bounds.cdc_serial;
     let (oracle, log) = sides.sides_from(&entry, epoch, log_date_from).await?;
@@ -1782,7 +1814,12 @@ pub async fn run_reconcile(
         epoch,
         &rep,
         requested_time.is_some(),
-        source.current_time_ms(),
+        caught_up_at_ms(
+            &rep,
+            hw,
+            !holes_at_start.is_empty(),
+            source.current_time_ms(),
+        ),
     )
     .await?;
     let clean = rep.is_clean() && !truncated;
@@ -1973,6 +2010,37 @@ mod tests {
         let old: ReconcileWatermark =
             serde_json::from_str(r#"{"epoch":1,"reconciled_through":9}"#).unwrap();
         assert_eq!(old.at_ms, None);
+    }
+
+    fn report(through: u64, missing: &[u64]) -> ReconcileReport {
+        ReconcileReport {
+            reconciled_through: through,
+            missing_keys: missing
+                .iter()
+                .map(|s| dse_reconcile::Key {
+                    serial: *s,
+                    op: 'I',
+                })
+                .collect(),
+            ..ReconcileReport::default()
+        }
+    }
+
+    #[test]
+    fn watermark_time_is_never_wall_clock_while_behind() {
+        let now = 1_798_192_800_000; // 2026-12-25
+        // Caught up and clean: the wall clock is a valid bound for later serials.
+        assert_eq!(
+            caught_up_at_ms(&report(101, &[]), 100, false, now),
+            Some(now)
+        );
+        // Several days behind (reconciled_through <= hw): rows from days ago still to compare.
+        assert_eq!(caught_up_at_ms(&report(40, &[]), 100, false, now), None);
+        assert_eq!(caught_up_at_ms(&report(100, &[]), 100, false, now), None);
+        // Unclean (also a pruned read that found missing keys) or open holes: no bound.
+        assert_eq!(caught_up_at_ms(&report(101, &[7]), 100, false, now), None);
+        assert_eq!(caught_up_at_ms(&report(101, &[]), 100, true, now), None);
+        assert_eq!(caught_up_at_ms(&report(101, &[7]), 100, false, now), None);
     }
 
     #[test]

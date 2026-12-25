@@ -716,6 +716,8 @@ pub struct SnapshotPlan {
 pub struct FullJobResult {
     pub splits_completed: usize,
     pub rows_written_to_shadow: u64,
+    /// Rows written minus rows the shadow held at the pre-swap check (see [`ShadowCheck`]).
+    pub shadow_shortfall_rows: u64,
     pub swap_receipt: SwapReceipt,
     pub retention: BackupRetention,
 }
@@ -746,9 +748,10 @@ pub enum ShadowExpectation {
     AtLeast(u64),
 }
 
-/// Rows a unique-key shadow may hold fewer than were written (`0.01 %`, at least 16).
+/// Rows a unique-key shadow may hold fewer than were written: `floor(written * 0.0001)`, so
+/// none for a table under 10,000 rows (no fixed floor that could hide most of a small table).
 pub fn snapshot_dup_slack(written: u64) -> u64 {
-    (written / 10_000).max(16)
+    written / 10_000
 }
 
 /// Pure comparison behind [`FullJob::check_shadow_before_swap`].
@@ -759,7 +762,9 @@ pub fn verify_shadow_count(
 ) -> Result<()> {
     let ok = match expected {
         ShadowExpectation::Snapshot { written } => {
-            shadow_rows.saturating_add(snapshot_dup_slack(written)) >= written
+            // Rows were written but none are there: never a merge, whatever the slack.
+            (written == 0 || shadow_rows > 0)
+                && shadow_rows.saturating_add(snapshot_dup_slack(written)) >= written
         }
         ShadowExpectation::AtLeast(n) => shadow_rows >= n,
     };
@@ -771,14 +776,25 @@ pub fn verify_shadow_count(
     )))
 }
 
+/// Outcome of a passed pre-swap count check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+pub struct ShadowCheck {
+    pub shadow_rows: u64,
+    /// Rows written minus rows the shadow holds (0 when it holds at least as many). Within the
+    /// tolerance but not zero means distinct keys were fewer than rows written, or rows are
+    /// missing: confirm with a Reconcile or DQ run.
+    pub shortfall_rows: u64,
+}
+
 /// Count the shadow of `table`, compare it with `expected`, and refuse an empty shadow over a
-/// non-empty live table (a source read that returned nothing must not wipe the table). Returns
-/// the shadow row count.
+/// non-empty live table (a source read that returned nothing must not wipe the table). The
+/// shortfall is exported (`dse_shadow_count_shortfall_rows`) and logged at warn when above 0.
 pub async fn check_shadow_count(
     table: &str,
+    job_id: u64,
     swap_target: &dyn SwapTarget,
     expected: ShadowExpectation,
-) -> Result<u64> {
+) -> Result<ShadowCheck> {
     let shadow_rows = swap_target.count_rows(table, RawTarget::Shadow).await?;
     verify_shadow_count(table, shadow_rows, expected)?;
     if shadow_rows == 0 {
@@ -789,7 +805,25 @@ pub async fn check_shadow_count(
             )));
         }
     }
-    Ok(shadow_rows)
+    let shortfall_rows = match expected {
+        ShadowExpectation::Snapshot { written } => written.saturating_sub(shadow_rows),
+        ShadowExpectation::AtLeast(_) => 0,
+    };
+    crate::ops_metrics::record_shadow_shortfall(table, shortfall_rows);
+    if shortfall_rows > 0 {
+        tracing::warn!(
+            table,
+            job_id,
+            shadow_rows,
+            shortfall_rows,
+            "shadow holds fewer rows than the snapshot wrote (within tolerance); \
+             confirm with a Reconcile or DQ run before trusting the swap"
+        );
+    }
+    Ok(ShadowCheck {
+        shadow_rows,
+        shortfall_rows,
+    })
 }
 
 pub struct FullJob;
@@ -1171,8 +1205,8 @@ impl FullJob {
         cfg: &FullJobConfig,
         swap_target: &dyn SwapTarget,
         expected: ShadowExpectation,
-    ) -> Result<u64> {
-        check_shadow_count(&cfg.table, swap_target, expected).await
+    ) -> Result<ShadowCheck> {
+        check_shadow_count(&cfg.table, cfg.job_id, swap_target, expected).await
     }
 
     /// Convenience helper running `plan_and_enqueue` -> all chunks -> `finalize`.
@@ -1196,7 +1230,7 @@ impl FullJob {
             Self::run_all_chunks(cfg, &snap, &source, &raw_writer, reader, &label).await?;
         // The shadow was prepared empty by `plan_and_enqueue` and every split ran in this call.
         // `finalize` gets no lower bound: the tolerant check above already decided.
-        Self::check_shadow_before_swap(
+        let check = Self::check_shadow_before_swap(
             cfg,
             swap_target.as_ref(),
             ShadowExpectation::Snapshot {
@@ -1212,6 +1246,7 @@ impl FullJob {
         Ok(FullJobResult {
             splits_completed: snap.plan.len(),
             rows_written_to_shadow: total_rows,
+            shadow_shortfall_rows: check.shortfall_rows,
             swap_receipt,
             retention,
         })
@@ -1259,6 +1294,8 @@ pub struct DataInitCdcSession {
     pending_splits: Vec<Split>,
     /// Rows the snapshot writer reported so far (checked against the shadow before catch-up).
     snapshot_rows: u64,
+    /// Shortfall seen by the pre-catch-up count check (see [`ShadowCheck`]).
+    shadow_shortfall_rows: u64,
     dual_apply: Arc<Mutex<DualApplyState>>,
     swap_time_ms: Option<i64>,
     swap_receipt: Option<SwapReceipt>,
@@ -1288,6 +1325,7 @@ impl DataInitCdcSession {
             epoch,
             pending_splits,
             snapshot_rows: 0,
+            shadow_shortfall_rows: 0,
             dual_apply: cdc.dual_apply_handle(),
             swap_time_ms: None,
             swap_receipt: None,
@@ -1310,6 +1348,11 @@ impl DataInitCdcSession {
 
     pub fn swap_receipt(&self) -> Option<&SwapReceipt> {
         self.swap_receipt.as_ref()
+    }
+
+    /// Rows the snapshot wrote beyond what the shadow held at the count check.
+    pub fn shadow_shortfall_rows(&self) -> u64 {
+        self.shadow_shortfall_rows
     }
 
     pub fn retention(&self) -> Option<&BackupRetention> {
@@ -1363,14 +1406,16 @@ impl DataInitCdcSession {
                 }
                 if self.pending_splits.is_empty() {
                     // The shadow holds only the snapshot now: it must not be short or empty.
-                    check_shadow_count(
+                    self.shadow_shortfall_rows = check_shadow_count(
                         &self.cfg.table,
+                        self.cfg.job_id,
                         swap_target,
                         ShadowExpectation::Snapshot {
                             written: self.snapshot_rows,
                         },
                     )
-                    .await?;
+                    .await?
+                    .shortfall_rows;
                     self.snapshot_max_serial =
                         source.max_serial_id(&self.cfg.table).await?.unwrap_or(0);
                     self.phase = DataInitPhase::CatchUp;
@@ -1529,6 +1574,7 @@ impl DataInitCdcSession {
 pub struct DataInitIncrJob;
 
 impl DataInitIncrJob {
+    /// [`Self::run_reporting`] without the shadow shortfall.
     #[allow(clippy::too_many_arguments)]
     pub async fn run(
         incr_cfg: &BatchIncrConfig,
@@ -1543,6 +1589,39 @@ impl DataInitIncrJob {
         write_gate: &WriteGate,
         clock: &dyn Clock,
     ) -> Result<(SwapReceipt, BackupRetention)> {
+        let (receipt, retention, _) = Self::run_reporting(
+            incr_cfg,
+            full_cfg,
+            leases,
+            source,
+            raw_writer,
+            swap_target,
+            state_store,
+            work_queue,
+            reader,
+            write_gate,
+            clock,
+        )
+        .await?;
+        Ok((receipt, retention))
+    }
+
+    /// Runs the job; the third value is the shadow shortfall of the pre-catch-up count check
+    /// (see [`ShadowCheck`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_reporting(
+        incr_cfg: &BatchIncrConfig,
+        full_cfg: &FullJobConfig,
+        leases: Arc<dyn LeaseStore>,
+        source: Arc<dyn EngineSource>,
+        raw_writer: Arc<dyn RawWriter>,
+        swap_target: Arc<dyn SwapTarget>,
+        state_store: Arc<dyn StateStore>,
+        work_queue: Arc<dyn WorkQueue>,
+        reader: &ReaderRuntime,
+        write_gate: &WriteGate,
+        clock: &dyn Clock,
+    ) -> Result<(SwapReceipt, BackupRetention, u64)> {
         // 1. Capture W before snapshot (a resumed snapshot keeps its first attempt's W: the
         //    ranges it already read were read after that W, not after a new one). An empty
         //    numeric table starts at the floor (negative values stay readable), not at 0.
@@ -1569,14 +1648,15 @@ impl DataInitIncrJob {
         // The shadow was just prepared empty and holds only the snapshot here. After the
         // catch-up round it cannot be compared any more (catch-up upserts add keys and
         // soft-delete others), hence the check is here and `finalize` below gets no bound.
-        FullJob::check_shadow_before_swap(
+        let shortfall = FullJob::check_shadow_before_swap(
             full_cfg,
             swap_target.as_ref(),
             ShadowExpectation::Snapshot {
                 written: snapshot_rows,
             },
         )
-        .await?;
+        .await?
+        .shortfall_rows;
 
         // 3. Catch up Shadow from (W - overlap) to source_now
         let overlap_ms = incr_cfg.overlap_pos()?;
@@ -1635,7 +1715,7 @@ impl DataInitIncrJob {
             lease.release().await?;
         }
 
-        Ok((receipt, retention))
+        Ok((receipt, retention, shortfall))
     }
 }
 

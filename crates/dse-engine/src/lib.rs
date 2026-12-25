@@ -59,7 +59,7 @@ pub use gss::{GssConfig, GssDone, GssLease, GssScheduler, GssStats, SplitCuts, S
 pub use jobs::{
     BatchIncrConfig, BatchIncrJob, BatchIncrResult, DataInitCdcConfig, DataInitCdcSession,
     DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, RoundShape,
-    ShadowExpectation, SwitchSourceResult, check_shadow_count, next_write_ids,
+    ShadowCheck, ShadowExpectation, SwitchSourceResult, check_shadow_count, next_write_ids,
     plan_round_windows, snapshot_dup_slack, switch_source_light, verify_shadow_count, worker_no,
 };
 pub use payload::{

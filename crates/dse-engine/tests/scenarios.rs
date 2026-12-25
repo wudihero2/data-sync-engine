@@ -613,17 +613,19 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
 
         // GO-13: the pre-swap count check accepts the exact count and refuses a mismatch in
         // either direction without touching the live table.
+        let check = FullJob::check_shadow_before_swap(
+            &cfg,
+            h.doris.as_ref(),
+            dse_engine::ShadowExpectation::Snapshot {
+                written: total_rows,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((check.shadow_rows, check.shortfall_rows), (20, 0));
         assert_eq!(
-            FullJob::check_shadow_before_swap(
-                &cfg,
-                h.doris.as_ref(),
-                dse_engine::ShadowExpectation::Snapshot {
-                    written: total_rows
-                }
-            )
-            .await
-            .unwrap(),
-            20
+            dse_engine::ops_metrics::shadow_shortfall("full_tbl"),
+            Some(0)
         );
         // Far more rows written than the shadow holds: rows are missing.
         let err = FullJob::check_shadow_before_swap(
@@ -634,16 +636,34 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
         .await
         .unwrap_err();
         assert!(err.to_string().contains("swap refused"), "{err}");
-        // A few rows read twice (merged by the unique key) or retried loads are fine.
-        for written in [19, 21, 30] {
-            FullJob::check_shadow_before_swap(
-                &cfg,
-                h.doris.as_ref(),
-                dse_engine::ShadowExpectation::Snapshot { written },
-            )
-            .await
-            .unwrap();
-        }
+        // Fewer rows written than the shadow holds (retried loads) is no shortfall.
+        let c = FullJob::check_shadow_before_swap(
+            &cfg,
+            h.doris.as_ref(),
+            dse_engine::ShadowExpectation::Snapshot { written: 19 },
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.shortfall_rows, 0);
+        // A small table gets no slack: one row missing is refused (review rv-ops2).
+        let err = FullJob::check_shadow_before_swap(
+            &cfg,
+            h.doris.as_ref(),
+            dse_engine::ShadowExpectation::Snapshot { written: 21 },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("swap refused"), "{err}");
+        // The gauge carries a recorded shortfall for the alert and the runbook check.
+        dse_engine::ops_metrics::record_shadow_shortfall("full_tbl", 10);
+        assert_eq!(
+            dse_engine::ops_metrics::shadow_shortfall("full_tbl"),
+            Some(10)
+        );
+        assert!(
+            dse_engine::ops_metrics::render_prometheus()
+                .contains("dse_shadow_count_shortfall_rows{table=\"full_tbl\"} 10"),
+        );
         assert!(
             dse_engine::verify_shadow_count("t", 5, dse_engine::ShadowExpectation::AtLeast(5))
                 .is_ok()

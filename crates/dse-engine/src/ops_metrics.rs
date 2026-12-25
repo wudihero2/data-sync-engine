@@ -17,6 +17,9 @@
 //! - `dse_cdc_time_seq_ties_total{table}`: time-capture log rows of one key that shared a
 //!   `__seq` with another row of the same batch (review TC-2; the tie is broken by ROWID, see
 //!   DSE-015).
+//! - `dse_shadow_count_shortfall_rows{table}`: rows the last Full/DataInit snapshot wrote beyond
+//!   what its shadow held at the pre-swap count check (unique-key merges, see
+//!   `snapshot_dup_slack`); non-zero must be confirmed by a Reconcile or DQ run.
 //! - `dse_cdc_time_dst_ambiguous_total{table}`: naive local created-at values read in the DST
 //!   fall-back hour (ambiguous wall-clock time; the earlier instant is used and the sweep
 //!   re-checks the bucket, GA-O11).
@@ -80,6 +83,8 @@ static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTree
 /// `table -> (lag seconds, unsettled buckets, paused)` of time-capture streams in this process.
 static TIME_CAPTURE: Mutex<BTreeMap<String, (f64, u64, bool)>> = Mutex::new(BTreeMap::new());
 /// `table -> ambiguous (DST fall-back) local created-at values read` of time-capture streams.
+/// `table -> rows the shadow held fewer than the snapshot wrote` at the last pre-swap check.
+static SHADOW_SHORTFALL: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static TIME_DST_AMBIGUOUS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static TIME_SEQ_TIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 /// `table -> AIMD state` of the CDC streams running in this process.
@@ -384,8 +389,30 @@ pub fn time_dst_ambiguous_total(table: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Record the shortfall (rows written minus rows the shadow holds, 0 if none) seen by the last
+/// pre-swap count check of `table`. A non-zero value must be confirmed by a Reconcile or DQ run.
+pub fn record_shadow_shortfall(table: &str, rows: u64) {
+    SHADOW_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(table.to_string(), rows);
+}
+
+/// The shortfall recorded for `table`, if a check ran in this process.
+pub fn shadow_shortfall(table: &str) -> Option<u64> {
+    SHADOW_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+}
+
 /// Forget `table` (its stream stopped running in this process).
 pub fn forget_table(table: &str) {
+    SHADOW_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
     TIME_DST_AMBIGUOUS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -570,6 +597,24 @@ pub fn render_prometheus() -> String {
                 "dse_oom_paused{{table=\"{}\"}} {}\n",
                 escape_label(table),
                 u8::from(a.oom_paused)
+            ));
+        }
+    }
+    let shortfall: Vec<(String, u64)> = SHADOW_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !shortfall.is_empty() {
+        out.push_str(
+            "# HELP dse_shadow_count_shortfall_rows Rows a Full/DataInit snapshot wrote beyond what the shadow held at the last pre-swap check (non-zero: confirm with Reconcile or DQ).\n",
+        );
+        out.push_str("# TYPE dse_shadow_count_shortfall_rows gauge\n");
+        for (table, n) in &shortfall {
+            out.push_str(&format!(
+                "dse_shadow_count_shortfall_rows{{table=\"{}\"}} {n}\n",
+                escape_label(table)
             ));
         }
     }

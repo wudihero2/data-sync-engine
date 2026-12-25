@@ -518,7 +518,7 @@ fn stable_name_hash(name: &str) -> u64 {
 /// The 5-minute one has no `window_minutes`: it resumes from the persisted reconcile watermark,
 /// which only a non-windowed run creates and advances (time-mode Oracle CDC purge waits on it).
 /// The daily one re-checks the last 24 hours, clamped to the purged bound (retention may be
-/// shorter than a day). Staggered per table, staggered per table so N tables do not hit Oracle and Doris in the same second:
+/// shorter than a day). Staggered per table so N tables do not hit Oracle and Doris in the same second:
 /// the 5-minute one fires at minute `o` of every 5 (o in 0..5) and second `s` (0..60); the daily
 /// one at a minute in 03:00-03:59 and a second, all derived from a stable hash of the name.
 pub fn default_reconcile_schedules(table: &str) -> [(&'static str, String, Option<Value>); 2] {
