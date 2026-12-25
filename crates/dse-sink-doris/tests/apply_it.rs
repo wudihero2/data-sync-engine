@@ -439,3 +439,68 @@ async fn differential_random_batches_match_fake() {
         .await;
     }
 }
+
+/// Review of GA-L2: a rewind replay split into key buckets (`murmur_hash3_32` in Doris) ends
+/// exactly where one whole-range apply ends, including key changes (the old key's tombstone
+/// is in the `B` key's bucket, its `U` joined from the whole range), deletes and resent
+/// duplicates, and the per-bucket row counts add up to the whole apply's.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_bucket_sweep_matches_one_whole_apply() {
+    with_db(|doris, db| async move {
+        let table = "lot_buckets";
+        let schema = lot_schema(table);
+        let b = binding(schema.clone(), &db);
+        create_tables(&doris, &b).await;
+        let bindings = Bindings::default();
+        bindings.insert(b.clone()).unwrap();
+        let applier = DorisRawApplier::new(doris.clone(), bindings, "it-buckets", 901).unwrap();
+        let fake = FakeDoris::new();
+        let mut w = LogWriter {
+            doris: &doris,
+            fake: &fake,
+            db: &db,
+            binding: &b,
+            next_log_id: 1,
+        };
+        use CdcOp::*;
+        let inserts: Vec<LogSpec> = (0..24)
+            .map(|i| spec(i + 1, Insert, &format!("K{i:02}"), i as i64))
+            .collect();
+        w.write(10, &inserts).await;
+        let mut changes = Vec::new();
+        for i in 0..24u64 {
+            let s = 100 + i;
+            let k = format!("K{i:02}");
+            match i % 4 {
+                0 => {
+                    changes.push(spec(s, BeforeUpdate, &k, i as i64));
+                    changes.push(spec(s, Update, &k, 1_000 + i as i64));
+                }
+                1 => {
+                    changes.push(spec(s, BeforeUpdate, &k, i as i64));
+                    changes.push(spec(s, Update, &format!("N{i:02}"), 2_000 + i as i64));
+                }
+                2 => changes.push(spec(s, Delete, &k, i as i64)),
+                _ => {}
+            }
+        }
+        w.write(20, &changes).await;
+        // At-least-once resend under a new batch id.
+        w.write(30, &changes).await;
+
+        let whole = fake.apply_log_to_raw(&req(table, 1, 100)).await.unwrap();
+        let mut rows = 0;
+        for bucket in 0..4 {
+            let mut r = req(table, 1, 100);
+            r.key_bucket = Some((bucket, 4));
+            rows += applier.apply_log_to_raw(&r).await.unwrap().rows_applied;
+        }
+        assert_eq!(rows, whole.rows_applied, "bucket row counts add up");
+        assert_eq!(
+            doris_raw(&doris, &b, RawTarget::Live).await,
+            fake_raw(&fake, table),
+            "four key buckets end where one whole apply ends"
+        );
+    })
+    .await;
+}
