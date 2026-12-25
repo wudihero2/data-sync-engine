@@ -17,8 +17,7 @@ use crate::meta::{
     validate_table_rename,
 };
 use crate::models::{
-    CheckpointSummary, DEFAULT_HOLE_SUSPECT_AFTER_MS, NotificationChannelConfig, ScheduleConfig,
-    SourceConfig, SyncTableConfig,
+    CheckpointSummary, NotificationChannelConfig, ScheduleConfig, SourceConfig, SyncTableConfig,
 };
 use crate::tokens::{ApiTokenView, CreatedApiToken};
 use crate::web::AppState;
@@ -63,6 +62,7 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/tables/{name}/cdc-capture",
             post(api_tables_cdc_capture),
         )
+        .route("/api/v1/tables/{name}/tuning", post(api_tables_tuning))
         .route(
             "/api/v1/tables/{name}/migrate-plan",
             get(api_tables_migrate_plan),
@@ -897,7 +897,8 @@ async fn build_api_table(
     now: DateTime<Utc>,
 ) -> ApiTable {
     let cp = state.state_store.load(&table.name).await.ok().flatten();
-    let sum = CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    let suspect_ms = state.config_repo.hole_suspect_after_ms(&table.source).await;
+    let sum = CheckpointSummary::from_checkpoint(cp.as_ref(), now, suspect_ms);
     let bootstrap = state
         .config_repo
         .get_table_bootstrap(&table.name)
@@ -1460,8 +1461,11 @@ async fn api_replay_preview(
         Ok(cp) => cp,
         Err(e) => return map_core_error(e),
     };
-    let cp_sum =
-        CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    let suspect_ms = state
+        .config_repo
+        .hole_suspect_after_ms_of(table_cfg.as_ref())
+        .await;
+    let cp_sum = CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), suspect_ms);
     let params = body.params.unwrap_or_else(|| json!({}));
     if let Err(e) = check_replay_guard_params(
         state.config_repo.raw_store(),
@@ -1510,8 +1514,11 @@ async fn api_purge_preview(
         Ok(cp) => cp,
         Err(e) => return map_core_error(e),
     };
-    let cp_sum =
-        CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    let suspect_ms = state
+        .config_repo
+        .hole_suspect_after_ms_of(table_cfg.as_ref())
+        .await;
+    let cp_sum = CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), suspect_ms);
     let params = body.params.unwrap_or_else(|| json!({}));
     match ApprovalService::build_preview(
         DangerousAction::Purge,
@@ -3147,6 +3154,70 @@ async fn api_tables_cdc_capture(
     }
 }
 
+/// Set a table's per-table tuning (rewind window, flush rows/bytes, poll interval, chunk method
+/// and column, batch-incremental overlap). The body is the whole [`dse_core::TableTuning`]: a
+/// field that is absent returns to the worker default. Single-operator (not identity-level).
+/// Running streams pick it up within `config_watch_interval` without a restart (poll interval)
+/// or with a checkpoint restart (flush size); DataInit, Full and BatchIncr read it when they
+/// start. Audited as `table.tuning`.
+async fn api_tables_tuning(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<dse_core::TableTuning>,
+) -> Response {
+    let auth =
+        match require_api_auth(&state, &headers, "POST", "/api/v1/tables/{name}/tuning").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let current = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    if let Err(e) = body.validate() {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_input", e.to_string());
+    }
+    let table = current.item.clone();
+    let mut next = table.clone();
+    next.tuning = body;
+    if next == table {
+        let item = build_api_table(&state, current.version, table, Utc::now()).await;
+        return (StatusCode::OK, Json(item)).into_response();
+    }
+    match state
+        .config_repo
+        .put_table(next, Some(current.version))
+        .await
+    {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "table.tuning",
+                &saved.item.name,
+                serde_json::to_value(&table.tuning).ok(),
+                serde_json::to_value(&saved.item.tuning).ok(),
+                "ok",
+            )
+            .await;
+            let item = build_api_table(&state, saved.version, saved.item, Utc::now()).await;
+            (StatusCode::OK, Json(item)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
 /// Query of `GET /api/v1/tables/{name}/migrate-plan`: the time-capture knobs to plan for.
 #[derive(Debug, Default, Deserialize)]
 pub struct ApiMigratePlanQuery {
@@ -3201,8 +3272,8 @@ async fn api_tables_migrate_plan(
         scn_column: q.scn_column,
     };
     let cp = state.state_store.load(&table.name).await.ok().flatten();
-    let summary =
-        CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    let suspect_ms = state.config_repo.hole_suspect_after_ms(&table.source).await;
+    let summary = CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), suspect_ms);
     // Only a serial cdc table with valid settings reaches the (read-only) preflight.
     let preflight = if table.mode == "cdc"
         && table.cdc_capture.mode == dse_core::CdcCaptureMode::Serial
@@ -3403,6 +3474,7 @@ mod cdc_capture_tests {
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            tuning: Default::default(),
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,

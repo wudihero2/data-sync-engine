@@ -102,6 +102,15 @@ impl Default for Hooks {
     }
 }
 
+/// The configuration of a table a running CDC stream follows (see [`TableConfigWatch`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WatchedConfig {
+    pub cdc_capture: dse_core::CdcCaptureSpec,
+    pub tuning: dse_core::TableTuning,
+    /// Suspect-hole threshold of the table's source (`None`: worker default).
+    pub hole_suspect_after: Option<std::time::Duration>,
+}
+
 /// How a running CDC stream learns that its table's capture configuration changed
 /// (`POST /api/v1/tables/{name}/cdc-capture`), so it can restart itself at a checkpoint
 /// boundary instead of waiting for an operator.
@@ -109,6 +118,19 @@ impl Default for Hooks {
 pub trait TableConfigWatch: Send + Sync {
     /// The configured capture of `table` now (`None`: not known here; keep running).
     async fn cdc_capture(&self, table: &str) -> Result<Option<dse_core::CdcCaptureSpec>>;
+
+    /// Everything of `table`'s configuration a running stream follows: capture, tuning and the
+    /// suspect-hole threshold of its source. Defaults to the capture alone (no tuning), so a
+    /// watch that only knows capture keeps working.
+    async fn config(&self, table: &str) -> Result<Option<WatchedConfig>> {
+        Ok(self
+            .cdc_capture(table)
+            .await?
+            .map(|cdc_capture| WatchedConfig {
+                cdc_capture,
+                ..WatchedConfig::default()
+            }))
+    }
 
     /// Re-bootstrap `table` into `ctx` from its configuration (the preflight runs again; an
     /// error leaves the running stream untouched).

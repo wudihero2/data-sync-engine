@@ -145,6 +145,7 @@ impl RunningServer {
                     change_probe: true,
                     enabled: true,
                     default_owner: None,
+                    hole_suspect_after_secs: None,
                 },
                 None,
             )
@@ -168,6 +169,7 @@ impl RunningServer {
                     meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
                     meta_columns_version: 1,
                     max_wait_ms: None,
+                    tuning: Default::default(),
                     cdc_capture: Default::default(),
                     accept_dst_fallback_risk: false,
                     accept_tied_order_risk: false,
@@ -2160,5 +2162,150 @@ async fn e2e_migrate_plan_reports_every_failed_check_in_one_pass() {
     assert!(
         out.contains("CREATE INDEX") && out.contains("dse meta add-missing lot_hist"),
         "{out}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_tables_tuning_merges_validates_and_is_operator_only() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let viewer = srv.issue_token("viewer1").await;
+    let run = |tok: String, args: Vec<&'static str>| {
+        let base = srv.base_url.clone();
+        async move {
+            let mut a: Vec<String> = [
+                "dse", "--server", &base, "--json", "tables", "tuning", "lot_hist",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+            a.extend(args.iter().map(|s| s.to_string()));
+            let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+            run_cli(&refs, Some(&tok)).await
+        }
+    };
+    let stored = || async {
+        srv.state
+            .config_repo
+            .get_table("lot_hist")
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let (code, _, err) = run(
+        oper.clone(),
+        vec!["--poll-interval-ms", "1000", "--max-rows", "5000"],
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let t = stored().await.item.tuning;
+    assert_eq!((t.poll_interval_ms, t.max_rows), (Some(1000), Some(5000)));
+
+    // Fields not given keep their value.
+    let (code, _, err) = run(
+        oper.clone(),
+        vec!["--chunk-method", "index_ffs", "--chunk-column", "LOT_ID"],
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let t = stored().await.item.tuning;
+    assert_eq!(t.poll_interval_ms, Some(1000));
+    assert_eq!(t.chunk_column.as_deref(), Some("LOT_ID"));
+
+    // Out of range or unknown: refused, nothing changes.
+    let before = stored().await.version;
+    let (code, _, _) = run(oper.clone(), vec!["--max-rows", "5"]).await;
+    assert_ne!(code, EXIT_OK);
+    let (code, _, _) = run(oper.clone(), vec!["--chunk-method", "bogus"]).await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+    assert_eq!(stored().await.version, before);
+
+    // A viewer cannot change it.
+    let (code, _, _) = run(viewer, vec!["--max-rows", "6000"]).await;
+    assert_ne!(code, EXIT_OK);
+    assert_eq!(stored().await.item.tuning.max_rows, Some(5000));
+
+    // `--reset` starts from the worker defaults; the change is audited and shown by `show`.
+    let (code, _, err) = run(oper.clone(), vec!["--reset", "--rewind-window-secs", "600"]).await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let t = stored().await.item.tuning;
+    assert_eq!(t.rewind_window_secs, Some(600));
+    assert!(t.max_rows.is_none() && t.chunk_column.is_none());
+    let base = srv.base_url.clone();
+    let (code, out, err) = run_cli(
+        &["dse", "--server", &base, "tables", "show", "lot_hist"],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(out.contains("tuning.rewind_window_secs"), "{out}");
+    let audit = srv.state.audit.list(100).await.unwrap();
+    assert!(audit.iter().any(|a| a.action == "table.tuning"));
+}
+
+#[tokio::test]
+async fn e2e_source_hole_suspect_after_is_validated_and_resolved() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let base = srv.base_url.clone();
+    // An out-of-range threshold is refused when the source is stored.
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &base,
+            "sources",
+            "create",
+            "ora_x",
+            "--dsn",
+            "127.0.0.1:1521/X",
+            "--username",
+            "u",
+            "--secret-ref",
+            "env:P",
+            "--hole-suspect-after-secs",
+            "5",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_ne!(code, EXIT_OK);
+    assert!(
+        srv.state
+            .config_repo
+            .get_source("ora_x")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut src = srv
+        .state
+        .config_repo
+        .get_source("ora_mfga")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        srv.state
+            .config_repo
+            .hole_suspect_after_ms("ora_mfga")
+            .await,
+        dse_server::DEFAULT_HOLE_SUSPECT_AFTER_MS
+    );
+    src.item.hole_suspect_after_secs = Some(7200);
+    srv.state
+        .config_repo
+        .put_source(src.item, Some(src.version))
+        .await
+        .unwrap();
+    assert_eq!(
+        srv.state
+            .config_repo
+            .hole_suspect_after_ms("ora_mfga")
+            .await,
+        7_200_000
     );
 }
