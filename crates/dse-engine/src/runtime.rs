@@ -1043,7 +1043,7 @@ impl ReaderRuntime {
             let lease = sched.acquire();
             let res = match &lease {
                 None => None,
-                Some(l) => Some(self.read_piece(label, sched, st, l, step).await),
+                Some(l) => Some(self.read_piece(label, sched, st, l, step, &cancel).await),
             };
             // Record the piece before this reader stops counting as running: a waiting sibling
             // that sees neither progress nor a running reader fails the drain.
@@ -1096,6 +1096,7 @@ impl ReaderRuntime {
         st: &PieceDrainState,
         lease: &crate::gss::GssLease,
         step: &F,
+        cancel: &dse_core::CancelToken,
     ) -> Result<u64>
     where
         F: Fn(Split, u32, u32) -> Fut,
@@ -1137,6 +1138,16 @@ impl ReaderRuntime {
                         lease.id,
                         st.completed_len()
                     )));
+                }
+                // A cancelled job sends no more reads: no retry, the drain ends as cancelled.
+                Err(e @ Error::Cancelled(_)) => return Err(e),
+                Err(e) if cancel.stops_job() => {
+                    cancel.check(&format!(
+                        "{label}: piece {} failed after the cancel ({e}); {} pieces completed",
+                        lease.id,
+                        st.completed_len()
+                    ))?;
+                    return Err(e);
                 }
                 Err(e) if attempt >= policy.split_attempts.max(1) => {
                     return Err(Error::Backend(format!(

@@ -104,6 +104,9 @@ pub(crate) async fn run_cdc(
         // A stream that just started has not saved its first time-capture checkpoint yet.
         let deadline = tokio::time::Instant::now() + ctx.settings.catchup_timeout;
         while cp.time_capture.is_none() {
+            dse_core::check_cancelled(&format!(
+                "DataInit of {table} waiting for its time-capture checkpoint"
+            ))?;
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::Backend(format!(
                     "DataInit of {table}: its time-capture stream saved no checkpoint in time"

@@ -201,6 +201,8 @@ Cooperative cancel (runbook section 1.2.1) is covered by these offline tests. Ea
 * `cargo test --offline -p dse-core --lib cancel`: the token and its task scope.
 * `cargo test --offline -p dse-server --test job_cancel` (4 tests): the API returns 202, 403, 404 and 400, writes audit records, keeps the first request, clears it on rerun, and the console button is shown to operators only. The server maintenance task expires old resolved records without a config bump. `console_acceptance` covers `/jobs/{id}/cancel` for every role.
 * `cargo test --offline -p dse-cli --test e2e jobs_cancel`: `dse jobs cancel`.
+* `cargo test --offline -p dse-engine --test reader_slots cancel_during_a_failing_piece`: a GSS piece that fails after the cancel is not retried (no more Oracle reads), and the drain ends as cancelled.
+* `cargo test --offline -p dse-pipeline --test time_ops data_init_cancelled_while_waiting`: a CDC DataInit waiting for a new time-capture stream's first checkpoint stops when cancelled.
 
 ### Doris chunked metadata payloads (Tier 0 & Tier 1)
 

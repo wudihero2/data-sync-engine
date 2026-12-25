@@ -348,3 +348,28 @@ async fn full_streams_each_step_in_bounded_loads() {
     assert!(largest <= 64 + 10, "largest load {largest} rows");
     assert!(loads.loads.load(Ordering::SeqCst) >= 1000 / 74);
 }
+
+/// Review rv-jobs2 #1: a piece that fails after the job was cancelled is not retried (no more
+/// Oracle reads); the drain ends as cancelled and the readers' slots are free.
+#[tokio::test(start_paused = true)]
+async fn cancel_during_a_failing_piece_sends_no_retry_read() {
+    let env = Env::new();
+    let token = dse_core::CancelToken::new();
+    let reader = env
+        .reader(2, ShutdownSignal::new())
+        .with_cancel(token.clone());
+    let sched = one_big_piece();
+    let steps = AtomicUsize::new(0);
+    let drain = reader
+        .drain_pieces("cancel", &sched, 1, |_s: Split, _a: u32, _i: u32| {
+            steps.fetch_add(1, Ordering::SeqCst);
+            token.cancel("operator");
+            async { Err(Error::Backend("transient oracle error".into())) }
+        })
+        .await;
+    assert_eq!(steps.load(Ordering::SeqCst), 1, "retried after the cancel");
+    let e = drain.failure.expect("a cancel fails the drain");
+    assert!(matches!(e, Error::Cancelled(_)), "{e}");
+    assert_eq!(env.free_slots("oracle:ROWID_FAKE", 2).await, 2);
+    assert_eq!(env.free_slots("doris:DORIS_MAIN", 4).await, 4);
+}
