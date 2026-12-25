@@ -735,6 +735,22 @@ fn key_columns_in_uk_order(uk_cols: &[String], cols: &[DqColumn]) -> Result<Vec<
         .collect()
 }
 
+/// The cursor value to store after a run, or `None` when nothing may be written.
+/// A one-off dry run (`preview`) writes nothing: even an unchanged cursor would
+/// bump the stored version and make a concurrent real run fail its CAS (and on a
+/// new table it would create an empty cursor).
+pub fn key_reconcile_cursor_write(
+    limits: &KeyReconLimits,
+    next: &KeyReconCursor,
+) -> Result<Option<serde_json::Value>> {
+    if limits.preview {
+        return Ok(None);
+    }
+    serde_json::to_value(next)
+        .map(Some)
+        .map_err(|e| Error::Backend(e.to_string()))
+}
+
 /// DQ status of a key reconcile run: repaired deletes alone are a pass.
 pub fn key_reconcile_status(rep: &KeyReconReport) -> DqStatus {
     let needs_attention =
@@ -855,10 +871,10 @@ impl DynamicDqExecutor {
         };
         let (rep, next) =
             run_key_reconcile(&kspec, &source, &raw, gate, &stamp, &limits, &cursor).await?;
-        let value = serde_json::to_value(&next).map_err(|e| Error::Backend(e.to_string()))?;
-        if let Err(e) = store
-            .put(&cursor_key, stored.as_ref().map(|e| e.version), value)
-            .await
+        if let Some(value) = key_reconcile_cursor_write(&limits, &next)?
+            && let Err(e) = store
+                .put(&cursor_key, stored.as_ref().map(|e| e.version), value)
+                .await
         {
             warn!(table = %table, error = %e, "key reconcile cursor not saved; the slice runs again");
         }
@@ -1207,6 +1223,13 @@ mod tests {
             sched.dry_run && !sched.preview,
             "report_only walks the slices"
         );
+        let next = KeyReconCursor::default();
+        assert!(
+            key_reconcile_cursor_write(&once, &next).unwrap().is_none(),
+            "a one-off dry run writes no cursor"
+        );
+        assert!(key_reconcile_cursor_write(&sched, &next).unwrap().is_some());
+        assert!(key_reconcile_cursor_write(&l, &next).unwrap().is_some());
         let mut rep = KeyReconReport {
             table: "orders".into(),
             candidates: 3,
