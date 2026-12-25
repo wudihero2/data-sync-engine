@@ -24,6 +24,8 @@ tracing = "0.1"
 # GSS live test (oracle_it.rs) drives the engine's snapshot scheduler; dse-engine does not
 # depend on this crate.
 dse-engine = { path = "../dse-engine" }
+# In-memory StateStore for the live snapshot resume test.
+dse-coord-local = { path = "../dse-coord-local" }
 proptest.workspace = true
 
 [lints]
