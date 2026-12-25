@@ -24,9 +24,7 @@ pub const PREFLIGHT_CONSTRAINTS_SQL: &str = "SELECT constraint_name, constraint_
        SELECT c.constraint_name, c.constraint_type, cc.column_name \
        FROM ALL_CONSTRAINTS c \
        JOIN ALL_CONS_COLUMNS cc \
-         ON cc.owner = c.owner \
-        AND cc.table_name = c.table_name \
-        AND cc.constraint_name = c.constraint_name \
+         ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name \
        WHERE c.owner = :1 AND c.table_name = :2 \
          AND c.constraint_type IN ('P', 'U') \
          AND c.status = 'ENABLED' \
