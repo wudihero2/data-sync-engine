@@ -318,6 +318,7 @@ async fn execute_with_lease(
             epoch,
             from_time,
         } => {
+            crate::runners::refuse_oracle_cdc_on_time_table(&entry)?;
             let start = (*start).max(1);
             check_repair_range(
                 ctx,

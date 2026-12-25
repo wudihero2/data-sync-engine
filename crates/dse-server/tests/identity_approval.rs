@@ -37,6 +37,7 @@ fn table() -> SyncTableConfig {
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        accept_late_commit_risk: false,
         layout: Default::default(),
         number_overrides: Default::default(),
         key_reconcile: Default::default(),
@@ -934,4 +935,114 @@ async fn user_and_token_admin_operations_fail_closed_when_audit_is_down() {
             .any(|e| e.action == "user.create" && e.target == "newbie")
     );
     assert!(env.state.metrics.audit_append_failures() >= 5);
+}
+
+/// The risk acknowledgements of a `batch_incr` table go through identity-change: the
+/// late-commit one always, the DST one only there (a CDC table sets it with cdc-capture, which
+/// runs the time-capture preflight).
+#[tokio::test]
+async fn api_identity_change_sets_batch_incr_risk_flags() {
+    let env = TestEnv::new().await;
+    seeded(&env).await;
+    let mut incr = table();
+    incr.name = "lot_incr".into();
+    incr.mode = "batch_incr".into();
+    incr.cdc_table = None;
+    incr.seq_column = Some("UPDATED_AT".into());
+    env.state.config_repo.put_table(incr, None).await.unwrap();
+    let tok = self_token(&env, "oper1", Role::Operator).await;
+
+    for field in ["accept_dst_fallback_risk", "accept_late_commit_risk"] {
+        let (st, v) = post_json(
+            &env,
+            "/api/v1/tables/lot_incr/identity-change",
+            &tok,
+            serde_json::json!({"changes": {field: true}, "dry_run": true}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{field}: {v}");
+        assert_eq!(v["changes"][0]["field"], field);
+        assert_eq!(v["changes"][0]["to"], true);
+    }
+    // The DST flag of a CDC table stays with cdc-capture.
+    let (st, v) = post_json(
+        &env,
+        "/api/v1/tables/lot_hist/identity-change",
+        &tok,
+        serde_json::json!({"changes": {"accept_dst_fallback_risk": true}, "dry_run": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+    assert!(env.state.approvals.list().await.unwrap().is_empty());
+}
+
+/// Review rv-incr #4: the risk acknowledgements (`accept_late_commit_risk`,
+/// `accept_dst_fallback_risk`, `accept_tied_order_risk`) are identity-level and need two-person
+/// approval. A new table from `POST /api/v1/tables` or `config/import` may not carry them set:
+/// create it without, then file an identity change. An existing table importing the flags it
+/// already has stays allowed (a config round trip).
+#[tokio::test]
+async fn api_create_and_import_refuse_risk_flags_without_approval() {
+    let env = TestEnv::new().await;
+    let tok = self_token(&env, "oper1", Role::Operator).await;
+    for flag in [
+        "accept_late_commit_risk",
+        "accept_dst_fallback_risk",
+        "accept_tied_order_risk",
+    ] {
+        let mut t = serde_json::to_value(table()).unwrap();
+        t[flag] = serde_json::json!(true);
+        let (st, v) = post_json(&env, "/api/v1/tables", &tok, t.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "create with {flag}: {v}");
+        let (st, v) = post_json(
+            &env,
+            "/api/v1/config/import",
+            &tok,
+            serde_json::json!({"tables": [t]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "import with {flag}: {v}");
+        assert!(
+            env.state
+                .config_repo
+                .get_table("lot_hist")
+                .await
+                .unwrap()
+                .is_none(),
+            "{flag}: nothing saved"
+        );
+    }
+    let (st, v) = post_json(
+        &env,
+        "/api/v1/tables",
+        &tok,
+        serde_json::to_value(table()).unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    // An approved flag on an existing table round-trips through import unchanged.
+    let mut cur = env
+        .state
+        .config_repo
+        .get_table("lot_hist")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut approved = cur.item.clone();
+    approved.accept_tied_order_risk = true;
+    cur = env
+        .state
+        .config_repo
+        .put_table(approved, Some(cur.version))
+        .await
+        .unwrap();
+    let (st, v) = post_json(
+        &env,
+        "/api/v1/config/import",
+        &tok,
+        serde_json::json!({"tables": [cur.item], "dry_run": true}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 }

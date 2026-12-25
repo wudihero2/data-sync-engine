@@ -283,6 +283,10 @@ pub struct TuningArgs {
     /// Batch-incremental safety buffer behind now, seconds (default 5).
     #[arg(long)]
     pub incr_safety_secs: Option<u64>,
+    /// Batch-incremental overlap of a NUMBER watermark, in units of its last digit (>= 1;
+    /// required for a numeric watermark: cover the largest value gap that can commit late).
+    #[arg(long)]
+    pub incr_overlap_units: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -331,9 +335,11 @@ pub enum TablesAction {
     /// Changes nothing and files no approval.
     MigratePlan(TableMigratePlanArgs),
     /// Preview or submit a two-person approval for identity-level changes of a table
-    /// (source, mode, src_table, cdc_table, uk_cols, seq_column, number_overrides). Once
-    /// approved, a change of source, mode, src_table, cdc_table, uk_cols or number_overrides
-    /// pauses the stream until a DataInit (alert DSE-016; see docs/runbook.md).
+    /// (source, mode, src_table, cdc_table, uk_cols, seq_column, number_overrides,
+    /// accept_late_commit_risk, and accept_dst_fallback_risk for a batch_incr table; a CDC table
+    /// sets it with cdc-capture). Once approved, a change of source, mode, src_table, cdc_table,
+    /// uk_cols or number_overrides pauses the stream until a DataInit (alert DSE-016; see
+    /// docs/runbook.md).
     IdentityChange {
         name: String,
         /// Field to change as FIELD=VALUE (repeatable). `uk_cols` takes a comma list,

@@ -20,6 +20,8 @@ pub const DEFAULT_POLL_MAX_MS: u64 = 5_000;
 pub const MAX_POLL_MAX_MS: u64 = 300_000;
 pub const MAX_INCR_OVERLAP_SECS: u64 = 7 * 24 * 3600;
 pub const MAX_INCR_SAFETY_SECS: u64 = 3600;
+/// Largest numeric-watermark overlap (positions are below 10^18 in magnitude).
+pub const MAX_INCR_OVERLAP_UNITS: u64 = 999_999_999_999_999_999;
 pub const MIN_HOLE_SUSPECT_AFTER_SECS: u64 = 60;
 pub const MAX_HOLE_SUSPECT_AFTER_SECS: u64 = 7 * 24 * 3600;
 
@@ -77,6 +79,13 @@ pub struct TableTuning {
     /// Batch-incremental safety buffer behind "now" (default: worker value, 5 s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incr_safety_secs: Option<u64>,
+    /// Batch-incremental overlap of an exact-NUMBER watermark, in units of its last digit
+    /// (the value times `10^scale`). No default: a numeric-watermark table must set it (> 0)
+    /// larger than the largest value gap that can commit late (the next round reads
+    /// `(W - overlap, ..]`; e.g. sessions x sequence cache for sequence-fed IDs), or carry
+    /// `accept_late_commit_risk` (design 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incr_overlap_units: Option<u64>,
 }
 
 fn range(name: &str, v: Option<u64>, lo: u64, hi: u64) -> Result<()> {
@@ -132,6 +141,12 @@ impl TableTuning {
             self.incr_safety_secs,
             0,
             MAX_INCR_SAFETY_SECS,
+        )?;
+        range(
+            "incr_overlap_units",
+            self.incr_overlap_units,
+            1,
+            MAX_INCR_OVERLAP_UNITS,
         )?;
         if let Some(c) = &self.chunk_column {
             let ok = !c.is_empty()
@@ -242,6 +257,14 @@ mod tests {
                 ..Default::default()
             },
             TableTuning {
+                incr_overlap_units: Some(0),
+                ..Default::default()
+            },
+            TableTuning {
+                incr_overlap_units: Some(MAX_INCR_OVERLAP_UNITS + 1),
+                ..Default::default()
+            },
+            TableTuning {
                 chunk_column: Some("a b".into()),
                 ..Default::default()
             },
@@ -268,6 +291,7 @@ mod tests {
             chunk_column: Some("LOT_ID".into()),
             incr_overlap_secs: Some(0),
             incr_safety_secs: Some(0),
+            incr_overlap_units: Some(1),
         };
         ok.validate().unwrap();
         assert_eq!(ok.rewind_window(), Some(Duration::from_secs(60)));

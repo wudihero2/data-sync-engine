@@ -407,7 +407,9 @@ pub trait EngineSource: Send + Sync {
         target_time_ms: i64,
     ) -> Result<Option<u64>>;
 
-    /// Current `MAX(watermark_col)` visible in the source table (for BatchIncr / DataInit).
+    /// Current `MAX(watermark_col)` visible in the source table (for BatchIncr / DataInit), as
+    /// a watermark position ([`crate::WatermarkKind`]: epoch ms for a time, the value times
+    /// `10^scale` for a number).
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>>;
 
     /// Plan gapless snapshot splits for `Full` / `DataInit`.

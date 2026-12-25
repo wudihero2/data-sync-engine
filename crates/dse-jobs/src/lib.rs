@@ -118,10 +118,21 @@ pub struct CdcStreamParams {
 pub struct BatchIncrParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq_column: Option<String>,
+    /// Re-read window of a time watermark (default: the worker's `incr_overlap`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlap_seconds: Option<u64>,
+    /// Re-read window of a numeric watermark, in units of its last digit (value times
+    /// `10^scale`), overriding the table's `tuning.incr_overlap_units` (`>= 1`; a numeric
+    /// table needs one of the two, see `numeric_incr_overlap`). Ignored for a time watermark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_units: Option<u64>,
+    /// Start of an explicit window (exclusive), in watermark positions: RFC 3339 or epoch ms
+    /// for a time watermark; an integer (value times `10^scale`) for a numeric one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lower_bound: Option<Value>,
+    /// End of the window (inclusive, same units). Default: the source top of a scheduled round
+    /// (`MAX(wm)`, or an open read without a watermark index, for a number; `now - safety` for
+    /// a time).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upper_bound: Option<Value>,
 }
@@ -885,6 +896,7 @@ mod tests {
                 JobAction::BatchIncr(BatchIncrParams {
                     seq_column: Some("UPDATED_AT".into()),
                     overlap_seconds: Some(300),
+                    overlap_units: None,
                     lower_bound: Some(json!("2026-12-17T00:00:00Z")),
                     upper_bound: None,
                 }),

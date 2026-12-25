@@ -328,6 +328,12 @@ impl EnumeratorLease {
         self.lost.load(Ordering::SeqCst) || self.lease.is_none()
     }
 
+    /// The flag the background renewal sets when the lease is lost, for work that runs apart
+    /// from this guard (a streamed round's split handlers) and must stop as soon as it is set.
+    pub fn lost_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.lost)
+    }
+
     /// Explicitly renew the lease (used in deterministic step-by-step simulation).
     /// Marks `is_lost()` immediately if renewal fails with `StaleToken`.
     pub async fn renew_now(&self) -> Result<()> {
@@ -783,7 +789,25 @@ impl ReaderRuntime {
             });
         }
 
-        let res = handler(item.split).await;
+        // A split can run longer than its lease TTL (a streamed read): renew the split lease
+        // while the handler runs, or `complete` fails with `StaleToken` and the split is re-read
+        // from the start. (The concurrency slots renew themselves, see `HeldSlot`.)
+        let renew_every = (self.lease_ttl / 3).max(std::time::Duration::from_millis(1));
+        let work = handler(item.split);
+        tokio::pin!(work);
+        let mut ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + renew_every, renew_every);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let res = loop {
+            tokio::select! {
+                r = &mut work => break r,
+                _ = ticker.tick() => {
+                    if let Err(e) = self.queue.renew(&item.lease, self.lease_ttl).await {
+                        tracing::warn!(split_id, error = %e, "split lease renewal failed");
+                    }
+                }
+            }
+        };
         slots.release().await;
 
         match res {

@@ -250,6 +250,8 @@ pub const BUILDERS: &[SqlFn] = &[
     b(SRC_SQL, "build_cdc_exact_serial_query"),
     b(SRC_SQL, "build_cdc_holes_queries"),
     b(SRC_SQL, "build_incremental_query"),
+    b(SRC_SQL, "build_incremental_number_query"),
+    b(SRC_SQL, "build_number_watermark_max_query"),
     bp(SRC_SQL, "build_sample_block_ntile_sql", &["key_expr"]),
     b(SRC_SQL, "build_index_ffs_ntile_sql"),
     b(SRC_SQL, "build_serial_minmax_query"),
@@ -339,6 +341,12 @@ pub const BUILDERS: &[SqlFn] = &[
 pub const SINKS: &[SqlFn] = &[
     bp(SRC_META, "query_wide", &["sql"]),
     bp(SRC_PLANNER, "fetch_index_boundaries", &["sql"]),
+    // Callers pass build_incremental_query / build_incremental_number_query output.
+    bp(
+        "crates/dse-source-oracle/src/reader.rs",
+        "incremental_rows_each",
+        &["sql"],
+    ),
     bp(RECON_ORACLE, "rows", &["queries"]),
     bp(KR_ORACLE, "token_rows", &["sql"]),
     bp(

@@ -7,7 +7,7 @@
 use crate::cdc::{CdcStreamConfig, CdcStreamJob, DualApplyState};
 use crate::checkpoint::TableCheckpointState;
 use crate::payload::{RawMeta, TableSchema};
-use crate::row::{datum_at, datum_epoch_ms};
+use crate::row::datum_at;
 use crate::runtime::{
     EnumeratorLease, PauseController, ReaderRuntime, ReaderStepOutcome, ShutdownSignal,
 };
@@ -55,7 +55,59 @@ struct DirectWrite<'a> {
     now_ms: i64,
 }
 
-/// `__seq` of an incremental row: its watermark value (design section 4.2).
+/// Offset added to a numeric `seq_column` value so negative values map to nonnegative orders
+/// (one fixed offset for every column: `|value * 10^scale| < 10^18`, so the order stays in
+/// `[1, 2 * 10^18)`, below `2^63`).
+pub const NUMBER_SEQ_OFFSET: i128 = crate::payload::NUMBER_WATERMARK_LIMIT as i128;
+
+/// The `__seq` order value of one `seq_column` value (docs/open-questions.md, 2026-12-17
+/// third discussion 3b):
+///
+/// - a time: UTC microseconds ([`seq::map_timestamp`]; before 1970 is refused);
+/// - an exact number: the value times `10^scale` plus [`NUMBER_SEQ_OFFSET`]
+///   ([`seq::map_number`]; more than 18 digits is refused).
+///
+/// Time orders were milliseconds times 1000 before (sub-millisecond digits dropped). The
+/// microsecond order of a value is never below its old order, and both orders are monotone,
+/// so rows already in raw keep their relative order with new writes of the same or later
+/// values: only an older value read after a newer one was written in the same millisecond
+/// could lose, and BatchIncr reads current source rows under one enumerator lease.
+pub fn seq_order(d: &crate::row::Datum, data_type: &arrow::datatypes::DataType) -> Result<u64> {
+    match crate::payload::WatermarkKind::of(data_type)? {
+        crate::payload::WatermarkKind::Time => {
+            let us = crate::row::datum_epoch_us(d, data_type)
+                .ok_or_else(|| Error::InvalidInput("NULL or non-time seq_column value".into()))?;
+            let when = DateTime::from_timestamp_micros(us).ok_or(Error::Overflow)?;
+            seq::map_timestamp(when, 0)
+        }
+        crate::payload::WatermarkKind::Number { precision, scale } => {
+            let (coefficient, source_scale) = match d {
+                crate::row::Datum::Int(v) => (i128::from(*v), 0),
+                crate::row::Datum::Decimal { value, scale } => (
+                    *value,
+                    u32::try_from(*scale).map_err(|_| {
+                        Error::InvalidInput("negative decimal scale in seq_column".into())
+                    })?,
+                ),
+                _ => {
+                    return Err(Error::InvalidInput(
+                        "NULL or non-numeric seq_column value".into(),
+                    ));
+                }
+            };
+            seq::map_number(
+                coefficient,
+                precision,
+                source_scale,
+                scale,
+                NUMBER_SEQ_OFFSET,
+            )
+        }
+    }
+}
+
+/// `__seq` of an incremental row: its `seq_column` (= watermark column) value (design section
+/// 4.2), see [`seq_order`].
 fn watermark_seq(schema: &TableSchema, batch: &RecordBatch, epoch: u32) -> Result<Vec<i128>> {
     let col = schema
         .watermark_column
@@ -68,11 +120,9 @@ fn watermark_seq(schema: &TableSchema, batch: &RecordBatch, epoch: u32) -> Resul
         .ok_or_else(|| Error::InvalidInput(format!("{}: batch has no {col}", schema.table)))?;
     (0..batch.num_rows())
         .map(|r| {
-            let ms = datum_epoch_ms(&datum_at(arr.as_ref(), r)?, dt).ok_or_else(|| {
-                Error::InvalidInput(format!("{}: NULL or bad watermark in {col}", schema.table))
-            })?;
-            let when = DateTime::from_timestamp_millis(ms).ok_or(Error::Overflow)?;
-            seq::encode(epoch, seq::map_timestamp(when, 0)?, 0)
+            let order = seq_order(&datum_at(arr.as_ref(), r)?, dt)
+                .map_err(|e| Error::InvalidInput(format!("{}: {col}: {e}", schema.table)))?;
+            seq::encode(epoch, order, 0)
         })
         .collect()
 }
@@ -133,14 +183,89 @@ pub struct BatchIncrConfig {
     pub job_id: u64,
     pub epoch: u32,
     pub lease_ttl: Duration,
-    /// Re-read window before previous watermark `W` (absorbs late commits & same-timestamp ties).
+    /// Re-read window before previous watermark `W` (absorbs late commits & same-timestamp ties)
+    /// of a time watermark.
     pub overlap: Duration,
+    /// Re-read window of a numeric watermark, in units of its last digit (value times
+    /// `10^scale`); a time watermark uses [`Self::overlap`].
+    pub numeric_overlap: u64,
     /// Lag behind source clock so uncommitted in-flight writes are not missed.
     pub safety_buffer: Duration,
     /// Split windows larger than this duration into multiple `SplitPayload::Watermark` splits.
     pub max_split_window: Duration,
     /// Hard upper bound on splits emitted per round (prevents runaway split loops).
     pub max_splits: usize,
+    /// Whether the source table has a usable leading index on the watermark column (from the
+    /// bootstrap's dictionary read; unknown counts as indexed). Picks the [`RoundShape`].
+    pub watermark_indexed: bool,
+    /// Rows / bytes of source data per raw write: a round streams its reads and writes them
+    /// in pieces of at most this size (the table's `max_rows` / `max_bytes` flush limits), so
+    /// a large first window never sits in memory whole.
+    pub flush_rows: usize,
+    pub flush_bytes: usize,
+}
+
+/// How a BatchIncr round reads the source (design section 6, "round shapes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundShape {
+    /// Indexed watermark: the top (`MAX(wm)` for a number, `now - safety` for a time) and
+    /// the window cut into range splits, each an index range scan.
+    RangeSplits,
+    /// No usable index: every range split would be a full scan, so the round is one
+    /// statement. A number reads only `wm > W - overlap` (no `MAX` query) and takes the new
+    /// `W` from the rows read; a time keeps its bound `now - safety` (a bind value, not a
+    /// query) and the new `W` is that bound, as with range splits.
+    SingleRead,
+}
+
+impl RoundShape {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RangeSplits => "range_splits",
+            Self::SingleRead => "single_read",
+        }
+    }
+}
+
+/// The watermark windows `(lower, upper]` of one round (`None`: open). Pure, so the round
+/// shape and its statement count are testable without a source.
+///
+/// - [`RoundShape::SingleRead`]: exactly one window, `(from, to]` (`to` is `None` for a number
+///   watermark: the upper end is open).
+/// - [`RoundShape::RangeSplits`]: `(None, to]` on a first round, else `(from, to]` cut into
+///   spans of `max_span` and at most `max_splits` pieces.
+pub fn plan_round_windows(
+    shape: RoundShape,
+    from: Option<i64>,
+    to: Option<i64>,
+    max_span: i64,
+    max_splits: i64,
+) -> Vec<(Option<i64>, Option<i64>)> {
+    match (shape, from, to) {
+        (RoundShape::SingleRead, _, _) | (_, None, _) | (_, _, None) => vec![(from, to)],
+        (RoundShape::RangeSplits, Some(from), Some(to)) => {
+            let max_splits = max_splits.max(1);
+            // In i128: `to - from` and the ceiling division overflow i64 on extreme bounds.
+            let span = i128::from(to) - i128::from(from);
+            let min_step_for_cap = (span + i128::from(max_splits) - 1) / i128::from(max_splits);
+            let step = i128::from(max_span).max(min_step_for_cap).max(1);
+            let step = i64::try_from(step).unwrap_or(i64::MAX);
+            let mut out = Vec::new();
+            let mut cursor = from;
+            while cursor < to {
+                // The last allowed window takes the rest, so the cap holds even when the step
+                // had to be clamped to i64.
+                let next = if out.len() as i64 + 1 >= max_splits {
+                    to
+                } else {
+                    cursor.saturating_add(step).min(to)
+                };
+                out.push((Some(cursor), Some(next)));
+                cursor = next;
+            }
+            out
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +275,45 @@ pub struct BatchIncrResult {
     pub splits_executed: usize,
     pub rows_written: u64,
     pub new_watermark_ms: i64,
+}
+
+impl BatchIncrConfig {
+    /// The round shape for this table's watermark index.
+    pub fn round_shape(&self) -> RoundShape {
+        if self.watermark_indexed {
+            RoundShape::RangeSplits
+        } else {
+            RoundShape::SingleRead
+        }
+    }
+
+    /// The watermark's kind (time or number).
+    pub fn kind(&self) -> Result<crate::payload::WatermarkKind> {
+        self.schema.watermark_kind()
+    }
+
+    /// The overlap in watermark positions: milliseconds for a time, units for a number.
+    pub fn overlap_pos(&self) -> Result<i64> {
+        Ok(if self.kind()?.is_number() {
+            i64::try_from(self.numeric_overlap).unwrap_or(i64::MAX)
+        } else {
+            i64::try_from(self.overlap.as_millis()).unwrap_or(i64::MAX)
+        })
+    }
+
+    /// The current top of the source in watermark positions: `source now - safety buffer`
+    /// (`safety` false: now) for a time; `MAX(watermark)` for a number (`None`: no rows).
+    pub async fn source_top(&self, source: &dyn EngineSource, safety: bool) -> Result<Option<i64>> {
+        if self.kind()?.is_number() {
+            return source.max_watermark(&self.table).await;
+        }
+        let safety_ms = if safety {
+            i64::try_from(self.safety_buffer.as_millis()).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
+        Ok(Some(source.current_time_ms().saturating_sub(safety_ms)))
+    }
 }
 
 pub struct BatchIncrJob;
@@ -167,13 +331,16 @@ impl BatchIncrJob {
         reader: &ReaderRuntime,
         write_gate: &WriteGate,
         target: RawTarget,
-        override_window: Option<(i64, i64)>,
+        override_window: Option<(i64, Option<i64>)>,
     ) -> Result<BatchIncrResult> {
-        let Some(lease) =
+        let Some(mut lease) =
             EnumeratorLease::acquire(leases, &cfg.table, &cfg.worker_id, cfg.lease_ttl).await?
         else {
             return Err(Error::Busy);
         };
+        // A streamed round can outlast the TTL: keep the table's lease (and with it the
+        // checkpoint fencing token) while it runs, so no second worker starts the same round.
+        lease.start_background_renewal((cfg.lease_ttl / 3).max(Duration::from_millis(1)));
 
         let mut saved = match state_store.load(&cfg.table).await? {
             Some(cp) => TableCheckpointState::from_json(&cp.state)?,
@@ -184,25 +351,69 @@ impl BatchIncrJob {
             },
         };
 
-        let overlap_ms = i64::try_from(cfg.overlap.as_millis()).unwrap_or(i64::MAX);
-        let safety_ms = i64::try_from(cfg.safety_buffer.as_millis()).unwrap_or(i64::MAX);
-        let max_span_ms = i64::try_from(cfg.max_split_window.as_millis())
-            .unwrap_or(i64::MAX)
-            .max(1);
+        let kind = cfg.kind()?;
+        let shape = cfg.round_shape();
+        let overlap_ms = cfg.overlap_pos()?;
+        // A time window is cut into spans of `max_split_window`; a numeric one only by
+        // `max_splits` (its units have no duration).
+        let max_span_ms = if kind.is_number() {
+            1
+        } else {
+            i64::try_from(cfg.max_split_window.as_millis())
+                .unwrap_or(i64::MAX)
+                .max(1)
+        };
         let max_splits = cfg.max_splits.max(1) as i64;
+        // A single read of a number watermark has no top: the new `W` comes from the rows.
+        let open_top = shape == RoundShape::SingleRead && kind.is_number();
 
-        let (from_opt, to_ms): (Option<i64>, i64) = match override_window {
-            Some((a, b)) => (Some(a), b),
-            None => {
-                let to_ms = source.current_time_ms().saturating_sub(safety_ms);
-                let from_opt = saved
-                    .incr_watermark_ms
-                    .map(|w| w.saturating_sub(overlap_ms));
-                (from_opt, to_ms)
+        // An explicit window without an upper bound ends at the same top as a scheduled round
+        // (`MAX(wm)` / open for a number, `now - safety` for a time), never at the wall clock.
+        let (from_opt, to_opt): (Option<i64>, Option<i64>) = match override_window {
+            Some((a, Some(b))) => (Some(a), Some(b)),
+            _ => {
+                let from_opt = match override_window {
+                    Some((a, _)) => Some(a),
+                    None => saved
+                        .incr_watermark_ms
+                        .map(|w| w.saturating_sub(overlap_ms)),
+                };
+                if open_top {
+                    (from_opt, None)
+                } else {
+                    let Some(to_ms) = cfg.source_top(source.as_ref(), true).await? else {
+                        // A numeric watermark on an empty table: nothing to read yet.
+                        lease.release().await?;
+                        return Ok(BatchIncrResult {
+                            from_ms: from_opt,
+                            to_ms: from_opt.unwrap_or(kind.floor()),
+                            splits_executed: 0,
+                            rows_written: 0,
+                            new_watermark_ms: saved.incr_watermark_ms.unwrap_or(kind.floor()),
+                        });
+                    };
+                    (from_opt, Some(to_ms))
+                }
             }
         };
+        tracing::info!(
+            table = %cfg.table,
+            shape = shape.name(),
+            watermark_indexed = cfg.watermark_indexed,
+            numeric = kind.is_number(),
+            from = ?from_opt,
+            to = ?to_opt,
+            "BatchIncr round shape: {}",
+            if cfg.watermark_indexed {
+                "indexed watermark, range splits (index range scans)"
+            } else if kind.is_number() {
+                "no usable watermark index, one read from W - overlap without a MAX query"
+            } else {
+                "no usable watermark index, one read up to now - safety"
+            }
+        );
 
-        if let Some(from_ms) = from_opt
+        if let (Some(from_ms), Some(to_ms)) = (from_opt, to_opt)
             && to_ms <= from_ms
         {
             lease.release().await?;
@@ -215,59 +426,36 @@ impl BatchIncrJob {
             });
         }
 
-        // Split bounded large windows into multiple Watermark splits (strictly capped by max_splits);
-        // on initial round with no prior watermark, emit one open-lower-bound split `(None, to_ms]`.
-        // `split_ids` holds `(split id, window end)` in window order.
-        let mut split_ids: Vec<(u64, i64)> = Vec::new();
+        // Range splits on an indexed watermark (strictly capped by max_splits; a first round is
+        // one open-lower-bound split `(None, to]`), or one split without an index.
+        // `split_ids` holds `(split id, window end)` in window order (`None`: open top).
+        let windows = plan_round_windows(shape, from_opt, to_opt, max_span_ms, max_splits);
+        let mut split_ids: Vec<(u64, Option<i64>)> = Vec::new();
         let base_split_id = (cfg.job_id << 20) + 1;
-        match from_opt {
-            None => {
-                let split = Split {
-                    id: base_split_id,
-                    job_id: cfg.job_id,
-                    table: cfg.table.clone(),
-                    partition: None,
-                    payload: SplitPayload::Watermark {
-                        lower: None,
-                        upper: Some(json!(to_ms)),
-                    },
-                    estimated_rows: None,
-                };
-                work_queue.enqueue(split).await?;
-                split_ids.push((base_split_id, to_ms));
-            }
-            Some(from_ms) => {
-                let span = to_ms.saturating_sub(from_ms);
-                let min_step_for_cap = (span + max_splits - 1) / max_splits;
-                let step_ms = max_span_ms.max(min_step_for_cap).max(1);
-                let mut cursor = from_ms;
-                let mut idx = 0u64;
-                while cursor < to_ms {
-                    let next = cursor.saturating_add(step_ms).min(to_ms);
-                    let split_id = base_split_id + idx;
-                    let split = Split {
-                        id: split_id,
-                        job_id: cfg.job_id,
-                        table: cfg.table.clone(),
-                        partition: None,
-                        payload: SplitPayload::Watermark {
-                            lower: Some(json!(cursor)),
-                            upper: Some(json!(next)),
-                        },
-                        estimated_rows: None,
-                    };
-                    work_queue.enqueue(split).await?;
-                    split_ids.push((split_id, next));
-                    cursor = next;
-                    idx += 1;
-                }
-            }
+        for (idx, (lower, upper)) in windows.iter().enumerate() {
+            let split_id = base_split_id + idx as u64;
+            let split = Split {
+                id: split_id,
+                job_id: cfg.job_id,
+                table: cfg.table.clone(),
+                partition: None,
+                payload: SplitPayload::Watermark {
+                    lower: lower.map(|v| json!(v)),
+                    upper: upper.map(|v| json!(v)),
+                },
+                estimated_rows: None,
+            };
+            work_queue.enqueue(split).await?;
+            split_ids.push((split_id, *upper));
         }
 
         let epoch = saved.epoch.max(cfg.epoch);
         let src_name = source.source_name().to_string();
+        // Largest watermark position read this round (`i64::MIN`: none).
+        let max_read = Arc::new(std::sync::atomic::AtomicI64::new(i64::MIN));
         let ids: Vec<u64> = split_ids.iter().map(|(id, _)| *id).collect();
         let label = format!("BatchIncr {} job {}", cfg.table, cfg.job_id);
+        let (flush_rows, flush_bytes) = (cfg.flush_rows.max(1), cfg.flush_bytes.max(1));
 
         let reader = &reader
             .clone()
@@ -282,8 +470,15 @@ impl BatchIncrJob {
                 let src_c = src_name.clone();
                 let schema_c = Arc::clone(&cfg.schema);
                 let job_id = cfg.job_id;
+                let max_read_c = Arc::clone(&max_read);
+                let lost_c = lease.lost_flag();
                 move |split: Split| async move {
-                    let batches = source_c.read_split_all(&split).await?;
+                    // Another worker may own the table once the lease is lost: stop before
+                    // reading (each split, each retry) and before every write.
+                    let lost = || lost_c.load(std::sync::atomic::Ordering::SeqCst);
+                    if lost() {
+                        return Err(Error::StaleToken);
+                    }
                     let w = DirectWrite {
                         schema: &schema_c,
                         target,
@@ -298,23 +493,66 @@ impl BatchIncrJob {
                         worker: &worker_c,
                         now_ms: source_c.current_time_ms(),
                     };
-                    let Some(batch) = w.build(
-                        format!("{table_c}_incr_{}", split.id),
-                        Some(split.id),
-                        &batches,
-                        |b| watermark_seq(&schema_c, b, epoch),
-                    )?
-                    else {
-                        return Ok(0);
-                    };
-                    if target == RawTarget::Live {
-                        let permit = gate_c.acquire_shared(&table_c, &worker_c).await?;
-                        let res = writer_c.write_raw_guarded(&batch, permit.guard()).await;
-                        let _ = permit.release().await;
-                        res
-                    } else {
-                        writer_c.write_raw(&batch).await
+                    // Stream the split: write every `flush_rows` / `flush_bytes` of source data,
+                    // so memory holds one piece, not the whole window.
+                    let mut written = 0u64;
+                    // This attempt's largest value: published only if the attempt completes,
+                    // so a failed (retried) attempt cannot move `W` past what was written.
+                    let mut attempt_max: Option<i64> = None;
+                    let mut part = 0u32;
+                    let mut pending: Vec<RecordBatch> = Vec::new();
+                    let (mut p_rows, mut p_bytes) = (0usize, 0usize);
+                    let mut src_reader = source_c.open_reader();
+                    loop {
+                        let next = src_reader.read(&split).await?;
+                        let flush = match &next {
+                            Some(b) if b.num_rows() > 0 => {
+                                if let Some(m) = max_watermark_pos(&schema_c, b)? {
+                                    attempt_max = attempt_max.max(Some(m));
+                                }
+                                p_rows += b.num_rows();
+                                p_bytes += b.get_array_memory_size();
+                                pending.push(b.clone());
+                                p_rows >= flush_rows || p_bytes >= flush_bytes
+                            }
+                            Some(_) => false,
+                            None => !pending.is_empty(),
+                        };
+                        if flush {
+                            if lost() {
+                                return Err(Error::StaleToken);
+                            }
+                            let label = if part == 0 {
+                                format!("{table_c}_incr_{}", split.id)
+                            } else {
+                                format!("{table_c}_incr_{}_{part}", split.id)
+                            };
+                            part += 1;
+                            let batch = w.build(label, Some(split.id), &pending, |b| {
+                                watermark_seq(&schema_c, b, epoch)
+                            })?;
+                            pending.clear();
+                            (p_rows, p_bytes) = (0, 0);
+                            if let Some(batch) = batch {
+                                written += if target == RawTarget::Live {
+                                    let permit = gate_c.acquire_shared(&table_c, &worker_c).await?;
+                                    let res =
+                                        writer_c.write_raw_guarded(&batch, permit.guard()).await;
+                                    let _ = permit.release().await;
+                                    res?
+                                } else {
+                                    writer_c.write_raw(&batch).await?
+                                };
+                            }
+                        }
+                        if next.is_none() {
+                            break;
+                        }
                     }
+                    if let Some(m) = attempt_max {
+                        max_read_c.fetch_max(m, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(written)
                 }
             })
             .await;
@@ -322,7 +560,9 @@ impl BatchIncrJob {
         let rows_written = drain.rows();
         let splits_executed = drain.completed.len();
         // GA-C1 invariant: the watermark never passes a window that was not read. It moves to
-        // the end of the contiguous prefix of completed windows (all of them: `to_ms`).
+        // the end of the contiguous prefix of completed windows (all of them: the top). The
+        // open top of a single read ends at the largest value read; nothing read leaves `W`
+        // as it was (never the lower bound), and `W` never moves back (`w > old` below).
         // An explicit window only moves the watermark if it starts at or before it; otherwise
         // `(W, lower]` would be skipped.
         let contiguous = match (override_window, saved.incr_watermark_ms) {
@@ -330,10 +570,19 @@ impl BatchIncrJob {
             (Some((lo, _)), Some(w)) => lo <= w,
             (Some(_), None) => false,
         };
-        let new_watermark =
-            completed_prefix_end(&split_ids, &drain.completed).filter(|_| contiguous);
+        let open_top_end = match max_read.load(std::sync::atomic::Ordering::Relaxed) {
+            i64::MIN => None,
+            m => Some(m),
+        };
+        let ends: Vec<(u64, i64)> = split_ids
+            .iter()
+            .map_while(|(id, end)| end.or(open_top_end).map(|e| (*id, e)))
+            .collect();
+        let new_watermark = completed_prefix_end(&ends, &drain.completed).filter(|_| contiguous);
 
+        // A lost lease means another worker may own the table and its checkpoint: no save.
         if target == RawTarget::Live
+            && !lease.is_lost()
             && let Some(w) = new_watermark
             && saved.incr_watermark_ms.is_none_or(|old| w > old)
         {
@@ -346,7 +595,17 @@ impl BatchIncrJob {
             };
             state_store.save_batch(&[cp]).await?;
         }
+        let lost = lease.is_lost();
         lease.release().await?;
+        if lost {
+            tracing::warn!(
+                table = %cfg.table,
+                job_id = cfg.job_id,
+                completed = splits_executed,
+                "BatchIncr round stopped: enumerator lease lost, watermark not saved"
+            );
+            return Err(Error::StaleToken);
+        }
 
         if let Some(e) = drain.failure {
             tracing::error!(
@@ -361,18 +620,40 @@ impl BatchIncrJob {
             return Err(e);
         }
 
+        let top = to_opt.or(new_watermark);
         Ok(BatchIncrResult {
             from_ms: from_opt,
-            to_ms,
+            to_ms: top.unwrap_or(kind.floor()),
             splits_executed,
             rows_written,
             new_watermark_ms: if target == RawTarget::Live {
-                saved.incr_watermark_ms.unwrap_or(to_ms)
+                saved.incr_watermark_ms.or(top).unwrap_or(kind.floor())
             } else {
-                to_ms
+                top.unwrap_or(kind.floor())
             },
         })
     }
+}
+
+/// Largest watermark position (see [`crate::WatermarkKind`]) in `batch`, `None` if it has no
+/// non-NULL watermark value.
+fn max_watermark_pos(schema: &TableSchema, batch: &RecordBatch) -> Result<Option<i64>> {
+    let Some(col) = schema.watermark_column.as_deref() else {
+        return Ok(None);
+    };
+    let kind = schema.watermark_kind()?;
+    let Ok(i) = batch.schema().index_of(col) else {
+        return Ok(None);
+    };
+    let arr = batch.column(i);
+    let dt = arr.data_type().clone();
+    let mut best: Option<i64> = None;
+    for r in 0..batch.num_rows() {
+        if let Some(p) = crate::row::datum_watermark_pos(&datum_at(arr.as_ref(), r)?, &dt, kind) {
+            best = Some(best.map_or(p, |b| b.max(p)));
+        }
+    }
+    Ok(best)
 }
 
 /// End of the contiguous prefix of completed windows (`(split id, window end)` in window
@@ -1166,8 +1447,13 @@ impl DataInitIncrJob {
         clock: &dyn Clock,
     ) -> Result<(SwapReceipt, BackupRetention)> {
         // 1. Capture W before snapshot (a resumed snapshot keeps its first attempt's W: the
-        //    ranges it already read were read after that W, not after a new one).
-        let fresh_w = source.max_watermark(&full_cfg.table).await?.unwrap_or(0);
+        //    ranges it already read were read after that W, not after a new one). An empty
+        //    numeric table starts at the floor (negative values stay readable), not at 0.
+        let fresh_w = match source.max_watermark(&full_cfg.table).await? {
+            Some(w) => w,
+            None if incr_cfg.kind()?.is_number() => incr_cfg.kind()?.floor(),
+            None => 0,
+        };
 
         // 2. Snapshot source into Shadow
         // Read in process (GSS): the queue stays free for the catch-up round's window splits.
@@ -1185,9 +1471,12 @@ impl DataInitIncrJob {
             FullJob::run_all_chunks(full_cfg, &snap, &source, &raw_writer, reader, &label).await?;
 
         // 3. Catch up Shadow from (W - overlap) to source_now
-        let overlap_ms = i64::try_from(incr_cfg.overlap.as_millis()).unwrap_or(0);
+        let overlap_ms = incr_cfg.overlap_pos()?;
         let catchup_from = captured_w.saturating_sub(overlap_ms);
-        let catchup_to = source.current_time_ms();
+        let catchup_to = incr_cfg
+            .source_top(source.as_ref(), false)
+            .await?
+            .unwrap_or(captured_w);
         let _ = BatchIncrJob::run_round(
             incr_cfg,
             Arc::clone(&leases),
@@ -1198,7 +1487,7 @@ impl DataInitIncrJob {
             reader,
             write_gate,
             RawTarget::Shadow,
-            Some((catchup_from, catchup_to)),
+            Some((catchup_from, Some(catchup_to))),
         )
         .await?;
 
@@ -1358,6 +1647,200 @@ pub async fn switch_source_light(
         plan,
     };
     Ok((new_job, res))
+}
+
+#[cfg(test)]
+mod watermark_seq_tests {
+    use super::*;
+    use crate::row::Datum;
+    use crate::{NUMBER_WATERMARK_LIMIT, WatermarkKind};
+    use arrow::datatypes::{DataType, TimeUnit};
+
+    const OFFSET: u64 = NUMBER_WATERMARK_LIMIT as u64;
+
+    #[test]
+    /// Review rv-incr #5: extreme explicit windows neither overflow nor exceed `max_splits`,
+    /// and the windows stay contiguous from `from` to `to`.
+    fn round_windows_extreme_bounds_do_not_overflow_and_stay_capped() {
+        for (from, to) in [
+            (i64::MIN, 0),
+            (i64::MIN, i64::MAX),
+            (-5, i64::MAX),
+            (0, i64::MAX),
+        ] {
+            for max_splits in [1, 2, 8] {
+                let w = plan_round_windows(
+                    RoundShape::RangeSplits,
+                    Some(from),
+                    Some(to),
+                    1,
+                    max_splits,
+                );
+                assert!(
+                    !w.is_empty() && w.len() as i64 <= max_splits,
+                    "{from}..{to}/{max_splits}: {}",
+                    w.len()
+                );
+                assert_eq!(w.first().unwrap().0, Some(from));
+                assert_eq!(w.last().unwrap().1, Some(to));
+                for pair in w.windows(2) {
+                    assert_eq!(pair[0].1, pair[1].0, "contiguous");
+                    assert!(pair[0].0 < pair[0].1, "non-empty");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_windows_single_read_is_one_statement_range_splits_are_capped() {
+        // Unindexed: one window whatever its width; a number has an open top.
+        assert_eq!(
+            plan_round_windows(RoundShape::SingleRead, Some(98), None, 1, 8),
+            vec![(Some(98), None)]
+        );
+        assert_eq!(
+            plan_round_windows(RoundShape::SingleRead, None, None, 1, 8),
+            vec![(None, None)]
+        );
+        assert_eq!(
+            plan_round_windows(
+                RoundShape::SingleRead,
+                Some(0),
+                Some(86_400_000),
+                3_600_000,
+                8
+            ),
+            vec![(Some(0), Some(86_400_000))]
+        );
+        // Indexed: spans of max_span, at most max_splits, covering (from, to] exactly.
+        let w = plan_round_windows(RoundShape::RangeSplits, Some(0), Some(1000), 1, 8);
+        assert_eq!(w.len(), 8);
+        assert_eq!(w.first().unwrap().0, Some(0));
+        assert_eq!(w.last().unwrap().1, Some(1000));
+        assert!(w.windows(2).all(|p| p[0].1 == p[1].0));
+        let w = plan_round_windows(
+            RoundShape::RangeSplits,
+            Some(0),
+            Some(7_200_000),
+            3_600_000,
+            8,
+        );
+        assert_eq!(w.len(), 2);
+        assert_eq!(
+            plan_round_windows(RoundShape::RangeSplits, None, Some(5), 1, 8),
+            vec![(None, Some(5))]
+        );
+    }
+
+    #[test]
+    fn numeric_seq_orders_negatives_decimals_and_refuses_19_digits() {
+        let int = DataType::Int64;
+        assert_eq!(seq_order(&Datum::Int(0), &int).unwrap(), OFFSET);
+        assert_eq!(seq_order(&Datum::Int(-5), &int).unwrap(), OFFSET - 5);
+        assert_eq!(seq_order(&Datum::Int(7), &int).unwrap(), OFFSET + 7);
+        let max = NUMBER_WATERMARK_LIMIT - 1;
+        assert_eq!(seq_order(&Datum::Int(-max), &int).unwrap(), 1);
+        assert_eq!(seq_order(&Datum::Int(max), &int).unwrap(), 2 * OFFSET - 1);
+        const { assert!(2 * OFFSET - 1 < 1 << 63) };
+        // 19 digits: refused, never truncated.
+        assert!(seq_order(&Datum::Int(NUMBER_WATERMARK_LIMIT), &int).is_err());
+        assert!(seq_order(&Datum::Int(i64::MIN), &int).is_err());
+
+        // NUMBER(10, 2): the value times 100, order kept across signs.
+        let dec = DataType::Decimal128(10, 2);
+        let d = |v: i128| Datum::Decimal { value: v, scale: 2 };
+        let vals = [-12_345, -1, 0, 1, 250, 99_999_999];
+        let orders: Vec<u64> = vals
+            .iter()
+            .map(|v| seq_order(&d(*v), &dec).unwrap())
+            .collect();
+        assert!(orders.windows(2).all(|w| w[0] < w[1]), "{orders:?}");
+        assert_eq!(orders[4], OFFSET + 250);
+        // Over the declared precision: refused.
+        assert!(seq_order(&d(10_000_000_000), &dec).is_err());
+        assert!(seq_order(&Datum::Null, &dec).is_err());
+    }
+
+    #[test]
+    fn time_seq_keeps_microseconds_and_is_never_below_the_old_millisecond_order() {
+        let ts = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let a = 1_766_000_000_123_456_i64;
+        let b = a + 1; // same millisecond
+        let oa = seq_order(&Datum::Timestamp(a), &ts).unwrap();
+        let ob = seq_order(&Datum::Timestamp(b), &ts).unwrap();
+        assert_eq!(oa, a as u64);
+        assert!(oa < ob, "two values in one millisecond no longer tie");
+        // Compatibility: the old order (milliseconds times 1000) is never above the new one.
+        let old = (a.div_euclid(1000) * 1000) as u64;
+        assert!(old <= oa && old < ob);
+        // DATE (days) and pre-1970 values.
+        assert_eq!(
+            seq_order(&Datum::Date(1), &DataType::Date32).unwrap(),
+            86_400_000_000
+        );
+        assert!(seq_order(&Datum::Timestamp(-1), &ts).is_err());
+    }
+
+    #[test]
+    fn watermark_kind_refuses_strings_floats_and_wide_numbers() {
+        assert_eq!(
+            WatermarkKind::of(&DataType::Decimal128(18, 4)).unwrap(),
+            WatermarkKind::Number {
+                precision: 18,
+                scale: 4
+            }
+        );
+        assert_eq!(
+            WatermarkKind::of(&DataType::Date32).unwrap(),
+            WatermarkKind::Time
+        );
+        let err = WatermarkKind::of(&DataType::Utf8).unwrap_err().to_string();
+        assert!(err.contains("strings cannot be sequence columns"), "{err}");
+        assert!(WatermarkKind::of(&DataType::Decimal128(19, 0)).is_err());
+        assert!(WatermarkKind::of(&DataType::Decimal128(38, 10)).is_err());
+        assert!(WatermarkKind::of(&DataType::Decimal128(10, -2)).is_err());
+        assert!(WatermarkKind::of(&DataType::Float64).is_err());
+
+        // `with_watermark` refuses a VARCHAR seq_column when the table is described.
+        let s = crate::testkit::lot_schema("t");
+        let err = (*s)
+            .clone()
+            .with_watermark(crate::testkit::LOT_ID)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("LOT_ID") && err.contains("strings"), "{err}");
+    }
+
+    #[test]
+    fn watermark_positions_are_scaled_integers_for_numbers() {
+        let k = WatermarkKind::Number {
+            precision: 10,
+            scale: 2,
+        };
+        let dt = DataType::Decimal128(10, 2);
+        let pos = |d: &Datum| crate::row::datum_watermark_pos(d, &dt, k);
+        assert_eq!(
+            pos(&Datum::Decimal {
+                value: -150,
+                scale: 2
+            }),
+            Some(-150)
+        );
+        assert_eq!(
+            pos(&Datum::Decimal {
+                value: 15,
+                scale: 1
+            }),
+            Some(150)
+        );
+        assert_eq!(pos(&Datum::Int(3)), Some(300));
+        assert_eq!(pos(&Datum::Null), None);
+        let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+        assert_eq!(
+            crate::row::datum_watermark_pos(&Datum::Timestamp(5_999), &ts, WatermarkKind::Time),
+            Some(5)
+        );
+    }
 }
 
 #[cfg(test)]

@@ -264,6 +264,19 @@ pub struct TableEntry {
     pub hole_suspect_after: Option<Duration>,
     /// CDC capture mode and time-capture knobs.
     pub cdc_capture: dse_core::CdcCaptureSpec,
+    /// Operator acknowledgement (identity-level, approval-gated) of the DST fall-back risk:
+    /// time capture on a TZ-naive created-at column, or BatchIncr on a TZ-naive watermark
+    /// with an overlap below one hour, in a DST zone
+    /// ([`crate::runners::check_incr_dst_overlap`]).
+    pub accept_dst_fallback_risk: bool,
+    /// Operator acknowledgement (identity-level, approval-gated) that a BatchIncr table on a
+    /// NUMBER watermark runs without `tuning.incr_overlap_units`
+    /// ([`crate::runners::numeric_incr_overlap`]).
+    pub accept_late_commit_risk: bool,
+    /// Whether the source has a leading index on the watermark column, from the bootstrap
+    /// (`None`: unknown, treated as indexed). Picks the BatchIncr round shape
+    /// (`dse_engine::RoundShape`); a new index is seen at the next bootstrap.
+    pub watermark_indexed: Option<bool>,
 }
 
 impl TableEntry {

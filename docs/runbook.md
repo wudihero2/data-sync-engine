@@ -615,6 +615,15 @@ DBA   5. 觀察幾天都乾淨之後，才 DROP SERIAL_ID 與 sequence
 | `chunk_column` | 欄位名 | 自動 | 快照切塊所依的欄位（IOT、view、取樣不佳的表）（GA-N2） |
 | `incr_overlap_secs` | 0..604800 | 300 | batch_incr 在水位前重讀的重疊時間（GA-O9） |
 | `incr_safety_secs` | 0..3600 | 5 | batch_incr 距「現在」的安全緩衝（GA-O9） |
+| `incr_overlap_units` | 1..10^18−1 | **無（數字水位必填）** | 數字（`NUMBER`）水位的 batch_incr 重疊，單位是最後一位數。要大於可能晚 commit 的最大值差距（下界不含）：sequence 餵的 ID 設「同時寫入的 session 數 × sequence cache」。沒設的數字水位表會被拒絕，除非經雙人覆核設了 `accept_late_commit_risk`（gauge `dse_table_late_commit_risk_accepted`）。見 design.md 第 6 節 |
+
+batch_incr 每一輪的讀法看水位欄位有沒有索引（design.md 第 6 節「每一輪的讀法」）：有索引時是 MAX＋範圍分段（每段走索引）；沒有索引時整輪只下一個查詢、讀一次表（數字水位不查 MAX，W 取讀到的最大值）。worker log 每輪會有一行 info `BatchIncr round shape: …` 說明選了哪一種。沒有索引的表每一輪都要讀整張表一次，表很大又跑得很頻繁時，請 DBA 在水位欄位上建索引（第一個欄位要是水位欄位），然後重新 bootstrap 該表（或重啟 worker）讓它改用索引的讀法。
+
+手動補一段 BatchIncr（`lower_bound`／`upper_bound`）：數字水位的界線是整數，單位是值 × 10^scale（例如 `NUMBER(12,2)` 的 1.50 寫 150），不能寫時間字串；沒給 `upper_bound` 就讀到目前的頂端（MAX，或沒索引時不設上限；時間水位是 now − 安全緩衝）。
+
+三個風險旗標（`accept_late_commit_risk`、`accept_dst_fallback_risk`、`accept_tied_order_risk`）不能在建表（`POST /api/v1/tables`）或 config import 新表時直接設成 true（回 400 `risk_flag_requires_approval`）：先不帶旗標建表，再走下面的 identity-change 雙人覆核。已經核可過的表 import 同樣的值不受影響。
+
+數字水位表不設重疊時的核可：`dse tables identity-change <name> --set accept_late_commit_risk=true --reason '…'`，第二個人核可後生效（下一輪 BatchIncr 套用）。不帶時區的時間水位在日光節約時區、重疊又少於 3600 s 時的核可同樣走 identity-change：`--set accept_dst_fallback_risk=true`（只限 batch_incr 表；CDC 表用 `dse tables cdc-capture`）。
 | 來源 `hole_suspect_after_secs` | 60..604800 | 3600 | CDC 缺號多久後標為可疑；應大於該來源最長交易（GO-05、G14、GA-O5） |
 
 設定方式：

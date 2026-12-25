@@ -218,10 +218,68 @@ pub fn utc_to_source_naive(utc: DateTime<Utc>, source_tz: Tz) -> NaiveDateTime {
     utc.with_timezone(&source_tz).naive_local()
 }
 
+/// Bind values for a time watermark window `lower < wm <= upper`, matching the predicate of
+/// [`crate::sql::build_incremental_query`] for the column type.
+///
+/// `TIMESTAMP WITH [LOCAL] TIME ZONE` columns are compared in UTC (`SYS_EXTRACT_UTC` /
+/// `FROM_TZ(:n, 'UTC')`), so their binds are naive UTC: a source-zone wall clock is ambiguous
+/// across the autumn fall-back and can give `lower > upper`. `DATE` / `TIMESTAMP` hold source
+/// wall clock and keep source-zone binds.
+pub fn incremental_time_binds(
+    col: &crate::types::OracleColumnType,
+    lower: DateTime<Utc>,
+    upper: DateTime<Utc>,
+    source_tz: Tz,
+) -> (NaiveDateTime, NaiveDateTime) {
+    use crate::types::OracleColumnType as T;
+    match col {
+        T::TimestampTz { .. } | T::TimestampLtz { .. } => (lower.naive_utc(), upper.naive_utc()),
+        _ => (
+            utc_to_source_naive(lower, source_tz),
+            utc_to_source_naive(upper, source_tz),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chrono::NaiveDate;
+
+    /// Review rv-incr #2: across the autumn fall-back a source-zone wall clock runs backwards,
+    /// so naive local binds give `lower > upper` (an empty window that still moves `W`). A
+    /// `TIMESTAMP WITH [LOCAL] TIME ZONE` watermark is bound in UTC; a naive `TIMESTAMP` /
+    /// `DATE` keeps source-zone binds (its values are wall clock).
+    #[test]
+    fn incremental_time_binds_are_utc_for_zoned_columns_across_dst_fall_back() {
+        use crate::types::OracleColumnType;
+        let la = chrono_tz::America::Los_Angeles;
+        let at = |h, m| {
+            NaiveDate::from_ymd_opt(2026, 11, 1)
+                .unwrap()
+                .and_hms_opt(h, m, 0)
+                .unwrap()
+                .and_utc()
+        };
+        let (lower, upper) = (at(8, 40), at(9, 15)); // 01:40 PDT, 01:15 PST
+        for ty in [
+            OracleColumnType::TimestampTz { scale: 6 },
+            OracleColumnType::TimestampLtz { scale: 6 },
+        ] {
+            let (lo, hi) = incremental_time_binds(&ty, lower, upper, la);
+            assert!(lo < hi, "{ty:?}: {lo} < {hi}");
+            assert_eq!((lo, hi), (lower.naive_utc(), upper.naive_utc()), "{ty:?}");
+        }
+        let (lo, hi) =
+            incremental_time_binds(&OracleColumnType::Timestamp { scale: 6 }, lower, upper, la);
+        assert_eq!(
+            (lo, hi),
+            (
+                utc_to_source_naive(lower, la),
+                utc_to_source_naive(upper, la)
+            )
+        );
+    }
 
     #[test]
     fn parses_iana_and_rejects_fixed_offsets() {

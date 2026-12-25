@@ -18,8 +18,10 @@ use dse_core::time_capture::MAX_TIME_REPAIR_ROWS;
 use dse_core::{CdcCaptureMode, CdcCaptureSpec, Result};
 use dse_engine::testkit::lot_schema;
 use dse_engine::{FakeDoris, FakeOracle, ManualClock, TableSchema};
-use dse_jobs::{CdcStreamParams, DataInitParams, ReconcileParams, SwitchSourceParams};
-use dse_pipeline::runners::{run_data_init, run_switch_source};
+use dse_jobs::{
+    CdcStreamParams, DataInitParams, ReconcileParams, ReplayParams, SwitchSourceParams,
+};
+use dse_pipeline::runners::{run_data_init, run_replay, run_switch_source};
 use dse_pipeline::time_reconcile::{
     load_time_reconcile_watermark, load_time_repair_audit, run_reconcile_time,
 };
@@ -654,6 +656,52 @@ async fn capture_change_restarts_the_running_stream_at_a_checkpoint() {
     }
     h.run(&s, Duration::from_secs(30), SEC).await;
     assert_eq!(s.config_restarts(), 1, "one restart per change");
+    h.assert_raw_matches(&h.a);
+    s.shutdown(&w1).await.unwrap();
+}
+
+/// Oracle CDC Replay rewinds the serial stream; a time-capture table has no serials, so it is
+/// refused with `InvalidInput` before any lease or Oracle read, and the checkpoint stays as it
+/// was (review GC-05).
+#[tokio::test]
+async fn oracle_cdc_replay_of_a_time_table_is_refused_and_leaves_the_checkpoint() {
+    let h = H::new();
+    let w1 = h.worker("w1");
+    let s = CdcHandle::start(&w1, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    for i in 0..3 {
+        h.insert(&format!("K{i}"), i);
+        h.run(&s, Duration::from_secs(5), SEC).await;
+    }
+    let before = w1.checkpoint(T).await.unwrap().to_json().unwrap();
+    let w2 = h.worker("w2");
+    let requests = [
+        ReplayParams {
+            from_serial: Some(1),
+            ..Default::default()
+        },
+        ReplayParams {
+            from_time: chrono::DateTime::from_timestamp_millis(START_MS as i64),
+            ..Default::default()
+        },
+        ReplayParams {
+            from_serial: Some(1),
+            extra: serde_json::json!({"mode": "oracle_cdc"}),
+            ..Default::default()
+        },
+    ];
+    for p in &requests {
+        let err = run_replay(&w2, T, p, 9).await.unwrap_err();
+        assert!(
+            matches!(&err, dse_core::Error::InvalidInput(m) if m.contains("time-capture")),
+            "{err:?}"
+        );
+    }
+    // The stream did not step meanwhile: any change would be the replay's.
+    let after = w1.checkpoint(T).await.unwrap().to_json().unwrap();
+    assert_eq!(after, before);
+    h.run(&s, Duration::from_secs(2), SEC).await;
     h.assert_raw_matches(&h.a);
     s.shutdown(&w1).await.unwrap();
 }

@@ -310,6 +310,16 @@ fn ms_of(v: &Value) -> Result<i64> {
     }
 }
 
+/// A bound of a numeric watermark: a JSON integer in watermark positions (value times
+/// `10^scale`). Strings (timestamps) and fractions are refused instead of converted.
+fn numeric_bound(v: &Value) -> Result<i64> {
+    v.as_i64().ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "bad bound {v}: a numeric watermark takes an integer (value times 10^scale)"
+        ))
+    })
+}
+
 /// Add single-serial holes to a checkpoint, merging with the open holes.
 pub fn add_holes(state: &mut TableCheckpointState, serials: &BTreeSet<u64>, now_ms: u64) {
     let mut spans: Vec<SavedHole> = state.holes.clone();
@@ -383,6 +393,98 @@ pub struct BatchIncrOutcome {
     pub rows_written: u64,
 }
 
+/// Smallest BatchIncr overlap for a TZ-naive time watermark in a DST time zone
+/// (docs/design.md section 1.3; open-questions 2026-12-17 fourth discussion 32).
+pub const MIN_INCR_OVERLAP_DST_SECS: u64 = 3600;
+
+/// Refuse a BatchIncr round whose overlap cannot cover the repeated autumn fall-back hour.
+///
+/// A TZ-naive `DATE` / `TIMESTAMP` watermark in a DST zone maps a wall-clock value of the
+/// repeated hour to its earlier instant, up to one hour before the instant the row was written,
+/// so a row updated then can fall below `W - overlap` and be missed until the next Full. The
+/// overlap must therefore be at least [`MIN_INCR_OVERLAP_DST_SECS`]. A lower overlap is allowed
+/// only with `accept_dst_fallback_risk` (identity-level, approval-gated), with a warning.
+/// Explicit-TZ and numeric watermarks and non-DST zones are not affected.
+pub fn check_incr_dst_overlap(
+    schema: &TableSchema,
+    overlap: Duration,
+    accept_dst_fallback_risk: bool,
+    reference_year: i32,
+) -> Result<()> {
+    let Some(tz) = schema.watermark_tz else {
+        return Ok(());
+    };
+    if schema.watermark_kind()?.is_number()
+        || overlap.as_secs() >= MIN_INCR_OVERLAP_DST_SECS
+        || !dse_source_oracle::timezone_observes_dst(tz, reference_year)
+    {
+        return Ok(());
+    }
+    let col = schema.watermark_column.as_deref().unwrap_or_default();
+    if accept_dst_fallback_risk {
+        tracing::warn!(
+            table = %schema.table,
+            timezone = %tz,
+            overlap_secs = overlap.as_secs(),
+            "BatchIncr on a TZ-naive watermark {col} in a DST time zone with an overlap below \
+             one hour: rows updated in the autumn fall-back hour may be missed until the next \
+             Full (risk accepted via accept_dst_fallback_risk)"
+        );
+        return Ok(());
+    }
+    Err(Error::InvalidInput(format!(
+        "table {}: BatchIncr on TZ-naive watermark {col} in DST time zone '{tz}' needs an \
+         overlap of at least {MIN_INCR_OVERLAP_DST_SECS} s (got {} s) to cover the repeated \
+         autumn fall-back hour; raise overlap_seconds (or the worker's incr_overlap), use a \
+         TIMESTAMP WITH TIME ZONE column, or set accept_dst_fallback_risk=true (needs approval)",
+        schema.table,
+        overlap.as_secs()
+    )))
+}
+
+/// The re-read overlap of a BatchIncr round on an exact-NUMBER watermark, in units of its
+/// last digit (design 6, review of GC-04).
+///
+/// A numeric watermark has no clock, so no safety buffer: a row whose value is below the saved
+/// `MAX` but whose transaction commits after the read (two sessions take 100 and 101, 101
+/// commits first) is only caught if the next round re-reads down to it. The table must
+/// therefore set `tuning.incr_overlap_units` (validated `>= 1`) larger than the largest value
+/// gap that can commit late (the next round reads `(W - overlap, ..]`) (for sequence-fed IDs about concurrent sessions x sequence cache
+/// size); a job's `overlap_units` overrides it. Without either the job is refused, unless the
+/// table carries `accept_late_commit_risk` (identity-level, approval-gated), which runs with
+/// overlap 0 and warns.
+pub fn numeric_incr_overlap(
+    table: &str,
+    tuning_units: Option<u64>,
+    job_units: Option<u64>,
+    accept_late_commit_risk: bool,
+) -> Result<u64> {
+    match job_units.or(tuning_units) {
+        Some(0) => Err(Error::InvalidInput(format!(
+            "table {table}: overlap_units must be at least 1 for a NUMBER watermark"
+        ))),
+        Some(u) => Ok(u),
+        None if accept_late_commit_risk => {
+            tracing::warn!(
+                table,
+                "BatchIncr on a NUMBER watermark without incr_overlap_units: rows whose value \
+                 is below the saved MAX but commit after a round are missed until the next \
+                 Full (risk accepted via accept_late_commit_risk)"
+            );
+            Ok(0)
+        }
+        None => Err(Error::InvalidInput(format!(
+            "table {table}: BatchIncr on a NUMBER watermark needs tuning.incr_overlap_units \
+             (>= 1, in units of the last digit) covering the largest value gap that can commit \
+             late, e.g. concurrent sessions x sequence cache size for sequence-fed IDs; or set \
+             accept_late_commit_risk=true (needs approval)"
+        ))),
+    }
+}
+
+/// Default bytes of source data per BatchIncr raw write (the CDC flush default).
+const BATCH_INCR_FLUSH_BYTES: usize = 64 * 1024 * 1024;
+
 fn incr_config(
     ctx: &PipelineContext,
     entry: &TableEntry,
@@ -397,6 +499,25 @@ fn incr_config(
         )));
     };
     let schema = entry.schema();
+    let overlap = params
+        .overlap_seconds
+        .map_or_else(|| entry.incr_overlap(&ctx.settings), Duration::from_secs);
+    check_incr_dst_overlap(
+        &schema,
+        overlap,
+        entry.accept_dst_fallback_risk,
+        chrono::Datelike::year(&Utc::now()),
+    )?;
+    let numeric_overlap = if schema.watermark_kind()?.is_number() {
+        numeric_incr_overlap(
+            &schema.table,
+            entry.tuning.incr_overlap_units,
+            params.overlap_units,
+            entry.accept_late_commit_risk,
+        )?
+    } else {
+        0
+    };
     Ok(BatchIncrConfig {
         table: schema.table.clone(),
         schema,
@@ -404,12 +525,20 @@ fn incr_config(
         job_id,
         epoch,
         lease_ttl: ctx.settings.lease_ttl,
-        overlap: params
-            .overlap_seconds
-            .map_or_else(|| entry.incr_overlap(&ctx.settings), Duration::from_secs),
+        overlap,
+        numeric_overlap,
         safety_buffer: entry.incr_safety_buffer(&ctx.settings),
         max_split_window: Duration::from_secs(3600),
         max_splits: ctx.settings.target_splits.max(1),
+        watermark_indexed: entry.watermark_indexed.unwrap_or(true),
+        flush_rows: usize::try_from(entry.tuning.max_rows.unwrap_or(ctx.settings.batch_rows))
+            .unwrap_or(usize::MAX)
+            .max(1),
+        flush_bytes: entry
+            .tuning
+            .max_bytes
+            .map_or(BATCH_INCR_FLUSH_BYTES, |b| b as usize)
+            .max(1),
     })
 }
 
@@ -423,14 +552,15 @@ pub async fn run_batch_incr(
     let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
     let cfg = incr_config(ctx, &entry, params, job_id, epoch)?;
+    // Bounds are watermark positions: epoch ms (RFC 3339 or integer) for a time watermark, the
+    // integer value times `10^scale` for a number. A missing upper bound is resolved by the
+    // round like a scheduled one (`MAX(wm)` / open read, or `now - safety`).
+    let numeric = cfg.kind()?.is_number();
+    let bound = |v: &Value| {
+        if numeric { numeric_bound(v) } else { ms_of(v) }
+    };
     let window = match (&params.lower_bound, &params.upper_bound) {
-        (Some(lo), hi) => Some((
-            ms_of(lo)?,
-            match hi {
-                Some(h) => ms_of(h)?,
-                None => Utc::now().timestamp_millis(),
-            },
-        )),
+        (Some(lo), hi) => Some((bound(lo)?, hi.as_ref().map(bound).transpose()?)),
         (None, Some(_)) => {
             return Err(Error::InvalidInput(
                 "upper_bound needs a lower_bound".into(),
@@ -810,7 +940,11 @@ async fn run_data_init_with_lease(
             .await?;
             // The job reads W itself a moment later, so this one is never larger: resuming
             // from it re-reads at least the job's catch-up window.
-            let mut w = source.max_watermark(table).await?.unwrap_or(0);
+            let mut w = match source.max_watermark(table).await? {
+                Some(w) => w,
+                None if incr.kind()?.is_number() => incr.kind()?.floor(),
+                None => 0,
+            };
             // A resumed snapshot catches up from its first attempt's (older) W.
             if let Some(r) = &full.resume
                 && let Some(st) = dse_engine::snapshot_resume::load(r, table, job_id).await
@@ -819,7 +953,7 @@ async fn run_data_init_with_lease(
             {
                 w = w.min(first);
             }
-            let overlap = i64::try_from(incr.overlap.as_millis()).unwrap_or(0);
+            let overlap = incr.overlap_pos()?;
             let swap = receipt_swap(
                 ctx,
                 job_id,
@@ -1025,6 +1159,21 @@ fn refuse(what: &str, from: impl std::fmt::Display, bound: impl std::fmt::Displa
     ))
 }
 
+/// Oracle CDC Replay rewinds the serial stream (`SERIAL_ID` search, `MAX(SERIAL_ID)`, hw):
+/// a time-capture table has no serials, so it is refused up front with `InvalidInput`. Use a
+/// time-mode Reconcile repair, DataInit, or a Doris-log Replay for such a table.
+pub fn refuse_oracle_cdc_on_time_table(entry: &TableEntry) -> Result<()> {
+    if entry.schema().is_time_mode() || entry.cdc_capture.mode == dse_core::CdcCaptureMode::Time {
+        return Err(Error::InvalidInput(format!(
+            "oracle_cdc replay works on serial-capture tables only (SERIAL_ID); {} is a \
+             time-capture table. Use from_batch / from_time Doris-log replay, a time Reconcile \
+             repair, or DataInit",
+            entry.ddl.binding.raw_table
+        )));
+    }
+    Ok(())
+}
+
 /// An `oracle_cdc` Replay with an end (`to_serial`) or a log-only target re-reads only that
 /// serial range into new log batches ([`replay_cdc_bounded`]); without either it rewinds the
 /// stream (which then re-reads up to the newest row and applies).
@@ -1157,6 +1306,11 @@ pub async fn run_replay(
     // identity change voided (review rv-main #7).
     refuse_while_reinit_required(ctx, table, "Replay").await?;
     let mode = ReplayMode::of(params)?;
+    if mode == ReplayMode::OracleCdc {
+        // Before any lease, checkpoint write or Oracle query (review GC-05); bounded
+        // replays read SERIAL_ID ranges too.
+        refuse_oracle_cdc_on_time_table(&ctx.table(table)?)?;
+    }
     // Oracle CDC Replay (unbounded) queues a control operation whose executor takes this same
     // lease; the bounded one (`to_serial` / `log_only`) writes log batches itself.
     if mode == ReplayMode::OracleCdc && !is_bounded_cdc_replay(params) {
@@ -1685,6 +1839,86 @@ pub async fn run_rename_meta_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn incr_schema(dt: arrow::datatypes::DataType, tz: Option<chrono_tz::Tz>) -> TableSchema {
+        TableSchema::new(
+            "t",
+            [
+                dse_engine::ColumnDef::new("ID", arrow::datatypes::DataType::Int64, false),
+                dse_engine::ColumnDef::new("WM", dt, false),
+            ],
+            ["ID"],
+            dse_engine::CdcColumns::default(),
+            dse_core::meta_columns::MetaColumnNames::defaults(),
+        )
+        .unwrap()
+        .with_watermark("WM")
+        .unwrap()
+        .with_watermark_tz(tz)
+    }
+
+    #[test]
+    fn numeric_watermark_needs_an_explicit_overlap_or_the_approval() {
+        // No overlap anywhere: refused with the rule in the message.
+        let err = numeric_incr_overlap("t", None, None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("incr_overlap_units")
+                && err.contains("sequence cache")
+                && err.contains("accept_late_commit_risk"),
+            "{err}"
+        );
+        // Zero is refused even with the approval (an explicit 0 is a mistake, not consent).
+        assert!(numeric_incr_overlap("t", Some(0), None, true).is_err());
+        assert!(numeric_incr_overlap("t", Some(5), Some(0), false).is_err());
+        // The table's tuning, overridden by the job's value.
+        assert_eq!(
+            numeric_incr_overlap("t", Some(40), None, false).unwrap(),
+            40
+        );
+        assert_eq!(
+            numeric_incr_overlap("t", Some(40), Some(7), false).unwrap(),
+            7
+        );
+        assert_eq!(numeric_incr_overlap("t", None, Some(7), false).unwrap(), 7);
+        // The approval-gated acknowledgement runs with overlap 0.
+        assert_eq!(numeric_incr_overlap("t", None, None, true).unwrap(), 0);
+    }
+
+    #[test]
+    fn dst_zone_naive_time_watermark_needs_one_hour_overlap() {
+        use arrow::datatypes::{DataType, TimeUnit};
+        let la = chrono_tz::America::Los_Angeles;
+        let ts = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let naive = incr_schema(ts.clone(), Some(la));
+        let short = Duration::from_secs(300);
+        let err = check_incr_dst_overlap(&naive, short, false, 2026)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("at least 3600 s")
+                && err.contains("America/Los_Angeles")
+                && err.contains("accept_dst_fallback_risk"),
+            "{err}"
+        );
+        // 3600 s and more pass; so does 3,700 s from the audit's example.
+        check_incr_dst_overlap(&naive, Duration::from_secs(3600), false, 2026).unwrap();
+        check_incr_dst_overlap(&naive, Duration::from_secs(3700), false, 2026).unwrap();
+        // The approval-gated acknowledgement allows a shorter overlap.
+        check_incr_dst_overlap(&naive, short, true, 2026).unwrap();
+        // Not affected: an explicit-TZ column, a zone without DST, a numeric watermark.
+        check_incr_dst_overlap(&incr_schema(ts.clone(), None), short, false, 2026).unwrap();
+        check_incr_dst_overlap(
+            &incr_schema(ts, Some(chrono_tz::Asia::Taipei)),
+            short,
+            false,
+            2026,
+        )
+        .unwrap();
+        check_incr_dst_overlap(&incr_schema(DataType::Int64, Some(la)), short, false, 2026)
+            .unwrap();
+    }
 
     #[test]
     fn holes_merge() {

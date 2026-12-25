@@ -46,6 +46,7 @@ fn tuning_from_args(
     t.chunk_column = a.chunk_column.clone().or(t.chunk_column);
     t.incr_overlap_secs = a.incr_overlap_secs.or(t.incr_overlap_secs);
     t.incr_safety_secs = a.incr_safety_secs.or(t.incr_safety_secs);
+    t.incr_overlap_units = a.incr_overlap_units.or(t.incr_overlap_units);
     t.validate()
         .map_err(|e| CliError::bad_input(e.to_string()))?;
     Ok(t)
@@ -149,6 +150,8 @@ struct TableItem {
     accept_dst_fallback_risk: bool,
     #[serde(default)]
     accept_tied_order_risk: bool,
+    #[serde(default)]
+    accept_late_commit_risk: bool,
     paused: bool,
     checkpoint: CheckpointStatus,
     #[serde(default)]
@@ -170,6 +173,8 @@ fn format_table_list_row(t: &TableItem) -> Vec<String> {
         } else {
             format!("{}(time)", t.mode)
         }
+    } else if t.accept_late_commit_risk {
+        format!("{}(late-commit-risk)", t.mode)
     } else {
         t.mode.clone()
     };
@@ -819,9 +824,18 @@ fn parse_identity_sets(pairs: &[String]) -> Result<serde_json::Map<String, Value
             }
             "cdc_table" | "seq_column" if v.is_empty() || v == "null" => Value::Null,
             "source" | "mode" | "src_table" | "cdc_table" | "seq_column" => json!(v),
+            "accept_late_commit_risk" | "accept_dst_fallback_risk" => match v {
+                "true" => json!(true),
+                "false" => json!(false),
+                _ => {
+                    return Err(CliError::bad_input(format!(
+                        "{k} takes true or false, got '{v}'"
+                    )));
+                }
+            },
             other => {
                 return Err(CliError::bad_input(format!(
-                    "unsupported identity field '{other}' (source, mode, src_table, cdc_table, uk_cols, seq_column, number_overrides)"
+                    "unsupported identity field '{other}' (source, mode, src_table, cdc_table, uk_cols, seq_column, number_overrides, accept_late_commit_risk, accept_dst_fallback_risk for batch_incr)"
                 )));
             }
         };
@@ -2345,6 +2359,15 @@ fn url_encode_query(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_sets_parse_the_late_commit_approval_as_a_bool() {
+        let m = parse_identity_sets(&["accept_late_commit_risk=true".into()]).unwrap();
+        assert_eq!(m["accept_late_commit_risk"], json!(true));
+        assert!(parse_identity_sets(&["accept_late_commit_risk=yes".into()]).is_err());
+        let m = parse_identity_sets(&["accept_dst_fallback_risk=false".into()]).unwrap();
+        assert_eq!(m["accept_dst_fallback_risk"], json!(false));
+    }
     use crate::cli::{EXIT_BAD_INPUT, EXIT_NOT_AUTHORIZED, EXIT_SERVER_ERROR};
     use crate::client::map_http_error;
     use reqwest::StatusCode;

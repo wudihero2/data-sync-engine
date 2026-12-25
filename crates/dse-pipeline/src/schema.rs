@@ -59,11 +59,19 @@ pub fn engine_schema(
     .with_created_at_type(created_at_type);
     match watermark {
         Some(w) => {
-            let name = source
-                .column(w)
-                .map(|c| c.name.clone())
-                .unwrap_or_else(|| w.to_string());
-            schema.with_watermark(name)
+            let col = source.column(w);
+            let name = col.map_or_else(|| w.to_string(), |c| c.name.clone());
+            // A TZ-naive DATE / TIMESTAMP watermark is wall clock in the source zone.
+            let naive = col.is_some_and(|c| {
+                matches!(
+                    c.oracle_type,
+                    dse_source_oracle::OracleColumnType::Date
+                        | dse_source_oracle::OracleColumnType::Timestamp { .. }
+                )
+            });
+            Ok(schema
+                .with_watermark(name)?
+                .with_watermark_tz(naive.then_some(source.timezone)))
         }
         None => Ok(schema),
     }

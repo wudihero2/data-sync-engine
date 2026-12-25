@@ -155,6 +155,9 @@ fn worker(
             hole_suspect_after: None,
             tuning: Default::default(),
             cdc_capture: Default::default(),
+            accept_dst_fallback_risk: false,
+            accept_late_commit_risk: false,
+            watermark_indexed: None,
         })
         .unwrap();
     }
