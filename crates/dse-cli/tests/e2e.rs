@@ -2273,34 +2273,6 @@ async fn e2e_source_hole_suspect_after_is_validated_and_resolved() {
             "env:P",
             "--hole-suspect-after-secs",
             "5",
-/// `dse jobs cancel`: operator records a cancel request (idempotent), viewers are refused, and
-/// a finished or unknown job is bad input.
-#[tokio::test]
-async fn e2e_jobs_cancel_records_a_request_for_queued_jobs() {
-    let srv = RunningServer::start().await;
-    let oper = srv.issue_token("oper1").await;
-    let viewer = srv.issue_token("viewer1").await;
-    srv.state
-        .work_queue
-        .enqueue(
-            dse_jobs::JobSpec::new("lot_hist", dse_jobs::JobAction::Full(Default::default()))
-                .into_split(9401, 9401)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let base = srv.base_url.clone();
-
-    let (code, _, err) = run_cli(
-        &["dse", "--server", &base, "jobs", "cancel", "9401"],
-        Some(&viewer),
-    )
-    .await;
-    assert_eq!(code, EXIT_NOT_AUTHORIZED, "{err}");
-
-    let (code, out, err) = run_cli(
-        &[
-            "dse", "--server", &base, "jobs", "cancel", "9401", "--reason", "overlap",
         ],
         Some(&oper),
     )
@@ -2341,6 +2313,40 @@ async fn e2e_jobs_cancel_records_a_request_for_queued_jobs() {
             .await,
         7_200_000
     );
+}
+
+/// `dse jobs cancel`: operator records a cancel request (idempotent), viewers are refused, and
+/// a finished or unknown job is bad input.
+#[tokio::test]
+async fn e2e_jobs_cancel_records_a_request_for_queued_jobs() {
+    let srv = RunningServer::start().await;
+    let oper = srv.issue_token("oper1").await;
+    let viewer = srv.issue_token("viewer1").await;
+    srv.state
+        .work_queue
+        .enqueue(
+            dse_jobs::JobSpec::new("lot_hist", dse_jobs::JobAction::Full(Default::default()))
+                .into_split(9401, 9401)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let base = srv.base_url.clone();
+
+    let (code, _, err) = run_cli(
+        &["dse", "--server", &base, "jobs", "cancel", "9401"],
+        Some(&viewer),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED, "{err}");
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse", "--server", &base, "jobs", "cancel", "9401", "--reason", "overlap",
+        ],
+        Some(&oper),
+    )
+    .await;
     assert_eq!(code, EXIT_OK, "{err}");
     assert!(
         out.contains("cancel requested for job 9401 (full on lot_hist, pending)"),

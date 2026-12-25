@@ -239,6 +239,13 @@ fn full_cfg(table: &str, job_id: u64, splits: usize) -> FullJobConfig {
         target_splits: splits,
         drain_timeout: Duration::from_secs(5),
         backup_retention: Duration::from_secs(3600),
+        // One reader, one statement per split (no GSS cuts): each piece is one split and the
+        // cancel lands at a known piece.
+        readers: 1,
+        snapshot_gss: false,
+        fetch_rows: 1,
+        load_rows: 50,
+        resume: None,
     }
 }
 
@@ -311,7 +318,7 @@ async fn full_cancel_between_chunks_does_not_swap() {
             ))
             .await
             .unwrap_err();
-        assert_cancelled(&err, "1 of 4 splits completed");
+        assert_cancelled(&err, "1 of 4 pieces completed");
         assert_eq!(writer.writes.load(Ordering::SeqCst), 1);
         assert_eq!(h.live_keys("t_full"), vec!["PRE_EXISTING".to_string()]);
     })
@@ -360,7 +367,7 @@ async fn full_cancelled_before_start_reads_nothing() {
             ))
             .await
             .unwrap_err();
-        assert_cancelled(&err, "0 of 2 splits completed");
+        assert_cancelled(&err, "0 of 2 pieces completed");
         assert_eq!(writer.writes.load(Ordering::SeqCst), 0);
         assert_eq!(h.live_keys("t_pre"), vec!["PRE_EXISTING".to_string()]);
     })
@@ -434,7 +441,7 @@ async fn datainit_incr_cancel_during_snapshot_keeps_live_and_watermark() {
             .scope(run(h.cancel_after(&token, 1) as _))
             .await
             .unwrap_err();
-        assert_cancelled(&err, "1 of 4 splits completed");
+        assert_cancelled(&err, "1 of 4 pieces completed");
         assert_eq!(h.live_keys("t_di"), vec!["PRE_EXISTING".to_string()]);
         assert_eq!(h.watermark("t_di").await, None);
 

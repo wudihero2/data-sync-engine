@@ -980,8 +980,25 @@ impl ReaderRuntime {
         let mut waits = 0u32;
         let mut backoff = policy.initial_backoff;
         let mut seen = st.progress.load(Ordering::SeqCst);
+        // The job's cancel token: explicit, or the worker's scope (readers run in its task).
+        let cancel = self
+            .cancel
+            .clone()
+            .unwrap_or_else(dse_core::CancelToken::current);
         loop {
             if st.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            // Safe point: between pieces, never during one (a leased piece runs to its end).
+            // Once every piece is read the job goes on to its own next safe point.
+            if !sched.is_drained()
+                && let Err(e) = cancel.check(&format!(
+                    "{label}: {} of {} pieces completed",
+                    st.completed_len(),
+                    sched.stats().pieces
+                ))
+            {
+                st.fail(e);
                 return;
             }
             if self.shutdown.is_shutdown() {

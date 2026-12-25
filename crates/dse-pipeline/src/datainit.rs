@@ -1256,12 +1256,16 @@ mod split_retry_backoff_tests {
             id: 2,
             ..split_1.clone()
         };
+        let split_3 = Split {
+            id: 3,
+            ..split_1.clone()
+        };
         let job = SnapshotJob {
             ctx,
             schema,
             source: source_a,
             gss: GssScheduler::new(
-                vec![split_1, split_2],
+                vec![split_1, split_2, split_3],
                 dse_engine::SplitCuts::None,
                 GssConfig::for_readers(1, 100),
             ),
@@ -1307,7 +1311,8 @@ mod split_retry_backoff_tests {
         times_a.lock().unwrap().clear();
         let cancelled = dse_core::CancelToken::new();
         cancelled.cancel("operator");
-        let _ = write_piece(&job, &piece_1, &cancelled).await.unwrap_err();
+        let piece_3 = job.gss.acquire().unwrap();
+        let _ = write_piece(&job, &piece_3, &cancelled).await.unwrap_err();
         assert_eq!(times_a.lock().unwrap().len(), 1, "retried after the cancel");
     }
 }
