@@ -3,6 +3,7 @@
 //! Queries only `ALL_TABLES`, `ALL_CONSTRAINTS` / `ALL_CONS_COLUMNS`, and `ALL_IND_COLUMNS`
 //! using fixed-shape bind-only SQL with bounded result sets (`PREFLIGHT_ROW_LIMIT`).
 
+use crate::binds::IdentBind;
 use crate::config::validate_ident;
 use crate::tz::oracle_timestamp_to_utc;
 use chrono::{DateTime, Utc};
@@ -119,26 +120,28 @@ pub fn run_table_preflight(
     let table_name = validate_ident(table_name)?;
     let checked_at = Utc::now();
 
-    let (exists, num_rows, last_analyzed) =
-        match conn.query_row(PREFLIGHT_TABLE_SQL, &[&owner, &table_name]) {
-            Ok(row) => {
-                let raw_rows: Option<i64> = row
-                    .get(0)
-                    .map_err(|e| Error::Backend(format!("read num_rows: {e}")))?;
-                let raw_analyzed: Option<oracle::sql_type::Timestamp> = row
-                    .get(1)
-                    .map_err(|e| Error::Backend(format!("read last_analyzed: {e}")))?;
-                let num_rows = raw_rows.and_then(|v| u64::try_from(v).ok());
-                let last_analyzed = raw_analyzed
-                    .and_then(|ts| oracle_timestamp_to_utc(&ts, false, source_tz).ok())
-                    .map(|(dt, _)| dt);
-                (true, num_rows, last_analyzed)
-            }
-            Err(e) if e.kind() == oracle::ErrorKind::NoDataFound => (false, None, None),
-            Err(e) => {
-                return Err(Error::Backend(format!("preflight ALL_TABLES failed: {e}")));
-            }
-        };
+    let (exists, num_rows, last_analyzed) = match conn.query_row(
+        PREFLIGHT_TABLE_SQL,
+        &[&IdentBind(&owner), &IdentBind(&table_name)],
+    ) {
+        Ok(row) => {
+            let raw_rows: Option<i64> = row
+                .get(0)
+                .map_err(|e| Error::Backend(format!("read num_rows: {e}")))?;
+            let raw_analyzed: Option<oracle::sql_type::Timestamp> = row
+                .get(1)
+                .map_err(|e| Error::Backend(format!("read last_analyzed: {e}")))?;
+            let num_rows = raw_rows.and_then(|v| u64::try_from(v).ok());
+            let last_analyzed = raw_analyzed
+                .and_then(|ts| oracle_timestamp_to_utc(&ts, false, source_tz).ok())
+                .map(|(dt, _)| dt);
+            (true, num_rows, last_analyzed)
+        }
+        Err(e) if e.kind() == oracle::ErrorKind::NoDataFound => (false, None, None),
+        Err(e) => {
+            return Err(Error::Backend(format!("preflight ALL_TABLES failed: {e}")));
+        }
+    };
 
     if !exists {
         return Ok(TablePreflightReport {
@@ -159,7 +162,11 @@ pub fn run_table_preflight(
     let constraint_rows = conn
         .query(
             PREFLIGHT_CONSTRAINTS_SQL,
-            &[&owner, &table_name, &PREFLIGHT_ROW_LIMIT],
+            &[
+                &IdentBind(&owner),
+                &IdentBind(&table_name),
+                &PREFLIGHT_ROW_LIMIT,
+            ],
         )
         .map_err(|e| Error::Backend(format!("preflight ALL_CONSTRAINTS failed: {e}")))?;
 
@@ -182,7 +189,11 @@ pub fn run_table_preflight(
     let idx_rows = conn
         .query(
             PREFLIGHT_LEADING_INDEXES_SQL,
-            &[&owner, &table_name, &PREFLIGHT_ROW_LIMIT],
+            &[
+                &IdentBind(&owner),
+                &IdentBind(&table_name),
+                &PREFLIGHT_ROW_LIMIT,
+            ],
         )
         .map_err(|e| Error::Backend(format!("preflight ALL_IND_COLUMNS failed: {e}")))?;
 

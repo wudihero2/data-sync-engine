@@ -19,6 +19,7 @@
 //! reported guards and never goes past `min(plan bound, fresh bound)` or the plan's
 //! partition list.
 
+use crate::binds::IdentBind;
 use crate::config::quote_ident;
 use crate::dict::{DictResolver, DictView};
 use crate::reader::OracleClient;
@@ -686,7 +687,7 @@ fn list_partitions(
                 "SELECT partition_name, partition_position, interval FROM {view} \
                  WHERE table_owner = :1 AND table_name = :2 ORDER BY partition_position"
             ),
-            &[&cdc.owner, &cdc.table],
+            &[&IdentBind(&cdc.owner), &IdentBind(&cdc.table)],
         )
     } else {
         conn.query(
@@ -694,7 +695,7 @@ fn list_partitions(
                 "SELECT partition_name, partition_position, interval FROM {view} \
                  WHERE table_name = :1 ORDER BY partition_position"
             ),
-            &[&cdc.table],
+            &[&IdentBind(&cdc.table)],
         )
     }
     .map_err(backend("list CDC partitions"))?;

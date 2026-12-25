@@ -1795,17 +1795,10 @@ fn is_in_hole_ranges(id: u64, ranges: &[(u64, u64)]) -> bool {
         .is_ok()
 }
 
+/// Fixed bind types (strings as `VARCHAR2(4000)`, see [`crate::binds`]): one child cursor per
+/// statement, and no implicit conversion of a `VARCHAR2` key column.
 fn bind_values_to_sql(binds: &[BindValue]) -> Vec<&dyn ToSql> {
-    binds
-        .iter()
-        .map(|b| match b {
-            BindValue::String(s) => s as &dyn ToSql,
-            BindValue::Int(i) => i as &dyn ToSql,
-            BindValue::Uint(u) => u as &dyn ToSql,
-            BindValue::Float(f) => f as &dyn ToSql,
-            BindValue::Timestamp(t) => t as &dyn ToSql,
-        })
-        .collect()
+    binds.iter().map(|b| b as &dyn ToSql).collect()
 }
 
 /// Bind values of one incremental statement.

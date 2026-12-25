@@ -78,6 +78,12 @@ reason = "runs the session init PL/SQL block from the pool acquire hook, before 
 # they stay off the runtime guard because fixture text may contain literals.
 
 [[allow]]
+file = "crates/dse-source-oracle/src/binds.rs"
+function = "*"
+contains = "[raw-oracle]"
+reason = "fixed-type bind values: oracle's ToSql::oratype takes &oracle::Connection in its signature; the module runs no SQL"
+
+[[allow]]
 file = "crates/dse-bench/src/cdc.rs"
 function = "*"
 contains = "[raw-oracle]"

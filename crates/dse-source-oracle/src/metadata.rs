@@ -1,5 +1,6 @@
 //! Oracle table, column, index, partition, statistics, and extent metadata introspection.
 
+use crate::binds::IdentBind;
 use crate::config::validate_ident;
 use crate::dict::{DictLevel, DictResolver, DictView};
 use crate::types::{OracleColumnType, OracleRowId};
@@ -148,7 +149,7 @@ pub fn fetch_table_metadata(
             "SELECT num_rows, blocks, avg_row_len, last_analyzed, partitioned, iot_type \
              FROM {tab_view} WHERE owner = :1 AND table_name = :2"
         );
-        match conn.query_row(&sql, &[&owner, &table_name]) {
+        match conn.query_row(&sql, &[&IdentBind(&owner), &IdentBind(&table_name)]) {
             Ok(row) => {
                 populate_table_row(&row, source_tz, &mut is_iot, &mut partitioned, &mut stats)?;
                 true
@@ -161,7 +162,7 @@ pub fn fetch_table_metadata(
             "SELECT num_rows, blocks, avg_row_len, last_analyzed, partitioned, iot_type \
              FROM {tab_view} WHERE table_name = :1"
         );
-        match conn.query_row(&sql, &[&table_name]) {
+        match conn.query_row(&sql, &[&IdentBind(&table_name)]) {
             Ok(row) => {
                 populate_table_row(&row, source_tz, &mut is_iot, &mut partitioned, &mut stats)?;
                 true
@@ -177,10 +178,11 @@ pub fn fetch_table_metadata(
         let view_dict = DictView::Views.qualified_name(view_lvl);
         let exists_view = if view_lvl.has_owner_column() {
             let sql = format!("SELECT 1 FROM {view_dict} WHERE owner = :1 AND view_name = :2");
-            conn.query_row(&sql, &[&owner, &table_name]).is_ok()
+            conn.query_row(&sql, &[&IdentBind(&owner), &IdentBind(&table_name)])
+                .is_ok()
         } else {
             let sql = format!("SELECT 1 FROM {view_dict} WHERE view_name = :1");
-            conn.query_row(&sql, &[&table_name]).is_ok()
+            conn.query_row(&sql, &[&IdentBind(&table_name)]).is_ok()
         };
         if exists_view {
             is_view = true;
@@ -293,14 +295,14 @@ fn fetch_columns(
                     char_length, nullable, column_id \
              FROM {view} WHERE owner = :1 AND table_name = :2 ORDER BY column_id"
         );
-        conn.query(&sql, &[&owner, &table_name])
+        conn.query(&sql, &[&IdentBind(owner), &IdentBind(table_name)])
     } else {
         let sql = format!(
             "SELECT column_name, data_type, data_length, data_precision, data_scale, \
                     char_length, nullable, column_id \
              FROM {view} WHERE table_name = :1 ORDER BY column_id"
         );
-        conn.query(&sql, &[&table_name])
+        conn.query(&sql, &[&IdentBind(table_name)])
     }
     .map_err(|e| Error::Backend(format!("query {view} failed: {e}")))?;
 
@@ -354,7 +356,7 @@ fn fetch_constraints(
                AND c.constraint_type IN ('P', 'U') AND c.status = 'ENABLED' \
              ORDER BY c.constraint_type, c.constraint_name, cc.position"
         );
-        conn.query(&sql, &[&owner, &table_name])
+        conn.query(&sql, &[&IdentBind(owner), &IdentBind(table_name)])
     } else {
         let sql = format!(
             "SELECT c.constraint_name, c.constraint_type, c.index_name, cc.column_name \
@@ -364,7 +366,7 @@ fn fetch_constraints(
                AND c.constraint_type IN ('P', 'U') AND c.status = 'ENABLED' \
              ORDER BY c.constraint_type, c.constraint_name, cc.position"
         );
-        conn.query(&sql, &[&table_name])
+        conn.query(&sql, &[&IdentBind(table_name)])
     }
     .map_err(|e| Error::Backend(format!("query constraints failed: {e}")))?;
 
@@ -421,7 +423,7 @@ fn fetch_indexes(
                AND i.status <> 'UNUSABLE' AND i.visibility = 'VISIBLE' \
              ORDER BY i.index_name, ic.column_position"
         );
-        conn.query(&sql, &[&owner, &table_name])
+        conn.query(&sql, &[&IdentBind(owner), &IdentBind(table_name)])
     } else {
         let sql = format!(
             "SELECT i.index_name, i.uniqueness, i.clustering_factor, i.distinct_keys, \
@@ -432,7 +434,7 @@ fn fetch_indexes(
                AND i.visibility = 'VISIBLE' \
              ORDER BY i.index_name, ic.column_position"
         );
-        conn.query(&sql, &[&table_name])
+        conn.query(&sql, &[&IdentBind(table_name)])
     }
     .map_err(|e| Error::Backend(format!("query indexes failed: {e}")))?;
 
@@ -476,14 +478,14 @@ fn fetch_indexes(
                  FROM {ie_view} \
                  WHERE table_owner = :1 AND table_name = :2"
             );
-            conn.query(&sql, &[&owner, &table_name])
+            conn.query(&sql, &[&IdentBind(owner), &IdentBind(table_name)])
         } else {
             let sql = format!(
                 "SELECT index_name, column_position, column_expression \
                  FROM {ie_view} \
                  WHERE table_name = :1"
             );
-            conn.query(&sql, &[&table_name])
+            conn.query(&sql, &[&IdentBind(table_name)])
         };
         if let Ok(expr_rows) = expr_rows {
             for r in expr_rows.flatten() {
@@ -545,13 +547,13 @@ fn fetch_partitions(
              FROM {view} WHERE table_owner = :1 AND table_name = :2 \
              ORDER BY partition_position"
         );
-        conn.query(&sql, &[&owner, &table_name])
+        conn.query(&sql, &[&IdentBind(owner), &IdentBind(table_name)])
     } else {
         let sql = format!(
             "SELECT partition_name, partition_position, num_rows, blocks \
              FROM {view} WHERE table_name = :1 ORDER BY partition_position"
         );
-        conn.query(&sql, &[&table_name])
+        conn.query(&sql, &[&IdentBind(table_name)])
     }
     .map_err(|e| Error::Backend(format!("query {view} failed: {e}")))?;
 
@@ -640,7 +642,7 @@ pub fn fetch_extents(
                  WHERE e.owner = :1 AND e.segment_name = :2 AND e.partition_name = :3 \
                  ORDER BY o.data_object_id, e.relative_fno, e.block_id"
             );
-            query_wide(conn, &sql, &[&owner, &table_name, &part])
+            query_wide(conn, &sql, &[&IdentBind(&owner), &IdentBind(&table_name), &IdentBind(&part)])
         }
         (DictLevel::Dba, None) => {
             let sql = format!(
@@ -655,7 +657,7 @@ pub fn fetch_extents(
                    AND e.segment_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION') \
                  ORDER BY o.data_object_id, e.relative_fno, e.block_id"
             );
-            query_wide(conn, &sql, &[&owner, &table_name])
+            query_wide(conn, &sql, &[&IdentBind(&owner), &IdentBind(&table_name)])
         }
         (DictLevel::User, Some(part)) => {
             let part = validate_ident(part)?;
@@ -668,7 +670,7 @@ pub fn fetch_extents(
                  WHERE e.segment_name = :1 AND e.partition_name = :2 \
                  ORDER BY o.data_object_id, e.relative_fno, e.block_id"
             );
-            query_wide(conn, &sql, &[&table_name, &part])
+            query_wide(conn, &sql, &[&IdentBind(&table_name), &IdentBind(&part)])
         }
         (DictLevel::User, None) => {
             let sql = format!(
@@ -681,7 +683,7 @@ pub fn fetch_extents(
                  WHERE e.segment_name = :1 \
                  ORDER BY o.data_object_id, e.relative_fno, e.block_id"
             );
-            query_wide(conn, &sql, &[&table_name])
+            query_wide(conn, &sql, &[&IdentBind(&table_name)])
         }
         (DictLevel::All, _) => {
             return Err(Error::InvalidInput(
@@ -730,7 +732,14 @@ pub fn fetch_histogram_endpoints(
              WHERE owner = :1 AND table_name = :2 AND column_name = :3 \
              ORDER BY endpoint_number"
         );
-        conn.query(&sql, &[&owner, &table_name, &column_name])
+        conn.query(
+            &sql,
+            &[
+                &IdentBind(&owner),
+                &IdentBind(&table_name),
+                &IdentBind(&column_name),
+            ],
+        )
     } else {
         let sql = format!(
             "SELECT endpoint_number, endpoint_value, endpoint_actual_value \
@@ -738,7 +747,7 @@ pub fn fetch_histogram_endpoints(
              WHERE table_name = :1 AND column_name = :2 \
              ORDER BY endpoint_number"
         );
-        conn.query(&sql, &[&table_name, &column_name])
+        conn.query(&sql, &[&IdentBind(&table_name), &IdentBind(&column_name)])
     }
     .map_err(|e| Error::Backend(format!("query {view} failed: {e}")))?;
 
