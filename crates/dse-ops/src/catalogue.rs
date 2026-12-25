@@ -683,7 +683,7 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
     },
     PrometheusAlert {
         name: "DseTableStuck",
-        kind: None,
+        kind: Some(AlertKind::LagOverThreshold),
         severity: AlertSeverity::Critical,
         metrics: &["dse_table_lag_seconds"],
     },
@@ -713,7 +713,7 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
     },
     PrometheusAlert {
         name: "DseSplitFailures",
-        kind: None,
+        kind: Some(AlertKind::AimdFloorPause),
         severity: AlertSeverity::Warning,
         metrics: &["dse_worker_splits_total"],
     },
@@ -725,7 +725,7 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
     },
     PrometheusAlert {
         name: "DseWorkerHeartbeatStale",
-        kind: None,
+        kind: Some(AlertKind::LeaseLost),
         severity: AlertSeverity::Critical,
         metrics: &["dse_worker_heartbeat_age_seconds"],
     },
@@ -749,7 +749,7 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
     },
     PrometheusAlert {
         name: "DseWriteGuardLost",
-        kind: None,
+        kind: Some(AlertKind::WriteGateDrainTimeout),
         severity: AlertSeverity::Warning,
         metrics: &["dse_write_guard_lost_total", "dse_stale_token_total"],
     },
@@ -761,7 +761,7 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
     },
     PrometheusAlert {
         name: "DseLeaderMissing",
-        kind: None,
+        kind: Some(AlertKind::LeaseLost),
         severity: AlertSeverity::Critical,
         metrics: &["dse_leader"],
     },
@@ -785,7 +785,7 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
     },
     PrometheusAlert {
         name: "DseDorisWaitVisibleHigh",
-        kind: None,
+        kind: Some(AlertKind::AimdFloorPause),
         severity: AlertSeverity::Warning,
         metrics: &["dse_stage_seconds"],
     },
@@ -957,5 +957,36 @@ mod tests {
             .map(|(n, _)| n)
             .collect();
         assert_eq!(k8s, ["DseLeaderMissing"]);
+    }
+
+    #[test]
+    fn shared_standalone_and_helm_alerts_agree_on_dse_code_and_severity() {
+        let mut standalone: BTreeMap<String, String> = parse_rules(STANDALONE_RULES)
+            .into_iter()
+            .chain(parse_rules(STANDALONE_K8S_RULES))
+            .collect();
+        for a in PROMETHEUS_ALERTS {
+            let body = standalone
+                .remove(a.name)
+                .unwrap_or_else(|| panic!("standalone rules missing Helm alert {}", a.name));
+            assert!(
+                body.contains(&format!("severity: {}", a.severity.as_str())),
+                "standalone/{}: severity differs from PROMETHEUS_ALERTS",
+                a.name
+            );
+            match a.kind {
+                Some(k) => assert!(
+                    body.contains(&format!("dse_code: {}", k.code())),
+                    "standalone/{}: missing dse_code {}",
+                    a.name,
+                    k.code()
+                ),
+                None => assert!(
+                    !body.contains("dse_code:"),
+                    "standalone/{}: unexpected dse_code",
+                    a.name
+                ),
+            }
+        }
     }
 }

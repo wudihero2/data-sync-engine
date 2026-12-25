@@ -58,12 +58,12 @@ Every Rust integration test target (`crates/*/tests/*.rs` and `[[test]]` entries
 - **Tier 1 (`scripts/it.sh`, `scripts/matrix.sh`, `scripts/it-artifacts.py`)**: every live test target (`#[cfg(feature = "it")]` or live env-var gated) must be wired into a Tier 1 chunk or a Tier 2 runner, and `scripts/it.sh` and `scripts/it-artifacts.py` must agree on the exact set of Tier 1 targets.
 - **Tier 2 (`scripts/systest.sh`, `scripts/matrix.sh --k8s`, `scripts/coordination-sim.sh`, `docs/quickstart.md`)**: long-running, high-scale, or cluster-specific live tests.
 
-Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-25, all **94** top-level integration test targets are mapped with zero unmapped targets:
+Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-25, all **102** top-level integration test targets are mapped with zero unmapped targets:
 
 | Tier | Count | Chunks / Entry Points |
 |---|---:|---|
-| Tier 0 (offline) | 47 | `scripts/check.sh` — all offline integration targets across `dse-cli`, `dse-coord-k8s`, `dse-coord-local`, `dse-engine` (including `rowid_range`), `dse-pipeline` (including `swap_receipt`), `dse-reconcile`, `dse-server`, `dse-source-oracle`, `dse-state-s3`, `dse-store-sqlite`, `dse-worker` |
-| Tier 1 (live) | 43 | Host chunks (`coord-pg` 4, `state-pg` 2, `state-s3` 2, `state-doris` 1, `purge-doris` 1, `server` 6, `sink-doris` 7, `storage-matrix` 1) + Oracle container chunks (`oracle-source` 4 including `time_capture_it` and time-mode `oracle_purge_it`, `oracle-dq` 1, `oracle-reconcile` 2 including time-mode reconcile and the repair test `time_reconcile_repairs_missed_settled_rows` (dse-pipeline `time_capture_it`, about 30 s), `oracle-bench` 2, `worker-all` 5, `pipeline` 2, `chaos` 1, `scale-out` 1, `systest` 1) |
+| Tier 0 (offline) | 55 | `scripts/check.sh` — all offline integration targets across `dse-cli`, `dse-coord-k8s`, `dse-coord-local`, `dse-engine` (including `rowid_range`), `dse-pipeline` (including `swap_receipt`), `dse-reconcile`, `dse-server`, `dse-source-oracle`, `dse-sqllint`, `dse-state-s3`, `dse-store-sqlite`, `dse-worker` |
+| Tier 1 (live) | 43 | Host chunks (`coord-pg` 4, `state-pg` 2, `state-s3` 2, `state-doris` 1, `purge-doris` 1, `server` 6, `sink-doris` 7, `storage-matrix` 1) + Oracle container chunks (`oracle-source` 4 including `time_capture_it` and time-mode `oracle_purge_it`, `oracle-dq` 1, `oracle-reconcile` 1 for `dse-reconcile/reconcile_it`, `pipeline-time` 1 for `dse-pipeline/time_capture_it` — `oracle-reconcile` also runs `time_reconcile_repairs_missed_settled_rows` from `time_capture_it`, about 30 s — `oracle-bench` 2, `worker-all` 5, `pipeline` 2, `chaos` 1, `scale-out` 1, `systest` 1) |
 | Tier 2 (manual) | 4 | `dse-systest/scale_it` (`scripts/systest.sh --scale`), `dse-systest/tc_soak_it` (`scripts/systest.sh --tc-soak`), `dse-systest/quickstart_it` (`docs/quickstart.md`, `DSE_IT_QUICKSTART=1`), `dse-worker/k8s_e2e_it` (`scripts/matrix.sh --k8s`); plus `#[ignore]` `pg_3000_table_coordination` in `dse-coord-pg/coordination_scale` (`scripts/coordination-sim.sh`) |
 
 ### Live suites exceeding the ~60 s per-target guideline (measured in `dse-wt/logs`)
@@ -131,7 +131,7 @@ python3 scripts/oracle_load_profile.py merge logs/oracle-profile-{oracle-source,
 
 ### Swap receipts (Tier 0)
 
-`crates/dse-pipeline/tests/swap_receipt.rs` runs offline with FakeOracle and FakeDoris under `cargo test`. It was added after the audit above and is not in its count. It covers a DataInit whose swap commits but whose acknowledgement is lost: the retry completes with no second rebuild and the same backup count. A crash before the swap makes the retry rebuild and swap exactly once. An older backup on `X__shadow` is never taken as this job's swap. A Full with a lost acknowledgement also completes on retry. The unit tests in `crates/dse-pipeline/src/swap_receipt.rs` check the match rule and the per-table bound, and `crates/dse-sink-doris/src/swap.rs` checks the marker parsing.
+`crates/dse-pipeline/tests/swap_receipt.rs` runs offline with FakeOracle and FakeDoris under `cargo test`. It covers a DataInit whose swap commits but whose acknowledgement is lost: the retry completes with no second rebuild and the same backup count. A crash before the swap makes the retry rebuild and swap exactly once. An older backup on `X__shadow` is never taken as this job's swap. A Full with a lost acknowledgement also completes on retry. The unit tests in `crates/dse-pipeline/src/swap_receipt.rs` check the match rule and the per-table bound, and `crates/dse-sink-doris/src/swap.rs` checks the marker parsing.
 
 ### Alert routing and production-path metrics (Tier 0)
 
@@ -173,7 +173,7 @@ The unit test `jobs::tests::watermark_stops_at_first_unread_window` checks the p
 
 ## Backend load budgets
 
-The [load-safety checklist](load-safety.md) asks for each backend's request rate as a formula in tables `T` and workers `W`, with no `T × W` growth and no retry storms. These Tier 0 tests enforce the budgets for PG, SQLite, the Kubernetes API, S3/MinIO and Oracle CDC polling. They use counting fakes and Tokio virtual time (`start_paused`), never real sleeps. All three files finish in under 6 seconds of wall time on a warm build.
+The [load-safety checklist](load-safety.md) asks for each backend's request rate as a formula in tables `T` and workers `W`, with no `T × W` growth and no retry storms. These Tier 0 tests enforce the budgets for PG, SQLite, the Kubernetes API, S3/MinIO and Oracle CDC polling. They use counting fakes and Tokio virtual time (`start_paused`), never real sleeps. All seven files (eight commands below) finish in seconds of wall time on a warm build.
 
 ```sh
 cargo test --offline -p dse-state-s3 --test load_budget

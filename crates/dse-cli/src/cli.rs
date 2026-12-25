@@ -259,10 +259,10 @@ pub struct TuningArgs {
     /// DataInit rewind before the snapshot, seconds (60..=604800, default 1800).
     #[arg(long)]
     pub rewind_window_secs: Option<u64>,
-    /// CDC flush row limit (100..=1000000, default: worker batch size).
+    /// CDC flush row limit (100..=500000, default: worker batch size).
     #[arg(long)]
     pub max_rows: Option<u64>,
-    /// CDC flush byte limit (1 MiB..=1 GiB, default 64 MiB).
+    /// CDC flush byte limit (1 MiB..=256 MiB, default 64 MiB).
     #[arg(long)]
     pub max_bytes: Option<u64>,
     /// Minimum CDC poll interval in ms (200..=60000); a running stream applies it without a restart.
@@ -491,7 +491,8 @@ pub enum PurgeAction {
 
 #[derive(Debug, Args)]
 pub struct ApprovalSubmitArgs {
-    /// Dangerous action: `datainit`, `switch_source`, `replay`, or `purge`.
+    /// Dangerous action: `datainit`, `switch_source`, `replay`, `purge`, `rename_meta_columns`,
+    /// `restore_backup`, or `update_table_identity`.
     #[arg(long)]
     pub action: String,
     /// Target sync table name.
@@ -648,4 +649,74 @@ pub enum MetaAction {
         #[arg(long)]
         preview: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use dse_core::tuning::{MAX_MAX_BYTES, MAX_MAX_ROWS, MIN_MAX_BYTES, MIN_MAX_ROWS};
+
+    #[test]
+    fn cli_help_matches_tuning_bounds_and_dangerous_actions() {
+        let cmd = Cli::command();
+
+        let tables = cmd.find_subcommand("tables").expect("tables subcommand");
+        let tuning = tables.find_subcommand("tuning").expect("tuning subcommand");
+
+        let max_rows_help = tuning
+            .get_arguments()
+            .find(|a| a.get_id() == "max_rows")
+            .and_then(|a| a.get_help())
+            .map(ToString::to_string)
+            .expect("--max-rows help");
+        assert!(
+            max_rows_help.contains(&format!("{MIN_MAX_ROWS}..={MAX_MAX_ROWS}")),
+            "--max-rows help drifted from dse_core::tuning: {max_rows_help}"
+        );
+
+        let max_bytes_help = tuning
+            .get_arguments()
+            .find(|a| a.get_id() == "max_bytes")
+            .and_then(|a| a.get_help())
+            .map(ToString::to_string)
+            .expect("--max-bytes help");
+        let min_mib = MIN_MAX_BYTES / (1024 * 1024);
+        let max_mib = MAX_MAX_BYTES / (1024 * 1024);
+        assert!(
+            max_bytes_help.contains(&format!("{min_mib} MiB..={max_mib} MiB")),
+            "--max-bytes help drifted from dse_core::tuning: {max_bytes_help}"
+        );
+
+        let approvals = cmd
+            .find_subcommand("approvals")
+            .expect("approvals subcommand");
+        let submit = approvals
+            .find_subcommand("submit")
+            .expect("submit subcommand");
+        let action_help = submit
+            .get_arguments()
+            .find(|a| a.get_id() == "action")
+            .and_then(|a| a.get_help())
+            .map(ToString::to_string)
+            .expect("--action help");
+        for action in [
+            "datainit",
+            "switch_source",
+            "replay",
+            "purge",
+            "rename_meta_columns",
+            "restore_backup",
+            "update_table_identity",
+        ] {
+            assert!(
+                action_help.contains(action),
+                "approvals submit --action help missing '{action}': {action_help}"
+            );
+            assert!(
+                dse_core::console::DangerousAction::parse(action).is_ok(),
+                "action '{action}' in test is not a valid DangerousAction"
+            );
+        }
+    }
 }

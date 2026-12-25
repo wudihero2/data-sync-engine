@@ -181,7 +181,7 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 ## 7. 排程
 
 - 所有工作都可以設定：cron 表達式 + IANA 時區、立即執行、暫停 / 恢復。
-- 排程設定（`cron`、`tz`、`misfire_policy`、`overlap_policy`）存在 **ConfigStore**；執行期間的 `next_fire_at`、`last_fire_at` 和觸發紀錄由 `TriggerDedup` 的實作管理（PG 實作見 schema.md 的 `schedule`、`schedule_fire`）。StateStore 只放 checkpoint。
+- 排程設定（`cron`、`tz`、`misfire_policy`、`overlap_policy`）存在 **ConfigStore**（PG 實作存於 `dse_config` 的 `schedule:{name}`）；執行期間的 `next_fire_at`、`last_fire_at` 和觸發紀錄由 `TriggerDedup` 的實作管理（PG 實作見 schema.md 的 `dse_fire`）。StateStore 只放 checkpoint。
 - **PG 實作：** 每個 pod 都跑排程迴圈（像 Airflow 2 的多 scheduler），每秒用 `FOR UPDATE SKIP LOCKED` 搶到期的排程，透過 `TriggerDedup`（唯一鍵 `(schedule_id, 預定時間)`）確保只觸發一次，沒有單點。
 - **leader 型實作：** 只有 leader 排程；換手期間錯過的觸發照 misfire 規則補跑。
 - 下一次時間用 `croner`（或 `cron`）+ `chrono-tz` 計算。

@@ -51,7 +51,7 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 
 ### Oracle CDC 負載預算（公式與上限）
 
-- **閒置輪詢**：`poll_interval`／`poll_interval_ms` 下限 200 ms（預設 500 ms）。連續 Idle 的串流把睡眠時間從 `poll_interval` 加倍到 5 秒（±25% jitter），處理到資料就重設。每張閒置表每分鐘約 15 次 `MAX(SERIAL_ID)`，100 張表約 1,500 次（不退避時 12,000 次）；新資料最多晚一次退避（≤ 6.25 秒）才讀到。
+- **閒置輪詢**：單表 `TableTuning.poll_interval_ms` 下限 200 ms（未設定時，`dse-worker` 沿用 `DSE_PIPELINE_POLL_INTERVAL_MS` 或 `DSE_WORKER_POLL_INTERVAL_MS`，預設 200 ms、下限 10 ms；函式庫預設 `PipelineSettings::default()` 為 500 ms）。連續 Idle 的串流把睡眠時間從 `poll_interval` 加倍到 5 秒（±25% jitter），處理到資料就重設。每張閒置表每分鐘約 15 次 `MAX(SERIAL_ID)`，100 張表約 1,500 次（不退避時 12,000 次）；新資料最多晚一次退避（≤ 6.25 秒）才讀到。
 - **缺號重讀**：依缺號年齡（`now - first_seen`）退避：5 秒內每步讀、60 秒內每 2 秒、10 分鐘內每 15 秒、之後每 60 秒，超過 `hole_suspect_after` 每 15 分鐘。缺號**永遠不因年齡關閉或丟棄**（只有 SwitchSource 的 switch hole 會關，Q56），超過 `hole_suspect_after` 只標成可疑。一個永久缺號 2 小時約 125 次重讀（每步讀時 7,200 次）。每個缺號只多記一個記憶體中的讀取時間；相鄰缺號合併成一段，不會少掉任何號碼。coverage point 不超過最舊的缺號讀取時間，所以 SwitchSource 不會錨定在沒讀過的缺號上。
 - **尾端範圍**：`max_poll_serials = N` 時尾端只向 Oracle 要 `hw+1..=hw+N`；這段沒有任何已提交列（序號跳號）時才讀到 `MAX(SERIAL_ID)` 一次，尾端不會卡住。
 - **待寫緩衝**：位元組觸發用 polled Arrow 緩衝的實際大小（`get_array_memory_size`），不是每列 128 bytes；上限是 `trigger.max_bytes`（預設 64 MiB）。
@@ -89,7 +89,7 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 
 - **通用**：
   - 單一 worker 的 `work_queue` 續約、`EnumeratorLease` 續約與 `WriteGate` 續約皆合併為共享背景迴圈（不再每張表／每次寫入各 spawn 一條 task），續約失敗時仍立即標記對應租約或 `WriteGuard` 失效。
-  - 非 CDC split 遇到可重試錯誤時採指數退避加 ±25% jitter（`1 s → 60 s` 上限）持續重試（因 `WorkQueue` 無獨立 `Failed` 狀態，不以 `fail(_, false)` 靜默標成 `Done` 丟棄工作）；rebalance 穩態輪詢改用 `list_active_work_items` 並採 15–30 秒帶 jitter 間隔。
+  - 非 CDC split 遇到可重試錯誤時採指數退避加 ±25% jitter（`1 s → 60 s` 上限）持續重試，僅在不可重試／終端失敗時才轉入 `WorkItemState::Failed`（`dse_work.failed` / `failure_reason`，不靜默標成 `Done` 丟棄工作）；rebalance 穩態輪詢改用 `list_active_work_items` 並採 15–30 秒帶 jitter 間隔。
   - `ControlStore::poll` 以 single-flight 執行 `config_version()` 探測且不跨 `.await` 持有快取鎖；`PgStateStore::write_seqs` 僅保留每張表最新 `(token, write_seq)`，不隨租約換手無限成長。
 
 ## PG／SQLite

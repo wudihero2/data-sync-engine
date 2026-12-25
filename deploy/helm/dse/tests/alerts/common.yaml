@@ -56,17 +56,17 @@ tests:
         exp_samples:
           - labels: 'ALERTS{alertname="DseTableLagHigh",alertstate="firing",severity="warning",dse_code="DSE-003",table="orders"}'
             value: 1
-          - labels: 'ALERTS{alertname="DseTableStuck",alertstate="firing",severity="critical",table="orders"}'
+          - labels: 'ALERTS{alertname="DseTableStuck",alertstate="firing",severity="critical",dse_code="DSE-003",table="orders"}'
             value: 1
           - labels: 'ALERTS{alertname="DseSuspectHoles",alertstate="firing",severity="warning",dse_code="DSE-002",table="orders"}'
             value: 1
           - labels: 'ALERTS{alertname="DseTableHolesHigh",alertstate="firing",severity="warning",table="orders"}'
             value: 1
-          - labels: 'ALERTS{alertname="DseSplitFailures",alertstate="firing",severity="warning",worker="w1"}'
+          - labels: 'ALERTS{alertname="DseSplitFailures",alertstate="firing",severity="warning",dse_code="DSE-005",worker="w1"}'
             value: 1
           - labels: 'ALERTS{alertname="DseEnumeratorLeaseLost",alertstate="firing",severity="warning",dse_code="DSE-006"}'
             value: 1
-          - labels: 'ALERTS{alertname="DseWorkerHeartbeatStale",alertstate="firing",severity="critical",worker="w1"}'
+          - labels: 'ALERTS{alertname="DseWorkerHeartbeatStale",alertstate="firing",severity="critical",dse_code="DSE-006",worker="w1"}'
             value: 1
           - labels: 'ALERTS{alertname="DseWorkerMissing",alertstate="firing",severity="critical"}'
             value: 1
@@ -74,7 +74,7 @@ tests:
             value: 1
           - labels: 'ALERTS{alertname="DseSwitchHoleNotClosed",alertstate="firing",severity="warning",table="orders"}'
             value: 1
-          - labels: 'ALERTS{alertname="DseWriteGuardLost",alertstate="firing",severity="warning"}'
+          - labels: 'ALERTS{alertname="DseWriteGuardLost",alertstate="firing",severity="warning",dse_code="DSE-004"}'
             value: 1
           - labels: 'ALERTS{alertname="DseDqDiff",alertstate="firing",severity="critical",dse_code="DSE-001",table="orders",check="count"}'
             value: 1
@@ -82,5 +82,5 @@ tests:
             value: 1
           - labels: 'ALERTS{alertname="DseOraclePermitWaitHigh",alertstate="firing",severity="warning"}'
             value: 1
-          - labels: 'ALERTS{alertname="DseDorisWaitVisibleHigh",alertstate="firing",severity="warning"}'
+          - labels: 'ALERTS{alertname="DseDorisWaitVisibleHigh",alertstate="firing",severity="warning",dse_code="DSE-005"}'
             value: 1

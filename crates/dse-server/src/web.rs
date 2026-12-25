@@ -1736,7 +1736,7 @@ fn tuning_fields(t: &dse_core::TableTuning) -> Vec<TuningFieldView> {
         f("rewind_window_secs", num(t.rewind_window_secs), "1800"),
         f("max_rows", num(t.max_rows), "10000"),
         f("max_bytes", num(t.max_bytes), "67108864"),
-        f("poll_interval_ms", num(t.poll_interval_ms), "500"),
+        f("poll_interval_ms", num(t.poll_interval_ms), "200"),
         f("poll_max_ms", num(t.poll_max_ms), "5000"),
         f(
             "chunk_method",

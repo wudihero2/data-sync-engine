@@ -12,7 +12,7 @@ tests:
       - expr: ALERTS{alertname="DseLeaderMissing",alertstate="firing"}
         eval_time: 2m
         exp_samples:
-          - labels: 'ALERTS{alertname="DseLeaderMissing",alertstate="firing",severity="critical"}'
+          - labels: 'ALERTS{alertname="DseLeaderMissing",alertstate="firing",severity="critical",dse_code="DSE-006"}'
             value: 1
       - expr: ALERTS{alertname="DseLeaderMissing"}
         eval_time: 3m
