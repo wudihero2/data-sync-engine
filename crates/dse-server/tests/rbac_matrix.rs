@@ -581,6 +581,7 @@ async fn rbac_matrix_approvals_and_users_post_routes() {
             ("target_table", "lot_hist"),
             ("params", "{}"),
             ("reason", "urgent production recovery"),
+            ("incident_id", "INC-1"),
         ]);
         assert_eq!(
             env.post_form("/approvals/emergency", &body, Some(cookie))

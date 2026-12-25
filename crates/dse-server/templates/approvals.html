@@ -187,6 +187,7 @@
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" name="action"><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Replay">Replay</option><option value="Purge">Purge</option><option value="RestoreBackup">RestoreBackup</option></select></div></div>
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" name="target_table" required></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="params" value="{}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_incident_id }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="incident_id" maxlength="64" required></div></div>
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" name="reason" required></div></div>
         </div>
         <div class="modal-footer">

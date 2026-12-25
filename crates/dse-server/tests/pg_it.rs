@@ -271,6 +271,7 @@ async fn pg_approval_store_persists_two_person_rule_atomic_conflict_and_emergenc
                 "lot_hist",
                 json!({"to": "MFGB"}),
                 "primary DB outage",
+                "INC-2",
             )
             .await
             .unwrap();

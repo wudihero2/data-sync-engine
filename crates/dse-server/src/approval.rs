@@ -1124,7 +1124,8 @@ impl ApprovalService {
         Ok(updated)
     }
 
-    /// Emergency single-person execution (Admin ONLY; requires a reason; flagged in audit).
+    /// Emergency single-person execution (Admin ONLY; requires a reason and an incident id;
+    /// flagged in audit, which stores the incident id).
     pub async fn emergency_execute(
         &self,
         actor: &str,
@@ -1133,12 +1134,14 @@ impl ApprovalService {
         target_table: &str,
         params: Value,
         reason: &str,
+        incident_id: &str,
     ) -> Result<ApprovalRequest> {
         if !role.can_admin() {
             return Err(Error::InvalidInput(
                 "emergency execution requires admin role".into(),
             ));
         }
+        let incident = validate_incident_id(incident_id)?;
         let target = target_table.trim();
         let reason_clean = reason.trim();
         if target.is_empty() {
@@ -1168,7 +1171,7 @@ impl ApprovalService {
             decision_note: Some(reason_clean.to_string()),
             emergency: true,
             execution_stub: Some(format!(
-                "EMERGENCY single-person {} for {} by {}",
+                "EMERGENCY single-person {} for {} by {} (incident {incident})",
                 action.as_str(),
                 target,
                 actor
@@ -1196,11 +1199,12 @@ impl ApprovalService {
                 after: Some(json!({
                     "job_id": job_id,
                     "request": saved,
-                    "emergency": true
+                    "emergency": true,
+                    "incident_id": incident
                 })),
                 result: "ok".into(),
                 emergency: true,
-                reason: Some(reason_clean.to_string()),
+                reason: Some(format!("[{incident}] {reason_clean}")),
             })
             .await
         {
@@ -1281,11 +1285,40 @@ mod tests {
             "t2",
             params,
             "disk full",
+            "INC-1",
         )
         .await
         .unwrap();
         let spec = leased_spec(&local).await;
         dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
+    }
+
+    #[test]
+    fn incident_id_is_required_and_bounded() {
+        assert_eq!(validate_incident_id("  INC-1 ").unwrap(), "INC-1");
+        for bad in ["", "   ", "a b", "x\ny", &"i".repeat(65)] {
+            assert!(validate_incident_id(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_incident_id(&"i".repeat(64)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn emergency_execute_without_incident_id_is_rejected_and_stores_nothing() {
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let svc = bare_service(store.clone());
+        let r = svc
+            .emergency_execute(
+                "admin1",
+                Role::Admin,
+                DangerousAction::Purge,
+                "t",
+                json!({"target":"log","retention_days":7}),
+                "disk full",
+                " ",
+            )
+            .await;
+        assert!(matches!(r, Err(Error::InvalidInput(_))));
+        assert!(store.list().await.unwrap().is_empty());
     }
 
     fn bare_service(store: Arc<InMemoryApprovalStore>) -> ApprovalService {
@@ -1523,4 +1556,21 @@ mod tests {
         let spec = leased_spec(&local).await;
         dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
     }
+}
+
+/// Incident id of an emergency execution: 1..=64 visible characters, no whitespace or control
+/// characters (it is stored in the audit record and shown in the audit page).
+pub(crate) fn validate_incident_id(raw: &str) -> Result<&str> {
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err(Error::InvalidInput(
+            "emergency execution requires an incident id".into(),
+        ));
+    }
+    if id.chars().count() > 64 || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(Error::InvalidInput(
+            "incident id must be at most 64 characters without whitespace".into(),
+        ));
+    }
+    Ok(id)
 }

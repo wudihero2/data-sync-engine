@@ -3718,6 +3718,9 @@ struct ApprovalRequestForm {
     params: String,
     #[serde(default)]
     reason: String,
+    /// Only used by `/approvals/emergency` (required there).
+    #[serde(default)]
+    incident_id: String,
 }
 
 async fn approvals_preview(
@@ -4089,6 +4092,7 @@ async fn approvals_emergency(
             &form.target_table,
             params_val,
             &form.reason,
+            &form.incident_id,
         )
         .await
     {

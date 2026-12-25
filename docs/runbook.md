@@ -95,7 +95,7 @@
 
 以下七類作業（`DataInit`、`SwitchSource`、`Replay`、`Purge`、`RenameMetaColumns`、`RestoreBackup`、`UpdateTableIdentity`）均受**雙人覆核（two-person approval）**保護：由 `operator`（或 `admin`）預覽影響並送出申請後，系統會自動透過 `DSE-010` 通知通道發送待審告警，必須由**另一位**具備 `approver` 或 `admin` 權限的人員核准才會執行。
 
-> 僅在生產緊急故障且無第二位覆核人在場時，`admin` 可使用「緊急單人執行（Emergency Execute）」，必須填寫事故編號與原因，系統會永久標記於只新增的 `dse_audit` 並遞增 `dse_approvals_emergency_total`。
+> 僅在生產緊急故障且無第二位覆核人在場時，`admin` 可使用「緊急單人執行（Emergency Execute）」，必須填寫事故編號（`incident_id`，1～64 字元、不含空白）與原因，缺事故編號回 400；事故編號會寫入稽核紀錄（`after.incident_id`，並加在原因前面 `[INC-…]`），系統會永久標記於只新增的 `dse_audit` 並遞增 `dse_approvals_emergency_total`。
 
 ### 2.1 DataInit（全量重建與原子換表）
 
