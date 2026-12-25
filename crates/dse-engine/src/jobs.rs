@@ -1096,6 +1096,9 @@ impl FullJob {
             return Err(e);
         }
 
+        // Point of no return: a later error (post-swap watermark, receipts) is retried so swap
+        // recovery finishes the job; it is never turned into a cancel.
+        cancel.seal();
         let swap_res = swap_target.swap_shadow(&cfg.table).await;
         let _ = permit.release().await;
         let receipt = swap_res?;
@@ -1256,15 +1259,17 @@ impl DataInitCdcSession {
         clock: &dyn Clock,
     ) -> Result<DataInitPhase> {
         // Safe point: each step before the swap starts. A step never stops halfway; after the
-        // swap (`PostSwapRewind`) the session always runs to `Done`.
+        // swap (`PostSwapRewind`) the session always runs to `Done`. A cancelled session aborts
+        // (dual-apply off), so the stream stops writing Shadow.
         if matches!(
             self.phase,
             DataInitPhase::Snapshotting | DataInitPhase::CatchUp | DataInitPhase::ReadyToSwap
-        ) {
-            dse_core::check_cancelled(&format!(
-                "DataInit {} in phase {:?}",
-                self.cfg.table, self.phase
-            ))?;
+        ) && let Err(e) = dse_core::check_cancelled(&format!(
+            "DataInit {} in phase {:?}",
+            self.cfg.table, self.phase
+        )) {
+            self.abort();
+            return Err(e);
         }
         match self.phase {
             DataInitPhase::Snapshotting => {
@@ -1353,6 +1358,17 @@ impl DataInitCdcSession {
                         Duration::ZERO,
                     )
                     .await?;
+                // Last safe point, once the gate is held (a cancel may have arrived while it
+                // drained the writers). From the swap on, the job is past its point of no
+                // return: the token is sealed so a later error is retried, never cancelled.
+                let cancel = dse_core::CancelToken::current();
+                if let Err(e) =
+                    cancel.check(&format!("DataInit {} before the swap", self.cfg.table))
+                {
+                    self.abort();
+                    let _ = permit.release().await;
+                    return Err(e);
+                }
 
                 // While holding exclusive gate, ensure Shadow has caught up to every batch
                 // in `log` (including any batch applied to Live by a crashed pod prior to restart)
@@ -1378,7 +1394,10 @@ impl DataInitCdcSession {
                 };
 
                 let swap_res = match catchup_res {
-                    Ok(()) => swap_target.swap_shadow(&self.cfg.table).await,
+                    Ok(()) => {
+                        cancel.seal();
+                        swap_target.swap_shadow(&self.cfg.table).await
+                    }
                     Err(e) => Err(e),
                 };
 

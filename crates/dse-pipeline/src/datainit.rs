@@ -93,6 +93,7 @@ pub(crate) async fn run_cdc(
     {
         return finish_swapped(ctx, &table, &done, job_id).await;
     }
+    dse_core::check_cancelled(&format!("DataInit of {table} before the rebuild"))?;
     if !owner_exists(ctx, &table).await? {
         return Err(Error::InvalidInput(format!(
             "DataInit of {table} needs its CdcStream running (in any worker)"
@@ -566,6 +567,9 @@ async fn steps(
             time_mode,
             restore,
         };
+        // Point of no return: from the swap on a later error (step 5, markers) is retried so
+        // swap recovery finishes the job; it is never turned into a cancel.
+        cancel.seal();
         crate::swap_receipt::ReceiptSwap::new(
             Arc::clone(swap),
             Arc::clone(ctx.control.config()),
@@ -676,7 +680,7 @@ async fn write_snapshot(
                 let Some(piece) = job.gss.acquire() else {
                     break;
                 };
-                match write_piece(&job, &piece).await {
+                match write_piece(&job, &piece, &cancel).await {
                     Ok(n) => {
                         job.gss.finish(piece.id);
                         rows += n;
@@ -712,7 +716,12 @@ async fn write_snapshot(
 
 /// One piece with retries. Every attempt re-reads the piece from its lower end (up to its
 /// current upper end) with exponential jittered backoff between retries.
-async fn write_piece(job: &SnapshotJob, piece: &GssLease) -> Result<u64> {
+/// No retry once the job is cancelled: the piece's error ends the job (as cancelled).
+async fn write_piece(
+    job: &SnapshotJob,
+    piece: &GssLease,
+    cancel: &dse_core::CancelToken,
+) -> Result<u64> {
     let mut attempt = 1;
     let mut backoff = crate::stream::RetryBackoff::new(
         &format!("{}:split-{}", job.schema.table, piece.id),
@@ -721,7 +730,11 @@ async fn write_piece(job: &SnapshotJob, piece: &GssLease) -> Result<u64> {
     loop {
         match write_piece_attempt(job, piece.id, attempt).await {
             Ok(rows) => return Ok(rows),
-            Err(e) if attempt < SPLIT_ATTEMPTS && !matches!(e, Error::Conflict) => {
+            Err(e)
+                if attempt < SPLIT_ATTEMPTS
+                    && !matches!(e, Error::Conflict | Error::Cancelled(_))
+                    && !cancel.stops_job() =>
+            {
                 let delay = backoff.next_for(&e);
                 tracing::warn!(
                     table = %job.schema.table,
@@ -1262,7 +1275,8 @@ mod split_retry_backoff_tests {
         let piece_2 = job.gss.acquire().unwrap();
         assert_eq!((piece_1.id, piece_2.id), (1, 2));
 
-        let err = write_piece(&job, &piece_1).await.unwrap_err();
+        let none = dse_core::CancelToken::none();
+        let err = write_piece(&job, &piece_1, &none).await.unwrap_err();
         assert!(err.to_string().contains("transient oracle error"));
         let ts1 = times_a.lock().unwrap().clone();
         assert_eq!(ts1.len(), SPLIT_ATTEMPTS as usize);
@@ -1283,9 +1297,17 @@ mod split_retry_backoff_tests {
 
         // A sibling split gets a different jittered delay (no thundering herd).
         times_a.lock().unwrap().clear();
-        let _ = write_piece(&job, &piece_2).await.unwrap_err();
+        let _ = write_piece(&job, &piece_2, &none).await.unwrap_err();
         let ts2 = times_a.lock().unwrap().clone();
         let d1_sibling = ts2[1].duration_since(ts2[0]);
         assert_ne!(d1, d1_sibling, "sibling splits should jitter independently");
+
+        // Review rv-jobs #6: once the job is cancelled a failed piece is not retried (no more
+        // Oracle reads or backoff): one attempt, then its error ends the job.
+        times_a.lock().unwrap().clear();
+        let cancelled = dse_core::CancelToken::new();
+        cancelled.cancel("operator");
+        let _ = write_piece(&job, &piece_1, &cancelled).await.unwrap_err();
+        assert_eq!(times_a.lock().unwrap().len(), 1, "retried after the cancel");
     }
 }

@@ -9,6 +9,12 @@
 //! token with [`CancelToken::current`] without threading it through every signature. A task
 //! spawned by the job does not inherit the scope: capture `current()` before spawning and
 //! pass it in (or `scope` the spawned future again).
+//!
+//! **Point of no return.** A job seals its token ([`CancelToken::seal`]) right before a step
+//! that cannot be undone (a swap), and swap recovery seals it while it completes a swap that
+//! already committed. A sealed token passes every [`CancelToken::check`], and the worker does
+//! not turn a later error into [`Error::Cancelled`]: a transient error after the swap must be
+//! retried so the retry's swap recovery finishes the job (watermark reset, rewind, markers).
 
 use crate::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +27,7 @@ tokio::task_local! {
 #[derive(Debug, Default)]
 struct Inner {
     cancelled: AtomicBool,
+    sealed: AtomicBool,
     reason: Mutex<Option<String>>,
 }
 
@@ -57,6 +64,34 @@ impl CancelToken {
             .is_some_and(|i| i.cancelled.load(Ordering::SeqCst))
     }
 
+    /// Enter the point of no return: from now on [`Self::check`] passes and the job runs to its
+    /// end (or fails with its own, possibly retryable, error). Idempotent.
+    pub fn seal(&self) {
+        if let Some(i) = &self.0 {
+            i.sealed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Withdraw [`Self::seal`]: swap recovery found that no swap happened, so the job is back
+    /// before its point of no return and its safe points apply again.
+    pub fn unseal(&self) {
+        if let Some(i) = &self.0 {
+            i.sealed.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether the job is past its point of no return ([`Self::seal`]).
+    pub fn is_sealed(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|i| i.sealed.load(Ordering::SeqCst))
+    }
+
+    /// Cancelled and not past the point of no return: the job's outcome is a cancel.
+    pub fn stops_job(&self) -> bool {
+        self.is_cancelled() && !self.is_sealed()
+    }
+
     /// The reason given to [`Self::cancel`], if cancelled.
     pub fn reason(&self) -> Option<String> {
         self.0
@@ -66,8 +101,9 @@ impl CancelToken {
     }
 
     /// Safe point: `Err(Error::Cancelled)` naming `at` if cancellation was requested.
+    /// Always `Ok` once sealed ([`Self::seal`]).
     pub fn check(&self, at: &str) -> Result<()> {
-        if self.is_cancelled() {
+        if self.stops_job() {
             let why = self.reason().unwrap_or_else(|| "cancel requested".into());
             return Err(Error::Cancelled(format!("{why}; stopped {at}")));
         }
@@ -115,6 +151,20 @@ mod tests {
         assert!(t.is_cancelled());
         assert!(!CancelToken::none().is_cancelled());
         CancelToken::none().cancel("no-op");
+        CancelToken::none().seal();
+        assert!(!CancelToken::none().is_sealed());
+    }
+
+    #[test]
+    fn a_sealed_token_passes_checks_until_unsealed() {
+        let t = CancelToken::new();
+        t.cancel("late cancel");
+        assert!(t.stops_job());
+        t.seal();
+        assert!(t.is_cancelled() && t.is_sealed() && !t.stops_job());
+        assert!(t.check("after the swap").is_ok());
+        t.unseal();
+        assert!(matches!(t.check("rebuild"), Err(Error::Cancelled(_))));
         assert!(CancelToken::none().check("x").is_ok());
     }
 }

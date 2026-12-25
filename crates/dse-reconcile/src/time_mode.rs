@@ -341,6 +341,8 @@ pub async fn reconcile_time(
             .min(compared.hi_micros);
         let bkt_range = TimeRange::new(bkt_lo, bkt_hi);
 
+        // Safe point: between buckets (read-only; nothing is saved before the end).
+        dse_core::check_cancelled("time reconcile between buckets")?;
         let ((ora_rids, ora_trunc), (log_rids, log_trunc)) = tokio::try_join!(
             oracle.rowids_limited(bkt_range, req.limits.max_rowids_per_bucket),
             log.rowids_limited(bkt_range, req.limits.max_rowids_per_bucket),
@@ -970,6 +972,56 @@ mod tests {
         assert!(rep_trunc.keys_truncated);
         assert!(!rep_trunc.is_clean());
         assert!(rep_trunc.summary().contains("truncated/inconclusive"));
+    }
+
+    /// Review rv-jobs #2: a cancel stops the per-bucket key queries at the next bucket instead
+    /// of running every mismatched bucket's queries first.
+    #[tokio::test]
+    async fn cancel_stops_between_mismatched_buckets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Cancelling {
+            inner: FakeTimeSide,
+            token: dse_core::CancelToken,
+            rowid_queries: AtomicUsize,
+        }
+        #[async_trait]
+        impl TimeKeySide for Cancelling {
+            async fn bucket_counts(
+                &self,
+                range: TimeRange,
+                bucket_secs: u64,
+            ) -> Result<Vec<TimeBucketCount>> {
+                self.inner.bucket_counts(range, bucket_secs).await
+            }
+            async fn rowids_limited(
+                &self,
+                range: TimeRange,
+                max_rowids: usize,
+            ) -> Result<(Vec<String>, bool)> {
+                self.rowid_queries.fetch_add(1, Ordering::SeqCst);
+                self.token.cancel("operator");
+                self.inner.rowids_limited(range, max_rowids).await
+            }
+        }
+        let m0 = (1_700_000_040_000_000i64 / MIN) * MIN;
+        let token = dse_core::CancelToken::new();
+        let oracle = Cancelling {
+            inner: FakeTimeSide::new([(m0 + 1, "A"), (m0 + MIN + 1, "B"), (m0 + 2 * MIN + 1, "C")]),
+            token: token.clone(),
+            rowid_queries: AtomicUsize::new(0),
+        };
+        let doris = FakeTimeSide::new(Vec::<(i64, String)>::new());
+        let req = TimeReconcileRequest::new(TimeRange::new(m0 - 1, m0 + 3 * MIN));
+        let res = token
+            .clone()
+            .scope(reconcile_time(&oracle, &doris, &req))
+            .await;
+        assert!(matches!(res, Err(Error::Cancelled(_))), "{res:?}");
+        assert_eq!(
+            oracle.rowid_queries.load(Ordering::SeqCst),
+            1,
+            "one bucket only"
+        );
     }
 
     #[test]

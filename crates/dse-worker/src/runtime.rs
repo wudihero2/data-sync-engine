@@ -1420,12 +1420,33 @@ impl RunningWorker {
                                 }
                             }
 
+                            // Every one-shot job runs in its cancel scope; job loops stop at
+                            // safe points once the token is set (CDC streams are not cancelled).
+                            // Registered before the slot wait: a job cancelled while queued
+                            // (or while waiting for a slot) ends without slots or any work.
+                            let cancel_reg = if is_cdc_stream {
+                                None
+                            } else {
+                                Some(cancel_watcher.register(item.split.id).await)
+                            };
+                            let cancel_token = cancel_reg
+                                .as_ref()
+                                .map(dse_jobs::cancel::CancelRegistration::token)
+                                .unwrap_or_default();
+                            let stops_before_start =
+                                dse_jobs::cancel::cancel_stops_before_start(&item.split);
+                            let cancelled_before_start =
+                                || stops_before_start && cancel_token.stops_job();
+
                             let mut ora_slot = None;
                             let mut dor_slot = None;
                             if !is_cdc_stream {
                                 let acquired = loop {
                                     if shutdown.is_shutdown() {
                                         break false;
+                                    }
+                                    if cancelled_before_start() {
+                                        break true;
                                     }
                                     let ora = match stores
                                         .concurrency_limiter
@@ -1513,31 +1534,29 @@ impl RunningWorker {
                             let job_kind = job_kind_for_split(&item.split);
                             let job_started = Instant::now();
                             metrics.inc_jobs_running();
-                            // Every one-shot job runs in its cancel scope; job loops stop at
-                            // safe points once the token is set (CDC streams are not cancelled).
-                            let cancel_reg = if is_cdc_stream {
-                                None
+                            let res = if cancelled_before_start() {
+                                Err(Error::Cancelled(format!(
+                                    "{}; stopped before the job started",
+                                    cancel_token.reason().unwrap_or_default()
+                                )))
                             } else {
-                                Some(cancel_watcher.register(item.split.id).await)
+                                // Oracle sessions of this job report MODULE 'dse', ACTION
+                                // '<job kind>' and CLIENT_IDENTIFIER '<worker id>'.
+                                let label = SessionLabel::new(job_kind, &worker_id);
+                                with_session_label(
+                                    label,
+                                    cancel_token.clone().scope(executor.execute_split(&item.split)),
+                                )
+                                .await
                             };
-                            let cancel_token = cancel_reg
-                                .as_ref()
-                                .map(dse_jobs::cancel::CancelRegistration::token)
-                                .unwrap_or_default();
-                            // Oracle sessions of this job report MODULE 'dse', ACTION
-                            // '<job kind>' and CLIENT_IDENTIFIER '<worker id>'.
-                            let label = SessionLabel::new(job_kind, &worker_id);
-                            let res = with_session_label(
-                                label,
-                                cancel_token.clone().scope(executor.execute_split(&item.split)),
-                            )
-                            .await;
                             let job_elapsed = job_started.elapsed();
                             // Any failure after a cancel request ends the job as cancelled: it
-                            // must not be retried even if a layer wrapped the error.
+                            // must not be retried even if a layer wrapped the error. Not past the
+                            // point of no return (a sealed token, a committed swap): that error
+                            // keeps its own retryability so swap recovery finishes the job.
                             let res = match res {
                                 Err(e)
-                                    if cancel_token.is_cancelled()
+                                    if cancel_token.stops_job()
                                         && !matches!(e, Error::Cancelled(_)) =>
                                 {
                                     Err(Error::Cancelled(format!(
@@ -1547,7 +1566,17 @@ impl RunningWorker {
                                 }
                                 other => other,
                             };
-                            if cancel_token.is_cancelled() {
+                            // A sealed job that failed with a retryable error keeps its request:
+                            // the retry runs swap recovery, and stops if no swap happened.
+                            let retry_pending = cancel_token.is_sealed()
+                                && matches!(
+                                    res,
+                                    Err(Error::Backend(_)
+                                        | Error::Busy
+                                        | Error::StaleToken
+                                        | Error::Conflict)
+                                );
+                            if cancel_token.is_cancelled() && !retry_pending {
                                 let outcome = res.as_ref().map(|n| *n).map_err(|e| {
                                     Error::Cancelled(e.to_string())
                                 });

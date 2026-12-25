@@ -584,6 +584,11 @@ impl DorisPurgeClient {
     /// Prefer [`Self::execute_and_record_guard`] in production so Replay/Reconcile guards stay updated.
     pub async fn execute(&self, preview: &DorisPurgePreview) -> Result<DorisPurgeReport> {
         check_executable(preview)?;
+        // Safe point: before any connection or DDL (covers `dynamic_partition_ttl`, one ALTER).
+        dse_core::check_cancelled(&format!(
+            "purge of {}.{} before it started",
+            preview.database, preview.table
+        ))?;
 
         let mut conn = self.utc_conn().await?;
         let mut report = DorisPurgeReport {
@@ -838,6 +843,12 @@ impl DorisPurgeClient {
         // may be gone. If execution then fails, the guard is conservative (it may refuse a
         // Replay whose data still exists until the purge is retried), never permissive.
         check_executable(preview)?;
+        // Safe point: a cancelled purge records no guard (it would block Replay/Reconcile
+        // before a cutoff whose data was never purged).
+        dse_core::check_cancelled(&format!(
+            "purge of {}.{} before recording its guard",
+            preview.database, preview.table
+        ))?;
         let mut recorded = false;
         if let Some(cutoff) = preview.effective_cutoff {
             let bound = LayerPurgeBound {
@@ -933,6 +944,7 @@ impl DorisPurgeClient {
         database: &str,
         now_utc: DateTime<Utc>,
     ) -> Result<BackupCleanupReport> {
+        dse_core::check_cancelled(&format!("backup cleanup of {database}"))?;
         let plan = self.preview_backup_cleanup(database, now_utc).await?;
         self.execute_backup_cleanup(&plan, now_utc).await
     }
@@ -944,6 +956,7 @@ impl DorisPurgeClient {
         plan: &BackupCleanupPlan,
         now_utc: DateTime<Utc>,
     ) -> Result<BackupCleanupReport> {
+        dse_core::check_cancelled(&format!("backup cleanup of {}", plan.database))?;
         let approved: HashSet<&str> = plan.drop_candidates.iter().map(String::as_str).collect();
         let fresh = self.preview_backup_cleanup(&plan.database, now_utc).await?;
 
@@ -970,6 +983,11 @@ impl DorisPurgeClient {
                         ));
                         continue;
                     }
+                    // Safe point: between tables (each DROP is whole).
+                    dse_core::check_cancelled(&format!(
+                        "backup cleanup of {} before dropping {}",
+                        plan.database, entry.table_name
+                    ))?;
                     let stmt = sql::build_drop_table_sql(&plan.database, &entry.table_name)?;
                     conn.query_drop(stmt).await.map_err(backend_err)?;
                     report.dropped.push(entry.table_name);
@@ -1090,5 +1108,59 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn cancelled() -> dse_core::CancelToken {
+        let t = dse_core::CancelToken::new();
+        t.cancel("operator");
+        t
+    }
+
+    /// Review rv-jobs #2: a cancelled purge records no replay guard and opens no connection
+    /// (the unreachable client would fail with a backend error if it tried).
+    #[tokio::test]
+    async fn cancelled_purge_records_no_guard_and_touches_nothing() {
+        let store = Local::default();
+        let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let res = cancelled()
+            .scope(unreachable_client().execute_and_record_guard(&log_drop_preview(cutoff), &store))
+            .await;
+        assert!(matches!(res, Err(Error::Cancelled(_))), "{res:?}");
+        assert!(
+            load_purge_guard(&store, "lot_hist")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Review rv-jobs #2: `dynamic_partition_ttl` (one ALTER) and the backup cleanup (DROP TABLE
+    /// per backup) stop before any statement once cancelled.
+    #[tokio::test]
+    async fn cancelled_dynamic_partition_ttl_and_backup_cleanup_send_no_ddl() {
+        let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let mut preview = log_drop_preview(cutoff);
+        preview.layer = DorisPurgeLayer::Raw;
+        preview.allow_raw_purge = true;
+        preview.method = DorisPurgeMethod::DynamicPartitionTtl(DynamicPartitionConfig::days(30));
+        let res = cancelled()
+            .scope(unreachable_client().execute(&preview))
+            .await;
+        assert!(matches!(res, Err(Error::Cancelled(_))), "{res:?}");
+
+        let plan = BackupCleanupPlan {
+            database: "dw".into(),
+            evaluated_at: cutoff,
+            entries: Vec::new(),
+            drop_candidates: vec!["lot_hist__shadow".into()],
+        };
+        let res = cancelled()
+            .scope(unreachable_client().execute_backup_cleanup(&plan, cutoff))
+            .await;
+        assert!(matches!(res, Err(Error::Cancelled(_))), "{res:?}");
+        let res = cancelled()
+            .scope(unreachable_client().drop_expired_backups("dw", cutoff))
+            .await;
+        assert!(matches!(res, Err(Error::Cancelled(_))), "{res:?}");
     }
 }

@@ -369,13 +369,17 @@ impl SessionManager {
         self.spawn_maintenance(cfg, None)
     }
 
-    /// [`Self::spawn_pruner`] plus, when `config_store` is given, the cancel record expiry
-    /// ([`dse_jobs::prune_cancel_records`]: one `get` per round, a write only if something
-    /// expired) on the same interval.
+    /// [`Self::spawn_pruner`] plus, when `cancel_records` (config store, work queue) is given,
+    /// the cancel record maintenance on the same interval ([`dse_jobs::prune_cancel_records`]:
+    /// one `get` of the map, at most 100 keyed work item lookups for orphaned requests, a write
+    /// only if something expired or was resolved).
     pub fn spawn_maintenance(
         &self,
         cfg: SessionPruneConfig,
-        config_store: Option<Arc<dyn dse_core::traits::ConfigStore>>,
+        cancel_records: Option<(
+            Arc<dyn dse_core::traits::ConfigStore>,
+            Arc<dyn dse_core::traits::WorkQueue>,
+        )>,
     ) -> SessionPrunerHandle {
         let store = Arc::clone(&self.store);
         let interval_dur = cfg.interval.max(Duration::from_millis(10));
@@ -398,10 +402,16 @@ impl SessionManager {
                                 tracing::warn!(error = %e, "session prune round failed");
                             }
                         }
-                        if let Some(cs) = &config_store {
-                            match dse_jobs::prune_cancel_records(cs.as_ref(), Utc::now()).await {
+                        if let Some((cs, queue)) = &cancel_records {
+                            match dse_jobs::prune_cancel_records(
+                                cs.as_ref(),
+                                Some(queue.as_ref()),
+                                Utc::now(),
+                            )
+                            .await
+                            {
                                 Ok(n) if n > 0 => {
-                                    tracing::debug!(pruned = n, "pruned resolved cancel records");
+                                    tracing::debug!(pruned = n, "pruned or resolved cancel records");
                                 }
                                 Ok(_) => {}
                                 Err(e) => {

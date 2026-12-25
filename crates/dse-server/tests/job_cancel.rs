@@ -184,13 +184,16 @@ async fn console_shows_cancel_only_to_operators_on_active_cancellable_jobs() {
 }
 
 /// The server's maintenance task (session pruner) expires resolved cancel records older than
-/// 7 days and keeps pending and recent ones.
+/// 7 days, resolves a request whose job is no longer active as `moot`, and keeps pending and
+/// recent ones.
 #[tokio::test]
 async fn maintenance_task_expires_old_resolved_cancel_records() {
     let env = TestEnv::new().await;
     let store = env.state.config_repo.raw_store_arc();
     let old = chrono::Utc::now() - chrono::Duration::days(8);
-    for id in [1u64, 2, 3] {
+    // 3 is still queued; 4 has no work item any more (its job ended before the request).
+    enqueue(&env, 3, JobAction::Full(Default::default())).await;
+    for id in [1u64, 2, 3, 4] {
         dse_jobs::request_cancel(store.as_ref(), id, "oper1", "", old)
             .await
             .unwrap();
@@ -214,7 +217,10 @@ async fn maintenance_task_expires_old_resolved_cancel_records() {
             interval: Duration::from_millis(20),
             batch_limit: 10,
         },
-        Some(std::sync::Arc::clone(&store)),
+        Some((
+            std::sync::Arc::clone(&store),
+            std::sync::Arc::clone(&env.state.work_queue),
+        )),
     );
     tokio::time::sleep(Duration::from_millis(100)).await;
     handle.shutdown().await;
@@ -230,8 +236,48 @@ async fn maintenance_task_expires_old_resolved_cancel_records() {
         "pending kept"
     );
     assert_eq!(
+        record(&env, 4).await,
+        Some(CancelState::Moot),
+        "orphaned request resolved"
+    );
+    assert_eq!(
         store.config_version().await.unwrap(),
         version,
         "no config bump"
     );
+}
+
+/// Review rv-jobs #4: a rerun withdraws the earlier run's pending cancel request before the
+/// item is requeued, and refuses (409) a job that is not failed, leaving its request alone.
+#[tokio::test]
+async fn rerun_withdraws_the_request_first_and_refuses_unfinished_jobs() {
+    let env = TestEnv::new().await;
+    let tok = mint_token(&env, "oper1", Role::Operator).await;
+    let store = env.state.config_repo.raw_store_arc();
+    enqueue(&env, 41, JobAction::Full(Default::default())).await;
+    let leased = env
+        .state
+        .work_queue
+        .lease("w", 1, Duration::from_secs(60))
+        .await
+        .unwrap();
+    env.state
+        .work_queue
+        .fail(&leased[0].lease, false)
+        .await
+        .unwrap();
+    enqueue(&env, 42, JobAction::Full(Default::default())).await;
+    for id in [41u64, 42] {
+        dse_jobs::request_cancel(store.as_ref(), id, "oper1", "", chrono::Utc::now())
+            .await
+            .unwrap();
+    }
+
+    let (st, _) = post(&env, "/api/v1/jobs/41/rerun", &tok, "").await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(record(&env, 41).await, Some(CancelState::Cleared));
+
+    let (st, _) = post(&env, "/api/v1/jobs/42/rerun", &tok, "").await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(record(&env, 42).await, Some(CancelState::Requested));
 }

@@ -1541,19 +1541,17 @@ async fn api_job_rerun(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
-    match state.work_queue.rerun(id).await {
+    // A cancel request made for the earlier run is withdrawn before the item is requeued.
+    match dse_jobs::rerun_job(
+        state.work_queue.as_ref(),
+        state.config_repo.raw_store(),
+        id,
+        &auth.username,
+        Utc::now(),
+    )
+    .await
+    {
         Ok(()) => {
-            // A cancel request made for the earlier run must not cancel the rerun.
-            if let Err(e) = dse_jobs::clear_cancel(
-                state.config_repo.raw_store(),
-                id,
-                &auth.username,
-                Utc::now(),
-            )
-            .await
-            {
-                tracing::warn!(split_id = id, error = %e, "rerun could not withdraw a cancel request");
-            }
             write_audit(
                 state.audit.as_ref(),
                 &auth,

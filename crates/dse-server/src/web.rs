@@ -3454,19 +3454,17 @@ async fn jobs_rerun(
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
         return resp;
     }
-    match state.work_queue.rerun(id).await {
+    // A cancel request made for the earlier run is withdrawn before the item is requeued.
+    match dse_jobs::rerun_job(
+        state.work_queue.as_ref(),
+        state.config_repo.raw_store(),
+        id,
+        &auth.session.username,
+        chrono::Utc::now(),
+    )
+    .await
+    {
         Ok(()) => {
-            // A cancel request made for the earlier run must not cancel the rerun.
-            if let Err(e) = dse_jobs::clear_cancel(
-                state.config_repo.raw_store(),
-                id,
-                &auth.session.username,
-                chrono::Utc::now(),
-            )
-            .await
-            {
-                tracing::warn!(split_id = id, error = %e, "rerun could not withdraw a cancel request");
-            }
             record_audit(
                 &state,
                 AuditParams {

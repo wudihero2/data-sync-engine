@@ -449,9 +449,13 @@ async fn main() {
         (None, None) => {}
     }
 
-    let pruner = state
-        .sessions
-        .spawn_maintenance(cli.session_prune, Some(state.config_repo.raw_store_arc()));
+    let pruner = state.sessions.spawn_maintenance(
+        cli.session_prune,
+        Some((
+            state.config_repo.raw_store_arc(),
+            std::sync::Arc::clone(&state.work_queue),
+        )),
+    );
     let app = build_router(state);
     let listener = match tokio::net::TcpListener::bind(cli.bind).await {
         Ok(l) => l,

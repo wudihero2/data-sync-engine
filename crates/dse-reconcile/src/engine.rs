@@ -131,6 +131,8 @@ pub async fn reconcile(
             range: compared,
             width: req.bucket_size,
         };
+        // Safe point: before the first digest round (read-only).
+        dse_core::check_cancelled("reconcile before its first round")?;
         let diffs = run.digest(&[top]).await?;
         run.rep.buckets = top.buckets();
         run.rep.matched_buckets = top.buckets() - diffs.len() as u64;

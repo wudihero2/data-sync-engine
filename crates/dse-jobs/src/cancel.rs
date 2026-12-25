@@ -13,12 +13,16 @@
 //! - `applied`: the worker stopped the job at a safe point; the work item failed with
 //!   [`dse_core::Error::Cancelled`] and is not retried.
 //! - `moot`: the job ended (succeeded or failed) before it reached a safe point, for example
-//!   while it was swapping.
-//! - `cleared`: a rerun of the work item withdrew an unapplied request ([`clear_cancel`]).
+//!   while it was swapping, or the request arrived after the job had ended (maintenance finds
+//!   its work item done, failed or gone, [`prune_cancel_records`]).
+//! - `cleared`: a rerun of the work item withdrew an unapplied request ([`rerun_job`]).
 //!
 //! Bounds: writes are compare-and-swap with at most [`CANCEL_WRITE_ATTEMPTS`] attempts. Every
 //! write and every [`prune_cancel_records`] pass (server session pruner) drops resolved
-//! records older than [`CANCEL_RESOLVED_RETENTION`]. The map never holds more than
+//! records older than [`CANCEL_RESOLVED_RETENTION`]; a maintenance pass also resolves up to
+//! [`CANCEL_ORPHAN_CHECKS_PER_PASS`] `requested` records older than [`CANCEL_ORPHAN_GRACE`]
+//! whose work item is no longer active (one keyed `item_state` read each), so orphaned requests
+//! expire too and never fill the cap. The map never holds more than
 //! [`CANCEL_RECORDS_MAX`] records: past that the oldest resolved records go next, and if every
 //! record is still `requested` a new request is refused, never evicting a pending one.
 //!
@@ -28,7 +32,7 @@
 
 use crate::{JobAction, JobSpec};
 use chrono::{DateTime, Utc};
-use dse_core::traits::ConfigStore;
+use dse_core::traits::{ConfigStore, WorkItemState, WorkQueue};
 use dse_core::{CancelToken, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -50,6 +54,13 @@ pub const CANCEL_WRITE_ATTEMPTS: u32 = 8;
 
 /// Default interval between two watcher polls.
 pub const DEFAULT_CANCEL_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A `requested` record younger than this is never resolved by maintenance (its job may be
+/// about to start or to report).
+pub const CANCEL_ORPHAN_GRACE: chrono::Duration = chrono::Duration::minutes(5);
+
+/// Most work item state lookups (one keyed read each) per maintenance pass.
+pub const CANCEL_ORPHAN_CHECKS_PER_PASS: usize = 100;
 
 /// Longest reason kept in a record.
 pub const CANCEL_REASON_MAX_CHARS: usize = 200;
@@ -98,6 +109,18 @@ pub fn is_cancellable(action: &JobAction) -> bool {
             | JobAction::Reconcile(_)
             | JobAction::Dq(_)
             | JobAction::Purge(_)
+    )
+}
+
+/// Whether the worker ends a cancelled job before it starts (before slots, reads or DDL).
+/// `false` for DataInit and Full: a retry of one whose swap already committed must run swap
+/// recovery first, so they check at their own entry once they know no swap is pending.
+pub fn cancel_stops_before_start(split: &dse_core::Split) -> bool {
+    !matches!(
+        JobSpec::from_split(split)
+            .and_then(std::result::Result::ok)
+            .map(|s| s.action),
+        Some(JobAction::DataInit(_) | JobAction::Full(_))
     )
 }
 
@@ -198,11 +221,12 @@ pub async fn load_cancel(
 }
 
 /// Ask the job `job_id` to stop at its next safe point (or at its start if it is still
-/// queued). Idempotent: a pending request is returned unchanged. This is the function the
-/// scheduler calls for `overlap_policy: cancel_old`.
+/// queued). Idempotent: a pending request is returned unchanged. The API, console and CLI
+/// call it; the scheduler's `overlap_policy: cancel_old` does not yet (it cancels only a still
+/// pending run with `WorkQueue::cancel_pending`), but it can call this for a running one.
 ///
 /// The caller checks that the job exists and is cancellable ([`ensure_cancellable`]); a request
-/// for a job that already ended stays `requested` until a rerun clears it ([`clear_cancel`]).
+/// for a job that already ended is resolved `moot` by maintenance ([`prune_cancel_records`]).
 /// Refused (`InvalidInput`) if [`CANCEL_RECORDS_MAX`] requests are already pending.
 pub async fn request_cancel(
     store: &dyn ConfigStore,
@@ -297,23 +321,87 @@ pub async fn clear_cancel(
 }
 
 /// Periodic maintenance (server session pruner): drop resolved records older than the
-/// retention. One `get`; a write only if something expired. Returns how many were dropped.
-pub async fn prune_cancel_records(store: &dyn ConfigStore, now: DateTime<Utc>) -> Result<usize> {
+/// retention and, given the work queue, mark `moot` the `requested` records whose job is no
+/// longer active (done, failed or gone; at most [`CANCEL_ORPHAN_CHECKS_PER_PASS`] oldest ones
+/// past [`CANCEL_ORPHAN_GRACE`], one keyed `item_state` read each). One `get` of the map; a
+/// write only if something changed. Returns how many records were dropped or resolved.
+pub async fn prune_cancel_records(
+    store: &dyn ConfigStore,
+    queue: Option<&dyn WorkQueue>,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let (_, map) = load_all(store).await?;
+    let mut orphans: BTreeMap<u64, DateTime<Utc>> = BTreeMap::new();
+    if let Some(queue) = queue {
+        let cutoff = now - CANCEL_ORPHAN_GRACE;
+        let mut pending: Vec<&CancelRecord> = map
+            .values()
+            .filter(|r| r.state == CancelState::Requested && r.requested_at <= cutoff)
+            .collect();
+        pending.sort_by_key(|r| (r.requested_at, r.job_id));
+        for r in pending.into_iter().take(CANCEL_ORPHAN_CHECKS_PER_PASS) {
+            match queue.item_state(r.job_id).await {
+                Ok(None | Some(WorkItemState::Done | WorkItemState::Failed)) => {
+                    orphans.insert(r.job_id, r.requested_at);
+                }
+                Ok(Some(WorkItemState::Pending | WorkItemState::Leased)) => {}
+                Err(e) => {
+                    tracing::warn!(job_id = r.job_id, error = %e, "cancel maintenance: work item state unknown; retrying next pass");
+                    break;
+                }
+            }
+        }
+    }
     for _ in 0..CANCEL_WRITE_ATTEMPTS {
         let (version, mut map) = load_all(store).await?;
-        let dropped = drop_expired(&mut map, now);
-        if dropped == 0 {
+        let mut changed = drop_expired(&mut map, now);
+        for (id, requested_at) in &orphans {
+            // Only the request seen above: a newer one (after a rerun) stays.
+            if let Some(r) = map.get_mut(id)
+                && r.state == CancelState::Requested
+                && r.requested_at == *requested_at
+            {
+                r.state = CancelState::Moot;
+                r.resolved_at = Some(now);
+                changed += 1;
+                tracing::info!(
+                    job_id = id,
+                    "cancel request resolved as moot: its job is no longer active"
+                );
+            }
+        }
+        if changed == 0 {
             return Ok(0);
         }
         let value = serde_json::to_value(&map)
             .map_err(|e| Error::Backend(format!("serialize cancel records: {e}")))?;
         match store.put(CANCEL_RECORDS_KEY, version, value).await {
-            Ok(_) => return Ok(dropped),
+            Ok(_) => return Ok(changed),
             Err(Error::Conflict) => continue,
             Err(e) => return Err(e),
         }
     }
     Err(Error::Conflict)
+}
+
+/// Rerun a failed work item: withdraw its pending cancel request **first**, then return it to
+/// pending, so no worker can lease the rerun and read the request made for the earlier run.
+/// `NotFound` if absent, `Conflict` if not failed (a live request on a pending or running job is
+/// never cleared). A failed withdrawal fails the rerun (the item stays failed).
+pub async fn rerun_job(
+    queue: &dyn WorkQueue,
+    store: &dyn ConfigStore,
+    job_id: u64,
+    by: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    match queue.item_state(job_id).await? {
+        None => return Err(Error::NotFound),
+        Some(WorkItemState::Failed) => {}
+        Some(_) => return Err(Error::Conflict),
+    }
+    clear_cancel(store, job_id, by, now).await?;
+    queue.rerun(job_id).await
 }
 
 type Registry = Arc<Mutex<HashMap<u64, CancelToken>>>;
@@ -435,11 +523,16 @@ impl CancelWatcher {
         worker_id: &str,
     ) -> Result<Option<CancelRecord>> {
         if !token.is_cancelled() {
-            // A request that arrived after the last poll: leave it `requested`. It is moot, but
-            // a later rerun clears it; a stale `requested` record never cancels a finished job.
+            // A request that arrived after the last poll: leave it `requested`. The server's
+            // maintenance pass marks it `moot` once the work item is no longer active
+            // ([`prune_cancel_records`]), and a rerun clears it first ([`rerun_job`]).
             return Ok(None);
         }
         let (to, detail) = match outcome {
+            _ if token.is_sealed() => (
+                CancelState::Moot,
+                "the job was past its point of no return (its swap)".to_string(),
+            ),
             Ok(_) => (
                 CancelState::Moot,
                 "the job finished before a safe point (for example during its swap)".to_string(),
@@ -695,7 +788,7 @@ mod tests {
         m.insert(3, pending_old);
         seed(&store, &m).await;
 
-        assert_eq!(prune_cancel_records(&store, now).await.unwrap(), 1);
+        assert_eq!(prune_cancel_records(&store, None, now).await.unwrap(), 1);
         let (_, map) = load_all(&store).await.unwrap();
         assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
         // Nothing left to expire: no write.
@@ -705,7 +798,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .version;
-        assert_eq!(prune_cancel_records(&store, now).await.unwrap(), 0);
+        assert_eq!(prune_cancel_records(&store, None, now).await.unwrap(), 0);
         assert_eq!(
             store
                 .get(CANCEL_RECORDS_KEY)
@@ -813,5 +906,217 @@ mod tests {
         )));
         let replay = JobSpec::new("t", JobAction::Replay(ReplayParams::default()));
         assert!(ensure_cancellable(&replay).is_err());
+    }
+
+    fn qsplit(id: u64) -> dse_core::Split {
+        dse_core::Split {
+            id,
+            job_id: id,
+            table: format!("t{id}"),
+            partition: None,
+            payload: dse_core::SplitPayload::Serial {
+                lower: Some(1),
+                upper: Some(2),
+            },
+            estimated_rows: None,
+        }
+    }
+
+    /// Review rv-jobs #3: a `requested` record whose job already ended (poll-window race, API
+    /// race, a failed `finish`, a crash) becomes `moot` in maintenance once its work item is
+    /// gone, done or failed, so it expires and never fills the cap. Pending and running jobs
+    /// keep theirs; so does a request younger than the grace period.
+    #[tokio::test]
+    async fn orphaned_requests_become_moot_and_never_fill_the_cap() {
+        use dse_core::traits::WorkQueue;
+        let store = Local::default();
+        let queue = Local::default();
+        let now = at();
+        let old = now - chrono::Duration::minutes(30);
+        queue.enqueue(qsplit(2)).await.unwrap();
+        let done = queue.lease("w", 1, Duration::from_secs(60)).await.unwrap();
+        queue.complete(&done[0].lease).await.unwrap(); // 2: done
+        queue.enqueue(qsplit(5)).await.unwrap();
+        let running = queue.lease("w", 1, Duration::from_secs(60)).await.unwrap();
+        assert_eq!(running[0].split.id, 5); // 5: leased (running)
+        queue.enqueue(qsplit(1)).await.unwrap(); // 1: pending
+        for id in [1, 2, 3, 5] {
+            request_cancel(&store, id, "a", "", old).await.unwrap();
+        }
+        request_cancel(&store, 4, "a", "", now).await.unwrap(); // within the grace period
+
+        let changed = prune_cancel_records(&store, Some(&queue), now)
+            .await
+            .unwrap();
+        assert_eq!(changed, 2, "2 (done) and 3 (absent) become moot");
+        let (_, map) = load_all(&store).await.unwrap();
+        for id in [2, 3] {
+            assert_eq!(map[&id].state, CancelState::Moot, "job {id}");
+            assert_eq!(map[&id].resolved_at, Some(now));
+        }
+        for id in [1, 4, 5] {
+            assert_eq!(map[&id].state, CancelState::Requested, "job {id}");
+        }
+
+        // 1000 orphaned requests: new cancels are refused until maintenance resolves them,
+        // a bounded number of keyed state lookups per pass.
+        let store = Local::default();
+        let mut m = Records::new();
+        for id in 100..100 + CANCEL_RECORDS_MAX as u64 {
+            let mut r = resolved(id, old);
+            r.state = CancelState::Requested;
+            r.resolved_at = None;
+            m.insert(id, r);
+        }
+        seed(&store, &m).await;
+        assert!(request_cancel(&store, 1, "a", "", now).await.is_err());
+        let mut passes = 0;
+        while prune_cancel_records(&store, Some(&queue), now)
+            .await
+            .unwrap()
+            > 0
+        {
+            passes += 1;
+            assert!(passes <= CANCEL_RECORDS_MAX / CANCEL_ORPHAN_CHECKS_PER_PASS + 1);
+        }
+        assert_eq!(passes, CANCEL_RECORDS_MAX / CANCEL_ORPHAN_CHECKS_PER_PASS);
+        request_cancel(&store, 1, "a", "", now).await.unwrap();
+        // Without a queue (or once resolved) nothing more changes.
+        assert_eq!(prune_cancel_records(&store, None, now).await.unwrap(), 0);
+    }
+
+    /// Review rv-jobs #4: a rerun withdraws a pending request *before* the item goes back to
+    /// pending (so no worker can lease it and read the stale request), and a failed withdrawal
+    /// fails the rerun instead of being swallowed. Only failed items are rerun.
+    #[tokio::test]
+    async fn rerun_clears_the_request_before_requeueing_and_fails_if_it_cannot() {
+        use dse_core::traits::{WorkItemState, WorkQueue};
+        let store = Local::default();
+        let queue = Local::default();
+        queue.enqueue(qsplit(1)).await.unwrap();
+        let l = queue.lease("w", 1, Duration::from_secs(60)).await.unwrap();
+        queue.fail(&l[0].lease, false).await.unwrap();
+        request_cancel(&store, 1, "a", "", at()).await.unwrap();
+
+        // A queue that checks the record at the moment of the rerun.
+        struct Checking<'a> {
+            q: &'a Local,
+            store: &'a Local,
+        }
+        #[async_trait::async_trait]
+        impl WorkQueue for Checking<'_> {
+            async fn enqueue(&self, s: dse_core::Split) -> Result<()> {
+                self.q.enqueue(s).await
+            }
+            async fn lease(
+                &self,
+                w: &str,
+                n: usize,
+                ttl: Duration,
+            ) -> Result<Vec<dse_core::traits::LeasedSplit>> {
+                self.q.lease(w, n, ttl).await
+            }
+            async fn renew(&self, l: &dse_core::traits::Lease, ttl: Duration) -> Result<()> {
+                self.q.renew(l, ttl).await
+            }
+            async fn complete(&self, l: &dse_core::traits::Lease) -> Result<()> {
+                self.q.complete(l).await
+            }
+            async fn fail(&self, l: &dse_core::traits::Lease, r: bool) -> Result<()> {
+                self.q.fail(l, r).await
+            }
+            async fn rerun(&self, id: u64) -> Result<()> {
+                let rec = load_cancel(self.store, id).await?.map(|(_, r)| r.state);
+                assert_ne!(
+                    rec,
+                    Some(CancelState::Requested),
+                    "requeued before clearing"
+                );
+                self.q.rerun(id).await
+            }
+            async fn item_state(&self, id: u64) -> Result<Option<WorkItemState>> {
+                self.q.item_state(id).await
+            }
+        }
+        let checking = Checking {
+            q: &queue,
+            store: &store,
+        };
+        rerun_job(&checking, &store, 1, "op", at()).await.unwrap();
+        assert_eq!(
+            queue.item_state(1).await.unwrap(),
+            Some(WorkItemState::Pending)
+        );
+        assert_eq!(
+            load_cancel(&store, 1).await.unwrap().unwrap().1.state,
+            CancelState::Cleared
+        );
+        // Not failed: refused, and a live request on a pending job is never cleared.
+        request_cancel(&store, 1, "a", "", at()).await.unwrap();
+        assert!(matches!(
+            rerun_job(&queue, &store, 1, "op", at()).await,
+            Err(Error::Conflict)
+        ));
+        assert_eq!(
+            load_cancel(&store, 1).await.unwrap().unwrap().1.state,
+            CancelState::Requested
+        );
+        assert!(matches!(
+            rerun_job(&queue, &store, 99, "op", at()).await,
+            Err(Error::NotFound)
+        ));
+
+        // The withdrawal fails: the rerun fails and the item stays failed.
+        let l = queue.lease("w", 1, Duration::from_secs(60)).await.unwrap();
+        queue.fail(&l[0].lease, false).await.unwrap();
+        struct Failing;
+        #[async_trait::async_trait]
+        impl ConfigStore for Failing {
+            async fn get(&self, _: &str) -> Result<Option<dse_core::traits::ConfigEntry>> {
+                Err(Error::Backend("store down".into()))
+            }
+            async fn get_many(
+                &self,
+                _: &[String],
+            ) -> Result<Vec<Option<dse_core::traits::ConfigEntry>>> {
+                Err(Error::Backend("store down".into()))
+            }
+            async fn put(
+                &self,
+                _: &str,
+                _: Option<u64>,
+                _: serde_json::Value,
+            ) -> Result<dse_core::traits::ConfigEntry> {
+                Err(Error::Backend("store down".into()))
+            }
+            async fn config_version(&self) -> Result<u64> {
+                Ok(0)
+            }
+        }
+        assert!(rerun_job(&queue, &Failing, 1, "op", at()).await.is_err());
+        assert_eq!(
+            queue.item_state(1).await.unwrap(),
+            Some(WorkItemState::Failed)
+        );
+    }
+
+    #[test]
+    fn datainit_and_full_check_cancel_themselves_after_swap_recovery() {
+        use crate::{BatchIncrParams, DataInitParams, FullParams};
+        let split_of = |a| {
+            let mut spec = JobSpec::new("t", a);
+            spec.approval_id = Some(1);
+            spec.into_split(1, 1).unwrap()
+        };
+        assert!(!cancel_stops_before_start(&split_of(JobAction::DataInit(
+            DataInitParams::default()
+        ))));
+        assert!(!cancel_stops_before_start(&split_of(JobAction::Full(
+            FullParams::default()
+        ))));
+        assert!(cancel_stops_before_start(&split_of(JobAction::BatchIncr(
+            BatchIncrParams::default()
+        ))));
+        assert!(cancel_stops_before_start(&qsplit(1)));
     }
 }
