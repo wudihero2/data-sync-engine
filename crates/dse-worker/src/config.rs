@@ -251,6 +251,13 @@ pub struct DorisPipelineConfig {
     pub raw_v_db: String,
     #[serde(default = "default_doris_replication_num")]
     pub replication_num: u32,
+    /// Default `BUCKETS` for new log/raw tables: `auto` (default when unset) or a count
+    /// (`DSE_DORIS_BUCKETS`). Single-BE dev/test setups set `1`.
+    #[serde(default)]
+    pub buckets: Option<String>,
+    /// Per-table overrides, `table=auto|N` comma separated (`DSE_DORIS_TABLE_BUCKETS`).
+    #[serde(default)]
+    pub table_buckets: Option<String>,
     /// Optional cap on distinct CDC serials read per poll step (`DSE_PIPELINE_MAX_POLL_SERIALS`).
     #[serde(default)]
     pub max_poll_serials: Option<u64>,
@@ -286,6 +293,16 @@ pub struct DorisPipelineConfig {
     /// Extend small CDC flush intervals under Doris publish pressure.
     #[serde(default = "default_true")]
     pub adaptive_flush: bool,
+}
+
+impl DorisPipelineConfig {
+    /// Bucket policy for new tables (`AUTO` unless configured).
+    pub fn bucket_policy(&self) -> Result<dse_sink_doris::ddl::BucketPolicy> {
+        dse_sink_doris::ddl::BucketPolicy::parse(
+            self.buckets.as_deref(),
+            self.table_buckets.as_deref(),
+        )
+    }
 }
 
 /// Complete configuration for one `dse-worker` pod.
@@ -597,6 +614,8 @@ impl WorkerConfig {
                     raw_db: default_doris_raw_db(),
                     raw_v_db: default_doris_raw_v_db(),
                     replication_num: default_doris_replication_num(),
+                    buckets: None,
+                    table_buckets: None,
                     max_poll_serials: None,
                     switch_rewind_secs: None,
                     switch_max_txn_secs: None,
@@ -637,6 +656,12 @@ impl WorkerConfig {
             }
             if let Some(v) = get("DSE_DORIS_REPLICATION_NUM") {
                 entry.replication_num = parse_u64("DSE_DORIS_REPLICATION_NUM", &v)? as u32;
+            }
+            if let Some(v) = get("DSE_DORIS_BUCKETS") {
+                entry.buckets = Some(v);
+            }
+            if let Some(v) = get("DSE_DORIS_TABLE_BUCKETS") {
+                entry.table_buckets = Some(v);
             }
             if let Some(v) = get("DSE_PIPELINE_MAX_POLL_SERIALS") {
                 entry.max_poll_serials = Some(parse_u64("DSE_PIPELINE_MAX_POLL_SERIALS", &v)?);
@@ -832,6 +857,10 @@ impl WorkerConfig {
                 validate_secret_ref(&s.access_key_secret_ref)?;
                 validate_secret_ref(&s.secret_key_secret_ref)?;
             }
+        }
+
+        if let Some(d) = self.doris_pipeline.as_ref() {
+            d.bucket_policy()?;
         }
 
         if let Some(ms) = self.doris_pipeline.as_ref().and_then(|d| d.max_wait_ms) {

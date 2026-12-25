@@ -16,7 +16,6 @@ use crate::ops::{job_op_id, run_job_op, run_op};
 use crate::stream::{CdcHandle, StreamStats, acquire_table_maintenance, load_checkpoint};
 use crate::switch::SwitchRecord;
 use chrono::{DateTime, Utc};
-use dse_core::snowflake::Snowflake;
 use dse_core::{Error, Result, Split, SplitPayload};
 use dse_engine::checkpoint::SavedHole;
 use dse_engine::payload::RawMeta;
@@ -172,7 +171,7 @@ pub(crate) async fn write_source_split(
     let table = schema.table.as_str();
     let batches = source.read_split_all(split).await?;
     let now_ms = ctx.now_ms();
-    let mut ids = Snowflake::new(worker_no(&ctx.worker_id))?;
+    let ids = dse_core::snowflake::shared(worker_no(&ctx.worker_id))?;
     let mut parts = Vec::new();
     for b in batches.iter().filter(|b| b.num_rows() > 0) {
         let n = b.num_rows();

@@ -14,7 +14,7 @@ use dse_pipeline::{
 };
 pub use dse_pipeline::{PreflightItem, PreflightOutcome};
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::{DdlOptions, LayoutDiff, ObjectState};
+use dse_sink_doris::ddl::{BucketPolicy, DdlOptions, LayoutDiff, ObjectState};
 use dse_source_oracle::{
     CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
 };
@@ -182,6 +182,7 @@ pub struct PipelineTableBootstrapper {
     raw_db: String,
     raw_v_db: String,
     ddl_options: DdlOptions,
+    bucket_policy: Option<(BucketPolicy, Option<u16>)>,
     sources: Arc<Mutex<HashMap<String, (CachedSourceKey, OracleEngineSource)>>>,
     ddl_limiter: Option<DdlLimiter>,
 }
@@ -195,6 +196,7 @@ impl PipelineTableBootstrapper {
             raw_db: "raw".into(),
             raw_v_db: "raw_v".into(),
             ddl_options: DdlOptions::default(),
+            bucket_policy: None,
             sources: Arc::new(Mutex::new(HashMap::new())),
             ddl_limiter: None,
         }
@@ -214,6 +216,16 @@ impl PipelineTableBootstrapper {
 
     pub fn with_ddl_options(mut self, opts: DdlOptions) -> Self {
         self.ddl_options = opts;
+        self
+    }
+
+    /// Per-table bucket policy (default plus overrides); takes precedence over `with_ddl_options`.
+    pub fn with_bucket_policy(
+        mut self,
+        policy: BucketPolicy,
+        replication_num: Option<u16>,
+    ) -> Self {
+        self.bucket_policy = Some((policy, replication_num));
         self
     }
 
@@ -333,7 +345,10 @@ impl PipelineTableBootstrapper {
                 raw_table: table.name.clone(),
                 raw_v_db: self.raw_v_db.clone(),
             },
-            ddl_options: self.ddl_options.clone(),
+            ddl_options: match &self.bucket_policy {
+                Some((p, r)) => p.options_for(&table.name, *r),
+                None => self.ddl_options.clone(),
+            },
             max_wait_ms: table.max_wait_ms,
             cdc_capture: table.cdc_capture.clone(),
             accept_dst_fallback_risk: table.accept_dst_fallback_risk,

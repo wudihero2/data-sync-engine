@@ -1214,6 +1214,7 @@ fn spawn_dse_server(
     .env("DSE_DORIS_RAW_DB", doris_raw_db)
     .env("DSE_DORIS_RAW_V_DB", doris_view_db)
     .env("DSE_DORIS_REPLICATION_NUM", "1")
+    .env("DSE_DORIS_BUCKETS", "1")
     .env("DSE_ORACLE_PASSWORD", &env.mfga.password)
     .stdout(Stdio::inherit())
     .stderr(Stdio::inherit());
@@ -1263,6 +1264,7 @@ fn spawn_dse_worker(
         .env("DSE_DORIS_RAW_DB", doris_raw_db)
         .env("DSE_DORIS_RAW_V_DB", doris_view_db)
         .env("DSE_DORIS_REPLICATION_NUM", "1")
+        .env("DSE_DORIS_BUCKETS", "1")
         .env("DSE_ORACLE_PASSWORD", &env.mfga.password)
         .env("RUST_LOG", "info,dse_worker=info,dse_pipeline=info")
         .stdout(Stdio::inherit())

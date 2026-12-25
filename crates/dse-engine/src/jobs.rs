@@ -21,42 +21,26 @@ use arrow::compute::concat_batches;
 use chrono::DateTime;
 use dse_coord_local::Clock;
 use dse_core::seq;
-use dse_core::snowflake::Snowflake;
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
 use serde_json::json;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 // ===========================================================================
 // 0. Direct raw writes (snapshot and incremental rows)
 // ===========================================================================
 
-/// Snowflake worker number (0..1024) for a worker id (FNV-1a); used for raw `write_id`s.
+/// Snowflake worker number (0..1024) of this process: the lease-allocated one when the worker
+/// installed it at startup, else the FNV-1a hash of `worker_id` (tests, single-process tools).
 pub fn worker_no(worker_id: &str) -> u16 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in worker_id.bytes() {
-        h ^= u32::from(b);
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    (h % 1024) as u16
+    dse_core::snowflake::process_worker_no(worker_id)
 }
 
-/// `n` raw `write_id`s from one process-wide generator per worker number.
+/// `n` raw `write_id`s from the process-wide generator of this worker's number.
 fn next_write_ids(worker_id: &str, n: usize, now_ms: i64) -> Result<Vec<u64>> {
-    static GENS: OnceLock<Mutex<HashMap<u16, Snowflake>>> = OnceLock::new();
-    let no = worker_no(worker_id);
-    let mut gens = GENS
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| Error::Backend("write id generator poisoned".into()))?;
-    let generator = match gens.entry(no) {
-        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-        std::collections::hash_map::Entry::Vacant(v) => v.insert(Snowflake::new(no)?),
-    };
     let now = u64::try_from(now_ms).unwrap_or(0);
-    (0..n).map(|_| generator.next(now)).collect()
+    dse_core::snowflake::shared(worker_no(worker_id))?.next_n(now, n)
 }
 
 /// How a job stamps source rows it writes straight into `raw` / `shadow`.
