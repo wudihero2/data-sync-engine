@@ -132,6 +132,15 @@ impl OracleTableState {
     }
 }
 
+/// Injected read fault for one split id ([`FakeOracle::fail_split_reads`]).
+#[derive(Debug, Clone, Copy)]
+pub struct SplitReadFault {
+    /// Reads that fail before the split reads normally again (`u32::MAX`: practically always).
+    pub times: u32,
+    /// Fail with `InvalidInput` (non-retryable) instead of a backend error.
+    pub invalid_input: bool,
+}
+
 #[derive(Debug)]
 struct FakeOracleInner {
     tables: HashMap<String, OracleTableState>,
@@ -140,6 +149,8 @@ struct FakeOracleInner {
     default_start_serial: u64,
     /// Injected fault: reads of exactly `SplitPayload::Serial { lower, upper }` fail.
     failing_serial_range: Option<(u64, u64)>,
+    /// Injected faults by split id ([`FakeOracle::fail_split_reads`]).
+    split_faults: HashMap<u64, SplitReadFault>,
     /// Database clock minus engine clock, in microseconds (NTP steps; see
     /// [`FakeOracle::step_db_clock`]). Applied to `CDC_CREATED_AT` and the time probe.
     clock_offset_us: i64,
@@ -249,6 +260,7 @@ impl FakeOracle {
                 next_tx_id: 1,
                 default_start_serial: start_serial.max(1),
                 failing_serial_range: None,
+                split_faults: HashMap::new(),
                 clock_offset_us: 0,
                 next_scn: 1_000,
                 scn_per_tx: false,
@@ -261,6 +273,16 @@ impl FakeOracle {
     /// with a backend error (`None` clears the fault).
     pub fn fail_serial_range_reads(&self, range: Option<(u64, u64)>) {
         self.inner.lock().unwrap().failing_serial_range = range;
+    }
+
+    /// Make the next `fault.times` reads of split `split_id` fail (`None` clears the fault).
+    /// `invalid_input` makes the failure non-retryable for [`crate::ReaderRuntime`].
+    pub fn fail_split_reads(&self, split_id: u64, fault: Option<SplitReadFault>) {
+        let mut g = self.inner.lock().unwrap();
+        match fault {
+            Some(f) => g.split_faults.insert(split_id, f),
+            None => g.split_faults.remove(&split_id),
+        };
     }
 
     /// Register `schema.table` with an explicit schema (tables used without registration get
@@ -867,7 +889,18 @@ impl Source for FakeOracleReader {
         }
         self.done = true;
 
-        let g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap();
+        if let Some(f) = g.split_faults.get_mut(&split.id)
+            && f.times > 0
+        {
+            f.times -= 1;
+            let msg = format!("injected read failure for split {}", split.id);
+            return Err(if f.invalid_input {
+                Error::InvalidInput(msg)
+            } else {
+                Error::Backend(msg)
+            });
+        }
         if let (
             Some((lo, hi)),
             SplitPayload::Serial {

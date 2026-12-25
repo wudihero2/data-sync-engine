@@ -233,7 +233,8 @@ impl BatchIncrJob {
 
         // Split bounded large windows into multiple Watermark splits (strictly capped by max_splits);
         // on initial round with no prior watermark, emit one open-lower-bound split `(None, to_ms]`.
-        let mut split_ids = Vec::new();
+        // `split_ids` holds `(split id, window end)` in window order.
+        let mut split_ids: Vec<(u64, i64)> = Vec::new();
         let base_split_id = (cfg.job_id << 20) + 1;
         match from_opt {
             None => {
@@ -249,7 +250,7 @@ impl BatchIncrJob {
                     estimated_rows: None,
                 };
                 work_queue.enqueue(split).await?;
-                split_ids.push(base_split_id);
+                split_ids.push((base_split_id, to_ms));
             }
             Some(from_ms) => {
                 let span = to_ms.saturating_sub(from_ms);
@@ -272,76 +273,84 @@ impl BatchIncrJob {
                         estimated_rows: None,
                     };
                     work_queue.enqueue(split).await?;
-                    split_ids.push(split_id);
+                    split_ids.push((split_id, next));
                     cursor = next;
                     idx += 1;
                 }
             }
         }
 
-        let mut rows_written = 0u64;
-        let mut splits_executed = 0usize;
         let epoch = saved.epoch.max(cfg.epoch);
         let src_name = source.source_name().to_string();
+        let ids: Vec<u64> = split_ids.iter().map(|(id, _)| *id).collect();
+        let label = format!("BatchIncr {} job {}", cfg.table, cfg.job_id);
 
-        for _ in 0..split_ids.len() {
-            let source_c = Arc::clone(&source);
-            let writer_c = Arc::clone(&raw_writer);
-            let gate_c = write_gate.clone();
-            let table_c = cfg.table.clone();
-            let worker_c = cfg.worker_id.clone();
-            let src_c = src_name.clone();
-            let schema_c = Arc::clone(&cfg.schema);
-            let job_id = cfg.job_id;
-
-            let outcome = reader
-                .poll_once(
-                    move |split| async move {
-                        let batches = source_c.read_split_all(&split).await?;
-                        let w = DirectWrite {
-                            schema: &schema_c,
-                            target,
-                            mode: if target == RawTarget::Live {
-                                "batch_incr"
-                            } else {
-                                "datainit"
-                            },
-                            epoch,
-                            src: &src_c,
-                            job_id,
-                            worker: &worker_c,
-                            now_ms: source_c.current_time_ms(),
-                        };
-                        let Some(batch) = w.build(
-                            format!("{table_c}_incr_{}", split.id),
-                            Some(split.id),
-                            &batches,
-                            |b| watermark_seq(&schema_c, b, epoch),
-                        )?
-                        else {
-                            return Ok(0);
-                        };
-                        if target == RawTarget::Live {
-                            let permit = gate_c.acquire_shared(&table_c, &worker_c).await?;
-                            let res = writer_c.write_raw_guarded(&batch, permit.guard()).await;
-                            let _ = permit.release().await;
-                            res
+        let drain = reader
+            .drain_splits(&label, &ids, || {
+                let source_c = Arc::clone(&source);
+                let writer_c = Arc::clone(&raw_writer);
+                let gate_c = write_gate.clone();
+                let table_c = cfg.table.clone();
+                let worker_c = cfg.worker_id.clone();
+                let src_c = src_name.clone();
+                let schema_c = Arc::clone(&cfg.schema);
+                let job_id = cfg.job_id;
+                move |split: Split| async move {
+                    let batches = source_c.read_split_all(&split).await?;
+                    let w = DirectWrite {
+                        schema: &schema_c,
+                        target,
+                        mode: if target == RawTarget::Live {
+                            "batch_incr"
                         } else {
-                            writer_c.write_raw(&batch).await
-                        }
-                    },
-                    false,
-                )
-                .await?;
+                            "datainit"
+                        },
+                        epoch,
+                        src: &src_c,
+                        job_id,
+                        worker: &worker_c,
+                        now_ms: source_c.current_time_ms(),
+                    };
+                    let Some(batch) = w.build(
+                        format!("{table_c}_incr_{}", split.id),
+                        Some(split.id),
+                        &batches,
+                        |b| watermark_seq(&schema_c, b, epoch),
+                    )?
+                    else {
+                        return Ok(0);
+                    };
+                    if target == RawTarget::Live {
+                        let permit = gate_c.acquire_shared(&table_c, &worker_c).await?;
+                        let res = writer_c.write_raw_guarded(&batch, permit.guard()).await;
+                        let _ = permit.release().await;
+                        res
+                    } else {
+                        writer_c.write_raw(&batch).await
+                    }
+                }
+            })
+            .await;
 
-            if let ReaderStepOutcome::Completed { rows, .. } = outcome {
-                rows_written += rows;
-                splits_executed += 1;
-            }
-        }
+        let rows_written = drain.rows();
+        let splits_executed = drain.completed.len();
+        // GA-C1 invariant: the watermark never passes a window that was not read. It moves to
+        // the end of the contiguous prefix of completed windows (all of them: `to_ms`).
+        // An explicit window only moves the watermark if it starts at or before it; otherwise
+        // `(W, lower]` would be skipped.
+        let contiguous = match (override_window, saved.incr_watermark_ms) {
+            (None, _) => true,
+            (Some((lo, _)), Some(w)) => lo <= w,
+            (Some(_), None) => false,
+        };
+        let new_watermark =
+            completed_prefix_end(&split_ids, &drain.completed).filter(|_| contiguous);
 
-        if target == RawTarget::Live {
-            saved.incr_watermark_ms = Some(to_ms);
+        if target == RawTarget::Live
+            && let Some(w) = new_watermark
+            && saved.incr_watermark_ms.is_none_or(|old| w > old)
+        {
+            saved.incr_watermark_ms = Some(w);
             saved.source_name = src_name;
             let cp = Checkpoint {
                 table: cfg.table.clone(),
@@ -352,14 +361,44 @@ impl BatchIncrJob {
         }
         lease.release().await?;
 
+        if let Some(e) = drain.failure {
+            tracing::error!(
+                table = %cfg.table,
+                job_id = cfg.job_id,
+                completed = splits_executed,
+                splits = split_ids.len(),
+                watermark_ms = ?saved.incr_watermark_ms,
+                error = %e,
+                "BatchIncr round incomplete; watermark kept before the first unread window"
+            );
+            return Err(e);
+        }
+
         Ok(BatchIncrResult {
             from_ms: from_opt,
             to_ms,
             splits_executed,
             rows_written,
-            new_watermark_ms: to_ms,
+            new_watermark_ms: if target == RawTarget::Live {
+                saved.incr_watermark_ms.unwrap_or(to_ms)
+            } else {
+                to_ms
+            },
         })
     }
+}
+
+/// End of the contiguous prefix of completed windows (`(split id, window end)` in window
+/// order), or `None` if the first window did not complete.
+fn completed_prefix_end(
+    windows: &[(u64, i64)],
+    completed: &std::collections::BTreeMap<u64, u64>,
+) -> Option<i64> {
+    windows
+        .iter()
+        .take_while(|(id, _)| completed.contains_key(id))
+        .last()
+        .map(|(_, end)| *end)
 }
 
 // ===========================================================================
@@ -415,40 +454,80 @@ impl FullJob {
         reader: &ReaderRuntime,
         simulate_crash: bool,
     ) -> Result<ReaderStepOutcome> {
+        reader
+            .poll_once(Self::chunk_handler(cfg, source, raw_writer), simulate_crash)
+            .await
+    }
+
+    /// Run every planned `FullChunk` split to completion (bounded waits and attempts, see
+    /// [`ReaderRuntime::drain_splits`]). Errors unless all of `splits` completed; returns the
+    /// shadow row total.
+    pub async fn run_all_chunks(
+        cfg: &FullJobConfig,
+        splits: &[Split],
+        source: &Arc<dyn EngineSource>,
+        raw_writer: &Arc<dyn RawWriter>,
+        reader: &ReaderRuntime,
+        label: &str,
+    ) -> Result<u64> {
+        let ids: Vec<u64> = splits.iter().map(|s| s.id).collect();
+        let drain = reader
+            .drain_splits(label, &ids, || {
+                Self::chunk_handler(cfg, Arc::clone(source), Arc::clone(raw_writer))
+            })
+            .await;
+        if let Some(e) = &drain.failure {
+            tracing::error!(
+                table = %cfg.table,
+                job_id = cfg.job_id,
+                completed = drain.completed.len(),
+                splits = splits.len(),
+                error = %e,
+                "{label}: snapshot incomplete; shadow is NOT swapped, live is untouched"
+            );
+        }
+        let drain = drain.into_result()?;
+        debug_assert_eq!(drain.completed.len(), splits.len());
+        Ok(drain.rows())
+    }
+
+    fn chunk_handler(
+        cfg: &FullJobConfig,
+        source: Arc<dyn EngineSource>,
+        raw_writer: Arc<dyn RawWriter>,
+    ) -> impl FnOnce(Split) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64>> + Send>>
+    {
         let epoch = cfg.epoch;
         let table = cfg.table.clone();
         let src_name = source.source_name().to_string();
         let schema = Arc::clone(&cfg.schema);
         let (job_id, worker) = (cfg.job_id, cfg.worker_id.clone());
-        reader
-            .poll_once(
-                move |split| async move {
-                    let batches = source.read_split_all(&split).await?;
-                    let snapshot_seq = schema.snapshot_seq(epoch)?;
-                    let w = DirectWrite {
-                        schema: &schema,
-                        target: RawTarget::Shadow,
-                        mode: "batch_full",
-                        epoch,
-                        src: &src_name,
-                        job_id,
-                        worker: &worker,
-                        now_ms: source.current_time_ms(),
-                    };
-                    let Some(batch) = w.build(
-                        format!("{table}_full_{}", split.id),
-                        Some(split.id),
-                        &batches,
-                        |b| Ok(vec![snapshot_seq; b.num_rows()]),
-                    )?
-                    else {
-                        return Ok(0);
-                    };
-                    raw_writer.write_raw(&batch).await
-                },
-                simulate_crash,
-            )
-            .await
+        move |split: Split| {
+            Box::pin(async move {
+                let batches = source.read_split_all(&split).await?;
+                let snapshot_seq = schema.snapshot_seq(epoch)?;
+                let w = DirectWrite {
+                    schema: &schema,
+                    target: RawTarget::Shadow,
+                    mode: "batch_full",
+                    epoch,
+                    src: &src_name,
+                    job_id,
+                    worker: &worker,
+                    now_ms: source.current_time_ms(),
+                };
+                let Some(batch) = w.build(
+                    format!("{table}_full_{}", split.id),
+                    Some(split.id),
+                    &batches,
+                    |b| Ok(vec![snapshot_seq; b.num_rows()]),
+                )?
+                else {
+                    return Ok(0);
+                };
+                raw_writer.write_raw(&batch).await
+            })
+        }
     }
 
     /// `FullFinalize`: verify shadow completeness against expected row count, acquire exclusive
@@ -511,30 +590,14 @@ impl FullJob {
             work_queue.as_ref(),
         )
         .await?;
-        let mut completed = 0usize;
-        let mut total_rows = 0u64;
-        while completed < splits.len() {
-            match Self::run_one_chunk(
-                cfg,
-                Arc::clone(&source),
-                Arc::clone(&raw_writer),
-                reader,
-                false,
-            )
-            .await?
-            {
-                ReaderStepOutcome::Completed { rows, .. } => {
-                    completed += 1;
-                    total_rows += rows;
-                }
-                ReaderStepOutcome::Idle => break,
-                _ => {}
-            }
-        }
+        // GA-C2: finalize (and swap) only if every split completed.
+        let label = format!("Full {} job {}", cfg.table, cfg.job_id);
+        let total_rows =
+            Self::run_all_chunks(cfg, &splits, &source, &raw_writer, reader, &label).await?;
         let (swap_receipt, retention) =
             Self::finalize(cfg, total_rows, swap_target.as_ref(), write_gate, clock).await?;
         Ok(FullJobResult {
-            splits_completed: completed,
+            splits_completed: splits.len(),
             rows_written_to_shadow: total_rows,
             swap_receipt,
             retention,
@@ -657,7 +720,9 @@ impl DataInitCdcSession {
     ) -> Result<DataInitPhase> {
         match self.phase {
             DataInitPhase::Snapshotting => {
-                if let Some(split) = self.pending_splits.pop() {
+                // The split leaves `pending_splits` only once it is written: an error here
+                // fails the step and a retried step re-reads the same split (GA-C2).
+                if let Some(split) = self.pending_splits.last().cloned() {
                     let batches = source.read_split_all(&split).await?;
                     let snapshot_seq = cdc.schema().snapshot_seq(self.epoch)?;
                     let w = DirectWrite {
@@ -678,6 +743,7 @@ impl DataInitCdcSession {
                     )? {
                         raw_writer.write_raw(&batch).await?;
                     }
+                    self.pending_splits.pop();
                 }
                 if self.pending_splits.is_empty() {
                     self.snapshot_max_serial =
@@ -860,20 +926,11 @@ impl DataInitIncrJob {
             work_queue.as_ref(),
         )
         .await?;
-        let mut completed = 0usize;
-        while completed < splits.len() {
-            if let ReaderStepOutcome::Completed { .. } = FullJob::run_one_chunk(
-                full_cfg,
-                Arc::clone(&source),
-                Arc::clone(&raw_writer),
-                reader,
-                false,
-            )
-            .await?
-            {
-                completed += 1;
-            }
-        }
+        // Every split must complete before the catch-up and swap (GA-C2).
+        let label = format!("DataInit {} job {}", full_cfg.table, full_cfg.job_id);
+        let snapshot_rows =
+            FullJob::run_all_chunks(full_cfg, &splits, &source, &raw_writer, reader, &label)
+                .await?;
 
         // 3. Catch up Shadow from (W - overlap) to source_now
         let overlap_ms = i64::try_from(incr_cfg.overlap.as_millis()).unwrap_or(0);
@@ -894,8 +951,14 @@ impl DataInitIncrJob {
         .await?;
 
         // 4. Exclusive WriteGate -> swap -> record retention -> set watermark = W - overlap
-        let (receipt, retention) =
-            FullJob::finalize(full_cfg, 0, swap_target.as_ref(), write_gate, clock).await?;
+        let (receipt, retention) = FullJob::finalize(
+            full_cfg,
+            snapshot_rows,
+            swap_target.as_ref(),
+            write_gate,
+            clock,
+        )
+        .await?;
 
         if let Some(lease) = EnumeratorLease::acquire(
             leases,
@@ -1040,4 +1103,22 @@ pub async fn switch_source_light(
         plan,
     };
     Ok((new_job, res))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::completed_prefix_end;
+    use std::collections::BTreeMap;
+
+    /// GA-C1: the watermark may only cover the contiguous prefix of completed windows.
+    #[test]
+    fn watermark_stops_at_first_unread_window() {
+        let windows = [(1, 10), (2, 20), (3, 30)];
+        let done = |ids: &[u64]| ids.iter().map(|&i| (i, 0)).collect::<BTreeMap<_, _>>();
+        assert_eq!(completed_prefix_end(&windows, &done(&[1, 2, 3])), Some(30));
+        assert_eq!(completed_prefix_end(&windows, &done(&[1, 3])), Some(10));
+        assert_eq!(completed_prefix_end(&windows, &done(&[2, 3])), None);
+        assert_eq!(completed_prefix_end(&windows, &done(&[])), None);
+        assert_eq!(completed_prefix_end(&[], &done(&[])), None);
+    }
 }

@@ -103,6 +103,18 @@ Each lint takes about 2 seconds. See [Doris and sqlx SQL audit](doris-sql-audit.
 
 `crates/dse-pipeline/tests/swap_receipt.rs` runs offline with FakeOracle and FakeDoris under `cargo test`. It was added after the audit above and is not in its count. It covers a DataInit whose swap commits but whose acknowledgement is lost: the retry completes with no second rebuild and the same backup count. A crash before the swap makes the retry rebuild and swap exactly once. An older backup on `X__shadow` is never taken as this job's swap. A Full with a lost acknowledgement also completes on retry. The unit tests in `crates/dse-pipeline/src/swap_receipt.rs` check the match rule and the per-table bound, and `crates/dse-sink-doris/src/swap.rs` checks the marker parsing.
 
+### Job completeness (Tier 0)
+
+`cargo test --offline -p dse-engine --test job_completeness` (7 tests, about 0.05 s, in-memory fakes with 1 ms backoff) covers design gap review items GA-C1, GA-C2 and GA-L6. Job loops now drain their splits through `ReaderRuntime::drain_splits`. That function retries a split at most `SplitRetryPolicy::split_attempts` times (3) and waits at most `max_waits` times in a row, with doubling backoff, while the reader is saturated or idle. The tests:
+
+* Review appendix A: every Oracle slot is taken during a BatchIncr round. The round fails and the watermark stays, so `O1` reaches raw in the next round.
+* A BatchIncr window that keeps failing stops the watermark at the end of the completed prefix of windows. A non-retryable failure of the first window keeps the watermark unchanged. A transient failure is retried within the round.
+* A Full job with one `InvalidInput` split fails with no swap, and live is untouched. The same holds for a split that keeps failing with retryable errors: it is read exactly 3 times.
+* Under saturation a drain polls exactly `max_waits + 1` times and backs off between polls.
+* A DataInit of a BatchIncr table with a failing snapshot split fails before the catch-up and the swap (the old loop spun forever). The retried job swaps in all rows.
+
+The unit test `jobs::tests::watermark_stops_at_first_unread_window` checks the prefix rule.
+
 ### Doris chunked metadata payloads (Tier 0 & Tier 1)
 
 `crates/dse-state-doris/src/lib.rs` unit tests run offline under `cargo test -p dse-state-doris --offline` and verify that >4 MiB `LeaderSnapshot` JSON payloads split into bounded `dse_blob_chunk` `INSERT`s (< 1 MiB each, well under `max_allowed_packet`), round-trip exactly, preserve MOW `(token, write_seq)` fencing, and fail closed on missing or corrupt chunks. The live Doris check `state_store_and_config_store_large_payload_round_trip` in `crates/dse-state-doris/tests/doris_it.rs` is gated behind `--features it` and runs as part of `scripts/it.sh --chunk state-doris` (or directly with `DSE_DORIS_MYSQL_HOST=127.0.0.1 DSE_DORIS_USER=root cargo test -p dse-state-doris --features it --test doris_it state_store_and_config_store_large_payload_round_trip`).
