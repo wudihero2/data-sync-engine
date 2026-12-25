@@ -43,6 +43,10 @@ pub struct TableBootstrapStatus {
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Unique key columns whose Doris type is DATE/DATETIME (candidates for `raw_partition`),
+    /// populated by bootstrap so console forms can offer a dropdown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub date_uk_cols: Vec<String>,
 }
 
 impl TableBootstrapStatus {
@@ -59,6 +63,7 @@ impl TableBootstrapStatus {
             drift_items,
             warnings: report.index_warnings.clone(),
             error: None,
+            date_uk_cols: report.ddl.date_unique_key_columns(),
         }
     }
 
@@ -73,6 +78,7 @@ impl TableBootstrapStatus {
             drift_items: Vec::new(),
             warnings: Vec::new(),
             error: Some(err.into()),
+            date_uk_cols: Vec::new(),
         }
     }
 }

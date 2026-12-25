@@ -60,6 +60,15 @@
 </div>
 {% endif %}
 
+<div class="cc-panel mb-3">
+  <h6 class="mb-2">{{ t.tbl_layout }}</h6>
+  <div class="row g-2 small">
+    <div class="col-md-4"><span class="cc-muted">{{ t.tbl_raw_partition_col }}:</span> <span class="cc-mono fw-semibold">{{ raw_partition_display }}</span></div>
+    <div class="col-md-4"><span class="cc-muted">{{ t.tbl_log_retention_days }}:</span> <span class="cc-mono fw-semibold">{{ log_retention_days_display }}</span></div>
+    <div class="col-md-4"><span class="cc-muted">{{ t.tbl_log_retention_schedule }}:</span> <span class="cc-mono fw-semibold">{{ log_retention_schedule_name }}</span></div>
+  </div>
+</div>
+
 <div class="cc-panel mb-3" data-tour="1" data-tour-title="{{ t.meta_title_table }}" data-tour-text="{{ t.tour_table_meta_cols }}">
   <div class="d-flex justify-content-between align-items-center mb-2">
     <h6 class="mb-0">{{ table_name }} ({{ bound_source }} · {{ sync_mode }})</h6>
