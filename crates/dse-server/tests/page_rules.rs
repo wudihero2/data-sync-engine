@@ -17,9 +17,10 @@ use axum::http::StatusCode;
 use common::{TestEnv, body_text, form_encode};
 use dse_core::meta_columns::{MetaColumn, MetaColumnNames, MetaColumnNamesRevision};
 use dse_core::traits::{Checkpoint, WorkerInfo};
-use dse_core::{Split, SplitPayload};
+use dse_core::{PartitionGranularity, RawPartition, Split, SplitPayload, TableLayout};
 use dse_server::{
-    DangerousAction, NotificationChannelConfig, Role, ScheduleConfig, SourceConfig, SyncTableConfig,
+    DangerousAction, NotificationChannelConfig, Role, ScheduleConfig, SourceConfig,
+    SyncTableConfig, TableBootstrapStatus,
 };
 use serde_json::json;
 use std::fs;
@@ -163,7 +164,7 @@ async fn seed_all_pages(env: &TestEnv) {
                 mode: "cdc".into(),
                 src_table: "MFGA.LOT_HIST".into(),
                 cdc_table: Some("MFGA.LOT_HIST_CDC".into()),
-                uk_cols: vec!["LOT_ID".into(), "SEQ_NO".into()],
+                uk_cols: vec!["LOT_ID".into(), "SEQ_NO".into(), "TX_TIME".into()],
                 seq_column: None,
                 group_commit: "off".into(),
                 two_phase_commit: false,
@@ -177,10 +178,31 @@ async fn seed_all_pages(env: &TestEnv) {
                 cdc_capture: Default::default(),
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
-                layout: Default::default(),
+                layout: TableLayout {
+                    raw_partition: Some(RawPartition::new("TX_TIME", PartitionGranularity::Day)),
+                    log_retention_days: Some(30),
+                },
                 number_overrides: Default::default(),
             },
             None,
+        )
+        .await
+        .unwrap();
+    env.state
+        .config_repo
+        .put_table_bootstrap(
+            "lot_hist",
+            &TableBootstrapStatus {
+                bootstrapped_at: chrono::Utc::now(),
+                log_state: "existing".into(),
+                raw_state: "existing".into(),
+                raw_v_state: "existing".into(),
+                clean: true,
+                drift_items: Vec::new(),
+                warnings: Vec::new(),
+                error: None,
+                date_uk_cols: vec!["TX_TIME".into()],
+            },
         )
         .await
         .unwrap();
@@ -506,6 +528,34 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
                 "{route} ({lang_code}) missing localized app name"
             );
             assert_rendered_page_rules(route, lang_code, &html, true);
+            if route == "/tables" {
+                assert!(
+                    html.contains("name=\"raw_partition_column\""),
+                    "{route} ({lang_code}) missing raw_partition_column"
+                );
+                assert!(
+                    html.contains("name=\"raw_partition_granularity\""),
+                    "{route} ({lang_code}) missing raw_partition_granularity"
+                );
+                assert!(
+                    html.contains("name=\"log_retention_days\""),
+                    "{route} ({lang_code}) missing log_retention_days"
+                );
+                assert!(
+                    html.contains("DataInit") && html.contains("2.3.1"),
+                    "{route} ({lang_code}) missing layout edit DataInit / runbook 2.3.1 notice"
+                );
+            }
+            if route == "/tables/lot_hist/meta" {
+                assert!(
+                    html.contains("TX_TIME (day)"),
+                    "{route} ({lang_code}) missing current raw_partition layout"
+                );
+                assert!(
+                    html.contains("lot_hist-log-retention"),
+                    "{route} ({lang_code}) missing log retention schedule name"
+                );
+            }
             if lang_code == "zh-TW"
                 && let Some(start) = html.find("<main class=\"cc-main\">")
             {

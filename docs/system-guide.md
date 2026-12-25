@@ -193,6 +193,12 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 
 註：CDC 表的 `cdc_stream` 工作由對應的排程（`schedule:{名稱}`）或 k8s/s3 換主時的 `CdcTableReconciler` 負責入列，建表／編輯本身不會直接入列工作。每張表可選擇設定 `max_wait_ms`（200 ms～60 秒），控制 CDC 小批次寫進 Doris 的最長等待時間；解析優先順序為單表 `max_wait_ms` > worker 全域環境變數 `DSE_PIPELINE_MAX_WAIT_MS` > 預設 2000 ms（2 秒）。
 
+**實體配置（`layout`：raw 分區與 log 保留天數）**：
+
+- **新增表（`POST /tables`）**：表單提供選填的 **raw 分區欄位**（`raw_partition_column`）、**raw 分區粒度**（`raw_partition_granularity`：`day` 或 `month`）與 **log 保留天數**（`log_retention_days`：`1..=3650`）。驗證與 API 共用同一套規則（`TableLayout::validate_layout`）：分區欄位必須是 `uk_cols` 之一且型別為 `DATE`／`DATETIME`，保留天數須介於 `1..=3650`。建表時若設定 `log_retention_days`，會冪等建立排程 `{表名}-log-retention`（`schedule:{表名}-log-retention`，每日 03:17 UTC 對 `log` 層執行 `drop_partition`）。
+- **編輯表（`POST /tables/{name}/edit`）**：當 bootstrap 已記錄該表的 `DATE`／`DATETIME` 唯一鍵欄位（`table_bootstrap:{表名}` 的 `date_uk_cols`）時，raw 分區欄位會顯示下拉選單，否則為可驗證的文字輸入。`layout` 屬於身分層級欄位，修改後**不會**直接寫入 `sync_table:{名稱}`，而是送出 `UpdateTableIdentity` 雙人覆核申請（`dse_approval`）。另一人核准後更新 `sync_table:{名稱}`，並自動建立或更新 `{表名}-log-retention` 排程；既有 `raw` 表不會立即被改動，新分區將於下一次 `DataInit` 套用（見 `docs/runbook.md` 2.3.1 節）。
+- **表詳情／中繼資料頁（`GET /tables/{name}/meta`）**：顯示目前的 `layout`（raw 分區欄位與粒度、log 保留天數）以及對應的 log 保留排程名稱（`{表名}-log-retention`）。
+
 **CDC 擷取模式（`cdc_capture`）**：CDC 表預設是 `serial` 模式（queue table 有 `SERIAL_ID` 序號，靠缺號追蹤保證不漏）。queue table 不能用 sequence 時，可以改用 `time` 模式（時間擷取）：
 
 - queue table 只需要 `CDC_CREATED_AT`（要有索引）、`OP_TYPE`，可選 `CDC_SCN`。trigger 範本在 `dev/spikes/cdc-time-capture/templates/`：PK 不會變的表用只記 `U` 的範本，PK 可能變的表用「改到 PK 才記 `B`」的範本。
