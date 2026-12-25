@@ -1680,14 +1680,8 @@ impl DataInitIncrJob {
         .await?;
 
         // 4. Exclusive WriteGate -> swap -> record retention -> set watermark = W - overlap
-        let (receipt, retention) = FullJob::finalize(
-            full_cfg,
-            0,
-            swap_target.as_ref(),
-            write_gate,
-            clock,
-        )
-        .await?;
+        let (receipt, retention) =
+            FullJob::finalize(full_cfg, 0, swap_target.as_ref(), write_gate, clock).await?;
         if let Some(log) = &snap.log {
             log.finish().await;
         }
