@@ -277,6 +277,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            number_overrides: Default::default(),
             tuning: Default::default(),
         };
         let bs_status = bootstrapper

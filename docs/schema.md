@@ -212,6 +212,8 @@ CREATE TABLE dse_meta_column_revision (
 );
 ```
 
+同步表（`sync_table:{名稱}`）的 value 另含 `number_overrides`（每欄 `NUMBER` 型別覆寫）和 `reinit`（身分變更後待重新初始化的標記，只有 DataInit 或 SwitchSource 會清除，見 runbook 2.6）。
+
 實際的排程進度存在 ConfigStore 的 `schedule-progress:{名稱}`（不會改動全域設定版本）：`schedule_version`、`through`（已評估到的時間），以及 `overlap_policy` 用的 `last_fire`（最近一次入列的觸發，工作 ID 由它算出）和 `queued`（最多一筆等上一輪結束的觸發）。兩個新欄位沒有值時不寫出，舊資料不需要搬移。`cancel_old` 只能取消還在排隊的上一輪（`WorkQueue::cancel_pending`）；上一輪已在執行時降級為 `queue`，並記入 `dse_schedule_overlap_total{outcome="cancel_downgraded"}`，詳見 runbook 1.5。
 
 主控台操作紀錄另存四張表：`dse_audit`（只新增 trigger，禁止 `UPDATE`／`DELETE`／`TRUNCATE`）、`dse_approval`、`dse_session`、`dse_api_token`。

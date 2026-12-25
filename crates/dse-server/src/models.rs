@@ -2,14 +2,16 @@
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
+use dse_core::identity::{REINIT_FIELD, ReinitRequired};
 use dse_core::meta_columns::MetaColumnNames;
 use dse_core::schedule::next_fire;
 use dse_core::traits::{Checkpoint, ConfigStore};
 use dse_core::{CdcCaptureSpec, TableTuning};
 use dse_core::{Error, Result};
+use dse_source_oracle::{NumberMapping, SourceSchemaOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -150,6 +152,12 @@ pub struct SyncTableConfig {
     /// recorded in audit and surfaced via `dse_table_tied_order_risk_accepted`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub accept_tied_order_risk: bool,
+    /// Per-column `NUMBER` / `FLOAT` type overrides keyed by Oracle column name
+    /// (case-insensitive), e.g. `{"QTY": {"kind": "decimal", "precision": 38, "scale": 18}}`.
+    /// Without one, an unconstrained `NUMBER` maps to `DECIMAL(38,10)`. Identity-level
+    /// (approval); applied to a new raw table only (an existing raw table is never altered).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub number_overrides: BTreeMap<String, NumberMapping>,
 }
 
 /// Table config fields a single operator may change directly. Every other field (`source`,
@@ -233,6 +241,24 @@ pub fn identity_changes(old: &SyncTableConfig, new: &SyncTableConfig) -> Vec<Str
 }
 
 impl SyncTableConfig {
+    /// How the Oracle description of this table is built (GC-01, GO-07): `uk_cols` is the raw
+    /// unique key (it must match a PK, unique constraint or unique index and its columns must
+    /// be `NOT NULL`, checked against the dictionary at bootstrap) and `number_overrides` the
+    /// per-column `NUMBER` mapping. Every place that describes the table (bootstrap in server
+    /// and worker, mirrors, DQ) must use this, so the key never differs between them.
+    pub fn schema_options(&self) -> SourceSchemaOptions {
+        let uk: Vec<String> = self
+            .uk_cols
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        SourceSchemaOptions {
+            number_overrides: self.number_overrides.clone(),
+            unique_key: (!uk.is_empty()).then_some(uk),
+        }
+    }
+
     pub fn is_time_capture(&self) -> bool {
         self.cdc_capture.mode == dse_core::CdcCaptureMode::Time
     }
@@ -328,6 +354,21 @@ impl SyncTableConfig {
         }
         self.tuning.validate()?;
         self.cdc_capture.validate()?;
+        let mut seen = BTreeSet::new();
+        for (col, mapping) in &self.number_overrides {
+            let c = col.trim();
+            if c.is_empty() {
+                return Err(Error::InvalidInput(
+                    "number_overrides has an empty column name".into(),
+                ));
+            }
+            if !seen.insert(c.to_ascii_uppercase()) {
+                return Err(Error::InvalidInput(format!(
+                    "number_overrides names column {c} twice"
+                )));
+            }
+            mapping.arrow_type()?;
+        }
         if self.is_time_capture() && self.mode != "cdc" {
             return Err(Error::InvalidInput(
                 "cdc_capture mode 'time' needs mode 'cdc'".into(),
@@ -632,7 +673,29 @@ impl ConfigRepo {
         item: SyncTableConfig,
         expected: Option<u64>,
     ) -> Result<Versioned<SyncTableConfig>> {
-        self.put_table_inner(item, expected, false).await
+        self.put_table_inner(item, expected, false, None).await
+    }
+
+    /// Store an approved identity change and, in the same write, merge `reinit` into the
+    /// table's re-initialization marker (GC-02). One write: a crash can never leave the new
+    /// identity without its marker.
+    pub(crate) async fn put_table_with_reinit(
+        &self,
+        item: SyncTableConfig,
+        expected: u64,
+        reinit: ReinitRequired,
+    ) -> Result<Versioned<SyncTableConfig>> {
+        self.put_table_inner(item, Some(expected), false, Some(reinit))
+            .await
+    }
+
+    /// The table's re-initialization marker, if an approved identity change waits for one.
+    pub async fn get_table_reinit(&self, name: &str) -> Result<Option<ReinitRequired>> {
+        let key = dse_pipeline::control::sync_table_config_key(name);
+        match self.store.get(&key).await? {
+            Some(entry) => dse_pipeline::control::decode_reinit(&entry.value),
+            None => Ok(None),
+        }
     }
 
     /// An explicit pause (including an already paused table) revokes automatic resume.
@@ -643,7 +706,7 @@ impl ConfigRepo {
         paused: bool,
     ) -> Result<Versioned<SyncTableConfig>> {
         item.paused = paused;
-        self.put_table_inner(item, Some(expected), true).await
+        self.put_table_inner(item, Some(expected), true, None).await
     }
 
     async fn put_table_inner(
@@ -651,24 +714,43 @@ impl ConfigRepo {
         item: SyncTableConfig,
         expected: Option<u64>,
         operator_action: bool,
+        reinit: Option<ReinitRequired>,
     ) -> Result<Versioned<SyncTableConfig>> {
         item.validate()?;
         let key = dse_pipeline::control::sync_table_config_key(&item.name);
         let mut val = serde_json::to_value(&item).map_err(|e| Error::Backend(e.to_string()))?;
-        if let Some(version) = expected {
-            let current = self
-                .store
-                .get(&key)
-                .await?
-                .filter(|row| row.version == version)
-                .ok_or(Error::Conflict)?;
+        let current = match expected {
+            Some(version) => Some(
+                self.store
+                    .get(&key)
+                    .await?
+                    .filter(|row| row.version == version)
+                    .ok_or(Error::Conflict)?,
+            ),
+            // An unconditional put still keeps the runtime fields of an existing record.
+            None => self.store.get(&key).await?,
+        };
+        let mut marker = None;
+        if let Some(current) = &current {
             let field = dse_pipeline::control::OOM_PAUSE_FIELD;
-            if let Some(runtime) = current.value.get(field).filter(|v| v.is_object()) {
+            if expected.is_some()
+                && let Some(runtime) = current.value.get(field).filter(|v| v.is_object())
+            {
                 val[field] = runtime.clone();
                 if operator_action || current.value["paused"] != val["paused"] {
                     val[field]["resume_at_ms"] = Value::Null;
                 }
             }
+            // The re-initialization marker is cleared only by DataInit or SwitchSource
+            // (dse-pipeline), never by a config edit or import.
+            marker = dse_pipeline::control::decode_reinit(&current.value)?;
+        }
+        if let Some(next) = reinit {
+            marker = Some(ReinitRequired::merge(marker.as_ref(), next));
+        }
+        if let Some(m) = &marker {
+            val[REINIT_FIELD] =
+                serde_json::to_value(m).map_err(|e| Error::Backend(e.to_string()))?;
         }
         let entry = self.store.put(&key, expected, val).await?;
         self.add_index(TABLES_INDEX, &item.name).await?;
@@ -1394,6 +1476,7 @@ mod tests {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            number_overrides: Default::default(),
         };
         assert!(base.validate().is_err());
 

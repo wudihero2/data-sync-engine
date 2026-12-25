@@ -803,11 +803,25 @@ fn parse_identity_sets(pairs: &[String]) -> Result<serde_json::Map<String, Value
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
             ),
+            // JSON object, e.g. {"QTY":{"kind":"decimal","precision":38,"scale":18}}; empty
+            // or `null` clears every override.
+            "number_overrides" if v.is_empty() || v == "null" => json!({}),
+            "number_overrides" => {
+                let parsed: Value = serde_json::from_str(v).map_err(|e| {
+                    CliError::bad_input(format!("number_overrides must be a JSON object: {e}"))
+                })?;
+                if !parsed.is_object() {
+                    return Err(CliError::bad_input(
+                        "number_overrides must be a JSON object keyed by column",
+                    ));
+                }
+                parsed
+            }
             "cdc_table" | "seq_column" if v.is_empty() || v == "null" => Value::Null,
             "source" | "mode" | "src_table" | "cdc_table" | "seq_column" => json!(v),
             other => {
                 return Err(CliError::bad_input(format!(
-                    "unsupported identity field '{other}' (source, mode, src_table, cdc_table, uk_cols, seq_column)"
+                    "unsupported identity field '{other}' (source, mode, src_table, cdc_table, uk_cols, seq_column, number_overrides)"
                 )));
             }
         };
@@ -2106,6 +2120,21 @@ mod tests {
     use crate::cli::{EXIT_BAD_INPUT, EXIT_NOT_AUTHORIZED, EXIT_SERVER_ERROR};
     use crate::client::map_http_error;
     use reqwest::StatusCode;
+
+    #[test]
+    fn identity_sets_parse_number_overrides_and_uk_cols() {
+        let m = parse_identity_sets(&[
+            r#"number_overrides={"QTY":{"kind":"decimal","precision":38,"scale":18}}"#.into(),
+            "uk_cols=LOT_ID, SEQ_NO".into(),
+        ])
+        .unwrap();
+        assert_eq!(m["number_overrides"]["QTY"]["scale"], 18);
+        assert_eq!(m["uk_cols"], json!(["LOT_ID", "SEQ_NO"]));
+        let cleared = parse_identity_sets(&["number_overrides=".into()]).unwrap();
+        assert_eq!(cleared["number_overrides"], json!({}));
+        assert!(parse_identity_sets(&["number_overrides=[1]".into()]).is_err());
+        assert!(parse_identity_sets(&["number_overrides={bad".into()]).is_err());
+    }
 
     #[test]
     fn clap_parses_all_subcommands_and_global_flags() {
