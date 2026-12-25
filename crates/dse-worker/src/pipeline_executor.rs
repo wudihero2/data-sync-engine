@@ -36,7 +36,7 @@ use dse_reconcile::{
 };
 use dse_server::{ConfigRepo, MetaRevisionStore};
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::DdlOptions;
+use dse_sink_doris::ddl::BucketPolicy;
 use dse_source_oracle::{
     CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
 };
@@ -783,7 +783,8 @@ pub struct DynamicPipelineLoader {
     log_db: String,
     raw_db: String,
     raw_v_db: String,
-    ddl_options: DdlOptions,
+    bucket_policy: BucketPolicy,
+    replication_num: Option<u16>,
     sources: Arc<Mutex<HashMap<String, OracleEngineSource>>>,
     bounded_sources: Arc<Mutex<HashMap<String, BoundedEngineSource>>>,
     oracle_permits: Arc<Semaphore>,
@@ -794,6 +795,7 @@ pub struct DynamicPipelineLoader {
 }
 
 impl DynamicPipelineLoader {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_repo: ConfigRepo,
         doris: Doris,
@@ -801,7 +803,8 @@ impl DynamicPipelineLoader {
         log_db: impl Into<String>,
         raw_db: impl Into<String>,
         raw_v_db: impl Into<String>,
-        ddl_options: DdlOptions,
+        bucket_policy: BucketPolicy,
+        replication_num: Option<u16>,
     ) -> Self {
         Self {
             config_repo,
@@ -810,7 +813,8 @@ impl DynamicPipelineLoader {
             log_db: log_db.into(),
             raw_db: raw_db.into(),
             raw_v_db: raw_v_db.into(),
-            ddl_options,
+            bucket_policy,
+            replication_num,
             sources: Arc::new(Mutex::new(HashMap::new())),
             bounded_sources: Arc::new(Mutex::new(HashMap::new())),
             oracle_permits: Arc::new(Semaphore::new(32)),
@@ -1188,7 +1192,9 @@ impl DynamicPipelineLoader {
                 raw_table: tbl.name.clone(),
                 raw_v_db: self.raw_v_db.clone(),
             },
-            ddl_options: self.ddl_options.clone(),
+            ddl_options: self
+                .bucket_policy
+                .options_for(&tbl.name, self.replication_num),
             max_wait_ms: tbl.max_wait_ms,
             tuning: tbl.tuning.clone(),
             hole_suspect_after,
@@ -2037,7 +2043,8 @@ mod tests {
             "log",
             "raw",
             "raw_v",
-            DdlOptions::default(),
+            BucketPolicy::default(),
+            None,
         )
         .with_oracle_concurrency(CAP)
         .with_concurrency_limiter(
@@ -2110,7 +2117,8 @@ mod tests {
             "log",
             "raw",
             "raw_v",
-            DdlOptions::default(),
+            BucketPolicy::default(),
+            None,
         );
 
         // Register a source and table across all 5 caches.
@@ -2182,7 +2190,7 @@ mod tests {
                 raw_table: "mfg__lot_hist".into(),
                 raw_v_db: "raw_v".into(),
             },
-            DdlOptions::default(),
+            dse_sink_doris::ddl::DdlOptions::default(),
         );
         ctx.put_table(TableEntry {
             ddl,

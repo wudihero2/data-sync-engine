@@ -41,7 +41,7 @@ use crate::context::{PipelineContext, TableEntry};
 use crate::ops::owner_exists;
 use crate::runners::DataInitOutcome;
 use arrow::record_batch::RecordBatch;
-use dse_core::snowflake::Snowflake;
+use dse_core::snowflake::SharedSnowflake;
 use dse_core::{Error, Result, Split};
 use dse_engine::payload::RawMeta;
 use dse_engine::traits::retention_deadline_ms;
@@ -560,7 +560,7 @@ struct SnapshotJob {
     queue: Mutex<VecDeque<Split>>,
     /// One generator for all tasks: two generators with the same worker number could hand out
     /// the same id within one millisecond.
-    ids: Mutex<Snowflake>,
+    ids: SharedSnowflake,
     epoch: u32,
     seq: i128,
     job_id: u64,
@@ -586,7 +586,7 @@ async fn write_snapshot(
         schema: Arc::clone(schema),
         source: Arc::clone(source),
         queue: Mutex::new(splits.into()),
-        ids: Mutex::new(Snowflake::new(worker_no(&ctx.worker_id))?),
+        ids: dse_core::snowflake::shared(worker_no(&ctx.worker_id))?,
         epoch,
         seq,
         job_id,
@@ -676,13 +676,7 @@ async fn write_split_attempt(job: &SnapshotJob, split: &Split, attempt: u32) -> 
 fn raw_batch(job: &SnapshotJob, split: &Split, b: &RecordBatch) -> Result<RecordBatch> {
     let n = b.num_rows();
     let now_ms = job.ctx.now_ms();
-    let write_ids: Vec<u64> = {
-        let mut ids = job
-            .ids
-            .lock()
-            .map_err(|_| Error::Backend("snowflake poisoned".into()))?;
-        (0..n).map(|_| ids.next(now_ms)).collect::<Result<_>>()?
-    };
+    let write_ids: Vec<u64> = job.ids.next_n(now_ms, n)?;
     job.schema.build_raw_batch(
         b,
         &RawMeta {
@@ -1112,7 +1106,7 @@ mod split_retry_backoff_tests {
             schema,
             source: source_a,
             queue: Mutex::new(VecDeque::new()),
-            ids: Mutex::new(Snowflake::new(1).unwrap()),
+            ids: dse_core::snowflake::shared(1).unwrap(),
             epoch: 1,
             seq: 1,
             job_id: 99,

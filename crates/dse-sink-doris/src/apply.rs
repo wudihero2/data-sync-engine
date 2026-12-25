@@ -39,7 +39,7 @@ use dse_engine::{
 use mysql_async::prelude::Queryable;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -420,7 +420,7 @@ pub struct DorisRawApplier {
     bindings: Bindings,
     worker: String,
     worker_no: u16,
-    next_ms: Mutex<u64>,
+    ids: dse_core::snowflake::SharedSnowflake,
 }
 
 impl DorisRawApplier {
@@ -433,7 +433,7 @@ impl DorisRawApplier {
             bindings,
             worker: worker.into(),
             worker_no,
-            next_ms: Mutex::new(0),
+            ids: dse_core::snowflake::shared(worker_no)?,
         })
     }
 
@@ -443,10 +443,9 @@ impl DorisRawApplier {
             .duration_since(UNIX_EPOCH)
             .map_err(err)?
             .as_millis() as u64;
-        let mut next = self.next_ms.lock().map_err(|_| err("id range poisoned"))?;
-        let start = now.max(*next);
-        *next = start + reserved_ms(rows);
-        Ok(start)
+        // The process-wide generator of this worker number also serves CDC / DataInit ids, so
+        // the reserved range can never overlap an id issued elsewhere in this process.
+        self.ids.reserve_ms(now, reserved_ms(rows))
     }
     async fn apply_with_exec<E: ApplyExec>(
         &self,

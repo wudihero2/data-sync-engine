@@ -399,6 +399,7 @@ fn common_dse_env(
         .env("DSE_DORIS_RAW_DB", raw_db)
         .env("DSE_DORIS_RAW_V_DB", v_db)
         .env("DSE_DORIS_REPLICATION_NUM", "1")
+        .env("DSE_DORIS_BUCKETS", "1")
         .env("DSE_ORACLE_PASSWORD", &env.oracle_reader_pw);
     if let Some(be) = &env.doris_be_host {
         cmd.env("DSE_DORIS_BE_HOST", be);

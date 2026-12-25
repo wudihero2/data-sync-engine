@@ -13,7 +13,6 @@ use dse_pipeline::{PipelineSettings, Sinks, SourceGroupSettings, SwitchSettings}
 use dse_purge_doris::DorisPurgeClient;
 use dse_server::ConfigRepo;
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::DdlOptions;
 use dse_worker::{
     DynamicDqExecutor, DynamicPipelineLoader, DynamicReconcileSides, JobExecutor,
     LoaderConfigWatch, PipelineJobExecutor, PurgeJobExecutor, RunningWorker, StubJobExecutor,
@@ -64,6 +63,36 @@ async fn build_executor(
         info!("doris_pipeline not configured; starting worker with StubJobExecutor");
         return Ok(Arc::new(StubJobExecutor));
     };
+
+    // Snowflake worker number: leased, so no two live pods share one (ids stay unique).
+    let id_ttl = cfg.lease_ttl();
+    let id_lease =
+        dse_core::snowflake::acquire_worker_no(stores.lease_store.as_ref(), &cfg.worker_id, id_ttl)
+            .await
+            .map_err(|e| format!("failed to lease a snowflake worker number: {e}"))?;
+    dse_core::snowflake::install_worker_no(&id_lease, id_ttl)
+        .map_err(|e| format!("failed to install snowflake worker number: {e}"))?;
+    info!(worker_no = id_lease.no, "leased snowflake worker number");
+    let id_leases = Arc::clone(&stores.lease_store);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval((id_ttl / 3).max(Duration::from_secs(1)));
+        loop {
+            tick.tick().await;
+            match dse_core::snowflake::renew_worker_no(id_leases.as_ref(), &id_lease, id_ttl).await
+            {
+                Ok(()) => {}
+                Err(dse_core::Error::StaleToken) => {
+                    error!(
+                        worker_no = id_lease.no,
+                        "snowflake worker number lease lost; exiting"
+                    );
+                    std::process::exit(1);
+                }
+                // Transient: ids stop at the deadline if renewals keep failing.
+                Err(e) => error!(error = %e, "snowflake worker number renew failed"),
+            }
+        }
+    });
 
     let doris_password = match d.password_secret_ref.as_deref().map(str::trim) {
         Some(sref) if !sref.is_empty() => secrets
@@ -154,10 +183,10 @@ async fn build_executor(
     }
 
     let config_repo = ConfigRepo::new(Arc::clone(&stores.config_store));
-    let ddl_options = DdlOptions {
-        buckets: Some(1),
-        replication_num: Some(d.replication_num.min(u32::from(u16::MAX)) as u16),
-    };
+    let bucket_policy = d
+        .bucket_policy()
+        .map_err(|e| format!("invalid Doris buckets config: {e}"))?;
+    let replication_num = Some(d.replication_num.min(u32::from(u16::MAX)) as u16);
     let loader = DynamicPipelineLoader::new(
         config_repo.clone(),
         doris.clone(),
@@ -165,7 +194,8 @@ async fn build_executor(
         &d.log_db,
         &d.raw_db,
         &d.raw_v_db,
-        ddl_options,
+        bucket_policy,
+        replication_num,
     )
     .with_oracle_concurrency(cfg.oracle_concurrency_limit.max(1))
     .with_datainit_concurrency(cfg.datainit_concurrency_limit)

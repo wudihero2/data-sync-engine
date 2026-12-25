@@ -21,7 +21,7 @@ spec:
       metadata:
         serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
         metricName: dse_work_queue_backlog
-        query: {{ default (printf "sum(dse_work_queue_depth{namespace=\"%s\",state=\"pending\"})" .Release.Namespace) .Values.keda.query | quote }}
+        query: {{ default (printf "max(dse_work_queue_depth{namespace=\"%s\",state=\"pending\"})" .Release.Namespace) .Values.keda.query | quote }}
         threshold: {{ .Values.keda.backlogThreshold | quote }}
         activationThreshold: {{ .Values.keda.activationThreshold | quote }}
       {{- if .Values.keda.authenticationRef.enabled }}
