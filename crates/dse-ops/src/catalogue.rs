@@ -611,6 +611,9 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_oracle_rows_total",
     "dse_oracle_max_checks_total",
     "dse_oracle_max_unchanged_total",
+    "dse_source_up",
+    "dse_job_duration_seconds",
+    "dse_job_last_success_timestamp",
     "dse_stage_seconds",
     // dse-engine ops_metrics (rendered by the worker with the stage histograms)
     "dse_write_guard_lost_total",
@@ -660,6 +663,12 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         kind: Some(AlertKind::SuspectHole),
         severity: AlertSeverity::Warning,
         metrics: &["dse_table_suspect_holes"],
+    },
+    PrometheusAlert {
+        name: "DseTableHolesHigh",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_table_holes"],
     },
     PrometheusAlert {
         name: "DseTimeCaptureUnsettledBuckets",

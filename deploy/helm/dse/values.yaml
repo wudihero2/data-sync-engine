@@ -277,6 +277,15 @@ keda:
   # Optional custom PromQL; defaults to max() of the pending WorkQueue depth gauge (every server
   # replica exports the same value, so never sum() across pods).
   query: ""
+  # Optional second trigger scaling workers out when max CDC lag across tables exceeds a threshold.
+  # Uses max() (never sum()) because every dse-server replica exports the same table lag gauge.
+  cdcLag:
+    enabled: false
+    # Seconds of max(dse_table_lag_seconds) per replica target.
+    threshold: "300"
+    activationThreshold: "60"
+    # Optional custom PromQL; defaults to max(dse_table_lag_seconds{namespace="<release-ns>"}).
+    query: ""
   authenticationRef:
     enabled: false
     name: ""
@@ -321,6 +330,10 @@ monitoring:
       # dse_table_suspect_holes: holes older than hole_suspect_after (default 1 h). Any suspect
       # hole needs a look (runbook 4.4, DSE-002).
       suspectHolesFor: 30m
+      # dse_table_holes: total open CDC holes per table. A large backlog of open holes indicates
+      # stalled hole backfill or many concurrent long-running transactions.
+      tableHolesHigh: 100
+      tableHolesHighFor: 15m
       # increase(dse_worker_splits_total{outcome="failed"}[15m]). The baseline had 0 failures.
       splitFailuresPer15m: 3
       # increase(dse_worker_lease_lost_total[15m]) summed over workers: enumerator leases lost or

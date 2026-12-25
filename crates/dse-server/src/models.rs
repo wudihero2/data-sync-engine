@@ -864,14 +864,14 @@ fn default_dedup_window_secs() -> u64 {
     300
 }
 
-/// Persisted notification channel configuration (`webhook` or `smtp`).
+/// Persisted notification channel configuration (`webhook`, `teams`, or `smtp`).
 ///
 /// Stores secret references (`webhook_secret_ref` / `smtp_password_secret_ref`) only; plaintext
 /// credentials are rejected by [`NotificationChannelConfig::validate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationChannelConfig {
     pub name: String,
-    /// `webhook` or `smtp`
+    /// `webhook`, `teams`, or `smtp`
     pub kind: String,
     pub enabled: bool,
     /// `info`, `warning`, or `critical`
@@ -932,7 +932,7 @@ impl NotificationChannelConfig {
 
     pub fn target_summary(&self) -> String {
         match self.kind.as_str() {
-            "webhook" => self.webhook_url.clone().unwrap_or_else(|| "-".into()),
+            "webhook" | "teams" => self.webhook_url.clone().unwrap_or_else(|| "-".into()),
             "smtp" => {
                 let host = self.smtp_host.as_deref().unwrap_or("-");
                 let port = self.smtp_port.unwrap_or(587);
@@ -944,7 +944,7 @@ impl NotificationChannelConfig {
 
     pub fn secret_ref_display(&self) -> String {
         match self.kind.as_str() {
-            "webhook" => self
+            "webhook" | "teams" => self
                 .webhook_secret_ref
                 .clone()
                 .filter(|s| !s.trim().is_empty())
@@ -962,14 +962,17 @@ impl NotificationChannelConfig {
         validate_slug("notification channel name", &self.name)?;
         dse_ops::AlertSeverity::parse(&self.min_severity)?;
         match self.kind.as_str() {
-            "webhook" => {
+            "webhook" | "teams" => {
                 let url = self
                     .webhook_url
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        Error::InvalidInput("webhook_url is required for webhook channel".into())
+                        Error::InvalidInput(format!(
+                            "webhook_url is required for {} channel",
+                            self.kind
+                        ))
                     })?;
                 let cfg = dse_ops::WebhookConfig {
                     name: self.name.clone(),
@@ -1029,7 +1032,7 @@ impl NotificationChannelConfig {
             }
             other => {
                 return Err(Error::InvalidInput(format!(
-                    "notification channel kind must be 'webhook' or 'smtp' (got '{other}')"
+                    "notification channel kind must be 'webhook', 'teams', or 'smtp' (got '{other}')"
                 )));
             }
         }
@@ -1733,5 +1736,40 @@ mod tests {
         assert!(src.validate().is_err());
         src.hole_suspect_after_secs = Some(8 * 24 * 3600);
         assert!(src.validate().is_err());
+    }
+
+    #[test]
+    fn teams_channel_reuses_webhook_validation_and_redaction() {
+        let ch = NotificationChannelConfig {
+            name: "ops-teams".into(),
+            kind: "teams".into(),
+            enabled: true,
+            min_severity: "warning".into(),
+            webhook_url: Some("https://teams.example.local/webhookb2/secret-path?sig=abc".into()),
+            webhook_secret_ref: Some("env:TEAMS_HMAC_SECRET".into()),
+            smtp_host: None,
+            smtp_port: None,
+            smtp_username: None,
+            smtp_password_secret_ref: None,
+            smtp_from: None,
+            smtp_to: vec![],
+            smtp_tls: "starttls".into(),
+            rate_limit_per_min: 30,
+            dedup_window_secs: 300,
+        };
+        ch.validate().unwrap();
+        assert_eq!(ch.secret_ref_display(), "env:TEAMS_HMAC_SECRET");
+        assert_eq!(
+            ch.redacted().webhook_url.as_deref(),
+            Some("https://teams.example.local/<redacted>")
+        );
+
+        let mut bad_cred = ch.clone();
+        bad_cred.webhook_url = Some("https://user:pass@teams.example.local/hook".into());
+        assert!(bad_cred.validate().is_err());
+
+        let mut bad_secret = ch;
+        bad_secret.webhook_secret_ref = Some("secret=plaintext".into());
+        assert!(bad_secret.validate().is_err());
     }
 }
