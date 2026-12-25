@@ -663,6 +663,7 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_source_up",
     "dse_schedule_overlap_total",
     "dse_cluster_slot_limit",
+    "dse_table_late_commit_risk_accepted",
     "dse_job_duration_seconds",
     "dse_job_last_success_timestamp",
     "dse_stage_seconds",
