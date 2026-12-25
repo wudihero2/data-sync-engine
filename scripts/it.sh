@@ -192,6 +192,10 @@ else
             if [[ ${#other_targets[@]} -gt 0 ]]; then
                 run_step "$package" it_cargo -p "dse-$package" --features it "${other_targets[@]}" --no-fail-fast -- --test-threads=1
             fi
+        elif [[ $package == state-doris ]]; then
+            # Each test in dse-state-doris/doris_it uses its own unique_db_name() database;
+            # run up to 3 concurrently to overlap Doris DDL/DML latency while keeping FE load low.
+            run_step "$package" it_cargo -p "dse-$package" --features it "${targets[@]}" --no-fail-fast -- --test-threads=3
         else
             run_step "$package" it_cargo -p "dse-$package" --features it "${targets[@]}" --no-fail-fast -- --test-threads=1
         fi

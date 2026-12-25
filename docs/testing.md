@@ -71,10 +71,9 @@ Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 
 | Chunk / Target | Measured Test Binary | Measured Chunk Wall | Notes |
 |---|---:|---:|---|
 | `pipeline-time` (`dse-pipeline/time_capture_it`) | 134.7 s med (104.5–167.6 s) | 138–194 s | Five serial time-capture tests (`--test-threads=1`); late-commit minute-bucket wait and migration sleeps |
-| `state-doris` (`dse-state-doris/doris_it`) | 81.0–127.4 s | 187 s | Live Doris DDL + >4 MiB large-payload chunking |
 | `scale-out` (`dse-systest/scale_out_it`) | 62.5 s | 116 s (67 s step + 49 s bin pre-build) | 2 -> 5 -> 2 multi-worker takeover drill (down from 424.6 s / 454 s after pre-building `DSE_IT_BIN_DIR` for chunk runs and parallel teardown) |
 
-Suites previously above 60 s that are now below the guideline: `pipeline` (`e2e_it` 33.7 s, `distributed` 4.5 s; 59 s chunk), `coord-pg` (`postgres` 21.8 s, `frozen_holder` 5.1 s, `renew_batch` 0.3 s), and `server` (5.1 s max binary; 43–45 s chunk).
+Suites previously above 60 s that are now below the guideline: `state-doris` (`doris_it` 2.7–3.0 s; 3 s warm chunk, down from 81.0–127.4 s / 187 s), `pipeline` (`e2e_it` 33.7 s, `distributed` 4.5 s; 59 s chunk), `coord-pg` (`postgres` 21.8 s, `frozen_holder` 5.1 s, `renew_batch` 0.3 s), and `server` (5.1 s max binary; 43–45 s chunk).
 
 ### CDC time capture (Tier 0 and Tier 1)
 
@@ -190,7 +189,7 @@ The unit test `jobs::tests::watermark_stops_at_first_unread_window` checks the p
 
 ### Doris chunked metadata payloads (Tier 0 & Tier 1)
 
-`crates/dse-state-doris/src/lib.rs` unit tests run offline under `cargo test -p dse-state-doris --offline` and verify that >4 MiB `LeaderSnapshot` JSON payloads split into bounded `dse_blob_chunk` `INSERT`s (< 1 MiB each, well under `max_allowed_packet`), round-trip exactly, preserve MOW `(token, write_seq)` fencing, and fail closed on missing or corrupt chunks. The live Doris check `state_store_and_config_store_large_payload_round_trip` in `crates/dse-state-doris/tests/doris_it.rs` is gated behind `--features it` and runs as part of `scripts/it.sh --chunk state-doris` (or directly with `DSE_DORIS_MYSQL_HOST=127.0.0.1 DSE_DORIS_USER=root cargo test -p dse-state-doris --features it --test doris_it state_store_and_config_store_large_payload_round_trip`).
+`crates/dse-state-doris/src/lib.rs` unit tests run offline under `cargo test -p dse-state-doris --offline` and verify that >4 MiB `LeaderSnapshot` JSON payloads split into bounded `dse_blob_chunk` `INSERT`s (<= 256 KiB each, well under `max_allowed_packet`), round-trip exactly through both `DorisStateStore` and `DorisConfigStore` (`state_store_and_config_store_over_4mib_round_trip`), preserve MOW `(token, write_seq)` fencing and CAS semantics, and fail closed on missing or corrupt chunks. The live Doris check `state_store_and_config_store_large_payload_round_trip` in `crates/dse-state-doris/tests/doris_it.rs` is gated behind `--features it`, runs a multi-chunk (~430 KiB, 4 chunks at production `BLOB_CHUNK_BYTES = 120 KiB`) round trip with MOW fencing and CAS on live Doris, and executes as part of `scripts/it.sh --chunk state-doris` (or directly with `DSE_DORIS_MYSQL_HOST=127.0.0.1 DSE_DORIS_USER=root cargo test -p dse-state-doris --features it --test doris_it state_store_and_config_store_large_payload_round_trip`).
 
 ## Backend load budgets
 
