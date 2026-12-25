@@ -211,6 +211,26 @@ struct VsqlRow {
     plan: Vec<String>,
 }
 
+/// `(executions, buffer_gets, cpu_us)` of the reader's session-init PL/SQL block (run once
+/// per new pooled session and, unless the operation is read-only, at every release).
+fn init_block_load(env: &Env) -> (i64, i64, i64) {
+    let c = oracle::Connection::connect(&env.dba_user, &env.dba_password, &env.dsn)
+        .expect("connect as the catalog reader");
+    let row = c
+        .query_row(
+            "SELECT NVL(SUM(executions), 0), NVL(SUM(buffer_gets), 0), NVL(SUM(cpu_time), 0) \
+               FROM v$sql WHERE parsing_schema_name = :1 AND command_type = 47 \
+                AND sql_text LIKE :2",
+            &[&env.user.to_uppercase(), &"%NLS_NUMERIC_CHARACTERS%"],
+        )
+        .expect("query V$SQL for the init block");
+    (
+        row.get(0).unwrap(),
+        row.get(1).unwrap(),
+        row.get(2).unwrap(),
+    )
+}
+
 /// Key reconcile statements on KR_ORDERS parsed by the reader, with their plans.
 fn vsql(env: &Env) -> Vec<VsqlRow> {
     let c = oracle::Connection::connect(&env.dba_user, &env.dba_password, &env.dsn)
@@ -302,7 +322,8 @@ async fn run(env: &Env, pool: &Pool, db: &str) -> Result<()> {
         "reader_pw".to_string(),
         env.password.clone(),
     )]));
-    let connector = Arc::new(OracleConnector::new(cfg, Arc::new(secrets))?);
+    // Pooled like the worker's source connector (sessions return to the pool).
+    let connector = Arc::new(OracleConnector::new(cfg, Arc::new(secrets))?.with_pool(1)?);
     let source = OracleKeySide::new(connector, &spec);
     let raw = DorisKeySide::new(pool.clone(), &spec);
     let g = gate();
@@ -404,6 +425,15 @@ async fn run(env: &Env, pool: &Pool, db: &str) -> Result<()> {
 
     // V$SQL: per-statement load and plans of every key reconcile statement.
     let stmts = vsql(env);
+    let (init_execs, init_gets, init_cpu) = init_block_load(env);
+    eprintln!(
+        "session init block: {init_execs} executions, {init_gets} buffer gets, {init_cpu} cpu_us \
+         for {} key statements",
+        rep.oracle_statements + rep2.oracle_statements
+    );
+    // Read-only checkouts: the init block runs when the pooled session opens, not at every
+    // release (rv-delrep #6; before: one execution per key statement plus one).
+    assert!(init_execs <= 2, "init block ran {init_execs} times");
     eprintln!("| sql_id | child | execs | buffer_gets | cpu_us | parses | rows | plan | text |");
     for s in &stmts {
         eprintln!(

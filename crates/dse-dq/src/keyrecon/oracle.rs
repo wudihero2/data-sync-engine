@@ -13,6 +13,8 @@ use std::time::Duration;
 
 /// Per-statement timeout: a range scan of one slice of the PK index.
 const KEY_CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// Rows per fetch round trip (a leaf fetch is up to `LEAF_KEYS + 1` = 2,049 rows).
+const KEY_FETCH_ARRAY_SIZE: u32 = 500;
 
 fn binds(values: &[KeyVal]) -> Vec<&dyn ToSql> {
     values
@@ -44,9 +46,11 @@ impl OracleKeySide {
         F: FnOnce(&dse_source_oracle::OracleConn<'_>) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        // SELECT only: no rollback and session re-init when the session goes back to the pool.
         self.connector
             .checkout()
             .await?
+            .read_only()
             .spawn(move |conn| {
                 conn.set_call_timeout(Some(KEY_CALL_TIMEOUT))
                     .map_err(ora_err)?;
@@ -62,7 +66,13 @@ impl OracleKeySide {
     async fn token_rows(&self, sql: String, values: Vec<KeyVal>) -> Result<Vec<Vec<String>>> {
         let width = self.spec.key_columns.len();
         self.run(move |conn| {
-            let rows = conn.query(&sql, &binds(&values)).map_err(ora_err)?;
+            let mut stmt = conn
+                .statement(&sql)
+                .fetch_array_size(KEY_FETCH_ARRAY_SIZE)
+                .prefetch_rows(KEY_FETCH_ARRAY_SIZE)
+                .build()
+                .map_err(ora_err)?;
+            let rows = stmt.query(&binds(&values)).map_err(ora_err)?;
             let mut out = Vec::new();
             for row in rows {
                 let row = row.map_err(ora_err)?;
