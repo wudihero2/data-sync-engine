@@ -1647,26 +1647,45 @@ async fn load_reconcile_watermark(
     Ok((Some(entry.version), Some(wm)))
 }
 
+/// Hard invariant of the saved watermark, independent of how the report was built: it may
+/// never pass the lowest serial that is still missing, unresolved, pending, in an open hole
+/// of the compared range, or queued/unchecked (`unverified_floor`).
+fn watermark_floor(
+    rep: &ReconcileReport,
+    open_holes: &[(u64, u64)],
+    unverified_floor: Option<u64>,
+) -> Option<u64> {
+    rep.missing_keys
+        .first()
+        .map(|k| k.serial)
+        .into_iter()
+        .chain(rep.pending_keys.first().map(|k| k.serial))
+        .chain(rep.missing_ranges.iter().map(|r| r.range.start))
+        .chain(rep.pending_ranges.iter().map(|r| r.range.start))
+        .chain(rep.unresolved.iter().map(|r| r.range.start))
+        // A hole below the compared range (an explicit window starting later) is no blocker.
+        .chain(
+            open_holes
+                .iter()
+                .filter(|h| h.1 >= rep.compared.start)
+                .map(|h| h.0.max(rep.compared.start)),
+        )
+        .chain(unverified_floor)
+        .min()
+}
+
 async fn save_reconcile_watermark(
     ctx: &PipelineContext,
     table: &str,
     epoch: u32,
     rep: &ReconcileReport,
     explicit_window: bool,
+    open_holes: &[(u64, u64)],
     unverified_floor: Option<u64>,
 ) -> Result<()> {
-    // Hard invariant: the persisted watermark never passes the lowest serial that is still
-    // missing, unresolved or unchecked (nor a queued key); refuse to advance if it would.
-    let floor = rep
-        .missing_keys
-        .first()
-        .map(|k| k.serial)
-        .into_iter()
-        .chain(rep.missing_ranges.iter().map(|r| r.range.start))
-        .chain(rep.unresolved.iter().map(|r| r.range.start))
-        .chain(unverified_floor)
-        .min();
-    if floor.is_some_and(|f| rep.reconciled_through > f) {
+    if let Some(floor) = watermark_floor(rep, open_holes, unverified_floor)
+        && rep.reconciled_through > floor
+    {
         tracing::warn!(
             table,
             reconciled_through = rep.reconciled_through,
@@ -1998,6 +2017,7 @@ pub async fn run_reconcile(
         epoch,
         &rep,
         requested_time.is_some(),
+        &req.open_holes,
         unverified_floor,
     )
     .await?;
@@ -2205,6 +2225,42 @@ mod tests {
         let w = plan_log_window(dec20, dec20 + 90 * day);
         assert_eq!(w.cap_at_ms, Some(dec20 + MAX_RECONCILE_LOG_SPAN_MS));
         assert_eq!(w.dates.to.unwrap().to_string(), "2026-12-29");
+    }
+
+    #[test]
+    fn the_watermark_floor_covers_open_holes_pending_and_missing() {
+        let rep = ReconcileReport {
+            compared: SerialRange::new(100, 200),
+            reconciled_through: 200,
+            ..Default::default()
+        };
+        // Nothing open: no floor, any watermark may be saved.
+        assert_eq!(watermark_floor(&rep, &[], None), None);
+        // Only an open hole inside the compared range is below the new watermark.
+        assert_eq!(watermark_floor(&rep, &[(150, 160)], None), Some(150));
+        assert!(rep.reconciled_through > watermark_floor(&rep, &[(150, 160)], None).unwrap());
+        // A hole that starts below the range counts from the range start; one that ended
+        // before it (an explicit window starting later) does not count.
+        assert_eq!(watermark_floor(&rep, &[(90, 120)], None), Some(100));
+        assert_eq!(watermark_floor(&rep, &[(10, 20)], None), None);
+        // Pending keys and ranges.
+        let pk = ReconcileReport {
+            pending_keys: vec![dse_reconcile::Key {
+                serial: 170,
+                op: 'I',
+            }],
+            ..rep.clone()
+        };
+        assert_eq!(watermark_floor(&pk, &[], None), Some(170));
+        let pr = ReconcileReport {
+            pending_ranges: vec![dse_reconcile::RangeCount {
+                range: SerialRange::new(180, 190),
+                oracle_keys: 1,
+                log_keys: 0,
+            }],
+            ..rep
+        };
+        assert_eq!(watermark_floor(&pr, &[], Some(185)), Some(180));
     }
 
     #[test]
