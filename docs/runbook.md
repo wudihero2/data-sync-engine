@@ -470,3 +470,30 @@ DBA   5. 觀察幾天都乾淨之後，才 DROP SERIAL_ID 與 sequence
 - `cargo test --offline -p dse-server --lib migrate_plan`、`cargo test --offline -p dse-cli --test e2e migrate_plan`：`migrate-plan` 的檢查、步驟順序與乾跑不改任何東西。
 - `scripts/it.sh --chunk pipeline-time`：`serial_table_migrates_to_time_capture_under_writes`（約 45 秒）與 `serial_table_migrates_when_serial_id_is_dropped_with_the_trigger_swap`（約 35 秒）。
 
+
+## 8. 每表／每來源調校（tuning）
+
+以下設定原本寫死在 worker 裡，現在可逐表（或逐來源）設定。**未設定＝沿用原預設，既有設定不變**；範圍由伺服器驗證，超出範圍會被拒絕。調校只影響成本與延遲，不影響擷取的內容。
+
+| 設定 | 範圍 | 預設 | 作用 |
+|---|---|---|---|
+| `rewind_window_secs` | 60..604800 | 1800 | DataInit 在快照前回溯的時間（GO-04） |
+| `max_rows` | 100..1000000 | worker 批次大小 | CDC 每次 flush 的列數上限（GO-09） |
+| `max_bytes` | 1 MiB..1 GiB | 64 MiB | CDC 每次 flush 的位元組上限（GO-09） |
+| `poll_interval_ms` | 200..60000 | worker 預設 | CDC 輪詢下限；**執行中的 stream 不需重啟**，約 30 秒內套用（GA-O6） |
+| `poll_max_ms` | 200..300000，且 ≥ poll_interval_ms | 5000 | 閒置退避上限（GA-O6） |
+| `chunk_method` | `sample_block` / `extents` / `histogram` / `index_ffs` | 預設順序 | 快照切塊方法，失敗時仍退回預設順序（GO-06） |
+| `chunk_column` | 欄位名 | 自動 | 快照切塊所依的欄位（IOT、view、取樣不佳的表）（GA-N2） |
+| `incr_overlap_secs` | 0..604800 | 300 | batch_incr 在水位前重讀的重疊時間（GA-O9） |
+| `incr_safety_secs` | 0..3600 | 5 | batch_incr 距「現在」的安全緩衝（GA-O9） |
+| 來源 `hole_suspect_after_secs` | 60..604800 | 3600 | CDC 缺號多久後標為可疑；應大於該來源最長交易（GO-05、G14、GA-O5） |
+
+設定方式：
+
+- CLI：`dse tables create … --rewind-window-secs 3600 --max-rows 5000 …`；既有表用 `dse tables tuning <name> --poll-interval-ms 500`（未給的欄位保留原值，`--reset` 清除）；來源用 `dse sources create … --hole-suspect-after-secs 7200`。
+- API：`POST /api/v1/tables/{name}/tuning`（稽核事件 `table.tuning`）。
+- Console：表與來源頁的表單。
+
+設定存於表的 `tuning`（JSON）與來源的 `hole_suspect_after_secs`，由各 worker 既有的 `config_version` 機制讀取，沒有額外的逐 stream 輪詢。
+
+測試：`cargo test --offline -p dse-core tuning`、`-p dse-pipeline --test fake_pipeline`（每項設定都到達 engine；改 poll 間隔不重啟生效）、`-p dse-worker --test load_budget`、`-p dse-cli --test e2e`。

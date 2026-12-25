@@ -328,8 +328,8 @@ fn incr_config(
         lease_ttl: ctx.settings.lease_ttl,
         overlap: params
             .overlap_seconds
-            .map_or(ctx.settings.incr_overlap, Duration::from_secs),
-        safety_buffer: ctx.settings.incr_safety_buffer,
+            .map_or_else(|| entry.incr_overlap(&ctx.settings), Duration::from_secs),
+        safety_buffer: entry.incr_safety_buffer(&ctx.settings),
         max_split_window: Duration::from_secs(3600),
         max_splits: ctx.settings.target_splits.max(1),
     })

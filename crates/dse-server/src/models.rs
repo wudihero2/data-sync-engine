@@ -2,10 +2,10 @@
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
-use dse_core::CdcCaptureSpec;
 use dse_core::meta_columns::MetaColumnNames;
 use dse_core::schedule::next_fire;
 use dse_core::traits::{Checkpoint, ConfigStore};
+use dse_core::{CdcCaptureSpec, TableTuning};
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +41,11 @@ pub struct SourceConfig {
     /// `source_group` with a different schema name than the table's initial `src_table`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_owner: Option<String>,
+    /// Age after which a CDC hole of a table fed by this source is flagged suspect (alert only;
+    /// 60 s to 7 days). `None`: [`DEFAULT_HOLE_SUSPECT_AFTER_MS`] (1 hour). Set it above the
+    /// longest transaction the source runs (`docs/schema.md` `source.hole_suspect_after`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hole_suspect_after_secs: Option<u64>,
 }
 
 impl SourceConfig {
@@ -61,6 +66,9 @@ impl SourceConfig {
         }
         if self.username.trim().is_empty() {
             return Err(Error::InvalidInput("username is required".into()));
+        }
+        if let Some(secs) = self.hole_suspect_after_secs {
+            dse_core::tuning::validate_hole_suspect_after_secs(secs)?;
         }
         let sref = self.secret_ref.trim();
         if sref.is_empty() {
@@ -122,6 +130,10 @@ pub struct SyncTableConfig {
     /// When `None`, falls back to worker global `DSE_PIPELINE_MAX_WAIT_MS` or default (`2000` ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_wait_ms: Option<u64>,
+    /// Per-table overrides of worker defaults (rewind window, flush size, poll interval, chunk
+    /// method and column, batch-incremental overlap). Single-operator; see [`TableTuning`].
+    #[serde(default, skip_serializing_if = "TableTuning::is_default")]
+    pub tuning: TableTuning,
     /// CDC capture mode (`serial` default, or `time` for queue tables without a sequence) and
     /// the time-capture knobs. Switching an existing table to time capture goes through
     /// `POST /api/v1/tables/{name}/cdc-capture`, which runs the preflight first.
@@ -148,6 +160,7 @@ pub const NON_IDENTITY_FIELDS: &[&str] = &[
     "two_phase_commit",
     "paused",
     "max_wait_ms",
+    "tuning",
     "source_columns",
 ];
 
@@ -313,6 +326,7 @@ impl SyncTableConfig {
         if let Some(ms) = self.max_wait_ms {
             dse_core::batching::validate_max_wait_ms(ms)?;
         }
+        self.tuning.validate()?;
         self.cdc_capture.validate()?;
         if self.is_time_capture() && self.mode != "cdc" {
             return Err(Error::InvalidInput(
@@ -530,6 +544,33 @@ impl ConfigRepo {
             }
         }
         Ok(out)
+    }
+
+    /// Suspect-hole threshold (ms) of tables fed by `source` (the default when the source is
+    /// unknown or sets none).
+    pub async fn hole_suspect_after_ms(&self, source: &str) -> u64 {
+        match self.get_source(source).await {
+            Ok(Some(v)) => v.item.hole_suspect_after_ms(),
+            _ => DEFAULT_HOLE_SUSPECT_AFTER_MS,
+        }
+    }
+
+    /// [`Self::hole_suspect_after_ms`] of a table's source (the default without a table).
+    pub async fn hole_suspect_after_ms_of(&self, table: Option<&SyncTableConfig>) -> u64 {
+        match table {
+            Some(t) => self.hole_suspect_after_ms(&t.source).await,
+            None => DEFAULT_HOLE_SUSPECT_AFTER_MS,
+        }
+    }
+
+    /// Suspect-hole threshold (ms) per source name, for pages that list many tables.
+    pub async fn hole_suspect_after_by_source(&self) -> std::collections::HashMap<String, u64> {
+        self.list_sources()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| (v.item.name.clone(), v.item.hole_suspect_after_ms()))
+            .collect()
     }
 
     pub async fn get_source(&self, name: &str) -> Result<Option<Versioned<SourceConfig>>> {
@@ -999,6 +1040,14 @@ impl NotificationChannelConfig {
 /// Default suspect-hole threshold (1 hour, matching `docs/schema.md` `hole_suspect_after`).
 pub const DEFAULT_HOLE_SUSPECT_AFTER_MS: u64 = 3_600_000;
 
+impl SourceConfig {
+    /// Suspect-hole threshold of tables fed by this source, in ms.
+    pub fn hole_suspect_after_ms(&self) -> u64 {
+        self.hole_suspect_after_secs
+            .map_or(DEFAULT_HOLE_SUSPECT_AFTER_MS, |s| s.saturating_mul(1000))
+    }
+}
+
 /// Parsed checkpoint status summary displayed on the Overview page and Approval previews.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckpointSummary {
@@ -1338,6 +1387,7 @@ mod tests {
             meta_columns: MetaColumnNames::defaults(),
             meta_columns_version: 1,
             max_wait_ms: None,
+            tuning: Default::default(),
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
@@ -1359,6 +1409,25 @@ mod tests {
                 .get("accept_tied_order_risk")
                 .is_none()
         );
+
+        // Tuning is single-operator (not identity-level), validated with bounds, and stays out
+        // of the stored JSON while unset, so existing configs are unchanged.
+        let mut tuned = base.clone();
+        tuned.tuning.poll_interval_ms = Some(1000);
+        tuned.tuning.max_rows = Some(5000);
+        assert!(identity_changes(&base, &tuned).is_empty());
+        assert!(!requires_approval("tuning"));
+        assert!(serde_json::to_value(&base).unwrap().get("tuning").is_none());
+        assert_eq!(
+            serde_json::to_value(&tuned).unwrap()["tuning"]["poll_interval_ms"],
+            1000
+        );
+        let mut bad_tuning = tuned.clone();
+        bad_tuning.tuning.max_rows = Some(1);
+        bad_tuning.seq_column = Some("LAST_UPDATE_TIME".into());
+        assert!(bad_tuning.validate().is_err());
+        bad_tuning.tuning.max_rows = Some(5000);
+        assert!(bad_tuning.validate().is_ok());
 
         let mut ok_incr = base.clone();
         ok_incr.seq_column = Some("LAST_UPDATE_TIME".into());
@@ -1424,6 +1493,7 @@ mod tests {
             change_probe: true,
             enabled: true,
             default_owner: None,
+            hole_suspect_after_secs: None,
         };
         assert!(src.validate().is_err());
         src.timezone = "Asia/Taipei".into();
@@ -1464,6 +1534,7 @@ mod tests {
             change_probe: false,
             enabled: true,
             default_owner: None,
+            hole_suspect_after_secs: None,
         };
         assert!(src.validate().is_err());
 
@@ -1630,5 +1701,37 @@ mod tests {
             "kind": "rows_deleted", "bucket": 0, "oracle": 1, "ledger": 2
         })));
         assert_eq!(api.time_paused_code.as_deref(), Some("DSE-013"));
+    }
+
+    #[test]
+    fn source_hole_suspect_after_is_bounded_and_defaults_to_one_hour() {
+        let mut src = SourceConfig {
+            name: "ora_a".into(),
+            kind: "oracle".into(),
+            source_group: None,
+            dsn: "db:1521/svc".into(),
+            username: "u".into(),
+            secret_ref: "env:P".into(),
+            timezone: "Asia/Taipei".into(),
+            change_probe: false,
+            enabled: true,
+            default_owner: None,
+            hole_suspect_after_secs: None,
+        };
+        src.validate().unwrap();
+        assert_eq!(src.hole_suspect_after_ms(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        assert!(
+            serde_json::to_value(&src)
+                .unwrap()
+                .get("hole_suspect_after_secs")
+                .is_none()
+        );
+        src.hole_suspect_after_secs = Some(7200);
+        src.validate().unwrap();
+        assert_eq!(src.hole_suspect_after_ms(), 7_200_000);
+        src.hole_suspect_after_secs = Some(59);
+        assert!(src.validate().is_err());
+        src.hole_suspect_after_secs = Some(8 * 24 * 3600);
+        assert!(src.validate().is_err());
     }
 }

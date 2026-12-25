@@ -14,7 +14,7 @@
 //! to this stream (no other job kind can lease them) and `backlog_readers` readers read them in
 //! parallel, then hand them to the job to log one at a time.
 
-use crate::context::{PipelineContext, TableEntry};
+use crate::context::{PipelineContext, PipelineSettings, TableEntry};
 use crate::control::{OpState, PendingOomPause, TableControl};
 use crate::probe::MAX_IDLE_INTERVAL;
 use dse_coord_local::Local;
@@ -53,8 +53,7 @@ pub fn cdc_config(
     job_id: u64,
 ) -> CdcStreamConfig {
     let entry = ctx.table(&schema.table).ok();
-    let table_max_wait_ms = entry.as_ref().and_then(|e| e.max_wait_ms);
-    let mut cfg = cdc_config_with_max_wait(ctx, schema, params, job_id, table_max_wait_ms);
+    let mut cfg = cdc_config_for_entry(ctx, schema, params, job_id, entry.as_ref());
     // Validated when the table config is stored; an invalid one fails at stream start.
     if let Some(tc) = entry.and_then(|e| e.cdc_capture.time_config().ok()) {
         cfg.time_capture = tc;
@@ -62,26 +61,37 @@ pub fn cdc_config(
     cfg
 }
 
-fn cdc_config_with_max_wait(
+/// Engine configuration of a CDC stream with the per-table settings of `entry` (flush size,
+/// `max_wait`, suspect-hole threshold of its source) over the worker defaults.
+pub fn cdc_config_for_entry(
     ctx: &PipelineContext,
     schema: Arc<TableSchema>,
     params: &CdcStreamParams,
     job_id: u64,
-    table_max_wait_ms: Option<u64>,
+    entry: Option<&TableEntry>,
 ) -> CdcStreamConfig {
     let s = &ctx.settings;
-    let rows = params.batch_size.unwrap_or(s.batch_rows).max(1);
+    let tuning = entry.map(|e| &e.tuning);
+    let rows = tuning
+        .and_then(|t| t.max_rows)
+        .or(params.batch_size)
+        .unwrap_or(s.batch_rows)
+        .max(1);
     let mut cfg = CdcStreamConfig::default_for(schema, ctx.worker_id.clone());
     cfg.worker_no = worker_no(&ctx.worker_id);
     cfg.job_id = job_id;
     cfg.lease_ttl = s.lease_ttl;
     cfg.checkpoint_interval = s.checkpoint_interval;
-    cfg.hole_suspect_after = s.hole_suspect_after;
+    cfg.hole_suspect_after = entry.map_or(s.hole_suspect_after, |e| e.hole_suspect_after(s));
     cfg.parallel_split_threshold = s.parallel_split_threshold;
     cfg.parallel_split_size = s.parallel_split_size.max(1);
     cfg.max_poll_serials = s.max_poll_serials;
     cfg.trigger.max_rows = rows;
-    cfg.trigger.max_wait = table_max_wait_ms
+    if let Some(bytes) = tuning.and_then(|t| t.max_bytes) {
+        cfg.trigger.max_bytes = bytes;
+    }
+    cfg.trigger.max_wait = entry
+        .and_then(|e| e.max_wait_ms)
         .map(Duration::from_millis)
         .unwrap_or(s.max_wait);
     cfg.aimd_initial = rows;
@@ -184,6 +194,10 @@ struct Running {
     oom_reset_pending: bool,
     /// The capture configuration the job was started with.
     cdc_capture: dse_core::CdcCaptureSpec,
+    /// Flush limits the job was started with (`TableTuning::max_rows`, `max_bytes`).
+    flush: (Option<u64>, Option<u64>),
+    /// Suspect-hole threshold the job was started with.
+    hole_suspect_after: Option<Duration>,
 }
 
 /// One table's CDC stream (see the module docs).
@@ -205,6 +219,30 @@ pub struct CdcHandle {
     /// Engine clock (ms) of the last capture-configuration check (`i64::MIN`: never).
     config_checked_ms: std::sync::atomic::AtomicI64,
     config_restarts: AtomicU64,
+    /// Poll interval and idle-backoff ceiling in ms; follow the table's tuning while running.
+    poll_ms: AtomicU64,
+    poll_max_ms: AtomicU64,
+}
+
+/// Poll interval and idle-backoff ceiling of a stream, in ms: the table's tuning, else the job
+/// parameter, else the worker setting (the ceiling: else [`IDLE_MAX_BACKOFF`]); never below
+/// [`MIN_POLL_INTERVAL`], and the ceiling never below the interval.
+pub(crate) fn resolve_poll_ms(
+    settings: &PipelineSettings,
+    params: &CdcStreamParams,
+    tuning: &dse_core::TableTuning,
+) -> (u64, u64) {
+    let floor = u64::try_from(MIN_POLL_INTERVAL.as_millis()).unwrap_or(200);
+    let base = tuning
+        .poll_interval_ms
+        .or(params.poll_interval_ms)
+        .unwrap_or_else(|| u64::try_from(settings.poll_interval.as_millis()).unwrap_or(u64::MAX))
+        .max(floor);
+    let ceiling = tuning
+        .poll_max_ms
+        .unwrap_or_else(|| u64::try_from(IDLE_MAX_BACKOFF.as_millis()).unwrap_or(5000))
+        .max(base);
+    (base, ceiling)
 }
 
 fn ms(d: Duration) -> i64 {
@@ -229,6 +267,7 @@ impl CdcHandle {
                 entry.source
             )));
         }
+        let poll = resolve_poll_ms(&ctx.settings, &params, &entry.tuning);
         let handle = Arc::new(Self {
             ctx: ctx.clone(),
             table: table.to_string(),
@@ -245,6 +284,8 @@ impl CdcHandle {
             wake: Arc::default(),
             config_checked_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             config_restarts: AtomicU64::new(0),
+            poll_ms: AtomicU64::new(poll.0),
+            poll_max_ms: AtomicU64::new(poll.1),
         });
         let running = handle.start_job(&entry).await?;
         *handle.job.lock().await = Some(running);
@@ -279,10 +320,18 @@ impl CdcHandle {
 
     /// The configured poll interval, never below [`MIN_POLL_INTERVAL`].
     pub(crate) fn poll_interval(&self) -> Duration {
-        self.params
-            .poll_interval_ms
-            .map_or(self.ctx.settings.poll_interval, Duration::from_millis)
-            .max(MIN_POLL_INTERVAL)
+        Duration::from_millis(self.poll_ms.load(Ordering::Relaxed)).max(MIN_POLL_INTERVAL)
+    }
+
+    /// The poll interval and the idle-backoff ceiling the stream sleeps by now (they follow the
+    /// table's tuning while the stream runs).
+    pub fn poll_settings(&self) -> (Duration, Duration) {
+        (self.poll_interval(), self.idle_ceiling())
+    }
+
+    /// The idle-backoff ceiling of a quiet stream (never below the poll interval).
+    pub(crate) fn idle_ceiling(&self) -> Duration {
+        Duration::from_millis(self.poll_max_ms.load(Ordering::Relaxed)).max(self.poll_interval())
     }
 
     /// Start a job from the saved checkpoint with `entry` (the refreshed registry entry).
@@ -296,13 +345,8 @@ impl CdcHandle {
         });
         // Backlog splits go to a queue of this job only (split ids restart at 1 per job).
         let queue = Arc::new(Local::new(Arc::clone(&ctx.clock)));
-        let mut cfg = cdc_config_with_max_wait(
-            ctx,
-            entry.schema(),
-            &self.params,
-            self.job_id,
-            entry.max_wait_ms,
-        );
+        let mut cfg =
+            cdc_config_for_entry(ctx, entry.schema(), &self.params, self.job_id, Some(entry));
         cfg.time_capture = entry.cdc_capture.time_config()?;
         cfg.notify_oom_pause = false;
         let mut job = CdcStreamJob::start(
@@ -334,6 +378,8 @@ impl CdcHandle {
             oom_pause_pending: None,
             oom_reset_pending: false,
             cdc_capture: entry.cdc_capture.clone(),
+            flush: (entry.tuning.max_rows, entry.tuning.max_bytes),
+            hole_suspect_after: entry.hole_suspect_after,
         })
     }
 
@@ -360,31 +406,41 @@ impl CdcHandle {
         }
         self.config_checked_ms.store(now, Ordering::Relaxed);
         let running = match self.job.lock().await.as_ref() {
-            Some(r) => r.cdc_capture.clone(),
+            Some(r) => (r.cdc_capture.clone(), r.flush, r.hole_suspect_after),
             None => return Ok(()),
         };
-        let configured = match watch.cdc_capture(&self.table).await {
+        let configured = match watch.config(&self.table).await {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(()),
             Err(e) => {
-                tracing::warn!(table = %self.table, error = %e, "reading the capture configuration failed");
+                tracing::warn!(table = %self.table, error = %e, "reading the table configuration failed");
                 return Ok(());
             }
         };
-        if configured == running {
+        // The poll interval and its ceiling apply to the next sleep, without a restart.
+        let (base, ceiling) = resolve_poll_ms(&self.ctx.settings, &self.params, &configured.tuning);
+        let base_changed = self.poll_ms.swap(base, Ordering::Relaxed) != base;
+        let ceiling_changed = self.poll_max_ms.swap(ceiling, Ordering::Relaxed) != ceiling;
+        if base_changed || ceiling_changed {
+            tracing::info!(table = %self.table, poll_ms = base, poll_max_ms = ceiling, "poll interval changed");
+        }
+        let capture_changed = configured.cdc_capture != running.0;
+        let flush_changed = (configured.tuning.max_rows, configured.tuning.max_bytes) != running.1;
+        let suspect_changed = configured.hole_suspect_after != running.2;
+        if !(capture_changed || flush_changed || suspect_changed) {
             return Ok(());
         }
         if let Err(e) = watch.reload(&self.ctx, &self.table).await {
             tracing::warn!(
                 table = %self.table,
                 error = %e,
-                "capture configuration changed but the reload failed; the stream keeps running \
+                "table configuration changed but the reload failed; the stream keeps running \
                  with the old configuration"
             );
             return Ok(());
         }
         let entry = self.ctx.refresh_table(&self.table).await?;
-        if entry.cdc_capture != configured {
+        if entry.cdc_capture != configured.cdc_capture {
             tracing::warn!(table = %self.table, "reload did not pick up the new capture configuration");
             return Ok(());
         }
@@ -394,8 +450,8 @@ impl CdcHandle {
         }
         tracing::info!(
             table = %self.table,
-            from = ?running.mode,
-            to = ?configured.mode,
+            from = ?running.0.mode,
+            to = ?configured.cdc_capture.mode,
             "capture configuration changed: restarting the stream from its checkpoint"
         );
         self.config_restarts.fetch_add(1, Ordering::Relaxed);
@@ -763,12 +819,22 @@ impl CdcHandle {
     /// by the job). Doris BE `-235` (too many versions) uses a higher backoff floor (`2 s -> 60 s`)
     /// so cumulative compaction can catch up without shrinking AIMD batch size.
     pub async fn run(&self, ctx: &PipelineContext) -> Result<StreamStats> {
-        let poll = self.poll_interval();
+        let mut poll = self.poll_interval();
+        let mut ceiling = self.idle_ceiling();
         let mut backoff = RetryBackoff::new(&self.table, poll);
-        let mut idle_backoff = idle_backoff(&self.table, poll);
+        let mut idle_backoff = idle_backoff(&self.table, poll, ceiling);
         let mut alerted = false;
         while !self.is_stopped() && !ctx.shutdown.is_shutdown() {
-            match self.step().await {
+            let step = self.step().await;
+            // `step` runs the configuration watch: a changed poll interval or ceiling takes
+            // effect for the sleep below.
+            if (self.poll_interval(), self.idle_ceiling()) != (poll, ceiling) {
+                poll = self.poll_interval();
+                ceiling = self.idle_ceiling();
+                backoff = RetryBackoff::new(&self.table, poll);
+                idle_backoff = self::idle_backoff(&self.table, poll, ceiling);
+            }
+            match step {
                 Ok(CdcStepOutcome::Processed { .. } | CdcStepOutcome::EnqueuedBacklogSplits(_)) => {
                     backoff.reset();
                     idle_backoff.reset();
@@ -1136,8 +1202,8 @@ impl DoublingBackoff {
 }
 
 /// Idle backoff of a stream: `poll -> max(poll, IDLE_MAX_BACKOFF)`.
-pub(crate) fn idle_backoff(table: &str, poll: Duration) -> DoublingBackoff {
-    DoublingBackoff::with(table, poll, IDLE_MAX_BACKOFF)
+pub(crate) fn idle_backoff(table: &str, poll: Duration, ceiling: Duration) -> DoublingBackoff {
+    DoublingBackoff::with(table, poll, ceiling)
 }
 
 /// Backlog reader wait: `SPIN_MIN_BACKOFF -> SPIN_MAX_BACKOFF`.
@@ -1253,7 +1319,7 @@ mod backoff_tests {
 
     #[test]
     fn idle_backoff_doubles_to_five_seconds_and_resets() {
-        let mut b = idle_backoff("t", Duration::from_millis(500));
+        let mut b = idle_backoff("t", Duration::from_millis(500), IDLE_MAX_BACKOFF);
         let delays: Vec<Duration> = (0..8).map(|_| b.next()).collect();
         assert!(delays[0] <= Duration::from_millis(625));
         assert!(delays.iter().all(|d| *d <= IDLE_MAX_BACKOFF));
@@ -1261,7 +1327,7 @@ mod backoff_tests {
         b.reset();
         assert!(b.next() <= Duration::from_millis(625));
         // A poll interval above the cap is kept as is.
-        let mut slow = idle_backoff("t", Duration::from_secs(8));
+        let mut slow = idle_backoff("t", Duration::from_secs(8), IDLE_MAX_BACKOFF);
         assert!(slow.next() >= Duration::from_secs(6));
     }
 

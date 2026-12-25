@@ -76,6 +76,7 @@
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.src_secret_ref }}</label></div><div class="cc-row-ctl"><input class="form-control" name="secret_ref" required></div></div>
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.src_tz }}</label></div><div class="cc-row-ctl"><input class="form-control" name="timezone" value="Asia/Taipei" required></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.src_change_probe }}</label></div><div class="cc-row-ctl"><input class="form-check-input" type="checkbox" name="change_probe" value="true"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.src_hole_suspect_after }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" type="number" name="hole_suspect_after_secs" min="60" max="604800" placeholder="3600"></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -105,6 +106,7 @@
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.src_secret_ref }}</label></div><div class="cc-row-ctl"><input class="form-control" name="secret_ref" value="{{ row.secret_ref }}" required></div></div>
           <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.src_tz }}</label></div><div class="cc-row-ctl"><input class="form-control" name="timezone" value="{{ row.timezone }}" required></div></div>
           <div class="cc-row"><div class="cc-row-label"><label>{{ t.src_change_probe }}</label></div><div class="cc-row-ctl"><input class="form-check-input" type="checkbox" name="change_probe" value="true"{% if row.change_probe %} checked{% endif %}></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.src_hole_suspect_after }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" type="number" name="hole_suspect_after_secs" min="60" max="604800" value="{{ row.hole_suspect_after_secs }}" placeholder="3600"></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>

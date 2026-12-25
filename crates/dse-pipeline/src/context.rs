@@ -234,11 +234,38 @@ pub struct TableEntry {
     pub epoch_start_serial: Option<u64>,
     /// Optional per-table CDC flush `max_wait` override in milliseconds (200..=60000).
     pub max_wait_ms: Option<u64>,
+    /// Per-table overrides of the worker defaults (rewind window, flush size, poll interval,
+    /// chunking, batch-incremental overlap).
+    pub tuning: dse_core::TableTuning,
+    /// Suspect-hole threshold of the table's current source (`None`: the worker default).
+    pub hole_suspect_after: Option<Duration>,
     /// CDC capture mode and time-capture knobs.
     pub cdc_capture: dse_core::CdcCaptureSpec,
 }
 
 impl TableEntry {
+    /// DataInit rewind of this table: its setting, else the worker's.
+    pub fn rewind_window(&self, s: &PipelineSettings) -> Duration {
+        self.tuning.rewind_window().unwrap_or(s.rewind_window)
+    }
+
+    /// Suspect-hole threshold of this table: its source's setting, else the worker's.
+    pub fn hole_suspect_after(&self, s: &PipelineSettings) -> Duration {
+        self.hole_suspect_after.unwrap_or(s.hole_suspect_after)
+    }
+
+    /// Batch-incremental overlap of this table: its setting, else the worker's.
+    pub fn incr_overlap(&self, s: &PipelineSettings) -> Duration {
+        self.tuning.incr_overlap().unwrap_or(s.incr_overlap)
+    }
+
+    /// Batch-incremental safety buffer of this table: its setting, else the worker's.
+    pub fn incr_safety_buffer(&self, s: &PipelineSettings) -> Duration {
+        self.tuning
+            .incr_safety_buffer()
+            .unwrap_or(s.incr_safety_buffer)
+    }
+
     pub fn schema(&self) -> Arc<TableSchema> {
         Arc::clone(&self.ddl.binding.schema)
     }

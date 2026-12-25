@@ -46,6 +46,17 @@ pub enum ChunkMethod {
     IndexFfs,
 }
 
+impl From<dse_core::ChunkMethodSetting> for ChunkMethod {
+    fn from(m: dse_core::ChunkMethodSetting) -> Self {
+        match m {
+            dse_core::ChunkMethodSetting::SampleBlock => Self::SampleBlock,
+            dse_core::ChunkMethodSetting::Extents => Self::Extents,
+            dse_core::ChunkMethodSetting::Histogram => Self::Histogram,
+            dse_core::ChunkMethodSetting::IndexFfs => Self::IndexFfs,
+        }
+    }
+}
+
 /// Selected chunking axis for a table (design 7.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChunkAxis {
@@ -454,6 +465,46 @@ pub fn build_snapshot_plan_requests(
         out.push(make(ChunkMethod::Histogram));
         if small_enough_for_ffs && has_index {
             out.push(make(ChunkMethod::IndexFfs));
+        }
+    }
+    out
+}
+
+/// Apply a table's `chunk_method` / `chunk_column` (`TableTuning`) to the default snapshot
+/// requests of [`build_snapshot_plan_requests`]:
+///
+/// - `method`: a request with that method goes first; the default order follows as fallback
+///   (an explicit method that fails, e.g. `index_ffs` without an index, does not stall the job).
+/// - `column`: every request forces index chunking on that column ([`select_chunk_axis`]);
+///   `Extents` requests (ROWID-only) are dropped. Without `method` the first request is a
+///   `SampleBlock` on the column.
+///
+/// Neither set: `reqs` unchanged.
+pub fn apply_chunk_override(
+    reqs: Vec<PlanRequest>,
+    method: Option<ChunkMethod>,
+    column: Option<&str>,
+) -> Vec<PlanRequest> {
+    if method.is_none() && column.is_none() {
+        return reqs;
+    }
+    let Some(template) = reqs.first().cloned() else {
+        return reqs;
+    };
+    let mut out: Vec<PlanRequest> = Vec::with_capacity(reqs.len() + 1);
+    let first_method = method.unwrap_or(ChunkMethod::SampleBlock);
+    let mut head = template;
+    head.method = first_method;
+    out.push(head);
+    for r in reqs {
+        if r.method != first_method {
+            out.push(r);
+        }
+    }
+    if let Some(col) = column {
+        out.retain(|r| r.method != ChunkMethod::Extents);
+        for r in &mut out {
+            r.force_index_column = Some(col.to_string());
         }
     }
     out
@@ -1301,6 +1352,43 @@ mod tests {
                 column: "RECIPE_ID".into()
             }
         );
+    }
+
+    #[test]
+    fn chunk_override_puts_the_table_method_first_and_forces_the_column() {
+        let timeout = std::time::Duration::from_secs(120);
+        let meta = sample_table_meta(false, false);
+        let base = build_snapshot_plan_requests(&meta, 1, "t", 8, timeout);
+        let methods = |r: &[PlanRequest]| r.iter().map(|r| r.method).collect::<Vec<_>>();
+
+        // Nothing set: the default order, untouched.
+        let same = apply_chunk_override(base.clone(), None, None);
+        assert_eq!(methods(&same), methods(&base));
+
+        // Method only: it goes first, the others follow once as fallback.
+        let m = apply_chunk_override(base.clone(), Some(ChunkMethod::IndexFfs), None);
+        assert_eq!(m[0].method, ChunkMethod::IndexFfs);
+        assert_eq!(m[0].target_chunks, base[0].target_chunks);
+        assert_eq!(m[0].timeout, Some(timeout));
+        assert!(m.iter().all(|r| r.force_index_column.is_none()));
+        let mut seen = methods(&m);
+        seen.sort_by_key(|x| format!("{x:?}"));
+        seen.dedup();
+        assert_eq!(seen.len(), m.len(), "no method planned twice");
+
+        // Column only: SampleBlock on that column; ROWID-only Extents is dropped.
+        let c = apply_chunk_override(base.clone(), None, Some("LOT_ID"));
+        assert_eq!(c[0].method, ChunkMethod::SampleBlock);
+        assert!(c.iter().all(|r| r.method != ChunkMethod::Extents));
+        assert!(
+            c.iter()
+                .all(|r| r.force_index_column.as_deref() == Some("LOT_ID"))
+        );
+
+        // Both: the method with the column.
+        let both = apply_chunk_override(base, Some(ChunkMethod::Histogram), Some("LOT_ID"));
+        assert_eq!(both[0].method, ChunkMethod::Histogram);
+        assert_eq!(both[0].force_index_column.as_deref(), Some("LOT_ID"));
     }
 
     #[test]

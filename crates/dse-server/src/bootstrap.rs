@@ -335,6 +335,10 @@ impl PipelineTableBootstrapper {
             },
             ddl_options: self.ddl_options.clone(),
             max_wait_ms: table.max_wait_ms,
+            tuning: table.tuning.clone(),
+            hole_suspect_after: src
+                .hole_suspect_after_secs
+                .map(std::time::Duration::from_secs),
             cdc_capture: table.cdc_capture.clone(),
             accept_dst_fallback_risk: table.accept_dst_fallback_risk,
             accept_tied_order_risk: table.accept_tied_order_risk,
