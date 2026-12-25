@@ -1051,3 +1051,18 @@ WHERE i.table_owner = :owner AND i.table_name = :tab;
 - 批次縮到 AIMD 最小值後，Doris 還回 `MEM_LIMIT_EXCEEDED` 時，先在最小值重試幾次（中間要退避），還是失敗才暫停這張表並發告警。
 - 暫停後**自動恢復**：冷卻一段時間後再試；連續暫停時，冷卻時間逐次加長，並升級告警；達到次數上限就停在手動恢復，並發最高等級告警。
 - 重試次數、冷卻時間、上限都可以設定。暫停期間資料留在 log，checkpoint 不前進，不會掉資料。
+
+## 2026-12-25 文件更正
+
+本檔為只新增（append-only）的討論紀錄；以下列出前面討論段落中已被後續決策或現行實作取代的內容：
+
+1. **批次寫入預設值（第十次討論第 2 點「累積到 `max_rows`（例如 50 萬筆），或 `max_bytes`（例如 256 MB）」、第 54 題「50 萬筆 / 256 MB / 15 秒」）**
+   - 現行實作預設值為：`max_rows = 10,000`（`crates/dse-engine/src/cdc.rs:101`、`crates/dse-pipeline/src/context.rs:422`，AIMD 上限為 5 倍即 50,000）、`max_bytes = 64 MiB`（`cdc.rs:102`、`docs/load-safety.md`）、`max_wait = 2 秒`（`crates/dse-core/src/batching.rs:25`，可由單表 `max_wait_ms` 或 `DSE_PIPELINE_MAX_WAIT_MS` 覆寫）。
+2. **`sample_block` 預設抽樣目標（第七次討論第 1 點「預設：`SAMPLE BLOCK`，抽到大約 500 萬筆」）**
+   - 現行實作已下修為 `DEFAULT_SAMPLE_TARGET_ROWS = 200_000`（`crates/dse-source-oracle/src/planner.rs:20`，見 `docs/backlog/audit-backlog-2026-12-22.md` WP-02），並依表筆數自動調整切塊數（每塊目標 200 萬筆，8～512 塊）。
+3. **以固定 label 擋重複（第一次討論第 5 點「label 冪等保證不會重複寫」、分散式架構與資料流「label 由號碼範圍算出來，重送會被 Doris 擋下」、第四次討論「label 冪等，不會重複寫」）**
+   - 已被第六次討論第 4 點與第七次討論第 4 點取代：log 層採 at-least-once、允許重複，label 每次嘗試不同（`{表}_{批次}_{uuid}`），僅供追查問題，不用來擋重複；`sync` group commit 模式下不送 label header。
+4. **raw 不做 purge（第七次討論第 6 點與第 50 題「第 50 題作廢：raw 不做 purge」）**
+   - 已被第八次討論第 2 點取代：raw 支援與 log 相同的三種清除方式（預設關閉，須顯式開啟 `allow_raw_purge`），且使用分區清除時 Replay 須受 `purge_guard` 保護。
+5. **列抽樣 `SAMPLE (2.5)` 範例（第五次討論 A「抽樣約 500 萬筆：`SELECT k FROM t SAMPLE (2.5)`」）**
+   - 第六次討論第 2 點已更正為改用 `SAMPLE BLOCK`（避免 `SAMPLE (p)` 全表掃描），且現行預設抽樣目標已下修為 20 萬筆（同上第 2 點）。

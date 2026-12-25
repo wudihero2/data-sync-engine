@@ -17,22 +17,22 @@
 ## 2. 全貌
 
 ```
-               ┌──────────── K8s Deployment：dse（N 個相同的 pod）────────────┐
-               │ 每個 pod 都有：                                              │
-               │   Enumerator（持有幾張表的規劃權）                            │
-               │   Reader（領 split 搬資料）                                   │
-               │   Scheduler 迴圈、主控台、/metrics、內部 API                  │
-               │ 其中一個 pod 是 leader：只負責重新平衡（PG 實作）             │
-               └───────┬───────────────────────────────┬──────────────────────┘
-                       │ 協調（LeaseStore、WorkQueue、   │ 資料
-                       │ TriggerDedup、StateStore）      │
-                       ▼                                ▼
+       ┌── K8s Deployment：dse-server（主控台、API、/metrics）──┐
+       └──┬────────────────────────────────────────────────────┘
+          │
+          │  ┌── K8s Deployment：dse-worker（N 個 pod）────────────────────────┐
+          │  │   Enumerator（持有幾張表的規劃權）                               │
+          │  │   Reader（領 split 搬資料）、Scheduler 迴圈、/metrics、內部 API  │
+          │  │   其中一個 pod 是 leader：PG 模式只負責重新平衡；k8s/s3 模式負責協調│
+          │  └───────┬───────────────────────────────┬─────────────────────────┘
+          ▼          ▼ 協調（LeaseStore、WorkQueue、  │ 資料
+                       TriggerDedup、StateStore）     ▼
      PG（預設）／ K8s Lease + 記憶體        Oracle MFGA/MFGB/MES ──▶ Doris log / raw / raw_v
      StateStore：PG ／ Doris ／ MinIO
 ```
 
-- 所有 pod 跑同一個 image、同一個程式，可以任意加減。
-- 資料只走「Oracle → 某個 pod 的 Reader → Doris」，pod 之間不傳資料。
+- 拆成 `dse-server`（主控台與 API）與 `dse-worker`（資料搬運、排程與協調）兩種 Deployment，各自可以任意加減副本。
+- 資料只走「Oracle → 某個 worker pod 的 Reader → Doris」，pod 之間不傳資料。
 
 ## 3. Enumerator / Reader（所有工作共用的模型）
 
@@ -90,7 +90,7 @@ Source ──RecordBatch──▶ Transform × n ──RecordBatch──▶ Enco
 
 另外有 `ConfigStore`（主控台的設定、帳號、稽核，見第 6.1 節）。
 
-其他介面：`Scheduler`、`DqCheck`、`SecretProvider`（環境變數、K8s Secret）、`Notifier`（Email、Teams、Webhook）。
+其他介面：`DqCheck`、`SecretProvider`（環境變數、檔案、K8s Secret）、`Notifier`（Webhook、SMTP）。排程沒有獨立的 `Scheduler` trait，直接由 worker 內的 `crates/dse-worker/src/scheduler.rs` 實作。
 
 **每個介面都有一套一致性測試（conformance test）**，所有實作都要通過，例如「同時只有一個 leader」「過期就交出」「舊 token 寫不進去」。
 
@@ -135,8 +135,8 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 
 | 實作 | 存放方式 | fencing |
 |---|---|---|
-| PG（**預設**） | 一張表一列 | `UPDATE … WHERE token <= :token` |
-| Doris | UNIQUE KEY 表，一張表一列 | 把 token 當 sequence column：token 大的寫入才生效 |
+| PG（**預設**） | 一張表一列 | `WHERE (token, write_seq) <= (EXCLUDED.token, EXCLUDED.write_seq)`（同一個持有者的遲到寫入也會被 `write_seq` 擋掉） |
+| Doris | UNIQUE KEY 表，一張表一列 | 把 `write_seq`（LARGEINT：高 64 位為 `token`、低 63 位為單調寫入序號）當 `sequence_col`，大的才生效 |
 | S3（公司用 MinIO，Q53） | **只新增、不覆蓋**：每次存成新物件 `checkpoints/{表}/{token:020}-{序號:020}.json`；讀取時取 (token, 序號) 最大的那個；定期清舊物件 | 讀取時決定：舊持有者 token 小，寫了也不會被讀到；不需要條件寫入 |
 
 - 正確性不靠 checkpoint，靠 log 至少一次 + raw 冪等套用。checkpoint 只是讓重啟時少重播一點，落後也不會錯。
@@ -202,7 +202,7 @@ K8s 內建的 `coordination.k8s.io/v1 Lease` 物件，記著持有者、期限�
 | SwitchSource | 手動（雙人覆核） | design 第 9 節 |
 | Replay | 手動（雙人覆核） | design 第 10 節 |
 | RenameMetaColumns | 手動（雙人覆核） | 驗證來源欄位撞名與 creation-only 限制後，於表獨佔寫入閘門下執行 Doris 中繼資料欄位更名、重建 `raw_v` 並寫入新版本修訂紀錄（schema 1.1 節） |
-| Reconcile | 排程（每 1～5 分鐘） | design 2.3 |
+| Reconcile | 排程（需手動建立，建議每 1～5 分鐘，另可建每日全天排程） | design 2.3 |
 | DQ | 排程 | design 13.1 |
 | Purge | 排程 | design 第 11 節 |
 
@@ -261,7 +261,7 @@ shuffle（依 key 把資料重新分到各節點）是 join、聚合才需要的
 
 | 物件 | 內容 |
 |---|---|
-| `Deployment dse` | 副本 2～N；`terminationGracePeriodSeconds` 設長一點，讓手上的批次做完 |
+| `Deployment dse-server` / `dse-worker` | server 跑主控台與 API，worker 跑資料搬運與排程（副本 2～N，`terminationGracePeriodSeconds` 設長一點，讓手上的批次做完） |
 | HPA / KEDA | 依「待處理 split 數」和「CDC 延遲」擴縮 |
 | `PodDisruptionBudget` | 升級時至少留一個 pod |
 | `Lease` | leader 型實作用 |

@@ -46,7 +46,7 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - **尾端範圍**：`max_poll_serials = N` 時尾端只向 Oracle 要 `hw+1..=hw+N`；這段沒有任何已提交列（序號跳號）時才讀到 `MAX(SERIAL_ID)` 一次，尾端不會卡住。
 - **待寫緩衝**：位元組觸發用 polled Arrow 緩衝的實際大小（`get_array_memory_size`），不是每列 128 bytes；上限是 `trigger.max_bytes`（預設 64 MiB）。
 - **Backlog reader**：split 失敗或 concurrency slot 滿時等待 50 ms → 500 ms（±25% jitter），每次輪詢都會向協調儲存取放 slot；佇列空時每個 reader 最多三次短輪詢就結束。
-- 尚未做：同一來源多張表合併成一個 `change_probe`（`UNION ALL`）。目前閒置探測的公式是每張表每 5 秒一次。
+- **群組變更探測（grouped `change_probe`）**：已完成（`crates/dse-pipeline/src/probe.rs`、`ProbeCoordinator`，守門測試 `cdc_probe_budget`）。閒置達到上限的串流會向同一來源的 `ProbeCoordinator` 註冊並睡眠於 `Notify`；每 5 秒最多將 32 張表合併成一條 `UNION ALL` 查詢（serial 與 time 模式分開），只喚醒有變動的表（安全網最長 30 秒）。
 
 ## Doris
 

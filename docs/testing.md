@@ -58,11 +58,11 @@ Every Rust integration test target (`crates/*/tests/*.rs` and `[[test]]` entries
 - **Tier 1 (`scripts/it.sh`, `scripts/matrix.sh`, `scripts/it-artifacts.py`)**: every live test target (`#[cfg(feature = "it")]` or live env-var gated) must be wired into a Tier 1 chunk or a Tier 2 runner, and `scripts/it.sh` and `scripts/it-artifacts.py` must agree on the exact set of Tier 1 targets.
 - **Tier 2 (`scripts/systest.sh`, `scripts/matrix.sh --k8s`, `scripts/coordination-sim.sh`, `docs/quickstart.md`)**: long-running, high-scale, or cluster-specific live tests.
 
-Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-23, all **86** top-level integration test targets are mapped with zero unmapped targets:
+Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 2026-12-25, all **94** top-level integration test targets are mapped with zero unmapped targets:
 
 | Tier | Count | Chunks / Entry Points |
 |---|---:|---|
-| Tier 0 (offline) | 40 | `scripts/check.sh` — all offline integration targets across `dse-cli`, `dse-coord-k8s`, `dse-coord-local`, `dse-engine` (including `rowid_range`), `dse-pipeline` (including `swap_receipt`), `dse-reconcile`, `dse-server`, `dse-source-oracle`, `dse-state-s3`, `dse-store-sqlite`, `dse-worker` |
+| Tier 0 (offline) | 47 | `scripts/check.sh` — all offline integration targets across `dse-cli`, `dse-coord-k8s`, `dse-coord-local`, `dse-engine` (including `rowid_range`), `dse-pipeline` (including `swap_receipt`), `dse-reconcile`, `dse-server`, `dse-source-oracle`, `dse-state-s3`, `dse-store-sqlite`, `dse-worker` |
 | Tier 1 (live) | 43 | Host chunks (`coord-pg` 4, `state-pg` 2, `state-s3` 2, `state-doris` 1, `purge-doris` 1, `server` 6, `sink-doris` 7, `storage-matrix` 1) + Oracle container chunks (`oracle-source` 4 including `time_capture_it` and time-mode `oracle_purge_it`, `oracle-dq` 1, `oracle-reconcile` 2 including time-mode reconcile and the repair test `time_reconcile_repairs_missed_settled_rows` (dse-pipeline `time_capture_it`, about 30 s), `oracle-bench` 2, `worker-all` 5, `pipeline` 2, `chaos` 1, `scale-out` 1, `systest` 1) |
 | Tier 2 (manual) | 4 | `dse-systest/scale_it` (`scripts/systest.sh --scale`), `dse-systest/tc_soak_it` (`scripts/systest.sh --tc-soak`), `dse-systest/quickstart_it` (`docs/quickstart.md`, `DSE_IT_QUICKSTART=1`), `dse-worker/k8s_e2e_it` (`scripts/matrix.sh --k8s`); plus `#[ignore]` `pg_3000_table_coordination` in `dse-coord-pg/coordination_scale` (`scripts/coordination-sim.sh`) |
 
