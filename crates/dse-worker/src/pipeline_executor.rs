@@ -887,47 +887,17 @@ impl DynamicPipelineLoader {
         }
     }
 
-    /// Publish what the loaded sources know (dictionary level, `LAST_ANALYZED`) as
-    /// `source-health:<source>` for the console. Memory reads plus one bounded config write per
-    /// source; an entry younger than `fresh_for` (another worker just wrote it) is left alone.
-    pub async fn publish_source_health(
+    /// What each loaded source knows (dictionary level, `LAST_ANALYZED`), from memory only; the
+    /// rate-bounded publishing is in [`crate::source_health::SourceHealthPublisher`].
+    pub async fn source_health_snapshots(
         &self,
-        store: &dyn ConfigStore,
         worker_id: &str,
-        fresh_for: Duration,
-    ) -> Result<usize> {
-        let snapshots: Vec<(String, dse_core::SourceHealth)> = {
-            let guard = self.sources.lock().await;
-            guard
-                .iter()
-                .map(|(n, s)| (n.clone(), s.client().health_snapshot(worker_id)))
-                .collect()
-        };
-        let mut written = 0;
-        for (name, health) in snapshots {
-            if health.dict_level.is_none() && health.tables.is_empty() {
-                continue;
-            }
-            let key = dse_core::SourceHealth::key(&name);
-            let current = store.get(&key).await?;
-            if let Some(e) = &current
-                && let Ok(old) = serde_json::from_value::<dse_core::SourceHealth>(e.value.clone())
-                && old.worker_id != worker_id
-                && (health.published_at - old.published_at)
-                    .to_std()
-                    .is_ok_and(|age| age < fresh_for)
-            {
-                continue;
-            }
-            let value = serde_json::to_value(&health)
-                .map_err(|e| Error::Backend(format!("encode source health: {e}")))?;
-            match store.put(&key, current.map(|e| e.version), value).await {
-                Ok(_) => written += 1,
-                Err(Error::Conflict) => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(written)
+    ) -> Vec<(String, dse_core::SourceHealth)> {
+        let guard = self.sources.lock().await;
+        guard
+            .iter()
+            .map(|(n, s)| (n.clone(), s.client().health_snapshot(worker_id)))
+            .collect()
     }
 
     pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
@@ -2080,11 +2050,9 @@ mod tests {
         );
     }
 
-    /// A worker publishes the dictionary level its sources resolved as `source-health:*`
-    /// (memory reads only, no config-version bump); another worker's fresh entry is not
-    /// overwritten and a source without any dictionary read publishes nothing.
+    /// The snapshot carries the dictionary level a source resolved (memory only, no Oracle).
     #[tokio::test]
-    async fn publishes_source_health_without_bumping_config_version() {
+    async fn snapshots_source_health_from_memory() {
         use dse_source_oracle::{DictLevel, DictView};
         let local = Arc::new(Local::default());
         let repo = ConfigRepo::new(Arc::clone(&local) as _);
@@ -2129,44 +2097,20 @@ mod tests {
             .await
             .insert("MFGB".into(), mk("MFGB"));
 
-        let v0 = local.config_version().await.unwrap();
-        let n = loader
-            .publish_source_health(&*local, "w1", Duration::from_secs(30))
-            .await
-            .unwrap();
-        assert_eq!(n, 1, "only the source that read the dictionary publishes");
-        assert_eq!(local.config_version().await.unwrap(), v0);
-        let e = local
-            .get(&dse_core::SourceHealth::key("MFGA"))
-            .await
-            .unwrap()
-            .unwrap();
-        let h: dse_core::SourceHealth = serde_json::from_value(e.value).unwrap();
-        assert_eq!(h.dict_level.as_deref(), Some("ALL"));
-        assert_eq!(h.worker_id, "w1");
-        assert!(
-            local
-                .get(&dse_core::SourceHealth::key("MFGB"))
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        // Another worker's fresh entry is left alone; the same worker refreshes its own.
+        let snaps = loader.source_health_snapshots("w1").await;
+        let with_level: Vec<_> = snaps
+            .iter()
+            .filter(|(_, h)| h.dict_level.is_some())
+            .collect();
         assert_eq!(
-            loader
-                .publish_source_health(&*local, "w2", Duration::from_secs(30))
-                .await
-                .unwrap(),
-            0
+            with_level.len(),
+            1,
+            "only the source that read the dictionary has a level"
         );
-        assert_eq!(
-            loader
-                .publish_source_health(&*local, "w1", Duration::from_secs(30))
-                .await
-                .unwrap(),
-            1
-        );
+        assert_eq!(with_level[0].0, "MFGA");
+        assert_eq!(with_level[0].1.dict_level.as_deref(), Some("ALL"));
+        assert_eq!(with_level[0].1.worker_id, "w1");
+        let _ = local;
     }
 
     #[tokio::test]

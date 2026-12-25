@@ -503,7 +503,7 @@ DBA   5. 觀察幾天都乾淨之後，才 DROP SERIAL_ID 與 sequence
 - **DQ 結果持久化（所有後端）**：worker 把每次 DQ 結果寫進 meta 的 ConfigStore（Doris、S3、SQLite、k8s、PG、local 都一樣），key 為 `dq-result:<table>`，每表只留最近 `DQ_RESULTS_PER_TABLE`（10）筆，`summary` 超過 16 KiB 會換成截斷標記；寫入用 CAS 重試，不會讓 `config_version` 變動，因此 worker 不會因此重新載入設定。PG 模式另外照舊寫 `dq_result` 表。重啟後仍讀得到。
 - **API**：`GET /api/v1/dq?page=&per_page=`（依表名排序，`per_page` 1..100，預設 50；每表每種檢查只回最新一筆）、`GET /api/v1/dq/{table}?limit=`（該表最近結果，最多 10 筆）。
 - **Console**：側邊欄「資料品質」（`/dq`）：每表每種檢查的最新狀態、時間、`at_position`，展開可看差異明細（`summary` JSON，例如不一致的 UK 範圍，顯示上限 4 KiB）。
-- **來源頁**：顯示字典層級（`DBA` / `ALL` / `USER`）與各表 `LAST_ANALYZED`、`NUM_ROWS`。資料來自 worker 每 60 秒發佈的 `source-health:<source>`（只讀 worker 記憶體裡已有的字典快取，不會對 Oracle 多下任何 SQL；最多 500 張表）；超過 10 分鐘沒更新會標示「已過時」。API：`GET /api/v1/sources/{name}/health`。尚無 worker 讀過字典時顯示 `-`。
+- **來源頁**：顯示字典層級（`DBA` / `ALL` / `USER`）與各表 `LAST_ANALYZED`、`NUM_ROWS`。資料來自 worker 發佈的 `source-health:<source>`（每個來源只有一個發佈者，內容變動才寫，否則每 10 分鐘一次心跳；每 60 秒只檢查記憶體；預算見 `docs/load-safety.md`）（只讀 worker 記憶體裡已有的字典快取，不會對 Oracle 多下任何 SQL；最多 500 張表）；超過 10 分鐘沒更新會標示「已過時」。API：`GET /api/v1/sources/{name}/health`。尚無 worker 讀過字典時顯示 `-`。
 - **總覽**：新增來源狀態（字典層級與最近回報時間）和最近 5 筆失敗的工作。工作取消不在此範圍。
 - 來源「測試連線」動作未實作。
 

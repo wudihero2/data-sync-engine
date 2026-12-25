@@ -460,6 +460,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_store_sink_write_cost_per_run_is_bounded() {
+        use dse_core::traits::ConfigEntry;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counting {
+            inner: dse_coord_local::Local,
+            puts: AtomicUsize,
+            conflict_always: bool,
+        }
+        #[async_trait]
+        impl ConfigStore for Counting {
+            async fn get(&self, k: &str) -> Result<Option<ConfigEntry>> {
+                self.inner.get(k).await
+            }
+            async fn put(&self, k: &str, e: Option<u64>, v: Value) -> Result<ConfigEntry> {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                if self.conflict_always {
+                    return Err(Error::Conflict);
+                }
+                self.inner.put(k, e, v).await
+            }
+            async fn config_version(&self) -> Result<u64> {
+                self.inner.config_version().await
+            }
+        }
+        let ok = Arc::new(Counting {
+            inner: Default::default(),
+            puts: AtomicUsize::new(0),
+            conflict_always: false,
+        });
+        let sink = ConfigStoreDqResultSink::new(ok.clone());
+        sink.record(&report("t", CheckKind::CdcVsLog, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            ok.puts.load(Ordering::SeqCst),
+            1,
+            "one CAS write per DQ run"
+        );
+
+        let bad = Arc::new(Counting {
+            inner: Default::default(),
+            puts: AtomicUsize::new(0),
+            conflict_always: true,
+        });
+        let sink = ConfigStoreDqResultSink::new(bad.clone());
+        assert!(matches!(
+            sink.record(&report("t", CheckKind::CdcVsLog, 1)).await,
+            Err(Error::Conflict)
+        ));
+        assert_eq!(
+            bad.puts.load(Ordering::SeqCst),
+            DQ_CAS_ATTEMPTS,
+            "bounded retries"
+        );
+    }
+
+    #[tokio::test]
     async fn config_store_sink_truncates_oversized_summaries() {
         let store: Arc<dyn ConfigStore> = Arc::new(dse_coord_local::Local::default());
         let sink = ConfigStoreDqResultSink::new(store);

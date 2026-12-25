@@ -134,3 +134,9 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - 現在 `schedule-progress:` 開頭的 key 仍是有自己項目版本的 CAS 項目（耐久、先寫進度再 ack、換手讀到最新值不變），但 `put` 不遞增全域 `config_version`（pg、sqlite、doris、s3、local 都一樣；`dse_core::traits::bumps_config_version`）。因為 key 與舊版相同，既有進度不需遷移。同樣的 4×100 測試 `progress_writes_do_not_invalidate_config_caches` 顯示版本變動為 0。
 - 閒置 tick 仍只更新記憶體，不寫 `ConfigStore`；`TriggerDedup` 的一次性認領不受影響。
 - 測試：`dse-core` conformance `config_store`（所有後端共用）新增進度 key 檢查；`dse-worker` `tests/scheduler.rs`。
+
+### 來源健康與 DQ 結果的 meta 寫入預算
+
+- **`source-health:<source>`**：每個來源只由持有租約 `source-health:<source>`（TTL 10 分鐘）的一個 worker 發佈；其他 worker 每個心跳週期最多讀一次該項目，項目超過一個心跳沒更新（持有者掛了）才嘗試取得租約。持有者只在內容變動（字典層級、`LAST_ANALYZED`、`NUM_ROWS`）時寫，否則每 10 分鐘寫一次心跳。上限：每個來源每小時 ≤ `6 + 內容變動次數 + 1` 次寫入、≤ `8` 次租約取得，**與 worker 數無關**（20 個 worker × 3 個來源 → ≤ 3 × 9 = 27 次寫入／小時，舊做法是 3600 次）。Doris ConfigStore（MOW 表）和 k8s（經 leader）因此不會被持續小寫入堆出版本。測試：`dse-worker` `source_health::tests::writes_are_bounded_by_sources_not_workers`（模擬一小時）。
+- **`dq-result:<table>`**：每次 DQ 執行恰好一次 `get` + 一次 CAS `put`；只有同表同時有兩個寫入者才會重試，最多 6 次，之後回傳 `Conflict`（不無限重試）。每表只留 10 筆、`summary` ≤ 16 KiB，單一項目有上限。測試：`dse-dq` `config_store_sink_write_cost_per_run_is_bounded`。
+- 兩種 key 都不遞增全域 `config_version`。

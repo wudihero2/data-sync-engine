@@ -54,19 +54,23 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-/// How often a worker publishes `source-health:*` (see [`dse_core::SourceHealth`]).
+/// How often a worker checks its sources' health (memory reads); writes are rate-bounded by
+/// [`dse_worker::source_health::SourceHealthPublisher`].
 const SOURCE_HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 
 fn spawn_source_health_publisher(
     loader: DynamicPipelineLoader,
     store: Arc<dyn dse_core::traits::ConfigStore>,
+    leases: Arc<dyn dse_core::traits::LeaseStore>,
     worker_id: String,
 ) {
+    let publisher = dse_worker::source_health::SourceHealthPublisher::new(worker_id.clone());
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(SOURCE_HEALTH_INTERVAL).await;
-            if let Err(e) = loader
-                .publish_source_health(&*store, &worker_id, SOURCE_HEALTH_INTERVAL / 2)
+            let snaps = loader.source_health_snapshots(&worker_id).await;
+            if let Err(e) = publisher
+                .tick(snaps, &*store, &*leases, chrono::Utc::now())
                 .await
             {
                 tracing::warn!(error = %e, "publishing source health failed");
@@ -198,6 +202,7 @@ async fn build_executor(
     spawn_source_health_publisher(
         loader.clone(),
         Arc::clone(&stores.config_store),
+        Arc::clone(&stores.lease_store),
         cfg.worker_id.clone(),
     );
 
