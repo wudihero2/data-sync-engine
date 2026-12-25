@@ -137,6 +137,8 @@ pub async fn reconcile(
         run.rep.matched = complement(compared, diffs.iter().map(|d| d.range));
         let mut work = diffs;
         while !work.is_empty() {
+            // Safe point: between rounds (read-only; nothing is saved before the end).
+            dse_core::check_cancelled("reconcile between rounds")?;
             work = run.round(work).await?;
         }
     }

@@ -598,6 +598,7 @@ pub struct ReaderRuntime {
     retry: SplitRetryPolicy,
     /// The source takes the `oracle:{source}` slot itself ([`crate::EngineSource::gates_oracle_slots`]).
     source_gates_oracle: bool,
+    cancel: Option<dse_core::CancelToken>,
 }
 
 impl ReaderRuntime {
@@ -618,6 +619,7 @@ impl ReaderRuntime {
             shutdown,
             retry: SplitRetryPolicy::default(),
             source_gates_oracle: false,
+            cancel: None,
         }
     }
 
@@ -631,6 +633,12 @@ impl ReaderRuntime {
     /// Replace the wait / retry bounds of [`Self::drain_splits`].
     pub fn with_retry_policy(mut self, retry: SplitRetryPolicy) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Use `cancel` in [`Self::drain_splits`] instead of [`dse_core::CancelToken::current`].
+    pub fn with_cancel(mut self, cancel: dse_core::CancelToken) -> Self {
+        self.cancel = Some(cancel);
         self
     }
 
@@ -669,7 +677,21 @@ impl ReaderRuntime {
         let mut waits = 0u32;
         let mut backoff = policy.initial_backoff;
         let next_backoff = |b: Duration| b.saturating_mul(2).min(policy.max_backoff);
+        // The job's cancel token: explicit, or the worker's scope (`CancelToken::current`).
+        let cancel = self
+            .cancel
+            .clone()
+            .unwrap_or_else(dse_core::CancelToken::current);
         while !pending.is_empty() {
+            // Safe point: between splits, never during one (a leased split runs to its end).
+            if let Err(e) = cancel.check(&format!(
+                "{label}: {} of {} splits completed",
+                out.completed.len(),
+                split_ids.len()
+            )) {
+                out.failure = Some(e);
+                break;
+            }
             out.polls += 1;
             let outcome = match self.poll_once(handler(), false).await {
                 Ok(o) => o,
@@ -816,7 +838,7 @@ impl ReaderRuntime {
                 Ok(ReaderStepOutcome::Completed { split_id, rows })
             }
             Err(err) => {
-                let retryable = !matches!(err, Error::InvalidInput(_));
+                let retryable = !matches!(err, Error::InvalidInput(_) | Error::Cancelled(_));
                 let reason = (!retryable).then(|| err.to_string());
                 let _ = self
                     .queue

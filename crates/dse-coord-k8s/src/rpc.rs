@@ -509,6 +509,7 @@ fn err_response(term: Option<u64>, err: LeaderOpError) -> Response {
                     "numeric overflow".into(),
                 ),
                 Error::Backend(m) => (StatusCode::INTERNAL_SERVER_ERROR, "backend", m),
+                Error::Cancelled(m) => (StatusCode::CONFLICT, "cancelled", m),
             };
             (
                 status,
@@ -1228,6 +1229,7 @@ async fn decode_response<Resp: DeserializeOwned>(
             "stale_token" => LeaderOpError::Core(Error::StaleToken),
             "busy" => LeaderOpError::Core(Error::Busy),
             "overflow" => LeaderOpError::Core(Error::Overflow),
+            "cancelled" => LeaderOpError::Core(Error::Cancelled(err.message)),
             _ => LeaderOpError::Core(Error::Backend(err.message)),
         });
     }

@@ -401,6 +401,17 @@ struct LeaseItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobCancelResponse {
+    id: u64,
+    state: String,
+    job_state: String,
+    kind: String,
+    table: String,
+    requested_by: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct JobsResponse {
     work_items: Vec<WorkItem>,
     leases: Vec<LeaseItem>,
@@ -1418,6 +1429,24 @@ async fn execute(
                         out,
                         &["KEY", "OWNER", "TOKEN", "STATUS", "EXPIRES"],
                         &l_rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            JobsAction::Cancel { id, reason } => {
+                let resp: JobCancelResponse = api
+                    .post_json(
+                        &format!("/api/v1/jobs/{id}/cancel"),
+                        &json!({ "reason": reason }),
+                    )
+                    .await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "cancel requested for job {} ({} on {}, {}); it stops at its next safe point",
+                        resp.id, resp.kind, resp.table, resp.job_state
                     )
                     .map_err(io_err)?;
                 }

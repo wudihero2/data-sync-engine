@@ -1728,6 +1728,8 @@ pub async fn run_reconcile(
         }
     }
     rep.keys_truncated = truncated;
+    // Last safe point: before holes are queued and the watermark is saved.
+    dse_core::check_cancelled(&format!("reconcile of {table} before saving its results"))?;
     if !serials.is_empty() {
         run_op(
             ctx,

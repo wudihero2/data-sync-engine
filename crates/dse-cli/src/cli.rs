@@ -447,6 +447,16 @@ pub enum SchedulesAction {
 #[derive(Debug, Subcommand)]
 pub enum JobsAction {
     List,
+    /// Ask a queued or running BatchIncr, Full, DataInit, Reconcile, DQ or Purge job to stop
+    /// at its next safe point (operator role; no approval needed). The job then fails as
+    /// cancelled: no swap, live untouched, watermark only over completed work.
+    Cancel {
+        /// Work item (split) id, as shown by `dse jobs list`.
+        id: u64,
+        /// Reason recorded in the cancel request and the audit log.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]

@@ -644,6 +644,12 @@ impl DorisPurgeClient {
                     if !approved.contains(plan.partition.name.as_str()) {
                         continue;
                     }
+                    // Safe point: between partitions. The bound was recorded before execution
+                    // (`execute_and_record_guard`), so stopping here is conservative.
+                    dse_core::check_cancelled(&format!(
+                        "purge of {}.{} between partitions",
+                        preview.database, preview.table
+                    ))?;
                     let Some(live) = live_map.get(&plan.partition.name) else {
                         report.skipped_partitions.push((
                             plan.partition.name.clone(),
@@ -730,6 +736,11 @@ impl DorisPurgeClient {
                     if max_batches.is_some_and(|m| report.batches >= u64::from(m)) {
                         break;
                     }
+                    // Safe point: between delete batches.
+                    dse_core::check_cancelled(&format!(
+                        "purge of {}.{} between delete batches",
+                        preview.database, preview.table
+                    ))?;
                     let probe_sql = sql::build_next_delete_batch_sql(
                         &preview.database,
                         &preview.table,

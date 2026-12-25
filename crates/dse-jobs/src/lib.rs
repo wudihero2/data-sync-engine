@@ -5,10 +5,16 @@
 //! `dse_core::traits::WorkQueue` without coupling to execution implementations.
 
 mod approval;
+pub mod cancel;
 
 pub use approval::{
     APPROVAL_RECORD_KEY_PREFIX, ApprovalRecord, ApprovalRecordStatus, approval_record_key,
     job_params_digest, record_approval, verify_approved_job,
+};
+
+pub use cancel::{
+    CancelRecord, CancelState, CancelWatcher, cancel_record_key, clear_cancel, ensure_cancellable,
+    is_cancellable, request_cancel,
 };
 
 use chrono::{DateTime, Utc};

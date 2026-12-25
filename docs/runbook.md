@@ -30,6 +30,23 @@
   - 常見鍵值：`leader`（Leader / Rebalancer 租約）、`lease:enum:{table}`（單表 CDC Enumerator 黏著租約）、`table:{table}:write`（寫入閘門的並行名額）與 `table:{table}:write:swap`（換表協調鎖）。
   - 每次接手租約，`token`（fencing token）必嚴格遞增；舊 pod 即使殘留也無法覆寫較高 `token` 的檢查點。
 
+#### 1.2.1 取消作業（cooperative cancel）
+
+operator 以上的角色可以取消排隊中或執行中的 BatchIncr、Full、DataInit（兩種）、Reconcile、DQ 與 Purge 作業，不需要審核：
+
+- 主控台：工作頁該列的「取消」按鈕。
+- API：`POST /api/v1/jobs/{id}/cancel`，body 可省略或帶 `{"reason": "..."}`，回 `202`。找不到排隊中或執行中的作業回 `404`；CdcStream、SwitchSource、Replay、RenameMetaColumns 不能這樣取消，回 `400`。
+- CLI：`dse jobs cancel <id> [--reason ...]`。
+
+取消要求存在 ConfigStore 的 `job_cancel:{id}`（PG、SQLite、Kubernetes、S3 都一樣）。每個 worker 每 5 秒（`DSE_CANCEL_POLL_INTERVAL_MS`）用一次批次讀取檢查它正在跑的作業；沒有作業在跑時不讀。作業只在安全點停止：split 之間、批次之間、換表之前，絕不在寫入或換表的中途。停止後的結果：
+
+- 工作項目變成 `failed`，原因以 `cancelled:` 開頭，不會重試，也不發 `DSE-012` 告警。
+- BatchIncr 的 watermark 只推進到已完成的連續視窗為止；Full 與 DataInit 不換表，Live 不受影響；Reconcile 不存 watermark、不排補讀；Purge 在動資料之前已記下界線，停在批次之間是保守的。
+- 已經開始換表的作業會等換表完成再結束（作業成功），取消要求記成 `moot`。
+- 紀錄狀態：`requested` →（worker 停下）`applied`，或（來不及）`moot`；重跑同一個工作項目會把還沒套用的要求改成 `cleared`。API、主控台寫 `job.cancel` 稽核紀錄。
+
+排程的 `overlap_policy: cancel_old` 呼叫同一個函式 `dse_jobs::request_cancel`。
+
 ### 1.3 叢集頁（Cluster `/cluster`）
 
 叢集頁呈現 `RuntimeInspector` 與 `WorkerRegistry` 的即時拓樸：

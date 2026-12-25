@@ -465,6 +465,7 @@ async fn steps(
     let deadline = tokio::time::Instant::now() + ctx.settings.catchup_timeout;
     let mut owner_gone_since: Option<tokio::time::Instant> = None;
     loop {
+        dse_core::check_cancelled(&format!("DataInit of {table} during catch-up"))?;
         let cp = same_epoch(ctx, table, epoch).await?;
         let caught_up = match time_target {
             Some((native, at_ms)) => match &cp.time_capture {
@@ -526,7 +527,10 @@ async fn steps(
     if latest > 0 {
         applier.apply_log_to_raw(&shadow(latest)).await?;
     }
-    // 4. Swap under the exclusive gate.
+    // 4. Swap under the exclusive gate. Last safe points: before the gate and once it is
+    // held; from the swap on a cancel waits and the job completes.
+    let cancel = dse_core::CancelToken::current();
+    cancel.check(&format!("DataInit of {table} before the swap"))?;
     let permit = ctx
         .write_gate
         .acquire_exclusive(
@@ -537,6 +541,7 @@ async fn steps(
         )
         .await?;
     let swapped = async {
+        cancel.check(&format!("DataInit of {table} before the swap"))?;
         lease.renew_now().await?;
         let cp = same_epoch(ctx, table, epoch).await?;
         let latest = log.max_batch_id(table).await?;
@@ -655,11 +660,22 @@ async fn write_snapshot(
         load_rows: load_rows(ctx),
     });
     let mut set = tokio::task::JoinSet::new();
+    // Spawned writers do not inherit the job's cancel scope: pass the token in.
+    let cancel = dse_core::CancelToken::current();
     for _ in 0..tasks {
         let job = Arc::clone(&job);
+        let cancel = cancel.clone();
         set.spawn(dse_source_oracle::inherit(async move {
             let mut rows = 0u64;
-            while let Some(piece) = job.gss.acquire() {
+            loop {
+                // Safe point: between pieces (a piece is written to its end).
+                cancel.check(&format!(
+                    "DataInit snapshot of {} between splits",
+                    job.schema.table
+                ))?;
+                let Some(piece) = job.gss.acquire() else {
+                    break;
+                };
                 match write_piece(&job, &piece).await {
                     Ok(n) => {
                         job.gss.finish(piece.id);

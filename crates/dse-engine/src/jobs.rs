@@ -1078,6 +1078,11 @@ impl FullJob {
             )));
         }
 
+        // Safe points: before taking the gate and once it is held, before the swap. From
+        // `swap_shadow` on the job is past its point of no return: a cancel then waits for the
+        // swap to finish and the job completes.
+        let cancel = dse_core::CancelToken::current();
+        cancel.check(&format!("before the swap of {}", cfg.table))?;
         let permit = write_gate
             .acquire_exclusive(
                 &cfg.table,
@@ -1086,6 +1091,10 @@ impl FullJob {
                 Duration::ZERO,
             )
             .await?;
+        if let Err(e) = cancel.check(&format!("before the swap of {}", cfg.table)) {
+            let _ = permit.release().await;
+            return Err(e);
+        }
 
         let swap_res = swap_target.swap_shadow(&cfg.table).await;
         let _ = permit.release().await;
@@ -1246,6 +1255,17 @@ impl DataInitCdcSession {
         write_gate: &WriteGate,
         clock: &dyn Clock,
     ) -> Result<DataInitPhase> {
+        // Safe point: each step before the swap starts. A step never stops halfway; after the
+        // swap (`PostSwapRewind`) the session always runs to `Done`.
+        if matches!(
+            self.phase,
+            DataInitPhase::Snapshotting | DataInitPhase::CatchUp | DataInitPhase::ReadyToSwap
+        ) {
+            dse_core::check_cancelled(&format!(
+                "DataInit {} in phase {:?}",
+                self.cfg.table, self.phase
+            ))?;
+        }
         match self.phase {
             DataInitPhase::Snapshotting => {
                 // The split leaves `pending_splits` only once it is written: an error here
