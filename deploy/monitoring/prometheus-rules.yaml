@@ -208,16 +208,8 @@ groups:
           summary: "Leader ({{ $labels.mode }}) stuck loading queue snapshot"
           description: "Verify metaStore reachability and snapshot integrity (docs/runbook.md 3.1)."
 
-      # No active leader in K8s/S3 leader-elected modes for 2 m stops dispatch.
-      - alert: DseLeaderMissing
-        expr: (sum(dse_leader) or vector(0)) == 0
-        for: 2m
-        labels:
-          severity: critical
-          dse_code: DSE-006
-        annotations:
-          summary: "No DSE worker holds coordination leadership"
-          description: "Check Lease object and worker election logs (docs/runbook.md 3.1)."
+      # DseLeaderMissing is k8s-only: see prometheus-rules-k8s.yaml (pg/local modes export no
+      # dse_leader series, so a mode-less rule would fire forever there).
 
       # dse-server metrics absent for 5 m blinds table-level lag and hole alerts.
       - alert: DseServerMetricsAbsent

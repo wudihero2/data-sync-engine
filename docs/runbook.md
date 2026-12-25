@@ -226,7 +226,7 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
 
 ### 3.2 獨立監控資產對應（`deploy/monitoring/`）
 
-非 Helm 環境可直接套用 [prometheus-rules.yaml](../deploy/monitoring/prometheus-rules.yaml) 與 [grafana-dashboard.json](../deploy/monitoring/grafana-dashboard.json)（Tier 0 單元測試 `scripts/tests/test_monitoring_metrics.py` 會在 `scripts/check.sh` 驗證所有指標名稱與程式碼匯出一致）。各告警對應的既有處置章節如下：
+非 Helm 環境可直接套用 [prometheus-rules.yaml](../deploy/monitoring/prometheus-rules.yaml)（`coordination.mode=k8s` 時再加上 [prometheus-rules-k8s.yaml](../deploy/monitoring/prometheus-rules-k8s.yaml)，內含只在 k8s 模式有意義的 `DseLeaderMissing`；pg／local 不要套用，否則會一直誤報）與 [grafana-dashboard.json](../deploy/monitoring/grafana-dashboard.json)（Tier 0 單元測試 `scripts/tests/test_monitoring_metrics.py` 會在 `scripts/check.sh` 驗證所有指標名稱與程式碼匯出一致）。各告警對應的既有處置章節如下：
 
 | 告警名稱 | 代碼 | 對應處置章節 |
 |---|---|---|
