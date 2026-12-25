@@ -180,6 +180,7 @@ fn full_cfg(table: &str, job_id: u64) -> FullJobConfig {
         readers: 4,
         snapshot_gss: true,
         fetch_rows: 1,
+        load_rows: 50,
     }
 }
 

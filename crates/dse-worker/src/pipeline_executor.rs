@@ -676,6 +676,12 @@ impl EngineSource for BoundedEngineSource {
         res
     }
 
+    fn gates_oracle_slots(&self) -> bool {
+        // Every read takes the local permit and, when configured, the renewed cluster
+        // `oracle:{source}` slot itself; readers must not take a second one.
+        true
+    }
+
     async fn split_cuts(&self, table: &str) -> Result<dse_engine::SplitCuts> {
         // Usually answered from the metadata cache the plan just filled; a miss reads the
         // dictionary, so it takes a slot like every other Oracle call.

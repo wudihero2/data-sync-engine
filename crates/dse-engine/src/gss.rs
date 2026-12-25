@@ -411,8 +411,9 @@ impl GssScheduler {
             origin: (cut_bound.clone(), cut),
             upper: old_upper.clone(),
             cursor: (cut_bound.clone(), cut),
-            // A block start or a key value: a cut at the thief's own lower end is fine.
-            at_origin: false,
+            // Nothing read yet: a cut must leave the thief at least one unit (a cut at its
+            // lower end would hand the whole piece to the next thief and do no work).
+            at_origin: true,
             in_flight: None,
             step: 1,
             density: s.density,
@@ -778,6 +779,24 @@ mod tests {
                 upper: Some(Value::from(1700)),
             }
         );
+    }
+
+    /// Review rv-gss #3: a thief piece nobody has started reading cannot be stolen whole.
+    #[test]
+    fn an_unstarted_thief_piece_keeps_at_least_one_unit() {
+        let s = GssScheduler::new(
+            vec![rowid_split(1, (0, 0), (2, 0), 4)],
+            SplitCuts::RowId,
+            cfg(),
+        );
+        let l = s.acquire().unwrap();
+        s.next_step(l.id).unwrap(); // [0, 1) in flight
+        let t = s.acquire().unwrap();
+        assert_eq!(t.stolen.as_ref().map(|x| x.thief), Some(t.id));
+        // The thief [1, 2) is one unit and unstarted: nothing to give away.
+        assert!(s.acquire().is_none(), "a 100 % steal of an unstarted piece");
+        assert_eq!(s.stats().subdivisions, 1);
+        assert!(s.next_step(t.id).is_some(), "the thief keeps its unit");
     }
 
     #[test]

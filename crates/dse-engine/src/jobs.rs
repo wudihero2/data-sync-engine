@@ -269,6 +269,9 @@ impl BatchIncrJob {
         let ids: Vec<u64> = split_ids.iter().map(|(id, _)| *id).collect();
         let label = format!("BatchIncr {} job {}", cfg.table, cfg.job_id);
 
+        let reader = &reader
+            .clone()
+            .with_source_gated_oracle(source.gates_oracle_slots());
         let drain = reader
             .drain_splits(&label, &ids, || {
                 let source_c = Arc::clone(&source);
@@ -405,6 +408,9 @@ pub struct FullJobConfig {
     pub snapshot_gss: bool,
     /// Source fetch batch rows (a GSS cut leaves the thief at least two batches).
     pub fetch_rows: u64,
+    /// Rows per shadow Stream Load: a step is streamed and loaded in chunks of this size, so
+    /// memory stays at about `readers` x `load_rows` rows whatever the split size.
+    pub load_rows: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -487,11 +493,11 @@ impl FullJob {
         let epoch = cfg.epoch;
         let src_name = source.source_name().to_string();
         let snapshot_seq = cfg.schema.snapshot_seq(epoch)?;
+        let load_rows = cfg.load_rows.max(1);
         let step = |split: Split, attempt: u32, index: u32| {
             let (source, raw_writer) = (Arc::clone(source), Arc::clone(raw_writer));
             let src_name = src_name.clone();
             async move {
-                let batches = source.read_split_all(&split).await?;
                 let w = DirectWrite {
                     schema: &cfg.schema,
                     target: RawTarget::Shadow,
@@ -502,20 +508,46 @@ impl FullJob {
                     worker: &cfg.worker_id,
                     now_ms: source.current_time_ms(),
                 };
-                // A fresh label per attempt and step: a retried piece rewrites its rows with
-                // the same key and sequence, which the unique-key raw table merges.
-                let Some(batch) = w.build(
-                    format!("{}_full_{}_s{index}_a{attempt}", cfg.table, split.id),
-                    Some(split.id),
-                    &batches,
-                    |b| Ok(vec![snapshot_seq; b.num_rows()]),
-                )?
-                else {
-                    return Ok(0);
-                };
-                raw_writer.write_raw(&batch).await
+                // Streamed in loads of about `load_rows` rows: memory stays bounded whatever
+                // the step size (an unsteppable split is a whole split). A fresh label per
+                // attempt, step and chunk: a retried piece rewrites its rows with the same key
+                // and sequence, which the unique-key raw table merges.
+                let mut reader = source.open_reader();
+                let (mut parts, mut buffered, mut chunk, mut written) = (Vec::new(), 0, 0u32, 0);
+                let mut eof = false;
+                while !eof {
+                    match reader.read(&split).await? {
+                        Some(b) if b.num_rows() == 0 => continue,
+                        Some(b) => {
+                            buffered += b.num_rows();
+                            parts.push(b);
+                            if buffered < load_rows {
+                                continue;
+                            }
+                        }
+                        None => eof = true,
+                    }
+                    let label = format!(
+                        "{}_full_{}_s{index}_c{chunk}_a{attempt}",
+                        cfg.table, split.id
+                    );
+                    let batches = std::mem::take(&mut parts);
+                    buffered = 0;
+                    if let Some(batch) = w.build(label, Some(split.id), &batches, |b| {
+                        Ok(vec![snapshot_seq; b.num_rows()])
+                    })? {
+                        written += raw_writer.write_raw(&batch).await?;
+                        chunk += 1;
+                    }
+                }
+                Ok(written)
             }
         };
+        // A source that takes the `oracle:{source}` slot itself must not get a second one
+        // from the readers (readers == limit would wait for each other until the slot TTL).
+        let reader = &reader
+            .clone()
+            .with_source_gated_oracle(source.gates_oracle_slots());
         let drain = reader.drain_pieces(label, &sched, readers, step).await;
         let stats = sched.stats();
         if let Some(e) = &drain.failure {

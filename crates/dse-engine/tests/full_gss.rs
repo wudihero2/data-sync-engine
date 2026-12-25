@@ -121,6 +121,7 @@ async fn run_full(gss: bool, readers: usize, oracle_limit: usize) -> Run {
         readers,
         snapshot_gss: gss,
         fetch_rows: 10,
+        load_rows: 50,
     };
     let started = tokio::time::Instant::now();
     let r = FullJob::run_to_completion(

@@ -337,9 +337,53 @@ pub struct RowIdSource {
     batch_rows: usize,
     pub statements: Arc<std::sync::atomic::AtomicUsize>,
     plan: Vec<dse_core::Split>,
+    gate: Option<OracleGate>,
+}
+
+/// A source-side `oracle:{source}` slot, taken per statement (as the worker's bounded source).
+#[derive(Clone)]
+struct OracleGate {
+    limiter: Arc<dyn dse_core::traits::ConcurrencyLimiter>,
+    owner: String,
+    limit: usize,
+    ttl: std::time::Duration,
+}
+
+impl OracleGate {
+    /// Waits (polling) until a slot is free, as the worker's bounded source does.
+    async fn acquire(&self) -> Result<dse_core::traits::Lease> {
+        loop {
+            if let Some(l) = self
+                .limiter
+                .acquire("oracle:ROWID_FAKE", &self.owner, self.limit, self.ttl)
+                .await?
+            {
+                return Ok(l);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
 }
 
 impl RowIdSource {
+    /// Every statement takes an `oracle:ROWID_FAKE` slot of `limiter` itself (released at its
+    /// end) and [`crate::traits::EngineSource::gates_oracle_slots`] says so.
+    pub fn with_oracle_gate(
+        mut self,
+        limiter: Arc<dyn dse_core::traits::ConcurrencyLimiter>,
+        owner: &str,
+        limit: usize,
+        ttl: std::time::Duration,
+    ) -> Self {
+        self.gate = Some(OracleGate {
+            limiter,
+            owner: owner.into(),
+            limit,
+            ttl,
+        });
+        self
+    }
+
     /// `plan_snapshot_splits` returns `splits` (for jobs that plan through the source).
     pub fn with_plan(mut self, splits: Vec<dse_core::Split>) -> Self {
         self.plan = splits;
@@ -367,6 +411,7 @@ impl RowIdSource {
             batch_rows: batch_rows.max(1),
             statements: Arc::default(),
             plan: Vec::new(),
+            gate: None,
         }
     }
 
@@ -382,6 +427,8 @@ struct RowIdReader {
     batch_rows: usize,
     statements: Arc<std::sync::atomic::AtomicUsize>,
     queue: Option<std::collections::VecDeque<Row>>,
+    gate: Option<OracleGate>,
+    slot: Option<dse_core::traits::Lease>,
 }
 
 fn rowid_in(payload: &dse_core::SplitPayload, rid: &str) -> Result<bool> {
@@ -411,6 +458,9 @@ impl dse_core::traits::Source for RowIdReader {
 
     async fn read(&mut self, split: &dse_core::Split) -> Result<Option<RecordBatch>> {
         if self.queue.is_none() {
+            if let Some(g) = &self.gate {
+                self.slot = Some(g.acquire().await?);
+            }
             let n = self
                 .statements
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -433,6 +483,9 @@ impl dse_core::traits::Source for RowIdReader {
         let q = self.queue.as_mut().expect("statement open");
         if q.is_empty() {
             self.queue = None;
+            if let (Some(g), Some(l)) = (&self.gate, self.slot.take()) {
+                g.limiter.release(&l).await?;
+            }
             return Ok(None);
         }
         let take = q.len().min(self.batch_rows);
@@ -457,7 +510,12 @@ impl crate::traits::EngineSource for RowIdSource {
             batch_rows: self.batch_rows,
             statements: Arc::clone(&self.statements),
             queue: None,
+            gate: self.gate.clone(),
+            slot: None,
         })
+    }
+    fn gates_oracle_slots(&self) -> bool {
+        self.gate.is_some()
     }
     async fn split_cuts(&self, _: &str) -> Result<crate::gss::SplitCuts> {
         Ok(self.cuts.clone())

@@ -441,6 +441,90 @@ impl Default for SplitRetryPolicy {
     }
 }
 
+/// A limiter slot held by a reader: renewed every `ttl / 3` while held (a piece of up to 8
+/// steps with retries can outlast the TTL), released by [`Self::release`] or on drop (a
+/// dropped drain frees its slots at once instead of at the TTL).
+struct HeldSlot {
+    limiter: Arc<dyn ConcurrencyLimiter>,
+    lease: Option<Lease>,
+    renew: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HeldSlot {
+    fn hold(limiter: &Arc<dyn ConcurrencyLimiter>, lease: Lease, ttl: Duration) -> Self {
+        let (l, renewed) = (Arc::clone(limiter), lease.clone());
+        let every = (ttl / 3).max(Duration::from_millis(50));
+        let renew = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                if l.renew(&renewed, ttl).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            limiter: Arc::clone(limiter),
+            lease: Some(lease),
+            renew: Some(renew),
+        }
+    }
+
+    async fn release(mut self) {
+        if let Some(t) = self.renew.take() {
+            t.abort();
+        }
+        if let Some(l) = self.lease.take() {
+            let _ = self.limiter.release(&l).await;
+        }
+    }
+
+    /// Stop renewing and keep the slot until its TTL (a simulated crash).
+    fn abandon(mut self) {
+        if let Some(t) = self.renew.take() {
+            t.abort();
+        }
+        self.lease = None;
+    }
+}
+
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        if let Some(t) = self.renew.take() {
+            t.abort();
+        }
+        if let Some(l) = self.lease.take() {
+            let limiter = Arc::clone(&self.limiter);
+            if let Ok(h) = tokio::runtime::Handle::try_current() {
+                h.spawn(async move {
+                    let _ = limiter.release(&l).await;
+                });
+            }
+        }
+    }
+}
+
+/// The slots one reader holds while it reads: Doris always, Oracle unless the source takes it.
+struct ReaderSlots {
+    oracle: Option<HeldSlot>,
+    doris: HeldSlot,
+}
+
+impl ReaderSlots {
+    async fn release(self) {
+        self.doris.release().await;
+        if let Some(o) = self.oracle {
+            o.release().await;
+        }
+    }
+
+    fn abandon(self) {
+        self.doris.abandon();
+        if let Some(o) = self.oracle {
+            o.abandon();
+        }
+    }
+}
+
 /// Shared state of the readers of one [`ReaderRuntime::drain_pieces`].
 #[derive(Default)]
 struct PieceDrainState {
@@ -506,6 +590,8 @@ pub struct ReaderRuntime {
     lease_ttl: Duration,
     shutdown: ShutdownSignal,
     retry: SplitRetryPolicy,
+    /// The source takes the `oracle:{source}` slot itself ([`crate::EngineSource::gates_oracle_slots`]).
+    source_gates_oracle: bool,
 }
 
 impl ReaderRuntime {
@@ -525,7 +611,15 @@ impl ReaderRuntime {
             lease_ttl,
             shutdown,
             retry: SplitRetryPolicy::default(),
+            source_gates_oracle: false,
         }
+    }
+
+    /// `true`: the source takes (and renews) the `oracle:{source}` slot around each read, so
+    /// readers take only the Doris slot; `oracle_limit` still caps the number of readers.
+    pub fn with_source_gated_oracle(mut self, on: bool) -> Self {
+        self.source_gates_oracle = on;
+        self
     }
 
     /// Replace the wait / retry bounds of [`Self::drain_splits`].
@@ -662,47 +756,27 @@ impl ReaderRuntime {
         }
 
         // Acquire Oracle & Doris concurrency slots before pulling work
-        let Some(ora_slot) = self
-            .limiter
-            .acquire(
-                &self.concurrency.oracle_scope,
-                &self.worker_id,
-                self.concurrency.oracle_limit,
-                self.concurrency.slot_ttl,
-            )
-            .await?
-        else {
+        let Some(slots) = self.acquire_reader_slots().await? else {
             return Ok(ReaderStepOutcome::ConcurrencySaturated);
         };
 
-        let dor_slot = match self
-            .limiter
-            .acquire(
-                &self.concurrency.doris_scope,
-                &self.worker_id,
-                self.concurrency.doris_limit,
-                self.concurrency.slot_ttl,
-            )
-            .await?
-        {
-            Some(l) => l,
-            None => {
-                let _ = self.limiter.release(&ora_slot).await;
-                return Ok(ReaderStepOutcome::ConcurrencySaturated);
+        let leased = match self.queue.lease(&self.worker_id, 1, self.lease_ttl).await {
+            Ok(l) => l,
+            Err(e) => {
+                slots.release().await;
+                return Err(e);
             }
         };
-
-        let leased = self.queue.lease(&self.worker_id, 1, self.lease_ttl).await?;
         let Some(item) = leased.into_iter().next() else {
-            let _ = self.limiter.release(&dor_slot).await;
-            let _ = self.limiter.release(&ora_slot).await;
+            slots.release().await;
             return Ok(ReaderStepOutcome::Idle);
         };
 
         let split_id = item.split.id;
         if simulate_crash {
-            // Simulate sudden worker crash: release local resources? No—slots & split lease
-            // expire naturally via TTL so another pod recovers!
+            // Simulate sudden worker crash: slots & split lease expire naturally via TTL so
+            // another pod recovers.
+            slots.abandon();
             return Ok(ReaderStepOutcome::Failed {
                 split_id,
                 retryable: true,
@@ -710,8 +784,7 @@ impl ReaderRuntime {
         }
 
         let res = handler(item.split).await;
-        let _ = self.limiter.release(&dor_slot).await;
-        let _ = self.limiter.release(&ora_slot).await;
+        slots.release().await;
 
         match res {
             Ok(rows) => {
@@ -780,27 +853,42 @@ impl ReaderRuntime {
         }
     }
 
-    async fn acquire_reader_slots(&self) -> Result<Option<(Lease, Lease)>> {
+    /// The Oracle slot (unless the source takes it itself) and the Doris slot of one reader;
+    /// `None` if either scope is full.
+    async fn acquire_reader_slots(&self) -> Result<Option<ReaderSlots>> {
         let c = &self.concurrency;
-        let Some(ora) = self
-            .limiter
-            .acquire(&c.oracle_scope, &self.worker_id, c.oracle_limit, c.slot_ttl)
-            .await?
-        else {
-            return Ok(None);
+        let oracle = if self.source_gates_oracle {
+            None
+        } else {
+            match self
+                .limiter
+                .acquire(&c.oracle_scope, &self.worker_id, c.oracle_limit, c.slot_ttl)
+                .await?
+            {
+                Some(l) => Some(HeldSlot::hold(&self.limiter, l, c.slot_ttl)),
+                None => return Ok(None),
+            }
         };
-        match self
+        // On `None` or an error, a held Oracle slot is released by its drop.
+        let doris = self
             .limiter
             .acquire(&c.doris_scope, &self.worker_id, c.doris_limit, c.slot_ttl)
-            .await
-        {
-            Ok(Some(dor)) => Ok(Some((ora, dor))),
+            .await;
+        match doris {
+            Ok(Some(l)) => Ok(Some(ReaderSlots {
+                oracle,
+                doris: HeldSlot::hold(&self.limiter, l, c.slot_ttl),
+            })),
             Ok(None) => {
-                let _ = self.limiter.release(&ora).await;
+                if let Some(o) = oracle {
+                    o.release().await;
+                }
                 Ok(None)
             }
             Err(e) => {
-                let _ = self.limiter.release(&ora).await;
+                if let Some(o) = oracle {
+                    o.release().await;
+                }
                 Err(e)
             }
         }
@@ -833,7 +921,7 @@ impl ReaderRuntime {
                 return;
             }
             st.polls.fetch_add(1, Ordering::Relaxed);
-            let (ora, dor) = match self.acquire_reader_slots().await {
+            let slots = match self.acquire_reader_slots().await {
                 Err(e) => {
                     st.fail(e);
                     return;
@@ -869,26 +957,35 @@ impl ReaderRuntime {
                 None => None,
                 Some(l) => Some(self.read_piece(label, sched, st, l, step).await),
             };
-            let _ = self.limiter.release(&dor).await;
-            let _ = self.limiter.release(&ora).await;
-            st.running.fetch_sub(1, Ordering::SeqCst);
-            let (Some(l), Some(res)) = (lease, res) else {
-                return; // nothing left to read or cut
-            };
-            match res {
-                Ok(rows) => {
+            // Record the piece before this reader stops counting as running: a waiting sibling
+            // that sees neither progress nor a running reader fails the drain.
+            let done = match (&lease, &res) {
+                (Some(l), Some(Ok(rows))) => {
                     sched.finish(l.id);
                     st.completed
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(l.id, rows);
+                        .insert(l.id, *rows);
                     st.progress.fetch_add(1, Ordering::SeqCst);
-                    (waits, backoff) = (0, policy.initial_backoff);
+                    true
                 }
-                Err(e) => {
+                (Some(l), Some(Err(_))) => {
                     sched.release(l.id);
+                    false
+                }
+                _ => false,
+            };
+            slots.release().await;
+            st.running.fetch_sub(1, Ordering::SeqCst);
+            match res {
+                None => return, // nothing left to read or cut
+                Some(Err(e)) => {
                     st.fail(e);
                     return;
+                }
+                Some(Ok(_)) => {
+                    debug_assert!(done);
+                    (waits, backoff) = (0, policy.initial_backoff);
                 }
             }
         }
@@ -916,6 +1013,13 @@ impl ReaderRuntime {
             let res: Result<()> = async {
                 while let Some(s) = sched.next_step(lease.id) {
                     if st.stop.load(Ordering::SeqCst) {
+                        return Err(Error::Backend(format!("{label}: stopped")));
+                    }
+                    if self.shutdown.is_shutdown() {
+                        st.fail(Error::Backend(format!(
+                            "{label}: shutdown with {} pieces completed",
+                            st.completed_len()
+                        )));
                         return Err(Error::Backend(format!("{label}: stopped")));
                     }
                     rows += step(s, attempt, index).await?;

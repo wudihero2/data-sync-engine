@@ -141,6 +141,9 @@ impl EngineSource for PrefetchSource {
     async fn split_cuts(&self, table: &str) -> Result<dse_engine::SplitCuts> {
         self.inner.split_cuts(table).await
     }
+    fn gates_oracle_slots(&self) -> bool {
+        self.inner.gates_oracle_slots()
+    }
     async fn reconcile_cdc_distinct_count(&self, table: &str, a: u64, b: u64) -> Result<u64> {
         self.inner.reconcile_cdc_distinct_count(table, a, b).await
     }

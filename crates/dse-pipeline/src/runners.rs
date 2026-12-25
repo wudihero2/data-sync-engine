@@ -437,6 +437,7 @@ fn full_config(
         readers: parallelism,
         snapshot_gss: ctx.settings.snapshot_gss,
         fetch_rows: ctx.settings.batch_rows,
+        load_rows: crate::datainit::load_rows(ctx),
     }
 }
 
