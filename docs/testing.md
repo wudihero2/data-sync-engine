@@ -99,6 +99,36 @@ The same crate runs two more lints in that command:
 
 Each lint takes about 2 seconds. See [Doris and sqlx SQL audit](doris-sql-audit.md).
 
+### Oracle load profile and baseline diff (Tier 0 and Tier 1)
+
+Every change to SQL that DSE sends to Oracle must be measured before and after. Large differences go to the user (see [load safety](load-safety.md), "Oracle session 標記與負載剖析").
+
+* `scripts/it.sh --chunk oracle-source --oracle-profile` runs the chunk as usual. For each Oracle step, `with-oracle-users.sh` runs `scripts/oracle-load-profile.sh` three ways: a `V$SQL` snapshot before the step, one bounded read every 15 s while the step runs (`DSE_IT_ORACLE_PROFILE_INTERVAL`), and one after it, before the step's users are dropped. Each read goes through `docker exec … sqlplus / as sysdba`, so it reads no password. A read returns at most 3,000 child cursors, with the `V$SQL_PLAN` steps as a scalar subquery, and takes about 1 s. The step's profile is the per-cursor delta between the snapshot and the latest sample that still holds the cursor. Two problems made one read at the end unreliable. Statements on public objects (`DUAL`, `V$` and `DBA_` views) share a cursor with earlier runs, and that cursor keeps the first run's `PARSING_SCHEMA_NAME`. Cursors on tables the tests drop also leave the shared pool at unpredictable times: two runs of the same code kept 20 and 70 cursors. The reads therefore cover the step's reader users, cursors parsed by earlier `DSE_IT_*` users and cursors with `MODULE = 'dse'`. Fixture SQL of the step's owner that hits such a shared cursor is counted too. The machine-wide runner lock keeps other runs out of the delta. The sampler adds no wall time (`oracle-source` takes 17 to 30 s, `pipeline-time` 110 to 145 s, with or without profiling). The runner combines the steps of a chunk into `logs/oracle-profile-<chunk>.json` (set `DSE_IT_LOG_DIR` to write elsewhere) and diffs it against `docs/bench/oracle-load-baseline.json` into `logs/oracle-profile-<chunk>.diff.md`. The diff is report-only by default. `--strict` fails the run when any statement is flagged. Only the outermost users of nested runners (`as-mfgb.sh`) are profiled.
+* Each statement is keyed by `dse:<name>` when its text carries a fixed `/* dse:<name> */` tag. Otherwise it is keyed by a hash of the normalized text: whitespace is collapsed, and the random parts of `DSE_IT_<R>_*` accounts, hex test-table suffixes and `SYS_P<n>` names are replaced. The profile records executions, parse calls, loads (hard parses), buffer gets, disk reads, CPU and elapsed time, rows, the plan steps (`operation options owner.object`), the modules, and the largest number of SQL_IDs under one `FORCE_MATCHING_SIGNATURE`. Oracle's recursive dynamic-sampling SQL (`OPT_DYN_SAMP`) is counted but not keyed.
+* `scripts/oracle-load-diff.py BASE NEW [--chunk C] [--all]` prints a Markdown table and exits 1 when it flags something. The flags:
+  * `GETS`: buffer gets per execution above 2× the base and at least 50 more, with at least 2 executions on both sides. A rise that comes with more hard parses per execution is noted, not flagged, because the hard parse's recursive dictionary gets are charged to the cursor.
+  * `CPU`: CPU per execution above 3× the base and at least 10 ms more, judged only with at least 5 executions on both sides. Two runs of the same code differed up to 10× in CPU on statements run 2 or 3 times.
+  * `FULLSCAN`: a plan gains `TABLE ACCESS FULL` or `INDEX FAST FULL SCAN` on a non-dictionary object where the base used index or ROWID access.
+  * `NEW`: a statement with no baseline.
+  * `LITERAL`: several SQL_IDs under one signature where the base had none.
+
+  Exit status 2 means bad input.
+* Measured noise: two runs of the base code, same fixture data, gave 0 flags in `oracle-dq`, `oracle-reconcile` and `oracle-source`. `pipeline-time` gave one `FULLSCAN`: the time-capture settle query on the `TM_*` table used an index range scan in one run and an index fast full scan in the other (1 of 4 runs). This is not masked, because the same bind-peeking flip can happen on a large production queue table. See [Oracle load baseline](bench/oracle-load-baseline.md), "Settle query plan flip". The time-capture range statements now carry an index range-scan hint (same section, "Fix"), so a `FULLSCAN` on them is a regression.
+* Tier 0: `python3 -m unittest scripts/tests/test_oracle_load_diff.py` (part of `scripts/check.sh`, well under 1 s) covers every flag, the floors, the folding of random names, the CSV parsing and the combining of steps.
+
+**Refreshing the baseline.** The baseline covers `oracle-source`, `oracle-reconcile`, `oracle-dq` and `pipeline-time` on the standard fixture data (`DSE_IT_SHORT=1`). Refresh it only when a reviewed change moves the numbers on purpose, and state the reason and the flagged statements in the commit message (for example `Oracle load baseline: refresh after <change>; GETS on dse:cdc_tail 12→25/exec, reviewed because …`):
+
+```sh
+for c in oracle-source oracle-reconcile oracle-dq pipeline-time; do DSE_IT_LOG_DIR=logs/run1 scripts/it.sh --chunk "$c" --oracle-profile; done
+# Run the loop twice (DSE_IT_LOG_DIR=logs/run1, then logs/run2); combine per chunk, then merge.
+for c in oracle-source oracle-reconcile oracle-dq pipeline-time; do
+  python3 scripts/oracle_load_profile.py combine --name "$c" logs/run1/oracle-profile-$c.json logs/run2/oracle-profile-$c.json > logs/oracle-profile-$c.json
+done
+python3 scripts/oracle_load_profile.py merge logs/oracle-profile-{oracle-source,oracle-reconcile,oracle-dq,pipeline-time}.json > docs/bench/oracle-load-baseline.json
+```
+
+**What workers attach to their reports.** Any change to SQL sent to Oracle runs the affected chunks with `--oracle-profile` on the base branch and on the change. Attach `scripts/oracle-load-diff.py base.json new.json --all` for the changed statements: executions, buffer gets/exec, CPU us/exec, rows/exec, hard parses and plan. Call out every flag, and any rise above 2× in buffer gets or CPU per execution, even when it stays under the floor. Statements that only some runs execute (timing-dependent CDC polls) show up as `NEW` or gone. Check their text before calling them a regression.
+
 ### Swap receipts (Tier 0)
 
 `crates/dse-pipeline/tests/swap_receipt.rs` runs offline with FakeOracle and FakeDoris under `cargo test`. It was added after the audit above and is not in its count. It covers a DataInit whose swap commits but whose acknowledgement is lost: the retry completes with no second rebuild and the same backup count. A crash before the swap makes the retry rebuild and swap exactly once. An older backup on `X__shadow` is never taken as this job's swap. A Full with a lost acknowledgement also completes on retry. The unit tests in `crates/dse-pipeline/src/swap_receipt.rs` check the match rule and the per-table bound, and `crates/dse-sink-doris/src/swap.rs` checks the marker parsing.

@@ -83,7 +83,7 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
  GROUP BY 1
 ```
 
-這條查詢走 `INDEX RANGE SCAN`，只讀索引，不回表。拿查到的筆數和 ledger 比：
+這條查詢走 `INDEX RANGE SCAN`，只讀索引，不回表。四條依時間窗口讀 queue table 的查詢（結算計數、ROWID 清單、快速路徑讀取、範圍估計）都帶固定的 hint：`TIMESTAMP` / `DATE` 用 `/*+ INDEX_RS_ASC(q ("CDC_CREATED_AT")) */`，`TIMESTAMP WITH TIME ZONE` 用 `/*+ INDEX_RS_ASC(q) */`（索引實際建在隱藏的 `SYS_EXTRACT_UTC` 欄位上，指定欄位的 hint 會被忽略），`WITH LOCAL TIME ZONE` 不加（它的條件用不到 range scan）。這樣游標就算第一次 parse 時窗口涵蓋整張表，或統計資料缺少、過期，也不會固定成全表掃描。量測見 [Oracle load baseline](bench/oracle-load-baseline.md)。索引必須 visible 且 usable，否則 attach 和 preflight（`created_at_index`）會拒絕。拿查到的筆數和 ledger 比：
 
 - **Oracle 比 ledger 多**：有晚 commit 的列。
   1. 讀這個時間桶的 `ROWID` 清單（也是只讀索引）。

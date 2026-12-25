@@ -1,6 +1,7 @@
 //! Oracle source connection configuration, session initialization, and identifier validation.
 
 use crate::session::{CircuitBreaker, SessionIo, acquire_with_retry, on_acquire, on_release};
+use crate::session_label::{LabelSink, SessionLabel, apply_label, current_session_label};
 use crate::tz::parse_iana_tz;
 use chrono_tz::Tz;
 use dse_core::traits::SecretProvider;
@@ -164,6 +165,18 @@ pub fn quote_ident(raw: &str) -> Result<String> {
     Ok(format!("\"{}\"", validate_ident(raw)?))
 }
 
+impl LabelSink for oracle::Connection {
+    fn set_module(&self, module: &str) -> bool {
+        oracle::Connection::set_module(self, module).is_ok()
+    }
+    fn set_action(&self, action: &str) -> bool {
+        oracle::Connection::set_action(self, action).is_ok()
+    }
+    fn set_client_identifier(&self, id: &str) -> bool {
+        oracle::Connection::set_client_identifier(self, id).is_ok()
+    }
+}
+
 type SharedPool = Arc<std::sync::Mutex<Option<(String, oracle::pool::Pool)>>>;
 
 /// Pool session tag: sessions carrying it already ran [`init_session`].
@@ -234,12 +247,20 @@ impl OracleConnector {
         let limit = self.pool_limit;
         let stmt_cache = self.config.stmt_cache_size;
         let tz = self.tz;
+        let label = current_session_label();
         acquire_with_retry(&self.breaker, "pooled checkout", CONNECT_RETRIES, || {
-            let (state, password, user, dsn) =
-                (state.clone(), password.clone(), user.clone(), dsn.clone());
+            let (state, password, user, dsn, label) = (
+                state.clone(),
+                password.clone(),
+                user.clone(),
+                dsn.clone(),
+                label.clone(),
+            );
             async move {
                 tokio::task::spawn_blocking(move || {
-                    pool_get(&state, &password, &user, &dsn, limit, stmt_cache, tz)
+                    pool_get(
+                        &state, &password, &user, &dsn, limit, stmt_cache, tz, &label,
+                    )
                 })
                 .await
                 .map_err(|e| format!("Oracle checkout task: {e}"))?
@@ -264,15 +285,18 @@ impl OracleConnector {
         let dsn = self.config.dsn.clone();
         let stmt_cache = self.config.stmt_cache_size;
         let tz = self.tz;
+        let label = current_session_label();
         let what = format!("connect to '{dsn}'");
         acquire_with_retry(&self.breaker, &what, CONNECT_RETRIES, || {
-            let (u, p, d) = (user.clone(), password.clone(), dsn.clone());
+            let (u, p, d, label) = (user.clone(), password.clone(), dsn.clone(), label.clone());
             async move {
                 tokio::task::spawn_blocking(move || {
                     let conn = oracle::Connector::new(&u, &p, &d)
                         .stmt_cache_size(stmt_cache)
                         .connect()
                         .map_err(|e| e.to_string())?;
+                    // Piggybacked on the init block below: no extra round trip.
+                    apply_label(&conn, &label);
                     init_session(&conn, tz).map_err(|e| e.to_string())?;
                     Ok(OracleSession(conn))
                 })
@@ -293,6 +317,7 @@ fn pool_get(
     limit: u32,
     stmt_cache: u32,
     tz: Tz,
+    label: &SessionLabel,
 ) -> std::result::Result<OracleCheckout, String> {
     let pool = {
         let mut slot = state
@@ -322,6 +347,9 @@ fn pool_get(
         .get_with_options(&oracle::pool::PoolOptions::new().tag(tag.clone()))
         .map_err(|e| e.to_string())?;
     let found = conn.tag_found();
+    // Once per checkout, client side only: the attributes ride on the operation's first
+    // call (or on the init block of a new session), so labelling adds no round trip.
+    apply_label(&conn, label);
     let checkout = OracleCheckout::new(Arc::new(conn), Some(pool), tz).with_tag(tag);
     if let Err(e) = on_acquire(found, &checkout.session_io()) {
         // Never hand out (or pool) a half-initialised session.

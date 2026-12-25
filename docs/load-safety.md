@@ -39,6 +39,16 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - 測試（Tier 0，`cargo test -p dse-source-oracle --lib session`）：`pooled_checkout_inits_session_once_and_skips_read_rollback`、`oracle_circuit_breaker_prevents_00018_retry_storm`、`table_meta_cache_deduplicates_concurrent_lookups`、`effective_fetch_array_size_clamps_wide_rows` 等，全部使用計數假物件與 `start_paused`，合計 < 1 s。
 - 新增的 SQL 只有 session 初始化區塊（每個時區一種文字，無 bind 值）；`fetch_extents` 的 SQL 文字不變。
 
+### Oracle session 標記與負載剖析（ORA-LOAD）
+
+- **每個 DSE session 都標記**：`MODULE = 'dse'`、`ACTION = <job kind>`（`cdc_stream`、`batch_incr`、`full`、`data_init`、`switch_source`、`replay`、`reconcile`、`dq`、`purge`、`rename_meta_columns`；enumerator tick 為 `enumerate`，共用的 grouped change probe 為 `cdc_probe`，不在 job 範圍內的呼叫為 `default`）、`CLIENT_IDENTIFIER = <worker id>`。實作在 `dse-source-oracle` `session_label.rs`：worker 在每個 job（`execute_split`）與 enumerator tick 外層設定 Tokio task-local，`OracleConnector::checkout()`／`connect()` 在取得 session 時讀取並設定。
+- **不增加往返、不增加 SQL**：這三個值是 OCI end-to-end 屬性（`dpiConn_setModule`／`setAction`／`setClientIdentifier`），效果等同 `DBMS_APPLICATION_INFO.SET_MODULE`／`DBMS_SESSION.SET_IDENTIFIER`，但不是 SQL：不進 `V$SQL`、沒有常數、不需要 bind，而是夾帶在 session 下一個本來就要送出的呼叫上（新 session 為初始化區塊，重用的 session 為操作的第一條 SQL）。每次 checkout 設定一次，從不逐條 statement 設定。前後剖析對照見 `docs/bench/oracle-load-baseline.md`。
+- 長度上限：`ACTION` 32 bytes、`CLIENT_IDENTIFIER` 64 bytes，超過在字元邊界截斷。設定失敗只忽略（診斷用途，絕不讓資料操作失敗）。
+- `tokio::spawn` 不會傳遞 task-local：job 內並行讀取的 task（`datainit.rs`、`stream.rs` 的 reader）用 `dse_source_oracle::inherit` 包起來。新增 spawn 的 Oracle 呼叫端也要這樣做，否則 `ACTION` 會是 `default`（`MODULE` 仍為 `dse`）。
+- 注意：`V$SQL.MODULE`／`ACTION` 記錄的是**第一次 hard parse** 該 cursor 的 session 的值，同一條 SQL 被不同 job 共用時只看得到第一個；要按 job 分攤請用 ASH（`V$ACTIVE_SESSION_HISTORY`／`DBA_HIST_ACTIVE_SESS_HISTORY` 的 `MODULE`、`ACTION`、`CLIENT_ID`）。
+- **改動送往 Oracle 的 SQL 必須前後對照**：用 `scripts/it.sh --chunk <chunk> --oracle-profile` 量測，與 `docs/bench/oracle-load-baseline.json` 比對每條 statement 的 buffer gets／execution、CPU／execution、rows／execution、執行計畫與 hard parse；差異大（buffer gets 或 CPU 超過 2 倍、改成全表掃描、新的常數變化）要報告給使用者。流程見 `docs/testing.md`「Oracle load profile and baseline diff」。
+- 測試（Tier 0）：`cargo test -p dse-source-oracle --lib session_label`（截斷、只設三個屬性各一次、task-local 範圍與 `inherit`，毫秒級）；`python3 -m unittest scripts/tests/test_oracle_load_diff.py`（diff 規則與 profile 正規化）。
+
 ### Oracle CDC 負載預算（公式與上限）
 
 - **閒置輪詢**：`poll_interval`／`poll_interval_ms` 下限 200 ms（預設 500 ms）。連續 Idle 的串流把睡眠時間從 `poll_interval` 加倍到 5 秒（±25% jitter），處理到資料就重設。每張閒置表每分鐘約 15 次 `MAX(SERIAL_ID)`，100 張表約 1,500 次（不退避時 12,000 次）；新資料最多晚一次退避（≤ 6.25 秒）才讀到。

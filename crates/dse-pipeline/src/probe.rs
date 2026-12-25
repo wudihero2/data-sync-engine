@@ -96,7 +96,12 @@ impl ProbeCoordinator {
             .unwrap_or_else(|e| e.into_inner())
             .insert(table.to_string(), Entry { id, position, wake });
         if !probe.running.swap(true, Ordering::AcqRel) {
-            tokio::spawn(run_ticks(Arc::clone(&probe)));
+            // The shared probe serves many tables: its sessions report ACTION 'cdc_probe'.
+            let label = dse_source_oracle::current_session_label().with_action("cdc_probe");
+            tokio::spawn(dse_source_oracle::with_session_label(
+                label,
+                run_ticks(Arc::clone(&probe)),
+            ));
         }
         Registration {
             probe,

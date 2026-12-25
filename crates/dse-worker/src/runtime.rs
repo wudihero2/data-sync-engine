@@ -22,6 +22,7 @@ use dse_ops::{
     WebhookNotifier,
 };
 use dse_server::{ConfigRepo, NotificationChannelConfig, NotificationDispatcher};
+use dse_source_oracle::{SessionLabel, with_session_label};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -1011,7 +1012,11 @@ impl RunningWorker {
                             break;
                         }
                         metrics.inc_jobs_running();
-                        let tick_res = executor.enumerate_tick(&tbl, token).await;
+                        let tick_res = with_session_label(
+                            SessionLabel::new("enumerate", &worker_id),
+                            executor.enumerate_tick(&tbl, token),
+                        )
+                        .await;
                         metrics.dec_jobs_running();
 
                         match tick_res {
@@ -1455,7 +1460,12 @@ impl RunningWorker {
                             let job_kind = job_kind_for_split(&item.split);
                             let job_started = Instant::now();
                             metrics.inc_jobs_running();
-                            let res = executor.execute_split(&item.split).await;
+                            // Oracle sessions of this job report MODULE 'dse', ACTION
+                            // '<job kind>' and CLIENT_IDENTIFIER '<worker id>'.
+                            let label = SessionLabel::new(job_kind, &worker_id);
+                            let res =
+                                with_session_label(label, executor.execute_split(&item.split))
+                                    .await;
                             let job_elapsed = job_started.elapsed();
                             let drained_on_shutdown = shutdown.is_shutdown();
                             metrics.dec_jobs_running();

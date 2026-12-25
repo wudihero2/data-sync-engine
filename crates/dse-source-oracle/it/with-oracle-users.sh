@@ -20,6 +20,12 @@
 #                            (one FORCE_MATCHING_SIGNATURE, several SQL_IDs) in
 #                            statements parsed by the reader users
 #   DSE_IT_VSQL_MAX_SQL_IDS  with the check, also fail above this many distinct SQL_IDs
+#   DSE_IT_ORACLE_PROFILE=F  write the Oracle load profile of the command to F
+#                            (scripts/oracle-load-profile.sh: a V$SQL snapshot before, a
+#                            bounded read every DSE_IT_ORACLE_PROFILE_INTERVAL s (15) while
+#                            the command runs and one after, as a per-cursor delta).
+#                            Nested invocations (as-mfgb.sh) do not see it: only the
+#                            outermost users are profiled.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -147,10 +153,46 @@ export DSE_ORACLE_USER="${READER}" DSE_ORACLE_PASSWORD="${READER_PW}"
 export DSE_ORACLE_DBA_USER="${READER_DBA}" DSE_ORACLE_DBA_PASSWORD="${READER_DBA_PW}"
 export DSE_ORACLE_OWNER="${OWNER}" DSE_ORACLE_OWNER_PASSWORD="${OWNER_PW}"
 
+profile_out="${DSE_IT_ORACLE_PROFILE:-}"
+unset DSE_IT_ORACLE_PROFILE
+profile() {
+    DSE_IT_ORACLE_CONTAINER="${CONTAINER}" DSE_IT_ORACLE_PDB="${PDB}" \
+        "${REPO_DIR}/scripts/oracle-load-profile.sh" --schemas "${READER},${READER_DBA}" \
+        --exclude "${OWNER}" "$@"
+}
+sampler_pid=
+if [[ -n "${profile_out}" ]]; then
+    # Snapshot first: shared cursors carry counters from earlier runs.
+    profile_dir="${profile_out}.samples"
+    rm -rf "${profile_dir}"
+    mkdir -p "${profile_dir}"
+    profile --raw-out "${profile_dir}/before.csv" \
+        || echo "[oracle-users] WARNING: Oracle load profile snapshot failed" >&2
+    # One bounded V$SQL read every DSE_IT_ORACLE_PROFILE_INTERVAL seconds (default 15) while
+    # the command runs: cursors of tables the tests drop can leave the shared pool early.
+    (
+        i=0
+        while sleep "${DSE_IT_ORACLE_PROFILE_INTERVAL:-15}"; do
+            i=$((i + 1))
+            profile --raw-out "${profile_dir}/sample.$(printf '%05d' "${i}").csv" 2>/dev/null || true
+        done
+    ) &
+    sampler_pid=$!
+fi
 set +e
 "$@"
 rc=$?
 set -e
+# Before the users are dropped: the profile is keyed by their PARSING_SCHEMA_NAME.
+if [[ -n "${profile_out}" ]]; then
+    kill "${sampler_pid}" 2>/dev/null || true
+    wait "${sampler_pid}" 2>/dev/null || true
+    profile --before "${profile_dir}/before.csv" --samples-dir "${profile_dir}" \
+        --chunk "$(basename "${profile_out}" .json)" --out "${profile_out}" \
+        || echo "[oracle-users] WARNING: Oracle load profile failed" >&2
+    echo "[oracle-users] Oracle load profile: $(ls "${profile_dir}" | grep -c '^sample') samples" >&2
+    rm -rf "${profile_dir}"
+fi
 if ! vsql_check && [[ ${rc} -eq 0 ]]; then
     rc=1
 fi

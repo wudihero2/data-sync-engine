@@ -257,6 +257,7 @@ pub const BUILDERS: &[SqlFn] = &[
     b(SRC_SQL, "format_time_cdc_select_list"),
     b(SRC_SQL, "time_cdc_range_predicate"),
     b(SRC_SQL, "time_cdc_bucket_expr"),
+    b(SRC_SQL, "time_cdc_index_hint"),
     b(SRC_SQL, "time_cdc_max_expr"),
     b(SRC_SQL, "time_cdc_created_lt_predicate"),
     b(SRC_SQL, "build_time_cdc_range_query"),

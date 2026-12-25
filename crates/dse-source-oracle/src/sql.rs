@@ -571,6 +571,36 @@ fn time_cdc_range_predicate(
     }
 }
 
+/// Optimizer hint pinning the time-mode range statements to an index range scan on the
+/// `created_at` index (table alias `q`), so a cursor first parsed with a wide window, or with
+/// missing / stale / empty statistics, cannot flip to a full or fast full scan for every later
+/// sweep (measured in `docs/bench/oracle-load-baseline.md`, "Settle query plan flip").
+///
+/// - `TIMESTAMP` / `DATE`: `/*+ INDEX_RS_ASC(q ("COL")) */`, the column-list form, so the
+///   index name does not matter (any index leading on `created_at`).
+/// - `TIMESTAMP WITH TIME ZONE`: `/*+ INDEX_RS_ASC(q) */`. The index key is Oracle's hidden
+///   `SYS_EXTRACT_UTC(col)` virtual column, which a column-list hint cannot name (Oracle
+///   ignores it), so the generic form asks for a range scan of any usable index; the predicate
+///   only matches the `created_at` index.
+/// - `TIMESTAMP WITH LOCAL TIME ZONE`: no hint. The `FROM_TZ(:1, 'UTC')` predicate compares
+///   the column as a zoned value, so the index cannot be range-scanned and a range-scan hint
+///   makes the plan worse (full scan instead of fast full index scan).
+///
+/// The hint is constant per column type and table, so each statement keeps one text.
+fn time_cdc_index_hint(created_col: &str, created_at_type: &OracleColumnType) -> Result<String> {
+    let q = quote_ident(created_col)?;
+    match created_at_type {
+        OracleColumnType::Timestamp { .. } | OracleColumnType::Date => {
+            Ok(format!("/*+ INDEX_RS_ASC(q ({q})) */ "))
+        }
+        OracleColumnType::TimestampTz { .. } => Ok("/*+ INDEX_RS_ASC(q) */ ".to_string()),
+        OracleColumnType::TimestampLtz { .. } => Ok(String::new()),
+        other => Err(Error::InvalidInput(format!(
+            "time-mode created_at column {created_col} must be DATE or TIMESTAMP, found {other:?}"
+        ))),
+    }
+}
+
 /// Index-only 60 s bucket expression for `created_at`.
 ///
 /// - `TIMESTAMP WITH [LOCAL] TIME ZONE`: `TRUNC(SYS_EXTRACT_UTC("COL"), 'MI')`
@@ -657,7 +687,10 @@ pub fn build_time_cdc_range_query(
     let select_cols = format_time_cdc_select_list(columns)?;
     let from_ref = format_table_ref(owner, cdc_table, None)?;
     let pred = time_cdc_range_predicate(created_col, created_at_type)?;
-    Ok(format!("SELECT {select_cols} FROM {from_ref} WHERE {pred}"))
+    let hint = time_cdc_index_hint(created_col, created_at_type)?;
+    Ok(format!(
+        "SELECT {hint}{select_cols} FROM {from_ref} q WHERE {pred}"
+    ))
 }
 
 /// Build the index-only bucket-count settlement query over `(:1, :2]` (2 binds).
@@ -671,9 +704,10 @@ pub fn build_time_cdc_bucket_count_query(
     let from_ref = format_table_ref(owner, cdc_table, None)?;
     let pred = time_cdc_range_predicate(created_col, created_at_type)?;
     let bucket = time_cdc_bucket_expr(created_col, created_at_type, bucket_secs)?;
+    let hint = time_cdc_index_hint(created_col, created_at_type)?;
     Ok(format!(
-        "SELECT {bucket} AS bucket_ts, COUNT(*) AS row_cnt \
-         FROM {from_ref} \
+        "SELECT {hint}{bucket} AS bucket_ts, COUNT(*) AS row_cnt \
+         FROM {from_ref} q \
          WHERE {pred} \
          GROUP BY {bucket}"
     ))
@@ -690,9 +724,10 @@ pub fn build_time_cdc_rowid_list_query(
 ) -> Result<String> {
     let from_ref = format_table_ref(owner, cdc_table, None)?;
     let pred = time_cdc_range_predicate(created_col, created_at_type)?;
+    let hint = time_cdc_index_hint(created_col, created_at_type)?;
     Ok(format!(
-        "SELECT ROWIDTOCHAR(ROWID) \
-         FROM {from_ref} \
+        "SELECT {hint}ROWIDTOCHAR(ROWID) \
+         FROM {from_ref} q \
          WHERE {pred} AND ROWNUM <= :3"
     ))
 }
@@ -739,8 +774,9 @@ pub fn build_time_cdc_range_estimate_query(
 ) -> Result<String> {
     let from_ref = format_table_ref(owner, cdc_table, None)?;
     let pred = time_cdc_range_predicate(created_col, created_at_type)?;
+    let hint = time_cdc_index_hint(created_col, created_at_type)?;
     Ok(format!(
-        "SELECT COUNT(*) FROM {from_ref} WHERE {pred} AND ROWNUM <= :3"
+        "SELECT {hint}COUNT(*) FROM {from_ref} q WHERE {pred} AND ROWNUM <= :3"
     ))
 }
 
@@ -1250,8 +1286,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             q_ts,
-            "SELECT ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", \"CDC_CREATED_AT\", \"ORDER_ID\", \"STATUS\" \
-             FROM \"MFG\".\"WO_CDC\" \
+            "SELECT /*+ INDEX_RS_ASC(q (\"CDC_CREATED_AT\")) */ ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", \"CDC_CREATED_AT\", \"ORDER_ID\", \"STATUS\" \
+             FROM \"MFG\".\"WO_CDC\" q \
              WHERE \"CDC_CREATED_AT\" > :1 AND \"CDC_CREATED_AT\" <= :2"
         );
         assert!(!q_ts.contains("ORDER BY"));
@@ -1266,8 +1302,8 @@ mod tests {
         .unwrap();
         assert_eq!(
             q_tstz,
-            "SELECT ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") AS \"CDC_CREATED_AT\", \"CDC_SCN\", \"ORDER_ID\", \"STATUS\" \
-             FROM \"MFG\".\"WO_CDC\" \
+            "SELECT /*+ INDEX_RS_ASC(q) */ ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") AS \"CDC_CREATED_AT\", \"CDC_SCN\", \"ORDER_ID\", \"STATUS\" \
+             FROM \"MFG\".\"WO_CDC\" q \
              WHERE SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") > :1 AND SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") <= :2"
         );
 
@@ -1282,23 +1318,23 @@ mod tests {
         assert_eq!(
             q_tsltz,
             "SELECT ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", SYS_EXTRACT_UTC(CAST(\"CDC_CREATED_AT\" AS TIMESTAMP(6) WITH TIME ZONE)) AS \"CDC_CREATED_AT\", \"ORDER_ID\", \"STATUS\" \
-             FROM \"MFG\".\"WO_CDC\" \
+             FROM \"MFG\".\"WO_CDC\" q \
              WHERE \"CDC_CREATED_AT\" > FROM_TZ(:1, 'UTC') AND \"CDC_CREATED_AT\" <= FROM_TZ(:2, 'UTC')"
         );
 
         // 2b. Bucket count (60s only, 2 binds)
         assert_eq!(
             build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ts, 60).unwrap(),
-            "SELECT TRUNC(\"CDC_CREATED_AT\", 'MI') AS bucket_ts, COUNT(*) AS row_cnt \
-             FROM \"MFG\".\"WO_CDC\" \
+            "SELECT /*+ INDEX_RS_ASC(q (\"CDC_CREATED_AT\")) */ TRUNC(\"CDC_CREATED_AT\", 'MI') AS bucket_ts, COUNT(*) AS row_cnt \
+             FROM \"MFG\".\"WO_CDC\" q \
              WHERE \"CDC_CREATED_AT\" > :1 AND \"CDC_CREATED_AT\" <= :2 \
              GROUP BY TRUNC(\"CDC_CREATED_AT\", 'MI')"
         );
         assert_eq!(
             build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &tstz, 60)
                 .unwrap(),
-            "SELECT TRUNC(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\"), 'MI') AS bucket_ts, COUNT(*) AS row_cnt \
-             FROM \"MFG\".\"WO_CDC\" \
+            "SELECT /*+ INDEX_RS_ASC(q) */ TRUNC(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\"), 'MI') AS bucket_ts, COUNT(*) AS row_cnt \
+             FROM \"MFG\".\"WO_CDC\" q \
              WHERE SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") > :1 AND SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") <= :2 \
              GROUP BY TRUNC(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\"), 'MI')"
         );
@@ -1348,8 +1384,8 @@ mod tests {
         // 2c. ROWID list (3 binds)
         assert_eq!(
             build_time_cdc_rowid_list_query("mfg", "wo_cdc", "CDC_CREATED_AT", &tstz).unwrap(),
-            "SELECT ROWIDTOCHAR(ROWID) \
-             FROM \"MFG\".\"WO_CDC\" \
+            "SELECT /*+ INDEX_RS_ASC(q) */ ROWIDTOCHAR(ROWID) \
+             FROM \"MFG\".\"WO_CDC\" q \
              WHERE SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") > :1 AND SYS_EXTRACT_UTC(\"CDC_CREATED_AT\") <= :2 AND ROWNUM <= :3"
         );
 
@@ -1376,7 +1412,7 @@ mod tests {
         // 2e. Range estimate (3 binds) & change probe (index-only MAX)
         assert_eq!(
             build_time_cdc_range_estimate_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ts).unwrap(),
-            "SELECT COUNT(*) FROM \"MFG\".\"WO_CDC\" WHERE \"CDC_CREATED_AT\" > :1 AND \"CDC_CREATED_AT\" <= :2 AND ROWNUM <= :3"
+            "SELECT /*+ INDEX_RS_ASC(q (\"CDC_CREATED_AT\")) */ COUNT(*) FROM \"MFG\".\"WO_CDC\" q WHERE \"CDC_CREATED_AT\" > :1 AND \"CDC_CREATED_AT\" <= :2 AND ROWNUM <= :3"
         );
 
         let targets = vec![
@@ -1394,6 +1430,68 @@ mod tests {
              SELECT :2 AS tbl_tag, MAX(SYS_EXTRACT_UTC(\"CDC_CREATED_AT\")) AS max_created_at FROM \"MFG\".\"Q_TSTZ\" \
              UNION ALL \
              SELECT :3 AS tbl_tag, SYS_EXTRACT_UTC(CAST(MAX(\"CDC_CREATED_AT\") AS TIMESTAMP(6) WITH TIME ZONE)) AS max_created_at FROM \"MFG\".\"Q_TSLTZ\""
+        );
+    }
+
+    /// The four time-mode range statements (settle bucket counts, ROWID list, fast range read,
+    /// range estimate) carry the `created_at` index range-scan hint, so a cursor first parsed
+    /// with a whole-table window or bad statistics cannot flip to a full scan for every later
+    /// sweep. `TIMESTAMP` / `DATE` use the column-list form (index name does not matter);
+    /// `TIMESTAMP WITH TIME ZONE` uses the generic form (the index key is a hidden
+    /// `SYS_EXTRACT_UTC` virtual column a column list cannot name); `TIMESTAMP WITH LOCAL TIME
+    /// ZONE` has no hint (its predicate cannot range-scan; the hint makes it worse).
+    #[test]
+    fn time_cdc_range_statements_carry_created_at_index_hint() {
+        let col_list = "SELECT /*+ INDEX_RS_ASC(q (\"CDC_CREATED_AT\")) */ ";
+        let generic = "SELECT /*+ INDEX_RS_ASC(q) */ ";
+        let cases = [
+            (OracleColumnType::Timestamp { scale: 6 }, Some(col_list)),
+            (OracleColumnType::Date, Some(col_list)),
+            (OracleColumnType::TimestampTz { scale: 6 }, Some(generic)),
+            (OracleColumnType::TimestampLtz { scale: 6 }, None),
+        ];
+        for (ty, want) in cases {
+            let tz = matches!(ty, OracleColumnType::TimestampTz { .. });
+            let cols = time_cdc_cols(ty.clone(), tz);
+            let texts = [
+                build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ty, 60)
+                    .unwrap(),
+                build_time_cdc_rowid_list_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ty).unwrap(),
+                build_time_cdc_range_query("mfg", "wo_cdc", &cols, "CDC_CREATED_AT", &ty).unwrap(),
+                build_time_cdc_range_estimate_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ty)
+                    .unwrap(),
+            ];
+            for sql in &texts {
+                match want {
+                    Some(hint) => {
+                        assert!(sql.starts_with(hint), "{ty:?}: hint missing in {sql}");
+                        assert_eq!(sql.matches("/*+").count(), 1, "{sql}");
+                    }
+                    None => assert!(!sql.contains("/*+"), "{ty:?}: no hint expected in {sql}"),
+                }
+                // The hint names alias `q`, so the table reference must carry it.
+                assert!(sql.contains(" FROM \"MFG\".\"WO_CDC\" q "), "{sql}");
+                // Fixed text: binds only, nothing from the window leaks into the statement.
+                assert!(sql.contains(":1") && sql.contains(":2"), "{sql}");
+            }
+            // Same inputs, same text (one SQL_ID per shape).
+            assert_eq!(
+                texts[0],
+                build_time_cdc_bucket_count_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ty, 60)
+                    .unwrap()
+            );
+        }
+        // The hint survives a different created_at column name (column list follows the column).
+        let other = build_time_cdc_rowid_list_query(
+            "mfg",
+            "wo_cdc",
+            "CREATED_TS",
+            &OracleColumnType::Timestamp { scale: 3 },
+        )
+        .unwrap();
+        assert!(
+            other.starts_with("SELECT /*+ INDEX_RS_ASC(q (\"CREATED_TS\")) */ "),
+            "{other}"
         );
     }
 }
