@@ -289,6 +289,7 @@ async fn build_executor(
             &d.raw_db,
         )
         .with_pipeline_loader(loader.clone())
+        .with_write_gate(ctx.write_gate.clone(), cfg.worker_id.clone())
         .with_concurrency_limiter(
             Arc::clone(&stores.concurrency_limiter),
             cfg.worker_id.clone(),

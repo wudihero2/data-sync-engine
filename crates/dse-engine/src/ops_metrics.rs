@@ -26,6 +26,11 @@
 //!   ([`aimd_batch_sizes`]) is rendered by the worker as `dse_batch_size_current{table}`.
 //! - [`stream_lease_lost_total`]: CDC streams of this process that lost their table lease;
 //!   the worker adds it to `dse_worker_lease_lost_total`.
+//! - `dse_key_reconcile_keys_checked_total{table}` / `dse_key_reconcile_candidates_total{table}` /
+//!   `dse_key_reconcile_deleted_total{table}` / `dse_key_reconcile_guard_trips_total{table}`:
+//!   key reconcile runs of `batch_incr` tables in this process (keys shown equal, live raw keys
+//!   Oracle no longer had, rows soft-deleted after the fresh confirmation, and mass-delete guard
+//!   trips, DSE-016). Labels are bounded to the tables whose key reconcile ran here.
 //! - `dse_leader{mode}` / `dse_leader_term{mode}`: whether this process holds the coordination
 //!   leadership (`1`/`0`) and the highest leader term it observed, set by the coordination
 //!   backend (`dse-coord-k8s` sets `mode="k8s"` after every election step). Absent until set.
@@ -135,6 +140,8 @@ pub fn stream_lease_lost_total() -> u64 {
 }
 
 static DQ_STATUS: Mutex<BTreeMap<(String, String), u8>> = Mutex::new(BTreeMap::new());
+/// `table -> [keys checked, candidates, deleted, guard trips]` of key reconcile runs.
+static KEY_RECONCILE: Mutex<BTreeMap<String, [u64; 4]>> = Mutex::new(BTreeMap::new());
 /// `(mode, node id) -> (is_leader, observed term, snapshot loading)`; one node per worker in production, several
 /// in tests that run many nodes in one process.
 static LEADER: Mutex<BTreeMap<(String, String), LeaderStatus>> = Mutex::new(BTreeMap::new());
@@ -210,6 +217,32 @@ pub fn dq_status(table: &str, check: &str) -> Option<u8> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&(table.to_string(), check.to_string()))
         .copied()
+}
+
+/// Count one key reconcile run of `table`.
+pub fn record_key_reconcile(
+    table: &str,
+    keys_checked: u64,
+    candidates: u64,
+    deleted: u64,
+    guard_tripped: bool,
+) {
+    let mut m = KEY_RECONCILE.lock().unwrap_or_else(|e| e.into_inner());
+    let e = m.entry(table.to_string()).or_default();
+    e[0] = e[0].saturating_add(keys_checked);
+    e[1] = e[1].saturating_add(candidates);
+    e[2] = e[2].saturating_add(deleted);
+    e[3] = e[3].saturating_add(u64::from(guard_tripped));
+}
+
+/// `[keys checked, candidates, deleted, guard trips]` counted for `table`.
+pub fn key_reconcile_totals(table: &str) -> [u64; 4] {
+    KEY_RECONCILE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+        .unwrap_or_default()
 }
 
 /// A write-gate permit's renewal failed and its guard is now lost.
@@ -528,6 +561,33 @@ pub fn render_prometheus() -> String {
             escape_label(check)
         ));
     }
+    let kr: Vec<(String, [u64; 4])> = KEY_RECONCILE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !kr.is_empty() {
+        out.push_str("# HELP dse_key_reconcile_keys_checked_total Keys a key reconcile showed equal in Oracle and raw.\n");
+        out.push_str("# TYPE dse_key_reconcile_keys_checked_total counter\n");
+        out.push_str("# HELP dse_key_reconcile_candidates_total Live raw keys a key reconcile did not find in Oracle.\n");
+        out.push_str("# TYPE dse_key_reconcile_candidates_total counter\n");
+        out.push_str("# HELP dse_key_reconcile_deleted_total Raw rows a key reconcile soft-deleted after the fresh Oracle confirmation.\n");
+        out.push_str("# TYPE dse_key_reconcile_deleted_total counter\n");
+        out.push_str("# HELP dse_key_reconcile_guard_trips_total Key reconcile runs stopped by the mass-delete guard (DSE-016).\n");
+        out.push_str("# TYPE dse_key_reconcile_guard_trips_total counter\n");
+        for (table, v) in &kr {
+            let t = escape_label(table);
+            for (name, value) in [
+                ("dse_key_reconcile_keys_checked_total", v[0]),
+                ("dse_key_reconcile_candidates_total", v[1]),
+                ("dse_key_reconcile_deleted_total", v[2]),
+                ("dse_key_reconcile_guard_trips_total", v[3]),
+            ] {
+                out.push_str(&format!("{name}{{table=\"{t}\"}} {value}\n"));
+            }
+        }
+    }
     let leader = leader_by_mode();
     if !leader.is_empty() {
         out.push_str(
@@ -792,5 +852,16 @@ mod tests {
         assert_eq!(switch_hole_state(t), Some((Some(0.0), 0)));
         clear_switch_hole(t);
         assert_eq!(switch_hole_state(t), None);
+    }
+
+    #[test]
+    fn key_reconcile_counters_render() {
+        record_key_reconcile("ops_kr_t", 100, 3, 2, false);
+        record_key_reconcile("ops_kr_t", 50, 900, 0, true);
+        assert_eq!(key_reconcile_totals("ops_kr_t"), [150, 903, 2, 1]);
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_key_reconcile_guard_trips_total counter"));
+        assert!(text.contains("dse_key_reconcile_deleted_total{table=\"ops_kr_t\"} 2\n"));
+        assert!(text.contains("dse_key_reconcile_guard_trips_total{table=\"ops_kr_t\"} 1\n"));
     }
 }

@@ -25,7 +25,7 @@ const DQ_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300)
 /// Rows per fetch round trip for DQ drill-down (rows are wide canonical strings).
 const DQ_FETCH_ARRAY_SIZE: u32 = 500;
 
-fn ora_err(e: impl std::fmt::Display) -> Error {
+pub(crate) fn ora_err(e: impl std::fmt::Display) -> Error {
     Error::Backend(format!("oracle dq error: {e}"))
 }
 

@@ -573,6 +573,12 @@ impl DqCheck for KindDqCheck {
                 self.engine.run_source_vs_raw_fingerprint(table).await?
             }
             CheckKind::CdcVsLog => self.engine.run_cdc_vs_log(table).await?,
+            CheckKind::KeyReconcile => {
+                return Err(Error::InvalidInput(
+                    "key_reconcile writes repairs and runs as its own job kind, not as a DqCheck"
+                        .into(),
+                ));
+            }
         };
         serde_json::to_value(report).map_err(|e| Error::Backend(e.to_string()))
     }

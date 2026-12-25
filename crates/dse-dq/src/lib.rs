@@ -9,11 +9,15 @@
 //!   (tolerant of at-least-once duplicates in `log`)
 //! - Lag classification: differences within the unapplied / uningested CDC range are reported
 //!   as `lag` rather than `diff`.
+//! - `key_reconcile` ([`keyrecon`]): key-only fingerprints of the PK index vs live `raw` keys,
+//!   hierarchical key-range drill-down and soft-delete repair of rows deleted in Oracle
+//!   (`batch_incr` tables).
 //! - Result sinks: [`DqResultSink`] with [`InMemoryDqResultSink`] and PostgreSQL [`PgDqResultSink`].
 
 pub mod checks;
 pub mod diff;
 pub mod doris;
+pub mod keyrecon;
 pub mod lag;
 pub mod normalize;
 pub mod oracle_exec;

@@ -1679,7 +1679,7 @@ impl ReconcileSides for DynamicReconcileSides {
 }
 
 /// Worker [`JobExecutor`] dispatching:
-/// - `JobAction::Dq` -> configured DQ executor (or `fallback`)
+/// - `JobAction::Dq` and `JobAction::KeyReconcile` -> configured DQ executor (or `fallback`)
 /// - `JobAction::Purge` -> configured [`PurgeJobExecutor`] (or `fallback`)
 /// - All other `JobAction` variants -> [`dse_pipeline::run_job`]
 /// - Non-`JobSpec` splits -> `fallback`
@@ -1783,7 +1783,7 @@ impl JobExecutor for PipelineJobExecutor {
             let spec = decoded?;
             verify_pipeline_approval(&**self.ctx.control.config(), &spec).await?;
             match &spec.action {
-                JobAction::Dq(_) => {
+                JobAction::Dq(_) | JobAction::KeyReconcile(_) => {
                     if let Some(ref dq) = self.dq {
                         return dq.execute_split(split).await;
                     }
@@ -2089,6 +2089,7 @@ mod tests {
                 accept_tied_order_risk: false,
                 layout: Default::default(),
                 number_overrides: Default::default(),
+                key_reconcile: Default::default(),
             },
             None,
         )

@@ -220,6 +220,10 @@ else
             if [[ $package == reconcile ]]; then
                 skip=(--skip no_physical_metadata_name_in_sources)
             fi
+            # dse-dq's key_reconcile_it runs in oracle-reconcile below.
+            if [[ $package == dq ]]; then
+                skip=(--skip key_reconcile_soft_deletes_rows_deleted_in_oracle)
+            fi
             # oracle-source, oracle-dq and oracle-reconcile end with the V$SQL
             # literal-variation check (docs/oracle-sql-audit.md, "Enforcement").
             # The SQL_ID bound is per chunk, with headroom over the measured count.
@@ -235,6 +239,10 @@ else
             fi
             run_step "oracle-${package%-oracle}" ${vsql[@]+"${vsql[@]}"} "$oracle_users" dev/it/run-oracle-it.sh "dse-$package" -- --test '*' --no-fail-fast -- --test-threads=1 ${skip[@]+"${skip[@]}"}
         done
+        # Key reconcile with batch_incr delete repair (~15 s): soft deletes, index-only plans
+        # and per-statement V$SQL load. Its own V$SQL check: at most 12 key SQL shapes plus
+        # the connector's session statements.
+        run_step oracle-reconcile env DSE_IT_VSQL_CHECK="${DSE_IT_VSQL_CHECK:-1}" DSE_IT_VSQL_MAX_SQL_IDS="${DSE_IT_VSQL_MAX_SQL_IDS:-20}" "$oracle_users" dev/it/run-oracle-it.sh dse-dq -- -j1 --test key_reconcile_it -- --test-threads=1 --nocapture
         # Time-mode reconcile repair through a running stream (~30 s; outside the V$SQL bound
         # of the reconcile crate, the stream's statements are audited in pipeline-time).
         run_step oracle-reconcile "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test time_capture_it -- --exact time_reconcile_repairs_missed_settled_rows --test-threads=1 --nocapture

@@ -281,6 +281,7 @@
 | `DSE-014` | `critical` | 時間擷取資料庫時鐘倒退（Time Capture Clock Stepped Back） | 探測時資料庫時鐘低於時間擷取高水位 `hw_ts` 超過 `settle_window / 2`（不帶時區的欄位再加一小時） | 資料庫時鐘曾往前跳又被校正（NTP 設定錯誤、手動改時間），`hw_ts` 跟著跑到前面 | 該表的時間擷取已暫停；確認資料庫時鐘正確後重新建立基準（rebaseline），擷取會從偵測當時的時鐘往前一個結算窗口重新開始 |
 | `DSE-015` | `warning` | 時間擷取 `__seq` 平手（Time Capture __seq Tie） | 同一批 log 裡同一個 key 有多筆變更的 `__seq` 完全相同 | 沒有 `CDC_SCN` 而 created-at 精度不到微秒（`DATE`、`TIMESTAMP(3)`，且設了 `accept_tied_order_risk`），或同一微秒內的兩次變更 | 已用佇列 ROWID 固定順序（可重現，但不一定是交易順序）；看 `dse_cdc_time_seq_ties_total`；根本解法是把 created-at 改成 `TIMESTAMP(6)` 或加上 `CDC_SCN` |
 | `DSE-016` | `critical` | 身分欄位已變更，需重新初始化（Re-initialization Required） | 核准的 `UpdateTableIdentity` 改了 `source`、`mode`、`src_table`、`cdc_table`、`uk_cols` 或 `number_overrides` | 計畫性的身分變更（換 queue table、換來源、換模式、換 key） | 該表的 CDC stream 已暫停，不會從舊高水位繼續；依第 2.6 節送審 DataInit（只改 `source` 時也可用 SwitchSource），完成後自動恢復 |
+| `DSE-016` | `critical` | Key reconcile 大量刪除防護（Key Reconcile Mass-Delete Guard） | batch_incr 表的 `key_reconcile` 發現 raw 有、Oracle 沒有的 key 超過 `key_reconcile.mass_delete_max`（預設 10,000）或超過該切片 key 數的 `mass_delete_per_mille`（預設 5%，且多於 100 個） | 來源表被清空或大量刪除、表設定連到錯的來源或錯的表、Oracle 端資料搬移 | 本次**沒有寫入任何刪除**，游標停在同一片，下次排程會再比一次。先在 Oracle 確認那些 key 真的被刪除（不是連錯來源）；確認後跑 Full 重建，或確認是預期的大量刪除後暫時調高門檻再跑 `key_reconcile`。見第 11 節 |
 
 引擎與 pipeline 送出的告警帶結構化的種類（`dse_core::alert::EngineAlert`，含 `DSE-016`），worker 依種類決定代碼與等級，不再從主旨文字猜測；`dse-worker` 的單元測試 `alert_routing_tests` 逐項比對本表的代碼與等級，也比對本表的預設等級和 `dse-ops` 目錄一致（唯一例外是上面說的 CDC 串流步驟出錯，以 `warning` 送出 `DSE-012`）。只有文字的通知，主旨以 `[DSE-nnn] ` 開頭時用該代碼與目錄的預設等級，其他一律當成 `DSE-012`（warning）。worker 對相同代碼、表與主旨的告警 5 分鐘內只送一次；`DSE-002` 的主旨帶缺號範圍、`DSE-003` 的主旨帶發生時間，所以不同的缺號與每一次延遲超標都會通知。
 
@@ -307,6 +308,7 @@
 | `DseLeaderMissing` | `critical` | | 只在 `coordination.mode=k8s` 產生：所有 worker 的 `dse_leader{mode="k8s"}` 總和為 0（或沒有任何 worker 回報）持續 2 分鐘（`leaderMissingFor`；正常選主在一個 lease 週期 15 s 內完成） | k8s 模式下租約、WorkQueue 與 checkpoint 都由 leader 提供，沒有 leader 時分派停止。`kubectl get lease <coordination.k8s.leaseName>` 看持有者與更新時間；查 worker log 的選主錯誤、K8s API 是否可達、worker 的 ServiceAccount 是否仍能更新 Lease |
 | `DseDqDiff` | `critical` | `DSE-001` | 某表某檢查最近一次的 `dse_dq_status` 為 2（diff） | 與引擎送出的 `DSE-001` 相同；依 4.3 節排查 |
 | `DseDqInconclusive` | `warning` | `DSE-011` | 某表某檢查最近一次的 `dse_dq_status` 為 4（inconclusive） | 與引擎送出的 `DSE-011` 相同；確認 CDC 表映射與指紋設定後重跑檢查 |
+| `DseKeyReconcileMassDeleteGuard` | `critical` | `DSE-016` | 一天內 `dse_key_reconcile_guard_trips_total` 有增加 | 與引擎送出的 `DSE-016` 相同；依第 11 節處理 |
 | `DseWriteGuardLost` | `warning` | | 15 分鐘內 `dse_write_guard_lost_total` 加 `dse_stale_token_total`（各 site 合計）增加超過 2 | 寫入名額續約失敗或寫入被 fencing 拒絕（`guarded_write`：直接寫 raw 在 load 前被拒或 2PC 在 commit 前 abort；`cdc_apply`：CDC 套用沒送出；`checkpoint_save`：checkpoint 被 fencing 擋下）。這些寫入會自動重試；持續增加時依 4.2 節查 PG 延遲與 `DSE_PG_MAX_CONNECTIONS` |
 
 `dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。switch hole 由 `CdcStreamJob` 回報，dse-pipeline 串流執行器也已接上 Q56，所以經由它切換的表一樣會出現這兩個指標。
@@ -335,6 +337,7 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
 | `DseAimdBackoffFloor` / `DseDorisWaitVisibleHigh` / `DseSplitFailures` | `DSE-005` | 第 3 節（`DSE-005` Doris compaction / `max_wait_ms` 調整）與第 3.1 節 |
 | `DseEnumeratorLeaseLost` / `DseWorkerHeartbeatStale` / `DseWorkerMissing` / `DseWorkerShutdownTimeout` / `DseLeaderMissing` / `DseLeaderSnapshotLoading` | `DSE-006` | 第 3.1 節（選主與快照還原）與第 4.1 節（Pod 當機 / OOM 復原） |
 | `DseWorkItemsFailed` | `DSE-012` | 第 1.2 節（`/jobs` 工作頁失敗排查） |
+| `DseKeyReconcileMassDeleteGuard` | `DSE-016` | 第 11 節（key reconcile 刪除修復） |
 | `DseSwitchHoleNotClosed` | — | 第 2.2 節（SwitchSource hole 關閉重試） |
 | `DseOraclePermitWaitHigh` / `DseServerMetricsAbsent` | — | 第 3.1 節（Oracle 併發名額與 server 指標抓取排查） |
 
@@ -624,4 +627,35 @@ Any authenticated user (including `viewer`) can submit a table sync request via 
    - **Two-person / self-approval guard**: a requester may **never** approve or convert their own request (canonical username match). Another operator or admin must perform the conversion.
    - Conversion executes the standard table create path (`config_repo.put_table`, log retention schedule, initial `MetaColumnNamesRevision`, optional bootstrap, and `table.create` audit), then transitions the request to `created` with a link to the table and writes `request.convert` to the audit log.
 5. **Open-request bounds**: open (`submitted` / `approved`) requests are capped at **500 total** and **20 per requester**. If a user hits the cap, ask them to withdraw obsolete requests or review/reject stale ones.
+
+## 11. batch_incr 的刪除修復（key reconcile）
+
+batch_incr 依水位欄位抓變更，看不到 Oracle 的 `DELETE`，被刪的列會一直留在 raw。**建議組合：每晚 key reconcile + 每週 Full。**
+
+**啟用（identity-level，需要雙人覆核）：** 表設定加上 `key_reconcile`，只接受 `mode = batch_incr` 的表（CDC 表本來就收得到刪除，會被拒絕）：
+
+```json
+"key_reconcile": {"enabled": true, "slices": 7, "mass_delete_per_mille": 50, "mass_delete_max": 10000}
+```
+
+| 欄位 | 範圍 | 預設 | 作用 |
+|---|---|---|---|
+| `enabled` | true/false | false | 允許 `key_reconcile` 作業 |
+| `slices` | 1..366 | 7 | 每個覆蓋循環切幾片；每次執行只比一片（每晚一次＝一週掃完整個 PK） |
+| `mass_delete_per_mille` | 1..1000 | 50 | 候選數超過該片 key 數的千分比（且多於 100）就停止修復 |
+| `mass_delete_max` | 1..10000 | 10000 | 候選數超過此值就停止修復 |
+| `report_only` | true/false | false | 只回報、不寫入 |
+| `repair_missing` | false | false | 保留欄位：本版設 true 會被驗證拒絕。Oracle 有、raw 沒有的 key 只回報（dq_result、DSE-001），請用 Full 或 BatchIncr 補 |
+
+`uk_cols` 的順序要和 PK index 的欄位順序一致（範圍切在第一個欄位上）。支援整數（`NUMBER(p,0)`、整數值的 `NUMBER`）與 `VARCHAR2` 的 key 欄位；其他型別會被拒絕。
+
+**排程與手動執行：** 建排程 `job_kind = key_reconcile`（例如每天 02:00），`params` 可給 `{"dry_run": true}`；手動執行用 `dse schedules run-now <name>`（或 `POST /api/v1/schedules/{name}/run-now`）。
+
+**一次執行做什麼：** 依上次存下的游標（`ConfigStore` 的 `schedule-progress:key-reconcile:<表>`）取下一片；兩邊算 key 指紋、往下切到每段不超過 2,048 個 key 後比對；raw 多出的 key 寫入前到 Oracle 再查一次，仍不存在才軟刪除（`__is_deleted = 1`、`__deleted_at`、`__seq + 1`、`__mode = 'key_repair'`、`__op = 'D'`，其他欄位照抄），經過寫入閘門。每輪的 Oracle 語句、列數與 Doris 語句都有上限（`MAX_ORACLE_STATEMENTS_PER_RUN` 等），超過預算的範圍列為 unresolved，下次再處理，不會猜測刪除。
+
+**結果：** 寫進 `dq_result`（`check_kind = key_reconcile`，`summary` 是完整報告：比對 key 數、候選、已刪、Oracle 又出現的、被新版本搶先的、raw 缺少的、unresolved 範圍）。只修了刪除算 `pass`；有 unresolved 或 raw 缺 key 時為 `diff`（`DSE-001`）；觸發防護為 `diff` 並送 `DSE-016`。指標：`dse_key_reconcile_keys_checked_total`、`_candidates_total`、`_deleted_total`、`_guard_trips_total`（皆帶 `table`），以及 `dse_dq_status{check="key_reconcile"}`。
+
+**`DSE-016` 處置：** 本次沒有刪任何列，游標不前進。先確認 Oracle 端是否真的大量刪除（或表被清空、連錯來源）；真的刪了就跑 Full 重建；確認是預期的大量刪除也可暫時調高門檻後重跑。不提供硬刪除。
+
+**限制：** 被刪的 key 若之後在 Oracle 用**完全相同**的水位值重新插入，其 `seq` 會低於軟刪除的 `seq + 1`，要等下一次 Full 才會回來（正常的重新插入水位較新，不受影響）。字串 key 依位元組排序比對（Oracle `NLS_COMP = BINARY`）。
 

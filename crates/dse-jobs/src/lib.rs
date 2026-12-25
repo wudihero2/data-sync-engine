@@ -84,6 +84,9 @@ pub enum JobAction {
     RenameMetaColumns(RenameMetaColumnsParams),
     /// Swap the retained DataInit/Full backup back and replay the later log batches.
     RestoreBackup(RestoreBackupParams),
+    /// Key reconcile with delete repair of a `batch_incr` table (needs `key_reconcile.enabled`
+    /// in the table config, which is identity-level and approved like other such settings).
+    KeyReconcile(KeyReconcileParams),
 }
 
 /// RestoreBackup takes no knobs: the backup and its restore point are found by the worker.
@@ -91,6 +94,14 @@ pub enum JobAction {
 pub struct RestoreBackupParams {
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub extra: Value,
+}
+
+/// Parameters of one key reconcile run; the table config holds the settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyReconcileParams {
+    /// Report only, write nothing (also when the table config allows repairs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -370,6 +381,7 @@ impl JobAction {
             Self::Purge(_) => "purge",
             Self::RenameMetaColumns(_) => "rename_meta_columns",
             Self::RestoreBackup(_) => "restore_backup",
+            Self::KeyReconcile(_) => "key_reconcile",
         }
     }
 
@@ -471,7 +483,8 @@ impl JobSpec {
             | JobAction::BatchIncr(_)
             | JobAction::Full(_)
             | JobAction::Reconcile(_)
-            | JobAction::Dq(_) => {}
+            | JobAction::Dq(_)
+            | JobAction::KeyReconcile(_) => {}
         }
         Ok(())
     }
@@ -494,6 +507,7 @@ impl JobSpec {
                 sample_limit: None,
             }),
             "purge" => JobAction::Purge(PurgeParams::default()),
+            "key_reconcile" => JobAction::KeyReconcile(KeyReconcileParams::default()),
             other => {
                 return Err(Error::InvalidInput(format!(
                     "unsupported scheduled job_kind '{other}'"
@@ -1202,5 +1216,22 @@ mod tests {
         let t2: DateTime<Utc> = "2026-03-09T10:00:00Z".parse().unwrap();
         assert_eq!(scheduled_job_id("dq", t1), scheduled_job_id("dq", t1));
         assert_ne!(scheduled_job_id("dq", t1), scheduled_job_id("dq", t2));
+    }
+
+    #[test]
+    fn key_reconcile_is_schedulable_and_round_trips() {
+        let spec =
+            JobSpec::from_schedule("orders_nightly_keys", "orders", "key_reconcile", None).unwrap();
+        assert_eq!(spec.kind_name(), "key_reconcile");
+        assert!(!spec.action.requires_approval());
+        let dry = JobSpec::new(
+            "orders",
+            JobAction::KeyReconcile(KeyReconcileParams { dry_run: true }),
+        );
+        let json = serde_json::to_value(&dry).unwrap();
+        assert_eq!(json["action"]["kind"], "key_reconcile");
+        assert_eq!(json["action"]["dry_run"], true);
+        let back: JobSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back, dry);
     }
 }

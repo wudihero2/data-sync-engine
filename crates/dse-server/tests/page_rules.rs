@@ -183,6 +183,7 @@ async fn seed_all_pages(env: &TestEnv) {
                     log_retention_days: Some(30),
                 },
                 number_overrides: Default::default(),
+                key_reconcile: Default::default(),
             },
             None,
         )

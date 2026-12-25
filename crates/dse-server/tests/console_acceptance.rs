@@ -508,6 +508,7 @@ async fn seed(env: &TestEnv) -> Fixture {
             accept_tied_order_risk: false,
             layout: Default::default(),
             number_overrides: Default::default(),
+            key_reconcile: Default::default(),
         },
         None,
     )

@@ -101,7 +101,7 @@ CREATE TABLE raw.mfg__mfg_lot_hist (
     __ingested_at       DATETIME(6)    NULL     COMMENT '那一列寫進 log 的時間',
     -- metadata：raw 這一層自己的
     __seq               LARGEINT       NOT NULL COMMENT 'sequence column（design 第 4 節）',
-    __mode              VARCHAR(16)    NOT NULL COMMENT 'cdc / batch_incr / batch_full / datainit / replay',
+    __mode              VARCHAR(16)    NOT NULL COMMENT 'cdc / batch_incr / batch_full / datainit / replay / key_repair',
     __job_id            BIGINT         NOT NULL COMMENT '哪個工作寫的',
     __split_id          BIGINT         NULL     COMMENT '批次模式：哪個 split 讀的',
     __worker            VARCHAR(64)    NOT NULL COMMENT '哪個 pod 寫的',
@@ -292,7 +292,7 @@ CREATE TABLE dse_checkpoint (
 CREATE TABLE dq_result (
     id              bigserial PRIMARY KEY,
     sync_table_id   bigint,
-    check_kind      text NOT NULL,                 -- source_vs_raw_count / source_vs_raw_fingerprint / cdc_vs_log
+    check_kind      text NOT NULL,                 -- source_vs_raw_count / source_vs_raw_fingerprint / cdc_vs_log / key_reconcile
     ran_at          timestamptz NOT NULL DEFAULT now(),
     status          text NOT NULL,                 -- pass / lag / diff / error
     at_position     text,
@@ -342,3 +342,6 @@ CREATE TABLE dq_result (
 
 狀態機允許轉換：`submitted -> withdrawn | rejected | approved | created`、`approved -> created | rejected`。未結案（`submitted | approved`）上限為全系統 500 筆、每人 20 筆。每次狀態變更皆寫入不可變稽核日誌（`request.submit`、`request.withdraw`、`request.reject`、`request.convert`）。
 
+### 4.1.2 刪除修復（`key_reconcile`）
+
+表設定的 `key_reconcile` 欄位（預設不出現＝關閉）：`enabled`、`slices`、`mass_delete_per_mille`、`mass_delete_max`、`report_only`、`repair_missing`（保留欄位，本版只接受 false），只限 `batch_incr` 表，屬 identity-level（變更需雙人覆核）。滾動覆蓋的游標存在 ConfigStore 的 `schedule-progress:key-reconcile:<表>`（不遞增全域設定版本）：`{cycle, slices, boundaries, next_slice, kinds, configured_slices, live_rows}`。修復寫入的 raw 列 `__mode = 'key_repair'`、`__op = 'D'`、`__is_deleted = 1`、`__seq` 為原列加 1。結果存 `dq_result`（`check_kind = key_reconcile`）。見 `docs/runbook.md` 第 9 節。

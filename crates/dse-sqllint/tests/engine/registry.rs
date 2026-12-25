@@ -232,6 +232,8 @@ const DQ_SQLGEN: &str = "crates/dse-dq/src/sqlgen.rs";
 const RECON_SQL: &str = "crates/dse-reconcile/src/sql.rs";
 const RECON_ORACLE: &str = "crates/dse-reconcile/src/oracle_side.rs";
 const PIPE_SOURCE: &str = "crates/dse-pipeline/src/source.rs";
+const KR_SQL: &str = "crates/dse-dq/src/keyrecon/sql.rs";
+const KR_ORACLE: &str = "crates/dse-dq/src/keyrecon/oracle.rs";
 
 /// Approved SQL builders. Calls match on the last path segment (or the last
 /// two for `Type::name` entries). Each body is linted with builder rules.
@@ -309,6 +311,14 @@ pub const BUILDERS: &[SqlFn] = &[
     bp(RECON_SQL, "oracle_digest_queries", &["table"]),
     bp(RECON_SQL, "oracle_key_queries", &["table"]),
     bp(RECON_SQL, "oracle_key_queries_limited", &["table"]),
+    // dse-dq key reconcile (keyrecon/sql.rs): PK-index range fingerprints, key fetch, lookup.
+    b(KR_SQL, "oracle_index_hint"),
+    b(KR_SQL, "oracle_probe_hint"),
+    b(KR_SQL, "oracle_key_col_list"),
+    b(KR_SQL, "oracle_range_pred"),
+    b(KR_SQL, "oracle_key_fingerprint_sql"),
+    b(KR_SQL, "oracle_key_fetch_sql"),
+    b(KR_SQL, "oracle_key_lookup_sql"),
     // dse-pipeline source: quoted CDC table, serial and op identifiers.
     b(PIPE_SOURCE, "cdc_target"),
     // Fixture builders (tests and harness crates; fixture rules apply).
@@ -322,6 +332,7 @@ pub const SINKS: &[SqlFn] = &[
     bp(SRC_META, "query_wide", &["sql"]),
     bp(SRC_PLANNER, "fetch_index_boundaries", &["sql"]),
     bp(RECON_ORACLE, "rows", &["queries"]),
+    bp(KR_ORACLE, "token_rows", &["sql"]),
     bp(
         "crates/dse-source-oracle/tests/oracle_purge_it.rs",
         "count",
@@ -453,6 +464,11 @@ pub const DORIS_LITERAL_FNS: &[(&str, &str, &str)] = &[
         CORE_SQL_LITERAL,
         "date_literal",
         "dse_core::sql_literal: chrono NaiveDate, digits and - only",
+    ),
+    (
+        KR_SQL,
+        "doris_key_literal",
+        "KeyVal: an i64, or dse_core::sql_literal::string_literal",
     ),
     (
         PURGE_SQL,
@@ -649,6 +665,15 @@ pub const DORIS_BUILDERS: &[SqlFn] = &[
     b(DQ_SQLGEN, "doris_segment_fingerprints_sql"),
     b(DQ_SQLGEN, "doris_fetch_segment_sql"),
     b(DQ_SQLGEN, "doris_log_buckets_sql"),
+    // dse-dq key reconcile Doris side
+    b(KR_SQL, "doris_is_deleted"),
+    b(KR_SQL, "doris_range_where"),
+    b(KR_SQL, "doris_live_count_sql"),
+    b(KR_SQL, "doris_boundaries_sql"),
+    b(KR_SQL, "doris_key_fingerprint_sql"),
+    b(KR_SQL, "doris_key_fetch_sql"),
+    b(KR_SQL, "doris_raw_columns_sql"),
+    b(KR_SQL, "doris_soft_delete_sql"),
 ];
 
 /// Wrappers that forward SQL text to `mysql_async`; callers pass traceable
@@ -689,6 +714,7 @@ pub const DORIS_FORWARDERS: &[(&str, &str, &str)] = &[];
 /// IN-list and OR-chain builders with the cap they chunk by.
 pub const DORIS_LIST_CAPS: &[(&str, &str, &str)] = &[
     (RECON_SQL, "doris_keys_sql", "DORIS_KEY_RANGES_PER_QUERY"),
+    (KR_SQL, "doris_soft_delete_sql", "SOFT_DELETE_BATCH"),
     (SD_CONSOLE, "delete_hashes", "DELETE_CHUNK"),
     (SD_LIB, "get_many", "CONFIG_GET_MANY_MAX"),
     // Fixtures (crates/dse-sqllint/tests/fixtures).

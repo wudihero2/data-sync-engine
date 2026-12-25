@@ -1994,6 +1994,7 @@ async fn tables_create(
         accept_tied_order_risk: false,
         layout,
         number_overrides: Default::default(),
+        key_reconcile: Default::default(),
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
@@ -2184,6 +2185,7 @@ async fn tables_edit(
         // Identity-level: any change flows through request_identity_change below.
         layout,
         number_overrides: existing.item.number_overrides,
+        key_reconcile: existing.item.key_reconcile.clone(),
     };
     // Identity-level fields (source, mode, src_table, cdc_table, uk_cols, seq_column, ...) are
     // never applied by one operator: they go through two-person approval.

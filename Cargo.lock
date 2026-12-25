@@ -1189,6 +1189,7 @@ dependencies = [
  "chrono-tz",
  "dse-coord-local",
  "dse-core",
+ "dse-engine",
  "dse-reconcile",
  "dse-source-oracle",
  "md-5 0.10.6",
