@@ -887,6 +887,49 @@ impl DynamicPipelineLoader {
         }
     }
 
+    /// Publish what the loaded sources know (dictionary level, `LAST_ANALYZED`) as
+    /// `source-health:<source>` for the console. Memory reads plus one bounded config write per
+    /// source; an entry younger than `fresh_for` (another worker just wrote it) is left alone.
+    pub async fn publish_source_health(
+        &self,
+        store: &dyn ConfigStore,
+        worker_id: &str,
+        fresh_for: Duration,
+    ) -> Result<usize> {
+        let snapshots: Vec<(String, dse_core::SourceHealth)> = {
+            let guard = self.sources.lock().await;
+            guard
+                .iter()
+                .map(|(n, s)| (n.clone(), s.client().health_snapshot(worker_id)))
+                .collect()
+        };
+        let mut written = 0;
+        for (name, health) in snapshots {
+            if health.dict_level.is_none() && health.tables.is_empty() {
+                continue;
+            }
+            let key = dse_core::SourceHealth::key(&name);
+            let current = store.get(&key).await?;
+            if let Some(e) = &current
+                && let Ok(old) = serde_json::from_value::<dse_core::SourceHealth>(e.value.clone())
+                && old.worker_id != worker_id
+                && (health.published_at - old.published_at)
+                    .to_std()
+                    .is_ok_and(|age| age < fresh_for)
+            {
+                continue;
+            }
+            let value = serde_json::to_value(&health)
+                .map_err(|e| Error::Backend(format!("encode source health: {e}")))?;
+            match store.put(&key, current.map(|e| e.version), value).await {
+                Ok(_) => written += 1,
+                Err(Error::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(written)
+    }
+
     pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
         {
             let guard = self.sources.lock().await;
@@ -2034,6 +2077,95 @@ mod tests {
             peak.load(Ordering::SeqCst) <= CAP,
             "peak active Oracle sessions {} exceeded cap {CAP}",
             peak.load(Ordering::SeqCst)
+        );
+    }
+
+    /// A worker publishes the dictionary level its sources resolved as `source-health:*`
+    /// (memory reads only, no config-version bump); another worker's fresh entry is not
+    /// overwritten and a source without any dictionary read publishes nothing.
+    #[tokio::test]
+    async fn publishes_source_health_without_bumping_config_version() {
+        use dse_source_oracle::{DictLevel, DictView};
+        let local = Arc::new(Local::default());
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let secrets: Arc<dyn SecretProvider> = Arc::new(dse_ops::EnvSecretProvider::new());
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let loader = DynamicPipelineLoader::new(
+            repo,
+            doris,
+            Arc::clone(&secrets),
+            "log",
+            "raw",
+            "raw_v",
+            DdlOptions::default(),
+        );
+        let mk = |name: &str| {
+            OracleEngineSource::new(OracleClient::new(
+                OracleConnector::new(
+                    OracleConfig::new(name, "127.0.0.1:1521/X", "U", "env:P", "UTC"),
+                    Arc::clone(&secrets),
+                )
+                .unwrap(),
+            ))
+        };
+        let known = mk("MFGA");
+        known
+            .client()
+            .dict_resolver()
+            .insert_cached(DictView::Tables, DictLevel::All);
+        loader.sources.lock().await.insert("MFGA".into(), known);
+        loader
+            .sources
+            .lock()
+            .await
+            .insert("MFGB".into(), mk("MFGB"));
+
+        let v0 = local.config_version().await.unwrap();
+        let n = loader
+            .publish_source_health(&*local, "w1", Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "only the source that read the dictionary publishes");
+        assert_eq!(local.config_version().await.unwrap(), v0);
+        let e = local
+            .get(&dse_core::SourceHealth::key("MFGA"))
+            .await
+            .unwrap()
+            .unwrap();
+        let h: dse_core::SourceHealth = serde_json::from_value(e.value).unwrap();
+        assert_eq!(h.dict_level.as_deref(), Some("ALL"));
+        assert_eq!(h.worker_id, "w1");
+        assert!(
+            local
+                .get(&dse_core::SourceHealth::key("MFGB"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Another worker's fresh entry is left alone; the same worker refreshes its own.
+        assert_eq!(
+            loader
+                .publish_source_health(&*local, "w2", Duration::from_secs(30))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            loader
+                .publish_source_health(&*local, "w1", Duration::from_secs(30))
+                .await
+                .unwrap(),
+            1
         );
     }
 

@@ -7,7 +7,7 @@
 
 use clap::Parser;
 use dse_core::traits::SecretProvider;
-use dse_dq::{DqResultSink, InMemoryDqResultSink, PgDqResultSink};
+use dse_dq::{ConfigStoreDqResultSink, DqResultSink, PgDqResultSink, TeeDqResultSink};
 use dse_ops::ChainSecretProvider;
 use dse_pipeline::{PipelineSettings, Sinks, SourceGroupSettings, SwitchSettings};
 use dse_purge_doris::DorisPurgeClient;
@@ -52,6 +52,27 @@ async fn wait_for_shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
         info!("received Ctrl-C");
     }
+}
+
+/// How often a worker publishes `source-health:*` (see [`dse_core::SourceHealth`]).
+const SOURCE_HEALTH_INTERVAL: Duration = Duration::from_secs(60);
+
+fn spawn_source_health_publisher(
+    loader: DynamicPipelineLoader,
+    store: Arc<dyn dse_core::traits::ConfigStore>,
+    worker_id: String,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SOURCE_HEALTH_INTERVAL).await;
+            if let Err(e) = loader
+                .publish_source_health(&*store, &worker_id, SOURCE_HEALTH_INTERVAL / 2)
+                .await
+            {
+                tracing::warn!(error = %e, "publishing source health failed");
+            }
+        }
+    });
 }
 
 async fn build_executor(
@@ -174,6 +195,12 @@ async fn build_executor(
         cfg.lease_ttl(),
     );
 
+    spawn_source_health_publisher(
+        loader.clone(),
+        Arc::clone(&stores.config_store),
+        cfg.worker_id.clone(),
+    );
+
     let config_watch_interval = settings.config_watch_interval;
     let ctx = build_pipeline_context(
         &cfg.worker_id,
@@ -196,13 +223,21 @@ async fn build_executor(
     // DQ, purge, apply and visibility reads share the sink SQL budget.
     let doris_pool = doris.sql.clone();
 
+    // Results live in the meta config store (every backend, restart-safe, bounded per table);
+    // with PG the legacy `dq_result` table is also written.
+    let config_sink: Arc<dyn DqResultSink> = Arc::new(ConfigStoreDqResultSink::new(Arc::clone(
+        &stores.config_store,
+    )));
     let dq_sink: Arc<dyn DqResultSink> = match &stores.pg_pool {
-        Some(pool) => Arc::new(
-            PgDqResultSink::new(pool.clone())
-                .await
-                .map_err(|e| format!("failed to initialize PgDqResultSink: {e}"))?,
-        ),
-        None => Arc::new(InMemoryDqResultSink::new()),
+        Some(pool) => Arc::new(TeeDqResultSink {
+            primary: config_sink,
+            secondary: Arc::new(
+                PgDqResultSink::new(pool.clone())
+                    .await
+                    .map_err(|e| format!("failed to initialize PgDqResultSink: {e}"))?,
+            ),
+        }),
+        None => config_sink,
     };
 
     let dq_executor = Arc::new(

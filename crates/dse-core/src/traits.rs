@@ -232,9 +232,16 @@ pub struct ConfigEntry {
 /// config cache each time. Nothing derives configuration from them.
 pub const PROGRESS_KEY_PREFIX: &str = "schedule-progress:";
 
+/// Key prefix of persisted DQ results (`dq-result:<table>`, a bounded ring per table). They are
+/// written after every DQ run and nothing derives configuration from them, so like progress
+/// cursors they do not bump the global `config_version`.
+pub const DQ_RESULT_KEY_PREFIX: &str = "dq-result:";
+
 /// Whether a successful `put` of `key` increments the global `config_version`.
 pub fn bumps_config_version(key: &str) -> bool {
     !key.starts_with(PROGRESS_KEY_PREFIX)
+        && !key.starts_with(DQ_RESULT_KEY_PREFIX)
+        && !key.starts_with(crate::source_health::SOURCE_HEALTH_KEY_PREFIX)
 }
 
 #[async_trait]

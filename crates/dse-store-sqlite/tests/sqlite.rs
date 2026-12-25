@@ -327,3 +327,10 @@ async fn idle_poll_and_active_view_skip_finished_history() {
     assert_eq!(active.len(), 1200, "active view is not capped at 1000");
     assert!(active.iter().all(|w| !w.state.is_terminal()));
 }
+
+/// DQ results persist in the SQLite meta store (bounded ring per table, no config bump).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_store_keeps_dq_results() {
+    let dir = tempfile::tempdir().unwrap();
+    dse_dq::sink::conformance(std::sync::Arc::new(fresh(dir.path()).config_store())).await;
+}

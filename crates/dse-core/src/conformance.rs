@@ -273,6 +273,13 @@ async fn config_store_progress_keys<S: ConfigStore + ?Sized>(s: &S) {
         before,
         "progress must not bump"
     );
+    let dq_key = format!("{DQ_RESULT_KEY_PREFIX}conformance");
+    s.put(&dq_key, None, json!({"reports": []})).await.unwrap();
+    assert_eq!(
+        s.config_version().await.unwrap(),
+        before,
+        "dq results must not bump"
+    );
     s.put("conformance-ordinary", None, json!(1)).await.unwrap();
     assert!(s.config_version().await.unwrap() > before);
 }

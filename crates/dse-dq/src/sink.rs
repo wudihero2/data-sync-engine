@@ -4,6 +4,7 @@
 use crate::types::{CheckKind, DqReport, DqStatus};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use dse_core::traits::{ConfigStore, DQ_RESULT_KEY_PREFIX};
 use dse_core::{Error, Result};
 use serde_json::Value;
 use sqlx::{PgPool, Row};
@@ -19,6 +20,168 @@ pub trait DqResultSink: Send + Sync {
 
     /// Fetch the most recent DQ results (optionally filtered by `sync_table_id`).
     async fn list_recent(&self, sync_table_id: Option<i64>, limit: usize) -> Result<Vec<DqReport>>;
+
+    /// Most recent results of one table, newest first (at most `limit`, capped by retention).
+    async fn list_for_table(&self, table: &str, limit: usize) -> Result<Vec<DqReport>> {
+        let all = self.list_recent(None, DQ_SCAN_CAP).await?;
+        Ok(all
+            .into_iter()
+            .filter(|r| r.table == table)
+            .take(limit)
+            .collect())
+    }
+
+    /// The latest result of each check kind for each of `tables` (bounded by the caller's page).
+    async fn latest_for_tables(&self, tables: &[String]) -> Result<Vec<DqReport>> {
+        let all = self.list_recent(None, DQ_SCAN_CAP).await?;
+        Ok(latest_per_kind(
+            all.into_iter().filter(|r| tables.contains(&r.table)),
+        ))
+    }
+}
+
+/// Rows scanned by the default [`DqResultSink::list_for_table`] / `latest_for_tables`.
+pub const DQ_SCAN_CAP: usize = 1_000;
+/// Results kept per table by [`ConfigStoreDqResultSink`]; the oldest are dropped first.
+pub const DQ_RESULTS_PER_TABLE: usize = 10;
+/// Serialized size above which a report's `summary` is replaced by a truncation marker.
+pub const DQ_SUMMARY_MAX_BYTES: usize = 16 * 1024;
+/// Compare-and-swap attempts of one [`ConfigStoreDqResultSink::record`].
+const DQ_CAS_ATTEMPTS: usize = 6;
+
+/// Keep the first (newest) report of every (table, check kind) of a newest-first iterator.
+pub fn latest_per_kind(reports: impl Iterator<Item = DqReport>) -> Vec<DqReport> {
+    let mut seen = std::collections::HashSet::new();
+    reports
+        .filter(|r| seen.insert((r.table.clone(), r.check_kind.as_str())))
+        .collect()
+}
+
+/// DQ results kept in the meta [`ConfigStore`] (Doris, S3, SQLite, k8s, PG or local alike):
+/// one entry `dq-result:<table>` holds a ring of the last [`DQ_RESULTS_PER_TABLE`] reports.
+/// Writes are compare-and-swap with a bounded retry, never bump the global `config_version`,
+/// and survive restarts because the config store is durable.
+#[derive(Clone)]
+pub struct ConfigStoreDqResultSink {
+    store: Arc<dyn ConfigStore>,
+}
+
+impl ConfigStoreDqResultSink {
+    pub fn new(store: Arc<dyn ConfigStore>) -> Self {
+        Self { store }
+    }
+
+    fn key(table: &str) -> String {
+        format!("{DQ_RESULT_KEY_PREFIX}{table}")
+    }
+
+    fn decode(value: &Value) -> Result<(i64, Vec<DqReport>)> {
+        let next = value.get("next_id").and_then(Value::as_i64).unwrap_or(1);
+        let reports = match value.get("reports") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| Error::Backend(format!("corrupt dq-result entry: {e}")))?,
+            None => Vec::new(),
+        };
+        Ok((next, reports))
+    }
+}
+
+/// Replace an oversized `summary` by a marker so one entry stays bounded.
+fn bound_summary(report: &mut DqReport) {
+    let bytes = serde_json::to_vec(&report.summary).map_or(0, |v| v.len());
+    if bytes > DQ_SUMMARY_MAX_BYTES {
+        let table = report.summary.get("table").cloned().unwrap_or(Value::Null);
+        report.summary = serde_json::json!({
+            "table": table, "truncated": true, "original_bytes": bytes,
+        });
+    }
+}
+
+#[async_trait]
+impl DqResultSink for ConfigStoreDqResultSink {
+    async fn record(&self, report: &DqReport) -> Result<i64> {
+        if report.table.is_empty() {
+            return Err(Error::InvalidInput("dq report without a table".into()));
+        }
+        let key = Self::key(&report.table);
+        for _ in 0..DQ_CAS_ATTEMPTS {
+            let current = self.store.get(&key).await?;
+            let (next, mut reports, expected) = match &current {
+                Some(e) => {
+                    let (n, r) = Self::decode(&e.value)?;
+                    (n, r, Some(e.version))
+                }
+                None => (1, Vec::new(), None),
+            };
+            let mut stored = report.clone();
+            stored.id = Some(next);
+            bound_summary(&mut stored);
+            reports.push(stored);
+            if reports.len() > DQ_RESULTS_PER_TABLE {
+                let drop = reports.len() - DQ_RESULTS_PER_TABLE;
+                reports.drain(..drop);
+            }
+            let value = serde_json::json!({"next_id": next + 1, "reports": reports});
+            match self.store.put(&key, expected, value).await {
+                Ok(_) => return Ok(next),
+                Err(Error::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict)
+    }
+
+    async fn list_recent(&self, _: Option<i64>, _: usize) -> Result<Vec<DqReport>> {
+        Err(Error::InvalidInput(
+            "the config-store DQ sink is read per table (list_for_table / latest_for_tables)"
+                .into(),
+        ))
+    }
+
+    async fn list_for_table(&self, table: &str, limit: usize) -> Result<Vec<DqReport>> {
+        let Some(e) = self.store.get(&Self::key(table)).await? else {
+            return Ok(Vec::new());
+        };
+        let (_, reports) = Self::decode(&e.value)?;
+        Ok(reports.into_iter().rev().take(limit).collect())
+    }
+
+    async fn latest_for_tables(&self, tables: &[String]) -> Result<Vec<DqReport>> {
+        let keys: Vec<String> = tables.iter().map(|t| Self::key(t)).collect();
+        let mut out = Vec::new();
+        for e in self.store.get_many(&keys).await?.into_iter().flatten() {
+            let (_, reports) = Self::decode(&e.value)?;
+            out.extend(latest_per_kind(reports.into_iter().rev()));
+        }
+        Ok(out)
+    }
+}
+
+/// Writes to `primary` (the read side) and, best effort, to `secondary` (e.g. the legacy PG
+/// `dq_result` table).
+pub struct TeeDqResultSink {
+    pub primary: Arc<dyn DqResultSink>,
+    pub secondary: Arc<dyn DqResultSink>,
+}
+
+#[async_trait]
+impl DqResultSink for TeeDqResultSink {
+    async fn record(&self, report: &DqReport) -> Result<i64> {
+        let id = self.primary.record(report).await?;
+        if let Err(e) = self.secondary.record(report).await {
+            tracing::warn!(error = %e, "secondary dq sink write failed");
+        }
+        Ok(id)
+    }
+    async fn list_recent(&self, t: Option<i64>, l: usize) -> Result<Vec<DqReport>> {
+        self.primary.list_recent(t, l).await
+    }
+    async fn list_for_table(&self, table: &str, limit: usize) -> Result<Vec<DqReport>> {
+        self.primary.list_for_table(table, limit).await
+    }
+    async fn latest_for_tables(&self, tables: &[String]) -> Result<Vec<DqReport>> {
+        self.primary.latest_for_tables(tables).await
+    }
 }
 
 /// Thread-safe in-memory [`DqResultSink`] for unit tests and lightweight runs.
@@ -186,6 +349,54 @@ impl DqResultSink for PgDqResultSink {
     }
 }
 
+/// Contract of [`ConfigStoreDqResultSink`] on any [`ConfigStore`] backend (used by each
+/// backend's fake-based tests): round trip, bounded ring, per-table ids, no `config_version`
+/// bump, survives re-creating the sink (a restart).
+pub async fn conformance(store: Arc<dyn ConfigStore>) {
+    use serde_json::json;
+    let report = |table: &str, kind: CheckKind, n: i64| DqReport {
+        id: None,
+        sync_table_id: None,
+        table: table.into(),
+        check_kind: kind,
+        ran_at: Utc::now(),
+        status: DqStatus::Pass,
+        at_position: Some(format!("pos={n}")),
+        summary: json!({"table": table, "n": n}),
+        detail_ref: None,
+    };
+    let sink = ConfigStoreDqResultSink::new(Arc::clone(&store));
+    let v0 = store.config_version().await.unwrap();
+    for n in 1..=(DQ_RESULTS_PER_TABLE as i64 + 5) {
+        let id = sink
+            .record(&report("a", CheckKind::SourceVsRawCount, n))
+            .await;
+        assert_eq!(id.unwrap(), n, "ids are monotonic per table");
+    }
+    sink.record(&report("a", CheckKind::CdcVsLog, 99))
+        .await
+        .unwrap();
+    sink.record(&report("b", CheckKind::SourceVsRawCount, 1))
+        .await
+        .unwrap();
+    assert_eq!(store.config_version().await.unwrap(), v0, "no config bump");
+
+    let a = sink.list_for_table("a", 100).await.unwrap();
+    assert_eq!(a.len(), DQ_RESULTS_PER_TABLE, "ring is bounded");
+    assert_eq!(a[0].check_kind, CheckKind::CdcVsLog, "newest first");
+    assert_eq!(a[1].id, Some(DQ_RESULTS_PER_TABLE as i64 + 5));
+    assert_eq!(sink.list_for_table("a", 3).await.unwrap().len(), 3);
+    assert!(sink.list_for_table("zzz", 3).await.unwrap().is_empty());
+    let latest = sink
+        .latest_for_tables(&["a".into(), "b".into(), "zzz".into()])
+        .await
+        .unwrap();
+    assert_eq!(latest.len(), 3, "one per (table, kind)");
+
+    let again = ConfigStoreDqResultSink::new(store);
+    assert_eq!(again.list_for_table("b", 5).await.unwrap().len(), 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +438,58 @@ mod tests {
         let only_10 = sink.list_recent(Some(10), 10).await.unwrap();
         assert_eq!(only_10.len(), 1);
         assert_eq!(only_10[0].table, "mfg__t1");
+    }
+
+    fn report(table: &str, kind: CheckKind, n: i64) -> DqReport {
+        DqReport {
+            id: None,
+            sync_table_id: None,
+            table: table.into(),
+            check_kind: kind,
+            ran_at: Utc::now(),
+            status: DqStatus::Pass,
+            at_position: Some(format!("pos={n}")),
+            summary: json!({"table": table, "n": n}),
+            detail_ref: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn config_store_sink_round_trips_and_bounds_retention() {
+        conformance(Arc::new(dse_coord_local::Local::default())).await;
+    }
+
+    #[tokio::test]
+    async fn config_store_sink_truncates_oversized_summaries() {
+        let store: Arc<dyn ConfigStore> = Arc::new(dse_coord_local::Local::default());
+        let sink = ConfigStoreDqResultSink::new(store);
+        let mut r = report("big", CheckKind::SourceVsRawCount, 1);
+        r.summary = json!({"table": "big", "ranges": "x".repeat(DQ_SUMMARY_MAX_BYTES * 2)});
+        sink.record(&r).await.unwrap();
+        let got = sink.list_for_table("big", 1).await.unwrap();
+        assert_eq!(got[0].summary["truncated"], json!(true));
+        assert_eq!(got[0].summary["table"], json!("big"));
+    }
+
+    #[tokio::test]
+    async fn config_store_sink_concurrent_writers_lose_nothing() {
+        let store: Arc<dyn ConfigStore> = Arc::new(dse_coord_local::Local::default());
+        let sink = ConfigStoreDqResultSink::new(store);
+        let mut tasks = Vec::new();
+        for n in 0..5 {
+            let s = sink.clone();
+            tasks.push(tokio::spawn(async move {
+                s.record(&report("c", CheckKind::SourceVsRawCount, n))
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut ids = Vec::new();
+        for t in tasks {
+            ids.push(t.await.unwrap());
+        }
+        ids.sort();
+        assert_eq!(ids, vec![1, 2, 3, 4, 5]);
     }
 
     #[tokio::test]

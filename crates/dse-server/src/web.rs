@@ -303,6 +303,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/schedules/{name}/edit", post(schedules_edit))
         .route("/schedules/{name}/toggle", post(schedules_toggle))
         .route("/schedules/{name}/run", post(schedules_run_now))
+        .route("/dq", get(dq_page))
         .route("/jobs", get(jobs_page))
         .route("/jobs/{id}/rerun", post(jobs_rerun))
         .route("/cluster", get(cluster_page))
@@ -1273,7 +1274,21 @@ struct OverviewTemplate {
     pending_approvals: usize,
     audit_count: u64,
     tables: Vec<OverviewTableRow>,
+    source_health: Vec<OverviewSourceRow>,
+    failed_jobs: Vec<WorkItemRowView>,
 }
+
+struct OverviewSourceRow {
+    name: String,
+    dict_level: String,
+    seen: String,
+    stale: bool,
+}
+
+/// Failed work items shown on the overview.
+const OVERVIEW_FAILED_JOBS_MAX: usize = 5;
+/// Work items scanned to find them (one bounded inspector read).
+const OVERVIEW_FAILED_SCAN: usize = 200;
 
 async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let t = detect_lang(&headers).strings();
@@ -1392,6 +1407,32 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         });
     }
 
+    let mut source_health = Vec::new();
+    for v in state.config_repo.list_sources().await.unwrap_or_default() {
+        let h = crate::dq_view::source_health(&state, &v.item.name).await;
+        source_health.push(OverviewSourceRow {
+            name: v.item.name,
+            dict_level: h
+                .as_ref()
+                .and_then(|h| h.dict_level.clone())
+                .unwrap_or_else(|| "-".into()),
+            seen: h
+                .as_ref()
+                .map(|h| h.published_at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                .unwrap_or_default(),
+            stale: h.as_ref().is_none_or(|h| h.is_stale(now)),
+        });
+    }
+    let failed_jobs: Vec<WorkItemRowView> = state
+        .inspector
+        .list_work_items(OVERVIEW_FAILED_SCAN)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.state == dse_core::traits::WorkItemState::Failed)
+        .take(OVERVIEW_FAILED_JOBS_MAX)
+        .map(WorkItemRowView::from)
+        .collect();
     let tmpl = OverviewTemplate {
         t,
         nav: Some(nav),
@@ -1406,6 +1447,8 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
         pending_approvals,
         audit_count,
         tables,
+        source_health,
+        failed_jobs,
     };
     render_template(StatusCode::OK, &tmpl)
 }
@@ -2155,6 +2198,19 @@ struct SourceRowView {
     change_probe: bool,
     hole_suspect_after_secs: String,
     version: u64,
+    dict_level: String,
+    health_seen: String,
+    health_stale: bool,
+    analyzed: Vec<AnalyzedView>,
+}
+
+/// Tables listed per source on the console (the published entry holds at most 500).
+const SOURCE_ANALYZED_DISPLAY_MAX: usize = 100;
+
+struct AnalyzedView {
+    name: String,
+    last_analyzed: String,
+    num_rows: String,
 }
 
 #[derive(Template)]
@@ -2180,10 +2236,38 @@ async fn render_sources_page(
 ) -> Response {
     let nav = build_nav(state, auth).await;
     let rows = state.config_repo.list_sources().await.unwrap_or_default();
-    let items = rows
-        .into_iter()
-        .enumerate()
-        .map(|(idx, v)| SourceRowView {
+    let now = Utc::now();
+    let mut items = Vec::with_capacity(rows.len());
+    for (idx, v) in rows.into_iter().enumerate() {
+        let health = crate::dq_view::source_health(state, &v.item.name).await;
+        let (dict_level, health_seen, health_stale, analyzed) = match &health {
+            Some(h) => (
+                h.dict_level.clone().unwrap_or_else(|| "-".into()),
+                format!(
+                    "{} ({})",
+                    h.published_at.format("%Y-%m-%d %H:%M:%S UTC"),
+                    h.worker_id
+                ),
+                h.is_stale(now),
+                h.tables
+                    .iter()
+                    .take(SOURCE_ANALYZED_DISPLAY_MAX)
+                    .map(|a| AnalyzedView {
+                        name: format!("{}.{}", a.owner, a.table),
+                        last_analyzed: a
+                            .last_analyzed
+                            .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                            .unwrap_or_else(|| "-".into()),
+                        num_rows: a
+                            .num_rows
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "-".into()),
+                    })
+                    .collect(),
+            ),
+            None => ("-".into(), String::new(), false, Vec::new()),
+        };
+        items.push(SourceRowView {
             idx,
             name: v.item.name,
             kind: v.item.kind,
@@ -2199,8 +2283,12 @@ async fn render_sources_page(
                 .map(|s| s.to_string())
                 .unwrap_or_default(),
             version: v.version,
-        })
-        .collect();
+            dict_level,
+            health_seen,
+            health_stale,
+            analyzed,
+        });
+    }
     let tmpl = SourcesTemplate {
         t,
         nav: Some(nav),
@@ -2991,6 +3079,90 @@ struct JobsTemplate {
     csrf_token: String,
     work_items: Vec<WorkItemRowView>,
     leases: Vec<LeaseRowView>,
+}
+
+struct DqRowView {
+    table: String,
+    kind: &'static str,
+    status: &'static str,
+    tag: &'static str,
+    ran_at: String,
+    at_position: String,
+    summary: String,
+}
+
+#[derive(Template)]
+#[template(path = "dq.html")]
+struct DqTemplate {
+    t: &'static Strings,
+    nav: Option<NavContext>,
+    active: &'static str,
+    flash_error: Option<String>,
+    flash_ok: Option<String>,
+    rows: Vec<DqRowView>,
+    page: usize,
+    pages: usize,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DqPageQuery {
+    page: Option<usize>,
+}
+
+async fn dq_page(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DqPageQuery>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let nav = build_nav(&state, &auth).await;
+    let per_page = crate::dq_view::DQ_PAGE_DEFAULT;
+    let page = q.page.unwrap_or(1).max(1);
+    let mut flash_error = None;
+    let (rows, pages) = match crate::dq_view::latest_page(&state, page, per_page).await {
+        Ok(p) => {
+            let pages = p.total_tables.div_ceil(per_page).max(1);
+            let rows = p
+                .items
+                .iter()
+                .map(|r| DqRowView {
+                    table: r.table.clone(),
+                    kind: r.check_kind.as_str(),
+                    status: r.status.as_str(),
+                    tag: match r.status {
+                        dse_dq::DqStatus::Pass => "cc-tag-success",
+                        dse_dq::DqStatus::Lag | dse_dq::DqStatus::Inconclusive => "cc-tag-warning",
+                        dse_dq::DqStatus::Diff | dse_dq::DqStatus::Error => "cc-tag-danger",
+                    },
+                    ran_at: r.ran_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                    at_position: r.at_position.clone().unwrap_or_default(),
+                    summary: crate::dq_view::summary_display(r),
+                })
+                .collect();
+            (rows, pages)
+        }
+        Err(e) => {
+            flash_error = Some(e.to_string());
+            (Vec::new(), 1)
+        }
+    };
+    render_template(
+        StatusCode::OK,
+        &DqTemplate {
+            t,
+            nav: Some(nav),
+            active: "dq",
+            flash_error,
+            flash_ok: None,
+            rows,
+            page: page.min(pages),
+            pages,
+        },
+    )
 }
 
 async fn render_jobs_page(
