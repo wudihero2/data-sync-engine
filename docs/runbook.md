@@ -281,7 +281,7 @@
 | `DSE-014` | `critical` | 時間擷取資料庫時鐘倒退（Time Capture Clock Stepped Back） | 探測時資料庫時鐘低於時間擷取高水位 `hw_ts` 超過 `settle_window / 2`（不帶時區的欄位再加一小時） | 資料庫時鐘曾往前跳又被校正（NTP 設定錯誤、手動改時間），`hw_ts` 跟著跑到前面 | 該表的時間擷取已暫停；確認資料庫時鐘正確後重新建立基準（rebaseline），擷取會從偵測當時的時鐘往前一個結算窗口重新開始 |
 | `DSE-015` | `warning` | 時間擷取 `__seq` 平手（Time Capture __seq Tie） | 同一批 log 裡同一個 key 有多筆變更的 `__seq` 完全相同 | 沒有 `CDC_SCN` 而 created-at 精度不到微秒（`DATE`、`TIMESTAMP(3)`，且設了 `accept_tied_order_risk`），或同一微秒內的兩次變更 | 已用佇列 ROWID 固定順序（可重現，但不一定是交易順序）；看 `dse_cdc_time_seq_ties_total`；根本解法是把 created-at 改成 `TIMESTAMP(6)` 或加上 `CDC_SCN` |
 | `DSE-016` | `critical` | 身分欄位已變更，需重新初始化（Re-initialization Required） | 核准的 `UpdateTableIdentity` 改了 `source`、`mode`、`src_table`、`cdc_table`、`uk_cols` 或 `number_overrides` | 計畫性的身分變更（換 queue table、換來源、換模式、換 key） | 該表的 CDC stream 已暫停，不會從舊高水位繼續；依第 2.6 節送審 DataInit（只改 `source` 時也可用 SwitchSource），完成後自動恢復 |
-| `DSE-017` | `critical` | Key reconcile 大量刪除防護（Key Reconcile Mass-Delete Guard） | batch_incr 表的 `key_reconcile` 發現 raw 有、Oracle 沒有的 key 超過 `key_reconcile.mass_delete_max`（預設 10,000）或超過該切片 key 數的 `mass_delete_per_mille`（預設 5%，且多於 100 個） | 來源表被清空或大量刪除、表設定連到錯的來源或錯的表、Oracle 端資料搬移 | 本次**沒有寫入任何刪除**，游標停在同一片，下次排程會再比一次。先在 Oracle 確認那些 key 真的被刪除（不是連錯來源）；確認後跑 Full 重建，或確認是預期的大量刪除後暫時調高門檻再跑 `key_reconcile`。見第 11 節 |
+| `DSE-017` | `critical` | Key reconcile 大量刪除防護（Key Reconcile Mass-Delete Guard） | batch_incr 表的 `key_reconcile` 發現 raw 有、Oracle 沒有的 key 超過 `key_reconcile.mass_delete_max`（預設 10,000）或超過該切片 key 數的 `mass_delete_per_mille`（預設 5%，且多於 100 個）；切片沒比完（unresolved）時，以已比對葉段的候選比例推估全片後再比同樣門檻；或已比對的葉段兩個方向都大量不符（raw 多、Oracle 也多，疑似連錯來源） | 來源表被清空或大量刪除、表設定連到錯的來源或錯的表、Oracle 端資料搬移 | 本次**沒有寫入任何刪除**，游標停在同一片，下次排程會再比一次。先在 Oracle 確認那些 key 真的被刪除（不是連錯來源）；確認後跑 Full 重建，或確認是預期的大量刪除後暫時調高門檻再跑 `key_reconcile`。見第 9 節 |
 
 引擎與 pipeline 送出的告警帶結構化的種類（`dse_core::alert::EngineAlert`，含 `DSE-016`），worker 依種類決定代碼與等級，不再從主旨文字猜測；`dse-worker` 的單元測試 `alert_routing_tests` 逐項比對本表的代碼與等級，也比對本表的預設等級和 `dse-ops` 目錄一致（唯一例外是上面說的 CDC 串流步驟出錯，以 `warning` 送出 `DSE-012`）。只有文字的通知，主旨以 `[DSE-nnn] ` 開頭時用該代碼與目錄的預設等級，其他一律當成 `DSE-012`（warning）。worker 對相同代碼、表與主旨的告警 5 分鐘內只送一次；`DSE-002` 的主旨帶缺號範圍、`DSE-003` 的主旨帶發生時間，所以不同的缺號與每一次延遲超標都會通知。
 
@@ -647,9 +647,9 @@ batch_incr 依水位欄位抓變更，看不到 Oracle 的 `DELETE`，被刪的�
 | `report_only` | true/false | false | 只回報、不寫入 |
 | `repair_missing` | false | false | 保留欄位：本版設 true 會被驗證拒絕。Oracle 有、raw 沒有的 key 只回報（dq_result、DSE-001），請用 Full 或 BatchIncr 補 |
 
-`uk_cols` 的順序要和 PK index 的欄位順序一致（範圍切在第一個欄位上）。支援整數（`NUMBER(p,0)`、整數值的 `NUMBER`）與 `VARCHAR2` 的 key 欄位；其他型別會被拒絕。
+`uk_cols` 的順序要和 PK index 的欄位順序一致（範圍切在第一個欄位上）。支援整數（`NUMBER(p,0)`、整數值的 `NUMBER`）與 `VARCHAR2` / `NVARCHAR2` 的 key 欄位；其他型別（含 `RAW`、`CHAR`、日期時間）會被拒絕。
 
-**排程與手動執行：** 建排程 `job_kind = key_reconcile`（例如每天 02:00），`params` 可給 `{"dry_run": true}`；手動執行用 `dse schedules run-now <name>`（或 `POST /api/v1/schedules/{name}/run-now`）。
+**排程與手動執行：** 建排程 `job_kind = key_reconcile`（例如每天 02:00），`params` 可給 `{"dry_run": true}`（只預覽：不寫入、游標不前進，下次正式執行仍比同一片；表設定 `report_only` 則照常往下一片走）；手動執行用 `dse schedules run-now <name>`（或 `POST /api/v1/schedules/{name}/run-now`）。
 
 **一次執行做什麼：** 依上次存下的游標（`ConfigStore` 的 `schedule-progress:key-reconcile:<表>`）取下一片；兩邊算 key 指紋、往下切到每段不超過 2,048 個 key 後比對；raw 多出的 key 寫入前到 Oracle 再查一次，仍不存在才軟刪除（`__is_deleted = 1`、`__deleted_at`、`__seq + 1`、`__mode = 'key_repair'`、`__op = 'D'`，其他欄位照抄），經過寫入閘門。每輪的 Oracle 語句、列數與 Doris 語句都有上限（`MAX_ORACLE_STATEMENTS_PER_RUN` 等），超過預算的範圍列為 unresolved，下次再處理，不會猜測刪除。
 
@@ -657,5 +657,5 @@ batch_incr 依水位欄位抓變更，看不到 Oracle 的 `DELETE`，被刪的�
 
 **`DSE-017` 處置：** 本次沒有刪任何列，游標不前進。先確認 Oracle 端是否真的大量刪除（或表被清空、連錯來源）；真的刪了就跑 Full 重建；確認是預期的大量刪除也可暫時調高門檻後重跑。不提供硬刪除。
 
-**限制：** 被刪的 key 若之後在 Oracle 用**完全相同**的水位值重新插入，其 `seq` 會低於軟刪除的 `seq + 1`，要等下一次 Full 才會回來（正常的重新插入水位較新，不受影響）。字串 key 依位元組排序比對（Oracle `NLS_COMP = BINARY`）。
+**限制：** 被刪的 key 若之後在 Oracle 用**完全相同**的水位值重新插入，其 `seq` 會低於軟刪除的 `seq + 1`，要等下一次 Full 才會回來（正常的重新插入水位較新，不受影響）。字串 key 依位元組排序比對（DSE 的 Oracle session 一律設 `NLS_COMP = BINARY`、`NLS_SORT = BINARY`）。
 
