@@ -969,3 +969,176 @@ async fn drain_except(local: &Local, keep: u64) {
         local.complete(&item.lease).await.unwrap();
     }
 }
+
+// ---- rolling upgrade ----
+
+/// A work queue behind a Kubernetes/S3 leader from an older release: everything works except
+/// the newer `item_state` / `cancel_pending` RPCs (trait defaults: unsupported operation).
+struct OldLeaderQueue {
+    local: Arc<Local>,
+}
+
+#[async_trait::async_trait]
+impl WorkQueue for OldLeaderQueue {
+    async fn enqueue(&self, split: Split) -> Result<()> {
+        self.local.enqueue(split).await
+    }
+    async fn lease(&self, worker: &str, n: usize, ttl: Duration) -> Result<Vec<LeasedSplit>> {
+        self.local.lease(worker, n, ttl).await
+    }
+    async fn renew(&self, l: &Lease, ttl: Duration) -> Result<()> {
+        WorkQueue::renew(self.local.as_ref(), l, ttl).await
+    }
+    async fn complete(&self, l: &Lease) -> Result<()> {
+        self.local.complete(l).await
+    }
+    async fn fail(&self, l: &Lease, retryable: bool) -> Result<()> {
+        self.local.fail(l, retryable).await
+    }
+}
+
+async fn old_leader_setup(policy: &str, inspector: bool) -> (Arc<Local>, Vec<LeaderlessScheduler>) {
+    let local = Arc::new(Local::default());
+    let queue = Arc::new(OldLeaderQueue {
+        local: local.clone(),
+    });
+    let repo = ConfigRepo::new(local.clone());
+    let mut sch = make_schedule("ov", "lot_hist", OVERLAP_CRON, "UTC", "run_once", false);
+    sch.overlap_policy = policy.into();
+    repo.put_schedule(sch, None).await.unwrap();
+    let workers = (0..2)
+        .map(|_| {
+            let w = LeaderlessScheduler::new(
+                repo.clone(),
+                local.clone(),
+                queue.clone(),
+                SchedulerConfig::default(),
+            );
+            if inspector {
+                w.with_inspector(local.clone())
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<_>>();
+    tick(&workers, "2026-03-08T00:04:59Z").await;
+    (local, workers)
+}
+
+/// The leader cannot answer `item_state`: every policy (here `queue`) falls back to the
+/// pre-`overlap_policy` rule, skip while the previous run is leased, otherwise enqueue, and
+/// each such decision is reported as `fallback`. Nothing errors and nothing is queued.
+#[tokio::test]
+async fn overlap_falls_back_to_the_lease_check_when_the_leader_is_older() {
+    let (local, workers) = old_leader_setup("queue", true).await;
+    let before = schedule_overlap_total(OverlapOutcome::Fallback);
+    let (c, _) = tick(&workers, "2026-03-08T00:05:00Z").await;
+    assert_eq!(c, vec![utc("2026-03-08T00:05:00Z")]);
+    let run = lease_one(&local).await;
+
+    // Previous run leased: skipped (not queued).
+    let (c, o) = tick(&workers, "2026-03-08T00:10:00Z").await;
+    assert!(c.is_empty());
+    assert!(o.contains(&(utc("2026-03-08T00:10:00Z"), OverlapOutcome::Fallback)));
+    assert!(!o.iter().any(|(_, x)| *x == OverlapOutcome::Queued));
+    assert_eq!(state(&local, "2026-03-08T00:10:00Z").await, None);
+
+    // Finished: the next fire starts.
+    local.complete(&run.lease).await.unwrap();
+    let (c, _) = tick(&workers, "2026-03-08T00:15:00Z").await;
+    assert_eq!(c, vec![utc("2026-03-08T00:15:00Z")]);
+    // The skipped 00:10 fire is not started later (no queued marker was written).
+    let (c, _) = tick(&workers, "2026-03-08T00:16:00Z").await;
+    assert!(c.is_empty());
+
+    // Previous run only pending (not leased): enqueued, as the old scheduler did.
+    let (c, o) = tick(&workers, "2026-03-08T00:20:00Z").await;
+    assert_eq!(c, vec![utc("2026-03-08T00:20:00Z")]);
+    assert!(o.contains(&(utc("2026-03-08T00:20:00Z"), OverlapOutcome::Fallback)));
+    assert!(
+        schedule_overlap_total(OverlapOutcome::Fallback) - before >= 3,
+        "00:10, 00:15 and 00:20 are fallback decisions"
+    );
+}
+
+/// Without an inspector the fallback is exactly the old behaviour: always enqueue.
+#[tokio::test]
+async fn overlap_fallback_without_an_inspector_enqueues() {
+    let (local, workers) = old_leader_setup("skip", false).await;
+    tick(&workers, "2026-03-08T00:05:00Z").await;
+    let _run = lease_one(&local).await;
+    let (c, o) = tick(&workers, "2026-03-08T00:10:00Z").await;
+    assert_eq!(c, vec![utc("2026-03-08T00:10:00Z")]);
+    assert!(o.contains(&(utc("2026-03-08T00:10:00Z"), OverlapOutcome::Fallback)));
+}
+
+/// What an older worker writes: only `schedule_version` and `through` (it does not know
+/// `last_fire` / `queued`). Like the old code, `through` is the last due fire it handled.
+async fn old_worker_rewrites_progress(repo: &ConfigRepo, through: &str) {
+    let key = format!("{}ov", dse_core::traits::PROGRESS_KEY_PREFIX);
+    let store = repo.raw_store();
+    let row = store.get(&key).await.unwrap().unwrap();
+    let old = serde_json::json!({
+        "schedule_version": row.value["schedule_version"],
+        "through": through,
+    });
+    store.put(&key, Some(row.version), old).await.unwrap();
+}
+
+fn fresh_workers(repo: &ConfigRepo, local: &Arc<Local>) -> Vec<LeaderlessScheduler> {
+    (0..2)
+        .map(|_| {
+            LeaderlessScheduler::new(
+                repo.clone(),
+                local.clone(),
+                local.clone(),
+                SchedulerConfig::default(),
+            )
+        })
+        .collect()
+}
+
+/// `last_fire` lost: new workers find the previous run through `through` (an old worker only
+/// advances it after enqueuing that fire), so `skip` keeps holding while that run is leased.
+#[tokio::test]
+async fn progress_without_last_fire_still_finds_the_previous_run() {
+    let (local, repo, workers) = overlap_setup("skip").await;
+    tick(&workers, "2026-03-08T00:05:00Z").await;
+    let run = lease_one(&local).await;
+    old_worker_rewrites_progress(&repo, "2026-03-08T00:05:00Z").await;
+
+    let fresh = fresh_workers(&repo, &local);
+    let (c, o) = tick(&fresh, "2026-03-08T00:10:00Z").await;
+    assert!(c.is_empty(), "the 00:05 run is still leased");
+    assert!(o.contains(&(utc("2026-03-08T00:10:00Z"), OverlapOutcome::Skipped)));
+    assert_eq!(state(&local, "2026-03-08T00:10:00Z").await, None);
+
+    local.complete(&run.lease).await.unwrap();
+    let (c, _) = tick(&fresh, "2026-03-08T00:15:00Z").await;
+    assert_eq!(c, vec![utc("2026-03-08T00:15:00Z")]);
+}
+
+/// `queued` lost: a missing queued marker means no queued fire. Nothing errors, the deferred
+/// fire is simply dropped, and the next cron fire starts normally.
+#[tokio::test]
+async fn progress_without_queued_marker_has_no_queued_fire() {
+    let (local, repo, workers) = overlap_setup("queue").await;
+    tick(&workers, "2026-03-08T00:05:00Z").await;
+    let run = lease_one(&local).await;
+    let (_, o) = tick(&workers, "2026-03-08T00:10:00Z").await;
+    assert!(o.contains(&(utc("2026-03-08T00:10:00Z"), OverlapOutcome::Queued)));
+    old_worker_rewrites_progress(&repo, "2026-03-08T00:10:00Z").await;
+
+    local.complete(&run.lease).await.unwrap();
+    let fresh = fresh_workers(&repo, &local);
+    for at in ["2026-03-08T00:11:00Z", "2026-03-08T00:12:00Z"] {
+        let (c, _) = tick(&fresh, at).await;
+        assert!(
+            c.is_empty(),
+            "no queued fire survives the old worker's write"
+        );
+    }
+    assert_eq!(state(&local, "2026-03-08T00:10:00Z").await, None);
+    let (c, _) = tick(&fresh, "2026-03-08T00:15:00Z").await;
+    assert_eq!(c, vec![utc("2026-03-08T00:15:00Z")]);
+}

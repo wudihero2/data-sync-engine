@@ -1235,7 +1235,56 @@ async fn decode_response<Resp: DeserializeOwned>(
     if status == StatusCode::SERVICE_UNAVAILABLE {
         return Err(LeaderOpError::NotLeader);
     }
+    // Every known route answers errors with an `RpcErrorBody`; a bare 404 means the leader runs
+    // an older release without this route (rolling upgrade). Callers may degrade on it.
+    if status == StatusCode::NOT_FOUND {
+        return Err(LeaderOpError::Core(
+            dse_core::traits::unsupported_operation(&format!(
+                "leader has no route for this internal RPC (HTTP 404: {text})"
+            )),
+        ));
+    }
     Err(LeaderOpError::Core(Error::Backend(format!(
         "internal RPC HTTP {status}: {text}"
     ))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_core::traits::is_unsupported_operation;
+
+    fn reply(status: u16, body: &'static str) -> reqwest::Response {
+        reqwest::Response::from(
+            http::Response::builder()
+                .status(status)
+                .header(HEADER_LEADER_TERM, "1")
+                .body(body)
+                .unwrap(),
+        )
+    }
+
+    /// Rolling upgrade: a leader from an older release answers a route it does not know with
+    /// axum's bare 404, which callers can tell apart (and degrade on); a known route's
+    /// `not_found` error body stays `NotFound`.
+    #[tokio::test]
+    async fn bare_404_from_an_older_leader_is_an_unsupported_operation() {
+        let err = decode_response::<serde_json::Value>(reply(404, ""), 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, LeaderOpError::Core(ref e) if is_unsupported_operation(e)),
+            "{err:?}"
+        );
+        let err = decode_response::<serde_json::Value>(
+            reply(404, r#"{"code":"not_found","message":"no such item"}"#),
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, LeaderOpError::Core(Error::NotFound)),
+            "{err:?}"
+        );
+    }
 }

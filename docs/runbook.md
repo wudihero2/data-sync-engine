@@ -49,7 +49,7 @@
 - `dse_dq_status{table,check}`（`0` pass、`1` lag、`2` diff、`3` error、`4` inconclusive；worker 的 `/metrics`，只列出在該 worker 上跑過的表與檢查）
 - `dse_approvals_emergency_total`（緊急單人覆寫次數，應保持為 0，增加時須事後複核）
 - `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
-- `dse_schedule_overlap_total{outcome}`（worker 的 `/metrics`）：排程觸發時上一輪還沒跑完的次數，依 `overlap_policy` 的處理結果分成 `skipped`、`queued`、`cancelled_pending`、`cancel_downgraded`。每個決定只由寫入排程進度的那個 worker 計一次，所以叢集總數用 `sum`。`cancel_downgraded` 增加代表 `cancel_old` 沒有真的取消（見 1.5）。
+- `dse_schedule_overlap_total{outcome}`（worker 的 `/metrics`）：排程觸發時上一輪還沒跑完的次數，依 `overlap_policy` 的處理結果分成 `skipped`、`queued`、`cancelled_pending`、`cancel_downgraded`、`fallback`（leader 是舊版、查不到工作狀態，見 deploy.md 滾動升級順序）。每個決定只由寫入排程進度的那個 worker 計一次，所以叢集總數用 `sum`。`cancel_downgraded` 增加代表 `cancel_old` 沒有真的取消（見 1.5）。
 
 **階段耗時判讀**（平均值 = `rate(dse_stage_seconds_sum[5m]) / rate(dse_stage_seconds_count[5m])`；括號內是 300 表基準的平均值，出處 `docs/bench/scale-300-oracle8-2026-12-18.md`）：
 
@@ -79,7 +79,7 @@
 
 **已知限制：`cancel_old` 不會中斷執行中的工作。** DQ、Purge、Full、BatchIncr、Reconcile 都沒有可以安全中斷的檢查點，硬中斷可能留下寫到一半的 Doris 資料。所以上一輪已經在執行時，`cancel_old` 會降級成 `queue`：這次觸發等上一輪結束後才入列，同時記 warn log（`overlap_policy=cancel_old: previous run is already running ...`）並遞增 `dse_schedule_overlap_total{outcome="cancel_downgraded"}`。如果真的必須停掉執行中的工作，只能停掉執行它的 worker，讓工作回到佇列後再處理。
 
-狀態存在排程進度（ConfigStore 的 `schedule-progress:{名稱}`：`last_fire` 是最近一次入列的觸發，`queued` 是在等的觸發），所以換 worker、重啟或多個 worker 同時評估都會得到同樣的結果；上一輪是否還在跑是用它的工作 ID 在工作佇列查一筆。滾動升級期間如果還有舊版 worker，舊版改寫進度時不會保留這兩個欄位，重疊保護在升級完成前只能盡力而為；k8s／s3 協調要等 leader 也升級後，新 worker 的查詢才會成功（之前該排程的觸發會在每次評估時報錯並重試）。
+狀態存在排程進度（ConfigStore 的 `schedule-progress:{名稱}`：`last_fire` 是最近一次入列的觸發，`queued` 是在等的觸發），所以換 worker、重啟或多個 worker 同時評估都會得到同樣的結果；上一輪是否還在跑是用它的工作 ID 在工作佇列查一筆。滾動升級的順序與舊版 leader、舊版 worker 並存時的行為見 [deploy.md 的滾動升級順序](deploy.md#滾動升級順序與排程-overlap_policy)：leader 還是舊版時改用「上一輪在執行就略過，否則入列」的判斷，記為 `outcome="fallback"`。
 
 ### 1.6 DataInit 與 SwitchSource 的叢集名額
 
