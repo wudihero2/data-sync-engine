@@ -7,8 +7,9 @@ Usage:
 
 Flags (exit code 1 when any is raised):
   GETS      buffer gets per execution > 2x the base and at least --gets-floor more
-  CPU       CPU us per execution > 3x the base and at least --cpu-floor-us more
-            (the VM is noisy, so the tolerance is wide)
+  CPU       CPU us per execution > 3x the base and at least --cpu-floor-us (10 ms) more,
+            judged only with --cpu-min-execs (5) executions on both sides (the VM is noisy:
+            two runs of the same code differ up to 10x on statements run 2-3 times)
   FULLSCAN  a plan gained TABLE ACCESS FULL / INDEX FAST FULL SCAN on an object the base
             plan reached with an index range/unique/skip scan or by ROWID
   NEW       a statement with no baseline entry
@@ -16,7 +17,9 @@ Flags (exit code 1 when any is raised):
             (texts differ only in literals: a missing bind)
 
 Statements with fewer than --min-execs executions on either side are reported but not
-flagged for GETS/CPU (one cold execution says little). Hard parses (V$SQL LOADS) and
+flagged for GETS (one cold execution says little). A GETS rise that comes with more hard
+parses per execution is noted, not flagged: the parse's recursive gets are charged to the
+cursor. Hard parses (V$SQL LOADS) and
 rows per execution are shown for review. Exit code 2 on bad input.
 """
 
@@ -38,7 +41,14 @@ INDEXED_OPS = (
     "TABLE ACCESS BY USER ROWID ",
     "TABLE ACCESS BY ROWID RANGE ",
 )
-DEFAULTS = {"gets_ratio": 2.0, "gets_floor": 50.0, "cpu_ratio": 3.0, "cpu_floor_us": 2000.0, "min_execs": 2}
+DEFAULTS = {
+    "gets_ratio": 2.0,
+    "gets_floor": 50.0,
+    "cpu_ratio": 3.0,
+    "cpu_floor_us": 10000.0,
+    "min_execs": 2,
+    "cpu_min_execs": 5,
+}
 
 
 def per_exec(s: dict, field: str) -> float:
@@ -125,9 +135,16 @@ def compare_statements(base: dict, new: dict, opts: dict | None = None) -> list[
         enough = bs["executions"] >= o["min_execs"] and ns["executions"] >= o["min_execs"]
         bg, ng = bs["gets_per_exec"], ns["gets_per_exec"]
         if enough and ng > o["gets_ratio"] * bg and ng - bg >= o["gets_floor"]:
-            row["flags"].append("GETS")
+            # A hard parse's recursive dictionary gets are charged to the cursor. When hard
+            # parses per execution rose too (shared pool churn between runs), the rise is
+            # the parse, not the plan: note it, and judge the hard parses instead.
+            if ns["loads"] * bs["executions"] > bs["loads"] * ns["executions"]:
+                row["notes"] = ["gets rose with hard parses"]
+            else:
+                row["flags"].append("GETS")
         bc, nc = bs["cpu_us_per_exec"], ns["cpu_us_per_exec"]
-        if enough and nc > o["cpu_ratio"] * bc and nc - bc >= o["cpu_floor_us"]:
+        cpu_enough = min(bs["executions"], ns["executions"]) >= o["cpu_min_execs"]
+        if cpu_enough and nc > o["cpu_ratio"] * bc and nc - bc >= o["cpu_floor_us"]:
             row["flags"].append("CPU")
         reg = plan_regressions(b.get("plans", []), n.get("plans", []))
         if reg:
@@ -191,6 +208,8 @@ def render(result: dict[str, list[dict]], show_all: bool = False) -> str:
             elif r["new"] and r["new"]["plans"]:
                 plan = r["new"]["plans"][0][:80]
             text = r["text"].replace("|", "\\|")
+            if r.get("notes"):
+                text = "(" + "; ".join(r["notes"]) + ") " + text
             lines.append(
                 f"| {' '.join(r['flags']) or 'ok'} | `{r['key']}` | {b[0]}/{n[0]} | {b[1]}/{n[1]} | "
                 f"{b[2]}/{n[2]} | {b[3]}/{n[3]} | {b[4]}/{n[4]} | {plan.replace('|', '/')} | {text} |"
@@ -211,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cpu-ratio", type=float, default=DEFAULTS["cpu_ratio"])
     ap.add_argument("--cpu-floor-us", type=float, default=DEFAULTS["cpu_floor_us"])
     ap.add_argument("--min-execs", type=int, default=DEFAULTS["min_execs"])
+    ap.add_argument("--cpu-min-execs", type=int, default=DEFAULTS["cpu_min_execs"])
     args = ap.parse_args(argv)
     try:
         with open(args.base, encoding="utf-8") as f:
@@ -223,6 +243,7 @@ def main(argv: list[str] | None = None) -> int:
             "cpu_ratio": args.cpu_ratio,
             "cpu_floor_us": args.cpu_floor_us,
             "min_execs": args.min_execs,
+            "cpu_min_execs": args.cpu_min_execs,
         }
         result = compare(base, new, opts, args.chunk)
     except (OSError, ValueError, KeyError) as e:

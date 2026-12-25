@@ -108,6 +108,44 @@ def read_rows(csv_text: str) -> list[dict]:
     return [r for r in reader if r.get("SQL_ID") and r["SQL_ID"] != "SQL_ID"]
 
 
+def merge_samples(samples: list[list[dict]]) -> list[dict]:
+    """Union of periodic snapshots: per child cursor, the row with the most executions
+    (counters only grow while a cursor lives). Cursors of tables a test dropped can leave
+    the shared pool before the step ends; an earlier sample still has them."""
+    best: dict[tuple, dict] = {}
+    for rows in samples:
+        for r in rows:
+            k = (r.get("CHILD_ADDRESS", ""), r.get("SQL_ID", ""), r.get("CHILD_NUMBER", ""))
+            old = best.get(k)
+            if old is None or (_int(r.get("EXECUTIONS")), _int(r.get("PARSE_CALLS"))) >= (
+                _int(old.get("EXECUTIONS")),
+                _int(old.get("PARSE_CALLS")),
+            ):
+                best[k] = r
+    return list(best.values())
+
+
+def subtract_snapshot(before: list[dict], after: list[dict]) -> list[dict]:
+    """Per child cursor (CHILD_ADDRESS, SQL_ID, CHILD_NUMBER): the counters accumulated
+    since `before`. Cursors that neither executed nor parsed in between are dropped; a
+    cursor that was reloaded (counters went down) counts from zero."""
+    def key(r):
+        return (r.get("CHILD_ADDRESS", ""), r.get("SQL_ID", ""), r.get("CHILD_NUMBER", ""))
+
+    base = {key(r): r for r in before}
+    out = []
+    for r in after:
+        b = base.get(key(r))
+        d = dict(r)
+        if b is not None and all(_int(r.get(c)) >= _int(b.get(c)) for c in CSV_TO_FIELD):
+            for c in CSV_TO_FIELD:
+                d[c] = str(_int(r.get(c)) - _int(b.get(c)))
+        if _int(d.get("EXECUTIONS")) == 0 and _int(d.get("PARSE_CALLS")) == 0:
+            continue
+        out.append(d)
+    return out
+
+
 def build_profile(rows: list[dict], *, chunk: str = "", schemas: str = "", max_rows: int = 0,
                   query_seconds: int = 0, captured_at: str | None = None) -> dict:
     stmts: dict[str, dict] = {}
@@ -214,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--schemas", default="")
     ap.add_argument("--max-rows", type=int, default=0)
     ap.add_argument("--query-seconds", type=int, default=0)
+    ap.add_argument("--before", help="raw CSV snapshot taken before the step (delta mode)")
+    ap.add_argument("--samples", nargs="*", default=[], help="raw CSV snapshots taken during the step")
     m = sub.add_parser("merge", help="merge chunk profiles into a baseline file")
     m.add_argument("profiles", nargs="+")
     c = sub.add_parser("combine", help="sum the step profiles of one chunk")
@@ -233,6 +273,18 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write("\n")
         return 0
     rows = read_rows(sys.stdin.read())
+    if args.samples:
+        samples = []
+        for path in args.samples:
+            with open(path, encoding="utf-8") as f:
+                try:
+                    samples.append(read_rows(f.read()))
+                except ValueError:
+                    continue  # a sample cut short by the end of the step
+        rows = merge_samples(samples + [rows])
+    if args.before:
+        with open(args.before, encoding="utf-8") as f:
+            rows = subtract_snapshot(read_rows(f.read()), rows)
     prof = build_profile(rows, chunk=args.chunk, schemas=args.schemas,
                          max_rows=args.max_rows, query_seconds=args.query_seconds)
     json.dump(prof, sys.stdout, indent=1, sort_keys=True)

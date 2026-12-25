@@ -60,12 +60,22 @@ class DiffRules(unittest.TestCase):
         self.assertEqual(flags(stmt(execs=10, gets=1000), stmt(execs=100, gets=5000)), [])
 
     def test_cpu_flag_is_wide(self):
-        # 100 -> 250 us/exec: 2.5x, under the 3x tolerance.
-        self.assertNotIn("CPU", flags(stmt(cpu=1000), stmt(cpu=2500)))
-        # 100 -> 3100 us/exec: 31x and +3000 us >= floor.
-        self.assertIn("CPU", flags(stmt(cpu=1000), stmt(cpu=31000)))
-        # 10 -> 100 us/exec: 10x but below the CPU floor.
-        self.assertNotIn("CPU", flags(stmt(cpu=100), stmt(cpu=1000)))
+        # 1 ms -> 2.5 ms/exec: 2.5x, under the 3x tolerance.
+        self.assertNotIn("CPU", flags(stmt(cpu=10000), stmt(cpu=25000)))
+        # 1 ms -> 31 ms/exec: 31x and +30 ms >= floor.
+        self.assertIn("CPU", flags(stmt(cpu=10000), stmt(cpu=310000)))
+        # 1.4 ms -> 9.2 ms/exec (measured noise of the same code): below the 10 ms floor.
+        self.assertNotIn("CPU", flags(stmt(cpu=13710), stmt(cpu=92430)))
+        # Fewer than 5 executions: CPU is not judged at all.
+        self.assertNotIn("CPU", flags(stmt(execs=3, cpu=3000), stmt(execs=3, cpu=300000)))
+
+    def test_gets_rise_with_more_hard_parses_is_noted_not_flagged(self):
+        # Measured: SELECT 1 FROM ALL_TABLES WHERE ROWNUM = 0, 2 execs, 7 -> 17 loads.
+        base, new = stmt(execs=2, gets=58, loads=7), stmt(execs=2, gets=228, loads=17)
+        rows = diff.compare_statements({"k": base}, {"k": new}, None)
+        self.assertEqual(rows[0]["flags"], [])
+        self.assertEqual(rows[0]["notes"], ["gets rose with hard parses"])
+        self.assertIn("GETS", flags(stmt(execs=2, gets=58, loads=7), stmt(execs=2, gets=228, loads=7)))
 
     def test_too_few_executions_are_not_judged(self):
         self.assertEqual(flags(stmt(execs=1, gets=10), stmt(execs=1, gets=10000)), [])
@@ -149,6 +159,31 @@ class ProfileBuilder(unittest.TestCase):
             self.assertEqual(prof.normalize_text(name), name)
         self.assertEqual(prof.normalize_text('PARTITION ("SYS_P1234")'), 'PARTITION ("SYS_P#")')
         self.assertEqual(prof.statement_key("SELECT  1\n FROM dual"), prof.statement_key("SELECT 1 FROM dual"))
+
+    def test_snapshot_delta_counts_only_the_step(self):
+        hdr = "SQL_ID,CHILD_NUMBER,CHILD_ADDRESS,EXECUTIONS,PARSE_CALLS,LOADS,BUFFER_GETS,CPU_TIME,SQL_TEXT"
+        before = prof.read_rows('"SQL_ID"' + hdr[6:] + "\n" + "\n".join([
+            "s1,0,A1,10,10,1,100,1000,SELECT 1 FROM DUAL",
+            "s2,0,A2,5,5,1,50,500,SELECT 2 FROM DUAL",
+            "s3,0,A3,9,9,1,90,900,SELECT 3 FROM DUAL",
+        ]))
+        after = prof.read_rows('"SQL_ID"' + hdr[6:] + "\n" + "\n".join([
+            "s1,0,A1,13,13,1,130,1300,SELECT 1 FROM DUAL",  # shared cursor: +3
+            "s2,0,A2,5,5,1,50,500,SELECT 2 FROM DUAL",  # idle: dropped
+            "s3,0,A3,2,2,1,20,200,SELECT 3 FROM DUAL",  # reloaded: counts from zero
+            "s4,0,A4,1,1,1,7,70,SELECT 4 FROM DUAL",  # new
+        ]))
+        d = {r["SQL_ID"]: r for r in prof.subtract_snapshot(before, after)}
+        self.assertEqual(sorted(d), ["s1", "s3", "s4"])
+        self.assertEqual((d["s1"]["EXECUTIONS"], d["s1"]["BUFFER_GETS"], d["s1"]["LOADS"]), ("3", "30", "0"))
+        self.assertEqual(d["s3"]["EXECUTIONS"], "2")
+
+    def test_samples_keep_cursors_that_left_the_shared_pool(self):
+        hdr = '"SQL_ID","CHILD_NUMBER","CHILD_ADDRESS","EXECUTIONS","PARSE_CALLS"\n'
+        s1 = prof.read_rows(hdr + "a,0,A,3,3\nb,0,B,1,1")
+        s2 = prof.read_rows(hdr + "a,0,A,7,7")  # b was freed after its table was dropped
+        merged = {r["SQL_ID"]: r["EXECUTIONS"] for r in prof.merge_samples([s1, s2])}
+        self.assertEqual(merged, {"a": "7", "b": "1"})
 
     def test_empty_output_and_merge(self):
         self.assertEqual(prof.read_rows(""), [])
