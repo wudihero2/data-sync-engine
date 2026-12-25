@@ -6715,6 +6715,7 @@ async fn requests_convert(
         accept_tied_order_risk: false,
         layout: Default::default(),
         number_overrides: Default::default(),
+        key_reconcile: Default::default(),
     };
 
     match state.config_repo.put_table(cfg, None).await {

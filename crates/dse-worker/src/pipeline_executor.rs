@@ -2052,6 +2052,7 @@ mod tests {
             accept_tied_order_risk: false,
             layout: Default::default(),
             number_overrides: Default::default(),
+            key_reconcile: Default::default(),
         };
         let mut day = base.clone();
         day.layout.raw_partition = Some(RawPartition::new("TX_TIME", PartitionGranularity::Day));

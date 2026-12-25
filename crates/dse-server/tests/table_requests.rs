@@ -475,6 +475,7 @@ async fn api_rbac_self_approval_and_rate_limit() {
         accept_tied_order_risk: false,
         layout: Default::default(),
         number_overrides: Default::default(),
+        key_reconcile: Default::default(),
     };
 
     // Operator cannot convert their own request #2 (self-approval refused)
