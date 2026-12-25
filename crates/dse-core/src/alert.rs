@@ -36,11 +36,14 @@ pub enum EngineAlert {
     /// `DSE-016`: an approved identity change voided the checkpoint; the stream is paused
     /// until the table is re-initialized.
     ReinitRequired,
+    /// `DSE-017`: key reconcile of a `batch_incr` table found too many raw keys Oracle no
+    /// longer has (or a wrong-source signal) and stopped without deleting.
+    KeyReconcileMassDelete,
 }
 
 impl EngineAlert {
     /// Every kind, in code order.
-    pub const ALL: [EngineAlert; 13] = [
+    pub const ALL: [EngineAlert; 14] = [
         Self::DataMismatch,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -54,6 +57,7 @@ impl EngineAlert {
         Self::TimeCaptureClockStep,
         Self::TimeCaptureSeqTie,
         Self::ReinitRequired,
+        Self::KeyReconcileMassDelete,
     ];
 
     /// The stable `DSE-0xx` code (`dse_ops::AlertKind::code`).
@@ -72,6 +76,7 @@ impl EngineAlert {
             Self::TimeCaptureClockStep => "DSE-014",
             Self::TimeCaptureSeqTie => "DSE-015",
             Self::ReinitRequired => crate::identity::REINIT_ALERT_CODE,
+            Self::KeyReconcileMassDelete => "DSE-017",
         }
     }
 

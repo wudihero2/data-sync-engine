@@ -89,7 +89,7 @@ pub enum AlertKind {
 
 impl AlertKind {
     /// Complete catalogue of all system alerts in stable code order.
-    pub const ALL: [AlertKind; 16] = [
+    pub const ALL: [AlertKind; 17] = [
         Self::DqDiff,
         Self::SuspectHole,
         Self::LagOverThreshold,
@@ -866,7 +866,7 @@ mod tests {
             assert!(!en.message.is_empty());
             assert_ne!(zh.subject, en.subject);
         }
-        assert_eq!(codes.len(), 16);
+        assert_eq!(codes.len(), 17);
     }
 
     #[test]

@@ -197,6 +197,9 @@ pub fn route_engine_alert(kind: EngineAlert) -> (AlertKind, AlertSeverity) {
         }
         EngineAlert::TimeCaptureSeqTie => (AlertKind::TimeCaptureSeqTie, AlertSeverity::Warning),
         EngineAlert::ReinitRequired => (AlertKind::TableReinitRequired, AlertSeverity::Critical),
+        EngineAlert::KeyReconcileMassDelete => {
+            (AlertKind::KeyReconcileMassDelete, AlertSeverity::Critical)
+        }
     }
 }
 

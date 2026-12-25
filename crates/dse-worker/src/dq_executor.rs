@@ -755,7 +755,11 @@ pub fn key_reconcile_alert(
     lang: AlertLang,
 ) -> Option<dse_ops::AlertEvent> {
     if let Some(g) = &rep.guard {
-        return Some(AlertKind::KeyReconcileMassDelete.render(
+        // Routed like every engine alert (docs/runbook.md section 3).
+        let (kind, _) = crate::pipeline_executor::route_engine_alert(
+            dse_core::alert::EngineAlert::KeyReconcileMassDelete,
+        );
+        return Some(kind.render(
             lang,
             &AlertContext {
                 table: Some(rep.table.clone()),
