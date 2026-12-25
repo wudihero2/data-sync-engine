@@ -2351,7 +2351,8 @@ mod tests {
                 "log",
                 "raw",
                 "raw_v",
-                DdlOptions::default(),
+                BucketPolicy::default(),
+                None,
             )
             .with_concurrency_limiter(
                 Arc::clone(local) as _,
