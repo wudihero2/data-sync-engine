@@ -397,6 +397,56 @@ const ROUTES: &[RouteCase] = &[
         Perm::Operate,
         &[],
     ),
+    // Self-service table sync requests (own withdraw + mocked preflight tested in table_requests.rs)
+    page("/requests", "/requests", Perm::Any),
+    page("/requests/new", "/requests/new", Perm::Any),
+    page("/requests/{id}", "/requests/$TBL_REQ_REJECT", Perm::Operate),
+    form(
+        "/requests",
+        "/requests",
+        Perm::Any,
+        &[
+            ("source", "ora_mfga"),
+            ("oracle_owner", "MFGA"),
+            ("oracle_table", "ACC_REQ_TBL"),
+            ("desired_mode", "cdc"),
+            ("desired_freshness", "< 5 min"),
+            ("business_reason", "acceptance test request"),
+            ("contact", "acc@example.local"),
+        ],
+    ),
+    special(
+        "POST",
+        "/requests/{id}/withdraw",
+        "/requests/$TBL_REQ_REJECT/withdraw",
+        Perm::Any,
+    ),
+    special(
+        "POST",
+        "/requests/{id}/preflight",
+        "/requests/$TBL_REQ_REJECT/preflight",
+        Perm::Operate,
+    ),
+    form(
+        "/requests/{id}/reject",
+        "/requests/$TBL_REQ_REJECT/reject",
+        Perm::Operate,
+        &[("review_note", "acceptance reject")],
+    ),
+    form(
+        "/requests/{id}/convert",
+        "/requests/$TBL_REQ_CONVERT/convert",
+        Perm::Operate,
+        &[
+            ("name", "mfga_acc_conv"),
+            ("source", "ora_mfga"),
+            ("mode", "batch_full"),
+            ("src_table", "MFGA.ACC_CONV"),
+            ("uk_cols", "ID"),
+            ("group_commit", "off"),
+            ("review_note", "acceptance convert"),
+        ],
+    ),
 ];
 
 // ---------------------------------------------------------------------------
@@ -412,6 +462,8 @@ struct Fixture {
     req_reject: u64,
     victim_token_id: u64,
     victim_token_plaintext: String,
+    tbl_req_reject: u64,
+    tbl_req_convert: u64,
 }
 
 async fn seed(env: &TestEnv) -> Fixture {
@@ -561,11 +613,53 @@ async fn seed(env: &TestEnv) -> Fixture {
         .fail_with_reason(&leased[0].lease, false, Some("seeded failure"))
         .await
         .unwrap();
+    let tbl_req_reject = env
+        .state
+        .table_requests
+        .submit(
+            "victim1",
+            Role::Viewer,
+            dse_server::NewTableRequest {
+                source: "ora_mfga".into(),
+                oracle_owner: "MFGA".into(),
+                oracle_table: "ACC_REJ".into(),
+                desired_mode: "cdc".into(),
+                desired_freshness: "< 5 min".into(),
+                target_doris_db: Some("ods_mfg".into()),
+                business_reason: "seeded reject request".into(),
+                contact: "victim1@example.local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let tbl_req_convert = env
+        .state
+        .table_requests
+        .submit(
+            "victim1",
+            Role::Viewer,
+            dse_server::NewTableRequest {
+                source: "ora_mfga".into(),
+                oracle_owner: "MFGA".into(),
+                oracle_table: "ACC_CONV".into(),
+                desired_mode: "full".into(),
+                desired_freshness: "daily".into(),
+                target_doris_db: Some("ods_mfg".into()),
+                business_reason: "seeded convert request".into(),
+                contact: "victim1@example.local".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .id;
     Fixture {
         req_approve: ids[0],
         req_reject: ids[1],
         victim_token_id: tok.token.id,
         victim_token_plaintext: tok.plaintext,
+        tbl_req_reject,
+        tbl_req_convert,
     }
 }
 
@@ -579,6 +673,8 @@ async fn resolve(env: &TestEnv, fx: &Fixture, raw: &str) -> String {
         ("$REQ_APPROVE", fx.req_approve.to_string()),
         ("$REQ_REJECT", fx.req_reject.to_string()),
         ("$VICTIM_TOKEN_ID", fx.victim_token_id.to_string()),
+        ("$TBL_REQ_REJECT", fx.tbl_req_reject.to_string()),
+        ("$TBL_REQ_CONVERT", fx.tbl_req_convert.to_string()),
     ];
     for (k, v) in pairs {
         out = out.replace(k, &v);

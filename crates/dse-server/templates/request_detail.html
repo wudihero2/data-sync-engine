@@ -1,0 +1,185 @@
+{% extends "base.html" %}
+{% block title %}{{ t.req_detail }} #{{ req.id }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item">{{ t.nav_requests }}</li>
+      <li class="breadcrumb-item active" aria-current="page">#{{ req.id }}</li>
+    </ol>
+  </nav>
+  <div class="cc-pagebar-actions d-flex gap-2">
+    <a class="btn btn-outline-secondary btn-sm" href="/requests">{{ t.nav_requests }}</a>
+    {% if can_withdraw %}
+    <button type="button" class="btn btn-outline-warning btn-sm" data-bs-toggle="modal" data-bs-target="#modal-withdraw-request">{{ t.req_withdraw }}</button>
+    {% endif %}
+    {% if can_operate %}
+    <form method="post" action="/requests/{{ req.id }}/preflight" class="d-inline">
+      <input type="hidden" name="_csrf" value="{{ csrf }}">
+      <button type="submit" class="btn btn-outline-secondary btn-sm" data-tour="2" data-tour-title="{{ t.req_preflight }}" data-tour-text="{{ t.tour_requests_preflight }}">{{ t.req_preflight }}</button>
+    </form>
+    {% if can_convert %}
+    <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-convert-request">{{ t.req_convert }}</button>
+    {% endif %}
+    {% if can_reject %}
+    <button type="button" class="btn btn-outline-danger btn-sm" data-bs-toggle="modal" data-bs-target="#modal-reject-request">{{ t.req_reject }}</button>
+    {% endif %}
+    {% endif %}
+  </div>
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel mb-3" data-tour="1" data-tour-title="{{ t.req_detail }}" data-tour-text="{{ t.tour_requests_detail }}">
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <tbody>
+        <tr><th class="w-25">ID</th><td class="cc-num">#{{ req.id }}</td></tr>
+        <tr><th>{{ t.status }}</th><td><span class="cc-status {{ req.status_class }}">{{ req.status_label }}</span></td></tr>
+        <tr><th>{{ t.req_requester }}</th><td>{{ req.requester }}</td></tr>
+        <tr><th>{{ t.req_created_at }}</th><td class="cc-mono">{{ req.created_at }}</td></tr>
+        <tr><th>{{ t.tbl_source }}</th><td>{{ req.source }}</td></tr>
+        <tr><th>{{ t.tbl_src_table }}</th><td class="cc-mono">{{ req.src_table }}</td></tr>
+        <tr><th>{{ t.req_desired_mode }}</th><td><span class="cc-tag cc-tag-info">{{ req.desired_mode }}</span></td></tr>
+        <tr><th>{{ t.req_desired_freshness }}</th><td>{{ req.desired_freshness }}</td></tr>
+        <tr><th>{{ t.req_target_doris_db }}</th><td class="cc-mono">{{ req.target_doris_db }}</td></tr>
+        <tr><th>{{ t.req_business_reason }}</th><td>{{ req.business_reason }}</td></tr>
+        <tr><th>{{ t.req_contact }}</th><td>{{ req.contact }}</td></tr>
+        {% if !req.reviewer.is_empty() %}
+        <tr><th>{{ t.req_reviewer }}</th><td>{{ req.reviewer }}</td></tr>
+        {% endif %}
+        {% if !req.review_note.is_empty() %}
+        <tr><th>{{ t.req_review_note }}</th><td>{{ req.review_note }}</td></tr>
+        {% endif %}
+        {% if !req.resulting_table.is_empty() %}
+        <tr>
+          <th>{{ t.req_resulting_table }}</th>
+          <td><a class="btn btn-sm btn-outline-primary" href="/tables/{{ req.resulting_table }}/meta">{{ req.resulting_table }}</a></td>
+        </tr>
+        {% endif %}
+      </tbody>
+    </table>
+  </div>
+  {% if self_approve_blocked %}
+  <div class="alert alert-warning mt-3 mb-0 py-2">{{ t.req_self_approve_blocked }}</div>
+  {% endif %}
+</div>
+
+{% if let Some(pf) = preflight %}
+<div class="cc-panel mb-3">
+  <div class="d-flex justify-content-between align-items-center mb-2">
+    <h6 class="mb-0">{{ t.req_preflight_heading }}</h6>
+    <span class="cc-tag cc-tag-info">{% if pf.cached %}{{ t.req_preflight_cached }}{% else %}{{ t.req_preflight_live }}{% endif %}</span>
+  </div>
+  <div class="table-responsive">
+    <table class="table cc-table align-middle mb-0">
+      <tbody>
+        <tr>
+          <th class="w-25">{{ t.req_preflight_exists }}</th>
+          <td>{% if pf.exists %}<span class="cc-status cc-status-on">{{ t.req_yes }}</span>{% else %}<span class="cc-status cc-status-off">{{ t.req_no }}</span>{% endif %}</td>
+        </tr>
+        <tr><th>{{ t.req_preflight_num_rows }}</th><td class="cc-mono">{{ pf.num_rows }}</td></tr>
+        <tr><th>{{ t.req_preflight_last_analyzed }}</th><td class="cc-mono">{{ pf.last_analyzed }}</td></tr>
+        <tr><th>{{ t.req_preflight_pk }}</th><td class="cc-mono">{{ pf.primary_key }}</td></tr>
+        <tr><th>{{ t.req_preflight_uk }}</th><td class="cc-mono">{{ pf.unique_keys }}</td></tr>
+        <tr><th>{{ t.req_preflight_leading_idx }}</th><td class="cc-mono">{{ pf.leading_indexes }}</td></tr>
+        <tr>
+          <th>{{ t.req_preflight_watermark_idx }}</th>
+          <td>
+            {% if pf.has_usable_watermark_index %}
+            <span class="cc-status cc-status-on">{{ t.req_yes }}</span>
+            <span class="cc-mono ms-2">{{ pf.watermark_candidates }}</span>
+            {% else %}
+            <span class="cc-status cc-status-off">{{ t.req_no }}</span>
+            {% endif %}
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+{% if can_withdraw %}
+<div class="modal fade" id="modal-withdraw-request" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.req_withdraw }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/requests/{{ req.id }}/withdraw">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-mono">#{{ req.id }} · {{ req.src_table }}</div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-warning">{{ t.req_withdraw }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+{% if can_reject %}
+<div class="modal fade" id="modal-reject-request" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.req_reject }} #{{ req.id }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/requests/{{ req.id }}/reject">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row">
+            <div class="cc-row-label"><label>{{ t.req_review_note }}</label></div>
+            <div class="cc-row-ctl"><textarea class="form-control" name="review_note" rows="3" maxlength="1000"></textarea></div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-danger">{{ t.req_reject }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+{% if can_convert %}
+<div class="modal fade" id="modal-convert-request" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.req_convert }} #{{ req.id }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/requests/{{ req.id }}/convert">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" value="{{ prefill_table_name }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_source }}</label></div><div class="cc-row-ctl"><input class="form-control" name="source" value="{{ req.source }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_mode }}</label></div><div class="cc-row-ctl"><select class="form-select" name="mode"><option value="cdc"{% if prefill_mode == "cdc" %} selected{% endif %}>cdc</option><option value="batch_incr"{% if prefill_mode == "batch_incr" %} selected{% endif %}>batch_incr</option><option value="batch_full"{% if prefill_mode == "batch_full" %} selected{% endif %}>batch_full</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_src_table }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="src_table" value="{{ req.src_table }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_cdc_table }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="cdc_table"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tbl_uk_cols }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="uk_cols" value="{{ prefill_uk_cols }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_seq_col }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="seq_column" value="{{ prefill_seq_col }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_group_commit }}</label></div><div class="cc-row-ctl"><select class="form-select" name="group_commit"><option value="off">off</option><option value="sync">sync</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_2pc }}</label></div><div class="cc-row-ctl"><input class="form-check-input" type="checkbox" name="two_phase_commit" value="true"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_max_wait_ms }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" type="number" name="max_wait_ms" min="200" max="60000" placeholder="2000"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tbl_tuning_hint }}</label></div><div class="cc-row-ctl">{% for f in tuning_blank %}<input class="form-control cc-mono mb-1" name="{{ f.name }}" title="{{ f.name }}" placeholder="{{ f.name }} {{ f.placeholder }}">{% endfor %}</div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.meta_source_cols }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="source_columns" placeholder="QTY,STATUS"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.meta_overrides_input }}</label></div><div class="cc-row-ctl"><textarea class="form-control cc-mono" name="meta_overrides" rows="2" placeholder="seq=dse_seq"></textarea></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label>{{ t.req_review_note }}</label></div><div class="cc-row-ctl"><textarea class="form-control" name="review_note" rows="2" maxlength="1000"></textarea></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-primary">{{ t.create }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endblock %}

@@ -142,6 +142,21 @@ pub fn api_router() -> Router<AppState> {
             post(api_notifications_test),
         )
         .route("/api/v1/alerts/catalogue", get(api_alerts_catalogue))
+        .route(
+            "/api/v1/requests",
+            get(api_requests_list).post(api_requests_create),
+        )
+        .route("/api/v1/requests/{id}", get(api_requests_show))
+        .route(
+            "/api/v1/requests/{id}/withdraw",
+            post(api_requests_withdraw),
+        )
+        .route("/api/v1/requests/{id}/reject", post(api_requests_reject))
+        .route(
+            "/api/v1/requests/{id}/preflight",
+            post(api_requests_preflight),
+        )
+        .route("/api/v1/requests/{id}/convert", post(api_requests_convert))
 }
 
 // ---------------------------------------------------------------------------
@@ -3082,10 +3097,55 @@ pub(crate) async fn ensure_log_retention(
     }
 }
 
+async fn create_sync_table_via_api(
+    state: &AppState,
+    auth: &ApiAuthUser,
+    mut body: SyncTableConfig,
+    revision_reason: &str,
+) -> std::result::Result<ApiTable, Response> {
+    let global_profile = state
+        .config_repo
+        .get_global_meta_profile()
+        .await
+        .map_err(map_core_error)?
+        .item;
+    body.meta_columns = global_profile
+        .overlay(&body.meta_columns)
+        .map_err(map_core_error)?;
+    body.meta_columns_version = body.meta_columns_version.max(1);
+    body.validate().map_err(map_core_error)?;
+    let saved = state
+        .config_repo
+        .put_table(body, None)
+        .await
+        .map_err(map_core_error)?;
+    ensure_log_retention(&state.config_repo, &saved.item).await;
+    let rev = MetaColumnNamesRevision {
+        table: saved.item.name.clone(),
+        version: saved.item.meta_columns_version,
+        names: saved.item.meta_columns.clone(),
+        changed_by: auth.username.clone(),
+        changed_at_ms: Utc::now().timestamp_millis(),
+        reason: Some(revision_reason.to_string()),
+    };
+    let _ = state.meta_revisions.append(&rev).await;
+    write_audit(
+        state.audit.as_ref(),
+        auth,
+        "table.create",
+        &saved.item.name,
+        None,
+        Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
+        "ok",
+    )
+    .await;
+    Ok(build_api_table(state, saved.version, saved.item, Utc::now()).await)
+}
+
 async fn api_tables_create(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mut body): Json<SyncTableConfig>,
+    Json(body): Json<SyncTableConfig>,
 ) -> Response {
     let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/tables").await {
         Ok(u) => u,
@@ -3094,44 +3154,9 @@ async fn api_tables_create(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
-    let global_profile = match state.config_repo.get_global_meta_profile().await {
-        Ok(v) => v.item,
-        Err(e) => return map_core_error(e),
-    };
-    body.meta_columns = match global_profile.overlay(&body.meta_columns) {
-        Ok(m) => m,
-        Err(e) => return map_core_error(e),
-    };
-    body.meta_columns_version = body.meta_columns_version.max(1);
-    if let Err(e) = body.validate() {
-        return map_core_error(e);
-    }
-    match state.config_repo.put_table(body, None).await {
-        Ok(saved) => {
-            ensure_log_retention(&state.config_repo, &saved.item).await;
-            let rev = MetaColumnNamesRevision {
-                table: saved.item.name.clone(),
-                version: saved.item.meta_columns_version,
-                names: saved.item.meta_columns.clone(),
-                changed_by: auth.username.clone(),
-                changed_at_ms: Utc::now().timestamp_millis(),
-                reason: Some("initial table binding (api)".to_string()),
-            };
-            let _ = state.meta_revisions.append(&rev).await;
-            write_audit(
-                state.audit.as_ref(),
-                &auth,
-                "table.create",
-                &saved.item.name,
-                None,
-                Some(serde_json::to_value(&saved.item).unwrap_or(Value::Null)),
-                "ok",
-            )
-            .await;
-            let item = build_api_table(&state, saved.version, saved.item, Utc::now()).await;
-            (StatusCode::CREATED, Json(item)).into_response()
-        }
-        Err(e) => map_core_error(e),
+    match create_sync_table_via_api(&state, &auth, body, "initial table binding (api)").await {
+        Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
+        Err(resp) => resp,
     }
 }
 
@@ -3652,6 +3677,271 @@ async fn api_users_create(
             .await;
             map_core_error(e)
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-service table sync requests API
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ApiRequestsListQuery {
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    requester: Option<String>,
+    #[serde(default)]
+    mine_only: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApiRequestRejectBody {
+    #[serde(default)]
+    review_note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiRequestConvertBody {
+    table: SyncTableConfig,
+    #[serde(default)]
+    review_note: Option<String>,
+}
+
+async fn api_requests_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<ApiRequestsListQuery>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "GET", "/api/v1/requests").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let status = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::table_request::TableRequestStatus::parse(raw) {
+            Ok(st) => Some(st),
+            Err(e) => return map_core_error(e),
+        },
+        None => None,
+    };
+    let filter = crate::table_request::TableRequestFilter {
+        status,
+        source: query.source,
+        requester: query.requester,
+        mine_only: query.mine_only.unwrap_or(false),
+    };
+    match state
+        .table_requests
+        .list(&auth.username, auth.role, &filter)
+        .await
+    {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_requests_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<crate::table_request::NewTableRequest>,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/requests").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state
+        .table_requests
+        .submit(&auth.username, auth.role, body)
+        .await
+    {
+        Ok(req) => {
+            state.notify_table_request_submitted(&req);
+            (StatusCode::CREATED, Json(req)).into_response()
+        }
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_requests_show(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "GET", "/api/v1/requests/{id}").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let req = match state.table_requests.get(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "not_found", "request not found"),
+        Err(e) => return map_core_error(e),
+    };
+    if !auth.role.can_operate() && !req.is_owned_by(&auth.username) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "you may only view your own table requests",
+        );
+    }
+    let preflight = if auth.role.can_operate() {
+        state.table_requests.cached_preflight(id).await
+    } else {
+        None
+    };
+    Json(json!({
+        "request": req,
+        "preflight": preflight,
+    }))
+    .into_response()
+}
+
+async fn api_requests_withdraw(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let auth =
+        match require_api_auth(&state, &headers, "POST", "/api/v1/requests/{id}/withdraw").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+    let existing = match state.table_requests.get(id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return api_error(StatusCode::NOT_FOUND, "not_found", "request not found"),
+        Err(e) => return map_core_error(e),
+    };
+    if !existing.is_owned_by(&auth.username) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the requester may withdraw this request",
+        );
+    }
+    match state
+        .table_requests
+        .withdraw(id, &auth.username, auth.role)
+        .await
+    {
+        Ok(req) => Json(req).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_requests_reject(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    body: Option<Json<ApiRequestRejectBody>>,
+) -> Response {
+    let auth =
+        match require_api_auth(&state, &headers, "POST", "/api/v1/requests/{id}/reject").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let note = body.and_then(|Json(b)| b.review_note);
+    match state
+        .table_requests
+        .reject(id, &auth.username, auth.role, note.as_deref())
+        .await
+    {
+        Ok(req) => Json(req).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_requests_preflight(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+) -> Response {
+    let auth =
+        match require_api_auth(&state, &headers, "POST", "/api/v1/requests/{id}/preflight").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    match state
+        .table_requests
+        .run_preflight(id, &auth.username, auth.role)
+        .await
+    {
+        Ok(pf) => Json(pf).into_response(),
+        Err(Error::Busy) => api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "preflight rate limit exceeded; retry shortly",
+        ),
+        Err(e) => map_core_error(e),
+    }
+}
+
+async fn api_requests_convert(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Json(body): Json<ApiRequestConvertBody>,
+) -> Response {
+    let auth =
+        match require_api_auth(&state, &headers, "POST", "/api/v1/requests/{id}/convert").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    if let Err(e) = state
+        .table_requests
+        .begin_convert(id, &auth.username, auth.role, body.review_note.as_deref())
+        .await
+    {
+        return map_core_error(e);
+    }
+    let table_name = body.table.name.clone();
+    let created_table = match create_sync_table_via_api(
+        &state,
+        &auth,
+        body.table,
+        &format!("initial table binding (converted from request #{id})"),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(resp) => {
+            state.table_requests.abort_convert(id, &auth.username).await;
+            return resp;
+        }
+    };
+    match state
+        .table_requests
+        .mark_created(
+            id,
+            &auth.username,
+            auth.role,
+            &table_name,
+            body.review_note.as_deref(),
+        )
+        .await
+    {
+        Ok(req) => (
+            StatusCode::CREATED,
+            Json(json!({
+                "request": req,
+                "table": created_table,
+            })),
+        )
+            .into_response(),
+        Err(e) => map_core_error(e),
     }
 }
 

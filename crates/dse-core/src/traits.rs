@@ -265,10 +265,16 @@ pub const PROGRESS_KEY_PREFIX: &str = "schedule-progress:";
 /// cursors they do not bump the global `config_version`.
 pub const DQ_RESULT_KEY_PREFIX: &str = "dq-result:";
 
+/// Key prefix of self-service table sync request records (`table-request:*`). Requests are
+/// console workflow records rather than runtime worker config, so writing them does not bump
+/// the global `config_version`.
+pub const TABLE_REQUEST_KEY_PREFIX: &str = "table-request:";
+
 /// Whether a successful `put` of `key` increments the global `config_version`.
 pub fn bumps_config_version(key: &str) -> bool {
     !key.starts_with(PROGRESS_KEY_PREFIX)
         && !key.starts_with(DQ_RESULT_KEY_PREFIX)
+        && !key.starts_with(TABLE_REQUEST_KEY_PREFIX)
         && !key.starts_with(crate::source_health::SOURCE_HEALTH_KEY_PREFIX)
 }
 

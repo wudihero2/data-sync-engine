@@ -12,6 +12,7 @@ pub mod config;
 pub mod dict;
 pub mod metadata;
 pub mod planner;
+pub mod preflight;
 pub mod purge;
 pub mod reader;
 pub mod schema;
@@ -28,6 +29,11 @@ pub use config::{OracleCheckout, OracleConfig, OracleConn, OracleConnector, Orac
 pub use dict::{DictLevel, DictResolver, DictView};
 pub use metadata::{ColumnMeta, IndexMeta, PartitionMeta, TableMeta, TableStats};
 pub use planner::{ChunkAxis, ChunkMethod, PlanRequest};
+pub use preflight::{
+    LeadingIndexColumn, PREFLIGHT_CONSTRAINTS_SQL, PREFLIGHT_LEADING_INDEXES_SQL,
+    PREFLIGHT_ROW_LIMIT, PREFLIGHT_TABLE_SQL, TablePreflightReport, is_likely_watermark_column,
+    run_table_preflight,
+};
 pub use purge::{
     BoundLimit, PartitionAction, PurgeGuards, PurgeMethod, PurgePlan, PurgeReport, PurgeRequest,
     SafeBound, TimeBoundLimit, TimePurgeBound, TimePurgePlan, TimePurgeReport, TimePurgeRequest,

@@ -315,6 +315,24 @@ async fn seed_all_pages(env: &TestEnv) {
         )
         .await
         .unwrap();
+    env.state
+        .table_requests
+        .submit(
+            "viewer1",
+            Role::Viewer,
+            dse_server::NewTableRequest {
+                source: "ora_mfga".into(),
+                oracle_owner: "MFGA".into(),
+                oracle_table: "LOT_HIST".into(),
+                desired_mode: "cdc".into(),
+                desired_freshness: "< 5 min".into(),
+                target_doris_db: Some("ods_mfg".into()),
+                business_reason: "yield dashboard".into(),
+                contact: "viewer1@example.local".into(),
+            },
+        )
+        .await
+        .unwrap();
 }
 
 fn assert_rendered_page_rules(route: &str, lang: &str, html: &str, is_console_page: bool) {
@@ -443,6 +461,9 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
         "/audit",
         "/users",
         "/tokens",
+        "/requests",
+        "/requests/new",
+        "/requests/1",
     ];
 
     for (lang_code, html_lang, expected_title_word) in [

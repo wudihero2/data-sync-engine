@@ -318,6 +318,15 @@ async fn config_store_progress_keys<S: ConfigStore + ?Sized>(s: &S) {
         before,
         "dq results must not bump"
     );
+    let req_key = format!("{}conformance", crate::traits::TABLE_REQUEST_KEY_PREFIX);
+    s.put(&req_key, None, json!({"status": "submitted"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.config_version().await.unwrap(),
+        before,
+        "table requests must not bump"
+    );
     s.put("conformance-ordinary", None, json!(1)).await.unwrap();
     assert!(s.config_version().await.unwrap() > before);
 }

@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+{% block title %}{{ t.req_new }}{% endblock %}
+{% block pagebar %}
+<div class="cc-pagebar">
+  <nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+      <li class="breadcrumb-item"><a href="/">{{ t.nav_overview }}</a></li>
+      <li class="breadcrumb-item">{{ t.nav_requests }}</li>
+      <li class="breadcrumb-item active" aria-current="page">{{ t.req_new }}</li>
+    </ol>
+  </nav>
+  <div class="cc-pagebar-actions">
+    <a class="btn btn-outline-secondary btn-sm" href="/requests">{{ t.nav_requests }}</a>
+  </div>
+</div>
+{% endblock %}
+{% block content %}
+<div class="cc-panel" data-tour="1" data-tour-title="{{ t.req_new }}" data-tour-text="{{ t.tour_requests_form }}">
+  <form method="post" action="/requests" class="cc-form-modal">
+    <input type="hidden" name="_csrf" value="{{ csrf }}">
+    <div class="cc-row">
+      <div class="cc-row-label"><label class="cc-req">{{ t.tbl_source }}</label></div>
+      <div class="cc-row-ctl">
+        <select class="form-select" name="source" required>
+          {% for src in sources %}
+          <option value="{{ src }}"{% if form_source == *src %} selected{% endif %}>{{ src }}</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <div class="cc-row">
+      <div class="cc-row-label"><label class="cc-req">{{ t.req_oracle_owner }}</label></div>
+      <div class="cc-row-ctl"><input class="form-control cc-mono" name="oracle_owner" value="{{ form_owner }}" required maxlength="128" placeholder="MFGA"></div>
+    </div>
+    <div class="cc-row">
+      <div class="cc-row-label"><label class="cc-req">{{ t.req_oracle_table }}</label></div>
+      <div class="cc-row-ctl"><input class="form-control cc-mono" name="oracle_table" value="{{ form_table }}" required maxlength="128" placeholder="LOT_HIST"></div>
+    </div>
+    <div class="cc-row">
+      <div class="cc-row-label"><label class="cc-req">{{ t.req_desired_mode }}</label></div>
+      <div class="cc-row-ctl">
+        <select class="form-select" name="desired_mode">
+          <option value="cdc"{% if form_mode == "cdc" %} selected{% endif %}>cdc</option>
+          <option value="batch_incr"{% if form_mode == "batch_incr" %} selected{% endif %}>batch_incr</option>
+          <option value="full"{% if form_mode == "full" %} selected{% endif %}>full</option>
+          <option value="not_sure"{% if form_mode == "not_sure" %} selected{% endif %}>{{ t.req_mode_not_sure }}</option>
+        </select>
+      </div>
+    </div>
+    <div class="cc-row">
+      <div class="cc-row-label"><label>{{ t.req_desired_freshness }}</label></div>
+      <div class="cc-row-ctl"><input class="form-control" name="desired_freshness" value="{{ form_freshness }}" maxlength="120" placeholder="< 5 min / hourly / daily"></div>
+    </div>
+    <div class="cc-row">
+      <div class="cc-row-label"><label>{{ t.req_target_doris_db }}</label></div>
+      <div class="cc-row-ctl"><input class="form-control cc-mono" name="target_doris_db" value="{{ form_doris_db }}" maxlength="128" placeholder="ods_mfg"></div>
+    </div>
+    <div class="cc-row">
+      <div class="cc-row-label"><label class="cc-req">{{ t.req_business_reason }}</label></div>
+      <div class="cc-row-ctl"><textarea class="form-control" name="business_reason" rows="3" required maxlength="1000">{{ form_reason }}</textarea></div>
+    </div>
+    <div class="cc-row">
+      <div class="cc-row-label"><label>{{ t.req_contact }}</label></div>
+      <div class="cc-row-ctl"><input class="form-control" name="contact" value="{{ form_contact }}" maxlength="200" placeholder="owner@company.local"></div>
+    </div>
+    <div class="d-flex justify-content-end gap-2 mt-3">
+      <a class="btn btn-outline-secondary" href="/requests">{{ t.cancel }}</a>
+      <button type="submit" class="btn btn-primary">{{ t.req_submit }}</button>
+    </div>
+  </form>
+</div>
+{% endblock %}

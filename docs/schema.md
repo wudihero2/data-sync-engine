@@ -316,3 +316,29 @@ CREATE TABLE dq_result (
 ### 4.1.1 每表調校欄位
 
 表設定（`TableConfig`）的 `tuning` 欄位（可為空）存每表的調校：`rewind_window_secs`、`max_rows`、`max_bytes`、`poll_interval_ms`、`poll_max_ms`、`chunk_method`、`chunk_column`、`incr_overlap_secs`、`incr_safety_secs`。缺值＝worker 預設。來源的 `hole_suspect_after` 可由 `hole_suspect_after_secs` 覆寫（預設 1 小時）。範圍與用法見 `docs/runbook.md` 第 8 節。
+
+## TableRequest（自助同步申請紀錄）
+
+自助同步申請儲存在既有 `ConfigStore`（Local / SQLite / PostgreSQL / Doris / S3），鍵前綴為 `TABLE_REQUEST_KEY_PREFIX`（`"table-request:"`），已列入 `dse_core::traits::bumps_config_version` 例外清單，因此新增或更新申請單**不會**遞增全域 `config_version`，也不會觸發 worker 重載設定。
+
+- 索引鍵：`table-request:index` — JSON `{ "next_id": u64, "ids": [u64, ...] }`（樂觀 CAS 更新）。
+- 明細鍵：`table-request:item:{id}` — JSON `TableRequest`：
+  - `id`: `u64`（遞增編號）
+  - `requester`: `String`（申請人主體名稱）
+  - `created_at`: `DateTime<Utc>`（RFC 3339）
+  - `status`: `"submitted" | "approved" | "rejected" | "withdrawn" | "created"`
+  - `source`: `String`（已設定來源名稱）
+  - `oracle_owner`: `String`（經 `validate_ident` 驗證之大寫 Oracle Schema 識別字）
+  - `oracle_table`: `String`（經 `validate_ident` 驗證之大寫 Oracle 表識別字）
+  - `desired_mode`: `"cdc" | "batch_incr" | "full" | "not_sure"`
+  - `desired_freshness`: `String`（最多 120 字元）
+  - `target_doris_db`: `Option<String>`（選填，合法識別字）
+  - `business_reason`: `String`（必填，1..=1000 字元）
+  - `contact`: `String`（最多 200 字元）
+  - `reviewer`: `Option<String>`（審核人）
+  - `review_note`: `Option<String>`（最多 1000 字元）
+  - `reviewed_at`: `Option<DateTime<Utc>>`
+  - `resulting_table`: `Option<String>`（轉換建立之 `SyncTableConfig.name`）
+
+狀態機允許轉換：`submitted -> withdrawn | rejected | approved | created`、`approved -> created | rejected`。未結案（`submitted | approved`）上限為全系統 500 筆、每人 20 筆。每次狀態變更皆寫入不可變稽核日誌（`request.submit`、`request.withdraw`、`request.reject`、`request.convert`）。
+

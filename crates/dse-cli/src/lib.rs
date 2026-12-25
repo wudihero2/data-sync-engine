@@ -10,8 +10,8 @@ pub mod yaml;
 
 use crate::cli::{
     ApprovalsAction, AuditAction, Cli, Command, ConfigAction, EXIT_BAD_INPUT, EXIT_OK, JobsAction,
-    MetaAction, PurgeAction, ReplayAction, SchedulesAction, SourcesAction, TablesAction,
-    TokenAction, TokensAction, UsersAction,
+    MetaAction, PurgeAction, ReplayAction, RequestsAction, SchedulesAction, SourcesAction,
+    TablesAction, TokenAction, TokensAction, UsersAction,
 };
 use crate::client::{ApiClient, CliError, check_server_transport, resolve_token};
 use crate::output::{summarize_json_diff, write_json, write_table};
@@ -2099,6 +2099,202 @@ async fn execute(
                 }
             }
         },
+        Command::Requests { action } => match action {
+            RequestsAction::List {
+                status,
+                source,
+                requester,
+                mine_only,
+            } => {
+                let mut qs = Vec::new();
+                if let Some(s) = status {
+                    qs.push(format!("status={}", url_encode_query(&s)));
+                }
+                if let Some(s) = source {
+                    qs.push(format!("source={}", url_encode_query(&s)));
+                }
+                if let Some(s) = requester {
+                    qs.push(format!("requester={}", url_encode_query(&s)));
+                }
+                if mine_only {
+                    qs.push("mine_only=true".to_string());
+                }
+                let path = if qs.is_empty() {
+                    "/api/v1/requests".to_string()
+                } else {
+                    format!("/api/v1/requests?{}", qs.join("&"))
+                };
+                let resp: Value = api.get_json(&path).await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    let items = resp
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let rows: Vec<Vec<String>> = items
+                        .into_iter()
+                        .map(|v| {
+                            vec![
+                                v["id"].to_string(),
+                                v["source"].as_str().unwrap_or("-").to_string(),
+                                format!(
+                                    "{}.{}",
+                                    v["oracle_owner"].as_str().unwrap_or("-"),
+                                    v["oracle_table"].as_str().unwrap_or("-")
+                                ),
+                                v["desired_mode"].as_str().unwrap_or("-").to_string(),
+                                v["requester"].as_str().unwrap_or("-").to_string(),
+                                v["status"].as_str().unwrap_or("-").to_string(),
+                                v["resulting_table"].as_str().unwrap_or("-").to_string(),
+                            ]
+                        })
+                        .collect();
+                    write_table(
+                        out,
+                        &[
+                            "ID",
+                            "SOURCE",
+                            "ORACLE_TABLE",
+                            "MODE",
+                            "REQUESTER",
+                            "STATUS",
+                            "TABLE",
+                        ],
+                        &rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            RequestsAction::Show { id } => {
+                let resp: Value = api.get_json(&format!("/api/v1/requests/{id}")).await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    let r = &resp["request"];
+                    let rows = vec![
+                        vec!["id".into(), r["id"].to_string()],
+                        vec!["status".into(), r["status"].as_str().unwrap_or("-").into()],
+                        vec![
+                            "requester".into(),
+                            r["requester"].as_str().unwrap_or("-").into(),
+                        ],
+                        vec!["source".into(), r["source"].as_str().unwrap_or("-").into()],
+                        vec![
+                            "oracle_table".into(),
+                            format!(
+                                "{}.{}",
+                                r["oracle_owner"].as_str().unwrap_or("-"),
+                                r["oracle_table"].as_str().unwrap_or("-")
+                            ),
+                        ],
+                        vec![
+                            "desired_mode".into(),
+                            r["desired_mode"].as_str().unwrap_or("-").into(),
+                        ],
+                        vec![
+                            "desired_freshness".into(),
+                            r["desired_freshness"].as_str().unwrap_or("-").into(),
+                        ],
+                        vec![
+                            "target_doris_db".into(),
+                            r["target_doris_db"].as_str().unwrap_or("-").into(),
+                        ],
+                        vec![
+                            "business_reason".into(),
+                            r["business_reason"].as_str().unwrap_or("-").into(),
+                        ],
+                        vec![
+                            "contact".into(),
+                            r["contact"].as_str().unwrap_or("-").into(),
+                        ],
+                        vec![
+                            "reviewer".into(),
+                            r["reviewer"].as_str().unwrap_or("-").into(),
+                        ],
+                        vec![
+                            "review_note".into(),
+                            r["review_note"].as_str().unwrap_or("-").into(),
+                        ],
+                        vec![
+                            "resulting_table".into(),
+                            r["resulting_table"].as_str().unwrap_or("-").into(),
+                        ],
+                    ];
+                    write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                }
+            }
+            RequestsAction::New {
+                source,
+                owner,
+                table,
+                mode,
+                freshness,
+                doris_db,
+                reason,
+                contact,
+            } => {
+                let payload = json!({
+                    "source": source,
+                    "oracle_owner": owner,
+                    "oracle_table": table,
+                    "desired_mode": mode,
+                    "desired_freshness": freshness,
+                    "target_doris_db": doris_db,
+                    "business_reason": reason,
+                    "contact": contact,
+                });
+                let created: Value = api.post_json("/api/v1/requests", &payload).await?;
+                if cli.json {
+                    write_json(out, &created).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "submitted table request #{} ({}.{} on {}, status={})",
+                        created["id"],
+                        created["oracle_owner"].as_str().unwrap_or("-"),
+                        created["oracle_table"].as_str().unwrap_or("-"),
+                        created["source"].as_str().unwrap_or("-"),
+                        created["status"].as_str().unwrap_or("-"),
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            RequestsAction::Withdraw { id } => {
+                let updated: Value = api
+                    .post_empty(&format!("/api/v1/requests/{id}/withdraw"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &updated).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "withdrew table request #{} (status={})",
+                        updated["id"],
+                        updated["status"].as_str().unwrap_or("-")
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            RequestsAction::Reject { id, note } => {
+                let payload = json!({ "review_note": note });
+                let updated: Value = api
+                    .post_json(&format!("/api/v1/requests/{id}/reject"), &payload)
+                    .await?;
+                if cli.json {
+                    write_json(out, &updated).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "rejected table request #{} (status={})",
+                        updated["id"],
+                        updated["status"].as_str().unwrap_or("-")
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+        },
     }
 
     Ok(())
@@ -2132,6 +2328,18 @@ fn render_config_diff(
         resp.applied_count,
         resp.config_version
     )
+}
+
+fn url_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2211,6 +2419,56 @@ mod tests {
             c4.command,
             Command::Schedules {
                 action: SchedulesAction::RunNow { .. }
+            }
+        ));
+
+        let c_req_list = Cli::try_parse_from([
+            "dse",
+            "requests",
+            "list",
+            "--status",
+            "submitted",
+            "--mine-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c_req_list.command,
+            Command::Requests {
+                action: RequestsAction::List {
+                    mine_only: true,
+                    ..
+                }
+            }
+        ));
+
+        let c_req_show = Cli::try_parse_from(["dse", "requests", "show", "42"]).unwrap();
+        assert!(matches!(
+            c_req_show.command,
+            Command::Requests {
+                action: RequestsAction::Show { id: 42 }
+            }
+        ));
+
+        let c_req_new = Cli::try_parse_from([
+            "dse",
+            "requests",
+            "new",
+            "--source",
+            "ora_mfga",
+            "--owner",
+            "MFGA",
+            "--table",
+            "LOT_HIST",
+            "--mode",
+            "cdc",
+            "--reason",
+            "yield analytics",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c_req_new.command,
+            Command::Requests {
+                action: RequestsAction::New { .. }
             }
         ));
 
