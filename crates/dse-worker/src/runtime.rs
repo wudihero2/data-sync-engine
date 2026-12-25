@@ -660,23 +660,31 @@ fn build_static_notifier(
     secrets: Arc<dyn SecretProvider>,
 ) -> Result<Arc<dyn RichNotifier>> {
     let inner: Arc<dyn RichNotifier> = match cfg.kind.as_str() {
-        "webhook" => {
+        "webhook" | "teams" => {
             let url = cfg
                 .webhook_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| Error::InvalidInput("missing webhook_url".into()))?;
-            Arc::new(WebhookNotifier::new(
-                WebhookConfig {
-                    name: cfg.name.clone(),
-                    url: url.to_string(),
-                    secret_ref: cfg.webhook_secret_ref.clone(),
-                    timeout_ms: 10_000,
-                    extra_headers: BTreeMap::new(),
-                },
-                secrets,
-            )?)
+            let format = if cfg.kind == "teams" {
+                dse_ops::WebhookPayloadFormat::Teams
+            } else {
+                dse_ops::WebhookPayloadFormat::Generic
+            };
+            Arc::new(
+                WebhookNotifier::new(
+                    WebhookConfig {
+                        name: cfg.name.clone(),
+                        url: url.to_string(),
+                        secret_ref: cfg.webhook_secret_ref.clone(),
+                        timeout_ms: 10_000,
+                        extra_headers: BTreeMap::new(),
+                    },
+                    secrets,
+                )?
+                .with_payload_format(format),
+            )
         }
         "smtp" => {
             let host = cfg
