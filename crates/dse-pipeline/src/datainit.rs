@@ -169,6 +169,7 @@ async fn finish_swapped(
     Ok(DataInitOutcome {
         target: "cdc",
         captured_serial: (!resume.time_mode).then_some(resume.p),
+        shadow_shortfall_rows: 0,
         live_rows: receipt.live_rows_after_swap,
         backup_rows: receipt.backup_rows_in_shadow,
         rewind_batches,
@@ -433,7 +434,7 @@ async fn steps(
         .plan_snapshot_splits(job_id, table, target_splits.max(1))
         .await?;
     let snapshot_seq = schema.snapshot_seq(epoch)?;
-    write_snapshot(
+    let snapshot_rows = write_snapshot(
         ctx,
         &schema,
         &source,
@@ -444,6 +445,18 @@ async fn steps(
         job_id,
     )
     .await?;
+    // The shadow holds only the snapshot so far: refuse to go on (and later swap) if it is
+    // short of what was written, or empty over a populated live table.
+    let shadow_shortfall_rows = dse_engine::check_shadow_count(
+        table,
+        job_id,
+        swap.as_ref(),
+        dse_engine::ShadowExpectation::Snapshot {
+            written: snapshot_rows,
+        },
+    )
+    .await?
+    .shortfall_rows;
     // Catch-up target. Serial: the snapshot's MAX(SERIAL_ID). Time capture: the source clock
     // (native micros) once the snapshot is read, plus one sweep started after it, so changes
     // committed before the snapshot ended are logged (late commits included) before the swap.
@@ -591,6 +604,7 @@ async fn steps(
     Ok(DataInitOutcome {
         target: "cdc",
         captured_serial: (!time_mode).then_some(p),
+        shadow_shortfall_rows,
         live_rows: receipt.live_rows_after_swap,
         backup_rows: receipt.backup_rows_in_shadow,
         rewind_batches,

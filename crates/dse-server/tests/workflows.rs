@@ -91,6 +91,7 @@ async fn emergency_single_person_path_requires_reason_and_is_flagged_in_audit() 
         ("target_table", "lot_hist"),
         ("params", "{\"to\":\"MFGB\"}"),
         ("reason", "   "),
+        ("incident_id", "INC-4021"),
     ]);
     let bad = env
         .post_form("/approvals/emergency", &no_reason, Some(&admin_c))
@@ -103,7 +104,8 @@ async fn emergency_single_person_path_requires_reason_and_is_flagged_in_audit() 
         ("action", "SwitchSource"),
         ("target_table", "lot_hist"),
         ("params", "{\"to\":\"MFGB\"}"),
-        ("reason", "MFGA outage failover INC-4021"),
+        ("reason", "MFGA outage failover"),
+        ("incident_id", "INC-4021"),
     ]);
     let ok = env
         .post_form("/approvals/emergency", &valid, Some(&admin_c))
@@ -126,8 +128,26 @@ async fn emergency_single_person_path_requires_reason_and_is_flagged_in_audit() 
     assert_eq!(emergency_audit.role, Role::Admin);
     assert_eq!(
         emergency_audit.reason.as_deref(),
-        Some("MFGA outage failover INC-4021")
+        Some("[INC-4021] MFGA outage failover")
     );
+    assert_eq!(
+        emergency_audit.after.as_ref().unwrap()["incident_id"],
+        "INC-4021"
+    );
+
+    // Missing incident id -> 400, nothing recorded
+    let no_incident = form_encode(&[
+        ("_csrf", &admin_csrf),
+        ("action", "SwitchSource"),
+        ("target_table", "lot_hist"),
+        ("params", "{\"to\":\"MFGB\"}"),
+        ("reason", "outage"),
+    ]);
+    let bad = env
+        .post_form("/approvals/emergency", &no_incident, Some(&admin_c))
+        .await;
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(env.state.approvals.list().await.unwrap().len(), 1);
 
     // Verify audit page displays emergency badge and Prometheus counter increments
     let audit_html = body_text(env.get("/audit", Some(&admin_c)).await).await;
@@ -502,7 +522,16 @@ async fn overview_jobs_cluster_render_live_state_and_schedule_run_now_enqueues_w
     let v2 = env.state.config_repo.config_version().await.unwrap();
     let audit2 = env.state.audit.count().await.unwrap();
     assert!(v2 > v1, "creating table must bump config_version");
-    assert_eq!(audit2, audit1 + 1);
+    // The table plus its two default reconcile schedules, each audited.
+    assert_eq!(audit2, audit1 + 3);
+    let entries = env.state.audit.list(10).await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.action == "schedule.create" && e.target.starts_with("lot_hist_reconcile_"))
+            .count(),
+        2
+    );
 
     // Create schedule -> bumps config_version & writes audit
     let sch_form = form_encode(&[

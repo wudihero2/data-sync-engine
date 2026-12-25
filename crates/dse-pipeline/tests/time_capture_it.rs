@@ -1268,6 +1268,313 @@ async fn repair_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: St
     h.shutdown(&ctx).await.unwrap();
 }
 
+/// Scheduled serial-mode Reconcile against real Oracle and Doris (review rv-ops3): 300 rows
+/// whose `CDC_CREATED_AT` is five days old (a stream days behind), one log row deleted. The
+/// first run must report exactly that serial, the runs after the re-read must find nothing
+/// (no false missing from the `cdc_date` bounds), and every run must carry date bounds that
+/// follow the rows' dates, not the clock. Runs in the `oracle-reconcile` chunk. Budget: ~20 s.
+#[tokio::test]
+async fn serial_reconcile_uses_data_dates_against_live_oracle_and_doris() {
+    let Some(env) = env() else { return };
+    let env = Arc::new(env);
+    let started = Instant::now();
+    let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..6].to_uppercase();
+    let ts = format!("TS_{suffix}");
+    let db = format!("dse_it_{}", uuid::Uuid::new_v4().simple());
+    eprintln!("Oracle table {ts}; Doris database {db}");
+    let (e2, ts2) = (Arc::clone(&env), ts.clone());
+    let tz = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        create_serial_table(&c, &ts2, &e2.user);
+        // 300 rows through the trigger, then the queue rows are moved five days back.
+        c.execute(
+            &format!(
+                "INSERT INTO {ts2} (ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT) \
+                 SELECT LEVEL, 'LOT', 'NEW', LEVEL, SYSTIMESTAMP FROM DUAL CONNECT BY LEVEL <= :1"
+            ),
+            &[&300_i64],
+        )
+        .unwrap();
+        c.execute(
+            &format!(
+                "UPDATE {ts2}_CDC SET CDC_CREATED_AT = CDC_CREATED_AT - NUMTODSINTERVAL(5, 'DAY')"
+            ),
+            &[],
+        )
+        .unwrap();
+        c.commit().unwrap();
+        server_tz(&c)
+    })
+    .await
+    .unwrap();
+    let doris = Doris::new(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        &env.doris_password,
+        Duration::from_secs(5),
+        Duration::from_secs(120),
+    )
+    .unwrap();
+    let be = env.be_host.clone();
+    doris
+        .discover(move |h, p| format!("http://{}:{p}", be.as_deref().unwrap_or(h)))
+        .await
+        .unwrap();
+    for d in [db.clone(), format!("{db}_v")] {
+        doris
+            .query(&format!("CREATE DATABASE `{d}`"))
+            .await
+            .unwrap();
+    }
+    let (env2, doris2, db2, ts2) = (Arc::clone(&env), doris.clone(), db.clone(), ts.clone());
+    let result = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(90),
+            serial_reconcile_body(env2, doris2, db2, tz, ts2),
+        )
+        .await
+        .expect("test timed out");
+    })
+    .await;
+    for d in [format!("{db}_v"), db.clone()] {
+        let _ = doris
+            .query(&format!("DROP DATABASE IF EXISTS `{d}` FORCE"))
+            .await;
+    }
+    let e2 = Arc::clone(&env);
+    let _ = tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        drop_time_table(&c, &ts);
+        let _ = c.execute(&format!("DROP SEQUENCE {ts}_SQ"), &[]);
+    })
+    .await;
+    eprintln!("total {:?}", started.elapsed());
+    if let Err(e) = result {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+async fn serial_reconcile_body(env: Arc<Env>, doris: Doris, db: String, tz: String, ts: String) {
+    use dse_pipeline::context::OracleDorisSides;
+    use dse_pipeline::runners::run_reconcile;
+    use dse_pipeline::{ReconcileSides, TableEntry};
+    use dse_reconcile::{KeySide, LogDates};
+    use std::sync::Mutex;
+
+    struct Recording {
+        inner: OracleDorisSides,
+        seen: Mutex<Vec<LogDates>>,
+    }
+    #[async_trait]
+    impl ReconcileSides for Recording {
+        async fn sides(
+            &self,
+            entry: &TableEntry,
+            epoch: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            self.inner.sides(entry, epoch).await
+        }
+        async fn sides_from(
+            &self,
+            entry: &TableEntry,
+            epoch: u32,
+            dates: LogDates,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            self.seen.lock().unwrap().push(dates);
+            self.inner.sides_from(entry, epoch, dates).await
+        }
+    }
+
+    let (ctx, src, _notifier) = live_ctx(&env, &doris, &tz).await;
+    let sides = Arc::new(Recording {
+        inner: OracleDorisSides {
+            sources: HashMap::from([("MFGA".to_string(), src.clone())]),
+            doris: doris.clone(),
+        },
+        seen: Mutex::new(Vec::new()),
+    });
+    let ctx = ctx.with_reconcile(sides.clone());
+    let table = ts.to_lowercase();
+    let spec = TableSpec {
+        table: table.clone(),
+        owner: env.owner.clone(),
+        source_table: ts.clone(),
+        cdc_table: Some((format!("{ts}_CDC"), CdcColumnNames::default())),
+        mode: SyncMode::Cdc,
+        meta: Default::default(),
+        meta_version: Some(1),
+        schema_options: SourceSchemaOptions::default(),
+        doris: DorisLocation::new(&table, &db, &db, &format!("{db}_v")),
+        ddl_options: DdlOptions {
+            buckets: Some(1),
+            replication_num: Some(1),
+        },
+        max_wait_ms: None,
+        cdc_capture: Default::default(),
+        accept_dst_fallback_risk: false,
+        accept_tied_order_risk: false,
+        accept_late_commit_risk: false,
+        tuning: Default::default(),
+        hole_suspect_after: None,
+        raw_partition: None,
+    };
+    bootstrap_into(&ctx, &src, &[], &doris, &spec)
+        .await
+        .unwrap();
+    let h = CdcHandle::start(&ctx, &table, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let (h2, ctx2) = (Arc::clone(&h), ctx.clone());
+    let stream = tokio::spawn(async move { h2.run(&ctx2).await });
+
+    let log = format!("`{db}`.`{table}_log`");
+    let s = ctx.table(&table).unwrap().schema();
+    let serial = s
+        .meta_name(dse_core::meta_columns::MetaColumn::SerialId)
+        .to_string();
+    let op = s
+        .meta_name(dse_core::meta_columns::MetaColumn::Op)
+        .to_string();
+    let count = |sql: String| {
+        let doris = doris.clone();
+        async move {
+            doris.query(&sql).await.unwrap()[0]
+                .get::<i64, _>(0)
+                .unwrap()
+        }
+    };
+    let total_sql = format!("SELECT COUNT(*) FROM {log}");
+    let start = Instant::now();
+    while count(total_sql.clone()).await < 300 {
+        assert!(start.elapsed() < Duration::from_secs(40), "log not filled");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    let victim = 150_i64;
+    doris
+        .query(&format!(
+            "DELETE FROM {log} WHERE `{serial}` = {victim} AND `{op}` = 'I'"
+        ))
+        .await
+        .unwrap();
+    let victim_sql =
+        format!("SELECT COUNT(*) FROM {log} WHERE `{serial}` = {victim} AND `{op}` = 'I'");
+    assert_eq!(count(victim_sql.clone()).await, 0);
+
+    let params = dse_jobs::ReconcileParams::default();
+    let first = dse_pipeline::runners::run_reconcile(&ctx, &table, &params, 1)
+        .await
+        .unwrap();
+    eprintln!("first: {}", first.summary);
+    assert_eq!(first.missing_keys, 1, "{}", first.summary);
+    assert_eq!(first.reread_serials, vec![150], "{}", first.summary);
+    let start = Instant::now();
+    while count(victim_sql.clone()).await == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "log row not restored"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // The row lands in Doris before the stream saves the checkpoint that closes the hole, so
+    // wait for the hole to go: a run before that still treats the serial as pending.
+    let closed = Instant::now();
+    loop {
+        let cp = ctx.checkpoint(&table).await.unwrap();
+        if cp.holes.is_empty() {
+            break;
+        }
+        assert!(
+            closed.elapsed() < Duration::from_secs(30),
+            "hole never closed: {:?}",
+            cp.holes
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eprintln!("hole closed {:?} after the row was back", closed.elapsed());
+    // Run 2 compares through the old hole to the high watermark.
+    let second = run_reconcile(&ctx, &table, &params, 2).await.unwrap();
+    eprintln!("run 2: {}", second.summary);
+    assert!(
+        second.clean && second.missing_keys == 0,
+        "{}",
+        second.summary
+    );
+    assert_eq!(
+        second.report.as_ref().unwrap().reconciled_through,
+        301,
+        "{}",
+        second.summary
+    );
+    // 50 more rows, again with five-day-old queue rows (one transaction, so the stream never
+    // sees them with today's time), and wait until the stream has them: run 3 then reads
+    // rows of the date the stream is catching up on, which the old wall-clock bound hid.
+    let (e2, ts2) = (Arc::clone(&env), ts.clone());
+    tokio::task::spawn_blocking(move || {
+        let c = owner_conn(&e2);
+        c.execute(
+            &format!(
+                "INSERT INTO {ts2} (ORDER_ID, LOT_ID, STATUS, QTY, UPDATED_AT) \
+                 SELECT 300 + LEVEL, 'LOT', 'NEW', LEVEL, SYSTIMESTAMP FROM DUAL \
+                 CONNECT BY LEVEL <= :1"
+            ),
+            &[&50_i64],
+        )
+        .unwrap();
+        c.execute(
+            &format!(
+                "UPDATE {ts2}_CDC SET CDC_CREATED_AT = CDC_CREATED_AT - NUMTODSINTERVAL(5, 'DAY') \
+                 WHERE SERIAL_ID > :1"
+            ),
+            &[&300_i64],
+        )
+        .unwrap();
+        c.commit().unwrap();
+    })
+    .await
+    .unwrap();
+    let start = Instant::now();
+    loop {
+        let hw = ctx.checkpoint(&table).await.unwrap().hw;
+        if hw >= 350 && count(total_sql.clone()).await >= 350 {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(40),
+            "stream did not reach 350 (hw {hw})"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let third = run_reconcile(&ctx, &table, &params, 3).await.unwrap();
+    eprintln!("run 3: {}", third.summary);
+    assert!(third.clean && third.missing_keys == 0, "{}", third.summary);
+    assert_eq!(third.compared, (301, 351), "{}", third.summary);
+    assert_eq!(
+        third.report.as_ref().unwrap().reconciled_through,
+        351,
+        "{}",
+        third.summary
+    );
+
+    let five_days_ago = chrono::Utc::now().date_naive() - chrono::Days::new(5);
+    let mut seen = sides.seen.lock().unwrap().clone();
+    // The unpruned re-check of run 1 goes through `log_side`, which the recorder forwards.
+    seen.retain(|d| *d != LogDates::default());
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    for d in &seen {
+        let from = d.from.expect("lower date bound");
+        assert!(
+            from <= five_days_ago && from >= five_days_ago - chrono::Days::new(3),
+            "{from} vs rows of {five_days_ago}"
+        );
+        assert_eq!(d.to, None, "uncapped run: no upper bound");
+    }
+    h.stop();
+    stream.await.unwrap().unwrap();
+    h.shutdown(&ctx).await.unwrap();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Serial table -> time capture while writes continue (docs/runbook.md section 7)
 // ---------------------------------------------------------------------------------------------

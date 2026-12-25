@@ -1689,6 +1689,9 @@ async fn tables_page(State(state): State<AppState>, headers: HeaderMap) -> Respo
 struct TableCreateForm {
     #[serde(default)]
     _csrf: String,
+    /// Checked: do not create the default Reconcile schedules of a CDC table.
+    #[serde(default)]
+    no_default_reconcile: Option<String>,
     name: String,
     source: String,
     mode: String,
@@ -2026,6 +2029,36 @@ async fn tables_create(
                 reason: Some("initial table binding".to_string()),
             };
             let _ = state.meta_revisions.append(&rev).await;
+            if !parse_checkbox(&form.no_default_reconcile) {
+                match state
+                    .config_repo
+                    .ensure_default_reconcile_schedules(&saved.item)
+                    .await
+                {
+                    Ok(names) => {
+                        for n in names {
+                            record_audit(
+                                &state,
+                                AuditParams {
+                                    actor: &auth.session.username,
+                                    role: auth.role,
+                                    action: "schedule.create",
+                                    target: &n,
+                                    before: None,
+                                    after: None,
+                                    result: "ok",
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        table = %saved.item.name,
+                        error = %e,
+                        "default reconcile schedules not created"
+                    ),
+                }
+            }
             let bootstrap_status = if let Some(ref bootstrapper) = state.bootstrapper {
                 let source_cfg = state
                     .config_repo
@@ -3718,6 +3751,9 @@ struct ApprovalRequestForm {
     params: String,
     #[serde(default)]
     reason: String,
+    /// Only used by `/approvals/emergency` (required there).
+    #[serde(default)]
+    incident_id: String,
 }
 
 async fn approvals_preview(
@@ -4089,6 +4125,7 @@ async fn approvals_emergency(
             &form.target_table,
             params_val,
             &form.reason,
+            &form.incident_id,
         )
         .await
     {

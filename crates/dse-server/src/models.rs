@@ -506,6 +506,37 @@ pub fn log_retention_schedule_name(table: &str) -> String {
     format!("{table}-log-retention")
 }
 
+/// Stable 64-bit FNV-1a of a table name (not `std`'s hasher: the value must not change
+/// between builds, it decides when a schedule fires).
+fn stable_name_hash(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `(name suffix, cron with seconds, params)` of the default Reconcile schedules of a CDC table.
+/// The 5-minute one has no `window_minutes`: it resumes from the persisted reconcile watermark,
+/// which only a non-windowed run creates and advances (time-mode Oracle CDC purge waits on it).
+/// The daily one re-checks the last 24 hours, clamped to the purged bound (retention may be
+/// shorter than a day). Staggered per table so N tables do not hit Oracle and Doris in the same second:
+/// the 5-minute one fires at minute `o` of every 5 (o in 0..5) and second `s` (0..60); the daily
+/// one at a minute in 03:00-03:59 and a second, all derived from a stable hash of the name.
+pub fn default_reconcile_schedules(table: &str) -> [(&'static str, String, Option<Value>); 2] {
+    let h = stable_name_hash(table);
+    let offset = h % 5;
+    let sec = (h / 5) % 60;
+    let daily_min = (h / 300) % 60;
+    let daily_sec = (h / 18_000) % 60;
+    [
+        ("5m", format!("{sec} {offset}-59/5 * * * *"), None),
+        (
+            "daily",
+            format!("{daily_sec} {daily_min} 3 * * *"),
+            Some(serde_json::json!({"window_minutes": 1440, "clamp_to_retention": true})),
+        ),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleConfig {
     pub name: String,
@@ -624,6 +655,9 @@ impl ScheduleConfig {
                     }
                     if let Some(m) = params.get("max_keys").and_then(Value::as_u64) {
                         rec.max_keys = Some(m);
+                    }
+                    if let Some(c) = params.get("clamp_to_retention").and_then(Value::as_bool) {
+                        rec.clamp_to_retention = c;
                     }
                 }
                 // Scheduled purges are log partition retention only; raw, Oracle CDC and
@@ -1019,6 +1053,45 @@ impl ConfigRepo {
             item,
             version: entry.version,
         })
+    }
+
+    /// Create the default Reconcile schedules of a CDC table (GO-12 / GA-O7): an incremental
+    /// watermark-resuming run (no `window_minutes`) every 5 minutes and a full-day window
+    /// (1440 min) once a day. Idempotent: a schedule that
+    /// already exists (also one an operator edited or paused) is left alone. Returns the names
+    /// created. Other modes get none.
+    pub async fn ensure_default_reconcile_schedules(
+        &self,
+        table: &SyncTableConfig,
+    ) -> Result<Vec<String>> {
+        if table.mode != "cdc" {
+            return Ok(Vec::new());
+        }
+        let mut created = Vec::new();
+        for (suffix, cron, params) in default_reconcile_schedules(&table.name) {
+            let name = format!("{}_reconcile_{suffix}", table.name);
+            if self.get_schedule(&name).await?.is_some() {
+                continue;
+            }
+            let item = ScheduleConfig {
+                name: name.clone(),
+                sync_table: Some(table.name.clone()),
+                job_kind: "reconcile".into(),
+                cron,
+                timezone: "UTC".into(),
+                misfire_policy: "skip".into(),
+                overlap_policy: "skip".into(),
+                paused: false,
+                params,
+            };
+            match self.put_schedule(item, None).await {
+                Ok(_) => created.push(name),
+                // Lost a race with a concurrent create: the schedule exists, which is the goal.
+                Err(Error::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(created)
     }
 
     pub async fn config_version(&self) -> Result<u64> {
@@ -1681,6 +1754,95 @@ mod tests {
             .is_err(),
             "unknown fields (no hard delete) are rejected"
         );
+    }
+
+    #[tokio::test]
+    async fn default_reconcile_schedules_are_created_once_for_cdc_tables_only() {
+        let repo = ConfigRepo::new(Arc::new(dse_coord_local::Local::default()));
+        let cdc: SyncTableConfig = serde_json::from_value(serde_json::json!({
+            "name": "lot", "source": "ora", "mode": "cdc", "src_table": "O.T",
+            "cdc_table": "O.T_CDC", "uk_cols": ["ID"], "group_commit": "off",
+            "two_phase_commit": false, "paused": false
+        }))
+        .unwrap();
+        let created = repo.ensure_default_reconcile_schedules(&cdc).await.unwrap();
+        assert_eq!(created, vec!["lot_reconcile_5m", "lot_reconcile_daily"]);
+        let five = repo
+            .get_schedule("lot_reconcile_5m")
+            .await
+            .unwrap()
+            .unwrap();
+        // Not windowed: only such a run creates the reconcile watermark (purge waits on it).
+        assert!(five.item.params.is_none());
+        let spec = five.item.build_job_spec("lot", None).unwrap();
+        assert!(
+            matches!(spec.action, dse_jobs::JobAction::Reconcile(ref r) if r.window_minutes.is_none())
+        );
+        let daily = repo
+            .get_schedule("lot_reconcile_daily")
+            .await
+            .unwrap()
+            .unwrap();
+        let spec = daily.item.build_job_spec("lot", None).unwrap();
+        assert!(matches!(spec.action, dse_jobs::JobAction::Reconcile(ref r)
+            if r.window_minutes == Some(1440) && r.clamp_to_retention));
+        assert_eq!(five.item.sync_table.as_deref(), Some("lot"));
+        // Operator edits survive a second call (idempotent, never overwrites).
+        let mut edited = five.item.clone();
+        edited.paused = true;
+        repo.put_schedule(edited, Some(five.version)).await.unwrap();
+        assert!(
+            repo.ensure_default_reconcile_schedules(&cdc)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            repo.get_schedule("lot_reconcile_5m")
+                .await
+                .unwrap()
+                .unwrap()
+                .item
+                .paused
+        );
+        let mut batch = cdc.clone();
+        batch.name = "b".into();
+        batch.mode = "batch_full".into();
+        assert!(
+            repo.ensure_default_reconcile_schedules(&batch)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn default_reconcile_schedules_are_staggered_deterministically_and_valid() {
+        assert_eq!(
+            default_reconcile_schedules("lot_hist"),
+            default_reconcile_schedules("lot_hist")
+        );
+        let from = chrono::Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap();
+        let (mut fives, mut dailies) = (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        );
+        for i in 0..300 {
+            let t = format!("tbl_{i}");
+            let [(_, five, p5), (_, daily, p1440)] = default_reconcile_schedules(&t);
+            assert!(p5.is_none() && p1440.is_some());
+            let f1 = next_fire(&five, "UTC", from).unwrap();
+            let f2 = next_fire(&five, "UTC", f1).unwrap();
+            assert_eq!((f2 - f1).num_seconds(), 300, "{five}");
+            fives.insert((f1.timestamp() % 300) as u32);
+            let d = next_fire(&daily, "UTC", from).unwrap();
+            let secs = (d - from).num_seconds();
+            assert!((3 * 3600..4 * 3600).contains(&secs), "{daily} -> {d}");
+            dailies.insert(secs);
+        }
+        // 300 tables spread over many distinct seconds (a fixed cron would give exactly 1).
+        assert!(fives.len() > 100, "5m spread: {}", fives.len());
+        assert!(dailies.len() > 200, "daily spread: {}", dailies.len());
     }
 
     #[tokio::test]

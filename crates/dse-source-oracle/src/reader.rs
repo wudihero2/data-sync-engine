@@ -975,6 +975,36 @@ impl OracleClient {
         .map_err(|e| Error::Backend(format!("binary search task join error: {e}")))?
     }
 
+    /// `CREATED_AT` (UTC) of the first CDC row with `SERIAL_ID >= serial`: one execution of the
+    /// serial probe statement (`... WHERE SERIAL_ID >= :1 ORDER BY SERIAL_ID FETCH FIRST 1 ROWS
+    /// ONLY`, the one the time binary search uses), a few index buffer gets.
+    pub async fn created_at_at_or_after_serial(
+        &self,
+        source: &SourceSchema,
+        serial: u64,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let cdc = source.cdc_table()?;
+        let probe_sql =
+            build_serial_probe_query(&cdc.owner, &cdc.table, &cdc.columns, &cdc.created_at_type)?;
+        let has_tz = cdc.created_at_type.has_explicit_tz();
+        let tz = source.timezone;
+        let bind = i64::try_from(serial).map_err(|_| Error::Overflow)?;
+        let conn = self.connector.checkout().await?.read_only();
+        conn.spawn(move |conn| match conn.query_row(&probe_sql, &[&bind]) {
+            Ok(row) => {
+                let ts: Option<oracle::sql_type::Timestamp> =
+                    row.get(1).map_err(|e| Error::Backend(e.to_string()))?;
+                probe_created_at(ts.as_ref(), has_tz, tz)
+            }
+            Err(e) if e.kind() == oracle::ErrorKind::NoDataFound => Ok(None),
+            Err(e) => Err(Error::Backend(format!(
+                "created_at probe at serial {serial} failed: {e}"
+            ))),
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("created_at probe task join error: {e}")))?
+    }
+
     /// Execute grouped `UNION ALL` change-probe queries returning `tag -> MAX(SERIAL_ID)`
     /// (design section 2.6).
     pub async fn change_probe(
@@ -1852,6 +1882,34 @@ mod tests {
         assert!(!is_in_hole_ranges(19, &ranges));
         assert!(is_in_hole_ranges(22, &ranges));
         assert!(!is_in_hole_ranges(26, &ranges));
+    }
+}
+
+/// `CREATED_AT` of a probed row as UTC; a NULL (a row the CDC reader could not ingest either)
+/// is "no time known", never an error: the caller then reconciles without a date bound.
+fn probe_created_at(
+    ts: Option<&oracle::sql_type::Timestamp>,
+    has_tz: bool,
+    tz: chrono_tz::Tz,
+) -> Result<Option<DateTime<Utc>>> {
+    match ts {
+        None => Ok(None),
+        Some(ts) => Ok(Some(oracle_timestamp_to_utc(ts, has_tz, tz)?.0)),
+    }
+}
+
+#[cfg(test)]
+mod probe_created_at_tests {
+    use super::*;
+
+    #[test]
+    fn a_null_created_at_gives_no_time_instead_of_an_error() {
+        assert_eq!(probe_created_at(None, false, chrono_tz::UTC).unwrap(), None);
+        let ts = oracle::sql_type::Timestamp::new(2026, 12, 20, 12, 0, 0, 0).unwrap();
+        let t = probe_created_at(Some(&ts), false, chrono_tz::UTC)
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.to_rfc3339(), "2026-12-20T12:00:00+00:00");
     }
 }
 

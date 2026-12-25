@@ -512,6 +512,7 @@ async fn high_impact_operations_fail_closed_when_audit_append_fails() {
                 "lot_hist",
                 serde_json::json!({"table": {"name": "lot_hist"}}),
                 "incident",
+                "INC-3",
             )
             .await
             .is_err()

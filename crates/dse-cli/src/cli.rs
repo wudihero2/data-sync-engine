@@ -243,6 +243,10 @@ pub struct TableCreateArgs {
     pub two_phase_commit: bool,
     #[arg(long, default_value_t = false)]
     pub paused: bool,
+    /// Do not create the default Reconcile schedules (an incremental watermark-resuming run every
+    /// 5 minutes, plus a daily full-day window) for a CDC table.
+    #[arg(long, default_value_t = false)]
+    pub no_default_reconcile: bool,
     /// Optional per-table CDC flush max wait in milliseconds (200..=60000).
     #[arg(long)]
     pub max_wait_ms: Option<u64>,
@@ -307,6 +311,15 @@ pub enum TablesAction {
         name: String,
     },
     Create(Box<TableCreateArgs>),
+    /// Pause a table (audited, same as the console button): the CDC stream stops advancing its
+    /// checkpoint and keeps its lease. Resume with `dse tables resume`.
+    Pause {
+        name: String,
+    },
+    /// Resume a paused table (audited).
+    Resume {
+        name: String,
+    },
     /// Ensure Doris `log`, `raw`, and `raw_v` objects exist and record drift status.
     Bootstrap {
         name: String,

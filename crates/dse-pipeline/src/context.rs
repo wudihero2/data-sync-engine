@@ -327,6 +327,29 @@ pub trait ReconcileSides: Send + Sync {
         epoch: u32,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)>;
 
+    /// [`Self::sides`] with the Doris log restricted to rows dated within `log_dates`
+    /// (`__cdc_date` partition pruning). Implementations without pruning ignore the date.
+    async fn sides_from(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+        log_dates: dse_reconcile::LogDates,
+    ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+        let _ = log_dates;
+        self.sides(entry, epoch).await
+    }
+
+    /// Only the Doris log side, restricted to `log_dates` (the unpruned re-check of keys a
+    /// date-pruned run reported missing).
+    async fn log_side(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+        log_dates: dse_reconcile::LogDates,
+    ) -> Result<Box<dyn KeySide>> {
+        Ok(self.sides_from(entry, epoch, log_dates).await?.1)
+    }
+
     /// Time-capture sides of `entry`: per-minute counts and ROWIDs of the Oracle queue table
     /// and of the Doris log (rows of `epoch` only).
     async fn time_sides(
@@ -389,6 +412,16 @@ impl ReconcileSides for OracleDorisSides {
         entry: &TableEntry,
         epoch: u32,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+        self.sides_from(entry, epoch, dse_reconcile::LogDates::default())
+            .await
+    }
+
+    async fn sides_from(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+        log_dates: dse_reconcile::LogDates,
+    ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
         let source = self
             .sources
             .get(&entry.source)
@@ -410,8 +443,37 @@ impl ReconcileSides for OracleDorisSides {
             log_epoch: Some(i64::from(epoch)),
         };
         let oracle = OracleCdcSide::connect(source.client().connector(), &binding).await?;
-        let log = DorisLogSide::new(self.doris.sql.clone(), &binding)?;
+        let log = DorisLogSide::new_from(self.doris.sql.clone(), &binding, log_dates)?;
         Ok((Box::new(oracle), Box::new(log)))
+    }
+
+    async fn log_side(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+        log_dates: dse_reconcile::LogDates,
+    ) -> Result<Box<dyn KeySide>> {
+        let b = &entry.ddl.binding;
+        let (owner, cdc, cols) = entry.cdc_tables.get(&entry.source).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{} has no CDC table on {}",
+                b.raw_table, entry.source
+            ))
+        })?;
+        let binding = ReconcileBinding {
+            oracle_owner: owner.clone(),
+            oracle_cdc_table: cdc.clone(),
+            cdc_columns: cols.clone(),
+            doris_db: b.log_db.clone(),
+            doris_log_table: b.log_table.clone(),
+            meta_names: b.schema.meta.clone(),
+            log_epoch: Some(i64::from(epoch)),
+        };
+        Ok(Box::new(DorisLogSide::new_from(
+            self.doris.sql.clone(),
+            &binding,
+            log_dates,
+        )?))
     }
 
     async fn time_sides(

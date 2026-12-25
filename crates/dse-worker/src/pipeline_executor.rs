@@ -883,6 +883,22 @@ impl EngineSource for BoundedEngineSource {
         res
     }
 
+    async fn created_at_ms_at_or_after_serial(
+        &self,
+        table: &str,
+        serial: u64,
+    ) -> Result<Option<i64>> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self
+            .inner
+            .created_at_ms_at_or_after_serial(table, serial)
+            .await;
+        slot.release().await;
+        self.record_source_health(&res);
+        res
+    }
+
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
         let slot = self.acquire_slot().await?;
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
@@ -1758,6 +1774,16 @@ impl ReconcileSides for DynamicReconcileSides {
         entry: &TableEntry,
         epoch: u32,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+        self.sides_from(entry, epoch, dse_reconcile::LogDates::default())
+            .await
+    }
+
+    async fn sides_from(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+        log_dates: dse_reconcile::LogDates,
+    ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
         let source = self.loader.get_or_load_source(&entry.source).await?;
         let (owner, cdc, cols) = entry.cdc_tables.get(&entry.source).ok_or_else(|| {
             Error::InvalidInput(format!(
@@ -1778,7 +1804,7 @@ impl ReconcileSides for DynamicReconcileSides {
         let reconcile_slot = self.loader.acquire_doris_reconcile_slot().await?;
         let oracle_slot = self.loader.acquire_oracle_slot(&entry.source).await?;
         let oracle = OracleCdcSide::connect(source.client().connector(), &binding).await?;
-        let log = DorisLogSide::new(self.doris.sql.clone(), &binding)?;
+        let log = DorisLogSide::new_from(self.doris.sql.clone(), &binding, log_dates)?;
         Ok((
             Box::new(GuardedKeySide {
                 inner: Box::new(oracle),
@@ -1787,6 +1813,37 @@ impl ReconcileSides for DynamicReconcileSides {
             }),
             Box::new(log),
         ))
+    }
+
+    /// The Doris log only: the run that asks for it already holds the Doris reconcile slot
+    /// through the Oracle side it got from `sides_from`.
+    async fn log_side(
+        &self,
+        entry: &TableEntry,
+        epoch: u32,
+        log_dates: dse_reconcile::LogDates,
+    ) -> Result<Box<dyn KeySide>> {
+        let b = &entry.ddl.binding;
+        let (owner, cdc, cols) = entry.cdc_tables.get(&entry.source).ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "{} has no CDC table on {}",
+                b.raw_table, entry.source
+            ))
+        })?;
+        let binding = ReconcileBinding {
+            oracle_owner: owner.clone(),
+            oracle_cdc_table: cdc.clone(),
+            cdc_columns: cols.clone(),
+            doris_db: b.log_db.clone(),
+            doris_log_table: b.log_table.clone(),
+            meta_names: b.schema.meta.clone(),
+            log_epoch: Some(i64::from(epoch)),
+        };
+        Ok(Box::new(DorisLogSide::new_from(
+            self.doris.sql.clone(),
+            &binding,
+            log_dates,
+        )?))
     }
 
     async fn time_sides(

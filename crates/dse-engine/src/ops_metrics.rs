@@ -17,6 +17,17 @@
 //! - `dse_cdc_time_seq_ties_total{table}`: time-capture log rows of one key that shared a
 //!   `__seq` with another row of the same batch (review TC-2; the tie is broken by ROWID, see
 //!   DSE-015).
+//! - `dse_shadow_count_shortfall_rows{table}`: rows the last Full/DataInit snapshot wrote beyond
+//!   what its shadow held at the pre-swap count check (unique-key merges, see
+//!   `snapshot_dup_slack`); non-zero must be confirmed by a Reconcile or DQ run.
+//! - `dse_cdc_time_dst_ambiguous_total{table}`: naive local created-at values read in the DST
+//!   fall-back hour (ambiguous wall-clock time; the earlier instant is used and the sweep
+//!   re-checks the bucket, GA-O11).
+//! - `dse_reconcile_recheck_capped_total{table}`: date-pruned Reconcile runs whose unpruned
+//!   re-check of keys reported missing hit its statement cap; the unchecked keys were not
+//!   queued and the watermark stays before them.
+//! - `dse_reconcile_watermark_guard_trips_total{table}`: Reconcile watermark saves refused
+//!   because the watermark would have passed a missing, unresolved or unchecked serial.
 //! - `dse_dq_status{table,check}`: latest DQ result this process produced for the pair
 //!   (`0` pass, `1` lag, `2` diff, `3` error, `4` inconclusive). Labels are bounded to the tables
 //!   and checks whose DQ jobs ran in this process.
@@ -76,6 +87,12 @@ struct SwitchHoleState {
 static SWITCH_HOLES: Mutex<BTreeMap<String, SwitchHoleState>> = Mutex::new(BTreeMap::new());
 /// `table -> (lag seconds, unsettled buckets, paused)` of time-capture streams in this process.
 static TIME_CAPTURE: Mutex<BTreeMap<String, (f64, u64, bool)>> = Mutex::new(BTreeMap::new());
+/// `table -> ambiguous (DST fall-back) local created-at values read` of time-capture streams.
+/// `table -> rows the shadow held fewer than the snapshot wrote` at the last pre-swap check.
+static SHADOW_SHORTFALL: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static RECONCILE_RECHECK_CAPPED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static RECONCILE_GUARD_TRIPS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static TIME_DST_AMBIGUOUS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static TIME_SEQ_TIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 /// `table -> AIMD state` of the CDC streams running in this process.
 static AIMD: Mutex<BTreeMap<String, AimdMetrics>> = Mutex::new(BTreeMap::new());
@@ -359,8 +376,100 @@ pub fn time_seq_ties_total(table: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Count `n` naive local created-at values of `table` that fell in the DST fall-back hour
+/// (ambiguous wall-clock time; the earlier instant was chosen, GA-O11).
+pub fn record_time_dst_ambiguous(table: &str, n: u64) {
+    *TIME_DST_AMBIGUOUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(table.to_string())
+        .or_insert(0) += n;
+}
+
+/// Count one date-pruned Reconcile run of `table` whose unpruned re-check hit its cap.
+pub fn record_reconcile_recheck_capped(table: &str) {
+    *RECONCILE_RECHECK_CAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(table.to_string())
+        .or_insert(0) += 1;
+}
+
+/// Count a refused Reconcile watermark save of `table` (watermark above an unverified serial).
+pub fn record_reconcile_watermark_guard_trip(table: &str) {
+    *RECONCILE_GUARD_TRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(table.to_string())
+        .or_insert(0) += 1;
+}
+
+/// Refused watermark saves counted for `table`.
+pub fn reconcile_watermark_guard_trips_total(table: &str) -> u64 {
+    RECONCILE_GUARD_TRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Capped re-checks counted for `table`.
+pub fn reconcile_recheck_capped_total(table: &str) -> u64 {
+    RECONCILE_RECHECK_CAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Ambiguous local times counted for `table`.
+pub fn time_dst_ambiguous_total(table: &str) -> u64 {
+    TIME_DST_AMBIGUOUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Record the shortfall (rows written minus rows the shadow holds, 0 if none) seen by the last
+/// pre-swap count check of `table`. A non-zero value must be confirmed by a Reconcile or DQ run.
+pub fn record_shadow_shortfall(table: &str, rows: u64) {
+    SHADOW_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(table.to_string(), rows);
+}
+
+/// The shortfall recorded for `table`, if a check ran in this process.
+pub fn shadow_shortfall(table: &str) -> Option<u64> {
+    SHADOW_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+}
+
 /// Forget `table` (its stream stopped running in this process).
 pub fn forget_table(table: &str) {
+    SHADOW_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
+    TIME_DST_AMBIGUOUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
+    RECONCILE_RECHECK_CAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
+    RECONCILE_GUARD_TRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
     TIME_SEQ_TIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -544,6 +653,78 @@ pub fn render_prometheus() -> String {
             ));
         }
     }
+    let shortfall: Vec<(String, u64)> = SHADOW_SHORTFALL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !shortfall.is_empty() {
+        out.push_str(
+            "# HELP dse_shadow_count_shortfall_rows Rows a Full/DataInit snapshot wrote beyond what the shadow held at the last pre-swap check (non-zero: confirm with Reconcile or DQ).\n",
+        );
+        out.push_str("# TYPE dse_shadow_count_shortfall_rows gauge\n");
+        for (table, n) in &shortfall {
+            out.push_str(&format!(
+                "dse_shadow_count_shortfall_rows{{table=\"{}\"}} {n}\n",
+                escape_label(table)
+            ));
+        }
+    }
+    let ambiguous: Vec<(String, u64)> = TIME_DST_AMBIGUOUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !ambiguous.is_empty() {
+        out.push_str(
+            "# HELP dse_cdc_time_dst_ambiguous_total Time-capture created-at values in the DST fall-back hour (earlier instant chosen).\n",
+        );
+        out.push_str("# TYPE dse_cdc_time_dst_ambiguous_total counter\n");
+        for (table, n) in &ambiguous {
+            out.push_str(&format!(
+                "dse_cdc_time_dst_ambiguous_total{{table=\"{}\"}} {n}\n",
+                escape_label(table)
+            ));
+        }
+    }
+    let capped: Vec<(String, u64)> = RECONCILE_RECHECK_CAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !capped.is_empty() {
+        out.push_str(
+            "# HELP dse_reconcile_recheck_capped_total Date-pruned reconcile runs whose unpruned re-check of missing keys hit its statement cap.\n",
+        );
+        out.push_str("# TYPE dse_reconcile_recheck_capped_total counter\n");
+        for (table, n) in &capped {
+            out.push_str(&format!(
+                "dse_reconcile_recheck_capped_total{{table=\"{}\"}} {n}\n",
+                escape_label(table)
+            ));
+        }
+    }
+    let trips: Vec<(String, u64)> = RECONCILE_GUARD_TRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !trips.is_empty() {
+        out.push_str(
+            "# HELP dse_reconcile_watermark_guard_trips_total Reconcile watermark saves refused because they would pass an unverified serial.\n",
+        );
+        out.push_str("# TYPE dse_reconcile_watermark_guard_trips_total counter\n");
+        for (table, n) in &trips {
+            out.push_str(&format!(
+                "dse_reconcile_watermark_guard_trips_total{{table=\"{}\"}} {n}\n",
+                escape_label(table)
+            ));
+        }
+    }
     let dq: Vec<((String, String), u8)> = DQ_STATUS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -675,6 +856,51 @@ mod tests {
             line_value(&text, &format!("dse_cdc_time_paused{t}")),
             Some(1.0)
         );
+    }
+
+    #[test]
+    fn reconcile_recheck_capped_counter_is_typed_and_per_table() {
+        record_reconcile_recheck_capped("rc_cap_metric_test");
+        record_reconcile_recheck_capped("rc_cap_metric_test");
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_reconcile_recheck_capped_total counter\n"));
+        assert!(
+            text.contains("dse_reconcile_recheck_capped_total{table=\"rc_cap_metric_test\"} 2")
+        );
+        forget_table("rc_cap_metric_test");
+        assert_eq!(reconcile_recheck_capped_total("rc_cap_metric_test"), 0);
+    }
+
+    #[test]
+    fn reconcile_watermark_guard_counter_is_typed_and_per_table() {
+        record_reconcile_watermark_guard_trip("rc_guard_metric_test");
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_reconcile_watermark_guard_trips_total counter\n"));
+        assert!(text.contains(
+            "dse_reconcile_watermark_guard_trips_total{table=\"rc_guard_metric_test\"} 1"
+        ));
+        forget_table("rc_guard_metric_test");
+        assert_eq!(
+            reconcile_watermark_guard_trips_total("rc_guard_metric_test"),
+            0
+        );
+    }
+
+    #[test]
+    fn time_dst_ambiguous_counter_is_typed_and_per_table() {
+        record_time_dst_ambiguous("tc_dst_metric_test", 2);
+        record_time_dst_ambiguous("tc_dst_metric_test", 3);
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_cdc_time_dst_ambiguous_total counter\n"));
+        assert_eq!(
+            line_value(
+                &text,
+                "dse_cdc_time_dst_ambiguous_total{table=\"tc_dst_metric_test\"} "
+            ),
+            Some(5.0)
+        );
+        forget_table("tc_dst_metric_test");
+        assert_eq!(time_dst_ambiguous_total("tc_dst_metric_test"), 0);
     }
 
     #[test]

@@ -310,6 +310,19 @@ impl EngineSource for OracleEngineSource {
         self.client.binary_search_serial_at(&t.schema, at).await
     }
 
+    async fn created_at_ms_at_or_after_serial(
+        &self,
+        table: &str,
+        serial: u64,
+    ) -> Result<Option<i64>> {
+        let t = self.table(table)?;
+        Ok(self
+            .client
+            .created_at_at_or_after_serial(&t.schema, serial)
+            .await?
+            .map(|t| t.timestamp_millis()))
+    }
+
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
         let t = self.table(table)?;
         let col_name = t.watermark.clone().ok_or_else(|| {
@@ -575,6 +588,10 @@ fn time_batches(table: &str, batches: Vec<TimeCdcBatch>) -> Vec<RecordBatch> {
         .into_iter()
         .map(|b| {
             if !b.dst_warnings.is_empty() {
+                dse_engine::ops_metrics::record_time_dst_ambiguous(
+                    table,
+                    b.dst_warnings.len() as u64,
+                );
                 tracing::warn!(
                     table,
                     rows = b.dst_warnings.len(),

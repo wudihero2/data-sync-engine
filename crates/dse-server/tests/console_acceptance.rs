@@ -153,6 +153,7 @@ const APPROVAL_FIELDS: &[(&str, &str)] = &[
     ("target_table", "lot_hist"),
     ("params", r#"{"target":"log","retention_days":7}"#),
     ("reason", "acceptance"),
+    ("incident_id", "INC-ACC-1"),
 ];
 
 /// Every console route. Keep in the order of `build_router`.

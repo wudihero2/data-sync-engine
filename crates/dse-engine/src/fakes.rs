@@ -1007,6 +1007,21 @@ impl EngineSource for FakeOracle {
             .and_then(|t| t.cdc_rows.iter().map(|r| r.serial).max()))
     }
 
+    async fn created_at_ms_at_or_after_serial(
+        &self,
+        table: &str,
+        serial: u64,
+    ) -> Result<Option<i64>> {
+        let g = self.inner.lock().unwrap();
+        Ok(g.tables.get(table).and_then(|t| {
+            t.cdc_rows
+                .iter()
+                .filter(|r| r.serial >= serial)
+                .min_by_key(|r| r.serial)
+                .map(|r| r.created_us.div_euclid(1000))
+        }))
+    }
+
     async fn binary_search_serial_by_time(
         &self,
         table: &str,

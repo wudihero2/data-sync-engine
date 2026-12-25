@@ -407,6 +407,19 @@ pub trait EngineSource: Send + Sync {
         target_time_ms: i64,
     ) -> Result<Option<u64>>;
 
+    /// `CDC_CREATED_AT` (UTC ms) of the first CDC row with `SERIAL_ID >= serial`: one
+    /// `SERIAL_ID` index range probe (`FETCH FIRST 1 ROWS ONLY`, bind only). `None` when no such
+    /// row exists. Reconcile derives its `cdc_date` bounds from it (data position, not the
+    /// clock). Sources without the probe return `None` (no date bound then).
+    async fn created_at_ms_at_or_after_serial(
+        &self,
+        table: &str,
+        serial: u64,
+    ) -> Result<Option<i64>> {
+        let _ = (table, serial);
+        Ok(None)
+    }
+
     /// Current `MAX(watermark_col)` visible in the source table (for BatchIncr / DataInit), as
     /// a watermark position ([`crate::WatermarkKind`]: epoch ms for a time, the value times
     /// `10^scale` for a number).
