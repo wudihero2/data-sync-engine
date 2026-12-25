@@ -23,7 +23,9 @@ use crate::{
 };
 use async_trait::async_trait;
 use dse_core::{Error, Result, meta_columns::MetaColumn};
-use dse_engine::traits::{BackupRetention, RawTarget, ShadowMarker, SwapReceipt, SwapTarget};
+use dse_engine::traits::{
+    BackupRetention, RawTarget, RestoreSwap, ShadowMarker, SwapReceipt, SwapTarget,
+};
 use mysql_async::{Row, prelude::Queryable};
 use std::{
     sync::Arc,
@@ -78,6 +80,143 @@ pub fn shadow_marker_of(comment: &str, table: &str) -> Option<ShadowMarker> {
         retention,
         prepared: comment.ends_with(PREPARED_SWAP),
     })
+}
+
+const RESTORE_OF: &str = "restore_of_ms";
+
+/// The marker of the table a `RestoreBackup` swapped out: a backup marker plus
+/// `restore_of_ms`, the `swapped_at_ms` of the backup it put back.
+pub fn restore_comment(r: &BackupRetention, of_swapped_at_ms: u64) -> String {
+    format!("{} {RESTORE_OF}={of_swapped_at_ms}", backup_comment(r))
+}
+
+/// `restore_of_ms` of a marker written by [`restore_comment`].
+pub fn parse_restore_of(comment: &str) -> Option<u64> {
+    parse_backup_comment(comment)?;
+    comment.split_whitespace().find_map(|p| {
+        p.strip_prefix(RESTORE_OF)
+            .and_then(|v| v.strip_prefix('='))
+            .and_then(|v| v.parse().ok())
+    })
+}
+
+/// Where an interrupted or finished [`SwapTarget::restore_backup`] stands, read from the
+/// comments of Live and Shadow (they travel with the physical tables across the swap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreStage {
+    /// Shadow holds the backup; Live is the ordinary table.
+    NotStarted,
+    /// Live carries the restore marker; the swap has not run.
+    Marked,
+    /// Swapped: Live is the backup (still marked), Shadow carries the restore marker.
+    Swapped,
+    /// Live has its ordinary comment again; Shadow carries the restore marker.
+    Done,
+}
+
+/// Classify the comments for a restore of the backup `of` at `restored_at`. `NotFound` when
+/// Shadow is missing; `Conflict` for any other layout (another backup, another restore).
+pub fn restore_stage(
+    live: &str,
+    shadow: Option<&str>,
+    table: &str,
+    of: u64,
+    restored_at: u64,
+) -> Result<RestoreStage> {
+    let shadow = shadow.ok_or(Error::NotFound)?;
+    let restore_marker = |c: &str| {
+        parse_backup_comment(c).is_some_and(|r| r.table == table && r.swapped_at_ms == restored_at)
+            && parse_restore_of(c) == Some(of)
+    };
+    let backup_of = |c: &str| {
+        parse_backup_comment(c).is_some_and(|r| r.table == table && r.swapped_at_ms == of)
+    };
+    let plain = |c: &str| parse_backup_comment(c).is_none();
+    Ok(if restore_marker(shadow) && plain(live) {
+        RestoreStage::Done
+    } else if restore_marker(shadow) && backup_of(live) {
+        RestoreStage::Swapped
+    } else if restore_marker(live) && backup_of(shadow) {
+        RestoreStage::Marked
+    } else if backup_of(shadow) && plain(live) {
+        RestoreStage::NotStarted
+    } else if parse_backup_comment(shadow).is_none() {
+        // Shadow is a plain shadow (a rebuild in progress), not a backup.
+        return Err(Error::NotFound);
+    } else {
+        return Err(Error::Conflict);
+    })
+}
+
+/// `LIKE` pattern matching names that start with `prefix` (`\`, `%` and `_` escaped).
+pub fn like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 8);
+    for c in prefix.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+/// Archived backups listed per expiry pass at most (`information_schema` rows).
+pub const EXPIRY_LIST_LIMIT: usize = 64;
+
+/// Information schema query of a table's archived backups: fixed shape, two bind parameters
+/// (database, `LIKE` prefix), at most [`EXPIRY_LIST_LIMIT`] rows.
+pub fn archived_backups_sql() -> String {
+    format!(
+        "SELECT TABLE_NAME, TABLE_COMMENT FROM information_schema.tables WHERE TABLE_SCHEMA = ? \
+         AND TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME LIKE ? ORDER BY TABLE_NAME LIMIT {EXPIRY_LIST_LIMIT}"
+    )
+}
+
+/// The expired backups among `shadow` (the `{table}__shadow` comment) and `archives`
+/// (`(name, comment)` of `{table}__backup_{32 hex}` tables), at most `max_drops`, oldest expiry
+/// first. Only markers of `raw_table` count; an unexpired backup is never listed.
+pub fn expired_backups(
+    table: &str,
+    raw_table: &str,
+    shadow_table: &str,
+    shadow: Option<&str>,
+    archives: &[(String, String)],
+    now_ms: u64,
+    max_drops: usize,
+) -> Vec<BackupDrop> {
+    let prefix = format!("{raw_table}__backup_");
+    let mut out: Vec<BackupDrop> = archives
+        .iter()
+        .filter(|(name, _)| {
+            name.strip_prefix(&prefix).is_some_and(|suffix| {
+                suffix.len() == 32 && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+        })
+        .filter_map(|(name, comment)| {
+            let r = parse_backup_comment(comment)?;
+            (r.table == raw_table && r.retain_until_ms <= now_ms).then(|| BackupDrop {
+                table: table.into(),
+                archive: name.clone(),
+                expiry_ms: r.retain_until_ms,
+                reason: "retention expired (automatic expiry)".into(),
+            })
+        })
+        .collect();
+    if let Some(r) = shadow.and_then(parse_backup_comment)
+        && r.table == raw_table
+        && r.retain_until_ms <= now_ms
+    {
+        out.push(BackupDrop {
+            table: table.into(),
+            archive: shadow_table.into(),
+            expiry_ms: r.retain_until_ms,
+            reason: "shadow retention expired (automatic expiry)".into(),
+        });
+    }
+    out.sort_by_key(|d| d.expiry_ms);
+    out.truncate(max_drops);
+    out
 }
 
 fn interrupted_swap_comment<'a>(
@@ -365,6 +504,41 @@ impl DorisSwapTarget {
         Ok(plan)
     }
 
+    /// Plan only the drops of expired backups (Shadow and archives) of `table`, at most
+    /// `max_drops`. Never archives and never refuses: automatic expiry (GO-03) runs without a
+    /// DataInit. Two information-schema reads, the archive list bounded by
+    /// [`EXPIRY_LIST_LIMIT`]. The caller audits every drop before executing the plan.
+    pub async fn plan_backup_expiry(
+        &self,
+        table: &str,
+        max_drops: usize,
+    ) -> Result<BackupRotation> {
+        let b = self.bindings.get(table)?;
+        let shadow_comment = self.table_comment(&b.raw_db, &b.shadow_table()).await?;
+        let mut conn = self.doris.sql.get_conn().await.map_err(err)?;
+        let archives: Vec<(String, String)> = conn
+            .exec(
+                archived_backups_sql(),
+                (&b.raw_db, like_prefix(&format!("{}__backup_", b.raw_table))),
+            )
+            .await
+            .map_err(err)?;
+        Ok(BackupRotation {
+            table: table.into(),
+            drops: expired_backups(
+                table,
+                &b.raw_table,
+                &b.shadow_table(),
+                shadow_comment.as_deref(),
+                &archives,
+                now_ms(),
+                max_drops,
+            ),
+            archive_name: None,
+            shadow_comment,
+        })
+    }
+
     pub async fn execute_backup_rotation(&self, plan: &BackupRotation) -> Result<Vec<BackupDrop>> {
         let b = self.bindings.get(&plan.table)?;
         self.recover_live_comment(&b).await?;
@@ -606,6 +780,62 @@ impl SwapTarget for DorisSwapTarget {
         let b = self.bindings.get(table)?;
         self.drop_unretained(&b).await
     }
+
+    async fn restore_backup(&self, req: &RestoreSwap) -> Result<SwapReceipt> {
+        let b = self.bindings.get(&req.table)?;
+        let shadow = b.shadow_table();
+        let _live = self.doris.drain_table(&b.raw_db, &b.raw_table).await;
+        let _shadow = self.doris.drain_table(&b.raw_db, &shadow).await;
+        self.settle_transactions(&b.raw_db, &[b.raw_table.clone(), shadow.clone()])
+            .await?;
+        let live_comment = self
+            .table_comment(&b.raw_db, &b.raw_table)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let shadow_comment = self.table_comment(&b.raw_db, &shadow).await?;
+        let stage = restore_stage(
+            &live_comment,
+            shadow_comment.as_deref(),
+            &b.raw_table,
+            req.of_swapped_at_ms,
+            req.restored_at_ms,
+        )?;
+        let marker = restore_comment(
+            &BackupRetention {
+                table: b.raw_table.clone(),
+                swapped_at_ms: req.restored_at_ms,
+                retain_until_ms: req.restored_at_ms.saturating_add(req.retention_ms),
+            },
+            req.of_swapped_at_ms,
+        );
+        // Each step leaves a layout `restore_stage` recognizes, so a retry finishes the job.
+        if stage == RestoreStage::NotStarted {
+            self.exec(comment_sql(&b, RawTarget::Live, &marker)?)
+                .await?;
+        }
+        if matches!(stage, RestoreStage::NotStarted | RestoreStage::Marked) {
+            self.exec(swap_sql(&b)?).await?;
+        }
+        if stage != RestoreStage::Done {
+            self.exec(comment_sql(&b, RawTarget::Live, &req.live_comment)?)
+                .await?;
+        }
+        Ok(SwapReceipt {
+            table: req.table.clone(),
+            live_rows_after_swap: self.count_rows(&req.table, RawTarget::Live).await?,
+            backup_rows_in_shadow: self.count_rows(&req.table, RawTarget::Shadow).await?,
+        })
+    }
+}
+
+impl DorisSwapTarget {
+    /// Comment of the live table (the restored table gets it back), `NotFound` if missing.
+    pub async fn live_comment(&self, table: &str) -> Result<String> {
+        let b = self.bindings.get(table)?;
+        self.table_comment(&b.raw_db, &b.raw_table)
+            .await?
+            .ok_or(Error::NotFound)
+    }
 }
 
 /// `db.table` of the shadow, for logs and errors.
@@ -745,6 +975,93 @@ mod tests {
             Gone
         );
         assert_eq!(reconcile_action(Some(""), "lot", &record, 10), Gone);
+    }
+
+    #[test]
+    fn restore_stages_follow_the_comments_across_the_swap() {
+        let backup = backup_comment(&BackupRetention {
+            table: "lot".into(),
+            swapped_at_ms: 100,
+            retain_until_ms: 900,
+        }) + PREPARED_SWAP;
+        let restore = restore_comment(
+            &BackupRetention {
+                table: "lot".into(),
+                swapped_at_ms: 500,
+                retain_until_ms: 1_500,
+            },
+            100,
+        );
+        assert_eq!(parse_restore_of(&restore), Some(100));
+        assert_eq!(parse_restore_of(&backup), None);
+        assert_eq!(
+            parse_backup_comment(&restore).unwrap().retain_until_ms,
+            1_500
+        );
+        let stage = |live: &str, shadow: Option<&str>| restore_stage(live, shadow, "lot", 100, 500);
+        use RestoreStage::*;
+        assert_eq!(stage("user comment", Some(&backup)).unwrap(), NotStarted);
+        assert_eq!(stage(&restore, Some(&backup)).unwrap(), Marked);
+        assert_eq!(stage(&backup, Some(&restore)).unwrap(), Swapped);
+        assert_eq!(stage("user comment", Some(&restore)).unwrap(), Done);
+        // No backup at all, or a rebuild's plain shadow: nothing to restore.
+        assert!(matches!(stage("c", None), Err(Error::NotFound)));
+        assert!(matches!(stage("c", Some("plain")), Err(Error::NotFound)));
+        // Another backup (other swap time, other table) or another restore: refused.
+        let other = backup_comment(&BackupRetention {
+            table: "lot".into(),
+            swapped_at_ms: 101,
+            retain_until_ms: 900,
+        });
+        assert!(matches!(stage("c", Some(&other)), Err(Error::Conflict)));
+        assert!(matches!(
+            restore_stage("c", Some(&restore), "lot", 100, 501),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            restore_stage("c", Some(&backup), "other", 100, 500),
+            Err(Error::Conflict)
+        ));
+    }
+
+    #[test]
+    fn expiry_lists_only_expired_backups_of_the_table_bounded() {
+        let marker = |table: &str, until: u64| {
+            backup_comment(&BackupRetention {
+                table: table.into(),
+                swapped_at_ms: 1,
+                retain_until_ms: until,
+            })
+        };
+        let hex = |c: char| std::iter::repeat_n(c, 32).collect::<String>();
+        let archives = vec![
+            (format!("lot__backup_{}", hex('a')), marker("lot", 5)),
+            (format!("lot__backup_{}", hex('b')), marker("lot", 50)),
+            (format!("lot__backup_{}", hex('c')), marker("other", 5)),
+            ("lot__backup_short".to_string(), marker("lot", 5)),
+            (format!("lot__backup_{}", hex('d')), "plain".to_string()),
+            (format!("lot__backup_{}", hex('e')), marker("lot", 7)),
+        ];
+        let shadow = marker("lot", 6);
+        let all = expired_backups("lot", "lot", "lot__shadow", Some(&shadow), &archives, 10, 8);
+        let names: Vec<_> = all.iter().map(|d| d.archive.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                archives[0].0.as_str(),
+                "lot__shadow",
+                archives[5].0.as_str()
+            ]
+        );
+        let capped = expired_backups("lot", "lot", "lot__shadow", Some(&shadow), &archives, 10, 1);
+        assert_eq!(capped.len(), 1);
+        assert!(
+            expired_backups("lot", "lot", "lot__shadow", Some(&shadow), &archives, 4, 8).is_empty()
+        );
+        assert_eq!(like_prefix("lot_a%\\"), "lot\\_a\\%\\\\%");
+        let sql = archived_backups_sql();
+        assert_eq!(sql.matches('?').count(), 2);
+        assert!(sql.ends_with(&format!("LIMIT {EXPIRY_LIST_LIMIT}")));
     }
 
     #[test]

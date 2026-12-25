@@ -147,6 +147,34 @@ pub trait LogSink: Send + Sync {
         hi_inclusive_micros: i64,
         limit: usize,
     ) -> Result<Vec<String>>;
+
+    /// Aggregate over `table`'s log rows with `__batch_id` in `(from_exclusive, to_inclusive]`:
+    /// the row count (every epoch), the earliest `cdc_created_at` and the smallest serial among
+    /// rows of `epoch`. One aggregate statement returning one row. `RestoreBackup` records it at
+    /// the swap and compares it before replaying, so a purge of that range is detected.
+    async fn log_range_stats(
+        &self,
+        table: &str,
+        from_exclusive: u64,
+        to_inclusive: u64,
+        epoch: u32,
+    ) -> Result<LogRangeStats> {
+        let _ = (from_exclusive, to_inclusive, epoch);
+        Err(Error::InvalidInput(format!(
+            "log range statistics are not supported by this log sink ({table})"
+        )))
+    }
+}
+
+/// Result of [`LogSink::log_range_stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogRangeStats {
+    /// Rows in the batch range, all epochs.
+    pub rows: u64,
+    /// Earliest `cdc_created_at` in the range (epoch ms, UTC), all epochs.
+    pub min_created_ms: Option<i64>,
+    /// Smallest serial of the requested epoch in the range (time-capture rows carry 0).
+    pub min_serial: Option<u64>,
 }
 
 /// Default `limit` for [`LogSink::log_rowids_in_range`].
@@ -289,6 +317,31 @@ pub trait SwapTarget: Send + Sync {
 
     /// Drop the shadow backup table after retention expires.
     async fn drop_shadow(&self, table: &str) -> Result<()>;
+
+    /// Swap the retained backup on `Shadow` (marker with `swapped_at_ms == of_swapped_at_ms`)
+    /// back into `Live` (caller MUST hold the exclusive [`crate::WriteGate`]). The table that
+    /// was live is kept on `Shadow` as a backup marked `swapped_at_ms = restored_at_ms`,
+    /// retained for `retention`, carrying `restore_of_ms = of_swapped_at_ms`; `live_comment` is
+    /// the comment the restored table gets (the live table's comment before the restore).
+    ///
+    /// Idempotent for the same arguments: a retry after a crash at any step finishes the
+    /// restore. `NotFound` when neither the backup nor a finished restore of it is there.
+    async fn restore_backup(&self, req: &RestoreSwap) -> Result<SwapReceipt> {
+        Err(Error::InvalidInput(format!(
+            "restoring a backup is not supported by this swap target ({})",
+            req.table
+        )))
+    }
+}
+
+/// Arguments of [`SwapTarget::restore_backup`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreSwap {
+    pub table: String,
+    pub of_swapped_at_ms: u64,
+    pub restored_at_ms: u64,
+    pub retention_ms: u64,
+    pub live_comment: String,
 }
 
 /// Engine source contract extending [`dse_core::traits::Source`] with CDC probing,

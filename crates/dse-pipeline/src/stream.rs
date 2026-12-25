@@ -467,6 +467,19 @@ impl CdcHandle {
         Ok(())
     }
 
+    /// Every `backup_expiry_interval` (first one an interval after the stream started): drop
+    /// the table's expired DataInit/Full backups (GO-03), skipped while another maintenance job
+    /// holds the table. A failure is logged and retried next interval; it never stops the
+    /// stream.
+    async fn expire_backups(&self) {
+        if !self.ctx.backup_expiry_due(&self.table) {
+            return;
+        }
+        if let Err(e) = crate::restore::expire_backups_now(&self.ctx, &self.table).await {
+            tracing::warn!(table = %self.table, error = %e, "automatic backup expiry failed; retrying next interval");
+        }
+    }
+
     /// The job, for inspection between steps (`None` while it is restarting or owned
     /// elsewhere). Do not hold the guard across other runners' work.
     pub async fn lock(&self) -> JobGuard<'_> {
@@ -477,6 +490,7 @@ impl CdcHandle {
     /// point. Returns `Idle` while the job is down (another worker owns the lease).
     pub async fn step(&self) -> Result<CdcStepOutcome> {
         self.watch_config().await?;
+        self.expire_backups().await;
         {
             let mut guard = self.job.lock().await;
             if guard.is_none() {
@@ -1036,18 +1050,69 @@ fn poisoned() -> Error {
 }
 
 /// Serialize table rebuilds, destructive purges and stream reconfiguration across workers.
+///
+/// Waits (at most [`EXPIRY_YIELD_WAIT`]) only while the holder is an automatic backup expiry
+/// pass, which is short; any other holder is `Busy` at once.
 pub async fn acquire_table_maintenance(
     leases: Arc<dyn LeaseStore>,
     table: &str,
     owner: &str,
     ttl: Duration,
 ) -> Result<EnumeratorLease> {
-    let key = format!("table:{table}:maintenance");
-    let mut lease = EnumeratorLease::acquire_key(leases, &key, owner, ttl)
+    let deadline = tokio::time::Instant::now() + EXPIRY_YIELD_WAIT;
+    loop {
+        match try_table_maintenance(Arc::clone(&leases), table, owner, ttl).await {
+            Err(Error::Busy)
+                if tokio::time::Instant::now() < deadline
+                    && expiry_running(leases.as_ref(), table, owner).await? =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// How long a maintenance job waits for an automatic backup expiry pass to finish.
+pub const EXPIRY_YIELD_WAIT: Duration = Duration::from_secs(10);
+
+fn maintenance_key(table: &str) -> String {
+    format!("table:{table}:maintenance")
+}
+
+/// Lease an automatic expiry pass holds (before and around the maintenance lease).
+pub(crate) fn expiry_key(table: &str) -> String {
+    format!("table:{table}:expiry")
+}
+
+/// One attempt at the maintenance lease (`Busy` when held).
+pub(crate) async fn try_table_maintenance(
+    leases: Arc<dyn LeaseStore>,
+    table: &str,
+    owner: &str,
+    ttl: Duration,
+) -> Result<EnumeratorLease> {
+    let mut lease = EnumeratorLease::acquire_key(leases, &maintenance_key(table), owner, ttl)
         .await?
         .ok_or(Error::Busy)?;
     lease.start_background_renewal(ttl / 3);
     Ok(lease)
+}
+
+/// Whether an automatic expiry pass of `table` holds its expiry lease (probed by a short
+/// acquire; a pass starting during the probe skips its round).
+async fn expiry_running(leases: &dyn LeaseStore, table: &str, owner: &str) -> Result<bool> {
+    let probe = format!("{owner}:expiry-probe");
+    match leases
+        .acquire(&expiry_key(table), &probe, Duration::from_secs(5))
+        .await?
+    {
+        Some(l) => {
+            leases.release(&l).await?;
+            Ok(false)
+        }
+        None => Ok(true),
+    }
 }
 
 /// Acquire the table's enumerator lease, retrying briefly (an owner hands it over).

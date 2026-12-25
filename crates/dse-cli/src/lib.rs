@@ -1187,6 +1187,26 @@ async fn execute(
                     .map_err(io_err)?;
                 }
             }
+            TablesAction::RestoreBackup { name, reason } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let req: ApprovalItem = api
+                    .post_json(
+                        &format!("/api/v1/tables/{seg}/restore-backup"),
+                        &json!({ "reason": reason }),
+                    )
+                    .await?;
+                if cli.json {
+                    write_json(out, &req).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "submitted approval #{} (RestoreBackup on {}, status={}); a second \
+                         approver must approve it before the worker swaps the backup back",
+                        req.id, req.target_table, req.status
+                    )
+                    .map_err(io_err)?;
+                }
+            }
             TablesAction::Bootstrap { name } => {
                 let seg = validate_path_segment("table name", &name)?;
                 let status: BootstrapStatusItem = api

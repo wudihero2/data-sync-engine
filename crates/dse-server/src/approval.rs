@@ -781,6 +781,12 @@ impl ApprovalService {
                     sync_mode.as_deref().unwrap_or("-")
                 )
             }
+            DangerousAction::RestoreBackup => format!(
+                "Swap the retained DataInit/Full backup {target}__shadow back into raw.{target} under the exclusive write gate, then replay the log batches after the batch boundary recorded at the original swap (last_batch={}); refused when the backup is gone or expired, no restore point was recorded, the epoch changed, or the log was purged past the needed point",
+                checkpoint_last_batch
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ),
             DangerousAction::RenameMetaColumns => format!(
                 "Rename metadata columns on {} under exclusive write gate (ALTER TABLE RENAME COLUMN + recreate raw_v + append revision); params={}",
                 target, params
