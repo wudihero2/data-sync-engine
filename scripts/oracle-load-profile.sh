@@ -79,7 +79,9 @@ fi
 
 started=$(date +%s)
 # One statement; the plan text is a scalar subquery per child cursor. Command types:
-# 2 INSERT, 3 SELECT, 6 UPDATE, 7 DELETE, 47 PL/SQL block, 189 MERGE (no DDL).
+# 2 INSERT, 3 SELECT, 6 UPDATE, 7 DELETE, 47 PL/SQL block, 189 MERGE (no DDL). SYS-parsed
+# rows are Oracle's own recursive SQL (optimizer statistics, SCN mapping) that a DSE session
+# with MODULE 'dse' happened to trigger.
 csv="$(docker exec -i "${CONTAINER}" sqlplus -s -L / as sysdba <<SQL
 SET MARKUP CSV ON QUOTE ON
 SET PAGESIZE 0 FEEDBACK OFF HEADING ON LINESIZE 32767 TRIMSPOOL ON TAB OFF VERIFY OFF LONG 4000
@@ -104,6 +106,7 @@ SELECT s.sql_id, s.child_number, RAWTOHEX(s.child_address) AS child_address,
         OR (s.parsing_schema_name LIKE 'DSE\_IT\_%' ESCAPE '\'
             AND s.parsing_schema_name NOT IN (${not_in}))
         OR s.module = 'dse')
+   AND s.parsing_schema_name <> 'SYS'
    AND s.command_type IN (2, 3, 6, 7, 47, 189)
  ORDER BY s.sql_id, s.child_number
  FETCH FIRST ${MAX_ROWS} ROWS ONLY;

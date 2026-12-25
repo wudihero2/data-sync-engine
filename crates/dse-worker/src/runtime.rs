@@ -22,6 +22,7 @@ use dse_ops::{
     WebhookNotifier,
 };
 use dse_server::{ConfigRepo, NotificationChannelConfig, NotificationDispatcher};
+use dse_source_oracle::{SessionLabel, with_session_label};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -497,6 +498,14 @@ impl dse_coord_k8s::QueueReconciler for CdcTableReconciler {
         }
         Ok(out.into_iter().collect())
     }
+}
+
+/// `ACTION` of the Oracle sessions a split runs on: the job kind, or `split` for splits
+/// that carry no `JobSpec`.
+fn split_job_kind(split: &Split) -> &'static str {
+    dse_jobs::JobSpec::from_split(split)
+        .and_then(std::result::Result::ok)
+        .map_or("split", |spec| spec.action.kind_name())
 }
 
 fn is_cdc_stream_split(split: &Split) -> bool {
@@ -993,7 +1002,11 @@ impl RunningWorker {
                             break;
                         }
                         metrics.inc_jobs_running();
-                        let tick_res = executor.enumerate_tick(&tbl, token).await;
+                        let tick_res = with_session_label(
+                            SessionLabel::new("enumerate", &worker_id),
+                            executor.enumerate_tick(&tbl, token),
+                        )
+                        .await;
                         metrics.dec_jobs_running();
 
                         match tick_res {
@@ -1435,7 +1448,12 @@ impl RunningWorker {
                                 );
                             }
                             metrics.inc_jobs_running();
-                            let res = executor.execute_split(&item.split).await;
+                            // Oracle sessions of this job report MODULE 'dse', ACTION
+                            // '<job kind>' and CLIENT_IDENTIFIER '<worker id>'.
+                            let label = SessionLabel::new(split_job_kind(&item.split), &worker_id);
+                            let res =
+                                with_session_label(label, executor.execute_split(&item.split))
+                                    .await;
                             let drained_on_shutdown = shutdown.is_shutdown();
                             metrics.dec_jobs_running();
                             let handed_off = is_cdc_stream

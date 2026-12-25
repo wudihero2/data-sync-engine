@@ -16,6 +16,7 @@ pub mod purge;
 pub mod reader;
 pub mod schema;
 pub mod session;
+pub mod session_label;
 pub mod sql;
 pub mod sql_guard;
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub use schema::{
     CdcTimeColumnNames, FIELD_META_CDC_ROLE, NumberMapping, SourceColumn, SourceSchema,
     SourceSchemaOptions, TimeCaptureOrderCheck, UniqueKeyOrigin, rename_cdc_fields,
 };
+pub use session_label::{SessionLabel, current_session_label, inherit, with_session_label};
 pub use sql::{ChangeProbeTarget, TIME_CDC_BUCKET_SECS, TimeChangeProbeTarget};
 pub use types::{OracleColumnType, OracleRowId};
 pub use tz::{

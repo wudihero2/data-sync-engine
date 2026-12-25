@@ -435,6 +435,38 @@ dse --server https://dse.example.com token create --id-token-file ./id_token --n
 
 ---
 
+### 6.3 DBA：在 V$SESSION、ASH 與 AWR 找到 DSE 的負載
+
+DSE 的每個 Oracle session 都帶 OCI end-to-end 屬性（等同 `DBMS_APPLICATION_INFO`，但不增加任何往返或 SQL）：
+
+| 欄位 | 值 |
+|---|---|
+| `MODULE` | 固定 `dse` |
+| `ACTION` | job 種類：`cdc_stream`、`batch_incr`、`full`、`data_init`、`switch_source`、`replay`、`reconcile`、`dq`、`purge`、`rename_meta_columns`，以及 `enumerate`、`cdc_probe`、`default` |
+| `CLIENT_IDENTIFIER`（ASH 為 `CLIENT_ID`） | worker id（`DSE_WORKER_ID`，K8s 上為 pod 名稱） |
+
+常用查詢（以有權限讀 `V$`／`DBA_HIST_` 的 DBA 帳號執行）：
+
+```sql
+-- 目前的 DSE session
+SELECT sid, serial#, action, client_identifier, sql_id, event
+  FROM v$session WHERE module = 'dse';
+
+-- 最近一小時依 job 種類與 worker 的 DB time（每個樣本約 1 秒）
+SELECT action, client_id, COUNT(*) AS ash_seconds
+  FROM v$active_session_history
+ WHERE module = 'dse' AND sample_time > SYSTIMESTAMP - INTERVAL '1' HOUR
+ GROUP BY action, client_id ORDER BY ash_seconds DESC;
+
+-- AWR：DSE 最耗 buffer gets 的 SQL
+SELECT st.sql_id, SUM(st.buffer_gets_delta) AS gets, SUM(st.executions_delta) AS execs
+  FROM dba_hist_sqlstat st
+ WHERE st.module = 'dse'
+ GROUP BY st.sql_id ORDER BY gets DESC FETCH FIRST 20 ROWS ONLY;
+```
+
+`V$SQL`／`DBA_HIST_SQLSTAT` 的 `MODULE`／`ACTION` 是第一次 hard parse 該 SQL 的 session 的值，所以按 job 分攤時請用 ASH。也可以用 `DBMS_MONITOR.SERV_MOD_ACT_STAT_ENABLE` 針對 `MODULE = 'dse'` 收集累計統計，或用 Resource Manager 以 `MODULE_NAME = 'dse'` 把 DSE 歸到獨立的 consumer group。正式環境的 DSE 讀取帳號不需要額外權限；這些查詢由 DBA 帳號執行。
+
 ## 7. 效能與併發調校（環境變數）
 
 以下預設值取自 `crates/dse-worker/src/config.rs` 與 `crates/dse-worker/src/main.rs`。數值小於 1 時一律當作 1。`DSE_PIPELINE_*` 只有在設定了 Doris pipeline（`DSE_DORIS_MYSQL_HOST`）時才會讀取。

@@ -719,7 +719,7 @@ impl CdcHandle {
             let rows = Arc::new(AtomicU64::new(0));
             let rows_out = Arc::clone(&rows);
             let mut wait = spin_backoff(&reader_id);
-            set.spawn(async move {
+            set.spawn(dse_source_oracle::inherit(async move {
                 let mut idle = 0;
                 loop {
                     let (source, cache, job, rows) = (
@@ -791,7 +791,7 @@ impl CdcHandle {
                         ReaderStepOutcome::Shutdown => return Ok(0),
                     }
                 }
-            });
+            }));
         }
         let mut rows = 0;
         let mut first_err = None;

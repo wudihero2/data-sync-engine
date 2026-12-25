@@ -595,7 +595,7 @@ async fn write_snapshot(
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..tasks {
         let job = Arc::clone(&job);
-        set.spawn(async move {
+        set.spawn(dse_source_oracle::inherit(async move {
             let mut rows = 0u64;
             loop {
                 let next = job
@@ -608,7 +608,7 @@ async fn write_snapshot(
                 };
                 rows += write_split(&job, &split).await?;
             }
-        });
+        }));
     }
     let mut total = 0u64;
     while let Some(joined) = set.join_next().await {
