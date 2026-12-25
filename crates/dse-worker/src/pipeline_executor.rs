@@ -478,6 +478,7 @@ fn split_owner_table(raw: &str, default_owner: Option<&str>) -> Result<(String, 
 /// error, or `Drop` (never released between batches while the underlying Oracle cursor stays open).
 /// Field order ensures `inner` drops (closing the Oracle session) before permits are released.
 struct BoundedSource {
+    source_name: String,
     inner: Box<dyn Source>,
     permits: Arc<Semaphore>,
     cluster: Option<(ClusterSlotConfig, String, usize)>,
@@ -487,11 +488,13 @@ struct BoundedSource {
 
 impl BoundedSource {
     fn new(
+        source_name: String,
         inner: Box<dyn Source>,
         permits: Arc<Semaphore>,
         cluster: Option<(ClusterSlotConfig, String, usize)>,
     ) -> Self {
         Self {
+            source_name,
             inner,
             permits,
             cluster,
@@ -527,6 +530,11 @@ impl Source for BoundedSource {
         }
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let result = self.inner.read(split).await;
+        match &result {
+            Ok(_) => crate::metrics::record_source_up(&self.source_name, true),
+            Err(Error::Backend(_)) => crate::metrics::record_source_up(&self.source_name, false),
+            Err(_) => {}
+        }
         match &result {
             Ok(Some(_)) => {
                 // Keep the permit held while the streaming cursor remains open for subsequent batches.
@@ -589,6 +597,16 @@ impl BoundedEngineSource {
             _cluster: cluster,
         })
     }
+
+    fn record_source_health<T>(&self, res: &Result<T>) {
+        match res {
+            Ok(_) => crate::metrics::record_source_up(self.inner.source_name(), true),
+            Err(Error::Backend(_)) => {
+                crate::metrics::record_source_up(self.inner.source_name(), false)
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 #[async_trait]
@@ -601,6 +619,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let batches = self.inner.read_split_all(split).await;
         slot.release().await;
+        self.record_source_health(&batches);
         let batches = batches?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -612,6 +631,7 @@ impl EngineSource for BoundedEngineSource {
 
     fn open_reader(&self) -> Box<dyn Source> {
         Box::new(BoundedSource::new(
+            self.inner.source_name().to_owned(),
             self.inner.open_reader(),
             Arc::clone(&self.permits),
             self.cluster.clone(),
@@ -623,6 +643,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.max_serial_id(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         let max = res?;
         let unchanged = self
             .observed_max
@@ -645,6 +666,7 @@ impl EngineSource for BoundedEngineSource {
             .binary_search_serial_by_time(table, target_time_ms)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -653,6 +675,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.max_watermark(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -678,6 +701,7 @@ impl EngineSource for BoundedEngineSource {
             .plan_snapshot_splits(job_id, table, target_splits)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -694,6 +718,7 @@ impl EngineSource for BoundedEngineSource {
             .reconcile_cdc_distinct_count(table, from_serial, to_serial)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -714,6 +739,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.probe_changes(tables).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -723,6 +749,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_probe(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -731,6 +758,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.read_time_range(table, lo, hi).await;
         slot.release().await;
+        self.record_source_health(&res);
         let batches = res?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -741,6 +769,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.estimate_time_range(table, lo, hi, cap).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -754,6 +783,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_bucket_counts(table, lo, hi).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -768,6 +798,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_rowids(table, lo, hi, limit).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -776,6 +807,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.read_time_rowids(table, rowids).await;
         slot.release().await;
+        self.record_source_health(&res);
         let batches = res?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -922,6 +954,19 @@ impl DynamicPipelineLoader {
             )),
             None => Ok(None),
         }
+    }
+
+    /// What each loaded source knows (dictionary level, `LAST_ANALYZED`), from memory only; the
+    /// rate-bounded publishing is in [`crate::source_health::SourceHealthPublisher`].
+    pub async fn source_health_snapshots(
+        &self,
+        worker_id: &str,
+    ) -> Vec<(String, dse_core::SourceHealth)> {
+        let guard = self.sources.lock().await;
+        guard
+            .iter()
+            .map(|(n, s)| (n.clone(), s.client().health_snapshot(worker_id)))
+            .collect()
     }
 
     pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
@@ -2009,6 +2054,7 @@ mod tests {
             let peak = Arc::clone(&peak);
             join.spawn(async move {
                 let mut src = BoundedSource::new(
+                    "MFGA".to_string(),
                     Box::new(CountingMultiBatchSource::new(3, active, peak)),
                     permits,
                     cluster,
@@ -2089,6 +2135,69 @@ mod tests {
             "peak active Oracle sessions {} exceeded cap {CAP}",
             peak.load(Ordering::SeqCst)
         );
+    }
+
+    /// The snapshot carries the dictionary level a source resolved (memory only, no Oracle).
+    #[tokio::test]
+    async fn snapshots_source_health_from_memory() {
+        use dse_source_oracle::{DictLevel, DictView};
+        let local = Arc::new(Local::default());
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let secrets: Arc<dyn SecretProvider> = Arc::new(dse_ops::EnvSecretProvider::new());
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let loader = DynamicPipelineLoader::new(
+            repo,
+            doris,
+            Arc::clone(&secrets),
+            "log",
+            "raw",
+            "raw_v",
+            DdlOptions::default(),
+        );
+        let mk = |name: &str| {
+            OracleEngineSource::new(OracleClient::new(
+                OracleConnector::new(
+                    OracleConfig::new(name, "127.0.0.1:1521/X", "U", "env:P", "UTC"),
+                    Arc::clone(&secrets),
+                )
+                .unwrap(),
+            ))
+        };
+        let known = mk("MFGA");
+        known
+            .client()
+            .dict_resolver()
+            .insert_cached(DictView::Tables, DictLevel::All);
+        loader.sources.lock().await.insert("MFGA".into(), known);
+        loader
+            .sources
+            .lock()
+            .await
+            .insert("MFGB".into(), mk("MFGB"));
+
+        let snaps = loader.source_health_snapshots("w1").await;
+        let with_level: Vec<_> = snaps
+            .iter()
+            .filter(|(_, h)| h.dict_level.is_some())
+            .collect();
+        assert_eq!(
+            with_level.len(),
+            1,
+            "only the source that read the dictionary has a level"
+        );
+        assert_eq!(with_level[0].0, "MFGA");
+        assert_eq!(with_level[0].1.dict_level.as_deref(), Some("ALL"));
+        assert_eq!(with_level[0].1.worker_id, "w1");
+        let _ = local;
     }
 
     #[tokio::test]

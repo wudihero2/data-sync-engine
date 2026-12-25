@@ -278,6 +278,7 @@ const ROUTES: &[RouteCase] = &[
         Perm::Operate,
         &[],
     ),
+    page("/dq", "/dq", Perm::Any),
     page("/jobs", "/jobs", Perm::Any),
     form("/jobs/{id}/rerun", "/jobs/90001/rerun", Perm::Operate, &[]),
     page("/cluster", "/cluster", Perm::Any),

@@ -490,6 +490,26 @@ impl<V: Clone> MetaCache<V> {
         }
     }
 
+    /// Values currently cached (any age), without fetching; entries being fetched are skipped.
+    pub fn peek_all(&self) -> Vec<V> {
+        let entries: Vec<Arc<Entry<V>>> = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        entries
+            .iter()
+            .filter_map(|e| {
+                e.slot
+                    .try_lock()
+                    .ok()
+                    .and_then(|s| s.value.as_ref().map(|(_, v)| v.clone()))
+            })
+            .collect()
+    }
+
     pub fn invalidate(&self, key: &str) {
         self.map
             .lock()
