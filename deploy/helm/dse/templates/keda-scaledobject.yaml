@@ -28,4 +28,17 @@ spec:
       authenticationRef:
         name: {{ required "keda.authenticationRef.name is required when enabled" .Values.keda.authenticationRef.name }}
       {{- end }}
+    {{- if .Values.keda.cdcLag.enabled }}
+    - type: prometheus
+      metadata:
+        serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
+        metricName: dse_table_lag_seconds
+        query: {{ default (printf "max(dse_table_lag_seconds{namespace=\"%s\"})" .Release.Namespace) .Values.keda.cdcLag.query | quote }}
+        threshold: {{ .Values.keda.cdcLag.threshold | quote }}
+        activationThreshold: {{ .Values.keda.cdcLag.activationThreshold | quote }}
+      {{- if .Values.keda.authenticationRef.enabled }}
+      authenticationRef:
+        name: {{ required "keda.authenticationRef.name is required when enabled" .Values.keda.authenticationRef.name }}
+      {{- end }}
+    {{- end }}
 {{- end }}

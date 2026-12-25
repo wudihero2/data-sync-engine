@@ -276,6 +276,15 @@ keda:
   activationThreshold: "1"
   # Optional custom PromQL; defaults to pending WorkQueue depth from dse-server /metrics.
   query: ""
+  # Optional second trigger scaling workers out when max CDC lag across tables exceeds a threshold.
+  # Uses max() (never sum()) because every dse-server replica exports the same table lag gauge.
+  cdcLag:
+    enabled: false
+    # Seconds of max(dse_table_lag_seconds) per replica target.
+    threshold: "300"
+    activationThreshold: "60"
+    # Optional custom PromQL; defaults to max(dse_table_lag_seconds{namespace="<release-ns>"}).
+    query: ""
   authenticationRef:
     enabled: false
     name: ""
