@@ -920,6 +920,7 @@ async fn restore_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: S
         accept_tied_order_risk: false,
         tuning: Default::default(),
         hole_suspect_after: None,
+        raw_partition: None,
     };
     bootstrap_into(&ctx, &src, &[], &doris, &spec)
         .await

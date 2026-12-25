@@ -830,6 +830,7 @@ async fn restore_backup_files_a_pending_two_person_approval() {
                 accept_tied_order_risk: false,
                 tuning: Default::default(),
                 number_overrides: Default::default(),
+                layout: Default::default(),
             },
             None,
         )
