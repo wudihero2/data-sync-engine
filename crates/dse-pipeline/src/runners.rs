@@ -1653,7 +1653,29 @@ async fn save_reconcile_watermark(
     epoch: u32,
     rep: &ReconcileReport,
     explicit_window: bool,
+    unverified_floor: Option<u64>,
 ) -> Result<()> {
+    // Hard invariant: the persisted watermark never passes the lowest serial that is still
+    // missing, unresolved or unchecked (nor a queued key); refuse to advance if it would.
+    let floor = rep
+        .missing_keys
+        .first()
+        .map(|k| k.serial)
+        .into_iter()
+        .chain(rep.missing_ranges.iter().map(|r| r.range.start))
+        .chain(rep.unresolved.iter().map(|r| r.range.start))
+        .chain(unverified_floor)
+        .min();
+    if floor.is_some_and(|f| rep.reconciled_through > f) {
+        tracing::warn!(
+            table,
+            reconciled_through = rep.reconciled_through,
+            floor,
+            "reconcile watermark would pass an unverified serial; not saved"
+        );
+        dse_engine::ops_metrics::record_reconcile_watermark_guard_trip(table);
+        return Ok(());
+    }
     let key = reconcile_watermark_key(table);
     for attempt in 0..2 {
         let (version, existing) = load_reconcile_watermark(ctx, table).await?;
@@ -1829,21 +1851,29 @@ pub async fn run_reconcile(
     let max_keys = params
         .max_keys
         .or(pruned.then_some(DEFAULT_PRUNED_MAX_KEYS));
+    // What was materialized from the missing/unresolved ranges (`whole`), and whether all of
+    // it: only that decides how much of the ranges a second read can verify.
+    let mut fetched_from_whole: Vec<dse_reconcile::Key> = Vec::new();
+    let mut whole_complete = true;
     match max_keys {
         Some(max) => {
             let keep = usize::try_from(max).unwrap_or(usize::MAX);
             if keys.len() > keep {
                 truncated = true;
+                whole_complete = whole.is_empty();
                 keys = keys.into_iter().take(keep).collect();
             } else if !whole.is_empty() {
                 let remaining = keep - keys.len();
                 let (fetched, hit_limit) = oracle.keys_limited(&whole, Some(remaining)).await?;
                 if hit_limit {
                     truncated = true;
+                    whole_complete = false;
                 }
+                fetched_from_whole = fetched.clone();
                 keys.extend(fetched);
                 if keys.len() > keep {
                     truncated = true;
+                    whole_complete = false;
                     keys = keys.into_iter().take(keep).collect();
                 }
             }
@@ -1851,21 +1881,30 @@ pub async fn run_reconcile(
         None => {
             if !whole.is_empty() {
                 let (fetched, _) = oracle.keys_limited(&whole, None).await?;
+                fetched_from_whole = fetched.clone();
                 keys.extend(fetched);
             }
         }
     }
     rep.keys_truncated = truncated;
-    // Everything below this serial that is in a missing or unresolved range was verified by
-    // the second read; `None`: nothing limits the verified part.
+    // Everything below this serial that is in a missing or unresolved range was fetched from
+    // Oracle (and so checked by the second read); `None`: all of `whole` was fetched or there
+    // is none. Derived only from the keys fetched from `whole` that survived the truncation,
+    // never from `rep.missing_keys`, which may sit at higher serials. With nothing fetched
+    // nothing is trimmed.
     let mut verified_below: Option<u64> = None;
-    if truncated && let Some(last) = keys.last() {
-        // A B/U pair shares one serial: after a `B` its `U` may be cut off.
-        verified_below = Some(if last.op == 'B' {
-            last.serial
-        } else {
-            last.serial + 1
-        });
+    let mut unverified_floor: Option<u64> = None;
+    if !whole_complete {
+        verified_below = Some(
+            fetched_from_whole
+                .iter()
+                .rev()
+                .find(|k| keys.contains(k))
+                // A B/U pair shares one serial: after a `B` its `U` may be cut off.
+                .map_or(whole[0].start, |k| {
+                    if k.op == 'B' { k.serial } else { k.serial + 1 }
+                }),
+        );
     }
     // Correctness must not depend on CREATED_AT following SERIAL_ID: keys a date-pruned read
     // reported missing are looked up once more in the whole log (only those keys, the
@@ -1873,9 +1912,8 @@ pub async fn run_reconcile(
     // missing are queued; keys beyond the cap are not queued, stay in the report and hold the
     // watermark. A clean run costs nothing extra.
     if pruned && !keys.is_empty() {
-        // Nothing below needs the Oracle side (and its slot) any more.
-        drop(oracle);
-        drop(log);
+        // The Oracle side stays alive: in the worker it carries the Doris reconcile slot,
+        // which must cover the unpruned re-check too.
         let candidates: Vec<dse_reconcile::Key> = keys.iter().copied().collect();
         let checked_n = recheck_prefix(&candidates);
         let (checked, unchecked) = candidates.split_at(checked_n);
@@ -1923,6 +1961,12 @@ pub async fn run_reconcile(
             .chain(unchecked.first().map(|k| k.serial))
             .chain(verified_below)
             .min();
+        unverified_floor = still_missing
+            .first()
+            .map(|k| k.serial)
+            .into_iter()
+            .chain(unchecked.first().map(|k| k.serial))
+            .min();
         keys = still_missing;
         rep.missing_keys.retain(|k| !found.contains(k));
         match first_open {
@@ -1948,7 +1992,15 @@ pub async fn run_reconcile(
         )
         .await?;
     }
-    save_reconcile_watermark(ctx, table, epoch, &rep, requested_time.is_some()).await?;
+    save_reconcile_watermark(
+        ctx,
+        table,
+        epoch,
+        &rep,
+        requested_time.is_some(),
+        unverified_floor,
+    )
+    .await?;
     let clean = rep.is_clean() && !truncated;
     Ok(ReconcileOutcome {
         summary: format!(

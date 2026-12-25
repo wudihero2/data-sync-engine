@@ -1806,15 +1806,20 @@ mod out_of_order_created_at {
         days_ago: Vec<i64>,
         drop_from_log: Option<u64>,
     ) -> (Pruning, dse_pipeline::runners::ReconcileOutcome) {
-        run_with(days_ago, drop_from_log, ReconcileParams::default()).await
+        let dropped: Vec<u64> = drop_from_log.into_iter().collect();
+        run_with(days_ago, &dropped, ReconcileParams::default(), None).await
     }
 
     async fn run_with(
         days_ago: Vec<i64>,
-        drop_from_log: Option<u64>,
+        dropped: &[u64],
         params: ReconcileParams,
+        bucket_size: Option<u64>,
     ) -> (Pruning, dse_pipeline::runners::ReconcileOutcome) {
-        let h = harness();
+        let mut h = harness();
+        if let Some(b) = bucket_size {
+            h.ctx.settings.reconcile_bucket_size = b;
+        }
         let mut offset = 0_i64;
         for (i, d) in days_ago.iter().enumerate() {
             let want = -d * 86_400 * 1_000_000;
@@ -1833,7 +1838,7 @@ mod out_of_order_created_at {
             .collect();
         let log = keys
             .iter()
-            .filter(|k| Some(k.serial) != drop_from_log)
+            .filter(|k| !dropped.contains(&k.serial))
             .map(|k| {
                 (
                     *k,
@@ -1931,7 +1936,7 @@ mod out_of_order_created_at {
             max_keys: Some(2),
             ..Default::default()
         };
-        let (_, out) = run_with(days, None, params).await;
+        let (_, out) = run_with(days, &[], params, None).await;
         assert!(out.reread_serials.is_empty(), "{}", out.summary);
         assert!(out.truncated, "{}", out.summary);
         let through = out.report.as_ref().unwrap().reconciled_through;
@@ -1942,17 +1947,56 @@ mod out_of_order_created_at {
         );
     }
 
-    /// Everything the second read verified clears an exhausted query budget too.
+    /// Everything the second read verified clears an exhausted query budget too: with 2-serial
+    /// buckets the narrowing really uses all 24 queries before the re-check.
     #[tokio::test]
     async fn a_fully_verified_run_is_clean_even_after_the_query_budget_ran_out() {
-        // Many hidden serials narrow badly; whatever the report left over is verified.
-        let days: Vec<i64> = (1..=200)
-            .map(|s| if s % 3 == 0 && s != 200 { 20 } else { 5 })
+        let n = 400;
+        let days: Vec<i64> = (1..=n)
+            .map(|s| if s % 2 == 0 && s != n { 20 } else { 5 })
             .collect();
-        let (_, out) = run(days, None).await;
+        let (_, out) = run_with(days, &[], ReconcileParams::default(), Some(2)).await;
+        let rep = out.report.as_ref().unwrap();
+        assert_eq!(
+            rep.queries(),
+            24,
+            "the budget was exhausted: {}",
+            out.summary
+        );
         assert!(out.clean, "{}", out.summary);
-        let rep = out.report.unwrap();
         assert!(!rep.budget_exhausted && rep.unresolved.is_empty());
-        assert_eq!(rep.reconciled_through, 201);
+        assert_eq!(rep.reconciled_through, 401);
+    }
+
+    /// Review rv-ops6 #1 (a): missing ranges below a higher-serial hidden key, `max_keys`
+    /// leaves nothing to fetch from the ranges. They must not be trimmed or passed.
+    #[tokio::test]
+    async fn truncation_never_drops_missing_ranges_below_a_higher_hidden_key() {
+        let n = 260;
+        // 250 and 251 are 20 days old (hidden by the bounds, present in the log); serials
+        // 21..=200 are genuinely absent from the log (whole buckets of 20: missing ranges).
+        let days: Vec<i64> = (1..=n)
+            .map(|s| if s == 250 || s == 251 { 20 } else { 5 })
+            .collect();
+        let absent: Vec<u64> = (21..=200).collect();
+        for max_keys in [1_u64, 2] {
+            let params = ReconcileParams {
+                max_keys: Some(max_keys),
+                ..Default::default()
+            };
+            let (_, out) = run_with(days.clone(), &absent, params, Some(20)).await;
+            let rep = out.report.as_ref().unwrap();
+            assert!(out.truncated && !out.clean, "{}", out.summary);
+            assert!(
+                rep.reconciled_through <= 21,
+                "max_keys {max_keys}: the watermark passed the missing ranges: {}",
+                out.summary
+            );
+            assert!(
+                rep.missing_ranges.iter().any(|r| r.range.start <= 21),
+                "max_keys {max_keys}: the missing ranges were dropped: {}",
+                out.summary
+            );
+        }
     }
 }

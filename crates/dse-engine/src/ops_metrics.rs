@@ -26,6 +26,8 @@
 //! - `dse_reconcile_recheck_capped_total{table}`: date-pruned Reconcile runs whose unpruned
 //!   re-check of keys reported missing hit its statement cap; the unchecked keys were not
 //!   queued and the watermark stays before them.
+//! - `dse_reconcile_watermark_guard_trips_total{table}`: Reconcile watermark saves refused
+//!   because the watermark would have passed a missing, unresolved or unchecked serial.
 //! - `dse_dq_status{table,check}`: latest DQ result this process produced for the pair
 //!   (`0` pass, `1` lag, `2` diff, `3` error, `4` inconclusive). Labels are bounded to the tables
 //!   and checks whose DQ jobs ran in this process.
@@ -89,6 +91,7 @@ static TIME_CAPTURE: Mutex<BTreeMap<String, (f64, u64, bool)>> = Mutex::new(BTre
 /// `table -> rows the shadow held fewer than the snapshot wrote` at the last pre-swap check.
 static SHADOW_SHORTFALL: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static RECONCILE_RECHECK_CAPPED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static RECONCILE_GUARD_TRIPS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static TIME_DST_AMBIGUOUS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static TIME_SEQ_TIES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 /// `table -> AIMD state` of the CDC streams running in this process.
@@ -392,6 +395,25 @@ pub fn record_reconcile_recheck_capped(table: &str) {
         .or_insert(0) += 1;
 }
 
+/// Count a refused Reconcile watermark save of `table` (watermark above an unverified serial).
+pub fn record_reconcile_watermark_guard_trip(table: &str) {
+    *RECONCILE_GUARD_TRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(table.to_string())
+        .or_insert(0) += 1;
+}
+
+/// Refused watermark saves counted for `table`.
+pub fn reconcile_watermark_guard_trips_total(table: &str) -> u64 {
+    RECONCILE_GUARD_TRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(table)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// Capped re-checks counted for `table`.
 pub fn reconcile_recheck_capped_total(table: &str) -> u64 {
     RECONCILE_RECHECK_CAPPED
@@ -441,6 +463,10 @@ pub fn forget_table(table: &str) {
         .unwrap_or_else(|e| e.into_inner())
         .remove(table);
     RECONCILE_RECHECK_CAPPED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(table);
+    RECONCILE_GUARD_TRIPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(table);
@@ -681,6 +707,24 @@ pub fn render_prometheus() -> String {
             ));
         }
     }
+    let trips: Vec<(String, u64)> = RECONCILE_GUARD_TRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    if !trips.is_empty() {
+        out.push_str(
+            "# HELP dse_reconcile_watermark_guard_trips_total Reconcile watermark saves refused because they would pass an unverified serial.\n",
+        );
+        out.push_str("# TYPE dse_reconcile_watermark_guard_trips_total counter\n");
+        for (table, n) in &trips {
+            out.push_str(&format!(
+                "dse_reconcile_watermark_guard_trips_total{{table=\"{}\"}} {n}\n",
+                escape_label(table)
+            ));
+        }
+    }
     let dq: Vec<((String, String), u8)> = DQ_STATUS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -825,6 +869,21 @@ mod tests {
         );
         forget_table("rc_cap_metric_test");
         assert_eq!(reconcile_recheck_capped_total("rc_cap_metric_test"), 0);
+    }
+
+    #[test]
+    fn reconcile_watermark_guard_counter_is_typed_and_per_table() {
+        record_reconcile_watermark_guard_trip("rc_guard_metric_test");
+        let text = render_prometheus();
+        assert!(text.contains("# TYPE dse_reconcile_watermark_guard_trips_total counter\n"));
+        assert!(text.contains(
+            "dse_reconcile_watermark_guard_trips_total{table=\"rc_guard_metric_test\"} 1"
+        ));
+        forget_table("rc_guard_metric_test");
+        assert_eq!(
+            reconcile_watermark_guard_trips_total("rc_guard_metric_test"),
+            0
+        );
     }
 
     #[test]
