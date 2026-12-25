@@ -833,14 +833,14 @@ impl ReaderRuntime {
         F: Fn(Split, u32, u32) -> Fut,
         Fut: std::future::Future<Output = Result<u64>>,
     {
-        let done = |_: crate::gss::GssDone, _: u64| std::future::ready(());
+        let done = |_: crate::gss::GssDone, _: u64| std::future::ready(Ok(()));
         self.drain_pieces_with(label, sched, readers, step, done)
             .await
     }
 
     /// [`Self::drain_pieces`], calling `on_done(range, rows)` for every finished piece after
     /// its last step returned (every write of the piece acknowledged), before the piece counts
-    /// as completed.
+    /// as completed. An error from `on_done` fails the drain.
     pub async fn drain_pieces_with<F, Fut, D, DFut>(
         &self,
         label: &str,
@@ -853,7 +853,7 @@ impl ReaderRuntime {
         F: Fn(Split, u32, u32) -> Fut,
         Fut: std::future::Future<Output = Result<u64>>,
         D: Fn(crate::gss::GssDone, u64) -> DFut,
-        DFut: std::future::Future<Output = ()>,
+        DFut: std::future::Future<Output = Result<()>>,
     {
         let readers = readers.max(1).min(self.concurrency.oracle_limit.max(1));
         let st = PieceDrainState::default();
@@ -927,7 +927,7 @@ impl ReaderRuntime {
         F: Fn(Split, u32, u32) -> Fut,
         Fut: std::future::Future<Output = Result<u64>>,
         D: Fn(crate::gss::GssDone, u64) -> DFut,
-        DFut: std::future::Future<Output = ()>,
+        DFut: std::future::Future<Output = Result<()>>,
     {
         let policy = self.retry;
         let next_backoff = |b: Duration| b.saturating_mul(2).min(policy.max_backoff);
@@ -984,10 +984,11 @@ impl ReaderRuntime {
             };
             // Record the piece before this reader stops counting as running: a waiting sibling
             // that sees neither progress nor a running reader fails the drain.
+            let mut recorded: Result<()> = Ok(());
             let done = match (&lease, &res) {
                 (Some(l), Some(Ok(rows))) => {
                     if let Some(range) = sched.finish(l.id) {
-                        on_done(range, *rows).await;
+                        recorded = on_done(range, *rows).await;
                     }
                     st.completed
                         .lock()
@@ -1002,6 +1003,11 @@ impl ReaderRuntime {
                 }
                 _ => false,
             };
+            // A piece that cannot be recorded (a fenced progress write) stops the drain.
+            let res = match recorded {
+                Ok(()) => res,
+                Err(e) => Some(Err(e)),
+            };
             slots.release().await;
             st.running.fetch_sub(1, Ordering::SeqCst);
             match res {
@@ -1012,6 +1018,7 @@ impl ReaderRuntime {
                 }
                 Some(Ok(_)) => {
                     debug_assert!(done);
+                    let _ = done;
                     (waits, backoff) = (0, policy.initial_backoff);
                 }
             }

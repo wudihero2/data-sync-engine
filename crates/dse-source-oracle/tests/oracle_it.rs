@@ -1568,11 +1568,12 @@ async fn resumed_snapshot_reads_only_the_unfinished_ranges() {
         1,
         SnapshotProgress {
             job_id: 1,
+            shadow: Some("live-1".into()),
             plan: plan.clone(),
             ..SnapshotProgress::default()
         },
     );
-    log.save().await;
+    log.save().await.unwrap();
 
     let dba = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 64);
     let pattern = format!("%\"{}\".\"{table}\"%", env.owner_user);
@@ -1702,7 +1703,7 @@ async fn resume_read_pass(
                 }
                 None => {
                     let done = sched.finish(id).expect("an active piece");
-                    log.record(&done, rows.len() as u64).await;
+                    log.record(&done, rows.len() as u64).await.unwrap();
                     finished += 1;
                     out.finished_rows.extend(&rows);
                 }

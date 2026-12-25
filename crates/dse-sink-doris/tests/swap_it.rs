@@ -200,9 +200,9 @@ async fn shadow_lifecycle_swap_and_backup_marker() {
     .await;
 }
 
-/// Snapshot resume: a shadow prepared for a job carries the job's tag; a resumed prepare of
-/// that job keeps it with its rows, another job's prepare recreates it, and a swap replaces
-/// the tag (the old live becomes the tagged-free backup).
+/// Snapshot resume: a prepared shadow carries its generation tag; a prepare that keeps that
+/// generation keeps the shadow with its rows, any other prepare recreates it under the new
+/// generation, and a swap replaces the tag (the old live becomes the tag-free backup).
 #[tokio::test(flavor = "multi_thread")]
 async fn shadow_job_tag_keeps_or_recreates_the_shadow() {
     with_db(|doris, db| async move {
@@ -210,17 +210,17 @@ async fn shadow_job_tag_keeps_or_recreates_the_shadow() {
         create_tables(&doris, &b).await;
         let swap = target(&doris, &b, TxnDecision::Abort, Duration::from_secs(3600));
         let rows: Vec<String> = (0..5).map(|i| format!("R{i}")).collect();
-        let tag = |job| dse_sink_doris::swap::shadow_job_comment(&b.raw_table, job);
+        let tag = |g: &str| dse_sink_doris::swap::shadow_job_comment(&b.raw_table, g);
 
         assert!(
             !swap
-                .prepare_shadow_for_job("lot_resume", 7, true)
+                .prepare_shadow_for_job("lot_resume", Some("g0"), "g1")
                 .await
                 .unwrap()
         );
         assert_eq!(
             swap.table_comment(&db, &b.shadow_table()).await.unwrap(),
-            Some(tag(7))
+            Some(tag("g1"))
         );
         doris
             .load(
@@ -233,9 +233,9 @@ async fn shadow_job_tag_keeps_or_recreates_the_shadow() {
             )
             .await
             .unwrap();
-        // The same job resuming keeps the shadow and its rows.
+        // Resuming generation g1 keeps the shadow and its rows.
         assert!(
-            swap.prepare_shadow_for_job("lot_resume", 7, true)
+            swap.prepare_shadow_for_job("lot_resume", Some("g1"), "g2")
                 .await
                 .unwrap()
         );
@@ -245,10 +245,10 @@ async fn shadow_job_tag_keeps_or_recreates_the_shadow() {
                 .unwrap(),
             5
         );
-        // Not resuming, or another job: recreated empty with the new tag.
+        // Not resuming: recreated empty under a new generation.
         assert!(
             !swap
-                .prepare_shadow_for_job("lot_resume", 7, false)
+                .prepare_shadow_for_job("lot_resume", None, "g3")
                 .await
                 .unwrap()
         );
@@ -269,9 +269,10 @@ async fn shadow_job_tag_keeps_or_recreates_the_shadow() {
             )
             .await
             .unwrap();
+        // An older generation (a stale record): never kept, recreated under g4.
         assert!(
             !swap
-                .prepare_shadow_for_job("lot_resume", 8, true)
+                .prepare_shadow_for_job("lot_resume", Some("g1"), "g4")
                 .await
                 .unwrap()
         );
@@ -283,7 +284,7 @@ async fn shadow_job_tag_keeps_or_recreates_the_shadow() {
         );
         assert_eq!(
             swap.table_comment(&db, &b.shadow_table()).await.unwrap(),
-            Some(tag(8))
+            Some(tag("g4"))
         );
         doris
             .load(
@@ -308,11 +309,11 @@ async fn shadow_job_tag_keeps_or_recreates_the_shadow() {
             .unwrap();
         assert!(parse_backup_comment(&backup).is_some(), "{backup}");
         let live = swap.table_comment(&db, &b.raw_table).await.unwrap();
-        assert_ne!(live, Some(tag(8)), "the tag does not travel to live");
-        // The backup is no shadow of job 8: a resume of job 8 cannot keep it (and must not
-        // drop a retained backup).
+        assert_ne!(live, Some(tag("g4")), "the tag does not travel to live");
+        // The backup is no shadow of g4: a resume cannot keep it (and must not drop a
+        // retained backup).
         assert!(
-            swap.prepare_shadow_for_job("lot_resume", 8, true)
+            swap.prepare_shadow_for_job("lot_resume", Some("g4"), "g5")
                 .await
                 .is_err()
         );

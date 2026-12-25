@@ -35,7 +35,7 @@ pub const MAX_RECORD_BYTES: usize = 256 * 1024;
 #[derive(Clone)]
 pub struct SnapshotResume {
     pub store: Arc<dyn StateStore>,
-    /// The table maintenance lease token (raised to the stored record's token if lower).
+    /// The table maintenance lease token.
     pub token: FencingToken,
 }
 
@@ -51,6 +51,10 @@ impl std::fmt::Debug for SnapshotResume {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotProgress {
     pub job_id: u64,
+    /// Generation id of the shadow these ranges were loaded into (its tag also carries it). A
+    /// shadow recreated later gets a new generation, so it never pairs with this record.
+    #[serde(default)]
+    pub shadow: Option<String>,
     /// The job swapped: nothing to resume.
     #[serde(default)]
     pub finished: bool,
@@ -320,7 +324,11 @@ impl Stored {
     /// Whether this is an unfinished record of `job_id` with a plan to resume.
     pub fn resumable(&self, job_id: u64) -> bool {
         let p = &self.progress;
-        p.job_id == job_id && !p.finished && !p.plan.is_empty() && p.within_bounds()
+        p.job_id == job_id
+            && !p.finished
+            && p.shadow.is_some()
+            && !p.plan.is_empty()
+            && p.within_bounds()
     }
 }
 
@@ -333,7 +341,8 @@ pub struct ProgressLog {
 }
 
 impl ProgressLog {
-    /// `token` is used as is (the caller raises it to the stored token).
+    /// `token` is the writer's maintenance lease token, used as is: a record stored with a
+    /// higher token means another worker took over, and every write then fails.
     pub fn new(
         store: Arc<dyn StateStore>,
         table: &str,
@@ -363,23 +372,29 @@ impl ProgressLog {
     }
 
     /// Store the current progress (a new job's plan replaces an older job's record).
-    pub async fn save(&self) {
+    /// `Err(StaleToken)`: this worker is fenced and must stop; other failures only cost a
+    /// retry re-reads.
+    pub async fn save(&self) -> Result<()> {
         let g = self.state.lock().await;
         if g.1 {
-            self.write(&g.0).await;
+            self.write(&g.0).await?;
         }
+        Ok(())
     }
 
-    /// Piece `done` (`rows` rows) is loaded and acknowledged: record its range.
-    pub async fn record(&self, done: &GssDone, rows: u64) {
+    /// Piece `done` (`rows` rows) is loaded and acknowledged: record its range. Errors as
+    /// [`Self::save`].
+    pub async fn record(&self, done: &GssDone, rows: u64) -> Result<()> {
         let mut g = self.state.lock().await;
         g.0.add(done, rows);
         if g.1 {
-            self.write(&g.0).await;
+            self.write(&g.0).await?;
         }
+        Ok(())
     }
 
-    /// The job swapped: replace the record with a small tombstone.
+    /// The job swapped: replace the record with a small tombstone (best effort: the swap is
+    /// done and a retry finds the swap receipt first).
     pub async fn finish(&self) {
         let mut g = self.state.lock().await;
         g.0 = SnapshotProgress {
@@ -387,12 +402,22 @@ impl ProgressLog {
             finished: true,
             ..SnapshotProgress::default()
         };
-        self.write(&g.0).await;
+        if let Err(e) = self.write(&g.0).await {
+            tracing::warn!(key = %self.key, error = %e, "snapshot progress tombstone not saved");
+        }
     }
 
-    async fn write(&self, p: &SnapshotProgress) {
-        if let Err(e) = self.try_write(p).await {
-            tracing::warn!(key = %self.key, job_id = p.job_id, error = %e, "snapshot progress not saved; a retry re-reads more");
+    async fn write(&self, p: &SnapshotProgress) -> Result<()> {
+        match self.try_write(p).await {
+            Err(Error::StaleToken) => {
+                tracing::error!(key = %self.key, job_id = p.job_id, token = self.token, "snapshot progress write fenced: another worker holds this table; stopping");
+                Err(Error::StaleToken)
+            }
+            Err(e) => {
+                tracing::warn!(key = %self.key, job_id = p.job_id, error = %e, "snapshot progress not saved; a retry re-reads more");
+                Ok(())
+            }
+            Ok(()) => Ok(()),
         }
     }
 

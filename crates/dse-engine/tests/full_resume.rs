@@ -12,8 +12,9 @@ use dse_core::{Result, Split, SplitPayload};
 use dse_engine::snapshot_resume::{MAX_DONE_RANGES, SnapshotProgress, SnapshotResume};
 use dse_engine::testkit::{RowIdSource, lot_raw_v, lot_schema};
 use dse_engine::{
-    FakeDoris, FullJob, FullJobConfig, ManualClock, MemoryNotifier, RawWriteBatch, RawWriter,
-    ReaderConcurrency, ReaderRuntime, ShutdownSignal, SplitCuts, SplitRetryPolicy, WriteGate,
+    EngineSource, FakeDoris, FullJob, FullJobConfig, ManualClock, MemoryNotifier, RawWriteBatch,
+    RawWriter, ReaderConcurrency, ReaderRuntime, ShutdownSignal, SplitCuts, SplitRetryPolicy,
+    WriteGate,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -100,6 +101,10 @@ impl Env {
     }
 
     fn cfg(&self, job_id: u64, token: u64) -> FullJobConfig {
+        self.cfg_with(job_id, token, Arc::clone(&self.coord) as _)
+    }
+
+    fn cfg_with(&self, job_id: u64, token: u64, store: Arc<dyn StateStore>) -> FullJobConfig {
         FullJobConfig {
             table: TABLE.into(),
             schema: lot_schema(TABLE),
@@ -113,10 +118,7 @@ impl Env {
             snapshot_gss: true,
             fetch_rows: 10,
             load_rows: 40,
-            resume: Some(SnapshotResume {
-                store: Arc::clone(&self.coord) as _,
-                token,
-            }),
+            resume: Some(SnapshotResume { store, token }),
         }
     }
 
@@ -137,7 +139,7 @@ impl Env {
     async fn run(
         &self,
         cfg: FullJobConfig,
-        source: Arc<RowIdSource>,
+        source: Arc<dyn EngineSource>,
         writer: Arc<dyn RawWriter>,
     ) -> Result<dse_engine::FullJobResult> {
         let gate = WriteGate::new(
@@ -170,7 +172,7 @@ impl Env {
         });
         FullJob::run_to_completion(
             &cfg,
-            source as _,
+            source,
             writer,
             Arc::clone(&self.doris) as _,
             Arc::new(Local::new(Arc::clone(&self.clock) as _)) as _,
@@ -235,7 +237,7 @@ async fn killed_full_resumes_without_rereading_finished_ranges() {
     let r = env
         .run(
             env.cfg(job_id, 2),
-            Arc::clone(&source),
+            Arc::clone(&source) as _,
             Arc::clone(&env.doris) as _,
         )
         .await
@@ -272,7 +274,7 @@ async fn another_job_or_a_lost_shadow_reads_the_whole_snapshot() {
     let source = env.source(22);
     env.run(
         env.cfg(22, 2),
-        Arc::clone(&source),
+        Arc::clone(&source) as _,
         Arc::clone(&env.doris) as _,
     )
     .await
@@ -303,7 +305,7 @@ async fn another_job_or_a_lost_shadow_reads_the_whole_snapshot() {
     let source = env.source(31);
     env.run(
         env.cfg(31, 2),
-        Arc::clone(&source),
+        Arc::clone(&source) as _,
         Arc::clone(&env.doris) as _,
     )
     .await
@@ -349,7 +351,8 @@ async fn resumed_snapshot_keeps_the_first_captured_watermark() {
         },
         BLOCKS,
     )
-    .await;
+    .await
+    .unwrap();
     let again = FullJob::prepare(
         &env.cfg(41, 2),
         source.as_ref(),
@@ -361,6 +364,271 @@ async fn resumed_snapshot_keeps_the_first_captured_watermark() {
     assert!(again.resumed);
     assert_eq!(again.captured_watermark_ms, Some(1_000));
     assert_eq!(again.resumed_rows, BLOCKS);
+    // Review rv-gss2 #3: the smaller of the stored and the fresh W.
+    let lower = FullJob::prepare(
+        &env.cfg(41, 3),
+        source.as_ref(),
+        env.doris.as_ref(),
+        Some(500),
+    )
+    .await
+    .unwrap();
+    assert!(lower.resumed);
+    assert_eq!(lower.captured_watermark_ms, Some(500));
     assert_eq!(again.pieces.len(), SPLITS as usize - 1);
     assert!(again.pieces.iter().all(|(r, _)| *r != root));
+}
+
+/// The source's plan fails or hangs (review rv-gss2 #1 fault injection).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlanFault {
+    Error,
+    Hang,
+}
+
+struct FaultSource {
+    inner: Arc<RowIdSource>,
+    plan: PlanFault,
+}
+
+#[async_trait]
+impl EngineSource for FaultSource {
+    fn source_name(&self) -> &str {
+        self.inner.source_name()
+    }
+    fn open_reader(&self) -> Box<dyn dse_core::traits::Source> {
+        self.inner.open_reader()
+    }
+    async fn split_cuts(&self, t: &str) -> Result<SplitCuts> {
+        self.inner.split_cuts(t).await
+    }
+    async fn max_serial_id(&self, t: &str) -> Result<Option<u64>> {
+        self.inner.max_serial_id(t).await
+    }
+    async fn binary_search_serial_by_time(&self, t: &str, ms: i64) -> Result<Option<u64>> {
+        self.inner.binary_search_serial_by_time(t, ms).await
+    }
+    async fn max_watermark(&self, t: &str) -> Result<Option<i64>> {
+        self.inner.max_watermark(t).await
+    }
+    async fn plan_snapshot_splits(&self, _: u64, _: &str, _: usize) -> Result<Vec<Split>> {
+        match self.plan {
+            PlanFault::Error => Err(dse_core::Error::Backend("ORA-03113 in the planner".into())),
+            PlanFault::Hang => std::future::pending().await,
+        }
+    }
+    async fn reconcile_cdc_distinct_count(&self, t: &str, a: u64, b: u64) -> Result<u64> {
+        self.inner.reconcile_cdc_distinct_count(t, a, b).await
+    }
+    fn current_time_ms(&self) -> i64 {
+        self.inner.current_time_ms()
+    }
+}
+
+/// Saves of the progress record fail or hang.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SaveFault {
+    Error,
+    Hang,
+}
+
+struct FaultStore {
+    inner: Arc<Local>,
+    fault: SaveFault,
+}
+
+#[async_trait]
+impl StateStore for FaultStore {
+    async fn load(&self, t: &str) -> Result<Option<dse_core::traits::Checkpoint>> {
+        StateStore::load(&*self.inner, t).await
+    }
+    async fn save_batch(&self, _: &[dse_core::traits::Checkpoint]) -> Result<()> {
+        match self.fault {
+            SaveFault::Error => Err(dse_core::Error::Backend("state store unavailable".into())),
+            SaveFault::Hang => std::future::pending().await,
+        }
+    }
+}
+
+fn blocks_read(source: &RowIdSource) -> u64 {
+    source
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            let (l, h) = span(p);
+            h - l
+        })
+        .sum()
+}
+
+/// Review rv-gss2 #1: attempt 1 finishes some ranges and dies; the shadow is dropped; attempt
+/// 2 of the same job recreates the shadow and then dies or fails at every step before its new
+/// record is stored (planning, saving) or never stores one (a plan over 512 splits). Attempt 3
+/// must pair no old finished range with the new shadow: it reads everything.
+#[tokio::test(start_paused = true)]
+async fn a_recreated_shadow_never_pairs_with_older_progress() {
+    #[derive(Debug)]
+    enum Fault {
+        Plan(PlanFault),
+        Save(SaveFault),
+        BigPlan,
+    }
+    let job_id = 42;
+    for fault in [
+        Fault::Plan(PlanFault::Error),
+        Fault::Plan(PlanFault::Hang),
+        Fault::Save(SaveFault::Error),
+        Fault::Save(SaveFault::Hang),
+        Fault::BigPlan,
+    ] {
+        let env = Env::new();
+        env.run_and_kill(job_id, 1, 44).await;
+        assert!(env.progress().await.unwrap().done_ranges() > 0, "{fault:?}");
+        dse_engine::SwapTarget::drop_shadow(&*env.doris, TABLE)
+            .await
+            .unwrap();
+
+        // Attempt 2: dies or fails right after the shadow is recreated.
+        let hang = Arc::new(HangAfter {
+            inner: Arc::clone(&env.doris),
+            limit: 0,
+            loads: AtomicUsize::new(0),
+        });
+        let (cfg, source): (FullJobConfig, Arc<dyn EngineSource>) = match fault {
+            Fault::Plan(p) => (
+                env.cfg(job_id, 2),
+                Arc::new(FaultSource {
+                    inner: env.source(job_id),
+                    plan: p,
+                }),
+            ),
+            Fault::Save(f) => (
+                env.cfg_with(
+                    job_id,
+                    2,
+                    Arc::new(FaultStore {
+                        inner: Arc::clone(&env.coord),
+                        fault: f,
+                    }),
+                ),
+                env.source(job_id) as _,
+            ),
+            Fault::BigPlan => {
+                // 640 one-block splits over the same rows: too big to record.
+                let rows: Vec<(String, String)> = (0..SPLITS * BLOCKS)
+                    .map(|b| (rid(b), format!("K{b:05}")))
+                    .collect();
+                let splits = (0..640u64)
+                    .map(|i| {
+                        let lo = i * SPLITS * BLOCKS / 640;
+                        let hi = (i + 1) * SPLITS * BLOCKS / 640;
+                        Split {
+                            id: (job_id << 20) + i + 1,
+                            job_id,
+                            table: TABLE.into(),
+                            partition: None,
+                            payload: SplitPayload::RowId {
+                                lower: Some(rid(lo)),
+                                upper: Some(rid(hi)),
+                            },
+                            estimated_rows: Some(hi - lo),
+                        }
+                    })
+                    .collect();
+                let src = RowIdSource::new(
+                    lot_schema(TABLE),
+                    &rows,
+                    SplitCuts::RowId,
+                    Duration::from_micros(50),
+                    10,
+                )
+                .with_plan(splits);
+                (env.cfg(job_id, 2), Arc::new(src) as _)
+            }
+        };
+        let attempt2 =
+            tokio::time::timeout(Duration::from_secs(60), env.run(cfg, source, hang as _)).await;
+        assert!(
+            !matches!(attempt2, Ok(Ok(_))),
+            "{fault:?}: attempt 2 must not finish"
+        );
+
+        // Attempt 3: a healthy rerun of the same job reads the whole snapshot.
+        let source = env.source(job_id);
+        let r = env
+            .run(
+                env.cfg(job_id, 3),
+                Arc::clone(&source) as _,
+                Arc::clone(&env.doris) as _,
+            )
+            .await;
+        let r = r.unwrap_or_else(|e| panic!("{fault:?}: attempt 3 failed: {e}"));
+        assert_eq!(blocks_read(&source), SPLITS * BLOCKS, "{fault:?}");
+        assert_eq!(r.rows_written_to_shadow, SPLITS * BLOCKS, "{fault:?}");
+        assert_eq!(
+            lot_raw_v(&env.doris, TABLE).len(),
+            (SPLITS * BLOCKS) as usize,
+            "{fault:?}"
+        );
+    }
+}
+
+/// Review rv-gss2 #2: a worker whose token is below the stored record's (another worker took
+/// the maintenance lease) is fenced: it neither raises its token nor keeps writing.
+#[tokio::test(start_paused = true)]
+async fn a_fenced_worker_stops() {
+    // Fenced before it starts: the record was written with token 10.
+    let env = Env::new();
+    env.run_and_kill(51, 10, 44).await;
+    let source = env.source(51);
+    let r = env
+        .run(
+            env.cfg(51, 5),
+            Arc::clone(&source) as _,
+            Arc::clone(&env.doris) as _,
+        )
+        .await;
+    assert!(
+        matches!(r, Err(dse_core::Error::StaleToken)),
+        "stale token must stop the job: {r:?}"
+    );
+    assert_eq!(env.doris.swaps_committed(), 0);
+    assert!(
+        source.reads.lock().unwrap().is_empty(),
+        "a fenced worker reads nothing"
+    );
+
+    // Fenced while running: another worker writes the record with a higher token.
+    let env = Env::new();
+    struct Takeover {
+        inner: Arc<FakeDoris>,
+        coord: Arc<Local>,
+        after: usize,
+        loads: AtomicUsize,
+    }
+    #[async_trait]
+    impl RawWriter for Takeover {
+        async fn write_raw(&self, batch: &RawWriteBatch) -> Result<u64> {
+            if self.loads.fetch_add(1, Ordering::SeqCst) == self.after {
+                let key = dse_core::snapshot_progress_key(TABLE);
+                let mut cp = StateStore::load(&*self.coord, &key).await?.unwrap();
+                cp.token = 99;
+                StateStore::save_batch(&*self.coord, &[cp]).await?;
+            }
+            self.inner.write_raw(batch).await
+        }
+    }
+    let writer = Arc::new(Takeover {
+        inner: Arc::clone(&env.doris),
+        coord: Arc::clone(&env.coord),
+        after: 4,
+        loads: AtomicUsize::new(0),
+    });
+    let r = env
+        .run(env.cfg(52, 1), env.source(52) as _, writer as _)
+        .await;
+    assert!(r.is_err(), "a fenced progress write must stop the job");
+    assert_eq!(env.doris.swaps_committed(), 0);
 }

@@ -1250,9 +1250,9 @@ struct DorisTableState {
     shadow_marker: Option<ShadowMarker>,
     /// `restore_of_ms` of the marker on Shadow: set by [`SwapTarget::restore_backup`].
     shadow_restore_of: Option<u64>,
-    /// Snapshot job the Shadow was prepared for ([`SwapTarget::prepare_shadow_for_job`]);
-    /// cleared when the Shadow is replaced, swapped or dropped.
-    shadow_job: Option<u64>,
+    /// Generation tag of the Shadow ([`SwapTarget::prepare_shadow_for_job`]); cleared when
+    /// the Shadow is replaced, swapped or dropped.
+    shadow_job: Option<String>,
 }
 
 impl DorisTableState {
@@ -1928,20 +1928,25 @@ impl SwapTarget for FakeDoris {
         Ok(())
     }
 
-    async fn prepare_shadow_for_job(&self, table: &str, job_id: u64, resume: bool) -> Result<bool> {
+    async fn prepare_shadow_for_job(
+        &self,
+        table: &str,
+        keep: Option<&str>,
+        generation: &str,
+    ) -> Result<bool> {
         {
             let g = self.tables.lock().unwrap();
-            if resume
+            if let Some(keep) = keep
                 && let Some(tbl) = g.get(table)
                 && tbl.shadow.is_some()
-                && tbl.shadow_job == Some(job_id)
+                && tbl.shadow_job.as_deref() == Some(keep)
             {
                 return Ok(true);
             }
         }
         self.prepare_shadow(table).await?;
         let mut g = self.tables.lock().unwrap();
-        g.entry(table.to_string()).or_default().shadow_job = Some(job_id);
+        g.entry(table.to_string()).or_default().shadow_job = Some(generation.to_string());
         Ok(false)
     }
 

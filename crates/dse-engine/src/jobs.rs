@@ -439,6 +439,18 @@ pub struct FullJobResult {
     pub retention: BackupRetention,
 }
 
+/// A shadow generation id never used before: job, lease token and wall-clock nanoseconds (the
+/// token alone repeats when tests or a re-elected leader reuse one).
+fn shadow_generation(cfg: &FullJobConfig) -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let token = cfg.resume.as_ref().map_or(0, |r| r.token);
+    format!("{}-{token}-{nanos}-{seq}", cfg.job_id)
+}
+
 pub struct FullJob;
 
 impl FullJob {
@@ -456,10 +468,14 @@ impl FullJob {
     }
 
     /// Prepare the shadow and the plan of snapshot job `cfg.job_id`. With `cfg.resume` and an
-    /// unfinished progress record of this job whose tagged shadow still exists, the shadow is
-    /// kept and only the unread ranges of the recorded plan are returned; otherwise the shadow
-    /// is recreated, the source is planned, and the new plan replaces any older record (an
-    /// abandoned job's progress is dropped here).
+    /// unfinished progress record of this job whose shadow generation still tags the shadow,
+    /// the shadow is kept and only the unread ranges of the recorded plan are returned.
+    /// Otherwise the shadow is recreated under a fresh generation (so no older record can ever
+    /// pair with it, whatever fails afterwards), the source is planned, and the new plan
+    /// replaces any older record (an abandoned job's progress is dropped here).
+    ///
+    /// A stored record with a higher token than `cfg.resume`'s means another worker holds the
+    /// table: `Err(StaleToken)` before anything is touched.
     pub async fn prepare(
         cfg: &FullJobConfig,
         source: &dyn EngineSource,
@@ -471,9 +487,25 @@ impl FullJob {
             Some(r) => crate::snapshot_resume::load(r, &cfg.table, cfg.job_id).await,
             None => None,
         };
-        let resumable = stored.as_ref().is_some_and(|s| s.resumable(cfg.job_id));
+        if let (Some(r), Some(s)) = (&cfg.resume, &stored)
+            && s.token > r.token
+        {
+            tracing::error!(
+                table = %cfg.table,
+                job_id = cfg.job_id,
+                token = r.token,
+                stored_token = s.token,
+                "snapshot progress has a newer token: another worker holds this table; stopping"
+            );
+            return Err(Error::StaleToken);
+        }
+        let keep = stored
+            .as_ref()
+            .filter(|s| s.resumable(cfg.job_id))
+            .and_then(|s| s.progress.shadow.clone());
+        let generation = shadow_generation(cfg);
         let kept = swap_target
-            .prepare_shadow_for_job(&cfg.table, cfg.job_id, resumable)
+            .prepare_shadow_for_job(&cfg.table, keep.as_deref(), &generation)
             .await?;
         let Some(r) = &cfg.resume else {
             let plan = source
@@ -488,9 +520,7 @@ impl FullJob {
                 log: None,
             });
         };
-        // Never write below a token already stored (the maintenance lease excludes others).
-        let token = r.token.max(stored.as_ref().map_or(0, |s| s.token));
-        if let (true, true, Some(s)) = (resumable, kept, &stored) {
+        if let (true, Some(s)) = (kept, &stored) {
             let p = s.progress.clone();
             let pieces = p.unread();
             tracing::warn!(
@@ -502,25 +532,30 @@ impl FullJob {
                 unread_pieces = pieces.len(),
                 "snapshot resumed: the shadow and the finished ranges of the last attempt are kept"
             );
+            // Catch up from the lower W: never later than what either capture saw.
+            let w = match (p.captured_watermark_ms, captured_watermark_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             return Ok(SnapshotPlan {
                 plan: p.plan.clone(),
                 pieces,
                 resumed: true,
                 resumed_rows: p.rows,
-                captured_watermark_ms: p.captured_watermark_ms.or(captured_watermark_ms),
+                captured_watermark_ms: w,
                 log: Some(Arc::new(ProgressLog::new(
                     Arc::clone(&r.store),
                     &cfg.table,
-                    token,
+                    r.token,
                     p,
                 ))),
             });
         }
-        if resumable {
+        if keep.is_some() {
             tracing::warn!(
                 table = %cfg.table,
                 job_id = cfg.job_id,
-                "snapshot progress found but the tagged shadow is gone; reading the whole snapshot"
+                "snapshot progress found but its shadow is gone; reading the whole snapshot"
             );
         }
         let plan = source
@@ -529,15 +564,16 @@ impl FullJob {
         let log = Arc::new(ProgressLog::new(
             Arc::clone(&r.store),
             &cfg.table,
-            token,
+            r.token,
             SnapshotProgress {
                 job_id: cfg.job_id,
+                shadow: Some(generation),
                 plan: plan.clone(),
                 captured_watermark_ms,
                 ..SnapshotProgress::default()
             },
         ));
-        log.save().await;
+        log.save().await?;
         Ok(SnapshotPlan {
             pieces: plan.iter().map(|s| (s.id, s.clone())).collect(),
             plan,
@@ -659,12 +695,13 @@ impl FullJob {
         let reader = &reader
             .clone()
             .with_source_gated_oracle(source.gates_oracle_slots());
-        // Recorded after the piece's last load was acknowledged.
+        // Recorded after the piece's last load was acknowledged; a fenced write stops the job.
         let on_done = |range: crate::gss::GssDone, rows: u64| {
             let log = snap.log.clone();
             async move {
-                if let Some(log) = log {
-                    log.record(&range, rows).await;
+                match log {
+                    Some(log) => log.record(&range, rows).await,
+                    None => Ok(()),
                 }
             }
         };

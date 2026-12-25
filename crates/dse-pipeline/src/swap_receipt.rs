@@ -216,9 +216,14 @@ impl SwapTarget for ReceiptSwap {
         self.inner.prepare_shadow(table).await
     }
 
-    async fn prepare_shadow_for_job(&self, table: &str, job_id: u64, resume: bool) -> Result<bool> {
+    async fn prepare_shadow_for_job(
+        &self,
+        table: &str,
+        keep: Option<&str>,
+        generation: &str,
+    ) -> Result<bool> {
         self.inner
-            .prepare_shadow_for_job(table, job_id, resume)
+            .prepare_shadow_for_job(table, keep, generation)
             .await
     }
 
