@@ -718,6 +718,18 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         metrics: &["dse_key_reconcile_guard_trips_total"],
     },
     PrometheusAlert {
+        name: "DseReconcileWatermarkGuardTripped",
+        kind: None,
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_reconcile_watermark_guard_trips_total"],
+    },
+    PrometheusAlert {
+        name: "DseReconcileRecheckCapped",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_reconcile_recheck_capped_total"],
+    },
+    PrometheusAlert {
         name: "DseTableLagHigh",
         kind: Some(AlertKind::LagOverThreshold),
         severity: AlertSeverity::Warning,

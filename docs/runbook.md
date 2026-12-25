@@ -293,7 +293,7 @@
 
 ### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
 
-上表是引擎自己送出的通知。另外，Helm chart 可產生 `PrometheusRule`（`monitoring.prometheusRule.enabled=true`，預設關閉），在 Prometheus 上依匯出的指標判斷。要讓 worker 的告警生效，也要開 `monitoring.podMonitor.enabled`（抓 worker health port 上的 `/metrics`）。門檻都是 values，預設值依 300 表基準（`docs/bench/scale-300-oracle8-2026-12-18.md`）推得，說明寫在 `values.yaml` 的註解裡；上線後請用目標叢集的規模測試結果重新設定。Helm 的 PrometheusRule 共 19 條（`coordination.mode=k8s` 時；其他模式沒有 `DseLeaderMissing`，為 18 條）。告警名稱同步列在 `dse-ops` 的 `PROMETHEUS_ALERTS`，單元測試會檢查兩邊一致、且只用到實際匯出的指標（獨立規則檔 `deploy/monitoring/prometheus-rules.yaml` 另外包含 4 條非 Helm 規則，見第 3.2 節）。
+上表是引擎自己送出的通知。另外，Helm chart 可產生 `PrometheusRule`（`monitoring.prometheusRule.enabled=true`，預設關閉），在 Prometheus 上依匯出的指標判斷。要讓 worker 的告警生效，也要開 `monitoring.podMonitor.enabled`（抓 worker health port 上的 `/metrics`）。門檻都是 values，預設值依 300 表基準（`docs/bench/scale-300-oracle8-2026-12-18.md`）推得，說明寫在 `values.yaml` 的註解裡；上線後請用目標叢集的規模測試結果重新設定。Helm 的 PrometheusRule 共 21 條（`coordination.mode=k8s` 時；其他模式沒有 `DseLeaderMissing`，為 20 條）。告警名稱同步列在 `dse-ops` 的 `PROMETHEUS_ALERTS`，單元測試會檢查兩邊一致、且只用到實際匯出的指標（獨立規則檔 `deploy/monitoring/prometheus-rules.yaml` 另外包含 4 條非 Helm 規則，見第 3.2 節）。
 
 | 告警 | 等級 | 對應代碼 | 條件（預設） | 處置 |
 |---|---|---|---|---|
@@ -316,6 +316,8 @@
 | `DseDqDiff` | `critical` | `DSE-001` | 某表某檢查最近一次的 `dse_dq_status` 為 2（diff） | 與引擎送出的 `DSE-001` 相同；依 4.3 節排查 |
 | `DseDqInconclusive` | `warning` | `DSE-011` | 某表某檢查最近一次的 `dse_dq_status` 為 4（inconclusive） | 與引擎送出的 `DSE-011` 相同；確認 CDC 表映射與指紋設定後重跑檢查 |
 | `DseKeyReconcileMassDeleteGuard` | `critical` | `DSE-017` | 一天內 `dse_key_reconcile_guard_trips_total` 有增加 | 與引擎送出的 `DSE-017` 相同；依第 11 節處理 |
+| `DseReconcileWatermarkGuardTripped` | `critical` | | 一小時內 `dse_reconcile_watermark_guard_trips_total` 有增加 | Reconcile 的硬性防護拒絕存浮水印：新浮水印會越過仍缺少、未解決、待處理或有未結缺號的序號，資料可能尚未對帳完成（浮水印維持舊值，下次排程會重跑，不會漏掉）。查 worker 日誌 `reconcile watermark would pass an unverified serial`，手動跑一次 Reconcile 並對該表跑 DQ（第 4.3 節）；反覆觸發代表對帳邏輯或資料有問題，保留日誌並回報，不要手動改浮水印 |
+| `DseReconcileRecheckCapped` | `warning` | | 一小時內 `dse_reconcile_recheck_capped_total` 持續增加（`for: 1h`） | Reconcile 以日期剪裁後回報缺少的 key，需要不剪裁再查 log 確認，查詢次數達上限（4 次）而中止：本次標為截斷、未確認的 key 不入佇列、浮水印不越過它們，下次會從原處再試。常見原因是缺口很大或 `CREATED_AT` 嚴重亂序：查該表的 Reconcile 結果與 `dse_reconcile_recheck_capped_total`，先排除大缺口（例如 Oracle 或 Doris 中斷），再用有範圍的 Reconcile／Replay 補，持續發生時考慮 DataInit |
 | `DseWriteGuardLost` | `warning` | `DSE-004` | 15 分鐘內 `dse_write_guard_lost_total` 加 `dse_stale_token_total`（各 site 合計）增加超過 2 | 寫入名額續約失敗或寫入被 fencing 拒絕（`guarded_write`：直接寫 raw 在 load 前被拒或 2PC 在 commit 前 abort；`cdc_apply`：CDC 套用沒送出；`checkpoint_save`：checkpoint 被 fencing 擋下）。這些寫入會自動重試；持續增加時依 4.2 節查 PG 延遲與 `DSE_PG_MAX_CONNECTIONS` |
 
 `dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。switch hole 由 `CdcStreamJob` 回報，dse-pipeline 串流執行器也已接上 Q56，所以經由它切換的表一樣會出現這兩個指標。
@@ -348,6 +350,7 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
 | `DseTableHolesHigh` / `DseTimeCaptureUnsettledBuckets` | — | 第 4.4 節（未補齊缺號）與 `docs/cdc-time-capture.md` 第 7 節（未結算桶） |
 | `DseWorkerMissing` / `DseWorkerShutdownTimeout`（僅獨立規則）/ `DseLeaderSnapshotLoading` | — | 第 3.1 節（選主與快照還原）與第 4.1 節（Pod 當機 / 停機逾時復原） |
 | `DseKeyReconcileMassDeleteGuard` | `DSE-017` | 第 11 節（key reconcile 刪除修復） |
+| `DseReconcileWatermarkGuardTripped` / `DseReconcileRecheckCapped` | — | 第 3.1 節（本表處置）與第 4.3 節（DQ / Reconcile 差異排查） |
 | `DseSwitchHoleNotClosed` | — | 第 2.2 節（SwitchSource hole 關閉重試） |
 | `DseOraclePermitWaitHigh` / `DseServerMetricsAbsent` | — | 第 3.1 節（Oracle 併發名額與 server 指標抓取排查） |
 
