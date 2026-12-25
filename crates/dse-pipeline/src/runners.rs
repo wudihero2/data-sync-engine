@@ -1123,10 +1123,10 @@ pub async fn run_replay(
     params: &ReplayParams,
     job_id: u64,
 ) -> Result<ReplayOutcome> {
-    let mode = ReplayMode::of(params)?;
     // A Replay re-reads or re-applies in the current epoch, whose position an approved
     // identity change voided (review rv-main #7).
     refuse_while_reinit_required(ctx, table, "Replay").await?;
+    let mode = ReplayMode::of(params)?;
     // Oracle CDC Replay (unbounded) queues a control operation whose executor takes this same
     // lease; the bounded one (`to_serial` / `log_only`) writes log batches itself.
     if mode == ReplayMode::OracleCdc && !is_bounded_cdc_replay(params) {

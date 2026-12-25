@@ -1246,7 +1246,7 @@ async fn retried_data_init_clears_the_marker_a_failed_job_reset() {
 /// time) would read the new queue table against the old epoch's log: refused before reading
 /// anything (the harness's reconcile sides panic when reached).
 #[tokio::test]
-async fn replay_and_reconcile_are_refused_while_reinit_is_required() {
+async fn replay_and_reconcile_are_refused_while_reinit_is_required_after_approval() {
     use dse_core::identity::ReinitState;
     let h = harness();
     store_marker(&h, reinit_marker(ReinitState::Required)).await;
