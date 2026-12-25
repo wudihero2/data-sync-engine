@@ -46,7 +46,9 @@ pub use checkpoint::{
     SWITCH_HOLE_AUDIT_KEEP, SavedHole, SwitchHoleAudit, SwitchHoleRange, TableCheckpointState,
 };
 pub use clock::ManualClock;
-pub use fakes::{FakeDoris, FakeOracle, FakeRawRow, InFlightWriteBarrier, LogEntry, OracleRow};
+pub use fakes::{
+    FakeDoris, FakeOracle, FakeRawRow, InFlightWriteBarrier, LogEntry, OracleRow, SplitReadFault,
+};
 pub use gss::{GssConfig, GssLease, GssScheduler, GssStats, SplitCuts, Subdivision};
 pub use jobs::{
     BatchIncrConfig, BatchIncrJob, BatchIncrResult, DataInitCdcConfig, DataInitCdcSession,
@@ -57,7 +59,7 @@ pub use payload::{CdcColumns, ColumnDef, TableSchema, TimeColumn, check_switch_t
 pub use row::{Datum, Row, RowKey};
 pub use runtime::{
     EnumeratorLease, MemoryNotifier, PauseController, ReaderConcurrency, ReaderRuntime,
-    ReaderStepOutcome, ShutdownSignal, enumerator_lease_key,
+    ReaderStepOutcome, ShutdownSignal, SplitDrain, SplitRetryPolicy, enumerator_lease_key,
 };
 pub use switch::{
     RewindAnchor, RewindPolicy, SwitchPlan, plan_switch, plan_switch_time, rewind_start_ms,

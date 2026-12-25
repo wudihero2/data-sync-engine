@@ -116,6 +116,14 @@ impl WorkQueue for Counting {
         self.hit("WorkQueue::fail")?;
         self.inner.fail(lease, retryable).await
     }
+    async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
+        self.hit("WorkQueue::item_state")?;
+        self.inner.item_state(split_id).await
+    }
+    async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
+        self.hit("WorkQueue::cancel_pending")?;
+        self.inner.cancel_pending(split_id, reason).await
+    }
 }
 
 #[async_trait]
@@ -685,9 +693,10 @@ async fn capture_config_watch_reads_are_per_worker_not_per_table() {
     // Warm-up: the first stream on each worker loads its own table; the others register and
     // are loaded together, in batches, at the next interval (until then `None`: keep running).
     round().await;
+    // version + own table + the source batch (suspect-hole threshold).
     assert_eq!(
         config_reads(&store),
-        2 * WORKERS as u64,
+        3 * WORKERS as u64,
         "{:?}",
         store.snapshot()
     );
@@ -696,7 +705,7 @@ async fn capture_config_watch_reads_are_per_worker_not_per_table() {
     round().await;
     assert_eq!(
         config_reads(&store) - before,
-        WORKERS as u64 * (1 + batches_per_worker)
+        WORKERS as u64 * (2 + batches_per_worker)
     );
 
     // Steady state: 10 intervals without a change cost one version read per worker each.
@@ -727,11 +736,47 @@ async fn capture_config_watch_reads_are_per_worker_not_per_table() {
     round().await;
     assert_eq!(
         config_reads(&store) - before,
-        WORKERS as u64 * (1 + batches_per_worker)
+        WORKERS as u64 * (2 + batches_per_worker)
     );
     assert_eq!(
         caches[0].cdc_capture("t0000").await.unwrap(),
         Some(dse_core::CdcCaptureSpec::time())
     );
     assert!(batches_per_worker * (WORKERS as u64) < (TABLES as u64) / 100);
+}
+
+/// The watch carries the table's tuning and the suspect-hole threshold of its source (read
+/// with the source batch, not per table).
+#[tokio::test(start_paused = true)]
+async fn config_watch_carries_tuning_and_the_sources_suspect_hole_threshold() {
+    let store = Arc::new(Counting::default());
+    let mut cfg = table_config_json("t1", &dse_core::CdcCaptureSpec::default());
+    cfg["tuning"] = serde_json::json!({"poll_interval_ms": 1500, "max_rows": 777});
+    store
+        .inner
+        .put(
+            &dse_pipeline::control::sync_table_config_key("t1"),
+            None,
+            cfg,
+        )
+        .await
+        .unwrap();
+    store
+        .inner
+        .put(
+            "source:src",
+            None,
+            serde_json::json!({
+                "name": "src", "kind": "oracle", "source_group": null, "dsn": "h:1/s",
+                "username": "u", "secret_ref": "env:P", "timezone": "UTC",
+                "change_probe": false, "enabled": true, "hole_suspect_after_secs": 7200,
+            }),
+        )
+        .await
+        .unwrap();
+    let cache = dse_worker::CaptureConfigCache::new(store.clone() as _, Duration::from_secs(30));
+    let c = cache.config("t1").await.unwrap().unwrap();
+    assert_eq!(c.tuning.poll_interval_ms, Some(1500));
+    assert_eq!(c.tuning.max_rows, Some(777));
+    assert_eq!(c.hole_suspect_after, Some(Duration::from_secs(7200)));
 }

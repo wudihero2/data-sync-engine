@@ -84,6 +84,44 @@ pub async fn work_queue<T: WorkQueue>(factory: impl Fn() -> T, advance: impl Fn(
     assert!(s.lease("f", 10, TTL).await.unwrap().is_empty());
     assert!(matches!(s.rerun(1).await, Err(Error::Conflict)));
     work_queue_renew_many(&factory(), &advance).await;
+    work_queue_item_state(&factory(), &advance).await;
+}
+/// `item_state` / `cancel_pending` (the scheduler's `overlap_policy` probes): a keyed state
+/// lookup, and a cancel that only ever touches a pending item, never a running or finished one.
+/// Ids are large so their `estimated_rows` lease first even on a shared backend.
+async fn work_queue_item_state<T: WorkQueue>(s: &T, advance: &impl Fn(Duration)) {
+    let (a, b, c) = (1_000_001, 1_000_002, 1_000_003);
+    s.enqueue(split(a)).await.unwrap();
+    s.enqueue(split(b)).await.unwrap();
+    assert_eq!(s.item_state(999_999_999).await.unwrap(), None);
+    assert!(!s.cancel_pending(999_999_999, "absent").await.unwrap());
+    let run = s.lease("w", 1, TTL).await.unwrap().remove(0);
+    assert_eq!(run.split.id, b);
+    assert_eq!(s.item_state(b).await.unwrap(), Some(WorkItemState::Leased));
+    assert_eq!(s.item_state(a).await.unwrap(), Some(WorkItemState::Pending));
+    assert!(!s.cancel_pending(b, "running").await.unwrap());
+    assert_eq!(s.item_state(b).await.unwrap(), Some(WorkItemState::Leased));
+    assert!(s.cancel_pending(a, "superseded").await.unwrap());
+    assert!(!s.cancel_pending(a, "again").await.unwrap());
+    assert_eq!(s.item_state(a).await.unwrap(), Some(WorkItemState::Failed));
+    s.complete(&run.lease).await.unwrap();
+    assert_eq!(s.item_state(b).await.unwrap(), Some(WorkItemState::Done));
+    assert!(!s.cancel_pending(b, "done").await.unwrap());
+    // An expired lease makes the item pending again, so it can be cancelled.
+    s.enqueue(split(c)).await.unwrap();
+    let stale = s.lease("w", 1, TTL).await.unwrap().remove(0);
+    assert_eq!(stale.split.id, c);
+    advance(TTL);
+    assert_eq!(s.item_state(c).await.unwrap(), Some(WorkItemState::Pending));
+    assert!(s.cancel_pending(c, "superseded").await.unwrap());
+    assert_eq!(s.item_state(c).await.unwrap(), Some(WorkItemState::Failed));
+    assert!(
+        s.lease("w", 10, TTL)
+            .await
+            .unwrap()
+            .iter()
+            .all(|l| ![a, b, c].contains(&l.split.id))
+    );
 }
 /// `renew_many` must give each lease the outcome `renew` would: live ones renewed, expired,
 /// stolen, forged-token, foreign-owner and completed ones `StaleToken`, in input order.

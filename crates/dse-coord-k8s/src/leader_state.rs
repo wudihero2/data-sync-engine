@@ -21,7 +21,8 @@ use chrono::{DateTime, Utc};
 use dse_coord_local::{Clock as LocalClock, Local};
 use dse_core::traits::{
     Checkpoint, ConcurrencyLimiter, Lease, LeaseInfo, LeaseStore, LeasedSplit, RuntimeInspector,
-    StateStore, TriggerDedup, WorkItemInfo, WorkQueue, WorkerInfo, WorkerRecord, WorkerRegistry,
+    StateStore, TriggerDedup, WorkItemInfo, WorkItemState, WorkQueue, WorkerInfo, WorkerRecord,
+    WorkerRegistry,
 };
 use dse_core::{Error, FencingToken, Result, Split};
 use std::collections::{BTreeMap, BTreeSet};
@@ -481,6 +482,28 @@ impl LeaderMemoryState {
         self.local.rerun(split_id).await?;
         self.persist_queue(settings.as_ref()).await?;
         Ok(())
+    }
+
+    pub async fn work_item_state(
+        &self,
+        split_id: u64,
+    ) -> std::result::Result<Option<WorkItemState>, LeaderOpError> {
+        self.ensure_active().await?;
+        Ok(self.local.item_state(split_id).await?)
+    }
+
+    pub async fn work_cancel_pending(
+        &self,
+        split_id: u64,
+        reason: &str,
+    ) -> std::result::Result<bool, LeaderOpError> {
+        let _queue = self.queue.lock().await;
+        let settings = self.queue_settings().await?;
+        let cancelled = self.local.cancel_pending(split_id, reason).await?;
+        if cancelled {
+            self.persist_queue(settings.as_ref()).await?;
+        }
+        Ok(cancelled)
     }
 
     // ---- TriggerDedup ----

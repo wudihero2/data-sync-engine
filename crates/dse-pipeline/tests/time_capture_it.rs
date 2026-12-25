@@ -416,6 +416,8 @@ async fn body(
             },
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            tuning: Default::default(),
+            hole_suspect_after: None,
         };
         let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)
             .await
@@ -706,6 +708,8 @@ async fn data_init_body(env: Arc<Env>, doris: Doris, db: String, tz: String, td:
         cdc_capture: capture(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        tuning: Default::default(),
+        hole_suspect_after: None,
     };
     bootstrap_into(&ctx, &src, &[], &doris, &spec)
         .await
@@ -885,6 +889,8 @@ async fn repair_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: St
         cdc_capture: capture(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        tuning: Default::default(),
+        hole_suspect_after: None,
     };
     bootstrap_into(&ctx, &src, &[], &doris, &spec)
         .await
@@ -1342,6 +1348,8 @@ async fn migrate_body(
         cdc_capture: CdcCaptureSpec::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        tuning: Default::default(),
+        hole_suspect_after: None,
     };
     // 1. Serial capture with the old trigger.
     let rep = bootstrap_into(&ctx, &src, &[], &doris, &spec)

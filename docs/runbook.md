@@ -50,6 +50,7 @@
 - `dse_approvals_emergency_total`（緊急單人覆寫次數，應保持為 0，增加時須事後複核）
 - `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
 - `dse_gss_subdivisions_total`、`dse_gss_steps_total`、`dse_gss_pieces_in_flight`（worker 的 `/metrics`）：DataInit 快照的 GSS（設計 7.2）。`subdivisions` 是空閒 reader 接手進行中大塊未讀後半段的次數，`steps` 是發出的快照 SQL 數，`pieces_in_flight` 是正在讀的塊數。快照尾端只剩一兩個 reader 在跑、`subdivisions` 卻不增加時，通常是剩下的塊太小（接手者估計不到 `2 × fetch 批次` 筆）、無法細切（開放端、字串鍵、跨分區），或已達上限（每快照 `4 × reader 數` 次）。每次細切有一行 info 日誌 `GSS: an idle reader took the unread tail of a running snapshot piece`（含 `victim`、`thief`、`est_rows`），快照結束時 `DataInit snapshot written` 記 `pieces`、`subdivisions`、`statements`。懷疑 GSS 有問題時可設 `DSE_PIPELINE_SNAPSHOT_GSS=false` 回到每塊一條 SQL（仍大塊先發）。
+- `dse_schedule_overlap_total{outcome}`（worker 的 `/metrics`）：排程觸發時上一輪還沒跑完的次數，依 `overlap_policy` 的處理結果分成 `skipped`、`queued`、`cancelled_pending`、`cancel_downgraded`、`fallback`（leader 是舊版、查不到工作狀態，見 deploy.md 滾動升級順序）。每個決定只由寫入排程進度的那個 worker 計一次，所以叢集總數用 `sum`。`cancel_downgraded` 增加代表 `cancel_old` 沒有真的取消（見 1.5）。
 
 **階段耗時判讀**（平均值 = `rate(dse_stage_seconds_sum[5m]) / rate(dse_stage_seconds_count[5m])`；括號內是 300 表基準的平均值，出處 `docs/bench/scale-300-oracle8-2026-12-18.md`）：
 
@@ -66,6 +67,24 @@
 | `control_read` | 3 ms | PG 延遲、`DSE_PIPELINE_CONTROL_POLL_MS` 是否太小 |
 
 基準下端到端延遲 p50 約 18 s、p95 約 64 s，大部分是 `oracle_permit_wait`。某一段比基準高出一個數量級，就從那一段查起。
+
+### 1.5 排程重疊（`overlap_policy`）
+
+排程到時間，而同一排程的上一輪工作還在排隊（pending）或執行中（leased）時，依 `overlap_policy` 處理：
+
+| 設定 | 行為 |
+|---|---|
+| `skip`（預設） | 這次觸發直接略過，之後也不補跑。 |
+| `queue` | 記下這次觸發，上一輪結束後才入列。最多只記一筆：較新的觸發會取代還在等的那一筆，不會越積越多。各 worker 每 5 秒檢查一次上一輪是否結束。 |
+| `cancel_old` | 上一輪**還在排隊**時，把它標成 failed（原因 `cancelled by overlap_policy=cancel_old ...`），然後啟動這一輪。 |
+
+**已知限制：`cancel_old` 不會中斷執行中的工作。** DQ、Purge、Full、BatchIncr、Reconcile 都沒有可以安全中斷的檢查點，硬中斷可能留下寫到一半的 Doris 資料。所以上一輪已經在執行時，`cancel_old` 會降級成 `queue`：這次觸發等上一輪結束後才入列，同時記 warn log（`overlap_policy=cancel_old: previous run is already running ...`）並遞增 `dse_schedule_overlap_total{outcome="cancel_downgraded"}`。如果真的必須停掉執行中的工作，只能停掉執行它的 worker，讓工作回到佇列後再處理。
+
+狀態存在排程進度（ConfigStore 的 `schedule-progress:{名稱}`：`last_fire` 是最近一次入列的觸發，`queued` 是在等的觸發），所以換 worker、重啟或多個 worker 同時評估都會得到同樣的結果；上一輪是否還在跑是用它的工作 ID 在工作佇列查一筆。滾動升級的順序與舊版 leader、舊版 worker 並存時的行為見 [deploy.md 的滾動升級順序](deploy.md#滾動升級順序與排程-overlap_policy)：leader 還是舊版時改用「上一輪在執行就略過，否則入列」的判斷，記為 `outcome="fallback"`。
+
+### 1.6 DataInit 與 SwitchSource 的叢集名額
+
+同時執行的 `DataInit` 與 `SwitchSource` 合計受叢集級名額 `doris:datainit` 限制，預設 `2`，用 `DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT`（或設定檔 `datainit_concurrency_limit`）調整，所有 worker 要設一樣的值。超過名額的工作不會失敗：它維持被租用並持續續租，等到有名額才開始讀快照。等待中的工作仍占用該 worker 的一般作業名額（`oracle:default`、`doris:default`），大量 DataInit 排隊時，同一 worker 上的其他一次性工作可能要等。
 
 ---
 
@@ -227,7 +246,7 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
 
 ### 3.2 獨立監控資產對應（`deploy/monitoring/`）
 
-非 Helm 環境可直接套用 [prometheus-rules.yaml](../deploy/monitoring/prometheus-rules.yaml) 與 [grafana-dashboard.json](../deploy/monitoring/grafana-dashboard.json)（Tier 0 單元測試 `scripts/tests/test_monitoring_metrics.py` 會在 `scripts/check.sh` 驗證所有指標名稱與程式碼匯出一致）。各告警對應的既有處置章節如下：
+非 Helm 環境可直接套用 [prometheus-rules.yaml](../deploy/monitoring/prometheus-rules.yaml)（`coordination.mode=k8s` 時再加上 [prometheus-rules-k8s.yaml](../deploy/monitoring/prometheus-rules-k8s.yaml)，內含只在 k8s 模式有意義的 `DseLeaderMissing`；pg／local 不要套用，否則會一直誤報）與 [grafana-dashboard.json](../deploy/monitoring/grafana-dashboard.json)（Tier 0 單元測試 `scripts/tests/test_monitoring_metrics.py` 會在 `scripts/check.sh` 驗證所有指標名稱與程式碼匯出一致）。各告警對應的既有處置章節如下：
 
 | 告警名稱 | 代碼 | 對應處置章節 |
 |---|---|---|
@@ -471,3 +490,30 @@ DBA   5. 觀察幾天都乾淨之後，才 DROP SERIAL_ID 與 sequence
 - `cargo test --offline -p dse-server --lib migrate_plan`、`cargo test --offline -p dse-cli --test e2e migrate_plan`：`migrate-plan` 的檢查、步驟順序與乾跑不改任何東西。
 - `scripts/it.sh --chunk pipeline-time`：`serial_table_migrates_to_time_capture_under_writes`（約 45 秒）與 `serial_table_migrates_when_serial_id_is_dropped_with_the_trigger_swap`（約 35 秒）。
 
+
+## 8. 每表／每來源調校（tuning）
+
+以下設定原本寫死在 worker 裡，現在可逐表（或逐來源）設定。**未設定＝沿用原預設，既有設定不變**；範圍由伺服器驗證，超出範圍會被拒絕。調校只影響成本與延遲，不影響擷取的內容。
+
+| 設定 | 範圍 | 預設 | 作用 |
+|---|---|---|---|
+| `rewind_window_secs` | 60..604800 | 1800 | DataInit 在快照前回溯的時間（GO-04） |
+| `max_rows` | 100..500000 | worker 批次大小 | CDC 每次 flush 的列數上限（GO-09） |
+| `max_bytes` | 1 MiB..256 MiB | 64 MiB | CDC 每次 flush 的位元組上限（GO-09） |
+| `poll_interval_ms` | 200..60000 | worker 預設 | CDC 輪詢下限；**執行中的 stream 不需重啟**，約 30 秒內套用（GA-O6） |
+| `poll_max_ms` | 200..300000，且 ≥ poll_interval_ms | 5000 | 閒置退避上限（GA-O6） |
+| `chunk_method` | `sample_block` / `extents` / `histogram` / `index_ffs` | 預設順序 | 快照切塊方法，失敗時仍退回預設順序（GO-06） |
+| `chunk_column` | 欄位名 | 自動 | 快照切塊所依的欄位（IOT、view、取樣不佳的表）（GA-N2） |
+| `incr_overlap_secs` | 0..604800 | 300 | batch_incr 在水位前重讀的重疊時間（GA-O9） |
+| `incr_safety_secs` | 0..3600 | 5 | batch_incr 距「現在」的安全緩衝（GA-O9） |
+| 來源 `hole_suspect_after_secs` | 60..604800 | 3600 | CDC 缺號多久後標為可疑；應大於該來源最長交易（GO-05、G14、GA-O5） |
+
+設定方式：
+
+- CLI：`dse tables create … --rewind-window-secs 3600 --max-rows 5000 …`；既有表用 `dse tables tuning <name> --poll-interval-ms 500`（未給的欄位保留原值，`--reset` 清除）；來源用 `dse sources create … --hole-suspect-after-secs 7200`。
+- API：`POST /api/v1/tables/{name}/tuning`（稽核事件 `table.tuning`）。
+- Console：表與來源頁的表單。
+
+設定存於表的 `tuning`（JSON）與來源的 `hole_suspect_after_secs`，由各 worker 既有的 `config_version` 機制讀取，沒有額外的逐 stream 輪詢。
+
+測試：`cargo test --offline -p dse-core tuning`、`-p dse-pipeline --test fake_pipeline`（每項設定都到達 engine；改 poll 間隔不重啟生效）、`-p dse-worker --test load_budget`、`-p dse-cli --test e2e`。

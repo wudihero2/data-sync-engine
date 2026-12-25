@@ -327,3 +327,70 @@ async fn idle_poll_and_active_view_skip_finished_history() {
     assert_eq!(active.len(), 1200, "active view is not capped at 1000");
     assert!(active.iter().all(|w| !w.state.is_terminal()));
 }
+
+/// `overlap_policy` probes: keyed one-row reads/updates (primary key, no scan), and
+/// `cancel_pending` never touches a leased or finished item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn item_state_and_cancel_pending_are_keyed_and_spare_running_work() {
+    use dse_core::traits::{WorkItemState, WorkQueue};
+    use dse_core::{Split, SplitPayload};
+    use sqlx::Row;
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let db = fresh(dir.path());
+    let c = db.coord();
+    let split = |id: u64| Split {
+        id,
+        job_id: id,
+        table: "t".into(),
+        partition: None,
+        payload: SplitPayload::Holes(vec![id]),
+        estimated_rows: Some(id),
+    };
+    for id in 1..=3 {
+        c.enqueue(split(id)).await.unwrap();
+    }
+    assert_eq!(c.item_state(9).await.unwrap(), None);
+    // Highest estimate first: id 3 is leased (running).
+    let leased = c.lease("w", 1, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(leased[0].split.id, 3);
+    assert_eq!(c.item_state(3).await.unwrap(), Some(WorkItemState::Leased));
+    assert_eq!(c.item_state(2).await.unwrap(), Some(WorkItemState::Pending));
+    assert!(
+        !c.cancel_pending(3, "x").await.unwrap(),
+        "running work is spared"
+    );
+    assert!(c.cancel_pending(2, "superseded").await.unwrap());
+    assert!(!c.cancel_pending(2, "again").await.unwrap());
+    assert!(!c.cancel_pending(9, "absent").await.unwrap());
+    assert_eq!(c.item_state(2).await.unwrap(), Some(WorkItemState::Failed));
+    c.complete(&leased[0].lease).await.unwrap();
+    assert_eq!(c.item_state(3).await.unwrap(), Some(WorkItemState::Done));
+    assert!(
+        !c.cancel_pending(3, "x").await.unwrap(),
+        "finished work is spared"
+    );
+    // Only id 1 is still runnable.
+    let next = c.lease("w", 10, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].split.id, 1);
+    for sql in [
+        dse_store_sqlite::coord::ITEM_STATE_SQL,
+        dse_store_sqlite::coord::CANCEL_PENDING_SQL,
+    ] {
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut q = sqlx::query(&explain);
+        for _ in 0..sql.matches('?').count() {
+            q = q.bind(0_i64);
+        }
+        let plan = q
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!plan.contains("SCAN"), "{sql}: {plan}");
+    }
+}

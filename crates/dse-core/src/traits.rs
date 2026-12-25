@@ -80,6 +80,19 @@ pub struct LeasedSplit {
     pub split: Split,
     pub lease: Lease,
 }
+/// Message prefix of the error a backend returns for an operation it does not implement, for
+/// example a Kubernetes/S3 leader from an older release that has no route for a newer RPC.
+/// Callers that can degrade (the scheduler's `overlap_policy` probe) test it with
+/// [`is_unsupported_operation`].
+pub const UNSUPPORTED_OPERATION: &str = "unsupported coordination operation";
+/// The error for an operation this backend (or its leader) does not implement.
+pub fn unsupported_operation(op: &str) -> crate::Error {
+    crate::Error::Backend(format!("{UNSUPPORTED_OPERATION}: {op}"))
+}
+/// `true` for errors built by [`unsupported_operation`].
+pub fn is_unsupported_operation(e: &crate::Error) -> bool {
+    matches!(e, crate::Error::Backend(m) if m.starts_with(UNSUPPORTED_OPERATION))
+}
 #[async_trait]
 pub trait WorkQueue: Send + Sync {
     /// Duplicate split IDs must return Conflict, never replace existing work.
@@ -119,6 +132,21 @@ pub trait WorkQueue: Send + Sync {
         Err(crate::Error::Backend(
             "rerun not supported by this work queue".into(),
         ))
+    }
+    /// Point lookup of one item's state by `split_id` (`None` when absent or already compacted).
+    /// One bounded keyed read; the scheduler uses it to apply `overlap_policy` without listing
+    /// the queue. Backends must override; the default reports the operation as unsupported.
+    async fn item_state(&self, split_id: u64) -> Result<Option<WorkItemState>> {
+        let _ = split_id;
+        Err(unsupported_operation("item_state"))
+    }
+    /// Cancel an item that is still [`WorkItemState::Pending`]: it becomes terminal
+    /// [`WorkItemState::Failed`] with `reason`. Returns `true` when this call cancelled it and
+    /// `false` when it is absent, leased (running) or already terminal. A running item is
+    /// never touched.
+    async fn cancel_pending(&self, split_id: u64, reason: &str) -> Result<bool> {
+        let _ = (split_id, reason);
+        Err(unsupported_operation("cancel_pending"))
     }
 }
 #[async_trait]

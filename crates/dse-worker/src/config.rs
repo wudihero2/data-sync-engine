@@ -251,6 +251,13 @@ pub struct DorisPipelineConfig {
     pub raw_v_db: String,
     #[serde(default = "default_doris_replication_num")]
     pub replication_num: u32,
+    /// Default `BUCKETS` for new log/raw tables: `auto` (default when unset) or a count
+    /// (`DSE_DORIS_BUCKETS`). Single-BE dev/test setups set `1`.
+    #[serde(default)]
+    pub buckets: Option<String>,
+    /// Per-table overrides, `table=auto|N` comma separated (`DSE_DORIS_TABLE_BUCKETS`).
+    #[serde(default)]
+    pub table_buckets: Option<String>,
     /// Optional cap on distinct CDC serials read per poll step (`DSE_PIPELINE_MAX_POLL_SERIALS`).
     #[serde(default)]
     pub max_poll_serials: Option<u64>,
@@ -291,6 +298,16 @@ pub struct DorisPipelineConfig {
     pub snapshot_gss: bool,
 }
 
+impl DorisPipelineConfig {
+    /// Bucket policy for new tables (`AUTO` unless configured).
+    pub fn bucket_policy(&self) -> Result<dse_sink_doris::ddl::BucketPolicy> {
+        dse_sink_doris::ddl::BucketPolicy::parse(
+            self.buckets.as_deref(),
+            self.table_buckets.as_deref(),
+        )
+    }
+}
+
 /// Complete configuration for one `dse-worker` pod.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerConfig {
@@ -322,6 +339,10 @@ pub struct WorkerConfig {
     // Also bounds the shared pipeline SQL pool and HTTP requests separately. When Doris
     // stores coordination/state, its additional metadata SQL pool uses the same limit.
     pub doris_concurrency_limit: usize,
+    /// Cluster-wide cap on concurrent `DataInit` + `SwitchSource` jobs (`doris:datainit`,
+    /// default 2). Every worker must use the same value.
+    #[serde(default = "default_datainit_concurrency_limit")]
+    pub datainit_concurrency_limit: usize,
     /// Number of concurrent Reader split loops inside this worker (default 4).
     #[serde(default = "default_reader_concurrency")]
     pub reader_concurrency: usize,
@@ -380,6 +401,7 @@ impl Default for WorkerConfig {
             poll_interval_ms: default_poll_interval_ms(),
             oracle_concurrency_limit: default_concurrency_limit(),
             doris_concurrency_limit: default_doris_concurrency_limit(),
+            datainit_concurrency_limit: default_datainit_concurrency_limit(),
             reader_concurrency: default_reader_concurrency(),
             secrets_dir: None,
             coordination: CoordinationConfig::default(),
@@ -463,6 +485,10 @@ impl WorkerConfig {
         if let Some(v) = get("DSE_WORKER_DORIS_CONCURRENCY_LIMIT") {
             self.doris_concurrency_limit =
                 parse_u64("DSE_WORKER_DORIS_CONCURRENCY_LIMIT", &v)? as usize;
+        }
+        if let Some(v) = get("DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT") {
+            self.datainit_concurrency_limit =
+                parse_u64("DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT", &v)? as usize;
         }
         if let Some(v) = get("DSE_SECRETS_DIR") {
             self.secrets_dir = Some(PathBuf::from(v));
@@ -600,6 +626,8 @@ impl WorkerConfig {
                     raw_db: default_doris_raw_db(),
                     raw_v_db: default_doris_raw_v_db(),
                     replication_num: default_doris_replication_num(),
+                    buckets: None,
+                    table_buckets: None,
                     max_poll_serials: None,
                     switch_rewind_secs: None,
                     switch_max_txn_secs: None,
@@ -641,6 +669,12 @@ impl WorkerConfig {
             }
             if let Some(v) = get("DSE_DORIS_REPLICATION_NUM") {
                 entry.replication_num = parse_u64("DSE_DORIS_REPLICATION_NUM", &v)? as u32;
+            }
+            if let Some(v) = get("DSE_DORIS_BUCKETS") {
+                entry.buckets = Some(v);
+            }
+            if let Some(v) = get("DSE_DORIS_TABLE_BUCKETS") {
+                entry.table_buckets = Some(v);
             }
             if let Some(v) = get("DSE_PIPELINE_MAX_POLL_SERIALS") {
                 entry.max_poll_serials = Some(parse_u64("DSE_PIPELINE_MAX_POLL_SERIALS", &v)?);
@@ -734,6 +768,11 @@ impl WorkerConfig {
         if self.oracle_concurrency_limit == 0 || self.doris_concurrency_limit == 0 {
             return Err(Error::InvalidInput(
                 "oracle_concurrency_limit and doris_concurrency_limit must be > 0".into(),
+            ));
+        }
+        if self.datainit_concurrency_limit == 0 {
+            return Err(Error::InvalidInput(
+                "datainit_concurrency_limit must be > 0".into(),
             ));
         }
 
@@ -843,6 +882,10 @@ impl WorkerConfig {
             }
         }
 
+        if let Some(d) = self.doris_pipeline.as_ref() {
+            d.bucket_policy()?;
+        }
+
         if let Some(ms) = self.doris_pipeline.as_ref().and_then(|d| d.max_wait_ms) {
             dse_core::batching::validate_max_wait_ms(ms)?;
         }
@@ -933,6 +976,10 @@ pub const MIN_POLL_INTERVAL_MS: u64 = 10;
 
 fn default_poll_interval_ms() -> u64 {
     200
+}
+
+fn default_datainit_concurrency_limit() -> usize {
+    crate::pipeline_executor::DEFAULT_DATAINIT_CONCURRENCY
 }
 
 fn default_doris_concurrency_limit() -> usize {
@@ -1102,6 +1149,7 @@ tables:
             ("DSE_WORKER_SHUTDOWN_DEADLINE_SECS", "90"),
             ("DSE_WORKER_ORACLE_CONCURRENCY_LIMIT", "12"),
             ("DSE_WORKER_DORIS_CONCURRENCY_LIMIT", "14"),
+            ("DSE_WORKER_DATAINIT_CONCURRENCY_LIMIT", "3"),
             ("DSE_PG_MAX_CONNECTIONS", "16"),
             ("DSE_DORIS_MYSQL_HOST", "127.0.0.1"),
             ("DSE_PIPELINE_POLL_INTERVAL_MS", "2500"),
@@ -1125,6 +1173,7 @@ tables:
         assert_eq!(cfg.shutdown_deadline_secs, 90);
         assert_eq!(cfg.oracle_concurrency_limit, 12);
         assert_eq!(cfg.doris_concurrency_limit, 14);
+        assert_eq!(cfg.datainit_concurrency_limit, 3);
         assert_eq!(cfg.coordination.pg_max_connections, 16);
         let dp = cfg.doris_pipeline.as_ref().unwrap();
         assert_eq!(dp.poll_interval_ms, Some(2500));

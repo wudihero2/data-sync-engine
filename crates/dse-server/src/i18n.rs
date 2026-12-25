@@ -112,6 +112,7 @@ pub struct Strings {
     pub tbl_group_commit: &'static str,
     pub tbl_2pc: &'static str,
     pub tbl_max_wait_ms: &'static str,
+    pub tbl_tuning_hint: &'static str,
     pub tbl_drift: &'static str,
     pub drift_clean: &'static str,
     pub drift_count: &'static str,
@@ -128,6 +129,7 @@ pub struct Strings {
     pub src_secret_ref: &'static str,
     pub src_tz: &'static str,
     pub src_change_probe: &'static str,
+    pub src_hole_suspect_after: &'static str,
 
     // Schedules
     pub sch_add: &'static str,
@@ -372,6 +374,7 @@ pub static ZH_TW: Strings = Strings {
     tbl_group_commit: "群組提交",
     tbl_2pc: "兩階段提交",
     tbl_max_wait_ms: "CDC 等待上限 (ms)",
+    tbl_tuning_hint: "調校（留空 = worker 預設值）",
     tbl_drift: "結構偏移",
     drift_clean: "一致",
     drift_count: "項偏移",
@@ -387,6 +390,7 @@ pub static ZH_TW: Strings = Strings {
     src_secret_ref: "密鑰名稱",
     src_tz: "時區 (IANA)",
     src_change_probe: "變更偵測",
+    src_hole_suspect_after: "可疑缺號門檻 (秒，留空 = 3600)",
 
     sch_add: "新增排程",
     sch_name: "名稱",
@@ -623,6 +627,7 @@ pub static EN: Strings = Strings {
     tbl_group_commit: "Group Commit",
     tbl_2pc: "2PC",
     tbl_max_wait_ms: "CDC Max Wait (ms)",
+    tbl_tuning_hint: "Tuning (empty = worker default)",
     tbl_drift: "Drift",
     drift_clean: "Clean",
     drift_count: "drift",
@@ -638,6 +643,7 @@ pub static EN: Strings = Strings {
     src_secret_ref: "Secret Name",
     src_tz: "Timezone (IANA)",
     src_change_probe: "Change Probe",
+    src_hole_suspect_after: "Suspect hole after (s, empty = 3600)",
 
     sch_add: "Add Schedule",
     sch_name: "Name",

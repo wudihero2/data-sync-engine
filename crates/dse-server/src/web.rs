@@ -595,6 +595,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
     let mut per_table_counts: std::collections::BTreeMap<String, (u64, u64)> =
         std::collections::BTreeMap::new();
     let mut table_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut table_source: std::collections::HashMap<String, String> = Default::default();
 
     for item in work_items {
         table_names.insert(item.split.table.clone());
@@ -621,6 +622,7 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
             if t.item.accept_tied_order_risk {
                 tied_risk_tables.insert(t.item.name.clone());
             }
+            table_source.insert(t.item.name.clone(), t.item.source.clone());
             table_names.insert(t.item.name);
         }
     }
@@ -631,14 +633,19 @@ async fn collect_runtime_metrics(state: &AppState) -> RuntimeMetricsSnapshot {
     }
 
     let now = Utc::now();
+    let suspect_by_source = state.config_repo.hole_suspect_after_by_source().await;
     let control_store = dse_pipeline::ControlStore::new(state.config_repo.raw_store_arc());
     let mut tables = Vec::with_capacity(table_names.len());
     for table in table_names {
         let (pending_splits, leased_splits) =
             per_table_counts.get(&table).copied().unwrap_or((0, 0));
         let cp = state.state_store.load(&table).await.ok().flatten();
-        let sum =
-            CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let suspect_ms = table_source
+            .get(&table)
+            .and_then(|s| suspect_by_source.get(s))
+            .copied()
+            .unwrap_or(DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let sum = CheckpointSummary::from_checkpoint(cp.as_ref(), now, suspect_ms);
         let control_lag = cp
             .as_ref()
             .and_then(|cp| cp.state.get("coverage_ms")?.as_i64());
@@ -1294,13 +1301,17 @@ async fn overview_page(State(state): State<AppState>, headers: HeaderMap) -> Res
     let audit_count = state.audit.count().await.unwrap_or(0);
 
     let now = Utc::now();
+    let suspect_by_source = state.config_repo.hole_suspect_after_by_source().await;
     let mut seen_tables = BTreeSet::new();
     let mut tables = Vec::with_capacity(table_cfgs.len());
     for v in table_cfgs {
         seen_tables.insert(v.item.name.clone());
         let cp = state.state_store.load(&v.item.name).await.ok().flatten();
-        let sum =
-            CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let suspect_ms = suspect_by_source
+            .get(&v.item.source)
+            .copied()
+            .unwrap_or(DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let sum = CheckpointSummary::from_checkpoint(cp.as_ref(), now, suspect_ms);
         let is_time_capture =
             v.item.is_time_capture() || sum.capture_mode == dse_core::CdcCaptureMode::Time;
         let high_watermark = if !sum.has_checkpoint {
@@ -1417,6 +1428,7 @@ struct TableRowView {
     group_commit: String,
     two_phase_commit: bool,
     max_wait_ms: String,
+    tuning: Vec<TuningFieldView>,
     paused: bool,
     version: u64,
     bootstrap_checked: bool,
@@ -1436,6 +1448,7 @@ struct TablesTemplate {
     can_operate: bool,
     csrf: String,
     items: Vec<TableRowView>,
+    tuning_blank: Vec<TuningFieldView>,
 }
 
 async fn render_tables_page(
@@ -1484,6 +1497,7 @@ async fn render_tables_page(
                 .max_wait_ms
                 .map(|ms| ms.to_string())
                 .unwrap_or_default(),
+            tuning: tuning_fields(&v.item.tuning),
             paused: v.item.paused,
             version: v.version,
             bootstrap_checked,
@@ -1501,6 +1515,7 @@ async fn render_tables_page(
         can_operate: auth.role.can_operate(),
         csrf: auth.session.csrf_token.clone(),
         items,
+        tuning_blank: tuning_fields(&Default::default()),
     };
     render_template(status, &tmpl)
 }
@@ -1533,6 +1548,8 @@ struct TableCreateForm {
     two_phase_commit: Option<String>,
     #[serde(default)]
     max_wait_ms: Option<String>,
+    #[serde(flatten)]
+    tuning: TuningForm,
     #[serde(default)]
     source_columns: Option<String>,
     #[serde(default)]
@@ -1549,6 +1566,92 @@ fn parse_uk_cols(raw: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+/// One tuning input of the table forms.
+struct TuningFieldView {
+    name: &'static str,
+    value: String,
+    placeholder: &'static str,
+}
+
+/// The tuning inputs of a table, filled from `t` (all empty for the create form).
+fn tuning_fields(t: &dse_core::TableTuning) -> Vec<TuningFieldView> {
+    let num = |v: Option<u64>| v.map(|v| v.to_string()).unwrap_or_default();
+    let f = |name, value, placeholder| TuningFieldView {
+        name,
+        value,
+        placeholder,
+    };
+    vec![
+        f("rewind_window_secs", num(t.rewind_window_secs), "1800"),
+        f("max_rows", num(t.max_rows), "10000"),
+        f("max_bytes", num(t.max_bytes), "67108864"),
+        f("poll_interval_ms", num(t.poll_interval_ms), "500"),
+        f("poll_max_ms", num(t.poll_max_ms), "5000"),
+        f(
+            "chunk_method",
+            t.chunk_method
+                .map(|m| {
+                    serde_json::to_value(m)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default(),
+            "sample_block | extents | histogram | index_ffs",
+        ),
+        f(
+            "chunk_column",
+            t.chunk_column.clone().unwrap_or_default(),
+            "",
+        ),
+        f("incr_overlap_secs", num(t.incr_overlap_secs), "300"),
+        f("incr_safety_secs", num(t.incr_safety_secs), "5"),
+    ]
+}
+
+/// Per-table tuning inputs of the create and edit forms (empty = worker default).
+#[derive(Debug, Default, Deserialize)]
+struct TuningForm {
+    #[serde(default)]
+    rewind_window_secs: Option<String>,
+    #[serde(default)]
+    max_rows: Option<String>,
+    #[serde(default)]
+    max_bytes: Option<String>,
+    #[serde(default)]
+    poll_interval_ms: Option<String>,
+    #[serde(default)]
+    poll_max_ms: Option<String>,
+    #[serde(default)]
+    chunk_method: Option<String>,
+    #[serde(default)]
+    chunk_column: Option<String>,
+    #[serde(default)]
+    incr_overlap_secs: Option<String>,
+    #[serde(default)]
+    incr_safety_secs: Option<String>,
+}
+
+impl TuningForm {
+    fn into_tuning(self) -> dse_core::Result<dse_core::TableTuning> {
+        let t = dse_core::TableTuning {
+            rewind_window_secs: parse_opt_u64("rewind_window_secs", self.rewind_window_secs)?,
+            max_rows: parse_opt_u64("max_rows", self.max_rows)?,
+            max_bytes: parse_opt_u64("max_bytes", self.max_bytes)?,
+            poll_interval_ms: parse_opt_u64("poll_interval_ms", self.poll_interval_ms)?,
+            poll_max_ms: parse_opt_u64("poll_max_ms", self.poll_max_ms)?,
+            chunk_method: opt_non_empty(self.chunk_method)
+                .map(|m| dse_core::ChunkMethodSetting::parse(&m))
+                .transpose()?,
+            chunk_column: opt_non_empty(self.chunk_column),
+            incr_overlap_secs: parse_opt_u64("incr_overlap_secs", self.incr_overlap_secs)?,
+            incr_safety_secs: parse_opt_u64("incr_safety_secs", self.incr_safety_secs)?,
+        };
+        t.validate()?;
+        Ok(t)
+    }
 }
 
 fn parse_opt_u64(field: &str, raw: Option<String>) -> dse_core::Result<Option<u64>> {
@@ -1635,6 +1738,20 @@ async fn tables_create(
             .await;
         }
     };
+    let tuning = match form.tuning.into_tuning() {
+        Ok(v) => v,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
     let cfg = SyncTableConfig {
         name: form.name.trim().to_string(),
         source: form.source.trim().to_string(),
@@ -1650,6 +1767,7 @@ async fn tables_create(
         meta_columns: effective_meta,
         meta_columns_version: 1,
         max_wait_ms,
+        tuning,
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
@@ -1754,6 +1872,8 @@ struct TableEditForm {
     two_phase_commit: Option<String>,
     #[serde(default)]
     max_wait_ms: Option<String>,
+    #[serde(flatten)]
+    tuning: TuningForm,
 }
 
 async fn tables_edit(
@@ -1793,6 +1913,20 @@ async fn tables_edit(
             .await;
         }
     };
+    let tuning = match form.tuning.into_tuning() {
+        Ok(v) => v,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
     let updated = SyncTableConfig {
         name: existing.item.name,
         source: form.source.trim().to_string(),
@@ -1808,6 +1942,7 @@ async fn tables_edit(
         meta_columns: existing.item.meta_columns,
         meta_columns_version: existing.item.meta_columns_version,
         max_wait_ms,
+        tuning,
         // Changed only through the preflighted cdc-capture setter.
         cdc_capture: existing.item.cdc_capture,
         accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
@@ -2018,6 +2153,7 @@ struct SourceRowView {
     secret_ref: String,
     timezone: String,
     change_probe: bool,
+    hole_suspect_after_secs: String,
     version: u64,
 }
 
@@ -2057,6 +2193,11 @@ async fn render_sources_page(
             secret_ref: v.item.secret_ref,
             timezone: v.item.timezone,
             change_probe: v.item.change_probe,
+            hole_suspect_after_secs: v
+                .item
+                .hole_suspect_after_secs
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
             version: v.version,
         })
         .collect();
@@ -2096,6 +2237,8 @@ struct SourceCreateForm {
     timezone: String,
     #[serde(default)]
     change_probe: Option<String>,
+    #[serde(default)]
+    hole_suspect_after_secs: Option<String>,
 }
 
 async fn sources_create(
@@ -2114,6 +2257,11 @@ async fn sources_create(
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
         return resp;
     }
+    let hole_suspect_after_secs =
+        match parse_opt_u64("hole_suspect_after_secs", form.hole_suspect_after_secs) {
+            Ok(v) => v,
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        };
     let cfg = SourceConfig {
         name: form.name.trim().to_string(),
         kind: form.kind.trim().to_string(),
@@ -2125,6 +2273,7 @@ async fn sources_create(
         change_probe: parse_checkbox(&form.change_probe),
         enabled: true,
         default_owner: None,
+        hole_suspect_after_secs,
     };
     match state.config_repo.put_source(cfg, None).await {
         Ok(saved) => {
@@ -2182,6 +2331,8 @@ struct SourceEditForm {
     timezone: String,
     #[serde(default)]
     change_probe: Option<String>,
+    #[serde(default)]
+    hole_suspect_after_secs: Option<String>,
 }
 
 async fn sources_edit(
@@ -2205,6 +2356,11 @@ async fn sources_edit(
         return (StatusCode::NOT_FOUND, "source not found").into_response();
     };
     let before = serde_json::to_value(&existing.item).unwrap_or(Value::Null);
+    let hole_suspect_after_secs =
+        match parse_opt_u64("hole_suspect_after_secs", form.hole_suspect_after_secs) {
+            Ok(v) => v,
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        };
     let updated = SourceConfig {
         name: existing.item.name,
         kind: form.kind.trim().to_string(),
@@ -2216,6 +2372,7 @@ async fn sources_edit(
         change_probe: parse_checkbox(&form.change_probe),
         enabled: existing.item.enabled,
         default_owner: existing.item.default_owner,
+        hole_suspect_after_secs,
     };
     match state
         .config_repo
@@ -3248,8 +3405,11 @@ async fn approvals_preview(
             .await;
         }
     };
-    let cp_sum =
-        CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), DEFAULT_HOLE_SUSPECT_AFTER_MS);
+    let suspect_ms = state
+        .config_repo
+        .hole_suspect_after_ms_of(table_cfg.as_ref())
+        .await;
+    let cp_sum = CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), suspect_ms);
     match ApprovalService::build_preview(
         action,
         target,
@@ -5335,6 +5495,44 @@ async fn notifications_test(
                 None,
             )
             .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tuning_form_tests {
+    use super::*;
+
+    #[test]
+    fn tuning_form_parses_validates_and_empty_means_default() {
+        assert!(TuningForm::default().into_tuning().unwrap().is_default());
+        let t = TuningForm {
+            poll_interval_ms: Some("1500".into()),
+            chunk_method: Some(" index_ffs ".into()),
+            chunk_column: Some("LOT_ID".into()),
+            max_rows: Some(String::new()),
+            ..Default::default()
+        }
+        .into_tuning()
+        .unwrap();
+        assert_eq!(t.poll_interval_ms, Some(1500));
+        assert_eq!(t.chunk_method, Some(dse_core::ChunkMethodSetting::IndexFfs));
+        assert_eq!(t.max_rows, None);
+        for bad in [
+            TuningForm {
+                max_rows: Some("5".into()),
+                ..Default::default()
+            },
+            TuningForm {
+                max_rows: Some("abc".into()),
+                ..Default::default()
+            },
+            TuningForm {
+                chunk_method: Some("nope".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.into_tuning().is_err());
         }
     }
 }

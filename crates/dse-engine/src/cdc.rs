@@ -29,7 +29,7 @@ use dse_core::batching::{
 };
 use dse_core::cdc_holes::{Hole, QueryPlan, Tracker, batch_ends, plan_spans};
 use dse_core::seq;
-use dse_core::snowflake::Snowflake;
+use dse_core::snowflake::SharedSnowflake;
 use dse_core::time_capture::{TimeCaptureConfig, TimeCaptureState};
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
@@ -238,7 +238,7 @@ pub struct CdcStreamJob {
     aimd: Aimd,
     aimd_retry_at: Option<Duration>,
     log_write_succeeded: bool,
-    snowflake: Snowflake,
+    snowflake: SharedSnowflake,
     epoch: u32,
     last_batch_id: u64,
     applied_batch_id: u64,
@@ -310,7 +310,7 @@ impl CdcStreamJob {
             cfg.aimd_successes_to_grow,
         )?
         .with_floor_retry_policy(cfg.aimd_floor_retries, cfg.aimd_floor_backoff);
-        let snowflake = Snowflake::new(cfg.worker_no)?;
+        let snowflake = dse_core::snowflake::shared(cfg.worker_no)?;
         let now = clock.now();
         let scope = TableMetricsScope(cfg.table.clone());
         if let Some(range) = saved.switch_hole {

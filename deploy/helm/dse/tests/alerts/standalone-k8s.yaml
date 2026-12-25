@@ -1,0 +1,19 @@
+rule_files: [standalone-k8s-rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: k8s-only standalone rule fires without a leader and clears on election
+    interval: 1m
+    input_series:
+      - {series: 'dse_leader{mode="k8s",worker="w1"}', values: '0 0 0 1'}
+    promql_expr_test:
+      - expr: ALERTS{alertname="DseLeaderMissing",alertstate="firing"}
+        eval_time: 1m
+        exp_samples: []
+      - expr: ALERTS{alertname="DseLeaderMissing",alertstate="firing"}
+        eval_time: 2m
+        exp_samples:
+          - labels: 'ALERTS{alertname="DseLeaderMissing",alertstate="firing",severity="critical",dse_code="DSE-006"}'
+            value: 1
+      - expr: ALERTS{alertname="DseLeaderMissing"}
+        eval_time: 3m
+        exp_samples: []

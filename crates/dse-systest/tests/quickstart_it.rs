@@ -835,6 +835,7 @@ async fn quickstart_runs_end_to_end() {
         ("DSE_DORIS_RAW_DB", raw_db.clone()),
         ("DSE_DORIS_RAW_V_DB", v_db.clone()),
         ("DSE_DORIS_REPLICATION_NUM", "1".into()),
+        ("DSE_DORIS_BUCKETS", "1".into()),
         ("DSE_ORACLE_PASSWORD", env.mfga_password.clone()),
         ("DSE_ORACLE_MFGB_PASSWORD", env.mfgb_password.clone()),
     ];

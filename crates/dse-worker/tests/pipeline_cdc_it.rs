@@ -257,6 +257,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             change_probe: false,
             enabled: true,
             default_owner: None,
+            hole_suspect_after_secs: None,
         };
         let tbl_cfg = SyncTableConfig {
             name: logical_table.clone(),
@@ -276,6 +277,7 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            tuning: Default::default(),
         };
         let bs_status = bootstrapper
             .bootstrap(&tbl_cfg, Some(&src_cfg))
@@ -350,6 +352,8 @@ async fn live_worker_pipeline_executor_runs_cdc_stream_to_doris_convergence() {
             cdc_capture: Default::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            tuning: Default::default(),
+            hole_suspect_after: None,
         };
         let rep = bootstrap_table(&ora_src, &doris, &spec)
             .await
