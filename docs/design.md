@@ -56,6 +56,8 @@ DB2 ──CDC 雙寫──▶ MFGA ⇄ MFGB（active-active，資料相同，各
 
 ## 2. CDC：Oracle CDC 表 → log
 
+> 本節以 `SERIAL_ID`（serial）模式為主；來源 CDC 表沒有 `SERIAL_ID` 時改採 time capture 模式（以 `CDC_CREATED_AT` 為主軸、搭配 `cdc_rowid` 去重、結算掃描與時間版對帳），完整規格見 [cdc-time-capture.md](cdc-time-capture.md)。
+
 ### 2.1 為什麼不能只讀 `SERIAL_ID > 上次最大值`
 
 交易 A 先拿到 100，交易 B 拿到 101。B 先 commit，A 一小時後才 commit。如果讀到 101 就把點位推到 101，100 就永遠漏掉。另外，rollback 和 RAC 節點重啟時丟掉的 sequence cache 也會造成**永遠補不回來**的缺號，所以「等多久就放棄」無法保證不掉資料。
@@ -76,7 +78,7 @@ DB2 ──CDC 雙寫──▶ MFGA ⇄ MFGB（active-active，資料相同，各
 4. 成功後更新狀態：hw = 本批最大號碼；holes 加上本批跳過的號碼、減掉本批補到的號碼
 ```
 
-- **缺號永不直接放棄**（Q5、Q29）：超過 1 小時（每個來源可以設定）只標成「可疑」，補撈頻率降低（例如每分鐘一次），一直到 CDC 表清掉那段為止。
+- **缺號永不直接放棄**（Q5、Q29）：超過 1 小時（每個來源可以設定）只標成「可疑」，補撈頻率依缺號年齡逐步拉長，超過門檻後每 15 分鐘補撈一次，一直到 CDC 表清掉那段為止。
 - 晚 commit 的資料在 commit 後的下一輪（約 5～10 秒內）就會被補到，**不是延遲 1 小時**。
 - 缺號很多時，改讀 `SERIAL_ID BETWEEN min(holes) AND hw` 再過濾，用的是同一個索引。
 
@@ -101,7 +103,7 @@ DB2 ──CDC 雙寫──▶ MFGA ⇄ MFGB（active-active，資料相同，各
 
 適用於寫進 log、套用到 raw、批次模式寫進 raw：
 
-- **觸發（先到先做）：** 累積到 `max_rows`（預設 50 萬筆）或 `max_bytes`（預設 256 MB），或距離上次寫入超過 `max_wait`（預設 2 秒，可透過單表設定 `max_wait_ms`（200 ms～60 秒）或全域環境變數 `DSE_PIPELINE_MAX_WAIT_MS` 覆寫；優先順序為單表設定 > 全域環境變數 > 預設 2 秒）。
+- **觸發（先到先做）：** 累積到 `max_rows`（預設 1 萬筆，AIMD 上限為預設的 5 倍即 5 萬筆）或 `max_bytes`（預設 64 MiB），或距離上次寫入超過 `max_wait`（預設 2 秒，可透過單表設定 `max_wait_ms`（200 ms～60 秒）或全域環境變數 `DSE_PIPELINE_MAX_WAIT_MS` 覆寫；優先順序為單表設定 > 全域環境變數 > 預設 2 秒）。
 - **合併：** 多個小批次合併成一次寫入；套用到 raw 時一次處理一段 `__batch_id` 範圍。
 - **記憶體不足時退避（AIMD）：** Doris 回報 `MEM_LIMIT_EXCEEDED` 或引擎自己記憶體超過門檻 → 批次大小減半重試；連續成功後每次加回 10%，最多到上限；減到下限仍失敗 → 告警並暫停那張表。
 
@@ -117,15 +119,15 @@ DB2 ──CDC 雙寫──▶ MFGA ⇄ MFGB（active-active，資料相同，各
 
 ### 2.7 CDC 也能平行
 
-- 每一輪，enumerator 算出新的號碼區間 `(hw, MAX(SERIAL_ID)]`。量小（例如少於 5 萬筆）就自己讀；量大（例如停機後積壓）就切成多段 split，交給多個 reader 平行讀。
+- 每一輪，enumerator 算出新的號碼區間 `(hw, MAX(SERIAL_ID)]`。量小（pipeline 預設少於 20 萬筆，`parallel_split_threshold`）就自己讀；量大（例如停機後積壓）就切成多段 split（預設每段 2 萬筆，`parallel_split_size`），交給多個 reader 平行讀。
 - 平行不會出錯：log 只會新增；套用到 raw 時靠 `__seq` 決定新舊，跟寫入順序無關。
 
 ## 3. log 層（bronze）
 
 - 一張來源表對一張 log 表，例如 `log.mfg__mfg_lot_hist`。
 - 欄位：固定的 metadata 欄位 + `json_payload VARIANT`（整列來源欄位）；可以設定另外展開成一般欄位，或排除某些欄位。
-- DUPLICATE KEY 表，依 `CDC_CREATED_AT`（UTC）的日期分區。
-- **保留天數在建表時選**（Q15），清除方式見第 11 節。
+- DUPLICATE KEY 表，依 `CDC_CREATED_AT`（UTC）的日期採每日 `AUTO PARTITION`（明確不啟用 `dynamic_partition`，避免補抓舊資料或 Replay 時被分區視窗拒寫）。
+- 保留與清除由 Purge 工作處理（預設 `drop_partition`），見第 11 節。
 - DDL 見 [schema.md](schema.md)。
 
 ## 4. `__seq`：決定新舊的順序值
@@ -140,7 +142,8 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 
 | 寫入來源 | 順序值 | 子順序 |
 |---|---|---|
-| CDC | `SERIAL_ID` | `B` = 0、`U` = 1；`I`、`D` = 0 |
+| CDC（serial） | `SERIAL_ID` | `B` = 0、`U` = 1；`I`、`D` = 0 |
+| CDC（time capture） | 有 `CDC_SCN` 時為 SCN，否則為 `CDC_CREATED_AT` 微秒（詳見 [cdc-time-capture.md](cdc-time-capture.md)） | `B` = 0、`U` = 1；`I`、`D` = 0 |
 | 批次增量 | `seq_column` 換成整數（時間 → 微秒；數字 → 原值） | 0 |
 | 整表 / DataInit 的快照 | 0 | 0 |
 
@@ -167,7 +170,7 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 | `B` | UK 和同號碼的 `U` 一樣 → 忽略（會被 U 蓋過）；**UK 不同 → 舊 UK 那一列軟刪除** |
 
 - 同一段批次裡同一個 key 有多筆時，只取 `__seq` 最大的那筆；跨批次則交給 Doris 的 sequence column 判斷。
-- raw 的 `__write_id`（Q44）：每次寫入產生一個新的雪花 ID（時間 + worker 編號 + 序號），由引擎產生，不需要回查舊值。
+- raw 的 `__write_id`（Q44）：每次寫入產生一個新的雪花形 ID，不需要回查舊值；套用時由 applier 先保留一段毫秒範圍，再於 Doris SQL 內以 `ROW_NUMBER` 展開產生（每毫秒 4,096 個序號）。
 - 型別轉換：`json_payload` 依 raw 欄位型別 `CAST`，規則在建表時依 Oracle 型別產生。
 
 ## 6. 批次增量（Q17、Q41）
@@ -219,7 +222,7 @@ __seq = 世代 (31 位元可用) × 2^96 + 順序值 (64 位元) × 2^32 + 子�
 
 | 選項 | 怎麼做 | 優點 | 缺點 |
 |---|---|---|---|
-| `sample_block`（**預設**） | `SAMPLE BLOCK (p)`，抽到約 500 萬筆（p = 500 萬 / `NUM_ROWS` × 100，最多 100），再用 `NTILE` 取切點 | 秒到分鐘級，不需要特別權限 | 近似值；同一 block 裡的資料相似，分佈可能偏 |
+| `sample_block`（**預設**） | `SAMPLE BLOCK (p)`，預設抽到約 20 萬筆（`DEFAULT_SAMPLE_TARGET_ROWS = 200_000`，p = 目標筆數 / `NUM_ROWS` × 100，最多 100），再用 `NTILE` 取切點；切塊數依表筆數自動調整（每塊目標 200 萬筆，8～512 塊） | 秒到分鐘級，不需要特別權限 | 近似值；同一 block 裡的資料相似，分佈可能偏 |
 | `extents` | 讀 `DBA_EXTENTS`，依 extent 精準算 ROWID 範圍（ora2doris 的做法） | 最精準、最快，不讀表 | 需要權限；只適用 ROWID 切塊 |
 | `histogram` | 用 `DBA_TAB_HISTOGRAMS` 的端點值當切點 | 不讀表 | 要有直方圖、統計要新；只適用 index 切塊 |
 | `index_ffs` | `/*+ INDEX_FFS */` 掃整個 index 算 `NTILE` | 精準，不讀表 | 要讀完整個 index |
@@ -303,10 +306,10 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 
 | 做法 | 步驟 | 什麼時候用 |
 |---|---|---|
-| **輕量** | 1. 停止從舊來源拉；2. **世代 + 1**；3. 在新來源用 `SERIAL_ID` 索引做二分搜尋，找出 `CDC_CREATED_AT >= 切換時間 − 30 分鐘` 的第一個號碼（往前多抓多少可設定）；4. 從那裡開始 CdcStream | 一般切換 |
+| **輕量** | 1. 停止從舊來源拉；2. **世代 + 1**；3. 在新來源用 `SERIAL_ID` 索引做二分搜尋，以舊串流的涵蓋時間點（coverage point）往回推一段時間（預設 90 分鐘，且不得短於 `max_transaction_duration`，可設定）找出第一個號碼；4. 從那裡開始 CdcStream | 一般切換 |
 | **完整** | 對新來源做 DataInit | 懷疑兩台資料不一致時 |
 
-- 輕量做法重播這 30 分鐘時，因為世代比較大，新來源的變更一定蓋過舊的，最後等於新來源的最新狀態。
+- 輕量做法重播這段回推視窗時，因為世代比較大，新來源的變更一定蓋過舊的，最後等於新來源的最新狀態。
 - 切換後不會自動跑 DQ；DQ 是固定排程的工作，主控台有「立刻跑一次」的按鈕（Q39）。
 
 ### 9.1 切換留下的 hole 何時關閉（Q56，採 B）
@@ -339,11 +342,11 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 | 對象 | 方式 |
 |---|---|
 | Oracle CDC 表 | `DELETE` 分批刪 ／ `TRUNCATE PARTITION`（CDC 表要依日期或號碼分區） |
-| Doris log | 1. 動態分區自動過期（預設）；2. `ALTER TABLE … DROP PARTITION` 或 `TRUNCATE TABLE t PARTITION (p)`（不是 auto partition 的表）；3. `DELETE FROM … WHERE <時間欄位> < x`（輕量刪除，最後才用） |
+| Doris log | log 採每日 `AUTO PARTITION`，不開啟 `dynamic_partition`。Purge 方式：1. `ALTER TABLE … DROP PARTITION`（**預設**）或 `TRUNCATE TABLE t PARTITION (p)`；2. `DELETE FROM … WHERE <時間欄位> < x`（輕量刪除，最後才用）；3. 動態分區自動過期（僅適用於未採 `AUTO PARTITION` 的自訂表） |
 | Doris raw | 同 log 的三種方式，**預設不清**；時間欄位由使用者指定；UNIQUE KEY 表的分區欄位必須在 key 裡，所以要用分區清除的表，建表時就要規劃 |
 
 - **raw 用哪種方式清，會影響之後的重播**（實測）：輕量 `DELETE` 會留下帶 `__seq` 的刪除標記，比它舊的重播寫不回來；`TRUNCATE` / `DROP PARTITION` 會連 `__seq` 一起清掉，之後如果重播到更舊的變更，那些列會「復活」。所以 raw 用分區清除時，重播的起點不能早於被清掉的範圍，主控台送出 Replay 前要檢查。
-- Oracle CDC 表只清「低於所有消費者的安全低水位」而且超過保留天數的資料；需要 CDC 表的 `DELETE` 權限，DBA 建議用 `TRUNCATE PARTITION`（Q34）。
+- Oracle CDC 表只清「低於所有消費者的安全低水位」而且超過保留天數的資料（time capture 表改依時間版對帳浮水印與 `hw_ts - settle_window` 夾限，見 [cdc-time-capture.md](cdc-time-capture.md)）；需要 CDC 表的 `DELETE` 權限，DBA 建議用 `TRUNCATE PARTITION`（Q34）。
 - 引擎做不到的話，可以改由 Airflow 清（Q11）。
 
 ## 12. 軟刪除與 raw_v
@@ -359,8 +362,9 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 | 檢查 | 怎麼比 |
 |---|---|
 | 來源 vs raw | 筆數（raw 只算對應 `is_deleted` 欄位 `= 0`）；需要時依 UK 逐段比指紋（參考 oradq），找出缺少、多出、值不同的列 |
-| CDC vs log | 同一段號碼依 `OP_TYPE` 比 `COUNT(DISTINCT …)` 或欄位加總（log 允許重複） |
-| 健康 | 缺號太多、延遲太久、點位很久沒動 |
+| CDC vs log | 同一段號碼（serial）或時間區間（time capture）依 `OP_TYPE` 比 `COUNT(DISTINCT …)` 或欄位加總（log 允許重複） |
+
+- 健康監控（延遲過高、點位停滯、可疑缺號等）改由 PrometheusRule 告警實作（`DseTableLagHigh`、`DseTableStuck`、`DseSuspectHoles` 等），不屬於 DQ 檢查。
 
 - 所有 DQ 對 Doris 發出的 SQL 皆透過該表綁定的 `MetaColumnNames` 解析中繼資料實體欄位名，不寫死 `__` 前綴。
 
@@ -369,18 +373,17 @@ MFGA 和 MFGB 資料一樣、各自有 trigger，但號碼是各自的 sequence�
 
 ### 13.2 指標（`/metrics`，Prometheus 格式）
 
+主要匯出指標（完整清單見 `crates/dse-ops/src/catalogue.rs` 的 `EXPORTED_METRICS`）：
+
 | 指標 | 意思 |
 |---|---|
-| `dse_cdc_lag_seconds` | 現在 − 最後套用到 raw 的 `CDC_CREATED_AT` |
-| `dse_cdc_lag_rows` | Oracle CDC 表最大號碼 − hw |
-| `dse_cdc_holes` / `dse_cdc_holes_suspect` | 目前缺號數 / 可疑缺號數 |
-| `dse_rows_total{op,layer}` | 寫進 log、套用到 raw 的筆數 |
-| `dse_batch_size_current` / `dse_backoff_total` | 目前批次大小 / 退避次數 |
-| `dse_job_duration_seconds{job}` | 每種工作的耗時 |
-| `dse_job_failures_total{job}` | 失敗次數 |
-| `dse_job_last_success_timestamp{job}` | 最後成功時間 |
+| `dse_table_lag_seconds{table}` | 各表觀測到的同步延遲秒數（server `/metrics`） |
+| `dse_table_holes{table}` / `dse_table_suspect_holes{table}` | 目前缺號數 / 可疑缺號數（serial 表） |
+| `dse_cdc_time_lag_seconds` / `dse_cdc_time_unsettled_buckets` / `dse_cdc_time_paused` / `dse_cdc_time_seq_ties_total` | time capture 表的延遲、未結算 bucket 數、暫停狀態與 `__seq` 平手次數（見 [cdc-time-capture.md](cdc-time-capture.md)） |
+| `dse_oracle_rows_total` | 從 Oracle 讀取的筆數 |
+| `dse_batch_size_current{table}` | 目前 AIMD 批次大小 |
+| `dse_worker_work_items_failed_total` | worker 工作項目失敗次數 |
 | `dse_dq_status{table,check}` | 0 通過、1 延遲、2 有差異、3 失敗、4 無法判定（沒有比對到資料，不算通過，發 `DSE-011`） |
-| `dse_source_up` | 來源連得上嗎 |
 | `dse_stage_seconds{stage}` | 各階段耗時直方圖（worker 的 `/metrics`），見 13.3 |
 
 ### 13.3 階段耗時（`dse_stage_seconds`）

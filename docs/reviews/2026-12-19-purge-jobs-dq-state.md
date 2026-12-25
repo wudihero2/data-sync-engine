@@ -84,14 +84,16 @@
 5. 已修（採用做法 (a)，2026-12-19）：token 只代表擁有者；送審需要雙人覆核的操作與核准，都必須用擁有者自己產生的 token，別人代發的 token 會收到 `403 delegated_token_forbidden`，其他操作照常可用；代發的 admin token 也不能再產生 token。使用者可以自行產生 token（角色不超過自己）：`dse token create`、console 的 API Token 頁面，或 `POST /api/v1/tokens/self`（帳號密碼）。dse-cli e2e 與 systest 的送審、核准流程改用自己產生的 token。測試與細節見 docs/reviews/2026-12-19-security-server-cli.md 第 11 項。
 
 ## 還需要別人改的地方
-- dse-worker purge_executor.rs：建 `DorisPurgeClient` 時要呼叫 `with_raw_partition_time_zone`，傳入來源群組的業務時區；目前沒接上，所以 raw 分區仍以 UTC 判斷。
-- dse-state-pg：checkpoint upsert 用 `token <= EXCLUDED.token`，同 token 的延遲寫入一樣可能倒退（同第三輪第 2 項），需要類似的序號。
-- dse-worker pipeline_executor.rs（DataInit、SwitchSource、Replay、RenameMetaColumns 的執行點）：執行前也要呼叫 `dse_jobs::verify_approved_job(&*config_store, &spec)`。目前只有 Purge 會檢查。
-- dse-worker dq_executor.rs:83：目前只對 `DqStatus::Diff` 發 DSE-001；`Inconclusive` 至少要發警告，否則「無法判定」會被當成沒事。dashboard 和告警規則也要認得 `dse_dq_status = 4`。
-- dse-server approval.rs:134 和 dse-pipeline runners.rs 的 replay 檢查：知道 epoch 時應該用 `with_serial_epoch` 帶上，不然會用所有 epoch 的最大值（安全但可能擋掉合法的 replay）。
+- ~~dse-worker purge_executor.rs：建 `DorisPurgeClient` 時要呼叫 `with_raw_partition_time_zone`，傳入來源群組的業務時區~~ → **已完成**：`purge_executor.rs:421` 呼叫 `with_raw_partition_time_zone_name`。
+- ~~dse-state-pg：checkpoint upsert 用 `token <= EXCLUDED.token`，同 token 的延遲寫入一樣可能倒退，需要類似的序號~~ → **已完成**：`dse-state-pg/src/lib.rs` 改以 `(token, write_seq)` 比較。
+- ~~dse-worker pipeline_executor.rs（DataInit、SwitchSource、Replay、RenameMetaColumns 的執行點）：執行前也要呼叫 `dse_jobs::verify_approved_job(&*config_store, &spec)`~~ → **已完成**：`pipeline_executor.rs:1596` 已於執行前呼叫 `verify_approved_job`。
+- ~~dse-worker dq_executor.rs:83：`Inconclusive` 至少要發警告，dashboard 和告警規則也要認得 `dse_dq_status = 4`~~ → **已完成**：`dq_executor.rs:680` 對 `DqStatus::Inconclusive` 發 `AlertKind::DqInconclusive`（`DSE-011`）。
+- ~~dse-server approval.rs:134 和 dse-pipeline runners.rs 的 replay 檢查：知道 epoch 時應該用 `with_serial_epoch` 帶上~~ → **已完成**：`runners.rs:947` 已呼叫 `with_serial_epoch`。
 - log 表如果被多個邏輯表共用，夾限只看到 job 那張表的 checkpoint。目前的對應是一對一，若要支援共用，需要把所有相關表的 coverage 都傳進來。
 
-## 設計備忘：DorisConfigStore 的 CAS 競態
+## 設計備忘：DorisConfigStore 的 CAS 競態（已處理）
+> **現況更新（2026-12-25）**：已於正式程式碼處理：`pg`／`local` 協調搭配 Doris 或不支援條件寫入的 S3 meta 時，透過 `dse_core::meta_lock::MetaWriteLock`（PG 短期鎖 `meta:write`）序列化寫入（`crates/dse-worker/src/stores.rs:310-356`）；`k8s`／`s3` 模式則由 leader 統一寫入並透過內部 RPC 轉送（`stores.rs:431-436`，見 `docs/architecture.md` 6.1 與 `docs/system-guide.md` 0.1）。以下保留當時的設計分析備忘。
+
 `DorisConfigStore::put` 是先讀、比對、再寫，只用 process 內的 mutex 保護。k8s 模式下每個 worker pod 都自己建一個（dse-worker stores.rs:292），兩個 pod 可能同時以同一個 version 寫入，結果是後寫的蓋掉先寫的。purge guard 和核可紀錄都在 ConfigStore，所以會遺失界線。可選的做法：
 1. **寫入一律經過 leader**：follower 透過 leader 的 RPC 寫 ConfigStore（leader 已經有 `rpc_advertise_addr`）。語意最乾淨，但要新增 RPC，leader 切換時寫入會短暫失敗。
 2. **多寫入者時拒絕使用 Doris ConfigStore**：設定檢查時，只要 Doris state 模式下有超過一個 worker，就要求改用 PG（PgCoord 有真正的 CAS）。改動最小，但限制了部署方式。
