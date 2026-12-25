@@ -543,12 +543,35 @@ pub fn format_time_cdc_select_list(columns: &[ReadColumn]) -> Result<String> {
     Ok(items.join(", "))
 }
 
+/// Bound for a `TIMESTAMP WITH LOCAL TIME ZONE` column from a plain UTC bind `:{bind}`:
+/// `CAST(FROM_TZ(:n, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)`.
+///
+/// Why this is exact and does not depend on the session or database time zone:
+/// - Oracle stores an LTZ value as an absolute instant normalised to `DBTIMEZONE`, and compares
+///   two LTZ values by that normalised value; the session time zone only affects display and
+///   conversion to or from zoneless types.
+/// - `FROM_TZ(:n, 'UTC')` is an absolute instant (a fixed `+00:00` offset, no DST), and the
+///   `CAST` to LTZ keeps the instant (it normalises to `DBTIMEZONE`, it does not go through the
+///   session's wall clock), so a DST gap or overlap in the session zone cannot shift it.
+/// - Both sides are then the same type, so Oracle compares the column as stored and can
+///   range-scan its index. The previous form, `"COL" > FROM_TZ(:n, 'UTC')`, compared the column
+///   as `TIMESTAMP WITH TIME ZONE`, which converts every column value first and rules out an
+///   index range scan (a full scan of the index or table on every read).
+///
+/// The binds are microsecond UTC instants, so the default LTZ precision (6) of the `CAST`
+/// does not round them. Live tests (`time_capture_it`) check that both forms select exactly
+/// the same rows across DST changes in non-UTC session time zones.
+fn ltz_utc_bound(bind: usize) -> String {
+    format!("CAST(FROM_TZ(:{bind}, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)")
+}
+
 /// Indexed predicate expression and bind wrapper for a time-mode `created_at` column.
 ///
 /// - `TIMESTAMP WITH TIME ZONE`: Oracle indexes the hidden `SYS_EXTRACT_UTC(col)`
 ///   virtual column, so predicates use `SYS_EXTRACT_UTC("COL") > :1` with plain UTC binds.
 /// - `TIMESTAMP WITH LOCAL TIME ZONE`: Oracle indexes `"COL"` directly, so predicates
-///   use `"COL" > FROM_TZ(:1, 'UTC')` with plain UTC binds (session-TZ independent).
+///   use `"COL" > CAST(FROM_TZ(:1, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)` with plain UTC
+///   binds. See [`ltz_utc_bound`] for why this compares absolute instants.
 /// - `TIMESTAMP` / `DATE`: predicates use `"COL" > :1` with source-TZ naive binds.
 fn time_cdc_range_predicate(
     created_col: &str,
@@ -560,7 +583,9 @@ fn time_cdc_range_predicate(
             "SYS_EXTRACT_UTC({q}) > :1 AND SYS_EXTRACT_UTC({q}) <= :2"
         )),
         OracleColumnType::TimestampLtz { .. } => Ok(format!(
-            "{q} > FROM_TZ(:1, 'UTC') AND {q} <= FROM_TZ(:2, 'UTC')"
+            "{q} > {} AND {q} <= {}",
+            ltz_utc_bound(1),
+            ltz_utc_bound(2)
         )),
         OracleColumnType::Timestamp { .. } | OracleColumnType::Date => {
             Ok(format!("{q} > :1 AND {q} <= :2"))
@@ -576,25 +601,24 @@ fn time_cdc_range_predicate(
 /// missing / stale / empty statistics, cannot flip to a full or fast full scan for every later
 /// sweep (measured in `docs/bench/oracle-load-baseline.md`, "Settle query plan flip").
 ///
-/// - `TIMESTAMP` / `DATE`: `/*+ INDEX_RS_ASC(q ("COL")) */`, the column-list form, so the
-///   index name does not matter (any index leading on `created_at`).
+/// - `TIMESTAMP` / `DATE` / `TIMESTAMP WITH LOCAL TIME ZONE`: `/*+ INDEX_RS_ASC(q ("COL")) */`,
+///   the column-list form, so the index name does not matter (any index leading on
+///   `created_at`).
 /// - `TIMESTAMP WITH TIME ZONE`: `/*+ INDEX_RS_ASC(q) */`. The index key is Oracle's hidden
 ///   `SYS_EXTRACT_UTC(col)` virtual column, which a column-list hint cannot name (Oracle
 ///   ignores it), so the generic form asks for a range scan of any usable index; the predicate
 ///   only matches the `created_at` index.
-/// - `TIMESTAMP WITH LOCAL TIME ZONE`: no hint. The `FROM_TZ(:1, 'UTC')` predicate compares
-///   the column as a zoned value, so the index cannot be range-scanned and a range-scan hint
-///   makes the plan worse (full scan instead of fast full index scan).
+/// - `TIMESTAMP WITH LOCAL TIME ZONE`: the column-list form too; the index is on the column
+///   itself, and the bounds are LTZ values ([`ltz_utc_bound`]), so it can be range-scanned.
 ///
 /// The hint is constant per column type and table, so each statement keeps one text.
 fn time_cdc_index_hint(created_col: &str, created_at_type: &OracleColumnType) -> Result<String> {
     let q = quote_ident(created_col)?;
     match created_at_type {
-        OracleColumnType::Timestamp { .. } | OracleColumnType::Date => {
-            Ok(format!("/*+ INDEX_RS_ASC(q ({q})) */ "))
-        }
+        OracleColumnType::Timestamp { .. }
+        | OracleColumnType::Date
+        | OracleColumnType::TimestampLtz { .. } => Ok(format!("/*+ INDEX_RS_ASC(q ({q})) */ ")),
         OracleColumnType::TimestampTz { .. } => Ok("/*+ INDEX_RS_ASC(q) */ ".to_string()),
-        OracleColumnType::TimestampLtz { .. } => Ok(String::new()),
         other => Err(Error::InvalidInput(format!(
             "time-mode created_at column {created_col} must be DATE or TIMESTAMP, found {other:?}"
         ))),
@@ -649,7 +673,7 @@ pub(crate) fn time_cdc_max_expr(
 }
 
 /// Indexed `< :bind` predicate for time-mode purge (`SYS_EXTRACT_UTC` for `TIMESTAMP WITH TIME ZONE`,
-/// `FROM_TZ(:bind, 'UTC')` for `TIMESTAMP WITH LOCAL TIME ZONE`, direct column otherwise).
+/// [`ltz_utc_bound`] for `TIMESTAMP WITH LOCAL TIME ZONE`, direct column otherwise).
 pub(crate) fn time_cdc_created_lt_predicate(
     created_col: &str,
     created_at_type: &OracleColumnType,
@@ -658,7 +682,7 @@ pub(crate) fn time_cdc_created_lt_predicate(
     let q = quote_ident(created_col)?;
     match created_at_type {
         OracleColumnType::TimestampTz { .. } => Ok(format!("SYS_EXTRACT_UTC({q}) < :{bind}")),
-        OracleColumnType::TimestampLtz { .. } => Ok(format!("{q} < FROM_TZ(:{bind}, 'UTC')")),
+        OracleColumnType::TimestampLtz { .. } => Ok(format!("{q} < {}", ltz_utc_bound(bind))),
         OracleColumnType::Timestamp { .. } | OracleColumnType::Date => Ok(format!("{q} < :{bind}")),
         other => Err(Error::InvalidInput(format!(
             "time-mode created_at column {created_col} must be DATE or TIMESTAMP, found {other:?}"
@@ -1317,9 +1341,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             q_tsltz,
-            "SELECT ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", SYS_EXTRACT_UTC(CAST(\"CDC_CREATED_AT\" AS TIMESTAMP(6) WITH TIME ZONE)) AS \"CDC_CREATED_AT\", \"ORDER_ID\", \"STATUS\" \
+            "SELECT /*+ INDEX_RS_ASC(q (\"CDC_CREATED_AT\")) */ ROWIDTOCHAR(ROWID) AS \"CDC_ROWID\", \"OP_TYPE\", SYS_EXTRACT_UTC(CAST(\"CDC_CREATED_AT\" AS TIMESTAMP(6) WITH TIME ZONE)) AS \"CDC_CREATED_AT\", \"ORDER_ID\", \"STATUS\" \
              FROM \"MFG\".\"WO_CDC\" q \
-             WHERE \"CDC_CREATED_AT\" > FROM_TZ(:1, 'UTC') AND \"CDC_CREATED_AT\" <= FROM_TZ(:2, 'UTC')"
+             WHERE \"CDC_CREATED_AT\" > CAST(FROM_TZ(:1, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE) \
+             AND \"CDC_CREATED_AT\" <= CAST(FROM_TZ(:2, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)"
         );
 
         // 2b. Bucket count (60s only, 2 binds)
@@ -1439,7 +1464,7 @@ mod tests {
     /// sweep. `TIMESTAMP` / `DATE` use the column-list form (index name does not matter);
     /// `TIMESTAMP WITH TIME ZONE` uses the generic form (the index key is a hidden
     /// `SYS_EXTRACT_UTC` virtual column a column list cannot name); `TIMESTAMP WITH LOCAL TIME
-    /// ZONE` has no hint (its predicate cannot range-scan; the hint makes it worse).
+    /// ZONE` uses the column-list form, with LTZ bounds (`ltz_utc_bound`) so it can range-scan.
     #[test]
     fn time_cdc_range_statements_carry_created_at_index_hint() {
         let col_list = "SELECT /*+ INDEX_RS_ASC(q (\"CDC_CREATED_AT\")) */ ";
@@ -1448,7 +1473,7 @@ mod tests {
             (OracleColumnType::Timestamp { scale: 6 }, Some(col_list)),
             (OracleColumnType::Date, Some(col_list)),
             (OracleColumnType::TimestampTz { scale: 6 }, Some(generic)),
-            (OracleColumnType::TimestampLtz { scale: 6 }, None),
+            (OracleColumnType::TimestampLtz { scale: 6 }, Some(col_list)),
         ];
         for (ty, want) in cases {
             let tz = matches!(ty, OracleColumnType::TimestampTz { .. });
@@ -1461,7 +1486,14 @@ mod tests {
                 build_time_cdc_range_estimate_query("mfg", "wo_cdc", "CDC_CREATED_AT", &ty)
                     .unwrap(),
             ];
+            let ltz = matches!(ty, OracleColumnType::TimestampLtz { .. });
             for sql in &texts {
+                // LTZ bounds are LTZ values (index range scan possible), never a bare FROM_TZ.
+                assert_eq!(
+                    sql.contains("AS TIMESTAMP WITH LOCAL TIME ZONE)"),
+                    ltz,
+                    "{ty:?}: {sql}"
+                );
                 match want {
                     Some(hint) => {
                         assert!(sql.starts_with(hint), "{ty:?}: hint missing in {sql}");

@@ -1116,3 +1116,376 @@ async fn time_capture_dst_and_timezone_correctness() {
         ])
     );
 }
+
+/// The previous `TIMESTAMP WITH LOCAL TIME ZONE` form of a statement: the bounds as
+/// `FROM_TZ(:n, 'UTC')` (a `TIMESTAMP WITH TIME ZONE`, which made Oracle convert the column)
+/// and no index hint. Asserts the text really changed, so old and new are two forms.
+fn ltz_previous_form(new_sql: &str) -> String {
+    let mut old = new_sql.replace("/*+ INDEX_RS_ASC(q (\"CDC_CREATED_AT\")) */ ", "");
+    for n in 1..=3 {
+        old = old.replace(
+            &format!("CAST(FROM_TZ(:{n}, 'UTC') AS TIMESTAMP WITH LOCAL TIME ZONE)"),
+            &format!("FROM_TZ(:{n}, 'UTC')"),
+        );
+    }
+    assert_ne!(old, new_sql, "no LTZ bound in {new_sql}");
+    assert!(
+        !old.contains("CAST(FROM_TZ") && !old.contains("/*+"),
+        "{old}"
+    );
+    old
+}
+
+/// Correctness of the `TIMESTAMP WITH LOCAL TIME ZONE` bound change
+/// (`"COL" > FROM_TZ(:1, 'UTC')` -> `"COL" > CAST(FROM_TZ(:1, 'UTC') AS TIMESTAMP WITH LOCAL TIME
+/// ZONE)` plus the index hint): the settle bucket counts, the ROWID list, the range estimate, the
+/// fast range read and the time-mode purge COUNT / DELETE select exactly the same rows in both
+/// forms, and exactly the rows a ground truth computed from the inserted UTC instants selects.
+///
+/// - Session time zones `America/New_York` (fall-back 2026-11-01 06:00 UTC, spring-forward
+///   2026-03-08 07:00 UTC) and `Asia/Taipei` (its last DST, 1979: spring-forward 1979-06-30
+///   16:00 UTC, fall-back 1979-09-30 15:00 UTC), each session crossing its own two transitions
+///   (the test asserts the session offset really changes there). The reads go through the
+///   product client (`TIME_ZONE` set by session init) and through raw sessions with
+///   `ALTER SESSION SET TIME_ZONE`.
+/// - Rows every 5 minutes for 3 h either side of each transition, plus rows exactly on the
+///   transition, the edges of the repeated / skipped local hour and +-1 us around them; windows
+///   start on and next to those rows so `>` / `<=` / `<` edges are hit.
+/// - Absolute instants: the ground truth is defined on UTC instants only, and every row reads
+///   back as its inserted UTC instant in every session zone. LTZ values are normalised to
+///   `DBTIMEZONE` and both bounds are absolute instants, so `DBTIMEZONE` cannot change the
+///   result; this instance runs with `DBTIMEZONE = +00:00` (asserted), so a run with a non-UTC
+///   `DBTIMEZONE` is still open (it needs a database restart).
+/// - Bounded: fixed statement texts with binds; executions counted and capped below.
+#[tokio::test]
+async fn time_capture_ltz_bounds_select_the_same_rows_across_dst() {
+    use chrono::{DateTime, NaiveDateTime};
+    use dse_source_oracle::purge::{build_time_delete_batch_sql, build_time_purge_count_sql};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let Some(env) = load_env() else { return };
+    let suf = rand_suffix();
+    let biz = format!("DSE_IT_TCLTZ_B_{suf}");
+    let cdc = format!("DSE_IT_TCLTZ_Q_{suf}");
+    let _guard = DropGuard {
+        dsn: env.dsn.clone(),
+        user: env.owner_user.clone(),
+        pass: env.owner_pass.clone(),
+        tables: vec![cdc.clone(), biz.clone()],
+    };
+    let owner = owner_connect(&env);
+    for ddl in [
+        format!("CREATE TABLE {biz} (ID NUMBER(10) PRIMARY KEY, VAL VARCHAR2(32))"),
+        format!(
+            "CREATE TABLE {cdc} (CDC_CREATED_AT TIMESTAMP(6) WITH LOCAL TIME ZONE NOT NULL, \
+             OP_TYPE CHAR(1) NOT NULL, ID NUMBER(10) NOT NULL, VAL VARCHAR2(32))"
+        ),
+        format!("CREATE INDEX IDX_TCLTZ_{suf} ON {cdc} (CDC_CREATED_AT)"),
+        format!("GRANT SELECT ON {biz} TO {}", env.reader_user),
+        format!("GRANT SELECT ON {cdc} TO {}", env.reader_user),
+    ] {
+        owner.execute(&ddl, &[]).unwrap();
+    }
+
+    const MIN: i64 = 60_000_000;
+    const HOUR: i64 = 60 * MIN;
+    let utc = |s: &str| {
+        NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
+            .timestamp_micros()
+    };
+    // (transition instant, session zone it belongs to)
+    let transitions = [
+        (utc("2026-11-01 06:00:00"), "America/New_York"),
+        (utc("2026-03-08 07:00:00"), "America/New_York"),
+        (utc("1979-06-30 16:00:00"), "Asia/Taipei"),
+        (utc("1979-09-30 15:00:00"), "Asia/Taipei"),
+    ];
+    // Ground truth: ID -> UTC instant (micros).
+    let mut truth: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut instants: BTreeSet<i64> = BTreeSet::new();
+    for &(t, _) in &transitions {
+        for k in -36..=36 {
+            instants.insert(t + k * 5 * MIN + 123_456 * (k.rem_euclid(3)));
+        }
+        for edge in [t - HOUR, t, t + HOUR] {
+            for d in [-1, 0, 1] {
+                instants.insert(edge + d);
+            }
+        }
+    }
+    for (i, u) in instants.iter().enumerate() {
+        truth.insert(i as i64 + 1, *u);
+    }
+    let to_naive = |u: i64| DateTime::from_timestamp_micros(u).unwrap().naive_utc();
+    {
+        let mut batch = owner
+            .batch(
+                &format!(
+                    "INSERT INTO {cdc} (CDC_CREATED_AT, OP_TYPE, ID, VAL) \
+                     VALUES (FROM_TZ(:1, 'UTC'), 'I', :2, 'V')"
+                ),
+                truth.len(),
+            )
+            .build()
+            .unwrap();
+        for (id, u) in &truth {
+            batch.append_row(&[&to_naive(*u), id]).unwrap();
+        }
+        batch.execute().unwrap();
+    }
+    owner.commit().unwrap();
+    let n_rows = truth.len();
+    assert!((300..=400).contains(&n_rows), "{n_rows} rows");
+
+    let reader_session = |tz: &str| {
+        let c = oracle::Connection::connect(&env.reader_user, &env.reader_pass, &env.dsn).unwrap();
+        c.execute(&format!("ALTER SESSION SET TIME_ZONE = '{tz}'"), &[])
+            .unwrap();
+        c
+    };
+    let mut executions = 0usize;
+
+    // Windows (lo, hi] in UTC micros around each transition: on and next to row instants.
+    let mut windows: Vec<(i64, i64)> = Vec::new();
+    for &(t, _) in &transitions {
+        let mut lo = t - 3 * HOUR - MIN;
+        while lo < t + 3 * HOUR {
+            for w in [MIN, 7 * MIN, 61 * MIN, 125 * MIN] {
+                windows.push((lo, lo + w));
+            }
+            lo += 25 * MIN;
+        }
+        for edge in [t - HOUR, t, t + HOUR] {
+            for (a, b) in [
+                (edge - 1, edge),
+                (edge, edge + 1),
+                (edge - 1, edge + 1),
+                (edge, edge + 5 * MIN),
+            ] {
+                windows.push((a, b));
+            }
+        }
+    }
+    let expect_ids = |lo: i64, hi: i64| -> BTreeSet<i64> {
+        truth
+            .iter()
+            .filter(|(_, u)| **u > lo && **u <= hi)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+
+    let owner_s = &env.owner_user;
+    let rowid_new = build_time_cdc_rowid_list_query(
+        owner_s,
+        &cdc,
+        "CDC_CREATED_AT",
+        &OracleColumnType::TimestampLtz { scale: 6 },
+    )
+    .unwrap();
+    let bucket_new = build_time_cdc_bucket_count_query(
+        owner_s,
+        &cdc,
+        "CDC_CREATED_AT",
+        &OracleColumnType::TimestampLtz { scale: 6 },
+        TIME_CDC_BUCKET_SECS,
+    )
+    .unwrap();
+    let est_new = build_time_cdc_range_estimate_query(
+        owner_s,
+        &cdc,
+        "CDC_CREATED_AT",
+        &OracleColumnType::TimestampLtz { scale: 6 },
+    )
+    .unwrap();
+    let (rowid_old, bucket_old, est_old) = (
+        ltz_previous_form(&rowid_new),
+        ltz_previous_form(&bucket_new),
+        ltz_previous_form(&est_new),
+    );
+    let rid_cap = 100_000_i64;
+
+    for tz in ["America/New_York", "Asia/Taipei"] {
+        let conn = reader_session(tz);
+        let client = make_client(&env, tz);
+        let schema = client
+            .source_schema_time_cdc(
+                &env.owner_user,
+                &biz,
+                &cdc,
+                CdcTimeColumnNames::default(),
+                &SourceSchemaOptions::default(),
+            )
+            .await
+            .unwrap();
+        let cdc_t = schema.cdc_table().unwrap().clone();
+
+        // Session zone and database zone as used by the comparison.
+        let (sess, dbtz): (String, String) = conn
+            .query_row_as("SELECT SESSIONTIMEZONE, DBTIMEZONE FROM DUAL", &[])
+            .unwrap();
+        executions += 1;
+        assert_eq!(sess, tz);
+        assert_eq!(
+            dbtz, "+00:00",
+            "a non-UTC DBTIMEZONE run is a separate, still open case"
+        );
+
+        // Every row reads back as its inserted UTC instant (absolute instants), and the session
+        // offset really changes at this zone's transitions.
+        let rows: Vec<(String, i64, NaiveDateTime, String)> = conn
+            .query_as(
+                &format!(
+                    "SELECT ROWIDTOCHAR(ROWID), ID, \
+                     SYS_EXTRACT_UTC(CAST(CDC_CREATED_AT AS TIMESTAMP(6) WITH TIME ZONE)), \
+                     TO_CHAR(CAST(CDC_CREATED_AT AS TIMESTAMP(6) WITH TIME ZONE), 'TZH:TZM') \
+                     FROM {owner_s}.{cdc}"
+                ),
+                &[],
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        executions += 1;
+        assert_eq!(rows.len(), n_rows);
+        let mut rid_to_id: HashMap<String, i64> = HashMap::new();
+        let mut offset_of: BTreeMap<i64, String> = BTreeMap::new();
+        for (rid, id, back, off) in rows {
+            assert_eq!(
+                back.and_utc().timestamp_micros(),
+                truth[&id],
+                "{tz} id {id}"
+            );
+            offset_of.insert(truth[&id], off);
+            rid_to_id.insert(rid, id);
+        }
+        for &(t, zone) in &transitions {
+            if zone == tz {
+                assert_ne!(
+                    offset_of[&(t - 1)],
+                    offset_of[&t],
+                    "{tz}: the session offset must change at the transition"
+                );
+            }
+        }
+        let ids_of =
+            |rids: Vec<String>| -> BTreeSet<i64> { rids.iter().map(|r| rid_to_id[r]).collect() };
+
+        for (wi, &(lo, hi)) in windows.iter().enumerate() {
+            let want = expect_ids(lo, hi);
+            let (blo, bhi) = (to_naive(lo), to_naive(hi));
+            // ROWID list (new and previous form).
+            let mut got = Vec::new();
+            for sql in [&rowid_new, &rowid_old] {
+                let r: Vec<String> = conn
+                    .query_as(sql, &[&blo, &bhi, &rid_cap])
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                executions += 1;
+                got.push(ids_of(r));
+            }
+            assert_eq!(got[0], want, "{tz} new rowid list ({lo}, {hi}]");
+            assert_eq!(got[1], want, "{tz} previous rowid list ({lo}, {hi}]");
+            // Fast range read through the product client (session init sets the zone).
+            let read: BTreeSet<i64> =
+                collect_rows(&client.read_time_cdc_range(&schema, lo, hi).await.unwrap())
+                    .iter()
+                    .map(|r| r.3)
+                    .collect();
+            executions += 1;
+            assert_eq!(read, want, "{tz} range read ({lo}, {hi}]");
+            if wi % 3 != 0 {
+                continue;
+            }
+            // Bucket counts and capped estimate (new and previous form).
+            let mut want_buckets: BTreeMap<i64, i64> = BTreeMap::new();
+            for id in &want {
+                *want_buckets
+                    .entry(truth[id].div_euclid(MIN) * MIN)
+                    .or_default() += 1;
+            }
+            for sql in [&bucket_new, &bucket_old] {
+                let got: BTreeMap<i64, i64> = conn
+                    .query_as::<(NaiveDateTime, i64)>(sql, &[&blo, &bhi])
+                    .unwrap()
+                    .map(|r| {
+                        let (b, c) = r.unwrap();
+                        (b.and_utc().timestamp_micros(), c)
+                    })
+                    .collect();
+                executions += 1;
+                assert_eq!(got, want_buckets, "{tz} buckets ({lo}, {hi}] {sql}");
+            }
+            for cap in [2_i64, rid_cap] {
+                for sql in [&est_new, &est_old] {
+                    let n: i64 = conn.query_row_as(sql, &[&blo, &bhi, &cap]).unwrap();
+                    executions += 1;
+                    assert_eq!(n, (want.len() as i64).min(cap), "{tz} estimate cap {cap}");
+                }
+            }
+        }
+
+        // Purge: COUNT and the bounded DELETE batch delete exactly the rows below the cutoff,
+        // in both forms (as the owner, same session zone; every DELETE is rolled back).
+        let purge_conn = owner_connect(&env);
+        purge_conn
+            .execute(&format!("ALTER SESSION SET TIME_ZONE = '{tz}'"), &[])
+            .unwrap();
+        executions += 1;
+        let del_new = build_time_delete_batch_sql(&cdc_t).unwrap();
+        let cnt_new = build_time_purge_count_sql(&cdc_t).unwrap();
+        let (del_old, cnt_old) = (ltz_previous_form(&del_new), ltz_previous_form(&cnt_new));
+        let left_sql = format!("SELECT ID FROM {owner_s}.{cdc}");
+        for &(t, _) in &transitions {
+            for cut in [t - HOUR, t - 1, t, t + 1, t + HOUR] {
+                let want: BTreeSet<i64> = truth
+                    .iter()
+                    .filter(|(_, u)| **u < cut)
+                    .map(|(id, _)| *id)
+                    .collect();
+                let bcut = to_naive(cut);
+                for sql in [&cnt_new, &cnt_old] {
+                    let n: i64 = purge_conn.query_row_as(sql, &[&bcut]).unwrap();
+                    executions += 1;
+                    assert_eq!(n as usize, want.len(), "{tz} purge count {sql}");
+                }
+                for sql in [&del_new, &del_old] {
+                    // Uncapped (cap above the table size) and capped batches.
+                    for cap in [n_rows as i64 + 1, 3] {
+                        let st = purge_conn.execute(sql, &[&bcut, &cap]).unwrap();
+                        executions += 1;
+                        let deleted = st.row_count().unwrap() as usize;
+                        let left: BTreeSet<i64> = purge_conn
+                            .query_as::<i64>(&left_sql, &[])
+                            .unwrap()
+                            .map(|r| r.unwrap())
+                            .collect();
+                        executions += 1;
+                        let gone: BTreeSet<i64> = truth
+                            .keys()
+                            .filter(|id| !left.contains(id))
+                            .copied()
+                            .collect();
+                        assert_eq!(deleted, gone.len());
+                        if cap as usize > n_rows {
+                            assert_eq!(gone, want, "{tz} purge delete cut {cut} {sql}");
+                        } else {
+                            assert_eq!(gone.len(), want.len().min(3));
+                            assert!(gone.is_subset(&want), "{tz} capped purge cut {cut}");
+                        }
+                        purge_conn.rollback().unwrap();
+                    }
+                }
+            }
+        }
+    }
+    // Bounded: 2 zones x (windows x 3 + every third window x 6) + purge, all on fixed texts.
+    let cap = 2 * (windows.len() * 3 + windows.len().div_ceil(3) * 6 + 4 + 20 * 10) + 10;
+    assert!(executions <= cap, "{executions} executions > {cap}");
+    eprintln!(
+        "ltz equivalence: {n_rows} rows, {} windows, {executions} executions",
+        windows.len()
+    );
+}
