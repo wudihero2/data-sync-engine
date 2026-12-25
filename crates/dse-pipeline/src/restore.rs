@@ -500,9 +500,14 @@ async fn restore_with_lease(
         live_comment: record.live_comment.clone(),
     };
     // Incremental tables: hold the table's enumerator lease from before the swap until the
-    // watermark is reset, so no BatchIncr round runs between the two.
+    // watermark is reset, so no BatchIncr round runs between the two. It is renewed in the
+    // background: the drain, the swap and its counts can outlast `lease_ttl`.
     let incr_lease = match &record.point {
-        RestorePoint::Incremental { .. } => Some(crate::stream::acquire_lease(ctx, table).await?),
+        RestorePoint::Incremental { .. } => {
+            let mut l = crate::stream::acquire_lease(ctx, table).await?;
+            l.start_background_renewal(ctx.settings.lease_ttl / 3);
+            Some(l)
+        }
         RestorePoint::Log { .. } => None,
     };
     let permit = match ctx
@@ -525,6 +530,10 @@ async fn restore_with_lease(
     };
     let gated = async {
         lease.renew_now().await?;
+        if let Some(l) = &incr_lease {
+            // Lost (expired, taken by a round): stop before swapping.
+            l.renew_now().await?;
+        }
         permit.guard().check()?;
         let receipt = ctx.sinks.swap.restore_backup(&swap_req).await?;
         let mut replay = (None, None, 0u64);
@@ -613,6 +622,8 @@ async fn reset_incr_watermark(
     w: i64,
 ) -> Result<i64> {
     let table = entry.ddl.binding.schema.table.as_str();
+    // Still ours (no round ran since the swap): otherwise fail loudly, a retry finishes.
+    lease.renew_now().await?;
     let watermark = incr_restore_watermark(w, entry.incr_overlap(&ctx.settings));
     let mut saved = load_checkpoint(ctx, table, &entry.source).await?;
     saved.incr_watermark_ms = Some(watermark);

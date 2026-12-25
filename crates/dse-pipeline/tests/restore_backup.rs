@@ -520,3 +520,61 @@ async fn incremental_restore_without_a_watermark_is_refused() {
     assert_eq!(h.raw_v(), live);
     assert_eq!(h.cluster.doris.swaps_committed(), swaps);
 }
+
+/// Review rv-main #4: a batch_incr restore holds the table's enumerator lease from before the
+/// write-gate drain until the watermark reset. A drain longer than `lease_ttl` (a writer keeps
+/// its slot) must not let that lease expire: otherwise a BatchIncr round takes it, runs on the
+/// restored backup with the old watermark, and the reset fails with StaleToken after the swap.
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_restore_keeps_its_enumerator_lease_through_a_long_drain() {
+    const TTL_MS: u64 = 300;
+    let h = harness(|c| {
+        c.settings.incr_safety_buffer = Duration::ZERO;
+        c.settings.incr_overlap = Duration::from_millis(OVERLAP_MS);
+        c.settings.lease_ttl = Duration::from_millis(TTL_MS);
+        c.settings.drain_timeout = Duration::from_secs(10);
+    });
+    incremental(&h);
+    for i in 0..10 {
+        h.oracle.insert(T, format!("K{i:02}"), i).unwrap();
+    }
+    incr_round(&h, 1).await;
+    let w0 = dse_pipeline::stream::load_checkpoint(&h.ctx, T, "MFGA")
+        .await
+        .unwrap()
+        .incr_watermark_ms
+        .unwrap();
+    rebuild(&h, Rebuild::Full, 7).await;
+
+    // A writer holds its slot, so the restore waits in the drain for several lease TTLs.
+    let writer = h
+        .ctx
+        .write_gate
+        .acquire_shared(T, "slow-writer")
+        .await
+        .unwrap();
+    let ctx = h.ctx.clone();
+    let job = tokio::spawn(async move { run_restore_backup(&ctx, T, 31).await });
+    tokio::time::sleep(Duration::from_millis(4 * TTL_MS)).await;
+    assert!(!job.is_finished(), "the restore is still draining");
+    let intruder = dse_engine::EnumeratorLease::acquire(
+        h.ctx.leases.clone(),
+        T,
+        "batch-incr-round",
+        Duration::from_millis(TTL_MS),
+    )
+    .await
+    .unwrap();
+    let stolen = intruder.is_some();
+    if let Some(l) = intruder {
+        l.release().await.unwrap();
+    }
+    writer.release().await.unwrap();
+    let out = job.await.unwrap();
+    assert!(
+        !stolen,
+        "a BatchIncr round took the enumerator lease mid-restore"
+    );
+    let out = out.unwrap();
+    assert_eq!(out.incr_watermark_ms, Some(w0 - OVERLAP_MS as i64));
+}
