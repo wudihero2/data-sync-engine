@@ -1787,34 +1787,35 @@ mod tests {
             }
             i += 1; // skip '('
             let mut fields = Vec::new();
-            let mut cur = String::new();
+            let mut cur: Vec<u8> = Vec::new();
             let mut in_str = false;
             while i < bytes.len() {
                 let b = bytes[i];
                 if in_str {
-                    cur.push(b as char);
+                    cur.push(b);
                     if b == b'\\' && i + 1 < bytes.len() {
                         i += 1;
-                        cur.push(bytes[i] as char);
+                        cur.push(bytes[i]);
                     } else if b == b'\'' {
                         in_str = false;
                     }
                     i += 1;
                 } else if b == b'\'' {
                     in_str = true;
-                    cur.push('\'');
+                    cur.push(b'\'');
                     i += 1;
                 } else if b == b',' {
-                    fields.push(cur.trim().to_string());
-                    cur.clear();
+                    let s = String::from_utf8(std::mem::take(&mut cur)).expect("valid utf-8");
+                    fields.push(s.trim().to_string());
                     i += 1;
                 } else if b == b')' {
-                    fields.push(cur.trim().to_string());
+                    let s = String::from_utf8(std::mem::take(&mut cur)).expect("valid utf-8");
+                    fields.push(s.trim().to_string());
                     tuples.push(fields);
                     i += 1;
                     break;
                 } else {
-                    cur.push(b as char);
+                    cur.push(b);
                     i += 1;
                 }
             }
@@ -2298,6 +2299,101 @@ mod tests {
         assert!(
             max_sql_bytes <= MAX_CHECKPOINT_INSERT_BYTES,
             "INSERT size {max_sql_bytes} exceeded budget {MAX_CHECKPOINT_INSERT_BYTES}"
+        );
+    }
+
+    #[tokio::test]
+    async fn state_store_and_config_store_over_4mib_round_trip() {
+        let backend = FakeSqlBackend::new(16 * 1024 * 1024);
+        let opts = DorisMetaOptions::default();
+        let state_store =
+            DorisStateStore::build(Arc::clone(&backend) as _, opts.clone(), true, true);
+        let config_store = DorisConfigStore::build(Arc::clone(&backend) as _, opts, true);
+
+        let big_snapshot = synthetic_large_snapshot(14_000);
+        let serialized_len = serde_json::to_string(&big_snapshot).unwrap().len();
+        assert!(
+            serialized_len > 4 * 1024 * 1024,
+            "expected > 4 MiB payload, got {serialized_len} bytes"
+        );
+        let expected_chunks = serialized_len.div_ceil(BLOB_CHUNK_BYTES);
+        assert!(expected_chunks > 30);
+
+        // StateStore: >4 MiB chunked save, stale MOW write rejected, exact reassembly on load.
+        let cp = Checkpoint {
+            table: ".dse-meta-leader-snapshot".into(),
+            token: 7,
+            state: big_snapshot.clone(),
+        };
+        state_store
+            .save_batch(std::slice::from_ref(&cp))
+            .await
+            .expect("save >4 MiB checkpoint");
+        let (_, blob_inserts_after_state, _, _, max_sql_after_state) = backend.snapshot();
+        assert!(
+            blob_inserts_after_state >= expected_chunks,
+            "expected >= {expected_chunks} blob chunk INSERTs, got {blob_inserts_after_state}"
+        );
+        assert!(
+            max_sql_after_state <= MAX_CHECKPOINT_INSERT_BYTES,
+            "SQL packet {max_sql_after_state} exceeded {MAX_CHECKPOINT_INSERT_BYTES}"
+        );
+
+        let stale = Checkpoint {
+            table: ".dse-meta-leader-snapshot".into(),
+            token: 6,
+            state: json!({"term": 6}),
+        };
+        state_store
+            .save_batch(&[stale])
+            .await
+            .expect("stale save acknowledged by MOW");
+        assert_eq!(
+            state_store.load(".dse-meta-leader-snapshot").await.unwrap(),
+            Some(cp)
+        );
+
+        // ConfigStore: >4 MiB chunked put, CAS conflict, exact reassembly on get,
+        // and CAS transition back to an inline value.
+        let v1 = config_store
+            .put("large:snapshot", None, big_snapshot.clone())
+            .await
+            .expect("put >4 MiB config value");
+        assert_eq!(v1.version, 1);
+        let (_, blob_inserts_after_config, _, _, max_sql_after_config) = backend.snapshot();
+        assert!(
+            blob_inserts_after_config >= blob_inserts_after_state + expected_chunks,
+            "config put must also write >= {expected_chunks} blob chunks"
+        );
+        assert!(
+            max_sql_after_config <= MAX_CHECKPOINT_INSERT_BYTES,
+            "SQL packet {max_sql_after_config} exceeded {MAX_CHECKPOINT_INSERT_BYTES}"
+        );
+        assert!(matches!(
+            config_store.put("large:snapshot", None, json!(1)).await,
+            Err(Error::Conflict)
+        ));
+        let loaded = config_store
+            .get("large:snapshot")
+            .await
+            .unwrap()
+            .expect("large config present");
+        assert_eq!(loaded.version, 1);
+        assert_eq!(loaded.value, big_snapshot);
+
+        let v2 = config_store
+            .put("large:snapshot", Some(1), json!({"compact": true}))
+            .await
+            .expect("cas update to inline value");
+        assert_eq!(v2.version, 2);
+        assert_eq!(
+            config_store
+                .get("large:snapshot")
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            json!({"compact": true})
         );
     }
 }

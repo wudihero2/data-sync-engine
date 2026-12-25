@@ -339,49 +339,42 @@ async fn delayed_equal_token_write_cannot_regress_and_legacy_tables_still_work()
     run.expect("delayed write test panicked");
 }
 
-/// The four console stores pass the shared conformance suites on live Doris; each suite gets
-/// its own temporary database.
+/// The four console stores pass the shared conformance suites on live Doris; all four use
+/// distinct tables (`dse_audit`, `dse_session`, `dse_api_token`, `dse_approval`) and share
+/// one temporary database that is created and dropped once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn console_stores_conformance() {
     let Some(env) = load_env() else { return };
     let pool = make_pool(&env);
-    let mut dbs = Vec::new();
-    let mut stores = Vec::new();
-    for _ in 0..4 {
-        let db = unique_db_name();
-        create_temp_db(&pool, &db).await;
-        let opts = DorisMetaOptions::default().with_database(&db);
-        stores.push(
-            DorisConsoleStores::new(pool.clone(), &opts)
-                .await
-                .expect("create console tables"),
-        );
-        dbs.push(db);
-    }
+    let db = unique_db_name();
+    create_temp_db(&pool, &db).await;
+    let opts = DorisMetaOptions::default().with_database(&db);
+    let stores = DorisConsoleStores::new(pool.clone(), &opts)
+        .await
+        .expect("create console tables");
     let run = tokio::spawn({
         let s = stores.clone();
         async move {
-            // Four suites on four separate databases and table sets; run them together
+            // Four suites on four disjoint tables in one temporary database; run them together
             // (four clients in total) rather than back to back.
             tokio::join!(
-                conformance::audit_store(|| s[0].audit_store()),
-                conformance::session_store(|| s[1].session_store()),
-                conformance::api_token_store(|| s[2].api_token_store()),
-                conformance::approval_store(|| s[3].approval_store()),
+                conformance::audit_store(|| s.audit_store()),
+                conformance::session_store(|| s.session_store()),
+                conformance::api_token_store(|| s.api_token_store()),
+                conformance::approval_store(|| s.approval_store()),
             );
         }
     })
     .await;
-    for db in &dbs {
-        drop_temp_db(&pool, db).await;
-    }
+    drop_temp_db(&pool, &db).await;
     let _ = pool.disconnect().await;
     run.expect("console store conformance suites panicked");
 }
 
-/// Values larger than several MiB (e.g., a k8s/s3 `LeaderSnapshot`) round-trip through chunked
-/// rows in `dse_blob_chunk` while preserving MOW fencing (`token`, `write_seq`) and ConfigStore
-/// version CAS semantics.
+/// Multi-chunk payloads above `INLINE_THRESHOLD_BYTES` round-trip through chunked rows in
+/// `dse_blob_chunk` while preserving MOW fencing (`token`, `write_seq`) and ConfigStore
+/// version CAS semantics. (The >4 MiB size path is also exercised offline through both
+/// stores in `dse_state_doris::tests::state_store_and_config_store_over_4mib_round_trip`.)
 #[tokio::test]
 async fn state_store_and_config_store_large_payload_round_trip() {
     let Some(env) = load_env() else { return };
@@ -399,7 +392,10 @@ async fn state_store_and_config_store_large_payload_round_trip() {
         .expect("init DorisConfigStore");
 
     let run = tokio::spawn(async move {
-        let work: Vec<_> = (0..14_000)
+        // ~430 KiB JSON: well above INLINE_THRESHOLD_BYTES (64 KiB) and spans 4 chunks at
+        // production BLOB_CHUNK_BYTES (120 KiB), exercising multi-chunk write, MOW fencing,
+        // CAS, and reassembly against live Doris without writing ~80 sequential chunk INSERTs.
+        let work: Vec<_> = (0..1_300)
             .map(|i| {
                 json!({
                     "split": {
@@ -416,12 +412,17 @@ async fn state_store_and_config_store_large_payload_round_trip() {
             "term": 7,
             "work": work,
         });
+        let serialized_len = serde_json::to_string(&big_snapshot).unwrap().len();
         assert!(
-            serde_json::to_string(&big_snapshot).unwrap().len() > 4 * 1024 * 1024,
-            "test payload must exceed 4 MiB"
+            serialized_len > 3 * dse_state_doris::BLOB_CHUNK_BYTES,
+            "test payload ({serialized_len} B) must span at least 4 chunks (> {} B)",
+            3 * dse_state_doris::BLOB_CHUNK_BYTES
         );
 
-        eprintln!("[large] payload built {:?}", t0.elapsed());
+        eprintln!(
+            "[large] payload built ({serialized_len} B) {:?}",
+            t0.elapsed()
+        );
         let cp = Checkpoint {
             table: ".dse-meta-leader-snapshot".into(),
             token: 7,
@@ -430,7 +431,7 @@ async fn state_store_and_config_store_large_payload_round_trip() {
         state_store
             .save_batch(std::slice::from_ref(&cp))
             .await
-            .expect("save 4+ MiB checkpoint");
+            .expect("save multi-chunk checkpoint");
 
         eprintln!("[large] ckpt saved {:?}", t0.elapsed());
         // Lower-token stale write must not overwrite the large chunked checkpoint.
