@@ -1007,3 +1007,71 @@ async fn large_rewind_is_applied_in_capped_key_buckets_without_regression() {
     );
     assert_eq!(diff(&want, &e.raw_v()), Vec::<String>::new());
 }
+
+/// Review rv-dload #3: a rewind sweep that needs several steps while new rows keep arriving.
+/// The barrier must clear in the step the sweep's last bucket commits, even though batches
+/// logged after the sweep started are still unapplied; they then go through normal capped
+/// applies instead of another whole-range sweep.
+#[tokio::test]
+async fn rewind_barrier_clears_when_the_sweep_finishes_under_new_writes() {
+    const CAP: u64 = 4;
+    let m = Mirror::new();
+    let e = Engine::new(&m);
+    for i in 0..120 {
+        m.insert(&format!("K{i:03}"), i);
+    }
+    let mut job = e.start(&m.a).await;
+    drain(&mut job).await;
+    m.tick(Duration::from_secs(3600));
+    for i in 0..120 {
+        m.update(&format!("K{i:03}"), &format!("K{i:03}"), 1_000 + i);
+        m.tick(Duration::from_millis(200));
+    }
+    m.tick(Duration::from_secs(5));
+    drain(&mut job).await;
+    let mut cfg = Engine::cfg("pod-2");
+    cfg.apply_max_rows = CAP;
+    cfg.max_poll_serials = Some(64);
+    let (mut job, _) = switch_source_light(
+        job,
+        cfg,
+        policy(600, 300),
+        Arc::clone(&e.coord) as _,
+        Arc::clone(&m.b) as _,
+        Arc::clone(&e.doris) as _,
+        Arc::clone(&e.doris) as _,
+        Arc::clone(&e.coord) as _,
+        Arc::clone(&e.coord) as _,
+        e.gate.clone(),
+        Arc::clone(&e.notifier) as _,
+        e.pause.clone(),
+        e.shutdown.clone(),
+        Arc::clone(&e.clock) as _,
+        Arc::clone(&e.dual_apply),
+    )
+    .await
+    .unwrap();
+    let start_applied = job.applied_batch_id();
+    let mut finished_at = None;
+    for step in 0..400 {
+        // A new change on the new source every step.
+        m.b.insert(T, format!("NEW{step:03}"), step).unwrap();
+        m.tick(Duration::from_millis(100));
+        let barrier_before = job.rewind_apply_barrier();
+        let _ = job.step_once(false).await.unwrap();
+        if barrier_before.is_some() && job.applied_batch_id() > start_applied {
+            finished_at = Some(step);
+            assert!(
+                job.rewind_apply_barrier().is_none(),
+                "step {step}: the rewind sweep committed (applied {} of {}) but the barrier \
+                 is still set",
+                job.applied_batch_id(),
+                job.last_batch_id()
+            );
+            break;
+        }
+    }
+    assert!(finished_at.is_some(), "the rewind sweep finished");
+    drain(&mut job).await;
+    assert_eq!(diff(&m.b.rows(T), &e.raw_v()), Vec::<String>::new());
+}

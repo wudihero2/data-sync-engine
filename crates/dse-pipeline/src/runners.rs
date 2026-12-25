@@ -1146,10 +1146,11 @@ async fn run_replay_inner(
                 None => cdc_position(ctx, &entry).await?.0,
             };
             let permit = shared_permit(ctx, table).await?;
-            let res = ctx
-                .sinks
-                .applier
-                .apply_log_to_raw(&ApplyRequest {
+            // Key buckets of at most DEFAULT_APPLY_MAX_ROWS log rows each, so an operator
+            // replay of a long range cannot exceed the apply cap (docs/load-safety.md).
+            let res = dse_engine::apply_range_capped(
+                ctx.sinks.applier.as_ref(),
+                &ApplyRequest {
                     table: table.to_string(),
                     target: RawTarget::Live,
                     batch_id_from: from,
@@ -1158,8 +1159,11 @@ async fn run_replay_inner(
                     min_serial_exclusive: None,
                     job_id,
                     key_bucket: None,
-                })
-                .await;
+                },
+                dse_engine::DEFAULT_APPLY_MAX_ROWS,
+                || async { permit.guard().check() },
+            )
+            .await;
             let _ = permit.release().await;
             let r = res?;
             Ok(ReplayOutcome {

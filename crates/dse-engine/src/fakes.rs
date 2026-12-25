@@ -1765,6 +1765,24 @@ impl LogSink for FakeDoris {
 
 #[async_trait]
 impl RawApplier for FakeDoris {
+    async fn count_log_rows(&self, req: &ApplyRequest) -> Result<Option<u64>> {
+        let g = self.tables.lock().unwrap();
+        Ok(Some(g.get(&req.table).map_or(0, |t| {
+            t.log
+                .iter()
+                .filter(|r| {
+                    r.batch_id >= req.batch_id_from
+                        && r.batch_id <= req.batch_id_to
+                        && req.epoch_filter.is_none_or(|e| r.epoch == e)
+                        && req.min_serial_exclusive.is_none_or(|p| r.serial_id > p)
+                        && req
+                            .key_bucket
+                            .is_none_or(|(b, n)| key_bucket_of(&r.key, n) == b)
+                })
+                .count() as u64
+        })))
+    }
+
     async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
         let start_gen = self.live_generation.load(Ordering::SeqCst);
         if req.target == RawTarget::Live {

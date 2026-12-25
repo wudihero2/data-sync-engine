@@ -240,6 +240,14 @@ pub struct ApplyReceipt {
 #[async_trait]
 pub trait RawApplier: Send + Sync {
     async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt>;
+
+    /// Log rows `req` covers (an upper bound on the rows an apply reads), or `None` when this
+    /// applier cannot tell. Lets one-off applies over an arbitrary range (restore replay,
+    /// operator `doris_log` Replay) split themselves into capped key buckets
+    /// ([`crate::cdc::apply_range_capped`]).
+    async fn count_log_rows(&self, _req: &ApplyRequest) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 /// Batch of rows written directly to `raw` or `shadow` (BatchIncr, Full, DataInit snapshots).

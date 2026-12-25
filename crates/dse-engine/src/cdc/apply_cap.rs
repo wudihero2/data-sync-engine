@@ -44,7 +44,79 @@
 //! list existed (its row count is unknown; one apply, as before; the next checkpoint carries
 //! the list).
 
+use crate::traits::{ApplyReceipt, ApplyRequest, RawApplier, is_oom_error};
+use dse_core::Result;
 use std::collections::VecDeque;
+use std::future::Future;
+
+/// Key buckets for a one-off apply of `rows` log rows under `row_cap` (1 when it fits or the
+/// count is unknown).
+pub fn buckets_for(rows: Option<u64>, row_cap: u64) -> u32 {
+    match rows {
+        Some(r) if r > row_cap.max(1) => {
+            r.saturating_mul(KEY_BUCKET_HEADROOM)
+                .div_ceil(row_cap.max(1))
+                .clamp(1, u64::from(MAX_APPLY_KEY_BUCKETS)) as u32
+        }
+        _ => 1,
+    }
+}
+
+/// Apply `req`'s whole range with no statement above `row_cap` log rows: one statement when
+/// it fits (or the applier cannot count), else a key bucket sweep (see the module docs). A
+/// `MEM_LIMIT_EXCEEDED` doubles the buckets and restarts the sweep (re-applied keys get the
+/// same value). `before_each` runs before every statement (lease renewal, write guard check).
+/// For one-off applies over an arbitrary range: restore replay and operator `doris_log`
+/// Replay. Returns the rows applied by the last complete pass.
+pub async fn apply_range_capped<F, Fut>(
+    applier: &dyn RawApplier,
+    req: &ApplyRequest,
+    row_cap: u64,
+    mut before_each: F,
+) -> Result<ApplyReceipt>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut whole = req.clone();
+    whole.key_bucket = None;
+    let mut buckets = buckets_for(applier.count_log_rows(&whole).await?, row_cap);
+    loop {
+        match sweep_once(applier, &whole, buckets, &mut before_each).await {
+            Ok(rows) => return Ok(ApplyReceipt { rows_applied: rows }),
+            Err(e) if is_oom_error(&e) && buckets < MAX_APPLY_KEY_BUCKETS => {
+                buckets = (buckets * 2).min(MAX_APPLY_KEY_BUCKETS);
+                tracing::warn!(
+                    table = %req.table,
+                    buckets,
+                    "apply hit Doris memory limit; retrying with more key buckets"
+                );
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// One pass of [`apply_range_capped`] over `buckets` key buckets (whole range when 1).
+async fn sweep_once<F, Fut>(
+    applier: &dyn RawApplier,
+    whole: &ApplyRequest,
+    buckets: u32,
+    before_each: &mut F,
+) -> Result<u64>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut rows = 0u64;
+    for bucket in 0..buckets {
+        before_each().await?;
+        let mut r = whole.clone();
+        r.key_bucket = (buckets > 1).then_some((bucket, buckets));
+        rows = rows.saturating_add(applier.apply_log_to_raw(&r).await?.rows_applied);
+    }
+    Ok(rows)
+}
 
 /// Default batches per apply statement.
 pub const DEFAULT_APPLY_MAX_BATCHES: u64 = 32;
@@ -192,8 +264,13 @@ impl ApplyBacklog {
         let buckets = self
             .rows_through(applied, to)
             .map_or(1, |rows| {
-                rows.saturating_mul(KEY_BUCKET_HEADROOM)
-                    .div_ceil(row_cap.max(1))
+                if rows <= row_cap {
+                    // Fits one statement whatever the key skew (review rv-dload #4).
+                    1
+                } else {
+                    rows.saturating_mul(KEY_BUCKET_HEADROOM)
+                        .div_ceil(row_cap.max(1))
+                }
             })
             .clamp(1, u64::from(MAX_APPLY_KEY_BUCKETS)) as u32;
         let sw = Sweep {
@@ -297,6 +374,125 @@ impl ApplyBacklog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Counts `rows` log rows spread evenly over key buckets; fails a statement reading more
+    /// than `oom_above` rows with `MEM_LIMIT_EXCEEDED`; records every apply request.
+    struct Counted {
+        rows: Option<u64>,
+        oom_above: u64,
+        seen: std::sync::Mutex<Vec<Option<(u32, u32)>>>,
+    }
+
+    impl Counted {
+        fn rows_of(&self, req: &ApplyRequest) -> u64 {
+            let rows = self.rows.unwrap_or(0);
+            match req.key_bucket {
+                None => rows,
+                Some((_, n)) => rows.div_ceil(u64::from(n)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RawApplier for Counted {
+        async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
+            self.seen.lock().unwrap().push(req.key_bucket);
+            let rows = self.rows_of(req);
+            if rows > self.oom_above {
+                return Err(dse_core::Error::Backend(format!(
+                    "{}: {rows} rows",
+                    crate::traits::OOM_ERROR_TAG
+                )));
+            }
+            Ok(ApplyReceipt { rows_applied: rows })
+        }
+
+        async fn count_log_rows(&self, req: &ApplyRequest) -> Result<Option<u64>> {
+            Ok(self.rows.map(|_| self.rows_of(req)))
+        }
+    }
+
+    fn whole_range() -> ApplyRequest {
+        ApplyRequest {
+            table: "T".into(),
+            target: crate::traits::RawTarget::Live,
+            batch_id_from: 1,
+            batch_id_to: 9,
+            epoch_filter: None,
+            min_serial_exclusive: None,
+            job_id: 1,
+            key_bucket: None,
+        }
+    }
+
+    async fn run(a: &Counted, cap: u64) -> (Result<ApplyReceipt>, Vec<Option<(u32, u32)>>, u32) {
+        let checks = std::sync::atomic::AtomicU32::new(0);
+        let r = apply_range_capped(a, &whole_range(), cap, || async {
+            checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+        let seen = a.seen.lock().unwrap().clone();
+        (r, seen, checks.into_inner())
+    }
+
+    fn counted(rows: Option<u64>, oom_above: u64) -> Counted {
+        Counted {
+            rows,
+            oom_above,
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn range_within_the_cap_is_one_statement() {
+        let a = counted(Some(1_000), u64::MAX);
+        let (r, seen, checks) = run(&a, 1_000).await;
+        assert_eq!(r.unwrap().rows_applied, 1_000);
+        assert_eq!(seen, vec![None]);
+        assert_eq!(checks, 1);
+        // An applier that cannot count keeps the single statement.
+        let a = counted(None, u64::MAX);
+        assert_eq!(run(&a, 1).await.1, vec![None]);
+    }
+
+    #[tokio::test]
+    async fn long_range_is_split_into_key_buckets_under_the_cap() {
+        // rv-dload: restore replay and operator doris_log Replay applied the whole range in
+        // one statement. 10k rows under a 1k cap -> ceil(3 * 10k / 1k) = 30 buckets.
+        let a = counted(Some(10_000), 1_000);
+        let (r, seen, checks) = run(&a, 1_000).await;
+        assert!(r.is_ok());
+        assert_eq!(seen.len(), 30);
+        assert_eq!(checks, 30, "the guard runs before every statement");
+        for (i, kb) in seen.iter().enumerate() {
+            assert_eq!(*kb, Some((i as u32, 30)));
+            assert!(
+                a.rows_of(&ApplyRequest {
+                    key_bucket: *kb,
+                    ..whole_range()
+                }) <= 1_000
+            );
+        }
+        // Bounded: never more than MAX_APPLY_KEY_BUCKETS statements per pass.
+        assert_eq!(buckets_for(Some(u64::MAX), 1), MAX_APPLY_KEY_BUCKETS);
+    }
+
+    #[tokio::test]
+    async fn oom_doubles_the_buckets_and_restarts() {
+        // 6k rows under a 5k cap: 4 buckets of 1.5k fail the 1.3k limit, 8 of 750 succeed.
+        let a = counted(Some(6_000), 1_300);
+        let r = apply_range_capped(&a, &whole_range(), 5_000, || async { Ok(()) }).await;
+        assert!(r.is_ok());
+        let seen = a.seen.lock().unwrap().clone();
+        assert_eq!(seen[0], Some((0, 4)));
+        assert_eq!(seen[1], Some((0, 8)));
+        assert_eq!(seen.len(), 1 + 8);
+        // A statement still over the limit at MAX_APPLY_KEY_BUCKETS gives up with the error.
+        let a = counted(Some(u64::MAX / 4), 1);
+        let r = apply_range_capped(&a, &whole_range(), 1, || async { Ok(()) }).await;
+        assert!(crate::traits::is_oom_error(&r.unwrap_err()));
+    }
 
     #[test]
     fn chunks_respect_batch_and_row_caps() {
@@ -407,6 +603,10 @@ mod tests {
         let sw = huge.start_sweep(0, 9, 1);
         assert_eq!(sw.buckets, MAX_APPLY_KEY_BUCKETS);
         assert!(!huge.shrink(sw));
+        // A range within the cap is never split, even above a third of it.
+        let mut fits = ApplyBacklog::restored(0, 9, &[(9, 1_000)]);
+        assert_eq!(fits.start_sweep(0, 9, 1_000).buckets, 1);
+        assert_eq!(fits.start_sweep(0, 9, 999).buckets, 4);
         // Unknown row count (legacy): one statement.
         let mut legacy = ApplyBacklog::restored(0, 9, &[]);
         assert_eq!(legacy.start_sweep(0, 9, 1).buckets, 1);

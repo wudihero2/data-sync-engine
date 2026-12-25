@@ -42,6 +42,7 @@ mod idle_wake;
 pub use apply_cap::{
     APPLY_CAP_GROW_AFTER, DEFAULT_APPLY_MAX_BATCHES, DEFAULT_APPLY_MAX_ROWS,
     MAX_APPLY_CHUNKS_PER_STEP, MAX_APPLY_KEY_BUCKETS, MAX_PERSISTED_APPLY_ENTRIES,
+    apply_range_capped, buckets_for,
 };
 pub mod time_mode;
 
@@ -1050,12 +1051,15 @@ impl CdcStreamJob {
         if self.rewind_apply_barrier.is_some() && !barrier_reached {
             return Ok(false);
         }
-        let applied = if self.applied_batch_id < self.last_batch_id {
+        let (applied, window_done) = if self.applied_batch_id < self.last_batch_id {
             self.apply_pending_batches(barrier_reached).await?
         } else {
-            false
+            (false, false)
         };
-        if barrier_reached && self.applied_batch_id == self.last_batch_id {
+        // The barrier clears once the rewind window's sweep has committed, even if batches
+        // logged since are still unapplied: those are new changes and take the normal capped
+        // path (review rv-dload #3).
+        if barrier_reached && (window_done || self.applied_batch_id == self.last_batch_id) {
             self.rewind_apply_barrier = None;
             self.rewind_barrier_reached = false;
             self.checkpoint_dirty = true;
@@ -1094,7 +1098,8 @@ impl CdcStreamJob {
     /// Apply logged batches to raw in bounded chunks until caught up (see [`apply_cap`]).
     /// `whole`: the rewind window after a barrier, applied up to `last_batch_id` as one key
     /// bucket sweep (every statement covers the whole window for a share of the keys).
-    async fn apply_pending_batches(&mut self, whole: bool) -> Result<bool> {
+    /// Returns `(applied anything, the whole-window sweep committed)`.
+    async fn apply_pending_batches(&mut self, whole: bool) -> Result<(bool, bool)> {
         let mut applied_any = false;
         for _ in 0..MAX_APPLY_CHUNKS_PER_STEP {
             if self.applied_batch_id >= self.last_batch_id {
@@ -1107,7 +1112,7 @@ impl CdcStreamJob {
                 .await?
             else {
                 // Gate is closed for a shadow swap; retry on the next tick after swap opens the gate.
-                return Ok(applied_any);
+                return Ok((applied_any, false));
             };
             drop(timer);
             if self.lease.is_lost() {
@@ -1179,7 +1184,7 @@ impl CdcStreamJob {
                         self.apply_backlog.applied(to_batch);
                         self.checkpoint_dirty = true;
                         if whole {
-                            break;
+                            return Ok((true, true));
                         }
                     }
                 }
@@ -1194,12 +1199,12 @@ impl CdcStreamJob {
                         level = self.apply_backlog.level(),
                         "apply hit Doris memory limit; halving the apply range"
                     );
-                    return Ok(applied_any);
+                    return Ok((applied_any, false));
                 }
                 Err(e) => return Err(e),
             }
         }
-        Ok(applied_any)
+        Ok((applied_any, false))
     }
 
     /// Execute one parallel backlog split pulled by a [`crate::runtime::ReaderRuntime`] worker,

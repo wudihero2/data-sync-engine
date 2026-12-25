@@ -229,6 +229,10 @@ impl RawApplier for CappedRawApplier {
         let _slot = self.slots.acquire().await?;
         self.inner.apply_log_to_raw(req).await
     }
+    /// A read: no write slot.
+    async fn count_log_rows(&self, req: &ApplyRequest) -> Result<Option<u64>> {
+        self.inner.count_log_rows(req).await
+    }
 }
 
 /// [`RawWriter`] whose raw loads hold a `doris:write` slot.
