@@ -162,7 +162,9 @@
 5. **`oracle_cdc` 指定區間與只寫 log（GC-05）**：僅限序號擷取的表；時間擷取的表會被拒絕。
    - `{"mode":"oracle_cdc","from_serial":1200,"to_serial":1500}`：只重讀 `1200..=1500`，寫成新的 log 批次後套用到 raw，不倒轉串流 checkpoint。
    - `to_serial` 省略時預設為目前高水位；大於高水位會被拒絕。單次區間上限 10,000,000 個序號，每次讀 5,000 個（`chunk_serials`，上限 50,000）。
-   - 加上 `"target":"log_only"`：只寫 log、不套用 raw。適合先補 log 再檢查；之後再對那些批次做一次 `doris_log` Replay 套用。
+   - 加上 `"target":"log_only"`：只寫 log、不套用 raw。**表必須先暫停**，否則會被拒絕：執行中的串流每一步都會套用 applied batch 以上的所有 log 批次，replay 寫入的批次也會一起被套用。暫停期間可以檢查 log；要套用時，對那些批次做一次 `doris_log` Replay，或直接恢復串流（恢復後的第一次套用就會包含它們）。
+   - 重播的批次 id 與 log id 都由該 worker 的共用 Snowflake 產生器發出（和串流同一個），批次 id 一定大於 checkpoint 的最後批次，不會與串流的 id 重複。
+   - 表在等待 re-initialization（`DSE-016`）期間，Replay 與 Reconcile（包含排程觸發的）都會被拒絕，和 BatchIncr、Full 一樣；請先完成 DataInit 或 SwitchSource。
    - 沒有 `to_serial` 也沒有 `log_only` 時，行為和以前一樣：倒轉串流重讀。
 
 ### 2.3.1 變更 raw 分區

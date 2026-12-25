@@ -843,7 +843,7 @@ pub struct DynamicPipelineLoader {
 }
 
 /// The identity fields of `tbl` that decide what bootstrap registers (source, mode, tables,
-/// key, column mapping). The capture mode has its own check in the fast path.
+/// key, column mapping, raw partition). The capture mode has its own check in the fast path.
 fn identity_fingerprint(tbl: &dse_server::SyncTableConfig) -> String {
     serde_json::json!({
         "source": tbl.source,
@@ -853,6 +853,8 @@ fn identity_fingerprint(tbl: &dse_server::SyncTableConfig) -> String {
         "uk_cols": tbl.uk_cols,
         "seq_column": tbl.seq_column,
         "number_overrides": tbl.number_overrides,
+        // The DataInit shadow layout is registered at bootstrap (review rv-main #3).
+        "raw_partition": tbl.layout.raw_partition,
     })
     .to_string()
 }
@@ -1916,6 +1918,48 @@ mod tests {
         let b = cb.bounds("lot_hist").await.unwrap();
         assert_eq!(b.log_time_ms, Some(t_raw.timestamp_millis()));
         assert_eq!(b.cdc_serial, Some(400));
+    }
+
+    /// Review rv-main #3: a warm worker reuses a loaded table only while its fingerprint is
+    /// unchanged, and only bootstrap registers the DataInit shadow layout, so the raw partition
+    /// must be part of the fingerprint (the log retention days are not: nothing loaded uses
+    /// them).
+    #[test]
+    fn identity_fingerprint_covers_the_raw_partition() {
+        use dse_core::{PartitionGranularity, RawPartition};
+        let base = SyncTableConfig {
+            name: "lot_hist".into(),
+            source: "ora_mfga".into(),
+            mode: "cdc".into(),
+            src_table: "MFG.LOT_HIST".into(),
+            cdc_table: Some("MFG.LOT_HIST_CDC".into()),
+            uk_cols: vec!["LOT_ID".into(), "TX_TIME".into()],
+            seq_column: None,
+            group_commit: "off".into(),
+            two_phase_commit: false,
+            paused: false,
+            source_columns: vec![],
+            meta_columns: MetaColumnNames::defaults(),
+            meta_columns_version: 1,
+            max_wait_ms: None,
+            tuning: Default::default(),
+            cdc_capture: Default::default(),
+            accept_dst_fallback_risk: false,
+            accept_tied_order_risk: false,
+            layout: Default::default(),
+            number_overrides: Default::default(),
+        };
+        let mut day = base.clone();
+        day.layout.raw_partition = Some(RawPartition::new("TX_TIME", PartitionGranularity::Day));
+        let mut month = day.clone();
+        month.layout.raw_partition =
+            Some(RawPartition::new("TX_TIME", PartitionGranularity::Month));
+        let fps = [&base, &day, &month].map(identity_fingerprint);
+        assert_ne!(fps[0], fps[1]);
+        assert_ne!(fps[1], fps[2]);
+        let mut retention = base.clone();
+        retention.layout.log_retention_days = Some(30);
+        assert_eq!(identity_fingerprint(&retention), fps[0]);
     }
 
     #[tokio::test]

@@ -216,6 +216,7 @@ pub async fn run_reconcile_time(
     table: &str,
     params: &ReconcileParams,
 ) -> Result<TimeReconcileOutcome> {
+    crate::runners::refuse_while_reinit_required(ctx, table, "Reconcile").await?;
     let sides = ctx
         .reconcile
         .clone()

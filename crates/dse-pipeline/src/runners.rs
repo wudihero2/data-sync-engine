@@ -684,7 +684,7 @@ pub async fn run_data_init(
 
 /// Refuse `what` while an approved identity change waits for re-initialization: it would run
 /// from the void position of the old configuration.
-async fn refuse_while_reinit_required(
+pub(crate) async fn refuse_while_reinit_required(
     ctx: &PipelineContext,
     table: &str,
     what: &str,
@@ -967,7 +967,17 @@ async fn replay_cdc_bounded(
     use dse_engine::cdc_replay::{
         CdcRangeReplay, DEFAULT_REPLAY_CHUNK_SERIALS, check_replay_range, replay_cdc_range,
     };
-    let (epoch, hw, _) = cdc_position(ctx, entry).await?;
+    // The running stream applies every logged batch above its applied batch id, so a log-only
+    // Replay into a running stream would be applied at its next step (review rv-main #2).
+    // Require the table to be paused; resuming applies the batches.
+    if params.log_only && ctx.control.load_paused(table).await? != Some(true) {
+        return Err(Error::InvalidInput(format!(
+            "a log_only Replay of {table} needs the table paused first: the running stream \
+             would apply the replayed batches at its next step (resuming it applies them)"
+        )));
+    }
+    let cp = load_checkpoint(ctx, table, &entry.source).await?;
+    let (epoch, hw) = (cp.epoch, cp.hw);
     let to = params.to_serial.unwrap_or(hw);
     if to > hw {
         return Err(Error::InvalidInput(format!(
@@ -994,6 +1004,7 @@ async fn replay_cdc_bounded(
         job_id,
         worker_id: &ctx.worker_id,
         worker_no: worker_no(&ctx.worker_id),
+        batch_floor: cp.last_batch_id,
         now_ms,
         extracted_at_us: i64::try_from(now_ms)
             .unwrap_or(i64::MAX / 1000)
@@ -1058,6 +1069,9 @@ pub async fn run_replay(
     job_id: u64,
 ) -> Result<ReplayOutcome> {
     let mode = ReplayMode::of(params)?;
+    // A Replay re-reads or re-applies in the current epoch, whose position an approved
+    // identity change voided (review rv-main #7).
+    refuse_while_reinit_required(ctx, table, "Replay").await?;
     // Oracle CDC Replay (unbounded) queues a control operation whose executor takes this same
     // lease; the bounded one (`to_serial` / `log_only`) writes log batches itself.
     if mode == ReplayMode::OracleCdc && !is_bounded_cdc_replay(params) {
@@ -1378,6 +1392,9 @@ pub async fn run_reconcile(
     params: &ReconcileParams,
     _job_id: u64,
 ) -> Result<ReconcileOutcome> {
+    // The configured queue table may already be the new one while the checkpoint still
+    // describes the old epoch (review rv-main #7).
+    refuse_while_reinit_required(ctx, table, "Reconcile").await?;
     let sides = ctx
         .reconcile
         .clone()

@@ -525,6 +525,15 @@ impl ControlStore {
         .map(|_| ())
     }
 
+    /// The table's configured pause flag, read directly (never from the poll cache); `None`
+    /// when the table has no configuration record.
+    pub async fn load_paused(&self, table: &str) -> Result<Option<bool>> {
+        match self.config.get(&sync_table_config_key(table)).await? {
+            Some(entry) => decode_paused(table, &entry.value).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// The table's re-initialization marker, read directly (never from the poll cache).
     pub async fn load_reinit(&self, table: &str) -> Result<Option<ReinitRequired>> {
         match self.config.get(&sync_table_config_key(table)).await? {

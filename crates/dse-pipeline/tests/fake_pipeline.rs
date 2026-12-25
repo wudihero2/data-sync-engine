@@ -437,21 +437,45 @@ async fn oracle_cdc_replay_with_an_end_and_a_log_only_target() {
     let old_batches: std::collections::BTreeSet<u64> =
         h.doris.log_rows(T).iter().map(|e| e.batch_id).collect();
 
+    // Review rv-main #2: the running stream applies every logged batch above its applied batch
+    // id, so a log-only Replay is refused until the table is paused.
+    let log_only = ReplayParams {
+        from_serial: Some(3),
+        to_serial: Some(7),
+        log_only: true,
+        extra: serde_json::json!({"chunk_serials": 2}),
+        ..Default::default()
+    };
+    let key = dse_pipeline::control::sync_table_config_key(T);
+    let cfg = h
+        ._cluster
+        .stores
+        .config
+        .put(&key, None, serde_json::json!({"name": T, "paused": false}))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let e = run_replay(&h.ctx, T, &log_only, 20).await.unwrap_err();
+        assert!(e.to_string().contains("needs the table paused"), "{e}");
+    }
+    assert_eq!(
+        h.doris.log_len(T),
+        before,
+        "a refused Replay writes nothing"
+    );
+    h._cluster
+        .stores
+        .config
+        .put(
+            &key,
+            Some(cfg.version),
+            serde_json::json!({"name": T, "paused": true}),
+        )
+        .await
+        .unwrap();
+
     // Log only: serials 3..=7 land in the log as new batches, nothing is applied.
-    let r = run_replay(
-        &h.ctx,
-        T,
-        &ReplayParams {
-            from_serial: Some(3),
-            to_serial: Some(7),
-            log_only: true,
-            extra: serde_json::json!({"chunk_serials": 2}),
-            ..Default::default()
-        },
-        21,
-    )
-    .await
-    .unwrap();
+    let r = run_replay(&h.ctx, T, &log_only, 21).await.unwrap();
     assert_eq!((r.from, r.to, r.rows), (Some(3), Some(7), 5));
     assert!(
         r.summary.contains("in 3 reads") && r.summary.contains("log only"),
@@ -471,6 +495,12 @@ async fn oracle_cdc_replay_with_an_end_and_a_log_only_target() {
     let new_batches: std::collections::BTreeSet<u64> =
         replayed.iter().map(|e| e.batch_id).collect();
     assert_eq!(new_batches.len(), 3, "one batch per non-empty chunk");
+    assert!(
+        new_batches
+            .iter()
+            .all(|b| old_batches.iter().all(|o| b > o)),
+        "replay batches are above the stream's batches"
+    );
     assert!(
         h.doris
             .raw_all(T)
@@ -750,6 +780,64 @@ fn cdc_config_max_wait_resolution_order() {
         3,
     );
     assert_eq!(cfg_tbl.trigger.max_wait, Duration::from_millis(750));
+}
+
+/// Review rv-main #7: while an approved identity change waits for re-initialization, Replay
+/// and Reconcile (manual or scheduled) are refused like BatchIncr and Full: the configured
+/// queue table may already be the new one while the checkpoint describes the old epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_and_reconcile_are_refused_while_reinit_is_required() {
+    use dse_core::identity::{ReinitRequired, ReinitState};
+    let h = harness();
+    let key = dse_pipeline::control::sync_table_config_key(T);
+    h._cluster
+        .stores
+        .config
+        .put(&key, None, serde_json::json!({"name": T, "paused": true}))
+        .await
+        .unwrap();
+    for i in 0..5 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let marker = ReinitRequired {
+        state: ReinitState::Required,
+        fields: vec!["cdc_table".into()],
+        source: "MFGA".into(),
+        approval_id: Some(7),
+        requested_at: None,
+        reset_by_job: None,
+        reset_epoch: None,
+    };
+    h.ctx
+        .control
+        .update_reinit(T, move |_| Ok(Some(marker.clone())))
+        .await
+        .unwrap();
+    for params in [
+        ReplayParams {
+            from_batch: Some(1),
+            ..Default::default()
+        },
+        ReplayParams {
+            from_serial: Some(1),
+            to_serial: Some(3),
+            log_only: true,
+            ..Default::default()
+        },
+        ReplayParams {
+            from_serial: Some(1),
+            ..Default::default()
+        },
+    ] {
+        let e = run_replay(&h.ctx, T, &params, 31).await.unwrap_err();
+        assert!(e.to_string().contains("Replay refused"), "{e}");
+    }
+    // NoSides panics if the reconcile reads anything.
+    let e = run_reconcile(&h.ctx, T, &ReconcileParams::default(), 32)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("Reconcile refused"), "{e}");
+    assert_eq!(h.doris.log_len(T), 0);
 }
 
 /// GC-02: an approved `cdc_table` change points the table at a new queue table whose
