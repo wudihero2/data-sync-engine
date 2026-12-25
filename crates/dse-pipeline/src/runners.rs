@@ -109,6 +109,17 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
             let o = run_rename_meta_columns(ctx, t, p, job_id).await?;
             outcome(spec, o.summary.clone(), o)
         }
+        JobAction::RestoreBackup(_) => {
+            let o = crate::restore::run_restore_backup(ctx, t, job_id).await?;
+            let summary = match (o.replay_from, o.replay_to) {
+                (Some(a), Some(b)) => format!(
+                    "backup of {} ms restored, log batches {a}..={b} replayed ({} rows)",
+                    o.of_swapped_at_ms, o.rows_replayed
+                ),
+                _ => format!("backup of {} ms restored", o.of_swapped_at_ms),
+            };
+            outcome(spec, summary, o)
+        }
         JobAction::Dq(_) | JobAction::Purge(_) => Err(Error::InvalidInput(format!(
             "{} jobs are not run by dse-pipeline",
             spec.kind_name()
@@ -374,6 +385,12 @@ pub async fn run_batch_incr(
         window,
     )
     .await?;
+    // Incremental tables have no stream owner: their rounds run the automatic expiry.
+    if ctx.backup_expiry_due(table)
+        && let Err(e) = crate::restore::expire_backups_now(ctx, table).await
+    {
+        tracing::warn!(table, error = %e, "automatic backup expiry failed; retrying next interval");
+    }
     Ok(BatchIncrOutcome {
         from_ms: r.from_ms,
         to_ms: r.to_ms,
@@ -458,7 +475,13 @@ async fn run_full_with_lease(
     );
     let source = ctx.source(&entry.source)?;
     let (queue, reader) = ctx.private_reader(&entry.source);
-    let swap = receipt_swap(ctx, job_id, cfg.backup_retention, Value::Null);
+    let point = crate::restore::point_before_rebuild(ctx, &entry).await;
+    let swap = receipt_swap(
+        ctx,
+        job_id,
+        cfg.backup_retention,
+        crate::restore::with_point(Value::Null, point.as_ref()),
+    );
     let r = FullJob::run_to_completion(
         &cfg,
         source,
@@ -617,6 +640,7 @@ async fn run_data_init_with_lease(
                 return finish_swapped_incr(ctx, table, &entry.source, &done).await;
             }
             let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
+            let point = crate::restore::point_before_rebuild(ctx, &entry).await;
             let incr = incr_config(ctx, &entry, &BatchIncrParams::default(), job_id, epoch)?;
             let full = full_config(
                 ctx,
@@ -641,7 +665,10 @@ async fn run_data_init_with_lease(
                 ctx,
                 job_id,
                 full.backup_retention,
-                serde_json::json!({ "watermark_ms": w.saturating_sub(overlap) }),
+                crate::restore::with_point(
+                    serde_json::json!({ "watermark_ms": w.saturating_sub(overlap) }),
+                    point.as_ref(),
+                ),
             );
             let (queue, reader) = ctx.private_reader(&entry.source);
             let (receipt, ret) = DataInitIncrJob::run(

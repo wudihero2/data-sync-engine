@@ -21,6 +21,7 @@ pub mod datainit;
 pub mod hooks;
 pub mod ops;
 pub mod probe;
+pub mod restore;
 pub mod runners;
 pub mod schema;
 pub mod source;

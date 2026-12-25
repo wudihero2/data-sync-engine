@@ -208,6 +208,15 @@ pub enum TablesAction {
     Bootstrap {
         name: String,
     },
+    /// File a two-person approval to swap the retained DataInit/Full backup back
+    /// (`RestoreBackup`): under the write gate, then the log batches applied after the
+    /// original swap are replayed. Never swap `__shadow` back by hand.
+    RestoreBackup {
+        name: String,
+        /// Operational reason (required).
+        #[arg(long)]
+        reason: String,
+    },
     /// Set a CDC table's capture mode (`serial` or `time`) and time-capture knobs. Switching
     /// to `time` runs the preflight (created-at index, log `cdc_rowid`) and refuses on failure;
     /// a running CDC stream restarts itself with the new settings within about 30 s.

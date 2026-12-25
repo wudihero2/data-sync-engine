@@ -36,14 +36,71 @@ impl SecretProvider for NoSecrets {
 }
 
 /// FakeDoris cannot rename columns: record the request and return the renamed DDL.
+///
+/// With `expiry` set, plans and executes the automatic expiry of an expired `Shadow` backup
+/// on that FakeDoris (archives are not modelled).
 #[derive(Default)]
 pub struct FakeAdmin {
     pub renames: Mutex<Vec<MetaColumnNames>>,
+    pub expiry: Mutex<Option<Arc<FakeDoris>>>,
+    pub expiry_plans: std::sync::atomic::AtomicUsize,
+    pub expired: Mutex<Vec<String>>,
 }
 #[async_trait]
 impl SinkAdmin for FakeAdmin {
     fn bind(&self, _: &TableDdl) -> Result<()> {
         Ok(())
+    }
+    async fn plan_backup_expiry(
+        &self,
+        table: &str,
+        max_drops: usize,
+    ) -> Result<dse_sink_doris::swap::BackupRotation> {
+        use dse_engine::SwapTarget;
+        self.expiry_plans
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let doris = self.expiry.lock().unwrap().clone();
+        let mut plan = dse_sink_doris::swap::BackupRotation {
+            table: table.into(),
+            ..Default::default()
+        };
+        let Some(doris) = doris else {
+            return Ok(plan);
+        };
+        let now = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        if let Some(m) = doris.shadow_marker(table).await?
+            && m.retention.retain_until_ms <= now
+            && max_drops > 0
+        {
+            plan.drops.push(dse_sink_doris::swap::BackupDrop {
+                table: table.into(),
+                archive: format!("{table}__shadow"),
+                expiry_ms: m.retention.retain_until_ms,
+                reason: "shadow retention expired (automatic expiry)".into(),
+            });
+        }
+        Ok(plan)
+    }
+    async fn execute_backup_rotation(
+        &self,
+        plan: &dse_sink_doris::swap::BackupRotation,
+    ) -> Result<Vec<dse_sink_doris::swap::BackupDrop>> {
+        use dse_engine::SwapTarget;
+        let doris = self.expiry.lock().unwrap().clone();
+        let Some(doris) = doris else {
+            return Ok(Vec::new());
+        };
+        for d in &plan.drops {
+            doris.drop_shadow(&d.table).await?;
+            self.expired.lock().unwrap().push(d.archive.clone());
+        }
+        Ok(plan.drops.clone())
     }
     async fn rename_meta_columns(
         &self,

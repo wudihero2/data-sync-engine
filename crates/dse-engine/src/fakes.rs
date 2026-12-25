@@ -21,9 +21,9 @@ use crate::row::{Datum, Row, RowKey, datum_at, datum_epoch_ms, datums_to_array, 
 use crate::testkit::{LotView, lot_key, lot_row, lot_schema, lot_view};
 use crate::traits::BackupRetention;
 use crate::traits::{
-    ApplyReceipt, ApplyRequest, CdcOp, EngineSource, LogBatch, LogSink, LogWriteReceipt,
-    OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, ShadowMarker, SwapReceipt,
-    SwapTarget, check_rowid_range_limit, rowid_range_truncated,
+    ApplyReceipt, ApplyRequest, CdcOp, EngineSource, LogBatch, LogRangeStats, LogSink,
+    LogWriteReceipt, OOM_ERROR_TAG, RawApplier, RawTarget, RawWriteBatch, RawWriter, RestoreSwap,
+    ShadowMarker, SwapReceipt, SwapTarget, check_rowid_range_limit, rowid_range_truncated,
 };
 use arrow::array::{ArrayRef, Int64Array, StringArray, TimestampMicrosecondArray};
 use async_trait::async_trait;
@@ -1215,6 +1215,8 @@ struct DorisTableState {
     /// Backup marker on Shadow: set by a swap (it travels with the old Live), cleared when a
     /// new Shadow is prepared or the Shadow is dropped.
     shadow_marker: Option<ShadowMarker>,
+    /// `restore_of_ms` of the marker on Shadow: set by [`SwapTarget::restore_backup`].
+    shadow_restore_of: Option<u64>,
 }
 
 impl DorisTableState {
@@ -1445,6 +1447,40 @@ impl FakeDoris {
         g.entry(table.to_string()).or_default().shadow_marker = marker;
     }
 
+    /// Delete `table`'s log rows with `__batch_id <= through` (a log purge).
+    pub fn purge_log_through(&self, table: &str, through: u64) -> usize {
+        let mut g = self.tables.lock().unwrap();
+        let Some(tbl) = g.get_mut(table) else {
+            return 0;
+        };
+        let before = tbl.log.len();
+        tbl.log.retain(|r| r.batch_id > through);
+        before - tbl.log.len()
+    }
+
+    /// Remove one row from `Live` directly (a defect of a rebuilt table, for tests).
+    pub fn remove_live_row(&self, table: &str, key: &RowKey) -> bool {
+        let mut g = self.tables.lock().unwrap();
+        g.get_mut(table)
+            .is_some_and(|t| t.live.remove(key).is_some())
+    }
+
+    /// The rows of `Shadow` that are not deleted (the retained backup after a swap).
+    pub fn shadow_v(&self, table: &str) -> BTreeMap<RowKey, FakeRawRow> {
+        self.tables
+            .lock()
+            .unwrap()
+            .get(table)
+            .and_then(|t| t.shadow.as_ref())
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, r)| !r.is_deleted)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn unsynchronized_swaps(&self) -> usize {
         self.unsynchronized_swaps.load(Ordering::SeqCst)
     }
@@ -1652,6 +1688,33 @@ impl LogSink for FakeDoris {
         Ok(ids.into_iter().map(str::to_string).collect())
     }
 
+    async fn log_range_stats(
+        &self,
+        table: &str,
+        from_exclusive: u64,
+        to_inclusive: u64,
+        epoch: u32,
+    ) -> Result<LogRangeStats> {
+        let g = self.tables.lock().unwrap();
+        let Some(tbl) = g.get(table) else {
+            return Ok(LogRangeStats::default());
+        };
+        let mut out = LogRangeStats::default();
+        for r in tbl
+            .log
+            .iter()
+            .filter(|r| r.batch_id > from_exclusive && r.batch_id <= to_inclusive)
+        {
+            out.rows += 1;
+            let ms = r.created_us.div_euclid(1000);
+            out.min_created_ms = Some(out.min_created_ms.map_or(ms, |m| m.min(ms)));
+            if r.epoch == epoch {
+                out.min_serial = Some(out.min_serial.map_or(r.serial_id, |m| m.min(r.serial_id)));
+            }
+        }
+        Ok(out)
+    }
+
     async fn batch_ids_since(&self, table: &str, since_ms: i64) -> Result<Vec<u64>> {
         let g = self.tables.lock().unwrap();
         let Some(tbl) = g.get(table) else {
@@ -1823,6 +1886,7 @@ impl SwapTarget for FakeDoris {
         let tbl = g.entry(table.to_string()).or_default();
         tbl.shadow = Some(BTreeMap::new());
         tbl.shadow_marker = None;
+        tbl.shadow_restore_of = None;
         self.shadows_prepared.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -1869,6 +1933,7 @@ impl SwapTarget for FakeDoris {
             },
             prepared: true,
         });
+        tbl.shadow_restore_of = None;
         self.swaps_committed.fetch_add(1, Ordering::SeqCst);
         Ok(SwapReceipt {
             table: table.to_string(),
@@ -1882,8 +1947,52 @@ impl SwapTarget for FakeDoris {
         if let Some(tbl) = g.get_mut(table) {
             tbl.shadow = None;
             tbl.shadow_marker = None;
+            tbl.shadow_restore_of = None;
         }
         Ok(())
+    }
+
+    async fn restore_backup(&self, req: &RestoreSwap) -> Result<SwapReceipt> {
+        if self.in_flight_live_writes.load(Ordering::SeqCst) > 0 {
+            self.unsynchronized_swaps.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut g = self.tables.lock().unwrap();
+        let tbl = g.get_mut(&req.table).ok_or(Error::NotFound)?;
+        let marker = tbl
+            .shadow
+            .as_ref()
+            .and(tbl.shadow_marker.as_ref())
+            .ok_or(Error::NotFound)?;
+        let done = tbl.shadow_restore_of == Some(req.of_swapped_at_ms)
+            && marker.retention.swapped_at_ms == req.restored_at_ms;
+        if !done {
+            if marker.retention.table != req.table
+                || marker.retention.swapped_at_ms != req.of_swapped_at_ms
+                || tbl.shadow_restore_of.is_some()
+            {
+                return Err(Error::NotFound);
+            }
+            self.live_generation.fetch_add(1, Ordering::SeqCst);
+            let mut shadow_map = tbl.shadow.take().ok_or(Error::NotFound)?;
+            std::mem::swap(&mut tbl.live, &mut shadow_map);
+            tbl.shadow = Some(shadow_map);
+            tbl.shadow_marker = Some(ShadowMarker {
+                retention: BackupRetention {
+                    table: req.table.clone(),
+                    swapped_at_ms: req.restored_at_ms,
+                    retain_until_ms: req.restored_at_ms.saturating_add(req.retention_ms),
+                },
+                prepared: false,
+            });
+            tbl.shadow_restore_of = Some(req.of_swapped_at_ms);
+            self.swaps_committed.fetch_add(1, Ordering::SeqCst);
+        }
+        let count = |m: &BTreeMap<RowKey, FakeRawRow>| m.values().filter(|r| !r.is_deleted).count();
+        Ok(SwapReceipt {
+            table: req.table.clone(),
+            live_rows_after_swap: count(&tbl.live) as u64,
+            backup_rows_in_shadow: tbl.shadow.as_ref().map_or(0, count) as u64,
+        })
     }
 
     async fn shadow_marker(&self, table: &str) -> Result<Option<ShadowMarker>> {
