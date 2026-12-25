@@ -690,6 +690,7 @@ pub fn key_reconcile_limits(
             .map_or(d.mass_delete_fraction, |p| f64::from(p) / 1000.0),
         mass_delete_max: cfg.mass_delete_max.unwrap_or(d.mass_delete_max),
         dry_run: cfg.report_only || params.dry_run,
+        preview: params.dry_run,
         repair_missing: cfg.repair_missing,
     };
     limits.validate()?;
@@ -1162,10 +1163,19 @@ mod tests {
         assert_eq!((l.slices, l.mass_delete_max), (3, 500));
         assert!((l.mass_delete_fraction - 0.02).abs() < 1e-9);
         assert!(!l.dry_run);
+        let once = key_reconcile_limits(&cfg, &KeyReconcileParams { dry_run: true }).unwrap();
         assert!(
-            key_reconcile_limits(&cfg, &KeyReconcileParams { dry_run: true })
-                .unwrap()
-                .dry_run
+            once.dry_run && once.preview,
+            "a one-off dry run holds the cursor"
+        );
+        let report_only = dse_server::KeyReconcileSpec {
+            report_only: true,
+            ..cfg.clone()
+        };
+        let sched = key_reconcile_limits(&report_only, &KeyReconcileParams::default()).unwrap();
+        assert!(
+            sched.dry_run && !sched.preview,
+            "report_only walks the slices"
         );
         let mut rep = KeyReconReport {
             table: "orders".into(),

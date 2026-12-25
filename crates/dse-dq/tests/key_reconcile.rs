@@ -601,3 +601,49 @@ async fn scattered_deletes_in_a_truncated_slice_are_still_repaired() {
         }));
     }
 }
+
+/// Review rv-delrep #3: a one-off preview (`dry_run` job parameter) must not move the
+/// persisted cursor, or the next real run skips the previewed slice for a whole cycle. A
+/// permanent `report_only` schedule still walks the slices.
+#[tokio::test]
+async fn a_one_off_preview_holds_the_cursor_and_the_next_run_repairs_that_slice() {
+    let s = int_spec();
+    let (src, raw) = world(&s, 7_000);
+    // Find slice 0 of a 7-slice cycle, then delete a row inside it.
+    let g = gate();
+    let preview = KeyReconLimits {
+        dry_run: true,
+        preview: true,
+        ..limits(7)
+    };
+    let start = KeyReconCursor::default();
+    src.delete(&k(3));
+    let (rep, held) = run_key_reconcile(&s, &src, &raw, &g, &stamp(), &preview, &start)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep.slice, rep.candidates, rep.deleted),
+        (0, 1, 0),
+        "{}",
+        rep.summary()
+    );
+    assert_eq!(held, start, "a preview returns the cursor it was given");
+    let (rep, next) = run_key_reconcile(&s, &src, &raw, &g, &stamp(), &limits(7), &held)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rep.slice, rep.deleted),
+        (0, 1),
+        "the real run repairs slice 0"
+    );
+    assert_eq!(next.next_slice, 1);
+    // report_only (dry_run without preview) advances.
+    let report_only = KeyReconLimits {
+        dry_run: true,
+        ..limits(7)
+    };
+    let (_, after) = run_key_reconcile(&s, &src, &raw, &g, &stamp(), &report_only, &next)
+        .await
+        .unwrap();
+    assert_eq!(after.next_slice, 2);
+}

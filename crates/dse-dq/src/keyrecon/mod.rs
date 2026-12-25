@@ -398,6 +398,11 @@ pub struct KeyReconLimits {
     pub mass_delete_max: u64,
     /// Report only: never write.
     pub dry_run: bool,
+    /// One-off preview (the job's `dry_run` parameter): report only and hand back the cursor
+    /// unchanged, so the next real run still covers this slice. A permanent `report_only`
+    /// schedule sets only `dry_run` and walks the slices.
+    #[serde(default)]
+    pub preview: bool,
     /// Re-pull keys Oracle has and `raw` lacks (handled by the caller).
     pub repair_missing: bool,
 }
@@ -409,6 +414,7 @@ impl Default for KeyReconLimits {
             mass_delete_fraction: 0.05,
             mass_delete_max: 10_000,
             dry_run: false,
+            preview: false,
             repair_missing: false,
         }
     }

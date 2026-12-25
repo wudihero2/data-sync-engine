@@ -114,8 +114,27 @@ pub fn guard_trip(
 /// Run one key reconcile slice: compare, drill down, re-confirm, soft-delete.
 ///
 /// Returns the report and the cursor to persist (advanced by one slice unless the guard
-/// tripped). Writes go through `gate` with shared permits owned by `stamp.worker`.
+/// tripped; a [`KeyReconLimits::preview`] returns `cursor` unchanged). Writes go through
+/// `gate` with shared permits owned by `stamp.worker`.
 pub async fn run_key_reconcile(
+    spec: &KeyReconSpec,
+    source: &dyn KeySourceSide,
+    raw: &dyn KeyRawSide,
+    gate: &WriteGate,
+    stamp: &DeleteStamp,
+    limits: &KeyReconLimits,
+    cursor: &KeyReconCursor,
+) -> Result<(KeyReconReport, KeyReconCursor)> {
+    if limits.preview && !limits.dry_run {
+        return Err(Error::InvalidInput(
+            "a key reconcile preview is a dry run".into(),
+        ));
+    }
+    let (rep, next) = run_slice(spec, source, raw, gate, stamp, limits, cursor).await?;
+    Ok((rep, if limits.preview { cursor.clone() } else { next }))
+}
+
+async fn run_slice(
     spec: &KeyReconSpec,
     source: &dyn KeySourceSide,
     raw: &dyn KeyRawSide,
