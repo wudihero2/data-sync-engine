@@ -230,7 +230,7 @@ fn workload(c: &oracle::Connection, t: &str, rekey: bool) {
             .unwrap();
         if i % 5 == 4 {
             c.commit().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     c.commit().unwrap();
@@ -436,14 +436,26 @@ async fn body(
     eprintln!("streams started at {:?}", Instant::now());
 
     // The late transaction opens first and commits after the fast path has passed its rows.
-    let (e2, tu2) = (Arc::clone(&env), tu.clone());
+    // Hold stays well above safety_lag (1 s) + poll_interval (200 ms) so the fast path advances
+    // past the uncommitted row and the minute-bucket sweep must backfill it.
+    let late_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (e2, tu2, late_open2) = (Arc::clone(&env), tu.clone(), Arc::clone(&late_open));
     let late = std::thread::spawn(move || {
         let c = owner_conn(&e2);
         c.execute(&sql(INS, &tu2), &[&9_001_i64, &"LATE", &"LATE", &4_200_i64])
             .unwrap();
-        std::thread::sleep(Duration::from_secs(8));
+        late_open2.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(3));
         c.commit().unwrap();
     });
+    let wait_late = Instant::now();
+    while !late_open.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            wait_late.elapsed() < Duration::from_secs(15),
+            "late transaction did not open"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let (e2, tu2, tb2, ts2) = (Arc::clone(&env), tu.clone(), tb.clone(), ts.clone());
     tokio::task::spawn_blocking(move || {
         let c = owner_conn(&e2);
@@ -725,29 +737,59 @@ async fn data_init_body(env: Arc<Env>, doris: Doris, db: String, tz: String, td:
     let stream = tokio::spawn(async move { h2.run(&ctx2).await });
 
     // Writes during the rebuild: updates of seed rows, new rows, deletes, and one transaction
-    // that opens before the snapshot and commits a few seconds into the rebuild.
-    let (e2, td2) = (Arc::clone(&env), td.clone());
+    // that opens before the snapshot and commits a few seconds into the rebuild. Runs until
+    // DataInit finishes so concurrent writes span the entire rebuild without trailing sleeps.
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (e2, td2, ready2, stop2) = (
+        Arc::clone(&env),
+        td.clone(),
+        Arc::clone(&ready),
+        Arc::clone(&stop),
+    );
     let writer = std::thread::spawn(move || {
+        use std::sync::atomic::Ordering;
         let c = owner_conn(&e2);
-        let long = owner_conn(&e2);
-        long.execute(&sql(UPD, &td2), &[&"LONG", &7_777_i64, &5_i64])
+        let mut long = Some(owner_conn(&e2));
+        long.as_ref()
+            .unwrap()
+            .execute(&sql(UPD, &td2), &[&"LONG", &7_777_i64, &5_i64])
             .unwrap();
-        for i in 0..40_i64 {
+        let mut i = 0_i64;
+        while (!stop2.load(Ordering::SeqCst) && i < 200) || i <= 10 {
             c.execute(&sql(UPD, &td2), &[&"RUN", &(i * 3), &(i * 2 % 100)])
                 .unwrap();
             c.execute(&sql(INS, &td2), &[&(500 + i), &"NEW", &"NEW", &i])
                 .unwrap();
-            if i % 4 == 3 {
+            if i < 40 && i % 4 == 3 {
                 c.execute(&sql(DEL, &td2), &[&(90 + i / 4)]).unwrap();
             }
             c.commit().unwrap();
-            if i == 10 {
-                long.commit().unwrap();
+            if i == 0 {
+                ready2.store(true, Ordering::SeqCst);
             }
-            std::thread::sleep(Duration::from_millis(250));
+            if i == 10
+                && let Some(l) = long.take()
+            {
+                l.commit().unwrap();
+            }
+            i += 1;
+            if (!stop2.load(Ordering::SeqCst) && i < 200) || i <= 10 {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        if let Some(l) = long.take() {
+            l.commit().unwrap();
         }
     });
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let wait_ready = Instant::now();
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            wait_ready.elapsed() < Duration::from_secs(15),
+            "DataInit writer did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let di_started = Instant::now();
     let out = dse_pipeline::runners::run_data_init(
         &ctx,
@@ -757,6 +799,7 @@ async fn data_init_body(env: Arc<Env>, doris: Doris, db: String, tz: String, td:
     )
     .await
     .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
     eprintln!("DataInit {out:?} in {:?}", di_started.elapsed());
     assert_eq!((out.target, out.captured_serial), ("cdc", None));
     tokio::task::spawn_blocking(move || writer.join().unwrap())
@@ -974,23 +1017,47 @@ async fn restore_body(env: Arc<Env>, doris: Doris, db: String, tz: String, tr: S
         .unwrap();
     assert!(!doris_rows(&doris, &view).await.contains_key(&3));
 
-    // The source keeps writing while the restore runs.
-    let (e2, tr2) = (Arc::clone(&env), tr.clone());
+    // The source keeps writing while the restore runs, stopping once the restore finishes.
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (e2, tr2, ready2, stop2) = (
+        Arc::clone(&env),
+        tr.clone(),
+        Arc::clone(&ready),
+        Arc::clone(&stop),
+    );
     let writer = std::thread::spawn(move || {
+        use std::sync::atomic::Ordering;
         let c = owner_conn(&e2);
-        for i in 0..8_i64 {
-            c.execute(&sql(UPD, &tr2), &[&"DURING", &(i + 500), &(20 + i)])
+        let mut i = 0_i64;
+        while (!stop2.load(Ordering::SeqCst) && i < 100) || i < 2 {
+            c.execute(&sql(UPD, &tr2), &[&"DURING", &(i + 500), &(20 + i % 20)])
                 .unwrap();
             c.execute(&sql(INS, &tr2), &[&(200 + i), &"DUR", &"DUR", &i])
                 .unwrap();
             c.commit().unwrap();
-            std::thread::sleep(Duration::from_millis(250));
+            if i == 0 {
+                ready2.store(true, Ordering::SeqCst);
+            }
+            i += 1;
+            if (!stop2.load(Ordering::SeqCst) && i < 100) || i < 2 {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     });
+    let wait_ready = Instant::now();
+    while !ready.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            wait_ready.elapsed() < Duration::from_secs(15),
+            "restore writer did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let t0 = Instant::now();
     let restored = dse_pipeline::restore::run_restore_backup(&ctx, &table, 78)
         .await
         .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
     eprintln!("RestoreBackup {restored:?} in {:?}", t0.elapsed());
     assert!(restored.replay_from.is_some() && restored.rows_replayed > 0);
     tokio::task::spawn_blocking(move || writer.join().unwrap())
@@ -1702,6 +1769,7 @@ fn migrate_writer(
     env: Arc<Env>,
     t: String,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    written: Arc<std::sync::atomic::AtomicI64>,
 ) -> std::thread::JoinHandle<i64> {
     std::thread::spawn(move || {
         use std::sync::atomic::Ordering;
@@ -1727,6 +1795,7 @@ fn migrate_writer(
             }
             c.commit().unwrap();
             n += 1;
+            written.store(n, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(40));
         }
         n
@@ -1870,7 +1939,7 @@ async fn migrate_body(
     tm: String,
     drop_at_swap: bool,
 ) {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     let (ctx, src, notifier) = live_ctx(&env, &doris, &tz).await;
     let mut ctx = ctx;
     ctx.settings.config_watch_interval = Duration::from_secs(1);
@@ -1946,13 +2015,44 @@ async fn migrate_body(
     let stream = tokio::spawn(async move { h2.run(&ctx2).await });
 
     let stop = Arc::new(AtomicBool::new(false));
-    let writer = migrate_writer(Arc::clone(&env), tm.clone(), Arc::clone(&stop));
+    let written = Arc::new(AtomicI64::new(0));
+    let writer = migrate_writer(
+        Arc::clone(&env),
+        tm.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&written),
+    );
     let on_oracle = |f: fn(&oracle::Connection, &str)| {
         let (e2, t2) = (Arc::clone(&env), tm.clone());
         tokio::task::spawn_blocking(move || f(&owner_conn(&e2), &t2))
     };
+    let view = format!("`{db}_v`.`{table}`");
+    let log_sql = format!("SELECT COUNT(*) FROM `{db}`.`{table}_log`");
+    let log_count = || {
+        let (doris, sql) = (doris.clone(), log_sql.clone());
+        async move {
+            doris.query(&sql).await.unwrap()[0]
+                .get::<i64, _>(0)
+                .unwrap()
+        }
+    };
+    let oracle_count = |q: String| {
+        let e2 = Arc::clone(&env);
+        tokio::task::spawn_blocking(move || owner_conn(&e2).query_row_as::<i64>(&q, &[]).unwrap())
+    };
 
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Wait until serial capture has replicated initial rows into both Doris log and raw_v.
+    let t0 = Instant::now();
+    loop {
+        if log_count().await >= 10 && !doris_rows(&doris, &view).await.is_empty() {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "{tm}: serial capture did not land initial rows"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     // 2. The DBA indexes the queue table (old trigger still writing SERIAL_ID).
     on_oracle(dba_prepare_queue).await.unwrap();
     let dry = dse_pipeline::time_preflight_checks(&src, &doris, &time_spec)
@@ -1963,14 +2063,50 @@ async fn migrate_body(
             .all(|i| i.outcome == dse_pipeline::PreflightOutcome::Ok),
         "after the DBA's index every check passes: {dry:?}"
     );
-    tokio::time::sleep(Duration::from_secs(4)).await;
+    // Wait until serial capture replicates new rows after the DBA's index DDL.
+    let before_log = log_count().await;
+    let t0 = Instant::now();
+    while log_count().await < before_log + 10 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "{tm}: serial capture stalled after dba_prepare_queue"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     // 3. The DBA swaps the trigger: from now on the queue rows have no SERIAL_ID. The serial
     //    stream sees nothing new; the rows exist only for time capture.
     on_oracle(dba_swap_trigger).await.unwrap();
     if drop_at_swap {
         on_oracle(dba_drop_serial).await.unwrap();
     }
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // Wait until the new trigger has written rows that only time capture can read.
+    let before_cdc = oracle_count(format!("SELECT COUNT(*) FROM {tm}_CDC"))
+        .await
+        .unwrap();
+    let t0 = Instant::now();
+    loop {
+        let ready = if drop_at_swap {
+            oracle_count(format!("SELECT COUNT(*) FROM {tm}_CDC"))
+                .await
+                .unwrap()
+                >= before_cdc + 15
+        } else {
+            oracle_count(format!(
+                "SELECT COUNT(*) FROM {tm}_CDC WHERE SERIAL_ID IS NULL"
+            ))
+            .await
+            .unwrap()
+                >= 15
+        };
+        if ready {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "{tm}: post-swap queue rows were not written"
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
     // 4. The capture mode is switched (approved): the running stream restarts and rebaselines.
     spec.cdc_capture = capture();
     *watch.spec.lock().unwrap() = spec.clone();
@@ -1985,14 +2121,31 @@ async fn migrate_body(
     }
     eprintln!("capture switched after {:?}", switched.elapsed());
     assert!(ctx.table(&table).unwrap().cdc_capture.mode == dse_core::CdcCaptureMode::Time);
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // Wait until time capture persists its checkpoint and replicates post-switch writes while
+    // the writer is still active.
+    let before_log = log_count().await;
+    let before_writes = written.load(Ordering::SeqCst);
+    let t0 = Instant::now();
+    loop {
+        let cp_ready = ctx.checkpoint(&table).await.unwrap().time_capture.is_some();
+        if cp_ready
+            && written.load(Ordering::SeqCst) >= before_writes + 15
+            && log_count().await >= before_log + 10
+        {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "{tm}: time capture did not replicate post-switch rows"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     stop.store(true, Ordering::SeqCst);
     let writes = tokio::task::spawn_blocking(move || writer.join().unwrap())
         .await
         .unwrap();
     eprintln!("{writes} source writes");
 
-    let view = format!("`{db}_v`.`{table}`");
     converge_to_source(&env, &doris, &view, &tm, 60).await;
     let cp = ctx.checkpoint(&table).await.unwrap();
     assert_eq!(cp.epoch, 1, "serial -> time is one rebaseline");
