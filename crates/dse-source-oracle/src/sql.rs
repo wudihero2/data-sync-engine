@@ -60,10 +60,16 @@ pub fn padded_batches_cloned<'a, T: Clone>(
         })
 }
 
-/// Typed SQL bind parameter.
+/// Typed SQL bind parameter. Build string binds with [`BindValue::text_for`] (by the column's
+/// type) or [`BindValue::rowid`]; see `binds.rs` for their fixed Oracle types.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BindValue {
+    /// A `VARCHAR2` / `CHAR` column value (`VARCHAR2(4000 CHAR)`).
     String(String),
+    /// An `NVARCHAR2` / `NCHAR` column value (`NVARCHAR2(4000 CHAR)`).
+    NString(String),
+    /// A ROWID string for `CHARTOROWID` (`VARCHAR2(64 CHAR)`).
+    Rowid(String),
     Int(i64),
     Uint(u64),
     Float(f64),
@@ -71,6 +77,39 @@ pub enum BindValue {
 }
 
 impl BindValue {
+    /// An index split bound of a column of type `ty`. A string column's bound is bound as a
+    /// string of the column's kind ([`BindValue::text_for`]: `NVARCHAR2` for `NVARCHAR2` /
+    /// `NCHAR`), never parsed as a timestamp or number; other columns use [`Self::from_json`].
+    pub fn index_bound(
+        v: &Value,
+        ty: &OracleColumnType,
+        table: &str,
+        column: &str,
+    ) -> Result<Self> {
+        let string_column = matches!(
+            ty,
+            OracleColumnType::Varchar2 { .. }
+                | OracleColumnType::NVarchar2 { .. }
+                | OracleColumnType::Char { .. }
+                | OracleColumnType::NChar { .. }
+        );
+        if !string_column {
+            return Self::from_json(v);
+        }
+        let text = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            other => {
+                return Err(Error::InvalidInput(format!(
+                    "unsupported bound for string split column {table}.{column}: {other}"
+                )));
+            }
+        };
+        Self::text_for(ty, text, table, column)
+    }
+
+    /// A bound of a non-string column: numbers by their JSON type, ISO-8601 strings as
+    /// timestamps. A string that is not a timestamp is a `VARCHAR2` string.
     pub fn from_json(v: &Value) -> Result<Self> {
         match v {
             Value::String(s) => {
@@ -81,7 +120,12 @@ impl BindValue {
                 if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
                     return Ok(Self::Timestamp(ndt));
                 }
-                Ok(Self::String(s.clone()))
+                Self::text_for(
+                    &OracleColumnType::Varchar2 { byte_len: 4000 },
+                    s.clone(),
+                    "(index split)",
+                    "(bound)",
+                )
             }
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
@@ -151,6 +195,11 @@ pub fn format_select_list(columns: &[ReadColumn]) -> Result<String> {
     Ok(items.join(", "))
 }
 
+/// `OWNER.TABLE` for error messages (never SQL).
+fn table_label(owner: &str, table: &str) -> String {
+    [owner, table].join(".")
+}
+
 /// Build a snapshot query for a `SplitPayload::RowId`, `Index`, or `Null`.
 ///
 /// Half-open bounds (`>= lower AND < upper`), omitting unbounded ends (`None`).
@@ -169,11 +218,11 @@ pub fn build_snapshot_query(
     match payload {
         SplitPayload::RowId { lower, upper } => {
             if let Some(lo) = lower {
-                binds.push(BindValue::String(lo.clone()));
+                binds.push(BindValue::rowid(lo.clone())?);
                 preds.push(format!("ROWID >= CHARTOROWID(:{})", binds.len()));
             }
             if let Some(hi) = upper {
-                binds.push(BindValue::String(hi.clone()));
+                binds.push(BindValue::rowid(hi.clone())?);
                 preds.push(format!("ROWID < CHARTOROWID(:{})", binds.len()));
             }
         }
@@ -183,12 +232,23 @@ pub fn build_snapshot_query(
             upper,
         } => {
             let col = quote_ident(column)?;
+            // The bound's bind type comes from the split column's type (review C2).
+            let what = table_label(owner, table);
+            let ty = &columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(column))
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "index split column {column} of {what} is not a read column"
+                    ))
+                })?
+                .oracle_type;
             if let Some(lo) = lower {
-                binds.push(BindValue::from_json(lo)?);
+                binds.push(BindValue::index_bound(lo, ty, &what, column)?);
                 preds.push(format!("{col} >= :{}", binds.len()));
             }
             if let Some(hi) = upper {
-                binds.push(BindValue::from_json(hi)?);
+                binds.push(BindValue::index_bound(hi, ty, &what, column)?);
                 preds.push(format!("{col} < :{}", binds.len()));
             }
         }
@@ -990,10 +1050,19 @@ mod tests {
         );
         assert_eq!(binds.len(), 1);
 
+        let mut txn_cols = cols.clone();
+        txn_cols.push(ReadColumn {
+            name: "TXN_ID".into(),
+            oracle_type: OracleColumnType::Number {
+                precision: Some(12),
+                scale: Some(0),
+            },
+            arrow_type: DataType::Int64,
+        });
         let (sql2, binds2) = build_snapshot_query(
             "mfg",
             "prod_txn",
-            &cols,
+            &txn_cols,
             Some("p_2026_01"),
             &SplitPayload::Index {
                 column: "TXN_ID".into(),
@@ -1004,7 +1073,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sql2,
-            "SELECT \"LOT_ID\", \"SEQ_NO\" FROM \"MFG\".\"PROD_TXN\" PARTITION (\"P_2026_01\") WHERE \"TXN_ID\" >= :1 AND \"TXN_ID\" < :2"
+            "SELECT \"LOT_ID\", \"SEQ_NO\", \"TXN_ID\" FROM \"MFG\".\"PROD_TXN\" PARTITION (\"P_2026_01\") WHERE \"TXN_ID\" >= :1 AND \"TXN_ID\" < :2"
         );
         assert_eq!(binds2, vec![BindValue::Int(100), BindValue::Int(200)]);
 
@@ -1259,7 +1328,12 @@ mod tests {
 
     #[test]
     fn index_split_binds_dates_strings_and_numbers() {
-        let cols = rc(&["A"]);
+        let mut cols = rc(&["A"]);
+        cols.push(ReadColumn {
+            name: "UPDATED_AT".into(),
+            oracle_type: OracleColumnType::Date,
+            arrow_type: DataType::Utf8,
+        });
         let (sql, binds) = build_snapshot_query(
             "mfg",
             "t",
@@ -1274,7 +1348,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             sql,
-            "SELECT \"A\" FROM \"MFG\".\"T\" WHERE \"UPDATED_AT\" >= :1 AND \"UPDATED_AT\" < :2"
+            "SELECT \"A\", \"UPDATED_AT\" FROM \"MFG\".\"T\" WHERE \"UPDATED_AT\" >= :1 AND \"UPDATED_AT\" < :2"
         );
         assert!(matches!(binds[0], BindValue::Timestamp(_)));
         assert_eq!(binds[1], BindValue::String("LOT-9".into()));
@@ -1288,6 +1362,72 @@ mod tests {
         );
         assert!(BindValue::from_json(&json!(null)).is_err());
         assert!(BindValue::from_json(&json!([1])).is_err());
+    }
+
+    /// Review C2: an index split on an `NVARCHAR2` / `NCHAR` column binds its bounds as
+    /// `NVARCHAR2` (lossless on a non-Unicode database charset); `VARCHAR2` / `CHAR` bounds stay
+    /// `VARCHAR2` and are never parsed as timestamps; ROWID bounds are ROWID binds.
+    #[test]
+    fn index_split_bounds_bind_by_the_split_column_type() {
+        let col = |name: &str, oracle_type| ReadColumn {
+            name: name.into(),
+            oracle_type,
+            arrow_type: DataType::Utf8,
+        };
+        let cols = vec![
+            col("NV", OracleColumnType::NVarchar2 { char_len: 20 }),
+            col("NC", OracleColumnType::NChar { char_len: 4 }),
+            col("V", OracleColumnType::Varchar2 { byte_len: 20 }),
+            col("C", OracleColumnType::Char { byte_len: 4 }),
+        ];
+        let bounds = |column: &str| {
+            build_snapshot_query(
+                "mfg",
+                "t",
+                &cols,
+                None,
+                &SplitPayload::Index {
+                    column: column.into(),
+                    lower: Some(json!("中α")),
+                    upper: Some(json!("2026-03-08T02:30:00")),
+                },
+            )
+            .map(|(_, b)| b)
+        };
+        for c in ["NV", "nc"] {
+            assert_eq!(
+                bounds(c).unwrap(),
+                vec![
+                    BindValue::NString("中α".into()),
+                    BindValue::NString("2026-03-08T02:30:00".into())
+                ],
+                "{c}"
+            );
+        }
+        for c in ["V", "C"] {
+            assert_eq!(
+                bounds(c).unwrap(),
+                vec![
+                    BindValue::String("中α".into()),
+                    BindValue::String("2026-03-08T02:30:00".into())
+                ],
+                "{c}"
+            );
+        }
+        let err = bounds("MISSING").unwrap_err().to_string();
+        assert!(err.contains("MISSING"), "{err}");
+        let (_, rid) = build_snapshot_query(
+            "mfg",
+            "t",
+            &cols,
+            None,
+            &SplitPayload::RowId {
+                lower: Some("AAAS1aAAEAAAAADAAA".into()),
+                upper: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(rid, vec![BindValue::Rowid("AAAS1aAAEAAAAADAAA".into())]);
     }
 
     #[test]

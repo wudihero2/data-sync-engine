@@ -26,7 +26,10 @@ mod sql_guard_builders;
 pub mod types;
 pub mod tz;
 
-pub use binds::{IDENT_BIND_BYTES, IdentBind, TEXT_BIND_BYTES, TextBind};
+pub use binds::{
+    IDENT_BIND_CHARS, IdentBind, NTextBind, ROWID_BIND_CHARS, RowidBind, TEXT_BIND_CHARS,
+    TEXT_BIND_MAX_BYTES, TextBind, check_text_len, is_national,
+};
 pub use config::{OracleCheckout, OracleConfig, OracleConn, OracleConnector, OracleSession};
 pub use dict::{DictLevel, DictResolver, DictView};
 pub use metadata::{ColumnMeta, IndexMeta, PartitionMeta, TableMeta, TableStats};

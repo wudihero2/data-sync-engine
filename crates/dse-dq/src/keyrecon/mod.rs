@@ -50,6 +50,7 @@ use async_trait::async_trait;
 use dse_core::meta_columns::MetaColumnNames;
 use dse_core::{Error, Result};
 use dse_engine::write_gate::WriteGuard;
+use dse_source_oracle::types::OracleColumnType;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -241,6 +242,10 @@ pub struct KeyReconSpec {
     pub kinds: Vec<KeyKind>,
     pub norm_opts: NormOptions,
     pub meta_columns: MetaColumnNames,
+    /// Oracle types of `key_columns` (same order), set by [`Self::with_oracle_key_types`]. The
+    /// Oracle side binds a string key by it (`NVARCHAR2` for an `NVARCHAR2` column, review C1)
+    /// and refuses to bind a string key while it is unset.
+    pub oracle_key_types: Option<Vec<OracleColumnType>>,
 }
 
 impl KeyReconSpec {
@@ -271,11 +276,41 @@ impl KeyReconSpec {
             kinds,
             norm_opts,
             meta_columns,
+            oracle_key_types: None,
         })
     }
 
-    /// The key part of a DQ table spec.
-    pub fn from_dq_spec(spec: &TableDqSpec) -> Result<Self> {
+    /// Attach the Oracle types of the key columns (looked up by name, case-insensitive); errs
+    /// when a key column has none.
+    pub fn with_oracle_key_types(
+        mut self,
+        key_types: &[(String, OracleColumnType)],
+    ) -> Result<Self> {
+        let types = self
+            .key_columns
+            .iter()
+            .map(|c| {
+                key_types
+                    .iter()
+                    .find(|(n, _)| n.eq_ignore_ascii_case(&c.name))
+                    .map(|(_, t)| t.clone())
+                    .ok_or_else(|| {
+                        Error::InvalidInput(format!(
+                            "key reconcile: no Oracle type for key column {}",
+                            c.name
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.oracle_key_types = Some(types);
+        Ok(self)
+    }
+
+    /// The key part of a DQ table spec, with the key columns' Oracle types.
+    pub fn from_dq_spec(
+        spec: &TableDqSpec,
+        oracle_key_types: &[(String, OracleColumnType)],
+    ) -> Result<Self> {
         Self::new(
             spec.table_name.clone(),
             (&spec.oracle_owner, &spec.oracle_table),
@@ -283,7 +318,8 @@ impl KeyReconSpec {
             spec.uk_columns.clone(),
             spec.norm_opts.clone(),
             spec.meta_columns.clone(),
-        )
+        )?
+        .with_oracle_key_types(oracle_key_types)
     }
 
     pub fn leading_kind(&self) -> KeyKind {

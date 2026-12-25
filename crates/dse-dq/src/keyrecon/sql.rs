@@ -18,10 +18,38 @@ use dse_core::meta_columns::MetaColumn;
 use dse_core::sql_literal::{datetime_literal, string_literal};
 use dse_core::{Error, Result};
 use dse_source_oracle::config::quote_ident as quote_oracle_ident;
-use dse_source_oracle::sql::{IN_BIND_BUCKETS, SqlQuery};
+use dse_source_oracle::sql::{BindValue, IN_BIND_BUCKETS, SqlQuery};
 
-/// Oracle bind of a key reconcile statement (key values, segment ids, row limits).
-pub type KeyBinds = Vec<KeyVal>;
+/// Oracle binds of a key reconcile statement (key values, segment ids, row limits).
+pub type KeyBinds = Vec<BindValue>;
+
+/// The Oracle bind of key column `idx`'s value: an integer as `i64`, a string by the column's
+/// Oracle type ([`BindValue::text_for`]: `NVARCHAR2` for an `NVARCHAR2` key, review C1). Errs
+/// when the spec has no Oracle key types or the value does not fit the bind.
+fn oracle_key_bind(spec: &KeyReconSpec, idx: usize, v: &KeyVal) -> Result<BindValue> {
+    match v {
+        KeyVal::Int(i) => Ok(BindValue::Int(*i)),
+        KeyVal::Str(s) => {
+            let ty = spec
+                .oracle_key_types
+                .as_ref()
+                .and_then(|t| t.get(idx))
+                .ok_or_else(|| {
+                    Error::InvalidInput(format!(
+                        "key reconcile on {}.{}: Oracle type of key column {idx} unknown, \
+                         cannot choose the string bind",
+                        spec.oracle_owner, spec.oracle_table
+                    ))
+                })?;
+            BindValue::text_for(
+                ty,
+                s.clone(),
+                &format!("{}.{}", spec.oracle_owner, spec.oracle_table),
+                &spec.key_columns[idx].name,
+            )
+        }
+    }
+}
 
 /// The PK index hint by its key column list: `INDEX_FFS` for the whole key space,
 /// `INDEX_RS_ASC` for a bounded range.
@@ -63,11 +91,11 @@ fn oracle_range_pred(
     let k = quote_oracle_ident(&spec.key_columns[0].name)?;
     let mut preds = Vec::new();
     if let Some(lo) = &range.lo {
-        binds.push(lo.clone());
+        binds.push(oracle_key_bind(spec, 0, lo)?);
         preds.push(format!("{k} >= :{}", first + preds.len()));
     }
     if let Some(hi) = &range.hi {
-        binds.push(hi.clone());
+        binds.push(oracle_key_bind(spec, 0, hi)?);
         preds.push(format!("{k} < :{}", first + preds.len()));
     }
     Ok(if preds.is_empty() {
@@ -94,7 +122,7 @@ pub fn oracle_key_fingerprint_sql(
     spec: &KeyReconSpec,
     range: &KeyRange,
     bounds: &[KeyVal],
-) -> Result<SqlQuery<KeyVal>> {
+) -> Result<SqlQuery<BindValue>> {
     check_bounds(bounds)?;
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
     let hint = oracle_index_hint(spec, range)?;
@@ -102,20 +130,20 @@ pub fn oracle_key_fingerprint_sql(
     let k = quote_oracle_ident(&spec.key_columns[0].name)?;
     let mut binds: KeyBinds = Vec::new();
     let seg = if bounds.is_empty() {
-        binds.push(KeyVal::Int(0));
+        binds.push(BindValue::Int(0));
         format!(":{}", binds.len())
     } else {
         let mut s = String::from("CASE");
         for (i, b) in bounds.iter().enumerate() {
-            binds.push(b.clone());
-            binds.push(KeyVal::Int(i as i64));
+            binds.push(oracle_key_bind(spec, 0, b)?);
+            binds.push(BindValue::Int(i as i64));
             s.push_str(&format!(
                 " WHEN {k} < :{} THEN :{}",
                 binds.len() - 1,
                 binds.len()
             ));
         }
-        binds.push(KeyVal::Int(bounds.len() as i64));
+        binds.push(BindValue::Int(bounds.len() as i64));
         s.push_str(&format!(" ELSE :{} END", binds.len()));
         s
     };
@@ -135,7 +163,7 @@ pub fn oracle_key_fetch_sql(
     spec: &KeyReconSpec,
     range: &KeyRange,
     limit: usize,
-) -> Result<SqlQuery<KeyVal>> {
+) -> Result<SqlQuery<BindValue>> {
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
     let hint = oracle_index_hint(spec, range)?;
     let fields = spec
@@ -146,7 +174,7 @@ pub fn oracle_key_fetch_sql(
         .join(", ");
     let mut binds = Vec::new();
     let pred = oracle_range_pred(spec, range, 1, &mut binds)?;
-    binds.push(KeyVal::Int(
+    binds.push(BindValue::Int(
         i64::try_from(limit + 1).map_err(|_| Error::Overflow)?,
     ));
     Ok((
@@ -163,7 +191,7 @@ pub fn oracle_key_fetch_sql(
 pub fn oracle_key_lookup_sql(
     spec: &KeyReconSpec,
     keys: &[super::Key],
-) -> Result<Vec<SqlQuery<KeyVal>>> {
+) -> Result<Vec<SqlQuery<BindValue>>> {
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
     let fields = spec
         .key_columns
@@ -191,7 +219,9 @@ pub fn oracle_key_lookup_sql(
             if key.len() != width {
                 return Err(Error::InvalidInput("key width mismatch".into()));
             }
-            binds.extend(key.iter().cloned());
+            for (j, v) in key.iter().enumerate() {
+                binds.push(oracle_key_bind(spec, j, v)?);
+            }
         }
         let list = if width == 1 {
             format!(
@@ -456,8 +486,9 @@ mod tests {
     use crate::normalize::{DqColumn, DqColumnType, NormOptions};
     use dse_core::meta_columns::MetaColumnNames;
     use dse_source_oracle::sql_guard;
+    use dse_source_oracle::types::OracleColumnType;
 
-    fn spec(cols: &[(&str, DqColumnType)]) -> KeyReconSpec {
+    fn untyped_spec(cols: &[(&str, DqColumnType)]) -> KeyReconSpec {
         KeyReconSpec::new(
             "t",
             ("OWN", "TAB"),
@@ -469,6 +500,71 @@ mod tests {
             MetaColumnNames::default(),
         )
         .unwrap()
+    }
+
+    /// Integer keys as `NUMBER`, string keys as `VARCHAR2`.
+    fn spec(cols: &[(&str, DqColumnType)]) -> KeyReconSpec {
+        let types: Vec<(String, OracleColumnType)> = cols
+            .iter()
+            .map(|(n, t)| {
+                let ty = match t {
+                    DqColumnType::String { .. } => OracleColumnType::Varchar2 { byte_len: 40 },
+                    _ => OracleColumnType::Number {
+                        precision: Some(18),
+                        scale: Some(0),
+                    },
+                };
+                (n.to_string(), ty)
+            })
+            .collect();
+        untyped_spec(cols).with_oracle_key_types(&types).unwrap()
+    }
+
+    /// Review C1: an `NVARCHAR2` key binds as `NVARCHAR2` in every Oracle statement (range
+    /// bounds, fingerprint cuts, PK lookup); a `VARCHAR2` key as `VARCHAR2`; a string key
+    /// without Oracle types is refused, never bound as a guess.
+    #[test]
+    fn oracle_string_keys_bind_by_the_key_column_type() {
+        let cols = [
+            ("NK", DqColumnType::String { fixed_char: false }),
+            ("VK", DqColumnType::String { fixed_char: false }),
+        ];
+        let s = untyped_spec(&cols)
+            .with_oracle_key_types(&[
+                ("vk".into(), OracleColumnType::Varchar2 { byte_len: 40 }),
+                ("nk".into(), OracleColumnType::NVarchar2 { char_len: 40 }),
+            ])
+            .unwrap();
+        let n = |v: &str| BindValue::NString(v.into());
+        let st = |v: &str| KeyVal::Str(v.into());
+        let r = KeyRange::new(Some(st("中")), Some(st("α")));
+        let bounds: Vec<KeyVal> = (1..FANOUT).map(|i| st(&format!("b{i:02}"))).collect();
+        let (_, fp) = oracle_key_fingerprint_sql(&s, &r, &bounds).unwrap();
+        let strings: Vec<&BindValue> = fp
+            .iter()
+            .filter(|b| !matches!(b, BindValue::Int(_)))
+            .collect();
+        assert_eq!(strings.len(), FANOUT - 1 + 2);
+        assert!(
+            strings.iter().all(|b| matches!(b, BindValue::NString(_))),
+            "{fp:?}"
+        );
+        let (_, fetch) = oracle_key_fetch_sql(&s, &r, 2048).unwrap();
+        assert_eq!(fetch[..2], [n("中"), n("α")]);
+        let qs = oracle_key_lookup_sql(&s, &[vec![st("中"), st("v")]]).unwrap();
+        assert_eq!(qs[0].1[..2], [n("中"), BindValue::String("v".into())]);
+        assert!(
+            oracle_key_lookup_sql(&untyped_spec(&cols), &[vec![st("a"), st("b")]]).is_err(),
+            "a string key needs its Oracle type"
+        );
+        let missing = untyped_spec(&cols)
+            .with_oracle_key_types(&[("NK".into(), OracleColumnType::Varchar2 { byte_len: 4 })]);
+        assert!(missing.is_err());
+        let long = "x".repeat(dse_source_oracle::TEXT_BIND_MAX_BYTES + 1);
+        let err = oracle_key_lookup_sql(&s, &[vec![st(&long), st("v")]])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("OWN.TAB.NK"), "{err}");
     }
 
     fn int(i: i64) -> KeyVal {
@@ -506,6 +602,41 @@ mod tests {
         assert!(oracle_key_fingerprint_sql(&s, &r1, &bounds[..3]).is_err());
     }
 
+    /// Guard (review C1): the key reconcile's Oracle binds are built only by `oracle_key_bind`
+    /// (strings by the key column's Oracle type) or as integers; `oracle.rs` binds the
+    /// builders' `BindValue`s as they are and builds no string bind of its own.
+    #[test]
+    fn oracle_key_binds_go_through_the_typed_chooser() {
+        fn product(src: &str) -> &str {
+            src.find("#[cfg(test)]\nmod tests")
+                .map_or(src, |i| &src[..i])
+        }
+        let sql = product(include_str!("sql.rs"));
+        let mut pushes = 0;
+        for line in sql.lines().filter(|l| l.contains("binds.push(")) {
+            pushes += 1;
+            assert!(
+                line.contains("oracle_key_bind(") || line.contains("BindValue::Int("),
+                "untyped Oracle key bind: {line}"
+            );
+        }
+        assert!(pushes >= 8, "expected the bind pushes, found {pushes}");
+        assert!(
+            !sql.contains("binds.extend("),
+            "bind each key value via oracle_key_bind"
+        );
+        let oracle = product(include_str!("oracle.rs"));
+        for banned in [
+            "TextBind(",
+            "BindValue::String(",
+            "BindValue::NString(",
+            "Box::new(",
+        ] {
+            assert!(!oracle.contains(banned), "oracle.rs: `{banned}`");
+        }
+        assert!(oracle.contains("fn binds(values: &[BindValue])"));
+    }
+
     #[test]
     fn oracle_lookup_uses_bind_buckets() {
         let single = spec(&[("ID", DqColumnType::Integer)]);
@@ -514,7 +645,7 @@ mod tests {
         assert_eq!(qs.len(), 2);
         assert_eq!(qs[0].1.len(), 256);
         assert_eq!(qs[1].1.len(), 64, "44 keys pad to the 64 bucket");
-        assert_eq!(qs[1].1[63], int(299));
+        assert_eq!(qs[1].1[63], BindValue::Int(299));
         assert!(qs[0].0.contains("\"ID\" IN (:1, :2,"));
         assert!(
             qs[0].0.contains("/*+ INDEX_RS_ASC(t (\"ID\")) */"),

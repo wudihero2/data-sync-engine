@@ -1376,7 +1376,237 @@ async fn identifier_binds_keep_one_child_cursor_across_connections() {
         1,
         "12 preflight calls from 3 sessions must use one child: before {before:?}, after {after:?}"
     );
-    assert!(execs >= 12, "before {before:?}, after {after:?}");
+    // A child reloaded during the run (aged out of the small dev shared pool: its address or
+    // LOADS changes) restarts its counters, so the 12 executions are only exact without a reload.
+    let reloaded = touched
+        .iter()
+        .any(|(addr, (_, loads, ..))| match before.get(*addr) {
+            Some((_, l0, ..)) => l0 != loads,
+            None => *loads > 1,
+        });
+    assert!(
+        execs >= 12 || (reloaded && execs >= 1),
+        "before {before:?}, after {after:?}"
+    );
+}
+
+/// Review C2 (fix-cursor): snapshot index splits on an `NVARCHAR2` primary key whose values
+/// lie outside common non-Unicode database charsets (Greek, CJK, a supplementary character).
+/// The bounds must bind as `NVARCHAR2` (`NTextBind`): every key is read exactly once across the
+/// splits, the plan compares `"K" >= :1` without `SYS_OP_C2C(:1)` (a `VARCHAR2` bind is
+/// converted through the database charset, which loses these characters on `ZHT16BIG5` /
+/// `WE8MSWIN1252`), and the two-bound statement keeps one child cursor across 3 sessions with
+/// bounds of different lengths. The dev PDB is `AL32UTF8`, which holds every character, so
+/// the loss itself cannot be reproduced here; the conversion in the plan is what shows it.
+#[tokio::test]
+async fn national_index_split_bounds_bind_as_nvarchar2() {
+    let Some(env) = load_env() else { return };
+    let owner = owner_connect(&env);
+    let _ = owner.execute("DROP TABLE NK_BIND PURGE", &[]);
+    owner
+        .execute(
+            "CREATE TABLE NK_BIND (K NVARCHAR2(20) PRIMARY KEY, V NUMBER(6) NOT NULL)",
+            &[],
+        )
+        .unwrap();
+    let keys = [
+        "A",
+        "B",
+        "Z",
+        "Ωz",
+        "αβ",
+        "αβγδεζηθ",
+        "中",
+        "中文鍵值",
+        "日本語",
+        "😀x",
+        "𝔘nicode",
+        "ｚ",
+    ];
+    for (i, k) in keys.iter().enumerate() {
+        owner
+            .execute(
+                "INSERT INTO NK_BIND (K, V) VALUES (:1, :2)",
+                &[&dse_source_oracle::NTextBind(k), &(i as i64)],
+            )
+            .unwrap();
+    }
+    owner.commit().unwrap();
+    let grantee = dse_source_oracle::config::quote_ident(&env.dba_user).unwrap();
+    owner
+        .execute(&format!("GRANT SELECT ON NK_BIND TO {grantee}"), &[])
+        .unwrap();
+    // The keys in Oracle's binary order (AL16UTF16 code units).
+    let ordered: Vec<String> = owner
+        .query_as(
+            "SELECT K FROM NK_BIND ORDER BY NLSSORT(K, 'NLS_SORT=BINARY')",
+            &[],
+        )
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(ordered.len(), keys.len());
+    let mut stored = ordered.clone();
+    stored.sort();
+    let mut want = keys.map(String::from).to_vec();
+    want.sort();
+    assert_eq!(stored, want, "NVARCHAR2 insert is lossless");
+
+    // Cuts at every other key: bounds of 1 to 8 characters, all but "B" outside BIG5/1252.
+    let cuts: Vec<String> = ordered.iter().skip(1).step_by(2).cloned().collect();
+    let mut ranges = vec![(None, Some(cuts[0].clone()))];
+    for w in cuts.windows(2) {
+        ranges.push((Some(w[0].clone()), Some(w[1].clone())));
+    }
+    ranges.push((cuts.last().cloned(), None));
+
+    let dba = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
+    let schema = dba
+        .source_schema(
+            &env.owner_user,
+            "NK_BIND",
+            None,
+            &SourceSchemaOptions::default(),
+        )
+        .await
+        .unwrap();
+    let (two_bound_sql, binds) = dse_source_oracle::sql::build_snapshot_query(
+        &schema.owner,
+        &schema.table,
+        &schema.read_columns(),
+        None,
+        &dse_core::SplitPayload::Index {
+            column: "K".into(),
+            lower: Some(serde_json::json!("a")),
+            upper: Some(serde_json::json!("b")),
+        },
+    )
+    .unwrap();
+    assert!(
+        binds
+            .iter()
+            .all(|b| matches!(b, dse_source_oracle::sql::BindValue::NString(_))),
+        "{binds:?}"
+    );
+    let before = vsql_children(&dba, &two_bound_sql).await;
+
+    let mut seen = Vec::new();
+    // 3 sessions (one pool each), the ranges in a different order per session.
+    for conn_no in 0..3 {
+        let client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
+        let mut order = ranges.clone();
+        order.rotate_left(conn_no);
+        for (i, (lo, hi)) in order.into_iter().enumerate() {
+            let split = dse_core::Split {
+                id: i as u64,
+                job_id: 1,
+                table: "nk_bind".into(),
+                partition: None,
+                payload: dse_core::SplitPayload::Index {
+                    column: "K".into(),
+                    lower: lo.map(serde_json::Value::String),
+                    upper: hi.map(serde_json::Value::String),
+                },
+                estimated_rows: None,
+            };
+            let (batches, _) = client.read_snapshot_split(&schema, &split).await.unwrap();
+            if conn_no == 0 {
+                for b in &batches {
+                    let col = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                    seen.extend((0..col.len()).map(|r| col.value(r).to_string()));
+                }
+            }
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen, want,
+        "every NVARCHAR2 key read exactly once across the splits"
+    );
+
+    let after = vsql_children(&dba, &two_bound_sql).await;
+    let touched: Vec<_> = after
+        .iter()
+        .filter(|(addr, (_, loads, execs, ..))| {
+            before
+                .get(*addr)
+                .is_none_or(|(_, l0, e0, ..)| l0 != loads || e0 != execs)
+        })
+        .collect();
+    eprintln!(
+        "NVARCHAR2 index split: {} child(ren) touched: {touched:?}",
+        touched.len()
+    );
+    assert_eq!(
+        touched.len(),
+        1,
+        "two-bound split statement from 3 sessions must use one child: {after:?}"
+    );
+    let predicates = plan_predicates(&dba, touched[0].1.0.clone()).await;
+    eprintln!("NVARCHAR2 index split predicates: {predicates:?}");
+    assert!(!predicates.is_empty());
+    assert!(
+        predicates.iter().all(|p| !p.contains("SYS_OP_C2C")),
+        "an NVARCHAR2 bound must not be converted: {predicates:?}"
+    );
+
+    // Contrast: the same predicate with a VARCHAR2 bound (`TextBind`, the b12d867 bind) is
+    // converted through the database charset: `SYS_OP_C2C(:1)`.
+    let probe = format!(
+        "SELECT K AS nk_bind_varchar2_probe FROM {}.NK_BIND WHERE K >= :1",
+        dse_source_oracle::config::quote_ident(&env.owner_user).unwrap()
+    );
+    let probe2 = probe.clone();
+    let n = dba
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(move |conn| {
+            conn.query(&probe2, &[&dse_source_oracle::TextBind("中")])
+                .map(|rows| rows.count())
+                .map_err(|e| Error::Backend(e.to_string()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n > 0);
+    let probe_id = vsql_children(&dba, &probe)
+        .await
+        .into_values()
+        .next()
+        .expect("probe child")
+        .0;
+    let vc_predicates = plan_predicates(&dba, probe_id).await;
+    eprintln!("VARCHAR2 bound predicates: {vc_predicates:?}");
+    assert!(
+        vc_predicates.iter().any(|p| p.contains("SYS_OP_C2C(:1)")),
+        "a VARCHAR2 bound is converted to the national charset: {vc_predicates:?}"
+    );
+    owner.execute("DROP TABLE NK_BIND PURGE", &[]).unwrap();
+}
+
+/// Access and filter predicates of every child plan of `sql_id` (`V$SQL_PLAN`).
+async fn plan_predicates(dba: &OracleClient, sql_id: String) -> Vec<String> {
+    dba.connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(move |conn| {
+            let rows = conn
+                .query_as(
+                    "SELECT NVL(access_predicates, filter_predicates) FROM v$sql_plan \
+                     WHERE sql_id = :1 AND (access_predicates IS NOT NULL \
+                     OR filter_predicates IS NOT NULL)",
+                    &[&sql_id],
+                )
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
+                .collect()
+        })
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 /// One `V$SQL` child: `(sql_id, loads, executions, parse_calls, buffer_gets, cpu_time,

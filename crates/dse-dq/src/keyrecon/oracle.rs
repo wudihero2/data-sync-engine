@@ -6,6 +6,7 @@ use crate::oracle_exec::ora_err;
 use async_trait::async_trait;
 use dse_core::{Error, Result};
 use dse_source_oracle::OracleConnector;
+use dse_source_oracle::sql::BindValue;
 use oracle::sql_type::ToSql;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -16,23 +17,13 @@ const KEY_CALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Rows per fetch round trip (a leaf fetch is up to `LEAF_KEYS + 1` = 2,049 rows).
 const KEY_FETCH_ARRAY_SIZE: u32 = 500;
 
-/// Key values with fixed bind types: a string key as `VARCHAR2(4000)` (`TextBind`), so one
-/// statement keeps one child cursor and a `VARCHAR2` key column is not converted (which would
-/// rule out its index). `oracle` binds a plain `String` as `NVARCHAR2(len)`.
-fn bind_values(values: &[KeyVal]) -> Vec<Box<dyn ToSql + '_>> {
-    values
-        .iter()
-        .map(|v| -> Box<dyn ToSql + '_> {
-            match v {
-                KeyVal::Int(i) => Box::new(*i),
-                KeyVal::Str(s) => Box::new(dse_source_oracle::TextBind(s)),
-            }
-        })
-        .collect()
-}
-
-fn binds<'a>(values: &'a [Box<dyn ToSql + 'a>]) -> Vec<&'a dyn ToSql> {
-    values.iter().map(|v| v.as_ref()).collect()
+/// Typed binds of a statement. The SQL builders choose each string key's bind by its column's
+/// Oracle type (`VARCHAR2(4000 CHAR)` / `NVARCHAR2(4000 CHAR)`, see
+/// `dse_source_oracle::binds`), so one statement keeps one child cursor, a `VARCHAR2` key
+/// column is not converted, and an `NVARCHAR2` key is not squeezed through the database
+/// charset. `oracle` binds a plain `String` as `NVARCHAR2(len)`.
+fn binds(values: &[BindValue]) -> Vec<&dyn ToSql> {
+    values.iter().map(|v| v as &dyn ToSql).collect()
 }
 
 /// [`KeySourceSide`] on a real Oracle source.
@@ -72,7 +63,7 @@ impl OracleKeySide {
     }
 
     /// Rows of canonical key tokens of one statement.
-    async fn token_rows(&self, sql: String, values: Vec<KeyVal>) -> Result<Vec<Vec<String>>> {
+    async fn token_rows(&self, sql: String, values: Vec<BindValue>) -> Result<Vec<Vec<String>>> {
         let width = self.spec.key_columns.len();
         self.run(move |conn| {
             let mut stmt = conn
@@ -81,8 +72,7 @@ impl OracleKeySide {
                 .prefetch_rows(KEY_FETCH_ARRAY_SIZE)
                 .build()
                 .map_err(ora_err)?;
-            let owned = bind_values(&values);
-            let rows = stmt.query(&binds(&owned)).map_err(ora_err)?;
+            let rows = stmt.query(&binds(&values)).map_err(ora_err)?;
             let mut out = Vec::new();
             for row in rows {
                 let row = row.map_err(ora_err)?;
@@ -114,8 +104,7 @@ impl KeySourceSide for OracleKeySide {
         let n = bounds.len() + 1;
         self.run(move |conn| {
             let mut out = vec![RangeFp::default(); n];
-            let owned = bind_values(&values);
-            let rows = conn.query(&sql, &binds(&owned)).map_err(ora_err)?;
+            let rows = conn.query(&sql, &binds(&values)).map_err(ora_err)?;
             for row in rows {
                 let row = row.map_err(ora_err)?;
                 let seg: i64 = row.get(0).map_err(ora_err)?;

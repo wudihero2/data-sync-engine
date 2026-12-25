@@ -7,6 +7,7 @@
 //! - `dse_core::traits::Source` streaming implementation
 
 use crate::arrow_conv::{RecordBatchBuilder, slice_record_batch};
+use crate::binds::RowidBind;
 use crate::config::{OracleConnector, validate_ident};
 use crate::dict::DictResolver;
 use crate::metadata::{TableMeta, fetch_table_metadata};
@@ -1247,7 +1248,9 @@ impl OracleClient {
                         .map_err(|e| {
                             Error::Backend(format!("prepare time CDC fetch-by-rowid query: {e}"))
                         })?;
-                    let refs: Vec<&dyn ToSql> = rids.iter().map(|s| s as &dyn ToSql).collect();
+                    // `VARCHAR2(64 CHAR)` whatever the ROWID length: one bind shape.
+                    let typed: Vec<RowidBind<'_>> = rids.iter().map(|s| RowidBind(s)).collect();
+                    let refs: Vec<&dyn ToSql> = typed.iter().map(|b| b as &dyn ToSql).collect();
                     let rows = stmt.query(&refs).map_err(|e| {
                         Error::Backend(format!("execute time CDC fetch-by-rowid query: {e}"))
                     })?;

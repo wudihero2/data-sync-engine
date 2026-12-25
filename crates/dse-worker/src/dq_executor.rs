@@ -847,7 +847,7 @@ impl DynamicDqExecutor {
         let mut dq = built.spec.clone();
         check_key_oracle_types(&built.key_types)?;
         dq.uk_columns = key_columns_in_uk_order(&built.tbl.uk_cols, &built.spec.all_columns())?;
-        let kspec = KeyReconSpec::from_dq_spec(&dq)?;
+        let kspec = KeyReconSpec::from_dq_spec(&dq, &built.key_types)?;
         let Some((gate, worker)) = self.write_gate.as_ref() else {
             return Err(Error::InvalidInput(
                 "key_reconcile needs the table write gate (worker without a pipeline context)"
