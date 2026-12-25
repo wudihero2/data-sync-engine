@@ -21,7 +21,7 @@ pub mod traits;
 pub mod tuning;
 pub mod types;
 pub use arrow::record_batch::RecordBatch;
-pub use layout::{PartitionGranularity, RawPartition, TableLayout};
+pub use layout::{LayoutValidationError, PartitionGranularity, RawPartition, TableLayout};
 pub use source_health::{SourceHealth, TableAnalyzed};
 pub use time_capture::{CdcCaptureMode, CdcCaptureSpec};
 pub use tuning::{ChunkMethodSetting, TableTuning};

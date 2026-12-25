@@ -1429,6 +1429,8 @@ async fn table_preflight_live_and_vsql_profile() {
     }
 
     let _ = owner.execute("DROP TABLE PREFLIGHT_IT_TBL PURGE", &[]);
+}
+
 /// GSS (design 7.2) on a real table: a skewed ROWID plan (one split holds ~80% of the blocks),
 /// four readers interleaved deterministically, idle readers take the unread tail of the big
 /// split. Reads the exact row set once, with only the existing bound-only snapshot shapes, and

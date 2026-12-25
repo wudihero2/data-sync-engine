@@ -300,6 +300,25 @@ impl TableDdl {
         self
     }
 
+    /// Unique key columns whose Doris SQL type is `DATE` or `DATETIME` (valid candidates for
+    /// `layout.raw_partition.column`).
+    pub fn date_unique_key_columns(&self) -> Vec<String> {
+        let Ok(cols) = self.source_columns() else {
+            return Vec::new();
+        };
+        self.binding
+            .schema
+            .unique_key
+            .iter()
+            .filter(|k| {
+                cols.iter()
+                    .find(|c| &c.name == *k)
+                    .is_some_and(|c| c.sql_type.to_ascii_uppercase().starts_with("DATE"))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// `AUTO PARTITION BY RANGE (date_trunc(`col`, 'day'))` for the configured raw partition,
     /// or `None` when raw is unpartitioned. The column must be a unique key column of a DATE or
     /// DATETIME type (Doris partitions a UNIQUE KEY table only by key columns).

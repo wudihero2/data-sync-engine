@@ -1359,6 +1359,7 @@ async fn table_create_runs_bootstrapper_and_displays_drift_on_tables_page_and_ap
                 )],
                 warnings: Vec::new(),
                 error: None,
+                date_uk_cols: Vec::new(),
             })
         }
     }

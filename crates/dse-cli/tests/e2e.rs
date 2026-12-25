@@ -1886,6 +1886,7 @@ impl TableBootstrapper for StubPreflight {
                 drift_items: Vec::new(),
                 warnings: Vec::new(),
                 error: None,
+                date_uk_cols: Vec::new(),
             }),
         }
     }

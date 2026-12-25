@@ -1547,6 +1547,10 @@ struct TableRowView {
     two_phase_commit: bool,
     max_wait_ms: String,
     tuning: Vec<TuningFieldView>,
+    raw_partition_column: String,
+    raw_partition_granularity: String,
+    raw_partition_options: Vec<String>,
+    log_retention_days: String,
     paused: bool,
     version: u64,
     bootstrap_checked: bool,
@@ -1587,16 +1591,37 @@ async fn render_tables_page(
             .await
             .ok()
             .flatten();
-        let (bootstrap_checked, bootstrap_clean, bootstrap_error, drift_items) = match bs {
-            Some(s) => (
-                true,
-                s.clean && s.error.is_none(),
-                s.error.unwrap_or_default(),
-                s.drift_items,
-            ),
-            None => (false, false, String::new(), Vec::new()),
-        };
+        let (bootstrap_checked, bootstrap_clean, bootstrap_error, drift_items, date_uk_cols) =
+            match bs {
+                Some(s) => (
+                    true,
+                    s.clean && s.error.is_none(),
+                    s.error.unwrap_or_default(),
+                    s.drift_items,
+                    s.date_uk_cols,
+                ),
+                None => (false, false, String::new(), Vec::new(), Vec::new()),
+            };
         let is_time_capture = v.item.is_time_capture();
+        let (raw_partition_column, raw_partition_granularity) = match &v.item.layout.raw_partition {
+            Some(p) => (p.column.clone(), p.granularity.as_str().to_string()),
+            None => (String::new(), "day".to_string()),
+        };
+        let mut raw_partition_options = date_uk_cols;
+        if !raw_partition_options.is_empty()
+            && !raw_partition_column.is_empty()
+            && !raw_partition_options
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&raw_partition_column))
+        {
+            raw_partition_options.push(raw_partition_column.clone());
+        }
+        let log_retention_days = v
+            .item
+            .layout
+            .log_retention_days
+            .map(|d| d.to_string())
+            .unwrap_or_default();
         items.push(TableRowView {
             idx,
             name: v.item.name,
@@ -1616,6 +1641,10 @@ async fn render_tables_page(
                 .map(|ms| ms.to_string())
                 .unwrap_or_default(),
             tuning: tuning_fields(&v.item.tuning),
+            raw_partition_column,
+            raw_partition_granularity,
+            raw_partition_options,
+            log_retention_days,
             paused: v.item.paused,
             version: v.version,
             bootstrap_checked,
@@ -1668,6 +1697,8 @@ struct TableCreateForm {
     max_wait_ms: Option<String>,
     #[serde(flatten)]
     tuning: TuningForm,
+    #[serde(flatten)]
+    layout: LayoutForm,
     #[serde(default)]
     source_columns: Option<String>,
     #[serde(default)]
@@ -1783,6 +1814,70 @@ fn parse_opt_u64(field: &str, raw: Option<String>) -> dse_core::Result<Option<u6
     }
 }
 
+/// Per-table physical layout inputs of the create and edit forms.
+#[derive(Debug, Default, Deserialize)]
+struct LayoutForm {
+    #[serde(default)]
+    raw_partition_column: Option<String>,
+    #[serde(default)]
+    raw_partition_granularity: Option<String>,
+    #[serde(default)]
+    log_retention_days: Option<String>,
+}
+
+fn format_layout_error(err: dse_core::LayoutValidationError, t: &'static Strings) -> String {
+    match err {
+        dse_core::LayoutValidationError::InvalidColumnName(col) => {
+            format!("{}: '{col}'", t.err_layout_invalid_col)
+        }
+        dse_core::LayoutValidationError::ColumnNotInUniqueKey { column, unique_key } => {
+            format!(
+                "{}: '{column}' ({})",
+                t.err_layout_col_not_uk,
+                unique_key.join(", ")
+            )
+        }
+        dse_core::LayoutValidationError::InvalidGranularity(raw) => {
+            format!("{}: '{raw}'", t.err_layout_invalid_granularity)
+        }
+        dse_core::LayoutValidationError::LogRetentionOutOfRange { got, .. } => {
+            format!("{} ({got})", t.err_layout_retention_range)
+        }
+    }
+}
+
+impl LayoutForm {
+    fn into_layout(
+        self,
+        uk_cols: &[String],
+        t: &'static Strings,
+    ) -> std::result::Result<dse_core::TableLayout, String> {
+        let granularity = match opt_non_empty(self.raw_partition_granularity) {
+            Some(g) => {
+                dse_core::PartitionGranularity::parse(&g).map_err(|e| format_layout_error(e, t))?
+            }
+            None => dse_core::PartitionGranularity::Day,
+        };
+        let raw_partition = opt_non_empty(self.raw_partition_column)
+            .map(|col| dse_core::RawPartition::new(col, granularity));
+        let log_retention_days = match opt_non_empty(self.log_retention_days) {
+            None => None,
+            Some(raw) => match raw.parse::<u32>() {
+                Ok(v) => Some(v),
+                Err(_) => return Err(format!("{}: '{raw}'", t.err_layout_retention_int)),
+            },
+        };
+        let layout = dse_core::TableLayout {
+            raw_partition,
+            log_retention_days,
+        };
+        layout
+            .validate_layout(uk_cols)
+            .map_err(|e| format_layout_error(e, t))?;
+        Ok(layout)
+    }
+}
+
 async fn tables_create(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1870,13 +1965,21 @@ async fn tables_create(
             .await;
         }
     };
+    let uk_cols = parse_uk_cols(&form.uk_cols);
+    let layout = match form.layout.into_layout(&uk_cols, t) {
+        Ok(v) => v,
+        Err(msg) => {
+            return render_tables_page(&state, &auth, t, StatusCode::BAD_REQUEST, Some(msg), None)
+                .await;
+        }
+    };
     let cfg = SyncTableConfig {
         name: form.name.trim().to_string(),
         source: form.source.trim().to_string(),
         mode: form.mode.trim().to_string(),
         src_table: form.src_table.trim().to_string(),
         cdc_table: opt_non_empty(form.cdc_table),
-        uk_cols: parse_uk_cols(&form.uk_cols),
+        uk_cols,
         seq_column: opt_non_empty(form.seq_column),
         group_commit: form.group_commit.trim().to_string(),
         two_phase_commit: parse_checkbox(&form.two_phase_commit),
@@ -1889,7 +1992,7 @@ async fn tables_create(
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
-        layout: Default::default(),
+        layout,
         number_overrides: Default::default(),
     };
     match state.config_repo.put_table(cfg, None).await {
@@ -1995,6 +2098,8 @@ struct TableEditForm {
     max_wait_ms: Option<String>,
     #[serde(flatten)]
     tuning: TuningForm,
+    #[serde(flatten)]
+    layout: LayoutForm,
 }
 
 async fn tables_edit(
@@ -2048,13 +2153,21 @@ async fn tables_edit(
             .await;
         }
     };
+    let uk_cols = parse_uk_cols(&form.uk_cols);
+    let layout = match form.layout.into_layout(&uk_cols, t) {
+        Ok(v) => v,
+        Err(msg) => {
+            return render_tables_page(&state, &auth, t, StatusCode::BAD_REQUEST, Some(msg), None)
+                .await;
+        }
+    };
     let updated = SyncTableConfig {
         name: existing.item.name,
         source: form.source.trim().to_string(),
         mode: form.mode.trim().to_string(),
         src_table: form.src_table.trim().to_string(),
         cdc_table: opt_non_empty(form.cdc_table),
-        uk_cols: parse_uk_cols(&form.uk_cols),
+        uk_cols,
         seq_column: opt_non_empty(form.seq_column),
         group_commit: form.group_commit.trim().to_string(),
         two_phase_commit: parse_checkbox(&form.two_phase_commit),
@@ -2068,8 +2181,8 @@ async fn tables_edit(
         cdc_capture: existing.item.cdc_capture,
         accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
         accept_tied_order_risk: existing.item.accept_tied_order_risk,
-        // Not on the form: changed through the API (identity-level, approval).
-        layout: existing.item.layout,
+        // Identity-level: any change flows through request_identity_change below.
+        layout,
         number_overrides: existing.item.number_overrides,
     };
     // Identity-level fields (source, mode, src_table, cdc_table, uk_cols, seq_column, ...) are
@@ -4927,6 +5040,9 @@ struct TableMetaTemplate {
     sync_mode: String,
     meta_version: u64,
     source_cols_display: String,
+    raw_partition_display: String,
+    log_retention_days_display: String,
+    log_retention_schedule_name: String,
     overrides_text: String,
     columns: Vec<MetaColumnRowView>,
     revisions: Vec<MetaRevisionRowView>,
@@ -4971,6 +5087,18 @@ async fn render_table_meta_page(
     } else {
         src_cols.join(", ")
     };
+    let raw_partition_display = match &table.layout.raw_partition {
+        Some(p) => format!("{} ({})", p.column, p.granularity.as_str()),
+        None => t.tbl_layout_none.to_string(),
+    };
+    let (log_retention_days_display, log_retention_schedule_name) =
+        match table.layout.log_retention_days {
+            Some(d) => (
+                d.to_string(),
+                crate::models::log_retention_schedule_name(&table.name),
+            ),
+            None => (t.tbl_layout_none.to_string(), t.tbl_layout_none.to_string()),
+        };
     let tmpl = TableMetaTemplate {
         t,
         nav: Some(nav),
@@ -4984,6 +5112,9 @@ async fn render_table_meta_page(
         sync_mode: table.mode.clone(),
         meta_version: table.meta_columns_version.max(1),
         source_cols_display,
+        raw_partition_display,
+        log_retention_days_display,
+        log_retention_schedule_name,
         overrides_text: format_overrides_lines(&table.meta_columns),
         columns: to_meta_column_rows(&table.meta_columns),
         revisions,

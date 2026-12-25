@@ -1311,3 +1311,331 @@ async fn login_csrf_and_token_plaintext_shown_once() {
         );
     }
 }
+
+/// Console layout fields: create matches API, validation reuses server rules in zh-TW and en,
+/// dropdown appears when DATE/DATETIME UK columns are known, edit routes to identity approval
+/// (never direct write), CSRF is enforced, and `/tables/{name}/meta` shows layout & schedule.
+#[tokio::test]
+async fn table_layout_console_create_edit_validation_and_meta() {
+    let env = TestEnv::new().await;
+    seed(&env).await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", PASSWORD).await;
+    let (admin_c, _) = env.login_as("admin1", PASSWORD).await;
+    let api_tok = env
+        .state
+        .tokens
+        .create(
+            "admin1",
+            Role::Admin,
+            "oper1",
+            "layout-api",
+            Role::Operator,
+            Some(7),
+        )
+        .await
+        .unwrap()
+        .plaintext;
+
+    // 1. CSRF on POST /tables with layout fields is enforced.
+    let create_fields = [
+        ("name", "tbl_console"),
+        ("source", "ora_mfga"),
+        ("mode", "cdc"),
+        ("src_table", "MFGA.TBL_LAYOUT"),
+        ("cdc_table", "MFGA.TBL_LAYOUT_CDC"),
+        ("uk_cols", "LOT_ID,TX_TIME"),
+        ("group_commit", "off"),
+        ("raw_partition_column", "TX_TIME"),
+        ("raw_partition_granularity", "month"),
+        ("log_retention_days", "45"),
+    ];
+    for bad_csrf in ["", "0000wrong"] {
+        let mut f = vec![("_csrf", bad_csrf)];
+        f.extend_from_slice(&create_fields);
+        let resp = env
+            .post_form("/tables", &form_encode(&f), Some(&oper_c))
+            .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(
+            env.state
+                .config_repo
+                .get_table("tbl_console")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 2. Validation reuses server-side rules with clear zh-TW and en messages.
+    for (lang, bad_col, bad_gran, bad_ret, want_sub) in [
+        ("zh-TW", "QTY", "day", "30", "主鍵／唯一鍵"),
+        ("en", "QTY", "day", "30", "unique key"),
+        ("zh-TW", "TX_TIME", "year", "30", "day 或 month"),
+        ("en", "TX_TIME", "year", "30", "granularity must be"),
+        ("zh-TW", "TX_TIME", "day", "0", "1 到 3650"),
+        ("en", "TX_TIME", "day", "3651", "1 and 3650"),
+        ("zh-TW", "TX_TIME", "day", "abc", "正整數"),
+        ("en", "TX_TIME", "day", "-5", "positive integer"),
+    ] {
+        let cookie = format!("{oper_c}; dse_lang={lang}");
+        let body = form_encode(&[
+            ("_csrf", &oper_csrf),
+            ("name", "tbl_bad"),
+            ("source", "ora_mfga"),
+            ("mode", "cdc"),
+            ("src_table", "MFGA.TBL_BAD"),
+            ("cdc_table", "MFGA.TBL_BAD_CDC"),
+            ("uk_cols", "LOT_ID,TX_TIME"),
+            ("group_commit", "off"),
+            ("raw_partition_column", bad_col),
+            ("raw_partition_granularity", bad_gran),
+            ("log_retention_days", bad_ret),
+        ]);
+        let resp = env.post_form("/tables", &body, Some(&cookie)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "lang={lang} col={bad_col} gran={bad_gran} ret={bad_ret}"
+        );
+        let html = body_text(resp).await;
+        assert!(
+            html.contains(want_sub),
+            "lang={lang}: expected `{want_sub}` in error flash: {}",
+            flash(&html)
+        );
+        if lang == "en" {
+            assert!(
+                has_cjk(&html).is_none(),
+                "en error page must not contain CJK: {}",
+                flash(&html)
+            );
+        }
+    }
+
+    // 3. Create with layout via console produces the exact same SyncTableConfig as API.
+    let mut cf = vec![("_csrf", oper_csrf.as_str())];
+    cf.extend_from_slice(&create_fields);
+    let resp = env
+        .post_form("/tables", &form_encode(&cf), Some(&oper_c))
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()["location"], "/tables");
+
+    let api_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/tables")
+        .header(header::AUTHORIZATION, format!("Bearer {api_tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "name": "tbl_api",
+                "source": "ora_mfga",
+                "mode": "cdc",
+                "src_table": "MFGA.TBL_LAYOUT",
+                "cdc_table": "MFGA.TBL_LAYOUT_CDC",
+                "uk_cols": ["LOT_ID", "TX_TIME"],
+                "group_commit": "off",
+                "two_phase_commit": false,
+                "paused": false,
+                "layout": {
+                    "raw_partition": { "column": "TX_TIME", "granularity": "month" },
+                    "log_retention_days": 45
+                }
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let api_resp = env.app.clone().oneshot(api_req).await.unwrap();
+    assert_eq!(api_resp.status(), StatusCode::CREATED);
+
+    let mut cfg_console = env
+        .state
+        .config_repo
+        .get_table("tbl_console")
+        .await
+        .unwrap()
+        .unwrap()
+        .item;
+    let mut cfg_api = env
+        .state
+        .config_repo
+        .get_table("tbl_api")
+        .await
+        .unwrap()
+        .unwrap()
+        .item;
+    cfg_console.name = "same".into();
+    cfg_api.name = "same".into();
+    assert_eq!(cfg_console, cfg_api);
+
+    let sched_console = env
+        .state
+        .config_repo
+        .get_schedule("tbl_console-log-retention")
+        .await
+        .unwrap()
+        .expect("console create must create log retention schedule");
+    assert_eq!(
+        sched_console.item.params.as_ref().unwrap()["retention_days"],
+        json!(45)
+    );
+
+    // 4. Before bootstrap knows DATE/DATETIME UK columns, edit modal uses text input;
+    //    after bootstrap records `date_uk_cols`, edit modal offers a dropdown.
+    let html_text = body_text(env.get("/tables", Some(&oper_c)).await).await;
+    assert!(
+        html_text.contains(
+            r#"<input class="form-control cc-mono" name="raw_partition_column" value="TX_TIME""#
+        ),
+        "edit modal should use text input when date_uk_cols is unknown"
+    );
+    env.state
+        .config_repo
+        .put_table_bootstrap(
+            "tbl_console",
+            &dse_server::TableBootstrapStatus {
+                bootstrapped_at: chrono::Utc::now(),
+                log_state: "existing".into(),
+                raw_state: "existing".into(),
+                raw_v_state: "existing".into(),
+                clean: true,
+                drift_items: Vec::new(),
+                warnings: Vec::new(),
+                error: None,
+                date_uk_cols: vec!["TX_TIME".into()],
+            },
+        )
+        .await
+        .unwrap();
+    let html_select = body_text(env.get("/tables", Some(&oper_c)).await).await;
+    assert!(
+        html_select.contains(r#"<select class="form-select cc-mono" name="raw_partition_column">"#)
+            && html_select.contains(r#"<option value="TX_TIME" selected>TX_TIME</option>"#),
+        "edit modal should render dropdown of DATE/DATETIME UK columns when known"
+    );
+
+    // 5. Edit layout creates an identity-change approval request instead of writing directly,
+    //    and enforces CSRF.
+    let cur = env
+        .state
+        .config_repo
+        .get_table("tbl_console")
+        .await
+        .unwrap()
+        .unwrap();
+    let edit_fields = [
+        ("expected_version", cur.version.to_string()),
+        ("source", "ora_mfga".into()),
+        ("mode", "cdc".into()),
+        ("src_table", "MFGA.TBL_LAYOUT".into()),
+        ("cdc_table", "MFGA.TBL_LAYOUT_CDC".into()),
+        ("uk_cols", "LOT_ID,TX_TIME".into()),
+        ("group_commit", "off".into()),
+        ("raw_partition_column", "TX_TIME".into()),
+        ("raw_partition_granularity", "day".into()),
+        ("log_retention_days", "90".into()),
+    ];
+    let bad_edit = {
+        let mut f: Vec<(&str, &str)> = vec![("_csrf", "0000wrong")];
+        for (k, v) in &edit_fields {
+            f.push((*k, v.as_str()));
+        }
+        form_encode(&f)
+    };
+    let resp = env
+        .post_form("/tables/tbl_console/edit", &bad_edit, Some(&oper_c))
+        .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let ok_edit = {
+        let mut f: Vec<(&str, &str)> = vec![("_csrf", oper_csrf.as_str())];
+        for (k, v) in &edit_fields {
+            f.push((*k, v.as_str()));
+        }
+        form_encode(&f)
+    };
+    let resp = env
+        .post_form("/tables/tbl_console/edit", &ok_edit, Some(&oper_c))
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()["location"], "/approvals");
+
+    // Table config must NOT be written directly.
+    let unchanged = env
+        .state
+        .config_repo
+        .get_table("tbl_console")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.version, cur.version);
+    assert_eq!(unchanged.item.layout, cur.item.layout);
+
+    // Pending UpdateTableIdentity request exists for layout.
+    let req = env
+        .state
+        .approvals
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| {
+            r.action == DangerousAction::UpdateTableIdentity && r.target_table == "tbl_console"
+        })
+        .expect("layout edit must create UpdateTableIdentity approval request");
+    assert_eq!(req.params["changes"], json!(["layout"]));
+
+    // Second person approves -> config and log retention schedule update.
+    env.state
+        .approvals
+        .approve_and_execute("appr1", Role::Approver, req.id, Some("approved"))
+        .await
+        .unwrap();
+    let updated = env
+        .state
+        .config_repo
+        .get_table("tbl_console")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.version, cur.version + 1);
+    assert_eq!(
+        updated
+            .item
+            .layout
+            .raw_partition
+            .as_ref()
+            .unwrap()
+            .granularity,
+        dse_core::PartitionGranularity::Day
+    );
+    assert_eq!(updated.item.layout.log_retention_days, Some(90));
+    let sched_after = env
+        .state
+        .config_repo
+        .get_schedule("tbl_console-log-retention")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        sched_after.item.params.as_ref().unwrap()["retention_days"],
+        json!(90)
+    );
+
+    // 6. Table meta/detail page shows current layout and log retention schedule name in both langs.
+    for lang in ["zh-TW", "en"] {
+        let cookie = format!("{admin_c}; dse_lang={lang}");
+        let resp = env.get("/tables/tbl_console/meta", Some(&cookie)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let html = body_text(resp).await;
+        assert!(html.contains("TX_TIME (day)"), "meta ({lang}) layout");
+        assert!(html.contains("90"), "meta ({lang}) retention days");
+        assert!(
+            html.contains("tbl_console-log-retention"),
+            "meta ({lang}) schedule name"
+        );
+        if lang == "en" {
+            assert!(has_cjk(&html).is_none(), "meta (en) must not contain CJK");
+        }
+    }
+}
