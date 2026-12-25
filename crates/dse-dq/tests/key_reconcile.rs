@@ -522,3 +522,82 @@ async fn writes_take_a_shared_write_gate_permit() {
     .unwrap();
     assert_eq!(rep.deleted, 1);
 }
+
+/// Review rv-delrep #1: a wrong source whose per-range counts match raw (disjoint keys) makes
+/// every range differ, the drill-down budget truncates the slice, and the few fetched leaves
+/// are all "candidates" but far below the slice-wide guard. The run must stop (DSE-017),
+/// delete nothing and hold the cursor.
+#[tokio::test]
+async fn a_wrong_source_that_exhausts_the_drill_down_budget_trips_the_guard() {
+    let s = int_spec();
+    // The review's 600,000-key slice at a tenth of the size: a 20 % fraction keeps the
+    // slice-wide guard (12,000, capped at 10,000) above the 3,750 keys the 16 leaves fetch.
+    let n = 60_000i64;
+    let lim = KeyReconLimits {
+        mass_delete_fraction: 0.2,
+        ..limits(1)
+    };
+    // Raw holds the even keys, the "source" the odd ones: equal counts per range, no match.
+    let src = FakeSource::new(&s, (0..n).map(|i| k(2 * i + 1)));
+    let raw = FakeRaw::new(&s, (0..n).map(|i| (k(2 * i), seq_at(i))));
+    let g = gate();
+    let start = KeyReconCursor::default();
+    let (rep, cur) = run_key_reconcile(&s, &src, &raw, &g, &stamp(), &lim, &start)
+        .await
+        .unwrap();
+    assert!(
+        !rep.unresolved.is_empty(),
+        "the budget truncates: {}",
+        rep.summary()
+    );
+    assert!(
+        rep.guard.is_some(),
+        "wrong source must trip DSE-017: {}",
+        rep.summary()
+    );
+    assert_eq!(rep.deleted, 0, "{}", rep.summary());
+    assert_eq!(raw.live_keys().len() as i64, n, "nothing soft-deleted");
+    assert_eq!(cur.next_slice, 0, "the cursor holds the slice");
+}
+
+/// The same budget truncation with genuine scattered deletes still repairs what it confirmed:
+/// the leaves it fetched show a low delete rate, so the extrapolation stays under the guard.
+#[tokio::test]
+async fn scattered_deletes_in_a_truncated_slice_are_still_repaired() {
+    let s = int_spec();
+    let n = 60_000i64;
+    let (src, raw) = world(&s, n);
+    // One delete in each of 64 places spread over the slice.
+    let deleted: Vec<i64> = (0..64).map(|i| i * 933 + 11).collect();
+    for d in &deleted {
+        src.delete(&k(*d));
+    }
+    let g = gate();
+    let (rep, _) = run_key_reconcile(
+        &s,
+        &src,
+        &raw,
+        &g,
+        &stamp(),
+        &limits(1),
+        &KeyReconCursor::default(),
+    )
+    .await
+    .unwrap();
+    assert!(rep.guard.is_none(), "{}", rep.summary());
+    assert!(rep.deleted > 0, "{}", rep.summary());
+    assert!(
+        !rep.unresolved.is_empty(),
+        "the rest waits: {}",
+        rep.summary()
+    );
+    for key in raw
+        .live_keys()
+        .symmetric_difference(&src.keys.lock().unwrap())
+    {
+        assert!(deleted.contains(&match key[0] {
+            KeyVal::Int(i) => i,
+            _ => unreachable!(),
+        }));
+    }
+}

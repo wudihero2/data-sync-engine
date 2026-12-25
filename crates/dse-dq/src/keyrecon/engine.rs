@@ -56,6 +56,61 @@ pub fn guard_reason(candidates: u64, slice_keys: u64, limits: &KeyReconLimits) -
     None
 }
 
+/// The guard after the leaf diffs. Trips on:
+///
+/// * the exact candidates against the slice ([`guard_reason`]);
+/// * when the drill-down budget left `unresolved_raw` raw keys undiffed: the candidate rate of
+///   the `leaf_raw_keys` fully diffed keys applied to them (a wrong source with equal counts
+///   per range makes every fetched key a candidate while most of the slice stays unresolved);
+/// * raw and Oracle disagreeing in both directions in the fetched leaves (candidates and
+///   Oracle-only keys each above the floor and the fraction of the leaf keys): a wrong source.
+pub fn guard_trip(
+    candidates: u64,
+    leaf_raw_keys: u64,
+    leaf_missing: u64,
+    unresolved_raw: u64,
+    slice_keys: u64,
+    limits: &KeyReconLimits,
+) -> Option<GuardTrip> {
+    if let Some(reason) = guard_reason(candidates, slice_keys, limits) {
+        return Some(GuardTrip {
+            candidates,
+            slice_keys,
+            reason,
+        });
+    }
+    if candidates > 0 && unresolved_raw > 0 && leaf_raw_keys > 0 {
+        let projected = candidates.saturating_add(
+            (u128::from(candidates) * u128::from(unresolved_raw))
+                .div_ceil(u128::from(leaf_raw_keys))
+                .min(u128::from(u64::MAX)) as u64,
+        );
+        if let Some(reason) = guard_reason(projected, slice_keys, limits) {
+            return Some(GuardTrip {
+                candidates: projected,
+                slice_keys,
+                reason: format!(
+                    "{reason} (projected: {candidates} of {leaf_raw_keys} fetched leaf keys are \
+                     candidates and {unresolved_raw} keys stayed unresolved; nothing deleted)"
+                ),
+            });
+        }
+    }
+    let floor =
+        (limits.mass_delete_fraction * leaf_raw_keys as f64).max(GUARD_MIN_CANDIDATES as f64);
+    if candidates as f64 > floor && leaf_missing as f64 > floor {
+        return Some(GuardTrip {
+            candidates,
+            slice_keys,
+            reason: format!(
+                "raw and Oracle disagree in both directions in the fetched leaves ({candidates} \
+                 raw-only and {leaf_missing} Oracle-only of {leaf_raw_keys} keys): wrong source?"
+            ),
+        });
+    }
+    None
+}
+
 /// Run one key reconcile slice: compare, drill down, re-confirm, soft-delete.
 ///
 /// Returns the report and the cursor to persist (advanced by one slice unless the guard
@@ -211,6 +266,10 @@ pub async fn run_key_reconcile(
 
     // 4. Leaf diffs.
     let mut candidates: Vec<RawKey> = Vec::new();
+    // Raw keys and Oracle-only keys of the leaves that were fully diffed (the sample the
+    // guard extrapolates from when the drill-down budget left ranges unresolved).
+    let mut leaf_raw_keys = 0u64;
+    let mut leaf_missing = 0u64;
     for (i, (range, o, r)) in leaves.into_iter().enumerate() {
         if i >= MAX_LEAVES {
             rep.unresolved.push(UnresolvedRange {
@@ -246,6 +305,8 @@ pub async fn run_key_reconcile(
                 }
             }
         }
+        leaf_raw_keys += rkeys.len() as u64;
+        leaf_missing += missing;
         let mut matched = 0u64;
         for rk in &rkeys {
             if oset.contains(&rk.key) {
@@ -272,13 +333,18 @@ pub async fn run_key_reconcile(
     let candidates: Vec<RawKey> = by_key.into_values().collect();
     rep.candidates = candidates.len() as u64;
 
-    // 5. Guard on the exact candidates.
-    if let Some(reason) = guard_reason(rep.candidates, rep.slice_keys, limits) {
-        rep.guard = Some(GuardTrip {
-            candidates: rep.candidates,
-            slice_keys: rep.slice_keys,
-            reason,
-        });
+    // 5. Guard: the exact candidates, and when ranges stayed unresolved, the candidate rate of
+    //    the fetched leaves applied to them, and the wrong-source signal.
+    let unresolved_raw: u64 = rep.unresolved.iter().map(|u| u.raw_keys).sum();
+    if let Some(trip) = guard_trip(
+        rep.candidates,
+        leaf_raw_keys,
+        leaf_missing,
+        unresolved_raw,
+        rep.slice_keys,
+        limits,
+    ) {
+        rep.guard = Some(trip);
         return Ok((rep, cursor));
     }
 
@@ -344,6 +410,23 @@ mod tests {
         // A small table: 60 of 100 rows deleted stays below the floor of 100 candidates.
         assert!(guard_reason(60, 100, &l).is_none());
         assert!(guard_reason(GUARD_MIN_CANDIDATES + 1, 200, &l).is_some());
+    }
+
+    #[test]
+    fn truncated_runs_project_the_leaf_rate_and_spot_a_wrong_source() {
+        let l = KeyReconLimits::default();
+        // rv-delrep #1: every fetched leaf key is a candidate, most of the slice unresolved.
+        let t = guard_trip(2_344, 2_344, 2_344, 597_000, 600_000, &l).expect("projected");
+        assert!(t.candidates > l.mass_delete_max, "{t:?}");
+        // Scattered deletes: 16 of 2,336 fetched keys, the projection stays under the cap.
+        assert!(guard_trip(16, 2_336, 0, 597_000, 600_000, &l).is_none());
+        // Nothing unresolved: only the exact guard applies.
+        assert!(guard_trip(2_344, 2_344, 0, 0, 600_000, &l).is_none());
+        // Wrong source without truncation: both directions above the floor.
+        let t = guard_trip(500, 1_000, 480, 0, 100_000, &l).expect("both directions");
+        assert!(t.reason.contains("wrong source"), "{t:?}");
+        // A local purge (raw-only keys only) is not the wrong-source signal.
+        assert!(guard_trip(500, 1_000, 0, 0, 100_000, &l).is_none());
     }
 
     #[test]
