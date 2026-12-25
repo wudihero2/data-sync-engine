@@ -1095,3 +1095,99 @@ async fn changed_poll_interval_takes_effect_without_a_restart() {
     runner.abort();
     stream.shutdown(&ctx).await.unwrap();
 }
+
+fn reinit_marker(state: dse_core::identity::ReinitState) -> dse_core::identity::ReinitRequired {
+    dse_core::identity::ReinitRequired {
+        state,
+        fields: vec!["cdc_table".into()],
+        source: "MFGA".into(),
+        approval_id: Some(9),
+        requested_at: None,
+        reset_by_job: None,
+        reset_epoch: None,
+    }
+}
+
+async fn store_marker(h: &H, m: dse_core::identity::ReinitRequired) {
+    let key = dse_pipeline::control::sync_table_config_key(T);
+    h._cluster
+        .stores
+        .config
+        .put(&key, None, serde_json::json!({"name": T, "paused": false}))
+        .await
+        .unwrap();
+    h.ctx
+        .control
+        .update_reinit(T, move |_| Ok(Some(m.clone())))
+        .await
+        .unwrap();
+}
+
+/// Review rv-main #5: DataInit job 100 reset the position and then failed; the resubmitted
+/// DataInit (a new job id) finishes the rebuild and must clear the marker (and resume the
+/// stream), not leave the `position_reset` marker behind forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn retried_data_init_clears_the_marker_a_failed_job_reset() {
+    use dse_core::identity::ReinitState;
+    let h = harness();
+    for i in 0..10 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let mut m = reinit_marker(ReinitState::PositionReset);
+    m.reset_by_job = Some(100);
+    m.reset_epoch = Some(1);
+    store_marker(&h, m).await;
+    let s = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&s).await;
+    let ctx = h.ctx.clone();
+    stepping(&s, async move {
+        run_data_init(&ctx, T, &DataInitParams::default(), 101).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(h.ctx.control.load_reinit(T).await.unwrap(), None);
+    h.drain(&s).await;
+    assert!(!h.ctx.pause.is_paused(T));
+    assert_eq!(h.raw_v(), h.oracle.rows(T));
+    s.shutdown(&h.ctx).await.unwrap();
+}
+
+/// Review rv-main #7: while a re-initialization is required, Replay and Reconcile (serial and
+/// time) would read the new queue table against the old epoch's log: refused before reading
+/// anything (the harness's reconcile sides panic when reached).
+#[tokio::test]
+async fn replay_and_reconcile_are_refused_while_reinit_is_required() {
+    use dse_core::identity::ReinitState;
+    let h = harness();
+    store_marker(&h, reinit_marker(ReinitState::Required)).await;
+    let e = run_replay(&h.ctx, T, &ReplayParams::default(), 3)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("DSE-016"), "{e}");
+    let e = run_reconcile(&h.ctx, T, &ReconcileParams::default(), 4)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("DSE-016"), "{e}");
+    let e =
+        dse_pipeline::time_reconcile::run_reconcile_time(&h.ctx, T, &ReconcileParams::default())
+            .await
+            .unwrap_err();
+    assert!(e.to_string().contains("DSE-016"), "{e}");
+    // After the position reset (DataInit still rebuilding) they run again.
+    let mut m = reinit_marker(ReinitState::PositionReset);
+    m.reset_by_job = Some(5);
+    h.ctx
+        .control
+        .update_reinit(T, move |_| Ok(Some(m.clone())))
+        .await
+        .unwrap();
+    let e = run_replay(&h.ctx, T, &ReplayParams::default(), 6).await;
+    assert!(
+        e.as_ref()
+            .err()
+            .is_none_or(|e| !e.to_string().contains("DSE-016")),
+        "{e:?}"
+    );
+}

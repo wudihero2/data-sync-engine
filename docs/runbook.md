@@ -220,7 +220,7 @@
 **核准時系統做什麼**：核准時，新設定和一個重新初始化標記（表設定裡的 `reinit` 欄位，狀態 `required`）在**同一次寫入**存進去，不會出現有新身分卻沒有標記的狀態。只要標記是 `required`：
 
 - 該表的 CDC stream 會自動暫停，不讀任何資料，也不會從舊 hw 繼續，並發出一次 `DSE-016`（critical）告警。
-- `BatchIncr`、`Full` 會被拒絕，錯誤訊息帶 `DSE-016`。
+- `BatchIncr`、`Full`、`Replay`、`Reconcile`（包括排程的）會被拒絕，錯誤訊息帶 `DSE-016`。它們會拿新的 queue table 對舊世代的 log，結果不可信。
 - 改設定的一般操作（調 `max_wait_ms`、暫停 / 恢復、匯入設定）都會保留標記。只有 DataInit 或 SwitchSource（見下表）能清掉它。
 - 標記被清掉之前又核准了一次身分變更：欄位會累加，以最新的 `source` 為準。如果 DataInit 已經重設過位置，標記會回到 `required`。
 
@@ -241,7 +241,7 @@
 
 1. 先以控制作業（`OpRequest::Reinit`，由 stream 的擁有者執行）重新載入表的設定，然後在設定的來源上開新世代（epoch + 1），位置清空：`hw = 0`、沒有缺號、沒有增量水位、沒有 rewind barrier。只保留 batch id 計數器和 switch-hole 稽核紀錄。新世代的每個 `__seq` 都大於舊世代的，所以舊模式或舊來源的列不可能蓋過新列。
 2. 標記改成 `position_reset`，stream 恢復，從新 queue table 的第一筆開始讀（包括 `SERIAL_ID <= 舊 hw` 的列）。
-3. DataInit 照常用快照重建 raw 並換表。成功後才清除標記。DataInit 失敗時標記留在 `position_reset`，重送 DataInit 即可（位置不會再重設一次）。
+3. DataInit 照常用快照重建 raw 並換表。成功後才清除標記。DataInit 失敗時標記留在 `position_reset`，重送 DataInit 即可（新的工作編號也可以；位置不會再重設一次，成功後清除這個標記）。只有重設時讀到的那個標記會改成 `position_reset`：重設期間又核准了一次變更（即使是同一個欄位），標記會留在 `required`，要再跑一次 DataInit。
 
 **`uk_cols` 與 `number_overrides`**：
 

@@ -16,7 +16,7 @@ use crate::ops::{job_op_id, run_job_op, run_op};
 use crate::stream::{CdcHandle, StreamStats, acquire_table_maintenance, load_checkpoint};
 use crate::switch::SwitchRecord;
 use chrono::{DateTime, Utc};
-use dse_core::identity::ReinitState;
+use dse_core::identity::ReinitRequired;
 use dse_core::{Error, Result, Split, SplitPayload};
 use dse_engine::checkpoint::SavedHole;
 use dse_engine::payload::RawMeta;
@@ -639,18 +639,10 @@ pub async fn run_data_init(
             .get("epoch")
             .and_then(Value::as_u64)
             .and_then(|e| u32::try_from(e).ok());
-        let fields = m.fields.clone();
+        let reset_for = m.clone();
         ctx.control
             .update_reinit(table, |cur| {
-                Ok(cur.map(|mut c| {
-                    // A newer approval changed other fields meanwhile: keep it required.
-                    if c.fields == fields {
-                        c.state = ReinitState::PositionReset;
-                        c.reset_by_job = Some(job_id);
-                        c.reset_epoch = epoch;
-                    }
-                    c
-                }))
+                Ok(ReinitRequired::after_reset(cur, &reset_for, job_id, epoch))
             })
             .await?;
         tracing::info!(
@@ -660,6 +652,9 @@ pub async fn run_data_init(
             "re-initialization: position reset, rebuilding raw"
         );
     }
+    // The marker this rebuild resolves: this job's reset, or the reset of a failed earlier
+    // DataInit that this resubmission completes (review rv-main #5).
+    let observed = ctx.control.load_reinit(table).await?;
     let lease = acquire_table_maintenance(
         ctx.leases.clone(),
         table,
@@ -670,12 +665,10 @@ pub async fn run_data_init(
     let result = run_data_init_with_lease(ctx, table, params, job_id, &lease).await;
     let _ = lease.release().await;
     if result.is_ok() {
-        // Clear only the marker this job reset (a newer approval stays required).
+        // A newer approval (Required again) or a newer reset by another job stays.
         ctx.control
             .update_reinit(table, |cur| {
-                Ok(cur.filter(|c| {
-                    !(c.state == ReinitState::PositionReset && c.reset_by_job == Some(job_id))
-                }))
+                Ok(ReinitRequired::after_data_init(cur, observed.as_ref()))
             })
             .await?;
     }
@@ -684,7 +677,7 @@ pub async fn run_data_init(
 
 /// Refuse `what` while an approved identity change waits for re-initialization: it would run
 /// from the void position of the old configuration.
-async fn refuse_while_reinit_required(
+pub(crate) async fn refuse_while_reinit_required(
     ctx: &PipelineContext,
     table: &str,
     what: &str,
@@ -1057,6 +1050,7 @@ pub async fn run_replay(
     params: &ReplayParams,
     job_id: u64,
 ) -> Result<ReplayOutcome> {
+    refuse_while_reinit_required(ctx, table, "Replay").await?;
     let mode = ReplayMode::of(params)?;
     // Oracle CDC Replay (unbounded) queues a control operation whose executor takes this same
     // lease; the bounded one (`to_serial` / `log_only`) writes log batches itself.
@@ -1378,6 +1372,7 @@ pub async fn run_reconcile(
     params: &ReconcileParams,
     _job_id: u64,
 ) -> Result<ReconcileOutcome> {
+    refuse_while_reinit_required(ctx, table, "Reconcile").await?;
     let sides = ctx
         .reconcile
         .clone()

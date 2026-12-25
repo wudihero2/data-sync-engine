@@ -109,6 +109,38 @@ impl ReinitRequired {
         }
     }
 
+    /// The marker after a DataInit reset the position for `reset_for` (the `Required` marker it
+    /// read before the reset): only that exact marker moves to [`ReinitState::PositionReset`].
+    /// A newer approval merged in meanwhile (even one on the same field, review rv-main #6)
+    /// differs from `reset_for` and stays `Required`: the reset was made for the older identity.
+    pub fn after_reset(
+        cur: Option<Self>,
+        reset_for: &Self,
+        job_id: u64,
+        epoch: Option<u32>,
+    ) -> Option<Self> {
+        cur.map(|mut c| {
+            if c == *reset_for && c.state == ReinitState::Required {
+                c.state = ReinitState::PositionReset;
+                c.reset_by_job = Some(job_id);
+                c.reset_epoch = epoch;
+            }
+            c
+        })
+    }
+
+    /// The marker after a DataInit succeeded. `observed` is the marker the job saw once its
+    /// position phase was done (after its own reset, or the `PositionReset` a failed earlier
+    /// DataInit left, review rv-main #5): it is cleared when it is still exactly that
+    /// `PositionReset` marker. A newer approval (`Required` again) or a newer reset by another
+    /// job is kept.
+    pub fn after_data_init(cur: Option<Self>, observed: Option<&Self>) -> Option<Self> {
+        match (cur, observed) {
+            (Some(c), Some(o)) if c == *o && c.state == ReinitState::PositionReset => None,
+            (cur, _) => cur,
+        }
+    }
+
     /// True while the stream must stay paused.
     pub fn blocks_stream(&self) -> bool {
         self.state == ReinitState::Required
@@ -195,6 +227,64 @@ mod tests {
             !marker(&["cdc_table"], "MFGA")
                 .describe("t")
                 .contains("SwitchSource")
+        );
+    }
+
+    #[test]
+    fn reset_only_moves_the_marker_it_was_made_for() {
+        let read = marker(&["cdc_table"], "MFGA");
+        let reset = ReinitRequired::after_reset(Some(read.clone()), &read, 100, Some(2)).unwrap();
+        assert_eq!(reset.state, ReinitState::PositionReset);
+        assert_eq!(
+            (reset.reset_by_job, reset.reset_epoch),
+            (Some(100), Some(2))
+        );
+        // A second approval on the same field arrived during the reset (rv-main #6).
+        let mut newer = read.clone();
+        newer.approval_id = Some(8);
+        let kept = ReinitRequired::after_reset(Some(newer.clone()), &read, 100, Some(2));
+        assert_eq!(kept, Some(newer));
+        // Other source or fields: kept as well; no marker: none.
+        let other = marker(&["cdc_table", "source"], "MFGB");
+        assert_eq!(
+            ReinitRequired::after_reset(Some(other.clone()), &read, 100, None),
+            Some(other)
+        );
+        assert_eq!(ReinitRequired::after_reset(None, &read, 100, None), None);
+    }
+
+    #[test]
+    fn data_init_clears_the_reset_it_observed_only() {
+        let mut left = marker(&["cdc_table"], "MFGA");
+        left.state = ReinitState::PositionReset;
+        left.reset_by_job = Some(100);
+        // A retried DataInit (job 101) observed the reset of failed job 100 (rv-main #5).
+        assert_eq!(
+            ReinitRequired::after_data_init(Some(left.clone()), Some(&left)),
+            None
+        );
+        // A newer approval meanwhile: Required again, kept.
+        let required = ReinitRequired::merge(Some(&left), marker(&["source"], "MFGB"));
+        assert_eq!(
+            ReinitRequired::after_data_init(Some(required.clone()), Some(&left)),
+            Some(required.clone())
+        );
+        // A newer reset by another job: kept.
+        let mut other_reset = left.clone();
+        other_reset.reset_by_job = Some(102);
+        assert_eq!(
+            ReinitRequired::after_data_init(Some(other_reset.clone()), Some(&left)),
+            Some(other_reset)
+        );
+        // Observed Required (never reset): never cleared; nothing observed: unchanged.
+        let r = marker(&["cdc_table"], "MFGA");
+        assert_eq!(
+            ReinitRequired::after_data_init(Some(r.clone()), Some(&r)),
+            Some(r.clone())
+        );
+        assert_eq!(
+            ReinitRequired::after_data_init(Some(r.clone()), None),
+            Some(r)
         );
     }
 
