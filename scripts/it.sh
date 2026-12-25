@@ -179,7 +179,22 @@ else
             fi
         done
         [[ ${#targets[@]} -gt 0 ]] || exit 1
-        run_step "$package" it_cargo -p "dse-$package" --features it "${targets[@]}" --no-fail-fast -- --test-threads=1
+        if [[ $package == coord-pg ]]; then
+            # Each test in dse-coord-pg/postgres uses its own random PG schema; let the
+            # real-time TTL conformance suites overlap with --test-threads=3.
+            other_targets=()
+            for ((i=0; i<${#targets[@]}; i+=2)); do
+                if [[ ${targets[i+1]} != postgres ]]; then
+                    other_targets+=("${targets[i]}" "${targets[i+1]}")
+                fi
+            done
+            run_step "$package" it_cargo -p "dse-$package" --features it --test postgres --no-fail-fast -- --test-threads=3
+            if [[ ${#other_targets[@]} -gt 0 ]]; then
+                run_step "$package" it_cargo -p "dse-$package" --features it "${other_targets[@]}" --no-fail-fast -- --test-threads=1
+            fi
+        else
+            run_step "$package" it_cargo -p "dse-$package" --features it "${targets[@]}" --no-fail-fast -- --test-threads=1
+        fi
     done
     run_step storage-matrix scripts/matrix.sh --worker-only
     run_step s3-cas scripts/s3-cas-check.sh
@@ -249,9 +264,19 @@ else
         run_step worker-all "$oracle_users" dev/it/run-oracle-it.sh dse-worker -- -j1 \
             --test dq_e2e_it --test pipeline_cdc_it --test purge_e2e_it --test scheduler --test worker_pg_it --no-fail-fast -- --test-threads=1
         two_sources=("$oracle_users" crates/dse-pipeline/it/as-mfgb.sh "$oracle_users" dev/it/run-oracle-it.sh)
-        run_step pipeline "${two_sources[@]}" dse-pipeline -- -j1 --test distributed --test e2e_it --no-fail-fast -- --test-threads=1 --nocapture
+        # Only one test in distributed touches PG (the rest are local/in-memory), so it does not
+        # need --test-threads=1. e2e_it tests use isolated Oracle tables and Doris DBs (--test-threads=2).
+        run_step pipeline "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test distributed --no-fail-fast -- --test-threads=3 --nocapture
+        run_step pipeline "${two_sources[@]}" dse-pipeline -- -j1 --test e2e_it --no-fail-fast -- --test-threads=2 --nocapture
         # CDC time capture (no sequence): U-only, B+U with key changes, a late commit. ~90 s.
         run_step pipeline-time "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test time_capture_it -- --skip time_reconcile_repairs_missed_settled_rows --test-threads=1 --nocapture
+        # Pre-build dse-server, dse-worker and dse once for systest chunk runs too so
+        # scale_out_it/chaos_it/operator_flow_it do not run an inner `cargo build` with a
+        # mismatched feature set inside the test wall clock.
+        if [[ -z ${DSE_IT_BIN_DIR:-} && ($chunk == chaos || $chunk == scale-out || $chunk == systest) ]]; then
+            python3 scripts/it-artifacts.py prepare-bins linux
+            export DSE_IT_BIN_DIR=/tmp/dse-it-target/debug
+        fi
         export DSE_IT_CHAOS_SEEDS="${DSE_IT_CHAOS_SEEDS:-42}"
         run_step chaos env DSE_IT_CHAOS=1 "${two_sources[@]}" dse-systest -- -j1 --test chaos_it -- --test-threads=1 --nocapture
         run_step scale-out env DSE_IT_SCALE_OUT=1 "${two_sources[@]}" dse-systest -- -j1 --test scale_out_it -- --test-threads=1 --nocapture

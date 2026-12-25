@@ -322,9 +322,21 @@ fn writer(
     }
 }
 
-/// A rolled back transaction, then (after `delay`) a long one: its serials commit late, behind
-/// newer ones.
-fn long_and_rollback(conns: Vec<oracle::Connection>, t: String, delay: Duration, hold: Duration) {
+/// A rolled back transaction, then (after `delay` and optional `open_gate`) a long one: its
+/// serials commit late, behind newer ones. Signals `opened` / `opened_notify` once the
+/// uncommitted inserts are in Oracle. When `release_gate` is provided, holds the transaction open
+/// until `release_gate` is set (with a safety cap), instead of sleeping a fixed `hold`.
+#[allow(clippy::too_many_arguments)]
+fn long_and_rollback(
+    conns: Vec<oracle::Connection>,
+    t: String,
+    delay: Duration,
+    hold: Duration,
+    open_gate: Option<Arc<AtomicBool>>,
+    opened: Arc<AtomicBool>,
+    opened_notify: Arc<tokio::sync::Notify>,
+    release_gate: Option<Arc<AtomicBool>>,
+) {
     let mut rng = StdRng::seed_from_u64(99);
     for c in &conns {
         for i in 0..5 {
@@ -334,7 +346,15 @@ fn long_and_rollback(conns: Vec<oracle::Connection>, t: String, delay: Duration,
         }
         c.rollback().unwrap();
     }
-    std::thread::sleep(delay);
+    if !delay.is_zero() {
+        std::thread::sleep(delay);
+    }
+    if let Some(gate) = open_gate {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !gate.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     for i in 0..5 {
         let (q, s, u) = upsert_values(&mut rng);
         for c in &conns {
@@ -342,7 +362,16 @@ fn long_and_rollback(conns: Vec<oracle::Connection>, t: String, delay: Duration,
                 .unwrap();
         }
     }
-    std::thread::sleep(hold);
+    opened.store(true, Ordering::SeqCst);
+    opened_notify.notify_waiters();
+    if let Some(gate) = release_gate {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !gate.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        std::thread::sleep(hold);
+    }
     for c in &conns {
         c.commit().unwrap();
     }
@@ -361,6 +390,13 @@ struct Fx {
     ctx: PipelineContext,
     names: Arc<MemoryNamesStore>,
     notifier: Arc<MemoryNotifier>,
+    /// When gated, the long transaction waits to open until this flag is set.
+    long_open_gate: Arc<AtomicBool>,
+    /// Set once the long transaction has inserted its uncommitted rows.
+    long_opened: Arc<AtomicBool>,
+    long_opened_notify: Arc<tokio::sync::Notify>,
+    /// When gated, the long transaction holds until this flag is set.
+    long_release: Arc<AtomicBool>,
     /// Set once the long transaction of `start_writers` has committed.
     long_committed: Arc<AtomicBool>,
     /// What another worker needs to join (shared stores, table spec, secrets).
@@ -552,6 +588,18 @@ impl Fx {
         seed: u64,
         long_delay: Duration,
     ) -> Writers {
+        self.start_writers_with_gate(mirrored, threads, ops, seed, long_delay, false)
+    }
+
+    fn start_writers_with_gate(
+        &self,
+        mirrored: bool,
+        threads: usize,
+        ops: usize,
+        seed: u64,
+        long_delay: Duration,
+        gated: bool,
+    ) -> Writers {
         let stop = Arc::new(AtomicBool::new(false));
         let mut out = Vec::new();
         for i in 0..threads {
@@ -566,16 +614,42 @@ impl Fx {
             }));
         }
         let (env, t) = (self.env.clone(), self.t.clone());
+        let open_gate = gated.then(|| Arc::clone(&self.long_open_gate));
+        let opened = Arc::clone(&self.long_opened);
+        let opened_notify = Arc::clone(&self.long_opened_notify);
+        let release_gate = gated.then(|| Arc::clone(&self.long_release));
         let done = Arc::clone(&self.long_committed);
         out.push(std::thread::spawn(move || {
             let mut conns = vec![owner_conn(&env, &env.a)];
             if mirrored {
                 conns.push(owner_conn(&env, &env.b));
             }
-            long_and_rollback(conns, t, long_delay, Duration::from_secs(6));
+            long_and_rollback(
+                conns,
+                t,
+                long_delay,
+                Duration::from_secs(6),
+                open_gate,
+                opened,
+                opened_notify,
+                release_gate,
+            );
             done.store(true, Ordering::SeqCst);
         }));
         Writers { stop, handles: out }
+    }
+
+    async fn wait_long_opened(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.long_opened.load(Ordering::SeqCst) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "long transaction did not open in 30s");
+            let notified = self.long_opened_notify.notified();
+            if self.long_opened.load(Ordering::SeqCst) {
+                break;
+            }
+            let _ = tokio::time::timeout(rem.min(Duration::from_millis(200)), notified).await;
+        }
     }
 }
 
@@ -743,6 +817,10 @@ where
         ctx,
         names,
         notifier,
+        long_open_gate: Arc::new(AtomicBool::new(false)),
+        long_opened: Arc::new(AtomicBool::new(false)),
+        long_opened_notify: Arc::new(tokio::sync::Notify::new()),
+        long_release: Arc::new(AtomicBool::new(false)),
         long_committed: Arc::new(AtomicBool::new(false)),
         local,
         spec: spec.clone(),
@@ -804,6 +882,24 @@ async fn start_stream(fx: &Fx) -> Arc<CdcHandle> {
     CdcHandle::start(&fx.ctx, &fx.table, CdcStreamParams::default(), 1)
         .await
         .unwrap()
+}
+
+async fn wait_stream_state(
+    h: &Arc<CdcHandle>,
+    pred: impl Fn(&dse_engine::CdcStreamJob) -> bool,
+    label: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if h.lock().await.as_ref().is_some_and(&pred) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for stream state: {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -872,8 +968,14 @@ async fn data_init_under_workload() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
+        let hw_before = h.lock().await.as_ref().unwrap().high_watermark();
         let ws = fx.start_writers(false, 2, 2_000, 20);
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        wait_stream_state(
+            &h,
+            |j| j.high_watermark() > hw_before,
+            "writers advancing stream before DataInit",
+        )
+        .await;
 
         // Another worker runs DataInit: it shares only the stores with the stream owner.
         let ctx = fx.worker("w2").await;
@@ -932,9 +1034,39 @@ async fn switch_source_mfga_to_mfgb() {
         let h = start_stream(&fx).await;
         let task = fx.spawn_stream(&h);
         let w2 = fx.worker("w2").await;
-        // The long transaction opens 7 s after the writers start and holds 6 s.
-        let ws = fx.start_writers_long(true, 2, 6_000, 30, Duration::from_secs(7));
-        tokio::time::sleep(Duration::from_secs(10)).await;
+        // Wait until the stream is active and MFGB has rows older than the rewind window so the
+        // rewind cut lands inside MFGB (`start_serial_hw > 0`), while holding the long transaction
+        // open across the switch via the AtomicBool/Notify handshake.
+        let ws = fx.start_writers_with_gate(true, 2, 6_000, 30, Duration::ZERO, true);
+        wait_stream_state(
+            &h,
+            |j| j.high_watermark() > 0 && j.coverage_ms().is_some(),
+            "MFGA stream active before switch",
+        )
+        .await;
+        let rewind_ms = ms_i64(fx.settings.switch.for_source("MFGB").rewind);
+        let mfgb = fx.ctx.source("MFGB").unwrap();
+        let cut_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let cov = h.lock().await.as_ref().and_then(|j| j.coverage_ms());
+            if let Some(cov) = cov
+                && mfgb
+                    .binary_search_serial_by_time(&fx.table, cov - rewind_ms)
+                    .await
+                    .unwrap()
+                    .is_some_and(|s| s > 1)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < cut_deadline,
+                "MFGB did not age past rewind window"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Open the long transaction right before the switch and hold it open across the switch.
+        fx.long_open_gate.store(true, Ordering::SeqCst);
+        fx.wait_long_opened().await;
         assert!(
             !fx.long_committed.load(Ordering::SeqCst),
             "the long transaction must be open across the switch"
@@ -954,6 +1086,7 @@ async fn switch_source_mfga_to_mfgb() {
         )
         .await
         .unwrap();
+        fx.long_release.store(true, Ordering::SeqCst);
         eprintln!("SwitchSource: {out:?}");
         assert_eq!(out.new_source, "MFGB");
         assert_eq!(out.new_epoch, out.old_epoch + 1);
@@ -985,7 +1118,12 @@ async fn switch_source_after_a_stall_both_ways() {
         let task = fx.spawn_stream(&h);
         let w2 = fx.worker("w2").await;
         let ws = fx.start_writers_long(true, 2, 9_000, 70, Duration::from_secs(1));
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        wait_stream_state(
+            &h,
+            |j| j.high_watermark() > 0 && j.coverage_ms().is_some(),
+            "MFGA stream caught up before first stall",
+        )
+        .await;
 
         // 1. Stall, then the pipeline switch from w2.
         fx.ctx.pause.pause(&fx.table);
@@ -1006,8 +1144,36 @@ async fn switch_source_after_a_stall_both_ways() {
         let lag_ms = out.coverage_ms.map(|c| now - c);
         eprintln!("pipeline SwitchSource after a 6 s stall (coverage lag {lag_ms:?} ms): {out:?}");
 
-        // 2. Stall again, then the engine's switch back to MFGA.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // 2. Stall again, then the engine's switch back to MFGA. Wait for MFGB to establish
+        //    coverage and for MFGA's rewind cut (`coverage - rewind`) to pass the initial
+        //    rolled-back `RB0..RB4` serials (501..505) so the re-read does not re-open them as
+        //    permanent holes.
+        wait_stream_state(
+            &h,
+            |j| j.epoch() == out.new_epoch && j.high_watermark() > 0 && j.coverage_ms().is_some(),
+            "MFGB stream caught up before second stall",
+        )
+        .await;
+        let rewind_a_ms = ms_i64(fx.ctx.settings.switch.for_source("MFGA").rewind);
+        let mfga = fx.ctx.source("MFGA").unwrap();
+        let cut_deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let cov = h.lock().await.as_ref().and_then(|j| j.coverage_ms());
+            if let Some(cov) = cov
+                && mfga
+                    .binary_search_serial_by_time(&fx.table, cov - rewind_a_ms)
+                    .await
+                    .unwrap()
+                    .is_some_and(|s| s > 510)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < cut_deadline,
+                "MFGA rewind window did not pass initial rollback"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         fx.ctx.pause.pause(&fx.table);
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(
@@ -1099,7 +1265,6 @@ async fn switch_source_after_a_stall_both_ways() {
             );
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let want = fx.oracle_rows(&fx.env.a).await;
         let got = fx.doris_rows().await;
         let missing: Vec<_> = want
@@ -1222,7 +1387,12 @@ async fn rename_meta_columns_mid_stream() {
         let task = fx.spawn_stream(&h);
         let ws = fx.start_writers(false, 2, 1_500, 50);
         let w2 = fx.worker("w2").await;
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        wait_stream_state(
+            &h,
+            |j| j.high_watermark() > 0 && j.applied_batch_id() > 0,
+            "stream active before meta column rename",
+        )
+        .await;
         // Requested by another worker; the stream owner runs it.
         let out = run_rename_meta_columns(
             &w2,

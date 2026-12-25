@@ -2190,10 +2190,23 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
         );
     }
 
-    for w in workers.iter_mut() {
-        w.proc.stop_graceful();
+    // Stop and join all remaining workers and the server in parallel, then drop/close every
+    // client pool before `_cleanup` runs `DROP SCHEMA CASCADE`.
+    let mut stops: Vec<_> = std::mem::take(&mut workers)
+        .into_iter()
+        .map(|mut w| {
+            tokio::task::spawn_blocking(move || {
+                w.proc.stop_graceful();
+            })
+        })
+        .collect();
+    stops.push(tokio::task::spawn_blocking(move || {
+        server.stop_graceful();
+    }));
+    for h in stops {
+        let _ = h.await;
     }
-    server.stop_graceful();
+    drop(reader);
     let _ = doris.disconnect().await;
     pg.close().await;
     let _ = std::fs::remove_dir_all(&log_dir);

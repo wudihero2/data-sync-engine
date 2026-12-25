@@ -70,11 +70,11 @@ Run `python3 scripts/tier-guard.py --list` to print the current tier map. As of 
 
 | Chunk / Target | Measured Test Binary | Measured Chunk Wall | Notes |
 |---|---:|---:|---|
-| `scale-out` (`dse-systest/scale_out_it`) | 433.7–461.1 s | 499–509 s | 2 -> 5 -> 2 multi-worker takeover drill |
-| `state-doris` (`dse-state-doris/doris_it`) | 175.1 s | 204 s | Live Doris DDL + large-payload chunking |
-| `coord-pg` (`dse-coord-pg/*`) | 108.4–129.1 s | 145–203 s | Real lease TTL / expiry / 100-contender slot tests |
-| `pipeline` (`dse-pipeline/distributed`, `e2e_it`) | 93.5–95.2 s | 368–377 s | Two-source switch + long-tx E2E |
-| `server` (`dse-server/*_it`) | 67.9 s | 273 s | Six live PG/Doris server integration binaries |
+| `pipeline-time` (`dse-pipeline/time_capture_it`) | 134.7 s med (104.5–167.6 s) | 138–194 s | Five serial time-capture tests (`--test-threads=1`); late-commit minute-bucket wait and migration sleeps |
+| `state-doris` (`dse-state-doris/doris_it`) | 81.0–127.4 s | 187 s | Live Doris DDL + >4 MiB large-payload chunking |
+| `scale-out` (`dse-systest/scale_out_it`) | 62.5 s | 116 s (67 s step + 49 s bin pre-build) | 2 -> 5 -> 2 multi-worker takeover drill (down from 424.6 s / 454 s after pre-building `DSE_IT_BIN_DIR` for chunk runs and parallel teardown) |
+
+Suites previously above 60 s that are now below the guideline: `pipeline` (`e2e_it` 33.7 s, `distributed` 4.5 s; 59 s chunk), `coord-pg` (`postgres` 21.8 s, `frozen_holder` 5.1 s, `renew_batch` 0.3 s), and `server` (5.1 s max binary; 43–45 s chunk).
 
 ### CDC time capture (Tier 0 and Tier 1)
 

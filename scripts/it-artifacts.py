@@ -44,6 +44,20 @@ def container_command(command):
 
 
 
+def build_linux_bins(packages):
+    # Build the real processes once, before any test opens a live store.
+    cmd = ["cargo", "build", "--features", "it", "-j1"]
+    for p in packages:
+        cmd += ["-p", p]
+    for name in ["dse-server", "dse-worker", "dse"]:
+        cmd += ["--bin", name]
+    file, env = container_command(cmd)
+    try:
+        subprocess.run(["dev/it/run-oracle-it.sh", "dse-worker"], cwd=ROOT, env=env, check=True)
+    finally:
+        Path(file).unlink()
+
+
 def prepare(platform):
     plan = HOST if platform == "host" else LINUX
     args = ["cargo", "test", "--features", "it", "--no-run", "-j1" if platform == "linux" else "-j2", "--message-format=json"]
@@ -82,20 +96,18 @@ def prepare(platform):
     expected = {(p, t) for p, ts in plan.items() for t in ts}
     assert {(a["package"], a["target"]) for a in artifacts} == expected
     if platform == "linux":
-        # Build the real processes once, before any test opens a live store.
-        cmd = ["cargo", "build", "--features", "it", "-j1"]
-        for p in list(plan) + ["dse-server", "dse-cli"]:
-            cmd += ["-p", p]
-        for name in ["dse-server", "dse-worker", "dse"]:
-            cmd += ["--bin", name]
-        file, env = container_command(cmd)
-        try:
-            subprocess.run(["dev/it/run-oracle-it.sh", "dse-worker"], cwd=ROOT, env=env, check=True)
-        finally:
-            Path(file).unlink()
+        build_linux_bins(list(plan) + ["dse-server", "dse-cli"])
     index_path(platform).parent.mkdir(parents=True, exist_ok=True)
     index_path(platform).write_text(json.dumps({"platform": platform, "artifacts": artifacts}))
     print(f"Tier1 build platform={platform} seconds={time.monotonic()-start:.3f}", flush=True)
+
+
+def prepare_bins(platform):
+    if platform != "linux":
+        raise SystemExit("prepare-bins only supports linux")
+    start = time.monotonic()
+    build_linux_bins(["dse-systest", "dse-server", "dse-worker", "dse-cli"])
+    print(f"Tier1 bins platform={platform} seconds={time.monotonic()-start:.3f}", flush=True)
 
 
 def execute(platform, args, shell=False):
@@ -154,9 +166,11 @@ if __name__ == "__main__":
     action, platform, *args = sys.argv[1:]
     if action == "prepare":
         prepare(platform)
+    elif action == "prepare-bins":
+        prepare_bins(platform)
     elif action == "shell":
         raise SystemExit(execute(platform, args, shell=True))
     elif action == "test":
         raise SystemExit(execute(platform, args))
     else:
-        raise SystemExit("Expected prepare or test")
+        raise SystemExit("Expected prepare, prepare-bins, shell or test")

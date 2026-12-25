@@ -334,10 +334,10 @@ async fn pooled_connection_keeps_enable_insert_strict_after_reuse() {
 /// rows and resent batches, applied in random ranges and orders on both sides.
 #[tokio::test(flavor = "multi_thread")]
 async fn differential_random_batches_match_fake() {
-    for seed in [0x9e37_79b9_7f4a_7c15u64, 0xdead_beef_1234_5678, 42] {
+    let run_seed = |seed: u64| async move {
         with_db(move |doris, db| async move {
             let table = format!("lot_diff_{}", seed % 1000);
-            let schema = if seed % 2 == 0 {
+            let schema = if seed.is_multiple_of(2) {
                 lot_schema(&table)
             } else {
                 lot_schema_with_meta(&table, renamed_meta())
@@ -425,19 +425,32 @@ async fn differential_random_batches_match_fake() {
                 apply_both(&doris, &applier, &fake, &b, &r).await;
             }
             // Cover everything, in shuffled single-batch order, twice (second pass = rerun).
-            for _ in 0..2 {
+            // Check rows_applied on every apply and full-table equality at the end of every pass.
+            for pass in 0..2 {
                 for k in (1..ids.len()).rev() {
                     ids.swap(k, rng.below(k as u64 + 1) as usize);
                 }
                 for id in &ids {
                     let mut r = req(&table, *id, *id);
                     r.epoch_filter = Some(1);
-                    apply_both(&doris, &applier, &fake, &b, &r).await;
+                    let real = applier.apply_log_to_raw(&r).await.unwrap();
+                    let expected = fake.apply_log_to_raw(&r).await.unwrap();
+                    assert_eq!(real, expected, "rows_applied for {r:?}");
                 }
+                assert_eq!(
+                    doris_raw(&doris, &b, RawTarget::Live).await,
+                    fake_raw(&fake, &b.schema.table),
+                    "raw contents after pass {pass} (seed {seed})"
+                );
             }
         })
         .await;
-    }
+    };
+    tokio::join!(
+        run_seed(0x9e37_79b9_7f4a_7c15u64),
+        run_seed(0xdead_beef_1234_5678),
+        run_seed(42),
+    );
 }
 
 /// Review of GA-L2: a rewind replay split into key buckets (`murmur_hash3_32` in Doris) ends
