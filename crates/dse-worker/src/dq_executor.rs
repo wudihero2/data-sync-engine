@@ -723,7 +723,7 @@ pub fn key_reconcile_status(rep: &KeyReconReport) -> DqStatus {
     }
 }
 
-/// The alert of a key reconcile run, if any: `DSE-016` for a guard trip, `DSE-001` for
+/// The alert of a key reconcile run, if any: `DSE-017` for a guard trip, `DSE-001` for
 /// unresolved ranges or keys missing in raw.
 pub fn key_reconcile_alert(
     rep: &KeyReconReport,
@@ -1191,7 +1191,7 @@ mod tests {
             reason: "too many".into(),
         });
         let ev = key_reconcile_alert(&rep, &l, AlertLang::En).unwrap();
-        assert_eq!(ev.code, "DSE-016");
+        assert_eq!(ev.code, "DSE-017");
         assert!(ev.message.contains("900"), "{}", ev.message);
         assert_eq!(
             key_reconcile_cursor_key("orders"),

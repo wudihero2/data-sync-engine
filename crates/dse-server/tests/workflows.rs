@@ -1322,7 +1322,7 @@ async fn notification_channels_test_alert_audit_and_approval_pending_webhook() {
     assert!(cat_json.iter().any(|e| e["code"] == "DSE-013"));
     assert!(cat_json.iter().any(|e| e["code"] == "DSE-014"));
     assert!(cat_json.iter().any(|e| e["code"] == "DSE-015"));
-    assert!(cat_json.iter().any(|e| e["code"] == "DSE-016"));
+    assert!(cat_json.iter().any(|e| e["code"] == "DSE-017"));
 }
 
 #[tokio::test]

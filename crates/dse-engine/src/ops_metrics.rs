@@ -30,7 +30,7 @@
 //!   `dse_key_reconcile_deleted_total{table}` / `dse_key_reconcile_guard_trips_total{table}`:
 //!   key reconcile runs of `batch_incr` tables in this process (keys shown equal, live raw keys
 //!   Oracle no longer had, rows soft-deleted after the fresh confirmation, and mass-delete guard
-//!   trips, DSE-016). Labels are bounded to the tables whose key reconcile ran here.
+//!   trips, DSE-017). Labels are bounded to the tables whose key reconcile ran here.
 //! - `dse_leader{mode}` / `dse_leader_term{mode}`: whether this process holds the coordination
 //!   leadership (`1`/`0`) and the highest leader term it observed, set by the coordination
 //!   backend (`dse-coord-k8s` sets `mode="k8s"` after every election step). Absent until set.
@@ -574,7 +574,7 @@ pub fn render_prometheus() -> String {
         out.push_str("# TYPE dse_key_reconcile_candidates_total counter\n");
         out.push_str("# HELP dse_key_reconcile_deleted_total Raw rows a key reconcile soft-deleted after the fresh Oracle confirmation.\n");
         out.push_str("# TYPE dse_key_reconcile_deleted_total counter\n");
-        out.push_str("# HELP dse_key_reconcile_guard_trips_total Key reconcile runs stopped by the mass-delete guard (DSE-016).\n");
+        out.push_str("# HELP dse_key_reconcile_guard_trips_total Key reconcile runs stopped by the mass-delete guard (DSE-017).\n");
         out.push_str("# TYPE dse_key_reconcile_guard_trips_total counter\n");
         for (table, v) in &kr {
             let t = escape_label(table);

@@ -128,7 +128,7 @@ impl AlertKind {
             Self::TimeCaptureClockStep => "DSE-014",
             Self::TimeCaptureSeqTie => "DSE-015",
             Self::TableReinitRequired => "DSE-016",
-            Self::KeyReconcileMassDelete => "DSE-016",
+            Self::KeyReconcileMassDelete => "DSE-017",
         }
     }
 

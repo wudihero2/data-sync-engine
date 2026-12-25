@@ -28,7 +28,7 @@
 //!    deleted, and one written afterwards wins by its higher `seq`.
 //! 5. *Mass-delete guard.* More candidates than [`KeyReconLimits::mass_delete_max`], or more
 //!    than [`KeyReconLimits::mass_delete_fraction`] of the slice's keys (and more than
-//!    [`GUARD_MIN_CANDIDATES`]), stops the repair, alerts `DSE-016` and recommends a Full.
+//!    [`GUARD_MIN_CANDIDATES`]), stops the repair, alerts `DSE-017` and recommends a Full.
 //!
 //! Keys Oracle has and `raw` lacks are reported (count and a sample); re-pulling them is a
 //! separate opt-in ([`KeyReconLimits::repair_missing`]) handled by the caller from
