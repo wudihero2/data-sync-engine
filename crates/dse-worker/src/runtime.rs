@@ -827,12 +827,15 @@ impl RunningWorker {
 
         // 3b. Background leaderless scheduler loop (cron + IANA tz + TriggerDedup -> WorkQueue)
         let sched_task = {
-            let scheduler = LeaderlessScheduler::new(
+            let mut scheduler = LeaderlessScheduler::new(
                 ConfigRepo::new(Arc::clone(&stores.config_store)),
                 Arc::clone(&stores.trigger_dedup),
                 Arc::clone(&stores.work_queue),
                 SchedulerConfig::default(),
             );
+            if let Some(inspector) = &stores.inspector {
+                scheduler = scheduler.with_inspector(Arc::clone(inspector));
+            }
             let shutdown = shutdown.clone();
             let worker_id = cfg.worker_id.clone();
             let tick_interval = scheduler.config().tick_interval;

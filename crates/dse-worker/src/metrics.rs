@@ -37,7 +37,7 @@ pub(crate) fn record_oracle_split(rows: u64) {
 }
 
 /// `overlap_policy` decisions by this worker's scheduler, indexed by [`OverlapOutcome`].
-static SCHEDULE_OVERLAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SCHEDULE_OVERLAP: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// What the scheduler did with a fire whose previous run was still pending or running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,14 +50,19 @@ pub enum OverlapOutcome {
     CancelledPending = 2,
     /// `cancel_old` on a running job: no safe cancel point, so the fire was queued instead.
     CancelDowngraded = 3,
+    /// The coordination leader is older and cannot answer the state probe (rolling upgrade):
+    /// the fire was decided the pre-`overlap_policy` way (skipped only while the previous run
+    /// is leased, otherwise enqueued).
+    Fallback = 4,
 }
 
 impl OverlapOutcome {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Skipped,
         Self::Queued,
         Self::CancelledPending,
         Self::CancelDowngraded,
+        Self::Fallback,
     ];
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -65,6 +70,7 @@ impl OverlapOutcome {
             Self::Queued => "queued",
             Self::CancelledPending => "cancelled_pending",
             Self::CancelDowngraded => "cancel_downgraded",
+            Self::Fallback => "fallback",
         }
     }
 }

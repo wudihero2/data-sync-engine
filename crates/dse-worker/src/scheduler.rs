@@ -37,7 +37,9 @@
 use crate::metrics::{OverlapOutcome, record_schedule_overlap};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use dse_core::schedule::{Action, MisfirePolicy, OverlapPolicy, next_fire};
-use dse_core::traits::{TriggerDedup, WorkItemState, WorkQueue};
+use dse_core::traits::{
+    RuntimeInspector, TriggerDedup, WorkItemState, WorkQueue, is_unsupported_operation,
+};
 use dse_core::{Error, Result};
 use dse_jobs::scheduled_job_id;
 use dse_server::ConfigRepo;
@@ -111,6 +113,15 @@ struct ScheduleProgress {
 }
 
 impl ScheduleProgress {
+    /// Fire whose run the next fire may overlap: `last_fire`, or `through` when `last_fire`
+    /// is missing. Old and new workers both persist `through` as the last due fire, so this
+    /// still finds the previous run after an older worker rewrote the progress without the
+    /// `overlap_policy` fields (rolling upgrade). A `through` that is not a fire has no job
+    /// and reads as idle.
+    fn previous_fire(&self) -> Option<DateTime<Utc>> {
+        self.last_fire.or(Some(self.through))
+    }
+
     fn new(schedule_version: u64, through: DateTime<Utc>) -> Self {
         Self {
             schedule_version,
@@ -157,6 +168,21 @@ pub struct LeaderlessScheduler {
     schedules: Arc<Mutex<Option<ScheduleSnapshot>>>,
     cursors: Arc<Mutex<HashMap<String, ScheduleProgress>>>,
     queue_checks: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
+    /// Used only when the work queue cannot answer [`WorkQueue::item_state`] (an older
+    /// Kubernetes/S3 leader during a rolling upgrade): the pre-`overlap_policy` lease check.
+    inspector: Option<Arc<dyn RuntimeInspector>>,
+}
+
+/// What the scheduler knows about the previous run of a schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviousRun {
+    /// None, or finished (done or failed).
+    Idle,
+    /// Pending or leased.
+    Active,
+    /// The queue cannot report item state (older leader). `leased` comes from the active
+    /// work listing that older leaders do serve.
+    Unknown { leased: bool },
 }
 
 impl LeaderlessScheduler {
@@ -174,7 +200,15 @@ impl LeaderlessScheduler {
             schedules: Arc::default(),
             cursors: Arc::new(Mutex::new(HashMap::new())),
             queue_checks: Arc::default(),
+            inspector: None,
         }
+    }
+
+    /// Runtime inspector for the rolling-upgrade fallback (see [`PreviousRun::Unknown`]).
+    /// Without one, a fire whose state cannot be probed is enqueued, as before `overlap_policy`.
+    pub fn with_inspector(mut self, inspector: Arc<dyn RuntimeInspector>) -> Self {
+        self.inspector = Some(inspector);
+        self
     }
 
     pub fn config(&self) -> &SchedulerConfig {
@@ -231,19 +265,34 @@ impl LeaderlessScheduler {
             .transpose()
     }
 
-    /// `true` while the run enqueued for `fire` is pending or leased.
-    async fn run_active(&self, schedule: &str, fire: Option<DateTime<Utc>>) -> Result<bool> {
+    /// State of the run enqueued for `fire`: one keyed [`WorkQueue::item_state`] lookup. When
+    /// the queue does not implement it (an older leader), falls back to the active work listing
+    /// to tell whether that run is leased.
+    async fn previous_run(
+        &self,
+        schedule: &str,
+        fire: Option<DateTime<Utc>>,
+    ) -> Result<PreviousRun> {
         let Some(fire) = fire else {
-            return Ok(false);
+            return Ok(PreviousRun::Idle);
         };
-        let state = self
-            .work_queue
-            .item_state(scheduled_job_id(schedule, fire))
-            .await?;
-        Ok(matches!(
-            state,
-            Some(WorkItemState::Pending | WorkItemState::Leased)
-        ))
+        let job_id = scheduled_job_id(schedule, fire);
+        match self.work_queue.item_state(job_id).await {
+            Ok(Some(WorkItemState::Pending | WorkItemState::Leased)) => Ok(PreviousRun::Active),
+            Ok(_) => Ok(PreviousRun::Idle),
+            Err(e) if is_unsupported_operation(&e) => {
+                let leased = match &self.inspector {
+                    Some(inspector) => inspector
+                        .list_active_work_items(0)
+                        .await?
+                        .iter()
+                        .any(|w| w.split.id == job_id && w.state == WorkItemState::Leased),
+                    None => false,
+                };
+                Ok(PreviousRun::Unknown { leased })
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Enqueue `fire` under its deterministic job id and claim it (both idempotent).
@@ -303,7 +352,10 @@ impl LeaderlessScheduler {
         let mut outcomes = Vec::new();
         if fires.is_empty() {
             if let Some(q) = st.queued
-                && !self.run_active(&sch.name, st.last_fire).await?
+                && !matches!(
+                    self.previous_run(&sch.name, st.previous_fire()).await?,
+                    PreviousRun::Active | PreviousRun::Unknown { leased: true }
+                )
             {
                 self.start_fire(sch, target_table, q, report).await?;
                 st.last_fire = Some(q);
@@ -316,7 +368,25 @@ impl LeaderlessScheduler {
             if decided_through.is_some_and(|t| fire_at <= t) || st.last_fire >= Some(fire_at) {
                 continue;
             }
-            let running = self.run_active(&sch.name, st.last_fire).await?;
+            let previous = self.previous_run(&sch.name, st.previous_fire()).await?;
+            if let PreviousRun::Unknown { leased } = previous {
+                // Rolling upgrade: decide as before `overlap_policy` existed.
+                warn!(schedule = %sch.name, fire_at = %fire_at, previous_fire = ?st.previous_fire(),
+                    previous_leased = leased,
+                    "coordination leader cannot report work item state (older release); \
+                     overlap_policy falls back to skipping only while the previous run is leased");
+                outcomes.push((fire_at, OverlapOutcome::Fallback));
+                if leased {
+                    continue;
+                }
+                self.start_fire(sch, target_table, fire_at, report).await?;
+                st.last_fire = Some(fire_at);
+                if st.queued <= st.last_fire {
+                    st.queued = None;
+                }
+                continue;
+            }
+            let running = previous == PreviousRun::Active;
             let mut action = policy.action(running);
             // An enqueue that was interrupted before its progress write: the fire already
             // has a job, so it is the newest run whatever the previous one is doing.
@@ -330,7 +400,7 @@ impl LeaderlessScheduler {
                 action = Action::Start;
             }
             if action == Action::CancelOldThenStart {
-                let prev = st.last_fire.expect("running implies a previous fire");
+                let prev = st.previous_fire().expect("running implies a previous fire");
                 let prev_job = scheduled_job_id(&sch.name, prev);
                 let reason = format!(
                     "cancelled by overlap_policy=cancel_old: schedule {} fired again at {fire_at}",
@@ -341,7 +411,9 @@ impl LeaderlessScheduler {
                         fire_at = %fire_at, "overlap_policy=cancel_old cancelled the pending previous run");
                     outcomes.push((fire_at, OverlapOutcome::CancelledPending));
                     action = Action::Start;
-                } else if !self.run_active(&sch.name, st.last_fire).await? {
+                } else if self.previous_run(&sch.name, st.previous_fire()).await?
+                    != PreviousRun::Active
+                {
                     action = Action::Start;
                 } else {
                     warn!(schedule = %sch.name, running_job_id = prev_job, previous_fire = %prev,
