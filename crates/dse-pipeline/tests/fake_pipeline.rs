@@ -412,6 +412,130 @@ async fn replay_modes_and_purge_guard() {
     assert_eq!(h.raw_v(), h.oracle.rows(T));
 }
 
+/// GA-O8 / GC-05: an `oracle_cdc` Replay with an end re-reads only `from..=to_serial` into new
+/// log batches (bounded reads, stream checkpoint untouched); `log_only` writes the log without
+/// applying; an end past the stream's high watermark is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_cdc_replay_with_an_end_and_a_log_only_target() {
+    let h = harness();
+    for i in 0..20 {
+        h.oracle.insert(T, format!("K{i:02}"), i).unwrap();
+    }
+    let s = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&s).await;
+    let checkpoint = format!("{:?}", h.ctx.state.load(T).await.unwrap());
+    let max_serial = h
+        .doris
+        .log_rows(T)
+        .iter()
+        .map(|e| e.serial_id)
+        .max()
+        .unwrap();
+    let before = h.doris.log_len(T);
+    let old_batches: std::collections::BTreeSet<u64> =
+        h.doris.log_rows(T).iter().map(|e| e.batch_id).collect();
+
+    // Log only: serials 3..=7 land in the log as new batches, nothing is applied.
+    let r = run_replay(
+        &h.ctx,
+        T,
+        &ReplayParams {
+            from_serial: Some(3),
+            to_serial: Some(7),
+            log_only: true,
+            extra: serde_json::json!({"chunk_serials": 2}),
+            ..Default::default()
+        },
+        21,
+    )
+    .await
+    .unwrap();
+    assert_eq!((r.from, r.to, r.rows), (Some(3), Some(7), 5));
+    assert!(
+        r.summary.contains("in 3 reads") && r.summary.contains("log only"),
+        "{}",
+        r.summary
+    );
+    let replayed: Vec<_> = h
+        .doris
+        .log_rows(T)
+        .into_iter()
+        .filter(|e| !old_batches.contains(&e.batch_id))
+        .collect();
+    assert_eq!(h.doris.log_len(T), before + 5);
+    let mut serials: Vec<u64> = replayed.iter().map(|e| e.serial_id).collect();
+    serials.sort_unstable();
+    assert_eq!(serials, vec![3, 4, 5, 6, 7]);
+    let new_batches: std::collections::BTreeSet<u64> =
+        replayed.iter().map(|e| e.batch_id).collect();
+    assert_eq!(new_batches.len(), 3, "one batch per non-empty chunk");
+    assert!(
+        h.doris
+            .raw_all(T)
+            .values()
+            .all(|row| row.batch_id.is_none_or(|b| !new_batches.contains(&b))),
+        "log_only applies nothing"
+    );
+    assert_eq!(
+        format!("{:?}", h.ctx.state.load(T).await.unwrap()),
+        checkpoint
+    );
+
+    // Log and apply: the new batches are applied; raw still equals the source.
+    let r = run_replay(
+        &h.ctx,
+        T,
+        &ReplayParams {
+            from_serial: Some(1),
+            to_serial: Some(4),
+            ..Default::default()
+        },
+        22,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.rows, 4);
+    assert!(r.summary.contains("rows applied"), "{}", r.summary);
+    assert_eq!(h.raw_v(), h.oracle.rows(T));
+    assert_eq!(
+        format!("{:?}", h.ctx.state.load(T).await.unwrap()),
+        checkpoint
+    );
+
+    // Log only without an end stops at the stream's high watermark.
+    let r = run_replay(
+        &h.ctx,
+        T,
+        &ReplayParams {
+            from_serial: Some(max_serial),
+            log_only: true,
+            ..Default::default()
+        },
+        23,
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.to, Some(max_serial));
+    for (from, to, msg) in [(1, max_serial + 1, "beyond the stream"), (5, 4, "empty")] {
+        let e = run_replay(
+            &h.ctx,
+            T,
+            &ReplayParams {
+                from_serial: Some(from),
+                to_serial: Some(to),
+                ..Default::default()
+            },
+            24,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains(msg), "{e}");
+    }
+    s.shutdown(&h.ctx).await.unwrap();
+}
+
 #[tokio::test]
 async fn replay_compares_serial_purge_bounds_only_in_its_epoch() {
     let h = harness();

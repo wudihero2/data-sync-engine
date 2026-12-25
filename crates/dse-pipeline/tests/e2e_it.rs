@@ -732,6 +732,7 @@ where
         accept_tied_order_risk: false,
         tuning: Default::default(),
         hole_suspect_after: None,
+        raw_partition: None,
     };
     let fx = Arc::new(Fx {
         env: env.clone(),

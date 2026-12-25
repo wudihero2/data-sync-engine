@@ -50,6 +50,10 @@ pub struct ApprovalPreview {
     /// clamp, epoch scope); only set by [`ApprovalService::with_computed_purge_preview`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computed_purge_preview: Option<Value>,
+    /// Estimated rows a Replay affects (bounded Doris log count); see
+    /// [`crate::replay_estimate`]. `None` when it cannot be estimated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_estimate: Option<crate::replay_estimate::ReplayEstimate>,
 }
 
 /// Default time a request may stay pending before it can no longer be approved.
@@ -518,10 +522,13 @@ impl ApprovalService {
         // GC-02 / GA-C3: a change of where or how the table is read voids its checkpoint. The
         // same write stores a re-initialization marker; the stream stays paused (DSE-016) until
         // a DataInit (or, for a source-only change, a SwitchSource) starts a new epoch.
+        // `layout` is identity-level but is not a reinit field: a new raw partition does not
+        // move the read position, so the stream keeps running and the next (manually
+        // submitted) DataInit re-lays raw out (docs/runbook.md section 2.3.1).
         let changes = crate::models::identity_changes(&current.item, &table);
         let fields = dse_core::identity::ReinitRequired::fields_needing_reinit(&changes);
-        if fields.is_empty() {
-            repo.put_table(table, Some(expected)).await?;
+        let saved = if fields.is_empty() {
+            repo.put_table(table, Some(expected)).await?
         } else {
             let marker = dse_core::identity::ReinitRequired {
                 state: dse_core::identity::ReinitState::Required,
@@ -532,7 +539,11 @@ impl ApprovalService {
                 reset_by_job: None,
                 reset_epoch: None,
             };
-            repo.put_table_with_reinit(table, expected, marker).await?;
+            repo.put_table_with_reinit(table, expected, marker).await?
+        };
+        if let Err(e) = repo.ensure_log_retention_schedule(&saved.item, true).await {
+            tracing::warn!(table = %saved.item.name, error = %e,
+                "approved table change saved, but its log retention schedule was not updated");
         }
         Ok(())
     }
@@ -807,6 +818,7 @@ impl ApprovalService {
             impact_summary,
             purge_preview,
             computed_purge_preview: None,
+            replay_estimate: None,
         })
     }
 

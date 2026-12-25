@@ -150,6 +150,7 @@ impl SinkAdmin for DorisAdmin {
     }
 
     fn bind(&self, ddl: &TableDdl) -> Result<()> {
+        self.swap.register_layout(ddl)?;
         self.bindings.insert(ddl.binding.clone())
     }
 

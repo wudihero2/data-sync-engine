@@ -26,6 +26,7 @@
 //! See [`payload`] for the exact layouts and [`testkit`] for the multi-column test table.
 
 pub mod cdc;
+pub mod cdc_replay;
 pub mod checkpoint;
 pub mod clock;
 pub mod fakes;

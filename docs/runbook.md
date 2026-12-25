@@ -158,6 +158,19 @@
 3. **覆核與驗證**：
    - 另一位覆核人透過主控台或 `dse approvals approve {id} --note "verified"` 核准。
    - 透過 `Jobs` 頁觀察套用進度，完成後跑一次 DQ 確認 `raw` 與來源一致。
+4. **預估影響列數（GA-O8）**：預覽結果的 `replay_estimate` 是在 Doris `log` 目前 epoch 內做的有上限計數：`doris_log` 依批次範圍算，`oracle_cdc` 依序號範圍算（終點預設為高水位）。上限 1,000,000 列，達上限時 `capped = true`，代表「至少這麼多」。log 是 at-least-once，重複列會讓估計偏高，只能當規模參考。估計失敗時預覽照常顯示，只是沒有這個欄位。
+5. **`oracle_cdc` 指定區間與只寫 log（GC-05）**：僅限序號擷取的表；時間擷取的表會被拒絕。
+   - `{"mode":"oracle_cdc","from_serial":1200,"to_serial":1500}`：只重讀 `1200..=1500`，寫成新的 log 批次後套用到 raw，不倒轉串流 checkpoint。
+   - `to_serial` 省略時預設為目前高水位；大於高水位會被拒絕。單次區間上限 10,000,000 個序號，每次讀 5,000 個（`chunk_serials`，上限 50,000）。
+   - 加上 `"target":"log_only"`：只寫 log、不套用 raw。適合先補 log 再檢查；之後再對那些批次做一次 `doris_log` Replay 套用。
+   - 沒有 `to_serial` 也沒有 `log_only` 時，行為和以前一樣：倒轉串流重讀。
+
+### 2.3.1 變更 raw 分區
+
+1. 透過 API 或設定匯入，修改表的 `layout.raw_partition`。這是 identity 等級的變更，需要雙人覆核。
+   - 這項變更不會設定 re-initialization 標記（`DSE-016`），因為它不影響讀取位置，所以串流會照常運作。只有 `source`、`mode`、`src_table`、`cdc_table`、`uk_cols`、`number_overrides` 會設定這個標記（`dse_core::identity::REINIT_FIELDS`）。
+2. 核准後 raw 表不會立即改變；`ensure` 會回報「raw partition (applied by the next DataInit)」。
+3. 送出並核准一次 `DataInit`。這次 DataInit 依設定的 DDL 建立 shadow，而不是 `LIKE` live；worker 日誌會有一條 warn。swap 後 raw 就是新的分區方式，舊表依 `keep_old_hours` 保留。
 
 ### 2.4 Purge（資料保留清理）
 

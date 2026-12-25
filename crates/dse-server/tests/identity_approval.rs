@@ -37,6 +37,7 @@ fn table() -> SyncTableConfig {
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        layout: Default::default(),
         number_overrides: Default::default(),
     }
 }
@@ -316,6 +317,33 @@ async fn approved_position_changes_require_reinitialization() {
         stored.schema_options().unique_key,
         Some(vec!["LOT_ID".to_string(), "SEQ_NO".to_string()])
     );
+}
+
+/// G21 / GO-08: `layout` is identity-level (approval) but does not move the read position, so
+/// an approved layout change stores no re-initialization marker: the stream keeps running and
+/// the new raw partition is applied by the next (manually submitted) DataInit. The approval
+/// creates or updates the log retention schedule.
+#[tokio::test]
+async fn approved_layout_change_needs_no_reinitialization() {
+    use dse_core::{PartitionGranularity, RawPartition};
+    let env = TestEnv::new().await;
+    let cur = seeded(&env).await;
+    let repo = &env.state.config_repo;
+    let mut new = cur.item.clone();
+    // The model checks key membership; the DATE type is checked when the DDL is built.
+    new.layout.raw_partition = Some(RawPartition::new("SEQ_NO", PartitionGranularity::Month));
+    new.layout.log_retention_days = Some(14);
+    assert_eq!(identity_changes(&cur.item, &new), vec!["layout"]);
+    approve(&env, new, "partition raw by month").await;
+    assert_eq!(repo.get_table_reinit("lot_hist").await.unwrap(), None);
+    let stored = repo.get_table("lot_hist").await.unwrap().unwrap().item;
+    assert_eq!(stored.layout.log_retention_days, Some(14));
+    let sch = repo
+        .get_schedule("lot_hist-log-retention")
+        .await
+        .unwrap()
+        .expect("approved retention creates the schedule");
+    assert_eq!(sch.item.params.as_ref().unwrap()["retention_days"], 14);
 }
 
 #[tokio::test]

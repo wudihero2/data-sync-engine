@@ -1544,3 +1544,131 @@ async fn table_create_runs_bootstrapper_and_displays_drift_on_tables_page_and_ap
         "raw.drifted_lot.QTY: type mismatch (expected=DECIMAL(18,4), actual=DOUBLE)"
     );
 }
+
+/// Replay preview carries a bounded row estimate from the log (GA-O8): one capped,
+/// bind-only count per preview, on the batch range for `doris_log` and the serial range for
+/// `oracle_cdc` (ending at `to_serial`, else the high watermark); an estimator failure leaves
+/// the preview usable without an estimate.
+#[tokio::test]
+async fn replay_preview_shows_a_bounded_row_estimate() {
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use dse_server::replay_estimate::{
+        DEFAULT_ESTIMATE_CAP, ReplayEstimateRequest, ReplayEstimator,
+    };
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct Fake {
+        seen: Mutex<Vec<ReplayEstimateRequest>>,
+    }
+    #[async_trait]
+    impl ReplayEstimator for Fake {
+        async fn count(&self, req: &ReplayEstimateRequest) -> dse_core::Result<u64> {
+            self.seen.lock().unwrap().push(req.clone());
+            match req.from {
+                13 => Err(dse_core::Error::Backend("doris down".into())),
+                7 => Ok(req.cap),
+                _ => Ok(req.to - req.from + 1),
+            }
+        }
+    }
+
+    let env = TestEnv::new().await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+    let tbl = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "est_lot_hist"),
+        ("source", "ora_mfga"),
+        ("mode", "cdc"),
+        ("src_table", "MFGA.LOT_HIST"),
+        ("cdc_table", "MFGA.LOT_HIST_CDC"),
+        ("uk_cols", "LOT_ID"),
+        ("group_commit", "off"),
+    ]);
+    assert_eq!(
+        env.post_form("/tables", &tbl, Some(&oper_c)).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    env.state
+        .state_store
+        .save_batch(&[Checkpoint {
+            table: "est_lot_hist".into(),
+            token: 5,
+            state: json!({ "hw": 500, "holes": [], "last_batch_id": 88, "applied_batch_id": 88 }),
+        }])
+        .await
+        .unwrap();
+    let fake = Arc::new(Fake::default());
+    let state = env
+        .state
+        .clone()
+        .with_replay_estimator(fake.clone(), "dse_log");
+    let app = dse_server::build_router(state.clone());
+    let tok = state
+        .tokens
+        .create(
+            "admin1",
+            Role::Admin,
+            "oper1",
+            "est",
+            Role::Operator,
+            Some(1),
+        )
+        .await
+        .unwrap()
+        .plaintext;
+    let preview = |params: serde_json::Value| {
+        let app = app.clone();
+        let tok = tok.clone();
+        async move {
+            let body = json!({"target_table": "est_lot_hist", "params": params,
+                              "reason": "estimate"});
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/replay/preview")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            serde_json::from_str::<serde_json::Value>(&body_text(resp).await).unwrap()
+        }
+    };
+
+    let v = preview(json!({"mode": "doris_log", "from_batch": 80})).await;
+    assert_eq!(
+        v["replay_estimate"],
+        json!({"rows": 9, "capped": false, "basis": "batch", "from": 80, "to": 88, "epoch": 0})
+    );
+    let v = preview(
+        json!({"mode": "oracle_cdc", "from_serial": 101, "to_serial": 150,
+                           "target": "log_only"}),
+    )
+    .await;
+    assert_eq!(v["replay_estimate"]["rows"], 50);
+    assert_eq!(v["replay_estimate"]["basis"], "serial");
+    let v = preview(json!({"mode": "oracle_cdc", "from_serial": 7})).await;
+    assert_eq!(v["replay_estimate"]["capped"], true);
+    assert_eq!(v["replay_estimate"]["to"], 500);
+    let v = preview(json!({"mode": "oracle_cdc", "from_serial": 13})).await;
+    assert!(v["replay_estimate"].is_null(), "{v}");
+    // A start given by time cannot be bounded from the log: no count is sent.
+    let v = preview(json!({"mode": "doris_log", "from_time": "2026-03-08T10:00:00Z"})).await;
+    assert!(v["replay_estimate"].is_null(), "{v}");
+
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4, "one count per bounded preview: {seen:?}");
+    for r in &seen {
+        assert_eq!(
+            (r.log_db.as_str(), r.log_table.as_str()),
+            ("dse_log", "est_lot_hist")
+        );
+        assert_eq!(r.cap, DEFAULT_ESTIMATE_CAP);
+        let (sql, _) = r.sql().unwrap();
+        assert!(sql.contains("LIMIT ?") && !sql.contains("80"), "{sql}");
+    }
+}
