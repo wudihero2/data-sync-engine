@@ -6051,6 +6051,7 @@ async fn requests_page(
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(|s| s.item.kind.eq_ignore_ascii_case("oracle"))
         .map(|s| s.item.name)
         .collect();
     let nav = build_nav(&state, &auth).await;
@@ -6085,6 +6086,7 @@ async fn render_request_new_page(
         .await
         .unwrap_or_default()
         .into_iter()
+        .filter(|s| s.item.kind.eq_ignore_ascii_case("oracle"))
         .map(|s| s.item.name)
         .collect();
     let nav = build_nav(state, auth).await;
@@ -6429,7 +6431,12 @@ async fn requests_convert(
     }
     let existing = match state
         .table_requests
-        .validate_convertible(id, &auth.session.username, auth.role)
+        .begin_convert(
+            id,
+            &auth.session.username,
+            auth.role,
+            form.review_note.as_deref(),
+        )
         .await
     {
         Ok(r) => r,
@@ -6455,6 +6462,10 @@ async fn requests_convert(
     let global_profile = match state.config_repo.get_global_meta_profile().await {
         Ok(v) => v.item,
         Err(e) => {
+            state
+                .table_requests
+                .abort_convert(id, &auth.session.username)
+                .await;
             return render_request_detail_page(
                 &state,
                 &auth,
@@ -6472,6 +6483,10 @@ async fn requests_convert(
         match parse_overrides_text(form.meta_overrides.as_deref().unwrap_or(""), None) {
             Ok(v) => v,
             Err(e) => {
+                state
+                    .table_requests
+                    .abort_convert(id, &auth.session.username)
+                    .await;
                 return render_request_detail_page(
                     &state,
                     &auth,
@@ -6488,6 +6503,10 @@ async fn requests_convert(
     let effective_meta = match global_profile.overlay(&per_table_overrides) {
         Ok(v) => v,
         Err(e) => {
+            state
+                .table_requests
+                .abort_convert(id, &auth.session.username)
+                .await;
             return render_request_detail_page(
                 &state,
                 &auth,
@@ -6504,6 +6523,10 @@ async fn requests_convert(
     let max_wait_ms = match parse_opt_u64("max_wait_ms", form.max_wait_ms) {
         Ok(v) => v,
         Err(e) => {
+            state
+                .table_requests
+                .abort_convert(id, &auth.session.username)
+                .await;
             return render_request_detail_page(
                 &state,
                 &auth,
@@ -6520,6 +6543,10 @@ async fn requests_convert(
     let tuning = match form.tuning.into_tuning() {
         Ok(v) => v,
         Err(e) => {
+            state
+                .table_requests
+                .abort_convert(id, &auth.session.username)
+                .await;
             return render_request_detail_page(
                 &state,
                 &auth,
@@ -6559,6 +6586,16 @@ async fn requests_convert(
 
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
+            let mark_res = state
+                .table_requests
+                .mark_created(
+                    id,
+                    &auth.session.username,
+                    auth.role,
+                    &saved.item.name,
+                    form.review_note.as_deref(),
+                )
+                .await;
             crate::api::ensure_log_retention(&state.config_repo, &saved.item).await;
             let rev = MetaColumnNamesRevision {
                 table: saved.item.name.clone(),
@@ -6615,20 +6652,39 @@ async fn requests_convert(
             )
             .await;
 
-            let _ = state
-                .table_requests
-                .mark_created(
-                    id,
-                    &auth.session.username,
-                    auth.role,
-                    &saved.item.name,
-                    form.review_note.as_deref(),
-                )
-                .await;
-
-            Redirect::to(&format!("/requests/{id}")).into_response()
+            match mark_res {
+                Ok(_) => Redirect::to(&format!("/requests/{id}")).into_response(),
+                Err(e) => {
+                    tracing::error!(request_id = id, table = %saved.item.name, error = %e, "table created but failed to mark request created");
+                    let latest = state
+                        .table_requests
+                        .get(id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(existing);
+                    render_request_detail_page(
+                        &state,
+                        &auth,
+                        t,
+                        &latest,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Some(format!(
+                            "table '{}' created, but request status update failed: {e}",
+                            saved.item.name
+                        )),
+                        None,
+                        None,
+                    )
+                    .await
+                }
+            }
         }
         Err(e) => {
+            state
+                .table_requests
+                .abort_convert(id, &auth.session.username)
+                .await;
             render_request_detail_page(
                 &state,
                 &auth,

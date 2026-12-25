@@ -591,3 +591,62 @@ async fn sqlite_store_leaves_config_version_unchanged_for_requests() {
     // Ensure StoreBundle / AppState works with SqliteStore too
     let _ = std::marker::PhantomData::<(AppState, StoreBundle)>;
 }
+
+#[tokio::test]
+async fn convert_with_oversized_review_note_does_not_create_orphaned_table() {
+    let env = TestEnv::new().await;
+    seed_source(&env).await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+
+    let req = env
+        .state
+        .table_requests
+        .submit(
+            "viewer1",
+            Role::Viewer,
+            NewTableRequest {
+                source: "ora_mfga".into(),
+                oracle_owner: "MFGA".into(),
+                oracle_table: "ORPHAN_GUARD".into(),
+                desired_mode: "full".into(),
+                desired_freshness: "daily".into(),
+                target_doris_db: None,
+                business_reason: "test note validation".into(),
+                contact: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let long_note = "n".repeat(1001);
+    let body = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "mfga_orphan_guard"),
+        ("source", "ora_mfga"),
+        ("mode", "batch_full"),
+        ("src_table", "MFGA.ORPHAN_GUARD"),
+        ("uk_cols", "ID"),
+        ("group_commit", "off"),
+        ("review_note", &long_note),
+    ]);
+    let resp = env
+        .post_form(
+            &format!("/requests/{}/convert", req.id),
+            &body,
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        env.state
+            .config_repo
+            .get_table("mfga_orphan_guard")
+            .await
+            .unwrap()
+            .is_none(),
+        "oversized review_note must not leave an orphaned sync table"
+    );
+    let after = env.state.table_requests.get(req.id).await.unwrap().unwrap();
+    assert_eq!(after.status, TableRequestStatus::Submitted);
+    assert!(after.converting_by.is_none());
+}

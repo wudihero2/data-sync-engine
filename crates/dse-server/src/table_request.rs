@@ -3,8 +3,9 @@
 //! Any authenticated user (including `viewer`) can submit a [`TableRequest`] asking for an
 //! Oracle table to be synced. Requests are stored in `ConfigStore` under
 //! [`dse_core::traits::TABLE_REQUEST_KEY_PREFIX`] so writes never bump `config_version`.
-//! Operators review requests, optionally run a bounded, cached, rate-limited Oracle preflight
-//! check, and either reject or convert the request through the existing table create path.
+//! Operators review requests, optionally run a bounded, cached, rate-limited, single-flight
+//! Oracle preflight check, and either reject or atomically convert the request through the
+//! existing table create path.
 
 use crate::audit::{AuditEntry, AuditStore};
 use crate::models::{ConfigRepo, SourceConfig};
@@ -18,7 +19,7 @@ use dse_source_oracle::config::validate_ident;
 use dse_source_oracle::{OracleConfig, OracleConnector, TablePreflightReport, run_table_preflight};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -37,13 +38,19 @@ pub const MAX_CONTACT_CHARS: usize = 200;
 pub const MAX_REVIEW_NOTE_CHARS: usize = 1000;
 /// Per-request preflight cache TTL (10 minutes).
 pub const PREFLIGHT_CACHE_TTL_SECS: i64 = 600;
+/// Maximum entries kept in the in-memory preflight cache before evicting oldest.
+pub const MAX_PREFLIGHT_CACHE_ENTRIES: usize = 1024;
 /// Maximum Oracle preflight calls per operator within the rate-limit window.
 pub const PREFLIGHT_RATE_LIMIT_MAX: usize = 10;
 /// Rate-limit window for preflight calls (60 seconds).
 pub const PREFLIGHT_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+/// Maximum duration of a single interactive Oracle preflight check.
+pub const PREFLIGHT_CALL_TIMEOUT_SECS: u64 = 10;
+/// Maximum pooled Oracle connections per source for preflight.
+const PREFLIGHT_POOL_LIMIT: usize = 2;
 
 const REQUEST_INDEX_KEY: &str = "table-request:index";
-const CAS_MAX_RETRIES: usize = 16;
+const CAS_MAX_RETRIES: usize = 32;
 
 fn request_item_key(id: u64) -> String {
     format!("{TABLE_REQUEST_KEY_PREFIX}item:{id}")
@@ -168,6 +175,10 @@ pub struct TableRequest {
     pub reviewed_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resulting_table: Option<String>,
+    /// Set atomically via CAS while an operator is converting this request into a sync table;
+    /// blocks concurrent withdraw/reject/convert attempts until creation commits or rolls back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converting_by: Option<String>,
 }
 
 impl TableRequest {
@@ -244,6 +255,10 @@ pub struct PreflightResult {
 struct RequestIndex {
     next_id: u64,
     ids: Vec<u64>,
+    /// Open (`submitted` | `approved`) request IDs mapped to canonical requester principal.
+    /// Enforces total & per-requester bounds atomically inside the CAS loop and gives O(1) `open_count()`.
+    #[serde(default)]
+    open_by_id: BTreeMap<u64, String>,
 }
 
 /// Validate a Doris database name hint (optional).
@@ -299,27 +314,51 @@ pub trait TablePreflightRunner: Send + Sync {
     ) -> Result<TablePreflightReport>;
 }
 
-/// Production [`TablePreflightRunner`] connecting to Oracle via `SecretProvider` + `OracleConnector`
-/// and running the fixed-shape bind-only [`run_table_preflight`] queries.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SourceConnKey {
+    name: String,
+    dsn: String,
+    username: String,
+    secret_ref: String,
+    timezone: String,
+}
+
+impl SourceConnKey {
+    fn from_source(s: &SourceConfig) -> Self {
+        Self {
+            name: s.name.clone(),
+            dsn: s.dsn.clone(),
+            username: s.username.clone(),
+            secret_ref: s.secret_ref.clone(),
+            timezone: s.timezone.clone(),
+        }
+    }
+}
+
+/// Production [`TablePreflightRunner`] reusing a per-source pooled [`OracleConnector`] (and its
+/// shared `CircuitBreaker`), checking out a read-only session with a bounded call timeout
+/// (`OracleCheckout::read_only().run_timed(...)`).
 pub struct OraclePreflightRunner {
     secrets: Arc<dyn SecretProvider>,
+    connectors: Arc<Mutex<HashMap<SourceConnKey, OracleConnector>>>,
+    call_timeout: Duration,
 }
 
 impl OraclePreflightRunner {
     pub fn new(secrets: Arc<dyn SecretProvider>) -> Self {
-        Self { secrets }
+        Self {
+            secrets,
+            connectors: Arc::new(Mutex::new(HashMap::new())),
+            call_timeout: Duration::from_secs(PREFLIGHT_CALL_TIMEOUT_SECS),
+        }
     }
-}
 
-#[async_trait]
-impl TablePreflightRunner for OraclePreflightRunner {
-    async fn run_preflight(
-        &self,
-        source: &SourceConfig,
-        owner: &str,
-        table: &str,
-    ) -> Result<TablePreflightReport> {
-        let tz: Tz = source.timezone.parse().unwrap_or(chrono_tz::Asia::Taipei);
+    async fn connector_for(&self, source: &SourceConfig) -> Result<OracleConnector> {
+        let key = SourceConnKey::from_source(source);
+        let mut map = self.connectors.lock().await;
+        if let Some(existing) = map.get(&key) {
+            return Ok(existing.clone());
+        }
         let oracle_cfg = OracleConfig {
             source_name: source.name.clone(),
             dsn: source.dsn.clone(),
@@ -331,16 +370,40 @@ impl TablePreflightRunner for OraclePreflightRunner {
             batch_size: 200,
             stmt_cache_size: 16,
         };
-        let connector = OracleConnector::new(oracle_cfg, Arc::clone(&self.secrets))?;
-        let session = connector.connect().await?;
+        let connector = OracleConnector::new(oracle_cfg, Arc::clone(&self.secrets))?
+            .with_pool(PREFLIGHT_POOL_LIMIT)?;
+        map.insert(key, connector.clone());
+        Ok(connector)
+    }
+}
+
+#[async_trait]
+impl TablePreflightRunner for OraclePreflightRunner {
+    async fn run_preflight(
+        &self,
+        source: &SourceConfig,
+        owner: &str,
+        table: &str,
+    ) -> Result<TablePreflightReport> {
+        if !source.kind.eq_ignore_ascii_case("oracle") {
+            return Err(Error::InvalidInput(format!(
+                "preflight only supports oracle sources (source '{}' has kind '{}')",
+                source.name, source.kind
+            )));
+        }
+        let tz: Tz = source.timezone.parse().unwrap_or(chrono_tz::Asia::Taipei);
+        let connector = self.connector_for(source).await?;
+        let checkout = tokio::time::timeout(self.call_timeout, connector.checkout())
+            .await
+            .map_err(|_| Error::Backend("Oracle preflight checkout timed out".into()))??;
         let owner_s = owner.to_string();
         let table_s = table.to_string();
-        tokio::task::spawn_blocking(move || {
-            let conn = session.conn();
-            run_table_preflight(&conn, &owner_s, &table_s, tz)
-        })
-        .await
-        .map_err(|e| Error::Backend(format!("preflight worker join failed: {e}")))?
+        checkout
+            .read_only()
+            .run_timed(self.call_timeout, move |conn| {
+                run_table_preflight(conn, &owner_s, &table_s, tz)
+            })
+            .await
     }
 }
 
@@ -350,7 +413,8 @@ struct CachedPreflight {
     cached_at: DateTime<Utc>,
 }
 
-/// Service managing self-service table sync requests, bounds, audit, preflight cache, and rate limits.
+/// Service managing self-service table sync requests, atomic bounds, atomic conversion claim,
+/// audit, single-flight preflight cache, and rate limits.
 #[derive(Clone)]
 pub struct TableRequestService {
     store: Arc<dyn ConfigStore>,
@@ -358,12 +422,14 @@ pub struct TableRequestService {
     audit: Arc<dyn AuditStore>,
     preflight_runner: Arc<dyn TablePreflightRunner>,
     preflight_cache: Arc<Mutex<HashMap<u64, CachedPreflight>>>,
+    preflight_inflight: Arc<Mutex<HashMap<u64, Arc<Mutex<()>>>>>,
     preflight_limiter: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
     max_open_total: usize,
     max_open_per_requester: usize,
     preflight_cache_ttl: ChronoDuration,
     preflight_rate_limit_max: usize,
     preflight_rate_limit_window: Duration,
+    preflight_timeout: Duration,
 }
 
 impl TableRequestService {
@@ -379,12 +445,14 @@ impl TableRequestService {
             audit,
             preflight_runner,
             preflight_cache: Arc::new(Mutex::new(HashMap::new())),
+            preflight_inflight: Arc::new(Mutex::new(HashMap::new())),
             preflight_limiter: Arc::new(Mutex::new(HashMap::new())),
             max_open_total: MAX_OPEN_REQUESTS_TOTAL,
             max_open_per_requester: MAX_OPEN_REQUESTS_PER_REQUESTER,
             preflight_cache_ttl: ChronoDuration::seconds(PREFLIGHT_CACHE_TTL_SECS),
             preflight_rate_limit_max: PREFLIGHT_RATE_LIMIT_MAX,
             preflight_rate_limit_window: Duration::from_secs(PREFLIGHT_RATE_LIMIT_WINDOW_SECS),
+            preflight_timeout: Duration::from_secs(PREFLIGHT_CALL_TIMEOUT_SECS),
         }
     }
 
@@ -406,6 +474,11 @@ impl TableRequestService {
         self
     }
 
+    pub fn with_preflight_timeout(mut self, timeout: Duration) -> Self {
+        self.preflight_timeout = timeout;
+        self
+    }
+
     pub fn with_preflight_runner(mut self, runner: Arc<dyn TablePreflightRunner>) -> Self {
         self.preflight_runner = runner;
         self
@@ -419,6 +492,33 @@ impl TableRequestService {
                 Ok((Some(entry.version), idx))
             }
             None => Ok((None, RequestIndex::default())),
+        }
+    }
+
+    async fn remove_from_open_index(&self, id: u64, remove_id_from_list: bool) {
+        for _ in 0..CAS_MAX_RETRIES {
+            let Ok((ver, mut idx)) = self.read_index().await else {
+                return;
+            };
+            let removed_open = idx.open_by_id.remove(&id).is_some();
+            let mut removed_list = false;
+            if remove_id_from_list {
+                let before = idx.ids.len();
+                idx.ids.retain(|&x| x != id);
+                removed_list = idx.ids.len() != before;
+            }
+            if !removed_open && !removed_list {
+                return;
+            }
+            match self
+                .store
+                .put(REQUEST_INDEX_KEY, ver, serde_json::to_value(&idx).unwrap())
+                .await
+            {
+                Ok(_) => return,
+                Err(Error::Conflict) => continue,
+                Err(_) => return,
+            }
         }
     }
 
@@ -508,13 +608,14 @@ impl TableRequestService {
             .collect())
     }
 
-    /// Count open requests visible to operators (for navigation badge).
+    /// Count open requests in O(1) from the index (for operator navigation badge).
     pub async fn open_count(&self) -> Result<usize> {
-        let all = self.load_all_raw().await?;
-        Ok(all.iter().filter(|r| r.status.is_open()).count())
+        let (_, idx) = self.read_index().await?;
+        Ok(idx.open_by_id.len())
     }
 
     /// Submit a new table sync request. Allowed for any authenticated role (including `viewer`).
+    /// Open-request bounds are enforced atomically inside the `REQUEST_INDEX_KEY` CAS loop.
     pub async fn submit(
         &self,
         actor: &str,
@@ -525,9 +626,16 @@ impl TableRequestService {
         if source.is_empty() {
             return Err(Error::InvalidInput("source is required".into()));
         }
-        if self.config_repo.get_source(&source).await?.is_none() {
+        let src_cfg = self
+            .config_repo
+            .get_source(&source)
+            .await?
+            .ok_or_else(|| Error::InvalidInput(format!("source '{source}' is not configured")))?
+            .item;
+        if !src_cfg.kind.eq_ignore_ascii_case("oracle") {
             return Err(Error::InvalidInput(format!(
-                "source '{source}' is not configured"
+                "source '{source}' has kind '{}'; table sync requests require an oracle source",
+                src_cfg.kind
             )));
         }
 
@@ -571,34 +679,34 @@ impl TableRequestService {
             )));
         }
 
-        // Enforce open-request bounds.
-        let existing = self.load_all_raw().await?;
         let actor_canon = canonical_principal(actor);
-        let total_open = existing.iter().filter(|r| r.status.is_open()).count();
-        if total_open >= self.max_open_total {
-            return Err(Error::InvalidInput(format!(
-                "open request limit reached ({total_open}/{}); wait for existing requests to be reviewed",
-                self.max_open_total
-            )));
-        }
-        let requester_open = existing
-            .iter()
-            .filter(|r| r.status.is_open() && canonical_principal(&r.requester) == actor_canon)
-            .count();
-        if requester_open >= self.max_open_per_requester {
-            return Err(Error::InvalidInput(format!(
-                "per-requester open request limit reached ({requester_open}/{}); withdraw or wait for existing requests",
-                self.max_open_per_requester
-            )));
-        }
 
-        // Allocate a new ID via CAS on the index (key starts with TABLE_REQUEST_KEY_PREFIX).
+        // Enforce open-request bounds AND allocate a new ID atomically via CAS on REQUEST_INDEX_KEY.
         let mut allocated_id = None;
         for _ in 0..CAS_MAX_RETRIES {
             let (ver, mut idx) = self.read_index().await?;
+            let total_open = idx.open_by_id.len();
+            if total_open >= self.max_open_total {
+                return Err(Error::InvalidInput(format!(
+                    "open request limit reached ({total_open}/{}); wait for existing requests to be reviewed",
+                    self.max_open_total
+                )));
+            }
+            let requester_open = idx
+                .open_by_id
+                .values()
+                .filter(|u| u.as_str() == actor_canon.as_str())
+                .count();
+            if requester_open >= self.max_open_per_requester {
+                return Err(Error::InvalidInput(format!(
+                    "per-requester open request limit reached ({requester_open}/{}); withdraw or wait for existing requests",
+                    self.max_open_per_requester
+                )));
+            }
             let id = idx.next_id + 1;
             idx.next_id = id;
             idx.ids.push(id);
+            idx.open_by_id.insert(id, actor_canon.clone());
             match self
                 .store
                 .put(REQUEST_INDEX_KEY, ver, serde_json::to_value(&idx).unwrap())
@@ -631,15 +739,21 @@ impl TableRequestService {
             review_note: None,
             reviewed_at: None,
             resulting_table: None,
+            converting_by: None,
         };
 
-        self.store
+        if let Err(e) = self
+            .store
             .put(
                 &request_item_key(id),
                 None,
                 serde_json::to_value(&record).unwrap(),
             )
-            .await?;
+            .await
+        {
+            self.remove_from_open_index(id, true).await;
+            return Err(e);
+        }
 
         self.write_audit(
             actor,
@@ -656,7 +770,7 @@ impl TableRequestService {
         Ok(record)
     }
 
-    /// Requester withdraws their own request while it is still `submitted`.
+    /// Requester withdraws their own request while it is still `submitted` and not being converted.
     pub async fn withdraw(&self, id: u64, actor: &str, role: Role) -> Result<TableRequest> {
         let (ver, current) = self.get_versioned(id).await?.ok_or(Error::NotFound)?;
         if !current.is_owned_by(actor) {
@@ -664,7 +778,7 @@ impl TableRequestService {
                 "only the requester may withdraw this request".into(),
             ));
         }
-        if current.status != TableRequestStatus::Submitted {
+        if current.status != TableRequestStatus::Submitted || current.converting_by.is_some() {
             return Err(Error::Conflict);
         }
         if !current
@@ -685,6 +799,7 @@ impl TableRequestService {
                 serde_json::to_value(&updated).unwrap(),
             )
             .await?;
+        self.remove_from_open_index(id, false).await;
 
         self.write_audit(
             actor,
@@ -701,7 +816,7 @@ impl TableRequestService {
         Ok(updated)
     }
 
-    /// Operator or admin rejects an open request with an optional review note.
+    /// Operator or admin rejects an open request (not currently being converted) with an optional note.
     pub async fn reject(
         &self,
         id: u64,
@@ -716,9 +831,10 @@ impl TableRequestService {
         }
         let review_note = validate_review_note(note)?;
         let (ver, current) = self.get_versioned(id).await?.ok_or(Error::NotFound)?;
-        if !current
-            .status
-            .can_transition_to(TableRequestStatus::Rejected)
+        if current.converting_by.is_some()
+            || !current
+                .status
+                .can_transition_to(TableRequestStatus::Rejected)
         {
             return Err(Error::Conflict);
         }
@@ -736,6 +852,7 @@ impl TableRequestService {
                 serde_json::to_value(&updated).unwrap(),
             )
             .await?;
+        self.remove_from_open_index(id, false).await;
 
         self.write_audit(
             actor,
@@ -752,7 +869,7 @@ impl TableRequestService {
         Ok(updated)
     }
 
-    /// Operator or admin marks a `submitted` request as `approved` (refuses self-approval).
+    /// Operator or admin marks a `submitted` request as `approved` (refuses self-approval) and audits it.
     pub async fn approve(
         &self,
         id: u64,
@@ -767,9 +884,10 @@ impl TableRequestService {
         }
         let review_note = validate_review_note(note)?;
         let (ver, current) = self.get_versioned(id).await?.ok_or(Error::NotFound)?;
-        if !current
-            .status
-            .can_transition_to(TableRequestStatus::Approved)
+        if current.converting_by.is_some()
+            || !current
+                .status
+                .can_transition_to(TableRequestStatus::Approved)
         {
             return Err(Error::Conflict);
         }
@@ -782,7 +900,7 @@ impl TableRequestService {
         let mut updated = current.clone();
         updated.status = TableRequestStatus::Approved;
         updated.reviewer = Some(actor.to_string());
-        updated.review_note = review_note;
+        updated.review_note = review_note.clone();
         updated.reviewed_at = Some(Utc::now());
 
         self.store
@@ -793,11 +911,83 @@ impl TableRequestService {
             )
             .await?;
 
+        self.write_audit(
+            actor,
+            role,
+            "request.approve",
+            &format!("table_request:{id}"),
+            Some(serde_json::to_value(&current).unwrap_or(Value::Null)),
+            Some(serde_json::to_value(&updated).unwrap_or(Value::Null)),
+            "ok",
+            review_note,
+        )
+        .await;
+
         Ok(updated)
     }
 
-    /// Validate that `(actor, role)` may convert request `id` into a sync table before
-    /// executing the table create path. Refuses non-operators, non-open requests, and self-approval.
+    /// Atomically claim request `id` for conversion before calling `put_table`.
+    /// Validates role, `review_note`, open status, self-approval, and CAS-sets `converting_by`
+    /// so concurrent `convert`, `withdraw`, or `reject` calls fail with `Error::Conflict`.
+    pub async fn begin_convert(
+        &self,
+        id: u64,
+        actor: &str,
+        role: Role,
+        note: Option<&str>,
+    ) -> Result<TableRequest> {
+        if !role.can_operate() {
+            return Err(Error::InvalidInput(
+                "operator or admin role required to convert requests".into(),
+            ));
+        }
+        let _ = validate_review_note(note)?;
+        let (ver, current) = self.get_versioned(id).await?.ok_or(Error::NotFound)?;
+        if current.converting_by.is_some()
+            || !current
+                .status
+                .can_transition_to(TableRequestStatus::Created)
+        {
+            return Err(Error::Conflict);
+        }
+        if current.is_owned_by(actor) {
+            return Err(Error::InvalidInput(
+                "requester may not approve or convert their own table request".into(),
+            ));
+        }
+
+        let mut claimed = current;
+        claimed.converting_by = Some(actor.to_string());
+        self.store
+            .put(
+                &request_item_key(id),
+                Some(ver),
+                serde_json::to_value(&claimed).unwrap(),
+            )
+            .await?;
+        Ok(claimed)
+    }
+
+    /// Release an in-flight conversion claim when `put_table` fails before table creation commits.
+    pub async fn abort_convert(&self, id: u64, actor: &str) {
+        let Ok(Some((ver, mut current))) = self.get_versioned(id).await else {
+            return;
+        };
+        if current.converting_by.as_deref() != Some(actor) {
+            return;
+        }
+        current.converting_by = None;
+        let _ = self
+            .store
+            .put(
+                &request_item_key(id),
+                Some(ver),
+                serde_json::to_value(&current).unwrap(),
+            )
+            .await;
+    }
+
+    /// Validate that `(actor, role)` may convert request `id` (kept for callers/tests).
     pub async fn validate_convertible(
         &self,
         id: u64,
@@ -810,9 +1000,10 @@ impl TableRequestService {
             ));
         }
         let current = self.get(id).await?.ok_or(Error::NotFound)?;
-        if !current
-            .status
-            .can_transition_to(TableRequestStatus::Created)
+        if current.converting_by.is_some()
+            || !current
+                .status
+                .can_transition_to(TableRequestStatus::Created)
         {
             return Err(Error::Conflict);
         }
@@ -825,7 +1016,8 @@ impl TableRequestService {
     }
 
     /// Transition request `id` to `created` and link it to `resulting_table` after the table
-    /// has been created through the standard table create path.
+    /// has been created through the standard table create path. Clears any `converting_by` claim
+    /// held by `actor` and removes the ID from the open index.
     pub async fn mark_created(
         &self,
         id: u64,
@@ -847,6 +1039,11 @@ impl TableRequestService {
         {
             return Err(Error::Conflict);
         }
+        if let Some(ref holder) = current.converting_by
+            && holder != actor
+        {
+            return Err(Error::Conflict);
+        }
         if current.is_owned_by(actor) {
             return Err(Error::InvalidInput(
                 "requester may not approve or convert their own table request".into(),
@@ -859,6 +1056,7 @@ impl TableRequestService {
         updated.review_note = review_note.clone();
         updated.reviewed_at = Some(Utc::now());
         updated.resulting_table = Some(resulting_table.to_string());
+        updated.converting_by = None;
 
         self.store
             .put(
@@ -867,6 +1065,7 @@ impl TableRequestService {
                 serde_json::to_value(&updated).unwrap(),
             )
             .await?;
+        self.remove_from_open_index(id, false).await;
 
         self.write_audit(
             actor,
@@ -903,8 +1102,9 @@ impl TableRequestService {
         }
     }
 
-    /// Operator-triggered optional Oracle preflight check (one round per click, cached 10 min
-    /// per request, rate limited per operator).
+    /// Operator-triggered optional Oracle preflight check (one round per click, single-flight per
+    /// request ID, cached 10 min per request with expired-entry eviction, rate limited per
+    /// operator, and bounded by `preflight_timeout`).
     pub async fn run_preflight(&self, id: u64, actor: &str, role: Role) -> Result<PreflightResult> {
         if !role.can_operate() {
             return Err(Error::InvalidInput(
@@ -913,12 +1113,45 @@ impl TableRequestService {
         }
         let req = self.get(id).await?.ok_or(Error::NotFound)?;
 
-        // 1. Check 10-minute per-request cache first (cache hits do not hit Oracle or rate limit).
+        // Fast-path cache hit before acquiring per-request lock.
         if let Some(hit) = self.cached_preflight(id).await {
             return Ok(hit);
         }
 
-        // 2. Enforce per-operator rate limit.
+        // Single-flight lock per request ID: concurrent clicks coalesce instead of stampeding Oracle.
+        let req_lock = {
+            let mut inflight = self.preflight_inflight.lock().await;
+            if inflight.len() > MAX_PREFLIGHT_CACHE_ENTRIES {
+                inflight.retain(|_, lock| Arc::strong_count(lock) > 1);
+            }
+            Arc::clone(
+                inflight
+                    .entry(id)
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = req_lock.lock().await;
+
+        // Re-check cache after acquiring single-flight lock (coalesced waiter hits cache!).
+        if let Some(hit) = self.cached_preflight(id).await {
+            return Ok(hit);
+        }
+
+        // Look up configured Oracle source before consuming rate-limit budget.
+        let source = self
+            .config_repo
+            .get_source(&req.source)
+            .await?
+            .ok_or_else(|| Error::InvalidInput(format!("source '{}' not found", req.source)))?
+            .item;
+        if !source.kind.eq_ignore_ascii_case("oracle") {
+            return Err(Error::InvalidInput(format!(
+                "preflight only supports oracle sources (source '{}' has kind '{}')",
+                source.name, source.kind
+            )));
+        }
+
+        // Enforce per-operator rate limit.
         {
             let now_inst = Instant::now();
             let key = canonical_principal(actor);
@@ -936,23 +1169,29 @@ impl TableRequestService {
             q.push_back(now_inst);
         }
 
-        // 3. Look up configured source and run fixed-shape bind-only preflight queries.
-        let source = self
-            .config_repo
-            .get_source(&req.source)
-            .await?
-            .ok_or_else(|| Error::InvalidInput(format!("source '{}' not found", req.source)))?
-            .item;
-
-        let report = self
-            .preflight_runner
-            .run_preflight(&source, &req.oracle_owner, &req.oracle_table)
-            .await?;
+        // Execute preflight bounded by timeout.
+        let report = tokio::time::timeout(
+            self.preflight_timeout,
+            self.preflight_runner
+                .run_preflight(&source, &req.oracle_owner, &req.oracle_table),
+        )
+        .await
+        .map_err(|_| Error::Backend("Oracle preflight timed out".into()))??;
 
         let now = Utc::now();
         let cached_until = now + self.preflight_cache_ttl;
         {
             let mut cache = self.preflight_cache.lock().await;
+            let ttl = self.preflight_cache_ttl;
+            cache.retain(|_, v| now < v.cached_at + ttl);
+            if cache.len() >= MAX_PREFLIGHT_CACHE_ENTRIES
+                && let Some(&oldest_id) = cache
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k)
+            {
+                cache.remove(&oldest_id);
+            }
             cache.insert(
                 id,
                 CachedPreflight {
@@ -1010,12 +1249,21 @@ mod tests {
 
     struct CountingPreflightRunner {
         calls: AtomicUsize,
+        delay: Duration,
     }
 
     impl CountingPreflightRunner {
         fn new() -> Self {
             Self {
                 calls: AtomicUsize::new(0),
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn with_delay(delay: Duration) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                delay,
             }
         }
 
@@ -1033,6 +1281,9 @@ mod tests {
             table: &str,
         ) -> Result<TablePreflightReport> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
             let col = LeadingIndexColumn {
                 index_name: "IDX_UPDATED_AT".into(),
                 column_name: "UPDATED_AT".into(),
@@ -1082,6 +1333,24 @@ mod tests {
         )
         .await
         .unwrap();
+        repo.put_source(
+            SourceConfig {
+                name: "doris_sink".into(),
+                kind: "doris".into(),
+                source_group: None,
+                dsn: "127.0.0.1:9030".into(),
+                username: "root".into(),
+                secret_ref: "doris/pw".into(),
+                timezone: "Asia/Taipei".into(),
+                change_probe: false,
+                enabled: true,
+                default_owner: None,
+                hole_suspect_after_secs: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
         let audit = Arc::new(InMemoryAuditStore::new());
         let runner = Arc::new(CountingPreflightRunner::new());
         let svc = TableRequestService::new(store.clone(), repo, audit.clone(), runner.clone());
@@ -1113,6 +1382,7 @@ mod tests {
         assert_eq!(req.status, TableRequestStatus::Submitted);
         assert_eq!(req.oracle_owner, "MFGA");
         assert_eq!(req.oracle_table, "LOT_HIST");
+        assert_eq!(svc.open_count().await.unwrap(), 1);
         assert_eq!(
             store.config_version().await.unwrap(),
             ver_before,
@@ -1141,6 +1411,7 @@ mod tests {
         // Withdraw transitions submitted -> withdrawn; further transitions refused
         let w = svc.withdraw(req.id, "viewer1", Role::Viewer).await.unwrap();
         assert_eq!(w.status, TableRequestStatus::Withdrawn);
+        assert_eq!(svc.open_count().await.unwrap(), 1);
         assert!(matches!(
             svc.reject(req.id, "oper1", Role::Operator, Some("late"))
                 .await,
@@ -1159,16 +1430,24 @@ mod tests {
             .unwrap();
         assert_eq!(r.status, TableRequestStatus::Rejected);
         assert_eq!(r.reviewer.as_deref(), Some("admin1"));
+        assert_eq!(svc.open_count().await.unwrap(), 0);
         assert!(matches!(
             svc.withdraw(req2.id, "oper1", Role::Operator).await,
             Err(Error::Conflict)
         ));
 
-        // Convert transitions submitted -> created; terminal afterwards
+        // Approve audits request.approve, then convert transitions approved -> created
         let req3 = svc
             .submit("viewer1", Role::Viewer, sample_input())
             .await
             .unwrap();
+        let a = svc
+            .approve(req3.id, "oper1", Role::Operator, Some("pre-ok"))
+            .await
+            .unwrap();
+        assert_eq!(a.status, TableRequestStatus::Approved);
+        assert_eq!(svc.open_count().await.unwrap(), 1);
+
         let c = svc
             .mark_created(
                 req3.id,
@@ -1181,6 +1460,7 @@ mod tests {
             .unwrap();
         assert_eq!(c.status, TableRequestStatus::Created);
         assert_eq!(c.resulting_table.as_deref(), Some("mfga_lot_hist"));
+        assert_eq!(svc.open_count().await.unwrap(), 0);
         assert!(matches!(
             svc.reject(req3.id, "oper1", Role::Operator, None).await,
             Err(Error::Conflict)
@@ -1197,52 +1477,120 @@ mod tests {
         assert!(actions.contains(&"request.submit"));
         assert!(actions.contains(&"request.withdraw"));
         assert!(actions.contains(&"request.reject"));
+        assert!(actions.contains(&"request.approve"));
         assert!(actions.contains(&"request.convert"));
     }
 
     #[tokio::test]
-    async fn open_request_bounds_are_enforced() {
+    async fn concurrent_submits_cannot_exceed_open_bounds() {
         let (svc, _, _, _) = setup().await;
-        let svc = svc.with_bounds(3, 2);
+        let svc = svc.with_bounds(5, 3);
 
-        let r1 = svc
-            .submit("alice", Role::Viewer, sample_input())
-            .await
-            .unwrap();
-        let _r2 = svc
-            .submit("alice", Role::Viewer, sample_input())
-            .await
-            .unwrap();
-        // 3rd open for alice refused (per-requester limit = 2)
-        let err = svc
-            .submit("ALICE", Role::Viewer, sample_input())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("per-requester open request limit"));
-
-        // bob can still submit 1 (total becomes 3)
-        let _r3 = svc
-            .submit("bob", Role::Viewer, sample_input())
-            .await
-            .unwrap();
-        // carol refused (total limit = 3)
-        let err = svc
-            .submit("carol", Role::Viewer, sample_input())
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("open request limit reached"));
-
-        // Withdrawing r1 frees a slot
-        svc.withdraw(r1.id, "alice", Role::Viewer).await.unwrap();
-        assert!(
-            svc.submit("carol", Role::Viewer, sample_input())
-                .await
-                .is_ok()
+        // 15 concurrent submits from the same requester must admit at most 3
+        let mut handles = Vec::new();
+        for _ in 0..15 {
+            let s = svc.clone();
+            handles.push(tokio::spawn(async move {
+                s.submit("alice", Role::Viewer, sample_input()).await
+            }));
+        }
+        let mut alice_ok = 0usize;
+        for h in handles {
+            if h.await.unwrap().is_ok() {
+                alice_ok += 1;
+            }
+        }
+        assert_eq!(
+            alice_ok, 3,
+            "per-requester bound must hold under concurrency"
         );
+        assert_eq!(svc.open_count().await.unwrap(), 3);
+
+        // 15 concurrent submits across other users must admit at most 2 more (total = 5)
+        let mut handles2 = Vec::new();
+        for i in 0..15 {
+            let s = svc.clone();
+            let user = format!("user{i}");
+            handles2.push(tokio::spawn(async move {
+                s.submit(&user, Role::Viewer, sample_input()).await
+            }));
+        }
+        let mut others_ok = 0usize;
+        for h in handles2 {
+            if h.await.unwrap().is_ok() {
+                others_ok += 1;
+            }
+        }
+        assert_eq!(others_ok, 2, "total bound must hold under concurrency");
+        assert_eq!(svc.open_count().await.unwrap(), 5);
     }
 
     #[tokio::test]
-    async fn input_validation_blocks_sql_injection_and_oversized_reason() {
+    async fn convert_claim_blocks_races_validates_note_and_rolls_back_on_abort() {
+        let (svc, _, _, _) = setup().await;
+        let req = svc
+            .submit("viewer1", Role::Viewer, sample_input())
+            .await
+            .unwrap();
+
+        // Oversized review_note is rejected BEFORE claiming
+        let long_note = "x".repeat(MAX_REVIEW_NOTE_CHARS + 1);
+        assert!(
+            svc.begin_convert(req.id, "oper1", Role::Operator, Some(&long_note))
+                .await
+                .is_err()
+        );
+        assert!(
+            svc.get(req.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .converting_by
+                .is_none()
+        );
+
+        // First operator claims conversion
+        svc.begin_convert(req.id, "oper1", Role::Operator, Some("ok"))
+            .await
+            .unwrap();
+
+        // Second operator convert, requester withdraw, and reject all conflict while claimed
+        assert!(matches!(
+            svc.begin_convert(req.id, "admin1", Role::Admin, None).await,
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            svc.withdraw(req.id, "viewer1", Role::Viewer).await,
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            svc.reject(req.id, "admin1", Role::Admin, None).await,
+            Err(Error::Conflict)
+        ));
+
+        // Aborting the claim restores the request cleanly
+        svc.abort_convert(req.id, "oper1").await;
+        assert!(
+            svc.get(req.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .converting_by
+                .is_none()
+        );
+        svc.begin_convert(req.id, "admin1", Role::Admin, Some("ok"))
+            .await
+            .unwrap();
+        let done = svc
+            .mark_created(req.id, "admin1", Role::Admin, "mfga_lot_hist", Some("ok"))
+            .await
+            .unwrap();
+        assert_eq!(done.status, TableRequestStatus::Created);
+        assert!(done.converting_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn input_validation_blocks_sql_injection_non_oracle_and_oversized_reason() {
         let (svc, _, _, _) = setup().await;
 
         for bad_ident in [
@@ -1268,6 +1616,15 @@ mod tests {
                 "table '{bad_ident}' should be rejected"
             );
         }
+
+        // Non-oracle (doris) source must be rejected on submit
+        let mut doris_src = sample_input();
+        doris_src.source = "doris_sink".into();
+        let err = svc
+            .submit("viewer1", Role::Viewer, doris_src)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("oracle source"));
 
         let mut empty_reason = sample_input();
         empty_reason.business_reason = "   ".into();
@@ -1295,10 +1652,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preflight_is_cached_and_rate_limited() {
-        let (svc, _, _, runner) = setup().await;
-        let svc =
-            svc.with_preflight_limits(ChronoDuration::seconds(600), 2, Duration::from_secs(60));
+    async fn preflight_coalesces_concurrent_clicks_times_out_and_rate_limits() {
+        let (svc, _, _, _) = setup().await;
+        let slow_runner = Arc::new(CountingPreflightRunner::with_delay(Duration::from_millis(
+            40,
+        )));
+        let svc = svc
+            .with_preflight_runner(slow_runner.clone())
+            .with_preflight_limits(ChronoDuration::seconds(600), 2, Duration::from_secs(60));
 
         let r1 = svc
             .submit("viewer1", Role::Viewer, sample_input())
@@ -1320,23 +1681,22 @@ mod tests {
                 .is_err()
         );
 
-        // First call hits Oracle
-        let p1 = svc
-            .run_preflight(r1.id, "oper1", Role::Operator)
-            .await
-            .unwrap();
-        assert!(!p1.cached);
-        assert!(p1.report.exists);
-        assert!(p1.report.has_usable_watermark_index);
-        assert_eq!(runner.calls(), 1);
-
-        // Second call on same request hits cache (does not increment calls or consume rate limit)
-        let p1_again = svc
-            .run_preflight(r1.id, "oper1", Role::Operator)
-            .await
-            .unwrap();
-        assert!(p1_again.cached);
-        assert_eq!(runner.calls(), 1);
+        // 5 concurrent clicks on r1 coalesce to 1 runner call!
+        let (a, b, c, d, e) = tokio::join!(
+            svc.run_preflight(r1.id, "oper1", Role::Operator),
+            svc.run_preflight(r1.id, "oper1", Role::Operator),
+            svc.run_preflight(r1.id, "oper1", Role::Operator),
+            svc.run_preflight(r1.id, "oper1", Role::Operator),
+            svc.run_preflight(r1.id, "oper1", Role::Operator),
+        );
+        let results = [a.unwrap(), b.unwrap(), c.unwrap(), d.unwrap(), e.unwrap()];
+        assert_eq!(
+            slow_runner.calls(),
+            1,
+            "concurrent clicks on same request must coalesce"
+        );
+        assert_eq!(results.iter().filter(|r| !r.cached).count(), 1);
+        assert_eq!(results.iter().filter(|r| r.cached).count(), 4);
 
         // Second distinct request consumes 2nd rate-limit token
         let p2 = svc
@@ -1344,13 +1704,26 @@ mod tests {
             .await
             .unwrap();
         assert!(!p2.cached);
-        assert_eq!(runner.calls(), 2);
+        assert_eq!(slow_runner.calls(), 2);
 
         // Third distinct request within window is rate limited (Error::Busy)
         assert!(matches!(
             svc.run_preflight(r3.id, "oper1", Role::Operator).await,
             Err(Error::Busy)
         ));
-        assert_eq!(runner.calls(), 2);
+        assert_eq!(slow_runner.calls(), 2);
+
+        // Timeout test: runner taking 200ms with 20ms timeout must fail cleanly
+        let hanging_runner = Arc::new(CountingPreflightRunner::with_delay(Duration::from_millis(
+            200,
+        )));
+        let svc_timeout = svc
+            .with_preflight_runner(hanging_runner)
+            .with_preflight_timeout(Duration::from_millis(20));
+        let err = svc_timeout
+            .run_preflight(r3.id, "admin1", Role::Admin)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
     }
 }

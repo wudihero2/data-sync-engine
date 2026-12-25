@@ -3902,7 +3902,7 @@ async fn api_requests_convert(
     }
     if let Err(e) = state
         .table_requests
-        .validate_convertible(id, &auth.username, auth.role)
+        .begin_convert(id, &auth.username, auth.role, body.review_note.as_deref())
         .await
     {
         return map_core_error(e);
@@ -3917,7 +3917,10 @@ async fn api_requests_convert(
     .await
     {
         Ok(t) => t,
-        Err(resp) => return resp,
+        Err(resp) => {
+            state.table_requests.abort_convert(id, &auth.username).await;
+            return resp;
+        }
     };
     match state
         .table_requests
