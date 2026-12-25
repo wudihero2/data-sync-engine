@@ -1653,6 +1653,7 @@ async fn tables_create(
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        number_overrides: Default::default(),
     };
     match state.config_repo.put_table(cfg, None).await {
         Ok(saved) => {
@@ -1812,6 +1813,7 @@ async fn tables_edit(
         cdc_capture: existing.item.cdc_capture,
         accept_dst_fallback_risk: existing.item.accept_dst_fallback_risk,
         accept_tied_order_risk: existing.item.accept_tied_order_risk,
+        number_overrides: existing.item.number_overrides,
     };
     // Identity-level fields (source, mode, src_table, cdc_table, uk_cols, seq_column, ...) are
     // never applied by one operator: they go through two-person approval.

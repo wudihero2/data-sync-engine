@@ -1132,7 +1132,8 @@ async fn api_table_identity_change(
 
 /// Optional table fields that are absent from the serialized config when `None`.
 fn is_optional_identity_field(field: &str) -> bool {
-    matches!(field, "cdc_table" | "seq_column")
+    // `number_overrides` is omitted from the stored JSON while empty.
+    matches!(field, "cdc_table" | "seq_column" | "number_overrides")
 }
 
 async fn api_schedules_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -3406,6 +3407,7 @@ mod cdc_capture_tests {
             cdc_capture: CdcCaptureSpec::default(),
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
+            number_overrides: Default::default(),
         }
     }
 

@@ -213,7 +213,9 @@ CREATE TABLE sync_table (
     uk_cols         text[] NOT NULL,
     cfg             jsonb NOT NULL DEFAULT '{}',   -- 批次條件、輪詢間隔、切塊方法、水位欄位、seq_column、
                                                    -- 重疊時間、log 保留天數、purge 方式、transform 清單、
-                                                   -- 凍結的中繼資料欄位映射（meta_columns）與版次（meta_columns_version）……
+                                                   -- 凍結的中繼資料欄位映射（meta_columns）與版次（meta_columns_version）、
+                                                   -- NUMBER 型別覆寫（number_overrides）、
+                                                   -- 身分變更後待重新初始化的標記（reinit，見 runbook 2.6）……
     paused          boolean NOT NULL DEFAULT false,
     updated_at      timestamptz NOT NULL DEFAULT now()
 );

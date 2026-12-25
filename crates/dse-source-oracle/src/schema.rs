@@ -866,7 +866,23 @@ fn resolve_unique_key(
                 "chosen unique key column {c} does not exist on {table}"
             ))
         })?;
+        if col.nullable {
+            return Err(Error::InvalidInput(format!(
+                "chosen unique key column {} of {table} is nullable; the raw unique key needs \
+                 NOT NULL columns (add a NOT NULL constraint or choose other uk_cols)",
+                col.name
+            )));
+        }
         cols.push(col.name.clone());
+    }
+    let mut dedup = cols.clone();
+    dedup.sort();
+    dedup.dedup();
+    if dedup.len() != cols.len() {
+        return Err(Error::InvalidInput(format!(
+            "chosen unique key ({}) of {table} names a column twice",
+            cols.join(", ")
+        )));
     }
     if !meta.primary_key.is_empty() && same_columns(&cols, &meta.primary_key) {
         return Ok((cols, UniqueKeyOrigin::PrimaryKey));
@@ -1103,8 +1119,41 @@ mod tests {
             unique_key: Some(vec!["PAD".into()]),
             ..Default::default()
         };
+        // GC-01: a chosen key on a nullable column is refused with a clear message.
+        let e = SourceSchema::from_table_meta(&t, tz(), &opts).unwrap_err();
+        assert!(
+            e.to_string().contains("PAD") && e.to_string().contains("nullable"),
+            "{e}"
+        );
+        t.columns
+            .iter_mut()
+            .find(|c| c.name == "PAD")
+            .unwrap()
+            .nullable = false;
+        // A table with only a unique index (no PK, no UK constraint) bootstraps on that key.
         let s = SourceSchema::from_table_meta(&t, tz(), &opts).unwrap();
+        assert_eq!(s.unique_key, vec!["PAD"]);
         assert_eq!(s.unique_key_origin, UniqueKeyOrigin::UniqueIndex);
+        let mut only_index = t.clone();
+        only_index.primary_key.clear();
+        only_index.unique_keys.clear();
+        assert!(
+            SourceSchema::from_table_meta(&only_index, tz(), &SourceSchemaOptions::default())
+                .is_err()
+        );
+        let s = SourceSchema::from_table_meta(&only_index, tz(), &opts).unwrap();
+        assert_eq!(s.unique_key, vec!["PAD"]);
+        let dup = SourceSchemaOptions {
+            unique_key: Some(vec!["LOT_ID".into(), "lot_id".into()]),
+            ..Default::default()
+        };
+        assert!(SourceSchema::from_table_meta(&t, tz(), &dup).is_err());
+        let missing = SourceSchemaOptions {
+            unique_key: Some(vec!["NOPE".into()]),
+            ..Default::default()
+        };
+        let e = SourceSchema::from_table_meta(&t, tz(), &missing).unwrap_err();
+        assert!(e.to_string().contains("does not exist"), "{e}");
 
         let opts = SourceSchemaOptions {
             unique_key: Some(vec!["QTY".into()]),

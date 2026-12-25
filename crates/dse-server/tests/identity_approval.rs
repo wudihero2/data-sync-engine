@@ -36,6 +36,7 @@ fn table() -> SyncTableConfig {
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        number_overrides: Default::default(),
     }
 }
 
@@ -211,6 +212,108 @@ async fn approved_identity_change_is_applied_by_a_second_person_only() {
         audit
             .iter()
             .any(|e| e.action == "approval.approve.UpdateTableIdentity" && e.actor == "appr1")
+    );
+}
+
+/// Approve `new` for the seeded table (requested by oper1, approved by appr1).
+async fn approve(env: &TestEnv, new: SyncTableConfig, why: &str) -> u64 {
+    let cur = env
+        .state
+        .config_repo
+        .get_table("lot_hist")
+        .await
+        .unwrap()
+        .unwrap();
+    let req = env
+        .state
+        .approvals
+        .request_identity_change("oper1", Role::Operator, &cur, new, why)
+        .await
+        .unwrap();
+    let done = env
+        .state
+        .approvals
+        .approve_and_execute("appr1", Role::Approver, req.id, None)
+        .await
+        .unwrap();
+    assert_eq!(done.status, ApprovalStatus::ApprovedExecuted);
+    req.id
+}
+
+/// GC-02: an approved change of where the table is read stores a re-initialization marker in
+/// the same write as the new identity; config edits keep it, later changes accumulate, and a
+/// change that does not move the read position (seq_column) stores none.
+#[tokio::test]
+async fn approved_position_changes_require_reinitialization() {
+    use dse_core::identity::ReinitState;
+    let env = TestEnv::new().await;
+    let cur = seeded(&env).await;
+    let repo = &env.state.config_repo;
+
+    let mut new = cur.item.clone();
+    new.seq_column = Some("UPDATED_AT".into());
+    approve(&env, new, "seq column only").await;
+    assert_eq!(repo.get_table_reinit("lot_hist").await.unwrap(), None);
+
+    let mut new = repo.get_table("lot_hist").await.unwrap().unwrap().item;
+    new.cdc_table = Some("MFGA.LOT_HIST_CDC2".into());
+    let first = approve(&env, new, "new queue table").await;
+    let m = repo.get_table_reinit("lot_hist").await.unwrap().unwrap();
+    assert_eq!(m.state, ReinitState::Required);
+    assert_eq!(m.fields, vec!["cdc_table"]);
+    assert_eq!(m.source, "ora_mfga");
+    assert_eq!(m.approval_id, Some(first));
+    assert!(m.describe("lot_hist").contains("DSE-016"));
+    let after = repo.get_table("lot_hist").await.unwrap().unwrap();
+    assert_eq!(after.item.cdc_table.as_deref(), Some("MFGA.LOT_HIST_CDC2"));
+
+    // A knob edit and a pause toggle keep the marker (only DataInit / SwitchSource clear it).
+    let mut knob = after.item.clone();
+    knob.max_wait_ms = Some(800);
+    let v = repo.put_table(knob, Some(after.version)).await.unwrap();
+    assert!(repo.get_table_reinit("lot_hist").await.unwrap().is_some());
+    let mut paused = v.item.clone();
+    paused.paused = true;
+    repo.put_table(paused, Some(v.version)).await.unwrap();
+    assert_eq!(
+        repo.get_table_reinit("lot_hist")
+            .await
+            .unwrap()
+            .unwrap()
+            .fields,
+        vec!["cdc_table"]
+    );
+
+    // A later source change accumulates; the newest source is where the new epoch starts.
+    let mut new = repo.get_table("lot_hist").await.unwrap().unwrap().item;
+    new.source = "ora_mfgb".into();
+    let second = approve(&env, new, "move to mfgb").await;
+    let m = repo.get_table_reinit("lot_hist").await.unwrap().unwrap();
+    assert_eq!(m.fields, vec!["cdc_table", "source"]);
+    assert_eq!(m.source, "ora_mfgb");
+    assert_eq!(m.approval_id, Some(second));
+    assert!(
+        !m.switch_source_resolves("ora_mfgb"),
+        "cdc_table needs DataInit"
+    );
+
+    // number_overrides is identity-level and voids the position too.
+    let mut new = repo.get_table("lot_hist").await.unwrap().unwrap().item;
+    new.number_overrides.insert(
+        "QTY".into(),
+        dse_source_oracle::NumberMapping::Decimal {
+            precision: 38,
+            scale: 18,
+        },
+    );
+    approve(&env, new, "wider qty").await;
+    let m = repo.get_table_reinit("lot_hist").await.unwrap().unwrap();
+    assert_eq!(m.fields, vec!["cdc_table", "number_overrides", "source"]);
+    let stored = repo.get_table("lot_hist").await.unwrap().unwrap().item;
+    assert_eq!(stored.schema_options().number_overrides.len(), 1);
+    assert_eq!(
+        stored.schema_options().unique_key,
+        Some(vec!["LOT_ID".to_string(), "SEQ_NO".to_string()])
     );
 }
 

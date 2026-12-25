@@ -26,7 +26,7 @@ use dse_pipeline::ControlStore;
 use dse_purge_doris::load_purge_guard;
 use dse_server::ConfigRepo;
 use dse_source_oracle::types::OracleColumnType;
-use dse_source_oracle::{OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions};
+use dse_source_oracle::{OracleClient, OracleConfig, OracleConnector};
 use mysql_async::Pool as DorisPool;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -472,6 +472,7 @@ impl DynamicDqExecutor {
             _ => None,
         };
 
+        let schema_options = tbl.schema_options();
         let ctl_store = ControlStore::new(self.config_repo.raw_store_arc());
         let ctl = ctl_store.load(table_name).await.ok();
         let meta_columns = ctl
@@ -512,13 +513,7 @@ impl DynamicDqExecutor {
                 ..dse_source_oracle::CdcTimeColumnNames::default()
             };
             match client
-                .source_schema_time_cdc(
-                    &owner,
-                    &ora_table,
-                    cdc_tbl,
-                    names,
-                    &SourceSchemaOptions::default(),
-                )
+                .source_schema_time_cdc(&owner, &ora_table, cdc_tbl, names, &schema_options)
                 .await
             {
                 Ok(s) => s,
@@ -530,13 +525,13 @@ impl DynamicDqExecutor {
                         "could not discover time-capture CDC table metadata; leaving time_cdc unset so cdc_vs_log reports Inconclusive"
                     );
                     client
-                        .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
+                        .source_schema(&owner, &ora_table, None, &schema_options)
                         .await?
                 }
             }
         } else {
             client
-                .source_schema(&owner, &ora_table, None, &SourceSchemaOptions::default())
+                .source_schema(&owner, &ora_table, None, &schema_options)
                 .await?
         };
         let time_cdc = time_cdc_spec_from_cdc(schema.cdc.as_ref(), None);

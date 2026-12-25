@@ -8,7 +8,7 @@ use dse_core::meta_columns::MetaColumnNames;
 use dse_core::{CdcCaptureMode, CdcCaptureSpec};
 use dse_engine::TableSchema;
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::{DdlOptions, DdlReport, TableDdl};
+use dse_sink_doris::ddl::{DdlOptions, DdlReport, ObjectState, TableDdl, UNIQUE_KEY_DIFF};
 use dse_source_oracle::{
     CdcColumnNames, CdcTimeColumnNames, SourceSchema, SourceSchemaOptions, TableMeta,
     TimeCaptureDstCheck, TimeCaptureOrderCheck,
@@ -271,6 +271,7 @@ pub async fn bootstrap_table(
         spec.ddl_options.clone(),
     );
     let report = ddl.ensure(doris).await?;
+    check_identity_layout(spec, &report, &source_schema)?;
     if spec.is_time_capture() {
         // Time capture writes `cdc_rowid`; a log created before that column existed must get
         // it through the gated add-missing operation first (checked, never altered here).
@@ -283,6 +284,57 @@ pub async fn bootstrap_table(
         report,
         index_warnings,
     })
+}
+
+/// Refuse an existing raw table whose layout contradicts the configured identity (GC-01,
+/// GO-07): a different `UNIQUE KEY` than `uk_cols`, or a different type on a column with a
+/// `number_overrides` entry. Such a table is never altered in place, and neither DataInit nor a
+/// Full can fix it (their shadow table is `CREATE TABLE ... LIKE` the live one), so the raw
+/// table has to be rebuilt (docs/runbook.md, "Changing uk_cols or number_overrides").
+pub fn check_identity_layout(
+    spec: &TableSpec,
+    report: &DdlReport,
+    source_schema: &SourceSchema,
+) -> Result<()> {
+    if report.raw != ObjectState::Existing {
+        return Ok(());
+    }
+    let raw = format!("{}.{}", spec.doris.raw_db, spec.doris.raw_table);
+    let overridden: Vec<&str> = source_schema
+        .columns
+        .iter()
+        .filter(|c| c.overridden)
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut problems = Vec::new();
+    for d in report.diffs.iter().filter(|d| d.object == raw) {
+        if d.what == UNIQUE_KEY_DIFF {
+            problems.push(format!(
+                "UNIQUE KEY is ({}) but uk_cols resolve to ({})",
+                d.actual, d.expected
+            ));
+        } else if d.what == "type"
+            && let Some(col) = d.column.as_deref()
+            && overridden.iter().any(|o| o.eq_ignore_ascii_case(col))
+        {
+            problems.push(format!(
+                "column {col} is {} but number_overrides maps it to {}",
+                d.actual, d.expected
+            ));
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(dse_core::Error::InvalidInput(format!(
+        "{}: existing raw table {raw} does not match the configured identity: {}. An existing \
+         raw table is never altered and DataInit keeps its layout (the shadow is created LIKE \
+         it): rebuild the raw table first (rename or drop {raw}, let bootstrap create it with \
+         the new layout), then run DataInit (docs/runbook.md, 'Changing uk_cols or \
+         number_overrides')",
+        spec.table,
+        problems.join("; ")
+    )))
 }
 
 /// The result of one time-capture preflight check in a dry run.
@@ -620,5 +672,146 @@ mod mirror_error_tests {
 
         let src_indexed = make_meta("LOT_HIST", vec![idx(&["UPDATED_AT"])]);
         assert!(check_leading_indexes(&src_indexed, None, &incr_spec).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod identity_layout_tests {
+    use super::*;
+    use dse_sink_doris::ddl::LayoutDiff;
+    use dse_source_oracle::NumberMapping;
+    use dse_source_oracle::metadata::{ColumnMeta, TableStats};
+    use dse_source_oracle::types::OracleColumnType;
+
+    fn spec() -> TableSpec {
+        TableSpec {
+            table: "lot_hist".into(),
+            owner: "MFG".into(),
+            source_table: "LOT_HIST".into(),
+            cdc_table: None,
+            mode: SyncMode::Cdc,
+            meta: MetaColumnNames::defaults(),
+            meta_version: Some(1),
+            schema_options: SourceSchemaOptions::default(),
+            doris: DorisLocation {
+                log_db: "log".into(),
+                log_table: "lot_hist".into(),
+                raw_db: "raw".into(),
+                raw_table: "lot_hist".into(),
+                raw_v_db: "raw_v".into(),
+            },
+            ddl_options: DdlOptions::default(),
+            max_wait_ms: None,
+            cdc_capture: CdcCaptureSpec::default(),
+            accept_dst_fallback_risk: false,
+            accept_tied_order_risk: false,
+        }
+    }
+
+    fn source(overridden: bool) -> SourceSchema {
+        let col = |name: &str, id| ColumnMeta {
+            name: name.into(),
+            column_id: id,
+            oracle_type: OracleColumnType::Number {
+                precision: None,
+                scale: None,
+            },
+            nullable: false,
+        };
+        let meta = TableMeta {
+            owner: "MFG".into(),
+            table_name: "LOT_HIST".into(),
+            is_view: false,
+            is_iot: false,
+            partitioned: false,
+            columns: vec![col("ID", 1), col("QTY", 2)],
+            primary_key: vec!["ID".into()],
+            unique_keys: Vec::new(),
+            indexes: Vec::new(),
+            partitions: Vec::new(),
+            stats: TableStats::default(),
+        };
+        let mut opts = SourceSchemaOptions::default();
+        if overridden {
+            opts.number_overrides.insert(
+                "qty".into(),
+                NumberMapping::Decimal {
+                    precision: 38,
+                    scale: 18,
+                },
+            );
+        }
+        SourceSchema::from_table_meta(&meta, chrono_tz::UTC, &opts).unwrap()
+    }
+
+    fn report(raw: ObjectState, diffs: Vec<LayoutDiff>) -> DdlReport {
+        DdlReport {
+            log: ObjectState::Existing,
+            raw,
+            raw_v: ObjectState::Existing,
+            diffs,
+        }
+    }
+
+    fn diff(object: &str, column: Option<&str>, what: &str) -> LayoutDiff {
+        LayoutDiff {
+            object: object.into(),
+            column: column.map(str::to_string),
+            what: what.into(),
+            expected: "E".into(),
+            actual: "A".into(),
+        }
+    }
+
+    /// GC-01: an existing raw table keyed differently from `uk_cols` is refused with a pointer
+    /// to the rebuild procedure; a new raw table or other drift is not.
+    #[test]
+    fn existing_raw_with_another_key_is_refused() {
+        let key = diff("raw.lot_hist", None, UNIQUE_KEY_DIFF);
+        let e = check_identity_layout(
+            &spec(),
+            &report(ObjectState::Existing, vec![key.clone()]),
+            &source(false),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("UNIQUE KEY") && e.contains("DataInit"), "{e}");
+        assert!(e.contains("runbook"), "{e}");
+        check_identity_layout(
+            &spec(),
+            &report(ObjectState::Created, vec![key]),
+            &source(false),
+        )
+        .unwrap();
+        // Ordinary drift stays a report only.
+        check_identity_layout(
+            &spec(),
+            &report(
+                ObjectState::Existing,
+                vec![
+                    diff("raw.lot_hist", Some("QTY"), "type"),
+                    diff("log.lot_hist", None, UNIQUE_KEY_DIFF),
+                ],
+            ),
+            &source(false),
+        )
+        .unwrap();
+    }
+
+    /// GO-07: a type difference on an overridden column is refused (the override would not
+    /// take effect on the existing raw table).
+    #[test]
+    fn existing_raw_without_the_override_type_is_refused() {
+        let e = check_identity_layout(
+            &spec(),
+            &report(
+                ObjectState::Existing,
+                vec![diff("raw.lot_hist", Some("QTY"), "type")],
+            ),
+            &source(true),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("QTY") && e.contains("number_overrides"), "{e}");
     }
 }

@@ -205,6 +205,8 @@ pub struct CdcHandle {
     /// Engine clock (ms) of the last capture-configuration check (`i64::MIN`: never).
     config_checked_ms: std::sync::atomic::AtomicI64,
     config_restarts: AtomicU64,
+    /// `DSE-016` was raised for the current re-initialization marker.
+    reinit_alerted: AtomicBool,
 }
 
 fn ms(d: Duration) -> i64 {
@@ -245,6 +247,7 @@ impl CdcHandle {
             wake: Arc::default(),
             config_checked_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             config_restarts: AtomicU64::new(0),
+            reinit_alerted: AtomicBool::new(false),
         });
         let running = handle.start_job(&entry).await?;
         *handle.job.lock().await = Some(running);
@@ -481,6 +484,16 @@ impl CdcHandle {
                 .await?
                 .paused;
         }
+        // An approved identity change voided the checkpoint: never read from it (GC-02).
+        let reinit_block = snapshot
+            .reinit
+            .as_ref()
+            .filter(|m| m.blocks_stream())
+            .cloned();
+        self.alert_reinit(reinit_block.as_ref()).await;
+        if reinit_block.is_some() {
+            paused = Some(true);
+        }
         if let Some(paused) = paused
             && paused != self.ctx.pause.is_paused(&self.table)
         {
@@ -576,6 +589,31 @@ impl CdcHandle {
         let mut job = r.job;
         let _ = job.save_checkpoint_now().await;
         job.graceful_shutdown().await
+    }
+
+    /// Raise `DSE-016` once when the stream becomes blocked by a re-initialization marker.
+    async fn alert_reinit(&self, block: Option<&dse_core::identity::ReinitRequired>) {
+        match block {
+            Some(m) => {
+                if !self.reinit_alerted.swap(true, Ordering::Relaxed) {
+                    let text = m.describe(&self.table);
+                    tracing::warn!(table = %self.table, "{text}");
+                    let _ = self
+                        .ctx
+                        .notifier
+                        .notify(
+                            &format!(
+                                "[{}] re-initialization required: {}",
+                                dse_core::identity::REINIT_ALERT_CODE,
+                                self.table
+                            ),
+                            &text,
+                        )
+                        .await;
+                }
+            }
+            None => self.reinit_alerted.store(false, Ordering::Relaxed),
+        }
     }
 
     /// Run the next queued operation.

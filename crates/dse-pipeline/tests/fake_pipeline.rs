@@ -627,3 +627,189 @@ fn cdc_config_max_wait_resolution_order() {
     );
     assert_eq!(cfg_tbl.trigger.max_wait, Duration::from_millis(750));
 }
+
+/// GC-02: an approved `cdc_table` change points the table at a new queue table whose
+/// `SERIAL_ID` restarts at 1. The stream must never continue from the old high watermark
+/// (it would skip every new row with a serial at or below it): it stays paused until a
+/// DataInit starts a new epoch at serial 0, and then reads those rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn cdc_table_change_never_resumes_from_the_old_high_watermark() {
+    use dse_core::identity::{ReinitRequired, ReinitState};
+    use dse_pipeline::stream::load_checkpoint;
+
+    let h = harness();
+    let key = dse_pipeline::control::sync_table_config_key(T);
+    h._cluster
+        .stores
+        .config
+        .put(&key, None, serde_json::json!({"name": T, "paused": false}))
+        .await
+        .unwrap();
+    for i in 0..40 {
+        h.oracle.insert(T, format!("K{i:02}"), i).unwrap();
+    }
+    let s = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&s).await;
+    let old = load_checkpoint(&h.ctx, T, "MFGA").await.unwrap();
+    assert!(old.hw >= 40, "old hw {}", old.hw);
+
+    // The approval stores the marker; the worker registers the new queue table (same source
+    // name, serials from 1, all below the old hw).
+    let marker = ReinitRequired {
+        state: ReinitState::Required,
+        fields: vec!["cdc_table".into()],
+        source: "MFGA".into(),
+        approval_id: Some(42),
+        requested_at: None,
+        reset_by_job: None,
+        reset_epoch: None,
+    };
+    let m = marker.clone();
+    h.ctx
+        .control
+        .update_reinit(T, move |_| Ok(Some(m.clone())))
+        .await
+        .unwrap();
+    let new_queue = FakeOracle::new("MFGA", Arc::new(WallClock));
+    new_queue.create_table(lot_schema(T));
+    let serials: Vec<u64> = (0..10)
+        .map(|i| new_queue.insert(T, format!("N{i:02}"), 100 + i).unwrap())
+        .collect();
+    assert!(serials.iter().all(|s| *s <= old.hw), "{serials:?}");
+    h.ctx.add_source(new_queue.clone()).unwrap();
+    // The running job is restarted on the new queue (as a reload would): still blocked.
+    s.shutdown(&h.ctx).await.unwrap();
+    let s = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 2)
+        .await
+        .unwrap();
+    for _ in 0..20 {
+        s.step().await.unwrap();
+    }
+    assert!(h.ctx.pause.is_paused(T), "blocked stream must be paused");
+    let blocked = load_checkpoint(&h.ctx, T, "MFGA").await.unwrap();
+    assert_eq!((blocked.epoch, blocked.hw), (old.epoch, old.hw));
+    assert!(
+        !h.raw_v().keys().any(|k| format!("{k:?}").contains("N0")),
+        "nothing of the new queue may be read from the old position"
+    );
+
+    // Neither SwitchSource (not a source-only change) nor Full may run meanwhile.
+    let e = run_switch_source(
+        &h.ctx,
+        T,
+        &SwitchSourceParams {
+            target_source: Some("MFGA".into()),
+            ..Default::default()
+        },
+        5,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("DSE-016"), "{e}");
+    let e = run_full(&h.ctx, T, &FullParams::default(), 6)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("DSE-016"), "{e}");
+
+    let ctx = h.ctx.clone();
+    let out = stepping(&s, async move {
+        run_data_init(&ctx, T, &DataInitParams::default(), 7).await
+    })
+    .await
+    .unwrap();
+    assert_eq!(out.target, "cdc");
+    h.drain(&s).await;
+    assert!(!h.ctx.pause.is_paused(T));
+    assert_eq!(h.ctx.control.load_reinit(T).await.unwrap(), None);
+    let after = load_checkpoint(&h.ctx, T, "MFGA").await.unwrap();
+    assert_eq!(after.epoch, old.epoch + 1, "DataInit starts a new epoch");
+    // The stream read the new queue from its start: serials 1..=10 are behind it.
+    assert!(after.hw >= 10 && after.hw < old.hw, "new hw {}", after.hw);
+    assert!(after.holes.is_empty());
+    assert_eq!(h.raw_v(), new_queue.rows(T));
+    // Later rows of the new queue keep flowing.
+    new_queue.insert(T, "N_LATE", 1).unwrap();
+    h.drain(&s).await;
+    assert_eq!(h.raw_v(), new_queue.rows(T));
+    s.shutdown(&h.ctx).await.unwrap();
+}
+
+/// GC-02: a source-only identity change is resolved by a SwitchSource to the new source
+/// (new epoch with a rewind), which clears the marker; a SwitchSource elsewhere is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_only_identity_change_is_resolved_by_switch_source() {
+    use dse_core::identity::{ReinitRequired, ReinitState};
+
+    let h = harness();
+    let key = dse_pipeline::control::sync_table_config_key(T);
+    h._cluster
+        .stores
+        .config
+        .put(&key, None, serde_json::json!({"name": T, "paused": false}))
+        .await
+        .unwrap();
+    for i in 0..10 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let mfgb = h.oracle.spawn_standby("MFGB", 500_000);
+    h.ctx.add_source(mfgb.clone()).unwrap();
+    let s = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&s).await;
+    let marker = ReinitRequired {
+        state: ReinitState::Required,
+        fields: vec!["source".into()],
+        source: "MFGB".into(),
+        approval_id: Some(1),
+        requested_at: None,
+        reset_by_job: None,
+        reset_epoch: None,
+    };
+    h.ctx
+        .control
+        .update_reinit(T, move |_| Ok(Some(marker.clone())))
+        .await
+        .unwrap();
+    h.oracle.update(T, "K1", "K1", 101).unwrap();
+    for _ in 0..5 {
+        s.step().await.unwrap();
+    }
+    assert!(h.ctx.pause.is_paused(T));
+    let e = run_switch_source(
+        &h.ctx,
+        T,
+        &SwitchSourceParams {
+            target_source: Some("MFGC".into()),
+            ..Default::default()
+        },
+        5,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("DSE-016"), "{e}");
+    let ctx = h.ctx.clone();
+    let out = stepping(&s, async move {
+        run_switch_source(
+            &ctx,
+            T,
+            &SwitchSourceParams {
+                target_source: Some("MFGB".into()),
+                rewind_minutes: Some(90),
+                ..Default::default()
+            },
+            6,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert_eq!((out.old_epoch, out.new_epoch), (0, 1));
+    assert_eq!(h.ctx.control.load_reinit(T).await.unwrap(), None);
+    h.drain(&s).await;
+    assert!(!h.ctx.pause.is_paused(T));
+    assert_eq!(h.raw_v(), mfgb.rows(T));
+    s.shutdown(&h.ctx).await.unwrap();
+}

@@ -218,11 +218,14 @@ pub enum TablesAction {
     /// Changes nothing and files no approval.
     MigratePlan(TableMigratePlanArgs),
     /// Preview or submit a two-person approval for identity-level changes of a table
-    /// (source, mode, src_table, cdc_table, uk_cols, seq_column).
+    /// (source, mode, src_table, cdc_table, uk_cols, seq_column, number_overrides). Once
+    /// approved, a change of source, mode, src_table, cdc_table, uk_cols or number_overrides
+    /// pauses the stream until a DataInit (alert DSE-016; see docs/runbook.md).
     IdentityChange {
         name: String,
-        /// Field to change as FIELD=VALUE (repeatable). `uk_cols` takes a comma list;
-        /// an empty value or `null` clears `cdc_table` / `seq_column`.
+        /// Field to change as FIELD=VALUE (repeatable). `uk_cols` takes a comma list,
+        /// `number_overrides` a JSON object; an empty value or `null` clears `cdc_table`,
+        /// `seq_column` or `number_overrides`.
         #[arg(long = "set", value_name = "FIELD=VALUE", required = true)]
         set: Vec<String>,
         /// Operational reason (required unless --preview).

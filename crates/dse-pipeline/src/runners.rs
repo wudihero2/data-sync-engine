@@ -16,6 +16,7 @@ use crate::ops::{job_op_id, run_job_op, run_op};
 use crate::stream::{CdcHandle, StreamStats, acquire_table_maintenance, load_checkpoint};
 use crate::switch::SwitchRecord;
 use chrono::{DateTime, Utc};
+use dse_core::identity::ReinitState;
 use dse_core::snowflake::Snowflake;
 use dse_core::{Error, Result, Split, SplitPayload};
 use dse_engine::checkpoint::SavedHole;
@@ -341,6 +342,7 @@ pub async fn run_batch_incr(
     params: &BatchIncrParams,
     job_id: u64,
 ) -> Result<BatchIncrOutcome> {
+    refuse_while_reinit_required(ctx, table, "BatchIncr").await?;
     let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
     let cfg = incr_config(ctx, &entry, params, job_id, epoch)?;
@@ -420,6 +422,7 @@ pub async fn run_full(
     params: &FullParams,
     job_id: u64,
 ) -> Result<FullOutcome> {
+    refuse_while_reinit_required(ctx, table, "Full").await?;
     let lease = acquire_table_maintenance(
         ctx.leases.clone(),
         table,
@@ -585,6 +588,46 @@ pub async fn run_data_init(
     params: &DataInitParams,
     job_id: u64,
 ) -> Result<DataInitOutcome> {
+    // Re-initialization after an identity change (GC-02): reset the position to a new epoch
+    // before the rebuild, so the snapshot and the catch-up belong to the new epoch. The reset
+    // runs as a control operation (the stream owner executes it and takes the table
+    // maintenance lease itself), so it comes before this job takes that lease.
+    let reinit = ctx.control.load_reinit(table).await?;
+    if let Some(m) = reinit.as_ref().filter(|m| m.blocks_stream()) {
+        let res = run_job_op(
+            ctx,
+            table,
+            job_id,
+            OpRequest::Reinit {
+                source: m.source.clone(),
+            },
+        )
+        .await?;
+        let epoch = res
+            .get("epoch")
+            .and_then(Value::as_u64)
+            .and_then(|e| u32::try_from(e).ok());
+        let fields = m.fields.clone();
+        ctx.control
+            .update_reinit(table, |cur| {
+                Ok(cur.map(|mut c| {
+                    // A newer approval changed other fields meanwhile: keep it required.
+                    if c.fields == fields {
+                        c.state = ReinitState::PositionReset;
+                        c.reset_by_job = Some(job_id);
+                        c.reset_epoch = epoch;
+                    }
+                    c
+                }))
+            })
+            .await?;
+        tracing::info!(
+            table,
+            job_id,
+            ?epoch,
+            "re-initialization: position reset, rebuilding raw"
+        );
+    }
     let lease = acquire_table_maintenance(
         ctx.leases.clone(),
         table,
@@ -594,7 +637,33 @@ pub async fn run_data_init(
     .await?;
     let result = run_data_init_with_lease(ctx, table, params, job_id, &lease).await;
     let _ = lease.release().await;
+    if result.is_ok() {
+        // Clear only the marker this job reset (a newer approval stays required).
+        ctx.control
+            .update_reinit(table, |cur| {
+                Ok(cur.filter(|c| {
+                    !(c.state == ReinitState::PositionReset && c.reset_by_job == Some(job_id))
+                }))
+            })
+            .await?;
+    }
     result
+}
+
+/// Refuse `what` while an approved identity change waits for re-initialization: it would run
+/// from the void position of the old configuration.
+async fn refuse_while_reinit_required(
+    ctx: &PipelineContext,
+    table: &str,
+    what: &str,
+) -> Result<()> {
+    match ctx.control.load_reinit(table).await? {
+        Some(m) if m.blocks_stream() => Err(Error::InvalidInput(format!(
+            "{what} refused: {}",
+            m.describe(table)
+        ))),
+        _ => Ok(()),
+    }
 }
 
 async fn run_data_init_with_lease(
@@ -720,6 +789,15 @@ pub async fn run_switch_source(
         .target_source
         .clone()
         .ok_or_else(|| Error::InvalidInput("SwitchSource needs target_source".into()))?;
+    let reinit = ctx.control.load_reinit(table).await?;
+    if let Some(m) = reinit.as_ref().filter(|m| m.blocks_stream())
+        && !m.switch_source_resolves(&target)
+    {
+        return Err(Error::InvalidInput(format!(
+            "SwitchSource to {target} refused: {}",
+            m.describe(table)
+        )));
+    }
     let entry = ctx.refresh_table(table).await?;
     if entry.source == target {
         let id = job_op_id("switch", job_id);
@@ -760,6 +838,16 @@ pub async fn run_switch_source(
     let SwitchRecord { plan, .. } =
         serde_json::from_value(v).map_err(|e| Error::Backend(format!("bad switch result: {e}")))?;
     ctx.refresh_table(table).await?;
+    if reinit.is_some() {
+        // A source-only identity change is resolved by this switch (new epoch on the new
+        // source): clear the marker unless a newer change needs more.
+        let new_source = plan.new_source.clone();
+        ctx.control
+            .update_reinit(table, |cur| {
+                Ok(cur.filter(|c| !c.switch_source_resolves(&new_source)))
+            })
+            .await?;
+    }
     Ok(SwitchSourceOutcome {
         old_source: plan.old_source,
         new_source: plan.new_source,
