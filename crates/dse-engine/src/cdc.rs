@@ -29,7 +29,7 @@ use dse_core::batching::{
 };
 use dse_core::cdc_holes::{Hole, QueryPlan, Tracker, batch_ends, plan_spans};
 use dse_core::seq;
-use dse_core::snowflake::Snowflake;
+use dse_core::snowflake::SharedSnowflake;
 use dse_core::time_capture::{TimeCaptureConfig, TimeCaptureState};
 use dse_core::traits::{Checkpoint, LeaseStore, Notifier, StateStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split, SplitPayload};
@@ -238,7 +238,7 @@ pub struct CdcStreamJob {
     aimd: Aimd,
     aimd_retry_at: Option<Duration>,
     log_write_succeeded: bool,
-    snowflake: Snowflake,
+    snowflake: SharedSnowflake,
     epoch: u32,
     last_batch_id: u64,
     applied_batch_id: u64,
@@ -310,7 +310,7 @@ impl CdcStreamJob {
             cfg.aimd_successes_to_grow,
         )?
         .with_floor_retry_policy(cfg.aimd_floor_retries, cfg.aimd_floor_backoff);
-        let snowflake = Snowflake::new(cfg.worker_no)?;
+        let snowflake = dse_core::snowflake::shared(cfg.worker_no)?;
         let now = clock.now();
         let scope = TableMetricsScope(cfg.table.clone());
         if let Some(range) = saved.switch_hole {
@@ -707,12 +707,10 @@ impl CdcStreamJob {
             let chunk = &slice[..chunk_len];
 
             let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
-            // Use monotonic Snowflake ID (strictly > last_batch_id) so a pod crash before
-            // checkpoint never reuses a __batch_id already present in `log`.
-            let next_batch_id = self
-                .snowflake
-                .next(now_ms)?
-                .max(self.last_batch_id.saturating_add(1));
+            // Snowflake ID from this worker's own number, strictly > last_batch_id: a pod crash
+            // before checkpoint never reuses a __batch_id already present in `log` (the
+            // predecessor's unsaved batches carry its worker number, never ours).
+            let next_batch_id = self.snowflake.next_above(now_ms, self.last_batch_id)?;
             self.attempt_counter += 1;
             let label = format!(
                 "{}_{}_{}",
@@ -957,10 +955,7 @@ impl CdcStreamJob {
         }
         rows.sort();
         let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
-        let batch_id = self
-            .snowflake
-            .next(now_ms)?
-            .max(self.last_batch_id.saturating_add(1));
+        let batch_id = self.snowflake.next_above(now_ms, self.last_batch_id)?;
         self.attempt_counter += 1;
         let label = format!(
             "{}_switchhole_{}_{}",
@@ -1087,10 +1082,7 @@ impl CdcStreamJob {
         rows.sort();
         let now = self.clock.now();
         let now_ms = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
-        let next_batch_id = self
-            .snowflake
-            .next(now_ms)?
-            .max(self.last_batch_id.saturating_add(1));
+        let next_batch_id = self.snowflake.next_above(now_ms, self.last_batch_id)?;
         self.attempt_counter += 1;
         let ids: Vec<u64> = rows.rows.iter().map(|r| r.serial).collect();
         let label = format!(

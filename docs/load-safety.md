@@ -47,7 +47,7 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - **待寫緩衝**：位元組觸發用 polled Arrow 緩衝的實際大小（`get_array_memory_size`），不是每列 128 bytes；上限是 `trigger.max_bytes`（預設 64 MiB）。
 - **Backlog reader**：split 失敗或 concurrency slot 滿時等待 50 ms → 500 ms（±25% jitter），每次輪詢都會向協調儲存取放 slot；佇列空時每個 reader 最多三次短輪詢就結束。
 - **`oracle_cdc` 指定區間的 Replay（GC-05）**：沿用既有的序號區間讀取（`build_cdc_serial_range_query`），沒有新增 Oracle SQL 形狀。每次讀 `chunk_serials` 個序號（預設 5,000，上限 50,000），單次區間上限 10,000,000 個序號，也就是 `<= 2,000` 次讀取（`dse-engine/src/cdc_replay.rs` `range_checks_and_read_counts_are_bounded`）。套用 raw 時與 DataInit 共用 `doris:datainit` 名額。
-- 尚未做：同一來源多張表合併成一個 `change_probe`（`UNION ALL`）。目前閒置探測的公式是每張表每 5 秒一次。
+- **群組變更探測（grouped `change_probe`）**：已完成（`crates/dse-pipeline/src/probe.rs`、`ProbeCoordinator`，守門測試 `cdc_probe_budget`）。閒置達到上限的串流會向同一來源的 `ProbeCoordinator` 註冊並睡眠於 `Notify`；每 5 秒最多將 32 張表合併成一條 `UNION ALL` 查詢（serial 與 time 模式分開），只喚醒有變動的表（安全網最長 30 秒）。
 
 ## Doris
 
@@ -136,3 +136,9 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - 現在 `schedule-progress:` 開頭的 key 仍是有自己項目版本的 CAS 項目（耐久、先寫進度再 ack、換手讀到最新值不變），但 `put` 不遞增全域 `config_version`（pg、sqlite、doris、s3、local 都一樣；`dse_core::traits::bumps_config_version`）。因為 key 與舊版相同，既有進度不需遷移。同樣的 4×100 測試 `progress_writes_do_not_invalidate_config_caches` 顯示版本變動為 0。
 - 閒置 tick 仍只更新記憶體，不寫 `ConfigStore`；`TriggerDedup` 的一次性認領不受影響。
 - 測試：`dse-core` conformance `config_store`（所有後端共用）新增進度 key 檢查；`dse-worker` `tests/scheduler.rs`。
+
+### 來源健康與 DQ 結果的 meta 寫入預算
+
+- **`source-health:<source>`**：每個來源只由持有租約 `source-health:<source>`（TTL 10 分鐘）的一個 worker 發佈；其他 worker 每個心跳週期最多讀一次該項目，項目超過一個心跳沒更新（持有者掛了）才嘗試取得租約。持有者只在內容變動（字典層級、`LAST_ANALYZED`、`NUM_ROWS`）時寫，否則每 10 分鐘寫一次心跳。上限：每個來源每小時 ≤ `6 + 內容變動次數 + 1` 次寫入、≤ `8` 次租約取得，**與 worker 數無關**（20 個 worker × 3 個來源 → ≤ 3 × 9 = 27 次寫入／小時，舊做法是 3600 次）。Doris ConfigStore（MOW 表）和 k8s（經 leader）因此不會被持續小寫入堆出版本。測試：`dse-worker` `source_health::tests::writes_are_bounded_by_sources_not_workers`（模擬一小時）。
+- **`dq-result:<table>`**：每次 DQ 執行恰好一次 `get` + 一次 CAS `put`；只有同表同時有兩個寫入者才會重試，最多 6 次，之後回傳 `Conflict`（不無限重試）。每表只留 10 筆、`summary` ≤ 16 KiB，單一項目有上限。測試：`dse-dq` `config_store_sink_write_cost_per_run_is_bounded`。
+- 兩種 key 都不遞增全域 `config_version`。

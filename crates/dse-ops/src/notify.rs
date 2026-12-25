@@ -133,9 +133,79 @@ impl WebhookConfig {
     }
 }
 
+/// JSON payload format for [`WebhookNotifier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookPayloadFormat {
+    /// Raw serialized [`AlertEvent`] JSON (default).
+    #[default]
+    Generic,
+    /// Microsoft Teams Incoming Webhook / Workflows Adaptive Card (`message` + `attachments`).
+    Teams,
+}
+
+/// Format an [`AlertEvent`] as a Microsoft Teams Adaptive Card webhook payload.
+pub fn format_teams_payload(event: &AlertEvent) -> serde_json::Value {
+    let accent = match event.severity {
+        AlertSeverity::Critical => "Attention",
+        AlertSeverity::Warning => "Warning",
+        AlertSeverity::Info => "Accent",
+    };
+    let mut facts = vec![
+        serde_json::json!({ "title": "Code", "value": event.code }),
+        serde_json::json!({ "title": "Severity", "value": event.severity.as_str() }),
+        serde_json::json!({
+            "title": "Table",
+            "value": event.table.as_deref().unwrap_or("-")
+        }),
+        serde_json::json!({ "title": "Time", "value": event.occurred_at.to_rfc3339() }),
+    ];
+    for (k, v) in &event.metadata {
+        facts.push(serde_json::json!({ "title": k, "value": v }));
+    }
+    serde_json::json!({
+        "type": "message",
+        "attachments": [
+            {
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "contentUrl": serde_json::Value::Null,
+                "content": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard",
+                    "version": "1.4",
+                    "body": [
+                        {
+                            "type": "TextBlock",
+                            "size": "Medium",
+                            "weight": "Bolder",
+                            "color": accent,
+                            "wrap": true,
+                            "text": format!(
+                                "[{}] {}",
+                                event.severity.as_str().to_ascii_uppercase(),
+                                event.subject
+                            )
+                        },
+                        {
+                            "type": "FactSet",
+                            "facts": facts
+                        },
+                        {
+                            "type": "TextBlock",
+                            "wrap": true,
+                            "text": event.message
+                        }
+                    ]
+                }
+            }
+        ]
+    })
+}
+
 #[derive(Clone)]
 pub struct WebhookNotifier {
     cfg: WebhookConfig,
+    payload_format: WebhookPayloadFormat,
     secrets: Arc<dyn SecretProvider>,
     client: reqwest::Client,
 }
@@ -144,6 +214,7 @@ impl fmt::Debug for WebhookNotifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebhookNotifier")
             .field("cfg", &self.cfg)
+            .field("payload_format", &self.payload_format)
             .finish()
     }
 }
@@ -158,9 +229,28 @@ impl WebhookNotifier {
             .map_err(|e| Error::Backend(format!("failed to build webhook http client: {e}")))?;
         Ok(Self {
             cfg,
+            payload_format: WebhookPayloadFormat::Generic,
             secrets,
             client,
         })
+    }
+
+    pub fn with_payload_format(mut self, payload_format: WebhookPayloadFormat) -> Self {
+        self.payload_format = payload_format;
+        self
+    }
+
+    pub fn payload_format(&self) -> WebhookPayloadFormat {
+        self.payload_format
+    }
+
+    pub fn encode_payload(&self, event: &AlertEvent) -> Result<Vec<u8>> {
+        match self.payload_format {
+            WebhookPayloadFormat::Generic => serde_json::to_vec(event)
+                .map_err(|e| Error::Backend(format!("failed to encode webhook JSON: {e}"))),
+            WebhookPayloadFormat::Teams => serde_json::to_vec(&format_teams_payload(event))
+                .map_err(|e| Error::Backend(format!("failed to encode teams webhook JSON: {e}"))),
+        }
     }
 }
 
@@ -171,8 +261,7 @@ impl RichNotifier for WebhookNotifier {
     }
 
     async fn send_alert(&self, event: &AlertEvent) -> Result<DeliveryOutcome> {
-        let body = serde_json::to_vec(event)
-            .map_err(|e| Error::Backend(format!("failed to encode webhook JSON: {e}")))?;
+        let body = self.encode_payload(event)?;
         let ts = Utc::now().timestamp();
 
         let mut req = self
@@ -1075,5 +1164,72 @@ mod tests {
         assert!(mails[0].data.contains("X-Dse-Alert-Code: DSE-010"));
         assert!(mails[0].data.contains("X-Dse-Severity: warning"));
         assert!(mails[0].data.contains("lot_hist"));
+    }
+
+    #[test]
+    fn teams_payload_format_builds_adaptive_card_and_preserves_hmac() {
+        let ev = AlertKind::DqDiff.render(
+            AlertLang::En,
+            &AlertContext {
+                table: Some("lot_hist".into()),
+                source: Some("ora_mfga".into()),
+                detail: Some("diff=2 rows".into()),
+                ..Default::default()
+            },
+        );
+        let notifier = WebhookNotifier::new(
+            WebhookConfig {
+                name: "ops-teams".into(),
+                url: "https://teams.example.local/webhookb2/secret-token".into(),
+                secret_ref: Some("env:TEAMS_HMAC".into()),
+                timeout_ms: 5_000,
+                extra_headers: BTreeMap::new(),
+            },
+            Arc::new(EnvSecretProvider::new()),
+        )
+        .unwrap()
+        .with_payload_format(WebhookPayloadFormat::Teams);
+
+        assert_eq!(notifier.payload_format(), WebhookPayloadFormat::Teams);
+        let body = notifier.encode_payload(&ev).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["type"], "message");
+        let att = &json["attachments"][0];
+        assert_eq!(
+            att["contentType"],
+            "application/vnd.microsoft.card.adaptive"
+        );
+        assert_eq!(att["content"]["type"], "AdaptiveCard");
+        assert_eq!(att["content"]["version"], "1.4");
+        let card_body = att["content"]["body"].as_array().unwrap();
+        assert_eq!(card_body[0]["color"], "Attention");
+        assert!(
+            card_body[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[CRITICAL]")
+        );
+        assert!(card_body[0]["text"].as_str().unwrap().contains("DSE-001"));
+        let facts = card_body[1]["facts"].as_array().unwrap();
+        assert!(
+            facts
+                .iter()
+                .any(|f| f["title"] == "Code" && f["value"] == "DSE-001")
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f["title"] == "Table" && f["value"] == "lot_hist")
+        );
+        assert_eq!(card_body[2]["text"], ev.message);
+
+        // HMAC signature works identically over the Teams JSON body.
+        let sig = compute_webhook_signature("teams-secret", 1_700_000_000, &body).unwrap();
+        assert!(verify_webhook_signature(
+            "teams-secret",
+            1_700_000_000,
+            &body,
+            &sig
+        ));
     }
 }

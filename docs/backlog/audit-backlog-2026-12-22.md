@@ -32,7 +32,7 @@
 | `doris_digest_sql` 64-way `UNION ALL` + Oracle 8× query budget undercount | `doris-sql` M2, `doris-load` F7, `oracle-load` F-12 | **WP-10** (Done) |
 | `LeaderSnapshot` 24h bloat (memory DOM spike + `16 MiB` `max_allowed_packet` breach) | `doris-sql` H2, `self-resource` S-05 | **WP-07** (Doris transport, Done) + **WP-08** (Leader state/serialization, Done) |
 | `InMemoryDqResultSink` + unbounded DQ drill-down & Reconcile key materialization | `oracle-load` F-07, `self-resource` S-03 | **WP-06** (DQ, Done) + **WP-10** (Reconcile, Done) |
-| CDC open holes never pruned (200ms poll storm + 1.92 GiB RAM bloat) | `oracle-load` F-06, `self-resource` S-04 | **WP-03** (Tracker/CDC, Partial) + **WP-05** (`StateStorePositionProvider`, Done) |
+| CDC open holes never pruned (200ms poll storm + 1.92 GiB RAM bloat) | `oracle-load` F-06, `self-resource` S-04 | **WP-03** (Tracker/CDC, Done; hole closure decided against) + **WP-05** (`StateStorePositionProvider`, Done) |
 | `DorisStateStore` / `DorisConfigStore` N+1 & MOW `-235` + `touch_last_used` | `doris-sql` M3/M4, `doris-load` F6 | **WP-07** (Done) |
 | Verified controls (no fix needed now) | `oracle-load` F-13 (LOBs rejected in v1), `self-resource` S-10 (0 `unbounded_channel`), `doris-sql` L3 (bounded purge/DDL) | Retained as existing unit test guards |
 
@@ -63,7 +63,7 @@
   1. Combine the 5 `ALTER SESSION` statements into one compound statement and execute it **once per physical session creation** (via ODPI-C pool session tag/callback) instead of on every `checkout()` and `run()` return; skip `rollback()` on read-only operations.
   2. Add a per-source circuit breaker on `OracleConnector` for `ORA-00018`, `ORA-00020`, `ORA-12516`, `ORA-12519`, `ORA-12520`, and timeouts; add full-jittered retry to both `connect()` and pooled `checkout()`; configure `wait_timeout(10s)` and idle `timeout(300s)` on `PoolBuilder`.
   3. In `OracleCheckout::drop`, call `CloseMode::Drop` only on connection-fatal errors (e.g., `ORA-03113`/`03114`/`03135`, cancelled/timed-out call, failed rollback), not normal SQL errors.
-  4. Make `stmt_cache_size` configurable on `OracleConfig` (default 128, validated `1..=500`).
+  4. Make `stmt_cache_size` configurable on `OracleConfig` (default 64, validated `1..=500`).
   5. Add width-aware `effective_fetch_array_size(cfg, columns)` (target ≤16 MiB buffer, clamped `100..=cfg.fetch_array_size`) and apply it in `read_explicit_holes` and `fetch_extents`.
   6. Add a TTL-bounded, single-flight `TableMeta` cache (e.g., 15 min TTL with invalidation) in `OracleClient`.
 - **Fast Guard Tests (counting fakes + Tokio virtual time, <2s total):**
@@ -95,7 +95,7 @@
 ---
 
 ### WP-03 [Critical] — CDC Idle Backoff, Grouped `change_probe`, Hole Backoff/Closure & Real Byte Trigger
-- **Status (2026-12-23):** **Partial.** Merge `9e9427e` (`d13060f`, `0632174`). Done: poll floor and idle backoff (`cdc_idle_budget.rs`: `idle_cdc_streams_back_off`, `poll_interval_has_a_floor`), age-based hole re-read backoff (`cdc_load_budget.rs`: `permanent_hole_rereads_back_off_and_the_hole_stays_tracked`), tail range cap (`cdc_tail_caps_the_source_range_and_never_stalls`), real Arrow bytes (`wide_rows_flush_at_real_arrow_bytes`), jittered error and backlog backoff. Missing: (a) the per-source grouped `change_probe` that wakes idle streams (the 100-idle-stream budget is about 1,200 single-table `MAX(SERIAL_ID)` probes a minute, not the 240 grouped probes the guard test asked for); `change_probe` exists on `OracleClient` and as a source flag but the stream does not use it. (b) Closing holes older than `max_hole_age` after a final read was replaced on purpose by "holes are never dropped" (a hole may still fill from a very late commit), so permanent holes stay in the checkpoint at the 15-minute re-read rate.
+- **Status (2026-12-23):** **Done** (grouped probe landed on branch `probe`; hole closure decided against). Merge `9e9427e` (`d13060f`, `0632174`) + `dse-pipeline/src/probe.rs`. Done: poll floor and idle backoff (`cdc_idle_budget.rs`: `idle_cdc_streams_back_off`, `poll_interval_has_a_floor`), per-source grouped `change_probe` wake for idle streams (`dse-pipeline/src/probe.rs`, guard `cdc_probe_budget`, see Section 6), age-based hole re-read backoff (`cdc_load_budget.rs`: `permanent_hole_rereads_back_off_and_the_hole_stays_tracked`), tail range cap (`cdc_tail_caps_the_source_range_and_never_stalls`), real Arrow bytes (`wide_rows_flush_at_real_arrow_bytes`), jittered error and backlog backoff. Note: closing holes older than `max_hole_age` after a final read was replaced on purpose by "holes are never dropped" (a hole may still fill from a very late commit), so permanent holes stay in the checkpoint at the 15-minute re-read rate.
 - **Source Findings:** `oracle-load` F-02, F-03 (`CdcHandle::run` / `drain_backlog`), F-06, F-10 (`poll_holes_and_tail` range cap); `self-resource` S-01 (`buf_bytes` real size), S-04 (hole closure), S-09 (`drain_backlog` spin).
 - **Files Touched:**
   - `crates/dse-core/src/cdc_holes.rs`

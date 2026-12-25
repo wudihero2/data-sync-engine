@@ -242,6 +242,62 @@ async fn scenario_c_crash_before_checkpoint_replays_safely_with_idempotent_raw()
     .await;
 }
 
+/// Scenario C2 (GC-06 regression): the replacement pod's process-wide generator is BEHIND the
+/// crashed pod's (generators are shared per process and keep logical time across tables, so a
+/// number's clock can run ahead of wall time). The crashed pod wrote a batch after its last
+/// checkpoint; the replacement must not mint `saved last_batch_id + 1`, which lies in the
+/// crashed pod's worker-number space and equals the id that pod's generator issued next.
+#[tokio::test]
+async fn scenario_c2_replacement_with_lagging_generator_never_reuses_batch_id() {
+    with_timeout(async {
+        let h = Harness::new("MFGA");
+        let (ahead_no, behind_no) = (1017u16, 1018u16);
+        // Push the crashed pod's generator ~11 days ahead of the manual clock.
+        dse_core::snowflake::shared(ahead_no)
+            .unwrap()
+            .next(1_701_000_000_000)
+            .unwrap();
+        let mut cfg = CdcStreamConfig::default_for(lot_schema("lot_c2"), "pod-c2-1");
+        cfg.worker_no = ahead_no;
+        cfg.trigger.max_wait = Duration::ZERO;
+        cfg.checkpoint_interval = Duration::ZERO;
+        let mut cdc = h
+            .start_cdc_with_cfg(cfg.clone(), Arc::clone(&h.oracle))
+            .await
+            .unwrap();
+        h.oracle.insert("lot_c2", "K1", 100).unwrap();
+        cdc.step_once(false).await.unwrap();
+        cdc.save_checkpoint_now().await.unwrap();
+        h.oracle.insert("lot_c2", "K2", 200).unwrap();
+        cdc.step_once(true).await.unwrap(); // logged, checkpoint not saved
+        let unsaved = cdc.last_batch_id();
+        drop(cdc);
+
+        h.clock.advance(Duration::from_secs(20));
+        let mut cfg2 = cfg;
+        cfg2.worker_id = "pod-c2-2".into();
+        cfg2.worker_no = behind_no;
+        let mut cdc2 = h
+            .start_cdc_with_cfg(cfg2, Arc::clone(&h.oracle))
+            .await
+            .unwrap();
+        cdc2.step_once(false).await.unwrap();
+        let replay = cdc2.last_batch_id();
+        assert_ne!(
+            replay, unsaved,
+            "replacement reused the crashed pod's batch id"
+        );
+        assert_eq!(
+            (replay >> 12) & 0x3ff,
+            u64::from(behind_no),
+            "batch id {replay} is outside the replacement's worker-number space"
+        );
+        assert_eq!(h.doris.batch_id_collisions("lot_c2"), 0);
+        h.assert_raw_v_matches("lot_c2", &h.oracle);
+    })
+    .await;
+}
+
 /// Scenario D: RAC sequence jumps (`CACHE 20` dropped across nodes) -> no data lost,
 /// and Reconcile distinct count matches Oracle without false alarms.
 #[tokio::test]

@@ -319,11 +319,11 @@ API 呼叫用 `Authorization: Bearer dse_tok_...`，每次比對 `dse_api_token`
 
 中斷時看標記在哪一邊就知道交換有沒有發生：標記還在 live 上 → 沒換，從 shadow 把原本的 COMMENT 搬回來。備份在保留期內不會被刪；刪除前先把意圖寫進 `backup-drop:{job_id}:{表}:{archive}`。
 
-### 5.3 免 Sequence 時間窗 CDC（`time` 模式，建置中）
+### 5.3 免 Sequence 時間窗 CDC（`time` 模式）
 
-針對 Oracle RAC 上 `ORDER` sequence 跨節點協調成本過高的場景，DSE 正在導入以 `CDC_CREATED_AT`＋`ROWID` 取代 sequence 的 `time` 抓取模式，設計見 [cdc-time-capture.md](cdc-time-capture.md)，交給 DBA 建表與建 trigger 的實作手冊見 [oracle-cdc-trigger.md](oracle-cdc-trigger.md)（含已於 Oracle 實測的範本 `dev/spikes/cdc-time-capture/templates/`）。
+針對 Oracle RAC 上 `ORDER` sequence 跨節點協調成本過高的場景，DSE 支援以 `CDC_CREATED_AT`＋`ROWID` 取代 sequence 的 `time` 抓取模式，設計見 [cdc-time-capture.md](cdc-time-capture.md)，交給 DBA 建表與建 trigger 的實作手冊見 [oracle-cdc-trigger.md](oracle-cdc-trigger.md)（含已於 Oracle 實測的範本 `dev/spikes/cdc-time-capture/templates/`），移轉程序見 [runbook.md](runbook.md) 第 7 節。
 
-目前本分支已併入的基礎元件包括：`dse-core` 純邏輯時間窗與帳本、`dse-source-oracle` 的 `time` 模式讀取器與清理（`purge`）、`dse-sink-doris` 的 `cdc_rowid` 欄位與 `log_rowids_in_range` 查詢（含 4.5 節的 `add_missing` 舊表升級流程）、`dse-reconcile::time_mode` 對帳，以及 Tier 2 時間窗浸泡與混沌驗證工具（`crates/dse-systest/tests/tc_soak_it.rs`，透過 `scripts/systest.sh --tc-soak` 搭配 `DSE_IT_TC_SOAK=1` 執行）。**CDC 引擎主迴圈的 `time` 模式串接仍在進行中**，尚未啟用於正式串流執行路徑。
+完整元件均已串接並啟用於正式串流路徑：`dse-core` 純邏輯時間窗與帳本、`dse-engine` 主迴圈（`cdc/time_mode.rs`，由 `dse-pipeline` 串流執行）、`dse-source-oracle` 的 `time` 模式讀取器與清理（`purge`）、`dse-sink-doris` 的 `cdc_rowid` 欄位與 `log_rowids_in_range` 查詢（含 4.5 節的 `add_missing` 舊表升級流程）、`dse-reconcile::time_mode` 對帳、live 移轉與回歸測試（`time_capture_it.rs`），以及 Tier 2 時間窗浸泡與混沌驗證工具（`crates/dse-systest/tests/tc_soak_it.rs`，透過 `scripts/systest.sh --tc-soak` 搭配 `DSE_IT_TC_SOAK=1` 執行）。切換與參數細節見第 4.4 節。
 
 ## 6. 換手和故障：哪些狀態救得回來
 

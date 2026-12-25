@@ -47,6 +47,14 @@ spec:
           annotations:
             summary: {{`"Table {{ $labels.table }} has {{ $value }} suspect CDC holes"`}}
             description: "Holes older than hole_suspect_after. Follow runbook 4.4 before any purge past them."
+        - alert: DseTableHolesHigh
+          expr: max by (table) (dse_table_holes) > {{ $t.tableHolesHigh }}
+          for: {{ $t.tableHolesHighFor }}
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"Table {{ $labels.table }} has {{ $value }} open CDC holes"`}}
+            description: "Total open CDC holes exceeded {{ $t.tableHolesHigh }} for {{ $t.tableHolesHighFor }}. Check worker logs and Oracle V$TRANSACTION (runbook 4.4)."
         - alert: DseTimeCaptureUnsettledBuckets
           expr: max by (table) (dse_cdc_time_unsettled_buckets) > 0
           for: {{ $t.suspectHolesFor }}

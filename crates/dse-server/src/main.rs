@@ -16,7 +16,6 @@ use dse_server::{
     StoreMode, build_router, generate_signing_key,
 };
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::DdlOptions;
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -32,6 +31,7 @@ struct DorisCliConfig {
     raw_db: String,
     raw_v_db: String,
     replication_num: u16,
+    bucket_policy: dse_sink_doris::ddl::BucketPolicy,
 }
 
 struct CliArgs {
@@ -215,6 +215,12 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("--token-max-ttl-days must be > 0".to_string());
     }
 
+    let bucket_policy = dse_sink_doris::ddl::BucketPolicy::parse(
+        env::var("DSE_DORIS_BUCKETS").ok().as_deref(),
+        env::var("DSE_DORIS_TABLE_BUCKETS").ok().as_deref(),
+    )
+    .map_err(|e| format!("DSE_DORIS_BUCKETS / DSE_DORIS_TABLE_BUCKETS: {e}"))?;
+
     let doris = env::var("DSE_DORIS_MYSQL_HOST")
         .ok()
         .map(|s| s.trim().to_string())
@@ -259,6 +265,7 @@ fn parse_args() -> Result<CliArgs, String> {
                 raw_db,
                 raw_v_db,
                 replication_num,
+                bucket_policy,
             }
         });
 
@@ -391,10 +398,6 @@ async fn main() {
             std::process::exit(1);
         }
         let secrets: Arc<dyn SecretProvider> = Arc::new(ChainSecretProvider::default_standard());
-        let ddl_opts = DdlOptions {
-            buckets: Some(1),
-            replication_num: Some(d.replication_num),
-        };
         // Purge approvals show (and re-check at approval) what the purge would drop, computed
         // with the same dse-purge-doris code the worker runs.
         let purge_client =
@@ -424,7 +427,7 @@ async fn main() {
         );
         let bootstrapper = PipelineTableBootstrapper::new(doris, secrets)
             .with_databases(d.log_db, d.raw_db, d.raw_v_db)
-            .with_ddl_options(ddl_opts);
+            .with_bucket_policy(d.bucket_policy, Some(d.replication_num));
         state = state.with_bootstrapper(Arc::new(bootstrapper));
     }
 

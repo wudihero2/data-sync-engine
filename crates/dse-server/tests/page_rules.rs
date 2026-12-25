@@ -178,6 +178,7 @@ async fn seed_all_pages(env: &TestEnv) {
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
                 layout: Default::default(),
+                number_overrides: Default::default(),
             },
             None,
         )
@@ -434,6 +435,7 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
         "/meta",
         "/sources",
         "/schedules",
+        "/dq",
         "/jobs",
         "/cluster",
         "/approvals",

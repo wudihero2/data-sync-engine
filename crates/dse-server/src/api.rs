@@ -80,6 +80,9 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/schedules/{name}/run-now",
             post(api_schedules_run_now),
         )
+        .route("/api/v1/dq", get(api_dq_list))
+        .route("/api/v1/dq/{table}", get(api_dq_table))
+        .route("/api/v1/sources/{name}/health", get(api_source_health))
         .route("/api/v1/jobs", get(api_jobs_list))
         .route("/api/v1/jobs/{id}/rerun", post(api_job_rerun))
         .route("/api/v1/cluster", get(api_cluster_show))
@@ -1133,7 +1136,8 @@ async fn api_table_identity_change(
 
 /// Optional table fields that are absent from the serialized config when `None`.
 fn is_optional_identity_field(field: &str) -> bool {
-    matches!(field, "cdc_table" | "seq_column")
+    // `number_overrides` is omitted from the stored JSON while empty.
+    matches!(field, "cdc_table" | "seq_column" | "number_overrides")
 }
 
 async fn api_schedules_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -1317,6 +1321,104 @@ async fn api_schedules_run_now(
                 .into_response()
         }
         Err(e) => map_core_error(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApiDqQuery {
+    page: Option<usize>,
+    per_page: Option<usize>,
+}
+
+/// Latest DQ result per check kind for one page of tables (`page` from 1, `per_page` 1..=100).
+async fn api_dq_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ApiDqQuery>,
+) -> Response {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/dq").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let Some((page, per_page)) = crate::dq_view::clamp_page(q.page, q.per_page) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_page",
+            format!(
+                "page must be >= 1 and per_page between 1 and {}",
+                crate::dq_view::DQ_PAGE_MAX
+            ),
+        );
+    };
+    match crate::dq_view::latest_page(&state, page, per_page).await {
+        Ok(p) => (StatusCode::OK, Json(p)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ApiDqTableQuery {
+    limit: Option<usize>,
+}
+
+/// Recent DQ results of one table, newest first (the retained ring, at most 10).
+async fn api_dq_table(
+    State(state): State<AppState>,
+    Path(table): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<ApiDqTableQuery>,
+) -> Response {
+    let _auth = match require_api_auth(&state, &headers, "GET", "/api/v1/dq/{table}").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state.config_repo.get_table(&table).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{table}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    }
+    let limit = q.limit.unwrap_or(dse_dq::DQ_RESULTS_PER_TABLE);
+    match crate::dq_view::table_history(&state, &table, limit).await {
+        Ok(items) => (StatusCode::OK, Json(items)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
+/// Dictionary level and `LAST_ANALYZED` of a source's tables as last published by a worker.
+async fn api_source_health(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let _auth =
+        match require_api_auth(&state, &headers, "GET", "/api/v1/sources/{name}/health").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+    match state.config_repo.get_source(&name).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("source '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    }
+    match crate::dq_view::source_health(&state, &name).await {
+        Some(h) => (StatusCode::OK, Json(h)).into_response(),
+        None => api_error(
+            StatusCode::NOT_FOUND,
+            "no_health",
+            format!("no worker has published health for source '{name}' yet"),
+        ),
     }
 }
 
@@ -3534,6 +3636,7 @@ mod cdc_capture_tests {
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
             layout: Default::default(),
+            number_overrides: Default::default(),
         }
     }
 

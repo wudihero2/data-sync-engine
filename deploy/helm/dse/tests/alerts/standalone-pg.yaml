@@ -1,0 +1,11 @@
+rule_files: [standalone-rules.yaml]
+evaluation_interval: 1m
+tests:
+  - name: pg/local mode has no dse_leader series and must not alert DseLeaderMissing
+    interval: 1m
+    input_series:
+      - {series: 'dse_work_queue_backlog', values: '0 0 0 0 0 0 0 0'}
+    promql_expr_test:
+      - expr: ALERTS{alertname="DseLeaderMissing"}
+        eval_time: 7m
+        exp_samples: []

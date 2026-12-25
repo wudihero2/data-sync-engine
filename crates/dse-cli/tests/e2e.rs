@@ -174,6 +174,7 @@ impl RunningServer {
                     accept_dst_fallback_risk: false,
                     accept_tied_order_risk: false,
                     layout: Default::default(),
+                    number_overrides: Default::default(),
                 },
                 None,
             )

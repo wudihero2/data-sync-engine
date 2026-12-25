@@ -519,7 +519,28 @@ impl ApprovalService {
                 "meta column changes need the 'dse meta rename' workflow".into(),
             ));
         }
-        let saved = repo.put_table(table, Some(expected)).await?;
+        // GC-02 / GA-C3: a change of where or how the table is read voids its checkpoint. The
+        // same write stores a re-initialization marker; the stream stays paused (DSE-016) until
+        // a DataInit (or, for a source-only change, a SwitchSource) starts a new epoch.
+        // `layout` is identity-level but is not a reinit field: a new raw partition does not
+        // move the read position, so the stream keeps running and the next (manually
+        // submitted) DataInit re-lays raw out (docs/runbook.md section 2.3.1).
+        let changes = crate::models::identity_changes(&current.item, &table);
+        let fields = dse_core::identity::ReinitRequired::fields_needing_reinit(&changes);
+        let saved = if fields.is_empty() {
+            repo.put_table(table, Some(expected)).await?
+        } else {
+            let marker = dse_core::identity::ReinitRequired {
+                state: dse_core::identity::ReinitState::Required,
+                fields,
+                source: table.source.clone(),
+                approval_id: Some(req.id),
+                requested_at: Some(Utc::now().to_rfc3339()),
+                reset_by_job: None,
+                reset_epoch: None,
+            };
+            repo.put_table_with_reinit(table, expected, marker).await?
+        };
         if let Err(e) = repo.ensure_log_retention_schedule(&saved.item, true).await {
             tracing::warn!(table = %saved.item.name, error = %e,
                 "approved table change saved, but its log retention schedule was not updated");

@@ -26,8 +26,7 @@ use dse_pipeline::bootstrap::bootstrap_into;
 use dse_pipeline::schema::DorisLocation;
 use dse_pipeline::{
     Hooks, MetaNamesStore, OracleEngineSource, PipelineContext, PipelineSettings, PurgeGuard,
-    PurgedBounds, ReconcileSides, Sinks, Stores, SyncMode, TableEntry, TableSpec, WallClock,
-    run_job,
+    PurgedBounds, ReconcileSides, Sinks, Stores, TableEntry, WallClock, run_job,
 };
 use dse_purge_doris::load_purge_guard;
 use dse_reconcile::{
@@ -36,10 +35,8 @@ use dse_reconcile::{
 };
 use dse_server::{ConfigRepo, MetaRevisionStore};
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::DdlOptions;
-use dse_source_oracle::{
-    CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchemaOptions,
-};
+use dse_sink_doris::ddl::BucketPolicy;
+use dse_source_oracle::{CdcColumnNames, OracleClient, OracleConfig, OracleConnector};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -478,6 +475,7 @@ fn split_owner_table(raw: &str, default_owner: Option<&str>) -> Result<(String, 
 /// error, or `Drop` (never released between batches while the underlying Oracle cursor stays open).
 /// Field order ensures `inner` drops (closing the Oracle session) before permits are released.
 struct BoundedSource {
+    source_name: String,
     inner: Box<dyn Source>,
     permits: Arc<Semaphore>,
     cluster: Option<(ClusterSlotConfig, String, usize)>,
@@ -487,11 +485,13 @@ struct BoundedSource {
 
 impl BoundedSource {
     fn new(
+        source_name: String,
         inner: Box<dyn Source>,
         permits: Arc<Semaphore>,
         cluster: Option<(ClusterSlotConfig, String, usize)>,
     ) -> Self {
         Self {
+            source_name,
             inner,
             permits,
             cluster,
@@ -527,6 +527,11 @@ impl Source for BoundedSource {
         }
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let result = self.inner.read(split).await;
+        match &result {
+            Ok(_) => crate::metrics::record_source_up(&self.source_name, true),
+            Err(Error::Backend(_)) => crate::metrics::record_source_up(&self.source_name, false),
+            Err(_) => {}
+        }
         match &result {
             Ok(Some(_)) => {
                 // Keep the permit held while the streaming cursor remains open for subsequent batches.
@@ -589,6 +594,16 @@ impl BoundedEngineSource {
             _cluster: cluster,
         })
     }
+
+    fn record_source_health<T>(&self, res: &Result<T>) {
+        match res {
+            Ok(_) => crate::metrics::record_source_up(self.inner.source_name(), true),
+            Err(Error::Backend(_)) => {
+                crate::metrics::record_source_up(self.inner.source_name(), false)
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 #[async_trait]
@@ -601,6 +616,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let batches = self.inner.read_split_all(split).await;
         slot.release().await;
+        self.record_source_health(&batches);
         let batches = batches?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -612,6 +628,7 @@ impl EngineSource for BoundedEngineSource {
 
     fn open_reader(&self) -> Box<dyn Source> {
         Box::new(BoundedSource::new(
+            self.inner.source_name().to_owned(),
             self.inner.open_reader(),
             Arc::clone(&self.permits),
             self.cluster.clone(),
@@ -623,6 +640,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.max_serial_id(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         let max = res?;
         let unchanged = self
             .observed_max
@@ -645,6 +663,7 @@ impl EngineSource for BoundedEngineSource {
             .binary_search_serial_by_time(table, target_time_ms)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -653,6 +672,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.max_watermark(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -669,6 +689,7 @@ impl EngineSource for BoundedEngineSource {
             .plan_snapshot_splits(job_id, table, target_splits)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -685,6 +706,7 @@ impl EngineSource for BoundedEngineSource {
             .reconcile_cdc_distinct_count(table, from_serial, to_serial)
             .await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -705,6 +727,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.probe_changes(tables).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -714,6 +737,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_probe(table).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -722,6 +746,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.read_time_range(table, lo, hi).await;
         slot.release().await;
+        self.record_source_health(&res);
         let batches = res?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -732,6 +757,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.estimate_time_range(table, lo, hi, cap).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -745,6 +771,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_bucket_counts(table, lo, hi).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -759,6 +786,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.time_rowids(table, lo, hi, limit).await;
         slot.release().await;
+        self.record_source_health(&res);
         res
     }
 
@@ -767,6 +795,7 @@ impl EngineSource for BoundedEngineSource {
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
         let res = self.inner.read_time_rowids(table, rowids).await;
         slot.release().await;
+        self.record_source_health(&res);
         let batches = res?;
         crate::metrics::record_oracle_split(batches.iter().map(|b| b.num_rows() as u64).sum());
         Ok(batches)
@@ -783,7 +812,8 @@ pub struct DynamicPipelineLoader {
     log_db: String,
     raw_db: String,
     raw_v_db: String,
-    ddl_options: DdlOptions,
+    bucket_policy: BucketPolicy,
+    replication_num: Option<u16>,
     sources: Arc<Mutex<HashMap<String, OracleEngineSource>>>,
     bounded_sources: Arc<Mutex<HashMap<String, BoundedEngineSource>>>,
     oracle_permits: Arc<Semaphore>,
@@ -791,9 +821,29 @@ pub struct DynamicPipelineLoader {
     cluster_slots: Option<ClusterSlotConfig>,
     doris_job_limit: usize,
     datainit_limit: usize,
+    /// Identity of each table as last bootstrapped here ([`identity_fingerprint`]): a reload
+    /// whose configured identity differs takes the full bootstrap (GA-C3: an approved
+    /// `cdc_table`, `src_table`, `mode` or `source` change is picked up without a restart).
+    loaded_identity: Arc<std::sync::Mutex<HashMap<String, String>>>,
+}
+
+/// The identity fields of `tbl` that decide what bootstrap registers (source, mode, tables,
+/// key, column mapping). The capture mode has its own check in the fast path.
+fn identity_fingerprint(tbl: &dse_server::SyncTableConfig) -> String {
+    serde_json::json!({
+        "source": tbl.source,
+        "mode": tbl.mode,
+        "src_table": tbl.src_table,
+        "cdc_table": tbl.cdc_table,
+        "uk_cols": tbl.uk_cols,
+        "seq_column": tbl.seq_column,
+        "number_overrides": tbl.number_overrides,
+    })
+    .to_string()
 }
 
 impl DynamicPipelineLoader {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_repo: ConfigRepo,
         doris: Doris,
@@ -801,7 +851,8 @@ impl DynamicPipelineLoader {
         log_db: impl Into<String>,
         raw_db: impl Into<String>,
         raw_v_db: impl Into<String>,
-        ddl_options: DdlOptions,
+        bucket_policy: BucketPolicy,
+        replication_num: Option<u16>,
     ) -> Self {
         Self {
             config_repo,
@@ -810,13 +861,15 @@ impl DynamicPipelineLoader {
             log_db: log_db.into(),
             raw_db: raw_db.into(),
             raw_v_db: raw_v_db.into(),
-            ddl_options,
+            bucket_policy,
+            replication_num,
             sources: Arc::new(Mutex::new(HashMap::new())),
             bounded_sources: Arc::new(Mutex::new(HashMap::new())),
             oracle_permits: Arc::new(Semaphore::new(32)),
             oracle_pool_limit: 32,
             cluster_slots: None,
             doris_job_limit: DEFAULT_DORIS_JOB_CONCURRENCY,
+            loaded_identity: Arc::default(),
             datainit_limit: DEFAULT_DATAINIT_CONCURRENCY,
         }
     }
@@ -909,6 +962,19 @@ impl DynamicPipelineLoader {
             )),
             None => Ok(None),
         }
+    }
+
+    /// What each loaded source knows (dictionary level, `LAST_ANALYZED`), from memory only; the
+    /// rate-bounded publishing is in [`crate::source_health::SourceHealthPublisher`].
+    pub async fn source_health_snapshots(
+        &self,
+        worker_id: &str,
+    ) -> Vec<(String, dse_core::SourceHealth)> {
+        let guard = self.sources.lock().await;
+        guard
+            .iter()
+            .map(|(n, s)| (n.clone(), s.client().health_snapshot(worker_id)))
+            .collect()
     }
 
     pub async fn get_or_load_source(&self, source_name: &str) -> Result<OracleEngineSource> {
@@ -1063,9 +1129,29 @@ impl DynamicPipelineLoader {
             loaded_mirrors.push((peer_ora, peer_owner));
         }
 
+        let schema_options = tbl.schema_options();
+        let fingerprint = identity_fingerprint(&tbl);
+        let same_identity = {
+            let mut loaded = self
+                .loaded_identity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match loaded.get(table_name) {
+                Some(f) => *f == fingerprint,
+                None => {
+                    // Registered by someone else (tests, older code path): take it as is.
+                    if ctx.table(table_name).is_ok() {
+                        loaded.insert(table_name.to_string(), fingerprint.clone());
+                    }
+                    true
+                }
+            }
+        };
         // A capture-mode change re-reads the queue table description (time capture has no
-        // SERIAL_ID and needs the created-at index), so it takes the full bootstrap below.
-        if let Ok(mut existing) = ctx.table(table_name)
+        // SERIAL_ID and needs the created-at index), and an identity change (approved
+        // UpdateTableIdentity) a different table, source or key: both take the full bootstrap.
+        if same_identity
+            && let Ok(mut existing) = ctx.table(table_name)
             && existing.cdc_capture == tbl.cdc_capture
         {
             let mut changed = false;
@@ -1107,7 +1193,7 @@ impl DynamicPipelineLoader {
                                         created_at: c.created_at.clone(),
                                         scn: tbl.cdc_capture.scn_column.clone(),
                                     },
-                                    &SourceSchemaOptions::default(),
+                                    &schema_options,
                                 )
                                 .await
                         }
@@ -1118,7 +1204,7 @@ impl DynamicPipelineLoader {
                                     mirror_owner,
                                     &source_table,
                                     cdc_arg.clone(),
-                                    &SourceSchemaOptions::default(),
+                                    &schema_options,
                                 )
                                 .await
                         }
@@ -1152,51 +1238,19 @@ impl DynamicPipelineLoader {
             return Ok(());
         }
 
-        let mode = match tbl.mode.as_str() {
-            "cdc" => SyncMode::Cdc,
-            "batch_incr" => SyncMode::Incremental {
-                watermark_column: tbl.seq_column.clone().ok_or_else(|| {
-                    Error::InvalidInput(format!(
-                        "batch_incr table '{}' requires seq_column",
-                        tbl.name
-                    ))
-                })?,
-            },
-            "batch_full" => SyncMode::Incremental {
-                watermark_column: tbl.seq_column.clone().unwrap_or_default(),
-            },
-            other => {
-                return Err(Error::InvalidInput(format!(
-                    "unsupported sync mode '{other}' for table '{}'",
-                    tbl.name
-                )));
-            }
-        };
-        let spec = TableSpec {
-            table: tbl.name.clone(),
-            owner,
-            source_table,
-            cdc_table,
-            mode,
-            meta: tbl.meta_columns.clone(),
-            meta_version: Some(tbl.meta_columns_version),
-            schema_options: SourceSchemaOptions::default(),
-            doris: DorisLocation {
+        let spec = dse_server::table_spec_for_config(
+            &tbl,
+            DorisLocation {
                 log_db: self.log_db.clone(),
                 log_table: tbl.name.clone(),
                 raw_db: self.raw_db.clone(),
                 raw_table: tbl.name.clone(),
                 raw_v_db: self.raw_v_db.clone(),
             },
-            ddl_options: self.ddl_options.clone(),
-            max_wait_ms: tbl.max_wait_ms,
-            tuning: tbl.tuning.clone(),
+            self.bucket_policy
+                .options_for(&tbl.name, self.replication_num),
             hole_suspect_after,
-            cdc_capture: tbl.cdc_capture.clone(),
-            accept_dst_fallback_risk: tbl.accept_dst_fallback_risk,
-            accept_tied_order_risk: tbl.accept_tied_order_risk,
-            raw_partition: tbl.layout.raw_partition.clone(),
-        };
+        )?;
         let mirror_refs: Vec<(&OracleEngineSource, &str)> = loaded_mirrors
             .iter()
             .map(|(m, o)| (m, o.as_str()))
@@ -1209,6 +1263,10 @@ impl DynamicPipelineLoader {
         }
         oracle_slot.release().await;
         let _report = res?;
+        self.loaded_identity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(table_name.to_string(), fingerprint);
         Ok(())
     }
 }
@@ -1750,8 +1808,10 @@ mod tests {
     use chrono::DateTime;
     use dse_coord_local::Local;
     use dse_core::meta_columns::MetaColumn;
+    use dse_pipeline::SyncMode;
     use dse_purge_doris::{DorisPurgeLayer, LayerPurgeBound, record_purge_bound};
     use dse_server::{LocalMetaRevisionStore, SyncTableConfig};
+    use dse_source_oracle::SourceSchemaOptions;
 
     #[tokio::test]
     async fn purge_guard_serials_are_epoch_scoped() {
@@ -1866,6 +1926,7 @@ mod tests {
                 accept_dst_fallback_risk: false,
                 accept_tied_order_risk: false,
                 layout: Default::default(),
+                number_overrides: Default::default(),
             },
             None,
         )
@@ -1996,6 +2057,7 @@ mod tests {
             let peak = Arc::clone(&peak);
             join.spawn(async move {
                 let mut src = BoundedSource::new(
+                    "MFGA".to_string(),
                     Box::new(CountingMultiBatchSource::new(3, active, peak)),
                     permits,
                     cluster,
@@ -2039,7 +2101,8 @@ mod tests {
             "log",
             "raw",
             "raw_v",
-            DdlOptions::default(),
+            BucketPolicy::default(),
+            None,
         )
         .with_oracle_concurrency(CAP)
         .with_concurrency_limiter(
@@ -2077,6 +2140,70 @@ mod tests {
         );
     }
 
+    /// The snapshot carries the dictionary level a source resolved (memory only, no Oracle).
+    #[tokio::test]
+    async fn snapshots_source_health_from_memory() {
+        use dse_source_oracle::{DictLevel, DictView};
+        let local = Arc::new(Local::default());
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let secrets: Arc<dyn SecretProvider> = Arc::new(dse_ops::EnvSecretProvider::new());
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let loader = DynamicPipelineLoader::new(
+            repo,
+            doris,
+            Arc::clone(&secrets),
+            "log",
+            "raw",
+            "raw_v",
+            BucketPolicy::default(),
+            None,
+        );
+        let mk = |name: &str| {
+            OracleEngineSource::new(OracleClient::new(
+                OracleConnector::new(
+                    OracleConfig::new(name, "127.0.0.1:1521/X", "U", "env:P", "UTC"),
+                    Arc::clone(&secrets),
+                )
+                .unwrap(),
+            ))
+        };
+        let known = mk("MFGA");
+        known
+            .client()
+            .dict_resolver()
+            .insert_cached(DictView::Tables, DictLevel::All);
+        loader.sources.lock().await.insert("MFGA".into(), known);
+        loader
+            .sources
+            .lock()
+            .await
+            .insert("MFGB".into(), mk("MFGB"));
+
+        let snaps = loader.source_health_snapshots("w1").await;
+        let with_level: Vec<_> = snaps
+            .iter()
+            .filter(|(_, h)| h.dict_level.is_some())
+            .collect();
+        assert_eq!(
+            with_level.len(),
+            1,
+            "only the source that read the dictionary has a level"
+        );
+        assert_eq!(with_level[0].0, "MFGA");
+        assert_eq!(with_level[0].1.dict_level.as_deref(), Some("ALL"));
+        assert_eq!(with_level[0].1.worker_id, "w1");
+        let _ = local;
+    }
+
     #[tokio::test]
     async fn stream_handoff_evicts_table_caches() {
         let local = Arc::new(Local::default());
@@ -2112,7 +2239,8 @@ mod tests {
             "log",
             "raw",
             "raw_v",
-            DdlOptions::default(),
+            BucketPolicy::default(),
+            None,
         );
 
         // Register a source and table across all 5 caches.
@@ -2184,7 +2312,7 @@ mod tests {
                 raw_table: "mfg__lot_hist".into(),
                 raw_v_db: "raw_v".into(),
             },
-            DdlOptions::default(),
+            dse_sink_doris::ddl::DdlOptions::default(),
         );
         ctx.put_table(TableEntry {
             ddl,
@@ -2345,7 +2473,8 @@ mod tests {
                 "log",
                 "raw",
                 "raw_v",
-                DdlOptions::default(),
+                BucketPolicy::default(),
+                None,
             )
             .with_concurrency_limiter(
                 Arc::clone(local) as _,

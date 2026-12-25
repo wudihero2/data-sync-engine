@@ -2,14 +2,16 @@
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
+use dse_core::identity::{REINIT_FIELD, ReinitRequired};
 use dse_core::meta_columns::MetaColumnNames;
 use dse_core::schedule::next_fire;
 use dse_core::traits::{Checkpoint, ConfigStore};
 use dse_core::{CdcCaptureSpec, TableTuning};
 use dse_core::{Error, Result};
+use dse_source_oracle::{NumberMapping, SourceSchemaOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -155,6 +157,12 @@ pub struct SyncTableConfig {
     /// raw partition takes effect at the next DataInit.
     #[serde(default, skip_serializing_if = "dse_core::TableLayout::is_default")]
     pub layout: dse_core::TableLayout,
+    /// Per-column `NUMBER` / `FLOAT` type overrides keyed by Oracle column name
+    /// (case-insensitive), e.g. `{"QTY": {"kind": "decimal", "precision": 38, "scale": 18}}`.
+    /// Without one, an unconstrained `NUMBER` maps to `DECIMAL(38,10)`. Identity-level
+    /// (approval); applied to a new raw table only (an existing raw table is never altered).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub number_overrides: BTreeMap<String, NumberMapping>,
 }
 
 /// Table config fields a single operator may change directly. Every other field (`source`,
@@ -238,6 +246,24 @@ pub fn identity_changes(old: &SyncTableConfig, new: &SyncTableConfig) -> Vec<Str
 }
 
 impl SyncTableConfig {
+    /// How the Oracle description of this table is built (GC-01, GO-07): `uk_cols` is the raw
+    /// unique key (it must match a PK, unique constraint or unique index and its columns must
+    /// be `NOT NULL`, checked against the dictionary at bootstrap) and `number_overrides` the
+    /// per-column `NUMBER` mapping. Every place that describes the table (bootstrap in server
+    /// and worker, mirrors, DQ) must use this, so the key never differs between them.
+    pub fn schema_options(&self) -> SourceSchemaOptions {
+        let uk: Vec<String> = self
+            .uk_cols
+            .iter()
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect();
+        SourceSchemaOptions {
+            number_overrides: self.number_overrides.clone(),
+            unique_key: (!uk.is_empty()).then_some(uk),
+        }
+    }
+
     pub fn is_time_capture(&self) -> bool {
         self.cdc_capture.mode == dse_core::CdcCaptureMode::Time
     }
@@ -333,6 +359,21 @@ impl SyncTableConfig {
         }
         self.tuning.validate()?;
         self.cdc_capture.validate()?;
+        let mut seen = BTreeSet::new();
+        for (col, mapping) in &self.number_overrides {
+            let c = col.trim();
+            if c.is_empty() {
+                return Err(Error::InvalidInput(
+                    "number_overrides has an empty column name".into(),
+                ));
+            }
+            if !seen.insert(c.to_ascii_uppercase()) {
+                return Err(Error::InvalidInput(format!(
+                    "number_overrides names column {c} twice"
+                )));
+            }
+            mapping.arrow_type()?;
+        }
         if self.is_time_capture() && self.mode != "cdc" {
             return Err(Error::InvalidInput(
                 "cdc_capture mode 'time' needs mode 'cdc'".into(),
@@ -709,7 +750,29 @@ impl ConfigRepo {
         item: SyncTableConfig,
         expected: Option<u64>,
     ) -> Result<Versioned<SyncTableConfig>> {
-        self.put_table_inner(item, expected, false).await
+        self.put_table_inner(item, expected, false, None).await
+    }
+
+    /// Store an approved identity change and, in the same write, merge `reinit` into the
+    /// table's re-initialization marker (GC-02). One write: a crash can never leave the new
+    /// identity without its marker.
+    pub(crate) async fn put_table_with_reinit(
+        &self,
+        item: SyncTableConfig,
+        expected: u64,
+        reinit: ReinitRequired,
+    ) -> Result<Versioned<SyncTableConfig>> {
+        self.put_table_inner(item, Some(expected), false, Some(reinit))
+            .await
+    }
+
+    /// The table's re-initialization marker, if an approved identity change waits for one.
+    pub async fn get_table_reinit(&self, name: &str) -> Result<Option<ReinitRequired>> {
+        let key = dse_pipeline::control::sync_table_config_key(name);
+        match self.store.get(&key).await? {
+            Some(entry) => dse_pipeline::control::decode_reinit(&entry.value),
+            None => Ok(None),
+        }
     }
 
     /// An explicit pause (including an already paused table) revokes automatic resume.
@@ -720,7 +783,7 @@ impl ConfigRepo {
         paused: bool,
     ) -> Result<Versioned<SyncTableConfig>> {
         item.paused = paused;
-        self.put_table_inner(item, Some(expected), true).await
+        self.put_table_inner(item, Some(expected), true, None).await
     }
 
     async fn put_table_inner(
@@ -728,24 +791,43 @@ impl ConfigRepo {
         item: SyncTableConfig,
         expected: Option<u64>,
         operator_action: bool,
+        reinit: Option<ReinitRequired>,
     ) -> Result<Versioned<SyncTableConfig>> {
         item.validate()?;
         let key = dse_pipeline::control::sync_table_config_key(&item.name);
         let mut val = serde_json::to_value(&item).map_err(|e| Error::Backend(e.to_string()))?;
-        if let Some(version) = expected {
-            let current = self
-                .store
-                .get(&key)
-                .await?
-                .filter(|row| row.version == version)
-                .ok_or(Error::Conflict)?;
+        let current = match expected {
+            Some(version) => Some(
+                self.store
+                    .get(&key)
+                    .await?
+                    .filter(|row| row.version == version)
+                    .ok_or(Error::Conflict)?,
+            ),
+            // An unconditional put still keeps the runtime fields of an existing record.
+            None => self.store.get(&key).await?,
+        };
+        let mut marker = None;
+        if let Some(current) = &current {
             let field = dse_pipeline::control::OOM_PAUSE_FIELD;
-            if let Some(runtime) = current.value.get(field).filter(|v| v.is_object()) {
+            if expected.is_some()
+                && let Some(runtime) = current.value.get(field).filter(|v| v.is_object())
+            {
                 val[field] = runtime.clone();
                 if operator_action || current.value["paused"] != val["paused"] {
                     val[field]["resume_at_ms"] = Value::Null;
                 }
             }
+            // The re-initialization marker is cleared only by DataInit or SwitchSource
+            // (dse-pipeline), never by a config edit or import.
+            marker = dse_pipeline::control::decode_reinit(&current.value)?;
+        }
+        if let Some(next) = reinit {
+            marker = Some(ReinitRequired::merge(marker.as_ref(), next));
+        }
+        if let Some(m) = &marker {
+            val[REINIT_FIELD] =
+                serde_json::to_value(m).map_err(|e| Error::Backend(e.to_string()))?;
         }
         let entry = self.store.put(&key, expected, val).await?;
         self.add_index(TABLES_INDEX, &item.name).await?;
@@ -983,14 +1065,14 @@ fn default_dedup_window_secs() -> u64 {
     300
 }
 
-/// Persisted notification channel configuration (`webhook` or `smtp`).
+/// Persisted notification channel configuration (`webhook`, `teams`, or `smtp`).
 ///
 /// Stores secret references (`webhook_secret_ref` / `smtp_password_secret_ref`) only; plaintext
 /// credentials are rejected by [`NotificationChannelConfig::validate`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotificationChannelConfig {
     pub name: String,
-    /// `webhook` or `smtp`
+    /// `webhook`, `teams`, or `smtp`
     pub kind: String,
     pub enabled: bool,
     /// `info`, `warning`, or `critical`
@@ -1051,7 +1133,7 @@ impl NotificationChannelConfig {
 
     pub fn target_summary(&self) -> String {
         match self.kind.as_str() {
-            "webhook" => self.webhook_url.clone().unwrap_or_else(|| "-".into()),
+            "webhook" | "teams" => self.webhook_url.clone().unwrap_or_else(|| "-".into()),
             "smtp" => {
                 let host = self.smtp_host.as_deref().unwrap_or("-");
                 let port = self.smtp_port.unwrap_or(587);
@@ -1063,7 +1145,7 @@ impl NotificationChannelConfig {
 
     pub fn secret_ref_display(&self) -> String {
         match self.kind.as_str() {
-            "webhook" => self
+            "webhook" | "teams" => self
                 .webhook_secret_ref
                 .clone()
                 .filter(|s| !s.trim().is_empty())
@@ -1081,14 +1163,17 @@ impl NotificationChannelConfig {
         validate_slug("notification channel name", &self.name)?;
         dse_ops::AlertSeverity::parse(&self.min_severity)?;
         match self.kind.as_str() {
-            "webhook" => {
+            "webhook" | "teams" => {
                 let url = self
                     .webhook_url
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        Error::InvalidInput("webhook_url is required for webhook channel".into())
+                        Error::InvalidInput(format!(
+                            "webhook_url is required for {} channel",
+                            self.kind
+                        ))
                     })?;
                 let cfg = dse_ops::WebhookConfig {
                     name: self.name.clone(),
@@ -1148,7 +1233,7 @@ impl NotificationChannelConfig {
             }
             other => {
                 return Err(Error::InvalidInput(format!(
-                    "notification channel kind must be 'webhook' or 'smtp' (got '{other}')"
+                    "notification channel kind must be 'webhook', 'teams', or 'smtp' (got '{other}')"
                 )));
             }
         }
@@ -1511,6 +1596,7 @@ mod tests {
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
             layout: Default::default(),
+            number_overrides: Default::default(),
         };
         assert!(base.validate().is_err());
 
@@ -1876,6 +1962,7 @@ mod tests {
             accept_dst_fallback_risk: false,
             accept_tied_order_risk: false,
             layout: Default::default(),
+            number_overrides: Default::default(),
         }
     }
 
@@ -2000,5 +2087,40 @@ mod tests {
         assert!(raw.validate().is_err());
         raw.params = Some(serde_json::json!({"retention_days": 0}));
         assert!(raw.validate().is_err());
+    }
+
+    #[test]
+    fn teams_channel_reuses_webhook_validation_and_redaction() {
+        let ch = NotificationChannelConfig {
+            name: "ops-teams".into(),
+            kind: "teams".into(),
+            enabled: true,
+            min_severity: "warning".into(),
+            webhook_url: Some("https://teams.example.local/webhookb2/secret-path?sig=abc".into()),
+            webhook_secret_ref: Some("env:TEAMS_HMAC_SECRET".into()),
+            smtp_host: None,
+            smtp_port: None,
+            smtp_username: None,
+            smtp_password_secret_ref: None,
+            smtp_from: None,
+            smtp_to: vec![],
+            smtp_tls: "starttls".into(),
+            rate_limit_per_min: 30,
+            dedup_window_secs: 300,
+        };
+        ch.validate().unwrap();
+        assert_eq!(ch.secret_ref_display(), "env:TEAMS_HMAC_SECRET");
+        assert_eq!(
+            ch.redacted().webhook_url.as_deref(),
+            Some("https://teams.example.local/<redacted>")
+        );
+
+        let mut bad_cred = ch.clone();
+        bad_cred.webhook_url = Some("https://user:pass@teams.example.local/hook".into());
+        assert!(bad_cred.validate().is_err());
+
+        let mut bad_secret = ch;
+        bad_secret.webhook_secret_ref = Some("secret=plaintext".into());
+        assert!(bad_secret.validate().is_err());
     }
 }

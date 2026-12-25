@@ -39,7 +39,10 @@ pub use normalize::{
     normalize_value, row_payload,
 };
 pub use oracle_exec::OracleDqClient;
-pub use sink::{DqResultSink, InMemoryDqResultSink, PgDqResultSink};
+pub use sink::{
+    ConfigStoreDqResultSink, DQ_RESULTS_PER_TABLE, DQ_SUMMARY_MAX_BYTES, DqResultSink,
+    InMemoryDqResultSink, PgDqResultSink, TeeDqResultSink,
+};
 pub use sqlgen::SegmentPlan;
 pub use types::{
     CdcBucketCount, CdcPosition, CheckKind, ColumnDiff, DEFAULT_MAX_TIME_CDC_BUCKETS, DiffKind,
