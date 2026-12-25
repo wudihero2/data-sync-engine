@@ -395,6 +395,9 @@ fn fetch_constraints(
     Ok((primary_key, unique_keys, pk_index_name))
 }
 
+/// Usable, visible indexes of a table. `UNUSABLE` and `INVISIBLE` indexes are left out because
+/// the optimizer (and any index hint) cannot use them, so planning and the time-mode
+/// `created_at` index check must not count them.
 fn fetch_indexes(
     conn: &crate::OracleConn<'_>,
     resolver: &DictResolver,
@@ -415,7 +418,7 @@ fn fetch_indexes(
              JOIN {ic_view} ic \
                ON ic.index_owner = i.owner AND ic.index_name = i.index_name \
              WHERE i.table_owner = :1 AND i.table_name = :2 \
-               AND i.status <> 'UNUSABLE' \
+               AND i.status <> 'UNUSABLE' AND i.visibility = 'VISIBLE' \
              ORDER BY i.index_name, ic.column_position"
         );
         conn.query(&sql, &[&owner, &table_name])
@@ -426,6 +429,7 @@ fn fetch_indexes(
              FROM {i_view} i \
              JOIN {ic_view} ic ON ic.index_name = i.index_name \
              WHERE i.table_name = :1 AND i.status <> 'UNUSABLE' \
+               AND i.visibility = 'VISIBLE' \
              ORDER BY i.index_name, ic.column_position"
         );
         conn.query(&sql, &[&table_name])

@@ -248,6 +248,10 @@ pub const ALLOWED_STRINGS: &[(&str, &str)] = &[
     ),
     ("UNUSABLE", "ALL_INDEXES.STATUS filter (metadata.rs)"),
     (
+        "VISIBLE",
+        "ALL_INDEXES.VISIBILITY filter (metadata.rs; the optimizer ignores invisible indexes)",
+    ),
+    (
         "TABLE",
         "dictionary OBJECT_TYPE / SEGMENT_TYPE (metadata.rs)",
     ),

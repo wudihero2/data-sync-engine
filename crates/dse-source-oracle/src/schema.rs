@@ -556,15 +556,8 @@ impl SourceSchema {
             }
         }
 
-        let has_created_at_index = cdc_meta.indexes.iter().any(|idx| {
-            idx.columns
-                .first()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&created_at))
-        });
-        if !has_created_at_index {
-            return Err(Error::InvalidInput(format!(
-                "time-mode CDC table {where_} requires a usable index with leading column {created_at}"
-            )));
+        if !has_created_at_index(cdc_meta, &created_at) {
+            return Err(missing_created_at_index(&where_, &created_at));
         }
 
         for col in &self.columns {
@@ -608,18 +601,14 @@ impl SourceSchema {
         names: CdcTimeColumnNames,
     ) -> (Result<()>, Result<Self>) {
         let created_at = names.created_at.trim().to_ascii_uppercase();
-        let has_index = cdc_meta.indexes.iter().any(|idx| {
-            idx.columns
-                .first()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&created_at))
-        });
+        let has_index = has_created_at_index(cdc_meta, &created_at);
         let index = if has_index {
             Ok(())
         } else {
-            Err(Error::InvalidInput(format!(
-                "time-mode CDC table {}.{} requires a usable index with leading column {created_at}",
-                cdc_meta.owner, cdc_meta.table_name
-            )))
+            Err(missing_created_at_index(
+                &format!("{}.{}", cdc_meta.owner, cdc_meta.table_name),
+                &created_at,
+            ))
         };
         let mut meta = cdc_meta.clone();
         if !has_index {
@@ -933,6 +922,30 @@ pub fn rename_cdc_fields(batch: &RecordBatch, names: &MetaColumnNames) -> Result
     let renamed = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     RecordBatch::try_new(renamed, batch.columns().to_vec())
         .map_err(|e| Error::Backend(format!("rename CDC fields: {e}")))
+}
+
+/// Whether the queue table has a usable, visible index whose **leading** column is
+/// `created_at` (the metadata read already leaves out `UNUSABLE` and `INVISIBLE` indexes, and
+/// maps the hidden `SYS_EXTRACT_UTC` column of a `TIMESTAMP WITH TIME ZONE` index back to the
+/// column name).
+fn has_created_at_index(cdc_meta: &TableMeta, created_at: &str) -> bool {
+    cdc_meta.indexes.iter().any(|idx| {
+        idx.columns
+            .first()
+            .is_some_and(|c| c.eq_ignore_ascii_case(created_at))
+    })
+}
+
+/// The refusal when [`has_created_at_index`] fails: time capture reads the queue table only by
+/// `created_at` ranges, and its `INDEX_RS_ASC` hints need such an index to have any effect.
+fn missing_created_at_index(table: &str, created_at: &str) -> Error {
+    Error::InvalidInput(format!(
+        "time-mode CDC table {table} requires a usable index with leading column {created_at}: \
+         without a visible, usable index starting with {created_at} every settle sweep \
+         (every sweep interval, over the whole settle window) and every fast range read scans \
+         the whole queue table, and the statements' index hint cannot help; create one, e.g. \
+         CREATE INDEX <name> ON {table} ({created_at})"
+    ))
 }
 
 #[cfg(test)]
@@ -1425,7 +1438,13 @@ mod tests {
         // No created-at index, layout fine: only the index fails, the schema is still built.
         let cdc = table("LOT_HIST_TC_CDC", cols.clone());
         let (index, layout) = base.time_cdc_dry_run(&cdc, CdcTimeColumnNames::default());
-        assert!(index.unwrap_err().to_string().contains("CDC_CREATED_AT"));
+        let msg = index.unwrap_err().to_string();
+        assert!(
+            msg.contains("requires a usable index with leading column CDC_CREATED_AT")
+                && msg.contains("scans the whole queue table")
+                && msg.contains("index hint cannot help"),
+            "the refusal must say why the index matters: {msg}"
+        );
         assert!(layout.unwrap().cdc_table().unwrap().is_time_mode());
         // No index and a broken layout (no OP_TYPE): both are reported.
         cols.retain(|c| c.name != "OP_TYPE");
