@@ -274,7 +274,8 @@ keda:
   # Pending splits per worker replica before scaling out.
   backlogThreshold: "10"
   activationThreshold: "1"
-  # Optional custom PromQL; defaults to pending WorkQueue depth from dse-server /metrics.
+  # Optional custom PromQL; defaults to max() of the pending WorkQueue depth gauge (every server
+  # replica exports the same value, so never sum() across pods).
   query: ""
   authenticationRef:
     enabled: false
