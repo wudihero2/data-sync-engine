@@ -327,15 +327,15 @@ pub trait ReconcileSides: Send + Sync {
         epoch: u32,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)>;
 
-    /// [`Self::sides`] with the Doris log restricted to rows dated `log_date_from` or later
+    /// [`Self::sides`] with the Doris log restricted to rows dated within `log_dates`
     /// (`__cdc_date` partition pruning). Implementations without pruning ignore the date.
     async fn sides_from(
         &self,
         entry: &TableEntry,
         epoch: u32,
-        log_date_from: Option<chrono::NaiveDate>,
+        log_dates: dse_reconcile::LogDates,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
-        let _ = log_date_from;
+        let _ = log_dates;
         self.sides(entry, epoch).await
     }
 
@@ -401,14 +401,15 @@ impl ReconcileSides for OracleDorisSides {
         entry: &TableEntry,
         epoch: u32,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
-        self.sides_from(entry, epoch, None).await
+        self.sides_from(entry, epoch, dse_reconcile::LogDates::default())
+            .await
     }
 
     async fn sides_from(
         &self,
         entry: &TableEntry,
         epoch: u32,
-        log_date_from: Option<chrono::NaiveDate>,
+        log_dates: dse_reconcile::LogDates,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
         let source = self
             .sources
@@ -431,7 +432,7 @@ impl ReconcileSides for OracleDorisSides {
             log_epoch: Some(i64::from(epoch)),
         };
         let oracle = OracleCdcSide::connect(source.client().connector(), &binding).await?;
-        let log = DorisLogSide::new_from(self.doris.sql.clone(), &binding, log_date_from)?;
+        let log = DorisLogSide::new_from(self.doris.sql.clone(), &binding, log_dates)?;
         Ok((Box::new(oracle), Box::new(log)))
     }
 

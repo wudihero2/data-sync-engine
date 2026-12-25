@@ -1055,8 +1055,9 @@ impl ConfigRepo {
         })
     }
 
-    /// Create the default Reconcile schedules of a CDC table (GO-12 / GA-O7): a 5-minute window
-    /// every 5 minutes and a full-day window (1440 min) once a day. Idempotent: a schedule that
+    /// Create the default Reconcile schedules of a CDC table (GO-12 / GA-O7): an incremental
+    /// watermark-resuming run (no `window_minutes`) every 5 minutes and a full-day window
+    /// (1440 min) once a day. Idempotent: a schedule that
     /// already exists (also one an operator edited or paused) is left alone. Returns the names
     /// created. Other modes get none.
     pub async fn ensure_default_reconcile_schedules(

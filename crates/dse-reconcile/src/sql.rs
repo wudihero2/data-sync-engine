@@ -59,12 +59,12 @@ impl KeyTable {
 
     /// The Doris log table of a binding; metadata columns come from `meta_names`.
     pub fn doris(b: &ReconcileBinding) -> Result<Self> {
-        Self::doris_from(b, None)
+        Self::doris_from(b, crate::LogDates::default())
     }
 
-    /// [`Self::doris`] restricted to log rows dated `date_from` or later, so Doris prunes the
-    /// daily `cdc_date` partitions below it (a typed date, never free text).
-    pub fn doris_from(b: &ReconcileBinding, date_from: Option<chrono::NaiveDate>) -> Result<Self> {
+    /// [`Self::doris`] restricted to log rows dated within `dates`, so Doris prunes the daily
+    /// `cdc_date` partitions outside them (typed dates, never free text).
+    pub fn doris_from(b: &ReconcileBinding, dates: crate::LogDates) -> Result<Self> {
         let mut parts = Vec::new();
         if let Some(e) = b.log_epoch {
             parts.push(format!(
@@ -72,12 +72,14 @@ impl KeyTable {
                 quote_doris(b.meta_names.name(MetaColumn::Epoch))?
             ));
         }
-        if let Some(d) = date_from {
-            parts.push(format!(
-                "{} >= {}",
-                quote_doris(b.meta_names.name(MetaColumn::CdcDate))?,
-                dse_core::sql_literal::date_literal(&d)
-            ));
+        for (op, d) in [(">=", dates.from), ("<=", dates.to)] {
+            if let Some(d) = d {
+                parts.push(format!(
+                    "{} {op} {}",
+                    quote_doris(b.meta_names.name(MetaColumn::CdcDate))?,
+                    dse_core::sql_literal::date_literal(&d)
+                ));
+            }
         }
         let filter = if parts.is_empty() {
             None
@@ -446,8 +448,17 @@ mod tests {
     fn doris_sql_prunes_log_partitions_with_a_date_lower_bound() {
         let from = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
         let date_col = binding().meta_names.name(MetaColumn::CdcDate).to_string();
-        let tail = format!("AND `chg_epoch` = 2 AND `{date_col}` >= '2026-12-20'");
-        let t = KeyTable::doris_from(&binding(), Some(from)).unwrap();
+        let tail = format!(
+            "AND `chg_epoch` = 2 AND `{date_col}` >= '2026-12-20' AND `{date_col}` <= '2026-12-25'"
+        );
+        let t = KeyTable::doris_from(
+            &binding(),
+            crate::LogDates {
+                from: Some(from),
+                to: chrono::NaiveDate::from_ymd_opt(2026, 12, 25),
+            },
+        )
+        .unwrap();
         let digest = &t.doris_digest_queries(&[Probe {
             range: SerialRange::new(0, 1000),
             width: 100,
@@ -456,7 +467,7 @@ mod tests {
         let keys = t.doris_keys_sql(&[SerialRange::new(7, 8)]);
         assert!(keys.ends_with(&tail), "{keys}");
         // Without a bound the statements are unchanged.
-        let plain = KeyTable::doris_from(&binding(), None).unwrap();
+        let plain = KeyTable::doris_from(&binding(), crate::LogDates::default()).unwrap();
         assert_eq!(plain, KeyTable::doris(&binding()).unwrap());
     }
 

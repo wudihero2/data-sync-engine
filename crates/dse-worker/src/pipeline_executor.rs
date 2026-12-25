@@ -883,6 +883,22 @@ impl EngineSource for BoundedEngineSource {
         res
     }
 
+    async fn created_at_ms_at_or_after_serial(
+        &self,
+        table: &str,
+        serial: u64,
+    ) -> Result<Option<i64>> {
+        let slot = self.acquire_slot().await?;
+        let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
+        let res = self
+            .inner
+            .created_at_ms_at_or_after_serial(table, serial)
+            .await;
+        slot.release().await;
+        self.record_source_health(&res);
+        res
+    }
+
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
         let slot = self.acquire_slot().await?;
         let _timer = dse_engine::timing::Timer::start(dse_engine::timing::Stage::OracleRead);
@@ -1758,14 +1774,15 @@ impl ReconcileSides for DynamicReconcileSides {
         entry: &TableEntry,
         epoch: u32,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
-        self.sides_from(entry, epoch, None).await
+        self.sides_from(entry, epoch, dse_reconcile::LogDates::default())
+            .await
     }
 
     async fn sides_from(
         &self,
         entry: &TableEntry,
         epoch: u32,
-        log_date_from: Option<chrono::NaiveDate>,
+        log_dates: dse_reconcile::LogDates,
     ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
         let source = self.loader.get_or_load_source(&entry.source).await?;
         let (owner, cdc, cols) = entry.cdc_tables.get(&entry.source).ok_or_else(|| {
@@ -1787,7 +1804,7 @@ impl ReconcileSides for DynamicReconcileSides {
         let reconcile_slot = self.loader.acquire_doris_reconcile_slot().await?;
         let oracle_slot = self.loader.acquire_oracle_slot(&entry.source).await?;
         let oracle = OracleCdcSide::connect(source.client().connector(), &binding).await?;
-        let log = DorisLogSide::new_from(self.doris.sql.clone(), &binding, log_date_from)?;
+        let log = DorisLogSide::new_from(self.doris.sql.clone(), &binding, log_dates)?;
         Ok((
             Box::new(GuardedKeySide {
                 inner: Box::new(oracle),

@@ -1413,4 +1413,158 @@ async fn numeric_batch_incr_backfill_without_upper_bound_keeps_the_watermark_in_
         h.raw_v().keys().any(|k| format!("{k:?}").contains("K3")),
         "K3 reached raw"
     );
+/// Review rv-ops3: the Doris `cdc_date` bounds of a scheduled serial reconcile come from the
+/// `CREATED_AT` of the data, not the worker clock. A stream days behind Oracle that catches up
+/// between runs must not get a bound newer than the rows it just ingested (false missing keys,
+/// duplicate re-reads), and a table that was never purged or never clean always has bounds.
+#[tokio::test]
+async fn reconcile_date_bounds_follow_the_data_not_the_clock() {
+    use dse_reconcile::testing::MemSide;
+    use dse_reconcile::{Key, LogDates};
+    use std::sync::Mutex;
+
+    struct Recording {
+        oracle: Mutex<Vec<Key>>,
+        log: Mutex<Vec<Key>>,
+        seen: Mutex<Vec<LogDates>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReconcileSides for Recording {
+        async fn sides(
+            &self,
+            _: &TableEntry,
+            _: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            Ok((
+                Box::new(MemSide::new(self.oracle.lock().unwrap().clone())),
+                Box::new(MemSide::new(self.log.lock().unwrap().clone())),
+            ))
+        }
+
+        async fn sides_from(
+            &self,
+            entry: &TableEntry,
+            epoch: u32,
+            dates: LogDates,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            self.seen.lock().unwrap().push(dates);
+            self.sides(entry, epoch).await
+        }
+    }
+
+    let h = harness();
+    // Rows created five days ago (the database clock is five days behind the worker's).
+    h.oracle.step_db_clock(-5 * 86_400 * 1_000_000);
+    let five_days_ago = chrono::Utc::now().date_naive() - chrono::Days::new(5);
+    for i in 1..=20 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&stream).await;
+    stream.shutdown(&h.ctx).await.unwrap();
+
+    let keys = |r: std::ops::RangeInclusive<u64>| -> Vec<Key> {
+        r.map(|s| Key { serial: s, op: 'I' }).collect()
+    };
+    // The log only has the first 10 so far (the stream is catching up).
+    let sides = Arc::new(Recording {
+        oracle: Mutex::new(keys(1..=20)),
+        log: Mutex::new(keys(1..=10)),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ctx = h.ctx.clone().with_reconcile(sides.clone());
+    let first = run_reconcile(&ctx, T, &ReconcileParams::default(), 20)
+        .await
+        .unwrap();
+    // Consecutive runs while the log catches up: never newer than the data, so the rows the
+    // stream just wrote are visible and nothing is reported missing for date reasons.
+    sides.log.lock().unwrap().extend(keys(11..=20));
+    let second = run_reconcile(&ctx, T, &ReconcileParams::default(), 21)
+        .await
+        .unwrap();
+    assert!(second.clean, "{}", second.summary);
+    let _ = first;
+    let seen = sides.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for d in &seen {
+        // Never purged (no purge bound) and not clean on the first run: still bounded, and
+        // by the rows' dates (five days ago minus slack), not by today.
+        let from = d.from.expect("a lower date bound");
+        assert!(from <= five_days_ago, "{from} vs {five_days_ago}");
+        assert!(from >= five_days_ago - chrono::Days::new(3), "{from}");
+        assert!(d.to.expect("an upper date bound") < chrono::Utc::now().date_naive());
+    }
+}
+
+/// Review rv-ops3: a scheduled run whose range start is months behind the high watermark reads
+/// at most one span of log history; the watermark then advances window by window.
+#[tokio::test]
+async fn scheduled_reconcile_span_is_capped_when_the_start_is_far_behind() {
+    use dse_reconcile::testing::MemSide;
+    use dse_reconcile::{Key, LogDates};
+    use std::sync::Mutex;
+
+    struct Recording {
+        keys: Vec<Key>,
+        seen: Mutex<Vec<LogDates>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReconcileSides for Recording {
+        async fn sides(
+            &self,
+            _: &TableEntry,
+            _: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            Ok((
+                Box::new(MemSide::new(self.keys.clone())),
+                Box::new(MemSide::new(self.keys.clone())),
+            ))
+        }
+
+        async fn sides_from(
+            &self,
+            entry: &TableEntry,
+            epoch: u32,
+            dates: LogDates,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            self.seen.lock().unwrap().push(dates);
+            self.sides(entry, epoch).await
+        }
+    }
+
+    let h = harness();
+    h.oracle.step_db_clock(-90 * 86_400 * 1_000_000);
+    for i in 1..=10 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    h.oracle.step_db_clock(90 * 86_400 * 1_000_000);
+    for i in 11..=20 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&stream).await;
+    stream.shutdown(&h.ctx).await.unwrap();
+    let sides = Arc::new(Recording {
+        keys: (1..=20).map(|s| Key { serial: s, op: 'I' }).collect(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ctx = h.ctx.clone().with_reconcile(sides.clone());
+    let first = run_reconcile(&ctx, T, &ReconcileParams::default(), 30)
+        .await
+        .unwrap();
+    assert_eq!(first.compared, (1, 11), "{}", first.summary);
+    let d = sides.seen.lock().unwrap()[0];
+    let span = d.to.unwrap() - d.from.unwrap();
+    assert!(span.num_days() <= 7 + 4, "{d:?}");
+    // The next run continues from the watermark and reaches the high watermark.
+    let second = run_reconcile(&ctx, T, &ReconcileParams::default(), 31)
+        .await
+        .unwrap();
+    assert_eq!(second.compared.1, 21, "{}", second.summary);
 }

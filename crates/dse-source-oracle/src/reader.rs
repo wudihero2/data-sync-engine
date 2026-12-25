@@ -975,6 +975,37 @@ impl OracleClient {
         .map_err(|e| Error::Backend(format!("binary search task join error: {e}")))?
     }
 
+    /// `CREATED_AT` (UTC) of the first CDC row with `SERIAL_ID >= serial`: one execution of the
+    /// serial probe statement (`... WHERE SERIAL_ID >= :1 ORDER BY SERIAL_ID FETCH FIRST 1 ROWS
+    /// ONLY`, the one the time binary search uses), a few index buffer gets.
+    pub async fn created_at_at_or_after_serial(
+        &self,
+        source: &SourceSchema,
+        serial: u64,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let cdc = source.cdc_table()?;
+        let probe_sql =
+            build_serial_probe_query(&cdc.owner, &cdc.table, &cdc.columns, &cdc.created_at_type)?;
+        let has_tz = cdc.created_at_type.has_explicit_tz();
+        let tz = source.timezone;
+        let bind = i64::try_from(serial).map_err(|_| Error::Overflow)?;
+        let conn = self.connector.checkout().await?.read_only();
+        conn.spawn(move |conn| match conn.query_row(&probe_sql, &[&bind]) {
+            Ok(row) => {
+                let ts: oracle::sql_type::Timestamp =
+                    row.get(1).map_err(|e| Error::Backend(e.to_string()))?;
+                let (utc, _) = oracle_timestamp_to_utc(&ts, has_tz, tz)?;
+                Ok(Some(utc))
+            }
+            Err(e) if e.kind() == oracle::ErrorKind::NoDataFound => Ok(None),
+            Err(e) => Err(Error::Backend(format!(
+                "created_at probe at serial {serial} failed: {e}"
+            ))),
+        })
+        .await
+        .map_err(|e| Error::Backend(format!("created_at probe task join error: {e}")))?
+    }
+
     /// Execute grouped `UNION ALL` change-probe queries returning `tag -> MAX(SERIAL_ID)`
     /// (design section 2.6).
     pub async fn change_probe(

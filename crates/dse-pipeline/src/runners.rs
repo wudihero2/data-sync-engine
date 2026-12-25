@@ -29,6 +29,7 @@ use dse_jobs::{
     BatchIncrParams, CdcStreamParams, DataInitParams, FullParams, JobAction, JobSpec,
     ReconcileParams, RenameMetaColumnsParams, ReplayParams, SwitchSourceParams,
 };
+use dse_reconcile::LogDates;
 use dse_reconcile::{ReconcileReport, ReconcileRequest, SerialRange, merge_ranges, reconcile};
 use serde::Serialize;
 use serde_json::Value;
@@ -1548,14 +1549,6 @@ struct ReconcileWatermark {
     epoch: u32,
     /// Exclusive: every serial `< reconciled_through` in `epoch` has been reconciled.
     reconciled_through: u64,
-    /// Source clock (ms) at which a run found the table fully caught up (clean, through the
-    /// high watermark, no open holes): serials from `reconciled_through` on were created after
-    /// (roughly) this time, which bounds the log `cdc_date` partitions the next run reads. It
-    /// is never set from the wall clock alone: a run that is behind, unclean, regressed or that
-    /// found missing keys through a pruned read clears it (the bound then comes from the data
-    /// position, the purged bound). Absent in watermarks written before this field existed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    at_ms: Option<i64>,
 }
 
 /// Days of slack below the known start time of a reconcile range when it is turned into a
@@ -1569,19 +1562,39 @@ fn log_date_lower_bound(start_ms: i64) -> Option<chrono::NaiveDate> {
         .map(|t| t.date_naive() - chrono::Days::new(LOG_DATE_SLACK_DAYS as u64))
 }
 
-/// The `ReconcileWatermark.at_ms` a run may record: the source clock only when everything up
-/// to the high watermark `hw` is reconciled and clean with no open holes, and the read was not
-/// pruned and still found missing keys; else `None`, so the `cdc_date` bound never moves
-/// ahead of the oldest row that still has to be compared (the log partition of a row is the
-/// date of its `CREATED_AT`, not of the time it was ingested).
-fn caught_up_at_ms(
-    rep: &ReconcileReport,
-    hw: u64,
-    had_open_holes: bool,
-    now_ms: i64,
-) -> Option<i64> {
-    // `is_clean` also covers a pruned read that found missing keys or ranges.
-    (rep.is_clean() && rep.reconciled_through > hw && !had_open_holes).then_some(now_ms)
+/// Longest stretch of log history (by `CREATED_AT`) one scheduled reconcile run reads, so a
+/// table whose range start is stuck far behind cannot open months of partitions every run.
+const MAX_RECONCILE_LOG_SPAN_MS: i64 = 7 * 24 * 3_600_000;
+
+/// The log date window of a scheduled run over serials created between `from_ms` and `to_ms`,
+/// and, when that span is longer than [`MAX_RECONCILE_LOG_SPAN_MS`], the time at which the
+/// run's serial range must stop. Derived only from the data (`CREATED_AT` of the range ends),
+/// never from the worker clock: the log partition of a row is the date of its `CREATED_AT`,
+/// so a stream days behind Oracle still gets the dates of the rows it is ingesting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LogWindow {
+    dates: LogDates,
+    cap_at_ms: Option<i64>,
+}
+
+fn plan_log_window(from_ms: i64, to_ms: i64) -> LogWindow {
+    let upper = |ms: i64| {
+        DateTime::<Utc>::from_timestamp_millis(ms)
+            .map(|t| t.date_naive() + chrono::Days::new(LOG_DATE_SLACK_DAYS as u64))
+    };
+    let capped = to_ms.saturating_sub(from_ms) > MAX_RECONCILE_LOG_SPAN_MS;
+    let end = if capped {
+        from_ms.saturating_add(MAX_RECONCILE_LOG_SPAN_MS)
+    } else {
+        to_ms
+    };
+    LogWindow {
+        dates: LogDates {
+            from: log_date_lower_bound(from_ms),
+            to: upper(end),
+        },
+        cap_at_ms: capped.then_some(end),
+    }
 }
 
 fn reconcile_watermark_key(table: &str) -> String {
@@ -1611,7 +1624,6 @@ async fn save_reconcile_watermark(
     epoch: u32,
     rep: &ReconcileReport,
     explicit_window: bool,
-    at_ms: Option<i64>,
 ) -> Result<()> {
     let key = reconcile_watermark_key(table);
     for attempt in 0..2 {
@@ -1624,7 +1636,6 @@ async fn save_reconcile_watermark(
                 ReconcileWatermark {
                     epoch,
                     reconciled_through: rep.reconciled_through,
-                    at_ms,
                 }
             }
             Some(prev) => {
@@ -1636,14 +1647,6 @@ async fn save_reconcile_watermark(
                     ReconcileWatermark {
                         epoch,
                         reconciled_through: rep.reconciled_through,
-                        // Not caught up, or a regression: no time bound, read from the data position.
-                        at_ms: if regression_found { None } else { at_ms },
-                    }
-                } else if prev.at_ms.is_some() && at_ms.is_none() {
-                    // No advance, but the run was not caught up: drop the stale time bound.
-                    ReconcileWatermark {
-                        at_ms: None,
-                        ..prev
                     }
                 } else {
                     return Ok(());
@@ -1734,30 +1737,51 @@ pub async fn run_reconcile(
         }
         None => bounds.cdc_serial.unwrap_or(1).max(floor),
     };
-    let mut watermark_at_ms = None;
     let from = if requested_time.is_none() {
         let (_, wm) = load_reconcile_watermark(ctx, table).await?;
         let wm = wm.filter(|w| w.epoch == epoch);
-        watermark_at_ms = wm.and_then(|w| w.at_ms);
         wm.map_or(base_from, |w| base_from.max(w.reconciled_through))
     } else {
         base_from
     };
-    // Doris prunes the log's daily partitions only with a `cdc_date` bound: use the window
-    // start, else the time the watermark was advanced, else the purged bound; none: no bound.
-    let log_date_from = requested_time
-        .or(watermark_at_ms)
-        .or(from_time_ms)
-        .and_then(log_date_lower_bound);
+    // Doris prunes the log's daily partitions only with `cdc_date` bounds, and the date of a
+    // row is its `CREATED_AT`, so the bounds come from the data position and never from the
+    // clock: the window start, else the `CREATED_AT` of the first serial to compare (one index
+    // probe of Oracle), else the purged bound. A scheduled run also stops where the log span
+    // exceeds `MAX_RECONCILE_LOG_SPAN_MS`, so one stuck table reads a bounded set of partitions.
+    let mut to_excl = hw + 1;
+    let mut dates = LogDates {
+        from: requested_time
+            .or(from_time_ms)
+            .and_then(log_date_lower_bound),
+        to: None,
+    };
+    if requested_time.is_none() && from <= hw {
+        let from_at = source.created_at_ms_at_or_after_serial(table, from).await?;
+        let hw_at = source.created_at_ms_at_or_after_serial(table, hw).await?;
+        match (from_at, hw_at) {
+            (Some(a), Some(b)) => {
+                let plan = plan_log_window(a, b.max(a));
+                dates = plan.dates;
+                if let Some(cap) = plan.cap_at_ms {
+                    match source.binary_search_serial_by_time(table, cap).await? {
+                        Some(s) => to_excl = to_excl.min(s.max(from + 1)),
+                        None => dates.to = None,
+                    }
+                }
+            }
+            (Some(a), None) => dates.from = log_date_lower_bound(a),
+            _ => {}
+        }
+    }
     let mut req = ReconcileRequest::new(
-        SerialRange::new(from.min(hw + 1), hw + 1),
+        SerialRange::new(from.min(to_excl), to_excl),
         ctx.settings.reconcile_bucket_size,
         hw,
     );
-    let holes_at_start = holes.clone();
     req.open_holes = holes;
     req.purge_bound = bounds.cdc_serial;
-    let (oracle, log) = sides.sides_from(&entry, epoch, log_date_from).await?;
+    let (oracle, log) = sides.sides_from(&entry, epoch, dates).await?;
     let mut rep = reconcile(oracle.as_ref(), log.as_ref(), &req).await?;
 
     let mut serials: BTreeSet<u64> = rep.missing_keys.iter().map(|k| k.serial).collect();
@@ -1808,20 +1832,7 @@ pub async fn run_reconcile(
         )
         .await?;
     }
-    save_reconcile_watermark(
-        ctx,
-        table,
-        epoch,
-        &rep,
-        requested_time.is_some(),
-        caught_up_at_ms(
-            &rep,
-            hw,
-            !holes_at_start.is_empty(),
-            source.current_time_ms(),
-        ),
-    )
-    .await?;
+    save_reconcile_watermark(ctx, table, epoch, &rep, requested_time.is_some()).await?;
     let clean = rep.is_clean() && !truncated;
     Ok(ReconcileOutcome {
         summary: format!(
@@ -2006,41 +2017,25 @@ mod tests {
         // 2026-12-25T10:00:00Z minus two days.
         let ms = 1_798_192_800_000;
         assert_eq!(log_date_lower_bound(ms).unwrap().to_string(), "2026-12-23");
-        // A watermark written before `at_ms` existed still decodes (no pruning then).
+        // A watermark written by the build that stored `at_ms` still decodes.
         let old: ReconcileWatermark =
-            serde_json::from_str(r#"{"epoch":1,"reconciled_through":9}"#).unwrap();
-        assert_eq!(old.at_ms, None);
-    }
-
-    fn report(through: u64, missing: &[u64]) -> ReconcileReport {
-        ReconcileReport {
-            reconciled_through: through,
-            missing_keys: missing
-                .iter()
-                .map(|s| dse_reconcile::Key {
-                    serial: *s,
-                    op: 'I',
-                })
-                .collect(),
-            ..ReconcileReport::default()
-        }
+            serde_json::from_str(r#"{"epoch":1,"reconciled_through":9,"at_ms":5}"#).unwrap();
+        assert_eq!(old.reconciled_through, 9);
     }
 
     #[test]
-    fn watermark_time_is_never_wall_clock_while_behind() {
-        let now = 1_798_192_800_000; // 2026-12-25
-        // Caught up and clean: the wall clock is a valid bound for later serials.
-        assert_eq!(
-            caught_up_at_ms(&report(101, &[]), 100, false, now),
-            Some(now)
-        );
-        // Several days behind (reconciled_through <= hw): rows from days ago still to compare.
-        assert_eq!(caught_up_at_ms(&report(40, &[]), 100, false, now), None);
-        assert_eq!(caught_up_at_ms(&report(100, &[]), 100, false, now), None);
-        // Unclean (also a pruned read that found missing keys) or open holes: no bound.
-        assert_eq!(caught_up_at_ms(&report(101, &[7]), 100, false, now), None);
-        assert_eq!(caught_up_at_ms(&report(101, &[]), 100, true, now), None);
-        assert_eq!(caught_up_at_ms(&report(101, &[7]), 100, false, now), None);
+    fn log_window_comes_from_the_data_and_caps_the_span() {
+        let day = 86_400_000;
+        let dec20 = 1_797_768_000_000; // 2026-12-20T12:00Z
+        // A stream days behind: the bounds follow the rows' CREATED_AT, not today.
+        let w = plan_log_window(dec20, dec20 + day);
+        assert_eq!(w.dates.from.unwrap().to_string(), "2026-12-18");
+        assert_eq!(w.dates.to.unwrap().to_string(), "2026-12-23");
+        assert_eq!(w.cap_at_ms, None);
+        // Stuck months behind: the run stops a span after its start.
+        let w = plan_log_window(dec20, dec20 + 90 * day);
+        assert_eq!(w.cap_at_ms, Some(dec20 + MAX_RECONCILE_LOG_SPAN_MS));
+        assert_eq!(w.dates.to.unwrap().to_string(), "2026-12-29");
     }
 
     #[test]

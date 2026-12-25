@@ -67,6 +67,14 @@ impl SerialRange {
     }
 }
 
+/// Inclusive `cdc_date` bounds of the Doris log rows a reconcile reads (partition pruning).
+/// Both come from the data position (the `CREATED_AT` of the range ends), never the clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogDates {
+    pub from: Option<chrono::NaiveDate>,
+    pub to: Option<chrono::NaiveDate>,
+}
+
 /// One CDC event key: the serial id and the op (`I`, `B`, `U`, `D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Key {
