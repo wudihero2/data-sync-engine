@@ -636,7 +636,6 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_oracle_max_unchanged_total",
     "dse_source_up",
     "dse_schedule_overlap_total",
-    "dse_cluster_slot_limit",
     "dse_job_duration_seconds",
     "dse_job_last_success_timestamp",
     "dse_stage_seconds",
@@ -651,6 +650,9 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_cdc_time_paused",
     "dse_cdc_time_seq_ties_total",
     "dse_aimd_backoff_total",
+    "dse_gss_subdivisions_total",
+    "dse_gss_steps_total",
+    "dse_gss_pieces_in_flight",
     "dse_oom_paused",
     // dse-coord-k8s through dse-engine ops_metrics (k8s and s3 coordination modes)
     "dse_leader",
