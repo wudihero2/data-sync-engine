@@ -730,6 +730,8 @@ where
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        tuning: Default::default(),
+        hole_suspect_after: None,
     };
     let fx = Arc::new(Fx {
         env: env.clone(),

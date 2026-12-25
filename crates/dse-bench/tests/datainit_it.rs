@@ -754,6 +754,8 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
         cdc_capture: Default::default(),
         accept_dst_fallback_risk: false,
         accept_tied_order_risk: false,
+        tuning: Default::default(),
+        hole_suspect_after: None,
     };
     let rep = bootstrap_into(&ctx, &source, &[], &doris, &spec)
         .await
