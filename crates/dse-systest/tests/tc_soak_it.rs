@@ -1171,6 +1171,13 @@ async fn mirror_oracle_to_doris_standalone(
         .await
         .unwrap();
 
+    let env_c = env.clone();
+    let oconn = Arc::new(std::sync::Mutex::new(
+        tokio::task::spawn_blocking(move || oracle_connect(&env_c))
+            .await
+            .unwrap(),
+    ));
+
     for spec in specs {
         conn.query_drop(format!(
             "CREATE TABLE `{doris_db}`.`{}` (\
@@ -1185,10 +1192,10 @@ async fn mirror_oracle_to_doris_standalone(
         .await
         .unwrap();
 
-        let env_c = env.clone();
+        let oconn_c = Arc::clone(&oconn);
         let biz = spec.biz_table.clone();
         let rows: Vec<(i64, String, String, i64)> = tokio::task::spawn_blocking(move || {
-            let oconn = oracle_connect(&env_c);
+            let oconn = oconn_c.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
             for r in oconn
                 .query(
@@ -1247,15 +1254,15 @@ fn doris_str_at(row: &Row, i: usize) -> String {
 /// Chunked, bounded key-set + per-row hash verifier comparing Oracle business table
 /// against Doris `raw_v` in chunks of `VERIFY_CHUNK_KEYS` keys.
 async fn verify_table_chunked(
-    env: &SoakEnv,
+    oconn: &Arc<std::sync::Mutex<oracle::Connection>>,
     pool: &Pool,
     doris_v_db: &str,
     spec: &TableSpec,
 ) -> TableDiff {
-    let env_c = env.clone();
+    let oconn_c = Arc::clone(oconn);
     let biz = spec.biz_table.clone();
     let (ora_min, ora_max): (Option<i64>, Option<i64>) = tokio::task::spawn_blocking(move || {
-        let conn = oracle_connect(&env_c);
+        let conn = oconn_c.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row_as(
             &format!("SELECT MIN(ORDER_ID), MAX(ORDER_ID) FROM {biz}"),
             &[],
@@ -1311,10 +1318,10 @@ async fn verify_table_chunked(
         let end = cur.saturating_add(VERIFY_CHUNK_KEYS);
         diff.chunks_scanned += 1;
 
-        let env_c = env.clone();
+        let oconn_c = Arc::clone(oconn);
         let biz = spec.biz_table.clone();
         let ora_map: BTreeMap<i64, u64> = tokio::task::spawn_blocking(move || {
-            let conn = oracle_connect(&env_c);
+            let conn = oconn_c.lock().unwrap_or_else(|e| e.into_inner());
             let mut m = BTreeMap::new();
             for r in conn
                 .query(
@@ -1895,13 +1902,19 @@ async fn run_real_dse_soak(
     let mut total_dor_rows = 0usize;
     let mut total_queue_rows = 0i64;
     let mut diffs_found = Vec::new();
+    let env_c = env.clone();
+    let verify_conn = Arc::new(std::sync::Mutex::new(
+        tokio::task::spawn_blocking(move || oracle_connect(&env_c))
+            .await
+            .unwrap(),
+    ));
     for (spec, (q, q_total, b_rows, bad_scn)) in specs.iter().zip(queue_counts.iter()) {
         assert_eq!(
             *bad_scn, 0,
             "queue {q} had {bad_scn} rows with NULL or non-positive CDC_SCN"
         );
         total_queue_rows += *q_total;
-        let diff = verify_table_chunked(env, pool, v_db, spec).await;
+        let diff = verify_table_chunked(&verify_conn, pool, v_db, spec).await;
         total_ora_rows += diff.oracle_rows;
         total_dor_rows += diff.doris_rows;
         eprintln!(
@@ -1965,8 +1978,14 @@ async fn run_standalone(env: &SoakEnv, cfg: &SoakConfig, tag_lower: &str, specs:
 
     let pool = doris_pool(env);
     mirror_oracle_to_doris_standalone(env, &pool, &doris_db, specs).await;
+    let env_c = env.clone();
+    let verify_conn = Arc::new(std::sync::Mutex::new(
+        tokio::task::spawn_blocking(move || oracle_connect(&env_c))
+            .await
+            .unwrap(),
+    ));
     for spec in specs {
-        let diff = verify_table_chunked(env, &pool, &doris_db, spec).await;
+        let diff = verify_table_chunked(&verify_conn, &pool, &doris_db, spec).await;
         assert!(diff.is_clean(), "verifier found unexpected diff: {diff:?}");
     }
     let mut dconn = pool.get_conn().await.unwrap();

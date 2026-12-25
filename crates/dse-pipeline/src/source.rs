@@ -87,11 +87,13 @@ impl OracleEngineSource {
         self
     }
 
-    /// Build the client from a config whose password is resolved through `secrets`.
+    /// Build the client from a config whose password is resolved through `secrets`, backed by
+    /// a small bounded Oracle session pool so poll loops reuse sessions instead of opening a
+    /// new physical connection on every checkout.
     pub fn connect(config: OracleConfig, secrets: Arc<dyn SecretProvider>) -> Result<Self> {
-        Ok(Self::new(OracleClient::new(OracleConnector::new(
-            config, secrets,
-        )?)))
+        Ok(Self::new(OracleClient::new(
+            OracleConnector::new(config, secrets)?.with_pool(4)?,
+        )))
     }
 
     pub fn client(&self) -> &OracleClient {

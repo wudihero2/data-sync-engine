@@ -1223,37 +1223,27 @@ type VsqlChild = (String, u64, u64, u64, u64, u64, u64);
 
 /// Per-child `V$SQL` counters of one exact statement text (any parsing schema), keyed by
 /// `CHILD_ADDRESS`. Exact match: `LIKE` would treat every `_` in the text as a wildcard.
-async fn vsql_children(
-    dba: &OracleClient,
+fn vsql_children_on(
+    conn: &dse_source_oracle::OracleConn,
     sql_exact: &str,
-) -> std::collections::BTreeMap<String, VsqlChild> {
-    let text = sql_exact.to_string();
-    let rows: Vec<(String, VsqlChild)> = dba
-        .connector()
-        .checkout()
-        .await
-        .unwrap()
-        .spawn(move |conn| {
-            let rows = conn
-                .query_as(
-                    "SELECT RAWTOHEX(child_address), sql_id, loads, executions, parse_calls, \
-                     buffer_gets, cpu_time, rows_processed \
-                     FROM v$sql \
-                     WHERE sql_text = SUBSTR(:1, 1, 1000) \
-                     AND DBMS_LOB.COMPARE(sql_fulltext, TO_CLOB(:2)) = 0",
-                    &[&text, &text],
-                )
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            rows.map(|r| {
-                r.map(|(a, id, l, e, p, g, c, rp)| (a, (id, l, e, p, g, c, rp)))
-                    .map_err(|e| Error::Backend(e.to_string()))
-            })
-            .collect()
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    rows.into_iter().collect()
+) -> Result<std::collections::BTreeMap<String, VsqlChild>> {
+    let rows = conn
+        .query_as(
+            "SELECT RAWTOHEX(child_address), sql_id, loads, executions, parse_calls, \
+             buffer_gets, cpu_time, rows_processed \
+             FROM v$sql \
+             WHERE sql_text = SUBSTR(:1, 1, 1000) \
+             AND DBMS_LOB.COMPARE(sql_fulltext, TO_CLOB(:2)) = 0",
+            &[&sql_exact, &sql_exact],
+        )
+        .map_err(|e| Error::Backend(e.to_string()))?;
+    let mut out = std::collections::BTreeMap::new();
+    for r in rows {
+        let (addr, id, loads, e, p, g, c, rp): (String, String, u64, u64, u64, u64, u64, u64) =
+            r.map_err(|e| Error::Backend(e.to_string()))?;
+        out.insert(addr, (id, loads, e, p, g, c, rp));
+    }
+    Ok(out)
 }
 
 #[tokio::test]
@@ -1327,47 +1317,50 @@ async fn table_preflight_live_and_vsql_profile() {
     // `parsing_schema_name` then misses this run's executions (integ34). So: every child of the
     // exact text, before and after.
     let dba_client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
-    let mut before = Vec::new();
-    for (_, sql_exact, _) in specs {
-        before.push(vsql_children(&dba_client, sql_exact).await);
-    }
+    let specs_before: Vec<String> = specs.iter().map(|(_, s, _)| (*s).to_string()).collect();
+    let before: Vec<std::collections::BTreeMap<String, VsqlChild>> = dba_client
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(move |conn| {
+            specs_before
+                .iter()
+                .map(|sql_exact| vsql_children_on(conn, sql_exact))
+                .collect::<Result<Vec<_>>>()
+        })
+        .await
+        .unwrap()
+        .unwrap();
 
     // Run preflight twice on existing table + once on missing table to verify cursor reuse
-    let mut reports = Vec::new();
-    for _ in 0..2 {
-        let o = owner_name.clone();
-        let rep = reader_client
-            .connector()
-            .checkout()
-            .await
-            .unwrap()
-            .spawn(move |conn| {
-                dse_source_oracle::run_table_preflight(conn, &o, "PREFLIGHT_IT_TBL", chrono_tz::UTC)
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        reports.push(rep);
-    }
-    let missing = {
-        let o = owner_name.clone();
-        reader_client
-            .connector()
-            .checkout()
-            .await
-            .unwrap()
-            .spawn(move |conn| {
-                dse_source_oracle::run_table_preflight(
+    let o = owner_name.clone();
+    let (reports, missing) = reader_client
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(move |conn| {
+            let mut reports = Vec::with_capacity(2);
+            for _ in 0..2 {
+                reports.push(dse_source_oracle::run_table_preflight(
                     conn,
                     &o,
-                    "PREFLIGHT_IT_MISSING",
+                    "PREFLIGHT_IT_TBL",
                     chrono_tz::UTC,
-                )
-            })
-            .await
-            .unwrap()
-            .unwrap()
-    };
+                )?);
+            }
+            let missing = dse_source_oracle::run_table_preflight(
+                conn,
+                &o,
+                "PREFLIGHT_IT_MISSING",
+                chrono_tz::UTC,
+            )?;
+            Ok::<_, Error>((reports, missing))
+        })
+        .await
+        .unwrap()
+        .unwrap();
 
     let rep = &reports[0];
     assert!(rep.exists, "expected PREFLIGHT_IT_TBL to exist");
@@ -1394,8 +1387,46 @@ async fn table_preflight_live_and_vsql_profile() {
         "\n=== V$SQL PREFLIGHT LOAD PROFILE (schema={reader_schema}) ===\n\
          | Statement | SQL_ID | Execs | ParseCalls | BufferGets/Exec | CPU_us/Exec | Rows/Exec | Plan Operations |"
     );
-    for ((label, sql_exact, calls), before) in specs.into_iter().zip(before) {
-        let after = vsql_children(&dba_client, sql_exact).await;
+    type PlanRow = (String, Option<String>, Option<String>);
+    type VsqlMap = std::collections::BTreeMap<String, VsqlChild>;
+    let specs_after: Vec<String> = specs.iter().map(|(_, s, _)| (*s).to_string()).collect();
+    let after_and_plans: Vec<(VsqlMap, Vec<PlanRow>)> = dba_client
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(move |conn| {
+            let mut out = Vec::with_capacity(specs_after.len());
+            for sql_exact in &specs_after {
+                let after = vsql_children_on(conn, sql_exact)?;
+                let sql_ids: std::collections::BTreeSet<_> =
+                    after.values().map(|(id, ..)| id.clone()).collect();
+                let plan_ops = if let Some(sid) = sql_ids.iter().next() {
+                    let rows = conn
+                        .query_as(
+                            "SELECT operation, options, object_name \
+                             FROM v$sql_plan \
+                             WHERE sql_id = :1 AND child_number = 0 \
+                             ORDER BY id",
+                            &[sid],
+                        )
+                        .map_err(|e| Error::Backend(e.to_string()))?;
+                    rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
+                out.push((after, plan_ops));
+            }
+            Ok::<_, Error>(out)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    for (((label, _, calls), before), (after, plan_ops)) in
+        specs.into_iter().zip(before).zip(after_and_plans)
+    {
         let sql_ids: std::collections::BTreeSet<_> =
             after.values().map(|(id, ..)| id.clone()).collect();
         assert_eq!(
@@ -1420,29 +1451,6 @@ async fn table_preflight_live_and_vsql_profile() {
         let gets_per_exec = gets / execs.max(1);
         let cpu_per_exec = cpu / execs.max(1);
         let rows_per_exec = rows_proc / execs.max(1);
-
-        let sid_bind = sql_id.clone();
-        let plan_ops: Vec<(String, Option<String>, Option<String>)> = dba_client
-            .connector()
-            .checkout()
-            .await
-            .unwrap()
-            .spawn(move |conn| {
-                let rows = conn
-                    .query_as(
-                        "SELECT operation, options, object_name \
-                         FROM v$sql_plan \
-                         WHERE sql_id = :1 AND child_number = 0 \
-                         ORDER BY id",
-                        &[&sid_bind],
-                    )
-                    .map_err(|e| Error::Backend(e.to_string()))?;
-                rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
-                    .collect()
-            })
-            .await
-            .unwrap()
-            .unwrap();
         let ops_summary: String = plan_ops
             .iter()
             .filter(|(op, _, _)| op != "SELECT STATEMENT")
@@ -2124,31 +2132,30 @@ impl SqlLoad {
         dba: &OracleClient,
         ids: Vec<String>,
     ) -> std::collections::BTreeMap<String, Vec<String>> {
-        let mut out = std::collections::BTreeMap::new();
-        for id in ids {
-            let key = id.clone();
-            let ops: Vec<String> = dba
-                .connector()
-                .checkout()
-                .await
-                .unwrap()
-                .spawn(move |conn| {
+        dba.connector()
+            .checkout()
+            .await
+            .unwrap()
+            .spawn(move |conn| {
+                let mut out = std::collections::BTreeMap::new();
+                for id in ids {
                     let rows = conn
                         .query_as(
                             "SELECT DISTINCT operation || ' ' || options FROM v$sql_plan \
                              WHERE sql_id = :1 AND (operation LIKE :2 OR operation LIKE :3)",
-                            &[&key, &"TABLE ACCESS%", &"INDEX%"],
+                            &[&id, &"TABLE ACCESS%", &"INDEX%"],
                         )
                         .map_err(|e| Error::Backend(e.to_string()))?;
-                    rows.map(|row| row.map_err(|e| Error::Backend(e.to_string())))
-                        .collect()
-                })
-                .await
-                .unwrap()
-                .unwrap();
-            out.insert(id, ops);
-        }
-        out
+                    let ops: Vec<String> = rows
+                        .map(|row| row.map_err(|e| Error::Backend(e.to_string())))
+                        .collect::<Result<Vec<_>>>()?;
+                    out.insert(id, ops);
+                }
+                Ok::<_, Error>(out)
+            })
+            .await
+            .unwrap()
+            .unwrap()
     }
 }
 

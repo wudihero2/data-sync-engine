@@ -383,6 +383,8 @@ fn long_and_rollback(
 
 struct Fx {
     env: Env,
+    owner_a: Arc<std::sync::Mutex<oracle::Connection>>,
+    owner_b: Arc<std::sync::Mutex<oracle::Connection>>,
     t: String,
     table: String,
     db: String,
@@ -437,10 +439,18 @@ impl Fx {
     }
 
     async fn oracle_rows(&self, u: &OraUser) -> Rows {
-        let (env, u, t) = (self.env.clone(), u.clone(), self.t.clone());
-        tokio::task::spawn_blocking(move || oracle_rows(&owner_conn(&env, &u), &t))
-            .await
-            .unwrap()
+        let conn = if u.owner == self.env.a.owner {
+            Arc::clone(&self.owner_a)
+        } else {
+            Arc::clone(&self.owner_b)
+        };
+        let t = self.t.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+            oracle_rows(&guard, &t)
+        })
+        .await
+        .unwrap()
     }
 
     /// Wait until raw_v equals the source table (the stream keeps running elsewhere).
@@ -694,13 +704,18 @@ where
     eprintln!("[{name}] Oracle table {t}, Doris database {db}");
 
     let (e2, t2) = (env.clone(), t.clone());
-    let tz = tokio::task::spawn_blocking(move || {
+    let (owner_a, owner_b, tz) = tokio::task::spawn_blocking(move || {
         let a = owner_conn(&e2, &e2.a);
         let b = owner_conn(&e2, &e2.b);
         create_cdc_table(&a, &t2, &e2.a.user);
         create_cdc_table(&b, &t2, &e2.b.user);
         seed(&[&a, &b], &t2, "S", seed_rows, 1);
-        server_tz(&a)
+        let tz = server_tz(&a);
+        (
+            Arc::new(std::sync::Mutex::new(a)),
+            Arc::new(std::sync::Mutex::new(b)),
+            tz,
+        )
     })
     .await
     .unwrap();
@@ -811,6 +826,8 @@ where
     };
     let fx = Arc::new(Fx {
         env: env.clone(),
+        owner_a: Arc::clone(&owner_a),
+        owner_b: Arc::clone(&owner_b),
         t: t.clone(),
         table: table.clone(),
         db: db.clone(),
@@ -867,10 +884,12 @@ where
             .query(&format!("DROP DATABASE IF EXISTS `{d}` FORCE"))
             .await;
     }
-    let (e2, t2) = (env.clone(), t.clone());
+    let t2 = t.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        drop_cdc_table(&owner_conn(&e2, &e2.a), &t2);
-        drop_cdc_table(&owner_conn(&e2, &e2.b), &t2);
+        let a = owner_a.lock().unwrap_or_else(|e| e.into_inner());
+        let b = owner_b.lock().unwrap_or_else(|e| e.into_inner());
+        drop_cdc_table(&a, &t2);
+        drop_cdc_table(&b, &t2);
     })
     .await;
     eprintln!("[{name}] total {:?}", started.elapsed());

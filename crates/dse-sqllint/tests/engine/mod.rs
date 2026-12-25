@@ -7,6 +7,7 @@
 //! placeholders, other builders or allowlisted integer constants. Literal SQL
 //! text is tokenized and must not contain value literals.
 
+pub mod conn_loop;
 pub mod raw;
 pub mod registry;
 
