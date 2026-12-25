@@ -169,7 +169,7 @@
 
 ### 2.3.1 變更 raw 分區
 
-1. 透過 API 或設定匯入，修改表的 `layout.raw_partition`。這是 identity 等級的變更，需要雙人覆核。
+1. 修改表的 `layout.raw_partition`：可在主控台編輯表（`/tables/{name}/edit`），也可透過 API 或設定匯入。這是 identity 等級的變更，會以 `UpdateTableIdentity` 送出雙人覆核申請（見 `docs/system-guide.md` 的「實體配置」）。
    - 這項變更不會設定 re-initialization 標記（`DSE-016`），因為它不影響讀取位置，所以串流會照常運作。只有 `source`、`mode`、`src_table`、`cdc_table`、`uk_cols`、`number_overrides` 會設定這個標記（`dse_core::identity::REINIT_FIELDS`）。
 2. 核准後 raw 表不會立即改變；`ensure` 會回報「raw partition (applied by the next DataInit)」。
 3. 送出並核准一次 `DataInit`。這次 DataInit 依設定的 DDL 建立 shadow，而不是 `LIKE` live；worker 日誌會有一條 warn。swap 後 raw 就是新的分區方式，舊表依 `keep_old_hours` 保留。
