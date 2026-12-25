@@ -5,9 +5,13 @@
 //! - `dse_worker_jobs_running{worker}`
 //! - `dse_worker_heartbeat_age_seconds{worker}`
 //! - `dse_worker_splits_total{worker,outcome}`
-//! - `dse_worker_lease_lost_total{worker}`
+//! - `dse_worker_lease_lost_total{worker}` (sticky enumerator leases and fenced work leases of
+//!   this worker, plus pipeline CDC streams of this process that lost their table lease)
 //! - `dse_worker_shutdown_timeout_total{worker}`
-//! - `dse_batch_size_current{table}` (per-table AIMD batch size when available)
+//! - `dse_batch_size_current{table}` (per-table AIMD batch size: set by an executor's
+//!   enumerator tick, or reported by the CDC streams of this process through
+//!   `dse_engine::ops_metrics`, which also renders `dse_aimd_backoff_total{table}` and
+//!   `dse_oom_paused{table}`)
 //! - `dse_schedule_overlap_total{outcome}` (`overlap_policy` decisions; see [`OverlapOutcome`])
 //! - `dse_source_up{source}` (last connection/probe success per source; 1=up, 0=down)
 //! - `dse_job_duration_seconds{kind}` (histogram of worker job execution durations)
@@ -214,6 +218,13 @@ impl WorkerMetrics {
         self.lease_lost_total.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Lease losses counted here plus CDC streams of this process that lost their lease.
+    pub fn lease_lost_total(&self) -> u64 {
+        self.lease_lost_total
+            .load(Ordering::Relaxed)
+            .saturating_add(dse_engine::ops_metrics::stream_lease_lost_total())
+    }
+
     pub fn inc_shutdown_timeout(&self) {
         self.shutdown_timeout_total.fetch_add(1, Ordering::Relaxed);
     }
@@ -315,7 +326,7 @@ impl WorkerMetrics {
         out.push_str("# TYPE dse_worker_lease_lost_total counter\n");
         out.push_str(&format!(
             "dse_worker_lease_lost_total{{worker=\"{w}\"}} {}\n",
-            self.lease_lost_total.load(Ordering::Relaxed)
+            self.lease_lost_total()
         ));
 
         out.push_str(
@@ -327,14 +338,18 @@ impl WorkerMetrics {
             self.shutdown_timeout_total.load(Ordering::Relaxed)
         ));
 
-        if let Ok(guard) = self.aimd_batch_sizes.read()
-            && !guard.is_empty()
-        {
+        let mut sizes = self
+            .aimd_batch_sizes
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        sizes.extend(dse_engine::ops_metrics::aimd_batch_sizes());
+        if !sizes.is_empty() {
             out.push_str(
                 "# HELP dse_batch_size_current Current AIMD batch size reported per sync table.\n",
             );
             out.push_str("# TYPE dse_batch_size_current gauge\n");
-            for (tbl, size) in guard.iter() {
+            for (tbl, size) in &sizes {
                 out.push_str(&format!(
                     "dse_batch_size_current{{table=\"{}\"}} {size}\n",
                     escape_label(tbl)

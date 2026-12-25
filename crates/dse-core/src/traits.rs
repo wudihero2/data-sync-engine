@@ -323,7 +323,23 @@ pub trait SecretProvider: Send + Sync {
 }
 #[async_trait]
 pub trait Notifier: Send + Sync {
+    /// Free-text notification. Engine and pipeline code raise [`Self::alert`] instead, so
+    /// receivers never guess the alert code from the subject.
     async fn notify(&self, subject: &str, message: &str) -> Result<()>;
+
+    /// A structured alert of `kind` about `table`. The default prefixes the subject with
+    /// `[DSE-0xx] ` and calls [`Self::notify`]; routing receivers override it.
+    async fn alert(
+        &self,
+        kind: crate::alert::EngineAlert,
+        table: &str,
+        subject: &str,
+        message: &str,
+    ) -> Result<()> {
+        let _ = table;
+        self.notify(&format!("[{}] {subject}", kind.code()), message)
+            .await
+    }
 
     async fn notify_oom_pause(
         &self,
@@ -334,7 +350,9 @@ pub trait Notifier: Send + Sync {
             || "Manual resume required.".to_owned(),
             |ms| format!("Automatic retry at Unix timestamp {ms} ms."),
         );
-        self.notify(
+        self.alert(
+            crate::alert::EngineAlert::DorisOverload,
+            table,
             &format!("CDC OOM pause {} for {table}", pause.count),
             &format!(
                 "Doris returned MEM_LIMIT_EXCEEDED after retrying at the AIMD floor. {recovery}"

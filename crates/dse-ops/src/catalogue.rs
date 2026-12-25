@@ -611,6 +611,7 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_http_login_failures_total",
     "dse_approvals_emergency_total",
     "dse_audit_entries_total",
+    "dse_audit_append_failures_total",
     "dse_work_queue_depth",
     "dse_work_queue_backlog",
     "dse_table_queue_depth",
@@ -647,6 +648,8 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_cdc_time_unsettled_buckets",
     "dse_cdc_time_paused",
     "dse_cdc_time_seq_ties_total",
+    "dse_aimd_backoff_total",
+    "dse_oom_paused",
     // dse-coord-k8s through dse-engine ops_metrics (k8s and s3 coordination modes)
     "dse_leader",
     "dse_leader_term",

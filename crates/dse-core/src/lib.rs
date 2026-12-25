@@ -1,4 +1,5 @@
 //! Shared contracts and deterministic primitives for the sync engine.
+pub mod alert;
 pub mod batching;
 pub mod cdc_holes;
 pub mod chunking;

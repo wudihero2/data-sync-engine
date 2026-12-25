@@ -677,7 +677,7 @@ impl CdcStreamJob {
                     batches += 1;
                     offset = end;
                 }
-                Err(err) if is_oom_error(&err) => match self.aimd.oom() {
+                Err(err) if is_oom_error(&err) => match self.aimd_oom() {
                     OomAction::Retry => continue,
                     OomAction::RetryAfter(delay) => {
                         rows.rows.drain(..offset);
@@ -777,8 +777,10 @@ impl CdcStreamJob {
                 self.time_tie_alerted_at = Some(now);
                 let _ = self
                     .notifier
-                    .notify(
-                        &format!("[DSE-015] time capture __seq tie: {}", self.cfg.table),
+                    .alert(
+                        dse_core::alert::EngineAlert::TimeCaptureSeqTie,
+                        &self.cfg.table,
+                        &format!("time capture __seq tie: {}", self.cfg.table),
                         &format!(
                             "Table '{}' on {}: {ties} log row(s) of one key share their __seq \
                              with another row of the same batch (first: __seq {seq}, ROWID \
@@ -871,8 +873,10 @@ impl CdcStreamJob {
         );
         let _ = self
             .notifier
-            .notify(
-                &format!("[DSE-013] time capture rows deleted: {}", self.cfg.table),
+            .alert(
+                dse_core::alert::EngineAlert::TimeCaptureRowsDeleted,
+                &self.cfg.table,
+                &format!("time capture rows deleted: {}", self.cfg.table),
                 &format!(
                     "Table '{}' on {}: the CDC queue table has fewer rows than were shipped in \
                      {} bucket(s) inside the settle window (first: bucket starting at {} us, \
@@ -907,11 +911,10 @@ impl CdcStreamJob {
         );
         let _ = self
             .notifier
-            .notify(
-                &format!(
-                    "[DSE-014] time capture clock stepped back: {}",
-                    self.cfg.table
-                ),
+            .alert(
+                dse_core::alert::EngineAlert::TimeCaptureClockStep,
+                &self.cfg.table,
+                &format!("time capture clock stepped back: {}", self.cfg.table),
                 &format!(
                     "Table '{}' on {}: the database clock ({} us, native) is {} s below the \
                      capture high watermark hw_ts ({} us). The clock was probably stepped \

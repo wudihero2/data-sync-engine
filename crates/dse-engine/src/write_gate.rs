@@ -557,7 +557,15 @@ impl WriteGate {
                 "Aborted shadow swap for '{table}' after draining {drain_timeout:?} (owner={owner}); \
                  writers still active on scope '{scope}'."
             );
-            let _ = self.notifier.notify(&subject, &message).await;
+            let _ = self
+                .notifier
+                .alert(
+                    dse_core::alert::EngineAlert::WriteGateDrainTimeout,
+                    table,
+                    &subject,
+                    &message,
+                )
+                .await;
             return Err(Error::Busy);
         }
 

@@ -1096,6 +1096,8 @@ impl RunningWorker {
             let lease_ttl = cfg.lease_ttl();
             let renew_interval = cfg.lease_renew_interval();
             let worker_id = cfg.worker_id.clone();
+            let metrics = Arc::clone(&metrics);
+            let alerts = alerts.clone();
             tokio::spawn(async move {
                 ACTIVE_WORK_LEASE_RENEWAL_TASKS.fetch_add(1, Ordering::SeqCst);
                 let _task_guard = WorkLeaseTaskGuard;
@@ -1200,6 +1202,20 @@ impl RunningWorker {
                                     if was_stream {
                                         executor.request_drain(&split_table);
                                     }
+                                    // DSE-006 on the production path (the sticky enumerator
+                                    // loop above is skipped there). The alert is sent from its
+                                    // own task so a slow channel never delays renewals; each
+                                    // fenced item is removed above, so this fires once per item.
+                                    metrics.inc_lease_lost();
+                                    let alerts = alerts.clone();
+                                    let worker_id = worker_id.clone();
+                                    let detail =
+                                        format!("work item {split_id} lease renewal rejected: {e}");
+                                    tokio::spawn(async move {
+                                        alerts
+                                            .notify_lease_lost(&worker_id, &split_table, &detail)
+                                            .await;
+                                    });
                                 }
                                 // Transient (e.g. no leader during a k8s handover) or timeout:
                                 // keep the item and retry next interval.

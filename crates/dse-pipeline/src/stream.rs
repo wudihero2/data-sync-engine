@@ -18,6 +18,7 @@ use crate::context::{PipelineContext, PipelineSettings, TableEntry};
 use crate::control::{OpState, PendingOomPause, TableControl};
 use crate::probe::MAX_IDLE_INTERVAL;
 use dse_coord_local::Local;
+use dse_core::alert::EngineAlert;
 use dse_core::traits::{Checkpoint, LeaseStore, WorkQueue};
 use dse_core::{Error, RecordBatch, Result, Split};
 use dse_engine::{
@@ -251,6 +252,20 @@ pub(crate) fn resolve_poll_ms(
         .unwrap_or_else(|| u64::try_from(IDLE_MAX_BACKOFF.as_millis()).unwrap_or(5000))
         .max(base);
     (base, ceiling)
+}
+
+/// The alert of a failed CDC step: Doris `-235` (too many versions) is a write overload
+/// (DSE-005, the stream backs off for compaction); anything else is a retried step failure
+/// (DSE-012).
+pub(crate) fn step_error_alert(table: &str, too_many_versions: bool) -> (EngineAlert, String) {
+    if too_many_versions {
+        (
+            EngineAlert::DorisOverload,
+            format!("CDC write overload (Doris -235 too many versions): {table}"),
+        )
+    } else {
+        (EngineAlert::StepFailed, format!("CDC error: {table}"))
+    }
 }
 
 fn ms(d: Duration) -> i64 {
@@ -570,6 +585,10 @@ impl CdcHandle {
         if reinit_block.is_some() {
             paused = Some(true);
         }
+        dse_engine::ops_metrics::set_oom_paused(
+            &self.table,
+            paused == Some(true) && snapshot.oom_pause.is_some(),
+        );
         if let Some(paused) = paused
             && paused != self.ctx.pause.is_paused(&self.table)
         {
@@ -948,6 +967,21 @@ impl CdcHandle {
                     };
                     if lost {
                         tracing::warn!(table = %self.table, "stream lease lost");
+                        dse_engine::ops_metrics::record_stream_lease_lost();
+                        let _ = ctx
+                            .notifier
+                            .alert(
+                                EngineAlert::LeaseLost,
+                                &self.table,
+                                &format!("CDC stream lease lost: {}", self.table),
+                                &format!(
+                                    "Worker {} lost the enumerator lease of '{}' (fenced or \
+                                     renewal failed); the stream stopped here and another \
+                                     worker takes the table over.",
+                                    ctx.worker_id, self.table
+                                ),
+                            )
+                            .await;
                     }
                     let delay = backoff.next_non_oom().max(ctx.settings.lease_ttl / 10);
                     tokio::time::sleep(delay).await;
@@ -962,9 +996,10 @@ impl CdcHandle {
                     );
                     if !alerted {
                         alerted = true;
+                        let (kind, subject) = step_error_alert(&self.table, too_many_versions);
                         let _ = ctx
                             .notifier
-                            .notify(&format!("CDC error: {}", self.table), &e.to_string())
+                            .alert(kind, &self.table, &subject, &e.to_string())
                             .await;
                     }
                     let delay = backoff.next_for(&e);
