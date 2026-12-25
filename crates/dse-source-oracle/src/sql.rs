@@ -130,6 +130,15 @@ impl BindValue {
         }
     }
 
+    /// True when [`Self::index_bound`] can bind bounds of a column of type `ty` (every type but
+    /// `RAW` and unsupported ones). The planner never chooses an index split column without it.
+    pub fn binds_index_bounds(ty: &OracleColumnType) -> bool {
+        !matches!(
+            ty,
+            OracleColumnType::Raw { .. } | OracleColumnType::Unsupported(_)
+        )
+    }
+
     /// A JSON number by its type, or an ISO-8601 timestamp string. Any other string is refused
     /// (string bounds need the column type: [`Self::index_bound`]).
     pub fn from_json(v: &Value) -> Result<Self> {
@@ -1489,6 +1498,54 @@ mod tests {
                 "{err}"
             );
             assert!(err.contains(&format!("{ty:?}")), "{err}");
+        }
+    }
+
+    /// rv-cursor3 L1: `binds_index_bounds` agrees with `index_bound` for every type.
+    #[test]
+    fn binds_index_bounds_matches_index_bound() {
+        let cases = [
+            (OracleColumnType::Varchar2 { byte_len: 4 }, json!("a")),
+            (OracleColumnType::NVarchar2 { char_len: 4 }, json!("a")),
+            (OracleColumnType::Char { byte_len: 4 }, json!("a")),
+            (OracleColumnType::NChar { char_len: 4 }, json!("a")),
+            (
+                OracleColumnType::Number {
+                    precision: Some(10),
+                    scale: Some(0),
+                },
+                json!(1),
+            ),
+            (
+                OracleColumnType::Float {
+                    binary_precision: None,
+                },
+                json!(1.5),
+            ),
+            (OracleColumnType::BinaryFloat, json!(1.5)),
+            (OracleColumnType::BinaryDouble, json!(1.5)),
+            (OracleColumnType::Date, json!("2026-01-01T00:00:00")),
+            (
+                OracleColumnType::Timestamp { scale: 6 },
+                json!("2026-01-01T00:00:00"),
+            ),
+            (
+                OracleColumnType::TimestampTz { scale: 6 },
+                json!("2026-01-01T00:00:00"),
+            ),
+            (
+                OracleColumnType::TimestampLtz { scale: 6 },
+                json!("2026-01-01T00:00:00"),
+            ),
+            (OracleColumnType::Raw { byte_len: 16 }, json!("0A0B")),
+            (OracleColumnType::Unsupported("XMLTYPE".into()), json!("x")),
+        ];
+        for (ty, v) in cases {
+            assert_eq!(
+                BindValue::index_bound(&v, &ty, "T", "C").is_ok(),
+                BindValue::binds_index_bounds(&ty),
+                "{ty:?}"
+            );
         }
     }
 

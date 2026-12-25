@@ -660,6 +660,120 @@ async fn capture_change_restarts_the_running_stream_at_a_checkpoint() {
     s.shutdown(&w1).await.unwrap();
 }
 
+/// Applies a prepared source column type change through the real safe-point gate
+/// (`dse_pipeline::schema_swap`), as the worker's watch does.
+struct SourceChangeWatch {
+    configured: CdcCaptureSpec,
+    gate: dse_pipeline::schema_swap::SchemaSwapGate,
+    applied: Mutex<u32>,
+}
+
+#[async_trait]
+impl TableConfigWatch for SourceChangeWatch {
+    async fn cdc_capture(&self, _: &str) -> Result<Option<CdcCaptureSpec>> {
+        Ok(Some(self.configured.clone()))
+    }
+
+    async fn reload(&self, _: &PipelineContext, _: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn pending_source_change(&self, table: &str) -> Result<Option<Vec<String>>> {
+        Ok(self.gate.pending_for_stream(table))
+    }
+
+    async fn apply_source_change(&self, _: &PipelineContext, table: &str) -> Result<bool> {
+        let applied = &self.applied;
+        Ok(matches!(
+            self.gate
+                .try_apply(table, true, |_| *applied.lock().unwrap() += 1),
+            dse_pipeline::schema_swap::ApplyOutcome::Applied(_)
+        ))
+    }
+}
+
+fn swap_schema() -> dse_source_oracle::SourceSchema {
+    use dse_source_oracle::metadata::ColumnMeta;
+    use dse_source_oracle::types::OracleColumnType;
+    let meta = dse_source_oracle::TableMeta {
+        owner: "MFG".into(),
+        table_name: "LOT".into(),
+        is_view: false,
+        is_iot: false,
+        partitioned: false,
+        columns: vec![ColumnMeta {
+            name: "K".into(),
+            oracle_type: OracleColumnType::NVarchar2 { char_len: 20 },
+            nullable: false,
+            column_id: 1,
+        }],
+        primary_key: vec!["K".into()],
+        unique_keys: Vec::new(),
+        indexes: Vec::new(),
+        partitions: Vec::new(),
+        stats: Default::default(),
+    };
+    dse_source_oracle::SourceSchema::from_table_meta(
+        &meta,
+        chrono_tz::UTC,
+        &dse_source_oracle::SourceSchemaOptions::default(),
+    )
+    .unwrap()
+}
+
+/// Review rv-cursor3 M1: a bind family change prepared while the stream runs is not applied
+/// under it (nor while a job of the table is in flight); the stream applies it at a safe point
+/// (job stopped, then restarted from its checkpoint), once, and raw ends up exactly like the
+/// source: no lost and no duplicated rows.
+#[tokio::test]
+async fn source_type_change_applies_at_a_stream_safe_point_without_lost_rows() {
+    let h = H::new();
+    let watch = Arc::new(SourceChangeWatch {
+        configured: capture(),
+        gate: dse_pipeline::schema_swap::SchemaSwapGate::default(),
+        applied: Mutex::new(0),
+    });
+    let w1 = h.worker("w1").with_config_watch(watch.clone() as _);
+    let s = CdcHandle::start(&w1, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let _stream = watch.gate.stream(T);
+    for i in 0..5 {
+        h.insert(&format!("K{i}"), i);
+        h.run(&s, Duration::from_secs(5), SEC).await;
+    }
+    watch
+        .gate
+        .set_pending(T, swap_schema(), vec!["K: Varchar2 -> NVarchar2".into()]);
+    // Not under the running stream from a job's start, and not while a job is in flight.
+    assert_eq!(
+        watch
+            .gate
+            .try_apply(T, false, |_| panic!("applied under a running stream")),
+        dse_pipeline::schema_swap::ApplyOutcome::NotSafe
+    );
+    let job = watch.gate.job(T);
+    for i in 5..8 {
+        h.insert(&format!("K{i}"), i);
+        h.run(&s, Duration::from_secs(5), SEC).await;
+    }
+    assert_eq!(s.source_change_restarts(), 0, "a job is in flight");
+    assert_eq!(*watch.applied.lock().unwrap(), 0);
+    drop(job);
+    // The stream reaches its safe point: stop, apply, restart from the checkpoint.
+    for i in 0..8 {
+        h.update(&format!("K{i}"), 100 + i);
+        h.run(&s, Duration::from_secs(5), SEC).await;
+    }
+    h.insert("Z", 9);
+    h.run(&s, Duration::from_secs(30), SEC).await;
+    assert_eq!(s.source_change_restarts(), 1, "one restart per change");
+    assert_eq!(*watch.applied.lock().unwrap(), 1);
+    assert_eq!(watch.gate.pending(T), None);
+    h.assert_raw_matches(&h.a);
+    s.shutdown(&w1).await.unwrap();
+}
+
 /// Oracle CDC Replay rewinds the serial stream; a time-capture table has no serials, so it is
 /// refused with `InvalidInput` before any lease or Oracle read, and the checkpoint stays as it
 /// was (review GC-05).

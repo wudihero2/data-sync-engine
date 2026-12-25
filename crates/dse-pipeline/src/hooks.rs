@@ -135,4 +135,22 @@ pub trait TableConfigWatch: Send + Sync {
     /// Re-bootstrap `table` into `ctx` from its configuration (the preflight runs again; an
     /// error leaves the running stream untouched).
     async fn reload(&self, ctx: &crate::PipelineContext, table: &str) -> Result<()>;
+
+    /// A prepared source column type change of `table` (`crate::schema_swap`) that a running
+    /// stream may apply now: the stream then stops its job, calls
+    /// [`Self::apply_source_change`] and restarts from its checkpoint. `None`: nothing to do
+    /// (or a job of the table is in flight).
+    async fn pending_source_change(&self, _table: &str) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
+
+    /// Apply the prepared change of `table`; called by the table's stream with its job
+    /// stopped. `Ok(false)`: nothing applied (no change pending, or no longer safe).
+    async fn apply_source_change(
+        &self,
+        _ctx: &crate::PipelineContext,
+        _table: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }

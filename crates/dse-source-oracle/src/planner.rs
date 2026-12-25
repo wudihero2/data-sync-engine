@@ -10,7 +10,7 @@ use crate::dict::DictResolver;
 use crate::metadata::{
     ColumnMeta, ExtentRow, IndexMeta, TableMeta, fetch_extents, fetch_histogram_endpoints,
 };
-use crate::sql::{build_index_ffs_ntile_sql, build_sample_block_ntile_sql};
+use crate::sql::{BindValue, build_index_ffs_ntile_sql, build_sample_block_ntile_sql};
 use crate::types::{OracleColumnType, OracleRowId};
 use dse_core::chunking::{Chunk, from_samples};
 use dse_core::{Error, Result, Split, SplitPayload};
@@ -205,6 +205,14 @@ pub fn select_chunk_axis_at(
                 meta.owner, meta.table_name
             ))
         })?;
+        if !BindValue::binds_index_bounds(&col.oracle_type) {
+            return Err(Error::InvalidInput(format!(
+                "forced index column '{col_name}' of {}.{} is {:?}, whose split bounds cannot be \
+                 bound; use ROWID splits (chunk_method extents or sample_block without \
+                 chunk_column)",
+                meta.owner, meta.table_name, col.oracle_type
+            )));
+        }
         let idx_name = find_index_leading_with(meta, &col.name).map(|i| i.name.clone());
         return decide(
             ChunkAxis::Index {
@@ -243,6 +251,7 @@ pub fn select_chunk_axis_at(
     if let Some(uk) = meta.preferred_unique_key()
         && let Some(first) = uk.first()
         && let Some(col) = meta.column(first)
+        && BindValue::binds_index_bounds(&col.oracle_type)
     {
         return decide(
             ChunkAxis::Index {
@@ -258,7 +267,11 @@ pub fn select_chunk_axis_at(
         .columns
         .iter()
         .find(|c| c.oracle_type.is_preferred_index_chunk_type())
-        .or_else(|| meta.columns.first())
+        .or_else(|| {
+            meta.columns
+                .iter()
+                .find(|c| BindValue::binds_index_bounds(&c.oracle_type))
+        })
     {
         return decide(
             ChunkAxis::Index {
@@ -270,6 +283,13 @@ pub fn select_chunk_axis_at(
         );
     }
 
+    // A heap table whose only index columns cannot take a bound (`RAW`, unsupported): ROWID.
+    if !meta.is_iot && !meta.is_view {
+        return decide(
+            ChunkAxis::RowId,
+            "rowid: no index column whose split bounds can be bound",
+        );
+    }
     Err(Error::InvalidInput(format!(
         "cannot determine index chunk column for {}.{}",
         meta.owner, meta.table_name
@@ -310,6 +330,11 @@ pub fn choose_best_index_column(meta: &TableMeta) -> Option<(&ColumnMeta, &Index
         let Some(col) = meta.column(lead_name) else {
             continue;
         };
+        // Index splits bind their bounds by the column type: never a type that cannot be bound
+        // (`RAW`, unsupported; rv-cursor3 L1).
+        if !BindValue::binds_index_bounds(&col.oracle_type) {
+            continue;
+        }
 
         let key_tier = if idx.is_primary_key || pk_first == Some(lead_name.as_str()) {
             0
@@ -1094,6 +1119,70 @@ mod tests {
                 last_analyzed: None,
             },
         }
+    }
+
+    /// rv-cursor3 L1: a column whose split bounds cannot be bound (`RAW`, unsupported) is never
+    /// chosen for index splits: a heap table with only a `RAW` primary key plans ROWID splits
+    /// (no index method is requested, and an index method falls back to the ROWID axis), a
+    /// forced `RAW` column and a `RAW`-keyed IOT fail at plan time.
+    #[test]
+    fn raw_key_columns_are_never_index_split_columns() {
+        let mut heap = sample_table_meta(false, false);
+        heap.columns = vec![
+            ColumnMeta {
+                name: "ID".into(),
+                oracle_type: OracleColumnType::Raw { byte_len: 16 },
+                nullable: false,
+                column_id: 1,
+            },
+            ColumnMeta {
+                name: "DOC".into(),
+                oracle_type: OracleColumnType::Unsupported("XMLTYPE".into()),
+                nullable: true,
+                column_id: 2,
+            },
+        ];
+        heap.primary_key = vec!["ID".into()];
+        heap.unique_keys = Vec::new();
+        heap.partitioned = false;
+        heap.partitions = Vec::new();
+        heap.indexes = vec![IndexMeta {
+            name: "PK_ID".into(),
+            unique: true,
+            is_primary_key: true,
+            columns: vec!["ID".into()],
+            clustering_factor: Some(900),
+            distinct_keys: Some(10_000),
+            leaf_blocks: Some(50),
+        }];
+        assert!(choose_best_index_column(&heap).is_none());
+        let reqs =
+            build_snapshot_plan_requests(&heap, 1, "t", 8, std::time::Duration::from_secs(60));
+        assert!(
+            reqs.iter()
+                .all(|r| !matches!(r.method, ChunkMethod::IndexFfs | ChunkMethod::Histogram)),
+            "{:?}",
+            reqs.iter().map(|r| r.method).collect::<Vec<_>>()
+        );
+        for method in [
+            ChunkMethod::Extents,
+            ChunkMethod::SampleBlock,
+            ChunkMethod::IndexFfs,
+            ChunkMethod::Histogram,
+        ] {
+            assert_eq!(
+                select_chunk_axis(&heap, method, None).unwrap(),
+                ChunkAxis::RowId,
+                "{method:?}"
+            );
+        }
+        let err = select_chunk_axis(&heap, ChunkMethod::SampleBlock, Some("ID"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ID") && err.contains("Raw"), "{err}");
+        let mut iot = heap.clone();
+        iot.is_iot = true;
+        assert!(select_chunk_axis(&iot, ChunkMethod::IndexFfs, None).is_err());
     }
 
     #[test]

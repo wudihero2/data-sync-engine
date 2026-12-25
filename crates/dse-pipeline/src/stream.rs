@@ -226,6 +226,8 @@ pub struct CdcHandle {
     /// Engine clock (ms) of the last capture-configuration check (`i64::MIN`: never).
     config_checked_ms: std::sync::atomic::AtomicI64,
     config_restarts: AtomicU64,
+    /// Restarts at a safe point to apply a source column type change.
+    source_change_restarts: AtomicU64,
     /// `DSE-016` was raised for the current re-initialization marker.
     reinit_alerted: AtomicBool,
     /// Poll interval and idle-backoff ceiling in ms; follow the table's tuning while running.
@@ -327,6 +329,7 @@ impl CdcHandle {
             wake: Arc::default(),
             config_checked_ms: std::sync::atomic::AtomicI64::new(i64::MIN),
             config_restarts: AtomicU64::new(0),
+            source_change_restarts: AtomicU64::new(0),
             reinit_alerted: AtomicBool::new(false),
             poll_ms: AtomicU64::new(poll.0),
             poll_max_ms: AtomicU64::new(poll.1),
@@ -427,6 +430,46 @@ impl CdcHandle {
         })
     }
 
+    /// How often this stream stopped at a safe point to apply a source column type change.
+    pub fn source_change_restarts(&self) -> u64 {
+        self.source_change_restarts.load(Ordering::Relaxed)
+    }
+
+    /// Stop the job (its checkpoint is saved by the stop), let the watch apply the prepared
+    /// source change while nothing of the table reads, then restart from the checkpoint. A
+    /// failed apply keeps the old schema; the stream restarts either way.
+    async fn restart_for_source_change(
+        &self,
+        watch: &dyn crate::hooks::TableConfigWatch,
+        changes: &[String],
+    ) -> Result<()> {
+        let mut g = self.job.lock().await;
+        if let Some(r) = g.take() {
+            self.stop_job(r).await?;
+        }
+        match watch.apply_source_change(&self.ctx, &self.table).await {
+            Ok(true) => tracing::info!(
+                table = %self.table,
+                changes = ?changes,
+                "source column type change applied at a stream safe point"
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                table = %self.table,
+                error = %e,
+                "source column type change not applied; the old schema stays"
+            ),
+        }
+        self.source_change_restarts.fetch_add(1, Ordering::Relaxed);
+        let entry = self.ctx.refresh_table(&self.table).await?;
+        match self.start_job(&entry).await {
+            Ok(r) => *g = Some(r),
+            Err(Error::Busy) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
     /// How often this stream restarted itself for a capture-configuration change.
     pub fn config_restarts(&self) -> u64 {
         self.config_restarts.load(Ordering::Relaxed)
@@ -453,6 +496,13 @@ impl CdcHandle {
             Some(r) => (r.cdc_capture.clone(), r.flush, r.hole_suspect_after),
             None => return Ok(()),
         };
+        match watch.pending_source_change(&self.table).await {
+            Ok(Some(changes)) => return self.restart_for_source_change(&*watch, &changes).await,
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(table = %self.table, error = %e, "source change check failed");
+            }
+        }
         let configured = match watch.config(&self.table).await {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(()),

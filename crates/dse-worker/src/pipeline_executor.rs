@@ -25,6 +25,9 @@ use dse_jobs::{JobAction, JobSpec};
 use dse_ops::{AlertEvent, AlertKind, AlertSeverity};
 use dse_pipeline::bootstrap::bootstrap_into;
 use dse_pipeline::schema::DorisLocation;
+use dse_pipeline::schema_swap::{
+    ApplyOutcome, SchemaSwapGate, bind_family_changes, prepare_bind_family_swap,
+};
 use dse_pipeline::{
     Hooks, MetaNamesStore, OracleEngineSource, PipelineContext, PipelineSettings, PurgeGuard,
     PurgedBounds, ReconcileSides, Sinks, Stores, TableEntry, WallClock, run_job,
@@ -37,7 +40,9 @@ use dse_reconcile::{
 use dse_server::{ConfigRepo, MetaRevisionStore};
 use dse_sink_doris::Doris;
 use dse_sink_doris::ddl::BucketPolicy;
-use dse_source_oracle::{CdcColumnNames, OracleClient, OracleConfig, OracleConnector};
+use dse_source_oracle::{
+    CdcColumnNames, OracleClient, OracleConfig, OracleConnector, SourceSchema,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -1056,39 +1061,9 @@ pub struct DynamicPipelineLoader {
     /// whose configured identity differs takes the full bootstrap (GA-C3: an approved
     /// `cdc_table`, `src_table`, `mode` or `source` change is picked up without a restart).
     loaded_identity: Arc<std::sync::Mutex<HashMap<String, String>>>,
-}
-
-/// True when a source column registered for `table` changed its Oracle type (or is gone)
-/// since bootstrap ([`dse_pipeline::bootstrap::source_column_type_changes`]). A metadata read
-/// error keeps the loaded table (the next read fails on its own if the table is gone).
-async fn source_column_types_changed(
-    source: &OracleEngineSource,
-    table: &str,
-    owner: &str,
-    source_table: &str,
-) -> bool {
-    let Ok(registered) = source.table(table) else {
-        return false;
-    };
-    match source.client().table_metadata(owner, source_table).await {
-        Ok(meta) => {
-            let changes =
-                dse_pipeline::bootstrap::source_column_type_changes(&registered.schema, &meta);
-            if changes.is_empty() {
-                return false;
-            }
-            tracing::warn!(
-                table = %table,
-                changes = ?changes,
-                "source column types changed since bootstrap; re-bootstrapping the table"
-            );
-            true
-        }
-        Err(e) => {
-            tracing::warn!(table = %table, error = %e, "source column type check skipped");
-            false
-        }
-    }
+    /// Source column type changes (bind family) of loaded tables: prepared, refused, and
+    /// applied only at a safe point of the table (`dse_pipeline::schema_swap`).
+    swap_gate: SchemaSwapGate,
 }
 
 /// The identity fields of `tbl` that decide what bootstrap registers (source, mode, tables,
@@ -1136,6 +1111,7 @@ impl DynamicPipelineLoader {
             cluster_slots: None,
             doris_job_limit: DEFAULT_DORIS_JOB_CONCURRENCY,
             loaded_identity: Arc::default(),
+            swap_gate: SchemaSwapGate::default(),
             datainit_limit: DEFAULT_DATAINIT_CONCURRENCY,
         }
     }
@@ -1423,17 +1399,17 @@ impl DynamicPipelineLoader {
             }
         };
         // The identity fingerprint holds configuration only; an in-place column type DDL at
-        // the source (VARCHAR2 <-> NVARCHAR2) changes no configuration. Compare the registered
-        // source columns with the table metadata (cached up to TABLE_META_TTL, so at most one
-        // dictionary read per table per 15 minutes); a change re-bootstraps with fresh
-        // metadata, so split bounds are never bound by a stale type (review rv-cursor2 L2).
-        let types_changed = same_identity
-            && source_column_types_changed(&ora_source, table_name, &owner, &source_table).await;
+        // the source (VARCHAR2 <-> NVARCHAR2) changes no configuration. A bind family change
+        // of a registered column is prepared and applied at a safe point without a
+        // re-bootstrap (review rv-cursor3 M1); jobs are refused while it waits.
+        if same_identity && ora_source.table(table_name).is_ok() {
+            self.source_change_gate(&ora_source, table_name, &owner, &source_table, &tbl)
+                .await?;
+        }
         // A capture-mode change re-reads the queue table description (time capture has no
         // SERIAL_ID and needs the created-at index), and an identity change (approved
         // UpdateTableIdentity) a different table, source or key: both take the full bootstrap.
         if same_identity
-            && !types_changed
             && let Ok(mut existing) = ctx.table(table_name)
             && existing.cdc_capture == tbl.cdc_capture
         {
@@ -1559,7 +1535,119 @@ impl DynamicPipelineLoader {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(table_name.to_string(), fingerprint);
+        // A bootstrap registered fresh metadata: no change is pending any more.
+        self.swap_gate.clear(table_name);
         Ok(())
+    }
+
+    /// The per-table safe-point gate of source column type changes (jobs and streams hold
+    /// its busy guards while they run).
+    pub fn swap_gate(&self) -> &SchemaSwapGate {
+        &self.swap_gate
+    }
+
+    /// Detect, prepare and (at a safe point) apply a bind family change of `table`'s
+    /// registered source columns. Detection reads the cached table metadata (at most one
+    /// dictionary read per table per `TABLE_META_TTL`); preparation reads fresh metadata at
+    /// most once per `SCHEMA_PREPARE_MIN_INTERVAL`. Errs, refusing the job, while a change is
+    /// refused (needs a re-bootstrap) or waits for a safe point: the job would otherwise bind
+    /// split bounds by the old type. A metadata read error keeps the loaded table.
+    async fn source_change_gate(
+        &self,
+        source: &OracleEngineSource,
+        table: &str,
+        owner: &str,
+        source_table: &str,
+        tbl: &dse_server::SyncTableConfig,
+    ) -> Result<()> {
+        let Ok(registered) = source.table(table) else {
+            return Ok(());
+        };
+        let meta = match source.client().table_metadata(owner, source_table).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(table = %table, error = %e, "source column type check skipped");
+                return Ok(());
+            }
+        };
+        let changes = bind_family_changes(&registered.schema, &meta);
+        if changes.is_empty() {
+            self.swap_gate.clear(table);
+            return Ok(());
+        }
+        if self.swap_gate.pending(table).is_none()
+            && self.swap_gate.may_prepare(table, std::time::Instant::now())
+        {
+            let prepared = async {
+                let fresh = source
+                    .client()
+                    .table_metadata_fresh(owner, source_table)
+                    .await?;
+                let fresh = SourceSchema::from_table_meta(
+                    &fresh,
+                    source.client().connector().timezone(),
+                    &tbl.schema_options(),
+                )?;
+                prepare_bind_family_swap(&registered.schema, &fresh)
+            }
+            .await;
+            match prepared {
+                Ok(schema) => {
+                    tracing::warn!(table = %table, changes = ?changes, "source column type change prepared; applies at the next safe point");
+                    self.swap_gate.set_pending(table, schema, changes.clone());
+                }
+                Err(e) => {
+                    tracing::warn!(table = %table, error = %e, "source column type change refused; the old schema stays");
+                    self.swap_gate.set_refused(table, e.to_string());
+                }
+            }
+        }
+        if let Some(reason) = self.swap_gate.refused(table) {
+            return Err(Error::InvalidInput(format!(
+                "{table}: source column type change refused ({reason})"
+            )));
+        }
+        let watermark = registered.watermark.clone();
+        match self.swap_gate.try_apply(table, false, |schema| {
+            source.register(table, schema, watermark);
+        }) {
+            ApplyOutcome::Applied(applied) => {
+                tracing::info!(table = %table, changes = ?applied, "source column type change applied at a job safe point");
+                Ok(())
+            }
+            ApplyOutcome::NotSafe => Err(Error::InvalidInput(format!(
+                "{table}: source column type change {changes:?} waits for the running job or \
+                 stream of the table to reach a safe point; retry the job"
+            ))),
+            ApplyOutcome::NothingPending => Err(Error::InvalidInput(format!(
+                "{table}: source column type change {changes:?} detected; preparation is rate \
+                 limited, retry the job later"
+            ))),
+        }
+    }
+
+    /// Apply `table`'s prepared change from its stream, whose job is stopped.
+    async fn apply_source_change_from_stream(&self, table: &str) -> Result<bool> {
+        let tbl = self
+            .config_repo
+            .get_table(table)
+            .await?
+            .ok_or_else(|| Error::InvalidInput(format!("unknown table '{table}'")))?
+            .item;
+        let source = self
+            .sources
+            .lock()
+            .await
+            .get(&tbl.source)
+            .cloned()
+            .ok_or_else(|| Error::InvalidInput(format!("source '{}' not loaded", tbl.source)))?;
+        let watermark = source.table(table)?.watermark;
+        Ok(matches!(
+            self.swap_gate.try_apply(table, true, |schema| {
+                source.register(table, schema, watermark);
+            }),
+            ApplyOutcome::Applied(_)
+        ))
     }
 }
 
@@ -1749,6 +1837,14 @@ impl dse_pipeline::TableConfigWatch for LoaderConfigWatch {
 
     async fn reload(&self, ctx: &PipelineContext, table: &str) -> Result<()> {
         self.loader.ensure_table_loaded(ctx, table).await
+    }
+
+    async fn pending_source_change(&self, table: &str) -> Result<Option<Vec<String>>> {
+        Ok(self.loader.swap_gate.pending_for_stream(table))
+    }
+
+    async fn apply_source_change(&self, _ctx: &PipelineContext, table: &str) -> Result<bool> {
+        self.loader.apply_source_change_from_stream(table).await
     }
 }
 
@@ -1985,10 +2081,15 @@ impl JobExecutor for PipelineJobExecutor {
                         set: Arc::clone(&self.active_cdc_streams),
                         table: spec.table.clone(),
                     };
+                    let mut busy = None;
                     if let Some(ref loader) = self.loader {
                         loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                        // A source column type change waits while the stream runs; the stream
+                        // applies it itself at a safe point (stop, apply, restart).
+                        busy = Some(loader.swap_gate().stream(&spec.table));
                     }
                     let outcome = run_job(&self.ctx, &spec, split.job_id).await;
+                    drop(busy);
                     if let Some(ref loader) = self.loader {
                         loader.evict_table(&self.ctx, &spec.table).await;
                     }
@@ -2004,16 +2105,19 @@ impl JobExecutor for PipelineJobExecutor {
                 }
                 JobAction::SwitchSource(params) => {
                     let mut slot = None;
+                    let mut busy = None;
                     if let Some(ref loader) = self.loader {
                         slot = loader.acquire_datainit_slot().await?;
                         loader
                             .ensure_table_loaded_with_mirrors(&self.ctx, &spec.table, true)
                             .await?;
+                        busy = Some(loader.swap_gate().job(&spec.table));
                         if let Some(ref target) = params.target_source {
                             loader.ensure_source_loaded(&self.ctx, target).await?;
                         }
                     }
                     let outcome = run_job(&self.ctx, &spec, split.job_id).await;
+                    drop(busy);
                     if let Some(s) = slot {
                         s.release().await;
                     }
@@ -2028,13 +2132,16 @@ impl JobExecutor for PipelineJobExecutor {
                     return Ok(outcome_row_count(&outcome.detail));
                 }
                 JobAction::RenameMetaColumns(_) => {
+                    let mut busy = None;
                     let ddl_slot = if let Some(ref loader) = self.loader {
                         loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                        busy = Some(loader.swap_gate().job(&spec.table));
                         loader.acquire_doris_ddl_slot().await?
                     } else {
                         None
                     };
                     let outcome = run_job(&self.ctx, &spec, split.job_id).await;
+                    drop(busy);
                     if let Some(s) = ddl_slot {
                         s.release().await;
                     }
@@ -2050,13 +2157,16 @@ impl JobExecutor for PipelineJobExecutor {
                 }
                 _ => {
                     let mut slot = None;
+                    let mut busy = None;
                     if let Some(ref loader) = self.loader {
                         if matches!(spec.action, JobAction::DataInit(_)) {
                             slot = loader.acquire_datainit_slot().await?;
                         }
                         loader.ensure_table_loaded(&self.ctx, &spec.table).await?;
+                        busy = Some(loader.swap_gate().job(&spec.table));
                     }
                     let outcome = run_job(&self.ctx, &spec, split.job_id).await;
+                    drop(busy);
                     if let Some(s) = slot {
                         s.release().await;
                     }

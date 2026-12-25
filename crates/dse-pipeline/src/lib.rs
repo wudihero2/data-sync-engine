@@ -24,6 +24,7 @@ pub mod probe;
 pub mod restore;
 pub mod runners;
 pub mod schema;
+pub mod schema_swap;
 pub mod source;
 pub mod stream;
 pub mod swap_receipt;
