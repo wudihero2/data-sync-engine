@@ -506,9 +506,29 @@ pub fn log_retention_schedule_name(table: &str) -> String {
     format!("{table}-log-retention")
 }
 
-/// `(name suffix, cron, window_minutes)` of the schedules created with a CDC table.
-pub const DEFAULT_RECONCILE_SCHEDULES: &[(&str, &str, u64)] =
-    &[("5m", "*/5 * * * *", 5), ("daily", "17 3 * * *", 1440)];
+/// Stable 64-bit FNV-1a of a table name (not `std`'s hasher: the value must not change
+/// between builds, it decides when a schedule fires).
+fn stable_name_hash(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `(name suffix, cron with seconds, window_minutes)` of the default Reconcile schedules of a
+/// CDC table, staggered per table so N tables do not hit Oracle and Doris in the same second:
+/// the 5-minute one fires at minute `o` of every 5 (o in 0..5) and second `s` (0..60); the daily
+/// one at a minute in 03:00-03:59 and a second, all derived from a stable hash of the name.
+pub fn default_reconcile_schedules(table: &str) -> [(&'static str, String, u64); 2] {
+    let h = stable_name_hash(table);
+    let offset = h % 5;
+    let sec = (h / 5) % 60;
+    let daily_min = (h / 300) % 60;
+    let daily_sec = (h / 18_000) % 60;
+    [
+        ("5m", format!("{sec} {offset}-59/5 * * * *"), 5),
+        ("daily", format!("{daily_sec} {daily_min} 3 * * *"), 1440),
+    ]
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleConfig {
@@ -1037,7 +1057,7 @@ impl ConfigRepo {
             return Ok(Vec::new());
         }
         let mut created = Vec::new();
-        for (suffix, cron, window) in DEFAULT_RECONCILE_SCHEDULES {
+        for (suffix, cron, window) in default_reconcile_schedules(&table.name) {
             let name = format!("{}_reconcile_{suffix}", table.name);
             if self.get_schedule(&name).await?.is_some() {
                 continue;
@@ -1046,7 +1066,7 @@ impl ConfigRepo {
                 name: name.clone(),
                 sync_table: Some(table.name.clone()),
                 job_kind: "reconcile".into(),
-                cron: (*cron).into(),
+                cron,
                 timezone: "UTC".into(),
                 misfire_policy: "skip".into(),
                 overlap_policy: "skip".into(),
@@ -1770,9 +1790,35 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        for (_, cron, _) in DEFAULT_RECONCILE_SCHEDULES {
-            assert!(next_fire(cron, "UTC", Utc::now()).is_ok(), "{cron}");
+    }
+
+    #[test]
+    fn default_reconcile_schedules_are_staggered_deterministically_and_valid() {
+        assert_eq!(
+            default_reconcile_schedules("lot_hist"),
+            default_reconcile_schedules("lot_hist")
+        );
+        let from = chrono::Utc.with_ymd_and_hms(2026, 12, 25, 0, 0, 0).unwrap();
+        let (mut fives, mut dailies) = (
+            std::collections::HashSet::new(),
+            std::collections::HashSet::new(),
+        );
+        for i in 0..300 {
+            let t = format!("tbl_{i}");
+            let [(_, five, w5), (_, daily, w1440)] = default_reconcile_schedules(&t);
+            assert_eq!((w5, w1440), (5, 1440));
+            let f1 = next_fire(&five, "UTC", from).unwrap();
+            let f2 = next_fire(&five, "UTC", f1).unwrap();
+            assert_eq!((f2 - f1).num_seconds(), 300, "{five}");
+            fives.insert((f1.timestamp() % 300) as u32);
+            let d = next_fire(&daily, "UTC", from).unwrap();
+            let secs = (d - from).num_seconds();
+            assert!((3 * 3600..4 * 3600).contains(&secs), "{daily} -> {d}");
+            dailies.insert(secs);
         }
+        // 300 tables spread over many distinct seconds (a fixed cron would give exactly 1).
+        assert!(fives.len() > 100, "5m spread: {}", fives.len());
+        assert!(dailies.len() > 200, "daily spread: {}", dailies.len());
     }
 
     #[tokio::test]

@@ -1086,6 +1086,10 @@ impl FullJob {
         }
     }
 
+    /// Note: `finalize` is handed only a lower bound (`expected_min_rows`); it cannot know the
+    /// exact written count because the chunks may have been written by other processes or by an
+    /// earlier attempt. Callers that ran every chunk themselves (`run_to_completion`, the
+    /// DataInit Full+Incr path) call [`Self::check_shadow_before_swap`] with `Exactly(n)` first.
     /// `FullFinalize`: verify shadow completeness against expected row count, acquire exclusive
     /// `WriteGate`, perform atomic shadow swap, release gate, and return backup retention record.
     pub async fn finalize(
@@ -1519,6 +1523,15 @@ impl DataInitIncrJob {
         let label = format!("DataInit {} job {}", full_cfg.table, full_cfg.job_id);
         let snapshot_rows =
             FullJob::run_all_chunks(full_cfg, &snap, &source, &raw_writer, reader, &label).await?;
+        // The shadow was just prepared empty and holds only the snapshot here, so its count
+        // must equal the rows written. After the catch-up round it cannot be compared any
+        // more (catch-up upserts add keys and soft-delete others), hence the check is here.
+        FullJob::check_shadow_before_swap(
+            full_cfg,
+            swap_target.as_ref(),
+            ShadowExpectation::Exactly(snapshot_rows),
+        )
+        .await?;
 
         // 3. Catch up Shadow from (W - overlap) to source_now
         let overlap_ms = incr_cfg.overlap_pos()?;
