@@ -1008,7 +1008,6 @@ mod backup_reconcile_tests {
 #[cfg(test)]
 mod split_retry_backoff_tests {
     use super::*;
-    use std::sync::Mutex;
     use crate::{PipelineSettings, SinkAdmin, Sinks, Stores, WallClock};
     use dse_coord_local::Clock;
     use dse_core::meta_columns::MetaColumnNames;
@@ -1018,6 +1017,7 @@ mod split_retry_backoff_tests {
     use dse_engine::{FakeDoris, MemoryNotifier};
     use dse_sink_doris::ddl::TableDdl;
     use dse_sink_doris::swap::{BackupDrop, BackupRotation};
+    use std::sync::Mutex;
 
     struct NoSecrets;
     #[async_trait::async_trait]

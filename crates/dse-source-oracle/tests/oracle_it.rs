@@ -1389,7 +1389,11 @@ async fn gss_tail_cuts_read_the_exact_row_set_with_bounded_statements() {
 
     let plans = SqlLoad::plans(&dba, after_gss.ids()).await;
     let _ = owner.execute(&format!("DROP TABLE {table} PURGE"), &[]);
-    eprintln!("GSS load diff on {} rows, {n_splits} splits, {} cuts:", want.len(), stats.subdivisions);
+    eprintln!(
+        "GSS load diff on {} rows, {n_splits} splits, {} cuts:",
+        want.len(),
+        stats.subdivisions
+    );
     for (name, d) in [("base", &base_delta), ("gss", &gss_delta)] {
         for (id, l) in &d.by_id {
             eprintln!(
@@ -1413,7 +1417,10 @@ async fn gss_tail_cuts_read_the_exact_row_set_with_bounded_statements() {
     // Only the three bound-only ROWID shapes (both, lower-only, upper-only), every one a
     // ROWID range scan, and every execution one of the statements counted above.
     let ids = after_gss.ids();
-    assert!(ids.len() <= 3, "bound-only ROWID shapes only: {after_gss:?}");
+    assert!(
+        ids.len() <= 3,
+        "bound-only ROWID shapes only: {after_gss:?}"
+    );
     assert!(
         after_gss
             .by_id
