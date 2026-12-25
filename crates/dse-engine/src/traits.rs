@@ -223,6 +223,12 @@ pub struct ApplyRequest {
     /// Optional `SERIAL_ID > P` lower bound (used during DataInit catch-up per design 8.1).
     pub min_serial_exclusive: Option<u64>,
     pub job_id: u64,
+    /// `Some((bucket, buckets))`: apply only unique keys whose key hash falls in `bucket` of
+    /// `buckets` (`0 <= bucket < buckets`). A SwitchSource rewind window is applied in several
+    /// key buckets, each over the whole window, so no statement exceeds the apply cap and no
+    /// key shows an older value in between. A key-changing `B` row belongs to its own (old)
+    /// key's bucket; its paired `U` row is joined from the whole range.
+    pub key_bucket: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

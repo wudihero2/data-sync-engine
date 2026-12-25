@@ -1157,6 +1157,7 @@ async fn run_replay_inner(
                     epoch_filter: Some(epoch),
                     min_serial_exclusive: None,
                     job_id,
+                    key_bucket: None,
                 })
                 .await;
             let _ = permit.release().await;

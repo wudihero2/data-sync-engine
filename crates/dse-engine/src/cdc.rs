@@ -41,7 +41,7 @@ mod apply_cap;
 mod idle_wake;
 pub use apply_cap::{
     APPLY_CAP_GROW_AFTER, DEFAULT_APPLY_MAX_BATCHES, DEFAULT_APPLY_MAX_ROWS,
-    MAX_APPLY_CHUNKS_PER_STEP, MAX_PERSISTED_APPLY_ENTRIES,
+    MAX_APPLY_CHUNKS_PER_STEP, MAX_APPLY_KEY_BUCKETS, MAX_PERSISTED_APPLY_ENTRIES,
 };
 pub mod time_mode;
 
@@ -1092,7 +1092,8 @@ impl CdcStreamJob {
     }
 
     /// Apply logged batches to raw in bounded chunks until caught up (see [`apply_cap`]).
-    /// `whole`: one uncapped apply to `last_batch_id` (the rewind window after a barrier).
+    /// `whole`: the rewind window after a barrier, applied up to `last_batch_id` as one key
+    /// bucket sweep (every statement covers the whole window for a share of the keys).
     async fn apply_pending_batches(&mut self, whole: bool) -> Result<bool> {
         let mut applied_any = false;
         for _ in 0..MAX_APPLY_CHUNKS_PER_STEP {
@@ -1114,16 +1115,31 @@ impl CdcStreamJob {
                 return Err(Error::StaleToken);
             }
             let from_batch = self.applied_batch_id + 1;
-            let (to_batch, single_entry) = if whole {
-                (self.last_batch_id, true)
+            let row_cap = self.apply_backlog.row_cap(self.cfg.apply_max_rows);
+            // An unfinished key bucket sweep continues; otherwise pick the next range.
+            let sweep = if let Some(sw) = self.apply_backlog.sweep() {
+                sw
+            } else if whole {
+                self.apply_backlog
+                    .start_sweep(self.applied_batch_id, self.last_batch_id, row_cap)
             } else {
-                self.apply_backlog.next_chunk(
+                let (to, single, _rows) = self.apply_backlog.next_chunk(
                     self.applied_batch_id,
                     self.last_batch_id,
                     self.cfg.apply_max_batches,
                     self.cfg.apply_max_rows,
-                )
+                );
+                if single {
+                    // One entry (a merged checkpoint entry or one huge batch) cannot be split
+                    // by batch id: above the row cap it is split by key.
+                    self.apply_backlog
+                        .start_sweep(self.applied_batch_id, to, row_cap)
+                } else {
+                    apply_cap::Sweep::plain(to)
+                }
             };
+            let to_batch = sweep.to;
+            let key_bucket = (sweep.buckets > 1).then_some((sweep.next, sweep.buckets));
             let live_req = ApplyRequest {
                 table: self.cfg.table.clone(),
                 target: RawTarget::Live,
@@ -1132,6 +1148,7 @@ impl CdcStreamJob {
                 epoch_filter: None,
                 min_serial_exclusive: None,
                 job_id: self.cfg.job_id,
+                key_bucket,
             };
             let dual = self.dual_apply.lock().map(|g| *g).unwrap_or_default();
             let shadow_req = dual.active.then(|| ApplyRequest {
@@ -1142,6 +1159,7 @@ impl CdcStreamJob {
                 epoch_filter: Some(dual.epoch),
                 min_serial_exclusive: Some(dual.min_serial_exclusive),
                 job_id: self.cfg.job_id,
+                key_bucket,
             });
             let res = apply_guarded(
                 self.raw_applier.as_ref(),
@@ -1155,20 +1173,24 @@ impl CdcStreamJob {
 
             match res {
                 Ok(()) => {
-                    self.applied_batch_id = to_batch;
-                    self.apply_backlog.applied(to_batch);
-                    self.checkpoint_dirty = true;
                     applied_any = true;
-                    if whole {
-                        break;
+                    if self.apply_backlog.bucket_done(sweep) {
+                        self.applied_batch_id = to_batch;
+                        self.apply_backlog.applied(to_batch);
+                        self.checkpoint_dirty = true;
+                        if whole {
+                            break;
+                        }
                     }
                 }
-                Err(e) if is_oom_error(&e) && !whole && self.apply_backlog.shrink(single_entry) => {
-                    // Smaller range on the next step; the stream's poll interval spaces retries.
+                Err(e) if is_oom_error(&e) && self.apply_backlog.shrink(sweep) => {
+                    // Smaller range (or more key buckets) on the next step; the stream's poll
+                    // interval spaces retries.
                     tracing::warn!(
                         table = %self.cfg.table,
                         from_batch,
                         to_batch,
+                        buckets = sweep.buckets,
                         level = self.apply_backlog.level(),
                         "apply hit Doris memory limit; halving the apply range"
                     );
@@ -1518,6 +1540,7 @@ mod tests {
             epoch_filter: None,
             min_serial_exclusive: None,
             job_id: 1,
+            key_bucket: None,
         }
     }
 

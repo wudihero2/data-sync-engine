@@ -66,6 +66,75 @@ pub struct ClusterSlotConfig {
     pub ttl: Duration,
 }
 
+/// Largest stored slot count [`resolve_scope_limit`] probes for.
+pub const MAX_PROBED_SCOPE_LIMIT: usize = 1024;
+
+/// Stored slot count per `(limiter, scope)` when it differs from this worker's configured one.
+fn scope_limit_overrides() -> &'static std::sync::Mutex<HashMap<(usize, String), usize>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<(usize, String), usize>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+fn limiter_key(cfg: &ClusterSlotConfig, scope: &str) -> (usize, String) {
+    (
+        Arc::as_ptr(&cfg.limiter) as *const () as usize,
+        scope.to_string(),
+    )
+}
+
+/// The slot count to ask for: the stored one learned after a mismatch, else `configured`.
+fn effective_scope_limit(cfg: &ClusterSlotConfig, scope: &str, configured: usize) -> usize {
+    let effective = scope_limit_overrides()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&limiter_key(cfg, scope)).copied())
+        .unwrap_or(configured);
+    crate::metrics::set_cluster_slot_limit(scope, configured, effective);
+    effective
+}
+
+/// The limiter refused `tried` (this worker's `configured` count, or a stored count learned
+/// earlier that has changed since) because the scope holds another slot count. Find the stored
+/// count (every limiter answers `Conflict` for any other count), remember it, warn, and return
+/// it with the slot the matching probe may already have granted. Costs at most
+/// [`MAX_PROBED_SCOPE_LIMIT`] limiter calls once per worker and scope, nearest counts first.
+async fn resolve_scope_limit(
+    cfg: &ClusterSlotConfig,
+    scope: &str,
+    configured: usize,
+    tried: usize,
+    ttl: Duration,
+) -> Result<(usize, Option<Lease>)> {
+    let mut candidates: Vec<usize> = (1..=MAX_PROBED_SCOPE_LIMIT)
+        .filter(|&n| n != tried)
+        .collect();
+    candidates.sort_by_key(|&n| (n.abs_diff(tried), n));
+    for n in candidates {
+        match cfg.limiter.acquire(scope, &cfg.owner, n, ttl).await {
+            Ok(granted) => {
+                tracing::warn!(
+                    scope,
+                    configured,
+                    stored = n,
+                    "concurrency scope was registered with another slot count; using the stored \
+                     count (set the same limit on every worker)"
+                );
+                if let Ok(mut m) = scope_limit_overrides().lock() {
+                    m.insert(limiter_key(cfg, scope), n);
+                }
+                crate::metrics::set_cluster_slot_limit(scope, configured, n);
+                return Ok((n, granted));
+            }
+            Err(Error::Conflict) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::InvalidInput(format!(
+        "concurrency scope {scope} holds a slot count above {MAX_PROBED_SCOPE_LIMIT}"
+    )))
+}
+
 /// Held distributed [`ConcurrencyLimiter`] slot with background lease renewal and release-on-drop.
 pub struct ClusterSlotGuard {
     limiter: Arc<dyn ConcurrencyLimiter>,
@@ -81,9 +150,21 @@ impl ClusterSlotGuard {
         let ttl = cfg.ttl.max(Duration::from_millis(200));
         let mut backoff_ms: u64 = 50;
         let mut attempt: u64 = 0;
+        let configured = limit;
+        let mut limit = effective_scope_limit(cfg, scope, configured);
         let lease = loop {
-            if let Some(lease) = cfg.limiter.acquire(scope, &cfg.owner, limit, ttl).await? {
-                break lease;
+            match cfg.limiter.acquire(scope, &cfg.owner, limit, ttl).await {
+                Ok(Some(lease)) => break lease,
+                Ok(None) => {}
+                // The scope was registered with another slot count (a rolling config change,
+                // or one worker configured differently): use the stored count, never fail.
+                Err(Error::Conflict) => {
+                    match resolve_scope_limit(cfg, scope, configured, limit, ttl).await? {
+                        (_, Some(lease)) => break lease,
+                        (stored, None) => limit = stored,
+                    }
+                }
+                Err(e) => return Err(e),
             }
             attempt = attempt.saturating_add(1);
             // Deterministic lightweight jitter in [0.75, 1.25] of backoff_ms.
@@ -2597,5 +2678,48 @@ mod tests {
         for s in held {
             s.release().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod cluster_slot_limit_tests {
+    use super::*;
+    use dse_coord_local::Local;
+
+    /// A worker whose configured slot count differs from the one stored for the scope adopts
+    /// the stored count, logs it once and shows both on the `dse_cluster_slot_limit` gauge.
+    #[tokio::test]
+    async fn mismatched_scope_limit_adopts_the_stored_count_and_sets_the_gauge() {
+        const SCOPE: &str = "test:slot-limit-mismatch";
+        let local = Arc::new(Local::default());
+        let cfg = |owner: &str| ClusterSlotConfig {
+            limiter: Arc::clone(&local) as _,
+            owner: owner.into(),
+            ttl: Duration::from_secs(30),
+        };
+        let first = ClusterSlotGuard::acquire(&cfg("a"), SCOPE, 1)
+            .await
+            .unwrap();
+        assert_eq!(crate::metrics::cluster_slot_limit(SCOPE), Some((1, 1)));
+        // Configured 4, stored 1: waits for the one slot instead of failing.
+        let b = cfg("b");
+        let waiter = tokio::spawn(async move { ClusterSlotGuard::acquire(&b, SCOPE, 4).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!waiter.is_finished(), "only the stored single slot exists");
+        assert_eq!(crate::metrics::cluster_slot_limit(SCOPE), Some((4, 1)));
+        first.release().await;
+        let second = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        second.release().await;
+        let text = crate::metrics::WorkerMetrics::new("w").render_prometheus();
+        assert!(
+            text.contains(&format!(
+                "dse_cluster_slot_limit{{scope=\"{SCOPE}\",kind=\"effective\"}} 1"
+            )),
+            "{text}"
+        );
     }
 }

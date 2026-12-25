@@ -54,6 +54,7 @@ fn apply_all(table: &str) -> ApplyRequest {
         epoch_filter: None,
         min_serial_exclusive: None,
         job_id: 1,
+        key_bucket: None,
     }
 }
 

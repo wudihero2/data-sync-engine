@@ -209,6 +209,7 @@ async fn log_accepts_rows_from_any_date() {
             epoch_filter: None,
             min_serial_exclusive: None,
             job_id: 1,
+            key_bucket: None,
         };
         applier.apply_log_to_raw(&req).await.unwrap();
         fake.apply_log_to_raw(&req).await.unwrap();
@@ -321,6 +322,7 @@ async fn log_sink_queries_and_raw_v_match_fake() {
             epoch_filter: Some(1),
             min_serial_exclusive: None,
             job_id: 1,
+            key_bucket: None,
         };
         applier.apply_log_to_raw(&req).await.unwrap();
         fake.apply_log_to_raw(&req).await.unwrap();

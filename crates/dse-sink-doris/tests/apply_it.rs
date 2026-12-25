@@ -34,6 +34,7 @@ fn req(table: &str, from: u64, to: u64) -> ApplyRequest {
         epoch_filter: None,
         min_serial_exclusive: None,
         job_id: 9,
+        key_bucket: None,
     }
 }
 

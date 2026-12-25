@@ -18,12 +18,31 @@
 //! `max(cap, backlog / MAX_PERSISTED_APPLY_ENTRIES)` rows after a restart (500,000 rows per
 //! statement up to a backlog of 128 million rows).
 //!
-//! Two applies are not capped:
+//! Some ranges cannot be split by batch id:
 //!
-//! - the first apply after a SwitchSource rewind barrier clears: the whole rewind window must
-//!   land in one statement or raw would show older values in between (see `crate::switch`);
-//! - a backlog restored from a checkpoint written before this list existed (one apply, as
-//!   before; the next checkpoint carries the list).
+//! - the SwitchSource rewind window after its barrier is reached. The new epoch's `seq` is
+//!   higher than anything the old epoch wrote, so applying the window in batch-id chunks would
+//!   let an early chunk overwrite a key's current value with an older one from the window until
+//!   a later chunk lands (a transient regression readers can see; see `crate::switch`);
+//! - one entry larger than the row cap (a merged checkpoint entry, whose inner batch ids are
+//!   not known any more, or one huge batch).
+//!
+//! These are applied as a **key bucket sweep** ([`Sweep`]): `buckets` statements over the same
+//! batch range, statement `i` covering only unique keys whose hash falls in bucket `i`
+//! (`ApplyRequest::key_bucket`). Each key sees the whole range in one statement, so it moves
+//! from its old value straight to its final one, and a statement covers about
+//! `rows / buckets` rows. `buckets = ceil(3 x rows / row cap)` ([`KEY_BUCKET_HEADROOM`]: a
+//! bucket can take three times its average share and still fit the cap; one hot key's rows always
+//! share one bucket, so the bound assumes no key holds more than a third of a cap of changes;
+//! it is a hash-based bound, not a hard one, and `MEM_LIMIT_EXCEEDED` doubling is the backstop), at most
+//! [`MAX_APPLY_KEY_BUCKETS`]; a `MEM_LIMIT_EXCEEDED` doubles it and restarts the sweep (a
+//! re-applied key gets the same value). The rewind barrier is cleared only after the last
+//! bucket commits. Every bucket reads the whole range from `log` again, so a sweep reads
+//! `buckets x rows` log rows; the bound is on each statement's memory, not on the total scan.
+//!
+//! One apply is still unbounded: a backlog restored from a checkpoint written before this
+//! list existed (its row count is unknown; one apply, as before; the next checkpoint carries
+//! the list).
 
 use std::collections::VecDeque;
 
@@ -37,11 +56,40 @@ pub const APPLY_CAP_GROW_AFTER: u32 = 8;
 pub const APPLY_CAP_MAX_LEVEL: u32 = 20;
 /// Most apply statements in one step.
 pub const MAX_APPLY_CHUNKS_PER_STEP: usize = 16;
+/// Key buckets per row cap: `buckets = ceil(HEADROOM x rows / row cap)`, so a bucket with
+/// three times its average share of rows still fits the cap (rows clump per key, which makes
+/// bucket sizes vary more than a plain hash of rows would).
+pub const KEY_BUCKET_HEADROOM: u64 = 3;
+/// Most key buckets of one sweep (a sweep reads its range this many times at most).
+pub const MAX_APPLY_KEY_BUCKETS: u32 = 256;
 /// Most unapplied-batch entries kept in memory before adjacent ones merge.
 pub const MAX_TRACKED_APPLY_ENTRIES: usize = 65_536;
 /// Most unapplied-batch entries saved in a checkpoint (about 10 KB of JSON, only while a
 /// backlog exists).
 pub const MAX_PERSISTED_APPLY_ENTRIES: usize = 256;
+
+/// One apply range: `applied + 1 ..= to`, split into `buckets` key buckets (1: no split),
+/// of which `next` is applied next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sweep {
+    pub to: u64,
+    pub buckets: u32,
+    pub next: u32,
+    /// The range is one entry (or the rewind window): halving can only add key buckets.
+    pub single: bool,
+}
+
+impl Sweep {
+    /// A plain range of several entries, applied in one statement.
+    pub fn plain(to: u64) -> Self {
+        Self {
+            to,
+            buckets: 1,
+            next: 0,
+            single: false,
+        }
+    }
+}
 
 /// Logged-but-unapplied batches and the current apply cap.
 #[derive(Debug, Default)]
@@ -54,6 +102,8 @@ pub(crate) struct ApplyBacklog {
     /// Caps are `max >> level`.
     level: u32,
     clean_applies: u32,
+    /// The key bucket sweep in progress, if any.
+    sweep: Option<Sweep>,
 }
 
 /// Merge adjacent entries pairwise until at most `max` remain (row counts add up, the last
@@ -108,21 +158,82 @@ impl ApplyBacklog {
         self.level
     }
 
-    /// The end of the next apply after `applied`, at most `last`, and whether it is a single
-    /// entry (which no halving can split).
+    /// Rows per apply statement at the current halving level.
+    pub fn row_cap(&self, max_rows: u64) -> u64 {
+        (max_rows.max(1) >> self.level).max(1)
+    }
+
+    /// Logged rows in `applied + 1 ..= to`, `None` when part of it has no list (legacy).
+    pub fn rows_through(&self, applied: u64, to: u64) -> Option<u64> {
+        if self.legacy_through > applied {
+            return None;
+        }
+        let covered = self.tracked.back().map_or(applied, |&(id, _)| id);
+        if to > covered {
+            return None;
+        }
+        Some(
+            self.tracked
+                .iter()
+                .filter(|&&(id, _)| id > applied && id <= to)
+                .map(|&(_, r)| r)
+                .fold(0u64, u64::saturating_add),
+        )
+    }
+
+    /// The key bucket sweep in progress.
+    pub fn sweep(&self) -> Option<Sweep> {
+        self.sweep
+    }
+
+    /// Start a key bucket sweep over `applied + 1 ..= to` with `ceil(rows / row_cap)` buckets
+    /// (1 when the row count is unknown).
+    pub fn start_sweep(&mut self, applied: u64, to: u64, row_cap: u64) -> Sweep {
+        let buckets = self
+            .rows_through(applied, to)
+            .map_or(1, |rows| {
+                rows.saturating_mul(KEY_BUCKET_HEADROOM)
+                    .div_ceil(row_cap.max(1))
+            })
+            .clamp(1, u64::from(MAX_APPLY_KEY_BUCKETS)) as u32;
+        let sw = Sweep {
+            to,
+            buckets,
+            next: 0,
+            single: true,
+        };
+        self.sweep = (buckets > 1).then_some(sw);
+        sw
+    }
+
+    /// Bucket `sw.next` committed; `true` when the whole range is applied.
+    pub fn bucket_done(&mut self, sw: Sweep) -> bool {
+        if sw.next + 1 >= sw.buckets {
+            self.sweep = None;
+            return true;
+        }
+        self.sweep = Some(Sweep {
+            next: sw.next + 1,
+            ..sw
+        });
+        false
+    }
+
+    /// The end of the next apply after `applied`, at most `last`, whether it is a single
+    /// entry (which only a key bucket sweep can split) and its logged rows (`None`: unknown).
     pub fn next_chunk(
         &mut self,
         applied: u64,
         last: u64,
         max_batches: u64,
         max_rows: u64,
-    ) -> (u64, bool) {
+    ) -> (u64, bool, Option<u64>) {
         while self.tracked.front().is_some_and(|&(id, _)| id <= applied) {
             self.tracked.pop_front();
         }
         if self.legacy_through > applied || self.tracked.front().is_none_or(|&(id, _)| id > last) {
             // No list for this part of the backlog: one apply, as before.
-            return (last, true);
+            return (last, true, None);
         }
         let cap_batches = (max_batches.max(1) >> self.level).max(1);
         let cap_rows = (max_rows.max(1) >> self.level).max(1);
@@ -135,13 +246,16 @@ impl ApplyBacklog {
             rows = rows.saturating_add(r);
             end = id;
         }
-        (end, n == 1)
+        (end, n == 1, Some(rows))
     }
 
     /// The apply through `to_batch` committed.
     pub fn applied(&mut self, to_batch: u64) {
         while self.tracked.front().is_some_and(|&(id, _)| id <= to_batch) {
             self.tracked.pop_front();
+        }
+        if self.sweep.is_some_and(|sw| sw.to <= to_batch) {
+            self.sweep = None;
         }
         if self.legacy_through <= to_batch {
             self.legacy_through = 0;
@@ -155,11 +269,24 @@ impl ApplyBacklog {
         }
     }
 
-    /// The apply hit Doris `MEM_LIMIT_EXCEEDED`: halve the caps. `false` when the chunk was a
-    /// single entry already (nothing smaller to try) and the error must surface.
-    pub fn shrink(&mut self, single_entry: bool) -> bool {
+    /// The apply of `sw` hit Doris `MEM_LIMIT_EXCEEDED`. A range of several entries halves
+    /// the caps; a single entry or a sweep doubles its key buckets and restarts. `false` when
+    /// nothing smaller is left to try and the error must surface.
+    pub fn shrink(&mut self, sw: Sweep) -> bool {
         self.clean_applies = 0;
-        if single_entry || self.level >= APPLY_CAP_MAX_LEVEL {
+        if sw.single || sw.buckets > 1 {
+            if sw.buckets >= MAX_APPLY_KEY_BUCKETS {
+                return false;
+            }
+            self.sweep = Some(Sweep {
+                buckets: (sw.buckets * 2).min(MAX_APPLY_KEY_BUCKETS),
+                next: 0,
+                single: true,
+                ..sw
+            });
+            return true;
+        }
+        if self.level >= APPLY_CAP_MAX_LEVEL {
             return false;
         }
         self.level += 1;
@@ -177,12 +304,18 @@ mod tests {
         for i in 1..=10 {
             b.logged(1_000 + i, 100);
         }
-        assert_eq!(b.next_chunk(1_000, 1_010, 4, 1_000_000), (1_004, false));
-        assert_eq!(b.next_chunk(1_004, 1_010, 100, 250), (1_006, false));
+        assert_eq!(
+            b.next_chunk(1_000, 1_010, 4, 1_000_000),
+            (1_004, false, Some(400))
+        );
+        assert_eq!(
+            b.next_chunk(1_004, 1_010, 100, 250),
+            (1_006, false, Some(200))
+        );
         // A single batch larger than the row cap still goes alone.
         let mut big = ApplyBacklog::restored(0, 0, &[]);
         big.logged(5, 10_000);
-        assert_eq!(big.next_chunk(0, 5, 4, 10), (5, true));
+        assert_eq!(big.next_chunk(0, 5, 4, 10), (5, true, Some(10_000)));
     }
 
     #[test]
@@ -206,10 +339,13 @@ mod tests {
         assert_eq!(saved.last().unwrap().0, 1_000);
         assert!(saved.first().unwrap().0 > 100);
         let mut r = ApplyBacklog::restored(100, 1_000, &saved);
-        let (to, _) = r.next_chunk(100, 1_000, 4, 1_000_000);
+        let (to, _, _) = r.next_chunk(100, 1_000, 4, 1_000_000);
         assert!(to > 100 && to < 1_000);
         let mut legacy = ApplyBacklog::restored(100, 1_000, &[]);
-        assert_eq!(legacy.next_chunk(100, 1_000, 4, 1_000_000), (1_000, true));
+        assert_eq!(
+            legacy.next_chunk(100, 1_000, 4, 1_000_000),
+            (1_000, true, None)
+        );
         legacy.applied(1_000);
         assert_eq!(legacy.legacy_through, 0);
     }
@@ -221,11 +357,10 @@ mod tests {
             b.logged(i, 1);
         }
         assert_eq!(b.next_chunk(0, 64, 32, 1_000).0, 32);
-        assert!(b.shrink(false));
+        assert!(b.shrink(Sweep::plain(32)));
         assert_eq!(b.next_chunk(0, 64, 32, 1_000).0, 16);
-        assert!(b.shrink(false));
+        assert!(b.shrink(Sweep::plain(16)));
         assert_eq!(b.next_chunk(0, 64, 32, 1_000).0, 8);
-        assert!(!b.shrink(true), "one entry cannot shrink");
         for k in 0..APPLY_CAP_GROW_AFTER {
             b.applied(u64::from(k) + 1);
         }
@@ -243,5 +378,37 @@ mod tests {
             b.tracked.iter().map(|x| x.1).sum::<u64>(),
             MAX_TRACKED_APPLY_ENTRIES as u64 + 10
         );
+    }
+
+    #[test]
+    fn oversized_single_entry_and_rewind_split_into_key_buckets() {
+        // A merged checkpoint entry of 10,000 rows with a 1,000-row cap: 30 buckets.
+        let mut b = ApplyBacklog::restored(0, 50, &[(50, 10_000)]);
+        let (to, single, rows) = b.next_chunk(0, 50, 32, 1_000);
+        assert_eq!((to, single, rows), (50, true, Some(10_000)));
+        let sw = b.start_sweep(0, to, b.row_cap(1_000));
+        assert_eq!((sw.buckets, sw.next), (30, 0));
+        assert!(!b.bucket_done(sw));
+        let sw = b.sweep().unwrap();
+        assert_eq!(sw.next, 1);
+        // OOM: twice the buckets, from the start.
+        assert!(b.shrink(sw));
+        let sw = b.sweep().unwrap();
+        assert_eq!((sw.buckets, sw.next), (60, 0));
+        let mut sw = sw;
+        for _ in 0..59 {
+            assert!(!b.bucket_done(sw));
+            sw = b.sweep().unwrap();
+        }
+        assert!(b.bucket_done(sw));
+        assert!(b.sweep().is_none());
+        // Bounded number of buckets; at the bound OOM surfaces.
+        let mut huge = ApplyBacklog::restored(0, 9, &[(9, u64::MAX / 2)]);
+        let sw = huge.start_sweep(0, 9, 1);
+        assert_eq!(sw.buckets, MAX_APPLY_KEY_BUCKETS);
+        assert!(!huge.shrink(sw));
+        // Unknown row count (legacy): one statement.
+        let mut legacy = ApplyBacklog::restored(0, 9, &[]);
+        assert_eq!(legacy.start_sweep(0, 9, 1).buckets, 1);
     }
 }

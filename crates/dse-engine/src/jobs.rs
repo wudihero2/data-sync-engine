@@ -862,6 +862,7 @@ impl DataInitCdcSession {
                             epoch_filter: Some(self.epoch),
                             min_serial_exclusive: Some(self.captured_p),
                             job_id: self.cfg.job_id,
+                            key_bucket: None,
                         })
                         .await?;
                 }
@@ -901,6 +902,7 @@ impl DataInitCdcSession {
                             epoch_filter: Some(self.epoch),
                             min_serial_exclusive: Some(self.captured_p),
                             job_id: self.cfg.job_id,
+                            key_bucket: None,
                         })
                         .await
                         .map(|_| ())
@@ -952,6 +954,7 @@ impl DataInitCdcSession {
                             epoch_filter: Some(self.epoch),
                             min_serial_exclusive: Some(self.captured_p),
                             job_id: self.cfg.job_id,
+                            key_bucket: None,
                         })
                         .await;
                     let _ = permit.release().await;

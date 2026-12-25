@@ -207,6 +207,7 @@ async fn rewind_live(
             epoch_filter: Some(epoch),
             min_serial_exclusive,
             job_id,
+            key_bucket: None,
         })
         .await;
     let _ = permit.release().await;
@@ -519,6 +520,7 @@ async fn steps(
         epoch_filter: Some(epoch),
         min_serial_exclusive: serial_filter(time_mode, p),
         job_id,
+        key_bucket: None,
     };
     let latest = log.max_batch_id(table).await?;
     if latest > 0 {

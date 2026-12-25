@@ -262,6 +262,13 @@ fn log_filter(b: &TableBinding, req: &ApplyRequest) -> Result<String> {
             req.batch_id_from, req.batch_id_to
         )));
     }
+    if let Some((bucket, buckets)) = req.key_bucket
+        && (buckets == 0 || bucket >= buckets)
+    {
+        return Err(Error::InvalidInput(format!(
+            "key bucket {bucket} of {buckets} is out of range"
+        )));
+    }
     let mut f = format!(
         "l.{} BETWEEN {} AND {}",
         b.meta(MetaColumn::BatchId)?,
@@ -338,6 +345,21 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
         .chain(std::iter::once(format!("`{EXTRACTED_ALIAS}`")))
         .collect();
     let key_aliases: Vec<String> = schema.key_indices().into_iter().map(src_alias).collect();
+    // `key_bucket`: keep only keys hashing into one bucket (rewind replay split by key; see
+    // `ApplyRequest::key_bucket`). NULL key parts hash as '' (same bucket, never dropped).
+    let bucket = |t: &str| -> String {
+        match req.key_bucket {
+            None => String::new(),
+            Some((bucket, buckets)) => format!(
+                " AND PMOD(CAST(murmur_hash3_32({}) AS BIGINT), {buckets}) = {bucket}",
+                key_aliases
+                    .iter()
+                    .map(|a| format!("IFNULL(CAST({t}.{a} AS STRING), '')"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    };
 
     // I / U / D: one winner per key by seq; duplicates resolved toward the latest write.
     let (del_ops, win_ops) = if time_mode {
@@ -351,13 +373,14 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
     let winners = format!(
         "SELECT {}, IF(w.`__dse_op` {del_ops}, 1, 0) AS `__dse_del` FROM (\
          SELECT x.*, ROW_NUMBER() OVER (PARTITION BY {} ORDER BY x.`__dse_seq` DESC, x.`__dse_batch` DESC, x.`__dse_log_id` DESC) AS `__dse_win` \
-         FROM base x WHERE {win_ops}) w WHERE w.`__dse_win` = 1",
+         FROM base x WHERE {win_ops}{}) w WHERE w.`__dse_win` = 1",
         pick("w", &all_aliases),
         key_aliases
             .iter()
             .map(|a| format!("x.{a}"))
             .collect::<Vec<_>>()
             .join(", "),
+        bucket("x"),
     );
     // B rows whose key differs from the paired U row: tombstone the old key.
     let same_key = key_aliases
@@ -368,10 +391,11 @@ pub fn apply_sql(b: &TableBinding, req: &ApplyRequest, stamp: &ApplyStamp) -> Re
     let tombstones = format!(
         "SELECT {}, 1 AS `__dse_del` FROM ({}) bb JOIN ({}) uu \
          ON bb.`__dse_epoch` = uu.`__dse_epoch` AND bb.`__dse_serial` = uu.`__dse_serial` AND uu.`__dse_dup` = 1 \
-         WHERE bb.`__dse_dup` = 1 AND NOT ({same_key})",
+         WHERE bb.`__dse_dup` = 1 AND NOT ({same_key}){}",
         pick("bb", &all_aliases),
         dedup("b", "B", time_mode),
         dedup("u", "U", time_mode),
+        bucket("bb"),
     );
 
     let mut columns: Vec<String> = schema
@@ -536,6 +560,7 @@ mod tests {
             epoch_filter: None,
             min_serial_exclusive: None,
             job_id: 7,
+            key_bucket: None,
         }
     }
     fn stamp() -> ApplyStamp {
@@ -608,6 +633,38 @@ mod tests {
             "SELECT COUNT(*) FROM `log`.`lot` l WHERE l.`chg_batch` BETWEEN 10 AND 20 \
              AND l.`chg_epoch` = 2 AND l.`chg_serial` > 99"
         );
+    }
+
+    /// A rewind replay split by key: the bucket predicate filters the winners by their key
+    /// and the key-change tombstones by the old (`B`) key; the `U` side stays unfiltered.
+    #[test]
+    fn key_bucket_filters_winners_and_tombstones_by_key() {
+        let b = TableBinding::new(lot_schema("lot"), "log", "raw");
+        let mut r = req();
+        r.key_bucket = Some((3, 8));
+        let sql = apply_sql(&b, &r, &stamp()).unwrap();
+        assert_eq!(
+            sql.matches("PMOD(CAST(murmur_hash3_32(").count(),
+            2,
+            "{sql}"
+        );
+        assert!(
+            sql.contains("AS BIGINT), 8) = 3) w WHERE w.`__dse_win` = 1"),
+            "{sql}"
+        );
+        assert!(sql.contains("IFNULL(CAST(x."), "{sql}");
+        assert!(sql.contains("IFNULL(CAST(bb."), "{sql}");
+        assert!(!sql.contains("IFNULL(CAST(uu."), "{sql}");
+        // Without a bucket the statement is unchanged (golden tests).
+        assert!(
+            !apply_sql(&b, &req(), &stamp())
+                .unwrap()
+                .contains("murmur_hash3_32")
+        );
+        for bad in [(0, 0), (8, 8)] {
+            r.key_bucket = Some(bad);
+            assert!(apply_sql(&b, &r, &stamp()).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -783,6 +840,7 @@ mod tests {
             epoch_filter: None,
             min_serial_exclusive: None,
             job_id: 9,
+            key_bucket: None,
         };
         let mut exec = RecordingExec {
             statements: Vec::new(),

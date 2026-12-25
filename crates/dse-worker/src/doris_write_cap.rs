@@ -399,6 +399,54 @@ mod tests {
         );
     }
 
+    /// GA-L7 during a rolling config change: worker A registered `doris:write` with 2 slots,
+    /// worker B is configured with 5. B's writes do not fail; it adopts the stored count, so
+    /// the cluster never runs more than 2 loads at once.
+    #[tokio::test]
+    async fn mismatched_worker_limits_use_the_stored_count_and_never_fail() {
+        let local = Arc::new(Local::default());
+        let doris = Arc::new(CountingDoris::default());
+        let worker = |name: &str, limit: usize| {
+            let slots = DorisWriteSlots::with_holds(
+                ClusterSlotConfig {
+                    limiter: Arc::clone(&local) as _,
+                    owner: name.into(),
+                    ttl: Duration::from_secs(30),
+                },
+                limit,
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            );
+            Arc::new(CappedLogSink::new(Arc::clone(&doris) as _, slots)) as Arc<dyn LogSink>
+        };
+        let a = worker("worker-a", 2);
+        let b = worker("worker-b", 5);
+        a.write_log(&empty_batch(1)).await.unwrap();
+        let mut tasks = Vec::new();
+        for (i, sink) in [a, b].into_iter().enumerate() {
+            for t in 0..4u64 {
+                let sink = Arc::clone(&sink);
+                tasks.push(tokio::spawn(async move {
+                    for k in 0..3u64 {
+                        sink.write_log(&empty_batch(i as u64 * 100 + t * 10 + k))
+                            .await
+                            .expect("a limit mismatch never fails a write");
+                    }
+                }));
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            for t in tasks {
+                t.await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(doris.done.load(Ordering::SeqCst), 1 + 2 * 4 * 3);
+        let peak = doris.peak.load(Ordering::SeqCst);
+        assert!(peak <= 2, "peak {peak} above the stored count 2");
+    }
+
     /// The default fits the per-worker Stream Load transaction budget.
     #[test]
     fn default_cap_is_within_one_worker_budget() {
