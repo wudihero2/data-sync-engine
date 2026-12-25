@@ -14,6 +14,8 @@ serde_json.workspace = true
 
 [dev-dependencies]
 dse-dq = { path = "../dse-dq" }
+dse-jobs = { path = "../dse-jobs" }
+chrono.workspace = true
 dse-core = { path = "../dse-core", features = ["conformance"] }
 tempfile = "3"
 

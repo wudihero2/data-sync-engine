@@ -131,12 +131,16 @@ pub async fn reconcile(
             range: compared,
             width: req.bucket_size,
         };
+        // Safe point: before the first digest round (read-only).
+        dse_core::check_cancelled("reconcile before its first round")?;
         let diffs = run.digest(&[top]).await?;
         run.rep.buckets = top.buckets();
         run.rep.matched_buckets = top.buckets() - diffs.len() as u64;
         run.rep.matched = complement(compared, diffs.iter().map(|d| d.range));
         let mut work = diffs;
         while !work.is_empty() {
+            // Safe point: between rounds (read-only; nothing is saved before the end).
+            dse_core::check_cancelled("reconcile between rounds")?;
             work = run.round(work).await?;
         }
     }

@@ -70,6 +70,16 @@ fn non_cdc_retry_delay(split_id: u64, attempt: u32) -> Duration {
 
 /// Steady-state rebalance interval: 15–30 s jittered under production `renew_interval >= 5 s`,
 /// scaling proportionally for fast test configs (`renew_interval < 5 s`).
+/// Interval of the cancel-request poll (`DSE_CANCEL_POLL_INTERVAL_MS`, default 5 s, min 100 ms).
+fn cancel_poll_interval() -> Duration {
+    std::env::var("DSE_CANCEL_POLL_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(dse_jobs::cancel::DEFAULT_CANCEL_POLL_INTERVAL, |ms| {
+            Duration::from_millis(ms.max(100))
+        })
+}
+
 fn rebalance_next_interval(worker_id: &str, renew_interval: Duration, seq: u64) -> Duration {
     let seed = worker_id
         .bytes()
@@ -1263,8 +1273,29 @@ impl RunningWorker {
                 }
             })
         };
+        // Cooperative cancel (`dse_jobs::cancel`): one batched read of the cancel records of
+        // this worker's running jobs per interval, none while nothing runs.
+        let cancel_watcher = dse_jobs::CancelWatcher::new(Arc::clone(&stores.config_store));
+        let cancel_task = {
+            let watcher = cancel_watcher.clone();
+            let shutdown = shutdown.clone();
+            let shutdown_notify = Arc::clone(&shutdown_notify);
+            let interval = cancel_poll_interval();
+            tokio::spawn(async move {
+                while !shutdown.is_shutdown() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = shutdown_notify.notified() => break,
+                    }
+                    if let Err(e) = watcher.poll_once().await {
+                        warn!(error = %e, "cancel request poll failed; retrying next interval");
+                    }
+                }
+            })
+        };
         let reader_tasks = {
             let dispatch_bounced = Arc::clone(&bounced);
+            let dispatch_cancel = cancel_watcher.clone();
             let dispatch_streams = Arc::clone(&running_streams);
             let dispatch_handoffs = Arc::clone(&recent_handoffs);
             let dispatch_accept = Arc::clone(&accept_hint);
@@ -1362,6 +1393,7 @@ impl RunningWorker {
                         let active_work_leases = Arc::clone(&dispatch_work_leases);
                         let work_lease_notify = Arc::clone(&dispatch_work_notify);
                         let non_cdc_failures = Arc::clone(&dispatch_failures);
+                        let cancel_watcher = dispatch_cancel.clone();
                         active.spawn(async move {
                             let _permit = permit;
                             // Long-running CdcStream splits bound their own per-operation
@@ -1388,12 +1420,33 @@ impl RunningWorker {
                                 }
                             }
 
+                            // Every one-shot job runs in its cancel scope; job loops stop at
+                            // safe points once the token is set (CDC streams are not cancelled).
+                            // Registered before the slot wait: a job cancelled while queued
+                            // (or while waiting for a slot) ends without slots or any work.
+                            let cancel_reg = if is_cdc_stream {
+                                None
+                            } else {
+                                Some(cancel_watcher.register(item.split.id).await)
+                            };
+                            let cancel_token = cancel_reg
+                                .as_ref()
+                                .map(dse_jobs::cancel::CancelRegistration::token)
+                                .unwrap_or_default();
+                            let stops_before_start =
+                                dse_jobs::cancel::cancel_stops_before_start(&item.split);
+                            let cancelled_before_start =
+                                || stops_before_start && cancel_token.stops_job();
+
                             let mut ora_slot = None;
                             let mut dor_slot = None;
                             if !is_cdc_stream {
                                 let acquired = loop {
                                     if shutdown.is_shutdown() {
                                         break false;
+                                    }
+                                    if cancelled_before_start() {
+                                        break true;
                                     }
                                     let ora = match stores
                                         .concurrency_limiter
@@ -1481,13 +1534,72 @@ impl RunningWorker {
                             let job_kind = job_kind_for_split(&item.split);
                             let job_started = Instant::now();
                             metrics.inc_jobs_running();
-                            // Oracle sessions of this job report MODULE 'dse', ACTION
-                            // '<job kind>' and CLIENT_IDENTIFIER '<worker id>'.
-                            let label = SessionLabel::new(job_kind, &worker_id);
-                            let res =
-                                with_session_label(label, executor.execute_split(&item.split))
-                                    .await;
+                            let res = if cancelled_before_start() {
+                                Err(Error::Cancelled(format!(
+                                    "{}; stopped before the job started",
+                                    cancel_token.reason().unwrap_or_default()
+                                )))
+                            } else {
+                                // Oracle sessions of this job report MODULE 'dse', ACTION
+                                // '<job kind>' and CLIENT_IDENTIFIER '<worker id>'.
+                                let label = SessionLabel::new(job_kind, &worker_id);
+                                with_session_label(
+                                    label,
+                                    cancel_token.clone().scope(executor.execute_split(&item.split)),
+                                )
+                                .await
+                            };
                             let job_elapsed = job_started.elapsed();
+                            // Any failure after a cancel request ends the job as cancelled: it
+                            // must not be retried even if a layer wrapped the error. Not past the
+                            // point of no return (a sealed token, a committed swap): that error
+                            // keeps its own retryability so swap recovery finishes the job.
+                            let res = match res {
+                                Err(e)
+                                    if cancel_token.stops_job()
+                                        && !matches!(e, Error::Cancelled(_)) =>
+                                {
+                                    Err(Error::Cancelled(format!(
+                                        "{}; ended with: {e}",
+                                        cancel_token.reason().unwrap_or_default()
+                                    )))
+                                }
+                                other => other,
+                            };
+                            // A sealed job that failed with a retryable error keeps its request:
+                            // the retry runs swap recovery, and stops if no swap happened.
+                            let retry_pending = cancel_token.is_sealed()
+                                && matches!(
+                                    res,
+                                    Err(Error::Backend(_)
+                                        | Error::Busy
+                                        | Error::StaleToken
+                                        | Error::Conflict)
+                                );
+                            if cancel_token.is_cancelled() && !retry_pending {
+                                let outcome = res.as_ref().map(|n| *n).map_err(|e| {
+                                    Error::Cancelled(e.to_string())
+                                });
+                                match cancel_watcher
+                                    .finish(item.split.id, &cancel_token, &outcome, &worker_id)
+                                    .await
+                                {
+                                    Ok(rec) => info!(
+                                        worker_id = %worker_id,
+                                        split_id = item.split.id,
+                                        table = %item.split.table,
+                                        state = rec.as_ref().map_or("unchanged", |r| r.state.as_str()),
+                                        "cancel request resolved"
+                                    ),
+                                    Err(e) => warn!(
+                                        worker_id = %worker_id,
+                                        split_id = item.split.id,
+                                        error = %e,
+                                        "failed to record how a cancelled job ended"
+                                    ),
+                                }
+                            }
+                            drop(cancel_reg);
                             let drained_on_shutdown = shutdown.is_shutdown();
                             metrics.dec_jobs_running();
                             let handed_off = is_cdc_stream
@@ -1587,7 +1699,10 @@ impl RunningWorker {
                                         )
                                         .await;
                                     metrics.inc_splits_failed();
-                                    if let Some(ref detail) = reason {
+                                    // An operator's cancel is not an incident: no alert.
+                                    if let Some(ref detail) = reason
+                                        && !matches!(e, Error::Cancelled(_))
+                                    {
                                         metrics.inc_splits_failed_terminal();
                                         alerts
                                             .notify_work_item_failed(
@@ -1614,7 +1729,7 @@ impl RunningWorker {
                 // aborting this dispatcher drops `active` and cancels every remaining task).
                 while active.join_next().await.is_some() {}
             });
-            vec![dispatcher, work_renewer_task]
+            vec![dispatcher, work_renewer_task, cancel_task]
         };
         let mut reader_tasks = reader_tasks;
         if rebalance.enabled {

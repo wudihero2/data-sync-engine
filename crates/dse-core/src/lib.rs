@@ -1,6 +1,7 @@
 //! Shared contracts and deterministic primitives for the sync engine.
 pub mod alert;
 pub mod batching;
+pub mod cancel;
 pub mod cdc_holes;
 pub mod chunking;
 #[cfg(feature = "conformance")]
@@ -22,6 +23,7 @@ pub mod traits;
 pub mod tuning;
 pub mod types;
 pub use arrow::record_batch::RecordBatch;
+pub use cancel::{CancelToken, check_cancelled};
 pub use layout::{LayoutValidationError, PartitionGranularity, RawPartition, TableLayout};
 pub use source_health::{SourceHealth, TableAnalyzed};
 pub use time_capture::{CdcCaptureMode, CdcCaptureSpec};
@@ -44,5 +46,8 @@ pub enum Error {
     Overflow,
     #[error("backend error: {0}")]
     Backend(String),
+    /// The job was cancelled at a safe point ([`cancel::CancelToken`]); never retried.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;

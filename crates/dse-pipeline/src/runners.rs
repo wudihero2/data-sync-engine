@@ -659,6 +659,7 @@ pub async fn run_full(
     params: &FullParams,
     job_id: u64,
 ) -> Result<FullOutcome> {
+    stop_if_cancelled_at_start(ctx, table, job_id, "Full").await?;
     refuse_while_reinit_required(ctx, table, "Full").await?;
     let lease = acquire_table_maintenance(
         ctx.leases.clone(),
@@ -688,6 +689,7 @@ async fn run_full_with_lease(
             backup_retain_until_ms: done.retain_until_ms,
         });
     }
+    dse_core::check_cancelled(&format!("Full of {table} before the rebuild"))?;
     let entry = ctx.refresh_table(table).await?;
     let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
     let mut cfg = full_config(
@@ -726,6 +728,29 @@ async fn run_full_with_lease(
         live_rows: r.swap_receipt.live_rows_after_swap,
         backup_retain_until_ms: r.retention.retain_until_ms,
     })
+}
+
+/// Entry safe point of DataInit and Full (the worker leaves these two to it,
+/// `dse_jobs::cancel::cancel_stops_before_start`): a cancelled job stops before any lease,
+/// re-initialization, DDL or read. Not when a swap of this job may already have committed: its
+/// retry runs swap recovery first and checks again once recovery finds no swap.
+async fn stop_if_cancelled_at_start(
+    ctx: &PipelineContext,
+    table: &str,
+    job_id: u64,
+    what: &str,
+) -> Result<()> {
+    let cancel = dse_core::CancelToken::current();
+    if !cancel.stops_job() {
+        return Ok(());
+    }
+    if crate::swap_receipt::load(ctx.control.config().as_ref(), table, job_id)
+        .await?
+        .is_some()
+    {
+        return Ok(());
+    }
+    cancel.check(&format!("{what} of {table} before it started"))
 }
 
 /// The swap this job already made, if its receipt was lost (see [`crate::swap_receipt`]).
@@ -844,6 +869,7 @@ pub async fn run_data_init(
     // before the rebuild, so the snapshot and the catch-up belong to the new epoch. The reset
     // runs as a control operation (the stream owner executes it and takes the table
     // maintenance lease itself), so it comes before this job takes that lease.
+    stop_if_cancelled_at_start(ctx, table, job_id, "DataInit").await?;
     let reinit = ctx.control.load_reinit(table).await?;
     if let Some(m) = reinit.as_ref().filter(|m| m.blocks_stream()) {
         let res = run_job_op(
@@ -930,6 +956,7 @@ async fn run_data_init_with_lease(
             if let Some(done) = recover_swap(ctx, table, job_id).await? {
                 return finish_swapped_incr(ctx, table, &entry.source, &done).await;
             }
+            dse_core::check_cancelled(&format!("DataInit of {table} before the rebuild"))?;
             let epoch = load_checkpoint(ctx, table, &entry.source).await?.epoch;
             let point = crate::restore::point_before_rebuild(ctx, &entry).await;
             let incr = incr_config(ctx, &entry, &BatchIncrParams::default(), job_id, epoch)?;
@@ -1999,6 +2026,8 @@ pub async fn run_reconcile(
         rep.recompute_reconciled_through(&req.open_holes, hw);
     }
     let serials: BTreeSet<u64> = keys.iter().map(|k| k.serial).collect();
+    // Last safe point: before holes are queued and the watermark is saved.
+    dse_core::check_cancelled(&format!("reconcile of {table} before saving its results"))?;
     if !serials.is_empty() {
         run_op(
             ctx,

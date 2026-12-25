@@ -87,6 +87,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/sources/{name}/health", get(api_source_health))
         .route("/api/v1/jobs", get(api_jobs_list))
         .route("/api/v1/jobs/{id}/rerun", post(api_job_rerun))
+        .route("/api/v1/jobs/{id}/cancel", post(api_job_cancel))
         .route("/api/v1/cluster", get(api_cluster_show))
         .route("/api/v1/replay/preview", post(api_replay_preview))
         .route("/api/v1/replay/submit", post(api_replay_submit))
@@ -194,6 +195,7 @@ fn map_core_error(err: Error) -> Response {
         Error::StaleToken => api_error(StatusCode::CONFLICT, "stale_token", "stale fencing token"),
         Error::Busy => api_error(StatusCode::CONFLICT, "busy", "resource busy"),
         Error::Overflow => api_error(StatusCode::BAD_REQUEST, "overflow", "numeric overflow"),
+        Error::Cancelled(msg) => api_error(StatusCode::CONFLICT, "cancelled", msg),
         Error::Backend(msg) => {
             tracing::error!(error = %msg, "backend error in API request");
             api_error(
@@ -619,6 +621,27 @@ impl From<WorkItemInfo> for ApiWorkItem {
 pub struct ApiJobRerunResponse {
     pub id: u64,
     pub state: String,
+}
+
+/// Optional body of `POST /api/v1/jobs/{id}/cancel`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiJobCancelRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiJobCancelResponse {
+    pub id: u64,
+    /// Always `cancel_requested`: the job stops at its next safe point (or before it starts).
+    pub state: String,
+    /// Work item state when the request was recorded (`pending` or `leased`).
+    pub job_state: String,
+    pub kind: String,
+    pub table: String,
+    pub requested_by: String,
+    pub requested_at: DateTime<Utc>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1520,7 +1543,16 @@ async fn api_job_rerun(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
-    match state.work_queue.rerun(id).await {
+    // A cancel request made for the earlier run is withdrawn before the item is requeued.
+    match dse_jobs::rerun_job(
+        state.work_queue.as_ref(),
+        state.config_repo.raw_store(),
+        id,
+        &auth.username,
+        Utc::now(),
+    )
+    .await
+    {
         Ok(()) => {
             write_audit(
                 state.audit.as_ref(),
@@ -1542,6 +1574,118 @@ async fn api_job_rerun(
                 .into_response()
         }
         Err(e) => map_core_error(e),
+    }
+}
+
+/// Record a cancel request for the queued or running job `id` (shared by the API and the
+/// console). Only BatchIncr, Full, DataInit, Reconcile, DQ and Purge jobs are cancellable; the
+/// job stops at its next safe point and fails as cancelled. Idempotent.
+pub(crate) async fn request_job_cancel(
+    state: &AppState,
+    id: u64,
+    requested_by: &str,
+    reason: &str,
+) -> dse_core::Result<ApiJobCancelResponse> {
+    // One scan of the active items (queued and leased, never the finished history).
+    let item = state
+        .inspector
+        .list_active_work_items(0)
+        .await?
+        .into_iter()
+        .find(|w| w.split.id == id)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "job {id} is not queued or running (finished jobs cannot be cancelled)"
+            ))
+        })?;
+    let spec = JobSpec::from_split(&item.split)
+        .ok_or_else(|| Error::InvalidInput(format!("work item {id} is not a job")))??;
+    dse_jobs::ensure_cancellable(&spec)?;
+    let rec = dse_jobs::request_cancel(
+        state.config_repo.raw_store(),
+        id,
+        requested_by,
+        reason,
+        Utc::now(),
+    )
+    .await?;
+    Ok(ApiJobCancelResponse {
+        id,
+        state: "cancel_requested".into(),
+        job_state: item.state.as_str().into(),
+        kind: spec.kind_name().into(),
+        table: spec.table,
+        requested_by: rec.requested_by,
+        requested_at: rec.requested_at,
+        reason: rec.reason,
+    })
+}
+
+async fn api_job_cancel(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/jobs/{id}/cancel").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let req: ApiJobCancelRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        ApiJobCancelRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("invalid cancel request body: {e}"),
+                );
+            }
+        }
+    };
+    let reason = req.reason.unwrap_or_default();
+    match request_job_cancel(&state, id, &auth.username, &reason).await {
+        Ok(resp) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "job.cancel",
+                &id.to_string(),
+                Some(json!({ "split_id": id, "job_state": resp.job_state })),
+                Some(json!({
+                    "state": "cancel_requested",
+                    "kind": resp.kind,
+                    "table": resp.table,
+                    "reason": resp.reason,
+                })),
+                "ok",
+            )
+            .await;
+            (StatusCode::ACCEPTED, Json(resp)).into_response()
+        }
+        Err(e) => {
+            let not_found =
+                matches!(&e, Error::InvalidInput(m) if m.contains("not queued or running"));
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "job.cancel",
+                &id.to_string(),
+                None,
+                Some(json!({ "error": e.to_string() })),
+                "refused",
+            )
+            .await;
+            if not_found {
+                return api_error(StatusCode::NOT_FOUND, "not_found", e.to_string());
+            }
+            map_core_error(e)
+        }
     }
 }
 

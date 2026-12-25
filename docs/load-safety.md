@@ -156,3 +156,12 @@ DSE 不能對它連線的任何系統造成過大壓力：Oracle、Doris、PG、
 - **`source-health:<source>`**：每個來源只由持有租約 `source-health:<source>`（TTL 10 分鐘）的一個 worker 發佈；其他 worker 每個心跳週期最多讀一次該項目，項目超過一個心跳沒更新（持有者掛了）才嘗試取得租約。持有者只在內容變動（字典層級、`LAST_ANALYZED`、`NUM_ROWS`）時寫，否則每 10 分鐘寫一次心跳。上限：每個來源每小時 ≤ `6 + 內容變動次數 + 1` 次寫入、≤ `8` 次租約取得，**與 worker 數無關**（20 個 worker × 3 個來源 → ≤ 3 × 9 = 27 次寫入／小時，舊做法是 3600 次）。Doris ConfigStore（MOW 表）和 k8s（經 leader）因此不會被持續小寫入堆出版本。測試：`dse-worker` `source_health::tests::writes_are_bounded_by_sources_not_workers`（模擬一小時）。
 - **`dq-result:<table>`**：每次 DQ 執行恰好一次 `get` + 一次 CAS `put`；只有同表同時有兩個寫入者才會重試，最多 6 次，之後回傳 `Conflict`（不無限重試）。每表只留 10 筆、`summary` ≤ 16 KiB，單一項目有上限。測試：`dse-dq` `config_store_sink_write_cost_per_run_is_bounded`。
 - 兩種 key 都不遞增全域 `config_version`。
+
+### 作業取消（cooperative cancel）
+
+- 儲存：所有取消紀錄放在**一個** ConfigStore 項目 `job_cancel:records`（作業 id → 小紀錄：id、狀態、要求者、理由最多 200 字、時間）。`job_cancel:` 開頭的 key 和 DQ 結果一樣**不遞增**全域 `config_version`，所以取消不會讓任何 worker 或 server 重載設定，也不會干擾執行中的 CDC stream。
+- 讀取：每個 worker 每 `5` 秒（`DSE_CANCEL_POLL_INTERVAL_MS`，最小 100 ms）一次 `get`，與作業數無關；沒有作業在跑時完全不讀。速率約 $W / 5\,\mathrm{s}$，與表數 $T$ 無關。每個作業開始時（在等 Oracle/Doris 名額之前）再讀一次，排隊中就被取消的作業因此不佔名額、不讀來源、不下 DDL。
+- 寫入：每個取消要求最多三次 CAS `put`（要求、worker 的 `applied`/`moot`、重跑時的 `cleared`），版本衝突最多重試 8 次後回傳 `Conflict`。
+- 上限：每次寫入與每次 server 維護回合（session pruner，預設每 10 分鐘，一次 `get`，有變更才寫）刪掉 7 天前已結束（`applied`、`moot`、`cleared`）的紀錄。同一個回合把作業已不在進行中、超過 5 分鐘的 `requested` 紀錄改成 `moot`：每回合最多 `100` 次工作項目 `item_state` 查詢（每次一筆主鍵讀取，沒有掃描），所以孤兒要求也會過期，不會占滿上限。最多 `1000` 筆：超過時先刪最舊的已結束紀錄；全是未處理的要求時拒絕新的取消（明確錯誤），絕不踢掉未處理的要求。
+- API：每次取消要求掃一次進行中的工作項目（`list_active_work_items`，不含已完成的歷史），和 rebalance tick 相同。
+- 測試：`dse-jobs` `cancel::tests`（`a_worker_poll_is_one_get`、`concurrent_cancel_and_resolve_keep_both_updates`、`expiry_drops_only_old_resolved_records`、`cap_drops_oldest_resolved_then_refuses_instead_of_evicting`）；`dse-core` conformance `config_store`（SQLite 在 Tier 0，PG 在 Tier 1）與 `dse-store-sqlite` `sqlite_job_cancel_leaves_config_version_unchanged` 確認版本不變；`dse-server` `maintenance_task_expires_old_resolved_cancel_records`；`orphaned_requests_become_moot_and_never_fill_the_cap`（每回合查詢數有上限）；`dse-worker` `job_cancel`（排隊中取消的作業不呼叫執行器）；`dse-purge-doris` `cancelled_purge_records_no_guard_and_touches_nothing`、`cancelled_dynamic_partition_ttl_and_backup_cleanup_send_no_ddl`；`dse-pipeline` `cancelled_datainit_and_full_stop_before_any_ddl`；`dse-reconcile` `cancel_stops_between_mismatched_buckets`。

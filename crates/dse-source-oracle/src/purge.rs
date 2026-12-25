@@ -780,6 +780,8 @@ where
         if max_delete_batches.is_some_and(|m| batches >= u64::from(m)) {
             break;
         }
+        // Safe point: between committed delete batches.
+        dse_core::check_cancelled("Oracle CDC purge between delete batches")?;
         let n = run_batch().await?;
         batches += 1;
         rows_deleted += n;
@@ -947,6 +949,8 @@ impl OracleClient {
             }
             ResolvedMethod::Partition => {
                 let conn = self.connector().checkout().await?;
+                // The blocking closure runs outside the job's cancel scope: pass the token in.
+                let cancel = dse_core::CancelToken::current();
                 conn.spawn(move |conn| {
                     let mut report = PurgeReport {
                         bound,
@@ -960,6 +964,8 @@ impl OracleClient {
                         if matches!(p.action, PartitionAction::Skip { .. }) {
                             continue;
                         }
+                        // Safe point: between partition DDLs.
+                        cancel.check("Oracle CDC purge between partitions")?;
                         let name = &p.stats.name;
                         if let Err(e) = conn.execute(&build_partition_lock_sql(&cdc, name)?, &[]) {
                             let _ = conn.rollback();
@@ -1182,6 +1188,7 @@ impl OracleClient {
             }
             ResolvedMethod::Partition => {
                 let conn = self.connector().checkout().await?;
+                let cancel = dse_core::CancelToken::current();
                 conn.spawn(move |conn| {
                     let mut report = TimePurgeReport {
                         effective_cutoff_micros: effective_micros,
@@ -1195,6 +1202,8 @@ impl OracleClient {
                         if matches!(p.action, PartitionAction::Skip { .. }) {
                             continue;
                         }
+                        // Safe point: between partition DDLs.
+                        cancel.check("Oracle CDC time purge between partitions")?;
                         let name = &p.stats.name;
                         if let Err(e) = conn.execute(&build_partition_lock_sql(&cdc, name)?, &[]) {
                             let _ = conn.rollback();
@@ -1540,6 +1549,32 @@ mod tests {
         assert_eq!(b2, 2);
         assert_eq!(d2, 15_000);
         assert_eq!(t2.elapsed(), Duration::from_millis(100));
+    }
+
+    /// Cooperative cancel: the batch loop stops between committed batches.
+    #[tokio::test]
+    async fn delete_batches_stop_between_batches_on_cancel() {
+        let token = dse_core::CancelToken::new();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (t, c) = (token.clone(), std::sync::Arc::clone(&calls));
+        let err = token
+            .clone()
+            .scope(execute_delete_batches(
+                100,
+                Some(50),
+                Duration::ZERO,
+                move || {
+                    if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 2 {
+                        t.cancel("test cancel");
+                    }
+                    async move { Ok(100) }
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled(_)), "{err}");
+        // Batch 2 committed in full, batch 3 never started.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

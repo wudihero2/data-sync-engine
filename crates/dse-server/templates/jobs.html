@@ -54,6 +54,9 @@
               <button type="submit" class="btn btn-sm btn-outline-primary">{{ t.job_rerun }}</button>
             </form>
             {% endif %}
+            {% if row.can_cancel %}
+            <button type="button" class="btn btn-sm btn-outline-danger" data-bs-toggle="modal" data-bs-target="#modal-cancel-job-{{ row.id }}">{{ t.job_cancel }}</button>
+            {% endif %}
           </td>
           {% endif %}
         </tr>
@@ -97,4 +100,28 @@
     </table>
   </div>
 </div>
+{% if can_operate %}
+{% for row in work_items %}
+{% if row.can_cancel %}
+<div class="modal fade cc-modal-danger" id="modal-cancel-job-{{ row.id }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.job_cancel }} #{{ row.id }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/jobs/{{ row.id }}/cancel">
+        <input type="hidden" name="_csrf" value="{{ csrf_token }}">
+        <div class="modal-body"><div class="cc-mono mb-2">{{ row.payload_kind }} · {{ row.table }}</div><div>{{ t.job_cancel_confirm }}</div></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.close }}</button>
+          <button type="submit" class="btn btn-danger">{{ t.job_cancel }}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+{% endif %}
+{% endfor %}
+{% endif %}
 {% endblock %}

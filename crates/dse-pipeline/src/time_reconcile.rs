@@ -289,6 +289,10 @@ pub async fn run_reconcile_time(
         let (oracle, log) = sides.time_sides(&entry, epoch).await?;
         reconcile_time(oracle.as_ref(), log.as_ref(), &req).await?
     };
+    // Last safe point: before repairs are queued and the watermark is saved.
+    dse_core::check_cancelled(&format!(
+        "time-mode reconcile of {table} before saving its results"
+    ))?;
     let (mut repair_queued, mut repair_refused) = (0, false);
     if !rep.missing_rowids.is_empty() {
         let missing = rep.missing_rowids.len();

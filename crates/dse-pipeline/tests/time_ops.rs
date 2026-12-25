@@ -705,3 +705,38 @@ async fn oracle_cdc_replay_of_a_time_table_is_refused_and_leaves_the_checkpoint(
     h.assert_raw_matches(&h.a);
     s.shutdown(&w1).await.unwrap();
 }
+
+/// Review rv-jobs2 #2: a DataInit waiting for the first time-capture checkpoint of a stream
+/// that just started stops promptly when cancelled (not at the catch-up timeout).
+#[tokio::test(flavor = "multi_thread")]
+async fn data_init_cancelled_while_waiting_for_the_first_checkpoint_stops_promptly() {
+    let h = H::new();
+    let w1 = h.worker("w1");
+    // Started but never stepped: the stream owns the table, no time-capture checkpoint yet.
+    let s = CdcHandle::start(&w1, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let mut w2 = h.worker("w2");
+    w2.settings.catchup_timeout = Duration::from_secs(3600);
+    w2.settings.poll_interval = Duration::from_millis(10);
+    let token = dse_core::CancelToken::new();
+    let di = tokio::spawn(
+        token
+            .clone()
+            .scope(async move { run_data_init(&w2, T, &DataInitParams::default(), 7).await }),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !di.is_finished(),
+        "DataInit did not wait for the checkpoint"
+    );
+    token.cancel("operator");
+    let res = tokio::time::timeout(Duration::from_secs(5), di)
+        .await
+        .expect("the cancel was not seen while waiting")
+        .unwrap();
+    let err = res.unwrap_err();
+    assert!(matches!(err, dse_core::Error::Cancelled(_)), "{err}");
+    assert!(err.to_string().contains("time-capture checkpoint"), "{err}");
+    s.shutdown(&w1).await.unwrap();
+}
