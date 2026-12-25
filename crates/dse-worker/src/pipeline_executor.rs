@@ -2152,7 +2152,8 @@ mod tests {
             "log",
             "raw",
             "raw_v",
-            DdlOptions::default(),
+            BucketPolicy::default(),
+            None,
         );
         let mk = |name: &str| {
             OracleEngineSource::new(OracleClient::new(
