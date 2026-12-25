@@ -474,6 +474,71 @@ async fn e2e_sources_tables_schedules_jobs_cluster_and_token_file() {
 }
 
 #[tokio::test]
+async fn e2e_tables_pause_and_resume_are_audited() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let appr = srv.issue_token("appr1").await;
+    for (verb, want) in [("pause", true), ("resume", false), ("pause", true)] {
+        let (code, out, err) = run_cli(
+            &["dse", "--server", &srv.base_url, "tables", verb, "lot_hist"],
+            Some(&oper),
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(out.contains(&format!("{verb}d")), "{out}");
+        let (code, out, _) = run_cli(
+            &[
+                "dse",
+                "--server",
+                &srv.base_url,
+                "--json",
+                "tables",
+                "show",
+                "lot_hist",
+            ],
+            Some(&oper),
+        )
+        .await;
+        assert_eq!(code, EXIT_OK);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["paused"], want, "{v}");
+    }
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tables",
+            "pause",
+            "no_such_table",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_ne!(code, EXIT_OK);
+    let (code, out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "audit",
+            "tail",
+            "--limit",
+            "20",
+        ],
+        Some(&appr),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(
+        out.contains("table.pause") && out.contains("table.resume"),
+        "{out}"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn e2e_replay_preview_submit_and_two_person_approval_flow() {
     let srv = RunningServer::start().await;
     srv.seed_sample_data().await;

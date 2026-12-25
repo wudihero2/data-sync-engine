@@ -58,6 +58,8 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/tables/{name}/bootstrap",
             post(api_tables_bootstrap),
         )
+        .route("/api/v1/tables/{name}/pause", post(api_tables_pause))
+        .route("/api/v1/tables/{name}/resume", post(api_tables_resume))
         .route(
             "/api/v1/tables/{name}/cdc-capture",
             post(api_tables_cdc_capture),
@@ -3203,6 +3205,78 @@ async fn api_tables_create(
     match create_sync_table_via_api(&state, &auth, body, "initial table binding (api)").await {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(resp) => resp,
+    }
+}
+
+async fn api_tables_pause(
+    state: State<AppState>,
+    name: Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    api_tables_set_paused(state.0, name.0, headers, true).await
+}
+
+async fn api_tables_resume(
+    state: State<AppState>,
+    name: Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    api_tables_set_paused(state.0, name.0, headers, false).await
+}
+
+/// Pause or resume a table's CDC stream (same semantics and audit action as the console
+/// button: the lease stays, the checkpoint does not advance while paused; an explicit
+/// pause/resume also cancels an automatic OOM resume).
+async fn api_tables_set_paused(
+    state: AppState,
+    name: String,
+    headers: HeaderMap,
+    paused: bool,
+) -> Response {
+    let (route, action) = if paused {
+        ("/api/v1/tables/{name}/pause", "table.pause")
+    } else {
+        ("/api/v1/tables/{name}/resume", "table.resume")
+    };
+    let auth = match require_api_auth(&state, &headers, "POST", route).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let current = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let before = serde_json::to_value(&current.item).unwrap_or(Value::Null);
+    match state
+        .config_repo
+        .set_table_paused(current.item, current.version, paused)
+        .await
+    {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                action,
+                &saved.item.name,
+                Some(before),
+                serde_json::to_value(&saved.item).ok(),
+                "ok",
+            )
+            .await;
+            let item = build_api_table(&state, saved.version, saved.item, Utc::now()).await;
+            (StatusCode::OK, Json(item)).into_response()
+        }
+        Err(e) => map_core_error(e),
     }
 }
 

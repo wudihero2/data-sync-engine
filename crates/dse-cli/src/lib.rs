@@ -1221,6 +1221,38 @@ async fn execute(
                     .map_err(io_err)?;
                 }
             }
+            TablesAction::Pause { name } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let v: Value = api
+                    .post_empty(&format!("/api/v1/tables/{seg}/pause"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &v).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "table '{seg}' paused (version={})",
+                        v.get("version").and_then(Value::as_u64).unwrap_or_default()
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::Resume { name } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let v: Value = api
+                    .post_empty(&format!("/api/v1/tables/{seg}/resume"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &v).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "table '{seg}' resumed (version={})",
+                        v.get("version").and_then(Value::as_u64).unwrap_or_default()
+                    )
+                    .map_err(io_err)?;
+                }
+            }
             TablesAction::Bootstrap { name } => {
                 let seg = validate_path_segment("table name", &name)?;
                 let status: BootstrapStatusItem = api

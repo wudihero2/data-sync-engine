@@ -307,6 +307,15 @@ pub enum TablesAction {
         name: String,
     },
     Create(Box<TableCreateArgs>),
+    /// Pause a table (audited, same as the console button): the CDC stream stops advancing its
+    /// checkpoint and keeps its lease. Resume with `dse tables resume`.
+    Pause {
+        name: String,
+    },
+    /// Resume a paused table (audited).
+    Resume {
+        name: String,
+    },
     /// Ensure Doris `log`, `raw`, and `raw_v` objects exist and record drift status.
     Bootstrap {
         name: String,
