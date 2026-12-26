@@ -31,6 +31,8 @@ WS_RE = re.compile(r"\s+")
 NORMALIZE = [
     # with-oracle-users.sh accounts: DSE_IT_<6 random>_{MFG,RD,DBA}
     (re.compile(r"\bDSE_IT_[A-Z0-9]{6}_([A-Z]{2,4})\b"), r"DSE_IT_#_\1"),
+    # Lowercase account prefix in test alias markers (e.g. dse_it_<6>_rd_<ts>_plain).
+    (re.compile(r"\bdse_it_[a-z0-9]{6}_([a-z]{2,4})(?=_|\b)"), r"dse_it_#_\1"),
     # Random suffixes of test objects: `_` + a hex (or decimal) run of at least 6
     # characters with a digit in it (DSE_IT_TCU_Q_C1D10806, T_1234_998877).
     (re.compile(r"_(?=[0-9A-Fa-f]*[0-9])[0-9A-Fa-f]{6,}(?![0-9A-Za-z$#])"), "_#"),

@@ -158,6 +158,10 @@ class ProfileBuilder(unittest.TestCase):
         for name in ("I_COLTYPE2", "I_OBJ#", "PK_WORK_ORDER", "N_INT18", "SYS.I_HH_OBJ#_INTCOL#"):
             self.assertEqual(prof.normalize_text(name), name)
         self.assertEqual(prof.normalize_text('PARTITION ("SYS_P1234")'), 'PARTITION ("SYS_P#")')
+        self.assertEqual(
+            prof.normalize_text("SELECT num_rows AS dse_it_ab12cd_rd_1798283829123_plain FROM ALL_TABLES"),
+            "SELECT num_rows AS dse_it_#_rd_#_plain FROM ALL_TABLES",
+        )
         self.assertEqual(prof.statement_key("SELECT  1\n FROM dual"), prof.statement_key("SELECT 1 FROM dual"))
 
     def test_snapshot_delta_counts_only_the_step(self):
