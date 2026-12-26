@@ -2,7 +2,7 @@
 
 use super::sql::{oracle_key_fetch_sql, oracle_key_fingerprint_sql, oracle_key_lookup_sql};
 use super::{Key, KeyRange, KeyReconSpec, KeySourceSide, KeyVal, RangeFp};
-use crate::oracle_exec::ora_err;
+use crate::oracle_exec::{ora_err, run_oracle_hash};
 use async_trait::async_trait;
 use dse_core::{Error, Result};
 use dse_source_oracle::OracleConnector;
@@ -100,27 +100,30 @@ impl OracleKeySide {
 #[async_trait]
 impl KeySourceSide for OracleKeySide {
     async fn fingerprints(&self, range: &KeyRange, bounds: &[KeyVal]) -> Result<Vec<RangeFp>> {
-        let (sql, values) = oracle_key_fingerprint_sql(&self.spec, range, bounds)?;
-        let n = bounds.len() + 1;
-        self.run(move |conn| {
-            let mut out = vec![RangeFp::default(); n];
-            let rows = conn.query(&sql, &binds(&values)).map_err(ora_err)?;
-            for row in rows {
-                let row = row.map_err(ora_err)?;
-                let seg: i64 = row.get(0).map_err(ora_err)?;
-                let cnt: i64 = row.get(1).map_err(ora_err)?;
-                let sum: String = row.get(2).map_err(ora_err)?;
-                let slot = usize::try_from(seg)
-                    .ok()
-                    .and_then(|i| out.get_mut(i))
-                    .ok_or_else(|| Error::Backend(format!("key fingerprint segment {seg}")))?;
-                slot.count = u64::try_from(cnt).map_err(|_| Error::Overflow)?;
-                slot.hash_sum = sum
-                    .trim()
-                    .parse()
-                    .map_err(|e| Error::Backend(format!("oracle hash sum '{sum}': {e}")))?;
-            }
-            Ok(out)
+        run_oracle_hash(&self.connector, |mode| async move {
+            let (sql, values) = oracle_key_fingerprint_sql(&self.spec, range, bounds, mode)?;
+            let n = bounds.len() + 1;
+            self.run(move |conn| {
+                let mut out = vec![RangeFp::default(); n];
+                let rows = conn.query(&sql, &binds(&values)).map_err(ora_err)?;
+                for row in rows {
+                    let row = row.map_err(ora_err)?;
+                    let seg: i64 = row.get(0).map_err(ora_err)?;
+                    let cnt: i64 = row.get(1).map_err(ora_err)?;
+                    let sum: String = row.get(2).map_err(ora_err)?;
+                    let slot = usize::try_from(seg)
+                        .ok()
+                        .and_then(|i| out.get_mut(i))
+                        .ok_or_else(|| Error::Backend(format!("key fingerprint segment {seg}")))?;
+                    slot.count = u64::try_from(cnt).map_err(|_| Error::Overflow)?;
+                    slot.hash_sum = sum
+                        .trim()
+                        .parse()
+                        .map_err(|e| Error::Backend(format!("oracle hash sum '{sum}': {e}")))?;
+                }
+                Ok(out)
+            })
+            .await
         })
         .await
     }

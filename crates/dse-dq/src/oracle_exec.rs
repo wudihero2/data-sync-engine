@@ -29,6 +29,31 @@ pub(crate) fn ora_err(e: impl std::fmt::Display) -> Error {
     Error::Backend(format!("oracle dq error: {e}"))
 }
 
+pub(crate) async fn run_oracle_hash<T, F>(
+    connector: &OracleConnector,
+    mut execute_hash: impl FnMut(crate::sqlgen::OracleHash) -> F + Send,
+) -> Result<T>
+where
+    F: Future<Output = Result<T>> + Send,
+{
+    use crate::sqlgen::OracleHash::*;
+    let (normal, wide) = if connector.database_charset().await? == "AL32UTF8" {
+        (Utf8, Utf8Wide)
+    } else {
+        (Legacy, LegacyWide)
+    };
+    match execute_hash(normal).await {
+        Err(Error::Backend(text))
+            if ["ORA-01489:", "ORA-01401:", "ORA-06502:", "ORA-22835:"]
+                .iter()
+                .any(|code| text.contains(code)) =>
+        {
+            execute_hash(wide).await
+        }
+        result => result,
+    }
+}
+
 /// Async Oracle DQ query client backed by `dse_source_oracle::OracleConnector`
 /// (executes ODPI-C calls on Tokio's blocking thread pool).
 #[derive(Clone)]
@@ -233,33 +258,36 @@ impl OracleDqClient {
         spec: &TableDqSpec,
         plan: &SegmentPlan,
     ) -> Result<Vec<SegmentFingerprint>> {
-        let (sql, values) = oracle_segment_fingerprints_sql(spec, plan)?;
-        self.run_blocking(move |conn| {
-            let mut stmt = conn
-                .statement(&sql)
-                .fetch_array_size(DQ_FETCH_ARRAY_SIZE)
-                .prefetch_rows(DQ_FETCH_ARRAY_SIZE)
-                .build()
-                .map_err(ora_err)?;
-            let rows = stmt.query(&bind_refs(&values)).map_err(ora_err)?;
-            let mut out = Vec::new();
-            for row_res in rows {
-                let row = row_res.map_err(ora_err)?;
-                let seg_id: i64 = row.get(0).map_err(ora_err)?;
-                let row_count: i64 = row.get(1).map_err(ora_err)?;
-                let hash_str: String = row.get(2).map_err(ora_err)?;
-                let segment_id = usize::try_from(seg_id)
-                    .map_err(|_| Error::Backend(format!("negative segment_id {seg_id}")))?;
-                let hash_sum: u128 = hash_str.trim().parse().map_err(|e| {
-                    Error::Backend(format!("invalid Oracle hash_sum '{hash_str}': {e}"))
-                })?;
-                out.push(SegmentFingerprint {
-                    segment_id,
-                    row_count: row_count.max(0) as u64,
-                    hash_sum,
-                });
-            }
-            Ok(out)
+        run_oracle_hash(&self.connector, |mode| async move {
+            let (sql, values) = oracle_segment_fingerprints_sql(spec, plan, mode)?;
+            self.run_blocking(move |conn| {
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(DQ_FETCH_ARRAY_SIZE)
+                    .prefetch_rows(DQ_FETCH_ARRAY_SIZE)
+                    .build()
+                    .map_err(ora_err)?;
+                let rows = stmt.query(&bind_refs(&values)).map_err(ora_err)?;
+                let mut out = Vec::new();
+                for row_res in rows {
+                    let row = row_res.map_err(ora_err)?;
+                    let seg_id: i64 = row.get(0).map_err(ora_err)?;
+                    let row_count: i64 = row.get(1).map_err(ora_err)?;
+                    let hash_str: String = row.get(2).map_err(ora_err)?;
+                    let segment_id = usize::try_from(seg_id)
+                        .map_err(|_| Error::Backend(format!("negative segment_id {seg_id}")))?;
+                    let hash_sum: u128 = hash_str.trim().parse().map_err(|e| {
+                        Error::Backend(format!("invalid Oracle hash_sum '{hash_str}': {e}"))
+                    })?;
+                    out.push(SegmentFingerprint {
+                        segment_id,
+                        row_count: row_count.max(0) as u64,
+                        hash_sum,
+                    });
+                }
+                Ok(out)
+            })
+            .await
         })
         .await
     }
@@ -271,29 +299,32 @@ impl OracleDqClient {
         plan: &SegmentPlan,
         segment_id: usize,
     ) -> Result<Vec<CanonicalRow>> {
-        let (sql, values) = oracle_fetch_segment_sql(spec, plan, segment_id)?;
-        let uk_len = spec.uk_columns.len();
-        let total_cols = uk_len + spec.value_columns.len();
-        self.run_blocking(move |conn| {
-            let mut stmt = conn
-                .statement(&sql)
-                .fetch_array_size(DQ_FETCH_ARRAY_SIZE)
-                .prefetch_rows(DQ_FETCH_ARRAY_SIZE)
-                .build()
-                .map_err(ora_err)?;
-            let rows = stmt.query(&bind_refs(&values)).map_err(ora_err)?;
-            let mut out = Vec::new();
-            for row_res in rows {
-                let row = row_res.map_err(ora_err)?;
-                let mut fields = Vec::with_capacity(total_cols);
-                for idx in 0..total_cols {
-                    let v: Option<String> = row.get(idx).map_err(ora_err)?;
-                    fields.push(v.unwrap_or_else(|| "N".to_string()));
+        run_oracle_hash(&self.connector, |mode| async move {
+            let (sql, values) = oracle_fetch_segment_sql(spec, plan, segment_id, mode)?;
+            let uk_len = spec.uk_columns.len();
+            let total_cols = uk_len + spec.value_columns.len();
+            self.run_blocking(move |conn| {
+                let mut stmt = conn
+                    .statement(&sql)
+                    .fetch_array_size(DQ_FETCH_ARRAY_SIZE)
+                    .prefetch_rows(DQ_FETCH_ARRAY_SIZE)
+                    .build()
+                    .map_err(ora_err)?;
+                let rows = stmt.query(&bind_refs(&values)).map_err(ora_err)?;
+                let mut out = Vec::new();
+                for row_res in rows {
+                    let row = row_res.map_err(ora_err)?;
+                    let mut fields = Vec::with_capacity(total_cols);
+                    for idx in 0..total_cols {
+                        let v: Option<String> = row.get(idx).map_err(ora_err)?;
+                        fields.push(v.unwrap_or_else(|| "N".to_string()));
+                    }
+                    let values = fields.split_off(uk_len);
+                    out.push(CanonicalRow { uk: fields, values });
                 }
-                let values = fields.split_off(uk_len);
-                out.push(CanonicalRow { uk: fields, values });
-            }
-            Ok(out)
+                Ok(out)
+            })
+            .await
         })
         .await
     }

@@ -62,10 +62,10 @@ fn decimal_oracle_fmt(precision: u8, scale: u8) -> String {
 
 /// Oracle SQL expression yielding the canonical `"N"` or `"V<canon>"` string for one column.
 pub fn oracle_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String> {
-    oracle_col_field(col, opts, false)
+    oracle_col_field(col, opts, None)
 }
 
-fn oracle_col_field(col: &DqColumn, opts: &NormOptions, lob: bool) -> Result<String> {
+fn oracle_col_field(col: &DqColumn, opts: &NormOptions, lob: Option<OracleHash>) -> Result<String> {
     let q = quote_oracle_ident(&col.name)?;
     let expr = match &col.col_type {
         DqColumnType::Integer => {
@@ -98,7 +98,12 @@ fn oracle_col_field(col: &DqColumn, opts: &NormOptions, lob: bool) -> Result<Str
                 StringTrimRule::None if *fixed_char => format!("RTRIM({q}, {pad})"),
                 StringTrimRule::None => q.clone(),
             };
-            if lob {
+            if lob == Some(OracleHash::Utf8Wide) {
+                return Ok(format!(
+                    "CASE WHEN {inner} IS NULL THEN TO_CLOB('N') ELSE TO_CLOB('V') || TO_CLOB({inner}) END"
+                ));
+            }
+            if lob == Some(OracleHash::LegacyWide) {
                 return Ok(format!(
                     "CASE WHEN {inner} IS NULL THEN TO_NCLOB(N'N') ELSE TO_NCLOB(N'V') || TO_NCLOB({inner}) END"
                 ));
@@ -128,11 +133,11 @@ fn oracle_col_field(col: &DqColumn, opts: &NormOptions, lob: bool) -> Result<Str
             format!("CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN 'V0' ELSE 'V1' END")
         }
     };
-    if lob {
-        Ok(format!("TO_NCLOB({expr})"))
-    } else {
-        Ok(expr)
-    }
+    Ok(match lob {
+        Some(OracleHash::Utf8Wide) => format!("TO_CLOB({expr})"),
+        Some(OracleHash::LegacyWide) => format!("TO_NCLOB({expr})"),
+        _ => expr,
+    })
 }
 
 /// Doris SQL expression yielding the exact same canonical `"N"` or `"V<canon>"` string for one column.
@@ -208,19 +213,56 @@ pub fn doris_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String>
     Ok(expr)
 }
 
-/// Oracle SQL row payload. Use a national LOB before concatenating to avoid both charset
-/// coercion and the SQL scalar string size limit.
-pub fn oracle_payload_sql(cols: &[DqColumn], opts: &NormOptions) -> Result<String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OracleHash {
+    Utf8,
+    Legacy,
+    Utf8Wide,
+    LegacyWide,
+}
+
+impl OracleHash {
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::Utf8 | Self::Legacy | Self::Utf8Wide => "",
+            Self::LegacyWide => ORACLE_UTF8_MD5,
+        }
+    }
+}
+
+/// Oracle SQL payload in a single character set, with a LOB on the overflow path.
+pub fn oracle_payload_sql(
+    cols: &[DqColumn],
+    opts: &NormOptions,
+    mode: OracleHash,
+) -> Result<String> {
     if cols.is_empty() {
         return Err(Error::InvalidInput(
             "at least one column is required for row payload".into(),
         ));
     }
-    let parts: Result<Vec<String>> = cols
+    let national = mode == OracleHash::Legacy
+        && cols
+            .iter()
+            .any(|c| matches!(c.col_type, DqColumnType::NationalString { .. }));
+    let parts = cols
         .iter()
-        .map(|c| oracle_col_field(c, opts, true))
-        .collect();
-    Ok(parts?.join(" || TO_NCLOB(NCHR(31)) || "))
+        .map(|c| {
+            let field = oracle_col_field(c, opts, Some(mode))?;
+            let national_column = matches!(c.col_type, DqColumnType::NationalString { .. });
+            Ok(match mode {
+                OracleHash::Utf8 if national_column => format!("TO_CHAR({field})"),
+                OracleHash::Legacy if national && !national_column => format!("TO_NCHAR({field})"),
+                _ => field,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let separator = match mode {
+        OracleHash::Legacy if national => " || NCHR(31) || ",
+        OracleHash::LegacyWide => " || TO_NCLOB(NCHR(31)) || ",
+        _ => " || CHR(31) || ",
+    };
+    Ok(parts.join(separator))
 }
 
 /// Doris SQL row-payload expression joining canonical column tokens with `CHAR(31)`.
@@ -253,20 +295,36 @@ BEGIN
 END;
 ";
 
-// A single integer key is formatted as bounded ASCII. Hash the token directly
-// when the database charset is already AL32UTF8 and use SQL RAW elsewhere.
-pub(crate) fn oracle_integer_key_md5_sql(col: &DqColumn, opts: &NormOptions) -> Result<String> {
-    let field = oracle_col_field_sql(col, opts)?;
-    Ok(format!(
-        "TO_NUMBER(SUBSTR(RAWTOHEX(CASE WHEN SYS_CONTEXT('USERENV', 'LANGUAGE') LIKE '%.AL32UTF8' \
-         THEN STANDARD_HASH({field}, 'MD5') \
-         ELSE STANDARD_HASH(UTL_I18N.STRING_TO_RAW({field}, 'AL32UTF8'), 'MD5') END), 1, 16), 'XXXXXXXXXXXXXXXX')"
-    ))
+pub(crate) fn oracle_digest_sql(
+    cols: &[DqColumn],
+    opts: &NormOptions,
+    mode: OracleHash,
+) -> Result<String> {
+    let payload = oracle_payload_sql(cols, opts, mode)?;
+    let text = cols.iter().any(|c| {
+        matches!(
+            c.col_type,
+            DqColumnType::String { .. } | DqColumnType::NationalString { .. }
+        )
+    });
+    Ok(match mode {
+        OracleHash::Legacy if text => {
+            format!("STANDARD_HASH(UTL_I18N.STRING_TO_RAW({payload}, 'AL32UTF8'), 'MD5')")
+        }
+        OracleHash::Utf8 | OracleHash::Legacy => format!("STANDARD_HASH({payload}, 'MD5')"),
+        // STANDARD_HASH rejects LOBs. SQL/JSON can return the unescaped scalar
+        // past the normal SQL VARCHAR2 ceiling. ERROR ON ERROR rejects overflow.
+        OracleHash::Utf8Wide => format!(
+            "STANDARD_HASH(JSON_VALUE(JSON_ARRAY({payload} RETURNING CLOB), '$[0]' \
+             RETURNING VARCHAR2(32767) ERROR ON ERROR), 'MD5')"
+        ),
+        OracleHash::LegacyWide => format!("dse_utf8_md5({payload})"),
+    })
 }
 
 /// Oracle SQL 64-bit MD5 prefix as exact `NUMBER`.
-pub fn oracle_md5_u64_sql(payload_expr: &str) -> String {
-    format!("TO_NUMBER(SUBSTR(RAWTOHEX(dse_utf8_md5({payload_expr})), 1, 16), 'XXXXXXXXXXXXXXXX')")
+pub fn oracle_md5_u64_sql(digest: &str) -> String {
+    format!("TO_NUMBER(SUBSTR(RAWTOHEX({digest}), 1, 16), 'XXXXXXXXXXXXXXXX')")
 }
 
 /// Doris SQL 64-bit MD5 prefix as exact `LARGEINT`.
@@ -275,8 +333,8 @@ pub fn doris_md5_u64_sql(payload_expr: &str) -> String {
 }
 
 /// Oracle SQL 32-bit MD5 prefix as exact `NUMBER` (for hash-bucket UK segmentation).
-pub fn oracle_md5_u32_sql(payload_expr: &str) -> String {
-    format!("TO_NUMBER(SUBSTR(RAWTOHEX(dse_utf8_md5({payload_expr})), 1, 8), 'XXXXXXXX')")
+pub fn oracle_md5_u32_sql(digest: &str) -> String {
+    format!("TO_NUMBER(SUBSTR(RAWTOHEX({digest}), 1, 8), 'XXXXXXXX')")
 }
 
 /// Doris SQL 32-bit MD5 prefix as exact `BIGINT` (for hash-bucket UK segmentation).
@@ -323,12 +381,13 @@ impl SegmentPlan {
         }
     }
 
-    fn oracle_segment_key(&self, spec: &TableDqSpec) -> Result<String> {
+    fn oracle_segment_key(&self, spec: &TableDqSpec, mode: OracleHash) -> Result<String> {
         match self {
             Self::NumericRange { column, .. } => quote_oracle_ident(column),
-            Self::HashBuckets { .. } => Ok(oracle_md5_u32_sql(&oracle_payload_sql(
+            Self::HashBuckets { .. } => Ok(oracle_md5_u32_sql(&oracle_digest_sql(
                 &spec.uk_columns,
                 &spec.norm_opts,
+                mode,
             )?)),
         }
     }
@@ -376,6 +435,7 @@ impl SegmentPlan {
         &self,
         spec: &TableDqSpec,
         segment_id: usize,
+        mode: OracleHash,
     ) -> Result<SqlQuery<i64>> {
         fn bound_chunk<T: Copy + TryInto<i64>>(
             expr: &str,
@@ -399,7 +459,7 @@ impl SegmentPlan {
             }
             Ok((predicates.join(" AND "), binds))
         }
-        let expr = self.oracle_segment_key(spec)?;
+        let expr = self.oracle_segment_key(spec, mode)?;
         let invalid = || Error::InvalidInput(format!("invalid segment_id {segment_id}"));
         match self {
             Self::NumericRange { chunks, .. } => {
@@ -537,11 +597,16 @@ pub const MAX_DRILL_DOWN_SEGMENTS: usize = 2;
 pub fn oracle_segment_fingerprints_sql(
     spec: &TableDqSpec,
     plan: &SegmentPlan,
+    mode: OracleHash,
 ) -> Result<SqlQuery<i64>> {
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
-    let payload = oracle_payload_sql(&spec.all_columns(), &spec.norm_opts)?;
-    let row_hash = oracle_md5_u64_sql(&payload);
-    let key = plan.oracle_segment_key(spec)?;
+    let row_hash = oracle_md5_u64_sql(&oracle_digest_sql(
+        &spec.all_columns(),
+        &spec.norm_opts,
+        mode,
+    )?);
+    let key = plan.oracle_segment_key(spec, mode)?;
+    let hash_function = mode.prefix();
     let upper = plan.oracle_upper_bounds()?;
     if plan.num_segments() > MAX_ORACLE_SEGMENTS {
         return Err(Error::InvalidInput(format!(
@@ -573,7 +638,7 @@ pub fn oracle_segment_fingerprints_sql(
     };
     Ok((
         format!(
-            "{ORACLE_UTF8_MD5}SELECT seg_id, COUNT(*) AS row_cnt, \
+            "{hash_function}SELECT seg_id, COUNT(*) AS row_cnt, \
          TO_CHAR(NVL(SUM(row_hash), 0), 'FM99999999999999999999999999999999999990') AS hash_sum \
          FROM (SELECT ({seg_expr}) AS seg_id, row_hash FROM (SELECT {key} AS seg_key, ({row_hash}) AS row_hash FROM {fqn})) \
          GROUP BY seg_id ORDER BY seg_id"
@@ -610,6 +675,7 @@ pub fn oracle_fetch_segment_sql(
     spec: &TableDqSpec,
     plan: &SegmentPlan,
     segment_id: usize,
+    mode: OracleHash,
 ) -> Result<SqlQuery<i64>> {
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
     let all_cols = spec.all_columns();
@@ -617,11 +683,11 @@ pub fn oracle_fetch_segment_sql(
         .iter()
         .map(|c| oracle_col_field_sql(c, &spec.norm_opts))
         .collect();
-    let (where_pred, mut binds) = plan.oracle_segment_where_sql(spec, segment_id)?;
+    let (where_pred, mut binds) = plan.oracle_segment_where_sql(spec, segment_id, mode)?;
     binds.push(DRILL_DOWN_ROW_LIMIT as i64 + 1);
     let hash_function = match plan {
         SegmentPlan::NumericRange { .. } => "",
-        SegmentPlan::HashBuckets { .. } => ORACLE_UTF8_MD5,
+        SegmentPlan::HashBuckets { .. } => mode.prefix(),
     };
     Ok((
         format!(
@@ -844,6 +910,7 @@ mod tests {
                 DqColumn::new("DAY", DqColumnType::DateTimeUtc { frac: 0 }, true),
             ],
             &opts,
+            OracleHash::LegacyWide,
         )
         .unwrap();
         assert_eq!(payload.matches(" || TO_NCLOB(NCHR(31)) || ").count(), 4);
@@ -856,6 +923,75 @@ mod tests {
         ] {
             assert!(payload.contains(part), "{payload}");
         }
+    }
+
+    #[test]
+    fn oracle_fingerprint_hash_tiers() {
+        let mut spec = sample_spec();
+        let plan = SegmentPlan::hash_buckets(4).unwrap();
+        let sql = |spec: &TableDqSpec, mode| {
+            oracle_segment_fingerprints_sql(spec, &plan, mode)
+                .unwrap()
+                .0
+        };
+        let plain = sql(&spec, OracleHash::Utf8);
+        assert!(plain.contains("STANDARD_HASH("));
+        assert!(!plain.contains("WITH FUNCTION") && !plain.contains("UTL_I18N"));
+        spec.uk_columns[0].col_type = DqColumnType::NationalString { fixed_char: false };
+        for (mode, expected, forbidden) in [
+            (OracleHash::Utf8, "TO_CHAR(CASE", "WITH FUNCTION"),
+            (
+                OracleHash::Utf8Wide,
+                "RETURNING VARCHAR2(32767) ERROR ON ERROR",
+                "WITH FUNCTION",
+            ),
+            (
+                OracleHash::Legacy,
+                "UTL_I18N.STRING_TO_RAW(",
+                "WITH FUNCTION",
+            ),
+            (
+                OracleHash::LegacyWide,
+                "WITH FUNCTION dse_utf8_md5",
+                "JSON_VALUE(",
+            ),
+        ] {
+            let fingerprint = sql(&spec, mode);
+            let (fetch, _) = oracle_fetch_segment_sql(&spec, &plan, 0, mode).unwrap();
+            for statement in [fingerprint, fetch] {
+                assert!(
+                    statement.contains(expected) && !statement.contains(forbidden),
+                    "{statement}"
+                );
+                assert!(
+                    dse_source_oracle::sql_guard::literal_issues(&statement).is_empty(),
+                    "{statement}"
+                );
+            }
+        }
+        spec.uk_columns[0].col_type = DqColumnType::Decimal {
+            precision: 38,
+            scale: 10,
+        };
+        spec.value_columns
+            .retain(|c| !matches!(c.col_type, DqColumnType::String { .. }));
+        let numeric = sql(&spec, OracleHash::Legacy);
+        assert!(numeric.contains("STANDARD_HASH("));
+        assert!(!numeric.contains("WITH FUNCTION") && !numeric.contains("UTL_I18N"));
+    }
+
+    #[test]
+    fn oracle_pending_cdc_keys_preserve_national_tokens() {
+        let mut spec = sample_spec();
+        spec.uk_columns[0].col_type = DqColumnType::NationalString { fixed_char: false };
+        let queries = oracle_pending_cdc_keys_sql(&spec, Some(42), &[]).unwrap();
+        assert_eq!(queries.len(), 1);
+        let (sql, binds) = &queries[0];
+        assert!(sql.contains(
+            r#"SELECT DISTINCT CASE WHEN "LOT_ID" IS NULL THEN N'N' ELSE N'V' || "LOT_ID" END"#
+        ));
+        assert_eq!(binds, &[42]);
+        assert!(dse_source_oracle::sql_guard::literal_issues(sql).is_empty());
     }
 
     /// The Oracle text passes the literal guard that `OracleConn` runs in
@@ -871,9 +1007,17 @@ mod tests {
             SegmentPlan::numeric_from_samples("SEQ_NO", &[10, 20, 30]).unwrap(),
         ];
         for plan in &plans {
-            check(&oracle_segment_fingerprints_sql(&spec, plan).unwrap().0);
+            check(
+                &oracle_segment_fingerprints_sql(&spec, plan, OracleHash::Utf8)
+                    .unwrap()
+                    .0,
+            );
             for seg in 0..plan.num_segments().min(5) {
-                check(&oracle_fetch_segment_sql(&spec, plan, seg).unwrap().0);
+                check(
+                    &oracle_fetch_segment_sql(&spec, plan, seg, OracleHash::Utf8)
+                        .unwrap()
+                        .0,
+                );
             }
         }
         check(&oracle_count_sql(&spec).unwrap());
@@ -900,7 +1044,7 @@ mod tests {
         let plan = SegmentPlan::hash_buckets(4).unwrap();
         assert_eq!(plan.num_segments(), 4);
 
-        let (ora, binds) = oracle_segment_fingerprints_sql(&spec, &plan).unwrap();
+        let (ora, binds) = oracle_segment_fingerprints_sql(&spec, &plan, OracleHash::Utf8).unwrap();
         // Three upper bounds pad to 16 (upper, segment) pairs, then the ELSE.
         assert_eq!(binds.len(), 33);
         assert_eq!(&[binds[1], binds[3], binds[5]], &[0, 1, 2]);
@@ -925,11 +1069,13 @@ mod tests {
         assert_eq!(plan.num_segments(), 4);
         let spec = sample_spec();
         assert_eq!(
-            plan.oracle_segment_where_sql(&spec, 0).unwrap(),
+            plan.oracle_segment_where_sql(&spec, 0, OracleHash::Utf8)
+                .unwrap(),
             ("\"ID\" < :1".to_owned(), vec![100])
         );
         assert_eq!(
-            plan.oracle_segment_where_sql(&spec, 1).unwrap(),
+            plan.oracle_segment_where_sql(&spec, 1, OracleHash::Utf8)
+                .unwrap(),
             ("\"ID\" >= :1 AND \"ID\" < :2".to_owned(), vec![100, 200])
         );
         assert_eq!(
@@ -1047,7 +1193,8 @@ mod tests {
             SegmentPlan::numeric_from_samples("LOT_ID", &[10, 20, 30]).unwrap(),
         ] {
             for seg in 0..plan.num_segments() {
-                let (sql, binds) = oracle_fetch_segment_sql(&spec, &plan, seg).unwrap();
+                let (sql, binds) =
+                    oracle_fetch_segment_sql(&spec, &plan, seg, OracleHash::Utf8).unwrap();
                 assert!(sql.contains("FETCH FIRST :"), "{sql}");
                 assert_eq!(*binds.last().unwrap(), limit as i64);
                 ora_shapes.insert((

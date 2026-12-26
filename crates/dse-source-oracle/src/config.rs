@@ -206,6 +206,7 @@ pub struct OracleConnector {
     pool_limit: u32,
     /// Shared by every clone: one breaker per source connector.
     breaker: Arc<CircuitBreaker>,
+    database_charset: Arc<tokio::sync::OnceCell<String>>,
 }
 
 impl OracleConnector {
@@ -218,6 +219,7 @@ impl OracleConnector {
             pool: None,
             pool_limit: 1,
             breaker: CircuitBreaker::standard(),
+            database_charset: Arc::default(),
         })
     }
 
@@ -272,6 +274,27 @@ impl OracleConnector {
             }
         })
         .await
+    }
+
+    /// Database character set, shared by all clones of this connector.
+    pub async fn database_charset(&self) -> Result<&str> {
+        self.database_charset
+            .get_or_try_init(|| async {
+                self.checkout()
+                    .await?
+                    .read_only()
+                    .spawn(|conn| {
+                        conn.query_row_as(
+                            "SELECT VALUE FROM NLS_DATABASE_PARAMETERS WHERE PARAMETER = :1",
+                            &[&crate::binds::IdentBind("NLS_CHARACTERSET")],
+                        )
+                        .map_err(|err| Error::Backend(format!("Oracle database charset: {err}")))
+                    })
+                    .await
+                    .map_err(|err| Error::Backend(format!("Oracle charset task: {err}")))?
+            })
+            .await
+            .map(String::as_str)
     }
 
     pub fn config(&self) -> &OracleConfig {

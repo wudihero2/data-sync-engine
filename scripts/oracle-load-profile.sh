@@ -91,7 +91,7 @@ SET PAGESIZE 50000
 -- Oracle uses the same force-matching signature for statements sharing
 -- an inline PL/SQL declaration. Compare the trailing SELECT bodies.
 SELECT s.sql_id, s.child_number, RAWTOHEX(s.child_address) AS child_address,
-       TO_CHAR(CASE WHEN s.sql_text LIKE 'WITH FUNCTION dse_utf8_md5(%'
+       TO_CHAR(CASE WHEN s.sql_text LIKE 'WITH FUNCTION %'
          THEN DBMS_SQLTUNE.SQLTEXT_TO_SIGNATURE(
                 SUBSTR(s.sql_fulltext, INSTR(s.sql_fulltext, 'END;') + LENGTH('END;')), 1)
          ELSE s.force_matching_signature END) AS fms,

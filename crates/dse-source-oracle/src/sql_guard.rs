@@ -243,18 +243,7 @@ pub const ALLOWED_STRINGS: &[(&str, &str)] = &[
     ("V1", "DQ canonical boolean true"),
     ("MD5", "STANDARD_HASH algorithm name in DQ fingerprints"),
     ("AL32UTF8", "UTF-8 encoding for DQ fingerprints"),
-    (
-        "USERENV",
-        "SYS_CONTEXT namespace for the DQ database charset check",
-    ),
-    (
-        "LANGUAGE",
-        "SYS_CONTEXT language and database charset for DQ",
-    ),
-    (
-        "%.AL32UTF8",
-        "SYS_CONTEXT suffix for a UTF-8 database charset",
-    ),
+    ("$[0]", "single payload element in DQ SQL/JSON hashing"),
     (
         "~",
         "NVL sentinel when joining nullable partition names (metadata.rs)",
@@ -341,7 +330,6 @@ const LITERAL_ARG_ANY: &[&str] = &[
     // Character codes (`CHR(31)` separates DQ canonical columns).
     "CHR",
     "NCHR",
-    "RAW",
 ];
 
 /// Functions whose non-first numeric arguments are structural (positions,

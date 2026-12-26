@@ -1251,7 +1251,7 @@ async fn dq_unicode_fingerprints_match_utf8_for_mixed_and_wide_rows() {
                     ("A", "ascii", "status", 1),
                     ("𠮷é€한국어", "中文€", "𠮷한국어é€", 2),
                     ("中文", wide.as_str(), "한국어", 3),
-                    ("null", "", "", 4),
+                    ("null", "", "   ", 4),
                 ];
                 {
                     let owner = connect_oracle_owner(&env);
@@ -1313,6 +1313,14 @@ async fn dq_unicode_fingerprints_match_utf8_for_mixed_and_wide_rows() {
                 let oracle = make_oracle_client(&env);
                 let doris = DorisDqClient::new(pool);
                 let plan = SegmentPlan::hash_buckets(8).unwrap();
+                let mut narrow = spec.clone();
+                narrow.value_columns.retain(|column| column.name != "W");
+                let mut narrow_oracle = oracle.segment_fingerprints(&narrow, &plan).await.unwrap();
+                let mut narrow_doris = doris.segment_fingerprints(&narrow, &plan).await.unwrap();
+                narrow_oracle.sort_by_key(|fp| fp.segment_id);
+                narrow_doris.sort_by_key(|fp| fp.segment_id);
+                assert_eq!(narrow_oracle, narrow_doris);
+
                 let mut actual = oracle.segment_fingerprints(&spec, &plan).await.unwrap();
                 let mut expected = doris.segment_fingerprints(&spec, &plan).await.unwrap();
                 actual.sort_by_key(|fp| fp.segment_id);

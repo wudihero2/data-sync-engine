@@ -11,9 +11,8 @@
 
 use super::{DeleteStamp, FANOUT, KeyRange, KeyReconSpec, KeyVal, RawKey, SOFT_DELETE_BATCH};
 use crate::sqlgen::{
-    ORACLE_UTF8_MD5, doris_col_field_sql, doris_fqn, doris_md5_u64_sql, doris_payload_sql,
-    oracle_col_field_sql, oracle_fqn, oracle_integer_key_md5_sql, oracle_md5_u64_sql,
-    oracle_payload_sql, quote_doris_ident,
+    OracleHash, doris_col_field_sql, doris_fqn, doris_md5_u64_sql, doris_payload_sql,
+    oracle_col_field_sql, oracle_digest_sql, oracle_fqn, oracle_md5_u64_sql, quote_doris_ident,
 };
 use dse_core::meta_columns::MetaColumn;
 use dse_core::sql_literal::{datetime_literal, string_literal};
@@ -123,19 +122,17 @@ pub fn oracle_key_fingerprint_sql(
     spec: &KeyReconSpec,
     range: &KeyRange,
     bounds: &[KeyVal],
+    mode: OracleHash,
 ) -> Result<SqlQuery<BindValue>> {
     check_bounds(bounds)?;
     let fqn = oracle_fqn(&spec.oracle_owner, &spec.oracle_table)?;
     let hint = oracle_index_hint(spec, range)?;
-    let (hash_function, hash) = match spec.key_columns.as_slice() {
-        [col] if col.col_type == crate::normalize::DqColumnType::Integer => {
-            ("", oracle_integer_key_md5_sql(col, &spec.norm_opts)?)
-        }
-        cols => (
-            ORACLE_UTF8_MD5,
-            oracle_md5_u64_sql(&oracle_payload_sql(cols, &spec.norm_opts)?),
-        ),
-    };
+    let hash_function = mode.prefix();
+    let hash = oracle_md5_u64_sql(&oracle_digest_sql(
+        &spec.key_columns,
+        &spec.norm_opts,
+        mode,
+    )?);
     let k = quote_oracle_ident(&spec.key_columns[0].name)?;
     let mut binds: KeyBinds = Vec::new();
     let seg = if bounds.is_empty() {
@@ -548,7 +545,8 @@ mod tests {
             ),
         ])
         .unwrap();
-        let (fp, _) = oracle_key_fingerprint_sql(&spec, &KeyRange::ALL, &[]).unwrap();
+        let (fp, _) =
+            oracle_key_fingerprint_sql(&spec, &KeyRange::ALL, &[], OracleHash::LegacyWide).unwrap();
         assert!(fp.contains("UTL_I18N.STRING_TO_RAW(p, 'AL32UTF8')"));
         assert_eq!(fp.matches("TO_NCLOB(NCHR(31))").count(), 2);
         for part in [
@@ -576,10 +574,57 @@ mod tests {
         let single = untyped_spec(&[("NK", DqColumnType::NationalString { fixed_char: false })])
             .with_oracle_key_types(&[("NK".into(), OracleColumnType::NVarchar2 { char_len: 40 })])
             .unwrap();
-        let (fp, _) = oracle_key_fingerprint_sql(&single, &KeyRange::ALL, &[]).unwrap();
+        let (fp, _) =
+            oracle_key_fingerprint_sql(&single, &KeyRange::ALL, &[], OracleHash::LegacyWide)
+                .unwrap();
         assert!(fp.contains(r#"dse_utf8_md5(CASE WHEN "NK" IS NULL THEN TO_NCLOB(N'N')"#));
         assert!(!fp.contains("NCHR(31)"));
         assert!(sql_guard::literal_issues(&fp).is_empty(), "{fp}");
+    }
+
+    #[test]
+    fn oracle_key_fingerprints_use_charset_and_width_tiers() {
+        let numbers = untyped_spec(&[
+            ("A", DqColumnType::Integer),
+            (
+                "B",
+                DqColumnType::Decimal {
+                    precision: 38,
+                    scale: 10,
+                },
+            ),
+        ]);
+        let national = untyped_spec(&[("K", DqColumnType::NationalString { fixed_char: false })]);
+        let text = untyped_spec(&[("K", DqColumnType::String { fixed_char: false })]);
+        for (spec, mode, expected, forbidden) in [
+            (&text, OracleHash::Utf8, "STANDARD_HASH(", "TO_NCHAR("),
+            (&national, OracleHash::Utf8, "TO_CHAR(CASE", "WITH FUNCTION"),
+            (
+                &national,
+                OracleHash::Utf8Wide,
+                "RETURNING VARCHAR2(32767) ERROR ON ERROR",
+                "WITH FUNCTION",
+            ),
+            (&numbers, OracleHash::Legacy, "STANDARD_HASH(", "UTL_I18N"),
+            (
+                &national,
+                OracleHash::Legacy,
+                "UTL_I18N.STRING_TO_RAW(",
+                "WITH FUNCTION",
+            ),
+            (
+                &national,
+                OracleHash::LegacyWide,
+                "WITH FUNCTION dse_utf8_md5",
+                "JSON_VALUE(",
+            ),
+        ] {
+            let (sql, binds) = oracle_key_fingerprint_sql(spec, &KeyRange::ALL, &[], mode).unwrap();
+            assert!(sql.contains(expected) && !sql.contains(forbidden), "{sql}");
+            assert!(sql.contains("INDEX_FFS"));
+            assert_eq!(binds.len(), 1);
+            assert!(sql_guard::literal_issues(&sql).is_empty(), "{sql}");
+        }
     }
 
     /// Review C1: an `NVARCHAR2` key binds as `NVARCHAR2` in every Oracle statement (range
@@ -601,7 +646,7 @@ mod tests {
         let st = |v: &str| KeyVal::Str(v.into());
         let r = KeyRange::new(Some(st("中")), Some(st("α")));
         let bounds: Vec<KeyVal> = (1..FANOUT).map(|i| st(&format!("b{i:02}"))).collect();
-        let (_, fp) = oracle_key_fingerprint_sql(&s, &r, &bounds).unwrap();
+        let (_, fp) = oracle_key_fingerprint_sql(&s, &r, &bounds, OracleHash::Utf8).unwrap();
         let strings: Vec<&BindValue> = fp
             .iter()
             .filter(|b| !matches!(b, BindValue::Int(_)))
@@ -643,8 +688,8 @@ mod tests {
         let other: Vec<KeyVal> = (1..FANOUT as i64).map(|i| int(i * 7 + 3)).collect();
         let r1 = KeyRange::new(Some(int(0)), Some(int(1000)));
         let r2 = KeyRange::new(Some(int(5)), Some(int(99)));
-        let (a, ab) = oracle_key_fingerprint_sql(&s, &r1, &bounds).unwrap();
-        let (b, _) = oracle_key_fingerprint_sql(&s, &r2, &other).unwrap();
+        let (a, ab) = oracle_key_fingerprint_sql(&s, &r1, &bounds, OracleHash::Utf8).unwrap();
+        let (b, _) = oracle_key_fingerprint_sql(&s, &r2, &other, OracleHash::Utf8).unwrap();
         assert_eq!(a, b, "values must not change the text");
         assert_eq!(ab.len(), 2 * (FANOUT - 1) + 1 + 2);
         assert!(a.contains("INDEX_RS_ASC(t (\"ID\", \"SUB\"))"), "{a}");
@@ -652,16 +697,17 @@ mod tests {
         // The hash reads only key columns.
         assert!(!a.contains("SELECT *"));
         for (sql, _) in [
-            oracle_key_fingerprint_sql(&s, &KeyRange::ALL, &[]).unwrap(),
+            oracle_key_fingerprint_sql(&s, &KeyRange::ALL, &[], OracleHash::Utf8).unwrap(),
             oracle_key_fetch_sql(&s, &r1, 2048).unwrap(),
             oracle_key_fetch_sql(&s, &KeyRange::new(None, Some(int(3))), 2048).unwrap(),
         ] {
             assert!(sql_guard::literal_issues(&sql).is_empty(), "{sql}");
         }
-        let (all, _) = oracle_key_fingerprint_sql(&s, &KeyRange::ALL, &[]).unwrap();
+        let (all, _) =
+            oracle_key_fingerprint_sql(&s, &KeyRange::ALL, &[], OracleHash::Utf8).unwrap();
         assert!(all.contains("INDEX_FFS"), "{all}");
         assert!(!all.contains("WHERE"), "{all}");
-        assert!(oracle_key_fingerprint_sql(&s, &r1, &bounds[..3]).is_err());
+        assert!(oracle_key_fingerprint_sql(&s, &r1, &bounds[..3], OracleHash::Utf8).is_err());
     }
 
     /// Guard (review C1, rv-cursor2 L1): the key reconcile's Oracle binds are built only by
