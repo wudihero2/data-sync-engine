@@ -1243,115 +1243,167 @@ async fn identifier_binds_keep_one_child_cursor_across_connections() {
         .map(|n| format!("T{}", "X".repeat(n - 1)))
         .collect();
     let dba = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
-    let mut children = Vec::new();
-    for mode in ["plain", "ident"] {
-        // A fixed text per run and mode. The marker is a column alias (an identifier), not a
-        // literal: texts differing only in a literal fail the chunk's V$SQL literal check.
-        let sql = format!(
-            "SELECT num_rows AS {marker}_{mode}, last_analyzed FROM ALL_TABLES \
-             WHERE owner = :1 AND table_name = :2"
-        );
-        let (env2, sql2, names2) = (env.clone(), sql.clone(), names.clone());
-        tokio::task::spawn_blocking(move || {
-            for conn_no in 0..3 {
-                let conn =
-                    oracle::Connection::connect(&env2.reader_user, &env2.reader_pass, &env2.dsn)
-                        .expect("reader connect");
-                // A different order per connection: short-then-long and long-then-short.
-                let mut order = names2.clone();
-                order.rotate_left(conn_no);
-                for name in &order {
-                    let res = if mode == "plain" {
-                        conn.query_row(&sql2, &[&"SYS", &name.as_str()])
-                    } else {
-                        conn.query_row(
-                            &sql2,
-                            &[
-                                &dse_source_oracle::IdentBind("SYS"),
-                                &dse_source_oracle::IdentBind(name),
-                            ],
-                        )
-                    };
-                    match res {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == oracle::ErrorKind::NoDataFound => {}
-                        Err(e) => panic!("{mode}: {e}"),
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
-        let rows = vsql_children(&dba, &sql).await;
-        let execs: u64 = rows.values().map(|c| c.2).sum();
-        eprintln!("{mode}: {} child cursor(s), {execs} executions", rows.len());
-        children.push((mode, rows.len(), execs));
-    }
-    let (_, ident_children, ident_execs) = children[1];
-    assert_eq!(ident_execs, 12, "{children:?}");
-    assert_eq!(
-        ident_children, 1,
-        "identifier binds must share one child cursor across connections: {children:?}"
+    // A fixed text per run and mode. The marker is a column alias (an identifier), not a
+    // literal: texts differing only in a literal fail the chunk's V$SQL literal check.
+    let plain_sql = format!(
+        "SELECT num_rows AS {marker}_plain, last_analyzed FROM ALL_TABLES \
+         WHERE owner = :1 AND table_name = :2"
     );
-
-    // No implicit conversion of the dictionary columns: an `NVARCHAR2` bind against
-    // `VARCHAR2` made Oracle filter `SYS_OP_C2C(U.NAME) = :1` on a full scan.
     let ident_sql = format!(
         "SELECT num_rows AS {marker}_ident, last_analyzed FROM ALL_TABLES \
          WHERE owner = :1 AND table_name = :2"
     );
-    let sql_id = vsql_children(&dba, &ident_sql)
-        .await
-        .into_values()
-        .next()
-        .expect("ident child")
-        .0;
-    let converted: Vec<String> = dba
+    let (env2, plain_sql2, ident_sql2, names2) = (
+        env.clone(),
+        plain_sql.clone(),
+        ident_sql.clone(),
+        names.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let run_plain = |conn_no: usize| {
+            let conn = oracle::Connection::connect(&env2.reader_user, &env2.reader_pass, &env2.dsn)
+                .expect("reader connect");
+            // A different order per connection: short-then-long and long-then-short.
+            let mut order = names2.clone();
+            order.rotate_left(conn_no);
+            for name in &order {
+                match conn.query_row(&plain_sql2, &[&"SYS", &name.as_str()]) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == oracle::ErrorKind::NoDataFound => {}
+                    Err(e) => panic!("plain: {e}"),
+                }
+            }
+        };
+        let run_ident = |conn_no: usize| {
+            let conn = oracle::Connection::connect(&env2.reader_user, &env2.reader_pass, &env2.dsn)
+                .expect("reader connect");
+            let mut order = names2.clone();
+            order.rotate_left(conn_no);
+            for name in &order {
+                match conn.query_row(
+                    &ident_sql2,
+                    &[
+                        &dse_source_oracle::IdentBind("SYS"),
+                        &dse_source_oracle::IdentBind(name),
+                    ],
+                ) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == oracle::ErrorKind::NoDataFound => {}
+                    Err(e) => panic!("ident: {e}"),
+                }
+            }
+        };
+        run_plain(0);
+        run_plain(1);
+        run_plain(2);
+        run_ident(0);
+        run_ident(1);
+        run_ident(2);
+    })
+    .await
+    .unwrap();
+
+    // Reuse one checked-out DBA connection for V$SQL child counts, SYS_OP_C2C plan check,
+    // and the pre-flight baseline.
+    let (plain_rows, ident_rows, converted, before) = dba
         .connector()
         .checkout()
         .await
         .unwrap()
         .spawn(move |conn| {
-            let rows = conn
-                .query_as(
-                    "SELECT NVL(access_predicates, filter_predicates) FROM v$sql_plan \
-                     WHERE sql_id = :1 AND (access_predicates LIKE :2 OR filter_predicates LIKE :2)",
-                    &[&sql_id, &"%SYS_OP_C2C%"],
-                )
-                .map_err(|e| Error::Backend(e.to_string()))?;
-            rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
-                .collect()
+            let plain_rows = vsql_children_on(conn, &plain_sql)?;
+            let ident_rows = vsql_children_on(conn, &ident_sql)?;
+            // No implicit conversion of the dictionary columns: an `NVARCHAR2` bind against
+            // `VARCHAR2` made Oracle filter `SYS_OP_C2C(U.NAME) = :1` on a full scan.
+            let converted: Vec<String> = if let Some(sql_id) =
+                ident_rows.values().next().map(|c| c.0.clone())
+            {
+                let rows = conn
+                    .query_as(
+                        "SELECT NVL(access_predicates, filter_predicates) FROM v$sql_plan \
+                         WHERE sql_id = :1 AND (access_predicates LIKE :2 OR filter_predicates LIKE :2)",
+                        &[&sql_id, &"%SYS_OP_C2C%"],
+                    )
+                    .map_err(|e| Error::Backend(e.to_string()))?;
+                rows.map(|r| r.map_err(|e| Error::Backend(e.to_string())))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                Vec::new()
+            };
+            let before = vsql_children_on(conn, dse_source_oracle::PREFLIGHT_TABLE_SQL)?;
+            Ok((plain_rows, ident_rows, converted, before))
         })
         .await
         .unwrap()
         .unwrap();
+
+    let plain_execs: u64 = plain_rows.values().map(|c| c.2).sum();
+    let ident_execs: u64 = ident_rows.values().map(|c| c.2).sum();
+    eprintln!(
+        "plain: {} child cursor(s), {plain_execs} executions",
+        plain_rows.len()
+    );
+    eprintln!(
+        "ident: {} child cursor(s), {ident_execs} executions",
+        ident_rows.len()
+    );
+    let children = [
+        ("plain", plain_rows.len(), plain_execs),
+        ("ident", ident_rows.len(), ident_execs),
+    ];
+    assert_eq!(ident_execs, 12, "{children:?}");
+    assert_eq!(
+        ident_rows.len(),
+        1,
+        "identifier binds must share one child cursor across connections: {children:?}"
+    );
     assert!(converted.is_empty(), "converted columns: {converted:?}");
 
     // The product statement itself: `run_table_preflight` from 3 separate pools (sessions) with
     // missing tables of 4 name lengths. This run may touch at most one child of the text (new,
     // reloaded, or with more executions); plain `&str` binds used two or more.
-    let before = vsql_children(&dba, dse_source_oracle::PREFLIGHT_TABLE_SQL).await;
-    for conn_no in 0..3 {
-        let client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 100);
+    let run_preflight_session = |conn_no: usize| {
+        let env = env.clone();
         let mut order = names.clone();
         order.rotate_left(conn_no);
-        for name in order {
+        async move {
+            let client = make_client(&env.dsn, &env.reader_user, &env.reader_pass, "UTC", 100);
             let o = env.owner_user.clone();
-            let rep = client
+            client
                 .connector()
                 .checkout()
                 .await
                 .unwrap()
                 .spawn(move |conn| {
-                    dse_source_oracle::run_table_preflight(conn, &o, &name, chrono_tz::UTC)
+                    for name in order {
+                        let rep = dse_source_oracle::run_table_preflight(
+                            conn,
+                            &o,
+                            &name,
+                            chrono_tz::UTC,
+                        )?;
+                        assert!(!rep.exists);
+                    }
+                    Ok(())
                 })
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(!rep.exists);
         }
-    }
-    let after = vsql_children(&dba, dse_source_oracle::PREFLIGHT_TABLE_SQL).await;
+    };
+    run_preflight_session(0).await;
+    run_preflight_session(1).await;
+    run_preflight_session(2).await;
+
+    let after = dba
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn(|conn| vsql_children_on(conn, dse_source_oracle::PREFLIGHT_TABLE_SQL))
+        .await
+        .unwrap()
+        .unwrap();
     let touched: Vec<_> = after
         .iter()
         .filter(|(addr, (_, loads, execs, ..))| {
@@ -1488,43 +1540,73 @@ async fn national_index_split_bounds_bind_as_nvarchar2() {
             .all(|b| matches!(b, dse_source_oracle::sql::BindValue::NString(_))),
         "{binds:?}"
     );
-    let before = vsql_children(&dba, &two_bound_sql).await;
+    let before = dba
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn({
+            let sql = two_bound_sql.clone();
+            move |conn| vsql_children_on(conn, &sql)
+        })
+        .await
+        .unwrap()
+        .unwrap();
 
-    let mut seen = Vec::new();
     // 3 sessions (one pool each), the ranges in a different order per session.
-    for conn_no in 0..3 {
-        let client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
+    let run_split_session = |conn_no: usize| {
+        let env = env.clone();
+        let schema = schema.clone();
         let mut order = ranges.clone();
         order.rotate_left(conn_no);
-        for (i, (lo, hi)) in order.into_iter().enumerate() {
-            let split = dse_core::Split {
-                id: i as u64,
-                job_id: 1,
-                table: "nk_bind".into(),
-                partition: None,
-                payload: dse_core::SplitPayload::Index {
-                    column: "K".into(),
-                    lower: lo.map(serde_json::Value::String),
-                    upper: hi.map(serde_json::Value::String),
-                },
-                estimated_rows: None,
-            };
-            let (batches, _) = client.read_snapshot_split(&schema, &split).await.unwrap();
-            if conn_no == 0 {
-                for b in &batches {
-                    let col = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
-                    seen.extend((0..col.len()).map(|r| col.value(r).to_string()));
+        async move {
+            let client = make_client(&env.dsn, &env.dba_user, &env.dba_pass, "UTC", 100);
+            let mut rows = Vec::new();
+            for (i, (lo, hi)) in order.into_iter().enumerate() {
+                let split = dse_core::Split {
+                    id: i as u64,
+                    job_id: 1,
+                    table: "nk_bind".into(),
+                    partition: None,
+                    payload: dse_core::SplitPayload::Index {
+                        column: "K".into(),
+                        lower: lo.map(serde_json::Value::String),
+                        upper: hi.map(serde_json::Value::String),
+                    },
+                    estimated_rows: None,
+                };
+                let (batches, _) = client.read_snapshot_split(&schema, &split).await.unwrap();
+                if conn_no == 0 {
+                    for b in &batches {
+                        let col = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                        rows.extend((0..col.len()).map(|r| col.value(r).to_string()));
+                    }
                 }
             }
+            rows
         }
-    }
+    };
+    let mut seen = run_split_session(0).await;
+    run_split_session(1).await;
+    run_split_session(2).await;
     seen.sort();
     assert_eq!(
         seen, want,
         "every NVARCHAR2 key read exactly once across the splits"
     );
 
-    let after = vsql_children(&dba, &two_bound_sql).await;
+    let after = dba
+        .connector()
+        .checkout()
+        .await
+        .unwrap()
+        .spawn({
+            let sql = two_bound_sql.clone();
+            move |conn| vsql_children_on(conn, &sql)
+        })
+        .await
+        .unwrap()
+        .unwrap();
     let touched: Vec<_> = after
         .iter()
         .filter(|(addr, (_, loads, execs, ..))| {
@@ -1556,27 +1638,27 @@ async fn national_index_split_bounds_bind_as_nvarchar2() {
         "SELECT K AS nk_bind_varchar2_probe FROM {}.NK_BIND WHERE K >= :1",
         dse_source_oracle::config::quote_ident(&env.owner_user).unwrap()
     );
-    let probe2 = probe.clone();
-    let n = dba
+    let (n, probe_id) = dba
         .connector()
         .checkout()
         .await
         .unwrap()
         .spawn(move |conn| {
-            conn.query(&probe2, &[&dse_source_oracle::TextBind("中")])
+            let n = conn
+                .query(&probe, &[&dse_source_oracle::TextBind("中")])
                 .map(|rows| rows.count())
-                .map_err(|e| Error::Backend(e.to_string()))
+                .map_err(|e| Error::Backend(e.to_string()))?;
+            let probe_id = vsql_children_on(conn, &probe)?
+                .into_values()
+                .next()
+                .expect("probe child")
+                .0;
+            Ok((n, probe_id))
         })
         .await
         .unwrap()
         .unwrap();
     assert!(n > 0);
-    let probe_id = vsql_children(&dba, &probe)
-        .await
-        .into_values()
-        .next()
-        .expect("probe child")
-        .0;
     let vc_predicates = plan_predicates(&dba, probe_id).await;
     eprintln!("VARCHAR2 bound predicates: {vc_predicates:?}");
     assert!(
