@@ -197,7 +197,7 @@ SELECT TRUNC_TO_BUCKET(CDC_CREATED_AT), COUNT(*) FROM Q
 - `dse_cdc_time_lag_seconds{table}`：`MAX(CDC_CREATED_AT) − hw_ts`。
 - `dse_cdc_time_unsettled_buckets{table}`：ledger 裡還沒結算的桶數。
 - `dse_cdc_time_paused{table}`：1 表示因 `DSE-013` 暫停。
-
+- `dse_cdc_time_dst_ambiguous_total{table}`：讀到純 `TIMESTAMP`/`DATE` created-at 落在秋天撥回那一小時（無法分辨）的值數。引擎取較早的時間點，sweep 會重新檢查該 bucket；計數增加表示這張表正在跨 DST 撥回，建議改用 `TIMESTAMP WITH TIME ZONE` 或 `CDC_SCN`。
 ### 7.6 尚未處理（風險）
 
 - **Purge / Reconcile**：已接上，見 7.8。

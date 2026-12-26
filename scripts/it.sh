@@ -262,9 +262,10 @@ else
         # and per-statement V$SQL load. Its own V$SQL check: at most 12 key SQL shapes plus
         # the connector's session statements.
         run_step oracle-reconcile env DSE_IT_VSQL_CHECK="${DSE_IT_VSQL_CHECK:-1}" DSE_IT_VSQL_MAX_SQL_IDS="${DSE_IT_VSQL_MAX_SQL_IDS:-20}" "$oracle_users" dev/it/run-oracle-it.sh dse-dq -- -j1 --test key_reconcile_it -- --test-threads=1 --nocapture
-        # Time-mode reconcile repair through a running stream (~30 s; outside the V$SQL bound
-        # of the reconcile crate, the stream's statements are audited in pipeline-time).
-        run_step oracle-reconcile "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test time_capture_it -- --exact time_reconcile_repairs_missed_settled_rows --test-threads=1 --nocapture
+        # Time-mode reconcile repair through a running stream (~25 s; outside the V$SQL bound
+        # of the reconcile crate, the stream's statements are audited in pipeline-time). Both
+        # tests create isolated Oracle tables and Doris DBs (--test-threads=3).
+        run_step oracle-reconcile "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test time_capture_it -- --exact time_reconcile_repairs_missed_settled_rows serial_reconcile_uses_data_dates_against_live_oracle_and_doris --test-threads=3 --nocapture
         run_step worker-all "$oracle_users" dev/it/run-oracle-it.sh dse-worker -- -j1 \
             --test dq_e2e_it --test pipeline_cdc_it --test purge_e2e_it --test scheduler --test worker_pg_it --no-fail-fast -- --test-threads=1
         two_sources=("$oracle_users" crates/dse-pipeline/it/as-mfgb.sh "$oracle_users" dev/it/run-oracle-it.sh)
@@ -272,8 +273,9 @@ else
         # need --test-threads=1. e2e_it tests use isolated Oracle tables and Doris DBs (--test-threads=2).
         run_step pipeline "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test distributed --no-fail-fast -- --test-threads=3 --nocapture
         run_step pipeline "${two_sources[@]}" dse-pipeline -- -j1 --test e2e_it --no-fail-fast -- --test-threads=2 --nocapture
-        # CDC time capture (no sequence): U-only, B+U with key changes, a late commit. ~90 s.
-        run_step pipeline-time "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test time_capture_it -- --skip time_reconcile_repairs_missed_settled_rows --test-threads=1 --nocapture
+        # CDC time capture (no sequence): U-only, B+U with key changes, a late commit. Every
+        # test uses isolated Oracle tables and Doris DBs (--test-threads=3).
+        run_step pipeline-time "$oracle_users" dev/it/run-oracle-it.sh dse-pipeline -- -j1 --test time_capture_it -- --skip time_reconcile_repairs_missed_settled_rows --skip serial_reconcile_uses_data_dates_against_live_oracle_and_doris --test-threads=3 --nocapture
         # Pre-build dse-server, dse-worker and dse once for systest chunk runs too so
         # scale_out_it/chaos_it/operator_flow_it do not run an inner `cargo build` with a
         # mismatched feature set inside the test wall clock.

@@ -153,6 +153,7 @@ const APPROVAL_FIELDS: &[(&str, &str)] = &[
     ("target_table", "lot_hist"),
     ("params", r#"{"target":"log","retention_days":7}"#),
     ("reason", "acceptance"),
+    ("incident_id", "INC-ACC-1"),
 ];
 
 /// Every console route. Keep in the order of `build_router`.
@@ -281,6 +282,12 @@ const ROUTES: &[RouteCase] = &[
     page("/dq", "/dq", Perm::Any),
     page("/jobs", "/jobs", Perm::Any),
     form("/jobs/{id}/rerun", "/jobs/90001/rerun", Perm::Operate, &[]),
+    form(
+        "/jobs/{id}/cancel",
+        "/jobs/90002/cancel",
+        Perm::Operate,
+        &[],
+    ),
     page("/cluster", "/cluster", Perm::Any),
     page("/approvals", "/approvals", Perm::Any),
     form(
@@ -655,6 +662,16 @@ async fn seed(env: &TestEnv) -> Fixture {
         .await
         .unwrap()
         .id;
+    // And one queued Full job for `/jobs/{id}/cancel` (cancel is idempotent across actors).
+    env.state
+        .work_queue
+        .enqueue(
+            dse_jobs::JobSpec::new("lot_hist", dse_jobs::JobAction::Full(Default::default()))
+                .into_split(90_002, 90_002)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     Fixture {
         req_approve: ids[0],
         req_reject: ids[1],

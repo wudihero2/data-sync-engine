@@ -58,8 +58,9 @@ pub use fakes::{
 pub use gss::{GssConfig, GssDone, GssLease, GssScheduler, GssStats, SplitCuts, Subdivision};
 pub use jobs::{
     BatchIncrConfig, BatchIncrJob, BatchIncrResult, DataInitCdcConfig, DataInitCdcSession,
-    DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, RoundShape,
-    SwitchSourceResult, next_write_ids, plan_round_windows, switch_source_light, worker_no,
+    DataInitIncrJob, DataInitPhase, FullJob, FullJobConfig, FullJobResult, RoundShape, ShadowCheck,
+    ShadowExpectation, SwitchSourceResult, check_shadow_count, next_write_ids, plan_round_windows,
+    snapshot_dup_slack, switch_source_light, verify_shadow_count, worker_no,
 };
 pub use payload::{
     CdcColumns, ColumnDef, NUMBER_WATERMARK_LIMIT, TableSchema, TimeColumn, WatermarkKind,

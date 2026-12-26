@@ -13,7 +13,8 @@ use dse_engine::testkit::{lot_raw_batch, lot_raw_v, lot_schema};
 use dse_engine::{
     BatchIncrConfig, BatchIncrJob, DataInitIncrJob, FakeDoris, FakeOracle, FullJob, FullJobConfig,
     ManualClock, MemoryNotifier, RawTarget, RawWriter, ReaderConcurrency, ReaderRuntime,
-    ShutdownSignal, SplitReadFault, SplitRetryPolicy, SwapTarget, TableCheckpointState, WriteGate,
+    ShadowExpectation, ShutdownSignal, SplitReadFault, SplitRetryPolicy, SwapTarget,
+    TableCheckpointState, WriteGate, verify_shadow_count,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -498,6 +499,143 @@ async fn datainit_incr_with_failed_split_fails_without_swap() {
             Arc::clone(&h.oracle) as _,
             Arc::clone(&h.doris) as _,
             Arc::clone(&h.doris) as _,
+            Arc::clone(&h.coord) as _,
+            q as _,
+            &rd,
+            &h.gate,
+            h.clock.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt.live_rows_after_swap, 10);
+    })
+    .await;
+}
+
+/// Review rv-ops 3/5: the pre-swap count tolerates unique-key merges and retried loads (shadow
+/// short by a few rows, or holding more than the writer reported) but not missing rows.
+#[test]
+fn shadow_count_check_tolerates_merges_and_retries_but_not_missing_rows() {
+    let snap = |written| ShadowExpectation::Snapshot { written };
+    assert!(verify_shadow_count("t", 10_000, snap(10_000)).is_ok());
+    assert!(
+        verify_shadow_count("t", 9_999, snap(10_000)).is_ok(),
+        "one merged duplicate of 10,000"
+    );
+    assert!(
+        verify_shadow_count("t", 9_998, snap(10_000)).is_err(),
+        "slack is floor(0.01 %) = 1"
+    );
+    assert!(
+        verify_shadow_count("t", 10_001, snap(9_999)).is_ok(),
+        "retried load kept all rows"
+    );
+    assert!(verify_shadow_count("t", 5, snap(5)).is_ok());
+    assert!(verify_shadow_count("t", 0, snap(0)).is_ok());
+    // Review rv-ops2: no fixed floor, a small table may not lose rows.
+    assert!(
+        verify_shadow_count("t", 19, snap(20)).is_err(),
+        "20 rows missing 1"
+    );
+    assert!(verify_shadow_count("t", 1, snap(17)).is_err());
+    assert!(verify_shadow_count("t", 0, snap(16)).is_err());
+    assert!(verify_shadow_count("t", 20, snap(30)).is_err());
+    assert_eq!(dse_engine::snapshot_dup_slack(9_999), 0);
+    assert_eq!(dse_engine::snapshot_dup_slack(10_000), 1);
+    // 0.01 % of a large snapshot may merge; 1 % missing may not.
+    assert!(verify_shadow_count("t", 9_999_000, snap(10_000_000)).is_ok());
+    assert!(verify_shadow_count("t", 9_900_000, snap(10_000_000)).is_err());
+    assert!(verify_shadow_count("t", 0, snap(100)).is_err());
+    assert!(verify_shadow_count("t", 99, ShadowExpectation::AtLeast(100)).is_err());
+}
+
+/// Review rv-ops 5: a snapshot that read nothing (wrong source, empty read) is not swapped
+/// over a populated live table.
+#[tokio::test]
+async fn full_with_an_empty_snapshot_does_not_replace_a_populated_live_table() {
+    with_timeout(async {
+        let h = H::new();
+        h.seed_live("full_empty").await;
+        let (q, rd) = h.private_reader();
+        let err = FullJob::run_to_completion(
+            &full_cfg("full_empty", 41),
+            Arc::clone(&h.oracle) as _,
+            Arc::clone(&h.doris) as _,
+            Arc::clone(&h.doris) as _,
+            q as _,
+            &rd,
+            &h.gate,
+            h.clock.as_ref(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("shadow is empty"), "{err}");
+        assert!(lot_raw_v(&h.doris, "full_empty").contains_key("PRE_EXISTING"));
+    })
+    .await;
+}
+
+/// Swap target whose shadow count drops after the first read, as it does when the catch-up
+/// round soft-deletes snapshot rows.
+struct ShrinkingShadow {
+    inner: Arc<FakeDoris>,
+    shadow_reads: std::sync::atomic::AtomicU32,
+}
+
+#[async_trait::async_trait]
+impl SwapTarget for ShrinkingShadow {
+    async fn prepare_shadow(&self, t: &str) -> dse_core::Result<()> {
+        self.inner.prepare_shadow(t).await
+    }
+    async fn count_rows(&self, t: &str, target: RawTarget) -> dse_core::Result<u64> {
+        let n = self.inner.count_rows(t, target).await?;
+        if target == RawTarget::Shadow
+            && self
+                .shadow_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                >= 1
+        {
+            return Ok(n / 2);
+        }
+        Ok(n)
+    }
+    async fn swap_shadow(&self, t: &str) -> dse_core::Result<dse_engine::SwapReceipt> {
+        self.inner.swap_shadow(t).await
+    }
+    async fn swap_shadow_at(&self, t: &str, at: u64) -> dse_core::Result<dse_engine::SwapReceipt> {
+        self.inner.swap_shadow_at(t, at).await
+    }
+    async fn shadow_marker(&self, t: &str) -> dse_core::Result<Option<dse_engine::ShadowMarker>> {
+        self.inner.shadow_marker(t).await
+    }
+    async fn drop_shadow(&self, t: &str) -> dse_core::Result<()> {
+        self.inner.drop_shadow(t).await
+    }
+}
+
+/// Review rv-ops 4: after the catch-up round the shadow count is no longer compared with the
+/// snapshot rows (the check ran before the catch-up); a later shrink must not refuse the swap.
+#[tokio::test]
+async fn datainit_incr_finalize_does_not_recheck_the_snapshot_count_after_catch_up() {
+    with_timeout(async {
+        let h = H::new();
+        for i in 0..10 {
+            h.oracle.insert("di_shrink", format!("K{i:02}"), i).unwrap();
+        }
+        h.seed_live("di_shrink").await;
+        h.clock.advance(Duration::from_secs(10));
+        let swap = Arc::new(ShrinkingShadow {
+            inner: Arc::clone(&h.doris),
+            shadow_reads: Default::default(),
+        });
+        let (q, rd) = h.private_reader();
+        let (receipt, _) = DataInitIncrJob::run(
+            &incr_cfg("di_shrink"),
+            &full_cfg("di_shrink", 51),
+            Arc::clone(&h.coord) as _,
+            Arc::clone(&h.oracle) as _,
+            Arc::clone(&h.doris) as _,
+            swap as _,
             Arc::clone(&h.coord) as _,
             q as _,
             &rd,

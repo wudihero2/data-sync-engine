@@ -692,9 +692,11 @@ async fn bench(env: Env, t: String, table: String, db: String, doris: Doris) -> 
         "src".to_string(),
         env.password.clone(),
     )])));
-    let source = OracleEngineSource::connect(
+    let pool_limit = env.splits.iter().copied().max().unwrap_or(4).max(4) + 2;
+    let source = OracleEngineSource::connect_with_pool(
         OracleConfig::new("SRC", &env.dsn, &env.user, "src", &tz),
         secrets.clone(),
+        pool_limit,
     )
     .unwrap();
     if std::env::var("DSE_IT_DATAINIT_READ_ONLY").as_deref() == Ok("1") {

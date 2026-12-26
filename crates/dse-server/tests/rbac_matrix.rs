@@ -579,8 +579,9 @@ async fn rbac_matrix_approvals_and_users_post_routes() {
             ("_csrf", csrf),
             ("action", "Purge"),
             ("target_table", "lot_hist"),
-            ("params", "{}"),
+            ("params", "{\"target\":\"log\",\"retention_days\":7}"),
             ("reason", "urgent production recovery"),
+            ("incident_id", "INC-1"),
         ]);
         assert_eq!(
             env.post_form("/approvals/emergency", &body, Some(cookie))

@@ -474,6 +474,131 @@ async fn e2e_sources_tables_schedules_jobs_cluster_and_token_file() {
 }
 
 #[tokio::test]
+async fn e2e_tables_pause_and_resume_are_audited() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let appr = srv.issue_token("appr1").await;
+    for (verb, want) in [("pause", true), ("resume", false), ("pause", true)] {
+        let (code, out, err) = run_cli(
+            &["dse", "--server", &srv.base_url, "tables", verb, "lot_hist"],
+            Some(&oper),
+        )
+        .await;
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(out.contains(&format!("{verb}d")), "{out}");
+        let (code, out, _) = run_cli(
+            &[
+                "dse",
+                "--server",
+                &srv.base_url,
+                "--json",
+                "tables",
+                "show",
+                "lot_hist",
+            ],
+            Some(&oper),
+        )
+        .await;
+        assert_eq!(code, EXIT_OK);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["paused"], want, "{v}");
+    }
+    let (code, _, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "tables",
+            "pause",
+            "no_such_table",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_ne!(code, EXIT_OK);
+    let (code, out, _) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &srv.base_url,
+            "audit",
+            "tail",
+            "--limit",
+            "20",
+        ],
+        Some(&appr),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK);
+    assert!(
+        out.contains("table.pause") && out.contains("table.resume"),
+        "{out}"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn e2e_cdc_table_create_adds_default_reconcile_schedules_unless_opted_out() {
+    let srv = RunningServer::start().await;
+    srv.seed_sample_data().await;
+    let oper = srv.issue_token("oper1").await;
+    let create = |name: &'static str, extra: Option<&'static str>| {
+        let mut v = vec![
+            "dse",
+            "--server",
+            "",
+            "tables",
+            "create",
+            "--name",
+            name,
+            "--source",
+            "ora_mfga",
+            "--mode",
+            "cdc",
+            "--src-table",
+            "MFGA.RECON_T",
+            "--cdc-table",
+            "MFGA.RECON_T_CDC",
+            "--uk",
+            "ID",
+        ];
+        if let Some(e) = extra {
+            v.push(e);
+        }
+        v
+    };
+    for (name, extra, want) in [
+        ("recon_a", None, 2usize),
+        ("recon_b", Some("--no-default-reconcile"), 0),
+    ] {
+        let mut argv = create(name, extra);
+        argv[2] = &srv.base_url;
+        let (code, _, err) = run_cli(&argv, Some(&oper)).await;
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        let scheds = srv.state.config_repo.list_schedules().await.unwrap();
+        let mine: Vec<_> = scheds
+            .iter()
+            .filter(|s| s.item.sync_table.as_deref() == Some(name))
+            .collect();
+        assert_eq!(mine.len(), want, "{name}: {mine:?}");
+        for s in mine {
+            assert_eq!(s.item.job_kind, "reconcile");
+            assert!(!s.item.paused);
+        }
+    }
+    let a = srv
+        .state
+        .config_repo
+        .get_schedule("recon_a_reconcile_daily")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.item.params.unwrap()["window_minutes"], 1440);
+    srv.stop().await;
+}
+
+#[tokio::test]
 async fn e2e_replay_preview_submit_and_two_person_approval_flow() {
     let srv = RunningServer::start().await;
     srv.seed_sample_data().await;
@@ -2313,4 +2438,63 @@ async fn e2e_source_hole_suspect_after_is_validated_and_resolved() {
             .await,
         7_200_000
     );
+}
+
+/// `dse jobs cancel`: operator records a cancel request (idempotent), viewers are refused, and
+/// a finished or unknown job is bad input.
+#[tokio::test]
+async fn e2e_jobs_cancel_records_a_request_for_queued_jobs() {
+    let srv = RunningServer::start().await;
+    let oper = srv.issue_token("oper1").await;
+    let viewer = srv.issue_token("viewer1").await;
+    srv.state
+        .work_queue
+        .enqueue(
+            dse_jobs::JobSpec::new("lot_hist", dse_jobs::JobAction::Full(Default::default()))
+                .into_split(9401, 9401)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let base = srv.base_url.clone();
+
+    let (code, _, err) = run_cli(
+        &["dse", "--server", &base, "jobs", "cancel", "9401"],
+        Some(&viewer),
+    )
+    .await;
+    assert_eq!(code, EXIT_NOT_AUTHORIZED, "{err}");
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse", "--server", &base, "jobs", "cancel", "9401", "--reason", "overlap",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    assert!(
+        out.contains("cancel requested for job 9401 (full on lot_hist, pending)"),
+        "{out}"
+    );
+
+    let (code, out, err) = run_cli(
+        &["dse", "--server", &base, "--json", "jobs", "cancel", "9401"],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["state"], "cancel_requested");
+    assert_eq!(v["reason"], "overlap", "the first request is kept");
+    assert_eq!(v["requested_by"], "oper1");
+
+    let (code, _, err) = run_cli(
+        &["dse", "--server", &base, "jobs", "cancel", "777"],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_BAD_INPUT);
+    assert!(err.contains("not queued or running"), "{err}");
+    srv.stop().await;
 }

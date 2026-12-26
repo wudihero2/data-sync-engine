@@ -82,6 +82,21 @@ spec:
           annotations:
             summary: {{`"Key reconcile mass-delete guard tripped on {{ $labels.table }} (DSE-017)"`}}
             description: "Too many raw keys are missing in Oracle; the repair stopped without deleting. Check the Oracle source, then run a Full (docs/runbook.md 3, DSE-017)."
+        - alert: DseReconcileWatermarkGuardTripped
+          expr: max by (table) (increase(dse_reconcile_watermark_guard_trips_total[1h])) > 0
+          labels:
+            severity: critical
+          annotations:
+            summary: {{`"Reconcile watermark guard refused a save on {{ $labels.table }}"`}}
+            description: "The reconcile watermark would have passed a missing, unresolved, pending or hole serial and was not saved, so data may be unreconciled. Check worker logs for 'reconcile watermark would pass an unverified serial', then run a Reconcile and a DQ check on the table (docs/runbook.md 3.1)."
+        - alert: DseReconcileRecheckCapped
+          expr: max by (table) (increase(dse_reconcile_recheck_capped_total[1h])) > 0
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`"Reconcile re-check keeps hitting its cap on {{ $labels.table }}"`}}
+            description: "Reconcile could not re-check every key it found missing against the whole log (capped), so the run was truncated and the watermark held back. Check for a large gap or out-of-order CREATED_AT, run a bounded Reconcile or Replay, or DataInit if it persists (docs/runbook.md 3.1)."
     - name: dse.workers
       rules:
         - alert: DseSplitFailures

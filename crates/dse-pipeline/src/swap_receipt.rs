@@ -139,7 +139,8 @@ pub fn swap_happened(record: &SwapRecord, marker: Option<&ShadowMarker>) -> bool
 }
 
 /// On a job's (re)start: the record of a swap this job already made, completed to `done`;
-/// `None` when the job must build and swap.
+/// `None` when the job must build and swap. Seals the job's cancel token
+/// ([`dse_core::CancelToken::seal`]) while a swap may have committed; unseals it when none did.
 pub async fn recover(
     config: &dyn ConfigStore,
     swap: &dyn SwapTarget,
@@ -149,11 +150,16 @@ pub async fn recover(
     let Some(mut record) = load(config, table, job_id).await? else {
         return Ok(None);
     };
+    // The swap may have committed: past the point of no return until proven otherwise, so a
+    // cancel never stops (and a transient error here never cancels) the completion of a swap.
+    let cancel = dse_core::CancelToken::current();
+    cancel.seal();
     if record.status == SwapStatus::Done {
         return Ok(Some(record));
     }
     let marker = swap.shadow_marker(table).await?;
     if !swap_happened(&record, marker.as_ref()) {
+        cancel.unseal();
         tracing::warn!(
             table,
             job_id,

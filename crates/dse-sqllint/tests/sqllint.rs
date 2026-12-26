@@ -538,3 +538,124 @@ fn workspace_doris_sql_is_injection_safe_and_bounded() {
 fn workspace_sqlx_sql_formats_only_identifiers() {
     run_workspace(&SQLX_REGISTRY, "allowlist_sqlx.toml", 50);
 }
+
+#[test]
+fn live_tests_do_not_connect_inside_loops() {
+    let started = Instant::now();
+    let files: Vec<SourceFile> = load_workspace()
+        .into_iter()
+        .filter(|f| f.rel.contains("/tests/"))
+        .collect();
+    assert!(
+        files.len() >= 10,
+        "suspiciously few Oracle test files scanned: {}",
+        files.len()
+    );
+    let mut findings = Vec::new();
+    for f in &files {
+        findings.extend(engine::conn_loop::lint_file(f));
+    }
+    let allow = engine::conn_loop::ALLOWLIST;
+    let mut used = vec![false; allow.len()];
+    let mut remaining = Vec::new();
+    for f in findings {
+        match allow.iter().position(|a| {
+            a.file == f.file
+                && a.function == f.function
+                && a.contains.is_none_or(|s| f.message.contains(s))
+        }) {
+            Some(i) => used[i] = true,
+            None => remaining.push(f),
+        }
+    }
+    let mut msg = String::new();
+    for f in &remaining {
+        msg.push_str(&format!("{f}\n"));
+    }
+    for (a, u) in allow.iter().zip(&used) {
+        if !u {
+            msg.push_str(&format!(
+                "unused conn_loop allowlist entry {}::{} ({}) — remove it\n",
+                a.file, a.function, a.reason
+            ));
+        }
+    }
+    eprintln!(
+        "conn_loop: scanned {} live test files in {:?}",
+        files.len(),
+        started.elapsed()
+    );
+    assert!(
+        msg.is_empty(),
+        "{} live-test connect-in-loop violation(s):\n{msg}\nHint: open one connection before the loop and reuse it across iterations.",
+        remaining.len()
+    );
+}
+
+#[test]
+fn conn_loop_guard_catches_direct_closure_and_helper_connects_in_loops() {
+    let bad = r#"
+        fn poll_direct() {
+            loop {
+                let _c = owner_conn(&env);
+            }
+        }
+        fn poll_raw_connect() {
+            while running() {
+                let _c = oracle::Connection::connect("u", "p", "dsn");
+            }
+        }
+        fn poll_make_client() {
+            for _ in 0..5 {
+                let _c = make_client(&env, "UTC");
+            }
+        }
+        fn poll_checkout() {
+            for id in ids {
+                let _c = client.connector().checkout();
+            }
+        }
+        fn poll_closure() {
+            let count = || owner_conn(&env);
+            loop {
+                let _ = count();
+            }
+        }
+        fn helper_connect() {
+            let _c = owner_conn(&env);
+        }
+        fn poll_helper() {
+            loop {
+                helper_connect();
+            }
+        }
+        fn clean_reuse() {
+            let c = owner_conn(&env);
+            loop {
+                let _ = use_conn(&c);
+            }
+        }
+    "#;
+    let sf =
+        engine::parse_source("crates/dse-fixture/tests/bad_loop.rs", "dse-fixture", bad).unwrap();
+    let findings = engine::conn_loop::lint_file(&sf);
+    for expected in [
+        "poll_direct",
+        "poll_raw_connect",
+        "poll_make_client",
+        "poll_checkout",
+        "poll_closure",
+        "poll_helper",
+    ] {
+        assert!(
+            findings.iter().any(|f| f.function == expected),
+            "expected `{expected}` to be flagged, got:\n{}",
+            dump(&findings)
+        );
+    }
+    assert!(
+        !findings.iter().any(|f| f.function == "clean_reuse"),
+        "clean_reuse should not be flagged, got:\n{}",
+        dump(&findings)
+    );
+}

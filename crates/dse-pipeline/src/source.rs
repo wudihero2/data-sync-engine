@@ -87,11 +87,25 @@ impl OracleEngineSource {
         self
     }
 
-    /// Build the client from a config whose password is resolved through `secrets`.
+    /// Build the client from a config whose password is resolved through `secrets`, backed by
+    /// a bounded Oracle session pool of `pool_limit` connections so poll loops and parallel
+    /// snapshot splits reuse sessions instead of opening a new physical connection per checkout.
+    pub fn connect_with_pool(
+        config: OracleConfig,
+        secrets: Arc<dyn SecretProvider>,
+        pool_limit: usize,
+    ) -> Result<Self> {
+        Ok(Self::new(OracleClient::new(
+            OracleConnector::new(config, secrets)?.with_pool(pool_limit)?,
+        )))
+    }
+
+    /// Convenience wrapper around [`Self::connect_with_pool`] with a small bounded pool (4
+    /// sessions), suited for tests and single-stream callers with <= 2 concurrent snapshot
+    /// splits. Callers running higher split parallelism should call [`Self::connect_with_pool`]
+    /// sized to `max_splits + 2`.
     pub fn connect(config: OracleConfig, secrets: Arc<dyn SecretProvider>) -> Result<Self> {
-        Ok(Self::new(OracleClient::new(OracleConnector::new(
-            config, secrets,
-        )?)))
+        Self::connect_with_pool(config, secrets, 4)
     }
 
     pub fn client(&self) -> &OracleClient {
@@ -144,12 +158,12 @@ impl OracleEngineSource {
             })
     }
 
-    /// Run a blocking closure on a fresh connection.
+    /// Run a read-only blocking query closure on a pooled connection.
     async fn with_conn<T: Send + 'static>(
         &self,
         f: impl FnOnce(&dse_source_oracle::OracleConn<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let conn = self.client.connector().checkout().await?;
+        let conn = self.client.connector().checkout().await?.read_only();
         conn.spawn(f)
             .await
             .map_err(|e| err(format!("Oracle task join error: {e}")))?
@@ -308,6 +322,19 @@ impl EngineSource for OracleEngineSource {
         let t = self.table(table)?;
         let at = DateTime::<Utc>::from_timestamp_millis(target_time_ms).ok_or(Error::Overflow)?;
         self.client.binary_search_serial_at(&t.schema, at).await
+    }
+
+    async fn created_at_ms_at_or_after_serial(
+        &self,
+        table: &str,
+        serial: u64,
+    ) -> Result<Option<i64>> {
+        let t = self.table(table)?;
+        Ok(self
+            .client
+            .created_at_at_or_after_serial(&t.schema, serial)
+            .await?
+            .map(|t| t.timestamp_millis()))
     }
 
     async fn max_watermark(&self, table: &str) -> Result<Option<i64>> {
@@ -575,6 +602,10 @@ fn time_batches(table: &str, batches: Vec<TimeCdcBatch>) -> Vec<RecordBatch> {
         .into_iter()
         .map(|b| {
             if !b.dst_warnings.is_empty() {
+                dse_engine::ops_metrics::record_time_dst_ambiguous(
+                    table,
+                    b.dst_warnings.len() as u64,
+                );
                 tracing::warn!(
                     table,
                     rows = b.dst_warnings.len(),

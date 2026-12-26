@@ -106,46 +106,68 @@ impl DqJobExecutor {
             checks.to_vec()
         };
 
-        let mut reports = Vec::with_capacity(effective_checks.len());
-        for kind in effective_checks {
-            let report = match kind {
-                DqCheckKind::SourceVsRawCount => {
-                    self.dq_engine.run_source_vs_raw_count(&spec.table).await?
-                }
-                DqCheckKind::SourceVsRawFingerprint => {
-                    self.dq_engine
-                        .run_source_vs_raw_fingerprint(&spec.table)
-                        .await?
-                }
-                DqCheckKind::CdcVsLog => self.dq_engine.run_cdc_vs_log(&spec.table).await?,
-            };
-            info!(
+        run_checks(&spec.table, &effective_checks, |kind| {
+            self.run_one_check(spec, kind)
+        })
+        .await
+    }
+
+    async fn run_one_check(&self, spec: &JobSpec, kind: DqCheckKind) -> Result<DqReport> {
+        let report = match kind {
+            DqCheckKind::SourceVsRawCount => {
+                self.dq_engine.run_source_vs_raw_count(&spec.table).await?
+            }
+            DqCheckKind::SourceVsRawFingerprint => {
+                self.dq_engine
+                    .run_source_vs_raw_fingerprint(&spec.table)
+                    .await?
+            }
+            DqCheckKind::CdcVsLog => self.dq_engine.run_cdc_vs_log(&spec.table).await?,
+        };
+        info!(
+            table = %report.table,
+            check = report.check_kind.as_str(),
+            status = report.status.as_str(),
+            result_id = ?report.id,
+            "DQ check completed"
+        );
+        dse_engine::ops_metrics::set_dq_status(
+            &report.table,
+            report.check_kind.as_str(),
+            report.status.metric_code(),
+        );
+        if let Some(event) = dq_alert(&report, self.alert_lang) {
+            warn!(
                 table = %report.table,
                 check = report.check_kind.as_str(),
                 status = report.status.as_str(),
-                result_id = ?report.id,
-                "DQ check completed"
+                code = %event.code,
+                summary = %report.summary,
+                "DQ check needs attention; emitting alert"
             );
-            dse_engine::ops_metrics::set_dq_status(
-                &report.table,
-                report.check_kind.as_str(),
-                report.status.metric_code(),
-            );
-            if let Some(event) = dq_alert(&report, self.alert_lang) {
-                warn!(
-                    table = %report.table,
-                    check = report.check_kind.as_str(),
-                    status = report.status.as_str(),
-                    code = %event.code,
-                    summary = %report.summary,
-                    "DQ check needs attention; emitting alert"
-                );
-                self.alerts.emit(&event).await;
-            }
-            reports.push(report);
+            self.alerts.emit(&event).await;
         }
-        Ok(reports)
+        Ok(report)
     }
+}
+
+/// Run `checks` in order. Safe point for cooperative cancel: before each check (each check is
+/// read-only and stores its own result).
+async fn run_checks<F, Fut>(
+    table: &str,
+    checks: &[DqCheckKind],
+    mut run: F,
+) -> Result<Vec<DqReport>>
+where
+    F: FnMut(DqCheckKind) -> Fut,
+    Fut: std::future::Future<Output = Result<DqReport>>,
+{
+    let mut reports = Vec::with_capacity(checks.len());
+    for &kind in checks {
+        dse_core::check_cancelled(&format!("DQ of {table} before {}", kind.as_str()))?;
+        reports.push(run(kind).await?);
+    }
+    Ok(reports)
 }
 
 #[async_trait]
@@ -1025,6 +1047,40 @@ mod tests {
             summary: json!({"reason": "the CDC table is empty"}),
             detail_ref: None,
         }
+    }
+
+    /// Cooperative cancel: DQ stops before the next check; finished checks keep their results.
+    #[tokio::test]
+    async fn dq_checks_stop_between_checks_on_cancel() {
+        let token = dse_core::CancelToken::new();
+        let ran = std::sync::Mutex::new(Vec::new());
+        let checks = [
+            DqCheckKind::SourceVsRawCount,
+            DqCheckKind::SourceVsRawFingerprint,
+            DqCheckKind::CdcVsLog,
+        ];
+        let err = token
+            .clone()
+            .scope(run_checks("lot_hist", &checks, |kind| {
+                ran.lock().unwrap().push(kind);
+                token.cancel("test cancel");
+                async { Ok(report(DqStatus::Pass)) }
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Cancelled(_)), "{err}");
+        assert!(
+            err.to_string().contains("before source_vs_raw_fingerprint"),
+            "{err}"
+        );
+        assert_eq!(*ran.lock().unwrap(), vec![DqCheckKind::SourceVsRawCount]);
+
+        let all = run_checks("lot_hist", &checks, |_| async {
+            Ok(report(DqStatus::Pass))
+        })
+        .await
+        .unwrap();
+        assert_eq!(all.len(), 3);
     }
 
     /// Inconclusive means nothing was shown equal: it alerts (as its own kind), like a diff.

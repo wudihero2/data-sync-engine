@@ -25,7 +25,9 @@ struct NoSides;
 #[async_trait::async_trait]
 impl ReconcileSides for NoSides {
     async fn sides(&self, _: &TableEntry, _: u32) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
-        panic!("reconcile must be refused before reading anything")
+        Err(dse_core::Error::InvalidInput(
+            "reconcile sides reached".into(),
+        ))
     }
 }
 
@@ -392,6 +394,21 @@ async fn replay_modes_and_purge_guard() {
     .await
     .unwrap_err();
     assert!(e.to_string().contains("purged bound"), "{e}");
+    // The default daily schedule clamps to the bound instead of failing every day: it gets
+    // past the refusal and only stops at the (absent) sides.
+    let e = run_reconcile(
+        &h.ctx,
+        T,
+        &ReconcileParams {
+            window_minutes: Some(600),
+            clamp_to_retention: true,
+            ..Default::default()
+        },
+        9,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("sides reached"), "{e}");
     // From the bound on is allowed.
     let ctx = h.ctx.clone();
     stepping(&s, async move {
@@ -716,6 +733,7 @@ async fn reconcile_persists_last_reconciled_serial_and_marks_max_keys_truncated_
         &ReconcileParams {
             window_minutes: None,
             max_keys: Some(5),
+            ..Default::default()
         },
         12,
     )
@@ -1395,4 +1413,590 @@ async fn numeric_batch_incr_backfill_without_upper_bound_keeps_the_watermark_in_
         h.raw_v().keys().any(|k| format!("{k:?}").contains("K3")),
         "K3 reached raw"
     );
+}
+
+/// Review rv-ops3: the Doris `cdc_date` bounds of a scheduled serial reconcile come from the
+/// `CREATED_AT` of the data, not the worker clock. A stream days behind Oracle that catches up
+/// between runs must not get a bound newer than the rows it just ingested (false missing keys,
+/// duplicate re-reads), and a table that was never purged or never clean always has bounds.
+#[tokio::test]
+async fn reconcile_date_bounds_follow_the_data_not_the_clock() {
+    use dse_reconcile::testing::MemSide;
+    use dse_reconcile::{Key, LogDates};
+    use std::sync::Mutex;
+
+    struct Recording {
+        oracle: Mutex<Vec<Key>>,
+        log: Mutex<Vec<Key>>,
+        seen: Mutex<Vec<LogDates>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReconcileSides for Recording {
+        async fn sides(
+            &self,
+            _: &TableEntry,
+            _: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            Ok((
+                Box::new(MemSide::new(self.oracle.lock().unwrap().clone())),
+                Box::new(MemSide::new(self.log.lock().unwrap().clone())),
+            ))
+        }
+
+        async fn sides_from(
+            &self,
+            entry: &TableEntry,
+            epoch: u32,
+            dates: LogDates,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            self.seen.lock().unwrap().push(dates);
+            self.sides(entry, epoch).await
+        }
+    }
+
+    let h = harness();
+    // Rows created five days ago (the database clock is five days behind the worker's).
+    h.oracle.step_db_clock(-5 * 86_400 * 1_000_000);
+    let five_days_ago = chrono::Utc::now().date_naive() - chrono::Days::new(5);
+    for i in 1..=20 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&stream).await;
+    stream.shutdown(&h.ctx).await.unwrap();
+
+    let keys = |r: std::ops::RangeInclusive<u64>| -> Vec<Key> {
+        r.map(|s| Key { serial: s, op: 'I' }).collect()
+    };
+    // The log only has the first 10 so far (the stream is catching up).
+    let sides = Arc::new(Recording {
+        oracle: Mutex::new(keys(1..=20)),
+        log: Mutex::new(keys(1..=10)),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ctx = h.ctx.clone().with_reconcile(sides.clone());
+    let first = run_reconcile(&ctx, T, &ReconcileParams::default(), 20)
+        .await
+        .unwrap();
+    // Consecutive runs while the log catches up: never newer than the data, so the rows the
+    // stream just wrote are visible and nothing is reported missing for date reasons.
+    sides.log.lock().unwrap().extend(keys(11..=20));
+    let second = run_reconcile(&ctx, T, &ReconcileParams::default(), 21)
+        .await
+        .unwrap();
+    assert!(second.clean, "{}", second.summary);
+    let _ = first;
+    let mut seen = sides.seen.lock().unwrap().clone();
+    // The unpruned re-check of the first run's missing keys also goes through `sides_from`.
+    seen.retain(|d| *d != LogDates::default());
+    assert_eq!(seen.len(), 2);
+    for d in &seen {
+        // Never purged (no purge bound) and not clean on the first run: still bounded, and
+        // by the rows' dates (five days ago minus slack), not by today.
+        let from = d.from.expect("a lower date bound");
+        assert!(from <= five_days_ago, "{from} vs {five_days_ago}");
+        assert!(from >= five_days_ago - chrono::Days::new(3), "{from}");
+        assert_eq!(d.to, None, "uncapped runs have no upper bound");
+    }
+}
+
+/// Review rv-ops3: a scheduled run whose range start is months behind the high watermark reads
+/// at most one span of log history; the watermark then advances window by window.
+#[tokio::test]
+async fn scheduled_reconcile_span_is_capped_when_the_start_is_far_behind() {
+    use dse_reconcile::testing::MemSide;
+    use dse_reconcile::{Key, LogDates};
+    use std::sync::Mutex;
+
+    struct Recording {
+        keys: Vec<Key>,
+        seen: Mutex<Vec<LogDates>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReconcileSides for Recording {
+        async fn sides(
+            &self,
+            _: &TableEntry,
+            _: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            Ok((
+                Box::new(MemSide::new(self.keys.clone())),
+                Box::new(MemSide::new(self.keys.clone())),
+            ))
+        }
+
+        async fn sides_from(
+            &self,
+            entry: &TableEntry,
+            epoch: u32,
+            dates: LogDates,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            self.seen.lock().unwrap().push(dates);
+            self.sides(entry, epoch).await
+        }
+    }
+
+    let h = harness();
+    h.oracle.step_db_clock(-90 * 86_400 * 1_000_000);
+    for i in 1..=10 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    h.oracle.step_db_clock(90 * 86_400 * 1_000_000);
+    for i in 11..=20 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&stream).await;
+    stream.shutdown(&h.ctx).await.unwrap();
+    let sides = Arc::new(Recording {
+        keys: (1..=20).map(|s| Key { serial: s, op: 'I' }).collect(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let ctx = h.ctx.clone().with_reconcile(sides.clone());
+    let first = run_reconcile(&ctx, T, &ReconcileParams::default(), 30)
+        .await
+        .unwrap();
+    assert_eq!(first.compared, (1, 11), "{}", first.summary);
+    let d = sides.seen.lock().unwrap()[0];
+    let span = d.to.unwrap() - d.from.unwrap();
+    assert!(span.num_days() <= 7 + 4, "{d:?}");
+    // The next run continues from the watermark and reaches the high watermark.
+    let second = run_reconcile(&ctx, T, &ReconcileParams::default(), 31)
+        .await
+        .unwrap();
+    assert_eq!(second.compared.1, 21, "{}", second.summary);
+}
+
+/// A hole queued by Reconcile is re-read by the stream and then closed in the checkpoint, so
+/// the next clean run advances the reconcile watermark past it (live: serial 150 stayed the
+/// watermark after its re-read).
+#[tokio::test]
+async fn reconcile_hole_closes_after_the_reread_and_the_watermark_passes_it() {
+    use dse_reconcile::Key;
+    use dse_reconcile::testing::MemSide;
+
+    struct S {
+        oracle: Vec<Key>,
+        log: std::sync::Mutex<Vec<Key>>,
+    }
+    #[async_trait::async_trait]
+    impl ReconcileSides for S {
+        async fn sides(
+            &self,
+            _: &TableEntry,
+            _: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            Ok((
+                Box::new(MemSide::new(self.oracle.clone())),
+                Box::new(MemSide::new(self.log.lock().unwrap().clone())),
+            ))
+        }
+    }
+    let h = harness();
+    for i in 1..=20 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    h.drain(&stream).await;
+    stream.shutdown(&h.ctx).await.unwrap();
+    let all: Vec<Key> = (1..=20).map(|s| Key { serial: s, op: 'I' }).collect();
+    let mut without_10 = all.clone();
+    without_10.retain(|k| k.serial != 10);
+    let sides = Arc::new(S {
+        oracle: all.clone(),
+        log: std::sync::Mutex::new(without_10),
+    });
+    let ctx = h.ctx.clone().with_reconcile(sides.clone());
+    let first = run_reconcile(&ctx, T, &ReconcileParams::default(), 1)
+        .await
+        .unwrap();
+    assert_eq!(first.reread_serials, vec![10], "{}", first.summary);
+    assert_eq!(h.ctx.checkpoint(T).await.unwrap().holes.len(), 1);
+    // The restarted stream re-reads the hole (the row lands in the log) and closes it.
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 2)
+        .await
+        .unwrap();
+    h.drain(&stream).await;
+    stream.shutdown(&h.ctx).await.unwrap();
+    *sides.log.lock().unwrap() = all;
+    let cp = h.ctx.checkpoint(T).await.unwrap();
+    assert!(cp.holes.is_empty(), "hole still open: {:?}", cp.holes);
+    let second = run_reconcile(&ctx, T, &ReconcileParams::default(), 2)
+        .await
+        .unwrap();
+    assert!(second.clean, "{}", second.summary);
+    assert_eq!(
+        second.report.as_ref().unwrap().reconciled_through,
+        21,
+        "{}",
+        second.summary
+    );
+}
+
+/// Same as above with the stream running while Reconcile queues the hole (the production path:
+/// the op goes through the stream owner).
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_hole_closes_while_the_stream_runs() {
+    use dse_reconcile::Key;
+    use dse_reconcile::testing::MemSide;
+
+    struct S {
+        oracle: Vec<Key>,
+        log: std::sync::Mutex<Vec<Key>>,
+    }
+    #[async_trait::async_trait]
+    impl ReconcileSides for S {
+        async fn sides(
+            &self,
+            _: &TableEntry,
+            _: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            Ok((
+                Box::new(MemSide::new(self.oracle.clone())),
+                Box::new(MemSide::new(self.log.lock().unwrap().clone())),
+            ))
+        }
+    }
+    let h = harness();
+    for i in 1..=20 {
+        h.oracle.insert(T, format!("K{i}"), i).unwrap();
+    }
+    let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let (s2, c2) = (Arc::clone(&stream), h.ctx.clone());
+    let task = tokio::spawn(async move { s2.run(&c2).await });
+    let all: Vec<Key> = (1..=20).map(|s| Key { serial: s, op: 'I' }).collect();
+    let mut without_10 = all.clone();
+    without_10.retain(|k| k.serial != 10);
+    let sides = Arc::new(S {
+        oracle: all.clone(),
+        log: std::sync::Mutex::new(without_10),
+    });
+    let ctx = h.ctx.clone().with_reconcile(sides.clone());
+    let wait = |what: &'static str,
+                f: Box<dyn Fn(&dse_engine::TableCheckpointState) -> bool + Send>| {
+        let ctx = h.ctx.clone();
+        async move {
+            let t0 = std::time::Instant::now();
+            loop {
+                let cp = ctx.checkpoint(T).await.unwrap();
+                if f(&cp) {
+                    return cp;
+                }
+                assert!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "{what}: {:?}",
+                    cp.holes
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+    wait("stream caught up", Box::new(|cp| cp.hw >= 20)).await;
+    let first = run_reconcile(&ctx, T, &ReconcileParams::default(), 1)
+        .await
+        .unwrap();
+    assert_eq!(first.reread_serials, vec![10], "{}", first.summary);
+    *sides.log.lock().unwrap() = all;
+    wait("hole closed", Box::new(|cp| cp.holes.is_empty())).await;
+    let second = run_reconcile(&ctx, T, &ReconcileParams::default(), 2)
+        .await
+        .unwrap();
+    assert!(second.clean, "{}", second.summary);
+    assert_eq!(second.report.as_ref().unwrap().reconciled_through, 21);
+    stream.stop();
+    task.await.unwrap().unwrap();
+    stream.shutdown(&h.ctx).await.unwrap();
+}
+
+/// Review rv-ops4: the date bounds must not make results depend on CREATED_AT following
+/// SERIAL_ID. A Doris stand-in that really hides log rows outside the bounds; Oracle rows
+/// whose CREATED_AT is out of order (one serial 15 days older than its neighbours, and the
+/// inverted case where the first serial is newer than the high watermark).
+mod out_of_order_created_at {
+    use super::*;
+    use dse_reconcile::testing::MemSide;
+    use dse_reconcile::{Key, LogDates};
+    use std::sync::Mutex;
+
+    struct Pruning {
+        oracle: Vec<Key>,
+        /// (key, `cdc_date` of its log row); `None` date = row absent from the log.
+        log: Vec<(Key, chrono::NaiveDate)>,
+        seen: Mutex<Vec<LogDates>>,
+        rechecks: Mutex<u32>,
+        /// Serial ranges of every re-check statement batch (merged), per `keys` call.
+        recheck_ranges: Arc<Mutex<Vec<usize>>>,
+    }
+
+    struct CountingOwned {
+        inner: MemSide,
+        calls: Arc<Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl KeySide for CountingOwned {
+        async fn digests(
+            &self,
+            p: &[dse_reconcile::Probe],
+        ) -> Result<Vec<dse_reconcile::BucketDigest>> {
+            self.inner.digests(p).await
+        }
+        async fn keys(&self, r: &[dse_reconcile::SerialRange]) -> Result<Vec<Key>> {
+            let merged = dse_reconcile::merge_ranges(r.to_vec());
+            self.calls.lock().unwrap().push(merged.len());
+            self.inner.keys(&merged).await
+        }
+    }
+
+    impl Pruning {
+        fn log_keys(&self, d: LogDates) -> Vec<Key> {
+            self.log
+                .iter()
+                .filter(|(_, day)| {
+                    d.from.is_none_or(|f| *day >= f) && d.to.is_none_or(|t| *day <= t)
+                })
+                .map(|(k, _)| *k)
+                .collect()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReconcileSides for Pruning {
+        async fn sides(
+            &self,
+            e: &TableEntry,
+            epoch: u32,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            self.sides_from(e, epoch, LogDates::default()).await
+        }
+        async fn sides_from(
+            &self,
+            _: &TableEntry,
+            _: u32,
+            d: LogDates,
+        ) -> Result<(Box<dyn KeySide>, Box<dyn KeySide>)> {
+            self.seen.lock().unwrap().push(d);
+            Ok((
+                Box::new(MemSide::new(self.oracle.clone())),
+                Box::new(MemSide::new(self.log_keys(d))),
+            ))
+        }
+        async fn log_side(&self, _: &TableEntry, _: u32, d: LogDates) -> Result<Box<dyn KeySide>> {
+            assert_eq!(d, LogDates::default(), "the re-check is not date pruned");
+            *self.rechecks.lock().unwrap() += 1;
+            Ok(Box::new(CountingOwned {
+                inner: MemSide::new(self.log_keys(d)),
+                calls: Arc::clone(&self.recheck_ranges),
+            }))
+        }
+    }
+
+    /// 20 rows whose `CREATED_AT` is `days_ago[serial - 1]` days old.
+    async fn run(
+        days_ago: Vec<i64>,
+        drop_from_log: Option<u64>,
+    ) -> (Pruning, dse_pipeline::runners::ReconcileOutcome) {
+        let dropped: Vec<u64> = drop_from_log.into_iter().collect();
+        run_with(days_ago, &dropped, ReconcileParams::default(), None).await
+    }
+
+    async fn run_with(
+        days_ago: Vec<i64>,
+        dropped: &[u64],
+        params: ReconcileParams,
+        bucket_size: Option<u64>,
+    ) -> (Pruning, dse_pipeline::runners::ReconcileOutcome) {
+        let mut h = harness();
+        if let Some(b) = bucket_size {
+            h.ctx.settings.reconcile_bucket_size = b;
+        }
+        let mut offset = 0_i64;
+        for (i, d) in days_ago.iter().enumerate() {
+            let want = -d * 86_400 * 1_000_000;
+            h.oracle.step_db_clock(want - offset);
+            offset = want;
+            h.oracle.insert(T, format!("K{i}"), i as i64).unwrap();
+        }
+        let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+            .await
+            .unwrap();
+        h.drain(&stream).await;
+        stream.shutdown(&h.ctx).await.unwrap();
+        let today = chrono::Utc::now().date_naive();
+        let keys: Vec<Key> = (1..=days_ago.len() as u64)
+            .map(|s| Key { serial: s, op: 'I' })
+            .collect();
+        let log = keys
+            .iter()
+            .filter(|k| !dropped.contains(&k.serial))
+            .map(|k| {
+                (
+                    *k,
+                    today - chrono::Days::new(days_ago[k.serial as usize - 1] as u64),
+                )
+            })
+            .collect();
+        let sides = Arc::new(Pruning {
+            oracle: keys,
+            log,
+            seen: Mutex::new(Vec::new()),
+            rechecks: Mutex::new(0),
+            recheck_ranges: Arc::new(Mutex::new(Vec::new())),
+        });
+        let ctx = h.ctx.clone().with_reconcile(sides.clone());
+        let out = run_reconcile(&ctx, T, &params, 1).await.unwrap();
+        drop(ctx);
+        (Arc::try_unwrap(sides).ok().expect("sides"), out)
+    }
+
+    #[tokio::test]
+    async fn an_older_serial_inside_the_range_is_not_reported_missing() {
+        // Serial 5 is 20 days old, its neighbours 5: the lower bound (5 + 2 days) hides it.
+        let mut days = vec![5; 20];
+        days[4] = 20;
+        let (sides, out) = run(days, None).await;
+        assert!(out.clean, "{}", out.summary);
+        assert!(out.reread_serials.is_empty(), "{}", out.summary);
+        assert_eq!(out.report.unwrap().reconciled_through, 21);
+        assert!(sides.seen.lock().unwrap()[0].from.is_some());
+        assert_eq!(
+            *sides.rechecks.lock().unwrap(),
+            1,
+            "the pruned miss was re-checked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_serial_that_is_really_missing_is_still_reported_after_the_recheck() {
+        let mut days = vec![5; 20];
+        days[4] = 20;
+        let (_, out) = run(days, Some(5)).await;
+        assert_eq!(out.missing_keys, 1, "{}", out.summary);
+        assert_eq!(out.reread_serials, vec![5]);
+    }
+
+    #[tokio::test]
+    async fn a_first_serial_newer_than_the_high_watermark_hides_nothing() {
+        // The first serial is from today, the rest from 5 days ago (RAC cache drift).
+        let mut days = vec![5; 20];
+        days[0] = 0;
+        let (sides, out) = run(days, None).await;
+        assert!(out.clean, "{}", out.summary);
+        assert!(out.reread_serials.is_empty(), "{}", out.summary);
+        let d = sides.seen.lock().unwrap()[0];
+        let five = chrono::Utc::now().date_naive() - chrono::Days::new(5);
+        assert!(d.from.unwrap() <= five, "{d:?}");
+        assert_eq!(d.to, None, "no upper bound below the high watermark cap");
+    }
+
+    /// A bound that hides thousands of interleaved serials: the re-check stays within its
+    /// statement cap, nothing unverified is queued and the watermark does not pass them.
+    #[tokio::test]
+    async fn a_bound_hiding_thousands_of_interleaved_serials_stays_within_the_recheck_cap() {
+        let n = 3_000_usize;
+        // Even serials are 20 days old, odd ones 5; the endpoints are 5, so every even serial
+        // in between is hidden by the lower bound: 1,499 single-serial ranges.
+        let days: Vec<i64> = (1..=n)
+            .map(|s| if s % 2 == 0 && s != n { 20 } else { 5 })
+            .collect();
+        let (sides, out) = run(days, None).await;
+        let calls = sides.recheck_ranges.lock().unwrap().clone();
+        let cap = 4 * dse_reconcile::sql::DORIS_KEY_RANGES_PER_QUERY;
+        assert_eq!(calls.len(), 1, "one batch call");
+        assert!(calls[0] <= cap, "{} ranges re-checked, cap {cap}", calls[0]);
+        // No hole is queued for a key that is in the log, and none for the unchecked rest.
+        assert!(out.reread_serials.is_empty(), "{}", out.summary);
+        assert!(out.truncated && !out.clean, "{}", out.summary);
+        let through = out.report.as_ref().unwrap().reconciled_through;
+        // The verified part (the first `cap` hidden serials, 2 .. 2 * cap) is passed, the
+        // first unchecked serial is not.
+        assert_eq!(through, 2 * cap as u64 + 2, "watermark");
+        assert!(dse_engine::ops_metrics::reconcile_recheck_capped_total(T) >= 1);
+    }
+
+    /// `max_keys` truncating a run whose hidden keys are all in the log still moves the
+    /// watermark past the verified prefix (it used to re-check the same first keys forever).
+    #[tokio::test]
+    async fn max_keys_truncation_advances_past_the_verified_keys() {
+        let mut days = vec![5; 20];
+        for s in [5, 7, 9] {
+            days[s - 1] = 20;
+        }
+        let params = ReconcileParams {
+            max_keys: Some(2),
+            ..Default::default()
+        };
+        let (_, out) = run_with(days, &[], params, None).await;
+        assert!(out.reread_serials.is_empty(), "{}", out.summary);
+        assert!(out.truncated, "{}", out.summary);
+        let through = out.report.as_ref().unwrap().reconciled_through;
+        assert_eq!(
+            through, 9,
+            "past 5 and 7, held at the unchecked 9: {}",
+            out.summary
+        );
+    }
+
+    /// Everything the second read verified clears an exhausted query budget too: with 2-serial
+    /// buckets the narrowing really uses all 24 queries before the re-check.
+    #[tokio::test]
+    async fn a_fully_verified_run_is_clean_even_after_the_query_budget_ran_out() {
+        let n = 400;
+        let days: Vec<i64> = (1..=n)
+            .map(|s| if s % 2 == 0 && s != n { 20 } else { 5 })
+            .collect();
+        let (_, out) = run_with(days, &[], ReconcileParams::default(), Some(2)).await;
+        let rep = out.report.as_ref().unwrap();
+        assert_eq!(
+            rep.queries(),
+            24,
+            "the budget was exhausted: {}",
+            out.summary
+        );
+        assert!(out.clean, "{}", out.summary);
+        assert!(!rep.budget_exhausted && rep.unresolved.is_empty());
+        assert_eq!(rep.reconciled_through, 401);
+    }
+
+    /// Review rv-ops6 #1 (a): missing ranges below a higher-serial hidden key, `max_keys`
+    /// leaves nothing to fetch from the ranges. They must not be trimmed or passed.
+    #[tokio::test]
+    async fn truncation_never_drops_missing_ranges_below_a_higher_hidden_key() {
+        let n = 260;
+        // 250 and 251 are 20 days old (hidden by the bounds, present in the log); serials
+        // 21..=200 are genuinely absent from the log (whole buckets of 20: missing ranges).
+        let days: Vec<i64> = (1..=n)
+            .map(|s| if s == 250 || s == 251 { 20 } else { 5 })
+            .collect();
+        let absent: Vec<u64> = (21..=200).collect();
+        for max_keys in [1_u64, 2] {
+            let params = ReconcileParams {
+                max_keys: Some(max_keys),
+                ..Default::default()
+            };
+            let (_, out) = run_with(days.clone(), &absent, params, Some(20)).await;
+            let rep = out.report.as_ref().unwrap();
+            assert!(out.truncated && !out.clean, "{}", out.summary);
+            assert!(
+                rep.reconciled_through <= 21,
+                "max_keys {max_keys}: the watermark passed the missing ranges: {}",
+                out.summary
+            );
+            assert!(
+                rep.missing_ranges.iter().any(|r| r.range.start <= 21),
+                "max_keys {max_keys}: the missing ranges were dropped: {}",
+                out.summary
+            );
+        }
+    }
 }

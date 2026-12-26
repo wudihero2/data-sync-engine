@@ -58,6 +58,8 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/tables/{name}/bootstrap",
             post(api_tables_bootstrap),
         )
+        .route("/api/v1/tables/{name}/pause", post(api_tables_pause))
+        .route("/api/v1/tables/{name}/resume", post(api_tables_resume))
         .route(
             "/api/v1/tables/{name}/cdc-capture",
             post(api_tables_cdc_capture),
@@ -85,6 +87,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/sources/{name}/health", get(api_source_health))
         .route("/api/v1/jobs", get(api_jobs_list))
         .route("/api/v1/jobs/{id}/rerun", post(api_job_rerun))
+        .route("/api/v1/jobs/{id}/cancel", post(api_job_cancel))
         .route("/api/v1/cluster", get(api_cluster_show))
         .route("/api/v1/replay/preview", post(api_replay_preview))
         .route("/api/v1/replay/submit", post(api_replay_submit))
@@ -192,6 +195,7 @@ fn map_core_error(err: Error) -> Response {
         Error::StaleToken => api_error(StatusCode::CONFLICT, "stale_token", "stale fencing token"),
         Error::Busy => api_error(StatusCode::CONFLICT, "busy", "resource busy"),
         Error::Overflow => api_error(StatusCode::BAD_REQUEST, "overflow", "numeric overflow"),
+        Error::Cancelled(msg) => api_error(StatusCode::CONFLICT, "cancelled", msg),
         Error::Backend(msg) => {
             tracing::error!(error = %msg, "backend error in API request");
             api_error(
@@ -617,6 +621,27 @@ impl From<WorkItemInfo> for ApiWorkItem {
 pub struct ApiJobRerunResponse {
     pub id: u64,
     pub state: String,
+}
+
+/// Optional body of `POST /api/v1/jobs/{id}/cancel`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiJobCancelRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiJobCancelResponse {
+    pub id: u64,
+    /// Always `cancel_requested`: the job stops at its next safe point (or before it starts).
+    pub state: String,
+    /// Work item state when the request was recorded (`pending` or `leased`).
+    pub job_state: String,
+    pub kind: String,
+    pub table: String,
+    pub requested_by: String,
+    pub requested_at: DateTime<Utc>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1518,7 +1543,16 @@ async fn api_job_rerun(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
-    match state.work_queue.rerun(id).await {
+    // A cancel request made for the earlier run is withdrawn before the item is requeued.
+    match dse_jobs::rerun_job(
+        state.work_queue.as_ref(),
+        state.config_repo.raw_store(),
+        id,
+        &auth.username,
+        Utc::now(),
+    )
+    .await
+    {
         Ok(()) => {
             write_audit(
                 state.audit.as_ref(),
@@ -1540,6 +1574,118 @@ async fn api_job_rerun(
                 .into_response()
         }
         Err(e) => map_core_error(e),
+    }
+}
+
+/// Record a cancel request for the queued or running job `id` (shared by the API and the
+/// console). Only BatchIncr, Full, DataInit, Reconcile, DQ and Purge jobs are cancellable; the
+/// job stops at its next safe point and fails as cancelled. Idempotent.
+pub(crate) async fn request_job_cancel(
+    state: &AppState,
+    id: u64,
+    requested_by: &str,
+    reason: &str,
+) -> dse_core::Result<ApiJobCancelResponse> {
+    // One scan of the active items (queued and leased, never the finished history).
+    let item = state
+        .inspector
+        .list_active_work_items(0)
+        .await?
+        .into_iter()
+        .find(|w| w.split.id == id)
+        .ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "job {id} is not queued or running (finished jobs cannot be cancelled)"
+            ))
+        })?;
+    let spec = JobSpec::from_split(&item.split)
+        .ok_or_else(|| Error::InvalidInput(format!("work item {id} is not a job")))??;
+    dse_jobs::ensure_cancellable(&spec)?;
+    let rec = dse_jobs::request_cancel(
+        state.config_repo.raw_store(),
+        id,
+        requested_by,
+        reason,
+        Utc::now(),
+    )
+    .await?;
+    Ok(ApiJobCancelResponse {
+        id,
+        state: "cancel_requested".into(),
+        job_state: item.state.as_str().into(),
+        kind: spec.kind_name().into(),
+        table: spec.table,
+        requested_by: rec.requested_by,
+        requested_at: rec.requested_at,
+        reason: rec.reason,
+    })
+}
+
+async fn api_job_cancel(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/jobs/{id}/cancel").await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let req: ApiJobCancelRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        ApiJobCancelRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    format!("invalid cancel request body: {e}"),
+                );
+            }
+        }
+    };
+    let reason = req.reason.unwrap_or_default();
+    match request_job_cancel(&state, id, &auth.username, &reason).await {
+        Ok(resp) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "job.cancel",
+                &id.to_string(),
+                Some(json!({ "split_id": id, "job_state": resp.job_state })),
+                Some(json!({
+                    "state": "cancel_requested",
+                    "kind": resp.kind,
+                    "table": resp.table,
+                    "reason": resp.reason,
+                })),
+                "ok",
+            )
+            .await;
+            (StatusCode::ACCEPTED, Json(resp)).into_response()
+        }
+        Err(e) => {
+            let not_found =
+                matches!(&e, Error::InvalidInput(m) if m.contains("not queued or running"));
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                "job.cancel",
+                &id.to_string(),
+                None,
+                Some(json!({ "error": e.to_string() })),
+                "refused",
+            )
+            .await;
+            if not_found {
+                return api_error(StatusCode::NOT_FOUND, "not_found", e.to_string());
+            }
+            map_core_error(e)
+        }
     }
 }
 
@@ -3114,11 +3260,19 @@ pub(crate) async fn ensure_log_retention(
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ApiTableCreateQuery {
+    /// `false` skips the default Reconcile schedules of a CDC table.
+    #[serde(default)]
+    default_reconcile: Option<bool>,
+}
+
 async fn create_sync_table_via_api(
     state: &AppState,
     auth: &ApiAuthUser,
     mut body: SyncTableConfig,
     revision_reason: &str,
+    default_reconcile: bool,
 ) -> std::result::Result<ApiTable, Response> {
     let global_profile = state
         .config_repo
@@ -3147,6 +3301,34 @@ async fn create_sync_table_via_api(
         reason: Some(revision_reason.to_string()),
     };
     let _ = state.meta_revisions.append(&rev).await;
+    if default_reconcile {
+        // Best effort: the table exists either way; the schedules can be added later.
+        match state
+            .config_repo
+            .ensure_default_reconcile_schedules(&saved.item)
+            .await
+        {
+            Ok(names) => {
+                for n in names {
+                    write_audit(
+                        state.audit.as_ref(),
+                        auth,
+                        "schedule.create",
+                        &n,
+                        None,
+                        None,
+                        "ok",
+                    )
+                    .await;
+                }
+            }
+            Err(e) => tracing::warn!(
+                table = %saved.item.name,
+                error = %e,
+                "default reconcile schedules not created"
+            ),
+        }
+    }
     write_audit(
         state.audit.as_ref(),
         auth,
@@ -3191,6 +3373,7 @@ fn refuse_risk_flags_on_new_table(t: &SyncTableConfig) -> std::result::Result<()
 async fn api_tables_create(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ApiTableCreateQuery>,
     Json(body): Json<SyncTableConfig>,
 ) -> Response {
     let auth = match require_api_auth(&state, &headers, "POST", "/api/v1/tables").await {
@@ -3200,9 +3383,89 @@ async fn api_tables_create(
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }
-    match create_sync_table_via_api(&state, &auth, body, "initial table binding (api)").await {
+    match create_sync_table_via_api(
+        &state,
+        &auth,
+        body,
+        "initial table binding (api)",
+        query.default_reconcile.unwrap_or(true),
+    )
+    .await
+    {
         Ok(item) => (StatusCode::CREATED, Json(item)).into_response(),
         Err(resp) => resp,
+    }
+}
+
+async fn api_tables_pause(
+    state: State<AppState>,
+    name: Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    api_tables_set_paused(state.0, name.0, headers, true).await
+}
+
+async fn api_tables_resume(
+    state: State<AppState>,
+    name: Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    api_tables_set_paused(state.0, name.0, headers, false).await
+}
+
+/// Pause or resume a table's CDC stream (same semantics and audit action as the console
+/// button: the lease stays, the checkpoint does not advance while paused; an explicit
+/// pause/resume also cancels an automatic OOM resume).
+async fn api_tables_set_paused(
+    state: AppState,
+    name: String,
+    headers: HeaderMap,
+    paused: bool,
+) -> Response {
+    let (route, action) = if paused {
+        ("/api/v1/tables/{name}/pause", "table.pause")
+    } else {
+        ("/api/v1/tables/{name}/resume", "table.resume")
+    };
+    let auth = match require_api_auth(&state, &headers, "POST", route).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    let current = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let before = serde_json::to_value(&current.item).unwrap_or(Value::Null);
+    match state
+        .config_repo
+        .set_table_paused(current.item, current.version, paused)
+        .await
+    {
+        Ok(saved) => {
+            write_audit(
+                state.audit.as_ref(),
+                &auth,
+                action,
+                &saved.item.name,
+                Some(before),
+                serde_json::to_value(&saved.item).ok(),
+                "ok",
+            )
+            .await;
+            let item = build_api_table(&state, saved.version, saved.item, Utc::now()).await;
+            (StatusCode::OK, Json(item)).into_response()
+        }
+        Err(e) => map_core_error(e),
     }
 }
 
@@ -3959,6 +4222,7 @@ async fn api_requests_convert(
         &auth,
         body.table,
         &format!("initial table binding (converted from request #{id})"),
+        true,
     )
     .await
     {

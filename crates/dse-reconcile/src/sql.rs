@@ -11,7 +11,7 @@ use dse_source_oracle::config::quote_ident as quote_oracle;
 
 /// Leaves room below Doris FE's default expression-depth limit even for a
 /// left-deep OR tree and the epoch filter.
-pub(crate) const DORIS_KEY_RANGES_PER_QUERY: usize = dse_core::sql_literal::MAX_SQL_LIST_ITEMS;
+pub const DORIS_KEY_RANGES_PER_QUERY: usize = dse_core::sql_literal::MAX_SQL_LIST_ITEMS;
 
 /// Maximum `UNION ALL` branches in one Doris digest query (bounded <= 16 for FE parse load).
 pub const DORIS_DIGEST_MAX_PROBES: usize = 8;
@@ -59,12 +59,32 @@ impl KeyTable {
 
     /// The Doris log table of a binding; metadata columns come from `meta_names`.
     pub fn doris(b: &ReconcileBinding) -> Result<Self> {
-        let filter = match b.log_epoch {
-            Some(e) => Some(format!(
+        Self::doris_from(b, crate::LogDates::default())
+    }
+
+    /// [`Self::doris`] restricted to log rows dated within `dates`, so Doris prunes the daily
+    /// `cdc_date` partitions outside them (typed dates, never free text).
+    pub fn doris_from(b: &ReconcileBinding, dates: crate::LogDates) -> Result<Self> {
+        let mut parts = Vec::new();
+        if let Some(e) = b.log_epoch {
+            parts.push(format!(
                 "{} = {e}",
                 quote_doris(b.meta_names.name(MetaColumn::Epoch))?
-            )),
-            None => None,
+            ));
+        }
+        for (op, d) in [(">=", dates.from), ("<=", dates.to)] {
+            if let Some(d) = d {
+                parts.push(format!(
+                    "{} {op} {}",
+                    quote_doris(b.meta_names.name(MetaColumn::CdcDate))?,
+                    dse_core::sql_literal::date_literal(&d)
+                ));
+            }
+        }
+        let filter = if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" AND "))
         };
         Ok(Self {
             table: format!(
@@ -420,6 +440,35 @@ mod tests {
         assert!(
             keys.ends_with("WHERE ((`chg_serial` >= 7 AND `chg_serial` < 8)) AND `chg_epoch` = 2")
         );
+    }
+
+    /// The log is partitioned by its date column: a known lower date bound prunes old partitions
+    /// in both the digest and the key queries.
+    #[test]
+    fn doris_sql_prunes_log_partitions_with_a_date_lower_bound() {
+        let from = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let date_col = binding().meta_names.name(MetaColumn::CdcDate).to_string();
+        let tail = format!(
+            "AND `chg_epoch` = 2 AND `{date_col}` >= '2026-12-20' AND `{date_col}` <= '2026-12-25'"
+        );
+        let t = KeyTable::doris_from(
+            &binding(),
+            crate::LogDates {
+                from: Some(from),
+                to: chrono::NaiveDate::from_ymd_opt(2026, 12, 25),
+            },
+        )
+        .unwrap();
+        let digest = &t.doris_digest_queries(&[Probe {
+            range: SerialRange::new(0, 1000),
+            width: 100,
+        }])[0];
+        assert!(digest.contains(&tail), "{digest}");
+        let keys = t.doris_keys_sql(&[SerialRange::new(7, 8)]);
+        assert!(keys.ends_with(&tail), "{keys}");
+        // Without a bound the statements are unchanged.
+        let plain = KeyTable::doris_from(&binding(), crate::LogDates::default()).unwrap();
+        assert_eq!(plain, KeyTable::doris(&binding()).unwrap());
     }
 
     #[test]

@@ -510,9 +510,7 @@ fn run_load(
 /// `(ID, PART_KEY) -> (VAL_NUM * 10000, STATUS)`.
 type RowMap = BTreeMap<(i64, String), (Option<i64>, Option<String>)>;
 
-fn oracle_rows(dsn: &str, owner: &OraUser, i: usize) -> RowMap {
-    let conn = oracle::Connection::connect(&owner.owner, &owner.owner_password, dsn)
-        .expect("connect Oracle for snapshot");
+fn oracle_rows_on(conn: &oracle::Connection, i: usize) -> RowMap {
     let rows = conn
         .query_as::<(i64, String, Option<i64>, Option<String>)>(
             &format!(
@@ -527,6 +525,34 @@ fn oracle_rows(dsn: &str, owner: &OraUser, i: usize) -> RowMap {
         ((id, pk), (v, s))
     })
     .collect()
+}
+
+fn oracle_rows(dsn: &str, owner: &OraUser, i: usize) -> RowMap {
+    let conn = oracle::Connection::connect(&owner.owner, &owner.owner_password, dsn)
+        .expect("connect Oracle for snapshot");
+    oracle_rows_on(&conn, i)
+}
+
+fn spawn_load_threads(
+    env: &ChaosEnv,
+    stop: &Arc<AtomicBool>,
+    stats: &Arc<LoadStats>,
+    rng: &mut Rng,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let mut load = Vec::new();
+    for k in 0..LOAD_THREADS {
+        let idxs: Vec<usize> = (0..table_count())
+            .filter(|i| i % LOAD_THREADS == k)
+            .collect();
+        let (e, s, st, sd) = (
+            env.clone(),
+            Arc::clone(stop),
+            Arc::clone(stats),
+            rng.next_u64(),
+        );
+        load.push(std::thread::spawn(move || run_load(e, idxs, sd, s, st)));
+    }
+    load
 }
 
 async fn doris_rows(pool: &DorisPool, v_db: &str, i: usize) -> Result<RowMap, String> {
@@ -1839,19 +1865,7 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
     let stop = Arc::new(AtomicBool::new(false));
     let _stop_load_on_panic = StopOnDrop(Arc::clone(&stop));
     let stats = Arc::new(LoadStats::default());
-    let mut load = Vec::new();
-    for k in 0..LOAD_THREADS {
-        let idxs: Vec<usize> = (0..table_count())
-            .filter(|i| i % LOAD_THREADS == k)
-            .collect();
-        let (e, s, st, sd) = (
-            env.clone(),
-            Arc::clone(&stop),
-            Arc::clone(&stats),
-            rng.next_u64(),
-        );
-        load.push(std::thread::spawn(move || run_load(e, idxs, sd, s, st)));
-    }
+    let load = spawn_load_threads(env, &stop, &stats, &mut rng);
 
     let mut report = Report::default();
     let events = match scenario {
@@ -2037,19 +2051,44 @@ async fn run_round(env: &ChaosEnv, seed: u64, scenario: Scenario) -> Report {
 
     // Convergence: raw_v == Oracle for every table (row count + per-row hash).
     let deadline = Instant::now() + Duration::from_secs(600);
+    let (conn_a, conn_b) = {
+        let env_c = env.clone();
+        tokio::task::spawn_blocking(move || {
+            let a = oracle::Connection::connect(
+                &env_c.mfga.owner,
+                &env_c.mfga.owner_password,
+                &env_c.dsn,
+            )
+            .expect("connect Oracle MFGA for convergence");
+            let b = oracle::Connection::connect(
+                &env_c.mfgb.owner,
+                &env_c.mfgb.owner_password,
+                &env_c.dsn,
+            )
+            .expect("connect Oracle MFGB for convergence");
+            (
+                Arc::new(std::sync::Mutex::new(a)),
+                Arc::new(std::sync::Mutex::new(b)),
+            )
+        })
+        .await
+        .unwrap()
+    };
     let mut last = BTreeMap::new();
     loop {
         last.clear();
         for i in 0..table_count() {
-            let owner = if i == SWITCH_TABLE {
-                env.mfgb.clone()
+            let conn = if i == SWITCH_TABLE {
+                Arc::clone(&conn_b)
             } else {
-                env.mfga.clone()
+                Arc::clone(&conn_a)
             };
-            let dsn = env.dsn.clone();
-            let src = tokio::task::spawn_blocking(move || oracle_rows(&dsn, &owner, i))
-                .await
-                .unwrap();
+            let src = tokio::task::spawn_blocking(move || {
+                let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                oracle_rows_on(&guard, i)
+            })
+            .await
+            .unwrap();
             let dst = doris_rows(&doris, &v_db, i).await.unwrap_or_default();
             let (m, x, d) = compare(&src, &dst);
             if m + x + d > 0 || src.len() != dst.len() {

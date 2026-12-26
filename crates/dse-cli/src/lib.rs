@@ -401,6 +401,17 @@ struct LeaseItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct JobCancelResponse {
+    id: u64,
+    state: String,
+    job_state: String,
+    kind: String,
+    table: String,
+    requested_by: String,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct JobsResponse {
     work_items: Vec<WorkItem>,
     leases: Vec<LeaseItem>,
@@ -1033,7 +1044,12 @@ async fn execute(
                     "meta_columns": meta_columns,
                     "meta_columns_version": 1,
                 });
-                let item: TableItem = api.post_json("/api/v1/tables", &payload).await?;
+                let path = if args.no_default_reconcile {
+                    "/api/v1/tables?default_reconcile=false"
+                } else {
+                    "/api/v1/tables"
+                };
+                let item: TableItem = api.post_json(path, &payload).await?;
                 if cli.json {
                     write_json(out, &item).map_err(io_err)?;
                 } else {
@@ -1217,6 +1233,38 @@ async fn execute(
                         "submitted approval #{} (RestoreBackup on {}, status={}); a second \
                          approver must approve it before the worker swaps the backup back",
                         req.id, req.target_table, req.status
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::Pause { name } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let v: Value = api
+                    .post_empty(&format!("/api/v1/tables/{seg}/pause"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &v).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "table '{seg}' paused (version={})",
+                        v.get("version").and_then(Value::as_u64).unwrap_or_default()
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            TablesAction::Resume { name } => {
+                let seg = validate_path_segment("table name", &name)?;
+                let v: Value = api
+                    .post_empty(&format!("/api/v1/tables/{seg}/resume"))
+                    .await?;
+                if cli.json {
+                    write_json(out, &v).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "table '{seg}' resumed (version={})",
+                        v.get("version").and_then(Value::as_u64).unwrap_or_default()
                     )
                     .map_err(io_err)?;
                 }
@@ -1418,6 +1466,24 @@ async fn execute(
                         out,
                         &["KEY", "OWNER", "TOKEN", "STATUS", "EXPIRES"],
                         &l_rows,
+                    )
+                    .map_err(io_err)?;
+                }
+            }
+            JobsAction::Cancel { id, reason } => {
+                let resp: JobCancelResponse = api
+                    .post_json(
+                        &format!("/api/v1/jobs/{id}/cancel"),
+                        &json!({ "reason": reason }),
+                    )
+                    .await?;
+                if cli.json {
+                    write_json(out, &resp).map_err(io_err)?;
+                } else {
+                    writeln!(
+                        out,
+                        "cancel requested for job {} ({} on {}, {}); it stops at its next safe point",
+                        resp.id, resp.kind, resp.table, resp.job_state
                     )
                     .map_err(io_err)?;
                 }

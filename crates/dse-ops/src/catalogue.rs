@@ -686,6 +686,10 @@ pub const EXPORTED_METRICS: &[&str] = &[
     "dse_key_reconcile_candidates_total",
     "dse_key_reconcile_deleted_total",
     "dse_key_reconcile_guard_trips_total",
+    "dse_cdc_time_dst_ambiguous_total",
+    "dse_reconcile_recheck_capped_total",
+    "dse_reconcile_watermark_guard_trips_total",
+    "dse_shadow_count_shortfall_rows",
     // dse-coord-k8s through dse-engine ops_metrics (k8s and s3 coordination modes)
     "dse_leader",
     "dse_leader_term",
@@ -712,6 +716,18 @@ pub const PROMETHEUS_ALERTS: &[PrometheusAlert] = &[
         kind: Some(AlertKind::KeyReconcileMassDelete),
         severity: AlertSeverity::Critical,
         metrics: &["dse_key_reconcile_guard_trips_total"],
+    },
+    PrometheusAlert {
+        name: "DseReconcileWatermarkGuardTripped",
+        kind: None,
+        severity: AlertSeverity::Critical,
+        metrics: &["dse_reconcile_watermark_guard_trips_total"],
+    },
+    PrometheusAlert {
+        name: "DseReconcileRecheckCapped",
+        kind: None,
+        severity: AlertSeverity::Warning,
+        metrics: &["dse_reconcile_recheck_capped_total"],
     },
     PrometheusAlert {
         name: "DseTableLagHigh",

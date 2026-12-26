@@ -30,6 +30,24 @@
   - 常見鍵值：`leader`（Leader / Rebalancer 租約）、`lease:enum:{table}`（單表 CDC Enumerator 黏著租約）、`table:{table}:write`（寫入閘門的並行名額）與 `table:{table}:write:swap`（換表協調鎖）。
   - 每次接手租約，`token`（fencing token）必嚴格遞增；舊 pod 即使殘留也無法覆寫較高 `token` 的檢查點。
 
+#### 1.2.1 取消作業（cooperative cancel）
+
+operator 以上的角色可以取消排隊中或執行中的 BatchIncr、Full、DataInit（兩種）、Reconcile、DQ 與 Purge 作業，不需要審核：
+
+- 主控台：工作頁該列的「取消」按鈕。
+- API：`POST /api/v1/jobs/{id}/cancel`，body 可省略或帶 `{"reason": "..."}`，回 `202`。找不到排隊中或執行中的作業回 `404`；CdcStream、SwitchSource、Replay、RenameMetaColumns 不能這樣取消，回 `400`。
+- CLI：`dse jobs cancel <id> [--reason ...]`。
+
+取消要求存在 ConfigStore 的單一項目 `job_cancel:records`（PG、SQLite、Kubernetes、S3 都一樣），寫入不會遞增全域設定版本，所以不會讓 worker 重載設定或干擾 CDC stream。每個 worker 每 5 秒（`DSE_CANCEL_POLL_INTERVAL_MS`）讀一次這個項目；沒有作業在跑時不讀。作業只在安全點停止：split 之間、批次之間、換表之前，絕不在寫入或換表的中途。停止後的結果：
+
+- 工作項目變成 `failed`，原因以 `cancelled:` 開頭，不會重試，也不發 `DSE-012` 告警。
+- BatchIncr 的 watermark 只推進到已完成的連續視窗為止；Full 與 DataInit 不換表，Live 不受影響；Reconcile 不存 watermark、不排補讀；Purge 在動資料之前已記下界線，停在批次之間是保守的。
+- 排隊中就被取消的作業不會開始：不佔 Oracle/Doris 名額、不讀來源、不下 DDL（Purge 不記界線、不刪備份）。DataInit 與 Full 例外的只有一種情況：同一個工作項目上一次嘗試的換表可能已經提交，這時重試仍會先完成換表復原，確認沒有換表後才停止。
+- 已經開始換表的作業會等換表完成再結束，取消要求記成 `moot`。換表之後的步驟（重設 watermark、回補、清 reinit 標記）若遇到暫時性錯誤，照常重試、由換表復原完成，不會被改成「已取消」。
+- 紀錄狀態：`requested` →（worker 停下）`applied`，或（來不及）`moot`；重跑同一個工作項目時，系統先把還沒套用的要求改成 `cleared`，再把工作項目放回佇列（改不成功就不重跑，回錯誤），而且只能重跑 `failed` 的工作項目。作業已結束、要求卻還停在 `requested`（例如要求剛好在作業結束時送到），server 的維護回合（每回合最多查 100 個工作項目狀態，每次一筆鍵值讀取）會在 5 分鐘後把它改成 `moot`。已結束的紀錄保留 7 天，由同一個維護回合刪除；最多 1000 筆，未處理的要求已滿 1000 筆時新的取消會被拒絕。API、主控台寫 `job.cancel` 稽核紀錄。
+
+排程的 `overlap_policy: cancel_old` 目前還沒有用這個機制：它只取消還在排隊的上一輪（`WorkQueue::cancel_pending`），上一輪已在執行時降級成 `queue`（見 1.5）。要停掉執行中的作業，請用上面的主控台、API 或 CLI。
+
 ### 1.3 叢集頁（Cluster `/cluster`）
 
 叢集頁呈現 `RuntimeInspector` 與 `WorkerRegistry` 的即時拓樸：
@@ -51,6 +69,7 @@
 - `dse_audit_append_failures_total`（稽核寫入失敗次數，高風險操作會 fail-closed，應保持為 0）
 - `dse_http_login_failures_total`（Console / API 登入失敗次數）
 - `dse_stage_seconds{stage}`（worker 的 `/metrics`，預設 `127.0.0.1:8081`）：各階段耗時直方圖，用來判斷延遲卡在哪一段。
+- `dse_shadow_count_shortfall_rows{table}`（worker 的 `/metrics`）：最近一次 Full／DataInit 換表前檢查中，寫入筆數減去 shadow 筆數（0 表示沒有短少）。大於 0 時要在換表後用 Reconcile 或 DQ 確認（見 2.1 第 4 點）。
 - `dse_gss_subdivisions_total`、`dse_gss_steps_total`、`dse_gss_pieces_in_flight`（worker 的 `/metrics`）：DataInit 快照與 Full 工作的 GSS（設計 7.2）。`subdivisions` 是空閒 reader 接手進行中大塊未讀後半段的次數，`steps` 是發出的快照 SQL 數，`pieces_in_flight` 是正在讀的塊數。快照尾端只剩一兩個 reader 在跑、`subdivisions` 卻不增加時，通常是剩下的塊太小（接手者估計不到 `2 × fetch 批次` 筆）、無法細切（開放端、字串鍵、跨分區），或已達上限（每快照 `4 × reader 數` 次）。每次細切有一行 info 日誌 `GSS: an idle reader took the unread tail of a running snapshot piece`（含 `victim`、`thief`、`est_rows`），快照結束時 `DataInit snapshot written` 記 `pieces`、`subdivisions`、`statements`。懷疑 GSS 有問題時可設 `DSE_PIPELINE_SNAPSHOT_GSS=false` 回到每塊一條 SQL（仍大塊先發）。
 - `dse_schedule_overlap_total{outcome}`（worker 的 `/metrics`）：排程觸發時上一輪還沒跑完的次數，依 `overlap_policy` 的處理結果分成 `skipped`、`queued`、`cancelled_pending`、`cancel_downgraded`、`fallback`（leader 是舊版、查不到工作狀態，見 deploy.md 滾動升級順序）。每個決定只由寫入排程進度的那個 worker 計一次，所以叢集總數用 `sum`。`cancel_downgraded` 增加代表 `cancel_old` 沒有真的取消（見 1.5）。
 - 其他 worker 執行期指標（完整清單見 `docs/deploy.md` 第 5.1、7.1 節）：`dse_source_up{source}`、`dse_worker_leases_held{worker}`、`dse_worker_jobs_running{worker}`、`dse_worker_splits_total{worker,outcome}`、`dse_worker_lease_lost_total{worker}`、`dse_worker_shutdown_timeout_total{worker}`、`dse_oracle_splits_total`、`dse_oracle_empty_splits_total`、`dse_oracle_max_checks_total`、`dse_oracle_max_unchanged_total`、`dse_job_duration_seconds{kind}`、`dse_job_last_success_timestamp{kind,table}`。
@@ -95,7 +114,7 @@
 
 以下七類作業（`DataInit`、`SwitchSource`、`Replay`、`Purge`、`RenameMetaColumns`、`RestoreBackup`、`UpdateTableIdentity`）均受**雙人覆核（two-person approval）**保護：由 `operator`（或 `admin`）預覽影響並送出申請後，系統會自動透過 `DSE-010` 通知通道發送待審告警，必須由**另一位**具備 `approver` 或 `admin` 權限的人員核准才會執行。
 
-> 僅在生產緊急故障且無第二位覆核人在場時，`admin` 可使用「緊急單人執行（Emergency Execute）」，必須填寫事故編號與原因，系統會永久標記於只新增的 `dse_audit` 並遞增 `dse_approvals_emergency_total`。
+> 僅在生產緊急故障且無第二位覆核人在場時，`admin` 可使用「緊急單人執行（Emergency Execute）」，必須填寫事故編號（`incident_id`，1～64 字元、不含空白）與原因，缺事故編號回 400；事故編號會寫入稽核紀錄（`after.incident_id`，並加在原因前面 `[INC-…]`），系統會永久標記於只新增的 `dse_audit` 並遞增 `dse_approvals_emergency_total`。
 
 ### 2.1 DataInit（全量重建與原子換表）
 
@@ -113,6 +132,7 @@
    - 引擎自動執行：記錄切點 `P`（當前 `MAX(SERIAL_ID)`）→ 建立 `raw.{table}__shadow` → 平行掃描 Oracle 寫入 shadow（快照 `__seq` 順序值為 0）→ 追平 `> P` 的 CDC 變更 → 取得獨佔寫入閘門 → `ALTER TABLE raw.{table} REPLACE WITH TABLE {table}__shadow PROPERTIES ('swap' = 'true')` 原子交換。
 4. **驗證與回滾**：
    - 驗證 `raw_v.{table}` 筆數與 DQ 檢查（`source_vs_raw_count` / `source_vs_raw_fingerprint`）皆為 `pass`。
+   - **換表前的 shadow 筆數檢查與短少筆數**：快照寫完後（追平之前）引擎比對 shadow 筆數與寫入筆數。shadow 是 unique-key 表，沒有 flashback 的快照可能把同一個 key 讀兩次（列在讀取期間搬移、刪除再插入），重試的載入也可能多出筆數，所以允許短少 `floor(寫入筆數 × 0.0001)` 筆（不足 10,000 筆的表為 0，沒有固定下限，少一筆就拒絕），超過就拒絕換表；寫入筆數大於 0 而 shadow 為 0 筆一律拒絕（live 不動）；shadow 為空而 live 有資料也拒絕。**允許範圍內的短少不是零時不能直接當作正常**：它可能是合法的重複讀取，也可能是真的少了幾筆。短少筆數有三處可查：指標 `dse_shadow_count_shortfall_rows{table}`（最近一次檢查）、warn 日誌 `shadow holds fewer rows than the snapshot wrote`（含 table 與 job_id）、工作結果的 `shadow_shortfall_rows`（Full 與 DataInit）。**短少不為零時，換表後必須跑一次 Reconcile 或 DQ（`source_vs_raw_count` / `source_vs_raw_fingerprint`）確認為 `pass`**；有差異就依 4.3／4.4 處理，必要時在保留期內走 2.1.1 `RestoreBackup`。
    - 舊表會保留為 `raw.{table}__shadow` 達設定保留時數（`keep_old_hours`）；到期後由引擎自動刪除並寫入稽核（見 2.1.1）。
    - **禁止手動在 Doris 執行反向 `REPLACE WITH TABLE` 換回。** 手動 DDL 不經寫入閘門，換表當下正在寫入的批次會遺失；而且備份只含換表當時的資料，CDC 的 `applied_batch_id` 不會倒退，換表之後已套用的批次不會再套進換回來的表，raw 會永久缺這段變更。
    - 要換回請走 2.1.1 的 `RestoreBackup` 覆核作業。
@@ -291,7 +311,7 @@
 
 ### 3.1 Prometheus 告警（Helm `monitoring.prometheusRule`）
 
-上表是引擎自己送出的通知。另外，Helm chart 可產生 `PrometheusRule`（`monitoring.prometheusRule.enabled=true`，預設關閉），在 Prometheus 上依匯出的指標判斷。要讓 worker 的告警生效，也要開 `monitoring.podMonitor.enabled`（抓 worker health port 上的 `/metrics`）。門檻都是 values，預設值依 300 表基準（`docs/bench/scale-300-oracle8-2026-12-18.md`）推得，說明寫在 `values.yaml` 的註解裡；上線後請用目標叢集的規模測試結果重新設定。Helm 的 PrometheusRule 共 19 條（`coordination.mode=k8s` 時；其他模式沒有 `DseLeaderMissing`，為 18 條）。告警名稱同步列在 `dse-ops` 的 `PROMETHEUS_ALERTS`，單元測試會檢查兩邊一致、且只用到實際匯出的指標（獨立規則檔 `deploy/monitoring/prometheus-rules.yaml` 另外包含 4 條非 Helm 規則，見第 3.2 節）。
+上表是引擎自己送出的通知。另外，Helm chart 可產生 `PrometheusRule`（`monitoring.prometheusRule.enabled=true`，預設關閉），在 Prometheus 上依匯出的指標判斷。要讓 worker 的告警生效，也要開 `monitoring.podMonitor.enabled`（抓 worker health port 上的 `/metrics`）。門檻都是 values，預設值依 300 表基準（`docs/bench/scale-300-oracle8-2026-12-18.md`）推得，說明寫在 `values.yaml` 的註解裡；上線後請用目標叢集的規模測試結果重新設定。Helm 的 PrometheusRule 共 21 條（`coordination.mode=k8s` 時；其他模式沒有 `DseLeaderMissing`，為 20 條）。告警名稱同步列在 `dse-ops` 的 `PROMETHEUS_ALERTS`，單元測試會檢查兩邊一致、且只用到實際匯出的指標（獨立規則檔 `deploy/monitoring/prometheus-rules.yaml` 另外包含 4 條非 Helm 規則，見第 3.2 節）。
 
 | 告警 | 等級 | 對應代碼 | 條件（預設） | 處置 |
 |---|---|---|---|---|
@@ -314,6 +334,8 @@
 | `DseDqDiff` | `critical` | `DSE-001` | 某表某檢查最近一次的 `dse_dq_status` 為 2（diff） | 與引擎送出的 `DSE-001` 相同；依 4.3 節排查 |
 | `DseDqInconclusive` | `warning` | `DSE-011` | 某表某檢查最近一次的 `dse_dq_status` 為 4（inconclusive） | 與引擎送出的 `DSE-011` 相同；確認 CDC 表映射與指紋設定後重跑檢查 |
 | `DseKeyReconcileMassDeleteGuard` | `critical` | `DSE-017` | 一天內 `dse_key_reconcile_guard_trips_total` 有增加 | 與引擎送出的 `DSE-017` 相同；依第 11 節處理 |
+| `DseReconcileWatermarkGuardTripped` | `critical` | | 一小時內 `dse_reconcile_watermark_guard_trips_total` 有增加 | Reconcile 的硬性防護拒絕存浮水印：新浮水印會越過仍缺少、未解決、待處理或有未結缺號的序號，資料可能尚未對帳完成（浮水印維持舊值，下次排程會重跑，不會漏掉）。查 worker 日誌 `reconcile watermark would pass an unverified serial`，手動跑一次 Reconcile 並對該表跑 DQ（第 4.3 節）；反覆觸發代表對帳邏輯或資料有問題，保留日誌並回報，不要手動改浮水印 |
+| `DseReconcileRecheckCapped` | `warning` | | 一小時內 `dse_reconcile_recheck_capped_total` 持續增加（`for: 1h`） | Reconcile 以日期剪裁後回報缺少的 key，需要不剪裁再查 log 確認，查詢次數達上限（4 次）而中止：本次標為截斷、未確認的 key 不入佇列、浮水印不越過它們，下次會從原處再試。常見原因是缺口很大或 `CREATED_AT` 嚴重亂序：查該表的 Reconcile 結果與 `dse_reconcile_recheck_capped_total`，先排除大缺口（例如 Oracle 或 Doris 中斷），再用有範圍的 Reconcile／Replay 補，持續發生時考慮 DataInit |
 | `DseWriteGuardLost` | `warning` | `DSE-004` | 15 分鐘內 `dse_write_guard_lost_total` 加 `dse_stale_token_total`（各 site 合計）增加超過 2 | 寫入名額續約失敗或寫入被 fencing 拒絕（`guarded_write`：直接寫 raw 在 load 前被拒或 2PC 在 commit 前 abort；`cdc_apply`：CDC 套用沒送出；`checkpoint_save`：checkpoint 被 fencing 擋下）。這些寫入會自動重試；持續增加時依 4.2 節查 PG 延遲與 `DSE_PG_MAX_CONNECTIONS` |
 
 `dse_write_guard_lost_total`、`dse_stale_token_total{site}`、`dse_switch_hole_open_seconds{table}`、`dse_switch_hole_close_failures_total{table}`、`dse_dq_status{table,check}` 由 `dse-engine` 記錄、隨 worker 的 `/metrics` 輸出；表層級的兩個只列出在該 worker 上執行串流的表，hole 關閉後 `open_seconds` 就消失。switch hole 由 `CdcStreamJob` 回報，dse-pipeline 串流執行器也已接上 Q56，所以經由它切換的表一樣會出現這兩個指標。
@@ -346,6 +368,7 @@ Grafana 儀表板：`monitoring.grafanaDashboard.enabled=true` 會產生帶 `gra
 | `DseTableHolesHigh` / `DseTimeCaptureUnsettledBuckets` | — | 第 4.4 節（未補齊缺號）與 `docs/cdc-time-capture.md` 第 7 節（未結算桶） |
 | `DseWorkerMissing` / `DseWorkerShutdownTimeout`（僅獨立規則）/ `DseLeaderSnapshotLoading` | — | 第 3.1 節（選主與快照還原）與第 4.1 節（Pod 當機 / 停機逾時復原） |
 | `DseKeyReconcileMassDeleteGuard` | `DSE-017` | 第 11 節（key reconcile 刪除修復） |
+| `DseReconcileWatermarkGuardTripped` / `DseReconcileRecheckCapped` | — | 第 3.1 節（本表處置）與第 4.3 節（DQ / Reconcile 差異排查） |
 | `DseSwitchHoleNotClosed` | — | 第 2.2 節（SwitchSource hole 關閉重試） |
 | `DseOraclePermitWaitHigh` / `DseServerMetricsAbsent` | — | 第 3.1 節（Oracle 併發名額與 server 指標抓取排查） |
 

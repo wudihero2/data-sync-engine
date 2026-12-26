@@ -611,6 +611,69 @@ async fn scenario_j_full_snapshot_worker_crash_recovers_and_live_untouched_until
         assert_eq!(completed, 4);
         assert_eq!(total_rows, 20);
 
+        // GO-13: the pre-swap count check accepts the exact count and refuses a mismatch in
+        // either direction without touching the live table.
+        let check = FullJob::check_shadow_before_swap(
+            &cfg,
+            h.doris.as_ref(),
+            dse_engine::ShadowExpectation::Snapshot {
+                written: total_rows,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!((check.shadow_rows, check.shortfall_rows), (20, 0));
+        assert_eq!(
+            dse_engine::ops_metrics::shadow_shortfall("full_tbl"),
+            Some(0)
+        );
+        // Far more rows written than the shadow holds: rows are missing.
+        let err = FullJob::check_shadow_before_swap(
+            &cfg,
+            h.doris.as_ref(),
+            dse_engine::ShadowExpectation::Snapshot { written: 2_000 },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("swap refused"), "{err}");
+        // Fewer rows written than the shadow holds (retried loads) is no shortfall.
+        let c = FullJob::check_shadow_before_swap(
+            &cfg,
+            h.doris.as_ref(),
+            dse_engine::ShadowExpectation::Snapshot { written: 19 },
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.shortfall_rows, 0);
+        // A small table gets no slack: one row missing is refused (review rv-ops2).
+        let err = FullJob::check_shadow_before_swap(
+            &cfg,
+            h.doris.as_ref(),
+            dse_engine::ShadowExpectation::Snapshot { written: 21 },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("swap refused"), "{err}");
+        // The gauge carries a recorded shortfall for the alert and the runbook check.
+        dse_engine::ops_metrics::record_shadow_shortfall("full_tbl", 10);
+        assert_eq!(
+            dse_engine::ops_metrics::shadow_shortfall("full_tbl"),
+            Some(10)
+        );
+        assert!(
+            dse_engine::ops_metrics::render_prometheus()
+                .contains("dse_shadow_count_shortfall_rows{table=\"full_tbl\"} 10"),
+        );
+        assert!(
+            dse_engine::verify_shadow_count("t", 5, dse_engine::ShadowExpectation::AtLeast(5))
+                .is_ok()
+        );
+        assert!(
+            dse_engine::verify_shadow_count("t", 4, dse_engine::ShadowExpectation::AtLeast(5))
+                .is_err()
+        );
+        assert!(lot_raw_v(&h.doris, "full_tbl").contains_key("PRE_EXISTING"));
+
         let (receipt, retention) = FullJob::finalize(
             &cfg,
             total_rows,
@@ -2404,4 +2467,99 @@ async fn scenario_k4e_round_stops_when_its_lease_is_lost() {
             .is_none(),
         "no watermark saved by the worker that lost the lease"
     );
+}
+
+async fn step_di(
+    h: &Harness,
+    di: &mut DataInitCdcSession,
+    cdc: &CdcStreamJob,
+) -> dse_core::Result<DataInitPhase> {
+    di.advance_step(
+        cdc,
+        h.oracle.as_ref(),
+        h.doris.as_ref(),
+        h.doris.as_ref(),
+        h.doris.as_ref(),
+        h.doris.as_ref(),
+        &h.gate,
+        h.clock.as_ref(),
+    )
+    .await
+}
+
+async fn di_ready_to_swap(h: &Harness, cdc: &mut CdcStreamJob, job_id: u64) -> DataInitCdcSession {
+    let mut di = DataInitCdcSession::begin(
+        DataInitCdcConfig {
+            table: "lot_hist".into(),
+            worker_id: format!("di-{job_id}"),
+            job_id,
+            target_splits: 1,
+            drain_timeout: Duration::from_secs(5),
+            rewind_window: Duration::from_secs(1800),
+            backup_retention: Duration::from_secs(3600),
+        },
+        cdc,
+        h.oracle.as_ref(),
+        h.doris.as_ref(),
+    )
+    .await
+    .unwrap();
+    while di.phase() != DataInitPhase::ReadyToSwap {
+        cdc.step_once(false).await.unwrap();
+        step_di(h, &mut di, cdc).await.unwrap();
+    }
+    assert!(h.dual_apply.lock().unwrap().active);
+    di
+}
+
+/// Review rv-jobs #5: a cancel in `ReadyToSwap` (dual-apply on) stops dual-apply and never
+/// swaps, both when it is seen at the step's start and when it arrives while the swap drains
+/// the write gate (checked again once the gate is held).
+#[tokio::test]
+async fn datainit_cdc_cancel_in_ready_to_swap_stops_dual_apply_and_never_swaps() {
+    with_timeout(async {
+        let h = Harness::new("MFGA");
+        let mut cfg = CdcStreamConfig::default_for(lot_schema("lot_hist"), "pod-1");
+        cfg.trigger.max_wait = Duration::ZERO;
+        cfg.checkpoint_interval = Duration::ZERO;
+        let mut cdc = h
+            .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
+            .await
+            .unwrap();
+        for i in 1..=5 {
+            h.oracle.insert("lot_hist", format!("K{i}"), i).unwrap();
+        }
+        cdc.step_once(false).await.unwrap();
+
+        // 1. Cancelled before the step: stopped at its start, dual-apply off.
+        let mut di = di_ready_to_swap(&h, &mut cdc, 77).await;
+        let token = dse_core::CancelToken::new();
+        token.cancel("operator");
+        let res = token.clone().scope(step_di(&h, &mut di, &cdc)).await;
+        assert!(matches!(res, Err(Error::Cancelled(_))), "{res:?}");
+        assert!(!h.dual_apply.lock().unwrap().active, "dual-apply left on");
+        assert_eq!(h.doris.swaps_committed(), 0);
+
+        // 2. Cancelled while the swap drains the gate (a writer holds it shared).
+        let mut di = di_ready_to_swap(&h, &mut cdc, 78).await;
+        let writer = h.gate.acquire_shared("lot_hist", "writer").await.unwrap();
+        let token = dse_core::CancelToken::new();
+        let t2 = token.clone();
+        let (res, ()) = tokio::join!(
+            token.clone().scope(step_di(&h, &mut di, &cdc)),
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                t2.cancel("operator");
+                writer.release().await.unwrap();
+            }
+        );
+        assert!(matches!(res, Err(Error::Cancelled(_))), "{res:?}");
+        assert_eq!(h.doris.swaps_committed(), 0, "swapped after the cancel");
+        assert!(!h.dual_apply.lock().unwrap().active, "dual-apply left on");
+        // The gate was released: writers continue on Live.
+        h.oracle.insert("lot_hist", "K_AFTER", 9).unwrap();
+        cdc.step_once(false).await.unwrap();
+        h.assert_raw_v_matches("lot_hist", &h.oracle);
+    })
+    .await;
 }

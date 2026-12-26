@@ -269,12 +269,18 @@ pub const DQ_RESULT_KEY_PREFIX: &str = "dq-result:";
 /// console workflow records rather than runtime worker config, so writing them does not bump
 /// the global `config_version`.
 pub const TABLE_REQUEST_KEY_PREFIX: &str = "table-request:";
+/// Key prefix of job cancel requests (`job_cancel:<work item id>`, see `dse_jobs::cancel`).
+/// Workers learn about them only from their own bounded poll, never from the global version:
+/// a cancel must not make every worker and server reload its configuration (and so must not
+/// disturb running CDC streams), so these writes do not bump it.
+pub const JOB_CANCEL_KEY_PREFIX: &str = "job_cancel:";
 
 /// Whether a successful `put` of `key` increments the global `config_version`.
 pub fn bumps_config_version(key: &str) -> bool {
     !key.starts_with(PROGRESS_KEY_PREFIX)
         && !key.starts_with(DQ_RESULT_KEY_PREFIX)
         && !key.starts_with(TABLE_REQUEST_KEY_PREFIX)
+        && !key.starts_with(JOB_CANCEL_KEY_PREFIX)
         && !key.starts_with(crate::source_health::SOURCE_HEALTH_KEY_PREFIX)
 }
 

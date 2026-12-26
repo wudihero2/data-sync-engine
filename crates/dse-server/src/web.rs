@@ -367,6 +367,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/dq", get(dq_page))
         .route("/jobs", get(jobs_page))
         .route("/jobs/{id}/rerun", post(jobs_rerun))
+        .route("/jobs/{id}/cancel", post(jobs_cancel))
         .route("/cluster", get(cluster_page))
         .route("/approvals", get(approvals_page))
         .route("/approvals/preview", post(approvals_preview))
@@ -1689,6 +1690,9 @@ async fn tables_page(State(state): State<AppState>, headers: HeaderMap) -> Respo
 struct TableCreateForm {
     #[serde(default)]
     _csrf: String,
+    /// Checked: do not create the default Reconcile schedules of a CDC table.
+    #[serde(default)]
+    no_default_reconcile: Option<String>,
     name: String,
     source: String,
     mode: String,
@@ -2026,6 +2030,36 @@ async fn tables_create(
                 reason: Some("initial table binding".to_string()),
             };
             let _ = state.meta_revisions.append(&rev).await;
+            if !parse_checkbox(&form.no_default_reconcile) {
+                match state
+                    .config_repo
+                    .ensure_default_reconcile_schedules(&saved.item)
+                    .await
+                {
+                    Ok(names) => {
+                        for n in names {
+                            record_audit(
+                                &state,
+                                AuditParams {
+                                    actor: &auth.session.username,
+                                    role: auth.role,
+                                    action: "schedule.create",
+                                    target: &n,
+                                    before: None,
+                                    after: None,
+                                    result: "ok",
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => tracing::warn!(
+                        table = %saved.item.name,
+                        error = %e,
+                        "default reconcile schedules not created"
+                    ),
+                }
+            }
             let bootstrap_status = if let Some(ref bootstrapper) = state.bootstrapper {
                 let source_cfg = state
                     .config_repo
@@ -3198,6 +3232,8 @@ struct WorkItemRowView {
     state: &'static str,
     failure_reason: String,
     can_rerun: bool,
+    /// Queued or running job of a kind that stops at safe points.
+    can_cancel: bool,
     owner: String,
     token: String,
     expires_at: String,
@@ -3205,11 +3241,16 @@ struct WorkItemRowView {
 
 impl From<WorkItemInfo> for WorkItemRowView {
     fn from(w: WorkItemInfo) -> Self {
-        let payload_kind = match JobSpec::from_split(&w.split) {
-            Some(Ok(spec)) => spec.kind_name(),
-            _ => payload_kind_label(&w.split.payload),
+        let spec = JobSpec::from_split(&w.split).and_then(|r| r.ok());
+        let payload_kind = match &spec {
+            Some(spec) => spec.kind_name(),
+            None => payload_kind_label(&w.split.payload),
         };
         let can_rerun = w.state == dse_core::traits::WorkItemState::Failed;
+        let can_cancel = !w.state.is_terminal()
+            && spec
+                .as_ref()
+                .is_some_and(|s| dse_jobs::is_cancellable(&s.action));
         Self {
             id: w.split.id.to_string(),
             job_id: w.split.job_id,
@@ -3223,6 +3264,7 @@ impl From<WorkItemInfo> for WorkItemRowView {
             state: w.state.as_str(),
             failure_reason: w.failure_reason.unwrap_or_else(|| "-".into()),
             can_rerun,
+            can_cancel,
             owner: w.owner.unwrap_or_else(|| "-".into()),
             token: w.token.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
             expires_at: w.expires_at.map(fmt_utc).unwrap_or_else(|| "-".into()),
@@ -3445,7 +3487,16 @@ async fn jobs_rerun(
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
         return resp;
     }
-    match state.work_queue.rerun(id).await {
+    // A cancel request made for the earlier run is withdrawn before the item is requeued.
+    match dse_jobs::rerun_job(
+        state.work_queue.as_ref(),
+        state.config_repo.raw_store(),
+        id,
+        &auth.session.username,
+        chrono::Utc::now(),
+    )
+    .await
+    {
         Ok(()) => {
             record_audit(
                 &state,
@@ -3466,6 +3517,66 @@ async fn jobs_rerun(
             let status = match e {
                 Error::NotFound => StatusCode::NOT_FOUND,
                 Error::Conflict => StatusCode::CONFLICT,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            render_jobs_page(&state, &auth, t, status, Some(e.to_string()), None).await
+        }
+    }
+}
+
+async fn jobs_cancel(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let by = auth.session.username.clone();
+    match crate::api::request_job_cancel(&state, id, &by, "cancelled from the console").await {
+        Ok(resp) => {
+            record_audit(
+                &state,
+                AuditParams {
+                    actor: &by,
+                    role: auth.role,
+                    action: "job.cancel",
+                    target: &id.to_string(),
+                    before: Some(
+                        serde_json::json!({ "split_id": id, "job_state": resp.job_state }),
+                    ),
+                    after: Some(serde_json::json!({
+                        "state": "cancel_requested",
+                        "kind": resp.kind,
+                        "table": resp.table,
+                        "reason": resp.reason,
+                    })),
+                    result: "ok",
+                },
+            )
+            .await;
+            render_jobs_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::OK,
+                None,
+                Some(format!("{} ({id})", t.job_cancel_requested)),
+            )
+            .await
+        }
+        Err(e) => {
+            let status = match &e {
+                Error::InvalidInput(_) => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             render_jobs_page(&state, &auth, t, status, Some(e.to_string()), None).await
@@ -3718,6 +3829,9 @@ struct ApprovalRequestForm {
     params: String,
     #[serde(default)]
     reason: String,
+    /// Only used by `/approvals/emergency` (required there).
+    #[serde(default)]
+    incident_id: String,
 }
 
 async fn approvals_preview(
@@ -4089,6 +4203,7 @@ async fn approvals_emergency(
             &form.target_table,
             params_val,
             &form.reason,
+            &form.incident_id,
         )
         .await
     {

@@ -67,6 +67,14 @@ impl SerialRange {
     }
 }
 
+/// Inclusive `cdc_date` bounds of the Doris log rows a reconcile reads (partition pruning).
+/// Both come from the data position (the `CREATED_AT` of the range ends), never the clock.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogDates {
+    pub from: Option<chrono::NaiveDate>,
+    pub to: Option<chrono::NaiveDate>,
+}
+
 /// One CDC event key: the serial id and the op (`I`, `B`, `U`, `D`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Key {
@@ -315,6 +323,58 @@ pub struct ReconcileReport {
 }
 
 impl ReconcileReport {
+    /// Recompute `reconciled_through` after missing keys or ranges were removed from the report
+    /// (found in the log by a second, unpruned read): the same blockers as the engine, i.e.
+    /// the lowest open hole or `hw + 1`, anything missing, pending or unresolved, and the end
+    /// of the compared range.
+    pub fn recompute_reconciled_through(&mut self, open_holes: &[(u64, u64)], hw: u64) {
+        let first = |v: &[RangeCount]| v.iter().map(|r| r.range.start).min().unwrap_or(u64::MAX);
+        let lowest_pending = open_holes
+            .iter()
+            .map(|h| h.0)
+            .chain([hw.saturating_add(1)])
+            .min()
+            .unwrap_or(u64::MAX);
+        let low = [
+            self.compared.end,
+            lowest_pending,
+            self.missing_keys.first().map_or(u64::MAX, |k| k.serial),
+            self.pending_keys.first().map_or(u64::MAX, |k| k.serial),
+            first(&self.missing_ranges),
+            first(&self.pending_ranges),
+            first(&self.unresolved),
+        ]
+        .into_iter()
+        .min()
+        .unwrap_or(self.compared.end);
+        self.reconciled_through = low.max(self.compared.start);
+        self.repull = merge_ranges(
+            self.missing_keys
+                .iter()
+                .map(|k| SerialRange::new(k.serial, k.serial + 1))
+                .chain(self.missing_ranges.iter().map(|r| r.range))
+                .chain(self.unresolved.iter().map(|r| r.range))
+                .collect(),
+        );
+    }
+
+    /// Drop the part of the missing and unresolved ranges below `serial`: a second read of
+    /// the log verified every Oracle key there. `budget_exhausted` is cleared once no
+    /// unresolved range is left.
+    pub fn trim_verified_below(&mut self, serial: u64) {
+        for v in [&mut self.missing_ranges, &mut self.unresolved] {
+            v.retain(|r| r.range.end > serial);
+            for r in v.iter_mut() {
+                if r.range.start < serial {
+                    r.range = SerialRange::new(serial, r.range.end);
+                }
+            }
+        }
+        if self.unresolved.is_empty() {
+            self.budget_exhausted = false;
+        }
+    }
+
     pub fn queries(&self) -> u32 {
         self.oracle_queries + self.log_queries
     }
@@ -456,5 +516,29 @@ mod high_serial_regression {
                 op: 'I'
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::*;
+
+    #[test]
+    fn trimming_verified_ranges_clears_an_exhausted_budget_only_when_nothing_is_left() {
+        let rc = |a, b| RangeCount {
+            range: SerialRange::new(a, b),
+            oracle_keys: 1,
+            log_keys: 0,
+        };
+        let mut rep = ReconcileReport {
+            unresolved: vec![rc(10, 20), rc(30, 40)],
+            budget_exhausted: true,
+            ..Default::default()
+        };
+        rep.trim_verified_below(15);
+        assert_eq!(rep.unresolved[0].range, SerialRange::new(15, 20));
+        assert!(rep.budget_exhausted);
+        rep.trim_verified_below(41);
+        assert!(rep.unresolved.is_empty() && !rep.budget_exhausted);
     }
 }
