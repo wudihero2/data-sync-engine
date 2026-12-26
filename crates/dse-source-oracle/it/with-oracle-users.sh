@@ -65,7 +65,9 @@ sysdba() {
 # Literal-variation check (docs/oracle-sql-audit.md, "Enforcement"). Product
 # code reads as the RD and DBA users; the owner only runs fixture DDL and DML,
 # so it is excluded, as are DDL statements. Several SQL_IDs under one
-# FORCE_MATCHING_SIGNATURE means the texts differ only in literals.
+# FORCE_MATCHING_SIGNATURE means the texts differ only in literals. Oracle
+# also reuses the signature for statements sharing the same inline function
+# declaration, so compare the trailing SELECT bodies for that statement.
 vsql_check() {
     [[ "${DSE_IT_VSQL_CHECK:-0}" == "1" ]] || return 0
     local started out total groups
@@ -75,7 +77,10 @@ SET PAGESIZE 0 FEEDBACK OFF HEADING OFF LINESIZE 32767 TRIMSPOOL ON TAB OFF VERI
 WHENEVER SQLERROR EXIT SQL.SQLCODE
 ALTER SESSION SET CONTAINER = ${PDB};
 WITH s AS (
-  SELECT DISTINCT force_matching_signature AS fms, sql_id,
+  SELECT DISTINCT CASE WHEN sql_text LIKE 'WITH FUNCTION dse_utf8_md5(%'
+         THEN DBMS_SQLTUNE.SQLTEXT_TO_SIGNATURE(
+                SUBSTR(sql_fulltext, INSTR(sql_fulltext, 'END;') + LENGTH('END;')), 1)
+         ELSE force_matching_signature END AS fms, sql_id,
          REPLACE(REPLACE(SUBSTR(sql_text, 1, 400), CHR(10), ' '), CHR(13), ' ') AS txt
     FROM v\$sql
    WHERE parsing_schema_name IN ('${READER}', '${READER_DBA}')

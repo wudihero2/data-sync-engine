@@ -296,6 +296,8 @@ pub const BUILDERS: &[SqlFn] = &[
     b(DQ_SQLGEN, "oracle_fqn"),
     b(DQ_SQLGEN, "decimal_oracle_fmt"),
     b(DQ_SQLGEN, "oracle_col_field_sql"),
+    b(DQ_SQLGEN, "oracle_col_field"),
+    b(DQ_SQLGEN, "oracle_integer_key_md5_sql"),
     b(DQ_SQLGEN, "oracle_payload_sql"),
     bp(DQ_SQLGEN, "oracle_md5_u64_sql", &["payload_expr"]),
     bp(DQ_SQLGEN, "oracle_md5_u32_sql", &["payload_expr"]),

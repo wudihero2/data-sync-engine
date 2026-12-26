@@ -62,6 +62,10 @@ fn decimal_oracle_fmt(precision: u8, scale: u8) -> String {
 
 /// Oracle SQL expression yielding the canonical `"N"` or `"V<canon>"` string for one column.
 pub fn oracle_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String> {
+    oracle_col_field(col, opts, false)
+}
+
+fn oracle_col_field(col: &DqColumn, opts: &NormOptions, lob: bool) -> Result<String> {
     let q = quote_oracle_ident(&col.name)?;
     let expr = match &col.col_type {
         DqColumnType::Integer => {
@@ -84,20 +88,22 @@ pub fn oracle_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String
                 "CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN 'V' || TO_CHAR(0, '{fmt}') ELSE 'V' || TO_CHAR(ROUND({q}, {k}), '{fmt}') END"
             )
         }
-        DqColumnType::String { fixed_char } => {
-            let inner = if *fixed_char {
-                match opts.varchar_trim {
-                    StringTrimRule::TrimBoth => format!("TRIM(BOTH ' ' FROM {q})"),
-                    StringTrimRule::None | StringTrimRule::RightTrim => format!("RTRIM({q}, ' ')"),
-                }
-            } else {
-                match opts.varchar_trim {
-                    StringTrimRule::None => q.clone(),
-                    StringTrimRule::RightTrim => format!("RTRIM({q}, ' ')"),
-                    StringTrimRule::TrimBoth => format!("TRIM(BOTH ' ' FROM {q})"),
-                }
+        DqColumnType::String { fixed_char } | DqColumnType::NationalString { fixed_char } => {
+            let national = matches!(col.col_type, DqColumnType::NationalString { .. });
+            let prefix = if national { "N" } else { "" };
+            let pad = format!("{prefix}' '");
+            let inner = match opts.varchar_trim {
+                StringTrimRule::TrimBoth => format!("TRIM(BOTH {pad} FROM {q})"),
+                StringTrimRule::RightTrim => format!("RTRIM({q}, {pad})"),
+                StringTrimRule::None if *fixed_char => format!("RTRIM({q}, {pad})"),
+                StringTrimRule::None => q.clone(),
             };
-            format!("CASE WHEN {inner} IS NULL THEN 'N' ELSE 'V' || {inner} END")
+            if lob {
+                return Ok(format!(
+                    "CASE WHEN {inner} IS NULL THEN TO_NCLOB(N'N') ELSE TO_NCLOB(N'V') || TO_NCLOB({inner}) END"
+                ));
+            }
+            format!("CASE WHEN {inner} IS NULL THEN {prefix}'N' ELSE {prefix}'V' || {inner} END")
         }
         DqColumnType::DateTimeUtc { frac } => {
             let is_utc = matches!(opts.source_timezone.trim(), "UTC" | "Etc/UTC");
@@ -122,7 +128,11 @@ pub fn oracle_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String
             format!("CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN 'V0' ELSE 'V1' END")
         }
     };
-    Ok(expr)
+    if lob {
+        Ok(format!("TO_NCLOB({expr})"))
+    } else {
+        Ok(expr)
+    }
 }
 
 /// Doris SQL expression yielding the exact same canonical `"N"` or `"V<canon>"` string for one column.
@@ -157,7 +167,7 @@ pub fn doris_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String>
                 "CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN {zero_lit} ELSE CONCAT('V', CAST(CAST(ROUND({q}, {k}) AS DECIMAL(38, {k})) AS STRING)) END"
             )
         }
-        DqColumnType::String { fixed_char } => {
+        DqColumnType::String { fixed_char } | DqColumnType::NationalString { fixed_char } => {
             let inner = if *fixed_char {
                 match opts.varchar_trim {
                     StringTrimRule::TrimBoth => format!("TRIM({q})"),
@@ -198,15 +208,19 @@ pub fn doris_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String>
     Ok(expr)
 }
 
-/// Oracle SQL row-payload expression joining canonical column tokens with `CHR(31)`.
+/// Oracle SQL row payload. Use a national LOB before concatenating to avoid both charset
+/// coercion and the SQL scalar string size limit.
 pub fn oracle_payload_sql(cols: &[DqColumn], opts: &NormOptions) -> Result<String> {
     if cols.is_empty() {
         return Err(Error::InvalidInput(
             "at least one column is required for row payload".into(),
         ));
     }
-    let parts: Result<Vec<String>> = cols.iter().map(|c| oracle_col_field_sql(c, opts)).collect();
-    Ok(parts?.join(" || CHR(31) || "))
+    let parts: Result<Vec<String>> = cols
+        .iter()
+        .map(|c| oracle_col_field(c, opts, true))
+        .collect();
+    Ok(parts?.join(" || TO_NCLOB(NCHR(31)) || "))
 }
 
 /// Doris SQL row-payload expression joining canonical column tokens with `CHAR(31)`.
@@ -225,11 +239,34 @@ pub fn doris_payload_sql(cols: &[DqColumn], opts: &NormOptions) -> Result<String
     }
 }
 
+// SQL RAW is limited to 2000 bytes under MAX_STRING_SIZE=STANDARD. Bind the
+// PL/SQL RAW to STANDARD_HASH inside the function so only the 16-byte digest
+// crosses back into the outer SQL. Over-limit payloads raise a conversion error.
+pub(crate) const ORACLE_UTF8_MD5: &str = "WITH FUNCTION dse_utf8_md5(p NCLOB) RETURN RAW IS
+    PRAGMA UDF;
+    utf8 RAW(32767);
+    digest RAW(16);
+BEGIN
+    utf8 := UTL_I18N.STRING_TO_RAW(p, 'AL32UTF8');
+    SELECT STANDARD_HASH(utf8, 'MD5') INTO digest FROM dual;
+    RETURN digest;
+END;
+";
+
+// A single integer key is formatted as bounded ASCII. Hash the token directly
+// when the database charset is already AL32UTF8 and use SQL RAW elsewhere.
+pub(crate) fn oracle_integer_key_md5_sql(col: &DqColumn, opts: &NormOptions) -> Result<String> {
+    let field = oracle_col_field_sql(col, opts)?;
+    Ok(format!(
+        "TO_NUMBER(SUBSTR(RAWTOHEX(CASE WHEN SYS_CONTEXT('USERENV', 'LANGUAGE') LIKE '%.AL32UTF8' \
+         THEN STANDARD_HASH({field}, 'MD5') \
+         ELSE STANDARD_HASH(UTL_I18N.STRING_TO_RAW({field}, 'AL32UTF8'), 'MD5') END), 1, 16), 'XXXXXXXXXXXXXXXX')"
+    ))
+}
+
 /// Oracle SQL 64-bit MD5 prefix as exact `NUMBER`.
 pub fn oracle_md5_u64_sql(payload_expr: &str) -> String {
-    format!(
-        "TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH({payload_expr}, 'MD5')), 1, 16), 'XXXXXXXXXXXXXXXX')"
-    )
+    format!("TO_NUMBER(SUBSTR(RAWTOHEX(dse_utf8_md5({payload_expr})), 1, 16), 'XXXXXXXXXXXXXXXX')")
 }
 
 /// Doris SQL 64-bit MD5 prefix as exact `LARGEINT`.
@@ -239,7 +276,7 @@ pub fn doris_md5_u64_sql(payload_expr: &str) -> String {
 
 /// Oracle SQL 32-bit MD5 prefix as exact `NUMBER` (for hash-bucket UK segmentation).
 pub fn oracle_md5_u32_sql(payload_expr: &str) -> String {
-    format!("TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH({payload_expr}, 'MD5')), 1, 8), 'XXXXXXXX')")
+    format!("TO_NUMBER(SUBSTR(RAWTOHEX(dse_utf8_md5({payload_expr})), 1, 8), 'XXXXXXXX')")
 }
 
 /// Doris SQL 32-bit MD5 prefix as exact `BIGINT` (for hash-bucket UK segmentation).
@@ -536,7 +573,7 @@ pub fn oracle_segment_fingerprints_sql(
     };
     Ok((
         format!(
-            "SELECT seg_id, COUNT(*) AS row_cnt, \
+            "{ORACLE_UTF8_MD5}SELECT seg_id, COUNT(*) AS row_cnt, \
          TO_CHAR(NVL(SUM(row_hash), 0), 'FM99999999999999999999999999999999999990') AS hash_sum \
          FROM (SELECT ({seg_expr}) AS seg_id, row_hash FROM (SELECT {key} AS seg_key, ({row_hash}) AS row_hash FROM {fqn})) \
          GROUP BY seg_id ORDER BY seg_id"
@@ -582,9 +619,13 @@ pub fn oracle_fetch_segment_sql(
         .collect();
     let (where_pred, mut binds) = plan.oracle_segment_where_sql(spec, segment_id)?;
     binds.push(DRILL_DOWN_ROW_LIMIT as i64 + 1);
+    let hash_function = match plan {
+        SegmentPlan::NumericRange { .. } => "",
+        SegmentPlan::HashBuckets { .. } => ORACLE_UTF8_MD5,
+    };
     Ok((
         format!(
-            "SELECT {} FROM {fqn} WHERE {where_pred} FETCH FIRST :{} ROWS ONLY",
+            "{hash_function}SELECT {} FROM {fqn} WHERE {where_pred} FETCH FIRST :{} ROWS ONLY",
             select_list?.join(", "),
             binds.len()
         ),
@@ -769,6 +810,51 @@ mod tests {
             meta_columns: MetaColumnNames::defaults(),
             capture_mode: dse_core::time_capture::CdcCaptureMode::Serial,
             time_cdc: None,
+        }
+    }
+
+    #[test]
+    fn oracle_national_fields_and_mixed_payload_use_matching_character_sets() {
+        let opts = NormOptions::default();
+        let variable = DqColumn::new(
+            "NK",
+            DqColumnType::NationalString { fixed_char: false },
+            true,
+        );
+        let fixed = DqColumn::new(
+            "NC",
+            DqColumnType::NationalString { fixed_char: true },
+            true,
+        );
+        assert_eq!(
+            oracle_col_field_sql(&variable, &opts).unwrap(),
+            r#"CASE WHEN "NK" IS NULL THEN N'N' ELSE N'V' || "NK" END"#
+        );
+        assert_eq!(
+            oracle_col_field_sql(&fixed, &opts).unwrap(),
+            r#"CASE WHEN RTRIM("NC", N' ') IS NULL THEN N'N' ELSE N'V' || RTRIM("NC", N' ') END"#
+        );
+
+        let payload = oracle_payload_sql(
+            &[
+                DqColumn::new("VC", DqColumnType::String { fixed_char: false }, true),
+                variable,
+                fixed,
+                DqColumn::new("NUM", DqColumnType::Integer, true),
+                DqColumn::new("DAY", DqColumnType::DateTimeUtc { frac: 0 }, true),
+            ],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(payload.matches(" || TO_NCLOB(NCHR(31)) || ").count(), 4);
+        for part in [
+            r#"TO_NCLOB(N'V') || TO_NCLOB("VC")"#,
+            r#"TO_NCLOB(N'V') || TO_NCLOB("NK")"#,
+            r#"TO_NCLOB(RTRIM("NC", N' '))"#,
+            r#"TO_NCLOB(CASE WHEN "NUM" IS NULL"#,
+            r#"TO_NCLOB(CASE WHEN "DAY" IS NULL"#,
+        ] {
+            assert!(payload.contains(part), "{payload}");
         }
     }
 

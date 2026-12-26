@@ -241,7 +241,7 @@ else
             fi
             # dse-dq's key_reconcile_it runs in oracle-reconcile below.
             if [[ $package == dq ]]; then
-                skip=(--skip key_reconcile_soft_deletes_rows_deleted_in_oracle)
+                skip=(--skip key_reconcile_soft_deletes_rows_deleted_in_oracle --skip key_reconcile_nvarchar2_detects_only_real_deletes)
             fi
             # oracle-source, oracle-dq and oracle-reconcile end with the V$SQL
             # literal-variation check (docs/oracle-sql-audit.md, "Enforcement").

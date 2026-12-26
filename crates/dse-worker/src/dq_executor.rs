@@ -349,9 +349,9 @@ fn oracle_type_to_dq(ty: &OracleColumnType) -> DqColumnType {
         OracleColumnType::Float { .. }
         | OracleColumnType::BinaryFloat
         | OracleColumnType::BinaryDouble => DqColumnType::Float,
-        OracleColumnType::Char { .. } | OracleColumnType::NChar { .. } => {
-            DqColumnType::String { fixed_char: true }
-        }
+        OracleColumnType::Char { .. } => DqColumnType::String { fixed_char: true },
+        OracleColumnType::NChar { .. } => DqColumnType::NationalString { fixed_char: true },
+        OracleColumnType::NVarchar2 { .. } => DqColumnType::NationalString { fixed_char: false },
         OracleColumnType::Date => DqColumnType::DateTimeUtc { frac: 0 },
         OracleColumnType::Timestamp { scale }
         | OracleColumnType::TimestampTz { scale }
@@ -359,7 +359,6 @@ fn oracle_type_to_dq(ty: &OracleColumnType) -> DqColumnType {
             frac: (*scale).min(6),
         },
         OracleColumnType::Varchar2 { .. }
-        | OracleColumnType::NVarchar2 { .. }
         | OracleColumnType::Raw { .. }
         | OracleColumnType::Unsupported(_) => DqColumnType::String { fixed_char: false },
     }

@@ -108,7 +108,8 @@ impl KeyKind {
     pub fn of(col: &DqColumn) -> Result<Self> {
         match col.col_type {
             DqColumnType::Integer | DqColumnType::Decimal { .. } => Ok(Self::Int),
-            DqColumnType::String { fixed_char: false } => Ok(Self::Str),
+            DqColumnType::String { fixed_char: false }
+            | DqColumnType::NationalString { fixed_char: false } => Ok(Self::Str),
             ref other => Err(Error::InvalidInput(format!(
                 "key reconcile supports integer and VARCHAR2 key columns; {} is {other:?}",
                 col.name
@@ -302,6 +303,13 @@ impl KeyReconSpec {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+        for (column, ty) in self.key_columns.iter_mut().zip(&types) {
+            if matches!(ty, OracleColumnType::NVarchar2 { .. })
+                && column.col_type == (DqColumnType::String { fixed_char: false })
+            {
+                column.col_type = DqColumnType::NationalString { fixed_char: false };
+            }
+        }
         self.oracle_key_types = Some(types);
         Ok(self)
     }

@@ -43,7 +43,7 @@ Both Oracle SQL (`STANDARD_HASH(..., 'MD5')`), Apache Doris SQL (`MD5(...)`), an
   - Every MySQL session executes `SET time_zone = '+00:00'` upon acquisition (Doris `raw`/`log` timestamps are stored in UTC per `docs/schema.md`).
   - Formatted via `DATE_FORMAT(col, '%Y-%m-%d %H:%i:%s')` (plus `'.' || LPAD(CAST(MICROSECOND(col) AS STRING), 6, '0')` when `frac > 0`).
 
-### 4. Strings and Trimming Rules (`String { fixed_char }`)
+### 4. Strings and Trimming Rules (`String` and `NationalString`)
 - **Fixed-width `CHAR` / `NCHAR` (`fixed_char = true`)**: Oracle right-pads `CHAR(n)` with ASCII spaces (`' '`). Trailing ASCII spaces are **always** right-trimmed (`RTRIM(col, ' ')` on Oracle, `RTRIM(col)` on Doris; or full `TRIM` when `varchar_trim = TrimBoth`). A value consisting only of spaces becomes empty and maps to `"N"` when `empty_string_is_null = true`.
 - **Variable-length `VARCHAR2` / `NVARCHAR2` / `VARCHAR` / `STRING` (`fixed_char = false`)**: governed by `NormOptions::varchar_trim`:
   - `None` (default): preserve exact spaces.
@@ -56,13 +56,22 @@ Both Oracle SQL (`STANDARD_HASH(..., 'MD5')`), Apache Doris SQL (`MD5(...)`), an
 ### 6. Row Framing and Order-Independent Segment Fingerprint
 - Columns are ordered deterministically: all UK columns first, followed by all value columns.
 - Canonical tokens are joined with ASCII Unit Separator (`0x1F`):
-  - Oracle: `f1 || CHR(31) || f2 || ...`
+  - Oracle: national LOB tokens separated by `NCHR(31)`
   - Doris: `CONCAT(f1, CHAR(31), f2, ...)`
 - Each row's hash is the first **64 bits** (16 hex chars, big-endian unsigned integer) of `MD5(UTF-8 payload)`:
-  - Oracle: `TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH(payload, 'MD5')), 1, 16), 'XXXXXXXXXXXXXXXX')`
+  - Oracle: convert the national payload to `AL32UTF8` bytes with `UTL_I18N.STRING_TO_RAW`, then take the first 16 hex digits of `STANDARD_HASH(..., 'MD5')`
   - Doris: `CAST(CONV(SUBSTR(MD5(payload), 1, 16), 16, 10) AS LARGEINT)`
   - Rust: `normalize::md5_u64_prefix(payload)`
 - A segment's fingerprint is `(COUNT(*), SUM(row_hash))` accumulated in 128-bit integer arithmetic (Oracle `NUMBER(38)` / Doris `LARGEINT` / Rust `u128`), which is exact and completely **order-independent**.
+
+Oracle's SQL RAW limit is 2,000 bytes with `MAX_STRING_SIZE=STANDARD`.
+Fingerprint statements use a statement-local PL/SQL function to hold the
+converted bytes as `RAW(32767)` and return the 16-byte digest. The payload must
+fit both the PL/SQL national string input and the UTF-8 RAW buffer, each with a
+32,767-byte limit. Oversized rows fail the check with an Oracle conversion
+error. The NCLOB concatenation avoids the smaller SQL concatenation limit.
+Single integer key reconcile fingerprints hash the token directly on AL32UTF8
+databases and use the SQL RAW conversion on other database charsets.
 
 ## UK Segmentation
 - **Single integer UK**: samples boundary values from Oracle using `dse-source-oracle`'s `build_sample_block_ntile_sql` (falling back to exact `NTILE` on small tables) and feeds them into `dse_core::chunking::from_samples` to produce gapless half-open segments.

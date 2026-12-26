@@ -107,7 +107,7 @@ const ROWS: [&str; 5] = [
         99999999999999999999999999999999999999, 99999999999999.9999, 0.99999, 9999900,
         1234567890123456789012345678.0123456789, 0.123456789012345,
         1.5E125, 3.4E38F, BINARY_DOUBLE_INFINITY,
-        'abcdefghijklmnopqrst', N'中文字中文字中文字中', 'abcde', N'éé€',
+        'abcdefghijklmnopqrst', N'中文字中文字中文字中', 'abcde', UNISTR('\\00E9\\00E9\\20AC'),
         TO_DATE('9999-12-31 23:59:59', 'YYYY-MM-DD HH24:MI:SS'),
         TIMESTAMP '9999-12-31 23:59:59.999999',
         TIMESTAMP '2026-06-15 12:00:00.123456789',
@@ -130,7 +130,7 @@ const ROWS: [&str; 5] = [
     "INSERT INTO DSE_IT_TYPES (ID, S_VC, S_NVC, S_CHAR, R_RAW) VALUES (3, '', N'', '', HEXTORAW(''))",
     // 4: padding, spaces, zero, DST overlap (America/Los_Angeles 2026-11-01 01:30 happens twice)
     "INSERT INTO DSE_IT_TYPES (ID, N_INT18, N_PLAIN, S_VC, S_CHAR, S_NCHAR, D_DATE, T_TS) VALUES
-        (4, 0, 0, ' x ', 'ab', N'é',
+        (4, 0, 0, ' x ', 'ab', UNISTR('\\00E9'),
          TO_DATE('2026-11-01 01:30:00', 'YYYY-MM-DD HH24:MI:SS'),
          TIMESTAMP '2026-03-08 03:00:00')",
     // 5: DST gap (2026-03-08 02:30 never happens in Los Angeles)

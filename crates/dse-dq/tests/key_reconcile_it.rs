@@ -46,6 +46,7 @@ impl SecretProvider for MapSecrets {
     }
 }
 
+#[derive(Clone)]
 struct Env {
     dsn: String,
     user: String,
@@ -126,14 +127,19 @@ fn deleted_ids() -> Vec<i64> {
         .collect()
 }
 
-async fn setup_doris(pool: &Pool, db: &str) {
+async fn setup_doris(pool: &Pool, db: &str, national_key: bool) {
+    let key_type = if national_key {
+        "VARCHAR(256)"
+    } else {
+        "BIGINT"
+    };
     let mut c = pool.get_conn().await.expect("connect Doris");
     c.query_drop(format!("CREATE DATABASE `{db}`"))
         .await
         .expect("create db");
     c.query_drop(format!(
         "CREATE TABLE `{db}`.`kr_orders` ( \
-            `ORDER_ID` BIGINT NOT NULL, \
+            `ORDER_ID` {key_type} NOT NULL, \
             `AMOUNT` DECIMAL(18, 2) NULL, \
             `NOTE` VARCHAR(64) NULL, \
             `__src` VARCHAR(16) NOT NULL, \
@@ -154,6 +160,9 @@ async fn setup_doris(pool: &Pool, db: &str) {
     ))
     .await
     .expect("create raw table");
+    if national_key {
+        return;
+    }
     c.query_drop(format!(
         "INSERT INTO `{db}`.`kr_orders` (`ORDER_ID`, `AMOUNT`, `NOTE`, `__src`, `__epoch`, `__seq`, \
             `__op`, `__mode`, `__job_id`, `__worker`, `__extracted_at`, `__is_deleted`, `__write_id`) \
@@ -231,18 +240,23 @@ fn init_block_load(env: &Env) -> (i64, i64, i64) {
     )
 }
 
-/// Key reconcile statements on KR_ORDERS parsed by the reader, with their plans.
-fn vsql(env: &Env) -> Vec<VsqlRow> {
+/// Key reconcile statements against the fixture table, with their plans.
+fn vsql(env: &Env, table: &str) -> Vec<VsqlRow> {
     let c = oracle::Connection::connect(&env.dba_user, &env.dba_password, &env.dsn)
         .expect("connect as the catalog reader");
-    let pattern = format!("%\"{}\".\"{TABLE}\"%", env.owner.to_uppercase());
+    let table_name = format!("\"{}\".\"{table}\"", env.owner.to_uppercase());
     let rows = c
         .query(
             "SELECT sql_id, child_number, executions, buffer_gets, cpu_time, parse_calls, \
                     rows_processed, SUBSTR(sql_text, 1, 400) \
-               FROM v$sql WHERE parsing_schema_name = :1 AND command_type = 3 AND sql_text LIKE :2 \
+               FROM v$sql WHERE parsing_schema_name = :1 AND command_type = 3 \
+                AND DBMS_LOB.INSTR(sql_fulltext, :2) > 0 AND sql_text NOT LIKE :3 \
               ORDER BY sql_id, child_number",
-            &[&env.user.to_uppercase(), &pattern],
+            &[
+                &env.user.to_uppercase(),
+                &dse_source_oracle::binds::TextBind(&table_name),
+                &"%/* OPT_DYN_SAMP */%",
+            ],
         )
         .expect("query V$SQL");
     let mut out = Vec::new();
@@ -293,7 +307,7 @@ async fn key_reconcile_soft_deletes_rows_deleted_in_oracle() {
         Some(env.doris_password.clone()),
     ));
     setup_oracle(&env);
-    setup_doris(&pool, &db).await;
+    setup_doris(&pool, &db, false).await;
 
     let result = run(&env, &pool, &db).await;
 
@@ -424,7 +438,7 @@ async fn run(env: &Env, pool: &Pool, db: &str) -> Result<()> {
     assert!(rep2.is_clean(), "{}", rep2.summary());
 
     // V$SQL: per-statement load and plans of every key reconcile statement.
-    let stmts = vsql(env);
+    let stmts = vsql(env, TABLE);
     let (init_execs, init_gets, init_cpu) = init_block_load(env);
     eprintln!(
         "session init block: {init_execs} executions, {init_gets} buffer gets, {init_cpu} cpu_us \
@@ -499,4 +513,213 @@ async fn run(env: &Env, pool: &Pool, db: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn key_reconcile_nvarchar2_detects_only_real_deletes() {
+    use dse_dq::keyrecon::{KeyRange, KeySourceSide, KeyVal};
+    use dse_source_oracle::OracleColumnType;
+    use dse_source_oracle::binds::NTextBind;
+
+    let Some(env) = load_env() else { return };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let db = format!(
+        "dse_it_kr_n_{}_{}",
+        std::process::id(),
+        nanos % 1_000_000_000
+    );
+    let pool = Pool::new(doris_pool_opts(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        Some(env.doris_password.clone()),
+    ));
+    setup_doris(&pool, &db, true).await;
+    let result = tokio::spawn({
+        let db = db.clone();
+        let pool = pool.clone();
+        let env = env.clone();
+        async move {
+            let keys = ["𠮷", "한국어", "Кириллица", "é", "中文"];
+            {
+                let owner = oracle_owner(&env);
+                owner
+                    .execute(
+                        "CREATE TABLE KR_NATIONAL (ORDER_ID NVARCHAR2(64) PRIMARY KEY)",
+                        &[],
+                    )
+                    .unwrap();
+                owner
+                    .execute(&format!("GRANT SELECT ON KR_NATIONAL TO {}", env.user), &[])
+                    .unwrap();
+                for key in keys {
+                    owner
+                        .execute("INSERT INTO KR_NATIONAL VALUES (:1)", &[&NTextBind(key)])
+                        .unwrap();
+                }
+                owner.commit().unwrap();
+                owner
+                    .execute(
+                        "BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, 'KR_NATIONAL'); END;",
+                        &[],
+                    )
+                    .unwrap();
+            }
+            let mut conn = pool.get_conn().await.unwrap();
+            for (idx, key) in keys.into_iter().enumerate() {
+                conn.exec_drop(
+                    format!(
+                        "INSERT INTO `{db}`.`kr_orders` (`ORDER_ID`, `__src`, `__epoch`, `__seq`, \
+                             `__mode`, `__job_id`, `__worker`, `__extracted_at`, `__write_id`) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ),
+                    (
+                        key,
+                        "oracle",
+                        1,
+                        idx + 1,
+                        "batch_incr",
+                        1,
+                        "w0",
+                        "2026-12-01 00:00:00",
+                        idx + 1,
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+            let spec = KeyReconSpec::new(
+                "kr_national",
+                (&env.owner, "KR_NATIONAL"),
+                (&db, "kr_orders"),
+                vec![DqColumn::new(
+                    "ORDER_ID",
+                    DqColumnType::String { fixed_char: false },
+                    false,
+                )],
+                NormOptions::default(),
+                MetaColumnNames::defaults(),
+            )
+            .unwrap()
+            .with_oracle_key_types(&[(
+                "order_id".into(),
+                OracleColumnType::NVarchar2 { char_len: 64 },
+            )])
+            .unwrap();
+            let cfg = OracleConfig::new("kr_it", &env.dsn, &env.user, "reader_pw", "Asia/Taipei");
+            let secrets = MapSecrets(HashMap::from([(
+                "reader_pw".to_owned(),
+                env.password.clone(),
+            )]));
+            let connector = Arc::new(
+                OracleConnector::new(cfg, Arc::new(secrets))
+                    .unwrap()
+                    .with_pool(1)
+                    .unwrap(),
+            );
+            let source = OracleKeySide::new(connector, &spec);
+            let raw = DorisKeySide::new(pool.clone(), &spec);
+            let g = gate();
+            let stamp = DeleteStamp {
+                deleted_at_us: 1_766_000_000_000_000,
+                job_id: 42,
+                worker: "kr-it".into(),
+                worker_no: 3,
+            };
+            let limits = KeyReconLimits {
+                slices: 1,
+                ..Default::default()
+            };
+            let start = KeyReconCursor::default();
+            let run = || run_key_reconcile(&spec, &source, &raw, &g, &stamp, &limits, &start);
+            let (clean, _) = run().await.unwrap();
+            assert!(
+                clean.is_clean() && clean.candidates == 0 && clean.deleted == 0,
+                "{}",
+                clean.summary()
+            );
+
+            // Explicitly exercise bounded fingerprints and fetches as well as the leaf lookup.
+            let range = KeyRange::new(Some(KeyVal::Str("é".into())), None);
+            assert_eq!(source.fingerprints(&range, &[]).await.unwrap()[0].count, 5);
+            assert_eq!(source.keys(&range, 2).await.unwrap().len(), 3);
+
+            let deleted = ["𠮷", "é"];
+            {
+                let owner = oracle_owner(&env);
+                for key in deleted {
+                    owner
+                        .execute(
+                            "DELETE FROM KR_NATIONAL WHERE ORDER_ID = :1",
+                            &[&NTextBind(key)],
+                        )
+                        .unwrap();
+                }
+                owner.commit().unwrap();
+            }
+            let retained = vec![KeyVal::Str("한국어".into())];
+            let absent = vec![KeyVal::Str("𠮷".into())];
+            assert_eq!(
+                source.existing(&[retained.clone(), absent]).await.unwrap(),
+                std::collections::HashSet::from([retained])
+            );
+            let (rep, _) = run().await.unwrap();
+            assert_eq!(
+                (rep.candidates, rep.deleted, rep.missing_in_raw),
+                (2, 2, 0),
+                "{}",
+                rep.summary()
+            );
+            assert!(rep.oracle_statements <= MAX_ORACLE_STATEMENTS_PER_RUN as u64);
+            assert!(rep.oracle_rows <= MAX_ORACLE_ROWS_PER_RUN as u64);
+            assert!(rep.doris_statements <= MAX_DORIS_STATEMENTS_PER_RUN as u64);
+            let mut actual: Vec<String> = conn
+                .query(format!(
+                    "SELECT ORDER_ID FROM `{db}`.`kr_orders` WHERE `__is_deleted` = 1"
+                ))
+                .await
+                .unwrap();
+            actual.sort();
+            assert_eq!(actual, ["é", "𠮷"]);
+
+            let stmts = vsql(&env, "KR_NATIONAL");
+            assert_eq!(
+                stmts.iter().map(|s| s.executions as u64).sum::<u64>(),
+                clean.oracle_statements + rep.oracle_statements + 3,
+            );
+            assert!(
+                stmts
+                    .iter()
+                    .any(|s| s.plan.iter().any(|p| p.starts_with("INDEX FAST FULL SCAN")))
+            );
+            assert!(
+                stmts
+                    .iter()
+                    .any(|s| s.plan.iter().any(|p| p.starts_with("INDEX RANGE SCAN")))
+            );
+            assert!(
+                stmts
+                    .iter()
+                    .any(|s| s.plan.iter().any(|p| p.starts_with("INDEX UNIQUE SCAN")))
+            );
+            for s in stmts {
+                assert!(
+                    !s.plan.iter().any(|p| p.starts_with("TABLE ACCESS")),
+                    "{s:?}"
+                );
+            }
+        }
+    })
+    .await;
+    if let Ok(mut conn) = pool.get_conn().await {
+        let _ = conn
+            .query_drop(format!("DROP DATABASE IF EXISTS `{db}` FORCE"))
+            .await;
+    }
+    let _ = oracle_owner(&env).execute("DROP TABLE KR_NATIONAL PURGE", &[]);
+    pool.disconnect().await.unwrap();
+    result.unwrap();
 }

@@ -31,6 +31,8 @@ pub enum DqColumnType {
     Float,
     /// Character string (`VARCHAR2`/`NVARCHAR2`/`VARCHAR`/`STRING`, or fixed-width `CHAR`/`NCHAR`).
     String { fixed_char: bool },
+    /// Oracle national character data with the same canonical rules as other strings.
+    NationalString { fixed_char: bool },
     /// Date / Timestamp normalized to UTC (`frac == 0` -> `YYYY-MM-DD HH:MM:SS`,
     /// `frac > 0` -> `YYYY-MM-DD HH:MM:SS.ffffff` with 6 microsecond digits).
     DateTimeUtc { frac: u8 },
@@ -135,7 +137,7 @@ pub fn normalize_value(
             let canon = canonicalize_float(trimmed, opts.float_scale)?;
             Ok(format!("V{canon}"))
         }
-        DqColumnType::String { fixed_char } => {
+        DqColumnType::String { fixed_char } | DqColumnType::NationalString { fixed_char } => {
             let trimmed = if *fixed_char {
                 match opts.varchar_trim {
                     StringTrimRule::TrimBoth => val.trim_matches(' '),

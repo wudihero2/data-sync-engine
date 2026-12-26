@@ -1225,3 +1225,124 @@ async fn dq_time_capture_cdc_vs_log_live_settled_pending_diff_and_truncation() {
     let _ = pool.disconnect().await;
     run.unwrap();
 }
+
+#[tokio::test]
+async fn dq_unicode_fingerprints_match_utf8_for_mixed_and_wide_rows() {
+    use dse_dq::SegmentPlan;
+    use dse_source_oracle::binds::NTextBind;
+
+    let Some(env) = load_env() else { return };
+    let db = unique_doris_db();
+    let pool = Pool::new(doris_pool_opts(
+        &env.doris_host,
+        env.doris_port,
+        &env.doris_user,
+        Some(env.doris_password.clone()),
+    ));
+    // The wide row has over 4,000 UTF-8 bytes, across columns that fit SQL scalar types.
+    let wide = "中文".repeat(450);
+    let result =
+        tokio::spawn({
+            let env = env.clone();
+            let db = db.clone();
+            let pool = pool.clone();
+            async move {
+                let rows = [
+                    ("A", "ascii", "status", 1),
+                    ("𠮷é€한국어", "中文€", "𠮷한국어é€", 2),
+                    ("中文", wide.as_str(), "한국어", 3),
+                    ("null", "", "", 4),
+                ];
+                {
+                    let owner = connect_oracle_owner(&env);
+                    owner.execute(
+                    "CREATE TABLE DQ_UNICODE (K NVARCHAR2(40) PRIMARY KEY, V VARCHAR2(3000), \
+                     C NCHAR(20), N NUMBER(8), D DATE, W NVARCHAR2(1500))", &[],
+                ).unwrap();
+                    let grant = format!("GRANT SELECT ON DQ_UNICODE TO {}", env.oracle_user);
+                    owner.execute(&grant, &[]).unwrap();
+                    for (k, v, c, n) in rows {
+                        owner.execute(
+                        "INSERT INTO DQ_UNICODE VALUES (:1, :2, :3, :4, DATE '2026-01-02', :5)",
+                        &[&NTextBind(k), &v, &NTextBind(c), &n, &NTextBind(v)],
+                    ).unwrap();
+                    }
+                    owner.commit().unwrap();
+                }
+                let mut conn = pool.get_conn().await.unwrap();
+                conn.query_drop(format!("CREATE DATABASE `{db}`"))
+                    .await
+                    .unwrap();
+                conn.query_drop(format!(
+                    r#"CREATE TABLE `{db}`.`dq_unicode` (K VARCHAR(160), V STRING, C STRING,
+                 N INT, D DATETIME, W STRING, __is_deleted TINYINT) DUPLICATE KEY(K)
+                 DISTRIBUTED BY HASH(K) BUCKETS 1 PROPERTIES ("replication_num" = "1")"#
+                ))
+                .await
+                .unwrap();
+                for (k, v, c, n) in rows {
+                    conn.exec_drop(
+                        format!("INSERT INTO `{db}`.`dq_unicode` VALUES (?, ?, ?, ?, ?, ?, ?)"),
+                        (k, v, c, n, "2026-01-02 00:00:00", v, 0),
+                    )
+                    .await
+                    .unwrap();
+                }
+                let mut spec = lot_hist_spec(&env.oracle_owner, &db, 20);
+                spec.oracle_table = "DQ_UNICODE".into();
+                spec.doris_raw_table = "dq_unicode".into();
+                spec.oracle_cdc_table = None;
+                spec.norm_opts = NormOptions::default();
+                spec.uk_columns = vec![DqColumn::new(
+                    "K",
+                    DqColumnType::NationalString { fixed_char: false },
+                    false,
+                )];
+                spec.value_columns = vec![
+                    DqColumn::new("V", DqColumnType::String { fixed_char: false }, true),
+                    DqColumn::new("C", DqColumnType::NationalString { fixed_char: true }, true),
+                    DqColumn::new("N", DqColumnType::Integer, false),
+                    DqColumn::new("D", DqColumnType::DateTimeUtc { frac: 0 }, false),
+                    DqColumn::new(
+                        "W",
+                        DqColumnType::NationalString { fixed_char: false },
+                        true,
+                    ),
+                ];
+
+                let oracle = make_oracle_client(&env);
+                let doris = DorisDqClient::new(pool);
+                let plan = SegmentPlan::hash_buckets(8).unwrap();
+                let mut actual = oracle.segment_fingerprints(&spec, &plan).await.unwrap();
+                let mut expected = doris.segment_fingerprints(&spec, &plan).await.unwrap();
+                actual.sort_by_key(|fp| fp.segment_id);
+                expected.sort_by_key(|fp| fp.segment_id);
+                assert_eq!(actual, expected);
+                assert_eq!(actual.iter().map(|fp| fp.row_count).sum::<u64>(), 4);
+
+                let mut seen = 0;
+                for fp in actual {
+                    let a = oracle
+                        .fetch_segment_rows(&spec, &plan, fp.segment_id)
+                        .await
+                        .unwrap();
+                    let b = doris
+                        .fetch_segment_rows(&spec, &plan, fp.segment_id)
+                        .await
+                        .unwrap();
+                    assert_eq!(a.len(), fp.row_count as usize);
+                    assert!(
+                        a.iter()
+                            .all(|r| b.iter().any(|o| r.uk == o.uk && r.values == o.values))
+                    );
+                    seen += a.len();
+                }
+                assert_eq!(seen, 4);
+            }
+        })
+        .await;
+    drop_doris_db(&pool, &db).await;
+    let _ = connect_oracle_owner(&env).execute("DROP TABLE DQ_UNICODE PURGE", &[]);
+    pool.disconnect().await.unwrap();
+    result.unwrap();
+}
