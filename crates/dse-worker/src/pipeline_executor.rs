@@ -26,7 +26,7 @@ use dse_ops::{AlertEvent, AlertKind, AlertSeverity};
 use dse_pipeline::bootstrap::bootstrap_into;
 use dse_pipeline::schema::DorisLocation;
 use dse_pipeline::schema_swap::{
-    ApplyOutcome, SchemaSwapGate, bind_family_changes, prepare_bind_family_swap,
+    ApplyOutcome, SafePointWait, SchemaSwapGate, SourceChangeProbe, check_source_change,
 };
 use dse_pipeline::{
     Hooks, MetaNamesStore, OracleEngineSource, PipelineContext, PipelineSettings, PurgeGuard,
@@ -1403,7 +1403,7 @@ impl DynamicPipelineLoader {
         // of a registered column is prepared and applied at a safe point without a
         // re-bootstrap (review rv-cursor3 M1); jobs are refused while it waits.
         if same_identity && ora_source.table(table_name).is_ok() {
-            self.source_change_gate(&ora_source, table_name, &owner, &source_table, &tbl)
+            self.source_change_gate(ctx, &ora_source, table_name, &owner, &source_table, &tbl)
                 .await?;
         }
         // A capture-mode change re-reads the queue table description (time capture has no
@@ -1547,83 +1547,30 @@ impl DynamicPipelineLoader {
     }
 
     /// Detect, prepare and (at a safe point) apply a bind family change of `table`'s
-    /// registered source columns. Detection reads the cached table metadata (at most one
-    /// dictionary read per table per `TABLE_META_TTL`); preparation reads fresh metadata at
-    /// most once per `SCHEMA_PREPARE_MIN_INTERVAL`. Errs, refusing the job, while a change is
-    /// refused (needs a re-bootstrap) or waits for a safe point: the job would otherwise bind
-    /// split bounds by the old type. A metadata read error keeps the loaded table.
+    /// registered source columns ([`check_source_change`]). Detection reads the cached table
+    /// metadata (at most one dictionary read per table per `TABLE_META_TTL`); preparation
+    /// reads fresh metadata at most once per `SCHEMA_PREPARE_MIN_INTERVAL` (transient read
+    /// errors retry with backoff). Errs, refusing the job, while a change is refused (needs a
+    /// re-bootstrap) or does not reach a safe point within `SCHEMA_SAFE_POINT_JOB_WAIT`: the
+    /// job would otherwise bind split bounds by the old type.
     async fn source_change_gate(
         &self,
+        ctx: &PipelineContext,
         source: &OracleEngineSource,
         table: &str,
         owner: &str,
         source_table: &str,
         tbl: &dse_server::SyncTableConfig,
     ) -> Result<()> {
-        let Ok(registered) = source.table(table) else {
-            return Ok(());
+        let probe = WorkerSourceChangeProbe {
+            ctx,
+            source,
+            table,
+            owner,
+            source_table,
+            options: tbl.schema_options(),
         };
-        let meta = match source.client().table_metadata(owner, source_table).await {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(table = %table, error = %e, "source column type check skipped");
-                return Ok(());
-            }
-        };
-        let changes = bind_family_changes(&registered.schema, &meta);
-        if changes.is_empty() {
-            self.swap_gate.clear(table);
-            return Ok(());
-        }
-        if self.swap_gate.pending(table).is_none()
-            && self.swap_gate.may_prepare(table, std::time::Instant::now())
-        {
-            let prepared = async {
-                let fresh = source
-                    .client()
-                    .table_metadata_fresh(owner, source_table)
-                    .await?;
-                let fresh = SourceSchema::from_table_meta(
-                    &fresh,
-                    source.client().connector().timezone(),
-                    &tbl.schema_options(),
-                )?;
-                prepare_bind_family_swap(&registered.schema, &fresh)
-            }
-            .await;
-            match prepared {
-                Ok(schema) => {
-                    tracing::warn!(table = %table, changes = ?changes, "source column type change prepared; applies at the next safe point");
-                    self.swap_gate.set_pending(table, schema, changes.clone());
-                }
-                Err(e) => {
-                    tracing::warn!(table = %table, error = %e, "source column type change refused; the old schema stays");
-                    self.swap_gate.set_refused(table, e.to_string());
-                }
-            }
-        }
-        if let Some(reason) = self.swap_gate.refused(table) {
-            return Err(Error::InvalidInput(format!(
-                "{table}: source column type change refused ({reason})"
-            )));
-        }
-        let watermark = registered.watermark.clone();
-        match self.swap_gate.try_apply(table, false, |schema| {
-            source.register(table, schema, watermark);
-        }) {
-            ApplyOutcome::Applied(applied) => {
-                tracing::info!(table = %table, changes = ?applied, "source column type change applied at a job safe point");
-                Ok(())
-            }
-            ApplyOutcome::NotSafe => Err(Error::InvalidInput(format!(
-                "{table}: source column type change {changes:?} waits for the running job or \
-                 stream of the table to reach a safe point; retry the job"
-            ))),
-            ApplyOutcome::NothingPending => Err(Error::InvalidInput(format!(
-                "{table}: source column type change {changes:?} detected; preparation is rate \
-                 limited, retry the job later"
-            ))),
-        }
+        check_source_change(&self.swap_gate, table, &probe, &SafePointWait::default()).await
     }
 
     /// Apply `table`'s prepared change from its stream, whose job is stopped.
@@ -1648,6 +1595,60 @@ impl DynamicPipelineLoader {
             }),
             ApplyOutcome::Applied(_)
         ))
+    }
+}
+
+/// The worker side of [`check_source_change`] for one table.
+struct WorkerSourceChangeProbe<'a> {
+    ctx: &'a PipelineContext,
+    source: &'a OracleEngineSource,
+    table: &'a str,
+    owner: &'a str,
+    source_table: &'a str,
+    options: dse_source_oracle::SourceSchemaOptions,
+}
+
+#[async_trait]
+impl SourceChangeProbe for WorkerSourceChangeProbe<'_> {
+    fn registered(&self) -> Option<SourceSchema> {
+        self.source.table(self.table).ok().map(|r| r.schema)
+    }
+
+    async fn cached_meta(&self) -> Result<dse_source_oracle::TableMeta> {
+        self.source
+            .client()
+            .table_metadata(self.owner, self.source_table)
+            .await
+    }
+
+    async fn fresh_meta(&self) -> Result<dse_source_oracle::TableMeta> {
+        self.source
+            .client()
+            .table_metadata_fresh(self.owner, self.source_table)
+            .await
+    }
+
+    fn schema_of(&self, meta: &dse_source_oracle::TableMeta) -> Result<SourceSchema> {
+        SourceSchema::from_table_meta(
+            meta,
+            self.source.client().connector().timezone(),
+            &self.options,
+        )
+    }
+
+    fn apply(&self, schema: SourceSchema) {
+        if let Ok(r) = self.source.table(self.table) {
+            self.source.register(self.table, schema, r.watermark);
+        }
+    }
+
+    async fn alert(&self, subject: &str, body: &str) {
+        tracing::warn!(table = %self.table, "{body}");
+        let _ = self
+            .ctx
+            .notifier
+            .alert(EngineAlert::StepFailed, self.table, subject, body)
+            .await;
     }
 }
 

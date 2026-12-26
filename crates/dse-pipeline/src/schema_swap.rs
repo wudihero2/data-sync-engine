@@ -18,6 +18,16 @@
 //!    no job of the table in flight on this worker, and either no stream of the table running or
 //!    the stream itself applying with its job stopped (it then restarts from its checkpoint).
 //!    Readers are opened per split, so applying between jobs keeps every job on one schema.
+//!    A stream without a running job (standby on a non-owner worker, or after a lost lease)
+//!    is a safe point too: it applies at its next config watch without starting a job.
+//!
+//! Waiting and failures (review rv-cursor4): a job start waits at most
+//! [`SCHEMA_SAFE_POINT_JOB_WAIT`] for a safe point and is then refused; a change pending
+//! longer than [`SCHEMA_SAFE_POINT_ALERT_AFTER`] raises one `DSE-012` alert per change. A
+//! metadata read error is transient: it never bypasses a pending or refused change, never
+//! records a refusal, and the fresh read is retried with backoff
+//! ([`SCHEMA_PREPARE_RETRY_BASE`] doubling, capped at [`SCHEMA_PREPARE_MIN_INTERVAL`]). Only a
+//! schema the swap cannot take ([`prepare_bind_family_swap`]) is refused.
 use dse_core::{Error, Result};
 use dse_source_oracle::types::OracleColumnType;
 use dse_source_oracle::{SourceSchema, TableMeta};
@@ -27,6 +37,20 @@ use std::time::{Duration, Instant};
 
 /// At most one fresh-metadata preparation per table per this interval.
 pub const SCHEMA_PREPARE_MIN_INTERVAL: Duration = Duration::from_secs(600);
+
+/// First retry delay after a failed fresh-metadata read; doubles per failure, capped at
+/// [`SCHEMA_PREPARE_MIN_INTERVAL`].
+pub const SCHEMA_PREPARE_RETRY_BASE: Duration = Duration::from_secs(5);
+
+/// How long a job start waits for a safe point before it is refused. A stream reaches its
+/// safe point within one `config_watch_interval` (30 s by default) once no job of the table
+/// is in flight, so this covers a stream restart with margin.
+pub const SCHEMA_SAFE_POINT_JOB_WAIT: Duration = Duration::from_secs(60);
+
+/// A prepared change still not applied after this long raises one alert (`DSE-012`,
+/// `StepFailed` routing): a long job of the table, or a stream that does not reach its safe
+/// point, blocks the swap and new jobs.
+pub const SCHEMA_SAFE_POINT_ALERT_AFTER: Duration = Duration::from_secs(300);
 
 /// The bind a column's values get, by type family. Lengths and precision do not matter: every
 /// string of a family binds the same fixed type.
@@ -121,7 +145,13 @@ struct TableState {
     streams: usize,
     pending: Option<(SourceSchema, Vec<String>)>,
     refused: Option<String>,
-    last_prepare: Option<Instant>,
+    /// No fresh-metadata preparation before this instant (rate limit or retry backoff).
+    next_prepare: Option<Instant>,
+    /// Consecutive failed fresh-metadata reads.
+    prepare_failures: u32,
+    /// When the pending change was prepared, and whether its overdue alert was sent.
+    pending_since: Option<Instant>,
+    alerted: bool,
 }
 
 /// Outcome of [`SchemaSwapGate::try_apply`].
@@ -200,16 +230,54 @@ impl SchemaSwapGate {
         }
     }
 
-    /// True (and the attempt recorded) when `table` was not prepared within the interval.
+    /// True (and the attempt recorded) when `table` was not prepared within the interval and
+    /// no retry backoff is running.
     pub fn may_prepare(&self, table: &str, now: Instant) -> bool {
         self.with(table, |s| {
-            if s.last_prepare
-                .is_some_and(|t| now.saturating_duration_since(t) < self.min_interval)
-            {
+            if s.next_prepare.is_some_and(|t| now < t) {
                 return false;
             }
-            s.last_prepare = Some(now);
+            s.next_prepare = Some(now + self.min_interval);
             true
+        })
+    }
+
+    /// The fresh-metadata read of a preparation failed (a transient error, not a refusal):
+    /// allow the next attempt after a backoff that doubles per consecutive failure, capped at
+    /// the preparation interval. Pending and refused changes stay as they are.
+    pub fn prepare_failed(&self, table: &str, now: Instant) -> Duration {
+        self.with(table, |s| {
+            s.prepare_failures = s.prepare_failures.saturating_add(1);
+            let shift = (s.prepare_failures - 1).min(16);
+            let backoff = SCHEMA_PREPARE_RETRY_BASE
+                .saturating_mul(1 << shift)
+                .min(self.min_interval);
+            s.next_prepare = Some(now + backoff);
+            backoff
+        })
+    }
+
+    /// True when the last preparation failed transiently and is waiting out retry backoff.
+    pub fn in_retry_backoff(&self, table: &str) -> bool {
+        self.with(table, |s| s.prepare_failures > 0)
+    }
+
+    /// Once per pending change: its age and changes, when it has waited at least `after`.
+    pub fn take_overdue_alert(
+        &self,
+        table: &str,
+        now: Instant,
+        after: Duration,
+    ) -> Option<(Duration, Vec<String>)> {
+        self.with(table, |s| {
+            let since = s.pending_since?;
+            let (_, changes) = s.pending.as_ref()?;
+            let age = now.saturating_duration_since(since);
+            if s.alerted || age < after {
+                return None;
+            }
+            s.alerted = true;
+            Some((age, changes.clone()))
         })
     }
 
@@ -217,6 +285,9 @@ impl SchemaSwapGate {
         self.with(table, |s| {
             s.pending = Some((schema, changes));
             s.refused = None;
+            s.prepare_failures = 0;
+            s.pending_since = Some(Instant::now());
+            s.alerted = false;
         });
     }
 
@@ -225,6 +296,8 @@ impl SchemaSwapGate {
         self.with(table, |s| {
             s.pending = None;
             s.refused = Some(reason);
+            s.prepare_failures = 0;
+            s.pending_since = None;
         });
     }
 
@@ -233,6 +306,8 @@ impl SchemaSwapGate {
         self.with(table, |s| {
             s.pending = None;
             s.refused = None;
+            s.prepare_failures = 0;
+            s.pending_since = None;
         });
     }
 
@@ -272,10 +347,172 @@ impl SchemaSwapGate {
                 return ApplyOutcome::NotSafe;
             }
             let (schema, changes) = s.pending.take().expect("pending");
+            s.pending_since = None;
             apply(schema);
             ApplyOutcome::Applied(changes)
         })
     }
+}
+
+/// What [`check_source_change`] needs from the worker for one table.
+#[async_trait::async_trait]
+pub trait SourceChangeProbe: Send + Sync {
+    /// The registered source schema, if the table is registered.
+    fn registered(&self) -> Option<SourceSchema>;
+    /// The (cached) table metadata. An error is transient.
+    async fn cached_meta(&self) -> Result<TableMeta>;
+    /// The table metadata read fresh from the dictionary. An error is transient.
+    async fn fresh_meta(&self) -> Result<TableMeta>;
+    /// The source schema of fresh metadata. An error refuses the change.
+    fn schema_of(&self, meta: &TableMeta) -> Result<SourceSchema>;
+    /// Register the prepared schema (all at once, keeping the watermark).
+    fn apply(&self, schema: SourceSchema);
+    /// Raise the overdue alert.
+    async fn alert(&self, subject: &str, body: &str);
+}
+
+/// Bounds of a job's wait for a safe point.
+#[derive(Debug, Clone, Copy)]
+pub struct SafePointWait {
+    /// Longest wait of one job start.
+    pub wait: Duration,
+    /// Gate re-check interval while waiting.
+    pub poll: Duration,
+    /// Age of a pending change that raises its alert.
+    pub alert_after: Duration,
+}
+
+impl Default for SafePointWait {
+    fn default() -> Self {
+        Self {
+            wait: SCHEMA_SAFE_POINT_JOB_WAIT,
+            poll: Duration::from_secs(1),
+            alert_after: SCHEMA_SAFE_POINT_ALERT_AFTER,
+        }
+    }
+}
+
+/// At a job start of `table`: detect, prepare and (at a safe point, waiting at most
+/// `w.wait`) apply a bind family change. `Ok` means the job may run on the registered
+/// schema. Errs while a change is refused (`InvalidInput`), could not be prepared because a
+/// metadata read failed (`Backend`, retried with backoff), is rate limited, or did not reach
+/// a safe point in time (alerting once when it is older than `w.alert_after`).
+pub async fn check_source_change(
+    gate: &SchemaSwapGate,
+    table: &str,
+    probe: &dyn SourceChangeProbe,
+    w: &SafePointWait,
+) -> Result<()> {
+    let Some(registered) = probe.registered() else {
+        return Ok(());
+    };
+    let changes = match probe.cached_meta().await {
+        Ok(meta) => {
+            let changes = bind_family_changes(&registered, &meta);
+            if changes.is_empty() {
+                gate.clear(table);
+                return Ok(());
+            }
+            Some(changes)
+        }
+        Err(e) => {
+            // A transient read error does not bypass what is already known (review
+            // rv-cursor4 L1): a refused change still refuses, a pending one still waits.
+            if gate.refused(table).is_none() && gate.pending(table).is_none() {
+                tracing::warn!(table = %table, error = %e, "source column type check skipped");
+                return Ok(());
+            }
+            tracing::warn!(table = %table, error = %e, "source column type check failed; keeping the known change");
+            None
+        }
+    };
+    if let Some(changes) = &changes
+        && gate.pending(table).is_none()
+        && gate.may_prepare(table, Instant::now())
+    {
+        match probe.fresh_meta().await {
+            Err(e) => {
+                let backoff = gate.prepare_failed(table, Instant::now());
+                tracing::warn!(table = %table, error = %e, ?backoff, "reading fresh metadata for a source column type change failed; retrying");
+                return Err(Error::Backend(format!(
+                    "{table}: source column type change {changes:?} detected, but reading fresh \
+                     metadata failed ({e}); retry the job (next read in {backoff:?})"
+                )));
+            }
+            Ok(fresh) => match probe
+                .schema_of(&fresh)
+                .and_then(|f| prepare_bind_family_swap(&registered, &f))
+            {
+                Ok(schema) => {
+                    tracing::warn!(table = %table, changes = ?changes, "source column type change prepared; applies at the next safe point");
+                    gate.set_pending(table, schema, changes.clone());
+                }
+                Err(e) => {
+                    tracing::warn!(table = %table, error = %e, "source column type change refused; the old schema stays");
+                    gate.set_refused(table, e.to_string());
+                }
+            },
+        }
+    }
+    if let Some(reason) = gate.refused(table) {
+        return Err(Error::InvalidInput(format!(
+            "{table}: source column type change refused ({reason})"
+        )));
+    }
+    let Some(pending) = gate.pending(table) else {
+        if gate.in_retry_backoff(table) {
+            return Err(Error::Backend(format!(
+                "{table}: source column type change {changes:?} detected, but reading fresh \
+                 metadata failed earlier; retry the job after backoff"
+            )));
+        }
+        return Err(Error::InvalidInput(format!(
+            "{table}: source column type change {changes:?} detected; preparation is rate \
+             limited, retry the job later"
+        )));
+    };
+    let deadline = Instant::now() + w.wait;
+    loop {
+        match gate.try_apply(table, false, |schema| probe.apply(schema)) {
+            ApplyOutcome::Applied(applied) => {
+                tracing::info!(table = %table, changes = ?applied, "source column type change applied at a job safe point");
+                return Ok(());
+            }
+            // Taken meanwhile: applied by the table's stream, or dropped by a re-bootstrap.
+            ApplyOutcome::NothingPending => {
+                return match gate.refused(table) {
+                    Some(reason) => Err(Error::InvalidInput(format!(
+                        "{table}: source column type change refused ({reason})"
+                    ))),
+                    None => Ok(()),
+                };
+            }
+            ApplyOutcome::NotSafe => {}
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(w.poll).await;
+    }
+    if let Some((age, changes)) = gate.take_overdue_alert(table, Instant::now(), w.alert_after) {
+        probe
+            .alert(
+                &format!("source column type change of {table} waits for a safe point"),
+                &format!(
+                    "{table}: the prepared source column type change {changes:?} has waited \
+                     {}s for a safe point (no job of the table in flight and its stream \
+                     stopped); new jobs of the table are refused until it applies. Check for a \
+                     long-running job of the table or a stuck stream.",
+                    age.as_secs()
+                ),
+            )
+            .await;
+    }
+    Err(Error::InvalidInput(format!(
+        "{table}: source column type change {pending:?} waits for the running job or stream \
+         of the table to reach a safe point (waited {:?}); retry the job",
+        w.wait
+    )))
 }
 
 #[cfg(test)]
@@ -447,6 +684,250 @@ mod tests {
         assert_eq!(
             gate.try_apply("lot", false, |_| ()),
             ApplyOutcome::NothingPending
+        );
+    }
+
+    /// A probe with scripted metadata results.
+    struct Probe {
+        registered: SourceSchema,
+        cached: Mutex<Result<TableMeta>>,
+        fresh: Mutex<Result<TableMeta>>,
+        applied: Mutex<u32>,
+        alerts: Mutex<u32>,
+    }
+
+    impl Probe {
+        fn new(registered: &TableMeta, now: &TableMeta) -> Self {
+            Self {
+                registered: schema(registered),
+                cached: Mutex::new(Ok(now.clone())),
+                fresh: Mutex::new(Ok(now.clone())),
+                applied: Mutex::new(0),
+                alerts: Mutex::new(0),
+            }
+        }
+        fn cached(&self, r: Result<TableMeta>) {
+            *self.cached.lock().unwrap() = r;
+        }
+        fn fresh(&self, r: Result<TableMeta>) {
+            *self.fresh.lock().unwrap() = r;
+        }
+        fn applied(&self) -> u32 {
+            *self.applied.lock().unwrap()
+        }
+        fn alerts(&self) -> u32 {
+            *self.alerts.lock().unwrap()
+        }
+    }
+
+    fn copy(r: &Result<TableMeta>) -> Result<TableMeta> {
+        match r {
+            Ok(m) => Ok(m.clone()),
+            Err(e) => Err(Error::Backend(e.to_string())),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SourceChangeProbe for Probe {
+        fn registered(&self) -> Option<SourceSchema> {
+            Some(self.registered.clone())
+        }
+        async fn cached_meta(&self) -> Result<TableMeta> {
+            copy(&self.cached.lock().unwrap())
+        }
+        async fn fresh_meta(&self) -> Result<TableMeta> {
+            copy(&self.fresh.lock().unwrap())
+        }
+        fn schema_of(&self, meta: &TableMeta) -> Result<SourceSchema> {
+            Ok(schema(meta))
+        }
+        fn apply(&self, _: SourceSchema) {
+            *self.applied.lock().unwrap() += 1;
+        }
+        async fn alert(&self, _: &str, _: &str) {
+            *self.alerts.lock().unwrap() += 1;
+        }
+    }
+
+    fn quick() -> SafePointWait {
+        SafePointWait {
+            wait: Duration::from_millis(20),
+            poll: Duration::from_millis(2),
+            alert_after: Duration::from_secs(300),
+        }
+    }
+
+    fn oracle_down() -> Result<TableMeta> {
+        Err(Error::Backend(
+            "ORA-03113: end-of-file on communication channel".into(),
+        ))
+    }
+
+    fn lot(k: OracleColumnType) -> TableMeta {
+        meta(&[("K", k), ("V", num(10))])
+    }
+
+    /// rv-cursor4 L1: a transient cached-metadata error never bypasses a known pending or
+    /// refused change, and a transient fresh-metadata error records no refusal: it retries
+    /// with a doubling backoff (capped at the preparation interval), and the next good read
+    /// prepares and applies the change.
+    #[tokio::test]
+    async fn transient_metadata_errors_neither_bypass_nor_refuse() {
+        let before = lot(OracleColumnType::Varchar2 { byte_len: 20 });
+        let national = lot(OracleColumnType::NVarchar2 { char_len: 20 });
+        let gate = SchemaSwapGate::new(Duration::from_secs(600));
+
+        // Nothing known and the dictionary is down: the job runs on the registered schema.
+        let p = Probe::new(&before, &national);
+        p.cached(oracle_down());
+        check_source_change(&gate, "lot", &p, &quick())
+            .await
+            .unwrap();
+
+        // A refused change still refuses while the cached read fails.
+        gate.set_refused("lot", "needs a re-bootstrap".into());
+        let e = check_source_change(&gate, "lot", &p, &quick())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("refused"), "{e}");
+
+        // A pending change still waits (here: a job is in flight) while the cached read fails.
+        gate.set_pending("lot", schema(&national), vec!["K".into()]);
+        let job = gate.job("lot");
+        let e = check_source_change(&gate, "lot", &p, &quick())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("safe point"), "{e}");
+        assert_eq!(p.applied(), 0);
+        drop(job);
+        gate.clear("lot");
+
+        // The fresh read fails: a Backend error, no refusal, and retries back off.
+        let p = Probe::new(&before, &national);
+        p.fresh(oracle_down());
+        let e = check_source_change(&gate, "lot", &p, &quick())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Backend(_)), "{e}");
+        assert!(e.to_string().contains("retry"), "{e}");
+        assert_eq!(gate.refused("lot"), None);
+        assert_eq!(gate.pending("lot"), None);
+        // A second job during retry backoff also gets a transient Backend error, not a refusal.
+        let e2 = check_source_change(&gate, "lot", &p, &quick())
+            .await
+            .unwrap_err();
+        assert!(matches!(e2, Error::Backend(_)), "{e2}");
+        assert!(e2.to_string().contains("backoff"), "{e2}");
+        assert_eq!(gate.refused("lot"), None);
+        let t = Instant::now();
+        assert!(!gate.may_prepare("lot", t + Duration::from_secs(4)));
+        assert_eq!(
+            gate.prepare_failed("lot", t),
+            Duration::from_secs(10),
+            "second failure"
+        );
+        assert!(!gate.may_prepare("lot", t + Duration::from_secs(9)));
+        for _ in 0..10 {
+            gate.prepare_failed("lot", t);
+        }
+        assert_eq!(
+            gate.prepare_failed("lot", t),
+            Duration::from_secs(600),
+            "capped at the preparation interval"
+        );
+        // Not a 10-minute lockout after one failure: a fresh gate retries after 5 s.
+        let gate = SchemaSwapGate::new(Duration::from_secs(600));
+        let t = Instant::now();
+        assert!(gate.may_prepare("lot", t));
+        assert_eq!(gate.prepare_failed("lot", t), SCHEMA_PREPARE_RETRY_BASE);
+        assert!(gate.may_prepare("lot", t + SCHEMA_PREPARE_RETRY_BASE));
+        let gate = SchemaSwapGate::new(Duration::ZERO);
+        let e = check_source_change(&gate, "lot", &p, &quick())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Backend(_)), "{e}");
+        p.fresh(Ok(national.clone()));
+        check_source_change(&gate, "lot", &p, &quick())
+            .await
+            .unwrap();
+        assert_eq!(p.applied(), 1, "the next good read prepares and applies");
+
+        // A real refusal (needs a Doris change) is recorded as refused.
+        let wider = lot(OracleColumnType::NVarchar2 { char_len: 40 });
+        let p = Probe::new(&before, &wider);
+        let gate = SchemaSwapGate::new(Duration::from_secs(600));
+        let e = check_source_change(&gate, "lot", &p, &quick())
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::InvalidInput(_)), "{e}");
+        assert!(gate.refused("lot").is_some());
+        assert_eq!(p.applied(), 0);
+    }
+
+    /// rv-cursor4 M1: a job start waits (bounded) for a safe point and applies once the job
+    /// in flight ends; when the wait runs out it is refused, and a change pending past the
+    /// alert age raises exactly one alert.
+    #[tokio::test]
+    async fn a_job_waits_bounded_for_a_safe_point_and_alerts_once_when_overdue() {
+        let before = lot(OracleColumnType::Varchar2 { byte_len: 20 });
+        let national = lot(OracleColumnType::NVarchar2 { char_len: 20 });
+        let gate = SchemaSwapGate::new(Duration::from_secs(600));
+        let p = Probe::new(&before, &national);
+        let job = gate.job("lot");
+        let ends = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(job);
+        });
+        let w = SafePointWait {
+            wait: Duration::from_secs(5),
+            ..quick()
+        };
+        check_source_change(&gate, "lot", &p, &w).await.unwrap();
+        ends.await.unwrap();
+        assert_eq!(p.applied(), 1);
+        assert_eq!(p.alerts(), 0);
+
+        // A stream that never reaches a safe point: refused after the wait, alerted once.
+        let gate = SchemaSwapGate::new(Duration::from_secs(600));
+        let p = Probe::new(&before, &national);
+        let _stream = gate.stream("lot");
+        let w = SafePointWait {
+            alert_after: Duration::ZERO,
+            ..quick()
+        };
+        let started = Instant::now();
+        let e = check_source_change(&gate, "lot", &p, &w).await.unwrap_err();
+        assert!(started.elapsed() >= w.wait, "waited");
+        assert!(e.to_string().contains("safe point"), "{e}");
+        assert_eq!(p.alerts(), 1);
+        let _ = check_source_change(&gate, "lot", &p, &w).await.unwrap_err();
+        assert_eq!(p.alerts(), 1, "one alert per pending change");
+        assert_eq!(p.applied(), 0);
+        let gate2 = SchemaSwapGate::new(Duration::from_secs(600));
+        gate2.set_pending("lot", schema(&national), vec!["K".into()]);
+        let t = Instant::now();
+        assert_eq!(
+            gate2.take_overdue_alert("lot", t, SCHEMA_SAFE_POINT_ALERT_AFTER),
+            None,
+            "not yet overdue"
+        );
+        assert!(
+            gate2
+                .take_overdue_alert(
+                    "lot",
+                    t + SCHEMA_SAFE_POINT_ALERT_AFTER,
+                    SCHEMA_SAFE_POINT_ALERT_AFTER,
+                )
+                .is_some()
+        );
+        assert_eq!(
+            gate2.take_overdue_alert(
+                "lot",
+                t + SCHEMA_SAFE_POINT_ALERT_AFTER,
+                SCHEMA_SAFE_POINT_ALERT_AFTER,
+            ),
+            None,
+            "already alerted"
         );
     }
 }

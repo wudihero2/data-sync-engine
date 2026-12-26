@@ -437,16 +437,21 @@ impl CdcHandle {
 
     /// Stop the job (its checkpoint is saved by the stop), let the watch apply the prepared
     /// source change while nothing of the table reads, then restart from the checkpoint. A
-    /// failed apply keeps the old schema; the stream restarts either way.
+    /// failed apply keeps the old schema; the stream restarts either way. Without a job
+    /// (standby, lease lost) it only applies; the next step takes the lease as usual.
     async fn restart_for_source_change(
         &self,
         watch: &dyn crate::hooks::TableConfigWatch,
         changes: &[String],
     ) -> Result<()> {
         let mut g = self.job.lock().await;
-        if let Some(r) = g.take() {
-            self.stop_job(r).await?;
-        }
+        let had_job = match g.take() {
+            Some(r) => {
+                self.stop_job(r).await?;
+                true
+            }
+            None => false,
+        };
         match watch.apply_source_change(&self.ctx, &self.table).await {
             Ok(true) => tracing::info!(
                 table = %self.table,
@@ -459,6 +464,9 @@ impl CdcHandle {
                 error = %e,
                 "source column type change not applied; the old schema stays"
             ),
+        }
+        if !had_job {
+            return Ok(());
         }
         self.source_change_restarts.fetch_add(1, Ordering::Relaxed);
         let entry = self.ctx.refresh_table(&self.table).await?;
@@ -492,10 +500,9 @@ impl CdcHandle {
             return Ok(());
         }
         self.config_checked_ms.store(now, Ordering::Relaxed);
-        let running = match self.job.lock().await.as_ref() {
-            Some(r) => (r.cdc_capture.clone(), r.flush, r.hole_suspect_after),
-            None => return Ok(()),
-        };
+        // Before the no-job return: a standby stream (another worker owns the lease) or one
+        // that lost its lease has no job, which is a safe point; it applies the change itself
+        // so it never holds up the table's jobs (review rv-cursor4 M1).
         match watch.pending_source_change(&self.table).await {
             Ok(Some(changes)) => return self.restart_for_source_change(&*watch, &changes).await,
             Ok(None) => {}
@@ -503,6 +510,10 @@ impl CdcHandle {
                 tracing::warn!(table = %self.table, error = %e, "source change check failed");
             }
         }
+        let running = match self.job.lock().await.as_ref() {
+            Some(r) => (r.cdc_capture.clone(), r.flush, r.hole_suspect_after),
+            None => return Ok(()),
+        };
         let configured = match watch.config(&self.table).await {
             Ok(Some(c)) => c,
             Ok(None) => return Ok(()),

@@ -774,6 +774,96 @@ async fn source_type_change_applies_at_a_stream_safe_point_without_lost_rows() {
     s.shutdown(&w1).await.unwrap();
 }
 
+/// Review rv-cursor4 M1: a standby stream (another worker owns the lease, so it has no job)
+/// and a paused stream hold the table's swap gate, but neither blocks a pending change: the
+/// standby applies it at its next config watch without starting a job, the paused owner at a
+/// stop/restart from its checkpoint. Afterwards a job start finds nothing pending (it runs),
+/// and the owner's raw rows still match the source.
+#[tokio::test]
+async fn pending_source_change_on_a_standby_or_paused_stream_applies_and_frees_jobs() {
+    use dse_pipeline::schema_swap::{ApplyOutcome, SchemaSwapGate};
+    let h = H::new();
+    // w2's stream starts first, then hands its lease over (stopped job, as after a lost
+    // lease): it stays a standby whose steps are Idle while w1 owns the table.
+    let standby_watch = Arc::new(SourceChangeWatch {
+        configured: capture(),
+        gate: SchemaSwapGate::default(),
+        applied: Mutex::new(0),
+    });
+    let w2 = h.worker("w2").with_config_watch(standby_watch.clone() as _);
+    let s2 = CdcHandle::start(&w2, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let _standby_stream = standby_watch.gate.stream(T);
+    let job = s2.lock().await.take().unwrap();
+    job.graceful_shutdown().await.unwrap();
+    let owner_watch = Arc::new(SourceChangeWatch {
+        configured: capture(),
+        gate: SchemaSwapGate::default(),
+        applied: Mutex::new(0),
+    });
+    let w1 = h.worker("w1").with_config_watch(owner_watch.clone() as _);
+    let s1 = CdcHandle::start(&w1, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    let _owner_stream = owner_watch.gate.stream(T);
+    for i in 0..3 {
+        h.insert(&format!("K{i}"), i);
+        h.run(&s1, Duration::from_secs(5), SEC).await;
+    }
+    assert_eq!(s2.step().await.unwrap(), dse_engine::CdcStepOutcome::Idle);
+    assert!(s2.lock().await.as_ref().is_none(), "w1 owns the lease");
+    standby_watch
+        .gate
+        .set_pending(T, swap_schema(), vec!["K: Varchar2 -> NVarchar2".into()]);
+    assert_eq!(
+        standby_watch
+            .gate
+            .try_apply(T, false, |_| panic!("under a stream")),
+        ApplyOutcome::NotSafe,
+        "a job start alone cannot apply under the standby stream"
+    );
+    // One config-watch interval of standby steps (each returns Idle).
+    for _ in 0..35 {
+        h.clock.advance(SEC);
+        assert_eq!(s2.step().await.unwrap(), dse_engine::CdcStepOutcome::Idle);
+    }
+    assert_eq!(*standby_watch.applied.lock().unwrap(), 1);
+    assert_eq!(standby_watch.gate.pending(T), None);
+    assert_eq!(s2.source_change_restarts(), 0, "no job to restart");
+    assert!(
+        s2.lock().await.as_ref().is_none(),
+        "the standby took no lease"
+    );
+    assert_eq!(
+        standby_watch
+            .gate
+            .try_apply(T, false, |_| panic!("nothing left")),
+        ApplyOutcome::NothingPending,
+        "the next job start runs"
+    );
+
+    // The owner, paused: its config watch still runs, so it applies at a safe point too.
+    w1.pause.pause(T);
+    owner_watch
+        .gate
+        .set_pending(T, swap_schema(), vec!["K: Varchar2 -> NVarchar2".into()]);
+    h.insert("P", 7);
+    h.run(&s1, Duration::from_secs(35), SEC).await;
+    assert_eq!(*owner_watch.applied.lock().unwrap(), 1);
+    assert_eq!(owner_watch.gate.pending(T), None);
+    assert_eq!(s1.source_change_restarts(), 1);
+    w1.pause.resume(T);
+    for i in 0..3 {
+        h.update(&format!("K{i}"), 40 + i);
+        h.run(&s1, Duration::from_secs(5), SEC).await;
+    }
+    h.run(&s1, Duration::from_secs(30), SEC).await;
+    h.assert_raw_matches(&h.a);
+    s2.shutdown(&w2).await.unwrap();
+    s1.shutdown(&w1).await.unwrap();
+}
+
 /// Oracle CDC Replay rewinds the serial stream; a time-capture table has no serials, so it is
 /// refused with `InvalidInput` before any lease or Oracle read, and the checkpoint stays as it
 /// was (review GC-05).
