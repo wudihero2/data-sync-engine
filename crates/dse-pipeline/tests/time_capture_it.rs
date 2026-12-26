@@ -1854,6 +1854,9 @@ fn create_serial_table(c: &oracle::Connection, t: &str, reader: &str) {
 /// The DBA's first step: the created-at index time capture needs, and `SERIAL_ID` nullable so
 /// the new trigger may leave it out. The old trigger keeps working unchanged.
 fn dba_prepare_queue(c: &oracle::Connection, t: &str) {
+    // Wait for concurrent writer DML locks instead of failing immediately with ORA-00054.
+    c.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 30", &[])
+        .expect("set DDL_LOCK_TIMEOUT");
     for sql in [
         format!("CREATE INDEX {t}_CDC_TS ON {t}_CDC (CDC_CREATED_AT)"),
         format!("ALTER TABLE {t}_CDC MODIFY (SERIAL_ID NULL)"),

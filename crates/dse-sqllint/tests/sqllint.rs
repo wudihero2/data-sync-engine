@@ -559,10 +559,11 @@ fn live_tests_do_not_connect_inside_loops() {
     let mut used = vec![false; allow.len()];
     let mut remaining = Vec::new();
     for f in findings {
-        match allow
-            .iter()
-            .position(|a| a.file == f.file && a.function == f.function)
-        {
+        match allow.iter().position(|a| {
+            a.file == f.file
+                && a.function == f.function
+                && a.contains.is_none_or(|s| f.message.contains(s))
+        }) {
             Some(i) => used[i] = true,
             None => remaining.push(f),
         }

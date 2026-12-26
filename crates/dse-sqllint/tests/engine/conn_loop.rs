@@ -24,7 +24,7 @@ const CONNECT_FNS: &[&str] = &[
 ];
 
 /// Method names that open or check out a connection when called per iteration.
-const CONNECT_METHODS: &[&str] = &["checkout"];
+const CONNECT_METHODS: &[&str] = &["checkout", "connect"];
 
 /// Explicit, reviewed exceptions where a loop legitimately opens bounded connections
 /// (e.g., spawning a small fixed pool of background writer threads, retrying initial
@@ -33,6 +33,9 @@ const CONNECT_METHODS: &[&str] = &["checkout"];
 pub struct LoopConnAllow {
     pub file: &'static str,
     pub function: &'static str,
+    /// Optional substring that must appear in the finding message, keeping the exception
+    /// scoped to one specific call site rather than the entire enclosing function.
+    pub contains: Option<&'static str>,
     pub reason: &'static str,
 }
 
@@ -40,37 +43,50 @@ pub const ALLOWLIST: &[LoopConnAllow] = &[
     LoopConnAllow {
         file: "crates/dse-pipeline/tests/e2e_it.rs",
         function: "start_writers_with_gate",
+        contains: None,
         reason: "spawns a fixed number of background writer threads, each holding one connection for its lifetime",
     },
     LoopConnAllow {
         file: "crates/dse-source-oracle/tests/time_capture_it.rs",
         function: "time_capture_ltz_bounds_select_the_same_rows_across_dst",
+        contains: None,
         reason: "iterates a 2-element fixed array of session timezones, each requiring a client/session with that timezone",
     },
     LoopConnAllow {
         file: "crates/dse-systest/tests/drill/drill.rs",
         function: "spawn_load_threads",
+        contains: None,
         reason: "spawns a fixed number of background load threads, each holding its own connection for the drill",
     },
     LoopConnAllow {
         file: "crates/dse-systest/tests/scale_it.rs",
         function: "create_oracle_scale_tables",
+        contains: None,
         reason: "spawns up to 4 DDL worker threads, each opening one connection for its batch",
     },
     LoopConnAllow {
         file: "crates/dse-systest/tests/scale_it.rs",
         function: "drop_oracle_scale_tables",
+        contains: None,
         reason: "spawns up to 4 cleanup worker threads, each opening one connection for its batch",
     },
     LoopConnAllow {
         file: "crates/dse-systest/tests/scale_it.rs",
-        function: "scale_300_tables_benchmark",
+        function: "spawn_scale_writers",
+        contains: None,
         reason: "spawns fixed writer threads with initial connect retry loop that breaks on Ok",
     },
     LoopConnAllow {
         file: "crates/dse-systest/tests/tc_soak_it.rs",
         function: "spawn_oracle_workload",
+        contains: None,
         reason: "spawns fixed background writer tasks, each holding one connection for the soak",
+    },
+    LoopConnAllow {
+        file: "crates/dse-systest/tests/tc_soak_it.rs",
+        function: "run_real_dse_soak",
+        contains: Some("ChaosHooks::simulate_oracle_connection_drop"),
+        reason: "one-shot chaos hook gated by `if !dropped_oracle` that intentionally drops and reconnects a session once",
     },
 ];
 
@@ -88,7 +104,22 @@ fn direct_connect_call(expr: &Expr) -> Option<String> {
                 if CONNECT_FNS.contains(&last) {
                     return Some(segs.join("::"));
                 }
-                if last == "connect" && segs.len() >= 2 && segs[segs.len() - 2] == "Connection" {
+                if last == "connect"
+                    && segs.len() >= 2
+                    && matches!(
+                        segs[segs.len() - 2].as_str(),
+                        "Connection" | "OracleEngineSource"
+                    )
+                {
+                    return Some(segs.join("::"));
+                }
+                if last == "connect_with_pool"
+                    && segs.len() >= 2
+                    && segs[segs.len() - 2] == "OracleEngineSource"
+                {
+                    return Some(segs.join("::"));
+                }
+                if last == "new" && segs.len() >= 2 && segs[segs.len() - 2] == "OracleConnector" {
                     return Some(segs.join("::"));
                 }
             }
@@ -281,20 +312,35 @@ impl<'a> LoopVisitor<'a> {
         match e {
             Expr::Call(call) => {
                 if let Expr::Path(p) = &*call.func
-                    && p.path.segments.len() == 1
+                    && let Some(last_seg) = p.path.segments.last()
                 {
-                    let ident = p.path.segments[0].ident.to_string();
-                    if let Some(via) = self.connecting_closures.get(&ident) {
+                    let ident = last_seg.ident.to_string();
+                    if p.path.segments.len() == 1
+                        && let Some(via) = self.connecting_closures.get(&ident)
+                    {
                         return Some(format!(
                             "calls closure `{ident}` (which opens an Oracle connection via `{via}`) inside a loop; reuse one connection"
                         ));
                     }
+                    let is_generic_assoc = p.path.segments.len() > 1
+                        && matches!(
+                            ident.as_str(),
+                            "new" | "default" | "from" | "clone" | "open" | "run"
+                        );
                     if ident != self.fn_name
                         && ident != "drop"
+                        && !is_generic_assoc
                         && let Some(via) = self.helpers.free.get(&ident)
                     {
+                        let display = p
+                            .path
+                            .segments
+                            .iter()
+                            .map(|s| s.ident.to_string())
+                            .collect::<Vec<_>>()
+                            .join("::");
                         return Some(format!(
-                            "calls helper `{ident}` (which opens an Oracle connection via `{via}`) inside a loop; pass a reused connection"
+                            "calls helper `{display}` (which opens an Oracle connection via `{via}`) inside a loop; pass a reused connection"
                         ));
                     }
                 }
@@ -437,4 +483,73 @@ pub fn lint_file(file: &SourceFile) -> Vec<Finding> {
     let mut out = Vec::new();
     walk_items_for_findings(&file.rel, &file.ast.items, &helpers, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::parse_source;
+
+    #[test]
+    fn catches_assoc_helpers_method_connect_and_source_constructors_in_loops() {
+        let src = r#"
+            struct Fx;
+            impl Fx {
+                fn open_owner() {
+                    let _c = owner_conn(&env);
+                }
+            }
+            fn poll_assoc() {
+                loop {
+                    Fx::open_owner();
+                }
+            }
+            fn poll_method_connect() {
+                while active() {
+                    let _c = connector.connect();
+                }
+            }
+            fn poll_engine_source() {
+                for _ in 0..3 {
+                    let _s = OracleEngineSource::connect(cfg, secrets);
+                }
+            }
+            fn poll_engine_source_pool() {
+                for _ in 0..3 {
+                    let _s = OracleEngineSource::connect_with_pool(cfg, secrets, 4);
+                }
+            }
+            fn poll_connector_new() {
+                for _ in 0..3 {
+                    let _c = OracleConnector::new(cfg, secrets);
+                }
+            }
+            fn clean_before_loop() {
+                let _s = OracleEngineSource::connect_with_pool(cfg, secrets, 4);
+                let _c = OracleConnector::new(cfg, secrets);
+                Fx::open_owner();
+                loop {
+                    work();
+                }
+            }
+        "#;
+        let sf = parse_source("crates/dse-fixture/tests/m1.rs", "dse-fixture", src).unwrap();
+        let findings = lint_file(&sf);
+        for expected in [
+            "poll_assoc",
+            "poll_method_connect",
+            "poll_engine_source",
+            "poll_engine_source_pool",
+            "poll_connector_new",
+        ] {
+            assert!(
+                findings.iter().any(|f| f.function == expected),
+                "expected `{expected}` to be flagged, got: {findings:#?}"
+            );
+        }
+        assert!(
+            !findings.iter().any(|f| f.function == "clean_before_loop"),
+            "clean_before_loop should not be flagged, got: {findings:#?}"
+        );
+    }
 }

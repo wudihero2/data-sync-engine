@@ -543,9 +543,10 @@ impl Fx {
     /// with the table bootstrapped (no drift) as on a fresh pod.
     async fn worker(&self, id: &str) -> PipelineContext {
         let src = |name: &str, u: &OraUser, secret: &str| {
-            OracleEngineSource::connect(
+            OracleEngineSource::connect_with_pool(
                 OracleConfig::new(name, &self.env.dsn, &u.user, secret, &self.tz),
                 self.secrets.clone(),
+                6,
             )
             .unwrap()
             .with_grouped_probe(true)
@@ -745,14 +746,16 @@ where
         ("mfga".to_string(), env.a.password.clone()),
         ("mfgb".to_string(), env.b.password.clone()),
     ])));
-    let mfga = OracleEngineSource::connect(
+    let mfga = OracleEngineSource::connect_with_pool(
         OracleConfig::new("MFGA", &env.dsn, &env.a.user, "mfga", &tz),
         secrets.clone(),
+        6,
     )
     .unwrap();
-    let mfgb = OracleEngineSource::connect(
+    let mfgb = OracleEngineSource::connect_with_pool(
         OracleConfig::new("MFGB", &env.dsn, &env.b.user, "mfgb", &tz),
         secrets.clone(),
+        6,
     )
     .unwrap();
     let clock = Arc::new(WallClock);

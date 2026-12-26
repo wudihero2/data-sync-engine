@@ -560,6 +560,148 @@ fn create_oracle_scale_tables(env: &ScaleEnv) -> Duration {
     start.elapsed()
 }
 
+fn spawn_scale_writers(
+    env: &ScaleEnv,
+    writer_threads: usize,
+    probes: &Arc<Vec<Mutex<TableProbeTracker>>>,
+    start_workload_flag: &Arc<AtomicBool>,
+    stop_flag: &Arc<AtomicBool>,
+    total_writes_committed: &Arc<AtomicU64>,
+    total_write_errors: &Arc<AtomicU64>,
+) -> Vec<std::thread::JoinHandle<()>> {
+    let mut writer_handles = Vec::with_capacity(writer_threads);
+    let per_thread_rps = (env.rate_rps / (writer_threads as f64)).max(0.5);
+    let interval_us = ((1_000_000.0 / per_thread_rps).round() as u64).max(100);
+    for w in 0..writer_threads {
+        let env_w = env.clone();
+        let probes_w = Arc::clone(probes);
+        let start_w = Arc::clone(start_workload_flag);
+        let stop_w = Arc::clone(stop_flag);
+        let commits_w = Arc::clone(total_writes_committed);
+        let errs_w = Arc::clone(total_write_errors);
+        writer_handles.push(std::thread::spawn(move || {
+            let mut conn_opt = None;
+            for attempt in 0..20 {
+                match oracle::Connection::connect(
+                    &env_w.oracle_owner,
+                    &env_w.oracle_owner_password,
+                    &env_w.oracle_dsn,
+                ) {
+                    Ok(c) => {
+                        conn_opt = Some(c);
+                        break;
+                    }
+                    Err(e) => {
+                        if attempt == 19 {
+                            eprintln!(
+                                "[scale] writer-{w} Oracle connect failed after retries: {e}"
+                            );
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
+                    }
+                }
+            }
+            let conn = conn_opt.expect("Oracle writer connection");
+
+            while !start_w.load(Ordering::Relaxed) && !stop_w.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            let mut step: usize = 0;
+            let mut next_tick = Instant::now();
+            let step_dur = Duration::from_micros(interval_us);
+
+            while !stop_w.load(Ordering::Relaxed) {
+                let now_i = Instant::now();
+                if next_tick > now_i {
+                    std::thread::sleep(next_tick - now_i);
+                }
+                next_tick += step_dur;
+                if next_tick + Duration::from_millis(500) < Instant::now() {
+                    next_tick = Instant::now();
+                }
+                if stop_w.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let tbl_idx = (w + step * writer_threads) % env_w.table_count;
+                let op_sel = step % 20;
+                step = step.wrapping_add(1);
+                let tbl = table_oracle_name(tbl_idx);
+
+                // Only permanent P0 rows (ID 1..=5) carry monotonically increasing PROBE_SEQ
+                // so DELETEs on P1 rows never lower SELECT MAX(probe_seq) in Doris raw_v.
+                let (pseq, ins_id, del_id) = {
+                    let mut g = probes_w[tbl_idx].blocking_lock();
+                    if op_sel < 11 {
+                        g.next_seq += 1;
+                        (Some(g.next_seq), None, None)
+                    } else if op_sel < 17 {
+                        let id = g.next_insert_id;
+                        g.next_insert_id += 1;
+                        (None, Some(id), None)
+                    } else if g.oldest_delete_id < g.next_insert_id {
+                        let id = g.oldest_delete_id;
+                        g.oldest_delete_id += 1;
+                        (None, None, Some(id))
+                    } else {
+                        g.next_seq += 1;
+                        (Some(g.next_seq), None, None)
+                    }
+                };
+
+                let write_ms = now_ms();
+                let exec_res = if let Some(id) = del_id {
+                    conn.execute(
+                        &format!("DELETE FROM {tbl} WHERE ID = :1 AND PART_KEY = 'P1'"),
+                        &[&id],
+                    )
+                } else if let Some(id) = ins_id {
+                    let val = ((id % 10_000) as f64) + 0.1234;
+                    conn.execute(
+                        &format!(
+                            "INSERT INTO {tbl} (ID, PART_KEY, VAL_NUM, STATUS, PROBE_SEQ, COMMIT_MS) \
+                             VALUES (:1, 'P1', :2, 'INS', 0, :3)"
+                        ),
+                        &[&id, &val, &write_ms],
+                    )
+                } else {
+                    let seq_i64 = pseq.unwrap() as i64;
+                    let row_id = (seq_i64 % 5) + 1;
+                    let val = ((seq_i64 % 10_000) as f64) + 0.5678;
+                    conn.execute(
+                        &format!(
+                            "UPDATE {tbl} SET VAL_NUM = :1, STATUS = 'UPD', PROBE_SEQ = :2, COMMIT_MS = :3 \
+                             WHERE ID = :4 AND PART_KEY = 'P0'"
+                        ),
+                        &[&val, &seq_i64, &write_ms, &row_id],
+                    )
+                };
+
+                match exec_res.and_then(|_| conn.commit()) {
+                    Ok(_) => {
+                        let committed_at = now_ms();
+                        commits_w.fetch_add(1, Ordering::Relaxed);
+                        if let Some(seq) = pseq {
+                            let mut g = probes_w[tbl_idx].blocking_lock();
+                            g.pending.push_back((seq, committed_at));
+                            while g.pending.len() > 128 {
+                                g.pending.pop_front();
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let _ = conn.rollback();
+                        errs_w.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }));
+    }
+    writer_handles
+}
+
 fn drop_oracle_scale_tables(env: &ScaleEnv) {
     let workers = 4usize.min(env.table_count.max(1));
     let total = env.table_count;
@@ -1199,137 +1341,21 @@ async fn scale_300_tables_benchmark() {
     let total_writes_committed = Arc::new(AtomicU64::new(0));
     let total_write_errors = Arc::new(AtomicU64::new(0));
 
-    let mut writer_handles = Vec::with_capacity(writer_threads);
-    if guard_tripped.is_none() && bootstrap_errors == 0 {
-        let per_thread_rps = (env.rate_rps / (writer_threads as f64)).max(0.5);
-        let interval_us = ((1_000_000.0 / per_thread_rps).round() as u64).max(100);
-        for w in 0..writer_threads {
-            let env_w = env.clone();
-            let probes_w = Arc::clone(&probes);
-            let start_w = Arc::clone(&start_workload_flag);
-            let stop_w = Arc::clone(&stop_flag);
-            let commits_w = Arc::clone(&total_writes_committed);
-            let errs_w = Arc::clone(&total_write_errors);
-            writer_handles.push(std::thread::spawn(move || {
-                let mut conn_opt = None;
-                for attempt in 0..20 {
-                    match oracle::Connection::connect(
-                        &env_w.oracle_owner,
-                        &env_w.oracle_owner_password,
-                        &env_w.oracle_dsn,
-                    ) {
-                        Ok(c) => {
-                            conn_opt = Some(c);
-                            break;
-                        }
-                        Err(e) => {
-                            if attempt == 19 {
-                                eprintln!("[scale] writer-{w} Oracle connect failed after retries: {e}");
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
-                        }
-                    }
-                }
-                let conn = conn_opt.expect("Oracle writer connection");
-
-                while !start_w.load(Ordering::Relaxed) && !stop_w.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-
-                let mut step: usize = 0;
-                let mut next_tick = Instant::now();
-                let step_dur = Duration::from_micros(interval_us);
-
-                while !stop_w.load(Ordering::Relaxed) {
-                    let now_i = Instant::now();
-                    if next_tick > now_i {
-                        std::thread::sleep(next_tick - now_i);
-                    }
-                    next_tick += step_dur;
-                    if next_tick + Duration::from_millis(500) < Instant::now() {
-                        next_tick = Instant::now();
-                    }
-                    if stop_w.load(Ordering::Relaxed) {
-                        break;
-                    }
-
-                    let tbl_idx = (w + step * writer_threads) % env_w.table_count;
-                    let op_sel = step % 20;
-                    step = step.wrapping_add(1);
-                    let tbl = table_oracle_name(tbl_idx);
-
-                    // Only permanent P0 rows (ID 1..=5) carry monotonically increasing PROBE_SEQ
-                    // so DELETEs on P1 rows never lower SELECT MAX(probe_seq) in Doris raw_v.
-                    let (pseq, ins_id, del_id) = {
-                        let mut g = probes_w[tbl_idx].blocking_lock();
-                        if op_sel < 11 {
-                            g.next_seq += 1;
-                            (Some(g.next_seq), None, None)
-                        } else if op_sel < 17 {
-                            let id = g.next_insert_id;
-                            g.next_insert_id += 1;
-                            (None, Some(id), None)
-                        } else if g.oldest_delete_id < g.next_insert_id {
-                            let id = g.oldest_delete_id;
-                            g.oldest_delete_id += 1;
-                            (None, None, Some(id))
-                        } else {
-                            g.next_seq += 1;
-                            (Some(g.next_seq), None, None)
-                        }
-                    };
-
-                    let write_ms = now_ms();
-                    let exec_res = if let Some(id) = del_id {
-                        conn.execute(
-                            &format!("DELETE FROM {tbl} WHERE ID = :1 AND PART_KEY = 'P1'"),
-                            &[&id],
-                        )
-                    } else if let Some(id) = ins_id {
-                        let val = ((id % 10_000) as f64) + 0.1234;
-                        conn.execute(
-                            &format!(
-                                "INSERT INTO {tbl} (ID, PART_KEY, VAL_NUM, STATUS, PROBE_SEQ, COMMIT_MS) \
-                                 VALUES (:1, 'P1', :2, 'INS', 0, :3)"
-                            ),
-                            &[&id, &val, &write_ms],
-                        )
-                    } else {
-                        let seq_i64 = pseq.unwrap() as i64;
-                        let row_id = (seq_i64 % 5) + 1;
-                        let val = ((seq_i64 % 10_000) as f64) + 0.5678;
-                        conn.execute(
-                            &format!(
-                                "UPDATE {tbl} SET VAL_NUM = :1, STATUS = 'UPD', PROBE_SEQ = :2, COMMIT_MS = :3 \
-                                 WHERE ID = :4 AND PART_KEY = 'P0'"
-                            ),
-                            &[&val, &seq_i64, &write_ms, &row_id],
-                        )
-                    };
-
-                    match exec_res.and_then(|_| conn.commit()) {
-                        Ok(_) => {
-                            let committed_at = now_ms();
-                            commits_w.fetch_add(1, Ordering::Relaxed);
-                            if let Some(seq) = pseq {
-                                let mut g = probes_w[tbl_idx].blocking_lock();
-                                g.pending.push_back((seq, committed_at));
-                                while g.pending.len() > 128 {
-                                    g.pending.pop_front();
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            let _ = conn.rollback();
-                            errs_w.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }));
-        }
+    let writer_handles = if guard_tripped.is_none() && bootstrap_errors == 0 {
+        let handles = spawn_scale_writers(
+            &env,
+            writer_threads,
+            &probes,
+            &start_workload_flag,
+            &stop_flag,
+            &total_writes_committed,
+            &total_write_errors,
+        );
         tokio::time::sleep(Duration::from_millis(400)).await;
-    }
+        handles
+    } else {
+        Vec::new()
+    };
 
     // 8. Trigger all cdc_stream schedules via real `dse schedules run-now`
     let trigger_start = Instant::now();

@@ -88,12 +88,24 @@ impl OracleEngineSource {
     }
 
     /// Build the client from a config whose password is resolved through `secrets`, backed by
-    /// a small bounded Oracle session pool so poll loops reuse sessions instead of opening a
-    /// new physical connection on every checkout.
-    pub fn connect(config: OracleConfig, secrets: Arc<dyn SecretProvider>) -> Result<Self> {
+    /// a bounded Oracle session pool of `pool_limit` connections so poll loops and parallel
+    /// snapshot splits reuse sessions instead of opening a new physical connection per checkout.
+    pub fn connect_with_pool(
+        config: OracleConfig,
+        secrets: Arc<dyn SecretProvider>,
+        pool_limit: usize,
+    ) -> Result<Self> {
         Ok(Self::new(OracleClient::new(
-            OracleConnector::new(config, secrets)?.with_pool(4)?,
+            OracleConnector::new(config, secrets)?.with_pool(pool_limit)?,
         )))
+    }
+
+    /// Convenience wrapper around [`Self::connect_with_pool`] with a small bounded pool (4
+    /// sessions), suited for tests and single-stream callers with <= 2 concurrent snapshot
+    /// splits. Callers running higher split parallelism should call [`Self::connect_with_pool`]
+    /// sized to `max_splits + 2`.
+    pub fn connect(config: OracleConfig, secrets: Arc<dyn SecretProvider>) -> Result<Self> {
+        Self::connect_with_pool(config, secrets, 4)
     }
 
     pub fn client(&self) -> &OracleClient {
@@ -146,12 +158,12 @@ impl OracleEngineSource {
             })
     }
 
-    /// Run a blocking closure on a fresh connection.
+    /// Run a read-only blocking query closure on a pooled connection.
     async fn with_conn<T: Send + 'static>(
         &self,
         f: impl FnOnce(&dse_source_oracle::OracleConn<'_>) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let conn = self.client.connector().checkout().await?;
+        let conn = self.client.connector().checkout().await?.read_only();
         conn.spawn(f)
             .await
             .map_err(|e| err(format!("Oracle task join error: {e}")))?
