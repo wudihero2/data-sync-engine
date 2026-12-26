@@ -538,28 +538,6 @@ async fn seed(env: &TestEnv) -> Fixture {
     )
     .await
     .unwrap();
-    repo.put_notification_channel(
-        NotificationChannelConfig {
-            name: "ops_hook".into(),
-            kind: "webhook".into(),
-            enabled: true,
-            min_severity: "info".into(),
-            webhook_url: Some(WEBHOOK_URL.into()),
-            webhook_secret_ref: Some("env:DSE_WEBHOOK_SECRET".into()),
-            smtp_host: None,
-            smtp_port: None,
-            smtp_username: None,
-            smtp_password_secret_ref: None,
-            smtp_from: None,
-            smtp_to: vec![],
-            smtp_tls: "starttls".into(),
-            rate_limit_per_min: 30,
-            dedup_window_secs: 300,
-        },
-        None,
-    )
-    .await
-    .unwrap();
     for (name, role) in [("oper2", Role::Operator), ("victim1", Role::Viewer)] {
         env.state
             .users
@@ -585,6 +563,30 @@ async fn seed(env: &TestEnv) -> Fixture {
                 .id,
         );
     }
+    // Register the dead-port webhook channel after seeding approvals so fixture setup
+    // does not pay GuardedNotifier retry backoffs against 127.0.0.1:9.
+    repo.put_notification_channel(
+        NotificationChannelConfig {
+            name: "ops_hook".into(),
+            kind: "webhook".into(),
+            enabled: true,
+            min_severity: "info".into(),
+            webhook_url: Some(WEBHOOK_URL.into()),
+            webhook_secret_ref: Some("env:DSE_WEBHOOK_SECRET".into()),
+            smtp_host: None,
+            smtp_port: None,
+            smtp_username: None,
+            smtp_password_secret_ref: None,
+            smtp_from: None,
+            smtp_to: vec![],
+            smtp_tls: "starttls".into(),
+            rate_limit_per_min: 30,
+            dedup_window_secs: 300,
+        },
+        None,
+    )
+    .await
+    .unwrap();
     let tok = env
         .state
         .tokens
