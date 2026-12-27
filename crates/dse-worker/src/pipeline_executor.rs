@@ -1292,8 +1292,11 @@ impl DynamicPipelineLoader {
     /// Evict per-table cached state from `PipelineContext.tables`, `Bindings`, `Doris.gates`,
     /// all cached `OracleEngineSource.tables`, and `BoundedEngineSource.observed_max` when a
     /// stream is drained or handed off. Returns `false` (leaving all caches intact) if an active
-    /// stream or sink gate guard is still held for `table_name` in this process.
+    /// stream, one-shot job, or sink gate guard is still held for `table_name` in this process.
     pub async fn evict_table(&self, ctx: &PipelineContext, table_name: &str) -> bool {
+        if self.swap_gate.has_active_jobs(table_name) || !self.swap_gate.is_idle(table_name) {
+            return false;
+        }
         if !ctx.remove_table(table_name).await.unwrap_or(false) {
             return false;
         }
@@ -2881,6 +2884,177 @@ mod tests {
         assert!(ctx.table("mfg__lot_hist").is_err());
         assert!(bindings.get("mfg__lot_hist").is_err());
         assert_eq!(doris.cached_gate_count().await, 0);
+        assert!(ora_src.table("mfg__lot_hist").is_err());
+        assert!(
+            !bounded
+                .observed_max
+                .lock()
+                .unwrap()
+                .contains_key("mfg__lot_hist")
+        );
+    }
+
+    /// Audit #4 H7: when a CdcStream finishes and triggers `evict_table`, an active one-shot
+    /// job holding a `SchemaSwapGate::job` guard must keep the table's context, sink binding,
+    /// and Oracle registrations intact until the job guard drops.
+    #[tokio::test]
+    async fn evict_table_preserves_registrations_while_one_shot_job_guard_is_held() {
+        let local = Arc::new(Local::default());
+        let repo = ConfigRepo::new(Arc::clone(&local) as _);
+        let secrets: Arc<dyn SecretProvider> = Arc::new(dse_ops::EnvSecretProvider::new());
+        let doris = Doris::with_connection_limit(
+            "127.0.0.1",
+            9030,
+            "root",
+            "",
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            4,
+        )
+        .unwrap();
+        let (sinks, bindings) =
+            Sinks::doris(doris.clone(), "worker-h7", Duration::from_secs(60), None).unwrap();
+        let stores = WorkerStores::from_local(Arc::clone(&local));
+        let alerts = WorkerAlertRouter::new(repo.clone(), vec![], Arc::clone(&secrets));
+        let ctx = build_pipeline_context(
+            "worker-h7",
+            &stores,
+            Arc::clone(&secrets),
+            alerts,
+            sinks,
+            PipelineSettings::default(),
+            None,
+        );
+        let loader = DynamicPipelineLoader::new(
+            repo.clone(),
+            doris.clone(),
+            Arc::clone(&secrets),
+            "log",
+            "raw",
+            "raw_v",
+            BucketPolicy::default(),
+            None,
+        );
+
+        let ora_cfg = OracleConfig::new("MFGA", "127.0.0.1:1521/FREEPDB1", "U", "env:P", "UTC");
+        let ora_src = OracleEngineSource::new(OracleClient::new(
+            OracleConnector::new(ora_cfg, Arc::clone(&secrets)).unwrap(),
+        ));
+        let bounded =
+            BoundedEngineSource::new(ora_src.clone(), Arc::clone(&loader.oracle_permits), None);
+        bounded
+            .observed_max
+            .lock()
+            .unwrap()
+            .insert("mfg__lot_hist".into(), Some(99));
+        loader
+            .sources
+            .lock()
+            .await
+            .insert("MFGA".into(), ora_src.clone());
+        loader
+            .bounded_sources
+            .lock()
+            .await
+            .insert("MFGA".into(), bounded.clone());
+
+        let table_meta = dse_source_oracle::TableMeta {
+            owner: "MFG".into(),
+            table_name: "LOT_HIST".into(),
+            is_view: false,
+            is_iot: false,
+            partitioned: false,
+            columns: vec![dse_source_oracle::metadata::ColumnMeta {
+                name: "ID".into(),
+                column_id: 1,
+                oracle_type: dse_source_oracle::types::OracleColumnType::Number {
+                    precision: Some(18),
+                    scale: Some(0),
+                },
+                nullable: false,
+            }],
+            primary_key: vec!["ID".into()],
+            unique_keys: Vec::new(),
+            indexes: Vec::new(),
+            partitions: Vec::new(),
+            stats: Default::default(),
+        };
+        let src_schema = dse_source_oracle::SourceSchema::from_table_meta(
+            &table_meta,
+            ora_src.client().connector().timezone(),
+            &SourceSchemaOptions::default(),
+        )
+        .unwrap();
+        let schema = Arc::new(
+            dse_pipeline::schema::engine_schema(
+                &src_schema,
+                "mfg__lot_hist",
+                MetaColumnNames::defaults(),
+                None,
+            )
+            .unwrap(),
+        );
+        let ddl = dse_pipeline::schema::table_ddl(
+            &src_schema,
+            Arc::clone(&schema),
+            &DorisLocation {
+                log_db: "log".into(),
+                log_table: "mfg__lot_hist".into(),
+                raw_db: "raw".into(),
+                raw_table: "mfg__lot_hist".into(),
+                raw_v_db: "raw_v".into(),
+            },
+            dse_sink_doris::ddl::DdlOptions::default(),
+        );
+        bindings.insert(ddl.binding.clone()).unwrap();
+        ctx.put_table(TableEntry {
+            ddl,
+            source: "MFGA".into(),
+            mode: SyncMode::Cdc,
+            cdc_tables: HashMap::new(),
+            meta_version: Some(1),
+            epoch_start_serial: None,
+            max_wait_ms: None,
+            hole_suspect_after: None,
+            tuning: Default::default(),
+            cdc_capture: Default::default(),
+            accept_dst_fallback_risk: false,
+            accept_late_commit_risk: false,
+            watermark_indexed: None,
+        })
+        .unwrap();
+        ora_src.register("mfg__lot_hist", src_schema, None);
+
+        // Simulate a stream and a one-shot job (e.g. DataInit/Replay) overlapping on the table.
+        let stream_guard = loader.swap_gate().stream("mfg__lot_hist");
+        let job_guard = loader.swap_gate().job("mfg__lot_hist");
+
+        // Stream exits and triggers eviction while the one-shot job still holds its guard.
+        drop(stream_guard);
+        assert!(loader.swap_gate().has_active_jobs("mfg__lot_hist"));
+        assert!(!loader.swap_gate().is_idle("mfg__lot_hist"));
+        assert!(
+            !loader.evict_table(&ctx, "mfg__lot_hist").await,
+            "evict_table must not evict while a one-shot job guard is held"
+        );
+        assert!(ctx.table("mfg__lot_hist").is_ok());
+        assert!(bindings.get("mfg__lot_hist").is_ok());
+        assert!(ora_src.table("mfg__lot_hist").is_ok());
+        assert!(
+            bounded
+                .observed_max
+                .lock()
+                .unwrap()
+                .contains_key("mfg__lot_hist")
+        );
+
+        // Once the one-shot job guard drops, eviction succeeds cleanly.
+        drop(job_guard);
+        assert!(!loader.swap_gate().has_active_jobs("mfg__lot_hist"));
+        assert!(loader.swap_gate().is_idle("mfg__lot_hist"));
+        assert!(loader.evict_table(&ctx, "mfg__lot_hist").await);
+        assert!(ctx.table("mfg__lot_hist").is_err());
+        assert!(bindings.get("mfg__lot_hist").is_err());
         assert!(ora_src.table("mfg__lot_hist").is_err());
         assert!(
             !bounded

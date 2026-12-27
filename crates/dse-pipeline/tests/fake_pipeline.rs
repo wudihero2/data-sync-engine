@@ -1810,13 +1810,23 @@ mod out_of_order_created_at {
         run_with(days_ago, &dropped, ReconcileParams::default(), None).await
     }
 
-    async fn run_with(
+    async fn run_with_table(
+        table: &str,
         days_ago: Vec<i64>,
         dropped: &[u64],
         params: ReconcileParams,
         bucket_size: Option<u64>,
     ) -> (Pruning, dse_pipeline::runners::ReconcileOutcome) {
         let mut h = harness();
+        if table != T {
+            h.oracle.create_table(lot_schema(table));
+            let mut entry = h.ctx.table(T).unwrap();
+            entry.ddl = dse_sink_doris::ddl::TableDdl::new(
+                dse_sink_doris::apply::TableBinding::new(lot_schema(table), "log", "raw"),
+                "raw_v",
+            );
+            h.ctx.put_table(entry).unwrap();
+        }
         if let Some(b) = bucket_size {
             h.ctx.settings.reconcile_bucket_size = b;
         }
@@ -1825,9 +1835,9 @@ mod out_of_order_created_at {
             let want = -d * 86_400 * 1_000_000;
             h.oracle.step_db_clock(want - offset);
             offset = want;
-            h.oracle.insert(T, format!("K{i}"), i as i64).unwrap();
+            h.oracle.insert(table, format!("K{i}"), i as i64).unwrap();
         }
-        let stream = CdcHandle::start(&h.ctx, T, CdcStreamParams::default(), 1)
+        let stream = CdcHandle::start(&h.ctx, table, CdcStreamParams::default(), 1)
             .await
             .unwrap();
         h.drain(&stream).await;
@@ -1854,9 +1864,18 @@ mod out_of_order_created_at {
             recheck_ranges: Arc::new(Mutex::new(Vec::new())),
         });
         let ctx = h.ctx.clone().with_reconcile(sides.clone());
-        let out = run_reconcile(&ctx, T, &params, 1).await.unwrap();
+        let out = run_reconcile(&ctx, table, &params, 1).await.unwrap();
         drop(ctx);
         (Arc::try_unwrap(sides).ok().expect("sides"), out)
+    }
+
+    async fn run_with(
+        days_ago: Vec<i64>,
+        dropped: &[u64],
+        params: ReconcileParams,
+        bucket_size: Option<u64>,
+    ) -> (Pruning, dse_pipeline::runners::ReconcileOutcome) {
+        run_with_table(T, days_ago, dropped, params, bucket_size).await
     }
 
     #[tokio::test]
@@ -1903,13 +1922,18 @@ mod out_of_order_created_at {
     /// statement cap, nothing unverified is queued and the watermark does not pass them.
     #[tokio::test]
     async fn a_bound_hiding_thousands_of_interleaved_serials_stays_within_the_recheck_cap() {
+        // Use a dedicated table name so parallel tests dropping a `CdcStream` on shared `T`
+        // (whose `TableMetricsScope` calls `forget_table(T)`) cannot wipe this test's counter.
+        const RECHECK_TABLE: &str = "lot_hist_recheck_cap";
+        dse_engine::ops_metrics::forget_table(RECHECK_TABLE);
         let n = 3_000_usize;
         // Even serials are 20 days old, odd ones 5; the endpoints are 5, so every even serial
         // in between is hidden by the lower bound: 1,499 single-serial ranges.
         let days: Vec<i64> = (1..=n)
             .map(|s| if s % 2 == 0 && s != n { 20 } else { 5 })
             .collect();
-        let (sides, out) = run(days, None).await;
+        let (sides, out) =
+            run_with_table(RECHECK_TABLE, days, &[], ReconcileParams::default(), None).await;
         let calls = sides.recheck_ranges.lock().unwrap().clone();
         let cap = 4 * dse_reconcile::sql::DORIS_KEY_RANGES_PER_QUERY;
         assert_eq!(calls.len(), 1, "one batch call");
@@ -1921,7 +1945,8 @@ mod out_of_order_created_at {
         // The verified part (the first `cap` hidden serials, 2 .. 2 * cap) is passed, the
         // first unchecked serial is not.
         assert_eq!(through, 2 * cap as u64 + 2, "watermark");
-        assert!(dse_engine::ops_metrics::reconcile_recheck_capped_total(T) >= 1);
+        assert!(dse_engine::ops_metrics::reconcile_recheck_capped_total(RECHECK_TABLE) >= 1);
+        dse_engine::ops_metrics::forget_table(RECHECK_TABLE);
     }
 
     /// `max_keys` truncating a run whose hidden keys are all in the log still moves the
