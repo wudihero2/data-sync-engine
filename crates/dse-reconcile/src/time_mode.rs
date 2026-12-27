@@ -471,7 +471,7 @@ impl TimeKeySide for OracleTimeCdcSide {
             let digest_modulus = 1i64 << 60;
             let rows = conn
                 .conn()
-                .query(&sql, &[&lo, &hi, &digest_modulus])
+                .query_named(&sql, &[("1", &lo), ("2", &hi), ("3", &digest_modulus)])
                 .map_err(ora_err)?;
             let mut out = Vec::new();
             for r in rows {

@@ -253,8 +253,11 @@ pub fn oracle_payload_sql(
             if national_column || matches!(c.col_type, DqColumnType::String { .. }) {
                 let national_field = mode == OracleHash::LegacyWide
                     || (national_column && mode != OracleHash::Utf8Wide);
-                let chr = if national_field { "NCHR" } else { "CHR" };
-                field = format!("REPLACE({field}, {chr}(31), {chr}(31) || {chr}(31))");
+                field = if national_field {
+                    format!("REPLACE({field}, NCHR(31), NCHR(31) || NCHR(31))")
+                } else {
+                    format!("REPLACE({field}, CHR(31), CHR(31) || CHR(31))")
+                };
             }
             Ok(match mode {
                 OracleHash::Utf8 if national_column => format!("TO_CHAR({field})"),

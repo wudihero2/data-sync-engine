@@ -584,9 +584,9 @@ fn parse_time_partition_high_value(value: &str) -> Option<NaiveDateTime> {
 const TIME_RANGE_KEY_SQL: &str =
     "SELECT COUNT(*) FROM ALL_PART_TABLES t JOIN ALL_PART_KEY_COLUMNS k
     ON k.owner = t.owner AND k.name = t.table_name
-    WHERE t.owner = :1 AND t.table_name = :2 AND t.partitioning_type = :4
+    WHERE t.owner = :1 AND t.table_name = :2 AND t.partitioning_type = :3
     AND t.partitioning_key_count = 1 AND k.object_type = 'TABLE'
-    AND k.column_position = 1 AND k.column_name = :3";
+    AND k.column_position = 1 AND k.column_name = :4";
 
 fn time_range_key_is_created_at(
     conn: &crate::OracleConn<'_>,
@@ -607,8 +607,8 @@ fn time_range_key_is_created_at(
             &[
                 &IdentBind(&cdc.owner),
                 &IdentBind(&cdc.table),
-                &IdentBind(&cdc.columns.created_at),
                 &IdentBind("RANGE"),
+                &IdentBind(&cdc.columns.created_at),
             ],
         )
         .map_err(backend("verify CDC time partition key"))?;
