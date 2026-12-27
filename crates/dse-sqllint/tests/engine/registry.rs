@@ -660,6 +660,7 @@ pub const DORIS_BUILDERS: &[SqlFn] = &[
     b(PURGE_SQL, "build_drop_table_sql"),
     b(PURGE_SQL, "build_list_tables_sql"),
     b(PURGE_SQL, "scope_predicate"),
+    b(PURGE_SQL, "delete_scope_predicate"),
     // dse-reconcile
     b(RECON_SQL, "KeyTable::doris"),
     b(RECON_SQL, "range_pred"),

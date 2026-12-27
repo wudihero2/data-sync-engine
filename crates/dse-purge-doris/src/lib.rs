@@ -728,9 +728,12 @@ impl DorisPurgeClient {
                 let col = preview.delete_column.as_deref().ok_or_else(|| {
                     Error::InvalidInput("lightweight delete preview missing delete_column".into())
                 })?;
-                let bound = sql::format_cutoff_literal(*cutoff);
                 let log = preview.layer == DorisPurgeLayer::Log;
-                let cut_sql = if log { "?" } else { bound.as_str() };
+                let cut_expr = if log {
+                    sql::CutoffExpr::Bind
+                } else {
+                    sql::CutoffExpr::Literal(*cutoff)
+                };
                 let cut_value = match cutoff {
                     PurgeCutoff::BeforeSerial(serial) => MySqlValue::from(*serial),
                     PurgeCutoff::BeforeTime(time) => {
@@ -738,18 +741,20 @@ impl DorisPurgeClient {
                     }
                     PurgeCutoff::BeforeDate(date) => MySqlValue::from(date.to_string()),
                 };
-                for (predicate, scope_params) in scopes {
+                for (scope, scope_params) in scopes {
                     let mut prev: Option<(sql::KeyLiteral, MySqlValue)> = None;
                     loop {
                         if max_batches.is_some_and(|limit| report.batches >= u64::from(limit)) {
                             break;
                         }
                         dse_core::check_cancelled("between purge delete batches")?;
-                        let prev_sql = prev.as_ref().map(
-                            |(literal, _)| {
-                                if log { "?" } else { literal.as_sql() }
-                            },
-                        );
+                        let prev_expr = prev.as_ref().map(|(literal, _)| {
+                            if log {
+                                sql::BoundExpr::Bind
+                            } else {
+                                sql::BoundExpr::Literal(literal)
+                            }
+                        });
                         let params = |upper: Option<&MySqlValue>| {
                             if !log {
                                 return mysql_async::Params::Empty;
@@ -768,10 +773,10 @@ impl DorisPurgeClient {
                             &preview.database,
                             &preview.table,
                             col,
-                            prev_sql,
-                            cut_sql,
+                            prev_expr,
+                            cut_expr,
                             *batch_rows,
-                            &predicate,
+                            &scope,
                         )?;
                         let row: Option<Row> = conn
                             .exec_first(probe, params(None))
@@ -791,7 +796,11 @@ impl DorisPurgeClient {
                             break;
                         };
                         let upper_literal = mysql_val_as_sql_literal(upper, *cutoff)?;
-                        let upper_sql = if log { "?" } else { upper_literal.as_sql() };
+                        let upper_expr = if log {
+                            sql::BoundExpr::Bind
+                        } else {
+                            sql::BoundExpr::Literal(&upper_literal)
+                        };
                         let batch_params = params(Some(upper));
 
                         // Rows sharing the upper key are deleted together so the cursor advances.
@@ -799,10 +808,10 @@ impl DorisPurgeClient {
                             &preview.database,
                             &preview.table,
                             col,
-                            prev_sql,
-                            upper_sql,
-                            cut_sql,
-                            &predicate,
+                            prev_expr,
+                            upper_expr,
+                            cut_expr,
+                            &scope,
                         )?;
                         let exact_cnt: u64 = conn
                             .exec_first(count, batch_params.clone())
@@ -813,10 +822,10 @@ impl DorisPurgeClient {
                             &preview.database,
                             &preview.table,
                             col,
-                            prev_sql,
-                            upper_sql,
-                            cut_sql,
-                            &predicate,
+                            prev_expr,
+                            upper_expr,
+                            cut_expr,
+                            &scope,
                         )?;
                         conn.exec_drop(delete, batch_params)
                             .await
@@ -1120,7 +1129,7 @@ fn same_backup_generation(
 fn execution_scopes(
     preview: &DorisPurgePreview,
     request: Option<&DorisPurgeRequest>,
-) -> Result<Vec<(String, mysql_async::Params)>> {
+) -> Result<Vec<(sql::DeleteScope, mysql_async::Params)>> {
     if preview.layer == DorisPurgeLayer::Raw {
         if !preview.allow_raw_purge {
             return Err(Error::InvalidInput(format!(
@@ -1128,7 +1137,7 @@ fn execution_scopes(
                 preview.database, preview.table
             )));
         }
-        return Ok(vec![(String::new(), mysql_async::Params::Empty)]);
+        return Ok(vec![(sql::DeleteScope::None, mysql_async::Params::Empty)]);
     }
     let DorisPurgeMethod::LightweightDelete { cutoff, .. } = preview.method else {
         return Err(Error::InvalidInput(
@@ -1172,11 +1181,18 @@ fn execution_scopes(
             "log delete column differs from coverage request".into(),
         ));
     }
-    let epoch = sql::quote_ident(request.meta_columns.name(MetaColumn::Epoch))?;
-    let batch = sql::quote_ident(request.meta_columns.name(MetaColumn::BatchId))?;
-    let serial = sql::quote_ident(request.meta_columns.name(MetaColumn::SerialId))?;
+    let epoch_col = request.meta_columns.name(MetaColumn::Epoch).to_string();
+    let batch_col = request.meta_columns.name(MetaColumn::BatchId).to_string();
+    let serial_col = request.meta_columns.name(MetaColumn::SerialId).to_string();
+    sql::validate_ident(&epoch_col)?;
+    sql::validate_ident(&batch_col)?;
+    sql::validate_ident(&serial_col)?;
     let settled = (
-        format!(" AND {epoch} = ? AND {batch} <= ? AND {serial} < ?"),
+        sql::DeleteScope::CurrentEpochSettled {
+            epoch_col: epoch_col.clone(),
+            batch_col: batch_col.clone(),
+            serial_col: serial_col.clone(),
+        },
         (
             coverage.epoch,
             coverage.applied_batch_id,
@@ -1196,9 +1212,19 @@ fn execution_scopes(
     // scopes cover old epochs, time capture (NULL serial), and settled serial rows.
     let applied = (coverage.epoch, coverage.applied_batch_id);
     Ok(vec![
-        (format!(" AND {epoch} < ? AND {batch} <= ?"), applied.into()),
         (
-            format!(" AND {epoch} = ? AND {batch} <= ? AND {serial} IS NULL"),
+            sql::DeleteScope::PriorEpochs {
+                epoch_col: epoch_col.clone(),
+                batch_col: batch_col.clone(),
+            },
+            applied.into(),
+        ),
+        (
+            sql::DeleteScope::CurrentEpochTime {
+                epoch_col,
+                batch_col,
+                serial_col,
+            },
             applied.into(),
         ),
         settled,
@@ -1340,8 +1366,8 @@ mod tests {
                 &req.table,
                 "__cdc_created_at",
                 None,
-                "?",
-                "?",
+                sql::BoundExpr::Bind,
+                sql::CutoffExpr::Bind,
                 &scope,
             )
             .unwrap();
