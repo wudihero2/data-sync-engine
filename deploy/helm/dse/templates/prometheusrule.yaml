@@ -1,5 +1,6 @@
 {{- if .Values.monitoring.prometheusRule.enabled }}
 {{- $t := .Values.monitoring.prometheusRule.thresholds }}
+{{- $scope := printf "namespace=%q,release=%q" .Release.Namespace .Release.Name }}
 {{- $minWorkers := $t.minWorkers }}
 {{- if eq (toString $minWorkers) "" }}
 {{- $minWorkers = ternary .Values.keda.minReplicaCount .Values.worker.replicas .Values.keda.enabled }}
@@ -23,7 +24,7 @@ spec:
     - name: dse.tables
       rules:
         - alert: DseTableLagHigh
-          expr: max by (table) (dse_table_lag_seconds) > {{ $t.tableLagSeconds }}
+          expr: max by (table) (dse_table_lag_seconds{ {{- $scope -}} }) > {{ $t.tableLagSeconds }}
           for: {{ $t.tableLagFor }}
           labels:
             severity: warning
@@ -32,7 +33,7 @@ spec:
             summary: {{`"Table {{ $labels.table }} is {{ $value | humanizeDuration }} behind"`}}
             description: "dse_table_lag_seconds above {{ $t.tableLagSeconds }} s. Check dse_stage_seconds for the slow stage (runbook 1.4)."
         - alert: DseTableStuck
-          expr: min by (table) (min_over_time(dse_table_lag_seconds{table!~{{ $t.stuckExcludeTables | quote }}}[{{ $t.tableStuckSeconds }}s])) > {{ $t.tableStuckSeconds }}
+          expr: min by (table) (min_over_time(dse_table_lag_seconds{ {{- $scope -}},table!~{{ $t.stuckExcludeTables | quote }}}[{{ $t.tableStuckSeconds }}s])) > {{ $t.tableStuckSeconds }}
           for: 5m
           labels:
             severity: critical
@@ -41,7 +42,7 @@ spec:
             summary: {{`"Table {{ $labels.table }} applied nothing for the whole window"`}}
             description: "Lag never dropped below {{ $t.tableStuckSeconds }} s, so no batch was applied in that time: stuck stream, paused table or lost owner. Quiet source tables also match; exclude them with monitoring.prometheusRule.thresholds.stuckExcludeTables."
         - alert: DseSuspectHoles
-          expr: max by (table) (dse_table_suspect_holes) > 0
+          expr: max by (table) (dse_table_suspect_holes{ {{- $scope -}} }) > 0
           for: {{ $t.suspectHolesFor }}
           labels:
             severity: warning
@@ -50,7 +51,7 @@ spec:
             summary: {{`"Table {{ $labels.table }} has {{ $value }} suspect CDC holes"`}}
             description: "Holes older than hole_suspect_after. Follow runbook 4.4 before any purge past them."
         - alert: DseTableHolesHigh
-          expr: max by (table) (dse_table_holes) > {{ $t.tableHolesHigh }}
+          expr: max by (table) (dse_table_holes{ {{- $scope -}} }) > {{ $t.tableHolesHigh }}
           for: {{ $t.tableHolesHighFor }}
           labels:
             severity: warning
@@ -58,7 +59,7 @@ spec:
             summary: {{`"Table {{ $labels.table }} has {{ $value }} open CDC holes"`}}
             description: "Total open CDC holes exceeded {{ $t.tableHolesHigh }} for {{ $t.tableHolesHighFor }}. Check worker logs and Oracle V$TRANSACTION (runbook 4.4)."
         - alert: DseTimeCaptureUnsettledBuckets
-          expr: max by (table) (dse_cdc_time_unsettled_buckets) > 0
+          expr: max by (table) (dse_cdc_time_unsettled_buckets{ {{- $scope -}} }) > 0
           for: {{ $t.suspectHolesFor }}
           labels:
             severity: warning
@@ -66,7 +67,7 @@ spec:
             summary: {{`"Table {{ $labels.table }} has {{ $value }} unsettled time-capture buckets"`}}
             description: "Time-capture buckets remained unsettled across sweeps; inspect late commits and sweep logs (docs/cdc-time-capture.md 7)."
         - alert: DseTimeCapturePaused
-          expr: max by (table) (dse_cdc_time_paused) > 0
+          expr: max by (table) (dse_cdc_time_paused{ {{- $scope -}} }) > 0
           for: 1m
           labels:
             severity: critical
@@ -75,7 +76,7 @@ spec:
             summary: {{`"Time-capture stream paused on {{ $labels.table }} (DSE-013 / DSE-014)"`}}
             description: "Time-capture stream paused because Oracle counted fewer queue rows than the ledger inside the settle window (DSE-013) or the database clock stepped back far below hw_ts (DSE-014); inspect purge/DDL or NTP clock activity and re-baseline (docs/cdc-time-capture.md 7.4)."
         - alert: DseKeyReconcileMassDeleteGuard
-          expr: max by (table) (increase(dse_key_reconcile_guard_trips_total[1d])) > 0
+          expr: max by (table) (increase(dse_key_reconcile_guard_trips_total{ {{- $scope -}} }[1d])) > 0
           labels:
             severity: critical
             dse_code: DSE-017
@@ -83,14 +84,14 @@ spec:
             summary: {{`"Key reconcile mass-delete guard tripped on {{ $labels.table }} (DSE-017)"`}}
             description: "Too many raw keys are missing in Oracle; the repair stopped without deleting. Check the Oracle source, then run a Full (docs/runbook.md 3, DSE-017)."
         - alert: DseReconcileWatermarkGuardTripped
-          expr: max by (table) (increase(dse_reconcile_watermark_guard_trips_total[1h])) > 0
+          expr: max by (table) (increase(dse_reconcile_watermark_guard_trips_total{ {{- $scope -}} }[1h])) > 0
           labels:
             severity: critical
           annotations:
             summary: {{`"Reconcile watermark guard refused a save on {{ $labels.table }}"`}}
             description: "The reconcile watermark would have passed a missing, unresolved, pending or hole serial and was not saved, so data may be unreconciled. Check worker logs for 'reconcile watermark would pass an unverified serial', then run a Reconcile and a DQ check on the table (docs/runbook.md 3.1)."
         - alert: DseReconcileRecheckCapped
-          expr: max by (table) (increase(dse_reconcile_recheck_capped_total[1h])) > 0
+          expr: max by (table) (increase(dse_reconcile_recheck_capped_total{ {{- $scope -}} }[1h])) > 0
           for: 1h
           labels:
             severity: warning
@@ -100,7 +101,7 @@ spec:
     - name: dse.workers
       rules:
         - alert: DseSplitFailures
-          expr: sum by (worker) (increase(dse_worker_splits_total{outcome="failed"}[15m])) > {{ $t.splitFailuresPer15m }}
+          expr: sum by (worker) (increase(dse_worker_splits_total{ {{- $scope -}},outcome="failed"}[15m])) > {{ $t.splitFailuresPer15m }}
           labels:
             severity: warning
             dse_code: DSE-005
@@ -108,7 +109,7 @@ spec:
             summary: {{`"Worker {{ $labels.worker }} failed {{ $value | humanize }} splits in 15 min"`}}
             description: "Reader splits failing repeatedly; check the worker log for the Oracle or Doris error."
         - alert: DseEnumeratorLeaseLost
-          expr: sum(increase(dse_worker_lease_lost_total[15m])) > {{ $t.leaseLostPer15m }}
+          expr: sum(increase(dse_worker_lease_lost_total{ {{- $scope -}} }[15m])) > {{ $t.leaseLostPer15m }}
           labels:
             severity: warning
             dse_code: DSE-006
@@ -116,7 +117,7 @@ spec:
             summary: {{`"{{ $value | humanize }} enumerator leases lost or fenced in 15 min"`}}
             description: "Workers keep losing table leases: PG latency or connection limits (DSE_PG_MAX_CONNECTIONS), or lease renewal starving."
         - alert: DseWorkerHeartbeatStale
-          expr: max by (worker) (dse_worker_heartbeat_age_seconds) > {{ $t.workerHeartbeatAgeSeconds }}
+          expr: max by (worker) (dse_worker_heartbeat_age_seconds{ {{- $scope -}} }) > {{ $t.workerHeartbeatAgeSeconds }}
           for: 2m
           labels:
             severity: critical
@@ -125,7 +126,7 @@ spec:
             summary: {{`"Worker {{ $labels.worker }} heartbeat is {{ $value | humanizeDuration }} old"`}}
             description: "The worker cannot reach the coordination store; its tables move to other workers when its leases expire."
         - alert: DseWorkerMissing
-          expr: (count(dse_worker_heartbeat_age_seconds) or vector(0)) < {{ $minWorkers }}
+          expr: (count(dse_worker_heartbeat_age_seconds{ {{- $scope -}} }) or vector(0)) < {{ $minWorkers }}
           for: {{ $t.workerMissingFor }}
           labels:
             severity: critical
@@ -133,7 +134,7 @@ spec:
             summary: {{`"Only {{ $value }} dse workers report metrics"`}}
             description: "Fewer than {{ $minWorkers }} workers are scraped (crashed, evicted, or the PodMonitor is not picked up)."
         - alert: DseServerMetricsAbsent
-          expr: absent(dse_work_queue_backlog)
+          expr: absent(dse_work_queue_backlog{ {{- $scope -}} })
           for: {{ $t.serverAbsentFor }}
           labels:
             severity: critical
@@ -141,7 +142,7 @@ spec:
             summary: "dse-server metrics are absent"
             description: "No dse-server is scraped: the console, approvals and table lag metrics are unavailable, so the table alerts above cannot fire either."
         - alert: DseSwitchHoleNotClosed
-          expr: max by (table) (dse_switch_hole_open_seconds) > {{ add $t.maxTransactionDurationSeconds $t.switchHoleMarginSeconds }}
+          expr: max by (table) (dse_switch_hole_open_seconds{ {{- $scope -}} }) > {{ add $t.maxTransactionDurationSeconds $t.switchHoleMarginSeconds }}
           for: 5m
           labels:
             severity: warning
@@ -149,7 +150,7 @@ spec:
             summary: {{`"SwitchSource hole on {{ $labels.table }} open for {{ $value | humanizeDuration }}"`}}
             description: "Still open {{ $t.switchHoleMarginSeconds }} s after max_transaction_duration ({{ $t.maxTransactionDurationSeconds }} s). Check dse_switch_hole_close_failures_total and the worker log for 'final read of the SwitchSource hole failed' (runbook 2.2)."
         - alert: DseWriteGuardLost
-          expr: (sum(increase(dse_write_guard_lost_total[15m])) + sum(increase(dse_stale_token_total[15m]))) > {{ $t.writeGuardLostPer15m }}
+          expr: (sum(increase(dse_write_guard_lost_total{ {{- $scope -}} }[15m])) + sum(increase(dse_stale_token_total{ {{- $scope -}} }[15m]))) > {{ $t.writeGuardLostPer15m }}
           labels:
             severity: warning
             dse_code: DSE-004
@@ -157,7 +158,7 @@ spec:
             summary: {{`"{{ $value | humanize }} writes refused or aborted for lost fencing in 15 min"`}}
             description: "Write-gate permits failed to renew or writes hit StaleToken (sites guarded_write, cdc_apply, checkpoint_save). Writes are retried; check PG latency and DSE_PG_MAX_CONNECTIONS (runbook 4.2)."
         - alert: DseLeaderSnapshotLoading
-          expr: max by (mode) (dse_leader_snapshot_loading) > 0
+          expr: max by (mode) (dse_leader_snapshot_loading{ {{- $scope -}} }) > 0
           for: {{ $t.leaderSnapshotLoadingFor }}
           labels:
             severity: critical
@@ -166,19 +167,19 @@ spec:
             description: "Queue admission and dispatch are closed. Restore access to the metadata snapshot and verify recovery (runbook 3.1)."
         {{- if eq .Values.coordination.mode "k8s" }}
         - alert: DseLeaderMissing
-          expr: (sum(dse_leader{mode="k8s"}) or vector(0)) == 0
+          expr: (sum(dse_leader{ {{- $scope -}},mode="k8s"}) or vector(0)) == 0
           for: {{ $t.leaderMissingFor }}
           labels:
             severity: critical
             dse_code: DSE-006
           annotations:
             summary: "No dse worker holds the K8s coordination leadership"
-            description: "sum(dse_leader{mode=\"k8s\"}) is 0: leases, the work queue and checkpoints are served by the leader, so dispatch stops until one is elected. Check the Lease {{ .Values.coordination.k8s.leaseName }} and the worker logs (runbook 3.1)."
+            description: "sum(dse_leader{mode=\"k8s\"}) is 0 for release {{ .Release.Name }} in namespace {{ .Release.Namespace }}: leases, the work queue and checkpoints are served by the leader, so dispatch stops until one is elected. Check the Lease {{ .Values.coordination.k8s.leaseName }} and the worker logs (runbook 3.1)."
         {{- end }}
     - name: dse.dq
       rules:
         - alert: DseDqDiff
-          expr: max by (table, check) (dse_dq_status) == 2
+          expr: max by (table, check) (dse_dq_status{ {{- $scope -}} }) == 2
           labels:
             severity: critical
             dse_code: DSE-001
@@ -186,7 +187,7 @@ spec:
             summary: {{`"DQ check {{ $labels.check }} on {{ $labels.table }} reports a diff"`}}
             description: "The latest result is diff (dse_dq_status 2). Rule out lag, then follow runbook 4.3."
         - alert: DseDqInconclusive
-          expr: max by (table, check) (dse_dq_status) == 4
+          expr: max by (table, check) (dse_dq_status{ {{- $scope -}} }) == 4
           labels:
             severity: warning
             dse_code: DSE-011
@@ -196,7 +197,7 @@ spec:
     - name: dse.stages
       rules:
         - alert: DseOraclePermitWaitHigh
-          expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{stage="oracle_permit_wait"}[10m]))) > {{ $t.oraclePermitWaitP95Seconds }}
+          expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{ {{- $scope -}},stage="oracle_permit_wait"}[10m]))) > {{ $t.oraclePermitWaitP95Seconds }}
           for: {{ $t.stageP95For }}
           labels:
             severity: warning
@@ -204,7 +205,7 @@ spec:
             summary: {{`"Oracle permit wait p95 is {{ $value | humanizeDuration }}"`}}
             description: "Reads queue for the per-worker Oracle limit (baseline p95 about 29 s). Raise DSE_WORKER_ORACLE_CONCURRENCY_LIMIT if Oracle has headroom, or add workers."
         - alert: DseDorisWaitVisibleHigh
-          expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{stage="wait_visible"}[10m]))) > {{ $t.waitVisibleP95Seconds }}
+          expr: histogram_quantile(0.95, sum by (le) (rate(dse_stage_seconds_bucket{ {{- $scope -}},stage="wait_visible"}[10m]))) > {{ $t.waitVisibleP95Seconds }}
           for: {{ $t.stageP95For }}
           labels:
             severity: warning

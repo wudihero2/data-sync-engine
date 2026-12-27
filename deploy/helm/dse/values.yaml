@@ -284,7 +284,7 @@ keda:
     # Seconds of max(dse_table_lag_seconds) per replica target.
     threshold: "300"
     activationThreshold: "60"
-    # Optional custom PromQL; defaults to max(dse_table_lag_seconds{namespace="<release-ns>"}).
+    # Optional custom PromQL; defaults to max(dse_table_lag_seconds{namespace="<release-ns>",release="<release-name>"}).
     query: ""
   authenticationRef:
     enabled: false
@@ -325,6 +325,15 @@ monitoring:
     enabled: false
     interval: 30s
     labels: {}
+  # Ingress rule added to the worker k8s NetworkPolicy so Prometheus can scrape worker /metrics
+  # on worker.healthPort while keeping coordination.k8s.rpcPort restricted to this release's pods.
+  # Enabled automatically when monitoring.podMonitor.enabled is true, or when enabled is set true.
+  networkPolicy:
+    enabled: false
+    # Optional namespaceSelector for the monitoring namespace (e.g. kubernetes.io/metadata.name: monitoring).
+    namespaceSelector: {}
+    # Optional podSelector for Prometheus pods (e.g. app.kubernetes.io/name: prometheus).
+    podSelector: {}
   prometheusRule:
     enabled: false
     # Extra labels so the Prometheus ruleSelector picks the rule up (e.g. release: kube-prometheus-stack).

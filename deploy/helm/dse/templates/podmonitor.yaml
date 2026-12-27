@@ -19,7 +19,13 @@ spec:
     - port: http
       path: /metrics
       interval: {{ .Values.monitoring.podMonitor.interval }}
+      relabelings:
+        - targetLabel: release
+          replacement: {{ .Release.Name | quote }}
     - port: health
       path: /metrics
       interval: {{ .Values.monitoring.podMonitor.interval }}
+      relabelings:
+        - targetLabel: release
+          replacement: {{ .Release.Name | quote }}
 {{- end }}

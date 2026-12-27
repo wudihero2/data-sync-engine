@@ -49,6 +49,13 @@ helm template dse-mon "${CHART_DIR}" -n dse \
     --set monitoring.prometheusRule.enabled=true \
     --set monitoring.grafanaDashboard.enabled=true \
     > "${TMP_DIR}/monitoring.yaml"
+helm template dse-k8s-mon "${CHART_DIR}" -n dse \
+    -f "${CHART_DIR}/values-k8s-doris.example.yaml" \
+    --set keda.enabled=false \
+    --set monitoring.podMonitor.enabled=true \
+    --set 'monitoring.networkPolicy.namespaceSelector.kubernetes\.io/metadata\.name=monitoring' \
+    --set 'monitoring.networkPolicy.podSelector.app\.kubernetes\.io/name=prometheus' \
+    > "${TMP_DIR}/k8s-mon.yaml"
 for kind in PodMonitor PrometheusRule; do
     grep -q "^kind: ${kind}$" "${TMP_DIR}/monitoring.yaml" || { echo "[helm-check] monitoring render missing ${kind}" >&2; exit 1; }
 done
@@ -142,12 +149,12 @@ if helm template x "${CHART_DIR}" --set server.cookieSecure=maybe >/dev/null 2>&
 fi
 
 echo "[helm-check] 5/5 asserting manifest invariants (no inline secrets, securityContext, k8s RBAC/NetworkPolicy, KEDA)"
-python3 - "${TMP_DIR}/pg.yaml" "${TMP_DIR}/k8s.yaml" "${TMP_DIR}/keda.yaml" "${TMP_DIR}/sso.yaml" "${TMP_DIR}/cookie.yaml" "${TMP_DIR}/monitoring.yaml" "${TMP_DIR}/keda-lag.yaml" <<'PY'
+python3 - "${TMP_DIR}/pg.yaml" "${TMP_DIR}/k8s.yaml" "${TMP_DIR}/keda.yaml" "${TMP_DIR}/sso.yaml" "${TMP_DIR}/cookie.yaml" "${TMP_DIR}/monitoring.yaml" "${TMP_DIR}/keda-lag.yaml" "${TMP_DIR}/k8s-mon.yaml" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-pg_path, k8s_path, keda_path, sso_path, cookie_path, mon_path, keda_lag_path = [Path(p) for p in sys.argv[1:8]]
+pg_path, k8s_path, keda_path, sso_path, cookie_path, mon_path, keda_lag_path, k8s_mon_path = [Path(p) for p in sys.argv[1:9]]
 
 def split_docs(text: str):
     docs = []
@@ -295,7 +302,9 @@ assert "dse_work_queue_depth" in so, "KEDA ScaledObject must scale on dse_work_q
 m = re.search(r"(?m)^\s+query:\s*(.+)$", so)
 assert m, "KEDA ScaledObject must carry a Prometheus query"
 query = m.group(1)
-assert "max(dse_work_queue_depth" in query, f"KEDA query must use max(): {query}"
+assert "max(dse_work_queue_depth{namespace=\\\"dse\\\",release=\\\"dse-keda\\\",state=\\\"pending\\\"})" in query, (
+    f"KEDA query must scope by namespace and release and use max(): {query}"
+)
 assert not re.search(r"\bsum\s*(by\s*\([^)]*\)\s*)?\(\s*dse_work_queue_depth", query), (
     f"KEDA query must not sum across server pods: {query}"
 )
@@ -306,12 +315,46 @@ keda_lag_docs = split_docs(keda_lag_path.read_text())
 assert_common_invariants("keda-lag", keda_lag_docs)
 so_lag = [d for d in keda_lag_docs if doc_kind(d) == "ScaledObject"][0]
 assert 'metricName: dse_table_lag_seconds' in so_lag, "KEDA CDC lag trigger missing metricName"
-assert 'max(dse_table_lag_seconds{namespace=\\"dse\\"})' in so_lag, (
-    "KEDA CDC lag trigger must aggregate with max(), never sum(), across server replicas"
+assert 'max(dse_table_lag_seconds{namespace=\\"dse\\",release=\\"dse-keda-lag\\"})' in so_lag, (
+    "KEDA CDC lag trigger must scope by namespace and release and aggregate with max()"
 )
 assert "sum(dse_table_lag_seconds" not in so_lag, (
     "KEDA CDC lag trigger must never use sum() across server replicas"
 )
+
+# 4b. Audit #6 M8: k8s NetworkPolicy opens worker healthPort for Prometheus when monitoring is enabled,
+# while keeping internal RPC port strictly restricted to the release's pods.
+k8s_mon_docs = split_docs(k8s_mon_path.read_text())
+assert_common_invariants("k8s-mon", k8s_mon_docs)
+np_mon_docs = [d for d in k8s_mon_docs if doc_kind(d) == "NetworkPolicy"]
+assert len(np_mon_docs) == 1
+np_mon = np_mon_docs[0]
+assert "port: 18081" in np_mon, "k8s-mon NetworkPolicy must keep RPC port 18081"
+assert "port: 8081" in np_mon, "k8s-mon NetworkPolicy must allow worker health/metrics port 8081"
+assert "kubernetes.io/metadata.name: monitoring" in np_mon, (
+    "k8s-mon NetworkPolicy must render configured monitoring namespaceSelector"
+)
+assert "app.kubernetes.io/name: prometheus" in np_mon, (
+    "k8s-mon NetworkPolicy must render configured monitoring podSelector"
+)
+
+# 4c. Audit #6 M9: PodMonitor stamps release label and PrometheusRule scopes every query by namespace and release.
+mon_docs = split_docs(mon_path.read_text())
+pm_doc = [d for d in mon_docs if doc_kind(d) == "PodMonitor"][0]
+assert "targetLabel: release" in pm_doc and 'replacement: "dse-mon"' in pm_doc, (
+    "PodMonitor must stamp release label matching the Helm release name"
+)
+pr_doc = [d for d in mon_docs if doc_kind(d) == "PrometheusRule"][0]
+pr_exprs = [
+    line.strip()[len("expr: "):]
+    for line in pr_doc.splitlines()
+    if line.strip().startswith("expr: ")
+]
+assert len(pr_exprs) >= 20, f"expected >=20 PrometheusRule exprs, got {len(pr_exprs)}"
+for expr in pr_exprs:
+    assert 'namespace="dse",release="dse-mon"' in expr, (
+        f"PrometheusRule expr must be scoped by namespace and release: {expr}"
+    )
 
 # 5. Ingress + TLS + OIDC
 sso_docs = split_docs(sso_path.read_text())

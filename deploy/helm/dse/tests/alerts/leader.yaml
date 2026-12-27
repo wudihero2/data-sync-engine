@@ -1,10 +1,11 @@
 rule_files: [rules.yaml]
 evaluation_interval: 1m
 tests:
-  - name: leader election grace period and recovery
+  - name: leader election grace period and recovery (isolated from sibling release)
     interval: 1m
     input_series:
-      - {series: 'dse_leader{mode="k8s",worker="w1"}', values: '0 0 0 1'}
+      - {series: 'dse_leader{namespace="dse",release="dse",mode="k8s",worker="w1"}', values: '0 0 0 1'}
+      - {series: 'dse_leader{namespace="dse",release="other",mode="k8s",worker="o1"}', values: '1 1 1 1'}
     promql_expr_test:
       - expr: ALERTS{alertname="DseLeaderMissing",alertstate="firing"}
         eval_time: 1m
@@ -20,9 +21,9 @@ tests:
   - name: unreadable leader snapshot alerts after grace and clears on recovery
     interval: 1m
     input_series:
-      - {series: 'dse_leader{mode="k8s"}', values: '1 1 1 1'}
-      - {series: 'dse_leader_snapshot_loading{mode="k8s"}', values: '1 1 1 0'}
-      - {series: 'dse_leader_snapshot_loading{mode="s3"}', values: '1 1 1 0'}
+      - {series: 'dse_leader{namespace="dse",release="dse",mode="k8s"}', values: '1 1 1 1'}
+      - {series: 'dse_leader_snapshot_loading{namespace="dse",release="dse",mode="k8s"}', values: '1 1 1 0'}
+      - {series: 'dse_leader_snapshot_loading{namespace="dse",release="dse",mode="s3"}', values: '1 1 1 0'}
     promql_expr_test:
       - expr: ALERTS{alertname="DseLeaderSnapshotLoading",alertstate="firing"}
         eval_time: 1m
