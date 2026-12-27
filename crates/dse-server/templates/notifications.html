@@ -8,7 +8,7 @@
       <li class="breadcrumb-item active" aria-current="page">{{ t.nav_notifications }}</li>
     </ol>
   </nav>
-  {% if can_operate %}
+  {% if can_admin %}
   <div class="cc-pagebar-actions">
     <button type="button" class="btn btn-primary btn-sm" data-bs-toggle="modal" data-bs-target="#modal-create-channel" data-tour="2" data-tour-title="{{ t.notif_add }}" data-tour-text="{{ t.tour_notifications_add }}">{{ t.notif_add }}</button>
   </div>
@@ -51,7 +51,7 @@
           </td>
           <td class="cc-num">v{{ row.version }}</td>
           <td>
-            {% if can_operate %}
+            {% if can_admin %}
             <div class="d-flex gap-1">
               <button type="button" class="btn btn-sm btn-outline-success" data-bs-toggle="modal" data-bs-target="#modal-test-channel-{{ row.idx }}">{{ t.notif_send_test }}</button>
               <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-edit-channel-{{ row.idx }}">{{ t.edit }}</button>
@@ -91,7 +91,7 @@
   </div>
 </div>
 
-{% if can_operate %}
+{% if can_admin %}
 <div class="modal fade" id="modal-create-channel" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog modal-lg">
     <div class="modal-content">

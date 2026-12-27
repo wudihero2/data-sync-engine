@@ -2699,7 +2699,7 @@ async fn sources_edit(
             Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         };
     let updated = SourceConfig {
-        name: existing.item.name,
+        name: existing.item.name.clone(),
         kind: form.kind.trim().to_string(),
         source_group: opt_non_empty(form.source_group),
         dsn: form.dsn.trim().to_string(),
@@ -2708,9 +2708,46 @@ async fn sources_edit(
         timezone: form.timezone.trim().to_string(),
         change_probe: parse_checkbox(&form.change_probe),
         enabled: existing.item.enabled,
-        default_owner: existing.item.default_owner,
+        default_owner: existing.item.default_owner.clone(),
         hole_suspect_after_secs,
     };
+    let changed = crate::models::source_identity_changes(&existing.item, &updated);
+    if !changed.is_empty() {
+        let attached = match state
+            .config_repo
+            .tables_referencing_source(&existing.item.name)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                return render_sources_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some(e.to_string()),
+                    None,
+                )
+                .await;
+            }
+        };
+        if !attached.is_empty() {
+            return render_sources_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CONFLICT,
+                Some(format!(
+                    "cannot change source identity fields [{}] of source '{}' referenced by tables [{}]; create a new source and use SwitchSource approval",
+                    changed.join(","),
+                    existing.item.name,
+                    attached.join(",")
+                )),
+                None,
+            )
+            .await;
+        }
+    }
     match state
         .config_repo
         .put_source(updated, Some(form.expected_version))
@@ -5496,7 +5533,7 @@ struct NotificationsTemplate {
     active: &'static str,
     flash_error: Option<String>,
     flash_ok: Option<String>,
-    can_operate: bool,
+    can_admin: bool,
     csrf: String,
     items: Vec<NotificationChannelRowView>,
     catalogue: Vec<AlertCatalogueRowView>,
@@ -5529,7 +5566,7 @@ async fn render_notifications_page(
         .into_iter()
         .enumerate()
         .map(|(idx, mut v)| {
-            if !auth.role.can_operate() {
+            if !auth.role.can_admin() {
                 v.item = v.item.redacted();
             }
             let target_summary = v.item.target_summary();
@@ -5575,7 +5612,7 @@ async fn render_notifications_page(
         active: "notifications",
         flash_error,
         flash_ok,
-        can_operate: auth.role.can_operate(),
+        can_admin: auth.role.can_admin(),
         csrf: auth.session.csrf_token.clone(),
         items,
         catalogue,
@@ -5695,7 +5732,7 @@ async fn notifications_create(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
         return resp;
     }
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
@@ -5769,7 +5806,7 @@ async fn notifications_edit(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
         return resp;
     }
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
@@ -5858,7 +5895,7 @@ async fn notifications_toggle(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
         return resp;
     }
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
@@ -5939,7 +5976,7 @@ async fn notifications_test(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+    if let Err(resp) = check_permission(auth.role.can_admin(), t) {
         return resp;
     }
     if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {

@@ -1142,3 +1142,95 @@ async fn progress_without_queued_marker_has_no_queued_fire() {
     let (c, _) = tick(&fresh, "2026-03-08T00:15:00Z").await;
     assert_eq!(c, vec![utc("2026-03-08T00:15:00Z")]);
 }
+
+/// Audit #6 H4: A malformed DQ schedule already present in ConfigStore must be isolated
+/// (logged and reported in `failed_schedules`) without blocking other valid schedules in the
+/// same tick or preventing their progress persistence.
+#[tokio::test]
+async fn malformed_dq_schedule_does_not_block_other_valid_schedules() {
+    use dse_core::traits::ConfigStore;
+
+    let local = Arc::new(Local::default());
+    let repo = ConfigRepo::new(local.clone());
+
+    // Insert a valid schedule that sorts AFTER the malformed one.
+    let valid = make_schedule(
+        "z_valid_reconcile",
+        "lot_hist",
+        "*/5 * * * *",
+        "UTC",
+        "run_once",
+        false,
+    );
+    repo.put_schedule(valid, None).await.unwrap();
+
+    // Inject a pre-existing malformed DQ schedule directly into the raw ConfigStore
+    // (simulating legacy/corrupted config written before H4 write-time validation).
+    let bad = dse_server::ScheduleConfig {
+        name: "a_bad_dq".into(),
+        sync_table: Some("lot_hist".into()),
+        job_kind: "dq".into(),
+        cron: "*/5 * * * *".into(),
+        timezone: "UTC".into(),
+        misfire_policy: "run_once".into(),
+        overlap_policy: "skip".into(),
+        paused: false,
+        params: Some(serde_json::json!({ "checks": ["bogus_check_name"] })),
+    };
+    local
+        .put(
+            "schedule:a_bad_dq",
+            None,
+            serde_json::to_value(&bad).unwrap(),
+        )
+        .await
+        .unwrap();
+    let idx = local.get("index:schedules").await.unwrap().unwrap();
+    let mut names: Vec<String> = serde_json::from_value(idx.value).unwrap();
+    names.insert(0, "a_bad_dq".into());
+    local
+        .put(
+            "index:schedules",
+            Some(idx.version),
+            serde_json::to_value(&names).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let sched = LeaderlessScheduler::new(
+        repo.clone(),
+        local.clone(),
+        local.clone(),
+        SchedulerConfig::default(),
+    );
+
+    // Warm up cursor at 00:04:59, then evaluate at 00:05:00 when both schedules are due.
+    sched
+        .evaluate_at(utc("2026-03-08T00:04:59Z"))
+        .await
+        .unwrap();
+    let rep = sched
+        .evaluate_at(utc("2026-03-08T00:05:00Z"))
+        .await
+        .unwrap();
+
+    assert_eq!(rep.failed_schedules.len(), 1, "{rep:?}");
+    assert_eq!(rep.failed_schedules[0].0, "a_bad_dq");
+    assert_eq!(
+        rep.claimed_fires.len(),
+        1,
+        "valid schedule must still fire despite malformed DQ schedule: {rep:?}"
+    );
+    assert_eq!(rep.claimed_fires[0].0, "z_valid_reconcile");
+    assert_eq!(rep.claimed_fires[0].1, utc("2026-03-08T00:05:00Z"));
+
+    // Progress for the valid schedule must have been persisted.
+    assert!(
+        local
+            .get("schedule-progress:z_valid_reconcile")
+            .await
+            .unwrap()
+            .is_some(),
+        "valid schedule progress must be persisted"
+    );
+}

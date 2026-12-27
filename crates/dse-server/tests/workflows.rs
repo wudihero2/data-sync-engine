@@ -1210,6 +1210,7 @@ async fn notification_channels_test_alert_audit_and_approval_pending_webhook() {
         (k == "DSE_WF_HOOK_SECRET").then(|| "wf-signing-secret-xyz".into())
     }));
     let env = TestEnv::new().await.with_secret_provider(secrets);
+    let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
     let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
 
     // 1. Plaintext password in secret_ref is rejected with 400
@@ -1217,31 +1218,31 @@ async fn notification_channels_test_alert_audit_and_approval_pending_webhook() {
         .post_form(
             "/notifications",
             &form_encode(&[
-                ("_csrf", &oper_csrf),
+                ("_csrf", &admin_csrf),
                 ("name", "bad_hook"),
                 ("kind", "webhook"),
                 ("min_severity", "info"),
                 ("webhook_url", &hook_url),
                 ("secret_ref", "password=plaintext"),
             ]),
-            Some(&oper_c),
+            Some(&admin_c),
         )
         .await;
     assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
-    // 2. Register signed webhook channel via console form (secret reference only)
+    // 2. Register signed webhook channel via console form (secret reference only, Admin only)
     let ok_resp = env
         .post_form(
             "/notifications",
             &form_encode(&[
-                ("_csrf", &oper_csrf),
+                ("_csrf", &admin_csrf),
                 ("name", "ops_hook"),
                 ("kind", "webhook"),
                 ("min_severity", "info"),
                 ("webhook_url", &hook_url),
                 ("secret_ref", "env:DSE_WF_HOOK_SECRET"),
             ]),
-            Some(&oper_c),
+            Some(&admin_c),
         )
         .await;
     assert_eq!(ok_resp.status(), StatusCode::SEE_OTHER);
@@ -1250,8 +1251,8 @@ async fn notification_channels_test_alert_audit_and_approval_pending_webhook() {
     let test_resp = env
         .post_form(
             "/notifications/ops_hook/test",
-            &form_encode(&[("_csrf", &oper_csrf)]),
-            Some(&oper_c),
+            &form_encode(&[("_csrf", &admin_csrf)]),
+            Some(&admin_c),
         )
         .await;
     assert_eq!(test_resp.status(), StatusCode::OK);

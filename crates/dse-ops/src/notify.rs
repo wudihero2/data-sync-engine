@@ -225,6 +225,7 @@ impl WebhookNotifier {
         let timeout = Duration::from_millis(cfg.timeout_ms.max(500));
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| Error::Backend(format!("failed to build webhook http client: {e}")))?;
         Ok(Self {
@@ -1231,5 +1232,69 @@ mod tests {
             &body,
             &sig
         ));
+    }
+
+    #[tokio::test]
+    async fn webhook_client_does_not_follow_redirects() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let hits_clone = Arc::clone(&target_hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = target_listener.accept().await {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = redirect_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let notifier = WebhookNotifier::new(
+            WebhookConfig {
+                name: "redirect-test".into(),
+                url: format!("http://{redirect_addr}/hook"),
+                secret_ref: None,
+                timeout_ms: 2_000,
+                extra_headers: BTreeMap::new(),
+            },
+            Arc::new(EnvSecretProvider::new()),
+        )
+        .unwrap();
+
+        let event = AlertEvent::custom("DSE-TEST", AlertSeverity::Info, "test", "body");
+        let err = notifier
+            .send_alert(&event)
+            .await
+            .expect_err("redirect response must not be treated as success");
+        assert!(
+            err.to_string().contains("307"),
+            "expected HTTP 307 error, got: {err}"
+        );
+        assert_eq!(
+            target_hits.load(Ordering::SeqCst),
+            0,
+            "webhook client must never follow redirects to internal endpoints"
+        );
     }
 }

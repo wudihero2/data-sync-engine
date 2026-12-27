@@ -67,6 +67,18 @@ impl ApprovalRecord {
             decided_at,
         })
     }
+
+    /// Returns `true` if `other` authorizes the exact same approval decision (same approval id,
+    /// status, action, table, and params digest). Differences in `decided_at` or `decided_by`
+    /// during a retry after a transient queue outage remain idempotent, while any attempt to
+    /// change the approved status, action, table, or parameters still conflicts.
+    pub fn same_authorization(&self, other: &Self) -> bool {
+        self.approval_id == other.approval_id
+            && self.status == other.status
+            && self.action == other.action
+            && self.table == other.table
+            && self.params_digest == other.params_digest
+    }
 }
 
 /// SHA-256 (hex) of the job's table and typed action, as serialized into the split.
@@ -91,11 +103,19 @@ pub async fn record_approval(store: &dyn ConfigStore, record: &ApprovalRecord) -
     match store.put(&key, None, value).await {
         Ok(_) => Ok(()),
         Err(Error::Conflict) => match load_record(store, record.approval_id).await? {
-            Some(existing) if existing == *record => Ok(()),
+            Some(existing) if existing.same_authorization(record) => Ok(()),
             _ => Err(Error::Conflict),
         },
         Err(e) => Err(e),
     }
+}
+
+/// Load an existing [`ApprovalRecord`] for `approval_id`, if one has already been persisted.
+pub async fn load_approval_record(
+    store: &dyn ConfigStore,
+    approval_id: u64,
+) -> Result<Option<ApprovalRecord>> {
+    load_record(store, approval_id).await
 }
 
 async fn load_record(store: &dyn ConfigStore, approval_id: u64) -> Result<Option<ApprovalRecord>> {
@@ -177,8 +197,16 @@ mod tests {
         assert!(err.to_string().contains("no approval record"), "{err}");
 
         record_approval(&store, &record(&spec)).await.unwrap();
-        // Idempotent re-record of the same approval.
+        // Idempotent re-record of the same approval (including retry with a newer decided_at).
         record_approval(&store, &record(&spec)).await.unwrap();
+        let retry_record = ApprovalRecord::for_job(
+            &spec,
+            ApprovalRecordStatus::ApprovedExecuted,
+            "appr2",
+            "2026-12-19T00:05:00Z".parse().unwrap(),
+        )
+        .unwrap();
+        record_approval(&store, &retry_record).await.unwrap();
         verify_approved_job(&store, &spec).await.unwrap();
 
         // Round trip through a split keeps the digest.
