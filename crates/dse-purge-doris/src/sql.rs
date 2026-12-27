@@ -216,6 +216,79 @@ pub fn build_first_unapplied_log_sql(
     ))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum BoundExpr<'a> {
+    Bind,
+    Literal(&'a KeyLiteral),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CutoffExpr {
+    Bind,
+    Literal(PurgeCutoff),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum DeleteScope {
+    None,
+    Epoch {
+        column: String,
+        epoch: u32,
+    },
+    PriorEpochs {
+        epoch_col: String,
+        batch_col: String,
+    },
+    CurrentEpochTime {
+        epoch_col: String,
+        batch_col: String,
+        serial_col: String,
+    },
+    CurrentEpochSettled {
+        epoch_col: String,
+        batch_col: String,
+        serial_col: String,
+    },
+}
+
+pub(crate) fn delete_scope_predicate(scope: &DeleteScope) -> Result<String> {
+    match scope {
+        DeleteScope::None => Ok(String::new()),
+        DeleteScope::Epoch { column, epoch } => scope_predicate(Some(EpochScope {
+            column,
+            epoch: *epoch,
+        })),
+        DeleteScope::PriorEpochs {
+            epoch_col,
+            batch_col,
+        } => Ok(format!(
+            " AND {} < ? AND {} <= ?",
+            quote_ident(epoch_col)?,
+            quote_ident(batch_col)?,
+        )),
+        DeleteScope::CurrentEpochTime {
+            epoch_col,
+            batch_col,
+            serial_col,
+        } => Ok(format!(
+            " AND {} = ? AND {} <= ? AND {} IS NULL",
+            quote_ident(epoch_col)?,
+            quote_ident(batch_col)?,
+            quote_ident(serial_col)?,
+        )),
+        DeleteScope::CurrentEpochSettled {
+            epoch_col,
+            batch_col,
+            serial_col,
+        } => Ok(format!(
+            " AND {} = ? AND {} <= ? AND {} < ?",
+            quote_ident(epoch_col)?,
+            quote_ident(batch_col)?,
+            quote_ident(serial_col)?,
+        )),
+    }
+}
+
 /// SQL to find the upper key and row count of the next bounded batch of rows `< cutoff`.
 ///
 /// `prev_upper_literal` is `None` for the first batch and `Some(sql_literal)` for subsequent
@@ -230,15 +303,48 @@ pub fn build_next_delete_batch_sql(
     batch_rows: u64,
     scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
+    let delete_scope = match scope {
+        Some(s) => DeleteScope::Epoch {
+            column: s.column.to_string(),
+            epoch: s.epoch,
+        },
+        None => DeleteScope::None,
+    };
+    build_next_delete_batch_scoped_sql(
+        db,
+        table,
+        column,
+        prev_upper.map(BoundExpr::Literal),
+        CutoffExpr::Literal(cutoff),
+        batch_rows,
+        &delete_scope,
+    )
+}
+
+pub(crate) fn build_next_delete_batch_scoped_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper: Option<BoundExpr<'_>>,
+    cutoff: CutoffExpr,
+    batch_rows: u64,
+    scope: &DeleteScope,
+) -> Result<String> {
     if batch_rows == 0 {
         return Err(Error::InvalidInput("batch_rows must be positive".into()));
     }
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
-    let cut = format_cutoff_literal(cutoff);
-    let scoped = scope_predicate(scope)?;
+    let cut = match cutoff {
+        CutoffExpr::Bind => "?".to_string(),
+        CutoffExpr::Literal(c) => format_cutoff_literal(c),
+    };
+    let scoped = delete_scope_predicate(scope)?;
     let predicate = match prev_upper {
-        Some(prev) => format!("{col} > {} AND {col} < {cut}{scoped}", prev.as_sql()),
+        Some(BoundExpr::Bind) => format!("{col} > ? AND {col} < {cut}{scoped}"),
+        Some(BoundExpr::Literal(prev)) => {
+            format!("{col} > {} AND {col} < {cut}{scoped}", prev.as_sql())
+        }
         None => format!("{col} < {cut}{scoped}"),
     };
     Ok(format!(
@@ -260,17 +366,53 @@ pub fn build_delete_batch_sql(
     cutoff: PurgeCutoff,
     scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
+    let delete_scope = match scope {
+        Some(s) => DeleteScope::Epoch {
+            column: s.column.to_string(),
+            epoch: s.epoch,
+        },
+        None => DeleteScope::None,
+    };
+    build_delete_batch_scoped_sql(
+        db,
+        table,
+        column,
+        prev_upper.map(BoundExpr::Literal),
+        BoundExpr::Literal(batch_upper),
+        CutoffExpr::Literal(cutoff),
+        &delete_scope,
+    )
+}
+
+pub(crate) fn build_delete_batch_scoped_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper: Option<BoundExpr<'_>>,
+    upper: BoundExpr<'_>,
+    cutoff: CutoffExpr,
+    scope: &DeleteScope,
+) -> Result<String> {
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
-    let cut = format_cutoff_literal(cutoff);
-    let scoped = scope_predicate(scope)?;
-    let upper = batch_upper.as_sql();
+    let upper_sql = match upper {
+        BoundExpr::Bind => "?",
+        BoundExpr::Literal(u) => u.as_sql(),
+    };
+    let cut = match cutoff {
+        CutoffExpr::Bind => "?".to_string(),
+        CutoffExpr::Literal(c) => format_cutoff_literal(c),
+    };
+    let scoped = delete_scope_predicate(scope)?;
     let predicate = match prev_upper {
-        Some(prev) => format!(
-            "{col} > {} AND {col} <= {upper} AND {col} < {cut}{scoped}",
+        Some(BoundExpr::Bind) => {
+            format!("{col} > ? AND {col} <= {upper_sql} AND {col} < {cut}{scoped}")
+        }
+        Some(BoundExpr::Literal(prev)) => format!(
+            "{col} > {} AND {col} <= {upper_sql} AND {col} < {cut}{scoped}",
             prev.as_sql()
         ),
-        None => format!("{col} <= {upper} AND {col} < {cut}{scoped}"),
+        None => format!("{col} <= {upper_sql} AND {col} < {cut}{scoped}"),
     };
     Ok(format!("DELETE FROM {tbl} WHERE {predicate}"))
 }
@@ -285,17 +427,53 @@ pub fn build_count_batch_sql(
     cutoff: PurgeCutoff,
     scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
+    let delete_scope = match scope {
+        Some(s) => DeleteScope::Epoch {
+            column: s.column.to_string(),
+            epoch: s.epoch,
+        },
+        None => DeleteScope::None,
+    };
+    build_count_batch_scoped_sql(
+        db,
+        table,
+        column,
+        prev_upper.map(BoundExpr::Literal),
+        BoundExpr::Literal(batch_upper),
+        CutoffExpr::Literal(cutoff),
+        &delete_scope,
+    )
+}
+
+pub(crate) fn build_count_batch_scoped_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper: Option<BoundExpr<'_>>,
+    upper: BoundExpr<'_>,
+    cutoff: CutoffExpr,
+    scope: &DeleteScope,
+) -> Result<String> {
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
-    let cut = format_cutoff_literal(cutoff);
-    let scoped = scope_predicate(scope)?;
-    let upper = batch_upper.as_sql();
+    let upper_sql = match upper {
+        BoundExpr::Bind => "?",
+        BoundExpr::Literal(u) => u.as_sql(),
+    };
+    let cut = match cutoff {
+        CutoffExpr::Bind => "?".to_string(),
+        CutoffExpr::Literal(c) => format_cutoff_literal(c),
+    };
+    let scoped = delete_scope_predicate(scope)?;
     let predicate = match prev_upper {
-        Some(prev) => format!(
-            "{col} > {} AND {col} <= {upper} AND {col} < {cut}{scoped}",
+        Some(BoundExpr::Bind) => {
+            format!("{col} > ? AND {col} <= {upper_sql} AND {col} < {cut}{scoped}")
+        }
+        Some(BoundExpr::Literal(prev)) => format!(
+            "{col} > {} AND {col} <= {upper_sql} AND {col} < {cut}{scoped}",
             prev.as_sql()
         ),
-        None => format!("{col} <= {upper} AND {col} < {cut}{scoped}"),
+        None => format!("{col} <= {upper_sql} AND {col} < {cut}{scoped}"),
     };
     Ok(format!("SELECT COUNT(*) FROM {tbl} WHERE {predicate}"))
 }

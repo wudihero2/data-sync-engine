@@ -102,6 +102,18 @@ pub async fn load(
         .and_then(|e| parse(&e.value).into_iter().find(|r| r.job_id == job_id)))
 }
 
+/// The exact deadline stored before the physical swap.
+pub(crate) async fn recorded_retention(
+    config: &dyn ConfigStore,
+    table: &str,
+    job_id: u64,
+) -> Result<u64> {
+    Ok(load(config, table, job_id)
+        .await?
+        .ok_or(Error::NotFound)?
+        .retain_until_ms)
+}
+
 /// Every record kept for `table` (at most [`KEEP`]).
 pub async fn all(config: &dyn ConfigStore, table: &str) -> Result<Vec<SwapRecord>> {
     Ok(config
@@ -154,10 +166,20 @@ pub async fn recover(
     // cancel never stops (and a transient error here never cancels) the completion of a swap.
     let cancel = dse_core::CancelToken::current();
     cancel.seal();
+    let marker = swap.shadow_marker(table).await?;
+    if let Some(marker) = marker
+        .as_ref()
+        .filter(|m| m.prepared && m.retention.swapped_at_ms == record.swapped_at_ms)
+        && record.retain_until_ms != marker.retention.retain_until_ms
+    {
+        record.retain_until_ms = marker.retention.retain_until_ms;
+        if record.status == SwapStatus::Done {
+            store(config, &record).await?;
+        }
+    }
     if record.status == SwapStatus::Done {
         return Ok(Some(record));
     }
-    let marker = swap.shadow_marker(table).await?;
     if !swap_happened(&record, marker.as_ref()) {
         cancel.unseal();
         tracing::warn!(
@@ -255,7 +277,11 @@ impl SwapTarget for ReceiptSwap {
         };
         store(self.config.as_ref(), &record).await?;
         // An error here may still have committed; the marker tells the retry.
-        let receipt = self.inner.swap_shadow_at(table, swapped_at_ms).await?;
+        let receipt = dse_sink_doris::swap::with_swap_retention_deadline(
+            record.retain_until_ms,
+            self.inner.swap_shadow_at(table, swapped_at_ms),
+        )
+        .await?;
         record.status = SwapStatus::Done;
         record.live_rows = Some(receipt.live_rows_after_swap);
         record.backup_rows = Some(receipt.backup_rows_in_shadow);

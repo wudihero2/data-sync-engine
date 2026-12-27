@@ -8,7 +8,10 @@ use dse_core::meta_columns::MetaColumnNames;
 use dse_core::{CdcCaptureMode, CdcCaptureSpec};
 use dse_engine::TableSchema;
 use dse_sink_doris::Doris;
-use dse_sink_doris::ddl::{DdlOptions, DdlReport, ObjectState, TableDdl, UNIQUE_KEY_DIFF};
+use dse_sink_doris::ddl::{
+    DdlOptions, DdlReport, MERGE_ON_WRITE_DIFF, ObjectState, SEQUENCE_COLUMN_DIFF, TableDdl,
+    UNIQUE_KEY_DIFF,
+};
 use dse_source_oracle::{
     CdcColumnNames, CdcTimeColumnNames, SourceSchema, SourceSchemaOptions, TableMeta,
     TimeCaptureDstCheck, TimeCaptureOrderCheck,
@@ -332,6 +335,8 @@ pub fn check_identity_layout(
                 "UNIQUE KEY is ({}) but uk_cols resolve to ({})",
                 d.actual, d.expected
             ));
+        } else if matches!(d.what.as_str(), MERGE_ON_WRITE_DIFF | SEQUENCE_COLUMN_DIFF) {
+            problems.push(format!("{} requires {}", d.what, d.expected));
         } else if d.what == "type"
             && let Some(col) = d.column.as_deref()
             && overridden.iter().any(|o| o.eq_ignore_ascii_case(col))
@@ -829,6 +834,16 @@ mod identity_layout_tests {
             &source(false),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn bootstrap_refuses_missing_raw_semantics_with_no_column_diffs() {
+        for what in [UNIQUE_KEY_DIFF, MERGE_ON_WRITE_DIFF, SEQUENCE_COLUMN_DIFF] {
+            let mut missing = diff("raw.lot_hist", None, what);
+            missing.actual = "absent".into();
+            let report = report(ObjectState::Existing, vec![missing]);
+            assert!(check_identity_layout(&spec(), &report, &source(false)).is_err());
+        }
     }
 
     /// GO-07: a type difference on an overridden column is refused (the override would not

@@ -103,19 +103,41 @@ struct ActiveWorkLease {
     ora_slot: Option<dse_core::traits::Lease>,
     dor_slot: Option<dse_core::traits::Lease>,
     next_due: tokio::time::Instant,
+    expiry: tokio::sync::watch::Sender<tokio::time::Instant>,
 }
 
-type ActiveWorkLeases = Arc<std::sync::Mutex<BTreeMap<u64, ActiveWorkLease>>>;
+type WorkLeaseKey = (u64, dse_core::FencingToken);
+type ActiveWorkLeases = Arc<std::sync::Mutex<BTreeMap<WorkLeaseKey, ActiveWorkLease>>>;
+
+async fn work_lease_lost(mut expiry: tokio::sync::watch::Receiver<tokio::time::Instant>) {
+    loop {
+        let deadline = *expiry.borrow_and_update();
+        tokio::select! {
+            biased;
+            result = expiry.changed() => {
+                if result.is_err() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep_until(deadline) => return,
+        }
+    }
+}
 
 struct WorkLeaseReg {
     leases: ActiveWorkLeases,
     notify: Arc<tokio::sync::Notify>,
-    split_id: u64,
+    key: WorkLeaseKey,
+    expiry: tokio::sync::watch::Receiver<tokio::time::Instant>,
 }
 
 impl WorkLeaseReg {
+    fn is_current(&self) -> bool {
+        self.expiry.has_changed().is_ok() && *self.expiry.borrow() > tokio::time::Instant::now()
+    }
+
     fn clear_slots(&self) {
-        if let Some(entry) = lock_std(&self.leases).get_mut(&self.split_id) {
+        if let Some(entry) = lock_std(&self.leases).get_mut(&self.key) {
             entry.ora_slot = None;
             entry.dor_slot = None;
         }
@@ -124,7 +146,7 @@ impl WorkLeaseReg {
 
 impl Drop for WorkLeaseReg {
     fn drop(&mut self) {
-        lock_std(&self.leases).remove(&self.split_id);
+        lock_std(&self.leases).remove(&self.key);
         self.notify.notify_one();
     }
 }
@@ -256,6 +278,7 @@ impl RebalanceSettings {
 /// A `cdc_stream` item executing on this worker.
 #[derive(Debug, Clone)]
 struct RunningStream {
+    token: dse_core::FencingToken,
     table: String,
     started: Instant,
     handing_off: bool,
@@ -762,6 +785,8 @@ pub struct RunningWorker {
     scheduler_task: Option<JoinHandle<()>>,
     enumerator_task: Option<JoinHandle<()>>,
     reader_tasks: Vec<JoinHandle<()>>,
+    work_renewer_task: JoinHandle<()>,
+    abort_active_work: Arc<tokio::sync::Notify>,
 }
 
 impl RunningWorker {
@@ -1095,14 +1120,13 @@ impl RunningWorker {
         // the same item in a tight loop (one lease + one fail per round trip, and in k8s/s3
         // mode one leader snapshot write per fail) until another worker took it.
         let bounced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let abort_active_work = Arc::new(tokio::sync::Notify::new());
         let work_renewer_task = {
             let leases = Arc::clone(&active_work_leases);
             let notify = Arc::clone(&work_lease_notify);
             let streams = Arc::clone(&running_streams);
             let stores = Arc::clone(&stores);
             let executor = Arc::clone(&executor);
-            let shutdown = shutdown.clone();
-            let shutdown_notify = Arc::clone(&shutdown_notify);
             let lease_ttl = cfg.lease_ttl();
             let renew_interval = cfg.lease_renew_interval();
             let worker_id = cfg.worker_id.clone();
@@ -1112,7 +1136,7 @@ impl RunningWorker {
                 ACTIVE_WORK_LEASE_RENEWAL_TASKS.fetch_add(1, Ordering::SeqCst);
                 let _task_guard = WorkLeaseTaskGuard;
                 let per_call_timeout = (lease_ttl / 2).max(Duration::from_millis(500));
-                while !shutdown.is_shutdown() {
+                loop {
                     let now = tokio::time::Instant::now();
                     let (due, earliest) = {
                         let guard = lock_std(&leases);
@@ -1138,30 +1162,7 @@ impl RunningWorker {
                     };
 
                     if !due.is_empty() {
-                        // Concurrency slots renew one by one (a handful per worker); the
-                        // work leases, one per table, renew in set-based batches below.
-                        for (_, _, _, ora_l, dor_l) in &due {
-                            if shutdown.is_shutdown() {
-                                break;
-                            }
-                            if let Some(l) = ora_l {
-                                let _ = tokio::time::timeout(
-                                    per_call_timeout,
-                                    stores.concurrency_limiter.renew(l, lease_ttl),
-                                )
-                                .await;
-                            }
-                            if let Some(l) = dor_l {
-                                let _ = tokio::time::timeout(
-                                    per_call_timeout,
-                                    stores.concurrency_limiter.renew(l, lease_ttl),
-                                )
-                                .await;
-                            }
-                        }
-                        if shutdown.is_shutdown() {
-                            continue;
-                        }
+                        let renewal_started = tokio::time::Instant::now();
                         let batch: Vec<dse_core::traits::Lease> =
                             due.iter().map(|d| d.2.clone()).collect();
                         let statements =
@@ -1181,12 +1182,24 @@ impl RunningWorker {
                                 .collect(),
                             Err(_) => batch.iter().map(|_| None).collect(),
                         };
-                        for ((split_id, split_table, _, _, _), outcome) in
+                        let slots: Vec<_> = due
+                            .iter()
+                            .filter(|(_, _, _, ora, dor)| ora.is_some() || dor.is_some())
+                            .map(|(_, _, _, ora, dor)| (ora.clone(), dor.clone()))
+                            .collect();
+                        for ((split_id, split_table, lease, _, _), outcome) in
                             due.into_iter().zip(outcomes.drain(..))
                         {
+                            let key = (split_id, lease.token);
                             match outcome {
                                 Some(Ok(())) => {
-                                    if let Some(entry) = lock_std(&leases).get_mut(&split_id) {
+                                    if let Some(entry) = lock_std(&leases).get_mut(&key) {
+                                        entry.expiry.send_modify(|expiry| {
+                                            if *expiry > tokio::time::Instant::now() {
+                                                *expiry =
+                                                    (*expiry).max(renewal_started + lease_ttl);
+                                            }
+                                        });
                                         entry.next_due =
                                             tokio::time::Instant::now() + renew_interval;
                                     }
@@ -1200,11 +1213,12 @@ impl RunningWorker {
                                     // Already unregistered: the item completed or was handed
                                     // off while this renewal was in flight, so the rejection is
                                     // expected and nothing was lost (no DSE-006, no count).
-                                    if lock_std(&leases).remove(&split_id).is_none() {
+                                    if lock_std(&leases).remove(&key).is_none() {
                                         continue;
                                     }
                                     let was_stream = lock_std(&streams)
                                         .get_mut(&split_id)
+                                        .filter(|r| r.token == lease.token)
                                         .map(|r| r.lease_lost = true)
                                         .is_some();
                                     warn!(
@@ -1242,7 +1256,7 @@ impl RunningWorker {
                                         error = %e,
                                         "work item lease renew failed; retrying"
                                     );
-                                    if let Some(entry) = lock_std(&leases).get_mut(&split_id) {
+                                    if let Some(entry) = lock_std(&leases).get_mut(&key) {
                                         entry.next_due =
                                             tokio::time::Instant::now() + renew_interval;
                                     }
@@ -1254,11 +1268,29 @@ impl RunningWorker {
                                         table = %split_table,
                                         "work item lease renew timed out; retrying"
                                     );
-                                    if let Some(entry) = lock_std(&leases).get_mut(&split_id) {
+                                    if let Some(entry) = lock_std(&leases).get_mut(&key) {
                                         entry.next_due =
                                             tokio::time::Instant::now() + renew_interval;
                                     }
                                 }
+                            }
+                        }
+                        // Concurrency slots renew one by one (a handful per worker); the
+                        // work leases, one per table, renew in set-based batches below.
+                        for (ora_l, dor_l) in slots {
+                            if let Some(l) = &ora_l {
+                                let _ = tokio::time::timeout(
+                                    per_call_timeout,
+                                    stores.concurrency_limiter.renew(l, lease_ttl),
+                                )
+                                .await;
+                            }
+                            if let Some(l) = &dor_l {
+                                let _ = tokio::time::timeout(
+                                    per_call_timeout,
+                                    stores.concurrency_limiter.renew(l, lease_ttl),
+                                )
+                                .await;
                             }
                         }
                         continue;
@@ -1268,7 +1300,6 @@ impl RunningWorker {
                     tokio::select! {
                         _ = tokio::time::sleep_until(wake_at) => {}
                         _ = notify.notified() => {}
-                        _ = shutdown_notify.notified() => break,
                     }
                 }
             })
@@ -1314,6 +1345,7 @@ impl RunningWorker {
             let dor_limit = cfg.doris_concurrency_limit.max(1);
             let worker_id = cfg.worker_id.clone();
             let permits = Arc::new(tokio::sync::Semaphore::new(reader_count));
+            let abort_active_work = Arc::clone(&abort_active_work);
             let dispatcher = tokio::spawn(async move {
                 let mut active: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
@@ -1358,11 +1390,15 @@ impl RunningWorker {
                     }
 
                     let requested = batch_permits.len();
-                    let leased = match stores
-                        .work_queue
-                        .lease(&worker_id, requested, lease_ttl)
-                        .await
-                    {
+                    let leased_at = tokio::time::Instant::now();
+                    let leased = tokio::select! {
+                        _ = abort_active_work.notified() => {
+                            active.shutdown().await;
+                            return;
+                        }
+                        result = stores.work_queue.lease(&worker_id, requested, lease_ttl) => result,
+                    };
+                    let leased = match leased {
                         Ok(v) => v,
                         Err(e) => {
                             drop(batch_permits);
@@ -1394,6 +1430,28 @@ impl RunningWorker {
                         let work_lease_notify = Arc::clone(&dispatch_work_notify);
                         let non_cdc_failures = Arc::clone(&dispatch_failures);
                         let cancel_watcher = dispatch_cancel.clone();
+                        let key = (item.split.id, item.lease.token);
+                        let (expiry, expiry_rx) =
+                            tokio::sync::watch::channel(leased_at + lease_ttl);
+                        lock_std(&active_work_leases).insert(
+                            key,
+                            ActiveWorkLease {
+                                split_id: item.split.id,
+                                table: item.split.table.clone(),
+                                lease: item.lease.clone(),
+                                ora_slot: None,
+                                dor_slot: None,
+                                next_due: leased_at + renew_interval,
+                                expiry,
+                            },
+                        );
+                        work_lease_notify.notify_one();
+                        let lease_reg = WorkLeaseReg {
+                            leases: active_work_leases,
+                            notify: work_lease_notify,
+                            key,
+                            expiry: expiry_rx,
+                        };
                         active.spawn(async move {
                             let _permit = permit;
                             // Long-running CdcStream splits bound their own per-operation
@@ -1442,23 +1500,22 @@ impl RunningWorker {
                             let mut dor_slot = None;
                             if !is_cdc_stream {
                                 let acquired = loop {
-                                    if shutdown.is_shutdown() {
+                                    if shutdown.is_shutdown() || !lease_reg.is_current() {
                                         break false;
                                     }
                                     if cancelled_before_start() {
                                         break true;
                                     }
-                                    let ora = match stores
-                                        .concurrency_limiter
-                                        .acquire("oracle:default", &worker_id, ora_limit, lease_ttl)
-                                        .await
-                                    {
+                                    let ora = tokio::select! {
+                                        biased;
+                                        _ = work_lease_lost(lease_reg.expiry.clone()) => break false,
+                                        result = stores.concurrency_limiter.acquire(
+                                            "oracle:default", &worker_id, ora_limit, lease_ttl
+                                        ) => result,
+                                    };
+                                    let ora = match ora {
                                         Ok(Some(l)) => l,
                                         Ok(None) => {
-                                            let _ = stores
-                                                .work_queue
-                                                .renew(&item.lease, lease_ttl)
-                                                .await;
                                             tokio::time::sleep(poll_interval).await;
                                             continue;
                                         }
@@ -1468,11 +1525,14 @@ impl RunningWorker {
                                             continue;
                                         }
                                     };
-                                    match stores
-                                        .concurrency_limiter
-                                        .acquire("doris:default", &worker_id, dor_limit, lease_ttl)
-                                        .await
-                                    {
+                                    let doris = tokio::select! {
+                                        biased;
+                                        _ = work_lease_lost(lease_reg.expiry.clone()) => Err(Error::StaleToken),
+                                        result = stores.concurrency_limiter.acquire(
+                                            "doris:default", &worker_id, dor_limit, lease_ttl
+                                        ) => result,
+                                    };
+                                    match doris {
                                         Ok(Some(l)) => {
                                             ora_slot = Some(ora);
                                             dor_slot = Some(l);
@@ -1481,10 +1541,6 @@ impl RunningWorker {
                                         Ok(None) => {
                                             let _ =
                                                 stores.concurrency_limiter.release(&ora).await;
-                                            let _ = stores
-                                                .work_queue
-                                                .renew(&item.lease, lease_ttl)
-                                                .await;
                                             tokio::time::sleep(poll_interval).await;
                                         }
                                         Err(e) => {
@@ -1496,34 +1552,45 @@ impl RunningWorker {
                                     }
                                 };
                                 if !acquired {
-                                    let _ = stores.work_queue.fail(&item.lease, true).await;
+                                    if lease_reg.is_current() {
+                                        let _ = stores.work_queue.fail(&item.lease, true).await;
+                                    }
                                     return;
                                 }
                             }
 
-                            // Register in the shared worker-level work-lease renewal loop.
-                            lock_std(&active_work_leases).insert(
-                                item.split.id,
-                                ActiveWorkLease {
-                                    split_id: item.split.id,
-                                    table: item.split.table.clone(),
-                                    lease: item.lease.clone(),
-                                    ora_slot: ora_slot.clone(),
-                                    dor_slot: dor_slot.clone(),
-                                    next_due: tokio::time::Instant::now() + renew_interval,
-                                },
-                            );
-                            work_lease_notify.notify_one();
-                            let lease_reg = WorkLeaseReg {
-                                leases: Arc::clone(&active_work_leases),
-                                notify: Arc::clone(&work_lease_notify),
-                                split_id: item.split.id,
+                            if let Some(entry) = lock_std(&lease_reg.leases).get_mut(&lease_reg.key) {
+                                entry.ora_slot.clone_from(&ora_slot);
+                                entry.dor_slot.clone_from(&dor_slot);
+                            }
+                            let verified = if is_cdc_stream || cancelled_before_start() {
+                                lease_reg.is_current()
+                            } else {
+                                let renewal_started = tokio::time::Instant::now();
+                                let renewed = tokio::select! {
+                                    biased;
+                                    _ = work_lease_lost(lease_reg.expiry.clone()) => false,
+                                    result = stores.work_queue.renew(&item.lease, lease_ttl) => result.is_ok(),
+                                };
+                                if renewed && let Some(entry) = lock_std(&lease_reg.leases).get_mut(&lease_reg.key) {
+                                    entry.expiry.send_modify(|expiry| {
+                                        *expiry = (*expiry).max(renewal_started + lease_ttl);
+                                    });
+                                }
+                                renewed && lease_reg.is_current() && !shutdown.is_shutdown()
                             };
+                            if !verified {
+                                for slot in [&dor_slot, &ora_slot].into_iter().flatten() {
+                                    let _ = stores.concurrency_limiter.release(slot).await;
+                                }
+                                return;
+                            }
 
                             if is_cdc_stream {
                                 lock_std(&running_streams).insert(
                                     item.split.id,
                                     RunningStream {
+                                        token: item.lease.token,
                                         table: item.split.table.clone(),
                                         started: Instant::now(),
                                         handing_off: false,
@@ -1543,11 +1610,19 @@ impl RunningWorker {
                                 // Oracle sessions of this job report MODULE 'dse', ACTION
                                 // '<job kind>' and CLIENT_IDENTIFIER '<worker id>'.
                                 let label = SessionLabel::new(job_kind, &worker_id);
-                                with_session_label(
+                                let run = with_session_label(
                                     label,
                                     cancel_token.clone().scope(executor.execute_split(&item.split)),
-                                )
-                                .await
+                                );
+                                if is_cdc_stream {
+                                    run.await
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        _ = work_lease_lost(lease_reg.expiry.clone()) => Err(Error::StaleToken),
+                                        result = run => result,
+                                    }
+                                }
                             };
                             let job_elapsed = job_started.elapsed();
                             // Any failure after a cancel request ends the job as cancelled: it
@@ -1602,10 +1677,16 @@ impl RunningWorker {
                             drop(cancel_reg);
                             let drained_on_shutdown = shutdown.is_shutdown();
                             metrics.dec_jobs_running();
-                            let handed_off = is_cdc_stream
-                                && lock_std(&running_streams)
-                                    .remove(&item.split.id)
-                                    .is_some_and(|r| r.handing_off);
+                            let handed_off = if is_cdc_stream {
+                                let mut streams = lock_std(&running_streams);
+                                if streams.get(&item.split.id).is_some_and(|stream| stream.token == item.lease.token) {
+                                    streams.remove(&item.split.id).is_some_and(|stream| stream.handing_off)
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
 
                             lease_reg.clear_slots();
                             if let Some(ref l) = dor_slot {
@@ -1617,17 +1698,18 @@ impl RunningWorker {
 
                             match res {
                                 Ok(_) if is_cdc_stream && (drained_on_shutdown || handed_off) => {
-                                    drop(lease_reg);
                                     if let Err(error) = stores.work_queue.fail(&item.lease, true).await {
                                         warn!(worker_id = %worker_id, split_id = item.split.id, %error, "failed to requeue drained split");
                                     }
                                 }
                                 Ok(_) => {
-                                    drop(lease_reg);
                                     if !is_cdc_stream {
                                         lock_std(&non_cdc_failures).remove(&item.split.id);
                                     }
-                                    let _ = stores.work_queue.complete(&item.lease).await;
+                                    if let Err(error) = stores.work_queue.complete(&item.lease).await {
+                                        warn!(worker_id = %worker_id, split_id = item.split.id, %error, "split completion could not be recorded");
+                                        return;
+                                    }
                                     metrics.inc_splits_completed();
                                     metrics.observe_job_duration(job_kind, job_elapsed);
                                     metrics.record_job_last_success(
@@ -1688,7 +1770,6 @@ impl RunningWorker {
                                             tokio::time::sleep(step).await;
                                         }
                                     }
-                                    drop(lease_reg);
                                     let reason = (!retryable).then(|| e.to_string());
                                     let _ = stores
                                         .work_queue
@@ -1725,11 +1806,22 @@ impl RunningWorker {
                     }
                 }
 
-                // Wait for in-flight split tasks to drain cleanly (if shutdown deadline expires,
-                // aborting this dispatcher drops `active` and cancels every remaining task).
-                while active.join_next().await.is_some() {}
+                // Drain in-flight splits, or abort and join them before stopping renewal.
+                loop {
+                    tokio::select! {
+                        _ = abort_active_work.notified() => {
+                            active.shutdown().await;
+                            break;
+                        }
+                        joined = active.join_next() => {
+                            if joined.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                }
             });
-            vec![dispatcher, work_renewer_task, cancel_task]
+            vec![dispatcher, cancel_task]
         };
         let mut reader_tasks = reader_tasks;
         if rebalance.enabled {
@@ -1794,6 +1886,8 @@ impl RunningWorker {
             scheduler_task: Some(sched_task),
             enumerator_task: enum_task,
             reader_tasks,
+            work_renewer_task,
+            abort_active_work,
         })
     }
 
@@ -1858,6 +1952,7 @@ impl RunningWorker {
         let mut enum_task = self.enumerator_task.take();
         let mut reader_tasks = std::mem::take(&mut self.reader_tasks);
 
+        let mut dispatcher_pending = true;
         let drained_cleanly = tokio::time::timeout(deadline, async {
             if let Some(t) = enum_task.as_mut() {
                 let _ = t.await;
@@ -1868,6 +1963,7 @@ impl RunningWorker {
             while let Some(t) = reader_tasks.first_mut() {
                 let _ = t.await;
                 reader_tasks.remove(0);
+                dispatcher_pending = false;
             }
         })
         .await
@@ -1890,11 +1986,18 @@ impl RunningWorker {
                 t.abort();
                 let _ = t.await;
             }
+            self.abort_active_work.notify_one();
+            if dispatcher_pending && !reader_tasks.is_empty() {
+                let _ = reader_tasks.remove(0).await;
+            }
             for t in reader_tasks.drain(..) {
                 t.abort();
                 let _ = t.await;
             }
         }
+
+        self.work_renewer_task.abort();
+        let _ = self.work_renewer_task.await;
 
         // Release every held Enumerator lease so peer workers can take over immediately
         let leases_to_release: Vec<(String, EnumeratorLease)> = {
@@ -1951,6 +2054,7 @@ mod rebalance_tests {
                 (
                     i as u64,
                     RunningStream {
+                        token: 1,
                         table: format!("t{i}"),
                         started: now - Duration::from_secs(*age),
                         handing_off: false,

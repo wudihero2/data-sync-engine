@@ -762,6 +762,24 @@ impl DorisSwapTarget {
     }
 }
 
+tokio::task_local! {
+    static SWAP_RETENTION_DEADLINE_MS: u64;
+}
+
+/// Carry a job's deadline through the engine's object-safe swap interface.
+pub async fn with_swap_retention_deadline<T>(
+    deadline_ms: u64,
+    swap: impl std::future::Future<Output = T>,
+) -> T {
+    SWAP_RETENTION_DEADLINE_MS.scope(deadline_ms, swap).await
+}
+
+fn swap_retention_deadline(swapped_at_ms: u64, default: Duration) -> u64 {
+    SWAP_RETENTION_DEADLINE_MS
+        .try_with(|deadline| *deadline)
+        .unwrap_or_else(|_| dse_engine::traits::retention_deadline_ms(swapped_at_ms, default))
+}
+
 #[async_trait]
 impl SwapTarget for DorisSwapTarget {
     async fn prepare_shadow(&self, table: &str) -> Result<()> {
@@ -851,7 +869,7 @@ impl SwapTarget for DorisSwapTarget {
         let retention = BackupRetention {
             table: b.raw_table.clone(),
             swapped_at_ms,
-            retain_until_ms: swapped_at_ms + self.retention.as_millis() as u64,
+            retain_until_ms: swap_retention_deadline(swapped_at_ms, self.retention),
         };
         self.exec(comment_sql(&b, RawTarget::Shadow, &live_comment)?)
             .await?;
@@ -939,6 +957,29 @@ pub fn shadow_name(b: &TableBinding) -> Result<String> {
 mod tests {
     /// A configured partitioning the live table lacks (or a removed one) makes DataInit
     /// create the shadow from the configured DDL; a matching one keeps `CREATE TABLE LIKE`.
+    #[tokio::test]
+    async fn backup_marker_uses_the_job_deadline_instead_of_the_sink_default() {
+        let start = 1_000;
+        let deadline = start + 7 * 24 * 60 * 60 * 1_000;
+        let default = Duration::from_secs(72 * 60 * 60);
+        let marker = with_swap_retention_deadline(deadline, async {
+            backup_comment(&BackupRetention {
+                table: "orders".into(),
+                swapped_at_ms: start,
+                retain_until_ms: swap_retention_deadline(start, default),
+            })
+        })
+        .await;
+        assert_eq!(
+            parse_backup_comment(&marker).unwrap().retain_until_ms,
+            deadline
+        );
+        assert_eq!(
+            swap_retention_deadline(start, default),
+            start + 72 * 60 * 60 * 1_000
+        );
+    }
+
     #[test]
     fn shadow_relayout_only_when_partitioning_differs() {
         let part = ShadowLayout {

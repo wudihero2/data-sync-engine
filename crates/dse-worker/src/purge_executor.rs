@@ -438,7 +438,7 @@ impl PurgeJobExecutor {
             "Doris purge preview computed"
         );
         let report = doris
-            .execute_and_record_guard(&preview, &*self.config_store)
+            .execute_covered_and_record_guard(&preview, &req, &*self.config_store)
             .await?;
         self.emit_purge_done(
             &spec.table,
@@ -456,20 +456,37 @@ impl PurgeJobExecutor {
         let doris = self.doris.as_ref().ok_or_else(|| {
             Error::InvalidInput("DorisPurgeClient is not configured on this worker".into())
         })?;
-        let database = params
+        let binding = self.resolve_doris_binding(&spec.table).await;
+        let database = &binding.raw_db;
+        if params
             .extra
             .get("database")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                self.doris_targets
-                    .get(&spec.table)
-                    .map(|b| b.raw_db.clone())
-                    .or_else(|| self.default_raw_db.clone())
-            })
-            .unwrap_or_else(|| spec.table.clone());
-        let now = params.before_time.unwrap_or_else(Utc::now);
-        let report = doris.drop_expired_backups(&database, now).await?;
+            .is_some_and(|db| db.as_str() != Some(database))
+        {
+            return Err(Error::InvalidInput(
+                "backup cleanup database differs from the table binding".into(),
+            ));
+        }
+        let maintenance = self.maintenance.as_ref().ok_or_else(|| {
+            Error::InvalidInput("backup cleanup requires table maintenance leases".into())
+        })?;
+        let now = Utc::now();
+        let cutoff = params
+            .before_time
+            .map_or(now, |requested| requested.min(now));
+        let plan = doris
+            .preview_table_backup_cleanup(database, &binding.raw_table, cutoff)
+            .await?;
+        let report = doris
+            .execute_leased_backup_cleanup(
+                &plan,
+                cutoff,
+                maintenance.store.as_ref(),
+                &maintenance.owner,
+                maintenance.ttl,
+                |base| (base == binding.raw_table).then_some(spec.table.as_str()),
+            )
+            .await?;
         self.emit_purge_done(
             &spec.table,
             &format!("doris:{database}"),
@@ -707,8 +724,8 @@ impl JobExecutor for PurgeJobExecutor {
                     ) => Some(ClusterSlotGuard::acquire(cfg, DORIS_DDL_SCOPE, *limit).await?),
                     _ => None,
                 };
-                let maintenance = match &self.maintenance {
-                    Some(m) => {
+                let maintenance = match (&self.maintenance, &params.target) {
+                    (Some(m), target) if *target != PurgeTarget::Backup => {
                         match acquire_table_maintenance(
                             Arc::clone(&m.store),
                             &spec.table,
@@ -726,7 +743,7 @@ impl JobExecutor for PurgeJobExecutor {
                             }
                         }
                     }
-                    None => None,
+                    _ => None,
                 };
                 let result = match params.target {
                     PurgeTarget::Log => {

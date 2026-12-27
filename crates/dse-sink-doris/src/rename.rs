@@ -144,7 +144,6 @@ pub async fn rename_meta_columns(
     {
         tables.push((Layer::Raw, b.raw_db.clone(), b.shadow_table()));
     }
-    let mut conn = doris.sql.get_conn().await.map_err(err)?;
     let mut steps = Vec::new();
     let mut comments_fixed = Vec::new();
     let mut added = Vec::new();
@@ -161,7 +160,12 @@ pub async fn rename_meta_columns(
         {
             let applied = match (has(from), has(to)) {
                 (true, false) => {
-                    conn.query_drop(rename_sql(&qualified_name, from, to)?)
+                    doris
+                        .sql
+                        .get_conn()
+                        .await
+                        .map_err(err)?
+                        .query_drop(rename_sql(&qualified_name, from, to)?)
                         .await
                         .map_err(err)?;
                     true
@@ -190,34 +194,35 @@ pub async fn rename_meta_columns(
                 if now.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
                     continue;
                 }
-                let create: Option<(String, String)> = conn
-                    .query_first(format!("SHOW CREATE TABLE {qualified_name}"))
-                    .await
-                    .map_err(err)?;
-                if !create.is_some_and(|c| is_light_schema_change(&c.1)) {
-                    return Err(Error::InvalidInput(format!(
-                        "{db}.{table}: not a light schema change table; adding {name} \
+                let visible = add_and_wait_for_column(
+                    async {
+                        let mut conn = doris.sql.get_conn().await.map_err(err)?;
+                        let create: Option<(String, String)> = conn
+                            .query_first(format!("SHOW CREATE TABLE {qualified_name}"))
+                            .await
+                            .map_err(err)?;
+                        if !create.is_some_and(|c| is_light_schema_change(&c.1)) {
+                            return Err(Error::InvalidInput(format!(
+                                "{db}.{table}: not a light schema change table; adding {name} \
                          would rewrite the data, so it was not attempted"
-                    )));
-                }
-                let def = new_ddl.log_column(col).ok_or_else(|| {
-                    Error::InvalidInput(format!("{} is not a log column", col.key()))
-                })?;
-                conn.query_drop(add_column_sql(&qualified_name, &def)?)
-                    .await
-                    .map_err(err)?;
-                let mut visible = false;
-                for _ in 0..ADD_COLUMN_POLLS {
-                    if columns(doris, db, table)
-                        .await?
-                        .iter()
-                        .any(|c| c.name.eq_ignore_ascii_case(name))
-                    {
-                        visible = true;
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
+                            )));
+                        }
+                        let def = new_ddl.log_column(col).ok_or_else(|| {
+                            Error::InvalidInput(format!("{} is not a log column", col.key()))
+                        })?;
+                        conn.query_drop(add_column_sql(&qualified_name, &def)?)
+                            .await
+                            .map_err(err)?;
+                        Ok(())
+                    },
+                    || async {
+                        Ok(columns(doris, db, table)
+                            .await?
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(name)))
+                    },
+                )
+                .await?;
                 if !visible {
                     return Err(err(format!("{db}.{table}: column {name} did not appear")));
                 }
@@ -235,13 +240,19 @@ pub async fn rename_meta_columns(
             if let Some(c) = after.iter().find(|c| c.name.eq_ignore_ascii_case(name))
                 && !c.comment.starts_with(&tag)
             {
-                conn.query_drop(comment_sql(&qualified_name, name, &tag)?)
+                doris
+                    .sql
+                    .get_conn()
+                    .await
+                    .map_err(err)?
+                    .query_drop(comment_sql(&qualified_name, name, &tag)?)
                     .await
                     .map_err(err)?;
                 comments_fixed.push(format!("{db}.{table}.{name}"));
             }
         }
     }
+    let mut conn = doris.sql.get_conn().await.map_err(err)?;
     // raw_v filters on the is_deleted column by name: rebuild it from the new layout (only
     // when a name changed; adding a log column does not touch it).
     if !changes.is_empty() {
@@ -281,10 +292,45 @@ pub async fn rename_meta_columns(
     })
 }
 
+async fn add_and_wait_for_column<Add, Vis, VisFut>(add: Add, mut visible: Vis) -> Result<bool>
+where
+    Add: std::future::Future<Output = Result<()>>,
+    Vis: FnMut() -> VisFut,
+    VisFut: std::future::Future<Output = Result<bool>>,
+{
+    add.await?;
+    for _ in 0..ADD_COLUMN_POLLS {
+        if visible().await? {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dse_engine::testkit::{lot_schema, renamed_meta};
+
+    #[tokio::test]
+    async fn add_column_visibility_can_check_out_the_only_connection() {
+        let pool = tokio::sync::Semaphore::new(1);
+        assert!(
+            add_and_wait_for_column(
+                async {
+                    let _ddl_conn = pool.try_acquire().expect("DDL checkout");
+                    Ok(())
+                },
+                || async {
+                    let _metadata_conn = pool.try_acquire().expect("metadata checkout");
+                    Ok(true)
+                },
+            )
+            .await
+            .unwrap()
+        );
+    }
 
     #[test]
     fn rename_golden() {

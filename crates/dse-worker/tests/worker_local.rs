@@ -84,6 +84,159 @@ where
     }
 }
 
+struct ObservedWorkQueue {
+    local: Arc<Local>,
+    reject: bool,
+    renewals: AtomicU64,
+    renewal: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl WorkQueue for ObservedWorkQueue {
+    async fn enqueue(&self, split: Split) -> Result<()> {
+        self.local.enqueue(split).await
+    }
+
+    async fn lease(
+        &self,
+        worker: &str,
+        n: usize,
+        ttl: Duration,
+    ) -> Result<Vec<dse_core::traits::LeasedSplit>> {
+        self.local.lease(worker, n, ttl).await
+    }
+
+    async fn renew(&self, lease: &dse_core::traits::Lease, ttl: Duration) -> Result<()> {
+        self.renewals.fetch_add(1, Ordering::SeqCst);
+        self.renewal.notify_one();
+        if self.reject {
+            WorkQueue::fail(self.local.as_ref(), lease, false).await?;
+            return Err(Error::StaleToken);
+        }
+        WorkQueue::renew(self.local.as_ref(), lease, ttl).await
+    }
+
+    async fn complete(&self, lease: &dse_core::traits::Lease) -> Result<()> {
+        self.local.complete(lease).await
+    }
+
+    async fn fail(&self, lease: &dse_core::traits::Lease, retryable: bool) -> Result<()> {
+        self.local.fail(lease, retryable).await
+    }
+}
+
+struct SlowDrainExecutor {
+    started: tokio::sync::Notify,
+    complete: AtomicBool,
+}
+
+#[async_trait]
+impl JobExecutor for SlowDrainExecutor {
+    async fn execute_split(&self, _split: &Split) -> Result<u64> {
+        self.started.notify_one();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        self.complete.store(true, Ordering::SeqCst);
+        Ok(1)
+    }
+}
+
+async fn start_lease_test_worker(
+    executor: Arc<dyn JobExecutor>,
+    queue: Arc<ObservedWorkQueue>,
+) -> RunningWorker {
+    let mut cfg = test_worker_config("lease-test", vec![]);
+    cfg.lease_ttl_secs = 3;
+    cfg.oracle_concurrency_limit = 1;
+    let mut stores = WorkerStores::from_local(Arc::clone(&queue.local));
+    let alerts = WorkerAlertRouter::new(
+        ConfigRepo::new(stores.config_store.clone()),
+        vec![],
+        Arc::new(EnvSecretProvider::new()),
+    );
+    queue
+        .enqueue(Split {
+            id: 900,
+            job_id: 0,
+            table: "lease_test".into(),
+            partition: None,
+            payload: SplitPayload::Serial {
+                lower: Some(1),
+                upper: Some(1),
+            },
+            estimated_rows: Some(1),
+        })
+        .await
+        .unwrap();
+    stores.work_queue = queue;
+    RunningWorker::start(cfg, stores, executor, alerts)
+        .await
+        .unwrap()
+}
+
+fn lease_test_queue(reject: bool) -> Arc<ObservedWorkQueue> {
+    Arc::new(ObservedWorkQueue {
+        local: Arc::new(Local::default()),
+        reject,
+        renewals: AtomicU64::new(0),
+        renewal: tokio::sync::Notify::new(),
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejected_work_lease_prevents_execution_after_slot_wait() {
+    use dse_core::traits::ConcurrencyLimiter;
+    let queue = lease_test_queue(true);
+    let slot = ConcurrencyLimiter::acquire(
+        queue.local.as_ref(),
+        "oracle:default",
+        "holder",
+        1,
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let splits_done = Arc::new(AtomicU64::new(0));
+    let worker = start_lease_test_worker(
+        Arc::new(CountingExecutor {
+            splits_done: Arc::clone(&splits_done),
+            aimd_batch: None,
+        }),
+        Arc::clone(&queue),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), queue.renewal.notified())
+        .await
+        .unwrap();
+    ConcurrencyLimiter::release(queue.local.as_ref(), &slot)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(worker.shutdown().await.unwrap());
+    assert_eq!(splits_done.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_renews_a_draining_job_past_its_original_ttl() {
+    let queue = lease_test_queue(false);
+    let executor = Arc::new(SlowDrainExecutor {
+        started: tokio::sync::Notify::new(),
+        complete: AtomicBool::new(false),
+    });
+    let worker = start_lease_test_worker(executor.clone(), Arc::clone(&queue)).await;
+    tokio::time::timeout(Duration::from_secs(2), executor.started.notified())
+        .await
+        .unwrap();
+    let before = queue.renewals.load(Ordering::SeqCst);
+    assert!(worker.shutdown().await.unwrap());
+    assert!(executor.complete.load(Ordering::SeqCst));
+    assert!(queue.renewals.load(Ordering::SeqCst) >= before + 3);
+    assert_eq!(
+        queue.local.item_state(900).await.unwrap(),
+        Some(dse_core::traits::WorkItemState::Done)
+    );
+}
+
 #[tokio::test]
 async fn two_local_workers_hand_over_lease_on_graceful_shutdown_and_serve_http() {
     let local = Arc::new(Local::default());
