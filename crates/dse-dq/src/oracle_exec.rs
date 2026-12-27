@@ -14,9 +14,11 @@ use dse_core::{Error, Result};
 use dse_reconcile::{TimeBucketCount, TimeRange, TimeReconcileBinding};
 use dse_source_oracle::binds::{NTextBind, TextBind};
 use dse_source_oracle::config::quote_ident as quote_oracle_ident;
+use dse_source_oracle::metadata::fetch_table_metadata;
+use dse_source_oracle::planner::allow_unsampled_ntile_fallback;
 use dse_source_oracle::sql::{build_sample_block_ntile_sql, build_time_cdc_bucket_count_query};
 use dse_source_oracle::tz::oracle_timestamp_to_utc;
-use dse_source_oracle::{OracleConfig, OracleConnector};
+use dse_source_oracle::{DictResolver, OracleConfig, OracleConnector};
 use oracle::sql_type::ToSql;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -244,40 +246,50 @@ impl OracleDqClient {
 
             let bounds = self
                 .run_blocking(move |conn| {
-                    let mut sampled: Vec<i64> = Vec::new();
-                    if let Ok(rows) = conn.query(&sample_sql, &[&num_segments]) {
-                        for r in rows.flatten() {
-                            if let Ok(Some(v)) = r.get::<usize, Option<i64>>(0) {
-                                sampled.push(v);
+                    select_numeric_segment_bounds(
+                        || {
+                            let mut sampled: Vec<i64> = Vec::new();
+                            let rows = conn.query(&sample_sql, &[&num_segments]).ok()?;
+                            for r in rows.flatten() {
+                                if let Ok(Some(v)) = r.get::<usize, Option<i64>>(0) {
+                                    sampled.push(v);
+                                }
                             }
-                        }
-                    }
-                    sampled.sort_unstable();
-                    sampled.dedup();
-                    if sampled.len() > 1 {
-                        // The first bucket's minimum is not an internal split boundary.
-                        sampled.remove(0);
-                        return Ok(sampled);
-                    }
-                    let mut exact: Vec<i64> = Vec::new();
-                    let rows = conn
-                        .query(&exact_sql, &[&num_segments, &num_segments])
-                        .map_err(ora_err)?;
-                    for r in rows {
-                        let row = r.map_err(ora_err)?;
-                        if let Some(v) = row.get::<usize, Option<i64>>(0).map_err(ora_err)? {
-                            exact.push(v);
-                        }
-                    }
-                    exact.sort_unstable();
-                    exact.dedup();
-                    Ok(exact)
+                            Some(sampled)
+                        },
+                        || {
+                            fetch_table_metadata(
+                                conn,
+                                &DictResolver::new(),
+                                &owner,
+                                &table,
+                                chrono_tz::UTC,
+                            )
+                            .ok()
+                            .and_then(|meta| {
+                                (!meta.is_view).then_some(meta.stats.num_rows).flatten()
+                            })
+                        },
+                        || {
+                            let mut exact: Vec<i64> = Vec::new();
+                            let rows = conn
+                                .query(&exact_sql, &[&num_segments, &num_segments])
+                                .map_err(ora_err)?;
+                            for r in rows {
+                                let row = r.map_err(ora_err)?;
+                                if let Some(v) =
+                                    row.get::<usize, Option<i64>>(0).map_err(ora_err)?
+                                {
+                                    exact.push(v);
+                                }
+                            }
+                            Ok(exact)
+                        },
+                    )
                 })
                 .await?;
 
-            if !bounds.is_empty() {
-                return SegmentPlan::numeric_from_samples(col_name, &bounds);
-            }
+            return plan_numeric_segments_or_hash(col_name, &bounds, num_segments);
         }
 
         SegmentPlan::hash_buckets(num_segments)
@@ -499,4 +511,138 @@ impl OracleDqClient {
 
 fn bind_refs(values: &[i64]) -> Vec<&dyn ToSql> {
     values.iter().map(|value| value as &dyn ToSql).collect()
+}
+
+/// Resolve numeric UK segment cut points from `SAMPLE BLOCK` output, allowing an
+/// un-sampled exact `NTILE` fallback only when `estimated_rows()` affirmatively proves
+/// the table is within `MAX_UNSAMPLED_NTILE_ROWS`. When the row count is unknown (`None`,
+/// e.g. views or unanalyzed tables) or exceeds the threshold, returns an empty `Vec` so
+/// DQ stays on hash segmentation instead of running an unrestricted full-table sort.
+pub(crate) fn select_numeric_segment_bounds<FSample, FEst, FExact>(
+    sample_bounds: FSample,
+    estimated_rows: FEst,
+    exact_bounds: FExact,
+) -> Result<Vec<i64>>
+where
+    FSample: FnOnce() -> Option<Vec<i64>>,
+    FEst: FnOnce() -> Option<u64>,
+    FExact: FnOnce() -> Result<Vec<i64>>,
+{
+    if let Some(mut sampled) = sample_bounds() {
+        sampled.sort_unstable();
+        sampled.dedup();
+        if sampled.len() > 1 {
+            // The first bucket's minimum is not an internal split boundary.
+            sampled.remove(0);
+            return Ok(sampled);
+        }
+    }
+    if !allow_unsampled_ntile_fallback(estimated_rows()) {
+        return Ok(Vec::new());
+    }
+    let mut exact = exact_bounds()?;
+    exact.sort_unstable();
+    exact.dedup();
+    Ok(exact)
+}
+
+pub(crate) fn plan_numeric_segments_or_hash(
+    col_name: String,
+    bounds: &[i64],
+    num_segments: usize,
+) -> Result<SegmentPlan> {
+    if !bounds.is_empty() {
+        SegmentPlan::numeric_from_samples(col_name, bounds)
+    } else {
+        SegmentPlan::hash_buckets(num_segments)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dse_source_oracle::planner::MAX_UNSAMPLED_NTILE_ROWS;
+    use std::cell::Cell;
+
+    #[test]
+    fn dq_unknown_or_large_row_count_never_runs_exact_ntile_and_uses_hash_plan() {
+        // Audit #1 H4: when SAMPLE BLOCK fails (or is sparse) and estimated_rows is None
+        // (unknown) or above MAX_UNSAMPLED_NTILE_ROWS, DQ must NOT run exact NTILE and
+        // must stay on hash segmentation.
+        for est in [None, Some(MAX_UNSAMPLED_NTILE_ROWS + 1)] {
+            let exact_called = Cell::new(false);
+            let bounds = select_numeric_segment_bounds(
+                || None,
+                || est,
+                || {
+                    exact_called.set(true);
+                    Ok(vec![10, 20, 30])
+                },
+            )
+            .unwrap();
+            assert!(
+                !exact_called.get(),
+                "exact NTILE must not run for estimated_rows={est:?}"
+            );
+            assert!(bounds.is_empty());
+
+            let plan = plan_numeric_segments_or_hash("ID".into(), &bounds, 8).unwrap();
+            assert!(
+                matches!(plan, SegmentPlan::HashBuckets { .. }),
+                "expected hash fallback for estimated_rows={est:?}, got {plan:?}"
+            );
+        }
+
+        // Sparse sample with unknown row count also refuses exact NTILE.
+        let exact_called = Cell::new(false);
+        let bounds = select_numeric_segment_bounds(
+            || Some(vec![42]),
+            || None,
+            || {
+                exact_called.set(true);
+                Ok(vec![42])
+            },
+        )
+        .unwrap();
+        assert!(!exact_called.get());
+        assert!(bounds.is_empty());
+    }
+
+    #[test]
+    fn dq_small_known_table_allows_exact_ntile_and_good_sample_skips_stats() {
+        // Affirmatively small table may use exact NTILE when sample is sparse.
+        let exact_called = Cell::new(false);
+        let bounds = select_numeric_segment_bounds(
+            || Some(vec![1]),
+            || Some(500),
+            || {
+                exact_called.set(true);
+                Ok(vec![10, 20])
+            },
+        )
+        .unwrap();
+        assert!(exact_called.get());
+        assert_eq!(bounds, vec![10, 20]);
+        let plan = plan_numeric_segments_or_hash("ID".into(), &bounds, 4).unwrap();
+        assert!(matches!(plan, SegmentPlan::NumericRange { .. }));
+
+        // Good sample skips both stats lookup and exact NTILE.
+        let stats_called = Cell::new(false);
+        let exact_called = Cell::new(false);
+        let bounds = select_numeric_segment_bounds(
+            || Some(vec![1, 100, 200]),
+            || {
+                stats_called.set(true);
+                None
+            },
+            || {
+                exact_called.set(true);
+                Ok(vec![999])
+            },
+        )
+        .unwrap();
+        assert!(!stats_called.get());
+        assert!(!exact_called.get());
+        assert_eq!(bounds, vec![100, 200]);
+    }
 }

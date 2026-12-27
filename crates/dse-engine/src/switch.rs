@@ -118,20 +118,34 @@ pub async fn start_serial_before(
     schema: &TableSchema,
     t0_ms: i64,
 ) -> Result<u64> {
-    Ok(start_serial_and_first(source, schema, t0_ms).await?.0)
+    let pre_search_max = source
+        .max_serial_id(schema.table.as_str())
+        .await?
+        .unwrap_or(0);
+    Ok(
+        start_serial_and_first(source, schema, t0_ms, pre_search_max)
+            .await?
+            .0,
+    )
 }
 
 /// [`start_serial_before`] plus the first committed serial created at or after `t0_ms` (the
 /// new source's start serial), if any.
+///
+/// `pre_search_max` MUST be captured before calling `binary_search_serial_by_time`: when the
+/// search returns `None` (no qualifying row committed yet), reusing `pre_search_max` avoids a
+/// post-search `MAX` query that could leap over rows committed in the meantime.
 async fn start_serial_and_first(
     source: &dyn EngineSource,
     schema: &TableSchema,
     t0_ms: i64,
+    pre_search_max: u64,
 ) -> Result<(u64, Option<u64>)> {
     let table = schema.table.as_str();
     let Some(first) = source.binary_search_serial_by_time(table, t0_ms).await? else {
-        // Nothing committed at or after T0: everything visible is older.
-        return Ok((source.max_serial_id(table).await?.unwrap_or(0), None));
+        // Nothing committed at or after T0 during the search: reuse the pre-search barrier
+        // so rows committed after the search starts are never skipped.
+        return Ok((pre_search_max, None));
     };
     let hw = predecessor_of(source, schema, first).await?;
     Ok((hw, Some(first)))
@@ -236,7 +250,8 @@ pub async fn plan_switch(
     };
     let new_epoch = current.epoch.checked_add(1).ok_or(Error::Overflow)?;
     let switch_max_serial = new_source.max_serial_id(table).await?.unwrap_or(0);
-    let (start_serial_hw, first) = start_serial_and_first(new_source, schema, t0).await?;
+    let (start_serial_hw, first) =
+        start_serial_and_first(new_source, schema, t0, switch_max_serial).await?;
     // Q56: serials between the predecessor and the start serial were not committed at the
     // switch; they become a hole that is closed after `max_transaction_duration`.
     let switch_hole = first
@@ -461,5 +476,126 @@ mod tests {
         assert_eq!(rewind_start_ms(100_000, None, r), 90_000);
         assert_eq!(rewind_start_ms(100_000, Some(50_000), r), 40_000);
         assert_eq!(rewind_start_ms(100_000, Some(150_000), r), 90_000);
+    }
+
+    /// Audit #3 H4: when `binary_search_serial_by_time` returns `None` and a new row commits
+    /// immediately afterward, `plan_switch` and `start_serial_before` must NOT issue a fresh
+    /// post-search `MAX(SERIAL_ID)` that leaps past the newly committed row.
+    #[tokio::test]
+    async fn switch_none_search_uses_pre_search_max_and_never_skips_new_commit() {
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        struct RacingCommitSource {
+            max_serial: AtomicU64,
+            max_calls: AtomicUsize,
+            commit_on_search: u64,
+        }
+
+        #[async_trait]
+        impl EngineSource for RacingCommitSource {
+            fn source_name(&self) -> &str {
+                "ora_standby"
+            }
+            fn current_time_ms(&self) -> i64 {
+                100_000
+            }
+            fn open_reader(&self) -> Box<dyn dse_core::traits::Source> {
+                unreachable!("open_reader not used by plan_switch")
+            }
+            async fn plan_snapshot_splits(
+                &self,
+                _job_id: u64,
+                _table: &str,
+                _target_splits: usize,
+            ) -> Result<Vec<Split>> {
+                Ok(Vec::new())
+            }
+            async fn read_split_all(&self, _split: &Split) -> Result<Vec<RecordBatch>> {
+                Ok(Vec::new())
+            }
+            async fn max_serial_id(&self, _table: &str) -> Result<Option<u64>> {
+                self.max_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(self.max_serial.load(Ordering::SeqCst)))
+            }
+            async fn max_watermark(&self, _table: &str) -> Result<Option<i64>> {
+                Ok(None)
+            }
+            async fn binary_search_serial_by_time(
+                &self,
+                _table: &str,
+                _target_time_ms: i64,
+            ) -> Result<Option<u64>> {
+                // Simulate a row committing right as the search returns None: a subsequent
+                // MAX(SERIAL_ID) query would see `commit_on_search` and skip it.
+                self.max_serial
+                    .store(self.commit_on_search, Ordering::SeqCst);
+                Ok(None)
+            }
+            async fn reconcile_cdc_distinct_count(
+                &self,
+                _table: &str,
+                _from_serial: u64,
+                _to_serial: u64,
+            ) -> Result<u64> {
+                Ok(0)
+            }
+        }
+
+        let schema = crate::testkit::lot_schema("mfg__lot");
+        let current = TableCheckpointState {
+            source_name: "ora_primary".into(),
+            epoch: 1,
+            hw: 100,
+            holes: Vec::new(),
+            last_batch_id: 0,
+            applied_batch_id: 0,
+            apply_backlog: Vec::new(),
+            time_log_journal: Default::default(),
+            coverage_ms: Some(90_000),
+            incr_watermark_ms: None,
+            rewind_apply_barrier: None,
+            switch_hole: None,
+            switch_hole_audit: Vec::new(),
+            time_capture: None,
+            settle_window_secs: None,
+            hw_ts_micros_min: None,
+        };
+        let policy = RewindPolicy::new(Duration::from_secs(60), Duration::from_secs(30));
+
+        // 1. `plan_switch` reuses pre-search `switch_max_serial` (100), not post-search 105.
+        let src = RacingCommitSource {
+            max_serial: AtomicU64::new(100),
+            max_calls: AtomicUsize::new(0),
+            commit_on_search: 105,
+        };
+        let plan = plan_switch(
+            &current,
+            &schema,
+            &src,
+            policy,
+            RewindAnchor::Coverage(Some(90_000)),
+            100_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.switch_max_serial, 100);
+        assert_eq!(plan.start_serial_hw, 100);
+        assert_eq!(plan.next.hw, 100);
+        assert_eq!(
+            src.max_calls.load(Ordering::SeqCst),
+            1,
+            "plan_switch must not issue a post-search max_serial_id query"
+        );
+
+        // 2. `start_serial_before` also uses the pre-search max (100), not post-search 105.
+        let src2 = RacingCommitSource {
+            max_serial: AtomicU64::new(100),
+            max_calls: AtomicUsize::new(0),
+            commit_on_search: 105,
+        };
+        let hw = start_serial_before(&src2, &schema, 30_000).await.unwrap();
+        assert_eq!(hw, 100);
+        assert_eq!(src2.max_calls.load(Ordering::SeqCst), 1);
     }
 }

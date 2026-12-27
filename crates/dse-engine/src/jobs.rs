@@ -1355,6 +1355,7 @@ pub struct DataInitCdcSession {
     /// Shortfall seen by the pre-catch-up count check (see [`ShadowCheck`]).
     shadow_shortfall_rows: u64,
     dual_apply: Arc<Mutex<DualApplyState>>,
+    shadow_applied_batch_id: u64,
     swap_time_ms: Option<i64>,
     swap_receipt: Option<SwapReceipt>,
     retention: Option<BackupRetention>,
@@ -1385,6 +1386,7 @@ impl DataInitCdcSession {
             snapshot_rows: 0,
             shadow_shortfall_rows: 0,
             dual_apply: cdc.dual_apply_handle(),
+            shadow_applied_batch_id: 0,
             swap_time_ms: None,
             swap_receipt: None,
             retention: None,
@@ -1509,22 +1511,31 @@ impl DataInitCdcSession {
                     return Ok(self.phase);
                 }
                 // Apply all log batches up to max(cdc.last_batch_id, log.max_batch_id) with
-                // epoch == self.epoch & SERIAL_ID > P (covers batches from a crashed prior pod too).
+                // epoch == self.epoch & SERIAL_ID > P (covers batches from a crashed prior pod too),
+                // routed through bounded apply_range_capped so wide catch-up intervals are split
+                // into memory-bounded chunks rather than one unbounded INSERT .. SELECT.
                 let log_max = log_sink.max_batch_id(&self.cfg.table).await?;
                 let latest = cdc.last_batch_id().max(log_max);
-                if latest > 0 {
-                    raw_applier
-                        .apply_log_to_raw(&ApplyRequest {
-                            table: self.cfg.table.clone(),
-                            target: RawTarget::Shadow,
-                            batch_id_from: 1,
-                            batch_id_to: latest,
-                            epoch_filter: Some(self.epoch),
-                            min_serial_exclusive: Some(self.captured_p),
-                            job_id: self.cfg.job_id,
-                            key_bucket: None,
-                        })
-                        .await?;
+                let from_batch = self.shadow_applied_batch_id.saturating_add(1);
+                if latest >= from_batch {
+                    let req = ApplyRequest {
+                        table: self.cfg.table.clone(),
+                        target: RawTarget::Shadow,
+                        batch_id_from: from_batch,
+                        batch_id_to: latest,
+                        epoch_filter: Some(self.epoch),
+                        min_serial_exclusive: Some(self.captured_p),
+                        job_id: self.cfg.job_id,
+                        key_bucket: None,
+                    };
+                    crate::cdc::apply_range_capped(raw_applier, &req, cdc.apply_max_rows(), || {
+                        std::future::ready(dse_core::check_cancelled(&format!(
+                            "DataInit {} shadow catch-up",
+                            self.cfg.table
+                        )))
+                    })
+                    .await?;
+                    self.shadow_applied_batch_id = latest;
                 }
                 // Enable dual-apply so all subsequent CDC applies write to BOTH Live and Shadow
                 if let Ok(mut g) = self.dual_apply.lock() {
@@ -1559,28 +1570,43 @@ impl DataInitCdcSession {
                 }
 
                 // While holding exclusive gate, ensure Shadow has caught up to every batch
-                // in `log` (including any batch applied to Live by a crashed pod prior to restart)
-                // so zero user-visible regression can occur on swap!
+                // in `log` beyond `shadow_applied_batch_id` (bounded via `apply_range_capped`
+                // with lease/permit/cancel checks before each chunk) so zero user-visible
+                // regression can occur on swap!
                 let mut swap_started = false;
+                let mut final_applied_to = self.shadow_applied_batch_id;
                 let swap_res = async {
                     let log_max = log_sink.max_batch_id(&self.cfg.table).await?;
                     let latest_applied = cdc.applied_batch_id().max(log_max);
-                    if latest_applied > 0 {
-                        cdc.renew_lease().await?;
-                        permit.verify().await?;
-                        cdc.check_owner()?;
-                        raw_applier
-                            .apply_log_to_raw(&ApplyRequest {
-                                table: self.cfg.table.clone(),
-                                target: RawTarget::Shadow,
-                                batch_id_from: 1,
-                                batch_id_to: latest_applied,
-                                epoch_filter: Some(self.epoch),
-                                min_serial_exclusive: Some(self.captured_p),
-                                job_id: self.cfg.job_id,
-                                key_bucket: None,
-                            })
-                            .await?;
+                    let from_batch = self.shadow_applied_batch_id.saturating_add(1);
+                    if latest_applied >= from_batch {
+                        let req = ApplyRequest {
+                            table: self.cfg.table.clone(),
+                            target: RawTarget::Shadow,
+                            batch_id_from: from_batch,
+                            batch_id_to: latest_applied,
+                            epoch_filter: Some(self.epoch),
+                            min_serial_exclusive: Some(self.captured_p),
+                            job_id: self.cfg.job_id,
+                            key_bucket: None,
+                        };
+                        crate::cdc::apply_range_capped(
+                            raw_applier,
+                            &req,
+                            cdc.apply_max_rows(),
+                            || async {
+                                cdc.renew_lease().await?;
+                                permit.verify().await?;
+                                cdc.check_owner()?;
+                                cancel.check(&format!(
+                                    "DataInit {} final shadow catch-up",
+                                    self.cfg.table
+                                ))?;
+                                Ok(())
+                            },
+                        )
+                        .await?;
+                        final_applied_to = latest_applied;
                     }
 
                     cdc.renew_lease().await?;
@@ -1592,6 +1618,7 @@ impl DataInitCdcSession {
                     swap_target.swap_shadow(&self.cfg.table).await
                 }
                 .await;
+                self.shadow_applied_batch_id = final_applied_to;
                 if matches!(&swap_res, Err(Error::Cancelled(_))) {
                     self.abort();
                 } else if swap_started && let Ok(mut dual) = self.dual_apply.lock() {
@@ -1624,18 +1651,23 @@ impl DataInitCdcSession {
                     let permit = write_gate
                         .acquire_shared(&self.cfg.table, &self.cfg.worker_id)
                         .await?;
-                    let res = raw_applier
-                        .apply_log_to_raw(&ApplyRequest {
-                            table: self.cfg.table.clone(),
-                            target: RawTarget::Live,
-                            batch_id_from: min_b,
-                            batch_id_to: max_b,
-                            epoch_filter: Some(self.epoch),
-                            min_serial_exclusive: Some(self.captured_p),
-                            job_id: self.cfg.job_id,
-                            key_bucket: None,
-                        })
-                        .await;
+                    let req = ApplyRequest {
+                        table: self.cfg.table.clone(),
+                        target: RawTarget::Live,
+                        batch_id_from: min_b,
+                        batch_id_to: max_b,
+                        epoch_filter: Some(self.epoch),
+                        min_serial_exclusive: Some(self.captured_p),
+                        job_id: self.cfg.job_id,
+                        key_bucket: None,
+                    };
+                    let res = crate::cdc::apply_range_capped(
+                        raw_applier,
+                        &req,
+                        cdc.apply_max_rows(),
+                        || std::future::ready(permit.guard().check()),
+                    )
+                    .await;
                     let _ = permit.release().await;
                     res?;
                     self.rewind_batches_replayed = batch_ids.len();
@@ -2133,8 +2165,19 @@ mod watermark_seq_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::completed_prefix_end;
+    use super::{DataInitCdcConfig, DataInitCdcSession, DataInitPhase, completed_prefix_end};
+    use crate::cdc::{CdcStreamConfig, CdcStreamJob, DualApplyState};
+    use crate::fakes::{FakeDoris, FakeOracle};
+    use crate::runtime::{PauseController, ShutdownSignal};
+    use crate::traits::{ApplyReceipt, ApplyRequest, RawApplier, RawTarget};
+    use crate::write_gate::WriteGate;
+    use crate::{ManualClock, MemoryNotifier};
+    use async_trait::async_trait;
+    use dse_coord_local::Local;
+    use dse_core::Result;
     use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// GA-C1: the watermark may only cover the contiguous prefix of completed windows.
     #[test]
@@ -2146,5 +2189,160 @@ mod tests {
         assert_eq!(completed_prefix_end(&windows, &done(&[2, 3])), None);
         assert_eq!(completed_prefix_end(&windows, &done(&[])), None);
         assert_eq!(completed_prefix_end(&[], &done(&[])), None);
+    }
+
+    struct RecordingApplier {
+        inner: Arc<FakeDoris>,
+        recorded: Mutex<Vec<ApplyRequest>>,
+    }
+
+    #[async_trait]
+    impl RawApplier for RecordingApplier {
+        async fn apply_log_to_raw(&self, req: &ApplyRequest) -> Result<ApplyReceipt> {
+            self.recorded.lock().unwrap().push(req.clone());
+            self.inner.apply_log_to_raw(req).await
+        }
+
+        async fn count_log_rows(&self, req: &ApplyRequest) -> Result<Option<u64>> {
+            self.inner.count_log_rows(req).await
+        }
+    }
+
+    /// Audit #3 H9: CDC DataInit shadow catch-up must split wide retained log intervals into
+    /// bounded chunks via `apply_range_capped` instead of issuing one unbounded apply, and
+    /// `ReadyToSwap` must only apply the delta beyond `shadow_applied_batch_id`.
+    #[tokio::test]
+    async fn datainit_shadow_catchup_splits_wide_range_into_bounded_chunks() {
+        let table = "mfg__lot_h9";
+        let schema = crate::testkit::lot_schema(table);
+        let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+        let coord = Arc::new(Local::new(Arc::clone(&clock) as _));
+        let oracle = FakeOracle::new("ora_a", Arc::clone(&clock) as _);
+        let doris = FakeDoris::new();
+        let applier = Arc::new(RecordingApplier {
+            inner: Arc::clone(&doris),
+            recorded: Mutex::new(Vec::new()),
+        });
+        let notifier = Arc::new(MemoryNotifier::new());
+        let pause = PauseController::new();
+        let shutdown = ShutdownSignal::new();
+        let write_gate = WriteGate::new(
+            Arc::clone(&coord) as _,
+            Arc::clone(&coord) as _,
+            Arc::clone(&notifier) as _,
+            Arc::clone(&clock) as _,
+            4,
+            Duration::from_secs(30),
+        );
+        let dual_apply = Arc::new(Mutex::new(DualApplyState::default()));
+
+        let mut cdc_cfg = CdcStreamConfig::default_for(schema, "w1");
+        cdc_cfg.apply_max_rows = 10;
+        cdc_cfg.trigger.max_rows = 5;
+        cdc_cfg.trigger.max_wait = Duration::ZERO;
+        cdc_cfg.checkpoint_interval = Duration::ZERO;
+        let mut cdc = CdcStreamJob::start(
+            cdc_cfg,
+            Arc::clone(&coord) as _,
+            Arc::clone(&oracle) as _,
+            Arc::clone(&doris) as _,
+            Arc::clone(&doris) as _,
+            Arc::clone(&coord) as _,
+            Arc::clone(&coord) as _,
+            write_gate.clone(),
+            Arc::clone(&notifier) as _,
+            pause,
+            shutdown,
+            Arc::clone(&clock) as _,
+            dual_apply,
+        )
+        .await
+        .unwrap()
+        .expect("cdc stream should acquire lease");
+
+        // Seed 5 initial rows and sync them through CDC so P = 5.
+        for i in 1..=5 {
+            oracle.insert(table, format!("INIT_{i}"), i * 10).unwrap();
+        }
+        cdc.step_once(false).await.unwrap();
+
+        // Begin DataInit (captures P = 5).
+        let mut session = DataInitCdcSession::begin(
+            DataInitCdcConfig {
+                table: table.into(),
+                worker_id: "w1".into(),
+                job_id: 77,
+                target_splits: 2,
+                drain_timeout: Duration::from_secs(5),
+                rewind_window: Duration::from_secs(0),
+                backup_retention: Duration::from_secs(60),
+            },
+            &cdc,
+            oracle.as_ref(),
+            doris.as_ref(),
+        )
+        .await
+        .unwrap();
+
+        // Insert 40 CDC rows (> apply_max_rows = 10) across multiple batches while snapshotting.
+        for i in 1..=40 {
+            oracle
+                .insert(table, format!("CDC_{i:02}"), i * 100)
+                .unwrap();
+            if i % 8 == 0 {
+                clock.advance(Duration::from_secs(1));
+                cdc.step_once(false).await.unwrap();
+            }
+        }
+        clock.advance(Duration::from_secs(1));
+        cdc.step_once(false).await.unwrap();
+
+        // Drive Snapshotting -> CatchUp -> ReadyToSwap -> PostSwapRewind -> Done.
+        let mut steps = 0;
+        while !session.is_done() {
+            steps += 1;
+            assert!(steps < 32, "DataInit did not converge");
+            let phase = session
+                .advance_step(
+                    &cdc,
+                    oracle.as_ref(),
+                    doris.as_ref(),
+                    doris.as_ref(),
+                    applier.as_ref(),
+                    doris.as_ref(),
+                    &write_gate,
+                    clock.as_ref(),
+                )
+                .await
+                .unwrap();
+            if phase == DataInitPhase::CatchUp {
+                clock.advance(Duration::from_secs(1));
+                cdc.step_once(false).await.unwrap();
+            }
+        }
+
+        let recorded = applier.recorded.lock().unwrap().clone();
+        let shadow_calls: Vec<_> = recorded
+            .iter()
+            .filter(|r| r.target == RawTarget::Shadow)
+            .collect();
+        assert!(
+            shadow_calls.len() > 1,
+            "expected wide shadow catch-up to be split into multiple bounded chunks, got {shadow_calls:?}"
+        );
+        assert!(
+            shadow_calls.iter().all(|r| r.key_bucket.is_some()),
+            "expected every wide shadow catch-up chunk to carry a key_bucket bound, got {shadow_calls:?}"
+        );
+        // Every chunk covered the same wide batch window without a redundant full re-apply in ReadyToSwap.
+        let total_buckets = shadow_calls[0].key_bucket.unwrap().1 as usize;
+        assert_eq!(
+            shadow_calls.len(),
+            total_buckets,
+            "ReadyToSwap must not re-apply already-caught-up batches when no new batches arrived"
+        );
+
+        // Final Live table has all 5 initial rows + all 40 CDC rows = 45 rows.
+        assert_eq!(doris.raw_v(table).len(), 45);
     }
 }

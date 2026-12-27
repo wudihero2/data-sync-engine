@@ -15,10 +15,14 @@ impl<T: Ord> Chunk<T> {
         }
     }
 }
-pub fn from_samples<T: Ord + Clone>(samples: &[T], include_null: bool) -> Result<Vec<Chunk<T>>> {
-    if samples.windows(2).any(|w| w[0] > w[1]) {
-        return Err(Error::InvalidInput("samples must be sorted".into()));
-    }
+/// Build gapless half-open chunks from boundaries that are already ordered in the
+/// source database's native comparison order (e.g. Oracle `AL16UTF16` or legacy charset
+/// binary order, which can differ from Rust UTF-8 `Ord`). Deduplicates consecutive
+/// duplicates only without re-sorting.
+pub fn from_ordered_samples<T: PartialEq + Clone>(
+    samples: &[T],
+    include_null: bool,
+) -> Vec<Chunk<T>> {
     let mut boundaries = samples.to_vec();
     boundaries.dedup();
     let mut chunks = Vec::new();
@@ -34,7 +38,14 @@ pub fn from_samples<T: Ord + Clone>(samples: &[T], include_null: bool) -> Result
     if include_null {
         chunks.push(Chunk::Null);
     }
-    Ok(chunks)
+    chunks
+}
+
+pub fn from_samples<T: Ord + Clone>(samples: &[T], include_null: bool) -> Result<Vec<Chunk<T>>> {
+    if samples.windows(2).any(|w| w[0] > w[1]) {
+        return Err(Error::InvalidInput("samples must be sorted".into()));
+    }
+    Ok(from_ordered_samples(samples, include_null))
 }
 #[cfg(test)]
 mod tests {

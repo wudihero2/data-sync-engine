@@ -550,6 +550,10 @@ impl CdcStreamJob {
         self.applied_batch_id
     }
 
+    pub fn apply_max_rows(&self) -> u64 {
+        self.cfg.apply_max_rows
+    }
+
     pub fn aimd_batch_size(&self) -> u64 {
         self.aimd.size()
     }

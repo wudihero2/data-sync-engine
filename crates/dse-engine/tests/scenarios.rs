@@ -2594,6 +2594,10 @@ async fn datainit_cdc_refuses_swap_after_exclusive_grant_expires_in_catchup() {
     h.oracle.insert("lot_hist", "A", 1).unwrap();
     cdc.step_once(false).await.unwrap();
     let mut di = di_ready_to_swap(&h, &mut cdc, 125).await;
+    // Commit a new delta after CatchUp so ReadyToSwap must run its final shadow catch-up
+    // under the exclusive gate (where ExpireGateDuringCatchup expires the grant).
+    h.oracle.insert("lot_hist", "B", 2).unwrap();
+    cdc.step_once(false).await.unwrap();
     let gate = WriteGate::new(
         Arc::clone(&h.coord) as _,
         Arc::clone(&h.coord) as _,

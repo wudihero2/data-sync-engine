@@ -12,7 +12,7 @@ use crate::metadata::{
 };
 use crate::sql::{BindValue, build_index_ffs_ntile_sql, build_sample_block_ntile_sql};
 use crate::types::{OracleColumnType, OracleRowId};
-use dse_core::chunking::{Chunk, from_samples};
+use dse_core::chunking::{Chunk, from_ordered_samples, from_samples};
 use dse_core::{Error, Result, Split, SplitPayload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -388,9 +388,11 @@ pub fn effective_snapshot_splits(
 }
 
 /// Whether an un-sampled full-table `NTILE` fallback is safe for a planning unit.
-/// Refuses when `est_rows > MAX_UNSAMPLED_NTILE_ROWS` (1,000,000) to avoid multi-GB TEMP sorts.
+/// Requires an affirmative row estimate `<= MAX_UNSAMPLED_NTILE_ROWS` (1,000,000);
+/// unknown/absent statistics (`None`, e.g. views or unanalyzed tables) are refused
+/// to avoid multi-GB TEMP sorts.
 pub fn allow_unsampled_ntile_fallback(est_rows: Option<u64>) -> bool {
-    est_rows.is_none_or(|n| n <= MAX_UNSAMPLED_NTILE_ROWS)
+    est_rows.is_some_and(|n| n <= MAX_UNSAMPLED_NTILE_ROWS)
 }
 
 /// Proportionally allocate `total_chunks` across `partitions` by `num_rows`.
@@ -650,7 +652,22 @@ impl OrderedKey {
     }
 }
 
-/// Convert sorted index boundaries into half-open `Split`s PLUS a `SplitPayload::Null` chunk.
+/// Drop the first bucket minimum (so the first split stays unbounded below) and
+/// deduplicate consecutive equal cuts while preserving Oracle's native column
+/// comparison order (NEVER re-sorting strings in Rust UTF-8 byte order, which
+/// disagrees with Oracle `AL16UTF16` and legacy character sets).
+pub fn normalize_native_index_boundaries(mut keys: Vec<OrderedKey>) -> Vec<OrderedKey> {
+    if keys.len() > 1 {
+        keys.remove(0);
+    } else {
+        keys.clear();
+    }
+    keys.dedup();
+    keys
+}
+
+/// Convert index boundaries (already in Oracle's native comparison order) into
+/// half-open `Split`s PLUS a `SplitPayload::Null` chunk.
 pub fn build_index_splits(
     job_id: u64,
     table_label: &str,
@@ -660,7 +677,7 @@ pub fn build_index_splits(
     estimated_total_rows: Option<u64>,
     next_split_id: &mut u64,
 ) -> Result<Vec<Split>> {
-    let chunks = from_samples(boundaries, true)?;
+    let chunks = from_ordered_samples(boundaries, true);
     let range_count = chunks
         .iter()
         .filter(|c| matches!(c, Chunk::Range { .. }))
@@ -871,7 +888,7 @@ fn plan_single_unit(
             },
             method,
         ) => {
-            let mut keys = match method {
+            let keys = match method {
                 ChunkMethod::Extents => {
                     return Err(Error::InvalidInput(
                         "extents method applies only to ROWID chunking".into(),
@@ -922,7 +939,7 @@ fn plan_single_unit(
                             if !allow_unsampled_ntile_fallback(est_rows) {
                                 return Err(Error::InvalidInput(format!(
                                     "refusing un-sampled full-table NTILE fallback on {}.{} \
-                                     (estimated rows {:?} > {}): {sample_err}",
+                                     (estimated rows {:?}, max {}): {sample_err}",
                                     meta.owner, meta.table_name, est_rows, MAX_UNSAMPLED_NTILE_ROWS
                                 )));
                             }
@@ -944,13 +961,7 @@ fn plan_single_unit(
                 }
             };
 
-            if keys.len() > 1 {
-                keys.remove(0);
-            } else {
-                keys.clear();
-            }
-            keys.sort();
-            keys.dedup();
+            let keys = normalize_native_index_boundaries(keys);
             let mut splits = build_index_splits(
                 req.job_id,
                 &req.table_label,
@@ -1587,6 +1598,91 @@ mod tests {
         assert_eq!(
             effective_snapshot_splits(4, Some(10_000_000), DEFAULT_MAX_ROWS_PER_SPLIT),
             MIN_AUTO_SNAPSHOT_SPLITS
+        );
+    }
+
+    #[test]
+    fn unknown_row_count_refuses_unsampled_ntile_fallback() {
+        // Audit #1 H4: unknown/absent statistics (`None`, e.g. views or unanalyzed tables)
+        // must never be treated as safe for an unrestricted full-table NTILE sort.
+        assert!(!allow_unsampled_ntile_fallback(None));
+        assert!(allow_unsampled_ntile_fallback(Some(0)));
+        assert!(allow_unsampled_ntile_fallback(Some(
+            MAX_UNSAMPLED_NTILE_ROWS
+        )));
+        assert!(!allow_unsampled_ntile_fallback(Some(
+            MAX_UNSAMPLED_NTILE_ROWS + 1
+        )));
+    }
+
+    #[test]
+    fn index_splits_preserve_oracle_al16utf16_string_cut_order() {
+        // Audit #1 H2: In Oracle AL16UTF16 binary order, U+20BB7 ("𠮷", UTF-16 D842 DFB7)
+        // precedes U+FF01 ("！", UTF-16 FF01), whereas in Rust UTF-8 order "𠮷" > "！".
+        assert!(
+            "𠮷" > "！",
+            "sanity check: UTF-8 order inverts AL16UTF16 order"
+        );
+
+        // Simulated Oracle NTILE output (bucket 1 min + internal cuts in AL16UTF16 order),
+        // including consecutive duplicate cuts.
+        let raw_oracle_cuts = vec![
+            OrderedKey::String("A".into()),
+            OrderedKey::String("𠮷".into()),
+            OrderedKey::String("𠮷".into()),
+            OrderedKey::String("！".into()),
+        ];
+        let internal = normalize_native_index_boundaries(raw_oracle_cuts);
+        assert_eq!(
+            internal,
+            vec![
+                OrderedKey::String("𠮷".into()),
+                OrderedKey::String("！".into()),
+            ]
+        );
+
+        let mut next_id = 1;
+        let splits = build_index_splits(
+            7,
+            "mfg__nchar_iot",
+            None,
+            "N_KEY",
+            &internal,
+            Some(300),
+            &mut next_id,
+        )
+        .unwrap();
+
+        assert_eq!(splits.len(), 4);
+        assert_eq!(
+            splits[0].payload,
+            SplitPayload::Index {
+                column: "N_KEY".into(),
+                lower: None,
+                upper: Some(json!("𠮷")),
+            }
+        );
+        assert_eq!(
+            splits[1].payload,
+            SplitPayload::Index {
+                column: "N_KEY".into(),
+                lower: Some(json!("𠮷")),
+                upper: Some(json!("！")),
+            }
+        );
+        assert_eq!(
+            splits[2].payload,
+            SplitPayload::Index {
+                column: "N_KEY".into(),
+                lower: Some(json!("！")),
+                upper: None,
+            }
+        );
+        assert_eq!(
+            splits[3].payload,
+            SplitPayload::Null {
+                column: "N_KEY".into(),
+            }
         );
     }
 }
