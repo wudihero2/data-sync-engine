@@ -19,12 +19,11 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -577,7 +576,50 @@ impl Default for DeliveryPolicy {
 
 struct GuardState {
     seen_dedup: HashMap<String, Instant>,
+    in_flight_dedup: HashSet<String>,
     sent_timestamps: VecDeque<Instant>,
+    in_flight_rate: usize,
+}
+
+struct GuardReservation<'a> {
+    state: &'a StdMutex<GuardState>,
+    dedup_key: Option<String>,
+    rate_reserved: bool,
+    committed: bool,
+}
+
+impl GuardReservation<'_> {
+    fn commit(mut self, sent_at: Instant, record_dedup: bool, record_rate: bool) {
+        self.committed = true;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = self.dedup_key.take() {
+            st.in_flight_dedup.remove(&key);
+            if record_dedup {
+                st.seen_dedup.insert(key, sent_at);
+            }
+        }
+        if self.rate_reserved {
+            st.in_flight_rate = st.in_flight_rate.saturating_sub(1);
+        }
+        if record_rate {
+            st.sent_timestamps.push_back(sent_at);
+        }
+    }
+}
+
+impl Drop for GuardReservation<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = self.dedup_key.take() {
+            st.in_flight_dedup.remove(&key);
+        }
+        if self.rate_reserved {
+            st.in_flight_rate = st.in_flight_rate.saturating_sub(1);
+        }
+    }
 }
 
 /// Wraps any [`RichNotifier`] with severity filtering, alert deduplication, per-channel sliding
@@ -585,7 +627,7 @@ struct GuardState {
 pub struct GuardedNotifier {
     inner: Arc<dyn RichNotifier>,
     policy: DeliveryPolicy,
-    state: Mutex<GuardState>,
+    state: StdMutex<GuardState>,
 }
 
 impl GuardedNotifier {
@@ -593,9 +635,11 @@ impl GuardedNotifier {
         Self {
             inner,
             policy,
-            state: Mutex::new(GuardState {
+            state: StdMutex::new(GuardState {
                 seen_dedup: HashMap::new(),
+                in_flight_dedup: HashSet::new(),
                 sent_timestamps: VecDeque::new(),
+                in_flight_rate: 0,
             }),
         }
     }
@@ -613,19 +657,23 @@ impl RichNotifier for GuardedNotifier {
         }
 
         let now = Instant::now();
-        {
-            let mut st = self.state.lock().await;
+        let reservation = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             // Prune expired dedup keys
             if !self.policy.dedup_window.is_zero() {
                 let win = self.policy.dedup_window;
                 st.seen_dedup
                     .retain(|_, ts| now.saturating_duration_since(*ts) < win);
-                if st.seen_dedup.contains_key(&event.dedup_key) {
+                if st.seen_dedup.contains_key(&event.dedup_key)
+                    || st.in_flight_dedup.contains(&event.dedup_key)
+                {
                     return Ok(DeliveryOutcome::Deduplicated);
                 }
             }
             // Prune expired rate-limit timestamps
-            if self.policy.rate_limit_max > 0 && !self.policy.rate_limit_window.is_zero() {
+            let rate_enabled =
+                self.policy.rate_limit_max > 0 && !self.policy.rate_limit_window.is_zero();
+            if rate_enabled {
                 let win = self.policy.rate_limit_window;
                 while let Some(&front) = st.sent_timestamps.front() {
                     if now.saturating_duration_since(front) >= win {
@@ -634,11 +682,27 @@ impl RichNotifier for GuardedNotifier {
                         break;
                     }
                 }
-                if st.sent_timestamps.len() >= self.policy.rate_limit_max {
+                if st.sent_timestamps.len() + st.in_flight_rate >= self.policy.rate_limit_max {
                     return Ok(DeliveryOutcome::RateLimited);
                 }
             }
-        }
+            // Reserve in-flight dedup key and rate-limit slot before network I/O.
+            let dedup_key = if !self.policy.dedup_window.is_zero() {
+                st.in_flight_dedup.insert(event.dedup_key.clone());
+                Some(event.dedup_key.clone())
+            } else {
+                None
+            };
+            if rate_enabled {
+                st.in_flight_rate += 1;
+            }
+            GuardReservation {
+                state: &self.state,
+                dedup_key,
+                rate_reserved: rate_enabled,
+                committed: false,
+            }
+        };
 
         let max_attempts = self.policy.max_attempts.max(1);
         let mut backoff = self.policy.initial_backoff;
@@ -647,14 +711,11 @@ impl RichNotifier for GuardedNotifier {
         for attempt in 1..=max_attempts {
             match self.inner.send_alert(event).await {
                 Ok(_) => {
-                    let sent_at = Instant::now();
-                    let mut st = self.state.lock().await;
-                    if !self.policy.dedup_window.is_zero() {
-                        st.seen_dedup.insert(event.dedup_key.clone(), sent_at);
-                    }
-                    if self.policy.rate_limit_max > 0 {
-                        st.sent_timestamps.push_back(sent_at);
-                    }
+                    reservation.commit(
+                        Instant::now(),
+                        !self.policy.dedup_window.is_zero(),
+                        self.policy.rate_limit_max > 0,
+                    );
                     return Ok(DeliveryOutcome::Sent { attempts: attempt });
                 }
                 Err(e) => {
@@ -801,6 +862,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+    use tokio::sync::Mutex;
 
     #[derive(Clone)]
     struct RecordedWebhook {
@@ -1296,5 +1358,96 @@ mod tests {
             0,
             "webhook client must never follow redirects to internal endpoints"
         );
+    }
+
+    #[tokio::test]
+    async fn guarded_notifier_reserves_in_flight_dedup_and_rate_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        struct GateNotifier {
+            calls: AtomicUsize,
+            started: Notify,
+            release: Notify,
+        }
+
+        #[async_trait]
+        impl RichNotifier for GateNotifier {
+            fn channel_name(&self) -> &str {
+                "gate"
+            }
+            async fn send_alert(&self, _event: &AlertEvent) -> Result<DeliveryOutcome> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(DeliveryOutcome::Sent { attempts: 1 })
+            }
+        }
+
+        // 1. Concurrent identical alerts: second is deduplicated while first is in flight.
+        let gate = Arc::new(GateNotifier {
+            calls: AtomicUsize::new(0),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let guarded = Arc::new(GuardedNotifier::new(
+            Arc::clone(&gate) as _,
+            DeliveryPolicy {
+                min_severity: AlertSeverity::Info,
+                max_attempts: 1,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                dedup_window: Duration::from_secs(60),
+                rate_limit_max: 10,
+                rate_limit_window: Duration::from_secs(60),
+            },
+        ));
+        let ev = AlertEvent::custom("DSE-001", AlertSeverity::Critical, "dq", "diff");
+        let g1 = Arc::clone(&guarded);
+        let ev1 = ev.clone();
+        let h1 = tokio::spawn(async move { g1.send_alert(&ev1).await });
+        gate.started.notified().await;
+
+        let out2 = guarded.send_alert(&ev).await.unwrap();
+        assert_eq!(out2, DeliveryOutcome::Deduplicated);
+        gate.release.notify_one();
+        assert_eq!(
+            h1.await.unwrap().unwrap(),
+            DeliveryOutcome::Sent { attempts: 1 }
+        );
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+
+        // 2. Concurrent distinct alerts hitting rate_limit_max = 1: second is rate-limited in flight.
+        let gate2 = Arc::new(GateNotifier {
+            calls: AtomicUsize::new(0),
+            started: Notify::new(),
+            release: Notify::new(),
+        });
+        let guarded2 = Arc::new(GuardedNotifier::new(
+            Arc::clone(&gate2) as _,
+            DeliveryPolicy {
+                min_severity: AlertSeverity::Info,
+                max_attempts: 1,
+                initial_backoff: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                dedup_window: Duration::ZERO,
+                rate_limit_max: 1,
+                rate_limit_window: Duration::from_secs(60),
+            },
+        ));
+        let g2 = Arc::clone(&guarded2);
+        let ev_a = AlertEvent::custom("DSE-003", AlertSeverity::Warning, "lag-a", "a");
+        let ev_b = AlertEvent::custom("DSE-003", AlertSeverity::Warning, "lag-b", "b");
+        let h2 = tokio::spawn(async move { g2.send_alert(&ev_a).await });
+        gate2.started.notified().await;
+
+        let out_b = guarded2.send_alert(&ev_b).await.unwrap();
+        assert_eq!(out_b, DeliveryOutcome::RateLimited);
+        gate2.release.notify_one();
+        assert_eq!(
+            h2.await.unwrap().unwrap(),
+            DeliveryOutcome::Sent { attempts: 1 }
+        );
+        assert_eq!(gate2.calls.load(Ordering::SeqCst), 1);
     }
 }

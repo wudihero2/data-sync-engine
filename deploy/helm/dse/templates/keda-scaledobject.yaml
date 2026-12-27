@@ -21,7 +21,7 @@ spec:
       metadata:
         serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
         metricName: dse_work_queue_backlog
-        query: {{ default (printf "max(dse_work_queue_depth{namespace=\"%s\",state=\"pending\"})" .Release.Namespace) .Values.keda.query | quote }}
+        query: {{ default (printf "max(dse_work_queue_depth{namespace=\"%s\",release=\"%s\",state=\"pending\"})" .Release.Namespace .Release.Name) .Values.keda.query | quote }}
         threshold: {{ .Values.keda.backlogThreshold | quote }}
         activationThreshold: {{ .Values.keda.activationThreshold | quote }}
       {{- if .Values.keda.authenticationRef.enabled }}
@@ -33,7 +33,7 @@ spec:
       metadata:
         serverAddress: {{ .Values.keda.prometheusServerAddress | quote }}
         metricName: dse_table_lag_seconds
-        query: {{ default (printf "max(dse_table_lag_seconds{namespace=\"%s\"})" .Release.Namespace) .Values.keda.cdcLag.query | quote }}
+        query: {{ default (printf "max(dse_table_lag_seconds{namespace=\"%s\",release=\"%s\"})" .Release.Namespace .Release.Name) .Values.keda.cdcLag.query | quote }}
         threshold: {{ .Values.keda.cdcLag.threshold | quote }}
         activationThreshold: {{ .Values.keda.cdcLag.activationThreshold | quote }}
       {{- if .Values.keda.authenticationRef.enabled }}

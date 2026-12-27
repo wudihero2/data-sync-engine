@@ -21,4 +21,22 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.coordination.k8s.rpcPort }}
+    {{- if or .Values.monitoring.podMonitor.enabled .Values.monitoring.networkPolicy.enabled }}
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.worker.healthPort }}
+      {{- if or .Values.monitoring.networkPolicy.namespaceSelector .Values.monitoring.networkPolicy.podSelector }}
+      from:
+        - {{- if .Values.monitoring.networkPolicy.namespaceSelector }}
+          namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.monitoring.networkPolicy.namespaceSelector | nindent 14 }}
+          {{- end }}
+          {{- if .Values.monitoring.networkPolicy.podSelector }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.monitoring.networkPolicy.podSelector | nindent 14 }}
+          {{- end }}
+      {{- end }}
+    {{- end }}
 {{- end }}

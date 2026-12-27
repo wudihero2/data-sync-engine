@@ -4,52 +4,60 @@ tests:
   - name: healthy tables, workers, server, leader and stages
     interval: 1m
     input_series:
-      - {series: 'dse_table_lag_seconds{table="orders"}', values: '30x65'}
-      - {series: 'dse_table_suspect_holes{table="orders"}', values: '0x65'}
-      - {series: 'dse_table_holes{table="orders"}', values: '10x65'}
-      - {series: 'dse_switch_hole_open_seconds{table="orders"}', values: '120x65'}
-      - {series: 'dse_worker_heartbeat_age_seconds{worker="w1"}', values: '3x65'}
-      - {series: 'dse_worker_heartbeat_age_seconds{worker="w2"}', values: '5x65'}
-      - {series: 'dse_worker_splits_total{worker="w1",outcome="failed"}', values: '5x65'}
-      - {series: 'dse_worker_lease_lost_total{worker="w1"}', values: '7x65'}
-      - {series: 'dse_write_guard_lost_total', values: '4x65'}
-      - {series: 'dse_stale_token_total', values: '3x65'}
-      - {series: 'dse_work_queue_backlog', values: '0x65'}
-      - {series: 'dse_leader{mode="k8s"}', values: '1x65'}
-      - {series: 'dse_dq_status{table="orders",check="count"}', values: '1x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="30"}', values: '0+10x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="60"}', values: '0+10x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="+Inf"}', values: '0+10x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="5"}', values: '0+10x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="30"}', values: '0+10x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="+Inf"}', values: '0+10x65'}
+      - {series: 'dse_table_lag_seconds{namespace="dse",release="dse",table="orders"}', values: '30x65'}
+      - {series: 'dse_table_suspect_holes{namespace="dse",release="dse",table="orders"}', values: '0x65'}
+      - {series: 'dse_table_holes{namespace="dse",release="dse",table="orders"}', values: '10x65'}
+      - {series: 'dse_switch_hole_open_seconds{namespace="dse",release="dse",table="orders"}', values: '120x65'}
+      - {series: 'dse_worker_heartbeat_age_seconds{namespace="dse",release="dse",worker="w1"}', values: '3x65'}
+      - {series: 'dse_worker_heartbeat_age_seconds{namespace="dse",release="dse",worker="w2"}', values: '5x65'}
+      - {series: 'dse_worker_splits_total{namespace="dse",release="dse",worker="w1",outcome="failed"}', values: '5x65'}
+      - {series: 'dse_worker_lease_lost_total{namespace="dse",release="dse",worker="w1"}', values: '7x65'}
+      - {series: 'dse_write_guard_lost_total{namespace="dse",release="dse"}', values: '4x65'}
+      - {series: 'dse_stale_token_total{namespace="dse",release="dse"}', values: '3x65'}
+      - {series: 'dse_work_queue_backlog{namespace="dse",release="dse"}', values: '0x65'}
+      - {series: 'dse_leader{namespace="dse",release="dse",mode="k8s"}', values: '1x65'}
+      - {series: 'dse_dq_status{namespace="dse",release="dse",table="orders",check="count"}', values: '1x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="oracle_permit_wait",le="30"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="oracle_permit_wait",le="60"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="oracle_permit_wait",le="+Inf"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="wait_visible",le="5"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="wait_visible",le="30"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="wait_visible",le="+Inf"}', values: '0+10x65'}
+      # A failing unrelated release in the same namespace must not fire alerts for release="dse".
+      - {series: 'dse_table_lag_seconds{namespace="dse",release="other",table="orders"}', values: '4200x65'}
+      - {series: 'dse_dq_status{namespace="dse",release="other",table="orders",check="count"}', values: '2x65'}
     promql_expr_test:
       - expr: ALERTS
         eval_time: 65m
         exp_samples: []
 
   # A single stale worker and no backlog metric exercise both missing-series alerts.
+  # Healthy workers and server from another release in the same namespace must not mask them.
   - name: persistent failures after every lookback and hold period
     interval: 1m
     input_series:
-      - {series: 'dse_table_lag_seconds{table="orders"}', values: '4200x65'}
-      - {series: 'dse_table_suspect_holes{table="orders"}', values: '2x65'}
-      - {series: 'dse_table_holes{table="orders"}', values: '150x65'}
-      - {series: 'dse_switch_hole_open_seconds{table="orders"}', values: '4800x65'}
-      - {series: 'dse_worker_heartbeat_age_seconds{worker="w1"}', values: '90x65'}
-      - {series: 'dse_worker_splits_total{worker="w1",outcome="failed"}', values: '0+1x65'}
-      - {series: 'dse_worker_lease_lost_total{worker="w1"}', values: '0+1x65'}
-      - {series: 'dse_write_guard_lost_total', values: '0+1x65'}
-      - {series: 'dse_stale_token_total', values: '0x65'}
-      - {series: 'dse_leader{mode="k8s"}', values: '1x65'}
-      - {series: 'dse_dq_status{table="orders",check="count"}', values: '2x65'}
-      - {series: 'dse_dq_status{table="orders",check="checksum"}', values: '4x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="30"}', values: '0x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="60"}', values: '0+10x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="oracle_permit_wait",le="+Inf"}', values: '0+10x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="5"}', values: '0x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="30"}', values: '0+10x65'}
-      - {series: 'dse_stage_seconds_bucket{stage="wait_visible",le="+Inf"}', values: '0+10x65'}
+      - {series: 'dse_table_lag_seconds{namespace="dse",release="dse",table="orders"}', values: '4200x65'}
+      - {series: 'dse_table_suspect_holes{namespace="dse",release="dse",table="orders"}', values: '2x65'}
+      - {series: 'dse_table_holes{namespace="dse",release="dse",table="orders"}', values: '150x65'}
+      - {series: 'dse_switch_hole_open_seconds{namespace="dse",release="dse",table="orders"}', values: '4800x65'}
+      - {series: 'dse_worker_heartbeat_age_seconds{namespace="dse",release="dse",worker="w1"}', values: '90x65'}
+      - {series: 'dse_worker_splits_total{namespace="dse",release="dse",worker="w1",outcome="failed"}', values: '0+1x65'}
+      - {series: 'dse_worker_lease_lost_total{namespace="dse",release="dse",worker="w1"}', values: '0+1x65'}
+      - {series: 'dse_write_guard_lost_total{namespace="dse",release="dse"}', values: '0+1x65'}
+      - {series: 'dse_stale_token_total{namespace="dse",release="dse"}', values: '0x65'}
+      - {series: 'dse_leader{namespace="dse",release="dse",mode="k8s"}', values: '1x65'}
+      - {series: 'dse_dq_status{namespace="dse",release="dse",table="orders",check="count"}', values: '2x65'}
+      - {series: 'dse_dq_status{namespace="dse",release="dse",table="orders",check="checksum"}', values: '4x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="oracle_permit_wait",le="30"}', values: '0x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="oracle_permit_wait",le="60"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="oracle_permit_wait",le="+Inf"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="wait_visible",le="5"}', values: '0x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="wait_visible",le="30"}', values: '0+10x65'}
+      - {series: 'dse_stage_seconds_bucket{namespace="dse",release="dse",stage="wait_visible",le="+Inf"}', values: '0+10x65'}
+      # Healthy sibling release in the same namespace must not mask missing workers or server.
+      - {series: 'dse_worker_heartbeat_age_seconds{namespace="dse",release="other",worker="o1"}', values: '3x65'}
+      - {series: 'dse_worker_heartbeat_age_seconds{namespace="dse",release="other",worker="o2"}', values: '3x65'}
+      - {series: 'dse_work_queue_backlog{namespace="dse",release="other"}', values: '0x65'}
     promql_expr_test:
       - expr: ALERTS{alertstate="firing"}
         eval_time: 65m
@@ -70,7 +78,7 @@ tests:
             value: 1
           - labels: 'ALERTS{alertname="DseWorkerMissing",alertstate="firing",severity="critical"}'
             value: 1
-          - labels: 'ALERTS{alertname="DseServerMetricsAbsent",alertstate="firing",severity="critical"}'
+          - labels: 'ALERTS{alertname="DseServerMetricsAbsent",alertstate="firing",namespace="dse",release="dse",severity="critical"}'
             value: 1
           - labels: 'ALERTS{alertname="DseSwitchHoleNotClosed",alertstate="firing",severity="warning",table="orders"}'
             value: 1

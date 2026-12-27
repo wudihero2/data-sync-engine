@@ -320,11 +320,17 @@ pub async fn clear_cancel(
     .await
 }
 
+/// Rotating maintenance cursor `(requested_at, job_id)` so repeated [`prune_cancel_records`]
+/// passes advance past older live entries instead of starving newer orphaned cancel records.
+static ORPHAN_PRUNE_CURSOR: Mutex<Option<(DateTime<Utc>, u64)>> = Mutex::new(None);
+
 /// Periodic maintenance (server session pruner): drop resolved records older than the
 /// retention and, given the work queue, mark `moot` the `requested` records whose job is no
-/// longer active (done, failed or gone; at most [`CANCEL_ORPHAN_CHECKS_PER_PASS`] oldest ones
-/// past [`CANCEL_ORPHAN_GRACE`], one keyed `item_state` read each). One `get` of the map; a
-/// write only if something changed. Returns how many records were dropped or resolved.
+/// longer active (done, failed or gone; at most [`CANCEL_ORPHAN_CHECKS_PER_PASS`] per pass past
+/// [`CANCEL_ORPHAN_GRACE`], rotating fairly across all eligible records, one keyed `item_state`
+/// read each). Individual lookup errors are skipped so one transient failure does not abort the
+/// pass. One `get` of the map; a write only if something changed. Returns how many records were
+/// dropped or resolved.
 pub async fn prune_cancel_records(
     store: &dyn ConfigStore,
     queue: Option<&dyn WorkQueue>,
@@ -339,17 +345,41 @@ pub async fn prune_cancel_records(
             .filter(|r| r.state == CancelState::Requested && r.requested_at <= cutoff)
             .collect();
         pending.sort_by_key(|r| (r.requested_at, r.job_id));
-        for r in pending.into_iter().take(CANCEL_ORPHAN_CHECKS_PER_PASS) {
-            match queue.item_state(r.job_id).await {
-                Ok(None | Some(WorkItemState::Done | WorkItemState::Failed)) => {
-                    orphans.insert(r.job_id, r.requested_at);
+        if !pending.is_empty() {
+            let cursor = *ORPHAN_PRUNE_CURSOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let start = match cursor {
+                Some(c) => {
+                    let idx = pending.partition_point(|r| (r.requested_at, r.job_id) <= c);
+                    if idx >= pending.len() { 0 } else { idx }
                 }
-                Ok(Some(WorkItemState::Pending | WorkItemState::Leased)) => {}
-                Err(e) => {
-                    tracing::warn!(job_id = r.job_id, error = %e, "cancel maintenance: work item state unknown; retrying next pass");
-                    break;
+                None => 0,
+            };
+            let mut last_seen = cursor;
+            for r in pending[start..]
+                .iter()
+                .chain(&pending[..start])
+                .take(CANCEL_ORPHAN_CHECKS_PER_PASS)
+            {
+                last_seen = Some((r.requested_at, r.job_id));
+                match queue.item_state(r.job_id).await {
+                    Ok(None | Some(WorkItemState::Done | WorkItemState::Failed)) => {
+                        orphans.insert(r.job_id, r.requested_at);
+                    }
+                    Ok(Some(WorkItemState::Pending | WorkItemState::Leased)) => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            job_id = r.job_id,
+                            error = %e,
+                            "cancel maintenance: work item state unknown; skipping record"
+                        );
+                    }
                 }
             }
+            *ORPHAN_PRUNE_CURSOR
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = last_seen;
         }
     }
     for _ in 0..CANCEL_WRITE_ATTEMPTS {
@@ -1118,5 +1148,112 @@ mod tests {
             BatchIncrParams::default()
         ))));
         assert!(cancel_stops_before_start(&qsplit(1)));
+    }
+
+    /// Audit #6 M7: >100 older live pending cancel requests must not starve newer orphaned
+    /// records, and individual lookup errors must be skipped instead of aborting the pass.
+    #[tokio::test]
+    async fn rotating_prune_cleans_newer_orphans_past_live_prefix_and_skips_lookup_errors() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = Local::default();
+        let queue = Local::default();
+        let now = at();
+        let old = now - chrono::Duration::minutes(30);
+
+        let live_count = (CANCEL_ORPHAN_CHECKS_PER_PASS + 25) as u64; // 125 older live jobs
+        let orphan_start = 1000u64;
+        let orphan_count = 15u64;
+
+        let mut m = Records::new();
+        for id in 1..=live_count {
+            queue.enqueue(qsplit(id)).await.unwrap();
+            let mut r = resolved(id, old + chrono::Duration::seconds(id as i64));
+            r.state = CancelState::Requested;
+            r.resolved_at = None;
+            m.insert(id, r);
+        }
+        for offset in 0..orphan_count {
+            let id = orphan_start + offset;
+            let mut r = resolved(
+                id,
+                old + chrono::Duration::seconds((live_count + 10 + offset) as i64),
+            );
+            r.state = CancelState::Requested;
+            r.resolved_at = None;
+            m.insert(id, r);
+        }
+        seed(&store, &m).await;
+
+        struct FlakyQueue<'a> {
+            q: &'a Local,
+            fail_id: u64,
+            fail_once: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkQueue for FlakyQueue<'_> {
+            async fn enqueue(&self, s: dse_core::Split) -> Result<()> {
+                self.q.enqueue(s).await
+            }
+            async fn lease(
+                &self,
+                w: &str,
+                n: usize,
+                ttl: Duration,
+            ) -> Result<Vec<dse_core::traits::LeasedSplit>> {
+                self.q.lease(w, n, ttl).await
+            }
+            async fn renew(&self, l: &dse_core::traits::Lease, ttl: Duration) -> Result<()> {
+                self.q.renew(l, ttl).await
+            }
+            async fn complete(&self, l: &dse_core::traits::Lease) -> Result<()> {
+                self.q.complete(l).await
+            }
+            async fn fail(&self, l: &dse_core::traits::Lease, r: bool) -> Result<()> {
+                self.q.fail(l, r).await
+            }
+            async fn rerun(&self, id: u64) -> Result<()> {
+                self.q.rerun(id).await
+            }
+            async fn item_state(&self, id: u64) -> Result<Option<WorkItemState>> {
+                if id == self.fail_id && self.fail_once.swap(false, Ordering::SeqCst) {
+                    return Err(Error::Backend("transient lookup error".into()));
+                }
+                self.q.item_state(id).await
+            }
+        }
+
+        // Fail once on an early orphan id so we also prove lookup errors skip instead of aborting.
+        let flaky = FlakyQueue {
+            q: &queue,
+            fail_id: orphan_start + 2,
+            fail_once: AtomicBool::new(true),
+        };
+
+        // Total eligible records = 140 (> 100). Rotating passes must inspect every record and
+        // resolve all 15 newer orphans (including the one that hit a transient lookup error).
+        let mut total_resolved = 0usize;
+        for _ in 0..4 {
+            total_resolved += prune_cancel_records(&store, Some(&flaky), now)
+                .await
+                .unwrap();
+            if total_resolved == orphan_count as usize {
+                break;
+            }
+        }
+        assert_eq!(
+            total_resolved, orphan_count as usize,
+            "rotating prune passes must resolve all newer orphans despite >100 older live jobs"
+        );
+
+        let (_, map) = load_all(&store).await.unwrap();
+        for id in 1..=live_count {
+            assert_eq!(map[&id].state, CancelState::Requested, "live job {id}");
+        }
+        for offset in 0..orphan_count {
+            let id = orphan_start + offset;
+            assert_eq!(map[&id].state, CancelState::Moot, "orphan job {id}");
+        }
     }
 }
