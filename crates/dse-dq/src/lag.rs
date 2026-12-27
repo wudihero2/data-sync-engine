@@ -620,28 +620,34 @@ mod tests {
             TimeBucketCount {
                 bucket_key_micros: m0,
                 count: 10,
+                rowid_digest: 0,
             },
             TimeBucketCount {
                 bucket_key_micros: m1,
                 count: 20,
+                rowid_digest: 0,
             },
             TimeBucketCount {
                 bucket_key_micros: m2,
                 count: 5,
+                rowid_digest: 0,
             },
         ];
         let dor_lag = vec![
             TimeBucketCount {
                 bucket_key_micros: m0,
                 count: 10,
+                rowid_digest: 0,
             },
             TimeBucketCount {
                 bucket_key_micros: m1,
                 count: 20,
+                rowid_digest: 0,
             },
             TimeBucketCount {
                 bucket_key_micros: m2,
                 count: 2,
+                rowid_digest: 0,
             },
         ];
         let (st, sum) = classify_time_cdc_vs_log(&ora, &dor_lag, 60, &pos, false, 100);
@@ -663,14 +669,17 @@ mod tests {
             TimeBucketCount {
                 bucket_key_micros: m0,
                 count: 9,
+                rowid_digest: 0,
             },
             TimeBucketCount {
                 bucket_key_micros: m1,
                 count: 20,
+                rowid_digest: 0,
             },
             TimeBucketCount {
                 bucket_key_micros: m2,
                 count: 5,
+                rowid_digest: 0,
             },
         ];
         let (st, sum) = classify_time_cdc_vs_log(&ora, &dor_diff, 60, &pos, false, 100);

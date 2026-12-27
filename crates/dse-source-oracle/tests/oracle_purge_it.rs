@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use dse_core::Result;
 use dse_core::traits::SecretProvider;
 use dse_source_oracle::{
-    CdcColumnNames, OracleClient, OracleConfig, OracleConnector, PartitionAction, PurgeGuards,
-    PurgeMethod, PurgeRequest, SourceSchema, SourceSchemaOptions, purge::ResolvedMethod,
+    CdcColumnNames, OracleClient, OracleConfig, OracleConnector, PurgeGuards, PurgeMethod,
+    PurgeRequest, SourceSchema, SourceSchemaOptions, purge::ResolvedMethod,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -186,105 +186,48 @@ async fn partition_purge_respects_holes_jobs_and_fresh_guards() {
         "{err}"
     );
 
-    // 2. An active DataInit low watermark at 3 blocks every partition.
+    // Serial purge has independent age and serial predicates, including on
+    // a table range-partitioned by created-at.
     req.guards = guards(31, &[], &[3]);
     let plan = reader.purge_preview(&s, &req).await.unwrap();
-    assert_eq!(plan.method, ResolvedMethod::Partition);
+    assert_eq!(plan.method, ResolvedMethod::Delete);
     assert_eq!(plan.safe_bound.bound, 3);
-    assert_eq!(plan.estimated_rows, 0);
-    assert!(
-        plan.partitions
-            .iter()
-            .all(|p| matches!(p.action, PartitionAction::Skip { .. }))
-    );
+    assert_eq!(plan.estimated_rows, 2);
 
-    // 3. The open hole at 18 is the bound: P_INIT (range section) is truncated,
-    //    the 2026-01-01 interval partition dropped, 2026-01-02 kept.
     req.method = PurgeMethod::DropPartition;
     req.guards = guards(31, &[18], &[]);
     let plan = reader.purge_preview(&s, &req).await.unwrap();
-    println!("{}", plan.summary());
+    assert_eq!(plan.method, ResolvedMethod::Delete);
     assert_eq!(plan.safe_bound.bound, 18);
-    assert_eq!(plan.estimated_rows, 15);
-    let acts: Vec<(&str, &PartitionAction)> = plan
-        .partitions
-        .iter()
-        .map(|p| (p.stats.name.as_str(), &p.action))
-        .collect();
-    assert_eq!(acts[0], ("P_INIT", &PartitionAction::Truncate));
-    assert_eq!(acts[1].1, &PartitionAction::Drop);
-    assert!(matches!(acts[2].1, PartitionAction::Skip { reason } if reason.contains("safe bound")));
-    assert!(matches!(
-        acts.last().unwrap().1,
-        PartitionAction::Skip { .. }
-    ));
-    // The preview changed nothing.
+    assert_eq!(plan.estimated_rows, 17);
     assert_eq!(count(&owner_conn, "SELECT COUNT(*) FROM DSE_PURGE_CDC"), 30);
 
     let report = purger
         .purge_execute(&s, &plan, &guards(31, &[18], &[]))
         .await
         .unwrap();
-    assert_eq!(report.truncated, vec!["P_INIT".to_string()]);
-    assert_eq!(report.dropped.len(), 1);
-    assert_eq!(report.rows_deleted, 15);
-    assert_eq!(
-        count(
-            &owner_conn,
-            "SELECT COUNT(*) FROM DSE_PURGE_CDC WHERE SERIAL_ID < 18"
-        ),
-        2
-    );
-    assert_eq!(count(&owner_conn, "SELECT COUNT(*) FROM DSE_PURGE_CDC"), 15);
-    assert_eq!(
-        count(
-            &owner_conn,
-            "SELECT COUNT(*) FROM USER_INDEXES WHERE INDEX_NAME = 'IDX_DSE_PURGE_CDC_SER' AND STATUS = 'VALID'"
-        ),
-        1,
-        "global index kept usable"
-    );
-    // The hole fills later and nothing was lost.
+    assert!(report.truncated.is_empty());
+    assert!(report.dropped.is_empty());
+    assert_eq!(report.rows_deleted, 17);
     open_tx.commit().unwrap();
     assert_eq!(
-        count(
-            &owner_conn,
-            "SELECT COUNT(*) FROM DSE_PURGE_CDC WHERE SERIAL_ID = 18"
-        ),
-        1
+        count(&owner_conn, "SELECT MIN(SERIAL_ID) FROM DSE_PURGE_CDC"),
+        18
     );
 
-    // 4. Approved without holes, but a new hole at 20 appears before execution:
-    //    the 2026-01-02 partition (max serial 25) is skipped at execution.
     req.method = PurgeMethod::TruncatePartition;
     req.guards = guards(31, &[], &[]);
     let plan = reader.purge_preview(&s, &req).await.unwrap();
-    let jan2 = plan
-        .partitions
-        .iter()
-        .find(|p| p.stats.max_serial == Some(25))
-        .unwrap();
-    assert_eq!(jan2.action, PartitionAction::Truncate);
     let report = purger
         .purge_execute(&s, &plan, &guards(31, &[20], &[]))
         .await
         .unwrap();
     assert_eq!(report.bound, 20);
-    assert!(report.truncated.is_empty(), "{report:?}");
+    assert_eq!(report.rows_deleted, 2);
     assert_eq!(
-        report.skipped.len(),
-        plan.partitions
-            .iter()
-            .filter(|p| !matches!(p.action, PartitionAction::Skip { .. }))
-            .count()
+        count(&owner_conn, "SELECT MIN(SERIAL_ID) FROM DSE_PURGE_CDC"),
+        20
     );
-    assert!(
-        report
-            .skipped
-            .iter()
-            .any(|(n, why)| *n == jan2.stats.name && why.contains("safe bound"))
-    );
-    assert_eq!(count(&owner_conn, "SELECT COUNT(*) FROM DSE_PURGE_CDC"), 16);
 
     // Missing guards at execution also refuse.
     assert!(
@@ -524,6 +467,13 @@ async fn time_mode_batched_delete_and_partition_purge_respect_settle_window() {
             &[],
         )
         .unwrap();
+    owner_conn
+        .execute(
+            "INSERT INTO DSE_TPURGE_PART_CDC (ID, NAME, OP_TYPE, CDC_CREATED_AT) \
+             VALUES (99, 'OLD_IN_CURRENT', 'I', TIMESTAMP '2026-06-01 09:00:00')",
+            &[],
+        )
+        .unwrap();
     owner_conn.commit().unwrap();
 
     let part_schema = reader
@@ -542,13 +492,15 @@ async fn time_mode_batched_delete_and_partition_purge_respect_settle_window() {
         .await
         .unwrap();
     assert_eq!(part_plan.method, ResolvedMethod::Partition);
-    assert_eq!(part_plan.estimated_rows, 6);
+    assert!(part_plan.fallback_delete);
+    assert_eq!(part_plan.estimated_rows, 7);
 
     let part_rep = purger
         .time_purge_execute(&part_schema, &part_plan, &bound)
         .await
         .unwrap();
-    assert_eq!(part_rep.rows_deleted, 6);
+    assert_eq!(part_rep.rows_deleted, 7);
+    assert_eq!(part_rep.batches, 1);
     assert_eq!(part_rep.dropped.len(), 1);
     assert_eq!(
         count(&owner_conn, "SELECT COUNT(*) FROM DSE_TPURGE_PART_CDC"),

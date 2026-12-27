@@ -577,8 +577,8 @@ mod tests {
         let (fp, _) =
             oracle_key_fingerprint_sql(&single, &KeyRange::ALL, &[], OracleHash::LegacyWide)
                 .unwrap();
-        assert!(fp.contains(r#"dse_utf8_md5(CASE WHEN "NK" IS NULL THEN TO_NCLOB(N'N')"#));
-        assert!(!fp.contains("NCHR(31)"));
+        assert!(fp.contains(r#"dse_utf8_md5(REPLACE(CASE WHEN "NK" IS NULL THEN TO_NCLOB(N'N')"#));
+        assert!(!fp.contains("TO_NCLOB(NCHR(31))"));
         assert!(sql_guard::literal_issues(&fp).is_empty(), "{fp}");
     }
 
@@ -598,7 +598,12 @@ mod tests {
         let text = untyped_spec(&[("K", DqColumnType::String { fixed_char: false })]);
         for (spec, mode, expected, forbidden) in [
             (&text, OracleHash::Utf8, "STANDARD_HASH(", "TO_NCHAR("),
-            (&national, OracleHash::Utf8, "TO_CHAR(CASE", "WITH FUNCTION"),
+            (
+                &national,
+                OracleHash::Utf8,
+                "TO_CHAR(REPLACE(CASE",
+                "WITH FUNCTION",
+            ),
             (
                 &national,
                 OracleHash::Utf8Wide,

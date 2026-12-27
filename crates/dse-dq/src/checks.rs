@@ -308,25 +308,35 @@ impl DqEngine {
         // Segments left undrilled (count cap or row cap) can hold more diffs: never a pass.
         drill.truncated |= fetched.omitted_segments > 0 || !fetched.row_limited_segments.is_empty();
 
-        let pending_keys: HashSet<Vec<String>> =
+        let pending_keys =
             if !drill.diffs.is_empty() && pos.has_unapplied_range() && !pos.is_time_capture() {
                 self.oracle
-                    .pending_cdc_keys(spec, pos.applied_hw_serial, &pos.open_holes)
+                    .pending_cdc_keys(
+                        spec,
+                        pos.applied_hw_serial,
+                        &pos.open_holes,
+                        drill.diffs.iter().map(|diff| diff.key.clone()).collect(),
+                    )
                     .await?
             } else {
-                HashSet::new()
+                Some(HashSet::new())
             };
 
-        let (status, breakdown) = classify_fingerprint_diffs(
+        let (mut status, breakdown) = classify_fingerprint_diffs(
             seg_summary.mismatched_segments.len(),
             &drill.diffs,
             drill.truncated,
             &pos,
-            &pending_keys,
+            pending_keys.as_ref().unwrap_or(&HashSet::new()),
         );
-        let reason = (status == DqStatus::Inconclusive).then_some(
-            "segment fingerprints differ but no row differs (fingerprint SQL and row canonicalization disagree)",
-        );
+        let reason = if pending_keys.is_none() {
+            status = DqStatus::Inconclusive;
+            Some("pending CDC key lookup exceeded its Oracle statement budget")
+        } else {
+            (status == DqStatus::Inconclusive).then_some(
+                "segment fingerprints differ but no row differs (fingerprint SQL and row canonicalization disagree)",
+            )
+        };
 
         let summary = json!({
             "reason": reason,
@@ -342,7 +352,7 @@ impl DqEngine {
                 "row_limited_segments": fetched.row_limited_segments,
                 "diffs": drill.diffs,
             },
-            "lag_breakdown": breakdown,
+            "lag_breakdown": pending_keys.as_ref().map(|_| breakdown),
             "position": pos,
         });
         Ok(DqReport {

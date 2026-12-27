@@ -851,12 +851,54 @@ pub fn build_time_cdc_bucket_count_query(
     created_at_type: &OracleColumnType,
     bucket_secs: u64,
 ) -> Result<String> {
+    time_cdc_bucket_query(
+        owner,
+        cdc_table,
+        created_col,
+        created_at_type,
+        bucket_secs,
+        false,
+    )
+}
+
+/// Index-only minute digest of the physical ROWIDs returned by the exact lookup.
+pub fn build_time_cdc_bucket_digest_query(
+    owner: &str,
+    cdc_table: &str,
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+    bucket_secs: u64,
+) -> Result<String> {
+    time_cdc_bucket_query(
+        owner,
+        cdc_table,
+        created_col,
+        created_at_type,
+        bucket_secs,
+        true,
+    )
+}
+
+fn time_cdc_bucket_query(
+    owner: &str,
+    cdc_table: &str,
+    created_col: &str,
+    created_at_type: &OracleColumnType,
+    bucket_secs: u64,
+    digest: bool,
+) -> Result<String> {
+    // Sum 60-bit MD5 prefixes modulo 2^60. Both intermediate sums are exact.
+    let digest_sql = if digest {
+        ", MOD(SUM(TO_NUMBER(SUBSTR(RAWTOHEX(STANDARD_HASH(ROWIDTOCHAR(ROWID), 'MD5')), 1, 15), 'XXXXXXXXXXXXXXX')), :3) AS row_digest"
+    } else {
+        ""
+    };
     let from_ref = format_table_ref(owner, cdc_table, None)?;
     let pred = time_cdc_range_predicate(created_col, created_at_type)?;
     let bucket = time_cdc_bucket_expr(created_col, created_at_type, bucket_secs)?;
     let hint = time_cdc_index_hint(created_col, created_at_type)?;
     Ok(format!(
-        "SELECT {hint}{bucket} AS bucket_ts, COUNT(*) AS row_cnt \
+        "SELECT {hint}{bucket} AS bucket_ts, COUNT(*) AS row_cnt{digest_sql} \
          FROM {from_ref} q \
          WHERE {pred} \
          GROUP BY {bucket}"

@@ -381,14 +381,21 @@ fn format_utc(dt: DateTime<Utc>, frac: u8) -> String {
     }
 }
 
-/// Join canonical field tokens (`"N"` / `"V..."`) with ASCII Unit Separator (`0x1F`).
+/// Double embedded ASCII Unit Separators and join the canonical field tokens
+/// with a single separator. Every token starts with N or V, so a separator
+/// run may end with a field boundary but cannot begin a new field's value.
 pub fn row_payload(canonical_fields: &[String]) -> String {
     let mut out = String::new();
     for (i, field) in canonical_fields.iter().enumerate() {
         if i > 0 {
             out.push(FIELD_SEP);
         }
-        out.push_str(field);
+        for ch in field.chars() {
+            out.push(ch);
+            if ch == FIELD_SEP {
+                out.push(ch);
+            }
+        }
     }
     out
 }
