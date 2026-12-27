@@ -60,7 +60,7 @@
       </thead>
       <tbody>
         {% if items.is_empty() %}
-        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        <tr><td colspan="{% if can_approve %}8{% else %}7{% endif %}" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
         {% else %}
         {% for row in items %}
         <tr>
@@ -81,6 +81,8 @@
               <button type="button" class="btn btn-sm btn-success" data-bs-toggle="modal" data-bs-target="#modal-approve-{{ row.id }}">{{ t.appr_approve }}</button>
               <button type="button" class="btn btn-sm btn-outline-danger" data-bs-toggle="modal" data-bs-target="#modal-reject-{{ row.id }}">{{ t.appr_reject }}</button>
             </div>
+            {% else if row.self_requested %}
+            <span class="cc-muted small">{{ t.appr_self_blocked }}</span>
             {% endif %}
           </td>
           {% endif %}
@@ -92,7 +94,7 @@
   </div>
 </div>
 {% if is_paged || next_before.is_some() %}
-<nav class="d-flex justify-content-between mt-2" aria-label="approvals pages">
+<nav class="d-flex justify-content-between mt-2" aria-label="{{ t.appr_pages_aria }}">
   <span>{% if is_paged %}<a class="btn btn-sm btn-outline-secondary" href="/approvals">{{ t.appr_page_newest }}</a>{% endif %}</span>
   <span>{% if let Some(nb) = next_before %}<a class="btn btn-sm btn-outline-secondary" href="/approvals?before={{ nb }}">{{ t.appr_page_older }}</a>{% endif %}</span>
 </nav>
@@ -109,10 +111,10 @@
       <form method="post" action="/approvals/preview">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" name="action"><option value="Replay">Replay</option><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Purge">Purge</option><option value="RestoreBackup">RestoreBackup</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" name="target_table" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="params" value="{}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" name="reason" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="pv-appr-action">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" id="pv-appr-action" name="action"><option value="Replay">Replay</option><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Purge">Purge</option><option value="RestoreBackup">RestoreBackup</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="pv-appr-target">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" id="pv-appr-target" name="target_table" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="pv-appr-params">{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="pv-appr-params" name="params" value="{}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="pv-appr-reason">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" id="pv-appr-reason" name="reason" required></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -158,10 +160,10 @@
       <form method="post" action="/approvals/request">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" name="action"><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Replay">Replay</option><option value="Purge">Purge</option><option value="RestoreBackup">RestoreBackup</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" name="target_table" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="params" value="{}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" name="reason" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="req-appr-action">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" id="req-appr-action" name="action"><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Replay">Replay</option><option value="Purge">Purge</option><option value="RestoreBackup">RestoreBackup</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="req-appr-target">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" id="req-appr-target" name="target_table" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="req-appr-params">{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="req-appr-params" name="params" value="{}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="req-appr-reason">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" id="req-appr-reason" name="reason" required></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -184,11 +186,11 @@
       <form method="post" action="/approvals/emergency">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" name="action"><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Replay">Replay</option><option value="Purge">Purge</option><option value="RestoreBackup">RestoreBackup</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" name="target_table" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="params" value="{}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.appr_incident_id }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="incident_id" maxlength="64" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" name="reason" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="emg-appr-action">{{ t.appr_action }}</label></div><div class="cc-row-ctl"><select class="form-select" id="emg-appr-action" name="action"><option value="DataInit">DataInit</option><option value="SwitchSource">SwitchSource</option><option value="Replay">Replay</option><option value="Purge">Purge</option><option value="RestoreBackup">RestoreBackup</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="emg-appr-target">{{ t.appr_target }}</label></div><div class="cc-row-ctl"><input class="form-control" id="emg-appr-target" name="target_table" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="emg-appr-params">{{ t.appr_params }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="emg-appr-params" name="params" value="{}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="emg-appr-incident">{{ t.appr_incident_id }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="emg-appr-incident" name="incident_id" maxlength="64" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="emg-appr-reason">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" id="emg-appr-reason" name="reason" required></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -214,8 +216,8 @@
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body">
           <div class="cc-mono mb-2">{{ row.action }} {{ row.target_table }}</div>
-          <label class="cc-label">{{ t.reason }}</label>
-          <input class="form-control" name="note">
+          <label class="cc-label" for="approve-note-{{ row.id }}">{{ t.reason }}</label>
+          <input class="form-control" id="approve-note-{{ row.id }}" name="note">
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -237,8 +239,8 @@
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body">
           <div class="cc-mono mb-2">{{ row.action }} {{ row.target_table }}</div>
-          <label class="cc-label">{{ t.reason }}</label>
-          <input class="form-control" name="note">
+          <label class="cc-label" for="reject-note-{{ row.id }}">{{ t.reason }}</label>
+          <input class="form-control" id="reject-note-{{ row.id }}" name="note">
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>

@@ -72,12 +72,12 @@
       <form method="post" action="/tokens">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.tok_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-tok-name">{{ t.tok_name }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-tok-name" name="name" required></div></div>
           {% if is_admin %}
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tok_owner }}</label></div><div class="cc-row-ctl"><input class="form-control" name="owner_user" placeholder="{{ current_user }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-tok-owner">{{ t.tok_owner }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-tok-owner" name="owner_user" placeholder="{{ current_user }}"></div></div>
           {% endif %}
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.usr_role }}</label></div><div class="cc-row-ctl"><select class="form-select" name="role"><option value="viewer">viewer</option><option value="operator">operator</option><option value="approver">approver</option><option value="admin">admin</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.tok_expires_days }}</label></div><div class="cc-row-ctl"><input class="form-control" type="number" name="expires_in_days" value="{{ default_ttl_days }}" min="1" max="{{ max_ttl_days }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-tok-role">{{ t.usr_role }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-tok-role" name="role">{% for r in allowed_roles %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-tok-days">{{ t.tok_expires_days }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-tok-days" type="number" name="expires_in_days" value="{{ default_ttl_days }}" min="1" max="{{ max_ttl_days }}"></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -99,7 +99,10 @@
       </div>
       <form method="post" action="/tokens/{{ row.id }}/revoke">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
-        <div class="modal-body cc-mono">{{ row.name }} ({{ row.owner_user }})</div>
+        <div class="modal-body">
+          <div class="cc-mono mb-2">{{ row.name }} ({{ row.owner_user }})</div>
+          <div>{{ t.tok_revoke_confirm }}</div>
+        </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
           <button type="submit" class="btn btn-danger">{{ t.tok_revoke }}</button>

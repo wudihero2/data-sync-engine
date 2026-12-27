@@ -34,7 +34,7 @@
       </thead>
       <tbody>
         {% if items.is_empty() %}
-        <tr><td colspan="9" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        <tr><td colspan="{% if can_operate %}9{% else %}8{% endif %}" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
         {% else %}
         {% for row in items %}
         <tr{% if row.paused %} class="cc-off"{% endif %}>
@@ -97,13 +97,13 @@
       <form method="post" action="/schedules">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_table }}</label></div><div class="cc-row-ctl"><input class="form-control" name="sync_table"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" name="job_kind"><option value="batch_incr">batch_incr</option><option value="full">full</option><option value="reconcile">reconcile</option><option value="dq">dq</option><option value="purge">purge</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_cron }}</label></div><div class="cc-row-ctl"><input class="form-control" name="cron" value="*/5 * * * *" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_tz }}</label></div><div class="cc-row-ctl"><input class="form-control" name="timezone" value="Asia/Taipei" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_misfire }}</label></div><div class="cc-row-ctl"><select class="form-select" name="misfire_policy"><option value="run_once">run_once</option><option value="skip">skip</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_overlap }}</label></div><div class="cc-row-ctl"><select class="form-select" name="overlap_policy"><option value="skip">skip</option><option value="queue">queue</option><option value="cancel_old">cancel_old</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-sch-name">{{ t.sch_name }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-sch-name" name="name" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-sch-table">{{ t.sch_table }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-sch-table" name="sync_table"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-sch-kind">{{ t.sch_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-sch-kind" name="job_kind"><option value="batch_incr">batch_incr</option><option value="full">full</option><option value="reconcile">reconcile</option><option value="dq">dq</option><option value="purge">purge</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-sch-cron">{{ t.sch_cron }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-sch-cron" name="cron" value="*/5 * * * *" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-sch-tz">{{ t.sch_tz }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-sch-tz" name="timezone" value="Asia/Taipei" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-sch-misfire">{{ t.sch_misfire }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-sch-misfire" name="misfire_policy"><option value="run_once">run_once</option><option value="skip">skip</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-sch-overlap">{{ t.sch_overlap }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-sch-overlap" name="overlap_policy"><option value="skip">skip</option><option value="queue">queue</option><option value="cancel_old">cancel_old</option></select></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -126,12 +126,12 @@
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="expected_version" value="{{ row.version }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_table }}</label></div><div class="cc-row-ctl"><input class="form-control" name="sync_table" value="{{ row.sync_table }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" name="job_kind"><option value="batch_incr"{% if row.job_kind == "batch_incr" %} selected{% endif %}>batch_incr</option><option value="full"{% if row.job_kind == "full" %} selected{% endif %}>full</option><option value="reconcile"{% if row.job_kind == "reconcile" %} selected{% endif %}>reconcile</option><option value="dq"{% if row.job_kind == "dq" %} selected{% endif %}>dq</option><option value="purge"{% if row.job_kind == "purge" %} selected{% endif %}>purge</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_cron }}</label></div><div class="cc-row-ctl"><input class="form-control" name="cron" value="{{ row.cron }}" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.sch_tz }}</label></div><div class="cc-row-ctl"><input class="form-control" name="timezone" value="{{ row.timezone }}" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_misfire }}</label></div><div class="cc-row-ctl"><select class="form-select" name="misfire_policy"><option value="run_once"{% if row.misfire_policy == "run_once" %} selected{% endif %}>run_once</option><option value="skip"{% if row.misfire_policy == "skip" %} selected{% endif %}>skip</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.sch_overlap }}</label></div><div class="cc-row-ctl"><select class="form-select" name="overlap_policy"><option value="skip"{% if row.overlap_policy == "skip" %} selected{% endif %}>skip</option><option value="queue"{% if row.overlap_policy == "queue" %} selected{% endif %}>queue</option><option value="cancel_old"{% if row.overlap_policy == "cancel_old" %} selected{% endif %}>cancel_old</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-sch-table-{{ row.idx }}">{{ t.sch_table }}</label></div><div class="cc-row-ctl"><input class="form-control" id="edit-sch-table-{{ row.idx }}" name="sync_table" value="{{ row.sync_table }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="edit-sch-kind-{{ row.idx }}">{{ t.sch_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" id="edit-sch-kind-{{ row.idx }}" name="job_kind"><option value="batch_incr"{% if row.job_kind == "batch_incr" %} selected{% endif %}>batch_incr</option><option value="full"{% if row.job_kind == "full" %} selected{% endif %}>full</option><option value="reconcile"{% if row.job_kind == "reconcile" %} selected{% endif %}>reconcile</option><option value="dq"{% if row.job_kind == "dq" %} selected{% endif %}>dq</option><option value="purge"{% if row.job_kind == "purge" %} selected{% endif %}>purge</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="edit-sch-cron-{{ row.idx }}">{{ t.sch_cron }}</label></div><div class="cc-row-ctl"><input class="form-control" id="edit-sch-cron-{{ row.idx }}" name="cron" value="{{ row.cron }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="edit-sch-tz-{{ row.idx }}">{{ t.sch_tz }}</label></div><div class="cc-row-ctl"><input class="form-control" id="edit-sch-tz-{{ row.idx }}" name="timezone" value="{{ row.timezone }}" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-sch-misfire-{{ row.idx }}">{{ t.sch_misfire }}</label></div><div class="cc-row-ctl"><select class="form-select" id="edit-sch-misfire-{{ row.idx }}" name="misfire_policy"><option value="run_once"{% if row.misfire_policy == "run_once" %} selected{% endif %}>run_once</option><option value="skip"{% if row.misfire_policy == "skip" %} selected{% endif %}>skip</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-sch-overlap-{{ row.idx }}">{{ t.sch_overlap }}</label></div><div class="cc-row-ctl"><select class="form-select" id="edit-sch-overlap-{{ row.idx }}" name="overlap_policy"><option value="skip"{% if row.overlap_policy == "skip" %} selected{% endif %}>skip</option><option value="queue"{% if row.overlap_policy == "queue" %} selected{% endif %}>queue</option><option value="cancel_old"{% if row.overlap_policy == "cancel_old" %} selected{% endif %}>cancel_old</option></select></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -155,7 +155,7 @@
         <div class="modal-body cc-mono">{{ row.name }}</div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
-          <button type="submit" class="btn btn-primary">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</button>
+          <button type="submit" class="btn {% if row.paused %}btn-success{% else %}btn-warning{% endif %}">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</button>
         </div>
       </form>
     </div>

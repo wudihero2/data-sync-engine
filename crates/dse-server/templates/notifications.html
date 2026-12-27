@@ -28,12 +28,12 @@
           <th>{{ t.notif_min_severity }}</th>
           <th>{{ t.status }}</th>
           <th>{{ t.version }}</th>
-          <th class="cc-w-act">{{ t.actions }}</th>
+          {% if can_admin %}<th class="cc-w-act">{{ t.actions }}</th>{% endif %}
         </tr>
       </thead>
       <tbody>
         {% if items.is_empty() %}
-        <tr><td colspan="8" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        <tr><td colspan="{% if can_admin %}8{% else %}7{% endif %}" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
         {% else %}
         {% for row in items %}
         <tr{% if !row.enabled %} class="cc-off"{% endif %}>
@@ -50,15 +50,15 @@
             {% endif %}
           </td>
           <td class="cc-num">v{{ row.version }}</td>
+          {% if can_admin %}
           <td>
-            {% if can_admin %}
             <div class="d-flex gap-1">
               <button type="button" class="btn btn-sm btn-outline-success" data-bs-toggle="modal" data-bs-target="#modal-test-channel-{{ row.idx }}">{{ t.notif_send_test }}</button>
               <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-edit-channel-{{ row.idx }}">{{ t.edit }}</button>
               <button type="button" class="btn btn-sm btn-outline-warning" data-bs-toggle="modal" data-bs-target="#modal-toggle-channel-{{ row.idx }}">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
             </div>
-            {% endif %}
           </td>
+          {% endif %}
         </tr>
         {% endfor %}
         {% endif %}
@@ -102,19 +102,19 @@
       <form method="post" action="/notifications">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.notif_name }}</label></div><div class="cc-row-ctl"><input class="form-control" name="name" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.notif_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" name="kind"><option value="webhook">webhook</option><option value="teams">teams</option><option value="smtp">smtp</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_min_severity }}</label></div><div class="cc-row-ctl"><select class="form-select" name="min_severity"><option value="info">info</option><option value="warning">warning</option><option value="critical">critical</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_webhook_url }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="webhook_url" placeholder="webhook.intranet.local/dse"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_secret_ref }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="secret_ref" placeholder="env:DSE_WEBHOOK_SECRET"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_host }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_host" placeholder="smtp.intranet.local"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_port }}</label></div><div class="cc-row-ctl"><input class="form-control" name="smtp_port" value="587"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_user }}</label></div><div class="cc-row-ctl"><input class="form-control" name="smtp_username"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_from }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_from" placeholder="dse@intranet.local"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_to }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_to" placeholder="dba@intranet.local"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_tls }}</label></div><div class="cc-row-ctl"><select class="form-select" name="smtp_tls"><option value="starttls">starttls</option><option value="none">none</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_rate_limit }}</label></div><div class="cc-row-ctl"><input class="form-control" name="rate_limit_per_min" value="30"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_dedup_secs }}</label></div><div class="cc-row-ctl"><input class="form-control" name="dedup_window_secs" value="300"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-notif-name">{{ t.notif_name }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-notif-name" name="name" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-notif-kind">{{ t.notif_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-notif-kind" name="kind"><option value="webhook">webhook</option><option value="teams">teams</option><option value="smtp">smtp</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-sev">{{ t.notif_min_severity }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-notif-sev" name="min_severity"><option value="info">info</option><option value="warning">warning</option><option value="critical">critical</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-url">{{ t.notif_webhook_url }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-notif-url" name="webhook_url" placeholder="webhook.intranet.local/dse"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-secret">{{ t.notif_secret_ref }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-notif-secret" name="secret_ref" placeholder="env:DSE_WEBHOOK_SECRET"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-host">{{ t.notif_smtp_host }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-notif-host" name="smtp_host" placeholder="smtp.intranet.local"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-port">{{ t.notif_smtp_port }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-notif-port" name="smtp_port" value="587"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-user">{{ t.notif_smtp_user }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-notif-user" name="smtp_username"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-from">{{ t.notif_smtp_from }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-notif-from" name="smtp_from" placeholder="dse@intranet.local"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-to">{{ t.notif_smtp_to }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-notif-to" name="smtp_to" placeholder="dba@intranet.local"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-tls">{{ t.notif_smtp_tls }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-notif-tls" name="smtp_tls"><option value="starttls">starttls</option><option value="none">none</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-rate">{{ t.notif_rate_limit }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-notif-rate" name="rate_limit_per_min" value="30"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-notif-dedup">{{ t.notif_dedup_secs }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-notif-dedup" name="dedup_window_secs" value="300"></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -156,18 +156,18 @@
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <input type="hidden" name="expected_version" value="{{ row.version }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.notif_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" name="kind"><option value="webhook"{% if row.kind == "webhook" %} selected{% endif %}>webhook</option><option value="teams"{% if row.kind == "teams" %} selected{% endif %}>teams</option><option value="smtp"{% if row.kind == "smtp" %} selected{% endif %}>smtp</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_min_severity }}</label></div><div class="cc-row-ctl"><select class="form-select" name="min_severity"><option value="info"{% if row.min_severity == "info" %} selected{% endif %}>info</option><option value="warning"{% if row.min_severity == "warning" %} selected{% endif %}>warning</option><option value="critical"{% if row.min_severity == "critical" %} selected{% endif %}>critical</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_webhook_url }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="webhook_url" value="{{ row.webhook_url }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_secret_ref }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="secret_ref" value="{{ row.secret_ref_edit }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_host }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_host" value="{{ row.smtp_host }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_port }}</label></div><div class="cc-row-ctl"><input class="form-control" name="smtp_port" value="{{ row.smtp_port }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_user }}</label></div><div class="cc-row-ctl"><input class="form-control" name="smtp_username" value="{{ row.smtp_username }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_from }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_from" value="{{ row.smtp_from }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_to }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" name="smtp_to" value="{{ row.smtp_to }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_smtp_tls }}</label></div><div class="cc-row-ctl"><select class="form-select" name="smtp_tls"><option value="starttls"{% if row.smtp_tls == "starttls" %} selected{% endif %}>starttls</option><option value="none"{% if row.smtp_tls == "none" %} selected{% endif %}>none</option></select></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_rate_limit }}</label></div><div class="cc-row-ctl"><input class="form-control" name="rate_limit_per_min" value="{{ row.rate_limit_per_min }}"></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label>{{ t.notif_dedup_secs }}</label></div><div class="cc-row-ctl"><input class="form-control" name="dedup_window_secs" value="{{ row.dedup_window_secs }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="edit-notif-kind-{{ row.idx }}">{{ t.notif_kind }}</label></div><div class="cc-row-ctl"><select class="form-select" id="edit-notif-kind-{{ row.idx }}" name="kind"><option value="webhook"{% if row.kind == "webhook" %} selected{% endif %}>webhook</option><option value="teams"{% if row.kind == "teams" %} selected{% endif %}>teams</option><option value="smtp"{% if row.kind == "smtp" %} selected{% endif %}>smtp</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-sev-{{ row.idx }}">{{ t.notif_min_severity }}</label></div><div class="cc-row-ctl"><select class="form-select" id="edit-notif-sev-{{ row.idx }}" name="min_severity"><option value="info"{% if row.min_severity == "info" %} selected{% endif %}>info</option><option value="warning"{% if row.min_severity == "warning" %} selected{% endif %}>warning</option><option value="critical"{% if row.min_severity == "critical" %} selected{% endif %}>critical</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-url-{{ row.idx }}">{{ t.notif_webhook_url }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="edit-notif-url-{{ row.idx }}" name="webhook_url" value="{{ row.webhook_url }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-secret-{{ row.idx }}">{{ t.notif_secret_ref }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="edit-notif-secret-{{ row.idx }}" name="secret_ref" value="{{ row.secret_ref_edit }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-host-{{ row.idx }}">{{ t.notif_smtp_host }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="edit-notif-host-{{ row.idx }}" name="smtp_host" value="{{ row.smtp_host }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-port-{{ row.idx }}">{{ t.notif_smtp_port }}</label></div><div class="cc-row-ctl"><input class="form-control" id="edit-notif-port-{{ row.idx }}" name="smtp_port" value="{{ row.smtp_port }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-user-{{ row.idx }}">{{ t.notif_smtp_user }}</label></div><div class="cc-row-ctl"><input class="form-control" id="edit-notif-user-{{ row.idx }}" name="smtp_username" value="{{ row.smtp_username }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-from-{{ row.idx }}">{{ t.notif_smtp_from }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="edit-notif-from-{{ row.idx }}" name="smtp_from" value="{{ row.smtp_from }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-to-{{ row.idx }}">{{ t.notif_smtp_to }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="edit-notif-to-{{ row.idx }}" name="smtp_to" value="{{ row.smtp_to }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-tls-{{ row.idx }}">{{ t.notif_smtp_tls }}</label></div><div class="cc-row-ctl"><select class="form-select" id="edit-notif-tls-{{ row.idx }}" name="smtp_tls"><option value="starttls"{% if row.smtp_tls == "starttls" %} selected{% endif %}>starttls</option><option value="none"{% if row.smtp_tls == "none" %} selected{% endif %}>none</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-rate-{{ row.idx }}">{{ t.notif_rate_limit }}</label></div><div class="cc-row-ctl"><input class="form-control" id="edit-notif-rate-{{ row.idx }}" name="rate_limit_per_min" value="{{ row.rate_limit_per_min }}"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-notif-dedup-{{ row.idx }}">{{ t.notif_dedup_secs }}</label></div><div class="cc-row-ctl"><input class="form-control" id="edit-notif-dedup-{{ row.idx }}" name="dedup_window_secs" value="{{ row.dedup_window_secs }}"></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -191,7 +191,7 @@
         <div class="modal-body cc-mono">{{ row.name }}</div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
-          <button type="submit" class="btn btn-primary">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
+          <button type="submit" class="btn {% if row.enabled %}btn-warning{% else %}btn-success{% endif %}">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
         </div>
       </form>
     </div>

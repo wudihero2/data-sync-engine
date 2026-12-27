@@ -1505,9 +1505,8 @@ async fn table_layout_console_create_edit_validation_and_meta() {
     //    after bootstrap records `date_uk_cols`, edit modal offers a dropdown.
     let html_text = body_text(env.get("/tables", Some(&oper_c)).await).await;
     assert!(
-        html_text.contains(
-            r#"<input class="form-control cc-mono" name="raw_partition_column" value="TX_TIME""#
-        ),
+        html_text.contains(r#"<input class="form-control cc-mono" id="edit-tbl-partcol-"#)
+            && html_text.contains(r#"name="raw_partition_column" value="TX_TIME""#),
         "edit modal should use text input when date_uk_cols is unknown"
     );
     env.state
@@ -1530,7 +1529,8 @@ async fn table_layout_console_create_edit_validation_and_meta() {
         .unwrap();
     let html_select = body_text(env.get("/tables", Some(&oper_c)).await).await;
     assert!(
-        html_select.contains(r#"<select class="form-select cc-mono" name="raw_partition_column">"#)
+        html_select.contains(r#"<select class="form-select cc-mono" id="edit-tbl-partcol-"#)
+            && html_select.contains(r#"name="raw_partition_column">"#)
             && html_select.contains(r#"<option value="TX_TIME" selected>TX_TIME</option>"#),
         "edit modal should render dropdown of DATE/DATETIME UK columns when known"
     );

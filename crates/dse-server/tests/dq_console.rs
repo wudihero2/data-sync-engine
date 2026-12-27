@@ -267,7 +267,7 @@ async fn source_page_and_api_show_dictionary_level_and_last_analyzed() {
     assert!(html.contains(&analyzed.format("%Y-%m-%d").to_string()));
     assert!(html.contains(">ALL"));
     assert!(
-        !html.contains("cc-tag-warning\" title"),
+        !html.contains("cc-tag-warn\" title"),
         "fresh report is not stale"
     );
 
@@ -293,10 +293,10 @@ async fn source_page_and_api_show_dictionary_level_and_last_analyzed() {
         .await
         .unwrap();
     let html = body_text(env.get("/sources", Some(&cookie)).await).await;
-    assert!(html.contains("cc-tag-warning\" title"));
+    assert!(html.contains("cc-tag-warn\" title"));
     let ov = body_text(env.get("/", Some(&cookie)).await).await;
     assert!(ov.contains("ora_mfga"));
-    assert!(ov.contains("w-1") || ov.contains("cc-tag-warning"));
+    assert!(ov.contains("w-1") || ov.contains("cc-tag-warn"));
 }
 
 #[tokio::test]

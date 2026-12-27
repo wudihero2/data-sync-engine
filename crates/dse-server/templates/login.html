@@ -14,7 +14,7 @@
     </div>
     <div class="cc-login-form">
       <h2 class="mb-4">{{ t.login_title }}</h2>
-      {% if let Some(err) = flash_error %}<div class="alert alert-danger py-2">{{ err }}</div>{% endif %}
+      {% if let Some(err) = flash_error %}<div class="alert alert-danger py-2" role="alert">{{ err }}</div>{% endif %}
       {% if sso_enabled %}
       <a class="btn btn-primary w-100 py-2 mb-3" href="/auth/oidc/login">{{ t.sign_in_sso }}</a>
       {% endif %}

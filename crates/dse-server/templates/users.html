@@ -60,9 +60,9 @@
       <form method="post" action="/users">
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.username }}</label></div><div class="cc-row-ctl"><input class="form-control" name="username" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.password }}</label></div><div class="cc-row-ctl"><input class="form-control" type="password" name="password" minlength="8" required></div></div>
-          <div class="cc-row"><div class="cc-row-label"><label class="cc-req">{{ t.usr_role }}</label></div><div class="cc-row-ctl"><select class="form-select" name="role"><option value="viewer">viewer</option><option value="operator">operator</option><option value="approver">approver</option><option value="admin">admin</option></select></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-usr-name">{{ t.username }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-usr-name" name="username" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-usr-pass">{{ t.password }}</label></div><div class="cc-row-ctl"><input class="form-control" id="create-usr-pass" type="password" name="password" minlength="8" required></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="create-usr-role">{{ t.usr_role }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-usr-role" name="role"><option value="viewer">viewer</option><option value="operator">operator</option><option value="approver">approver</option><option value="admin">admin</option></select></div></div>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
@@ -86,7 +86,8 @@
         <input type="hidden" name="expected_version" value="{{ row.version }}">
         <div class="modal-body">
           <div class="cc-mono mb-2">{{ row.username }}</div>
-          <select class="form-select" name="role">
+          <label class="cc-label" for="role-user-{{ row.idx }}">{{ t.usr_role }}</label>
+          <select class="form-select" id="role-user-{{ row.idx }}" name="role">
             <option value="viewer"{% if row.role == "viewer" %} selected{% endif %}>viewer</option>
             <option value="operator"{% if row.role == "operator" %} selected{% endif %}>operator</option>
             <option value="approver"{% if row.role == "approver" %} selected{% endif %}>approver</option>
@@ -102,7 +103,7 @@
   </div>
 </div>
 
-<div class="modal fade" id="modal-toggle-user-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+<div class="modal fade{% if row.enabled %} cc-modal-danger{% endif %}" id="modal-toggle-user-{{ row.idx }}" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog modal-sm">
     <div class="modal-content">
       <div class="modal-header">
@@ -116,7 +117,7 @@
         <div class="modal-body cc-mono">{{ row.username }}</div>
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
-          <button type="submit" class="btn btn-primary">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
+          <button type="submit" class="btn {% if row.enabled %}btn-danger{% else %}btn-success{% endif %}">{% if row.enabled %}{{ t.disable }}{% else %}{{ t.enable }}{% endif %}</button>
         </div>
       </form>
     </div>

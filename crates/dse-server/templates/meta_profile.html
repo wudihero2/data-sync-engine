@@ -104,8 +104,8 @@
         <input type="hidden" name="expected_version" value="{{ profile_version }}">
         <div class="modal-body cc-form-modal">
           <div class="cc-row">
-            <div class="cc-row-label"><label>{{ t.meta_overrides_input }}</label></div>
-            <div class="cc-row-ctl"><textarea class="form-control cc-mono" name="overrides" rows="8" placeholder="seq=dse_seq">{{ overrides_text }}</textarea></div>
+            <div class="cc-row-label"><label for="meta-profile-overrides">{{ t.meta_overrides_input }}</label></div>
+            <div class="cc-row-ctl"><textarea class="form-control cc-mono" id="meta-profile-overrides" name="overrides" rows="8" placeholder="seq=dse_seq">{{ overrides_text }}</textarea></div>
           </div>
         </div>
         <div class="modal-footer">

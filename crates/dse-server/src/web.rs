@@ -2450,6 +2450,7 @@ struct SourceRowView {
     dict_level: String,
     health_seen: String,
     health_stale: bool,
+    attached_tables: String,
     analyzed: Vec<AnalyzedView>,
 }
 
@@ -2485,9 +2486,24 @@ async fn render_sources_page(
 ) -> Response {
     let nav = build_nav(state, auth).await;
     let rows = state.config_repo.list_sources().await.unwrap_or_default();
+    let mut attached_by_source: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for tbl in state.config_repo.list_tables().await.unwrap_or_default() {
+        attached_by_source
+            .entry(tbl.item.source)
+            .or_default()
+            .push(tbl.item.name);
+    }
     let now = Utc::now();
     let mut items = Vec::with_capacity(rows.len());
     for (idx, v) in rows.into_iter().enumerate() {
+        let attached_tables = attached_by_source
+            .remove(&v.item.name)
+            .map(|mut ts| {
+                ts.sort();
+                ts.join(", ")
+            })
+            .unwrap_or_default();
         let health = crate::dq_view::source_health(state, &v.item.name).await;
         let (dict_level, health_seen, health_stale, analyzed) = match &health {
             Some(h) => (
@@ -2535,6 +2551,7 @@ async fn render_sources_page(
             dict_level,
             health_seen,
             health_stale,
+            attached_tables,
             analyzed,
         });
     }
@@ -2597,7 +2614,17 @@ async fn sources_create(
     let hole_suspect_after_secs =
         match parse_opt_u64("hole_suspect_after_secs", form.hole_suspect_after_secs) {
             Ok(v) => v,
-            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            Err(e) => {
+                return render_sources_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(e.to_string()),
+                    None,
+                )
+                .await;
+            }
         };
     let cfg = SourceConfig {
         name: form.name.trim().to_string(),
@@ -2696,7 +2723,17 @@ async fn sources_edit(
     let hole_suspect_after_secs =
         match parse_opt_u64("hole_suspect_after_secs", form.hole_suspect_after_secs) {
             Ok(v) => v,
-            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            Err(e) => {
+                return render_sources_page(
+                    &state,
+                    &auth,
+                    t,
+                    StatusCode::BAD_REQUEST,
+                    Some(e.to_string()),
+                    None,
+                )
+                .await;
+            }
         };
     let updated = SourceConfig {
         name: existing.item.name.clone(),
@@ -3428,8 +3465,8 @@ async fn dq_page(
                     kind: r.check_kind.as_str(),
                     status: r.status.as_str(),
                     tag: match r.status {
-                        dse_dq::DqStatus::Pass => "cc-tag-success",
-                        dse_dq::DqStatus::Lag | dse_dq::DqStatus::Inconclusive => "cc-tag-warning",
+                        dse_dq::DqStatus::Pass => "cc-jst-succeeded",
+                        dse_dq::DqStatus::Lag | dse_dq::DqStatus::Inconclusive => "cc-tag-warn",
                         dse_dq::DqStatus::Diff | dse_dq::DqStatus::Error => "cc-tag-danger",
                     },
                     ran_at: r.ran_at.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
@@ -3717,6 +3754,7 @@ struct ApprovalRowView {
     status_css: &'static str,
     emergency: bool,
     can_decide: bool,
+    self_requested: bool,
     /// Server-computed Doris purge plan (empty for other requests).
     purge_plan: String,
 }
@@ -3796,12 +3834,13 @@ async fn render_approvals_page_at(
         .map(|r| {
             let status_css = match r.status {
                 ApprovalStatus::Pending => "pending",
-                ApprovalStatus::ApprovedExecuted | ApprovalStatus::EmergencyExecuted => "done",
-                ApprovalStatus::Rejected | ApprovalStatus::Expired => "failed",
+                ApprovalStatus::ApprovedExecuted | ApprovalStatus::EmergencyExecuted => "succeeded",
+                ApprovalStatus::Rejected => "rejected",
+                ApprovalStatus::Expired => "expired",
             };
-            let can_decide = can_approve
-                && r.status == ApprovalStatus::Pending
-                && r.requested_by != auth.session.username;
+            let self_requested =
+                r.status == ApprovalStatus::Pending && r.requested_by == auth.session.username;
+            let can_decide = can_approve && r.status == ApprovalStatus::Pending && !self_requested;
             ApprovalRowView {
                 id: r.id,
                 action: r.action.as_str(),
@@ -3813,6 +3852,7 @@ async fn render_approvals_page_at(
                 status_css,
                 emergency: r.emergency,
                 can_decide,
+                self_requested,
                 purge_plan: crate::purge_preview::stored_preview(&r.params)
                     .map(|c| c.render_text())
                     .unwrap_or_default(),
@@ -4737,6 +4777,7 @@ struct TokensTemplate {
     /// Admins see every token and may mint tokens for other users; everyone else sees and
     /// mints only their own.
     is_admin: bool,
+    allowed_roles: Vec<&'static str>,
     default_ttl_days: u64,
     max_ttl_days: u64,
     created_plaintext: Option<String>,
@@ -4762,8 +4803,9 @@ async fn render_tokens_page(
         .filter(|tok| is_admin || crate::approval::canonical_principal(&tok.owner_user) == me)
         .map(|tok| {
             let status_css = match tok.status.as_str() {
-                "active" => "done",
+                "active" => "succeeded",
                 "revoked" => "failed",
+                "expired" => "expired",
                 _ => "pending",
             };
             TokenRowView {
@@ -4778,6 +4820,12 @@ async fn render_tokens_page(
             }
         })
         .collect();
+    let allowed_roles: Vec<&'static str> = match auth.role {
+        Role::Viewer => vec!["viewer"],
+        Role::Operator => vec!["viewer", "operator"],
+        Role::Approver => vec!["viewer", "operator", "approver"],
+        Role::Admin => vec!["viewer", "operator", "approver", "admin"],
+    };
     let tmpl = TokensTemplate {
         t,
         nav: Some(nav),
@@ -4787,6 +4835,7 @@ async fn render_tokens_page(
         csrf: auth.session.csrf_token.clone(),
         current_user: auth.session.username.clone(),
         is_admin,
+        allowed_roles,
         default_ttl_days: cfg.default_ttl_days,
         max_ttl_days: cfg.max_ttl_days,
         created_plaintext,

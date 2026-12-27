@@ -161,12 +161,12 @@
         <input type="hidden" name="_csrf" value="{{ csrf }}">
         <div class="modal-body cc-form-modal">
           <div class="cc-row">
-            <div class="cc-row-label"><label class="cc-req">{{ t.meta_overrides_input }}</label></div>
-            <div class="cc-row-ctl"><textarea class="form-control cc-mono" name="overrides" rows="6" required placeholder="op=dse_op">{{ overrides_text }}</textarea></div>
+            <div class="cc-row-label"><label class="cc-req" for="rename-meta-overrides">{{ t.meta_overrides_input }}</label></div>
+            <div class="cc-row-ctl"><textarea class="form-control cc-mono" id="rename-meta-overrides" name="overrides" rows="6" required placeholder="op=dse_op">{{ overrides_text }}</textarea></div>
           </div>
           <div class="cc-row">
-            <div class="cc-row-label"><label class="cc-req">{{ t.reason }}</label></div>
-            <div class="cc-row-ctl"><input class="form-control" name="reason" required></div>
+            <div class="cc-row-label"><label class="cc-req" for="rename-meta-reason">{{ t.reason }}</label></div>
+            <div class="cc-row-ctl"><input class="form-control" id="rename-meta-reason" name="reason" required></div>
           </div>
         </div>
         <div class="modal-footer">

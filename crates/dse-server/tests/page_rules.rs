@@ -46,6 +46,34 @@ fn read_app_js() -> String {
     fs::read_to_string(path).unwrap()
 }
 
+fn read_app_css() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("static/app.css");
+    fs::read_to_string(path).unwrap()
+}
+
+fn defined_cc_classes() -> std::collections::HashSet<String> {
+    let css = read_app_css();
+    let mut set = std::collections::HashSet::new();
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if bytes[i] == b'.' && &bytes[i + 1..i + 4] == b"cc-" {
+            let start = i + 1;
+            let mut end = start + 3;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b'_')
+            {
+                end += 1;
+            }
+            set.insert(css[start..end].to_string());
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    set
+}
+
 /// Extract every `<tag ...>` opening tag slice from HTML.
 fn extract_tags<'a>(html: &'a str, tag: &str) -> Vec<&'a str> {
     let needle = format!("<{tag}");
@@ -461,6 +489,95 @@ fn assert_rendered_page_rules(route: &str, lang: &str, html: &str, is_console_pa
             html.contains("data-tour-text=\""),
             "rendered {route} ({lang}) missing data-tour-text"
         );
+        assert!(
+            html.contains("aria-current=\"page\""),
+            "rendered {route} ({lang}) missing aria-current=\"page\" on active nav/breadcrumb"
+        );
+    }
+
+    // 7. Every cc-* CSS class used in class="..." must be defined in static/app.css
+    let css_classes = defined_cc_classes();
+    for tag in extract_tags(html, "span")
+        .into_iter()
+        .chain(extract_tags(html, "div"))
+        .chain(extract_tags(html, "td"))
+        .chain(extract_tags(html, "th"))
+        .chain(extract_tags(html, "table"))
+        .chain(extract_tags(html, "a"))
+        .chain(extract_tags(html, "button"))
+    {
+        if let Some(cls_attr) = attr_value(tag, "class") {
+            for cls in cls_attr.split_whitespace() {
+                if cls.starts_with("cc-") {
+                    assert!(
+                        css_classes.contains(cls),
+                        "rendered {route} ({lang}) uses undefined CSS class `{cls}` in {tag}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 8. Every <table> inside <main> must be wrapped in a table-responsive container
+    if let Some(main_start) = html.find("<main") {
+        let main_html = &html[main_start..];
+        let table_count = main_html.matches("<table").count();
+        let wrapper_count = main_html.matches("table-responsive").count();
+        assert!(
+            wrapper_count >= table_count,
+            "rendered {route} ({lang}) has {table_count} <table> elements in <main> but only {wrapper_count} table-responsive wrappers"
+        );
+    }
+
+    // 9. Every <label> must either carry for="..." matching an id on the page, or wrap an <input>
+    let mut rest = html;
+    while let Some(pos) = rest.find("<label") {
+        let after = &rest[pos + 6..];
+        if !after
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            rest = after;
+            continue;
+        }
+        let open_end = after.find('>').unwrap_or(after.len());
+        let open_tag = &rest[pos..=pos + 6 + open_end];
+        let inner = &after[open_end + 1..];
+        let close_pos = inner.find("</label>").unwrap_or(inner.len());
+        let label_body = &inner[..close_pos];
+        if let Some(target_id) = attr_value(open_tag, "for") {
+            assert!(
+                html.contains(&format!("id=\"{target_id}\"")),
+                "rendered {route} ({lang}) has <label for=\"{target_id}\"> with no matching id"
+            );
+        } else {
+            assert!(
+                label_body.contains("<input")
+                    || label_body.contains("<select")
+                    || label_body.contains("<textarea"),
+                "rendered {route} ({lang}) has unassociated <label> without for= or wrapped control: {open_tag}"
+            );
+        }
+        rest = &inner[close_pos..];
+    }
+
+    // 10. Destructive modals (reject, revoke, cancel-job, emergency) must use cc-modal-danger
+    for div in extract_tags(html, "div") {
+        let Some(id) = attr_value(div, "id") else {
+            continue;
+        };
+        let is_destructive = id.starts_with("modal-reject-")
+            || id.starts_with("modal-revoke-")
+            || id.starts_with("modal-cancel-job-")
+            || id == "modal-emergency-exec";
+        if is_destructive {
+            let cls = attr_value(div, "class").unwrap_or("");
+            assert!(
+                cls.contains("cc-modal-danger"),
+                "rendered {route} ({lang}) destructive modal #{id} missing cc-modal-danger"
+            );
+        }
     }
 }
 
@@ -592,4 +709,93 @@ async fn rendered_all_pages_obey_page_rules_in_zh_tw_and_en() {
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     assert!(set_cookie.contains("dse_lang=en"));
+}
+
+#[tokio::test]
+async fn role_visibility_source_identity_notice_and_flash_ux() {
+    let env = TestEnv::new().await;
+    seed_all_pages(&env).await;
+
+    // 1. Operator on /notifications must NOT see Actions column or admin-only modals
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+    let notif_resp = env
+        .get("/notifications", Some(&format!("{oper_c}; dse_lang=en")))
+        .await;
+    assert_eq!(notif_resp.status(), StatusCode::OK);
+    let notif_html = body_text(notif_resp).await;
+    assert!(
+        !notif_html.contains("modal-create-channel"),
+        "operator must not see create-channel modal"
+    );
+    assert!(
+        !notif_html.contains("modal-edit-channel-"),
+        "operator must not see edit-channel modal"
+    );
+    assert!(
+        !notif_html.contains("cc-w-act"),
+        "operator must not see empty Actions column on /notifications"
+    );
+
+    // 2. Viewer on /tokens must only see viewer role option (no privilege escalation options)
+    let (view_c, _) = env.login_as("viewer1", "Pass1234!").await;
+    let tok_resp = env
+        .get("/tokens", Some(&format!("{view_c}; dse_lang=en")))
+        .await;
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_html = body_text(tok_resp).await;
+    assert!(tok_html.contains("<option value=\"viewer\">viewer</option>"));
+    assert!(
+        !tok_html.contains("<option value=\"admin\">"),
+        "viewer must not see admin option in create-token role selector"
+    );
+    assert!(
+        !tok_html.contains("<option value=\"operator\">"),
+        "viewer must not see operator option in create-token role selector"
+    );
+
+    // 3. /sources edit modal for source with attached table shows identity-protection notice
+    for lang_code in ["zh-TW", "en"] {
+        let src_resp = env
+            .get("/sources", Some(&format!("{oper_c}; dse_lang={lang_code}")))
+            .await;
+        assert_eq!(src_resp.status(), StatusCode::OK);
+        let src_html = body_text(src_resp).await;
+        assert!(
+            src_html.contains("alert-warning") && src_html.contains("SwitchSource"),
+            "/sources ({lang_code}) missing identity-protection notice in edit modal"
+        );
+        assert!(
+            src_html.contains("lot_hist"),
+            "/sources ({lang_code}) edit modal should list attached table lot_hist"
+        );
+    }
+
+    // 4. Invalid hole_suspect_after_secs on POST /sources renders HTML alert (not raw plain text / Debug)
+    let bad_src = form_encode(&[
+        ("_csrf", &oper_csrf),
+        ("name", "bad_src"),
+        ("kind", "oracle"),
+        ("dsn", "127.0.0.1:1521/XE"),
+        ("username", "U"),
+        ("secret_ref", "env:S"),
+        ("timezone", "Asia/Taipei"),
+        ("hole_suspect_after_secs", "not_a_number"),
+    ]);
+    let bad_resp = env
+        .post_form(
+            "/sources",
+            &bad_src,
+            Some(&format!("{oper_c}; dse_lang=en")),
+        )
+        .await;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    let bad_html = body_text(bad_resp).await;
+    assert!(
+        bad_html.contains("role=\"alert\"") && bad_html.contains("alert-danger"),
+        "POST /sources validation error must render console HTML alert"
+    );
+    assert!(
+        !bad_html.contains("InvalidInput(") && !bad_html.contains("Backend("),
+        "flash error must never leak raw Rust Debug formatting"
+    );
 }

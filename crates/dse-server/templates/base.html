@@ -36,30 +36,30 @@
       </div>
       <div class="offcanvas-body d-flex flex-column p-0">
         <nav class="cc-nav">
-          <a class="cc-nav-link{% if active == "overview" %} active{% endif %}" href="/">{{ t.nav_overview }}</a>
-          <a class="cc-nav-link{% if active == "tables" %} active{% endif %}" href="/tables">{{ t.nav_tables }}</a>
-          <a class="cc-nav-link{% if active == "requests" %} active{% endif %}" href="/requests">
+          <a class="cc-nav-link{% if active == "overview" %} active{% endif %}"{% if active == "overview" %} aria-current="page"{% endif %} href="/">{{ t.nav_overview }}</a>
+          <a class="cc-nav-link{% if active == "tables" %} active{% endif %}"{% if active == "tables" %} aria-current="page"{% endif %} href="/tables">{{ t.nav_tables }}</a>
+          <a class="cc-nav-link{% if active == "requests" %} active{% endif %}"{% if active == "requests" %} aria-current="page"{% endif %} href="/requests">
             <span>{{ t.nav_requests }}</span>
             {% if nav.open_requests > 0 %}<span class="cc-nav-badge">{{ nav.open_requests }}</span>{% endif %}
           </a>
-          <a class="cc-nav-link{% if active == "meta" %} active{% endif %}" href="/meta">{{ t.nav_meta }}</a>
-          <a class="cc-nav-link{% if active == "sources" %} active{% endif %}" href="/sources">{{ t.nav_sources }}</a>
-          <a class="cc-nav-link{% if active == "schedules" %} active{% endif %}" href="/schedules">{{ t.nav_schedules }}</a>
-          <a class="cc-nav-link{% if active == "jobs" %} active{% endif %}" href="/jobs">{{ t.nav_jobs }}</a>
-          <a class="cc-nav-link{% if active == "dq" %} active{% endif %}" href="/dq">{{ t.nav_dq }}</a>
-          <a class="cc-nav-link{% if active == "cluster" %} active{% endif %}" href="/cluster">{{ t.nav_cluster }}</a>
-          <a class="cc-nav-link{% if active == "approvals" %} active{% endif %}" href="/approvals">
+          <a class="cc-nav-link{% if active == "meta" %} active{% endif %}"{% if active == "meta" %} aria-current="page"{% endif %} href="/meta">{{ t.nav_meta }}</a>
+          <a class="cc-nav-link{% if active == "sources" %} active{% endif %}"{% if active == "sources" %} aria-current="page"{% endif %} href="/sources">{{ t.nav_sources }}</a>
+          <a class="cc-nav-link{% if active == "schedules" %} active{% endif %}"{% if active == "schedules" %} aria-current="page"{% endif %} href="/schedules">{{ t.nav_schedules }}</a>
+          <a class="cc-nav-link{% if active == "jobs" %} active{% endif %}"{% if active == "jobs" %} aria-current="page"{% endif %} href="/jobs">{{ t.nav_jobs }}</a>
+          <a class="cc-nav-link{% if active == "dq" %} active{% endif %}"{% if active == "dq" %} aria-current="page"{% endif %} href="/dq">{{ t.nav_dq }}</a>
+          <a class="cc-nav-link{% if active == "cluster" %} active{% endif %}"{% if active == "cluster" %} aria-current="page"{% endif %} href="/cluster">{{ t.nav_cluster }}</a>
+          <a class="cc-nav-link{% if active == "approvals" %} active{% endif %}"{% if active == "approvals" %} aria-current="page"{% endif %} href="/approvals">
             <span>{{ t.nav_approvals }}</span>
             {% if nav.pending_approvals > 0 %}<span class="cc-nav-badge">{{ nav.pending_approvals }}</span>{% endif %}
           </a>
-          <a class="cc-nav-link{% if active == "notifications" %} active{% endif %}" href="/notifications">{{ t.nav_notifications }}</a>
+          <a class="cc-nav-link{% if active == "notifications" %} active{% endif %}"{% if active == "notifications" %} aria-current="page"{% endif %} href="/notifications">{{ t.nav_notifications }}</a>
           {% if nav.can_view_audit %}
-          <a class="cc-nav-link{% if active == "audit" %} active{% endif %}" href="/audit">{{ t.nav_audit }}</a>
+          <a class="cc-nav-link{% if active == "audit" %} active{% endif %}"{% if active == "audit" %} aria-current="page"{% endif %} href="/audit">{{ t.nav_audit }}</a>
           {% endif %}
           {% if nav.can_admin %}
-          <a class="cc-nav-link{% if active == "users" %} active{% endif %}" href="/users">{{ t.nav_users }}</a>
+          <a class="cc-nav-link{% if active == "users" %} active{% endif %}"{% if active == "users" %} aria-current="page"{% endif %} href="/users">{{ t.nav_users }}</a>
           {% endif %}
-          <a class="cc-nav-link{% if active == "tokens" %} active{% endif %}" href="/tokens">{{ t.nav_tokens }}</a>
+          <a class="cc-nav-link{% if active == "tokens" %} active{% endif %}"{% if active == "tokens" %} aria-current="page"{% endif %} href="/tokens">{{ t.nav_tokens }}</a>
         </nav>
         <div class="cc-foot mt-auto">
           <div class="cc-me">
@@ -105,8 +105,8 @@
   <div class="cc-content">
     {% block pagebar %}{% endblock %}
     <main class="cc-main">
-      {% if let Some(err) = flash_error %}<div class="alert alert-danger py-2">{{ err }}</div>{% endif %}
-      {% if let Some(ok) = flash_ok %}<div class="alert alert-success py-2">{{ ok }}</div>{% endif %}
+      {% if let Some(err) = flash_error %}<div class="alert alert-danger py-2" role="alert">{{ err }}</div>{% endif %}
+      {% if let Some(ok) = flash_ok %}<div class="alert alert-success py-2" role="status">{{ ok }}</div>{% endif %}
       {% block content %}{% endblock %}
     </main>
   </div>
