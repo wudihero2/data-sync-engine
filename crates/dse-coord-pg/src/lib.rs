@@ -11,13 +11,29 @@ use std::time::Duration;
 /// (`idle_in_transaction_session_timeout`).
 pub const COORD_TX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The idle work-queue poll; the partial index `dse_work_pending` serves it, so finished and
-/// failed history is never read (tested).
+/// failed history is never read (tested). Uses `clock_timestamp()` rather than transaction-start
+/// `now()` so expiry checks stay fresh after row-lock waits.
 #[doc(hidden)]
-pub const LEASE_POLL_SQL: &str = "SELECT w.id,w.split FROM dse_work w WHERE NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) ORDER BY est_rows DESC,id LIMIT $1 FOR UPDATE OF w SKIP LOCKED";
+pub const LEASE_POLL_SQL: &str = "SELECT w.id,w.split FROM dse_work w WHERE NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>clock_timestamp()) ORDER BY est_rows DESC,id LIMIT $1 FOR UPDATE OF w SKIP LOCKED";
 /// One keyed row: the scheduler's `overlap_policy` probe (primary key lookups only).
 pub const ITEM_STATE_SQL: &str = "SELECT w.done,w.failed,EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now()) AS leased FROM dse_work w WHERE w.id=$1";
 /// Cancels at most one row, and only while it is pending (not leased, not terminal).
-pub const CANCEL_PENDING_SQL: &str = "UPDATE dse_work w SET failed=true,failure_reason=$1 WHERE w.id=$2 AND NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>now())";
+/// Evaluated after acquiring the `dse_work ... FOR UPDATE` row lock, so `clock_timestamp()` is
+/// used instead of transaction-start `now()`.
+pub const CANCEL_PENDING_SQL: &str = "UPDATE dse_work w SET failed=true,failure_reason=$1 WHERE w.id=$2 AND NOT w.done AND NOT w.failed AND NOT EXISTS(SELECT 1 FROM dse_lease l WHERE l.key='work:'||w.id AND l.expires>clock_timestamp())";
+/// Acquires or replaces an expired lease using `clock_timestamp()` so granted deadlines and
+/// expiry predicates reflect the post-lock wall clock rather than transaction-start `now()`.
+const TAKE_LEASE_SQL: &str = "INSERT INTO dse_lease(key,owner,token,expires) VALUES($1,$2,nextval('dse_fence'),clock_timestamp()+$3*interval '1 second') ON CONFLICT(key) DO UPDATE SET owner=EXCLUDED.owner,token=nextval('dse_fence'),expires=clock_timestamp()+$3*interval '1 second' WHERE dse_lease.expires<=clock_timestamp() RETURNING token";
+/// Expires a live lease on work completion, failure, or release after acquiring any row locks,
+/// using `clock_timestamp()` so a lease that expired while waiting on a lock is rejected.
+const EXPIRE_LEASE_SQL: &str = "UPDATE dse_lease SET expires=clock_timestamp() WHERE key=$1 AND owner=$2 AND token=$3 AND expires>clock_timestamp()";
+/// Renews a single live lease using `clock_timestamp()` for both predicate and new deadline.
+const RENEW_LEASE_SQL: &str = "UPDATE dse_lease SET expires=clock_timestamp()+$4*interval '1 second' WHERE key=$1 AND owner=$2 AND token=$3 AND expires>clock_timestamp()";
+/// Renews a batch of live leases using `clock_timestamp()` for both predicate and new deadline.
+const RENEW_LEASES_BATCH_SQL: &str = "UPDATE dse_lease l SET expires=clock_timestamp()+$1*interval '1 second' \
+ FROM unnest($2::text[],$3::text[],$4::bigint[]) AS v(key,owner,token) \
+ WHERE l.key=v.key AND l.owner=v.owner AND l.token=v.token AND l.expires>clock_timestamp() \
+ RETURNING l.key,l.owner,l.token";
 /// Most leases renewed by one statement; 3,000 leases take 12 statements.
 pub const RENEW_BATCH: usize = 256;
 #[derive(Clone)]
@@ -121,8 +137,13 @@ impl PgCoord {
         owner: &str,
         d: Duration,
     ) -> Result<Option<Lease>> {
-        let row=sqlx::query("INSERT INTO dse_lease(key,owner,token,expires) VALUES($1,$2,nextval('dse_fence'),now()+$3*interval '1 second') ON CONFLICT(key) DO UPDATE SET owner=EXCLUDED.owner,token=nextval('dse_fence'),expires=EXCLUDED.expires WHERE dse_lease.expires<=now() RETURNING token")
-            .bind(key).bind(owner).bind(ttl(d)?).fetch_optional(&mut **tx).await.map_err(err)?;
+        let row = sqlx::query(TAKE_LEASE_SQL)
+            .bind(key)
+            .bind(owner)
+            .bind(ttl(d)?)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(err)?;
         Ok(row.map(|r| Lease {
             key: key.into(),
             owner: owner.into(),
@@ -136,8 +157,15 @@ impl PgCoord {
         Ok(l)
     }
     async fn renew_key(&self, l: &Lease, d: Duration) -> Result<()> {
-        let n=sqlx::query("UPDATE dse_lease SET expires=now()+$4*interval '1 second' WHERE key=$1 AND owner=$2 AND token=$3 AND expires>now()")
-            .bind(&l.key).bind(&l.owner).bind(i64::try_from(l.token).map_err(|_|Error::StaleToken)?).bind(ttl(d)?).execute(&self.pool).await.map_err(err)?.rows_affected();
+        let n = sqlx::query(RENEW_LEASE_SQL)
+            .bind(&l.key)
+            .bind(&l.owner)
+            .bind(i64::try_from(l.token).map_err(|_| Error::StaleToken)?)
+            .bind(ttl(d)?)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?
+            .rows_affected();
         if n == 1 {
             Ok(())
         } else {
@@ -180,18 +208,13 @@ impl PgCoord {
             if valid.is_empty() {
                 continue;
             }
-            let rows = sqlx::query(
-                "UPDATE dse_lease l SET expires=now()+$1*interval '1 second' \
-                 FROM unnest($2::text[],$3::text[],$4::bigint[]) AS v(key,owner,token) \
-                 WHERE l.key=v.key AND l.owner=v.owner AND l.token=v.token AND l.expires>now() \
-                 RETURNING l.key,l.owner,l.token",
-            )
-            .bind(secs)
-            .bind(&keys)
-            .bind(&owners)
-            .bind(&tokens)
-            .fetch_all(&self.pool)
-            .await;
+            let rows = sqlx::query(RENEW_LEASES_BATCH_SQL)
+                .bind(secs)
+                .bind(&keys)
+                .bind(&owners)
+                .bind(&tokens)
+                .fetch_all(&self.pool)
+                .await;
             match rows {
                 Ok(rows) => {
                     let renewed: std::collections::HashSet<(String, String, i64)> = rows
@@ -215,8 +238,14 @@ impl PgCoord {
         out
     }
     async fn release_key(&self, l: &Lease) -> Result<()> {
-        let n=sqlx::query("UPDATE dse_lease SET expires=now() WHERE key=$1 AND owner=$2 AND token=$3 AND expires>now()")
-            .bind(&l.key).bind(&l.owner).bind(i64::try_from(l.token).map_err(|_|Error::StaleToken)?).execute(&self.pool).await.map_err(err)?.rows_affected();
+        let n = sqlx::query(EXPIRE_LEASE_SQL)
+            .bind(&l.key)
+            .bind(&l.owner)
+            .bind(i64::try_from(l.token).map_err(|_| Error::StaleToken)?)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?
+            .rows_affected();
         if n == 1 {
             Ok(())
         } else {
@@ -231,16 +260,14 @@ impl PgCoord {
             .fetch_optional(&mut *tx)
             .await
             .map_err(err)?;
-        let n = sqlx::query(
-            "UPDATE dse_lease SET expires=now() WHERE key=$1 AND owner=$2 AND token=$3 AND expires>now()",
-        )
-        .bind(&l.key)
-        .bind(&l.owner)
-        .bind(i64::try_from(l.token).map_err(|_| Error::StaleToken)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(err)?
-        .rows_affected();
+        let n = sqlx::query(EXPIRE_LEASE_SQL)
+            .bind(&l.key)
+            .bind(&l.owner)
+            .bind(i64::try_from(l.token).map_err(|_| Error::StaleToken)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?
+            .rows_affected();
         if n == 0 {
             return Err(Error::StaleToken);
         }
@@ -259,16 +286,14 @@ impl PgCoord {
             .fetch_optional(&mut *tx)
             .await
             .map_err(err)?;
-        let n = sqlx::query(
-            "UPDATE dse_lease SET expires=now() WHERE key=$1 AND owner=$2 AND token=$3 AND expires>now()",
-        )
-        .bind(&l.key)
-        .bind(&l.owner)
-        .bind(i64::try_from(l.token).map_err(|_| Error::StaleToken)?)
-        .execute(&mut *tx)
-        .await
-        .map_err(err)?
-        .rows_affected();
+        let n = sqlx::query(EXPIRE_LEASE_SQL)
+            .bind(&l.key)
+            .bind(&l.owner)
+            .bind(i64::try_from(l.token).map_err(|_| Error::StaleToken)?)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?
+            .rows_affected();
         if n == 0 {
             return Err(Error::StaleToken);
         }
@@ -899,5 +924,47 @@ impl PgCoord {
         table: &str,
     ) -> Result<Option<MetaColumnNamesRevision>> {
         Ok(self.list_meta_revisions(table).await?.pop())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit #2 M2: Work claim, completion, failure, renewal, and cancellation SQL predicates
+    /// and granted deadlines must evaluate `clock_timestamp()` (after acquiring row locks)
+    /// rather than transaction-start `now()`.
+    #[test]
+    fn work_lease_sql_uses_clock_timestamp_instead_of_tx_start_now() {
+        for (name, sql) in [
+            ("LEASE_POLL_SQL", LEASE_POLL_SQL),
+            ("CANCEL_PENDING_SQL", CANCEL_PENDING_SQL),
+            ("TAKE_LEASE_SQL", TAKE_LEASE_SQL),
+            ("EXPIRE_LEASE_SQL", EXPIRE_LEASE_SQL),
+            ("RENEW_LEASE_SQL", RENEW_LEASE_SQL),
+            ("RENEW_LEASES_BATCH_SQL", RENEW_LEASES_BATCH_SQL),
+        ] {
+            assert!(
+                sql.contains("clock_timestamp()"),
+                "{name} must use clock_timestamp(): {sql}"
+            );
+            assert!(
+                !sql.contains("now()"),
+                "{name} must not use transaction-start now(): {sql}"
+            );
+        }
+        // Claim path must evaluate clock_timestamp() for both the INSERT deadline, the
+        // ON CONFLICT UPDATE deadline, and the expiry cutoff predicate.
+        assert_eq!(
+            TAKE_LEASE_SQL.matches("clock_timestamp()").count(),
+            3,
+            "TAKE_LEASE_SQL must use clock_timestamp() for INSERT deadline, UPDATE deadline, and expiry predicate"
+        );
+        // Completion/failure/release path must evaluate clock_timestamp() for both SET and WHERE.
+        assert_eq!(
+            EXPIRE_LEASE_SQL.matches("clock_timestamp()").count(),
+            2,
+            "EXPIRE_LEASE_SQL must use clock_timestamp() for both SET expires and WHERE expires>"
+        );
     }
 }

@@ -26,6 +26,9 @@ pub const DEFAULT_GRACE_MARGIN: Duration = Duration::from_secs(5);
 
 /// Default snapshot interval.
 pub const DEFAULT_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
+/// Default upper bound for snapshot load/save I/O so a slow metadata store cannot starve
+/// the election heartbeat loop. Further clamped below the election renewal margin.
+pub const DEFAULT_SNAPSHOT_IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Cron submissions at or before the durable cutoff are retired, even after a clock rollback.
 pub const QUEUE_RETENTION: Duration = Duration::from_secs(24 * 3600);
 /// Finished cron work older than this is folded into its schedule's watermark
@@ -226,6 +229,8 @@ pub struct TakeoverSettings {
     pub snapshot_interval: Duration,
     /// How long a new leader holds dispatch while workers resubmit.
     pub grace: Duration,
+    /// Upper bound for snapshot load/save I/O (further clamped below the election renewal margin).
+    pub snapshot_io_timeout: Option<Duration>,
 }
 
 impl TakeoverSettings {
@@ -235,6 +240,7 @@ impl TakeoverSettings {
             reconciler: None,
             snapshot_interval: DEFAULT_SNAPSHOT_INTERVAL,
             grace,
+            snapshot_io_timeout: None,
         }
     }
 
@@ -253,6 +259,11 @@ impl TakeoverSettings {
 
     pub fn with_snapshot_interval(mut self, interval: Duration) -> Self {
         self.snapshot_interval = interval.max(Duration::from_millis(100));
+        self
+    }
+
+    pub fn with_snapshot_io_timeout(mut self, timeout: Duration) -> Self {
+        self.snapshot_io_timeout = Some(timeout.max(Duration::from_millis(1)));
         self
     }
 }

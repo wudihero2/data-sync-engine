@@ -8,8 +8,8 @@ use dse_coord_k8s::mock_k8s::FakeK8sLeaseServer;
 use dse_coord_k8s::takeover::QUEUE_RETENTION;
 use dse_coord_k8s::{
     ConfigSnapshotStore, ElectionStep, InspectorTableLister, K8sCoordConfig, K8sCoordNode,
-    K8sSecretProvider, LeaderSnapshot, LeaderSnapshotStore, ManualClock, NodeHandle,
-    QueueReconciler, TakeoverSettings,
+    K8sLeaseElection, K8sSecretProvider, LeaderSnapshot, LeaderSnapshotStore, ManualClock,
+    NodeHandle, QueueReconciler, TakeoverSettings, WallClock,
 };
 use dse_coord_local::Local;
 use dse_core::traits::{
@@ -595,4 +595,260 @@ async fn stale_term_snapshot_write_is_refused() {
     assert!(matches!(store.save(&snap(2)).await, Err(Error::StaleToken)));
     store.save(&snap(4)).await.unwrap();
     assert_eq!(store.load().await.unwrap().unwrap().term, 4);
+}
+
+/// Audit #2 H3: When takeover initialization fails or exceeds the campaign budget, the candidate
+/// must explicitly resign the acquired election Lease so another node can take over immediately
+/// without waiting for the Lease TTL.
+#[tokio::test]
+async fn takeover_init_failure_and_budget_overrun_resign_election_lease() {
+    use dse_coord_k8s::CheckpointTableLister;
+
+    struct FailingLister;
+    #[async_trait]
+    impl CheckpointTableLister for FailingLister {
+        async fn list_tables(&self) -> Result<Vec<String>> {
+            Err(Error::Backend("injected checkpoint lister failure".into()))
+        }
+    }
+
+    struct SlowClockLister(Arc<ManualClock>, Duration);
+    #[async_trait]
+    impl CheckpointTableLister for SlowClockLister {
+        async fn list_tables(&self) -> Result<Vec<String>> {
+            self.0.advance(self.1);
+            Ok(Vec::new())
+        }
+    }
+
+    // (a) Init failure during rebuild resigns the election lease immediately.
+    let k8s = FakeK8sLeaseServer::new();
+    k8s.put_secret("default", "dse-rpc-secret", "token", "h3-secret-0123456789")
+        .await;
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state_store = Arc::new(Local::new(clock.clone()));
+    let good_lister = Arc::new(InspectorTableLister(Arc::clone(&state_store) as _));
+
+    let mk_node = |pod: &str, lister: Arc<dyn CheckpointTableLister>| {
+        let mut cfg = K8sCoordConfig::for_local_test(pod, "h3-lease", SECRET_REF);
+        cfg.lease.retry_period = Duration::from_millis(50);
+        let client = k8s.client_for_pod(pod, &cfg.lease.namespace);
+        let secrets: Arc<dyn SecretProvider> =
+            Arc::new(K8sSecretProvider::new(client.clone(), "default"));
+        K8sCoordNode::start_with_clock(
+            cfg,
+            client,
+            state_store.clone(),
+            lister,
+            secrets,
+            clock.clone(),
+        )
+    };
+
+    let (pod1, h1) = mk_node("pod-1", Arc::new(FailingLister)).await.unwrap();
+    let (pod2, h2) = mk_node("pod-2", good_lister.clone()).await.unwrap();
+
+    assert!(pod1.step_election().await.is_err());
+    assert!(!pod1.is_leader().await);
+    // Without advancing the clock past lease_duration, pod-2 can immediately win leadership.
+    assert!(matches!(
+        pod2.step_election().await.unwrap(),
+        ElectionStep::Leader { .. }
+    ));
+    h1.shutdown().await;
+    h2.shutdown().await;
+
+    // (b) Campaign budget overrun during rebuild also resigns the election lease immediately.
+    let k8s2 = FakeK8sLeaseServer::new();
+    k8s2.put_secret("default", "dse-rpc-secret", "token", "h3-secret-0123456789")
+        .await;
+    let clock2 = Arc::new(ManualClock::new(Utc::now()));
+    let state_store2 = Arc::new(Local::new(clock2.clone()));
+    let good_lister2 = Arc::new(InspectorTableLister(Arc::clone(&state_store2) as _));
+
+    let mk_node2 = |pod: &str, lister: Arc<dyn CheckpointTableLister>| {
+        let mut cfg = K8sCoordConfig::for_local_test(pod, "h3-budget-lease", SECRET_REF);
+        cfg.lease.retry_period = Duration::from_millis(50);
+        let client = k8s2.client_for_pod(pod, &cfg.lease.namespace);
+        let secrets: Arc<dyn SecretProvider> =
+            Arc::new(K8sSecretProvider::new(client.clone(), "default"));
+        K8sCoordNode::start_with_clock(
+            cfg,
+            client,
+            state_store2.clone(),
+            lister,
+            secrets,
+            clock2.clone(),
+        )
+    };
+
+    let (slow_pod, sh1) = mk_node2(
+        "pod-slow",
+        Arc::new(SlowClockLister(clock2.clone(), Duration::from_secs(6))),
+    )
+    .await
+    .unwrap();
+    let (fast_pod, sh2) = mk_node2("pod-fast", good_lister2).await.unwrap();
+
+    let step = slow_pod.step_election().await.unwrap();
+    assert!(
+        !matches!(step, ElectionStep::Leader { .. }),
+        "budget-overrun candidate must not become leader: {step:?}"
+    );
+    assert!(!slow_pod.is_leader().await);
+    // Fast candidate wins immediately without waiting for TTL expiry.
+    assert!(matches!(
+        fast_pod.step_election().await.unwrap(),
+        ElectionStep::Leader { .. }
+    ));
+    sh1.shutdown().await;
+    sh2.shutdown().await;
+}
+
+/// Audit #2 H6: When a durable snapshot has term >= the newly elected Lease term (e.g. after
+/// Lease deletion/recreation), the node logs an actionable error, resigns the election Lease
+/// cleanly, and returns an explicit error instead of silently looping.
+#[tokio::test]
+async fn regressed_lease_term_vs_snapshot_term_resigns_with_error() {
+    let k8s = FakeK8sLeaseServer::new();
+    k8s.put_secret("default", "dse-rpc-secret", "token", "h6-secret-0123456789")
+        .await;
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state_store = Arc::new(Local::new(clock.clone()));
+    let meta = Arc::new(Local::new(clock.clone()));
+    let lister = Arc::new(InspectorTableLister(Arc::clone(&state_store) as _));
+
+    // Durable snapshot is at term 50, while a freshly created K8s Lease starts at term 1.
+    let snap_store = Arc::new(ConfigSnapshotStore::new(meta.clone()));
+    snap_store
+        .save(&LeaderSnapshot::empty(50, clock.now_utc()))
+        .await
+        .unwrap();
+
+    let mut cfg = K8sCoordConfig::for_local_test("pod-1", "h6-lease", SECRET_REF);
+    cfg.lease.retry_period = Duration::from_millis(50);
+    let inspect_election = K8sLeaseElection::with_clock(
+        k8s.client_for_pod("observer", &cfg.lease.namespace),
+        cfg.lease.clone(),
+        clock.clone(),
+    )
+    .unwrap();
+    let client = k8s.client_for_pod("pod-1", &cfg.lease.namespace);
+    let secrets: Arc<dyn SecretProvider> =
+        Arc::new(K8sSecretProvider::new(client.clone(), "default"));
+    let (node, handle) =
+        K8sCoordNode::start_with_clock(cfg, client, state_store, lister, secrets, clock.clone())
+            .await
+            .unwrap();
+    node.configure_takeover(TakeoverSettings::new(snap_store, GRACE))
+        .await;
+
+    let err = node.step_election().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Backend(ref m) if m.contains("regressed") && m.contains("50")),
+        "expected explicit regressed-term error mentioning snapshot term 50, got {err:?}"
+    );
+    assert!(!node.is_leader().await);
+
+    // Election Lease must have been resigned (no active holder).
+    assert!(
+        inspect_election.inspect_leader().await.unwrap().is_none(),
+        "expected election Lease to be resigned with no active holder"
+    );
+    handle.shutdown().await;
+}
+
+/// Audit #2 H7: Slow snapshot load/save I/O must time out strictly below the election renewal
+/// margin so it cannot starve the election heartbeat loop.
+#[tokio::test(start_paused = true)]
+async fn slow_snapshot_io_times_out_without_stalling_heartbeat() {
+    struct SlowSnapshots {
+        inner: ConfigSnapshotStore,
+        slow_load: Arc<AtomicBool>,
+        slow_save: Arc<AtomicBool>,
+    }
+
+    #[async_trait]
+    impl LeaderSnapshotStore for SlowSnapshots {
+        async fn load(&self) -> Result<Option<LeaderSnapshot>> {
+            if self.slow_load.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            self.inner.load().await
+        }
+
+        async fn save(&self, snapshot: &LeaderSnapshot) -> Result<()> {
+            if self.slow_save.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+            self.inner.save(snapshot).await
+        }
+    }
+
+    let k8s = FakeK8sLeaseServer::new();
+    k8s.put_secret("default", "dse-rpc-secret", "token", "h7-secret-0123456789")
+        .await;
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state_store = Arc::new(Local::new(clock.clone()));
+    let meta = Arc::new(Local::new(clock.clone()));
+    let lister = Arc::new(InspectorTableLister(Arc::clone(&state_store) as _));
+
+    let slow_load = Arc::new(AtomicBool::new(true));
+    let slow_save = Arc::new(AtomicBool::new(false));
+    let snapshots = Arc::new(SlowSnapshots {
+        inner: ConfigSnapshotStore::new(meta),
+        slow_load: slow_load.clone(),
+        slow_save: slow_save.clone(),
+    });
+
+    let mut cfg = K8sCoordConfig::for_local_test("pod-1", "h7-lease", SECRET_REF);
+    cfg.lease.retry_period = Duration::from_millis(50);
+    let margin = cfg.lease.lease_duration - cfg.lease.renew_deadline;
+    let client = k8s.client_for_pod("pod-1", &cfg.lease.namespace);
+    let secrets: Arc<dyn SecretProvider> =
+        Arc::new(K8sSecretProvider::new(client.clone(), "default"));
+    let (node, handle) =
+        K8sCoordNode::start_with_clock(cfg, client, state_store, lister, secrets, clock.clone())
+            .await
+            .unwrap();
+    node.configure_takeover(TakeoverSettings::new(snapshots, GRACE))
+        .await;
+
+    // 1. Slow load (30s) times out strictly below renewal margin, keeping leader heartbeat alive.
+    let t0 = tokio::time::Instant::now();
+    assert!(matches!(
+        node.step_election().await.unwrap(),
+        ElectionStep::Leader { .. }
+    ));
+    let elapsed_load = t0.elapsed();
+    assert!(
+        elapsed_load < margin,
+        "slow snapshot load took {elapsed_load:?}, must be < renewal margin {margin:?}"
+    );
+    assert!(
+        node.is_leader().await,
+        "leader must stay active to renew heartbeat after snapshot load timeout"
+    );
+
+    // 2. Heartbeat renewal still succeeds on the next tick.
+    clock.advance(Duration::from_secs(2));
+    let t1 = tokio::time::Instant::now();
+    assert!(matches!(
+        node.step_election().await.unwrap(),
+        ElectionStep::Leader { .. }
+    ));
+    assert!(t1.elapsed() < margin);
+
+    // 3. Slow save (30s) also times out strictly below renewal margin without blocking the loop.
+    slow_load.store(false, Ordering::SeqCst);
+    slow_save.store(true, Ordering::SeqCst);
+    let t2 = tokio::time::Instant::now();
+    let _ = node.step_election().await;
+    let elapsed_save = t2.elapsed();
+    assert!(
+        elapsed_save < margin,
+        "slow snapshot save took {elapsed_save:?}, must be < renewal margin {margin:?}"
+    );
+
+    handle.shutdown().await;
 }

@@ -13,8 +13,8 @@
 
 use crate::clock::WallClock;
 use crate::takeover::{
-    CRON_COMPACT_AFTER, LeaderSnapshot, QUEUE_RETENTION, QueueReconciler, SnapshotFire,
-    SnapshotLease, SnapshotWork, TakeoverSettings,
+    CRON_COMPACT_AFTER, DEFAULT_SNAPSHOT_IO_TIMEOUT, LeaderSnapshot, QUEUE_RETENTION,
+    QueueReconciler, SnapshotFire, SnapshotLease, SnapshotWork, TakeoverSettings,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Supplies table names whose checkpoints should be reloaded from [`StateStore`] on leader
 /// takeover and exposed via [`RuntimeInspector::list_checkpoint_tables`].
@@ -103,6 +103,8 @@ pub struct LeaderMemoryState {
     clock: Arc<dyn WallClock>,
     state_store: Arc<dyn StateStore>,
     table_lister: Arc<dyn CheckpointTableLister>,
+    renew_deadline: Duration,
+    lease_duration: Duration,
     renew_deadline_at: Mutex<DateTime<Utc>>,
     lease_expires_at: Mutex<DateTime<Utc>>,
     stepped_down: AtomicBool,
@@ -260,6 +262,8 @@ impl LeaderMemoryState {
             clock,
             state_store,
             table_lister,
+            renew_deadline,
+            lease_duration,
             renew_deadline_at: Mutex::new(renew_at),
             lease_expires_at: Mutex::new(expires_at),
             stepped_down: AtomicBool::new(false),
@@ -1103,10 +1107,27 @@ impl LeaderMemoryState {
         self.write_snapshot(settings).await
     }
 
+    /// Explicit timeout for snapshot load/save I/O, strictly smaller than the election
+    /// renewal margin (`lease_duration - renew_deadline`) so a slow metadata store cannot
+    /// starve the election heartbeat loop.
+    pub(crate) fn snapshot_io_timeout(&self, settings: &TakeoverSettings) -> Duration {
+        let margin = self.lease_duration.saturating_sub(self.renew_deadline);
+        let ceiling = if margin.is_zero() {
+            (self.renew_deadline / 4).max(Duration::from_millis(1))
+        } else {
+            (margin / 2).max(Duration::from_millis(1))
+        };
+        match settings.snapshot_io_timeout {
+            Some(t) if !t.is_zero() => t.min(ceiling),
+            _ => ceiling.min(DEFAULT_SNAPSHOT_IO_TIMEOUT),
+        }
+    }
+
     /// All writers of a term publish snapshots under the same lock. A backend Conflict
     /// here is an I/O error, distinct from a duplicate enqueue.
     async fn write_snapshot(&self, settings: &TakeoverSettings) -> Result<()> {
         let mut write = SnapshotWrite(self, false);
+        let io_timeout = self.snapshot_io_timeout(settings);
         self.ensure_active().await.map_err(|_| Error::StaleToken)?;
         let mut snap = self.export_snapshot().await?;
         let cutoff = (snap.taken_at - std_to_chrono(QUEUE_RETENTION))
@@ -1163,11 +1184,18 @@ impl LeaderMemoryState {
             }
         }
         if !archive.is_empty()
-            && settings
-                .snapshots
-                .archive_finished(snap.term, &archive)
-                .await
-                .map_err(snapshot_backend_error)?
+            && tokio::time::timeout(
+                io_timeout,
+                settings.snapshots.archive_finished(snap.term, &archive),
+            )
+            .await
+            .map_err(|_| {
+                Error::Backend(format!(
+                    "leader snapshot: archive_finished timed out after {}ms",
+                    io_timeout.as_millis()
+                ))
+            })?
+            .map_err(snapshot_backend_error)?
         {
             expired.extend(archive);
         }
@@ -1176,10 +1204,14 @@ impl LeaderMemoryState {
             .retain(|fire| !next.retires(&fire.schedule, fire.fire_at));
         snap.retired_through = Some(cutoff);
         snap.cron_watermarks = next.cron_watermarks.clone();
-        settings
-            .snapshots
-            .save(&snap)
+        tokio::time::timeout(io_timeout, settings.snapshots.save(&snap))
             .await
+            .map_err(|_| {
+                Error::Backend(format!(
+                    "leader snapshot: save timed out after {}ms",
+                    io_timeout.as_millis()
+                ))
+            })?
             .map_err(snapshot_backend_error)?;
         self.ensure_active().await.map_err(|_| Error::StaleToken)?;
         self.local
@@ -1209,15 +1241,18 @@ impl LeaderMemoryState {
 
     /// Advance the takeover sequence; called after every election step while leader.
     /// An unreadable snapshot keeps queue admission and dispatch closed.
-    pub async fn drive_takeover(&self, settings: &TakeoverSettings) {
+    /// Returns an error when the election Lease term regressed to or below the durable snapshot
+    /// term (e.g. after Lease deletion/recreation), after explicitly resigning leadership.
+    pub async fn drive_takeover(&self, settings: &TakeoverSettings) -> Result<()> {
         // Do not hold up a lease renewal waiting for an RPC's durable publication.
         let Ok(_queue) = self.queue.try_lock() else {
-            return;
+            return Ok(());
         };
         if !self.is_active().await {
-            return;
+            return Ok(());
         }
         *self.settings.lock().await = Some(settings.clone());
+        let io_timeout = self.snapshot_io_timeout(settings);
         let now = self.clock.now_utc();
         let phase = *self.phase.lock().await;
         match phase {
@@ -1228,8 +1263,8 @@ impl LeaderMemoryState {
                 };
                 *self.phase.lock().await = TakeoverPhase::Loading { since };
                 let term = self.leader_term();
-                match settings.snapshots.load().await {
-                    Ok(Some(snap)) if snap.term < term => {
+                match tokio::time::timeout(io_timeout, settings.snapshots.load()).await {
+                    Ok(Ok(Some(snap))) if snap.term < term => {
                         self.recovering.store(true, Ordering::Release);
                         match self.restore_snapshot(&snap, settings.grace).await {
                             Ok(n) => info!(
@@ -1241,37 +1276,62 @@ impl LeaderMemoryState {
                             ),
                             Err(e) => {
                                 warn!(term, error = %e, "restoring leader snapshot failed");
-                                return;
+                                return Ok(());
                             }
                         }
                     }
-                    Ok(Some(snap)) => {
-                        warn!(
+                    Ok(Ok(Some(snap))) => {
+                        error!(
                             term,
                             snapshot_term = snap.term,
-                            "newer leader snapshot exists; this leader is stale"
+                            "election lease term regressed to or below durable leader snapshot \
+                             term (e.g. election Lease was deleted and recreated); resigning \
+                             leadership — advance the election Lease term above {} before retrying",
+                            snap.term
                         );
                         self.mark_stepped_down();
-                        return;
+                        if let Some(election) = &self.election
+                            && let Err(e) = election.resign(&self.leader_lease).await
+                        {
+                            warn!(
+                                term,
+                                snapshot_term = snap.term,
+                                error = %e,
+                                "resigning election lease after regressed snapshot term failed"
+                            );
+                        }
+                        return Err(Error::Backend(format!(
+                            "election lease term {term} regressed to or below durable leader \
+                             snapshot term {}; resigned leadership",
+                            snap.term
+                        )));
                     }
-                    Ok(None) => {}
-                    Err(e) => {
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
                         warn!(term, error = %e, "loading leader snapshot failed; retrying");
-                        return;
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        warn!(
+                            term,
+                            timeout_ms = io_timeout.as_millis(),
+                            "loading leader snapshot timed out; retrying on next tick"
+                        );
+                        return Ok(());
                     }
                 }
                 let until = now + std_to_chrono(settings.grace);
                 // Stamp the merged state with this term at once: fences older writers.
                 if let Err(e) = self.write_snapshot(settings).await {
                     warn!(term, error = %e, "leader snapshot write failed");
-                    return;
+                    return Ok(());
                 }
                 *self.phase.lock().await = TakeoverPhase::Holding { until };
                 info!(term, %until, "holding dispatch for worker resubmissions");
             }
             TakeoverPhase::Holding { until } => {
                 if now < until {
-                    return;
+                    return Ok(());
                 }
                 if let Some(r) = &settings.reconciler
                     && self.recovering.load(Ordering::Acquire)
@@ -1283,13 +1343,13 @@ impl LeaderMemoryState {
                         Err(e) => {
                             // Keep holding and retry on the next step.
                             warn!(error = %e, "takeover reconcile failed; retrying");
-                            return;
+                            return Ok(());
                         }
                     }
                 }
                 if let Err(e) = self.write_snapshot(settings).await {
                     warn!(error = %e, "leader snapshot write failed");
-                    return;
+                    return Ok(());
                 }
                 *self.phase.lock().await = TakeoverPhase::Ready {
                     next_snapshot: now + std_to_chrono(settings.snapshot_interval),
@@ -1297,7 +1357,7 @@ impl LeaderMemoryState {
             }
             TakeoverPhase::Ready { next_snapshot } => {
                 if now < next_snapshot {
-                    return;
+                    return Ok(());
                 }
                 *self.phase.lock().await = TakeoverPhase::Ready {
                     next_snapshot: now + std_to_chrono(settings.snapshot_interval),
@@ -1307,6 +1367,7 @@ impl LeaderMemoryState {
                 }
             }
         }
+        Ok(())
     }
 }
 

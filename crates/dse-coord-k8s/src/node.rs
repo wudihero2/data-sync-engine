@@ -555,10 +555,12 @@ impl K8sCoordNode {
     /// `dse_leader_term{mode="k8s"}` for this pod (an error counts as "not leader" unless the
     /// pod still holds an active leadership).
     pub async fn step_election(&self) -> Result<ElectionStep> {
-        let res = self.step_election_inner().await;
+        let mut res = self.step_election_inner().await;
         if matches!(res, Ok(ElectionStep::Leader { .. })) {
             self.publish_leader_metric(true).await;
-            self.drive_takeover().await;
+            if let Err(e) = self.drive_takeover().await {
+                res = Err(e);
+            }
         }
         let leader = match &res {
             Ok(ElectionStep::Leader { .. }) | Err(_) => self.is_leader().await,
@@ -643,7 +645,7 @@ impl K8sCoordNode {
             .campaign(&self.inner.pod_id, cfg.lease_duration)
             .await?
         {
-            let rebuilt = LeaderMemoryState::rebuild(
+            let rebuilt = match LeaderMemoryState::rebuild(
                 lease.clone(),
                 self.inner.clock.clone(),
                 Arc::clone(&self.inner.state_store),
@@ -651,9 +653,41 @@ impl K8sCoordNode {
                 cfg.renew_deadline,
                 cfg.lease_duration,
             )
-            .await?
-            .with_election(self.inner.election.clone());
+            .await
+            {
+                Ok(state) => state.with_election(self.inner.election.clone()),
+                Err(e) => {
+                    warn!(
+                        pod_id = %self.inner.pod_id,
+                        token = lease.token,
+                        error = %e,
+                        "takeover initialization failed; resigning acquired election lease"
+                    );
+                    if let Err(resign_err) = self.inner.election.resign(&lease).await {
+                        warn!(
+                            pod_id = %self.inner.pod_id,
+                            token = lease.token,
+                            error = %resign_err,
+                            "resigning election lease after takeover initialization failure failed"
+                        );
+                    }
+                    return Err(e);
+                }
+            };
             if too_late() {
+                warn!(
+                    pod_id = %self.inner.pod_id,
+                    token = lease.token,
+                    "takeover initialization exceeded campaign budget; resigning acquired election lease"
+                );
+                if let Err(resign_err) = self.inner.election.resign(&lease).await {
+                    warn!(
+                        pod_id = %self.inner.pod_id,
+                        token = lease.token,
+                        error = %resign_err,
+                        "resigning election lease after campaign budget exceeded failed"
+                    );
+                }
                 return self.inspect_as_follower().await;
             }
             if self.inner.takeover.read().await.is_some() {
@@ -680,7 +714,7 @@ impl K8sCoordNode {
     /// A node without these settings provides only process-local coordination.
     pub async fn configure_takeover(&self, settings: TakeoverSettings) {
         *self.inner.takeover.write().await = Some(settings);
-        self.drive_takeover().await;
+        let _ = self.drive_takeover().await;
     }
 
     /// Current takeover phase of this pod's leadership, if it leads.
@@ -689,14 +723,19 @@ impl K8sCoordNode {
         Some(st.phase().await)
     }
 
-    async fn drive_takeover(&self) {
+    async fn drive_takeover(&self) -> Result<()> {
         let Some(settings) = self.inner.takeover.read().await.clone() else {
-            return;
+            return Ok(());
         };
         let Some(st) = self.inner.leader_state.read().await.clone() else {
-            return;
+            return Ok(());
         };
-        st.drive_takeover(&settings).await;
+        if let Err(e) = st.drive_takeover(&settings).await {
+            self.step_down_local().await;
+            *self.inner.cached_leader.write().await = None;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn held_work(&self, key: &str) -> Option<HeldWork> {
