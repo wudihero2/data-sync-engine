@@ -259,6 +259,110 @@ async fn late_commit_inside_the_window_is_captured_exactly_once() {
     }
 }
 
+#[tokio::test]
+async fn takeover_applies_committed_late_delete_before_idle() {
+    use dse_core::traits::StateStore;
+    use dse_engine::payload::LogMeta;
+    use dse_engine::testkit::{lot_row, rows_to_batch};
+    use dse_engine::{CdcOp, LogBatch, LogSink, TableCheckpointState};
+
+    let h = Harness::new();
+    let schema = time_schema(T, false);
+    h.oracle.create_table(Arc::clone(&schema));
+    let cfg = h.cfg(Arc::clone(&schema));
+    let mut job = h.start(cfg.clone()).await;
+    job.step_once(false).await.unwrap();
+    h.tick(S);
+    h.oracle.insert(T, "A", 1).unwrap();
+    h.run(&mut job, Duration::from_secs(5), S).await;
+    let tx = h.oracle.begin_tx(T);
+    h.oracle.tx_delete(tx, "A").unwrap();
+    h.tick(Duration::from_secs(3));
+    job.step_once(false).await.unwrap();
+    assert!(lot_raw_v(&h.doris, T).contains_key("A"));
+    assert_eq!(job.applied_batch_id(), job.last_batch_id());
+
+    let (_, rowid, _) = h.oracle.queue_rows(T).last().cloned().unwrap();
+    let operator_batch_id = job.last_batch_id() + 1;
+    let operator_ms = START_MS as i64 - 60_000;
+    let data = rows_to_batch(&schema, &[lot_row("operator", 99, operator_ms, 1)]).unwrap();
+    let data = schema
+        .build_log_batch(
+            data.columns().to_vec(),
+            &LogMeta {
+                serial_ids: &[0],
+                ops: &[CdcOp::Insert],
+                created_us: &[operator_ms * 1_000],
+                seqs: &[1],
+                log_ids: &[1],
+                src: "MFGA",
+                epoch: job.epoch(),
+                batch_id: operator_batch_id,
+                split_id: None,
+                job_id: 99,
+                worker: "operator",
+                label: "log-only",
+                extracted_at_us: operator_ms * 1_000,
+                cdc_rowids: Some(&[Some("operator-rowid".into())]),
+            },
+        )
+        .unwrap();
+    let operator_batch = LogBatch {
+        table: T.into(),
+        schema,
+        batch_id: operator_batch_id,
+        label: "log-only".into(),
+        data,
+        bytes_len: 0,
+    };
+    h.doris.write_log(&operator_batch).await.unwrap();
+
+    let gate = WriteGate::new(
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.notifier) as _,
+        Arc::clone(&h.clock) as _,
+        4,
+        Duration::from_secs(300),
+    );
+    let held = gate
+        .acquire_exclusive(T, "maintenance", Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    h.oracle.commit_tx(tx).unwrap();
+    h.tick(Duration::from_secs(60));
+    job.step_once(true).await.unwrap();
+    assert_eq!(h.log_copies(T, &rowid), 1);
+    assert!(lot_raw_v(&h.doris, T).contains_key("A"));
+    let cp = h.coord.load(T).await.unwrap().unwrap();
+    let saved = TableCheckpointState::from_json(&cp.state).unwrap();
+    assert_eq!(saved.applied_batch_id, saved.last_batch_id);
+    assert!(job.last_batch_id() > saved.last_batch_id);
+    drop(job);
+    held.release().await.unwrap();
+
+    let mut successor = h.start(cfg).await;
+    assert!(successor.probe_position().is_none());
+    let tick = successor.step_once(false).await.unwrap();
+    assert!(matches!(
+        tick,
+        CdcStepOutcome::Processed {
+            rows_logged: 0,
+            applied_to_raw: true,
+            ..
+        }
+    ));
+    assert!(
+        lot_raw_v(&h.doris, T).is_empty(),
+        "only the stranded delete should apply"
+    );
+    assert_eq!(h.log_copies(T, &rowid), 1);
+    assert_eq!(
+        successor.applied_batch_id(),
+        h.doris.max_batch_id(T).await.unwrap()
+    );
+}
+
 /// Review 2026-12-23 (TC-1): after a SwitchSource the log still holds the previous epoch's rows
 /// for the re-read window. The backfill must compare Oracle's ROWIDs with the *current*
 /// epoch's log rows only: an older-epoch row with the same ROWID (a physical standby keeps

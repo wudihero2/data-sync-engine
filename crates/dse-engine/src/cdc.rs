@@ -274,6 +274,7 @@ pub struct CdcStreamJob {
     applied_batch_id: u64,
     /// Logged-but-unapplied batches and the apply cap.
     apply_backlog: apply_cap::ApplyBacklog,
+    time_log_journal: crate::checkpoint::TimeLogJournal,
     last_checkpoint_at: Duration,
     last_flush_at: Duration,
     checkpoint_dirty: bool,
@@ -391,6 +392,11 @@ impl CdcStreamJob {
                 saved.last_batch_id,
                 &saved.apply_backlog,
             ),
+            time_log_journal: if time.is_some() && epoch == saved.epoch {
+                saved.time_log_journal
+            } else {
+                Default::default()
+            },
             last_checkpoint_at: now,
             last_flush_at: now,
             checkpoint_dirty: time_dirty,
@@ -585,7 +591,7 @@ impl CdcStreamJob {
             .start_background_renewal((self.cfg.lease_ttl / 3).max(Duration::from_millis(1)));
     }
 
-    fn check_owner(&self) -> Result<()> {
+    pub(crate) fn check_owner(&self) -> Result<()> {
         if self.lease.is_lost() {
             Err(Error::StaleToken)
         } else {
@@ -600,6 +606,14 @@ impl CdcStreamJob {
 
     /// Force-flush the in-memory checkpoint to `StateStore` (subject to fencing token validation).
     pub async fn save_checkpoint_now(&mut self) -> Result<()> {
+        let time_capture = self.time.as_ref().and_then(|t| t.state.clone());
+        self.save_checkpoint_with_time(time_capture).await
+    }
+
+    async fn save_checkpoint_with_time(
+        &mut self,
+        time_capture: Option<TimeCaptureState>,
+    ) -> Result<()> {
         let _timer = crate::timing::Timer::start(crate::timing::Stage::CheckpointWrite);
         if self.lease.is_lost() {
             ops_metrics::record_stale_token(StaleTokenSite::CheckpointSave);
@@ -613,22 +627,22 @@ impl CdcStreamJob {
             last_batch_id: self.last_batch_id,
             applied_batch_id: self.applied_batch_id,
             apply_backlog: self.apply_backlog.persisted(self.applied_batch_id),
+            time_log_journal: self.time_log_journal.clone(),
             coverage_ms: self.coverage_ms,
             incr_watermark_ms: None,
             rewind_apply_barrier: self.rewind_apply_barrier,
             switch_hole: self.switch_hole,
             switch_hole_audit: self.switch_hole_audit.clone(),
-            time_capture: self.time.as_ref().and_then(|t| t.state.clone()),
-            settle_window_secs: self
-                .time
+            settle_window_secs: time_capture
                 .as_ref()
                 .map(|_| self.cfg.time_capture.settle_window.as_secs()),
-            hw_ts_micros_min: self.time.as_ref().and_then(|t| t.state.as_ref()).map(|st| {
+            hw_ts_micros_min: time_capture.as_ref().map(|st| {
                 crate::native_time::native_bound_to_utc(
                     self.cfg.schema.created_at_tz,
                     st.hw_ts_micros,
                 )
             }),
+            time_capture,
         };
         state.capture_tracker(&self.tracker);
         let cp = Checkpoint {

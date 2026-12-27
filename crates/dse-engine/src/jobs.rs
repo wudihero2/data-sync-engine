@@ -342,6 +342,38 @@ impl BatchIncrJob {
         // checkpoint fencing token) while it runs, so no second worker starts the same round.
         lease.start_background_renewal((cfg.lease_ttl / 3).max(Duration::from_millis(1)));
 
+        let result = Self::run_leased_round(
+            cfg,
+            &lease,
+            source,
+            raw_writer,
+            state_store,
+            work_queue,
+            reader,
+            write_gate,
+            target,
+            override_window,
+        )
+        .await;
+        let released = lease.release().await;
+        let result = result?;
+        released?;
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_leased_round(
+        cfg: &BatchIncrConfig,
+        lease: &EnumeratorLease,
+        source: Arc<dyn EngineSource>,
+        raw_writer: Arc<dyn RawWriter>,
+        state_store: Arc<dyn StateStore>,
+        work_queue: Arc<dyn WorkQueue>,
+        reader: &ReaderRuntime,
+        write_gate: &WriteGate,
+        target: RawTarget,
+        override_window: Option<(i64, Option<i64>)>,
+    ) -> Result<BatchIncrResult> {
         let mut saved = match state_store.load(&cfg.table).await? {
             Some(cp) => TableCheckpointState::from_json(&cp.state)?,
             None => TableCheckpointState {
@@ -383,7 +415,6 @@ impl BatchIncrJob {
                 } else {
                     let Some(to_ms) = cfg.source_top(source.as_ref(), true).await? else {
                         // A numeric watermark on an empty table: nothing to read yet.
-                        lease.release().await?;
                         return Ok(BatchIncrResult {
                             from_ms: from_opt,
                             to_ms: from_opt.unwrap_or(kind.floor()),
@@ -416,7 +447,6 @@ impl BatchIncrJob {
         if let (Some(from_ms), Some(to_ms)) = (from_opt, to_opt)
             && to_ms <= from_ms
         {
-            lease.release().await?;
             return Ok(BatchIncrResult {
                 from_ms: Some(from_ms),
                 to_ms,
@@ -596,7 +626,6 @@ impl BatchIncrJob {
             state_store.save_batch(&[cp]).await?;
         }
         let lost = lease.is_lost();
-        lease.release().await?;
         if lost {
             tracing::warn!(
                 table = %cfg.table,
@@ -1166,6 +1195,18 @@ impl FullJob {
         write_gate: &WriteGate,
         clock: &dyn Clock,
     ) -> Result<(SwapReceipt, BackupRetention)> {
+        Self::finalize_with_lease(cfg, expected_min_rows, swap_target, write_gate, clock, None)
+            .await
+    }
+
+    async fn finalize_with_lease(
+        cfg: &FullJobConfig,
+        expected_min_rows: u64,
+        swap_target: &dyn SwapTarget,
+        write_gate: &WriteGate,
+        clock: &dyn Clock,
+        lease: Option<&EnumeratorLease>,
+    ) -> Result<(SwapReceipt, BackupRetention)> {
         let shadow_rows = swap_target
             .count_rows(&cfg.table, RawTarget::Shadow)
             .await?;
@@ -1189,15 +1230,20 @@ impl FullJob {
                 Duration::ZERO,
             )
             .await?;
-        if let Err(e) = cancel.check(&format!("before the swap of {}", cfg.table)) {
-            let _ = permit.release().await;
-            return Err(e);
+        let swap_res = async {
+            if let Some(lease) = lease {
+                lease.renew_now().await?;
+            }
+            permit.verify().await?;
+            if lease.is_some_and(EnumeratorLease::is_lost) {
+                return Err(Error::StaleToken);
+            }
+            cancel.check(&format!("before the swap of {}", cfg.table))?;
+            // Point of no return. Errors after swap must go through recovery.
+            cancel.seal();
+            swap_target.swap_shadow(&cfg.table).await
         }
-
-        // Point of no return: a later error (post-swap watermark, receipts) is retried so swap
-        // recovery finishes the job; it is never turned into a cancel.
-        cancel.seal();
-        let swap_res = swap_target.swap_shadow(&cfg.table).await;
+        .await;
         let _ = permit.release().await;
         let receipt = swap_res?;
 
@@ -1515,37 +1561,42 @@ impl DataInitCdcSession {
                 // While holding exclusive gate, ensure Shadow has caught up to every batch
                 // in `log` (including any batch applied to Live by a crashed pod prior to restart)
                 // so zero user-visible regression can occur on swap!
-                let log_max = log_sink.max_batch_id(&self.cfg.table).await?;
-                let latest_applied = cdc.applied_batch_id().max(log_max);
-                let catchup_res = if latest_applied > 0 {
-                    raw_applier
-                        .apply_log_to_raw(&ApplyRequest {
-                            table: self.cfg.table.clone(),
-                            target: RawTarget::Shadow,
-                            batch_id_from: 1,
-                            batch_id_to: latest_applied,
-                            epoch_filter: Some(self.epoch),
-                            min_serial_exclusive: Some(self.captured_p),
-                            job_id: self.cfg.job_id,
-                            key_bucket: None,
-                        })
-                        .await
-                        .map(|_| ())
-                } else {
-                    Ok(())
-                };
-
-                let swap_res = match catchup_res {
-                    Ok(()) => {
-                        cancel.seal();
-                        swap_target.swap_shadow(&self.cfg.table).await
+                let mut swap_started = false;
+                let swap_res = async {
+                    let log_max = log_sink.max_batch_id(&self.cfg.table).await?;
+                    let latest_applied = cdc.applied_batch_id().max(log_max);
+                    if latest_applied > 0 {
+                        cdc.renew_lease().await?;
+                        permit.verify().await?;
+                        cdc.check_owner()?;
+                        raw_applier
+                            .apply_log_to_raw(&ApplyRequest {
+                                table: self.cfg.table.clone(),
+                                target: RawTarget::Shadow,
+                                batch_id_from: 1,
+                                batch_id_to: latest_applied,
+                                epoch_filter: Some(self.epoch),
+                                min_serial_exclusive: Some(self.captured_p),
+                                job_id: self.cfg.job_id,
+                                key_bucket: None,
+                            })
+                            .await?;
                     }
-                    Err(e) => Err(e),
-                };
 
-                // Disable dual-apply before opening gate so writers target only the new Live
-                if let Ok(mut g) = self.dual_apply.lock() {
-                    g.active = false;
+                    cdc.renew_lease().await?;
+                    permit.verify().await?;
+                    cdc.check_owner()?;
+                    cancel.check(&format!("DataInit {} before the swap", self.cfg.table))?;
+                    cancel.seal();
+                    swap_started = true;
+                    swap_target.swap_shadow(&self.cfg.table).await
+                }
+                .await;
+                if matches!(&swap_res, Err(Error::Cancelled(_))) {
+                    self.abort();
+                } else if swap_started && let Ok(mut dual) = self.dual_apply.lock() {
+                    // A failed acknowledgement can still mean the swap committed.
+                    dual.active = false;
                 }
                 let _ = permit.release().await;
 
@@ -1609,7 +1660,8 @@ impl DataInitCdcSession {
 /// 1. Capture `W = MAX(watermark)` before snapshot.
 /// 2. Snapshot source into `Shadow` (`__seq = encode(epoch, 0, 0)`).
 /// 3. Catch up `Shadow` with incremental window `> W - overlap`.
-/// 4. Exclusive `WriteGate` -> atomic `swap_shadow` -> release gate -> update checkpoint watermark to `W - overlap`.
+/// 4. Swap under the exclusive `WriteGate`, then reset the watermark to `W - overlap`
+///    before releasing the enumerator lease held across catch-up and swap.
 pub struct DataInitIncrJob;
 
 impl DataInitIncrJob {
@@ -1700,39 +1752,36 @@ impl DataInitIncrJob {
         // 3. Catch up Shadow from (W - overlap) to source_now
         let overlap_ms = incr_cfg.overlap_pos()?;
         let catchup_from = captured_w.saturating_sub(overlap_ms);
-        let catchup_to = incr_cfg
-            .source_top(source.as_ref(), false)
-            .await?
-            .unwrap_or(captured_w);
-        let _ = BatchIncrJob::run_round(
-            incr_cfg,
-            Arc::clone(&leases),
-            Arc::clone(&source),
-            Arc::clone(&raw_writer),
-            Arc::clone(&state_store),
-            Arc::clone(&work_queue),
-            reader,
-            write_gate,
-            RawTarget::Shadow,
-            Some((catchup_from, Some(catchup_to))),
-        )
-        .await?;
-
-        // 4. Exclusive WriteGate -> swap -> record retention -> set watermark = W - overlap
-        let (receipt, retention) =
-            FullJob::finalize(full_cfg, 0, swap_target.as_ref(), write_gate, clock).await?;
-        if let Some(log) = &snap.log {
-            log.finish().await;
-        }
-
-        if let Some(lease) = EnumeratorLease::acquire(
+        let Some(mut lease) = EnumeratorLease::acquire(
             leases,
             &incr_cfg.table,
             &incr_cfg.worker_id,
             incr_cfg.lease_ttl,
         )
         .await?
-        {
+        else {
+            return Err(Error::Busy);
+        };
+        lease.start_background_renewal((incr_cfg.lease_ttl / 3).max(Duration::from_millis(1)));
+        let result = async {
+            let catchup_to = incr_cfg
+                .source_top(source.as_ref(), false)
+                .await?
+                .unwrap_or(captured_w);
+            BatchIncrJob::run_leased_round(
+                incr_cfg,
+                &lease,
+                Arc::clone(&source),
+                raw_writer,
+                Arc::clone(&state_store),
+                work_queue,
+                reader,
+                write_gate,
+                RawTarget::Shadow,
+                Some((catchup_from, Some(catchup_to))),
+            )
+            .await?;
+
             let mut saved = match state_store.load(&incr_cfg.table).await? {
                 Some(cp) => TableCheckpointState::from_json(&cp.state)?,
                 None => TableCheckpointState::default(),
@@ -1744,9 +1793,27 @@ impl DataInitIncrJob {
                 token: lease.fencing_token(),
                 state: saved.to_json()?,
             };
+
+            let swapped = FullJob::finalize_with_lease(
+                full_cfg,
+                0,
+                swap_target.as_ref(),
+                write_gate,
+                clock,
+                Some(&lease),
+            )
+            .await?;
+            lease.renew_now().await?;
             state_store.save_batch(&[cp]).await?;
-            lease.release().await?;
+            if let Some(log) = &snap.log {
+                log.finish().await;
+            }
+            Ok::<_, Error>(swapped)
         }
+        .await;
+        let released = lease.release().await;
+        let (receipt, retention) = result?;
+        released?;
 
         Ok((receipt, retention, shortfall))
     }

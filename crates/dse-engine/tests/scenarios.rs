@@ -2563,3 +2563,62 @@ async fn datainit_cdc_cancel_in_ready_to_swap_stops_dual_apply_and_never_swaps()
     })
     .await;
 }
+
+struct ExpireGateDuringCatchup {
+    doris: Arc<FakeDoris>,
+    clock: Arc<ManualClock>,
+}
+
+#[async_trait::async_trait]
+impl dse_engine::RawApplier for ExpireGateDuringCatchup {
+    async fn apply_log_to_raw(
+        &self,
+        req: &dse_engine::ApplyRequest,
+    ) -> dse_core::Result<dse_engine::traits::ApplyReceipt> {
+        let receipt = self.doris.apply_log_to_raw(req).await?;
+        self.clock.advance(Duration::from_secs(2));
+        Ok(receipt)
+    }
+}
+
+#[tokio::test]
+async fn datainit_cdc_refuses_swap_after_exclusive_grant_expires_in_catchup() {
+    let h = Harness::new("MFGA");
+    let mut cfg = CdcStreamConfig::default_for(lot_schema("lot_hist"), "pod-1");
+    cfg.trigger.max_wait = Duration::ZERO;
+    cfg.checkpoint_interval = Duration::ZERO;
+    let mut cdc = h
+        .start_cdc_with_cfg(cfg, Arc::clone(&h.oracle))
+        .await
+        .unwrap();
+    h.oracle.insert("lot_hist", "A", 1).unwrap();
+    cdc.step_once(false).await.unwrap();
+    let mut di = di_ready_to_swap(&h, &mut cdc, 125).await;
+    let gate = WriteGate::new(
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.notifier) as _,
+        Arc::clone(&h.clock) as _,
+        h.gate.max_writers(),
+        Duration::from_secs(1),
+    );
+    let applier = ExpireGateDuringCatchup {
+        doris: Arc::clone(&h.doris),
+        clock: Arc::clone(&h.clock),
+    };
+
+    let result = di
+        .advance_step(
+            &cdc,
+            h.oracle.as_ref(),
+            h.doris.as_ref(),
+            h.doris.as_ref(),
+            &applier,
+            h.doris.as_ref(),
+            &gate,
+            h.clock.as_ref(),
+        )
+        .await;
+    assert!(matches!(result, Err(Error::StaleToken)), "{result:?}");
+    assert_eq!(h.doris.swaps_committed(), 0);
+}

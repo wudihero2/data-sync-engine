@@ -332,6 +332,8 @@ pub struct ExclusiveWritePermit {
     leases: Arc<dyn LeaseStore>,
     slot_leases: Vec<Lease>,
     swap_lease: Option<Lease>,
+    ttl: Duration,
+    clock: Arc<dyn Clock>,
 }
 
 impl ExclusiveWritePermit {
@@ -341,6 +343,33 @@ impl ExclusiveWritePermit {
     pub fn is_lost(&self) -> bool {
         self.guard.is_lost()
     }
+    /// Revalidate every grant at the dispatch boundary. The renewal wheel may not
+    /// have observed an expiry or revocation yet.
+    pub async fn verify(&self) -> Result<()> {
+        self.guard.check()?;
+        let started = self.clock.now();
+        let swap = self.swap_lease.as_ref().ok_or(Error::StaleToken)?;
+        let checks = async {
+            let (swap_result, slots) = tokio::join!(
+                self.leases.renew(swap, self.ttl),
+                futures_util::future::join_all(
+                    self.slot_leases
+                        .iter()
+                        .map(|slot| self.limiter.renew(slot, self.ttl))
+                )
+            );
+            swap_result?;
+            slots.into_iter().collect::<Result<()>>()
+        };
+        match tokio::time::timeout(self.ttl, checks).await {
+            Ok(Ok(())) if self.clock.now().saturating_sub(started) < self.ttl => self.guard.check(),
+            _ => {
+                self.guard.0.store(true, Ordering::SeqCst);
+                self.guard.check()
+            }
+        }
+    }
+
     /// Release all `max_writers` slots and re-open the write gate.
     pub async fn release(mut self) -> Result<()> {
         self.renewals.clear();
@@ -577,6 +606,8 @@ impl WriteGate {
             leases: Arc::clone(&self.leases),
             slot_leases: acquired,
             swap_lease: Some(swap_lease),
+            ttl: self.slot_ttl,
+            clock: Arc::clone(&self.clock),
         })
     }
 }

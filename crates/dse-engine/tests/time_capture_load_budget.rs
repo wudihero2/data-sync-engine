@@ -10,6 +10,7 @@
 //! - Every range a statement covers is bounded (`max_span` for reads, the settle window for
 //!   bucket counts, one bucket for ROWID lists).
 
+use arrow::array::{Int64Array, StringArray};
 use async_trait::async_trait;
 use dse_coord_local::Local;
 use dse_core::time_capture::{CdcCaptureMode, MAX_SPLITS, TimeCaptureConfig};
@@ -56,9 +57,16 @@ enum Stmt {
     Serial,
 }
 
+enum ReadFault {
+    SecondRange { reads: usize },
+    InvalidOp,
+    InvalidScn,
+}
+
 struct CountingSource {
     inner: Arc<FakeOracle>,
     log: Mutex<Vec<Stmt>>,
+    fault: Mutex<Option<ReadFault>>,
     /// Report every ROWID list as over its limit (a bucket hotter than the backfill limit).
     truncate_rowids: std::sync::atomic::AtomicBool,
 }
@@ -111,7 +119,43 @@ impl EngineSource for CountingSource {
     }
     async fn read_time_range(&self, t: &str, lo: i64, hi: i64) -> Result<Vec<RecordBatch>> {
         self.push(Stmt::Range { lo, hi });
-        self.inner.read_time_range(t, lo, hi).await
+        let fault = {
+            let mut state = self.fault.lock().unwrap();
+            match state.as_mut() {
+                Some(ReadFault::SecondRange { reads }) if *reads == 0 => {
+                    *reads += 1;
+                    None
+                }
+                Some(ReadFault::InvalidScn) => Some(ReadFault::InvalidScn),
+                _ => state.take(),
+            }
+        };
+        if matches!(fault, Some(ReadFault::SecondRange { .. })) {
+            return Err(dse_core::Error::Backend(
+                "test failure in subrange 2".into(),
+            ));
+        }
+        let mut batches = self.inner.read_time_range(t, lo, hi).await?;
+        if let Some(fault) = fault
+            && let Some(batch) = batches.first_mut()
+        {
+            assert_eq!(batch.num_rows(), 2);
+            let mut columns = batch.columns().to_vec();
+            let schema = batch.schema();
+            match fault {
+                ReadFault::InvalidOp => {
+                    columns[schema.index_of("OP_TYPE").unwrap()] =
+                        Arc::new(StringArray::from(vec!["I", "bad"]));
+                }
+                ReadFault::InvalidScn => {
+                    columns[schema.index_of("CDC_SCN").unwrap()] =
+                        Arc::new(Int64Array::from(vec![1, i64::MAX]));
+                }
+                ReadFault::SecondRange { .. } => unreachable!(),
+            }
+            *batch = RecordBatch::try_new(schema, columns).unwrap();
+        }
+        Ok(batches)
     }
     async fn estimate_time_range(&self, t: &str, lo: i64, hi: i64, cap: u64) -> Result<u64> {
         self.push(Stmt::Estimate { lo, hi });
@@ -159,6 +203,7 @@ fn time_schema() -> Arc<TableSchema> {
 
 struct Harness {
     clock: Arc<ManualClock>,
+    coord: Arc<Local>,
     oracle: Arc<FakeOracle>,
     source: Arc<CountingSource>,
     doris: Arc<FakeDoris>,
@@ -170,9 +215,11 @@ impl Harness {
         let oracle = FakeOracle::new("MFGA", Arc::clone(&clock) as _);
         oracle.create_table(time_schema());
         Self {
+            coord: Arc::new(Local::new(Arc::clone(&clock) as _)),
             source: Arc::new(CountingSource {
                 inner: Arc::clone(&oracle),
                 log: Mutex::default(),
+                fault: Mutex::default(),
                 truncate_rowids: Default::default(),
             }),
             clock,
@@ -182,16 +229,23 @@ impl Harness {
     }
 
     async fn start(&self) -> CdcStreamJob {
-        let mut cfg = CdcStreamConfig::default_for(time_schema(), "pod-1");
+        self.start_with(time_schema(), None).await
+    }
+
+    async fn start_with(&self, schema: Arc<TableSchema>, split_size: Option<u64>) -> CdcStreamJob {
+        let mut cfg = CdcStreamConfig::default_for(schema, "pod-1");
+        if let Some(split_size) = split_size {
+            cfg.parallel_split_size = split_size;
+        }
         cfg.lease_ttl = Duration::from_secs(24 * 3600);
         cfg.trigger.max_wait = Duration::ZERO;
         cfg.checkpoint_interval = Duration::ZERO;
         cfg.time_capture = tc_cfg();
-        let coord = Arc::new(Local::new(Arc::clone(&self.clock) as _));
+        let coord = &self.coord;
         let notifier = Arc::new(MemoryNotifier::new());
         let gate = WriteGate::new(
-            Arc::clone(&coord) as _,
-            Arc::clone(&coord) as _,
+            Arc::clone(coord) as _,
+            Arc::clone(coord) as _,
             Arc::clone(&notifier) as _,
             Arc::clone(&self.clock) as _,
             4,
@@ -199,12 +253,12 @@ impl Harness {
         );
         CdcStreamJob::start(
             cfg,
-            Arc::clone(&coord) as _,
+            Arc::clone(coord) as _,
             Arc::clone(&self.source) as _,
             Arc::clone(&self.doris) as _,
             Arc::clone(&self.doris) as _,
-            Arc::clone(&coord) as _,
-            Arc::clone(&coord) as _,
+            Arc::clone(coord) as _,
+            Arc::clone(coord) as _,
             gate,
             notifier as _,
             PauseController::new(),
@@ -452,4 +506,71 @@ async fn idle_time_job_reports_position_and_sweep_deadline() {
     // After the sweep deadline passes the delay is zero, whatever the probe says.
     h.clock.advance(Duration::from_secs(20));
     assert_eq!(job.idle_wake_delay(), Some(Duration::ZERO));
+}
+
+#[tokio::test]
+async fn failed_time_range_retries_without_duplicate_rows_or_mismatched_columns() {
+    for (fault, split_size) in [
+        (ReadFault::SecondRange { reads: 0 }, 1),
+        (ReadFault::InvalidOp, 10),
+    ] {
+        let h = Harness::new();
+        let mut job = h.start_with(time_schema(), Some(split_size)).await;
+        job.step_once(false).await.unwrap();
+        h.clock.advance(Duration::from_secs(1));
+        h.oracle.insert(T, "first", 11).unwrap();
+        h.clock.advance(Duration::from_secs(20));
+        h.oracle.insert(T, "second", 22).unwrap();
+        h.clock.advance(Duration::from_secs(12));
+        *h.source.fault.lock().unwrap() = Some(fault);
+
+        let hw = job.time_capture_state().unwrap().hw_ts_micros;
+        assert!(job.step_once(false).await.is_err());
+        assert_eq!(job.time_capture_state().unwrap().hw_ts_micros, hw);
+        assert!(h.doris.log_rows(T).is_empty());
+        job.step_once(false).await.unwrap();
+
+        assert_eq!(h.doris.log_rows(T).len(), 2);
+        let live = dse_engine::testkit::lot_raw_v(&h.doris, T);
+        assert_eq!(live["first"].value, 11);
+        assert_eq!(live["second"].value, 22);
+    }
+}
+
+#[tokio::test]
+async fn invalid_time_scn_keeps_rows_pending_and_blocks_checkpoint() {
+    let h = Harness::new();
+    let mut schema = (*time_schema()).clone();
+    schema.cdc.scn = Some("CDC_SCN".into());
+    let schema = Arc::new(schema);
+    h.oracle.set_schema(Arc::clone(&schema));
+    let mut job = h.start_with(schema, Some(10)).await;
+    job.step_once(false).await.unwrap();
+    let hw = job.time_capture_state().unwrap().hw_ts_micros;
+    h.clock.advance(Duration::from_secs(1));
+    h.oracle.insert(T, "first", 11).unwrap();
+    h.oracle.insert(T, "second", 22).unwrap();
+    h.clock.advance(Duration::from_secs(5));
+    *h.source.fault.lock().unwrap() = Some(ReadFault::InvalidScn);
+
+    for _ in 0..2 {
+        assert!(matches!(
+            job.step_once(false).await,
+            Err(dse_core::Error::InvalidInput(_) | dse_core::Error::Overflow)
+        ));
+        assert_eq!(job.time_capture_state().unwrap().hw_ts_micros, hw);
+        assert!(h.doris.log_rows(T).is_empty());
+    }
+    let checkpoint = dse_core::traits::StateStore::load(h.coord.as_ref(), T)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = dse_engine::TableCheckpointState::from_json(&checkpoint.state).unwrap();
+    assert_eq!(saved.time_capture.unwrap().hw_ts_micros, hw);
+    let stmts = h.source.take();
+    assert_eq!(
+        count(&stmts, |s| matches!(s, Stmt::Range { .. })),
+        1,
+        "retained rows were validated again without rereading"
+    );
 }

@@ -648,3 +648,196 @@ async fn datainit_incr_finalize_does_not_recheck_the_snapshot_count_after_catch_
     })
     .await;
 }
+
+struct ExpireOnGrant {
+    coord: Arc<Local>,
+    clock: Arc<ManualClock>,
+}
+
+#[async_trait::async_trait]
+impl ConcurrencyLimiter for ExpireOnGrant {
+    async fn acquire(
+        &self,
+        scope: &str,
+        owner: &str,
+        max: usize,
+        ttl: Duration,
+    ) -> dse_core::Result<Option<dse_core::traits::Lease>> {
+        let lease = self.coord.acquire(scope, owner, max, ttl).await?;
+        self.clock.advance(ttl);
+        Ok(lease)
+    }
+
+    async fn renew(&self, lease: &dse_core::traits::Lease, ttl: Duration) -> dse_core::Result<()> {
+        ConcurrencyLimiter::renew(self.coord.as_ref(), lease, ttl).await
+    }
+
+    async fn release(&self, lease: &dse_core::traits::Lease) -> dse_core::Result<()> {
+        self.coord.release(lease).await
+    }
+}
+
+#[tokio::test]
+async fn full_refuses_swap_after_exclusive_grant_expires() {
+    let h = H::new();
+    let table = "full_expired";
+    h.seed_live(table).await;
+    h.doris.prepare_shadow(table).await.unwrap();
+    let mut cfg = full_cfg(table, 123);
+    cfg.drain_timeout = Duration::ZERO;
+    let gate = WriteGate::new(
+        Arc::new(ExpireOnGrant {
+            coord: Arc::clone(&h.coord),
+            clock: Arc::clone(&h.clock),
+        }),
+        Arc::clone(&h.coord) as _,
+        Arc::new(MemoryNotifier::new()),
+        Arc::clone(&h.clock) as _,
+        1,
+        Duration::from_secs(1),
+    );
+
+    let result = FullJob::finalize(&cfg, 0, h.doris.as_ref(), &gate, h.clock.as_ref()).await;
+    assert!(
+        matches!(result, Err(dse_core::Error::StaleToken)),
+        "{result:?}"
+    );
+    assert_eq!(h.doris.swaps_committed(), 0);
+}
+
+struct ContendedSwap {
+    doris: Arc<FakeDoris>,
+    coord: Arc<Local>,
+    contender_acquired: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl SwapTarget for ContendedSwap {
+    async fn prepare_shadow(&self, table: &str) -> dse_core::Result<()> {
+        self.doris.prepare_shadow(table).await
+    }
+
+    async fn count_rows(&self, table: &str, target: RawTarget) -> dse_core::Result<u64> {
+        self.doris.count_rows(table, target).await
+    }
+
+    async fn swap_shadow(&self, table: &str) -> dse_core::Result<dse_engine::SwapReceipt> {
+        let receipt = self.doris.swap_shadow(table).await?;
+        let contender = dse_engine::runtime::EnumeratorLease::acquire(
+            Arc::clone(&self.coord) as _,
+            table,
+            "live-round",
+            Duration::from_secs(30),
+        )
+        .await?;
+        self.contender_acquired
+            .store(contender.is_some(), std::sync::atomic::Ordering::SeqCst);
+        Ok(receipt)
+    }
+
+    async fn swap_shadow_at(
+        &self,
+        table: &str,
+        swapped_at_ms: u64,
+    ) -> dse_core::Result<dse_engine::SwapReceipt> {
+        self.doris.swap_shadow_at(table, swapped_at_ms).await
+    }
+
+    async fn shadow_marker(
+        &self,
+        table: &str,
+    ) -> dse_core::Result<Option<dse_engine::traits::ShadowMarker>> {
+        self.doris.shadow_marker(table).await
+    }
+
+    async fn drop_shadow(&self, table: &str) -> dse_core::Result<()> {
+        self.doris.drop_shadow(table).await
+    }
+}
+
+#[tokio::test]
+async fn datainit_incr_holds_enumerator_through_swap_and_watermark_reset() {
+    let h = H::new();
+    let table = "di_lease";
+    h.seed_live(table).await;
+    h.oracle.insert(table, "new", 99).unwrap();
+    let captured_w = dse_engine::EngineSource::max_watermark(h.oracle.as_ref(), table)
+        .await
+        .unwrap()
+        .unwrap();
+    h.clock.advance(Duration::from_secs(10));
+    let mut icfg = incr_cfg(table);
+    icfg.job_id = 124;
+    let fcfg = full_cfg(table, 124);
+    let swapper = Arc::new(ContendedSwap {
+        doris: Arc::clone(&h.doris),
+        coord: Arc::clone(&h.coord),
+        contender_acquired: Default::default(),
+    });
+    let (queue, reader) = h.private_reader();
+    DataInitIncrJob::run(
+        &icfg,
+        &fcfg,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.oracle) as _,
+        Arc::clone(&h.doris) as _,
+        Arc::clone(&swapper) as _,
+        Arc::clone(&h.coord) as _,
+        queue as _,
+        &reader,
+        &h.gate,
+        h.clock.as_ref(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        h.watermark(table).await,
+        Some(captured_w - icfg.overlap.as_millis() as i64)
+    );
+    assert!(
+        !swapper
+            .contender_acquired
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn datainit_incr_fails_closed_when_enumerator_lease_is_held() {
+    let h = H::new();
+    let table = "di_lease_busy";
+    h.seed_live(table).await;
+    h.oracle.insert(table, "new", 99).unwrap();
+    let held = dse_engine::runtime::EnumeratorLease::acquire(
+        Arc::clone(&h.coord) as _,
+        table,
+        "other-worker",
+        Duration::from_secs(30),
+    )
+    .await
+    .unwrap()
+    .expect("other worker acquires lease");
+    let mut icfg = incr_cfg(table);
+    icfg.job_id = 125;
+    let fcfg = full_cfg(table, 125);
+    let (queue, reader) = h.private_reader();
+    let res = DataInitIncrJob::run(
+        &icfg,
+        &fcfg,
+        Arc::clone(&h.coord) as _,
+        Arc::clone(&h.oracle) as _,
+        Arc::clone(&h.doris) as _,
+        Arc::clone(&h.doris) as _,
+        Arc::clone(&h.coord) as _,
+        queue as _,
+        &reader,
+        &h.gate,
+        h.clock.as_ref(),
+    )
+    .await;
+
+    assert!(matches!(res, Err(dse_core::Error::Busy)), "{res:?}");
+    assert_eq!(h.doris.swaps_committed(), 0);
+    assert_eq!(h.watermark(table).await, None);
+    held.release().await.unwrap();
+}

@@ -30,6 +30,7 @@
 //! after the serial stream's last complete read is captured again (duplicates in `log` are
 //! harmless). A table without a coverage point is refused. Switching back to serial is refused.
 use super::*;
+use crate::checkpoint::TimeLogIntent;
 use crate::payload::TimeCdcView;
 use crate::traits::TimeProbe;
 use dse_core::time_capture::{self as tc, MAX_SPLITS};
@@ -40,6 +41,10 @@ pub const MAX_BACKFILL_BUCKETS_PER_SWEEP: usize = 16;
 pub const BACKFILL_ROWID_LIMIT: usize = crate::traits::DEFAULT_ROWID_RANGE_LIMIT;
 /// ROWIDs per fetch call (the largest bind shape).
 pub const BACKFILL_FETCH_CHUNK: usize = 256;
+
+/// Keep exact IDs for ambiguous writes, even when they are initially invisible.
+/// Refuse new writes if visibility cannot be resolved within this bounded journal.
+const MAX_TIME_LOG_INTENTS: usize = 64;
 
 /// One buffered time-mode row: its CDC values plus where its source columns live.
 #[derive(Debug, Clone)]
@@ -75,6 +80,16 @@ impl TimeRows {
         *self = Self::default();
     }
 
+    fn append(&mut self, mut range: Self) {
+        let base = self.batches.len();
+        for row in &mut range.rows {
+            row.batch += base;
+        }
+        self.rows.append(&mut range.rows);
+        self.batches.append(&mut range.batches);
+        self.bytes = self.bytes.saturating_add(range.bytes);
+    }
+
     /// Add every row of `batch`; each `CDC_CREATED_AT`, in native micros, must satisfy
     /// `in_range`.
     fn absorb(
@@ -88,6 +103,7 @@ impl TimeRows {
         }
         let view = TimeCdcView::new(schema, batch)?;
         let b = self.batches.len();
+        let mut decoded = Vec::with_capacity(batch.num_rows());
         for i in 0..batch.num_rows() {
             let created_us = view.created_us(i);
             let native_us = schema.native_created_us(created_us);
@@ -98,7 +114,7 @@ impl TimeRows {
                     schema.table
                 )));
             }
-            self.rows.push(TimeRow {
+            decoded.push(TimeRow {
                 op: view.op(i)?,
                 created_us,
                 native_us,
@@ -115,6 +131,7 @@ impl TimeRows {
                 .sum::<u64>(),
         );
         self.batches.push(cols);
+        self.rows.append(&mut decoded);
         Ok(())
     }
 }
@@ -292,6 +309,14 @@ impl CdcStreamJob {
         now: Duration,
         retrying: bool,
     ) -> Result<CdcStepOutcome> {
+        let recovered = if self.rewind_apply_barrier.is_none() {
+            let Some(applied) = self.recover_time_log().await? else {
+                return Ok(CdcStepOutcome::Idle);
+            };
+            applied
+        } else {
+            false
+        };
         if run.state.as_ref().is_some_and(|s| s.is_paused()) {
             return Ok(CdcStepOutcome::Paused);
         }
@@ -346,7 +371,15 @@ impl CdcStreamJob {
             if !ready {
                 return Ok(CdcStepOutcome::Idle);
             }
-            match self.write_time_rows(&mut run.pending, "fast", now).await? {
+            match self
+                .write_time_rows(
+                    &mut run.pending,
+                    run.state.as_ref().expect("initialized"),
+                    "fast",
+                    now,
+                )
+                .await?
+            {
                 WriteEnd::Done { rows, batches } => {
                     rows_logged += rows;
                     batches_written += batches;
@@ -393,7 +426,7 @@ impl CdcStreamJob {
         let barrier_reached = self
             .rewind_apply_barrier
             .is_some_and(|target| hw_now >= i64::try_from(target).unwrap_or(i64::MAX));
-        let applied_to_raw = self.apply_after_barrier(barrier_reached).await?;
+        let applied_to_raw = self.apply_after_barrier(barrier_reached).await? | recovered;
         if batches_written == 0 && !applied_to_raw {
             // Still a full `max_span` behind (an empty span was read, more follow): this is
             // catch-up, not a quiet table. `Idle` would make the stream loop back off
@@ -444,17 +477,18 @@ impl CdcStreamJob {
             let est = self.source.estimate_time_range(&table, lo, hi, cap).await?;
             if est > 0 {
                 let schema = Arc::clone(&self.cfg.schema);
-                let first = run.pending.len();
+                let mut range = TimeRows::default();
                 for (a, b) in tc::split_range(lo, hi, est, per) {
                     for batch in self.source.read_time_range(&table, a, b).await? {
-                        run.pending.absorb(&schema, &batch, |c| c > a && c <= b)?;
+                        range.absorb(&schema, &batch, |c| c > a && c <= b)?;
                     }
                 }
-                for r in &run.pending.rows[first..] {
+                for r in &range.rows {
                     *counts
                         .entry(tc::bucket_of(r.native_us, &run.cfg))
                         .or_insert(0u64) += 1;
                 }
+                run.pending.append(range);
             }
         }
         run.ranges.push(((lo, hi), counts));
@@ -565,7 +599,15 @@ impl CdcStreamJob {
         let fetched = rows.len() as u64;
         let mut written = (0, 0);
         if fetched > 0 {
-            match self.write_time_rows(&mut rows, "backfill", now).await? {
+            match self
+                .write_time_rows(
+                    &mut rows,
+                    run.state.as_ref().expect("initialized"),
+                    "backfill",
+                    now,
+                )
+                .await?
+            {
                 WriteEnd::Done { rows, batches } => written = (rows, batches),
                 WriteEnd::RetryLater | WriteEnd::Paused => return Ok(None),
             }
@@ -606,7 +648,15 @@ impl CdcStreamJob {
         let fetched = rows.len() as u64;
         let (mut written, mut batches) = (0, 0);
         if fetched > 0 {
-            match self.write_time_rows(&mut rows, "repair", now).await? {
+            match self
+                .write_time_rows(
+                    &mut rows,
+                    run.state.as_ref().expect("initialized"),
+                    "repair",
+                    now,
+                )
+                .await?
+            {
                 WriteEnd::Done { rows, batches: b } => {
                     written = rows;
                     batches = b;
@@ -642,6 +692,7 @@ impl CdcStreamJob {
     async fn write_time_rows(
         &mut self,
         rows: &mut TimeRows,
+        state: &TimeCaptureState,
         kind: &str,
         now: Duration,
     ) -> Result<WriteEnd> {
@@ -654,7 +705,18 @@ impl CdcStreamJob {
                 .unwrap_or(usize::MAX)
                 .max(1);
             let end = offset.saturating_add(target).min(rows.rows.len());
-            let batch_id = self.snowflake.next_above(now_ms, self.last_batch_id)?;
+            if self.time_log_journal.pending.len() >= MAX_TIME_LOG_INTENTS {
+                rows.rows.drain(..offset);
+                return Err(Error::Backend(format!(
+                    "{}: time CDC log journal is full of unresolved writes",
+                    self.cfg.table
+                )));
+            }
+            let batch_id = self.snowflake.next_above(
+                now_ms,
+                self.last_batch_id
+                    .max(self.time_log_journal.allocated_through),
+            )?;
             self.attempt_counter += 1;
             let label = format!(
                 "{}_{kind}_{}_{}",
@@ -667,11 +729,27 @@ impl CdcStreamJob {
                 label,
                 now_ms,
             )?;
+            self.time_log_journal.allocated_through = batch_id;
+            self.time_log_journal.pending.insert(
+                batch_id,
+                TimeLogIntent {
+                    expected_rows: log_batch.num_rows() as u64,
+                    applied_rows: 0,
+                },
+            );
+            // Keep capture position at the last complete range. Even if the write loses its
+            // acknowledgement, the next owner knows the exact batch it may apply.
+            if let Err(e) = self.save_checkpoint_with_time(Some(state.clone())).await {
+                self.time_log_journal.pending.remove(&batch_id);
+                rows.rows.drain(..offset);
+                return Err(e);
+            }
             self.check_owner()?;
             let result = self.log_sink.write_log(&log_batch).await;
             self.check_owner()?;
             match result {
                 Ok(receipt) => {
+                    self.time_log_journal.pending.remove(&batch_id);
                     self.aimd.success();
                     self.log_write_succeeded = true;
                     self.note_logged(batch_id, receipt.rows_written);
@@ -718,17 +796,81 @@ impl CdcStreamJob {
         })
     }
 
+    /// Recover only IDs allocated by this stream. An ambiguous write can publish in
+    /// pieces, so remember how much was visible at the last apply and check again
+    /// until the complete batch has appeared.
+    async fn recover_time_log(&mut self) -> Result<Option<bool>> {
+        let mut applied = false;
+        for (batch_id, intent) in self.time_log_journal.pending.clone() {
+            let req = ApplyRequest {
+                table: self.cfg.table.clone(),
+                target: RawTarget::Live,
+                batch_id_from: batch_id,
+                batch_id_to: batch_id,
+                epoch_filter: Some(self.epoch),
+                min_serial_exclusive: None,
+                job_id: self.cfg.job_id,
+                key_bucket: None,
+            };
+            let visible = match self.raw_applier.count_log_rows(&req).await? {
+                Some(rows) => rows,
+                None => {
+                    self.log_sink
+                        .log_range_stats(&req.table, batch_id - 1, batch_id, self.epoch)
+                        .await?
+                        .rows
+                }
+            };
+            if visible <= intent.applied_rows {
+                continue;
+            }
+            let Some(permit) = self
+                .write_gate
+                .try_acquire_shared(&self.cfg.table, &self.cfg.worker_id)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let res = apply_cap::apply_range_capped(
+                self.raw_applier.as_ref(),
+                &req,
+                self.cfg.apply_max_rows,
+                || std::future::ready(self.check_owner().and_then(|()| permit.guard().check())),
+            )
+            .await;
+            let _ = permit.release().await;
+            res?;
+            if visible >= intent.expected_rows {
+                self.time_log_journal.pending.remove(&batch_id);
+                if self.applied_batch_id == self.last_batch_id && batch_id > self.last_batch_id {
+                    // There is no acknowledged backlog to skip. Other ambiguous IDs
+                    // remain independently tracked, even below this frontier.
+                    self.last_batch_id = batch_id;
+                    self.applied_batch_id = batch_id;
+                }
+            } else {
+                self.time_log_journal.pending.insert(
+                    batch_id,
+                    TimeLogIntent {
+                        applied_rows: visible,
+                        ..intent
+                    },
+                );
+            }
+            self.checkpoint_dirty = true;
+            applied = true;
+        }
+        Ok(Some(applied))
+    }
+
     /// Sort `rows` by `(__seq, ROWID)` before they get their batch and log ids (review TC-2 c).
     /// The apply breaks a `__seq` tie by batch and log id, which then follow the ROWID instead
     /// of Oracle's read order (the reads have no `ORDER BY`), so a tie resolves the same way on
     /// every read. Rows of one key sharing a `__seq` (different ROWIDs) are counted in
     /// `dse_cdc_time_seq_ties_total` and alerted as DSE-015 (at most once per hour).
     async fn order_time_rows(&mut self, rows: &mut TimeRows, now: Duration) -> Result<()> {
-        if rows.rows.len() < 2 {
-            return Ok(());
-        }
         let mut keyed = Vec::with_capacity(rows.rows.len());
-        for r in rows.rows.drain(..) {
+        for r in &rows.rows {
             let seq = tc::time_seq(self.epoch, r.created_us, r.scn, r.op.seq_sub_order())?;
             keyed.push((seq, r));
         }
@@ -762,7 +904,7 @@ impl CdcStreamJob {
             }
             i = j;
         }
-        rows.rows = keyed.into_iter().map(|(_, r)| r).collect();
+        rows.rows = keyed.into_iter().map(|(_, r)| r.clone()).collect();
         if ties > 0 {
             ops_metrics::record_time_seq_ties(&self.cfg.table, ties);
             let (seq, rowid) = example.expect("set with ties");
