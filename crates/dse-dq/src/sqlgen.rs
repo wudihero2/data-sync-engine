@@ -129,6 +129,23 @@ fn oracle_col_field(col: &DqColumn, opts: &NormOptions, lob: Option<OracleHash>)
             };
             format!("CASE WHEN {q} IS NULL THEN 'N' ELSE 'V' || TO_CHAR({utc_expr}, '{fmt}') END")
         }
+        DqColumnType::ZonedDateTimeUtc { frac, local_tz } => {
+            // Match `dse_source_oracle::sql::select_item`: extract UTC directly on Oracle
+            // instead of stripping the stored offset with `CAST(col AS TIMESTAMP)` + `FROM_TZ`.
+            // `TIMESTAMP WITH LOCAL TIME ZONE` is cast to `TIMESTAMP(p) WITH TIME ZONE` first
+            // because `SYS_EXTRACT_UTC` only accepts `TIMESTAMP WITH TIME ZONE`.
+            let utc_expr = if *local_tz {
+                format!("SYS_EXTRACT_UTC(CAST({q} AS TIMESTAMP(6) WITH TIME ZONE))")
+            } else {
+                format!("SYS_EXTRACT_UTC({q})")
+            };
+            let fmt = if *frac == 0 {
+                "YYYY-MM-DD HH24:MI:SS"
+            } else {
+                "YYYY-MM-DD HH24:MI:SS.FF6"
+            };
+            format!("CASE WHEN {q} IS NULL THEN 'N' ELSE 'V' || TO_CHAR({utc_expr}, '{fmt}') END")
+        }
         DqColumnType::Bool => {
             format!("CASE WHEN {q} IS NULL THEN 'N' WHEN {q} = 0 THEN 'V0' ELSE 'V1' END")
         }
@@ -193,7 +210,7 @@ pub fn doris_col_field_sql(col: &DqColumn, opts: &NormOptions) -> Result<String>
                 format!("CASE WHEN {inner} IS NULL THEN 'N' ELSE CONCAT('V', {inner}) END")
             }
         }
-        DqColumnType::DateTimeUtc { frac } => {
+        DqColumnType::DateTimeUtc { frac } | DqColumnType::ZonedDateTimeUtc { frac, .. } => {
             if *frac == 0 {
                 format!(
                     "CASE WHEN {q} IS NULL THEN 'N' ELSE CONCAT('V', DATE_FORMAT({q}, '%Y-%m-%d %H:%i:%s')) END"
@@ -464,11 +481,22 @@ impl SegmentPlan {
         fn bound_chunk<T: Copy + TryInto<i64>>(
             expr: &str,
             chunk: &Chunk<T>,
+            include_null_in_open_upper: bool,
         ) -> Result<SqlQuery<i64>> {
             let mut binds = Vec::new();
             let mut predicates = Vec::new();
             match chunk {
                 Chunk::Null => predicates.push(format!("{expr} IS NULL")),
+                Chunk::Range {
+                    lower: Some(lo),
+                    upper: None,
+                } if include_null_in_open_upper => {
+                    // Numeric fingerprint `CASE WHEN seg_key < :u THEN ... ELSE last END`
+                    // routes NULL keys into the final segment; include NULL in drill-down
+                    // so fingerprints and drill-down agree (Audit #1 M3).
+                    binds.push((*lo).try_into().map_err(|_| Error::Overflow)?);
+                    predicates.push(format!("({expr} >= :1 OR {expr} IS NULL)"));
+                }
                 Chunk::Range { lower, upper } => {
                     for (value, op) in [(lower, ">="), (upper, "<")] {
                         if let Some(v) = value {
@@ -487,10 +515,15 @@ impl SegmentPlan {
         let invalid = || Error::InvalidInput(format!("invalid segment_id {segment_id}"));
         match self {
             Self::NumericRange { chunks, .. } => {
-                bound_chunk(&expr, chunks.get(segment_id).ok_or_else(invalid)?)
+                let has_null_chunk = chunks.iter().any(|c| matches!(c, Chunk::Null));
+                bound_chunk(
+                    &expr,
+                    chunks.get(segment_id).ok_or_else(invalid)?,
+                    !has_null_chunk,
+                )
             }
             Self::HashBuckets { chunks } => {
-                bound_chunk(&expr, chunks.get(segment_id).ok_or_else(invalid)?)
+                bound_chunk(&expr, chunks.get(segment_id).ok_or_else(invalid)?, false)
             }
         }
     }
@@ -502,7 +535,8 @@ impl SegmentPlan {
                     Error::InvalidInput(format!("invalid segment_id {segment_id}"))
                 })?;
                 let q = quote_doris_ident(column)?;
-                Ok(chunk_where_i64(&q, chunk))
+                let has_null_chunk = chunks.iter().any(|c| matches!(c, Chunk::Null));
+                Ok(chunk_where_i64(&q, chunk, !has_null_chunk))
             }
             Self::HashBuckets { chunks } => {
                 let chunk = chunks.get(segment_id).ok_or_else(|| {
@@ -544,7 +578,7 @@ fn case_expr_u64(expr: &str, chunks: &[Chunk<u64>]) -> String {
     s
 }
 
-fn chunk_where_i64(expr: &str, chunk: &Chunk<i64>) -> String {
+fn chunk_where_i64(expr: &str, chunk: &Chunk<i64>, include_null_in_open_upper: bool) -> String {
     match chunk {
         Chunk::Range {
             lower: None,
@@ -554,6 +588,10 @@ fn chunk_where_i64(expr: &str, chunk: &Chunk<i64>) -> String {
             lower: None,
             upper: Some(u),
         } => format!("{expr} < {u}"),
+        Chunk::Range {
+            lower: Some(l),
+            upper: None,
+        } if include_null_in_open_upper => format!("({expr} >= {l} OR {expr} IS NULL)"),
         Chunk::Range {
             lower: Some(l),
             upper: None,
@@ -1172,7 +1210,156 @@ mod tests {
         );
         assert_eq!(
             plan.doris_segment_where_sql(&spec, 3).unwrap(),
-            "`ID` >= 300"
+            "(`ID` >= 300 OR `ID` IS NULL)"
+        );
+    }
+
+    #[test]
+    fn numeric_final_segment_drill_down_includes_null_on_oracle_and_doris() {
+        let plan = SegmentPlan::numeric_from_samples("ID", &[100, 200, 300]).unwrap();
+        let spec = sample_spec();
+
+        // Non-final segments exclude NULLs (matching CASE WHEN seg_key < u).
+        assert_eq!(
+            plan.oracle_segment_where_sql(&spec, 0, OracleHash::Utf8)
+                .unwrap(),
+            ("\"ID\" < :1".to_owned(), vec![100])
+        );
+        assert_eq!(
+            plan.doris_segment_where_sql(&spec, 0).unwrap(),
+            "`ID` < 100"
+        );
+        assert_eq!(
+            plan.oracle_segment_where_sql(&spec, 1, OracleHash::Utf8)
+                .unwrap(),
+            ("\"ID\" >= :1 AND \"ID\" < :2".to_owned(), vec![100, 200])
+        );
+        assert_eq!(
+            plan.doris_segment_where_sql(&spec, 1).unwrap(),
+            "`ID` >= 100 AND `ID` < 200"
+        );
+
+        // Final segment matches fingerprint ELSE branch and includes NULL on both Oracle and Doris.
+        assert_eq!(
+            plan.oracle_segment_where_sql(&spec, 3, OracleHash::Utf8)
+                .unwrap(),
+            ("(\"ID\" >= :1 OR \"ID\" IS NULL)".to_owned(), vec![300])
+        );
+        assert_eq!(
+            plan.doris_segment_where_sql(&spec, 3).unwrap(),
+            "(`ID` >= 300 OR `ID` IS NULL)"
+        );
+
+        let (ora_fetch, ora_binds) =
+            oracle_fetch_segment_sql(&spec, &plan, 3, OracleHash::Utf8).unwrap();
+        assert!(ora_fetch.contains("WHERE (\"ID\" >= :1 OR \"ID\" IS NULL) FETCH FIRST :2"));
+        assert_eq!(ora_binds, vec![300, DRILL_DOWN_ROW_LIMIT as i64 + 1]);
+        assert!(dse_source_oracle::sql_guard::literal_issues(&ora_fetch).is_empty());
+
+        let dor_fetch = doris_fetch_segment_sql(&spec, &plan, 3).unwrap();
+        assert!(dor_fetch.contains("WHERE `__is_deleted` = 0 AND ((`ID` >= 300 OR `ID` IS NULL))"));
+
+        // Single-segment numeric plan uses 1 = 1 (already includes NULLs).
+        let single = SegmentPlan::numeric_from_samples("ID", &[]).unwrap();
+        assert_eq!(
+            single
+                .oracle_segment_where_sql(&spec, 0, OracleHash::Utf8)
+                .unwrap(),
+            ("1 = 1".to_owned(), vec![])
+        );
+        assert_eq!(single.doris_segment_where_sql(&spec, 0).unwrap(), "1 = 1");
+    }
+
+    #[test]
+    fn zoned_timestamp_sql_uses_sys_extract_utc_without_from_tz() {
+        let tstz = DqColumn::new(
+            "CREATED_TSTZ",
+            DqColumnType::ZonedDateTimeUtc {
+                frac: 6,
+                local_tz: false,
+            },
+            true,
+        );
+        let tsltz = DqColumn::new(
+            "CREATED_TSLTZ",
+            DqColumnType::ZonedDateTimeUtc {
+                frac: 6,
+                local_tz: true,
+            },
+            true,
+        );
+        let tstz0 = DqColumn::new(
+            "CREATED_TSTZ0",
+            DqColumnType::ZonedDateTimeUtc {
+                frac: 0,
+                local_tz: false,
+            },
+            true,
+        );
+        let naive_ts = DqColumn::new("CREATED_TS", DqColumnType::DateTimeUtc { frac: 6 }, true);
+        let naive_date = DqColumn::new("CREATED_DATE", DqColumnType::DateTimeUtc { frac: 0 }, true);
+
+        for tz in ["UTC", "Asia/Taipei"] {
+            let opts = NormOptions {
+                source_timezone: tz.into(),
+                ..NormOptions::default()
+            };
+
+            let ora_tstz = oracle_col_field_sql(&tstz, &opts).unwrap();
+            assert_eq!(
+                ora_tstz,
+                "CASE WHEN \"CREATED_TSTZ\" IS NULL THEN 'N' ELSE 'V' || TO_CHAR(SYS_EXTRACT_UTC(\"CREATED_TSTZ\"), 'YYYY-MM-DD HH24:MI:SS.FF6') END"
+            );
+            assert!(!ora_tstz.contains("FROM_TZ"), "{ora_tstz}");
+            assert!(dse_source_oracle::sql_guard::literal_issues(&ora_tstz).is_empty());
+
+            let ora_tsltz = oracle_col_field_sql(&tsltz, &opts).unwrap();
+            assert_eq!(
+                ora_tsltz,
+                "CASE WHEN \"CREATED_TSLTZ\" IS NULL THEN 'N' ELSE 'V' || TO_CHAR(SYS_EXTRACT_UTC(CAST(\"CREATED_TSLTZ\" AS TIMESTAMP(6) WITH TIME ZONE)), 'YYYY-MM-DD HH24:MI:SS.FF6') END"
+            );
+            assert!(!ora_tsltz.contains("FROM_TZ"), "{ora_tsltz}");
+            assert!(dse_source_oracle::sql_guard::literal_issues(&ora_tsltz).is_empty());
+
+            let ora_tstz0 = oracle_col_field_sql(&tstz0, &opts).unwrap();
+            assert_eq!(
+                ora_tstz0,
+                "CASE WHEN \"CREATED_TSTZ0\" IS NULL THEN 'N' ELSE 'V' || TO_CHAR(SYS_EXTRACT_UTC(\"CREATED_TSTZ0\"), 'YYYY-MM-DD HH24:MI:SS') END"
+            );
+
+            // Doris stores both zoned and naive timestamps as UTC DATETIME.
+            assert_eq!(
+                doris_col_field_sql(&tstz, &opts).unwrap(),
+                doris_col_field_sql(&naive_ts, &opts)
+                    .unwrap()
+                    .replace("`CREATED_TS`", "`CREATED_TSTZ`")
+            );
+            assert_eq!(
+                doris_col_field_sql(&tsltz, &opts).unwrap(),
+                doris_col_field_sql(&naive_ts, &opts)
+                    .unwrap()
+                    .replace("`CREATED_TS`", "`CREATED_TSLTZ`")
+            );
+        }
+
+        // Naive DATE and TIMESTAMP still apply FROM_TZ(..., source_timezone) for non-UTC sources.
+        let taipei = NormOptions {
+            source_timezone: "Asia/Taipei".into(),
+            ..NormOptions::default()
+        };
+        let ora_naive_ts = oracle_col_field_sql(&naive_ts, &taipei).unwrap();
+        assert!(
+            ora_naive_ts.contains(
+                "SYS_EXTRACT_UTC(FROM_TZ(CAST(\"CREATED_TS\" AS TIMESTAMP(6)), 'Asia/Taipei'))"
+            ),
+            "{ora_naive_ts}"
+        );
+        let ora_naive_date = oracle_col_field_sql(&naive_date, &taipei).unwrap();
+        assert!(
+            ora_naive_date.contains(
+                "SYS_EXTRACT_UTC(FROM_TZ(CAST(\"CREATED_DATE\" AS TIMESTAMP(6)), 'Asia/Taipei'))"
+            ),
+            "{ora_naive_date}"
         );
     }
 

@@ -1685,4 +1685,79 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn nullable_index_split_with_zero_cuts_excludes_nulls_from_range_scan() {
+        use crate::schema::ReadColumn;
+        use crate::sql::build_snapshot_query;
+        use arrow::datatypes::DataType;
+
+        // Audit #1 M2: When sampling yields 0 interior cuts (e.g., single-split partition,
+        // all-NULL column, or 1 distinct non-NULL value) on a nullable index axis,
+        // `build_index_splits` emits an unbounded `Index` split plus a `Null` split.
+        let mut next_id = 1;
+        let splits = build_index_splits(
+            9,
+            "mfg__nullable_idx",
+            Some("P_2026_01".into()),
+            "OPT_ID",
+            &[],
+            Some(500),
+            &mut next_id,
+        )
+        .unwrap();
+        assert_eq!(splits.len(), 2);
+        assert_eq!(
+            splits[0].payload,
+            SplitPayload::Index {
+                column: "OPT_ID".into(),
+                lower: None,
+                upper: None,
+            }
+        );
+        assert_eq!(
+            splits[1].payload,
+            SplitPayload::Null {
+                column: "OPT_ID".into(),
+            }
+        );
+
+        let cols = vec![ReadColumn {
+            name: "OPT_ID".into(),
+            oracle_type: OracleColumnType::Number {
+                precision: Some(12),
+                scale: Some(0),
+            },
+            arrow_type: DataType::Int64,
+        }];
+        let (range_sql, range_binds) = build_snapshot_query(
+            "MFG",
+            "NULLABLE_IDX",
+            &cols,
+            splits[0].partition.as_deref(),
+            &splits[0].payload,
+        )
+        .unwrap();
+        let (null_sql, null_binds) = build_snapshot_query(
+            "MFG",
+            "NULLABLE_IDX",
+            &cols,
+            splits[1].partition.as_deref(),
+            &splits[1].payload,
+        )
+        .unwrap();
+
+        assert_eq!(
+            range_sql,
+            "SELECT \"OPT_ID\" FROM \"MFG\".\"NULLABLE_IDX\" PARTITION (\"P_2026_01\") WHERE \"OPT_ID\" IS NOT NULL"
+        );
+        assert!(range_binds.is_empty());
+        assert_eq!(
+            null_sql,
+            "SELECT \"OPT_ID\" FROM \"MFG\".\"NULLABLE_IDX\" PARTITION (\"P_2026_01\") WHERE \"OPT_ID\" IS NULL"
+        );
+        assert!(null_binds.is_empty());
+        assert!(crate::sql_guard::literal_issues(&range_sql).is_empty());
+        assert!(crate::sql_guard::literal_issues(&null_sql).is_empty());
+    }
 }

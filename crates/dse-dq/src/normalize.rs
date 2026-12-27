@@ -36,6 +36,14 @@ pub enum DqColumnType {
     /// Date / Timestamp normalized to UTC (`frac == 0` -> `YYYY-MM-DD HH:MM:SS`,
     /// `frac > 0` -> `YYYY-MM-DD HH:MM:SS.ffffff` with 6 microsecond digits).
     DateTimeUtc { frac: u8 },
+    /// Oracle `TIMESTAMP WITH TIME ZONE` (`local_tz = false`) or
+    /// `TIMESTAMP WITH LOCAL TIME ZONE` (`local_tz = true`), normalized to UTC on
+    /// the Oracle server via `SYS_EXTRACT_UTC` without applying `source_timezone`.
+    ZonedDateTimeUtc {
+        frac: u8,
+        #[serde(default)]
+        local_tz: bool,
+    },
     /// Boolean (`0` / `1`).
     Bool,
 }
@@ -156,7 +164,7 @@ pub fn normalize_value(
                 Ok(format!("V{trimmed}"))
             }
         }
-        DqColumnType::DateTimeUtc { frac } => {
+        DqColumnType::DateTimeUtc { frac } | DqColumnType::ZonedDateTimeUtc { frac, .. } => {
             let trimmed = val.trim();
             if trimmed.is_empty() && opts.empty_string_is_null {
                 return Ok("N".to_string());

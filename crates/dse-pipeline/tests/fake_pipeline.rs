@@ -2025,3 +2025,75 @@ mod out_of_order_created_at {
         }
     }
 }
+
+/// Audit #4 M7: a config revision that changes ONLY `group_commit` (effective Doris load mode)
+/// must trigger `watch_config` reload at a batch boundary instead of staying on the old mode.
+#[tokio::test]
+async fn group_commit_only_change_triggers_watch_config_reload() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct GroupCommitWatch {
+        sync_mode: AtomicBool,
+        reloads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl dse_pipeline::TableConfigWatch for GroupCommitWatch {
+        async fn cdc_capture(&self, _: &str) -> Result<Option<dse_core::CdcCaptureSpec>> {
+            Ok(Some(Default::default()))
+        }
+
+        async fn config(&self, _: &str) -> Result<Option<dse_pipeline::WatchedConfig>> {
+            Ok(Some(dse_pipeline::WatchedConfig {
+                log_group_commit_sync: self.sync_mode.load(Ordering::SeqCst),
+                ..Default::default()
+            }))
+        }
+
+        async fn reload(&self, ctx: &PipelineContext, table: &str) -> Result<()> {
+            self.reloads.fetch_add(1, Ordering::SeqCst);
+            ctx.set_log_group_commit_sync(table, self.sync_mode.load(Ordering::SeqCst));
+            Ok(())
+        }
+    }
+
+    let h = harness();
+    let watch = Arc::new(GroupCommitWatch {
+        sync_mode: AtomicBool::new(false),
+        reloads: AtomicUsize::new(0),
+    });
+    let mut ctx = h.ctx.clone().with_config_watch(watch.clone() as _);
+    ctx.settings.config_watch_interval = Duration::ZERO;
+    ctx.set_log_group_commit_sync(T, false);
+
+    let stream = CdcHandle::start(&ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+
+    // Unchanged config does not reload or restart.
+    stream.step().await.unwrap();
+    assert_eq!(watch.reloads.load(Ordering::SeqCst), 0);
+    assert_eq!(stream.config_restarts(), 0);
+    assert!(!ctx.log_group_commit_sync(T));
+
+    // Flipping only group_commit to sync triggers reload at the next step (batch boundary).
+    watch.sync_mode.store(true, Ordering::SeqCst);
+    stream.step().await.unwrap();
+    assert_eq!(watch.reloads.load(Ordering::SeqCst), 1);
+    assert_eq!(stream.config_restarts(), 1);
+    assert!(ctx.log_group_commit_sync(T));
+
+    // Steady state after reload does not reload again.
+    stream.step().await.unwrap();
+    assert_eq!(watch.reloads.load(Ordering::SeqCst), 1);
+    assert_eq!(stream.config_restarts(), 1);
+
+    // Flipping back from sync to labelled 2PC also triggers reload at the next step.
+    watch.sync_mode.store(false, Ordering::SeqCst);
+    stream.step().await.unwrap();
+    assert_eq!(watch.reloads.load(Ordering::SeqCst), 2);
+    assert_eq!(stream.config_restarts(), 2);
+    assert!(!ctx.log_group_commit_sync(T));
+
+    stream.stop();
+}
