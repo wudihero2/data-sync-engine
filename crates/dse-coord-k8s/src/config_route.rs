@@ -5,8 +5,8 @@
 //! when every pod writes to the shared table on its own: two pods can both "win" version N+1.
 //! [`LeaderRoutedConfigStore`] keeps reads local and sends every `put` to the active leader,
 //! which applies it to its own backend under one mutex. The leader re-checks, under that mutex,
-//! that it is still active and on the term the request was authorised for, so a deposed leader
-//! never applies a write. Followers forward over the internal RPC, which refuses requests from
+//! that it holds the live election Lease for the request term before invoking the store.
+//! Followers forward over the internal RPC, which refuses requests from
 //! a lower term (`stale_term`). When no leader can be found, writes fail with
 //! [`Error::Busy`].
 
@@ -19,31 +19,27 @@ use dse_core::{Error, Result};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 /// Prefix marking errors from the backend the leader applied the write to (as opposed to
 /// routing failures, which become `Busy`).
 const BACKEND_ERROR_PREFIX: &str = "config backend: ";
 
-/// The backend a leader applies routed writes to, with the mutex that serialises them.
+/// The backend a leader applies routed writes to.
 pub struct ConfigWriteTarget {
     backend: Arc<dyn ConfigStore>,
-    lock: Mutex<()>,
 }
 
 impl ConfigWriteTarget {
     pub(crate) fn new(backend: Arc<dyn ConfigStore>) -> Self {
-        Self {
-            backend,
-            lock: Mutex::new(()),
-        }
+        Self { backend }
     }
 }
 
 /// Shared slot holding the pod's [`ConfigWriteTarget`] (read by the RPC server).
 pub type ConfigTargetSlot = Arc<RwLock<Option<Arc<ConfigWriteTarget>>>>;
 
-/// Apply a put as the leader of `term`: under the target mutex, refuse unless `leader` is still
+/// Apply a put as the leader of `term`: under the leader write mutex, refuse unless `leader` is still
 /// active and still on `term`, then run the backend CAS.
 pub(crate) async fn apply_put_as_leader(
     target: &ConfigWriteTarget,
@@ -53,17 +49,8 @@ pub(crate) async fn apply_put_as_leader(
     expected: Option<u64>,
     value: Value,
 ) -> std::result::Result<ConfigEntry, LeaderOpError> {
-    let _serialised = target.lock.lock().await;
-    if !leader.is_active().await {
-        leader.mark_stepped_down();
-        return Err(LeaderOpError::NotLeader);
-    }
-    if leader.leader_term() != term {
-        return Err(LeaderOpError::StaleTerm {
-            observed: term,
-            expected: leader.leader_term(),
-        });
-    }
+    let _serialised = leader.config_write.lock().await;
+    leader.ensure_metadata_authority(term).await?;
     target.backend.put(key, expected, value).await.map_err(|e| {
         LeaderOpError::Core(match e {
             Error::Backend(m) => Error::Backend(format!("{BACKEND_ERROR_PREFIX}{m}")),

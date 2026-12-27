@@ -147,7 +147,8 @@ enum Backend {
 struct NodeInner {
     pod_id: String,
     listen_addr: String,
-    election: Box<dyn Election>,
+    election: Arc<dyn Election>,
+    election_step: tokio::sync::Mutex<()>,
     mode: &'static str,
     state_store: Arc<dyn StateStore>,
     table_lister: Arc<dyn CheckpointTableLister>,
@@ -393,14 +394,14 @@ impl K8sCoordNode {
         } else {
             LEADER_METRIC_MODE
         };
-        let election: Box<dyn Election> = match backend {
-            Backend::Kube(client) => Box::new(K8sLeaseElection::with_clock(
+        let election: Arc<dyn Election> = match backend {
+            Backend::Kube(client) => Arc::new(K8sLeaseElection::with_clock(
                 client,
                 cfg.lease.clone(),
                 clock.clone(),
             )?),
             Backend::S3(op) => {
-                Box::new(crate::s3::S3Election::new(op, cfg.lease.clone(), clock.clone()).await?)
+                Arc::new(crate::s3::S3Election::new(op, cfg.lease.clone(), clock.clone()).await?)
             }
         };
         let leader_state = Arc::new(RwLock::new(None));
@@ -428,6 +429,7 @@ impl K8sCoordNode {
                 pod_id: cfg.pod_id,
                 listen_addr,
                 election,
+                election_step: tokio::sync::Mutex::new(()),
                 mode,
                 state_store,
                 table_lister,
@@ -582,6 +584,7 @@ impl K8sCoordNode {
     }
 
     async fn step_election_inner(&self) -> Result<ElectionStep> {
+        let _step = self.inner.election_step.lock().await;
         let cfg = self.inner.election.config().clone();
         // Do not extend local authority beyond the lease because an object
         // store response or rebuilding checkpoint state was delayed.
@@ -648,7 +651,8 @@ impl K8sCoordNode {
                 cfg.renew_deadline,
                 cfg.lease_duration,
             )
-            .await?;
+            .await?
+            .with_election(self.inner.election.clone());
             if too_late() {
                 return self.inspect_as_follower().await;
             }
@@ -749,6 +753,7 @@ impl K8sCoordNode {
 
     /// Explicitly resign leadership (used during graceful shutdown or controlled handover).
     pub async fn resign_leadership(&self) -> Result<()> {
+        let _step = self.inner.election_step.lock().await;
         // Clean step-down: leave a snapshot for the next leader.
         let settings = self.inner.takeover.read().await.clone();
         let current = self.inner.leader_state.read().await.clone();
@@ -761,8 +766,10 @@ impl K8sCoordNode {
         let Some(current) = self.inner.leader_state.write().await.take() else {
             return Ok(());
         };
-        self.publish_leader_metric(false).await;
         current.mark_stepped_down();
+        let _config = current.config_write.lock().await;
+        let _console = current.console_write.lock().await;
+        self.publish_leader_metric(false).await;
         *self.inner.cached_leader.write().await = None;
         self.inner.election.resign(current.leader_lease()).await
     }

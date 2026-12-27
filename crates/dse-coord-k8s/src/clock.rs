@@ -37,6 +37,10 @@ impl LocalClock for SystemWallClock {
     fn now(&self) -> Duration {
         self.start_instant.elapsed()
     }
+
+    fn wall_anchor(&self) -> (Duration, DateTime<Utc>) {
+        (Duration::ZERO, self.start_utc)
+    }
 }
 
 impl WallClock for SystemWallClock {
@@ -79,6 +83,10 @@ impl ManualClock {
 impl LocalClock for ManualClock {
     fn now(&self) -> Duration {
         *self.elapsed.lock().expect("manual clock lock poisoned")
+    }
+
+    fn wall_anchor(&self) -> (Duration, DateTime<Utc>) {
+        (Duration::ZERO, self.base_utc)
     }
 }
 

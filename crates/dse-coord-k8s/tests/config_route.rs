@@ -35,6 +35,7 @@ struct SharedTable {
 struct RacyStore {
     table: Arc<SharedTable>,
     local_lock: Mutex<()>,
+    commit_barrier: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
 }
 
 impl RacyStore {
@@ -42,6 +43,7 @@ impl RacyStore {
         Arc::new(Self {
             table: Arc::clone(table),
             local_lock: Mutex::new(()),
+            commit_barrier: None,
         })
     }
 }
@@ -61,7 +63,12 @@ impl ConfigStore for RacyStore {
             _ => return Err(Error::Conflict),
         };
         // The window between the read and the insert (two SQL statements in Doris).
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(barrier) = &self.commit_barrier {
+            barrier.0.notify_one();
+            barrier.1.notified().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let entry = ConfigEntry {
             version: next,
             value,
@@ -274,5 +281,91 @@ async fn deposed_leader_writes_are_rejected_and_unknown_leader_is_busy() {
         stores[1].put("k", Some(1), json!("again")).await,
         Err(Error::Conflict)
     ));
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn resignation_waits_for_inflight_config_commit_before_successor_can_lead() {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    let cluster = Cluster::start("config-route-drain").await;
+    cluster.elect_pod1().await;
+    let old = cluster.nodes[0].clone();
+    let successor = &cluster.nodes[1];
+    let table = Arc::new(SharedTable::default());
+    let barrier = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let store = old
+        .leader_routed_config_store(Arc::new(RacyStore {
+            table: table.clone(),
+            local_lock: Mutex::new(()),
+            commit_barrier: Some(barrier.clone()),
+        }))
+        .await;
+    let writer = tokio::spawn(async move { store.put("key", None, json!("old")).await });
+    tokio::time::timeout(Duration::from_secs(2), barrier.0.notified())
+        .await
+        .unwrap();
+
+    let mut resign = std::pin::pin!(old.resign_leadership());
+    poll_fn(|cx| {
+        assert!(resign.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(matches!(
+        successor.step_election().await.unwrap(),
+        ElectionStep::Follower { .. }
+    ));
+    assert!(table.rows.lock().unwrap().is_empty());
+    barrier.1.notify_one();
+    writer.await.unwrap().unwrap();
+    resign.await.unwrap();
+    assert!(matches!(
+        successor.step_election().await.unwrap(),
+        ElectionStep::Leader { .. }
+    ));
+    assert_eq!(table.rows.lock().unwrap()["key"].value, json!("old"));
+    cluster.shutdown().await;
+}
+
+#[tokio::test]
+async fn old_term_cannot_commit_when_live_election_has_already_changed() {
+    let cluster = Cluster::start("config-route-live-term").await;
+    cluster.elect_pod1().await;
+    let old = &cluster.nodes[0];
+    let table = Arc::new(SharedTable::default());
+    let _stores = cluster.routed(&table).await;
+    let rec = old.election().inspect_leader().await.unwrap().unwrap();
+    old.election()
+        .resign(&dse_core::traits::Lease {
+            key: "config-route-live-term".into(),
+            owner: rec.holder_identity,
+            token: rec.token,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        cluster.nodes[1].step_election().await.unwrap(),
+        ElectionStep::Leader { .. }
+    ));
+    let rpc = RpcClient::new(SharedSecret::new(SECRET_VAL.to_string()).unwrap());
+    let result: std::result::Result<(WireConfigEntry, u64), LeaderOpError> = rpc
+        .post_json(
+            old.listen_addr(),
+            "/internal/v1/config/put",
+            rec.lease_transitions,
+            &ConfigPutReq {
+                key: "key".into(),
+                expected: None,
+                value: json!("old"),
+            },
+        )
+        .await;
+    assert!(
+        matches!(result, Err(LeaderOpError::NotLeader)),
+        "{result:?}"
+    );
+    assert!(table.rows.lock().unwrap().is_empty());
     cluster.shutdown().await;
 }

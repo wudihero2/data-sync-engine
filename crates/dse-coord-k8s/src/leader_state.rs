@@ -117,6 +117,9 @@ pub struct LeaderMemoryState {
     /// An earlier leader's state is being recovered (a snapshot was found, or could not be
     /// read): reconcile after the grace window. A brand-new cluster has nothing to recover.
     recovering: AtomicBool,
+    pub(crate) config_write: Mutex<()>,
+    pub(crate) console_write: Mutex<()>,
+    election: Option<Arc<dyn crate::node::Election>>,
 }
 
 #[derive(Default)]
@@ -266,6 +269,9 @@ impl LeaderMemoryState {
             queue: Mutex::new(()),
             retention: StdMutex::default(),
             recovering: AtomicBool::new(false),
+            config_write: Mutex::new(()),
+            console_write: Mutex::new(()),
+            election: None,
         })
     }
 
@@ -326,6 +332,55 @@ impl LeaderMemoryState {
         now < rd && now < exp
     }
 
+    pub(crate) fn with_election(mut self, election: Arc<dyn crate::node::Election>) -> Self {
+        self.election = Some(election);
+        self
+    }
+
+    /// Called under the metadata write lock just before handing the mutation to the store.
+    pub(crate) async fn ensure_metadata_authority(
+        &self,
+        term: u64,
+    ) -> std::result::Result<(), LeaderOpError> {
+        self.ensure_active().await?;
+        if self.leader_term() != term {
+            return Err(LeaderOpError::StaleTerm {
+                observed: term,
+                expected: self.leader_term(),
+            });
+        }
+        let election = self.election.as_ref().ok_or(LeaderOpError::NotLeader)?;
+        let cfg = election.config();
+        let margin = chrono::Duration::from_std(
+            cfg.retry_period
+                .min(cfg.lease_duration - cfg.renew_deadline),
+        )
+        .map_err(|_| Error::Overflow)?;
+        let record = election
+            .inspect_leader()
+            .await?
+            .ok_or(LeaderOpError::NotLeader)?;
+        if !record.active
+            || record.holder_identity != self.leader_lease.owner
+            || record.token != self.leader_lease.token
+            || record.lease_transitions != term
+        {
+            self.mark_stepped_down();
+            return Err(LeaderOpError::NotLeader);
+        }
+        let renew = *self.renew_deadline_at.lock().await;
+        let expires = *self.lease_expires_at.lock().await;
+        let now = self.clock.now_utc();
+        let remaining = renew.min(expires).min(record.expires_at) - now;
+        if self.stepped_down.load(Ordering::Acquire) || remaining <= chrono::Duration::zero() {
+            return Err(LeaderOpError::NotLeader);
+        }
+        if remaining <= margin {
+            return Err(Error::Busy.into());
+        }
+        Ok(())
+    }
+
     async fn ensure_active(&self) -> std::result::Result<(), LeaderOpError> {
         if self.is_active().await {
             Ok(())
@@ -367,7 +422,8 @@ impl LeaderMemoryState {
         owner: &str,
         ttl: Duration,
     ) -> std::result::Result<Option<Lease>, LeaderOpError> {
-        self.ensure_active().await?;
+        let phase = self.phase.lock().await;
+        self.ensure_recovered(*phase).await?;
         let opt = LeaseStore::acquire(&self.local, key, owner, ttl).await?;
         match opt {
             Some(l) => Ok(Some(self.export_lease(l)?)),
@@ -531,11 +587,19 @@ impl LeaderMemoryState {
     /// Must be called under the queue lock. During recovery we cannot distinguish missing
     /// work from acknowledged work that is temporarily unreadable.
     async fn queue_settings(&self) -> std::result::Result<Option<TakeoverSettings>, LeaderOpError> {
+        self.ensure_recovered(*self.phase.lock().await).await?;
+        Ok(self.settings.lock().await.clone())
+    }
+
+    async fn ensure_recovered(
+        &self,
+        phase: TakeoverPhase,
+    ) -> std::result::Result<(), LeaderOpError> {
         self.ensure_active().await?;
-        if matches!(*self.phase.lock().await, TakeoverPhase::Loading { .. }) {
+        if matches!(phase, TakeoverPhase::Loading { .. }) {
             return Err(Error::Backend("leader queue snapshot is still loading".into()).into());
         }
-        Ok(self.settings.lock().await.clone())
+        Ok(())
     }
 
     async fn persist_queue(&self, settings: Option<&TakeoverSettings>) -> Result<()> {
@@ -590,7 +654,8 @@ impl LeaderMemoryState {
         limit: usize,
         ttl: Duration,
     ) -> std::result::Result<Option<Lease>, LeaderOpError> {
-        self.ensure_active().await?;
+        let phase = self.phase.lock().await;
+        self.ensure_recovered(*phase).await?;
         let opt = ConcurrencyLimiter::acquire(&self.local, scope, owner, limit, ttl).await?;
         match opt {
             Some(l) => Ok(Some(self.export_lease(l)?)),
@@ -1249,5 +1314,46 @@ fn snapshot_backend_error(error: Error) -> Error {
     match error {
         Error::StaleToken => Error::StaleToken,
         other => Error::Backend(format!("leader snapshot: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InspectorTableLister, ManualClock};
+
+    async fn rebuild(clock: Arc<ManualClock>) -> LeaderMemoryState {
+        let store = Arc::new(Local::default());
+        LeaderMemoryState::rebuild(
+            Lease {
+                key: "leader".into(),
+                owner: "pod".into(),
+                token: 1 << 32,
+            },
+            clock,
+            store.clone(),
+            Arc::new(InspectorTableLister(store)),
+            Duration::from_secs(10),
+            Duration::from_secs(15),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn snapshot_deadline_excludes_standby_age() {
+        let clock = Arc::new(ManualClock::default());
+        clock.advance(Duration::from_secs(2 * 60 * 60));
+        let leader = rebuild(clock.clone()).await;
+        leader
+            .lease_acquire("maintenance", "worker", Duration::from_secs(10))
+            .await
+            .unwrap()
+            .unwrap();
+        let snap = leader.export_snapshot().await.unwrap();
+        assert_eq!(
+            snap.leases[0].expires_at - clock.now_utc(),
+            chrono::Duration::seconds(10)
+        );
     }
 }

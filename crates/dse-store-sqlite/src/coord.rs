@@ -155,6 +155,7 @@ impl SqliteCoord {
 
     async fn renew_key(&self, l: &Lease, d: Duration) -> Result<()> {
         let ttl = ttl_us(d)?;
+        let mut tx = self.db.begin_write().await?;
         let now = self.now_us();
         let n = sqlx::query(
             "UPDATE dse_lease SET expires_us = ? \
@@ -165,10 +166,11 @@ impl SqliteCoord {
         .bind(&l.owner)
         .bind(token_i64(l.token)?)
         .bind(now)
-        .execute(&self.db.pool)
+        .execute(&mut *tx)
         .await
         .map_err(err)?
         .rows_affected();
+        tx.commit().await.map_err(err)?;
         if n == 1 {
             Ok(())
         } else {
@@ -509,6 +511,7 @@ impl WorkerRegistry for SqliteCoord {
         Ok(())
     }
     async fn heartbeat(&self, worker_id: &str, d: Duration) -> Result<()> {
+        let mut tx = self.db.begin_write().await?;
         let now = self.now_us();
         let n = sqlx::query(
             "UPDATE dse_worker SET heartbeat_us = ?, expires_us = ? WHERE id = ? AND expires_us > ?",
@@ -517,10 +520,11 @@ impl WorkerRegistry for SqliteCoord {
         .bind(now + ttl_us(d)?)
         .bind(worker_id)
         .bind(now)
-        .execute(&self.db.pool)
+        .execute(&mut *tx)
         .await
         .map_err(err)?
         .rows_affected();
+        tx.commit().await.map_err(err)?;
         if n == 1 { Ok(()) } else { Err(Error::NotFound) }
     }
     async fn deregister(&self, worker_id: &str) -> Result<()> {
@@ -690,5 +694,50 @@ impl RuntimeInspector for SqliteCoord {
             .fetch_all(&self.db.pool)
             .await
             .map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn renew_and_heartbeat_cannot_revive_records_after_waiting_for_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = SqliteDb::open(dir.path().join("coord.db")).await.unwrap();
+        let coord = db.coord();
+        let ttl = Duration::from_secs(10);
+        let lease = coord
+            .acquire_key("test", "owner", ttl)
+            .await
+            .unwrap()
+            .unwrap();
+        coord
+            .register(
+                &WorkerInfo {
+                    id: "owner".into(),
+                    host: String::new(),
+                    version: String::new(),
+                    capabilities: vec![],
+                },
+                ttl,
+            )
+            .await
+            .unwrap();
+        let writer = db.begin_write().await.unwrap();
+        let mut renew = std::pin::pin!(coord.renew_key(&lease, ttl));
+        let mut heartbeat = std::pin::pin!(coord.heartbeat("owner", ttl));
+        poll_fn(|cx| {
+            assert!(renew.as_mut().poll(cx).is_pending());
+            assert!(heartbeat.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        coord.advance_clock(ttl);
+        writer.commit().await.unwrap();
+        assert!(matches!(renew.await, Err(Error::StaleToken)));
+        assert!(matches!(heartbeat.await, Err(Error::NotFound)));
     }
 }

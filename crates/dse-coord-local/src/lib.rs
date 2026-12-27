@@ -14,6 +14,10 @@ use tokio::sync::Mutex;
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Duration;
+
+    fn wall_anchor(&self) -> (Duration, DateTime<Utc>) {
+        (self.now(), Utc::now())
+    }
 }
 pub struct SystemClock(std::time::Instant);
 impl Default for SystemClock {
@@ -71,6 +75,7 @@ pub struct Local {
     data: Arc<Mutex<Data>>,
     clock: Arc<dyn Clock>,
     base_wall: DateTime<Utc>,
+    base_mono: Duration,
 }
 impl Default for Local {
     fn default() -> Self {
@@ -79,14 +84,17 @@ impl Default for Local {
 }
 impl Local {
     pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let (base_mono, base_wall) = clock.wall_anchor();
         Self {
             data: Arc::new(Mutex::new(Data::default())),
             clock,
-            base_wall: Utc::now(),
+            base_wall,
+            base_mono,
         }
     }
     fn wall_time(&self, d: Duration) -> DateTime<Utc> {
-        self.base_wall + chrono::Duration::from_std(d).unwrap_or_else(|_| chrono::Duration::zero())
+        self.base_wall
+            + chrono::Duration::from_std(d.saturating_sub(self.base_mono)).unwrap_or_default()
     }
     fn deadline(&self, ttl: Duration) -> Result<Duration> {
         if ttl.is_zero() {

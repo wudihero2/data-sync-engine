@@ -466,37 +466,68 @@ fn reassemble_chunks(manifest: &BlobManifest, rows: Vec<(u32, String)>) -> Resul
     serde_json::from_str(&assembled).map_err(backend_err)
 }
 
-/// Tracks recently superseded `blob_id`s per logical key for delayed best-effort cleanup.
+struct RetiredBlob {
+    key: String,
+    id: String,
+    order: i128,
+    check_at: Instant,
+    superseded: bool,
+}
+
+/// Tracks publication order and recently superseded blobs for delayed cleanup.
 #[derive(Default)]
 struct BlobGc {
-    latest_by_key: BTreeMap<String, String>,
-    retired: VecDeque<(String, Instant)>,
+    latest_by_key: BTreeMap<String, (i128, Option<String>)>,
+    retired: VecDeque<RetiredBlob>,
 }
 
 impl BlobGc {
-    fn record(&mut self, key: &str, new_blob_id: Option<String>, now: Instant) {
-        let prev = match new_blob_id {
-            Some(id) => self.latest_by_key.insert(key.to_string(), id),
-            None => self.latest_by_key.remove(key),
+    fn record(
+        &mut self,
+        key: &str,
+        token: u64,
+        seq: Option<i128>,
+        blob_id: Option<String>,
+        now: Instant,
+    ) {
+        let order = seq.unwrap_or(i128::from(token));
+        let retired = if self
+            .latest_by_key
+            .get(key)
+            .is_some_and(|(latest, _)| order < *latest)
+        {
+            (order, blob_id)
+        } else {
+            self.latest_by_key
+                .insert(key.to_string(), (order, blob_id))
+                .unwrap_or((0, None))
         };
-        if let Some(old_id) = prev {
-            self.retired.push_back((old_id, now));
+        if let (order, Some(id)) = retired {
+            self.retired.push_back(RetiredBlob {
+                key: key.to_string(),
+                id,
+                order,
+                check_at: now + BLOB_GC_GRACE,
+                superseded: false,
+            });
         }
     }
 
-    fn drain_due(&mut self, now: Instant) -> Vec<String> {
-        let mut due = Vec::new();
-        while let Some((_, retired_at)) = self.retired.front() {
-            if now.saturating_duration_since(*retired_at) >= BLOB_GC_GRACE {
-                if let Some((id, _)) = self.retired.pop_front() {
-                    due.push(id);
-                }
-            } else {
-                break;
-            }
-        }
-        due
+    fn drain_due(&mut self, now: Instant) -> Vec<RetiredBlob> {
+        let count = self
+            .retired
+            .iter()
+            .take(64)
+            .take_while(|blob| now >= blob.check_at)
+            .count();
+        self.retired.drain(..count).collect()
     }
+}
+
+enum ManifestTable {
+    SequencedCheckpoint,
+    LegacyCheckpoint,
+    Config,
 }
 
 /// Minimal SQL execution seam used by [`DorisStateStore`] and [`DorisConfigStore`] so
@@ -505,6 +536,7 @@ impl BlobGc {
 #[async_trait]
 trait SqlBackend: Send + Sync {
     async fn query_drop(&self, sql: String) -> Result<()>;
+    async fn delete_blob(&self, opts: &DorisMetaOptions, blob_id: &str) -> Result<()>;
     async fn exec_first_two_strings(
         &self,
         sql: String,
@@ -528,6 +560,15 @@ impl SqlBackend for PoolSqlBackend {
     async fn query_drop(&self, sql: String) -> Result<()> {
         let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
         conn.query_drop(sql).await.map_err(backend_err)
+    }
+
+    async fn delete_blob(&self, opts: &DorisMetaOptions, blob_id: &str) -> Result<()> {
+        let sql = format!(
+            "DELETE FROM `{}`.`{}` WHERE `blob_id` = ?",
+            opts.database, opts.blob_chunk_table
+        );
+        let mut conn = self.pool.get_conn().await.map_err(backend_err)?;
+        conn.exec_drop(sql, (blob_id,)).await.map_err(backend_err)
     }
 
     async fn exec_first_two_strings(
@@ -633,20 +674,62 @@ async fn gc_retired_blobs(
     backend: &dyn SqlBackend,
     opts: &DorisMetaOptions,
     gc: &std::sync::Mutex<BlobGc>,
+    table: ManifestTable,
+    now: Instant,
 ) {
-    let due = gc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .drain_due(Instant::now());
-    for blob_id in due {
-        let sql = format!(
-            "DELETE FROM `{}`.`{}` WHERE `blob_id` = {}",
-            opts.database,
-            opts.blob_chunk_table,
-            quote_sql_string(&blob_id)
-        );
-        if let Err(e) = backend.query_drop(sql).await {
-            tracing::debug!(blob_id = %blob_id, error = %e, "best-effort blob chunk cleanup failed");
+    let due = gc.lock().unwrap_or_else(|e| e.into_inner()).drain_due(now);
+    if due.is_empty() {
+        return;
+    }
+    let sql = match table {
+        ManifestTable::SequencedCheckpoint => format!(
+            "SELECT CAST(`write_seq` AS STRING), `state` FROM `{}`.`{}` WHERE `table_name` = ?",
+            opts.database, opts.checkpoint_table
+        ),
+        ManifestTable::LegacyCheckpoint => format!(
+            "SELECT CAST(`token` AS STRING), `state` FROM `{}`.`{}` WHERE `table_name` = ?",
+            opts.database, opts.checkpoint_table
+        ),
+        ManifestTable::Config => format!(
+            "SELECT CAST(`version` AS STRING), `value` FROM `{}`.`{}` WHERE `config_key` = ?",
+            opts.database, opts.config_table
+        ),
+    };
+    for mut blob in due {
+        let result = async {
+            let Some((order, payload)) = backend
+                .exec_first_two_strings(sql.clone(), blob.key.clone())
+                .await?
+            else {
+                return Ok(false);
+            };
+            let order = order.trim().parse::<i128>().map_err(backend_err)?;
+            let value = serde_json::from_str(&payload).map_err(backend_err)?;
+            // INSERT may acknowledge a commit before the manifest is visible. A strictly
+            // greater visible sequence proves the candidate cannot become the winner later.
+            if order <= blob.order || parse_manifest(&value).is_some_and(|m| m.blob_id == blob.id) {
+                blob.superseded = false;
+                return Ok(false);
+            }
+            // Give readers of the previous manifest a full grace interval from observed
+            // supersession, then check the committed reference again before deletion.
+            if !blob.superseded {
+                blob.superseded = true;
+                return Ok(false);
+            }
+            backend.delete_blob(opts, &blob.id).await?;
+            Ok::<_, Error>(true)
+        }
+        .await;
+        if let Err(e) = &result {
+            tracing::debug!(blob_id = %blob.id, error = %e, "best-effort blob chunk cleanup failed");
+        }
+        if !matches!(result, Ok(true)) {
+            blob.check_at = now.max(Instant::now()) + BLOB_GC_GRACE;
+            gc.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retired
+                .push_back(blob);
         }
     }
 }
@@ -991,7 +1074,7 @@ impl DorisStateStore {
                     {
                         let mut gc = self.blob_gc.lock().unwrap_or_else(|e| e.into_inner());
                         for &idx in &indices {
-                            gc.record(&rows[idx].table, None, now);
+                            gc.record(&rows[idx].table, rows[idx].token, rows[idx].seq, None, now);
                         }
                     }
                     for idx in indices {
@@ -1011,8 +1094,17 @@ impl DorisStateStore {
             }
         }
         if any_ok {
-            gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc).await;
+            self.gc_retired(Instant::now()).await;
         }
+    }
+
+    async fn gc_retired(&self, now: Instant) {
+        let table = if self.sequenced {
+            ManifestTable::SequencedCheckpoint
+        } else {
+            ManifestTable::LegacyCheckpoint
+        };
+        gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc, table, now).await;
     }
 
     async fn save_one_immediate(
@@ -1034,8 +1126,8 @@ impl DorisStateStore {
         self.blob_gc
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record(table, blob_id, Instant::now());
-        gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc).await;
+            .record(table, token, seq, blob_id, Instant::now());
+        self.gc_retired(Instant::now()).await;
         Ok(())
     }
 
@@ -1191,7 +1283,13 @@ impl StateStore for DorisStateStore {
                     {
                         let mut gc = self.blob_gc.lock().unwrap_or_else(|e| e.into_inner());
                         for &idx in &indices {
-                            gc.record(&rows[idx].table, rows[idx].blob_id.clone(), now);
+                            gc.record(
+                                &rows[idx].table,
+                                rows[idx].token,
+                                rows[idx].seq,
+                                rows[idx].blob_id.clone(),
+                                now,
+                            );
                         }
                     }
                     for idx in indices {
@@ -1211,7 +1309,7 @@ impl StateStore for DorisStateStore {
             }
         }
         if any_ok {
-            gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc).await;
+            self.gc_retired(Instant::now()).await;
         }
 
         updates
@@ -1417,8 +1515,15 @@ impl ConfigStore for DorisConfigStore {
         self.blob_gc
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record(key, blob_id, Instant::now());
-        gc_retired_blobs(&*self.backend, &self.opts, &self.blob_gc).await;
+            .record(key, next_version, None, blob_id, Instant::now());
+        gc_retired_blobs(
+            &*self.backend,
+            &self.opts,
+            &self.blob_gc,
+            ManifestTable::Config,
+            Instant::now(),
+        )
+        .await;
 
         Ok(ConfigEntry {
             version: next_version,
@@ -1708,13 +1813,18 @@ mod tests {
         // GC respects grace period before retiring superseded blobs.
         let mut gc = BlobGc::default();
         let t0 = Instant::now();
-        gc.record("k", Some("b1".into()), t0);
-        gc.record("k", Some("b2".into()), t0 + Duration::from_secs(5));
-        assert!(gc.drain_due(t0 + Duration::from_secs(30)).is_empty());
-        assert_eq!(
-            gc.drain_due(t0 + Duration::from_secs(66)),
-            vec!["b1".to_string()]
+        gc.record("k", 1, Some(1), Some("b1".into()), t0);
+        gc.record(
+            "k",
+            1,
+            Some(2),
+            Some("b2".into()),
+            t0 + Duration::from_secs(5),
         );
+        assert!(gc.drain_due(t0 + Duration::from_secs(30)).is_empty());
+        let due = gc.drain_due(t0 + Duration::from_secs(66));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "b1");
     }
 
     #[test]
@@ -1931,6 +2041,11 @@ mod tests {
             Ok(())
         }
 
+        async fn delete_blob(&self, _opts: &DorisMetaOptions, blob_id: &str) -> Result<()> {
+            self.state.lock().unwrap().blobs.remove(blob_id);
+            Ok(())
+        }
+
         async fn exec_first_two_strings(
             &self,
             sql: String,
@@ -1941,9 +2056,14 @@ mod tests {
             s.prepared_point_lookups += 1;
             s.max_sql_bytes = s.max_sql_bytes.max(sql.len());
             if sql.contains("`dse_checkpoint`") {
-                Ok(s.checkpoints
-                    .get(&param)
-                    .map(|(tok, _, st)| (tok.to_string(), st.clone())))
+                Ok(s.checkpoints.get(&param).map(|(tok, seq, st)| {
+                    let order = if sql.contains("CAST(`write_seq`") {
+                        seq.to_string()
+                    } else {
+                        tok.to_string()
+                    };
+                    (order, st.clone())
+                }))
             } else {
                 Ok(s.configs
                     .get(&param)
@@ -2010,6 +2130,116 @@ mod tests {
             }
             Ok(out)
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_checkpoint_writes_cannot_gc_the_winning_blob() {
+        for delayed in [json!("inline"), json!("x".repeat(INLINE_THRESHOLD_BYTES))] {
+            let backend = FakeSqlBackend::new(16 * 1024 * 1024);
+            let store =
+                DorisStateStore::build(backend.clone(), DorisMetaOptions::default(), true, true);
+            let winner = json!("a".repeat(INLINE_THRESHOLD_BYTES));
+            store
+                .save_one_immediate("orders", 10, Some(write_seq(10, 200)), winner.to_string())
+                .await
+                .unwrap();
+            store
+                .save_one_immediate("orders", 10, Some(write_seq(10, 100)), delayed.to_string())
+                .await
+                .unwrap();
+
+            store
+                .enqueue_single("orders".into(), 10, Some(write_seq(10, 100)), "null".into())
+                .await
+                .unwrap();
+            store
+                .save_batch(&[
+                    Checkpoint {
+                        table: "orders".into(),
+                        token: 9,
+                        state: json!(null),
+                    },
+                    Checkpoint {
+                        table: "other".into(),
+                        token: 9,
+                        state: json!(null),
+                    },
+                ])
+                .await
+                .unwrap();
+
+            let winner_id = {
+                let state = backend.state.lock().unwrap();
+                let payload = serde_json::from_str(&state.checkpoints["orders"].2).unwrap();
+                parse_manifest(&payload).unwrap().blob_id
+            };
+            let after_grace = Instant::now() + BLOB_GC_GRACE;
+            {
+                let gc = store.blob_gc.lock().unwrap();
+                assert_eq!(
+                    gc.latest_by_key["orders"].1.as_deref(),
+                    Some(winner_id.as_str())
+                );
+                assert!(gc.retired.iter().all(|blob| blob.id != winner_id));
+            }
+            let committed = backend
+                .state
+                .lock()
+                .unwrap()
+                .checkpoints
+                .remove("orders")
+                .unwrap();
+            // The higher sequence can be committed but still invisible to a point read.
+            store.gc_retired(after_grace).await;
+            {
+                let mut state = backend.state.lock().unwrap();
+                assert!(state.blobs.contains_key(&winner_id));
+                if delayed.to_string().len() > INLINE_THRESHOLD_BYTES {
+                    assert_eq!(state.blobs.len(), 2);
+                }
+                state.checkpoints.insert("orders".into(), committed);
+            }
+            store.gc_retired(after_grace + BLOB_GC_GRACE).await;
+            store.gc_retired(after_grace + 2 * BLOB_GC_GRACE).await;
+            {
+                let state = backend.state.lock().unwrap();
+                assert_eq!(state.blobs.len(), 1);
+                assert!(state.blobs.contains_key(&winner_id));
+            }
+            // Inject a candidate that still has a committed reference, even though its
+            // recorded order would otherwise allow deletion.
+            store
+                .blob_gc
+                .lock()
+                .unwrap()
+                .retired
+                .push_back(RetiredBlob {
+                    key: "orders".into(),
+                    id: winner_id,
+                    order: write_seq(10, 100),
+                    check_at: after_grace,
+                    superseded: true,
+                });
+            store.gc_retired(after_grace).await;
+            assert_eq!(store.load("orders").await.unwrap().unwrap().state, winner);
+        }
+    }
+
+    #[test]
+    fn blob_gc_bounds_each_retirement_batch() {
+        let mut gc = BlobGc::default();
+        let now = Instant::now();
+        for id in 0..65 {
+            gc.retired.push_back(RetiredBlob {
+                key: "orders".into(),
+                id: id.to_string(),
+                order: 0,
+                check_at: now + BLOB_GC_GRACE,
+                superseded: false,
+            });
+        }
+        assert_eq!(gc.drain_due(now + BLOB_GC_GRACE).len(), 64);
+        assert_eq!(gc.drain_due(now + BLOB_GC_GRACE).len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

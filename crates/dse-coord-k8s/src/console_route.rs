@@ -21,7 +21,7 @@ use dse_core::console::{
 use dse_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 
 /// Prefix marking errors from the leader's backend (as opposed to routing failures).
 const BACKEND_ERROR_PREFIX: &str = "console backend: ";
@@ -38,15 +38,11 @@ pub struct ConsoleBackends {
 /// Backends a leader applies routed console writes to, with the lock that serialises them.
 pub struct ConsoleWriteTarget {
     backends: ConsoleBackends,
-    lock: Mutex<()>,
 }
 
 impl ConsoleWriteTarget {
     pub(crate) fn new(backends: ConsoleBackends) -> Self {
-        Self {
-            backends,
-            lock: Mutex::new(()),
-        }
+        Self { backends }
     }
 }
 
@@ -96,7 +92,7 @@ fn backend_err(e: Error) -> LeaderOpError {
     })
 }
 
-/// Apply `op` as the leader of `term`: under the target lock, refuse unless `leader` is still
+/// Apply `op` as the leader of `term`: under the leader write lock, refuse unless `leader` is still
 /// active and on `term`, then run it on the backend.
 pub(crate) async fn apply_console_as_leader(
     target: &ConsoleWriteTarget,
@@ -104,17 +100,8 @@ pub(crate) async fn apply_console_as_leader(
     term: u64,
     op: ConsoleOp,
 ) -> std::result::Result<ConsoleReply, LeaderOpError> {
-    let _serialised = target.lock.lock().await;
-    if !leader.is_active().await {
-        leader.mark_stepped_down();
-        return Err(LeaderOpError::NotLeader);
-    }
-    if leader.leader_term() != term {
-        return Err(LeaderOpError::StaleTerm {
-            observed: term,
-            expected: leader.leader_term(),
-        });
-    }
+    let _serialised = leader.console_write.lock().await;
+    leader.ensure_metadata_authority(term).await?;
     let b = &target.backends;
     let reply = match op {
         ConsoleOp::AuditAppend(e) => {

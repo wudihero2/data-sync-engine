@@ -478,6 +478,42 @@ async fn snapshot_failure_is_not_an_ack_or_a_duplicate_conflict() {
 }
 
 #[tokio::test]
+async fn loading_snapshot_blocks_named_leases_and_slots() {
+    use dse_core::traits::{ConcurrencyLimiter, LeaseStore};
+    let c = Cluster::start("loading-resource-acquisitions", &[]).await;
+    c.fail_load.store(true, Ordering::SeqCst);
+    assert_eq!(c.step_all().await, Some(0));
+    let leader = &c.nodes[0];
+    assert!(matches!(
+        leader.takeover_phase().await,
+        Some(dse_coord_k8s::TakeoverPhase::Loading { .. })
+    ));
+    assert!(matches!(
+        LeaseStore::acquire(leader, "maintenance", "worker", WORK_TTL).await,
+        Err(Error::Backend(_))
+    ));
+    assert!(matches!(
+        ConcurrencyLimiter::acquire(leader, "load", "worker", 1, WORK_TTL).await,
+        Err(Error::Backend(_))
+    ));
+    c.fail_load.store(false, Ordering::SeqCst);
+    leader.step_election().await.unwrap();
+    assert!(
+        LeaseStore::acquire(leader, "maintenance", "worker", WORK_TTL)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        ConcurrencyLimiter::acquire(leader, "load", "worker", 1, WORK_TTL)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    c.shutdown().await;
+}
+
+#[tokio::test]
 async fn unreadable_snapshot_keeps_admission_and_dispatch_closed() {
     let mut c = Cluster::start("failed-restore", &[]).await;
     assert_eq!(c.step_all().await, Some(0));
