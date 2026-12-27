@@ -1339,6 +1339,9 @@ pub struct DorisConfigStore {
     write_lock: Arc<Mutex<()>>,
     blob_table_ready: Arc<AtomicBool>,
     blob_gc: Arc<std::sync::Mutex<BlobGc>>,
+    /// Minimum global `config_version` that must be published after an entry commit whose counter
+    /// bump failed; 0 when no bump is pending.
+    pending_global_version: Arc<AtomicU64>,
 }
 
 impl DorisConfigStore {
@@ -1370,6 +1373,7 @@ impl DorisConfigStore {
             write_lock: Arc::new(Mutex::new(())),
             blob_table_ready: Arc::new(AtomicBool::new(blob_ready)),
             blob_gc: Arc::new(std::sync::Mutex::new(BlobGc::default())),
+            pending_global_version: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -1410,12 +1414,40 @@ impl DorisConfigStore {
             None => Ok(0),
         }
     }
+
+    async fn write_config_version(&self, version: u64) -> Result<()> {
+        let insert_meta = format!(
+            "INSERT INTO `{}`.`{}` (`meta_key`, `config_version`) VALUES ({}, {})",
+            self.opts.database,
+            self.opts.config_meta_table,
+            quote_sql_string(GLOBAL_META_KEY),
+            version
+        );
+        self.backend.query_drop(insert_meta).await
+    }
+
+    async fn reconcile_pending_version_locked(&self) -> Result<()> {
+        let target = self.pending_global_version.load(Ordering::Acquire);
+        if target == 0 {
+            return Ok(());
+        }
+        let cur = self.read_config_version().await?;
+        if cur < target {
+            self.write_config_version(target).await?;
+        }
+        self.pending_global_version.store(0, Ordering::Release);
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl ConfigStore for DorisConfigStore {
     async fn get(&self, key: &str) -> Result<Option<ConfigEntry>> {
         validate_key("config key", key)?;
+        if self.pending_global_version.load(Ordering::Acquire) > 0 {
+            let _guard = self.write_lock.lock().await;
+            let _ = self.reconcile_pending_version_locked().await;
+        }
         self.get_entry(key).await
     }
 
@@ -1469,6 +1501,7 @@ impl ConfigStore for DorisConfigStore {
     async fn put(&self, key: &str, expected: Option<u64>, value: Value) -> Result<ConfigEntry> {
         validate_key("config key", key)?;
         let _guard = self.write_lock.lock().await;
+        self.reconcile_pending_version_locked().await?;
 
         let current = self.get_entry(key).await?;
         let next_version = match (expected, current) {
@@ -1480,7 +1513,10 @@ impl ConfigStore for DorisConfigStore {
             (Some(_), _) => return Err(Error::Conflict),
         };
 
-        let cur_global = self.read_config_version().await?;
+        let cur_global = self
+            .read_config_version()
+            .await?
+            .max(self.pending_global_version.load(Ordering::Acquire));
         let next_global = cur_global.checked_add(1).ok_or(Error::Overflow)?;
         let value_json = serde_json::to_string(&value).map_err(backend_err)?;
         let (stored_json, blob_id) = store_payload_json(
@@ -1502,14 +1538,14 @@ impl ConfigStore for DorisConfigStore {
         self.backend.query_drop(insert_entry).await?;
 
         if dse_core::traits::bumps_config_version(key) {
-            let insert_meta = format!(
-                "INSERT INTO `{}`.`{}` (`meta_key`, `config_version`) VALUES ({}, {})",
-                self.opts.database,
-                self.opts.config_meta_table,
-                quote_sql_string(GLOBAL_META_KEY),
-                next_global
-            );
-            self.backend.query_drop(insert_meta).await?;
+            self.pending_global_version
+                .fetch_max(next_global, Ordering::AcqRel);
+            if let Err(e) = self.reconcile_pending_version_locked().await {
+                return Err(Error::Backend(format!(
+                    "config entry committed at version {next_version}, but bumping global \
+                     config_version to {next_global} failed: {e}"
+                )));
+            }
         }
 
         self.blob_gc
@@ -1532,6 +1568,10 @@ impl ConfigStore for DorisConfigStore {
     }
 
     async fn config_version(&self) -> Result<u64> {
+        if self.pending_global_version.load(Ordering::Acquire) > 0 {
+            let _guard = self.write_lock.lock().await;
+            self.reconcile_pending_version_locked().await?;
+        }
         self.read_config_version().await
     }
 }
@@ -1947,6 +1987,7 @@ mod tests {
         max_sql_bytes: usize,
         max_checkpoint_rows: usize,
         max_allowed_packet: usize,
+        fail_config_meta_inserts: bool,
     }
 
     struct FakeSqlBackend {
@@ -2018,6 +2059,9 @@ mod tests {
                     s.blobs.entry(blob_id).or_default().insert(idx, data);
                 }
             } else if sql.contains("`dse_config_meta`") {
+                if s.fail_config_meta_inserts {
+                    return Err(Error::Backend("injected dse_config_meta failure".into()));
+                }
                 for tuple in parse_values_tuples(values_part) {
                     let ver: u64 = tuple[1].parse().unwrap();
                     if ver >= s.config_version {
@@ -2625,5 +2669,47 @@ mod tests {
                 .value,
             json!({"compact": true})
         );
+    }
+
+    /// Audit #5 H1: If a Doris config entry commits and the `dse_config_meta` counter bump fails,
+    /// `put` returns a clear error and subsequent `config_version()` or `put()` reconciles and
+    /// advances the global counter so watchers cannot stay permanently stale.
+    #[tokio::test]
+    async fn doris_config_version_reconciles_after_counter_bump_failure() {
+        let backend = FakeSqlBackend::new(16 * 1024 * 1024);
+        let store = DorisConfigStore::build(backend.clone(), DorisMetaOptions::default(), true);
+        assert_eq!(store.config_version().await.unwrap(), 0);
+
+        backend.state.lock().unwrap().fail_config_meta_inserts = true;
+        let err = store
+            .put("app:cfg", None, json!({"v": 1}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Backend(ref m) if m.contains("config_version")),
+            "expected clear config_version bump error, got {err:?}"
+        );
+        // Entry was committed even though the global counter bump failed.
+        assert_eq!(store.get("app:cfg").await.unwrap().unwrap().version, 1);
+
+        // Once Doris recovers, the next `config_version()` poll reconciles and advances it.
+        backend.state.lock().unwrap().fail_config_meta_inserts = false;
+        assert_eq!(store.config_version().await.unwrap(), 1);
+        assert_eq!(store.pending_global_version.load(Ordering::Acquire), 0);
+
+        // Repeat and verify a retry `put` (which hits Conflict) also reconciles the counter.
+        backend.state.lock().unwrap().fail_config_meta_inserts = true;
+        assert!(
+            store
+                .put("app:cfg", Some(1), json!({"v": 2}))
+                .await
+                .is_err()
+        );
+        backend.state.lock().unwrap().fail_config_meta_inserts = false;
+        assert!(matches!(
+            store.put("app:cfg", Some(1), json!({"v": 2})).await,
+            Err(Error::Conflict)
+        ));
+        assert_eq!(store.config_version().await.unwrap(), 2);
     }
 }

@@ -149,10 +149,10 @@ async fn leader(
 /// Steps the takeover through the (short) grace window to `Ready`.
 async fn take_over(st: &LeaderMemoryState, settings: &TakeoverSettings, clock: &ManualClock) {
     st.hold_for_takeover().await;
-    st.drive_takeover(settings).await;
+    st.drive_takeover(settings).await.unwrap();
     assert!(matches!(st.phase().await, TakeoverPhase::Holding { .. }));
     clock.advance(settings.grace + Duration::from_millis(1));
-    st.drive_takeover(settings).await;
+    st.drive_takeover(settings).await.unwrap();
     assert!(matches!(st.phase().await, TakeoverPhase::Ready { .. }));
 }
 

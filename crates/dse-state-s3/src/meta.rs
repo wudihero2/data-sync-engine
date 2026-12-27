@@ -36,6 +36,7 @@ use opendal::{ErrorKind, Operator, layers::TimeoutLayer};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -119,8 +120,10 @@ impl Obj {
                 Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(backend(e)),
             };
-            let Some(etag) = meta.etag().map(str::to_string) else {
-                return Ok(self.get(path).await?.map(|v| (v, None)));
+            let Some(etag) = meta.etag().filter(|e| !e.is_empty()).map(str::to_string) else {
+                return Err(Error::Backend(format!(
+                    "conditional update requires ETag for {path}, but backend omitted it"
+                )));
             };
             let read = if self.read_if_match {
                 self.op.read_with(path).if_match(&etag).await
@@ -170,20 +173,25 @@ impl Obj {
     }
 
     /// Replace `path`, conditional on `etag` when the backend supports `If-Match`. Returns false
-    /// when another writer changed the object since it was read.
+    /// when another writer changed the object since it was read. Fails closed when the backend
+    /// advertises `If-Match` but no ETag is present.
     async fn replace(&self, path: &str, data: &Value, etag: Option<&str>) -> Result<bool> {
         let wid = new_write_id();
         let bytes = Self::wrap(&wid, data)?;
-        match etag.filter(|_| self.if_match) {
-            Some(etag) => match self.op.write_with(path, bytes).if_match(etag).await {
+        if self.if_match {
+            let etag = etag.filter(|e| !e.is_empty()).ok_or_else(|| {
+                Error::Backend(format!(
+                    "conditional update for {path} requires a non-empty ETag"
+                ))
+            })?;
+            match self.op.write_with(path, bytes).if_match(etag).await {
                 Ok(_) => Ok(true),
                 Err(e) if e.kind() == ErrorKind::ConditionNotMatch => self.is_own(path, &wid).await,
                 Err(e) => Err(backend(e)),
-            },
-            None => {
-                self.op.write(path, bytes).await.map_err(backend)?;
-                Ok(true)
             }
+        } else {
+            self.op.write(path, bytes).await.map_err(backend)?;
+            Ok(true)
         }
     }
 
@@ -370,6 +378,7 @@ impl S3MetaStore {
         S3ConfigStore {
             obj: self.obj.clone(),
             lock: Arc::default(),
+            pending_bumps: Arc::new(AtomicU64::new(0)),
         }
     }
     pub fn audit_store(&self) -> S3AuditStore {
@@ -411,6 +420,50 @@ const CONFIG_VERSION: &str = "config/version.json";
 pub struct S3ConfigStore {
     obj: Arc<Obj>,
     lock: Arc<Mutex<()>>,
+    /// Number of committed config entries whose `config/version.json` bump has not yet succeeded.
+    pending_bumps: Arc<AtomicU64>,
+}
+
+impl S3ConfigStore {
+    async fn bump_config_version_locked(&self, delta: u64) -> Result<()> {
+        for _ in 0..CAS_RETRIES {
+            let ok = match self.obj.get_versioned(CONFIG_VERSION).await? {
+                None => {
+                    self.obj
+                        .create(CONFIG_VERSION, &json!({ "version": delta }))
+                        .await?
+                }
+                Some((v, etag)) => {
+                    let next = v["version"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .checked_add(delta)
+                        .ok_or(Error::Overflow)?;
+                    self.obj
+                        .replace(CONFIG_VERSION, &json!({ "version": next }), etag.as_deref())
+                        .await?
+                }
+            };
+            if ok {
+                return Ok(());
+            }
+        }
+        Err(Error::Backend(
+            "config version kept changing; the entry was written and will reconcile on the next \
+             version read or update"
+                .into(),
+        ))
+    }
+
+    async fn reconcile_pending_bumps_locked(&self) -> Result<()> {
+        let pending = self.pending_bumps.load(Ordering::Acquire);
+        if pending == 0 {
+            return Ok(());
+        }
+        self.bump_config_version_locked(pending).await?;
+        self.pending_bumps.fetch_sub(pending, Ordering::AcqRel);
+        Ok(())
+    }
 }
 
 fn config_path(key: &str) -> Result<String> {
@@ -434,6 +487,10 @@ fn entry_of(v: Value) -> Result<ConfigEntry> {
 #[async_trait]
 impl ConfigStore for S3ConfigStore {
     async fn get(&self, key: &str) -> Result<Option<ConfigEntry>> {
+        if self.pending_bumps.load(Ordering::Acquire) > 0 {
+            let _guard = self.lock.lock().await;
+            let _ = self.reconcile_pending_bumps_locked().await;
+        }
         self.obj
             .get(&config_path(key)?)
             .await?
@@ -454,6 +511,7 @@ impl ConfigStore for S3ConfigStore {
     async fn put(&self, key: &str, expected: Option<u64>, value: Value) -> Result<ConfigEntry> {
         let path = config_path(key)?;
         let _guard = self.lock.lock().await;
+        self.reconcile_pending_bumps_locked().await?;
         let current = self.obj.get_versioned(&path).await?;
         let version = match (expected, &current) {
             (None, None) => 1,
@@ -473,32 +531,20 @@ impl ConfigStore for S3ConfigStore {
         if !dse_core::traits::bumps_config_version(key) {
             return Ok(ConfigEntry { version, value });
         }
-        for _ in 0..CAS_RETRIES {
-            let ok = match self.obj.get_versioned(CONFIG_VERSION).await? {
-                None => {
-                    self.obj
-                        .create(CONFIG_VERSION, &json!({ "version": 1 }))
-                        .await?
-                }
-                Some((v, etag)) => {
-                    let next = v["version"].as_u64().unwrap_or(0) + 1;
-                    self.obj
-                        .replace(CONFIG_VERSION, &json!({ "version": next }), etag.as_deref())
-                        .await?
-                }
-            };
-            if ok {
-                return Ok(ConfigEntry { version, value });
-            }
+        self.pending_bumps.fetch_add(1, Ordering::AcqRel);
+        if let Err(e) = self.reconcile_pending_bumps_locked().await {
+            return Err(Error::Backend(format!(
+                "config entry committed at version {version}, but bumping global config_version failed: {e}"
+            )));
         }
-        Err(Error::Backend(
-            "config version kept changing; the entry was written but watchers may not see it \
-             until the next change"
-                .into(),
-        ))
+        Ok(ConfigEntry { version, value })
     }
 
     async fn config_version(&self) -> Result<u64> {
+        if self.pending_bumps.load(Ordering::Acquire) > 0 {
+            let _guard = self.lock.lock().await;
+            self.reconcile_pending_bumps_locked().await?;
+        }
         Ok(self
             .obj
             .get(CONFIG_VERSION)
@@ -828,7 +874,10 @@ impl ApprovalStore for S3ApprovalStore {
 
 #[cfg(test)]
 mod tests {
-    use super::enc;
+    use super::*;
+    use opendal::services;
+    use opendal_core::raw::{Layer, OpWrite, Service, Servicer, oio};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn keys_encode_to_one_unambiguous_path_component() {
@@ -837,5 +886,240 @@ mod tests {
         assert_eq!(enc(".."), "%2E%2E");
         assert_ne!(enc("a%3Ab"), enc("a:b"));
         assert_eq!(enc("表"), "%E8%A1%A8");
+    }
+
+    /// Audit #5 M4: When the backend advertises `If-Match`, a missing/empty ETag must fail
+    /// closed rather than silently issuing an unconditional PUT.
+    #[tokio::test]
+    async fn conditional_update_fails_closed_when_etag_is_absent() {
+        let op = Operator::new(services::Memory::default()).unwrap();
+        let mut obj = Obj::new(op);
+        obj.if_match = true;
+        let obj = Arc::new(obj);
+
+        let path = "config/e/k.json";
+        obj.put_plain(path, &json!({ "version": 1, "value": "original" }))
+            .await
+            .unwrap();
+
+        // Memory's `stat` returns no ETag; `get_versioned` must fail closed when `if_match` is set.
+        let err = obj.get_versioned(path).await.unwrap_err();
+        assert!(
+            matches!(err, Error::Backend(ref m) if m.contains("ETag")),
+            "expected Backend ETag error from get_versioned, got {err:?}"
+        );
+
+        // `replace` with missing or empty ETag must also fail closed and leave the object intact.
+        for bad_etag in [None, Some("")] {
+            let err = obj
+                .replace(
+                    path,
+                    &json!({ "version": 2, "value": "clobbered" }),
+                    bad_etag,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Backend(ref m) if m.contains("ETag")),
+                "expected Backend ETag error from replace({bad_etag:?}), got {err:?}"
+            );
+        }
+
+        // ConfigStore update must also fail closed without overwriting the existing entry.
+        let store = S3ConfigStore {
+            obj: obj.clone(),
+            lock: Arc::default(),
+            pending_bumps: Arc::new(AtomicU64::new(0)),
+        };
+        let err = store
+            .put("k", Some(1), json!("clobbered"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Backend(ref m) if m.contains("ETag")),
+            "expected Backend ETag error from config put, got {err:?}"
+        );
+        assert_eq!(
+            store.get("k").await.unwrap().unwrap().value,
+            json!("original")
+        );
+    }
+
+    #[derive(Debug, Clone)]
+    struct FailWritePathLayer {
+        target: &'static str,
+        failing: Arc<AtomicBool>,
+    }
+
+    impl Layer for FailWritePathLayer {
+        fn apply_service(&self, inner: Servicer) -> Servicer {
+            Arc::new(FailWritePathService {
+                inner,
+                target: self.target,
+                failing: self.failing.clone(),
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailWritePathService {
+        inner: Servicer,
+        target: &'static str,
+        failing: Arc<AtomicBool>,
+    }
+
+    impl Service for FailWritePathService {
+        type Reader = oio::Reader;
+        type Writer = oio::Writer;
+        type Lister = oio::Lister;
+        type Deleter = oio::Deleter;
+        type Copier = oio::Copier;
+        type Composer = oio::Composer;
+
+        fn info(&self) -> opendal_core::raw::ServiceInfo {
+            self.inner.info()
+        }
+
+        fn capability(&self) -> opendal_core::Capability {
+            self.inner.capability()
+        }
+
+        fn hints(&self) -> opendal_core::Hints {
+            self.inner.hints()
+        }
+
+        async fn create_dir(
+            &self,
+            ctx: &opendal_core::OperationContext,
+            path: &str,
+            args: opendal_core::raw::OpCreateDir,
+        ) -> opendal_core::Result<opendal_core::raw::RpCreateDir> {
+            self.inner.create_dir(ctx, path, args).await
+        }
+
+        async fn stat(
+            &self,
+            ctx: &opendal_core::OperationContext,
+            path: &str,
+            args: opendal_core::raw::OpStat,
+        ) -> opendal_core::Result<opendal_core::raw::RpStat> {
+            self.inner.stat(ctx, path, args).await
+        }
+
+        fn read(
+            &self,
+            ctx: &opendal_core::OperationContext,
+            path: &str,
+            args: opendal_core::raw::OpRead,
+        ) -> opendal_core::Result<Self::Reader> {
+            self.inner.read(ctx, path, args)
+        }
+
+        fn write(
+            &self,
+            ctx: &opendal_core::OperationContext,
+            path: &str,
+            args: OpWrite,
+        ) -> opendal_core::Result<Self::Writer> {
+            if path == self.target && self.failing.load(Ordering::SeqCst) {
+                return Err(opendal_core::Error::new(
+                    opendal_core::ErrorKind::Unexpected,
+                    "injected version bump failure",
+                ));
+            }
+            self.inner.write(ctx, path, args)
+        }
+
+        fn delete(
+            &self,
+            ctx: &opendal_core::OperationContext,
+        ) -> opendal_core::Result<Self::Deleter> {
+            self.inner.delete(ctx)
+        }
+
+        fn list(
+            &self,
+            ctx: &opendal_core::OperationContext,
+            path: &str,
+            args: opendal_core::raw::OpList,
+        ) -> opendal_core::Result<Self::Lister> {
+            self.inner.list(ctx, path, args)
+        }
+
+        fn copy(
+            &self,
+            ctx: &opendal_core::OperationContext,
+            from: &str,
+            to: &str,
+            args: opendal_core::raw::OpCopy,
+        ) -> opendal_core::Result<Self::Copier> {
+            self.inner.copy(ctx, from, to, args)
+        }
+
+        async fn rename(
+            &self,
+            ctx: &opendal_core::OperationContext,
+            from: &str,
+            to: &str,
+            args: opendal_core::raw::OpRename,
+        ) -> opendal_core::Result<opendal_core::raw::RpRename> {
+            self.inner.rename(ctx, from, to, args).await
+        }
+
+        async fn presign(
+            &self,
+            ctx: &opendal_core::OperationContext,
+            path: &str,
+            args: opendal_core::raw::OpPresign,
+        ) -> opendal_core::Result<opendal_core::raw::RpPresign> {
+            self.inner.presign(ctx, path, args).await
+        }
+    }
+
+    /// Audit #5 H1: If a config entry commits and the global `config/version.json` bump fails,
+    /// `put` returns a clear error and a subsequent `config_version()` (or `put`) reconciles and
+    /// advances the global counter so watchers cannot stay permanently stale.
+    #[tokio::test]
+    async fn config_version_reconciles_after_counter_bump_failure() {
+        let fail_version = Arc::new(AtomicBool::new(true));
+        let op = Operator::new(services::Memory::default())
+            .unwrap()
+            .layer(FailWritePathLayer {
+                target: CONFIG_VERSION,
+                failing: fail_version.clone(),
+            });
+        let store = S3MetaStore::new(op).config_store();
+        assert_eq!(store.config_version().await.unwrap(), 0);
+
+        let err = store
+            .put("app:cfg", None, json!({"v": 1}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::Backend(ref m) if m.contains("config_version")),
+            "expected clear config_version bump error, got {err:?}"
+        );
+        // Entry was committed even though the global counter bump failed.
+        assert_eq!(store.get("app:cfg").await.unwrap().unwrap().version, 1);
+
+        // Once the backend recovers, the next `config_version()` poll reconciles and advances it.
+        fail_version.store(false, Ordering::SeqCst);
+        assert_eq!(store.config_version().await.unwrap(), 1);
+        assert_eq!(store.pending_bumps.load(Ordering::Acquire), 0);
+
+        // Repeat and verify a retry `put` (which hits Conflict) also reconciles the counter.
+        fail_version.store(true, Ordering::SeqCst);
+        assert!(
+            store
+                .put("app:cfg", Some(1), json!({"v": 2}))
+                .await
+                .is_err()
+        );
+        fail_version.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            store.put("app:cfg", Some(1), json!({"v": 2})).await,
+            Err(Error::Conflict)
+        ));
+        assert_eq!(store.config_version().await.unwrap(), 2);
     }
 }
