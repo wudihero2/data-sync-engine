@@ -421,9 +421,7 @@ impl DorisPurgeRequest {
                         self.database, self.table
                     )));
                 }
-                if let Some(col) = column {
-                    crate::sql::validate_ident(col)?;
-                }
+                self.resolve_delete_column()?;
             }
         }
         Ok(())
@@ -433,14 +431,14 @@ impl DorisPurgeRequest {
     pub fn resolve_delete_column(&self) -> Result<String> {
         match &self.method {
             DorisPurgeMethod::LightweightDelete { cutoff, column, .. } => {
-                if let Some(col) = column {
+                if self.layer == DorisPurgeLayer::Raw {
+                    let col = column.as_ref().ok_or_else(|| {
+                        Error::InvalidInput(
+                            "raw lightweight delete requires an explicit column".into(),
+                        )
+                    })?;
                     crate::sql::validate_ident(col)?;
                     return Ok(col.clone());
-                }
-                if self.layer == DorisPurgeLayer::Raw {
-                    return Err(Error::InvalidInput(
-                        "raw lightweight delete requires an explicit column".into(),
-                    ));
                 }
                 let col = match cutoff {
                     PurgeCutoff::BeforeTime(_) => {
@@ -453,6 +451,14 @@ impl DorisPurgeRequest {
                         self.meta_columns.name(MetaColumn::SerialId).to_string()
                     }
                 };
+                if column
+                    .as_ref()
+                    .is_some_and(|explicit| !explicit.eq_ignore_ascii_case(&col))
+                {
+                    return Err(Error::InvalidInput(format!(
+                        "log lightweight delete requires the configured metadata column '{col}'"
+                    )));
+                }
                 crate::sql::validate_ident(&col)?;
                 Ok(col)
             }

@@ -45,7 +45,6 @@ use arrow::record_batch::RecordBatch;
 use dse_core::snowflake::SharedSnowflake;
 use dse_core::{Error, Result, Split};
 use dse_engine::payload::RawMeta;
-use dse_engine::traits::retention_deadline_ms;
 use dse_engine::{
     ApplyRequest, EngineSource, EnumeratorLease, GssConfig, GssLease, GssScheduler, RawTarget,
     RawWriteBatch, SwapTarget, TableCheckpointState, TableSchema, worker_no,
@@ -601,7 +600,9 @@ async fn steps(
     let _ = permit.release().await;
     let receipt = swapped?;
     let swap_ms = source.current_time_ms();
-    let now_ms = ctx.now_ms();
+    let retention_deadline =
+        crate::swap_receipt::recorded_retention(ctx.control.config().as_ref(), table, job_id)
+            .await?;
 
     // 5. Re-apply the recent log to the new Live.
     let rewind_batches = rewind_live(
@@ -620,7 +621,7 @@ async fn steps(
         live_rows: receipt.live_rows_after_swap,
         backup_rows: receipt.backup_rows_in_shadow,
         rewind_batches,
-        backup_retain_until_ms: retention_deadline_ms(now_ms, retention),
+        backup_retain_until_ms: retention_deadline,
     })
 }
 

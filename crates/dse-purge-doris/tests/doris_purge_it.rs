@@ -287,49 +287,13 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
             1
         );
 
-        let drop_rep = client
-            .execute_and_record_guard(&drop_preview, &coord)
-            .await
-            .expect("execute drop partition");
-        assert_eq!(drop_rep.dropped_partitions.len(), 2);
-        assert!(drop_rep.replay_guard_recorded);
-
+        let refused = client.execute_covered_and_record_guard(&drop_preview, &drop_req, &coord)
+            .await.unwrap_err();
+        assert!(refused.to_string().contains("requires fencing all log writers"));
         let remaining_log: u64 = conn
             .query_first(format!("SELECT COUNT(*) FROM `{db}`.`log_part`"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(remaining_log, 2);
-
-        // Verify Replay & Reconcile guard refuses before 2026-01-03T00:00:00Z and allows at/after
-        let before_t: DateTime<Utc> = "2026-01-02T12:00:00Z".parse().unwrap();
-        let at_t: DateTime<Utc> = "2026-01-03T00:00:00Z".parse().unwrap();
-        assert!(
-            ensure_replay_or_reconcile_allowed(
-                &coord,
-                "mfg__orders",
-                &GuardCheckRequest::replay(Some(before_t), None),
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            ensure_replay_or_reconcile_allowed(
-                &coord,
-                "mfg__orders",
-                &GuardCheckRequest::reconcile(Some(before_t), None),
-            )
-            .await
-            .is_err()
-        );
-        ensure_replay_or_reconcile_allowed(
-            &coord,
-            "mfg__orders",
-            &GuardCheckRequest::replay(Some(at_t), None),
-        )
-        .await
-        .unwrap();
-
+            .await.unwrap().unwrap();
+        assert_eq!(remaining_log, 5);
         // =========================================================================
         // 3. Truncate Partition on Raw table (default-off refused, opt-in succeeds)
         // =========================================================================
@@ -488,7 +452,7 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
         let p1 = client.preview(&del_log_req).await.expect("preview log delete 1");
         assert_eq!(p1.estimated_rows, 6);
         assert_eq!(p1.estimated_batches, 3);
-        let r1 = client.execute(&p1).await.expect("execute bounded batch 1");
+        let r1 = client.execute_covered_and_record_guard(&p1, &del_log_req, &coord).await.expect("execute bounded batch 1");
         assert_eq!(r1.batches, 1);
         assert!(r1.rows_purged >= 2 && r1.rows_purged < 6);
 
@@ -501,7 +465,7 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
             max_batches: None,
         };
         let p2 = client.preview(&del_log_rest).await.unwrap();
-        let r2 = client.execute_and_record_guard(&p2, &coord).await.unwrap();
+        let r2 = client.execute_covered_and_record_guard(&p2, &del_log_rest, &coord).await.unwrap();
         assert_eq!(r1.rows_purged + r2.rows_purged, 6);
         assert!(r2.replay_guard_recorded);
         let rem_del_log: u64 = conn
@@ -666,7 +630,10 @@ async fn live_doris_all_purge_methods_replay_guard_and_backup_retention() {
         assert_eq!(bk_plan.drop_candidates, vec!["orders__shadow".to_string()]);
 
         let bk_report = client
-            .drop_expired_backups(&db, now)
+            .execute_leased_backup_cleanup(
+                &bk_plan, now, &coord, "worker", std::time::Duration::from_secs(60),
+                |base| (base == "orders").then_some("orders"),
+            )
             .await
             .expect("drop expired backups");
         assert_eq!(bk_report.dropped, vec!["orders__shadow".to_string()]);

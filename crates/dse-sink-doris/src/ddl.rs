@@ -441,6 +441,49 @@ impl TableDdl {
         missing_optional_log_columns(self, &names).map_or(Ok(()), |m| Err(Error::InvalidInput(m)))
     }
 
+    fn raw_identity_diffs(&self, create: &str) -> Vec<LayoutDiff> {
+        let b = &self.binding;
+        let mut diffs = Vec::new();
+        {
+            let actual_key = parse_unique_key(create);
+            let expected_key = &self.binding.schema.unique_key;
+            if !actual_key
+                .as_ref()
+                .is_some_and(|key| same_key(expected_key, key))
+            {
+                diffs.push(LayoutDiff {
+                    object: format!("{}.{}", b.raw_db, b.raw_table),
+                    column: None,
+                    what: UNIQUE_KEY_DIFF.into(),
+                    expected: expected_key.join(","),
+                    actual: actual_key.map_or_else(|| "absent".into(), |key| key.join(",")),
+                });
+            }
+        }
+        let want = format!(
+            "\"function_column.sequence_col\" = \"{}\"",
+            self.meta(MetaColumn::Seq)
+        );
+        for (what, needle) in [
+            (SEQUENCE_COLUMN_DIFF, want.as_str()),
+            (
+                MERGE_ON_WRITE_DIFF,
+                "\"enable_unique_key_merge_on_write\" = \"true\"",
+            ),
+        ] {
+            if !create.contains(needle) {
+                diffs.push(LayoutDiff {
+                    object: format!("{}.{}", b.raw_db, b.raw_table),
+                    column: None,
+                    what: what.into(),
+                    expected: needle.into(),
+                    actual: "absent".into(),
+                });
+            }
+        }
+        diffs
+    }
+
     pub fn log_columns(&self) -> Vec<ExpectedColumn> {
         LOG_META_LAYOUT
             .iter()
@@ -633,41 +676,7 @@ impl TableDdl {
             .await
             .map_err(err)?;
         let create = create.map(|c| c.1).unwrap_or_default();
-        // GC-01: the raw key is identity. An existing raw table whose UNIQUE KEY differs from
-        // the configured key is reported; bootstrap refuses it (never altered here).
-        if let Some(actual_key) = parse_unique_key(&create) {
-            let expected_key = &self.binding.schema.unique_key;
-            if !same_key(expected_key, &actual_key) {
-                diffs.push(LayoutDiff {
-                    object: format!("{}.{}", b.raw_db, b.raw_table),
-                    column: None,
-                    what: UNIQUE_KEY_DIFF.into(),
-                    expected: expected_key.join(","),
-                    actual: actual_key.join(","),
-                });
-            }
-        }
-        let want = format!(
-            "\"function_column.sequence_col\" = \"{}\"",
-            self.meta(MetaColumn::Seq)
-        );
-        for (what, needle) in [
-            ("sequence column", want.as_str()),
-            (
-                "merge on write",
-                "\"enable_unique_key_merge_on_write\" = \"true\"",
-            ),
-        ] {
-            if !create.contains(needle) {
-                diffs.push(LayoutDiff {
-                    object: format!("{}.{}", b.raw_db, b.raw_table),
-                    column: None,
-                    what: what.into(),
-                    expected: needle.into(),
-                    actual: "absent".into(),
-                });
-            }
-        }
+        diffs.extend(self.raw_identity_diffs(&create));
         let want_partition = self.raw_partition_clause()?;
         let have_partition = auto_partition_clause(&create);
         if raw_state == ObjectState::Existing
@@ -752,6 +761,8 @@ pub fn same_partition(want: Option<&str>, have: Option<&str>) -> bool {
 
 /// [`LayoutDiff::what`] of a raw table whose `UNIQUE KEY` differs from the expected key.
 pub const UNIQUE_KEY_DIFF: &str = "unique key";
+pub const SEQUENCE_COLUMN_DIFF: &str = "sequence column";
+pub const MERGE_ON_WRITE_DIFF: &str = "merge on write";
 
 /// The `UNIQUE KEY(...)` columns of a `SHOW CREATE TABLE` text (`None`: not a unique-key
 /// table or not parseable).
@@ -924,6 +935,26 @@ mod tests {
         };
         TableDdl::new(TableBinding::new(schema, "log", "raw"), "raw_v")
             .with_source_type("LOT_ID", "VARCHAR(192)")
+    }
+
+    #[test]
+    fn matching_raw_columns_do_not_hide_missing_write_semantics() {
+        let ddl = ddl(false);
+        let raw = ddl.raw_sql().unwrap();
+        assert!(ddl.raw_identity_diffs(&raw).is_empty());
+        for (changed, what) in [
+            (raw.replace("UNIQUE KEY", "DUPLICATE KEY"), UNIQUE_KEY_DIFF),
+            (
+                raw.replace("enable_unique_key_merge_on_write", "unrelated"),
+                MERGE_ON_WRITE_DIFF,
+            ),
+            (
+                raw.replace("function_column.sequence_col", "unrelated"),
+                SEQUENCE_COLUMN_DIFF,
+            ),
+        ] {
+            assert_eq!(ddl.raw_identity_diffs(&changed)[0].what, what);
+        }
     }
 
     #[test]

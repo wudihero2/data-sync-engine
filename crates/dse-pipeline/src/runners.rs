@@ -721,12 +721,16 @@ async fn run_full_with_lease(
         ctx.clock.as_ref(),
     )
     .await?;
+    let retention_deadline =
+        crate::swap_receipt::recorded_retention(ctx.control.config().as_ref(), table, job_id)
+            .await
+            .unwrap_or(r.retention.retain_until_ms);
     Ok(FullOutcome {
         splits: r.splits_completed,
         rows_written: r.rows_written_to_shadow,
         shadow_shortfall_rows: r.shadow_shortfall_rows,
         live_rows: r.swap_receipt.live_rows_after_swap,
-        backup_retain_until_ms: r.retention.retain_until_ms,
+        backup_retain_until_ms: retention_deadline,
     })
 }
 

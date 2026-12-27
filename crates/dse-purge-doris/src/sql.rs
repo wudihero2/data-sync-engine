@@ -230,15 +230,33 @@ pub fn build_next_delete_batch_sql(
     batch_rows: u64,
     scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
+    build_next_delete_batch_scoped_sql(
+        db,
+        table,
+        column,
+        prev_upper.map(KeyLiteral::as_sql),
+        &format_cutoff_literal(cutoff),
+        batch_rows,
+        &scope_predicate(scope)?,
+    )
+}
+
+pub(crate) fn build_next_delete_batch_scoped_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper: Option<&str>,
+    cut: &str,
+    batch_rows: u64,
+    scoped: &str,
+) -> Result<String> {
     if batch_rows == 0 {
         return Err(Error::InvalidInput("batch_rows must be positive".into()));
     }
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
-    let cut = format_cutoff_literal(cutoff);
-    let scoped = scope_predicate(scope)?;
     let predicate = match prev_upper {
-        Some(prev) => format!("{col} > {} AND {col} < {cut}{scoped}", prev.as_sql()),
+        Some(prev) => format!("{col} > {} AND {col} < {cut}{scoped}", prev),
         None => format!("{col} < {cut}{scoped}"),
     };
     Ok(format!(
@@ -260,15 +278,32 @@ pub fn build_delete_batch_sql(
     cutoff: PurgeCutoff,
     scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
+    build_delete_batch_scoped_sql(
+        db,
+        table,
+        column,
+        prev_upper.map(KeyLiteral::as_sql),
+        batch_upper.as_sql(),
+        &format_cutoff_literal(cutoff),
+        &scope_predicate(scope)?,
+    )
+}
+
+pub(crate) fn build_delete_batch_scoped_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper: Option<&str>,
+    upper: &str,
+    cut: &str,
+    scoped: &str,
+) -> Result<String> {
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
-    let cut = format_cutoff_literal(cutoff);
-    let scoped = scope_predicate(scope)?;
-    let upper = batch_upper.as_sql();
     let predicate = match prev_upper {
         Some(prev) => format!(
             "{col} > {} AND {col} <= {upper} AND {col} < {cut}{scoped}",
-            prev.as_sql()
+            prev
         ),
         None => format!("{col} <= {upper} AND {col} < {cut}{scoped}"),
     };
@@ -285,15 +320,32 @@ pub fn build_count_batch_sql(
     cutoff: PurgeCutoff,
     scope: Option<EpochScope<'_>>,
 ) -> Result<String> {
+    build_count_batch_scoped_sql(
+        db,
+        table,
+        column,
+        prev_upper.map(KeyLiteral::as_sql),
+        batch_upper.as_sql(),
+        &format_cutoff_literal(cutoff),
+        &scope_predicate(scope)?,
+    )
+}
+
+pub(crate) fn build_count_batch_scoped_sql(
+    db: &str,
+    table: &str,
+    column: &str,
+    prev_upper: Option<&str>,
+    upper: &str,
+    cut: &str,
+    scoped: &str,
+) -> Result<String> {
     let tbl = format_table_ref(db, table)?;
     let col = quote_ident(column)?;
-    let cut = format_cutoff_literal(cutoff);
-    let scoped = scope_predicate(scope)?;
-    let upper = batch_upper.as_sql();
     let predicate = match prev_upper {
         Some(prev) => format!(
             "{col} > {} AND {col} <= {upper} AND {col} < {cut}{scoped}",
-            prev.as_sql()
+            prev
         ),
         None => format!("{col} <= {upper} AND {col} < {cut}{scoped}"),
     };

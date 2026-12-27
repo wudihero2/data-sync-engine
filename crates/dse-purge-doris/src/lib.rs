@@ -356,8 +356,11 @@ impl DorisPurgeClient {
         let (clamped, note) = clamp_log_cutoff(cutoff, coverage, first_time, first_serial);
         let mut out = req.clone();
         match &mut out.method {
-            DorisPurgeMethod::DropOrTruncatePartition { cutoff, .. }
-            | DorisPurgeMethod::LightweightDelete { cutoff, .. } => *cutoff = clamped,
+            DorisPurgeMethod::DropOrTruncatePartition { cutoff, .. } => *cutoff = clamped,
+            DorisPurgeMethod::LightweightDelete { cutoff, column, .. } => {
+                *cutoff = clamped;
+                *column = None;
+            }
             DorisPurgeMethod::DynamicPartitionTtl(_) => {}
         }
         let scope = matches!(clamped, PurgeCutoff::BeforeSerial(_))
@@ -583,13 +586,21 @@ impl DorisPurgeClient {
     /// Execute a previously previewed purge without touching the Replay Guard.
     /// Prefer [`Self::execute_and_record_guard`] in production so Replay/Reconcile guards stay updated.
     pub async fn execute(&self, preview: &DorisPurgePreview) -> Result<DorisPurgeReport> {
-        check_executable(preview)?;
+        self.execute_scoped(preview, None).await
+    }
+
+    async fn execute_scoped(
+        &self,
+        preview: &DorisPurgePreview,
+        coverage: Option<&DorisPurgeRequest>,
+    ) -> Result<DorisPurgeReport> {
         // Safe point: before any connection or DDL (covers `dynamic_partition_ttl`, one ALTER).
         dse_core::check_cancelled(&format!(
             "purge of {}.{} before it started",
             preview.database, preview.table
         ))?;
 
+        let scopes = execution_scopes(preview, coverage)?;
         let mut conn = self.utc_conn().await?;
         let mut report = DorisPurgeReport {
             logical_table: preview.logical_table.clone(),
@@ -717,98 +728,105 @@ impl DorisPurgeClient {
                 let col = preview.delete_column.as_deref().ok_or_else(|| {
                     Error::InvalidInput("lightweight delete preview missing delete_column".into())
                 })?;
-                let scope = match (
-                    cutoff,
-                    preview.serial_epoch,
-                    preview.epoch_column.as_deref(),
-                ) {
-                    (PurgeCutoff::BeforeSerial(_), Some(epoch), Some(column)) => {
-                        Some(sql::EpochScope { column, epoch })
+                let bound = sql::format_cutoff_literal(*cutoff);
+                let log = preview.layer == DorisPurgeLayer::Log;
+                let cut_sql = if log { "?" } else { bound.as_str() };
+                let cut_value = match cutoff {
+                    PurgeCutoff::BeforeSerial(serial) => MySqlValue::from(*serial),
+                    PurgeCutoff::BeforeTime(time) => {
+                        MySqlValue::from(time.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
                     }
-                    (PurgeCutoff::BeforeSerial(_), _, _)
-                        if preview.layer == DorisPurgeLayer::Log =>
-                    {
-                        return Err(Error::InvalidInput(
-                            "serial lightweight delete on log needs the epoch it is scoped to"
-                                .into(),
-                        ));
-                    }
-                    _ => None,
+                    PurgeCutoff::BeforeDate(date) => MySqlValue::from(date.to_string()),
                 };
-                let mut prev_upper: Option<sql::KeyLiteral> = None;
+                for (predicate, scope_params) in scopes {
+                    let mut prev: Option<(sql::KeyLiteral, MySqlValue)> = None;
+                    loop {
+                        if max_batches.is_some_and(|limit| report.batches >= u64::from(limit)) {
+                            break;
+                        }
+                        dse_core::check_cancelled("between purge delete batches")?;
+                        let prev_sql = prev.as_ref().map(
+                            |(literal, _)| {
+                                if log { "?" } else { literal.as_sql() }
+                            },
+                        );
+                        let params = |upper: Option<&MySqlValue>| {
+                            if !log {
+                                return mysql_async::Params::Empty;
+                            }
+                            let mysql_async::Params::Positional(coverage) = &scope_params else {
+                                unreachable!("log scope always carries coverage binds")
+                            };
+                            let mut values = Vec::with_capacity(coverage.len() + 3);
+                            values.extend(prev.as_ref().map(|(_, value)| value.clone()));
+                            values.extend(upper.cloned());
+                            values.push(cut_value.clone());
+                            values.extend_from_slice(coverage);
+                            mysql_async::Params::Positional(values)
+                        };
+                        let probe = sql::build_next_delete_batch_scoped_sql(
+                            &preview.database,
+                            &preview.table,
+                            col,
+                            prev_sql,
+                            cut_sql,
+                            *batch_rows,
+                            &predicate,
+                        )?;
+                        let row: Option<Row> = conn
+                            .exec_first(probe, params(None))
+                            .await
+                            .map_err(backend_err)?;
+                        let Some(row) = row else { break };
+                        let batch_cnt: u64 = row
+                            .as_ref(1)
+                            .and_then(mysql_val_as_string)
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        if batch_cnt == 0 {
+                            break;
+                        }
+                        let Some(upper) = row.as_ref(0).filter(|v| !matches!(v, MySqlValue::NULL))
+                        else {
+                            break;
+                        };
+                        let upper_literal = mysql_val_as_sql_literal(upper, *cutoff)?;
+                        let upper_sql = if log { "?" } else { upper_literal.as_sql() };
+                        let batch_params = params(Some(upper));
 
-                loop {
-                    if max_batches.is_some_and(|m| report.batches >= u64::from(m)) {
-                        break;
-                    }
-                    // Safe point: between delete batches.
-                    dse_core::check_cancelled(&format!(
-                        "purge of {}.{} between delete batches",
-                        preview.database, preview.table
-                    ))?;
-                    let probe_sql = sql::build_next_delete_batch_sql(
-                        &preview.database,
-                        &preview.table,
-                        col,
-                        prev_upper.as_ref(),
-                        *cutoff,
-                        *batch_rows,
-                        scope,
-                    )?;
-                    let row: Option<Row> =
-                        conn.query_first(probe_sql).await.map_err(backend_err)?;
-                    let Some(row) = row else {
-                        break;
-                    };
-                    let batch_cnt: u64 = row
-                        .as_ref(1)
-                        .and_then(mysql_val_as_string)
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    if batch_cnt == 0 {
-                        break;
-                    }
-                    let max_val = row
-                        .as_ref(0)
-                        .ok_or_else(|| Error::Backend("missing MAX key column".into()))?;
-                    if matches!(max_val, MySqlValue::NULL) {
-                        break;
-                    }
-                    let batch_upper_lit = mysql_val_as_sql_literal(max_val, *cutoff)?;
-
-                    // Count actual rows in `[prev_upper, batch_upper]` (may exceed `batch_rows`
-                    // if there are ties on `batch_upper`, which are deleted together so cursor advances).
-                    let exact_cnt_sql = sql::build_count_batch_sql(
-                        &preview.database,
-                        &preview.table,
-                        col,
-                        prev_upper.as_ref(),
-                        &batch_upper_lit,
-                        *cutoff,
-                        scope,
-                    )?;
-                    let exact_cnt: u64 = conn
-                        .query_first(exact_cnt_sql)
-                        .await
-                        .map_err(backend_err)?
-                        .unwrap_or(batch_cnt);
-
-                    let del_sql = sql::build_delete_batch_sql(
-                        &preview.database,
-                        &preview.table,
-                        col,
-                        prev_upper.as_ref(),
-                        &batch_upper_lit,
-                        *cutoff,
-                        scope,
-                    )?;
-                    conn.query_drop(del_sql).await.map_err(backend_err)?;
-                    report.batches += 1;
-                    report.rows_purged = report.rows_purged.saturating_add(exact_cnt);
-                    prev_upper = Some(batch_upper_lit);
-
-                    if batch_cnt < *batch_rows {
-                        break;
+                        // Rows sharing the upper key are deleted together so the cursor advances.
+                        let count = sql::build_count_batch_scoped_sql(
+                            &preview.database,
+                            &preview.table,
+                            col,
+                            prev_sql,
+                            upper_sql,
+                            cut_sql,
+                            &predicate,
+                        )?;
+                        let exact_cnt: u64 = conn
+                            .exec_first(count, batch_params.clone())
+                            .await
+                            .map_err(backend_err)?
+                            .unwrap_or(batch_cnt);
+                        let delete = sql::build_delete_batch_scoped_sql(
+                            &preview.database,
+                            &preview.table,
+                            col,
+                            prev_sql,
+                            upper_sql,
+                            cut_sql,
+                            &predicate,
+                        )?;
+                        conn.exec_drop(delete, batch_params)
+                            .await
+                            .map_err(backend_err)?;
+                        report.batches += 1;
+                        report.rows_purged = report.rows_purged.saturating_add(exact_cnt);
+                        prev = Some((upper_literal, upper.clone()));
+                        if batch_cnt < *batch_rows {
+                            break;
+                        }
                     }
                 }
 
@@ -838,17 +856,38 @@ impl DorisPurgeClient {
         preview: &DorisPurgePreview,
         config_store: &dyn ConfigStore,
     ) -> Result<DorisPurgeReport> {
+        self.execute_and_record_guard_scoped(preview, None, config_store)
+            .await
+    }
+
+    /// Execute a preview with the original request's checkpoint coverage.
+    pub async fn execute_covered_and_record_guard(
+        &self,
+        preview: &DorisPurgePreview,
+        request: &DorisPurgeRequest,
+        config_store: &dyn ConfigStore,
+    ) -> Result<DorisPurgeReport> {
+        self.execute_and_record_guard_scoped(preview, Some(request), config_store)
+            .await
+    }
+
+    async fn execute_and_record_guard_scoped(
+        &self,
+        preview: &DorisPurgePreview,
+        coverage: Option<&DorisPurgeRequest>,
+        config_store: &dyn ConfigStore,
+    ) -> Result<DorisPurgeReport> {
         // Record the bound BEFORE touching data: execution can fail after it already dropped some
         // partitions or deleted some batches, and a Replay must never start inside a range that
         // may be gone. If execution then fails, the guard is conservative (it may refuse a
         // Replay whose data still exists until the purge is retried), never permissive.
-        check_executable(preview)?;
         // Safe point: a cancelled purge records no guard (it would block Replay/Reconcile
         // before a cutoff whose data was never purged).
         dse_core::check_cancelled(&format!(
             "purge of {}.{} before recording its guard",
             preview.database, preview.table
         ))?;
+        execution_scopes(preview, coverage)?;
         let mut recorded = false;
         if let Some(cutoff) = preview.effective_cutoff {
             let bound = LayerPurgeBound {
@@ -868,7 +907,7 @@ impl DorisPurgeClient {
             .await?;
             recorded = true;
         }
-        let mut report = self.execute(preview).await?;
+        let mut report = self.execute_scoped(preview, coverage).await?;
         report.replay_guard_recorded = recorded;
         Ok(report)
     }
@@ -905,6 +944,35 @@ impl DorisPurgeClient {
         let mut conn = self.utc_conn().await?;
         let rows: Vec<Row> = conn.query(q).await.map_err(backend_err)?;
 
+        Ok(Self::backup_plan(database, now_utc, rows))
+    }
+
+    /// Read only the registered raw table's shadow and archive candidates.
+    pub async fn preview_table_backup_cleanup(
+        &self,
+        database: &str,
+        raw_table: &str,
+        now_utc: DateTime<Utc>,
+    ) -> Result<BackupCleanupPlan> {
+        sql::validate_ident(database)?;
+        sql::validate_ident(raw_table)?;
+        let shadow = format!("{raw_table}__shadow");
+        let archive = format!("{raw_table}__backup_");
+        let mut conn = self.utc_conn().await?;
+        let rows: Vec<Row> = conn
+            .exec(
+                "SELECT TABLE_NAME, TABLE_TYPE, COALESCE(TABLE_COMMENT, '') \
+             FROM information_schema.tables WHERE TABLE_SCHEMA = ? \
+             AND (TABLE_NAME = ? OR LEFT(TABLE_NAME, CHAR_LENGTH(?)) = ?) \
+             ORDER BY TABLE_NAME LIMIT 256",
+                (database, shadow, &archive, &archive),
+            )
+            .await
+            .map_err(backend_err)?;
+        Ok(Self::backup_plan(database, now_utc, rows))
+    }
+
+    fn backup_plan(database: &str, now_utc: DateTime<Utc>, rows: Vec<Row>) -> BackupCleanupPlan {
         let mut entries = Vec::with_capacity(rows.len());
         let mut drop_candidates = Vec::new();
         for row in rows {
@@ -930,93 +998,211 @@ impl DorisPurgeClient {
             entries.push(entry);
         }
 
-        Ok(BackupCleanupPlan {
+        BackupCleanupPlan {
             database: database.to_string(),
             evaluated_at: now_utc,
             entries,
             drop_candidates,
-        })
+        }
     }
 
-    /// Re-verify and drop all expired, marked DataInit backup tables in `database`.
+    /// Re-verify and drop all expired, marked DataInit backup tables in a database.
+    /// Callers must supply a physical-to-logical table resolver and the maintenance store.
     pub async fn drop_expired_backups(
         &self,
         database: &str,
-        now_utc: DateTime<Utc>,
+        _now_utc: DateTime<Utc>,
     ) -> Result<BackupCleanupReport> {
         dse_core::check_cancelled(&format!("backup cleanup of {database}"))?;
-        let plan = self.preview_backup_cleanup(database, now_utc).await?;
-        self.execute_backup_cleanup(&plan, now_utc).await
+        Err(Error::InvalidInput(
+            "backup cleanup requires per-table maintenance leases".into(),
+        ))
     }
 
-    /// Execute a previously previewed [`BackupCleanupPlan`], re-checking live table metadata
-    /// before each `DROP TABLE` so unmarked or renewed tables are never dropped.
+    /// Legacy unleased execution is refused.
     pub async fn execute_backup_cleanup(
         &self,
         plan: &BackupCleanupPlan,
         now_utc: DateTime<Utc>,
     ) -> Result<BackupCleanupReport> {
-        dse_core::check_cancelled(&format!("backup cleanup of {}", plan.database))?;
-        let approved: HashSet<&str> = plan.drop_candidates.iter().map(String::as_str).collect();
-        let fresh = self.preview_backup_cleanup(&plan.database, now_utc).await?;
+        self.drop_expired_backups(&plan.database, now_utc).await
+    }
 
-        let mut conn = self.utc_conn().await?;
+    /// Drop only approved backup generations. Resolve each physical base name to its configured
+    /// logical table so the lease is shared with that table's rebuild and expiry jobs.
+    pub async fn execute_leased_backup_cleanup<'logical>(
+        &self,
+        plan: &BackupCleanupPlan,
+        now_utc: DateTime<Utc>,
+        leases: &dyn dse_core::traits::LeaseStore,
+        owner: &str,
+        ttl: std::time::Duration,
+        resolve_table: impl Fn(&str) -> Option<&'logical str>,
+    ) -> Result<BackupCleanupReport> {
         let mut report = BackupCleanupReport {
             database: plan.database.clone(),
             ..BackupCleanupReport::default()
         };
-
-        for entry in fresh.entries {
-            if !approved.contains(entry.table_name.as_str()) {
-                if let BackupCleanupDecision::Skip { reason } = entry.decision {
-                    report.skipped.push((entry.table_name, reason));
-                }
+        let approved: HashSet<&str> = plan.drop_candidates.iter().map(String::as_str).collect();
+        for entry in &plan.entries {
+            let Some(base) = backup_base_table_name(&entry.table_name) else {
+                continue;
+            };
+            let Some(table) = resolve_table(base) else {
+                continue;
+            };
+            if entry.database != plan.database || !approved.contains(entry.table_name.as_str()) {
                 continue;
             }
-            match entry.decision {
-                BackupCleanupDecision::Drop => {
-                    // Double-check both safety invariants locally right before DDL.
-                    if !is_backup_table_name(&entry.table_name) || entry.marker.is_none() {
-                        report.skipped.push((
-                            entry.table_name,
-                            "safety guard refused non-backup or unmarked table".into(),
-                        ));
-                        continue;
-                    }
-                    // Safe point: between tables (each DROP is whole).
-                    dse_core::check_cancelled(&format!(
-                        "backup cleanup of {} before dropping {}",
-                        plan.database, entry.table_name
-                    ))?;
-                    let stmt = sql::build_drop_table_sql(&plan.database, &entry.table_name)?;
-                    conn.query_drop(stmt).await.map_err(backend_err)?;
-                    report.dropped.push(entry.table_name);
+            dse_core::check_cancelled("backup cleanup before acquiring maintenance")?;
+            let key = format!("table:{table}:maintenance");
+            let lease = leases.acquire(&key, owner, ttl).await?.ok_or(Error::Busy)?;
+            let result = async {
+                let mut conn = self.utc_conn().await?;
+                let live: Option<(String, Option<String>)> = conn
+                    .exec_first(
+                        "SELECT TABLE_TYPE, TABLE_COMMENT FROM information_schema.tables \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? LIMIT 1",
+                        (&plan.database, &entry.table_name),
+                    )
+                    .await
+                    .map_err(backend_err)?;
+                let Some((kind, comment)) = live else {
+                    return Ok(false);
+                };
+                let fresh = evaluate_backup_candidate(
+                    &plan.database,
+                    &entry.table_name,
+                    &kind,
+                    comment.as_deref().unwrap_or_default(),
+                    now_utc,
+                );
+                if !same_backup_generation(base, entry, &fresh) {
+                    return Ok(false);
                 }
-                BackupCleanupDecision::Skip { reason } => {
-                    report.skipped.push((entry.table_name, reason));
-                }
+                let stmt = sql::build_drop_table_sql(&plan.database, &entry.table_name)?;
+                leases.renew(&lease, ttl).await?;
+                dse_core::check_cancelled("backup cleanup before dropping table")?;
+                conn.query_drop(stmt).await.map_err(backend_err)?;
+                Ok(true)
             }
+            .await;
+            let released = leases.release(&lease).await;
+            if result? {
+                report.dropped.push(entry.table_name.clone());
+            } else {
+                report
+                    .skipped
+                    .push((entry.table_name.clone(), "backup generation changed".into()));
+            }
+            released?;
         }
-
-        info!(
-            database = %report.database,
-            dropped = report.dropped.len(),
-            skipped = report.skipped.len(),
-            "DataInit backup cleanup completed"
-        );
         Ok(report)
     }
 }
 
+fn same_backup_generation(
+    base: &str,
+    planned: &BackupTableEntry,
+    fresh: &BackupTableEntry,
+) -> bool {
+    planned.decision == BackupCleanupDecision::Drop
+        && fresh.decision == BackupCleanupDecision::Drop
+        && fresh.comment == planned.comment
+        && fresh
+            .marker
+            .as_ref()
+            .and_then(|m| m.source_table.as_deref())
+            == Some(base)
+}
+
 /// Refusals that do not depend on Doris state (checked before any guard is recorded).
-fn check_executable(preview: &DorisPurgePreview) -> Result<()> {
-    if preview.layer == DorisPurgeLayer::Raw && !preview.allow_raw_purge {
-        return Err(Error::InvalidInput(format!(
-            "raw purge refused for '{}.{}': allow_raw_purge must be true",
-            preview.database, preview.table
-        )));
+fn execution_scopes(
+    preview: &DorisPurgePreview,
+    request: Option<&DorisPurgeRequest>,
+) -> Result<Vec<(String, mysql_async::Params)>> {
+    if preview.layer == DorisPurgeLayer::Raw {
+        if !preview.allow_raw_purge {
+            return Err(Error::InvalidInput(format!(
+                "raw purge refused for '{}.{}': allow_raw_purge must be true",
+                preview.database, preview.table
+            )));
+        }
+        return Ok(vec![(String::new(), mysql_async::Params::Empty)]);
     }
-    Ok(())
+    let DorisPurgeMethod::LightweightDelete { cutoff, .. } = preview.method else {
+        return Err(Error::InvalidInput(
+            "log partition purge requires fencing all log writers; use lightweight_delete".into(),
+        ));
+    };
+    let request = request
+        .filter(|r| {
+            r.layer == preview.layer
+                && r.database == preview.database
+                && r.table == preview.table
+                && r.logical_table == preview.logical_table
+        })
+        .ok_or_else(|| {
+            Error::InvalidInput("log delete requires the matching coverage request".into())
+        })?;
+    let coverage = request
+        .apply_coverage
+        .as_ref()
+        .ok_or_else(|| Error::InvalidInput("log delete requires apply coverage".into()))?;
+    request.validate()?;
+    let mut effective = request.clone();
+    let DorisPurgeMethod::LightweightDelete {
+        batch_rows,
+        max_batches,
+        ..
+    } = request.method
+    else {
+        return Err(Error::InvalidInput(
+            "log delete requires a lightweight delete request".into(),
+        ));
+    };
+    effective.method = DorisPurgeMethod::LightweightDelete {
+        cutoff,
+        column: None,
+        batch_rows,
+        max_batches,
+    };
+    if preview.delete_column.as_deref() != Some(effective.resolve_delete_column()?.as_str()) {
+        return Err(Error::InvalidInput(
+            "log delete column differs from coverage request".into(),
+        ));
+    }
+    let epoch = sql::quote_ident(request.meta_columns.name(MetaColumn::Epoch))?;
+    let batch = sql::quote_ident(request.meta_columns.name(MetaColumn::BatchId))?;
+    let serial = sql::quote_ident(request.meta_columns.name(MetaColumn::SerialId))?;
+    let settled = (
+        format!(" AND {epoch} = ? AND {batch} <= ? AND {serial} < ?"),
+        (
+            coverage.epoch,
+            coverage.applied_batch_id,
+            coverage.first_unsettled_serial(),
+        )
+            .into(),
+    );
+    if matches!(cutoff, PurgeCutoff::BeforeSerial(_)) {
+        if preview.serial_epoch != Some(coverage.epoch) {
+            return Err(Error::InvalidInput(
+                "log delete epoch differs from coverage request".into(),
+            ));
+        }
+        return Ok(vec![settled]);
+    }
+    // Doris duplicate-key DELETE combines predicates with AND. Separate disjoint
+    // scopes cover old epochs, time capture (NULL serial), and settled serial rows.
+    let applied = (coverage.epoch, coverage.applied_batch_id);
+    Ok(vec![
+        (format!(" AND {epoch} < ? AND {batch} <= ?"), applied.into()),
+        (
+            format!(" AND {epoch} = ? AND {batch} <= ? AND {serial} IS NULL"),
+            applied.into(),
+        ),
+        settled,
+    ])
 }
 
 #[cfg(test)]
@@ -1079,13 +1265,16 @@ mod tests {
     async fn failed_execution_still_records_the_replay_guard() {
         let store = Local::default();
         let cutoff: DateTime<Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let mut preview = log_drop_preview(cutoff);
+        preview.layer = DorisPurgeLayer::Raw;
+        preview.allow_raw_purge = true;
         let res = unreachable_client()
-            .execute_and_record_guard(&log_drop_preview(cutoff), &store)
+            .execute_and_record_guard(&preview, &store)
             .await;
         assert!(res.is_err(), "the unreachable Doris must fail the purge");
         let guard = load_purge_guard(&store, "lot_hist").await.unwrap();
         assert_eq!(
-            guard.and_then(|g| g.log).and_then(|b| b.purged_before_time),
+            guard.and_then(|g| g.raw).and_then(|b| b.purged_before_time),
             Some(cutoff),
             "the guard must be recorded before any partition is touched"
         );
@@ -1108,6 +1297,150 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn time_log_delete() -> (DorisPurgePreview, DorisPurgeRequest) {
+        let cutoff = "2026-06-01T00:00:00Z".parse().unwrap();
+        let mut preview = log_drop_preview(cutoff);
+        preview.method = DorisPurgeMethod::LightweightDelete {
+            cutoff: PurgeCutoff::BeforeTime(cutoff),
+            column: None,
+            batch_rows: 32,
+            max_batches: Some(2),
+        };
+        preview.delete_column = Some("__cdc_created_at".into());
+        let req = DorisPurgeRequest {
+            logical_table: preview.logical_table.clone(),
+            database: preview.database.clone(),
+            table: preview.table.clone(),
+            layer: preview.layer,
+            allow_raw_purge: false,
+            meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
+            method: preview.method.clone(),
+            approved_partitions: None,
+            apply_coverage: Some(LogApplyCoverage {
+                source: "mes".into(),
+                epoch: 2,
+                applied_batch_id: 41,
+                hw: 100,
+                lowest_open_hole: Some(90),
+            }),
+        };
+        (preview, req)
+    }
+
+    #[test]
+    fn time_log_delete_binds_epoch_batch_and_serial_coverage_in_each_delete() {
+        let (preview, req) = time_log_delete();
+        let scopes = execution_scopes(&preview, Some(&req)).unwrap();
+        assert_eq!(scopes.len(), 3);
+        for (i, (scope, params)) in scopes.into_iter().enumerate() {
+            let sql = sql::build_delete_batch_scoped_sql(
+                &req.database,
+                &req.table,
+                "__cdc_created_at",
+                None,
+                "?",
+                "?",
+                &scope,
+            )
+            .unwrap();
+            assert!(sql.starts_with("DELETE FROM "));
+            assert!(sql.contains("`__batch_id` <= ?"), "{sql}");
+            assert!(
+                sql.contains(if i == 0 {
+                    "`__epoch` < ?"
+                } else {
+                    "`__epoch` = ?"
+                }),
+                "{sql}"
+            );
+            if i == 2 {
+                assert!(sql.contains("`__serial_id` < ?"));
+                assert_eq!(params, (2u32, 41u64, 90u64).into());
+            } else {
+                assert_eq!(params, (2u32, 41u64).into());
+            }
+        }
+    }
+
+    #[test]
+    fn custom_log_delete_column_is_refused() {
+        let (_, mut request) = time_log_delete();
+        let DorisPurgeMethod::LightweightDelete { column, .. } = &mut request.method else {
+            unreachable!()
+        };
+        *column = Some("ingested_at".into());
+        assert!(request.validate().is_err());
+        request.layer = DorisPurgeLayer::Raw;
+        request.allow_raw_purge = true;
+        assert_eq!(request.resolve_delete_column().unwrap(), "ingested_at");
+    }
+
+    #[tokio::test]
+    async fn unfenced_log_partition_purge_records_no_guard() {
+        let (preview, req) = time_log_delete();
+        let PurgeCutoff::BeforeTime(cutoff) = preview.effective_cutoff.unwrap() else {
+            unreachable!()
+        };
+        let store = Local::default();
+        let result = unreachable_client()
+            .execute_covered_and_record_guard(&log_drop_preview(cutoff), &req, &store)
+            .await;
+        assert!(matches!(result, Err(Error::InvalidInput(_))));
+        assert!(
+            load_purge_guard(&store, &preview.logical_table)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn table_a_backup_approval_never_mutates_table_b() {
+        let now = Utc::now();
+        let entry = evaluate_backup_candidate(
+            "dw",
+            "b__shadow",
+            "BASE TABLE",
+            &format_backup_comment("b", now),
+            now,
+        );
+        let plan = BackupCleanupPlan {
+            database: "dw".into(),
+            evaluated_at: now,
+            drop_candidates: vec![entry.table_name.clone()],
+            entries: vec![entry],
+        };
+        let store = Local::default();
+        let report = unreachable_client()
+            .execute_leased_backup_cleanup(
+                &plan,
+                now,
+                &store,
+                "worker",
+                std::time::Duration::from_secs(1),
+                |base| (base == "a").then_some("logical_a"),
+            )
+            .await
+            .unwrap();
+        assert!(report.dropped.is_empty());
+    }
+
+    #[test]
+    fn rotated_shadow_is_never_dropped_using_a_cached_generation() {
+        let now = Utc::now();
+        let entry =
+            |comment| evaluate_backup_candidate("dw", "a__shadow", "BASE TABLE", comment, now);
+        let old = entry("dse:backup=true;table=a;swapped_at_ms=1;retain_until_ms=2");
+        let replacement = entry("dse:backup=true;table=a;swapped_at_ms=2;retain_until_ms=2");
+        assert!(same_backup_generation("a", &old, &old));
+        assert!(!same_backup_generation("a", &old, &replacement));
+        assert!(!same_backup_generation(
+            "a",
+            &old,
+            &entry("active rebuild generation")
+        ));
     }
 
     fn cancelled() -> dse_core::CancelToken {
