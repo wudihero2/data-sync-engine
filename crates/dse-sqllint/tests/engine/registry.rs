@@ -269,6 +269,8 @@ pub const BUILDERS: &[SqlFn] = &[
     b(SRC_SQL, "build_time_cdc_probe_query"),
     b(SRC_SQL, "build_current_scn_query"),
     b(SRC_SQL, "build_time_cdc_bucket_count_query"),
+    b(SRC_SQL, "build_time_cdc_bucket_digest_query"),
+    b(SRC_SQL, "time_cdc_bucket_query"),
     b(SRC_SQL, "build_time_cdc_rowid_list_query"),
     b(SRC_SQL, "build_time_cdc_fetch_by_rowid_queries"),
     b(SRC_SQL, "build_time_cdc_range_estimate_query"),
@@ -309,7 +311,7 @@ pub const BUILDERS: &[SqlFn] = &[
     b(DQ_SQLGEN, "oracle_fetch_segment_sql"),
     b(DQ_SQLGEN, "oracle_cdc_buckets_sql"),
     bp(DQ_SQLGEN, "pending_cdc_queries", &["select", "fqn"]),
-    b(DQ_SQLGEN, "oracle_pending_cdc_keys_sql"),
+    b(DQ_SQLGEN, "oracle_pending_cdc_key_probe_sql"),
     b(DQ_SQLGEN, "oracle_pending_cdc_count_sql"),
     // dse-reconcile Oracle side. `KeyTable::oracle` holds quoted identifiers.
     b(RECON_SQL, "KeyTable::oracle"),

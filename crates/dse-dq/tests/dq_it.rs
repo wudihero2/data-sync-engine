@@ -1252,6 +1252,7 @@ async fn dq_unicode_fingerprints_match_utf8_for_mixed_and_wide_rows() {
                     ("𠮷é€한국어", "中文€", "𠮷한국어é€", 2),
                     ("中文", wide.as_str(), "한국어", 3),
                     ("null", "", "   ", 4),
+                    ("separator", "a\x1fVb", "c", 5),
                 ];
                 {
                     let owner = connect_oracle_owner(&env);
@@ -1326,7 +1327,7 @@ async fn dq_unicode_fingerprints_match_utf8_for_mixed_and_wide_rows() {
                 actual.sort_by_key(|fp| fp.segment_id);
                 expected.sort_by_key(|fp| fp.segment_id);
                 assert_eq!(actual, expected);
-                assert_eq!(actual.iter().map(|fp| fp.row_count).sum::<u64>(), 4);
+                assert_eq!(actual.iter().map(|fp| fp.row_count).sum::<u64>(), 5);
 
                 let mut seen = 0;
                 for fp in actual {
@@ -1345,7 +1346,34 @@ async fn dq_unicode_fingerprints_match_utf8_for_mixed_and_wide_rows() {
                     );
                     seen += a.len();
                 }
-                assert_eq!(seen, 4);
+                assert_eq!(seen, 5);
+
+                // Keep W identical so that only the two adjacent fields differ.
+                // Their pre-fix encodings were identical.
+                conn.exec_drop(
+                    format!("DELETE FROM `{db}`.`dq_unicode` WHERE K = ?"),
+                    ("separator",),
+                )
+                .await
+                .unwrap();
+                conn.exec_drop(
+                    format!("INSERT INTO `{db}`.`dq_unicode` VALUES (?, ?, ?, ?, ?, ?, ?)"),
+                    (
+                        "separator",
+                        "a",
+                        "b\x1fVc",
+                        5,
+                        "2026-01-02 00:00:00",
+                        "a\x1fVb",
+                        0,
+                    ),
+                )
+                .await
+                .unwrap();
+                let mut collided = doris.segment_fingerprints(&narrow, &plan).await.unwrap();
+                collided.sort_by_key(|fp| fp.segment_id);
+                assert_eq!(collided.iter().map(|fp| fp.row_count).sum::<u64>(), 5);
+                assert_ne!(narrow_oracle, collided);
             }
         })
         .await;

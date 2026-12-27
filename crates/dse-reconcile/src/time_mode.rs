@@ -1,7 +1,7 @@
 //! Time-mode reconciliation (docs/cdc-time-capture.md section 4).
 //!
-//! Compares per-minute Oracle `COUNT(*)` (index-only) against Doris log
-//! `COUNT(DISTINCT <rowid_col>)` over `(lo_micros, hi_micros]`. Mismatched buckets
+//! Compares per-minute counts and commutative ROWID digests over
+//! `(lo_micros, hi_micros]`. Mismatched buckets
 //! are diffed by ROWID (`missing = oracle - doris`, `extra = doris - oracle`) under
 //! strict query-budget and `max_rowids_per_bucket` caps. Any truncation marks the
 //! report inconclusive (`keys_truncated = true`, `is_clean() == false`).
@@ -26,7 +26,7 @@ use dse_core::sql_literal::{date_literal, datetime_literal, string_literal};
 use dse_core::{Error, Result};
 use dse_source_oracle::config::validate_ident;
 use dse_source_oracle::sql::{
-    TIME_CDC_BUCKET_SECS, build_time_cdc_bucket_count_query, build_time_cdc_rowid_list_query,
+    TIME_CDC_BUCKET_SECS, build_time_cdc_bucket_digest_query, build_time_cdc_rowid_list_query,
 };
 use dse_source_oracle::tz::{oracle_timestamp_to_utc, parse_iana_tz};
 use dse_source_oracle::{OracleColumnType, OracleConnector, OracleSession};
@@ -60,7 +60,7 @@ impl TimeRange {
     }
 }
 
-/// Distinct row count for one time bucket.
+/// Distinct row count and order-independent identity digest for one minute.
 ///
 /// `bucket_key_micros` is the start of the minute bucket in UTC microseconds for
 /// zoned Oracle columns, or in native source-local microseconds for TZ-naive
@@ -69,9 +69,10 @@ impl TimeRange {
 pub struct TimeBucketCount {
     pub bucket_key_micros: i64,
     pub count: u64,
+    pub rowid_digest: u64,
 }
 
-/// One time bucket whose Oracle and Doris counts disagreed.
+/// One time bucket whose Oracle and Doris counts or digests disagreed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimeBucketMismatch {
     pub bucket_key_micros: i64,
@@ -294,14 +295,19 @@ pub async fn reconcile_time(
     report.oracle_queries += 1;
     report.log_queries += 1;
 
-    let mut ora_map: BTreeMap<i64, u64> = BTreeMap::new();
-    for b in ora_counts {
-        *ora_map.entry(b.bucket_key_micros).or_insert(0) += b.count;
-    }
-    let mut log_map: BTreeMap<i64, u64> = BTreeMap::new();
-    for b in log_counts {
-        *log_map.entry(b.bucket_key_micros).or_insert(0) += b.count;
-    }
+    let by_bucket = |counts: Vec<TimeBucketCount>| -> BTreeMap<i64, (u64, u64)> {
+        counts
+            .into_iter()
+            .map(|bucket| {
+                (
+                    bucket.bucket_key_micros,
+                    (bucket.count, bucket.rowid_digest),
+                )
+            })
+            .collect()
+    };
+    let ora_map = by_bucket(ora_counts);
+    let log_map = by_bucket(log_counts);
 
     let all_buckets: BTreeSet<i64> = ora_map.keys().chain(log_map.keys()).copied().collect();
     report.buckets = all_buckets.len() as u64;
@@ -311,9 +317,9 @@ pub async fn reconcile_time(
     let mut earliest_blocked: Option<i64> = None;
 
     for bkt in all_buckets {
-        let oc = ora_map.get(&bkt).copied().unwrap_or(0);
-        let lc = log_map.get(&bkt).copied().unwrap_or(0);
-        if oc == lc {
+        let (oc, od) = ora_map.get(&bkt).copied().unwrap_or_default();
+        let (lc, ld) = log_map.get(&bkt).copied().unwrap_or_default();
+        if oc == lc && od == ld {
             report.matched_buckets += 1;
             continue;
         }
@@ -451,7 +457,7 @@ impl TimeKeySide for OracleTimeCdcSide {
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        let sql = build_time_cdc_bucket_count_query(
+        let sql = build_time_cdc_bucket_digest_query(
             &self.owner,
             &self.cdc_table,
             &self.created_at_col,
@@ -462,18 +468,24 @@ impl TimeKeySide for OracleTimeCdcSide {
         let hi = micros_to_naive(range.hi_micros)?;
         let conn = Arc::clone(&self.conn);
         tokio::task::spawn_blocking(move || {
-            let rows = conn.conn().query(&sql, &[&lo, &hi]).map_err(ora_err)?;
+            let digest_modulus = 1i64 << 60;
+            let rows = conn
+                .conn()
+                .query_named(&sql, &[("1", &lo), ("2", &hi), ("3", &digest_modulus)])
+                .map_err(ora_err)?;
             let mut out = Vec::new();
             for r in rows {
                 let r = r.map_err(ora_err)?;
                 let ts: oracle::sql_type::Timestamp = r.get(0).map_err(ora_err)?;
                 let cnt: i64 = r.get(1).map_err(ora_err)?;
+                let rowid_digest: u64 = r.get(2).map_err(ora_err)?;
                 // Key buckets in the column's native value (UTC for SYS_EXTRACT_UTC,
                 // source-local wall clock for TZ-naive TIMESTAMP/DATE).
                 let native = oracle_timestamp_to_utc(&ts, false, chrono_tz::UTC)?.0;
                 out.push(TimeBucketCount {
                     bucket_key_micros: native.timestamp_micros(),
                     count: u64::try_from(cnt).map_err(|_| Error::Overflow)?,
+                    rowid_digest,
                 });
             }
             Ok(out)
@@ -657,7 +669,7 @@ impl DorisTimeSqlSpec {
         Ok(preds.join(" AND "))
     }
 
-    /// Fixed-shape Doris bucket-count SQL (`COUNT(DISTINCT <rowid_col>)` per minute).
+    /// Doris count and identity digest per minute, deduplicated by ROWID.
     pub fn bucket_count_sql(&self, range: TimeRange) -> Result<String> {
         let where_sql = self.where_clause(range)?;
         let bucket_expr = match &self.convert_to_tz {
@@ -668,10 +680,13 @@ impl DorisTimeSqlSpec {
                 string_literal(tz_name)
             ),
         };
+        let rowid = &self.rowid_col;
+        let table = &self.table;
         Ok(format!(
-            "SELECT {bucket_expr} AS bucket_ts, COUNT(DISTINCT {}) AS row_cnt \
-             FROM {} WHERE {where_sql} GROUP BY 1",
-            self.rowid_col, self.table
+            "SELECT bucket_ts, COUNT(*) AS row_cnt, \
+             MOD(SUM(CAST(CONV(SUBSTR(MD5(rid), 1, 15), 16, 10) AS LARGEINT)), 1152921504606846976) AS row_digest \
+             FROM (SELECT DISTINCT {bucket_expr} AS bucket_ts, {rowid} AS rid \
+             FROM {table} WHERE {where_sql} AND {rowid} IS NOT NULL) AS identities GROUP BY bucket_ts"
         ))
     }
 
@@ -770,6 +785,7 @@ impl TimeKeySide for DorisTimeLogSide {
             out.push(TimeBucketCount {
                 bucket_key_micros: doris_bucket_micros_at(r, 0)?,
                 count: doris_u64_at(r, 1)?,
+                rowid_digest: doris_u64_at(r, 2)?,
             });
         }
         Ok(out)
@@ -834,6 +850,12 @@ impl TimeKeySide for FakeTimeSide {
             .map(|(bkt, set)| TimeBucketCount {
                 bucket_key_micros: bkt,
                 count: set.len() as u64,
+                rowid_digest: set.iter().fold(0u64, |sum, rid| {
+                    use std::hash::{DefaultHasher, Hash, Hasher};
+                    let mut hasher = DefaultHasher::new();
+                    rid.hash(&mut hasher);
+                    sum.wrapping_add(hasher.finish())
+                }),
             })
             .collect())
     }
@@ -884,15 +906,14 @@ mod tests {
         let spec = DorisTimeSqlSpec::from_binding(&binding).unwrap();
         let range = TimeRange::new(1_700_000_000_000_000, 1_700_000_600_000_000);
         let sql = spec.bucket_count_sql(range).unwrap();
-        assert_eq!(
-            sql,
-            "SELECT DATE_TRUNC(`chg_ts`, 'minute') AS bucket_ts, COUNT(DISTINCT `chg_rid`) AS row_cnt \
-             FROM `log`.`mfg__wo` \
-             WHERE `chg_dt` >= '2023-11-13' AND `chg_dt` <= '2023-11-15' \
-             AND `chg_ts` > '2023-11-14 22:13:20.000000' AND `chg_ts` <= '2023-11-14 22:23:20.000000' \
-             AND `chg_ep` = 2 \
-             GROUP BY 1"
-        );
+        assert!(sql.contains(
+            "SELECT DISTINCT DATE_TRUNC(`chg_ts`, 'minute') AS bucket_ts, `chg_rid` AS rid"
+        ));
+        assert!(sql.contains(
+            "MOD(SUM(CAST(CONV(SUBSTR(MD5(rid), 1, 15), 16, 10) AS LARGEINT)), 1152921504606846976)"
+        ));
+        assert!(sql.contains("`chg_dt` >= '2023-11-13' AND `chg_dt` <= '2023-11-15'"));
+        assert!(sql.contains("`chg_ep` = 2"));
 
         let rid_sql = spec.rowids_sql(range, 101).unwrap();
         assert_eq!(
@@ -912,6 +933,20 @@ mod tests {
         let nsql = naive_spec.bucket_count_sql(range).unwrap();
         assert!(nsql.contains("DATE_TRUNC(CONVERT_TZ(`chg_ts`, 'UTC', 'Asia/Taipei'), 'minute')"));
         assert!(nsql.contains("`chg_dt` >= "));
+    }
+
+    #[tokio::test]
+    async fn equal_bucket_counts_with_different_rowids_block_purge() {
+        let m = 100 * MIN;
+        let oracle = FakeTimeSide::new([(m + 1, "A"), (m + 2, "B")]);
+        let doris = FakeTimeSide::new([(m + 1, "A"), (m + 2, "X"), (m + 2, "X")]);
+        let req = TimeReconcileRequest::new(TimeRange::new(m - 1, m + MIN - 1));
+        let report = reconcile_time(&oracle, &doris, &req).await.unwrap();
+        assert_eq!(report.mismatched_buckets[0].oracle_count, 2);
+        assert_eq!(report.mismatched_buckets[0].doris_count, 2);
+        assert_eq!(report.repairs[0].missing_rowids, ["B"]);
+        assert_eq!(report.extra_rowids, ["X"]);
+        assert_eq!(report.reconciled_through_micros, m);
     }
 
     #[tokio::test]

@@ -248,8 +248,17 @@ pub fn oracle_payload_sql(
     let parts = cols
         .iter()
         .map(|c| {
-            let field = oracle_col_field(c, opts, Some(mode))?;
+            let mut field = oracle_col_field(c, opts, Some(mode))?;
             let national_column = matches!(c.col_type, DqColumnType::NationalString { .. });
+            if national_column || matches!(c.col_type, DqColumnType::String { .. }) {
+                let national_field = mode == OracleHash::LegacyWide
+                    || (national_column && mode != OracleHash::Utf8Wide);
+                field = if national_field {
+                    format!("REPLACE({field}, NCHR(31), NCHR(31) || NCHR(31))")
+                } else {
+                    format!("REPLACE({field}, CHR(31), CHR(31) || CHR(31))")
+                };
+            }
             Ok(match mode {
                 OracleHash::Utf8 if national_column => format!("TO_CHAR({field})"),
                 OracleHash::Legacy if national && !national_column => format!("TO_NCHAR({field})"),
@@ -272,7 +281,22 @@ pub fn doris_payload_sql(cols: &[DqColumn], opts: &NormOptions) -> Result<String
             "at least one column is required for row payload".into(),
         ));
     }
-    let parts: Result<Vec<String>> = cols.iter().map(|c| doris_col_field_sql(c, opts)).collect();
+    let parts: Result<Vec<String>> = cols
+        .iter()
+        .map(|c| {
+            let field = doris_col_field_sql(c, opts)?;
+            if matches!(
+                c.col_type,
+                DqColumnType::String { .. } | DqColumnType::NationalString { .. }
+            ) {
+                Ok(format!(
+                    "REPLACE({field}, CHAR(31), CONCAT(CHAR(31), CHAR(31)))"
+                ))
+            } else {
+                Ok(field)
+            }
+        })
+        .collect();
     let p = parts?;
     if p.len() == 1 {
         Ok(p[0].clone())
@@ -799,7 +823,9 @@ fn pending_cdc_queries(
         .collect()
 }
 
-pub fn oracle_pending_cdc_keys_sql(
+/// One existence probe per candidate and pending serial batch. Candidate binds
+/// follow the serial binds, in UK column order. Each probe returns at most one row.
+pub(crate) fn oracle_pending_cdc_key_probe_sql(
     spec: &TableDqSpec,
     applied_hw: Option<i64>,
     open_holes: &[i64],
@@ -807,18 +833,33 @@ pub fn oracle_pending_cdc_keys_sql(
     let Some(cdc_table) = spec.oracle_cdc_table.as_deref() else {
         return Ok(Vec::new());
     };
-    let select = spec
+    if spec.uk_columns.is_empty() {
+        return Err(Error::InvalidInput(
+            "pending CDC probe requires a unique key".into(),
+        ));
+    }
+    let fields = spec
         .uk_columns
         .iter()
         .map(|c| oracle_col_field_sql(c, &spec.norm_opts))
-        .collect::<Result<Vec<_>>>()?
-        .join(", ");
+        .collect::<Result<Vec<_>>>()?;
     Ok(pending_cdc_queries(
-        &format!("DISTINCT {select}"),
+        "1",
         &oracle_fqn(&spec.oracle_owner, cdc_table)?,
         applied_hw,
         open_holes,
-    ))
+    )
+    .into_iter()
+    .map(|(sql, binds)| {
+        let predicates = fields
+            .iter()
+            .enumerate()
+            .map(|(i, field)| format!("({field}) = :{}", binds.len() + i + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        (format!("{sql} AND {predicates} AND ROWNUM = 1"), binds)
+    })
+    .collect())
 }
 
 pub fn oracle_pending_cdc_count_sql(
@@ -926,6 +967,53 @@ mod tests {
     }
 
     #[test]
+    fn embedded_field_separators_do_not_alias_row_hashes() {
+        use crate::normalize::{md5_u64_prefix, row_payload};
+        let cols = ["FIRST_COL", "SECOND_COL"]
+            .map(|name| DqColumn::new(name, DqColumnType::String { fixed_char: false }, false));
+        let opts = NormOptions::default();
+        let left = ["Va\x1fVb", "Vc"].map(str::to_owned);
+        let right = ["Va", "Vb\x1fVc"].map(str::to_owned);
+        assert_eq!(left.join("\x1f"), right.join("\x1f"));
+        assert_eq!(row_payload(&left), "Va\x1f\x1fVb\x1fVc");
+        assert_eq!(row_payload(&right), "Va\x1fVb\x1f\x1fVc");
+        assert_ne!(
+            md5_u64_prefix(&row_payload(&left)),
+            md5_u64_prefix(&row_payload(&right))
+        );
+
+        for mode in [
+            OracleHash::Utf8,
+            OracleHash::Legacy,
+            OracleHash::Utf8Wide,
+            OracleHash::LegacyWide,
+        ] {
+            let sql = oracle_digest_sql(&cols, &opts, mode).unwrap();
+            let chr = if mode == OracleHash::LegacyWide {
+                "NCHR"
+            } else {
+                "CHR"
+            };
+            assert_eq!(
+                sql.matches(&format!(", {chr}(31), {chr}(31) || {chr}(31))"))
+                    .count(),
+                2
+            );
+            assert_eq!(sql.matches("REPLACE(").count(), 2);
+            if mode == OracleHash::Utf8 {
+                assert!(sql.starts_with("STANDARD_HASH("));
+            }
+        }
+        let doris = doris_payload_sql(&cols, &opts).unwrap();
+        assert_eq!(
+            doris
+                .matches(", CHAR(31), CONCAT(CHAR(31), CHAR(31)))")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn oracle_fingerprint_hash_tiers() {
         let mut spec = sample_spec();
         let plan = SegmentPlan::hash_buckets(4).unwrap();
@@ -939,7 +1027,7 @@ mod tests {
         assert!(!plain.contains("WITH FUNCTION") && !plain.contains("UTL_I18N"));
         spec.uk_columns[0].col_type = DqColumnType::NationalString { fixed_char: false };
         for (mode, expected, forbidden) in [
-            (OracleHash::Utf8, "TO_CHAR(CASE", "WITH FUNCTION"),
+            (OracleHash::Utf8, "TO_CHAR(REPLACE(CASE", "WITH FUNCTION"),
             (
                 OracleHash::Utf8Wide,
                 "RETURNING VARCHAR2(32767) ERROR ON ERROR",
@@ -981,16 +1069,20 @@ mod tests {
     }
 
     #[test]
-    fn oracle_pending_cdc_keys_preserve_national_tokens() {
+    fn oracle_pending_cdc_key_queries_require_bounded_candidate_binds() {
         let mut spec = sample_spec();
         spec.uk_columns[0].col_type = DqColumnType::NationalString { fixed_char: false };
-        let queries = oracle_pending_cdc_keys_sql(&spec, Some(42), &[]).unwrap();
+        let queries = oracle_pending_cdc_key_probe_sql(&spec, Some(42), &[]).unwrap();
         assert_eq!(queries.len(), 1);
         let (sql, binds) = &queries[0];
-        assert!(sql.contains(
-            r#"SELECT DISTINCT CASE WHEN "LOT_ID" IS NULL THEN N'N' ELSE N'V' || "LOT_ID" END"#
-        ));
+        assert!(sql.contains(r#""SERIAL_ID" > :1 AND (CASE WHEN "LOT_ID" IS NULL THEN N'N' ELSE N'V' || "LOT_ID" END) = :2"#));
+        assert!(sql.ends_with("AND ROWNUM = 1"));
         assert_eq!(binds, &[42]);
+        for (sql, binds) in oracle_pending_cdc_key_probe_sql(&spec, None, &[1, 2]).unwrap() {
+            assert_eq!(binds.len(), 16);
+            assert!(sql.contains("END) = :17"));
+            assert!(sql.ends_with("AND ROWNUM = 1"));
+        }
         assert!(dse_source_oracle::sql_guard::literal_issues(sql).is_empty());
     }
 
@@ -1027,7 +1119,7 @@ mod tests {
                 .0,
         );
         for holes in [vec![], vec![3, 5], (1..300).collect::<Vec<_>>()] {
-            for (q, _) in oracle_pending_cdc_keys_sql(&spec, Some(500), &holes).unwrap() {
+            for (q, _) in oracle_pending_cdc_key_probe_sql(&spec, Some(500), &holes).unwrap() {
                 check(&q);
             }
             for (q, _) in

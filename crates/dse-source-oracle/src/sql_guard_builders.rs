@@ -161,6 +161,10 @@ fn time_mode_builders_pass_the_runtime_guard() {
             &sql::build_time_cdc_bucket_count_query("mfg", "q_cdc", c, &t, TIME_CDC_BUCKET_SECS)
                 .unwrap(),
         );
+        check(
+            &sql::build_time_cdc_bucket_digest_query("mfg", "q_cdc", c, &t, TIME_CDC_BUCKET_SECS)
+                .unwrap(),
+        );
         check(&sql::build_time_cdc_rowid_list_query("mfg", "q_cdc", c, &t).unwrap());
         check(&sql::build_time_cdc_range_estimate_query("mfg", "q_cdc", c, &t).unwrap());
         for n in [1, 17, 20] {

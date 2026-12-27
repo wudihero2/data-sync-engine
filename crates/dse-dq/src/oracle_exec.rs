@@ -6,12 +6,13 @@ use crate::normalize::DqColumnType;
 use crate::sqlgen::{
     MAX_ORACLE_SEGMENTS, SegmentPlan, oracle_cdc_buckets_sql, oracle_count_sql,
     oracle_fetch_segment_sql, oracle_fqn, oracle_pending_cdc_count_sql,
-    oracle_pending_cdc_keys_sql, oracle_segment_fingerprints_sql,
+    oracle_pending_cdc_key_probe_sql, oracle_segment_fingerprints_sql,
 };
 use crate::types::{CdcBucketCount, SegmentFingerprint, TableDqSpec};
 use dse_core::traits::SecretProvider;
 use dse_core::{Error, Result};
 use dse_reconcile::{TimeBucketCount, TimeRange, TimeReconcileBinding};
+use dse_source_oracle::binds::{NTextBind, TextBind};
 use dse_source_oracle::config::quote_ident as quote_oracle_ident;
 use dse_source_oracle::sql::{build_sample_block_ntile_sql, build_time_cdc_bucket_count_query};
 use dse_source_oracle::tz::oracle_timestamp_to_utc;
@@ -151,25 +152,55 @@ impl OracleDqClient {
         spec: &TableDqSpec,
         applied_hw: Option<i64>,
         open_holes: &[i64],
-    ) -> Result<HashSet<Vec<String>>> {
-        let queries = oracle_pending_cdc_keys_sql(spec, applied_hw, open_holes)?;
-        if queries.is_empty() {
-            return Ok(HashSet::new());
+        candidates: Vec<Vec<String>>,
+    ) -> Result<Option<HashSet<Vec<String>>>> {
+        if candidates.is_empty() {
+            return Ok(Some(HashSet::new()));
         }
-        let uk_len = spec.uk_columns.len();
+        let queries = oracle_pending_cdc_key_probe_sql(spec, applied_hw, open_holes)?;
+        if queries.is_empty() {
+            return Ok(Some(HashSet::new()));
+        }
+        // A large hole set must not multiply even a bounded drill-down into
+        // an arbitrarily large number of Oracle calls.
+        const MAX_PENDING_KEY_PROBES: usize = 256;
+        if candidates.len().saturating_mul(queries.len()) > MAX_PENDING_KEY_PROBES {
+            return Ok(None);
+        }
+        let national: Vec<_> = spec
+            .uk_columns
+            .iter()
+            .map(|column| matches!(column.col_type, DqColumnType::NationalString { .. }))
+            .collect();
+        let cancel = dse_core::CancelToken::current();
         self.run_blocking(move |conn| {
             let mut keys = HashSet::new();
-            for (sql, values) in queries {
-                let rows = conn.query(&sql, &bind_refs(&values)).map_err(ora_err)?;
-                for row_res in rows {
-                    let row = row_res.map_err(ora_err)?;
-                    let key = (0..uk_len)
-                        .map(|idx| row.get(idx).map_err(ora_err))
-                        .collect::<Result<_>>()?;
-                    keys.insert(key);
+            for key in candidates {
+                if key.len() != national.len() {
+                    return Err(Error::InvalidInput(
+                        "pending CDC candidate has the wrong key width".into(),
+                    ));
+                }
+                let ordinary_binds: Vec<_> = key.iter().map(|value| TextBind(value)).collect();
+                let national_binds: Vec<_> = key.iter().map(|value| NTextBind(value)).collect();
+                for (sql, serial_binds) in &queries {
+                    cancel.check("DQ pending CDC key lookup")?;
+                    let mut binds = bind_refs(serial_binds);
+                    binds.extend(national.iter().enumerate().map(|(idx, is_national)| {
+                        if *is_national {
+                            &national_binds[idx] as &dyn ToSql
+                        } else {
+                            &ordinary_binds[idx] as &dyn ToSql
+                        }
+                    }));
+                    let mut rows = conn.query(sql, &binds).map_err(ora_err)?;
+                    if rows.next().transpose().map_err(ora_err)?.is_some() {
+                        keys.insert(key);
+                        break;
+                    }
                 }
             }
-            Ok(keys)
+            Ok(Some(keys))
         })
         .await
     }
@@ -457,6 +488,7 @@ impl OracleDqClient {
                 out.push(TimeBucketCount {
                     bucket_key_micros: native.timestamp_micros(),
                     count: u64::try_from(cnt).map_err(|_| Error::Overflow)?,
+                    rowid_digest: 0,
                 });
             }
             Ok(out)
