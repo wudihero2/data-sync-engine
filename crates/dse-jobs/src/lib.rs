@@ -93,6 +93,87 @@ pub enum JobAction {
     /// Key reconcile with delete repair of a `batch_incr` table (needs `key_reconcile.enabled`
     /// in the table config, which is identity-level and approved like other such settings).
     KeyReconcile(KeyReconcileParams),
+    /// Controlled manual checkpoint position adjustment (requires two-person approval + fencing).
+    AdjustCheckpoint(AdjustCheckpointParams),
+}
+
+/// Parameters of a controlled manual checkpoint position adjustment (`AdjustCheckpoint`).
+/// Exactly one of `high_watermark`, `time_coverage_ms`, or `incr_watermark` must be set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdjustCheckpointParams {
+    /// Target high watermark for a serial CDC table (`>= 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_watermark: Option<i64>,
+    /// Target time-capture coverage timestamp in epoch milliseconds (`>= 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_coverage_ms: Option<i64>,
+    /// Target incremental watermark for a `batch_incr` table (integer ms/units or RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incr_watermark: Option<String>,
+    /// Clear `paused_reason` (e.g. DSE-013 / DSE-014) when resuming from the adjusted checkpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_paused: bool,
+}
+
+/// Parse a `batch_incr` watermark string: accepts an `i64` (epoch ms or numeric watermark units)
+/// or an RFC 3339 timestamp (converted to epoch ms).
+pub fn parse_incr_watermark(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidInput(
+            "incr_watermark must not be empty".into(),
+        ));
+    }
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return Ok(n);
+    }
+    if let Ok(dt) = trimmed.parse::<DateTime<Utc>>() {
+        return Ok(dt.timestamp_millis());
+    }
+    Err(Error::InvalidInput(format!(
+        "incr_watermark '{trimmed}' must be an integer (epoch ms or numeric units) or an RFC 3339 timestamp"
+    )))
+}
+
+impl AdjustCheckpointParams {
+    pub fn validate(&self) -> Result<()> {
+        let count = usize::from(self.high_watermark.is_some())
+            + usize::from(self.time_coverage_ms.is_some())
+            + usize::from(self.incr_watermark.is_some());
+        if count == 0 {
+            return Err(Error::InvalidInput(
+                "AdjustCheckpoint requires exactly one of high_watermark, time_coverage_ms, or incr_watermark".into(),
+            ));
+        }
+        if count > 1 {
+            return Err(Error::InvalidInput(
+                "AdjustCheckpoint accepts only one of high_watermark, time_coverage_ms, or incr_watermark at a time".into(),
+            ));
+        }
+        if let Some(hw) = self.high_watermark
+            && hw < 0
+        {
+            return Err(Error::InvalidInput(format!(
+                "high_watermark must be >= 0 (got {hw})"
+            )));
+        }
+        if let Some(ms) = self.time_coverage_ms {
+            if ms < 0 {
+                return Err(Error::InvalidInput(format!(
+                    "time_coverage_ms must be >= 0 (got {ms})"
+                )));
+            }
+            if ms.checked_mul(1000).is_none() {
+                return Err(Error::InvalidInput(format!(
+                    "time_coverage_ms out of range (got {ms})"
+                )));
+            }
+        }
+        if let Some(ref wm) = self.incr_watermark {
+            parse_incr_watermark(wm)?;
+        }
+        Ok(())
+    }
 }
 
 /// RestoreBackup takes no knobs: the backup and its restore point are found by the worker.
@@ -403,6 +484,7 @@ impl JobAction {
             Self::RenameMetaColumns(_) => "rename_meta_columns",
             Self::RestoreBackup(_) => "restore_backup",
             Self::KeyReconcile(_) => "key_reconcile",
+            Self::AdjustCheckpoint(_) => "adjust_checkpoint",
         }
     }
 
@@ -416,6 +498,7 @@ impl JobAction {
                 | Self::Purge(_)
                 | Self::RenameMetaColumns(_)
                 | Self::RestoreBackup(_)
+                | Self::AdjustCheckpoint(_)
         )
     }
 }
@@ -476,6 +559,15 @@ impl JobSpec {
                         self.action.kind_name()
                     )));
                 }
+            }
+            JobAction::AdjustCheckpoint(p) => {
+                if self.approval_id.is_none() {
+                    return Err(Error::InvalidInput(format!(
+                        "job action '{}' requires an approval_id",
+                        self.action.kind_name()
+                    )));
+                }
+                p.validate()?;
             }
             JobAction::Purge(p) => {
                 if self.approval_id.is_none() && self.schedule_name.is_none() {
@@ -646,6 +738,14 @@ impl JobSpec {
             "RestoreBackup" | "restore_backup" => JobAction::RestoreBackup(RestoreBackupParams {
                 extra: params.clone(),
             }),
+            "AdjustCheckpoint" | "adjust_checkpoint" => {
+                let adj: AdjustCheckpointParams =
+                    serde_json::from_value(params.clone()).map_err(|e| {
+                        Error::InvalidInput(format!("bad AdjustCheckpoint params: {e}"))
+                    })?;
+                adj.validate()?;
+                JobAction::AdjustCheckpoint(adj)
+            }
             other => {
                 return Err(Error::InvalidInput(format!(
                     "unsupported approval action '{other}'"
@@ -1310,5 +1410,89 @@ mod tests {
         assert_eq!(json["action"]["dry_run"], true);
         let back: JobSpec = serde_json::from_value(json).unwrap();
         assert_eq!(back, dry);
+    }
+
+    #[test]
+    fn adjust_checkpoint_requires_approval_and_validates_target() {
+        // Exactly one target must be set.
+        assert!(AdjustCheckpointParams::default().validate().is_err());
+        assert!(
+            AdjustCheckpointParams {
+                high_watermark: Some(10),
+                time_coverage_ms: Some(1000),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AdjustCheckpointParams {
+                high_watermark: Some(-1),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AdjustCheckpointParams {
+                time_coverage_ms: Some(-5),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            AdjustCheckpointParams {
+                incr_watermark: Some("not-a-timestamp".into()),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        // Valid targets.
+        assert!(
+            AdjustCheckpointParams {
+                high_watermark: Some(0),
+                clear_paused: true,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert_eq!(
+            parse_incr_watermark("2026-06-01T00:00:00Z").unwrap(),
+            1_780_272_000_000
+        );
+        assert_eq!(parse_incr_watermark("12345").unwrap(), 12345);
+
+        // Requires approval_id.
+        let bare = JobSpec::new(
+            "lot_hist",
+            JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+                high_watermark: Some(50),
+                ..Default::default()
+            }),
+        );
+        assert!(bare.action.requires_approval());
+        assert!(bare.validate().is_err());
+
+        // Round-trip via from_approval.
+        let spec = JobSpec::from_approval(
+            77,
+            "AdjustCheckpoint",
+            "lot_hist",
+            &json!({"high_watermark": 50, "clear_paused": true}),
+        )
+        .unwrap();
+        assert_eq!(spec.kind_name(), "adjust_checkpoint");
+        assert_eq!(spec.approval_id, Some(77));
+        assert!(matches!(
+            spec.action,
+            JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+                high_watermark: Some(50),
+                clear_paused: true,
+                ..
+            })
+        ));
     }
 }

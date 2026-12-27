@@ -2102,6 +2102,7 @@ async fn verify_pipeline_approval(store: &dyn ConfigStore, spec: &JobSpec) -> Re
             | JobAction::Replay(_)
             | JobAction::RenameMetaColumns(_)
             | JobAction::RestoreBackup(_)
+            | JobAction::AdjustCheckpoint(_)
     ) {
         dse_jobs::verify_approved_job(store, spec).await?;
     }
@@ -2314,6 +2315,10 @@ mod tests {
                 target: dse_jobs::MetaRenameTarget::Names(MetaColumnNames::default()),
             }),
             JobAction::RestoreBackup(Default::default()),
+            JobAction::AdjustCheckpoint(dse_jobs::AdjustCheckpointParams {
+                high_watermark: Some(100),
+                ..Default::default()
+            }),
         ] {
             let spec = JobSpec::new("lot_hist", action).with_approval_id(42);
             let error = verify_pipeline_approval(&local, &spec).await.unwrap_err();

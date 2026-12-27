@@ -26,6 +26,7 @@
           <th>{{ t.tbl_mode }}</th>
           <th>{{ t.tbl_src_table }}</th>
           <th>{{ t.tbl_group_commit }}</th>
+          <th>{{ t.tbl_checkpoint_col }}</th>
           <th>{{ t.tbl_drift }}</th>
           <th>{{ t.status }}</th>
           <th>{{ t.version }}</th>
@@ -34,7 +35,7 @@
       </thead>
       <tbody>
         {% if items.is_empty() %}
-        <tr><td colspan="9" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
+        <tr><td colspan="10" class="text-center cc-muted py-4">{{ t.empty }}</td></tr>
         {% else %}
         {% for row in items %}
         <tr{% if row.paused %} class="cc-off"{% endif %}>
@@ -46,6 +47,7 @@
           </td>
           <td class="cc-mono">{{ row.src_table }}</td>
           <td class="cc-mono">{{ row.group_commit }}{% if row.two_phase_commit %} + 2PC{% endif %}</td>
+          <td class="cc-mono small">{{ row.checkpoint_summary }}</td>
           <td>
             {% if !row.bootstrap_checked %}
             <span class="cc-muted">—</span>
@@ -70,6 +72,7 @@
               <a class="btn btn-sm btn-outline-secondary" href="/tables/{{ row.name }}/meta">{{ t.meta_btn_short }}</a>
               {% if can_operate %}
               <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modal-edit-table-{{ row.idx }}">{{ t.edit }}</button>
+              <button type="button" class="btn btn-sm btn-outline-danger" data-bs-toggle="modal" data-bs-target="#modal-adjust-cp-{{ row.idx }}">{{ t.tbl_adjust_checkpoint }}</button>
               {% if row.paused %}
               <button type="button" class="btn btn-sm btn-outline-success" data-bs-toggle="modal" data-bs-target="#modal-toggle-table-{{ row.idx }}">{{ t.resume }}</button>
               {% else %}
@@ -108,6 +111,7 @@
           <div class="cc-row"><div class="cc-row-label"><label for="create-tbl-2pc">{{ t.tbl_2pc }}</label></div><div class="cc-row-ctl"><input class="form-check-input" id="create-tbl-2pc" type="checkbox" name="two_phase_commit" value="true"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="create-tbl-norecon">{{ t.tbl_no_default_reconcile }}</label></div><div class="cc-row-ctl"><input class="form-check-input" id="create-tbl-norecon" type="checkbox" name="no_default_reconcile" value="true"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="create-tbl-maxwait">{{ t.tbl_max_wait_ms }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-tbl-maxwait" type="number" name="max_wait_ms" min="200" max="60000" placeholder="2000"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="create-tbl-cp-interval">{{ t.tbl_checkpoint_interval_secs }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-tbl-cp-interval" type="number" name="checkpoint_interval_secs" min="1" max="3600" placeholder="5"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="create-tbl-partcol">{{ t.tbl_raw_partition_col }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-tbl-partcol" name="raw_partition_column" placeholder="TX_TIME"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="create-tbl-partgran">{{ t.tbl_raw_partition_granularity }}</label></div><div class="cc-row-ctl"><select class="form-select" id="create-tbl-partgran" name="raw_partition_granularity"><option value="day">{{ t.tbl_granularity_day }}</option><option value="month">{{ t.tbl_granularity_month }}</option></select></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="create-tbl-logret">{{ t.tbl_log_retention_days }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="create-tbl-logret" type="number" name="log_retention_days" min="1" max="3650" placeholder="30"></div></div>
@@ -145,6 +149,7 @@
           <div class="cc-row"><div class="cc-row-label"><label for="edit-tbl-gc-{{ row.idx }}">{{ t.tbl_group_commit }}</label></div><div class="cc-row-ctl"><select class="form-select" id="edit-tbl-gc-{{ row.idx }}" name="group_commit"><option value="off"{% if row.group_commit == "off" %} selected{% endif %}>off</option><option value="sync"{% if row.group_commit == "sync" %} selected{% endif %}>sync</option></select></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="edit-tbl-2pc-{{ row.idx }}">{{ t.tbl_2pc }}</label></div><div class="cc-row-ctl"><input class="form-check-input" id="edit-tbl-2pc-{{ row.idx }}" type="checkbox" name="two_phase_commit" value="true"{% if row.two_phase_commit %} checked{% endif %}></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="edit-tbl-maxwait-{{ row.idx }}">{{ t.tbl_max_wait_ms }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="edit-tbl-maxwait-{{ row.idx }}" type="number" name="max_wait_ms" min="200" max="60000" value="{{ row.max_wait_ms }}" placeholder="2000"></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label for="edit-tbl-cp-interval-{{ row.idx }}">{{ t.tbl_checkpoint_interval_secs }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="edit-tbl-cp-interval-{{ row.idx }}" type="number" name="checkpoint_interval_secs" min="1" max="3600" value="{{ row.checkpoint_interval_secs }}" placeholder="5"></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="edit-tbl-partcol-{{ row.idx }}">{{ t.tbl_raw_partition_col }}</label></div><div class="cc-row-ctl">{% if !row.raw_partition_options.is_empty() %}<select class="form-select cc-mono" id="edit-tbl-partcol-{{ row.idx }}" name="raw_partition_column"><option value="">{{ t.tbl_layout_none }}</option>{% for opt in row.raw_partition_options %}<option value="{{ opt }}"{% if row.raw_partition_column.eq_ignore_ascii_case(opt) %} selected{% endif %}>{{ opt }}</option>{% endfor %}</select>{% else %}<input class="form-control cc-mono" id="edit-tbl-partcol-{{ row.idx }}" name="raw_partition_column" value="{{ row.raw_partition_column }}" placeholder="TX_TIME">{% endif %}</div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="edit-tbl-partgran-{{ row.idx }}">{{ t.tbl_raw_partition_granularity }}</label></div><div class="cc-row-ctl"><select class="form-select" id="edit-tbl-partgran-{{ row.idx }}" name="raw_partition_granularity"><option value="day"{% if row.raw_partition_granularity == "day" %} selected{% endif %}>{{ t.tbl_granularity_day }}</option><option value="month"{% if row.raw_partition_granularity == "month" %} selected{% endif %}>{{ t.tbl_granularity_month }}</option></select></div></div>
           <div class="cc-row"><div class="cc-row-label"><label for="edit-tbl-logret-{{ row.idx }}">{{ t.tbl_log_retention_days }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="edit-tbl-logret-{{ row.idx }}" type="number" name="log_retention_days" min="1" max="3650" value="{{ row.log_retention_days }}" placeholder="30"></div></div>
@@ -174,6 +179,37 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
           <button type="submit" class="btn {% if row.paused %}btn-success{% else %}btn-warning{% endif %}">{% if row.paused %}{{ t.resume }}{% else %}{{ t.pause }}{% endif %}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal fade cc-modal-danger" id="modal-adjust-cp-{{ row.idx }}" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title">{{ t.tbl_adjust_cp_title }} — {{ row.name }}</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="{{ t.close }}"></button>
+      </div>
+      <form method="post" action="/tables/{{ row.name }}/checkpoint/adjust">
+        <input type="hidden" name="_csrf" value="{{ csrf }}">
+        <div class="modal-body cc-form-modal">
+          <div class="alert alert-warning py-2 mb-3 small">{{ t.tbl_adjust_cp_warn }}</div>
+          <div class="cc-row"><div class="cc-row-label"><span>{{ t.tbl_adjust_cp_current }}</span></div><div class="cc-row-ctl cc-mono small">{{ row.checkpoint_summary }}</div></div>
+          {% if row.is_batch_incr %}
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="adj-cp-incr-{{ row.idx }}">{{ t.tbl_adjust_cp_incr }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="adj-cp-incr-{{ row.idx }}" name="incr_watermark" value="{{ row.checkpoint_incr }}" required></div></div>
+          {% else if row.is_time_capture %}
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="adj-cp-time-{{ row.idx }}">{{ t.tbl_adjust_cp_time }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="adj-cp-time-{{ row.idx }}" type="number" name="time_coverage_ms" min="0" value="{{ row.checkpoint_time_ms }}" required></div></div>
+          {% else %}
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="adj-cp-hw-{{ row.idx }}">{{ t.tbl_adjust_cp_hw }}</label></div><div class="cc-row-ctl"><input class="form-control cc-mono" id="adj-cp-hw-{{ row.idx }}" type="number" name="high_watermark" min="0" value="{{ row.checkpoint_hw }}" required></div></div>
+          {% endif %}
+          <div class="cc-row"><div class="cc-row-label"><label for="adj-cp-clear-{{ row.idx }}">{{ t.tbl_adjust_cp_clear_paused }}</label></div><div class="cc-row-ctl"><input class="form-check-input" id="adj-cp-clear-{{ row.idx }}" type="checkbox" name="clear_paused" value="true"{% if row.checkpoint_paused %} checked{% endif %}></div></div>
+          <div class="cc-row"><div class="cc-row-label"><label class="cc-req" for="adj-cp-reason-{{ row.idx }}">{{ t.reason }}</label></div><div class="cc-row-ctl"><input class="form-control" id="adj-cp-reason-{{ row.idx }}" name="reason" required></div></div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">{{ t.cancel }}</button>
+          <button type="submit" class="btn btn-danger">{{ t.tbl_adjust_cp_submit }}</button>
         </div>
       </form>
     </div>

@@ -26,8 +26,8 @@ use dse_engine::{
     worker_no,
 };
 use dse_jobs::{
-    BatchIncrParams, CdcStreamParams, DataInitParams, FullParams, JobAction, JobSpec,
-    ReconcileParams, RenameMetaColumnsParams, ReplayParams, SwitchSourceParams,
+    AdjustCheckpointParams, BatchIncrParams, CdcStreamParams, DataInitParams, FullParams,
+    JobAction, JobSpec, ReconcileParams, RenameMetaColumnsParams, ReplayParams, SwitchSourceParams,
 };
 use dse_reconcile::LogDates;
 use dse_reconcile::{ReconcileReport, ReconcileRequest, SerialRange, merge_ranges, reconcile};
@@ -128,6 +128,10 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
             };
             outcome(spec, summary, o)
         }
+        JobAction::AdjustCheckpoint(p) => {
+            let o = run_adjust_checkpoint(ctx, t, p, job_id).await?;
+            outcome(spec, o.summary.clone(), o)
+        }
         JobAction::Dq(_) | JobAction::Purge(_) | JobAction::KeyReconcile(_) => {
             Err(Error::InvalidInput(format!(
                 "{} jobs are not run by dse-pipeline",
@@ -140,6 +144,83 @@ pub async fn run_job(ctx: &PipelineContext, spec: &JobSpec, job_id: u64) -> Resu
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
+
+/// Outcome of [`run_adjust_checkpoint`].
+#[derive(Debug, Clone, Serialize)]
+pub struct AdjustCheckpointOutcome {
+    pub table: String,
+    pub epoch: u32,
+    pub high_watermark: u64,
+    pub coverage_ms: Option<i64>,
+    pub incr_watermark_ms: Option<i64>,
+    pub clear_paused: bool,
+    pub before: Value,
+    pub after: Value,
+    pub summary: String,
+}
+
+/// Apply an approved manual checkpoint adjustment under the table's enumerator lease.
+pub async fn run_adjust_checkpoint(
+    ctx: &PipelineContext,
+    table: &str,
+    params: &AdjustCheckpointParams,
+    job_id: u64,
+) -> Result<AdjustCheckpointOutcome> {
+    params.validate()?;
+    let high_watermark = params
+        .high_watermark
+        .map(|hw| {
+            u64::try_from(hw)
+                .map_err(|_| Error::InvalidInput(format!("high_watermark must be >= 0 (got {hw})")))
+        })
+        .transpose()?;
+    let incr_watermark_ms = params
+        .incr_watermark
+        .as_deref()
+        .map(dse_jobs::parse_incr_watermark)
+        .transpose()?;
+    let req = OpRequest::AdjustCheckpoint {
+        high_watermark,
+        time_coverage_ms: params.time_coverage_ms,
+        incr_watermark_ms,
+        clear_paused: params.clear_paused,
+    };
+    let val = run_job_op(ctx, table, job_id, req).await?;
+    let epoch = val.get("epoch").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let hw = val.get("hw").and_then(Value::as_u64).unwrap_or(0);
+    let coverage_ms = val.get("coverage_ms").and_then(Value::as_i64);
+    let incr_wm = val.get("incr_watermark_ms").and_then(Value::as_i64);
+    let before = val.get("before").cloned().unwrap_or(Value::Null);
+    let after = val.get("after").cloned().unwrap_or(Value::Null);
+    let mut parts = Vec::new();
+    if let Some(h) = high_watermark {
+        parts.push(format!("hw={h}"));
+    }
+    if let Some(t) = params.time_coverage_ms {
+        parts.push(format!("time_coverage_ms={t}"));
+    }
+    if let Some(w) = incr_watermark_ms {
+        parts.push(format!("incr_watermark_ms={w}"));
+    }
+    if params.clear_paused {
+        parts.push("clear_paused=true".into());
+    }
+    let summary = format!(
+        "checkpoint adjusted on {table} (epoch={epoch}, {})",
+        parts.join(", ")
+    );
+    Ok(AdjustCheckpointOutcome {
+        table: table.to_string(),
+        epoch,
+        high_watermark: hw,
+        coverage_ms,
+        incr_watermark_ms: incr_wm,
+        clear_paused: params.clear_paused,
+        before,
+        after,
+        summary,
+    })
+}
 
 /// DSE-007 when a DataInit job fails. `Busy` (another operation holds the table) is not a
 /// failure: the work item is retried. The subject names the job, so retries of one job

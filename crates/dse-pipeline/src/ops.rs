@@ -465,6 +465,98 @@ async fn execute_with_lease(
             let summary = res?;
             Ok(json!({"summary": summary, "renamed": renamed, "version": to_version}))
         }
+        OpRequest::AdjustCheckpoint {
+            high_watermark,
+            time_coverage_ms,
+            incr_watermark_ms,
+            clear_paused,
+        } => {
+            let is_time = entry.schema().is_time_mode();
+            if high_watermark.is_some() && (entry.mode != crate::context::SyncMode::Cdc || is_time)
+            {
+                return Err(Error::InvalidInput(format!(
+                    "{table}: high_watermark adjustment is only valid for serial CDC tables (table mode is {:?}, time_mode={is_time})",
+                    entry.mode
+                )));
+            }
+            if time_coverage_ms.is_some()
+                && (entry.mode != crate::context::SyncMode::Cdc || !is_time)
+            {
+                return Err(Error::InvalidInput(format!(
+                    "{table}: time_coverage_ms adjustment is only valid for time-capture CDC tables (table mode is {:?}, time_mode={is_time})",
+                    entry.mode
+                )));
+            }
+            if incr_watermark_ms.is_some()
+                && !matches!(entry.mode, crate::context::SyncMode::Incremental { .. })
+            {
+                return Err(Error::InvalidInput(format!(
+                    "{table}: incr_watermark adjustment is only valid for batch_incr tables (table mode is {:?})",
+                    entry.mode
+                )));
+            }
+            let tc_cfg = if time_coverage_ms.is_some() {
+                Some(entry.cdc_capture.time_config()?)
+            } else {
+                None
+            };
+            let mut before_json = Value::Null;
+            let after = edit_checkpoint_with(ctx, table, &entry.source, lease, |s| {
+                before_json = s.to_json()?;
+                if let Some(new_hw) = *high_watermark {
+                    s.hw = new_hw;
+                    if new_hw == 0 {
+                        s.holes.clear();
+                    } else {
+                        s.holes.retain(|h| h.start <= new_hw);
+                        for h in &mut s.holes {
+                            if h.end > new_hw {
+                                h.end = new_hw;
+                            }
+                        }
+                    }
+                    if s.rewind_apply_barrier.is_some_and(|b| b > new_hw) {
+                        s.rewind_apply_barrier = None;
+                    }
+                }
+                if let Some(cov_ms) = *time_coverage_ms {
+                    let cov_us = cov_ms.checked_mul(1000).ok_or_else(|| {
+                        Error::InvalidInput(format!("time_coverage_ms out of range: {cov_ms}"))
+                    })?;
+                    let cfg = tc_cfg
+                        .as_ref()
+                        .ok_or_else(|| Error::Backend("missing time capture config".into()))?;
+                    let cutoff_bucket = dse_core::time_capture::bucket_of(cov_us, cfg);
+                    s.coverage_ms = Some(cov_ms);
+                    s.hw_ts_micros_min = Some(cov_us);
+                    let tc = s.time_capture.get_or_insert_with(|| {
+                        dse_core::time_capture::TimeCaptureState::new(cov_us)
+                    });
+                    tc.hw_ts_micros = cov_us;
+                    tc.ledger
+                        .retain(|&bucket_start, _| bucket_start < cutoff_bucket);
+                }
+                if let Some(wm) = *incr_watermark_ms {
+                    s.incr_watermark_ms = Some(wm);
+                }
+                if *clear_paused && let Some(ref mut tc) = s.time_capture {
+                    tc.paused_reason = None;
+                }
+                Ok(())
+            })
+            .await?;
+            let after_json = after.to_json()?;
+            Ok(json!({
+                "table": table,
+                "epoch": after.epoch,
+                "hw": after.hw,
+                "coverage_ms": after.coverage_ms,
+                "incr_watermark_ms": after.incr_watermark_ms,
+                "clear_paused": *clear_paused,
+                "before": before_json,
+                "after": after_json,
+            }))
+        }
     }
 }
 

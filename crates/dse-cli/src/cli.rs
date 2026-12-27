@@ -291,6 +291,10 @@ pub struct TuningArgs {
     /// required for a numeric watermark: cover the largest value gap that can commit late).
     #[arg(long)]
     pub incr_overlap_units: Option<u64>,
+    /// Periodic CDC checkpoint persistence interval in seconds (1..=3600, default 5);
+    /// a running stream applies it live without a restart.
+    #[arg(long)]
+    pub checkpoint_interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -366,6 +370,36 @@ pub enum TablesAction {
         /// Show the diff without filing an approval request.
         #[arg(long)]
         preview: bool,
+    },
+    /// Inspect or request a two-person-approved manual adjustment of a table's checkpoint.
+    Checkpoint {
+        #[command(subcommand)]
+        action: TableCheckpointAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TableCheckpointAction {
+    /// Inspect the table's current checkpoint state and effective checkpoint interval.
+    Show { name: String },
+    /// Submit a two-person approval request to manually adjust the table's checkpoint position.
+    Adjust {
+        name: String,
+        /// Target serial CDC high watermark (>= 0).
+        #[arg(long)]
+        high_watermark: Option<i64>,
+        /// Target time-capture CDC coverage timestamp in epoch milliseconds (>= 0).
+        #[arg(long)]
+        time_coverage_ms: Option<i64>,
+        /// Target BatchIncr incremental watermark (integer ms/units or RFC 3339 timestamp).
+        #[arg(long)]
+        incr_watermark: Option<String>,
+        /// Clear paused_reason when resuming from the adjusted checkpoint.
+        #[arg(long, default_value_t = false)]
+        clear_paused: bool,
+        /// Operational reason (required).
+        #[arg(long)]
+        reason: String,
     },
 }
 

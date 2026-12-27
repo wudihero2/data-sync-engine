@@ -197,6 +197,9 @@ pub enum DangerousAction {
     /// Change identity fields (`uk_cols`, `src_table`, `mode`, `source`, ...) of an existing
     /// sync table. Applied to the table config on approval; it is not a worker job.
     UpdateTableIdentity,
+    /// Manually adjust a table's checkpoint position (serial `high_watermark`, time-capture
+    /// `time_coverage_ms`, or BatchIncr `incr_watermark`, with optional `clear_paused`).
+    AdjustCheckpoint,
 }
 
 impl DangerousAction {
@@ -209,6 +212,7 @@ impl DangerousAction {
             "RenameMetaColumns" | "rename_meta_columns" => Ok(Self::RenameMetaColumns),
             "RestoreBackup" | "restore_backup" => Ok(Self::RestoreBackup),
             "UpdateTableIdentity" | "update_table_identity" => Ok(Self::UpdateTableIdentity),
+            "AdjustCheckpoint" | "adjust_checkpoint" => Ok(Self::AdjustCheckpoint),
             other => Err(Error::InvalidInput(format!(
                 "unsupported dangerous action '{other}'"
             ))),
@@ -224,6 +228,7 @@ impl DangerousAction {
             Self::RenameMetaColumns => "RenameMetaColumns",
             Self::RestoreBackup => "RestoreBackup",
             Self::UpdateTableIdentity => "UpdateTableIdentity",
+            Self::AdjustCheckpoint => "AdjustCheckpoint",
         }
     }
 }

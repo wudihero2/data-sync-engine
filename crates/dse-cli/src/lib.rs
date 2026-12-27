@@ -11,7 +11,7 @@ pub mod yaml;
 use crate::cli::{
     ApprovalsAction, AuditAction, Cli, Command, ConfigAction, EXIT_BAD_INPUT, EXIT_OK, JobsAction,
     MetaAction, PurgeAction, ReplayAction, RequestsAction, SchedulesAction, SourcesAction,
-    TablesAction, TokenAction, TokensAction, UsersAction,
+    TableCheckpointAction, TablesAction, TokenAction, TokensAction, UsersAction,
 };
 use crate::client::{ApiClient, CliError, check_server_transport, resolve_token};
 use crate::output::{summarize_json_diff, write_json, write_table};
@@ -47,6 +47,7 @@ fn tuning_from_args(
     t.incr_overlap_secs = a.incr_overlap_secs.or(t.incr_overlap_secs);
     t.incr_safety_secs = a.incr_safety_secs.or(t.incr_safety_secs);
     t.incr_overlap_units = a.incr_overlap_units.or(t.incr_overlap_units);
+    t.checkpoint_interval_secs = a.checkpoint_interval_secs.or(t.checkpoint_interval_secs);
     t.validate()
         .map_err(|e| CliError::bad_input(e.to_string()))?;
     Ok(t)
@@ -1237,6 +1238,74 @@ async fn execute(
                     .map_err(io_err)?;
                 }
             }
+            TablesAction::Checkpoint { action } => match action {
+                TableCheckpointAction::Show { name } => {
+                    let seg = validate_path_segment("table name", &name)?;
+                    let v: Value = api
+                        .get_json(&format!("/api/v1/tables/{seg}/checkpoint"))
+                        .await?;
+                    if cli.json {
+                        write_json(out, &v).map_err(io_err)?;
+                    } else {
+                        let rows = vec![
+                            vec![
+                                "table".into(),
+                                v["table"].as_str().unwrap_or("-").to_string(),
+                            ],
+                            vec![
+                                "sync_mode".into(),
+                                v["sync_mode"].as_str().unwrap_or("-").to_string(),
+                            ],
+                            vec![
+                                "capture_mode".into(),
+                                v["capture_mode"].as_str().unwrap_or("-").to_string(),
+                            ],
+                            vec![
+                                "effective_checkpoint_interval_secs".into(),
+                                v["effective_checkpoint_interval_secs"].to_string(),
+                            ],
+                            vec!["epoch".into(), v["epoch"].to_string()],
+                            vec!["high_watermark".into(), v["high_watermark"].to_string()],
+                            vec!["last_batch_id".into(), v["last_batch_id"].to_string()],
+                            vec!["applied_batch_id".into(), v["applied_batch_id"].to_string()],
+                            vec!["coverage_ms".into(), v["coverage_ms"].to_string()],
+                            vec!["incr_watermark".into(), v["incr_watermark"].to_string()],
+                        ];
+                        write_table(out, &["FIELD", "VALUE"], &rows).map_err(io_err)?;
+                    }
+                }
+                TableCheckpointAction::Adjust {
+                    name,
+                    high_watermark,
+                    time_coverage_ms,
+                    incr_watermark,
+                    clear_paused,
+                    reason,
+                } => {
+                    let seg = validate_path_segment("table name", &name)?;
+                    let body = json!({
+                        "high_watermark": high_watermark,
+                        "time_coverage_ms": time_coverage_ms,
+                        "incr_watermark": incr_watermark,
+                        "clear_paused": clear_paused,
+                        "reason": reason,
+                    });
+                    let req: ApprovalItem = api
+                        .post_json(&format!("/api/v1/tables/{seg}/checkpoint/adjust"), &body)
+                        .await?;
+                    if cli.json {
+                        write_json(out, &req).map_err(io_err)?;
+                    } else {
+                        writeln!(
+                            out,
+                            "submitted approval #{} (AdjustCheckpoint on {}, status={}); a second \
+                             approver must approve it before the worker adjusts the checkpoint",
+                            req.id, req.target_table, req.status
+                        )
+                        .map_err(io_err)?;
+                    }
+                }
+            },
             TablesAction::Pause { name } => {
                 let seg = validate_path_segment("table name", &name)?;
                 let v: Value = api

@@ -82,7 +82,9 @@ pub fn cdc_config_for_entry(
     cfg.worker_no = worker_no(&ctx.worker_id);
     cfg.job_id = job_id;
     cfg.lease_ttl = s.lease_ttl;
-    cfg.checkpoint_interval = s.checkpoint_interval;
+    cfg.checkpoint_interval = tuning
+        .and_then(|t| t.checkpoint_interval())
+        .unwrap_or(s.checkpoint_interval);
     cfg.hole_suspect_after = entry.map_or(s.hole_suspect_after, |e| e.hole_suspect_after(s));
     cfg.parallel_split_threshold = s.parallel_split_threshold;
     cfg.parallel_split_size = s.parallel_split_size.max(1);
@@ -235,6 +237,19 @@ pub struct CdcHandle {
     /// Poll interval and idle-backoff ceiling in ms; follow the table's tuning while running.
     poll_ms: AtomicU64,
     poll_max_ms: AtomicU64,
+    /// Periodic checkpoint interval in ms; follows the table's tuning while running.
+    checkpoint_interval_ms: AtomicU64,
+}
+
+/// Effective periodic checkpoint interval of a stream: the table's tuning, else the worker
+/// setting (`DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS`, default 5 s).
+pub(crate) fn resolve_checkpoint_interval(
+    settings: &PipelineSettings,
+    tuning: &dse_core::TableTuning,
+) -> Duration {
+    tuning
+        .checkpoint_interval()
+        .unwrap_or(settings.checkpoint_interval)
 }
 
 /// Poll interval and idle-backoff ceiling of a stream, in ms: the table's tuning, else the job
@@ -315,6 +330,9 @@ impl CdcHandle {
             )));
         }
         let poll = resolve_poll_ms(&ctx.settings, &params, &entry.tuning);
+        let cp_interval_ms =
+            u64::try_from(resolve_checkpoint_interval(&ctx.settings, &entry.tuning).as_millis())
+                .unwrap_or(u64::MAX);
         let handle = Arc::new(Self {
             ctx: ctx.clone(),
             table: table.to_string(),
@@ -335,6 +353,7 @@ impl CdcHandle {
             reinit_alerted: AtomicBool::new(false),
             poll_ms: AtomicU64::new(poll.0),
             poll_max_ms: AtomicU64::new(poll.1),
+            checkpoint_interval_ms: AtomicU64::new(cp_interval_ms),
         });
         let running = handle.start_job(&entry).await?;
         *handle.job.lock().await = Some(running);
@@ -381,6 +400,12 @@ impl CdcHandle {
     /// The idle-backoff ceiling of a quiet stream (never below the poll interval).
     pub(crate) fn idle_ceiling(&self) -> Duration {
         Duration::from_millis(self.poll_max_ms.load(Ordering::Relaxed)).max(self.poll_interval())
+    }
+
+    /// The effective periodic checkpoint interval of the running stream (follows
+    /// `TableTuning::checkpoint_interval_secs` live without a restart).
+    pub fn checkpoint_interval(&self) -> Duration {
+        Duration::from_millis(self.checkpoint_interval_ms.load(Ordering::Relaxed))
     }
 
     /// Start a job from the saved checkpoint with `entry` (the refreshed registry entry).
@@ -536,6 +561,19 @@ impl CdcHandle {
         let ceiling_changed = self.poll_max_ms.swap(ceiling, Ordering::Relaxed) != ceiling;
         if base_changed || ceiling_changed {
             tracing::info!(table = %self.table, poll_ms = base, poll_max_ms = ceiling, "poll interval changed");
+        }
+        // The checkpoint interval applies live to the running job and idle coverage save, without a restart.
+        let cp_interval = resolve_checkpoint_interval(&self.ctx.settings, &configured.tuning);
+        let cp_ms = u64::try_from(cp_interval.as_millis()).unwrap_or(u64::MAX);
+        if self.checkpoint_interval_ms.swap(cp_ms, Ordering::Relaxed) != cp_ms {
+            if let Some(r) = self.job.lock().await.as_mut() {
+                r.job.set_checkpoint_interval(cp_interval);
+            }
+            tracing::info!(
+                table = %self.table,
+                checkpoint_interval_ms = cp_ms,
+                "checkpoint interval changed"
+            );
         }
         let capture_changed = configured.cdc_capture != running.0;
         let flush_changed = (configured.tuning.max_rows, configured.tuning.max_bytes) != running.1;
@@ -714,7 +752,7 @@ impl CdcHandle {
                 // A quiet table saves no checkpoints: move the persisted coverage forward
                 // with an explicit save every `checkpoint_interval`.
                 let persisted = r.job.saved_coverage_ms();
-                let interval = ms(self.ctx.settings.checkpoint_interval);
+                let interval = ms(self.checkpoint_interval());
                 let stale = r.job.coverage_ms().is_some_and(|c| {
                     persisted.is_none_or(|p| c.saturating_sub(p) >= interval.max(1))
                 });

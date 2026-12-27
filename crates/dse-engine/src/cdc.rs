@@ -446,6 +446,16 @@ impl CdcStreamJob {
         &self.cfg.table
     }
 
+    /// Update the periodic checkpoint persistence interval on a running stream without a restart.
+    pub fn set_checkpoint_interval(&mut self, interval: Duration) {
+        self.cfg.checkpoint_interval = interval;
+    }
+
+    /// Current periodic checkpoint persistence interval of this stream.
+    pub fn checkpoint_interval(&self) -> Duration {
+        self.cfg.checkpoint_interval
+    }
+
     /// The SwitchSource hole range still waiting to be closed (Q56), if any.
     pub fn switch_hole(&self) -> Option<SwitchHoleRange> {
         self.switch_hole

@@ -206,6 +206,12 @@ const ROUTES: &[RouteCase] = &[
         Perm::Operate,
         &[("expected_version", "$V_TABLE")],
     ),
+    form(
+        "/tables/{name}/checkpoint/adjust",
+        "/tables/lot_hist/checkpoint/adjust",
+        Perm::Operate,
+        &[("high_watermark", "50"), ("reason", "acceptance")],
+    ),
     page("/tables/{name}/meta", "/tables/lot_hist/meta", Perm::Any),
     form(
         "/tables/{name}/meta/preview",

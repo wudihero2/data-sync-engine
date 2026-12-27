@@ -24,7 +24,7 @@ use crate::web::AppState;
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, Utc};
@@ -47,9 +47,19 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/v1/sources/{name}", get(api_sources_show))
         .route(
             "/api/v1/tables",
-            get(api_tables_list).post(api_tables_create),
+            get(api_tables_list)
+                .post(api_tables_create)
+                .put(api_tables_create),
         )
         .route("/api/v1/tables/{name}", get(api_tables_show))
+        .route(
+            "/api/v1/tables/{name}/checkpoint",
+            get(api_tables_checkpoint_show),
+        )
+        .route(
+            "/api/v1/tables/{name}/checkpoint/adjust",
+            post(api_tables_checkpoint_adjust),
+        )
         .route(
             "/api/v1/tables/{name}/identity-change",
             post(api_table_identity_change),
@@ -64,7 +74,10 @@ pub fn api_router() -> Router<AppState> {
             "/api/v1/tables/{name}/cdc-capture",
             post(api_tables_cdc_capture),
         )
-        .route("/api/v1/tables/{name}/tuning", post(api_tables_tuning))
+        .route(
+            "/api/v1/tables/{name}/tuning",
+            post(api_tables_tuning).patch(api_tables_tuning),
+        )
         .route(
             "/api/v1/tables/{name}/migrate-plan",
             get(api_tables_migrate_plan),
@@ -858,6 +871,43 @@ pub struct ApiMetaTableResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiRestoreBackupRequest {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiTableCheckpointResponse {
+    pub table: String,
+    pub sync_mode: String,
+    pub capture_mode: dse_core::CdcCaptureMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_interval_secs: Option<u64>,
+    pub effective_checkpoint_interval_secs: u64,
+    pub summary: ApiCheckpointStatus,
+    pub high_watermark: u64,
+    pub epoch: u32,
+    pub last_batch_id: u64,
+    pub applied_batch_id: u64,
+    pub open_holes: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_capture: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incr_watermark: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ApiAdjustCheckpointRequest {
+    #[serde(default)]
+    pub high_watermark: Option<i64>,
+    #[serde(default)]
+    pub time_coverage_ms: Option<i64>,
+    #[serde(default)]
+    pub incr_watermark: Option<String>,
+    #[serde(default)]
+    pub clear_paused: bool,
     pub reason: String,
 }
 
@@ -3002,6 +3052,143 @@ async fn api_meta_table_add_missing_submit(
     }
 }
 
+/// Inspect a table's current checkpoint state and effective checkpoint interval (Viewer+ RBAC).
+async fn api_tables_checkpoint_show(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let auth =
+        match require_api_auth(&state, &headers, "GET", "/api/v1/tables/{name}/checkpoint").await {
+            Ok(u) => u,
+            Err(resp) => return resp,
+        };
+    let _ = auth;
+    let table = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v.item,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let cp = match state.state_store.load(&table.name).await {
+        Ok(cp) => cp,
+        Err(e) => return map_core_error(e),
+    };
+    let suspect_ms = state.config_repo.hole_suspect_after_ms(&table.source).await;
+    let summary = CheckpointSummary::from_checkpoint(cp.as_ref(), Utc::now(), suspect_ms);
+    let raw_state = cp.as_ref().map(|c| &c.state);
+    let open_holes = raw_state
+        .and_then(|s| s.get("holes"))
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let coverage_ms = raw_state
+        .and_then(|s| s.get("coverage_ms"))
+        .and_then(Value::as_i64);
+    let time_capture = raw_state.and_then(|s| s.get("time_capture")).cloned();
+    let incr_watermark = raw_state
+        .and_then(|s| s.get("incr_watermark_ms"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    let paused_reason = time_capture
+        .as_ref()
+        .and_then(|tc| tc.get("paused_reason"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    let capture_mode = if table.is_time_capture() {
+        dse_core::CdcCaptureMode::Time
+    } else {
+        summary.capture_mode
+    };
+    let resp = ApiTableCheckpointResponse {
+        table: table.name.clone(),
+        sync_mode: table.mode.clone(),
+        capture_mode,
+        checkpoint_interval_secs: table.tuning.checkpoint_interval_secs,
+        effective_checkpoint_interval_secs: table.tuning.checkpoint_interval_secs.unwrap_or(5),
+        high_watermark: summary.high_watermark,
+        epoch: summary.epoch,
+        last_batch_id: summary.last_batch_id,
+        applied_batch_id: summary.applied_batch_id,
+        summary: ApiCheckpointStatus::from(summary),
+        open_holes,
+        coverage_ms,
+        time_capture,
+        incr_watermark,
+        paused_reason,
+    };
+    (StatusCode::OK, Json(resp)).into_response()
+}
+
+/// Request a two-person approval to manually adjust a table's checkpoint position (Operator+ RBAC).
+async fn api_tables_checkpoint_adjust(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<ApiAdjustCheckpointRequest>,
+) -> Response {
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        "POST",
+        "/api/v1/tables/{name}/checkpoint/adjust",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+        return resp;
+    }
+    if let Err(resp) = require_self_minted(&auth) {
+        return resp;
+    }
+    let table = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v.item,
+        Ok(None) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("table '{name}' not found"),
+            );
+        }
+        Err(e) => return map_core_error(e),
+    };
+    let adj = dse_jobs::AdjustCheckpointParams {
+        high_watermark: body.high_watermark,
+        time_coverage_ms: body.time_coverage_ms,
+        incr_watermark: body.incr_watermark,
+        clear_paused: body.clear_paused,
+    };
+    let params = match serde_json::to_value(&adj) {
+        Ok(v) => v,
+        Err(e) => return map_core_error(Error::Backend(e.to_string())),
+    };
+    if let Err(e) = crate::approval::validate_adjust_checkpoint_params(Some(&table), &params) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_input", e.to_string());
+    }
+    match state
+        .approvals
+        .request(
+            &auth.username,
+            auth.role,
+            DangerousAction::AdjustCheckpoint,
+            &table.name,
+            params,
+            &body.reason,
+        )
+        .await
+    {
+        Ok(req) => (StatusCode::CREATED, Json::<ApprovalRequest>(req)).into_response(),
+        Err(e) => map_core_error(e),
+    }
+}
+
 /// Request a two-person approval to swap the table's retained DataInit/Full backup back
 /// (`RestoreBackup`, runbook 2.1.1). The worker takes the write gate, swaps, replays the log
 /// batches applied after the original swap and refuses when the backup is gone or the log was
@@ -3742,14 +3929,21 @@ async fn api_tables_cdc_capture(
 async fn api_tables_tuning(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    method: Method,
     headers: HeaderMap,
     Json(body): Json<dse_core::TableTuning>,
 ) -> Response {
-    let auth =
-        match require_api_auth(&state, &headers, "POST", "/api/v1/tables/{name}/tuning").await {
-            Ok(u) => u,
-            Err(resp) => return resp,
-        };
+    let auth = match require_api_auth(
+        &state,
+        &headers,
+        method.as_str(),
+        "/api/v1/tables/{name}/tuning",
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
     if let Err(resp) = require_api_perm(auth.role.can_operate()) {
         return resp;
     }

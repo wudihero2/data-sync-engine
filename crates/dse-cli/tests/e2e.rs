@@ -2326,12 +2326,67 @@ async fn e2e_tables_tuning_merges_validates_and_is_operator_only() {
 
     let (code, _, err) = run(
         oper.clone(),
-        vec!["--poll-interval-ms", "1000", "--max-rows", "5000"],
+        vec![
+            "--poll-interval-ms",
+            "1000",
+            "--max-rows",
+            "5000",
+            "--checkpoint-interval-secs",
+            "15",
+        ],
     )
     .await;
     assert_eq!(code, EXIT_OK, "{err}");
     let t = stored().await.item.tuning;
-    assert_eq!((t.poll_interval_ms, t.max_rows), (Some(1000), Some(5000)));
+    assert_eq!(
+        (t.poll_interval_ms, t.max_rows, t.checkpoint_interval_secs),
+        (Some(1000), Some(5000), Some(15))
+    );
+
+    // `dse tables checkpoint show` & `dse tables checkpoint adjust`.
+    let base_url = srv.base_url.clone();
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &base_url,
+            "--json",
+            "tables",
+            "checkpoint",
+            "show",
+            "lot_hist",
+        ],
+        Some(&viewer),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let cp_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(cp_json["table"], "lot_hist");
+    assert_eq!(cp_json["effective_checkpoint_interval_secs"], 15);
+
+    let (code, out, err) = run_cli(
+        &[
+            "dse",
+            "--server",
+            &base_url,
+            "--json",
+            "tables",
+            "checkpoint",
+            "adjust",
+            "lot_hist",
+            "--high-watermark",
+            "42",
+            "--reason",
+            "cli test adjust",
+        ],
+        Some(&oper),
+    )
+    .await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let appr_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(appr_json["action"], "AdjustCheckpoint");
+    assert_eq!(appr_json["status"], "Pending");
+    assert_eq!(appr_json["params"]["high_watermark"], 42);
 
     // Fields not given keep their value.
     let (code, _, err) = run(

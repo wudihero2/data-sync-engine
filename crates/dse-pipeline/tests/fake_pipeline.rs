@@ -1202,6 +1202,258 @@ async fn changed_poll_interval_takes_effect_without_a_restart() {
     stream.shutdown(&ctx).await.unwrap();
 }
 
+/// A changed `checkpoint_interval_secs` takes effect live on the running `CdcHandle` and
+/// `CdcStreamJob` without restarting the stream (`config_restarts() == 0`).
+#[tokio::test]
+async fn changed_checkpoint_interval_takes_effect_without_a_restart() {
+    let h = harness();
+    let watch = Arc::new(TuningWatch(std::sync::Mutex::new(dse_core::TableTuning {
+        checkpoint_interval_secs: Some(3),
+        ..Default::default()
+    })));
+    tuned(&h, |t| *t = watch.0.lock().unwrap().clone());
+    let mut ctx = h.ctx.clone().with_config_watch(watch.clone() as _);
+    ctx.settings.config_watch_interval = Duration::ZERO;
+    let stream = CdcHandle::start(&ctx, T, CdcStreamParams::default(), 1)
+        .await
+        .unwrap();
+    assert_eq!(stream.checkpoint_interval(), Duration::from_secs(3));
+    assert_eq!(
+        stream.lock().await.as_ref().unwrap().checkpoint_interval(),
+        Duration::from_secs(3)
+    );
+
+    // Update checkpoint_interval_secs to 120 s; next step applies it live without restarting.
+    *watch.0.lock().unwrap() = dse_core::TableTuning {
+        checkpoint_interval_secs: Some(120),
+        ..Default::default()
+    };
+    stream.step().await.unwrap();
+    assert_eq!(stream.checkpoint_interval(), Duration::from_secs(120));
+    assert_eq!(
+        stream.lock().await.as_ref().unwrap().checkpoint_interval(),
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        stream.config_restarts(),
+        0,
+        "checkpoint_interval_secs hot-reload must not restart the stream"
+    );
+
+    // Clearing it falls back to worker default (`ctx.settings.checkpoint_interval`).
+    *watch.0.lock().unwrap() = dse_core::TableTuning::default();
+    stream.step().await.unwrap();
+    assert_eq!(
+        stream.checkpoint_interval(),
+        ctx.settings.checkpoint_interval
+    );
+    assert_eq!(stream.config_restarts(), 0);
+    stream.shutdown(&ctx).await.unwrap();
+}
+
+/// Fenced `AdjustCheckpoint` execution for serial CDC (`high_watermark`), time-capture CDC
+/// (`time_coverage_ms` + `clear_paused`), and `batch_incr` (`incr_watermark`), plus mode-mismatch
+/// rejection and preservation of `epoch` / `applied_batch_id`.
+#[tokio::test]
+async fn adjust_checkpoint_serial_time_batch_incr_and_mode_mismatch() {
+    use dse_core::time_capture::{PauseReason, TimeCaptureState};
+    use dse_core::traits::Checkpoint;
+    use dse_engine::TableCheckpointState;
+    use dse_engine::checkpoint::SavedHole;
+    use dse_jobs::{AdjustCheckpointParams, JobAction, JobSpec};
+    use dse_pipeline::{SyncMode, run_job};
+
+    // 1. Serial CDC: trims holes above new hw, preserves epoch and applied_batch_id.
+    let h = harness();
+    let initial = TableCheckpointState {
+        source_name: "MFGA".into(),
+        epoch: 3,
+        hw: 500,
+        holes: vec![
+            SavedHole {
+                start: 100,
+                end: 120,
+                first_seen_ms: 1000,
+            },
+            SavedHole {
+                start: 180,
+                end: 250,
+                first_seen_ms: 2000,
+            },
+            SavedHole {
+                start: 300,
+                end: 400,
+                first_seen_ms: 3000,
+            },
+        ],
+        last_batch_id: 90,
+        applied_batch_id: 88,
+        rewind_apply_barrier: Some(450),
+        ..Default::default()
+    };
+    h.ctx
+        .state
+        .save_batch(&[Checkpoint {
+            table: T.into(),
+            token: 1,
+            state: initial.to_json().unwrap(),
+        }])
+        .await
+        .unwrap();
+
+    // Mode-mismatch: time_coverage_ms and incr_watermark rejected on serial CDC table.
+    let bad_time = JobSpec::new(
+        T,
+        JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+            time_coverage_ms: Some(1_700_000_000_000),
+            ..Default::default()
+        }),
+    )
+    .with_approval_id(10);
+    assert!(run_job(&h.ctx, &bad_time, 100).await.is_err());
+
+    let bad_incr = JobSpec::new(
+        T,
+        JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+            incr_watermark: Some("1000".into()),
+            ..Default::default()
+        }),
+    )
+    .with_approval_id(11);
+    assert!(run_job(&h.ctx, &bad_incr, 101).await.is_err());
+
+    // Valid serial adjustment: hw 500 -> 200.
+    let ok_serial = JobSpec::new(
+        T,
+        JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+            high_watermark: Some(200),
+            ..Default::default()
+        }),
+    )
+    .with_approval_id(12);
+    run_job(&h.ctx, &ok_serial, 102).await.unwrap();
+    let cp = h.ctx.checkpoint(T).await.unwrap();
+    assert_eq!(cp.hw, 200);
+    assert_eq!(cp.epoch, 3, "epoch must be preserved");
+    assert_eq!(cp.last_batch_id, 90, "last_batch_id must be preserved");
+    assert_eq!(
+        cp.applied_batch_id, 88,
+        "applied_batch_id must be preserved"
+    );
+    assert_eq!(cp.rewind_apply_barrier, None);
+    // Hole 100..=120 stays; 180..=250 clamped to 180..=200; 300..=400 dropped.
+    assert_eq!(cp.holes.len(), 2);
+    assert_eq!((cp.holes[0].start, cp.holes[0].end), (100, 120));
+    assert_eq!((cp.holes[1].start, cp.holes[1].end), (180, 200));
+
+    // 2. Time-capture CDC: sets coverage_ms & hw_ts_micros, clears ledger buckets >= cutoff, clears paused_reason.
+    let h_time = harness();
+    {
+        let mut e = h_time.ctx.table(T).unwrap();
+        e.cdc_capture = dse_core::CdcCaptureSpec::time();
+        Arc::make_mut(&mut e.ddl.binding.schema).capture_mode = dse_core::CdcCaptureMode::Time;
+        h_time.ctx.put_table(e).unwrap();
+    }
+    let b1 = 1_700_000_040_000_000i64; // 1700000040s (aligned to 60s? let's use exact multiples of 60_000_000)
+    let bucket_min = 60_000_000i64;
+    let t0 = 1_700_000_040_000_000i64 / bucket_min * bucket_min;
+    let b_before = t0 - bucket_min;
+    let b_at = t0;
+    let b_after = t0 + bucket_min;
+    let _ = b1;
+    let mut tc = TimeCaptureState::new(b_after + 30_000_000);
+    tc.ledger.insert(b_before, 10);
+    tc.ledger.insert(b_at, 20);
+    tc.ledger.insert(b_after, 30);
+    tc.paused_reason = Some(PauseReason::ClockSteppedBack {
+        hw_ts_micros: b_after,
+        db_now_micros: b_before,
+    });
+    let time_cp = TableCheckpointState {
+        source_name: "MFGA".into(),
+        epoch: 2,
+        last_batch_id: 50,
+        applied_batch_id: 50,
+        coverage_ms: Some((b_after + 30_000_000) / 1000),
+        time_capture: Some(tc),
+        ..Default::default()
+    };
+    h_time
+        .ctx
+        .state
+        .save_batch(&[Checkpoint {
+            table: T.into(),
+            token: 1,
+            state: time_cp.to_json().unwrap(),
+        }])
+        .await
+        .unwrap();
+
+    // Serial hw rejected on time-capture table.
+    let bad_hw = JobSpec::new(
+        T,
+        JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+            high_watermark: Some(10),
+            ..Default::default()
+        }),
+    )
+    .with_approval_id(13);
+    assert!(run_job(&h_time.ctx, &bad_hw, 103).await.is_err());
+
+    let target_ms = (b_at + 15_000_000) / 1000;
+    let ok_time = JobSpec::new(
+        T,
+        JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+            time_coverage_ms: Some(target_ms),
+            clear_paused: true,
+            ..Default::default()
+        }),
+    )
+    .with_approval_id(14);
+    run_job(&h_time.ctx, &ok_time, 104).await.unwrap();
+    let cp_t = h_time.ctx.checkpoint(T).await.unwrap();
+    assert_eq!(cp_t.epoch, 2);
+    assert_eq!(cp_t.applied_batch_id, 50);
+    assert_eq!(cp_t.coverage_ms, Some(target_ms));
+    let tc_after = cp_t.time_capture.unwrap();
+    assert_eq!(tc_after.hw_ts_micros, target_ms * 1000);
+    assert_eq!(tc_after.paused_reason, None);
+    assert!(tc_after.ledger.contains_key(&b_before));
+    assert!(!tc_after.ledger.contains_key(&b_at));
+    assert!(!tc_after.ledger.contains_key(&b_after));
+
+    // 3. BatchIncr: sets incr_watermark_ms and rejects high_watermark.
+    let h_incr = harness();
+    {
+        let mut e = h_incr.ctx.table(T).unwrap();
+        e.mode = SyncMode::Incremental {
+            watermark_column: "UPDATED_AT".into(),
+        };
+        h_incr.ctx.put_table(e).unwrap();
+    }
+    let bad_hw_incr = JobSpec::new(
+        T,
+        JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+            high_watermark: Some(10),
+            ..Default::default()
+        }),
+    )
+    .with_approval_id(15);
+    assert!(run_job(&h_incr.ctx, &bad_hw_incr, 105).await.is_err());
+
+    let ok_incr = JobSpec::new(
+        T,
+        JobAction::AdjustCheckpoint(AdjustCheckpointParams {
+            incr_watermark: Some("2026-06-01T00:00:00Z".into()),
+            ..Default::default()
+        }),
+    )
+    .with_approval_id(16);
+    run_job(&h_incr.ctx, &ok_incr, 106).await.unwrap();
+    let cp_i = h_incr.ctx.checkpoint(T).await.unwrap();
+    assert_eq!(cp_i.incr_watermark_ms, Some(1_780_272_000_000));
+}
+
 fn reinit_marker(state: dse_core::identity::ReinitState) -> dse_core::identity::ReinitRequired {
     dse_core::identity::ReinitRequired {
         state,

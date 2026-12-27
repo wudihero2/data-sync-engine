@@ -353,6 +353,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tables/{name}/edit", post(tables_edit))
         .route("/tables/{name}/pause", post(tables_pause))
         .route("/tables/{name}/resume", post(tables_resume))
+        .route(
+            "/tables/{name}/checkpoint/adjust",
+            post(tables_checkpoint_adjust),
+        )
         .route("/tables/{name}/meta", get(table_meta_page))
         .route("/tables/{name}/meta/preview", post(table_meta_preview))
         .route("/tables/{name}/meta/rename", post(table_meta_rename_submit))
@@ -1556,6 +1560,13 @@ struct TableRowView {
     group_commit: String,
     two_phase_commit: bool,
     max_wait_ms: String,
+    checkpoint_interval_secs: String,
+    checkpoint_summary: String,
+    checkpoint_hw: u64,
+    checkpoint_time_ms: String,
+    checkpoint_incr: String,
+    checkpoint_paused: bool,
+    is_batch_incr: bool,
     tuning: Vec<TuningFieldView>,
     raw_partition_column: String,
     raw_partition_granularity: String,
@@ -1593,8 +1604,54 @@ async fn render_tables_page(
 ) -> Response {
     let nav = build_nav(state, auth).await;
     let rows = state.config_repo.list_tables().await.unwrap_or_default();
+    let now = Utc::now();
+    let suspect_by_source = state.config_repo.hole_suspect_after_by_source().await;
     let mut items = Vec::with_capacity(rows.len());
     for (idx, v) in rows.into_iter().enumerate() {
+        let cp = state.state_store.load(&v.item.name).await.ok().flatten();
+        let suspect_ms = suspect_by_source
+            .get(&v.item.source)
+            .copied()
+            .unwrap_or(DEFAULT_HOLE_SUSPECT_AFTER_MS);
+        let cp_sum = CheckpointSummary::from_checkpoint(cp.as_ref(), now, suspect_ms);
+        let raw_incr = cp
+            .as_ref()
+            .and_then(|c| c.state.get("incr_watermark_ms"))
+            .and_then(Value::as_i64);
+        let raw_cov_ms = cp
+            .as_ref()
+            .and_then(|c| c.state.get("coverage_ms"))
+            .and_then(Value::as_i64)
+            .or_else(|| cp_sum.hw_ts_micros.map(|us| us / 1000));
+        let is_batch_incr = v.item.mode == "batch_incr";
+        let effective_cp_secs = v.item.tuning.checkpoint_interval_secs.unwrap_or(5);
+        let cp_interval_str = v
+            .item
+            .tuning
+            .checkpoint_interval_secs
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let checkpoint_summary = if !cp_sum.has_checkpoint {
+            format!("— ({effective_cp_secs}s)")
+        } else if is_batch_incr {
+            format!(
+                "wm={} ({effective_cp_secs}s)",
+                raw_incr
+                    .map(|w| w.to_string())
+                    .unwrap_or_else(|| "-".into())
+            )
+        } else if v.item.is_time_capture() || cp_sum.capture_mode == dse_core::CdcCaptureMode::Time
+        {
+            format!(
+                "ts={} ({effective_cp_secs}s)",
+                cp_sum.hw_ts_display.as_deref().unwrap_or("-")
+            )
+        } else {
+            format!(
+                "hw={} e{} ({effective_cp_secs}s)",
+                cp_sum.high_watermark, cp_sum.epoch
+            )
+        };
         let bs = state
             .config_repo
             .get_table_bootstrap(&v.item.name)
@@ -1650,6 +1707,13 @@ async fn render_tables_page(
                 .max_wait_ms
                 .map(|ms| ms.to_string())
                 .unwrap_or_default(),
+            checkpoint_interval_secs: cp_interval_str,
+            checkpoint_summary,
+            checkpoint_hw: cp_sum.high_watermark,
+            checkpoint_time_ms: raw_cov_ms.map(|m| m.to_string()).unwrap_or_default(),
+            checkpoint_incr: raw_incr.map(|w| w.to_string()).unwrap_or_default(),
+            checkpoint_paused: cp_sum.time_paused_reason.is_some(),
+            is_batch_incr,
             tuning: tuning_fields(&v.item.tuning),
             raw_partition_column,
             raw_partition_granularity,
@@ -1801,6 +1865,8 @@ struct TuningForm {
     incr_safety_secs: Option<String>,
     #[serde(default)]
     incr_overlap_units: Option<String>,
+    #[serde(default)]
+    checkpoint_interval_secs: Option<String>,
 }
 
 impl TuningForm {
@@ -1818,9 +1884,181 @@ impl TuningForm {
             incr_overlap_secs: parse_opt_u64("incr_overlap_secs", self.incr_overlap_secs)?,
             incr_safety_secs: parse_opt_u64("incr_safety_secs", self.incr_safety_secs)?,
             incr_overlap_units: parse_opt_u64("incr_overlap_units", self.incr_overlap_units)?,
+            checkpoint_interval_secs: parse_opt_u64(
+                "checkpoint_interval_secs",
+                self.checkpoint_interval_secs,
+            )?,
         };
         t.validate()?;
         Ok(t)
+    }
+}
+
+#[derive(Deserialize)]
+struct TableAdjustCheckpointForm {
+    #[serde(default)]
+    _csrf: String,
+    #[serde(default)]
+    high_watermark: Option<String>,
+    #[serde(default)]
+    time_coverage_ms: Option<String>,
+    #[serde(default)]
+    incr_watermark: Option<String>,
+    #[serde(default)]
+    clear_paused: Option<String>,
+    #[serde(default)]
+    reason: String,
+}
+
+async fn tables_checkpoint_adjust(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<TableAdjustCheckpointForm>,
+) -> Response {
+    let t = detect_lang(&headers).strings();
+    let auth = match require_auth(&state, &headers).await {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_permission(auth.role.can_operate(), t) {
+        return resp;
+    }
+    if let Err(resp) = check_csrf(&auth.session.csrf_token, &form._csrf) {
+        return resp;
+    }
+    let table = match state.config_repo.get_table(&name).await {
+        Ok(Some(v)) => v.item,
+        Ok(None) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::NOT_FOUND,
+                Some(format!("table '{name}' not found")),
+                None,
+            )
+            .await;
+        }
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let parse_opt_i64 = |field: &str, raw: Option<String>| -> dse_core::Result<Option<i64>> {
+        match opt_non_empty(raw) {
+            None => Ok(None),
+            Some(s) => s.parse::<i64>().map(Some).map_err(|_| {
+                Error::InvalidInput(format!("{field} must be an integer (got '{s}')"))
+            }),
+        }
+    };
+    let hw = match parse_opt_i64("high_watermark", form.high_watermark) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let tc_ms = match parse_opt_i64("time_coverage_ms", form.time_coverage_ms) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    let adj = dse_jobs::AdjustCheckpointParams {
+        high_watermark: hw,
+        time_coverage_ms: tc_ms,
+        incr_watermark: opt_non_empty(form.incr_watermark),
+        clear_paused: form.clear_paused.as_deref() == Some("true"),
+    };
+    let params = match serde_json::to_value(&adj) {
+        Ok(v) => v,
+        Err(e) => {
+            return render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Some(e.to_string()),
+                None,
+            )
+            .await;
+        }
+    };
+    if let Err(e) = crate::approval::validate_adjust_checkpoint_params(Some(&table), &params) {
+        return render_tables_page(
+            &state,
+            &auth,
+            t,
+            StatusCode::BAD_REQUEST,
+            Some(e.to_string()),
+            None,
+        )
+        .await;
+    }
+    match state
+        .approvals
+        .request(
+            &auth.session.username,
+            auth.role,
+            DangerousAction::AdjustCheckpoint,
+            &table.name,
+            params,
+            &form.reason,
+        )
+        .await
+    {
+        Ok(req) => {
+            render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::CREATED,
+                None,
+                Some(format!(
+                    "{}: #{} ({} on {})",
+                    t.tbl_adjust_checkpoint,
+                    req.id,
+                    req.action.as_str(),
+                    req.target_table
+                )),
+            )
+            .await
+        }
+        Err(e) => {
+            render_tables_page(
+                &state,
+                &auth,
+                t,
+                StatusCode::BAD_REQUEST,
+                Some(e.to_string()),
+                None,
+            )
+            .await
+        }
     }
 }
 
@@ -3757,6 +3995,8 @@ struct ApprovalRowView {
     self_requested: bool,
     /// Server-computed Doris purge plan (empty for other requests).
     purge_plan: String,
+    /// Human-readable checkpoint adjustment details (empty for other actions).
+    checkpoint_preview: String,
 }
 
 #[derive(Template)]
@@ -3829,36 +4069,44 @@ async fn render_approvals_page_at(
         None
     };
     let can_approve = auth.role.can_approve();
-    let items = rows
-        .into_iter()
-        .map(|r| {
-            let status_css = match r.status {
-                ApprovalStatus::Pending => "pending",
-                ApprovalStatus::ApprovedExecuted | ApprovalStatus::EmergencyExecuted => "succeeded",
-                ApprovalStatus::Rejected => "rejected",
-                ApprovalStatus::Expired => "expired",
-            };
-            let self_requested =
-                r.status == ApprovalStatus::Pending && r.requested_by == auth.session.username;
-            let can_decide = can_approve && r.status == ApprovalStatus::Pending && !self_requested;
-            ApprovalRowView {
-                id: r.id,
-                action: r.action.as_str(),
-                target_table: r.target_table,
-                requested_by: r.requested_by,
-                decided_by: r.decided_by.unwrap_or_else(|| "-".into()),
-                reason: r.reason,
-                status: r.status.as_str(),
-                status_css,
-                emergency: r.emergency,
-                can_decide,
-                self_requested,
-                purge_plan: crate::purge_preview::stored_preview(&r.params)
-                    .map(|c| c.render_text())
-                    .unwrap_or_default(),
-            }
-        })
-        .collect();
+    let now = Utc::now();
+    let mut items = Vec::with_capacity(rows.len());
+    for r in rows {
+        let status_css = match r.status {
+            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::ApprovedExecuted | ApprovalStatus::EmergencyExecuted => "succeeded",
+            ApprovalStatus::Rejected => "rejected",
+            ApprovalStatus::Expired => "expired",
+        };
+        let self_requested =
+            r.status == ApprovalStatus::Pending && r.requested_by == auth.session.username;
+        let can_decide = can_approve && r.status == ApprovalStatus::Pending && !self_requested;
+        let checkpoint_preview = if r.action == DangerousAction::AdjustCheckpoint {
+            let cp = state.state_store.load(&r.target_table).await.ok().flatten();
+            let sum =
+                CheckpointSummary::from_checkpoint(cp.as_ref(), now, DEFAULT_HOLE_SUSPECT_AFTER_MS);
+            crate::approval::format_adjust_checkpoint_summary(&r.params, Some(&sum))
+        } else {
+            String::new()
+        };
+        items.push(ApprovalRowView {
+            id: r.id,
+            action: r.action.as_str(),
+            target_table: r.target_table,
+            requested_by: r.requested_by,
+            decided_by: r.decided_by.unwrap_or_else(|| "-".into()),
+            reason: r.reason,
+            status: r.status.as_str(),
+            status_css,
+            emergency: r.emergency,
+            can_decide,
+            self_requested,
+            purge_plan: crate::purge_preview::stored_preview(&r.params)
+                .map(|c| c.render_text())
+                .unwrap_or_default(),
+            checkpoint_preview,
+        });
+    }
     let tmpl = ApprovalsTemplate {
         t,
         nav: Some(nav),

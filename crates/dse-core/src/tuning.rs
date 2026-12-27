@@ -24,6 +24,9 @@ pub const MAX_INCR_SAFETY_SECS: u64 = 3600;
 pub const MAX_INCR_OVERLAP_UNITS: u64 = 999_999_999_999_999_999;
 pub const MIN_HOLE_SUSPECT_AFTER_SECS: u64 = 60;
 pub const MAX_HOLE_SUSPECT_AFTER_SECS: u64 = 7 * 24 * 3600;
+/// Bounds for per-table CDC checkpoint persistence interval (1 s ..= 1 h).
+pub const MIN_CHECKPOINT_INTERVAL_SECS: u64 = 1;
+pub const MAX_CHECKPOINT_INTERVAL_SECS: u64 = 3600;
 
 /// Snapshot chunk-boundary method of a table (design 7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +89,11 @@ pub struct TableTuning {
     /// `accept_late_commit_risk` (design 6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incr_overlap_units: Option<u64>,
+    /// Periodic CDC checkpoint persistence interval in seconds (`1..=3600`; `None` inherits
+    /// the worker default `DSE_PIPELINE_CHECKPOINT_INTERVAL_SECS` / 5 s). Applied by a
+    /// running stream without a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_interval_secs: Option<u64>,
 }
 
 fn range(name: &str, v: Option<u64>, lo: u64, hi: u64) -> Result<()> {
@@ -148,6 +156,12 @@ impl TableTuning {
             1,
             MAX_INCR_OVERLAP_UNITS,
         )?;
+        range(
+            "checkpoint_interval_secs",
+            self.checkpoint_interval_secs,
+            MIN_CHECKPOINT_INTERVAL_SECS,
+            MAX_CHECKPOINT_INTERVAL_SECS,
+        )?;
         if let Some(c) = &self.chunk_column {
             let ok = !c.is_empty()
                 && c.len() <= 128
@@ -176,6 +190,9 @@ impl TableTuning {
     }
     pub fn incr_safety_buffer(&self) -> Option<Duration> {
         self.incr_safety_secs.map(Duration::from_secs)
+    }
+    pub fn checkpoint_interval(&self) -> Option<Duration> {
+        self.checkpoint_interval_secs.map(Duration::from_secs)
     }
 }
 
@@ -277,6 +294,14 @@ mod tests {
                 chunk_column: Some("ID".into()),
                 ..Default::default()
             },
+            TableTuning {
+                checkpoint_interval_secs: Some(0),
+                ..Default::default()
+            },
+            TableTuning {
+                checkpoint_interval_secs: Some(MAX_CHECKPOINT_INTERVAL_SECS + 1),
+                ..Default::default()
+            },
         ];
         for t in bad {
             assert!(t.validate().is_err(), "{t:?} should be rejected");
@@ -292,9 +317,20 @@ mod tests {
             incr_overlap_secs: Some(0),
             incr_safety_secs: Some(0),
             incr_overlap_units: Some(1),
+            checkpoint_interval_secs: Some(1),
         };
         ok.validate().unwrap();
         assert_eq!(ok.rewind_window(), Some(Duration::from_secs(60)));
+        assert_eq!(ok.checkpoint_interval(), Some(Duration::from_secs(1)));
+        let max_cp = TableTuning {
+            checkpoint_interval_secs: Some(MAX_CHECKPOINT_INTERVAL_SECS),
+            ..Default::default()
+        };
+        max_cp.validate().unwrap();
+        assert_eq!(
+            max_cp.checkpoint_interval(),
+            Some(Duration::from_secs(3600))
+        );
     }
 
     #[test]

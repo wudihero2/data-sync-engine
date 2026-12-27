@@ -184,6 +184,17 @@ pub enum OpRequest {
         #[serde(default)]
         to_version: Option<u64>,
     },
+    /// Manually adjust a table's checkpoint position under the enumerator lease.
+    AdjustCheckpoint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        high_watermark: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_coverage_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incr_watermark_ms: Option<i64>,
+        #[serde(default)]
+        clear_paused: bool,
+    },
 }
 
 impl OpRequest {
@@ -195,6 +206,7 @@ impl OpRequest {
             Self::RepairTimeRows { .. } => "repair_time_rows",
             Self::Reinit { .. } => "reinit",
             Self::Rename { .. } => "rename",
+            Self::AdjustCheckpoint { .. } => "adjust_checkpoint",
         }
     }
 }

@@ -113,6 +113,75 @@ pub async fn load_checkpoint_for_guard(
     })
 }
 
+/// Parse and validate `AdjustCheckpoint` params, and (when `table` is provided) verify that
+/// the requested adjustment field matches the table's sync / capture mode.
+pub fn validate_adjust_checkpoint_params(
+    table: Option<&SyncTableConfig>,
+    params: &Value,
+) -> Result<dse_jobs::AdjustCheckpointParams> {
+    let adj: dse_jobs::AdjustCheckpointParams = serde_json::from_value(params.clone())
+        .map_err(|e| Error::InvalidInput(format!("bad AdjustCheckpoint params: {e}")))?;
+    adj.validate()?;
+    if let Some(t) = table {
+        let is_time = t.is_time_capture();
+        if adj.high_watermark.is_some() && (t.mode != "cdc" || is_time) {
+            return Err(Error::InvalidInput(format!(
+                "high_watermark adjustment is only valid for serial CDC tables (table '{}' is mode='{}', time_capture={is_time})",
+                t.name, t.mode
+            )));
+        }
+        if adj.time_coverage_ms.is_some() && (t.mode != "cdc" || !is_time) {
+            return Err(Error::InvalidInput(format!(
+                "time_coverage_ms adjustment is only valid for time-capture CDC tables (table '{}' is mode='{}', time_capture={is_time})",
+                t.name, t.mode
+            )));
+        }
+        if adj.incr_watermark.is_some() && t.mode != "batch_incr" {
+            return Err(Error::InvalidInput(format!(
+                "incr_watermark adjustment is only valid for batch_incr tables (table '{}' is mode='{}')",
+                t.name, t.mode
+            )));
+        }
+    }
+    Ok(adj)
+}
+
+/// Format a human-readable summary of an `AdjustCheckpoint` request's target changes.
+pub fn format_adjust_checkpoint_summary(
+    params: &Value,
+    checkpoint: Option<&CheckpointSummary>,
+) -> String {
+    let Ok(adj) = serde_json::from_value::<dse_jobs::AdjustCheckpointParams>(params.clone()) else {
+        return params.to_string();
+    };
+    let mut parts = Vec::new();
+    if let Some(hw) = adj.high_watermark {
+        let cur = checkpoint
+            .filter(|c| c.has_checkpoint)
+            .map(|c| c.high_watermark.to_string())
+            .unwrap_or_else(|| "-".into());
+        parts.push(format!("high_watermark: {cur} → {hw}"));
+    }
+    if let Some(ms) = adj.time_coverage_ms {
+        let cur = checkpoint
+            .filter(|c| c.has_checkpoint)
+            .and_then(|c| c.hw_ts_micros.map(|us| (us / 1000).to_string()))
+            .unwrap_or_else(|| "-".into());
+        parts.push(format!("time_coverage_ms: {cur} → {ms}"));
+    }
+    if let Some(ref wm) = adj.incr_watermark {
+        let cur = params
+            .get("current_incr_watermark")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        parts.push(format!("incr_watermark: {cur} → {wm}"));
+    }
+    if adj.clear_paused {
+        parts.push("clear_paused=true".into());
+    }
+    parts.join(", ")
+}
+
 /// Parse `UpdateTableIdentity` params: `{"table": <full SyncTableConfig>, "expected_version": N,
 /// "changes": [field, ...]}`. The table must be named like the target and pass validation.
 pub fn parse_identity_params(target: &str, params: &Value) -> Result<(SyncTableConfig, u64)> {
@@ -816,6 +885,22 @@ impl ApprovalService {
                 "Rename metadata columns on {} under exclusive write gate (ALTER TABLE RENAME COLUMN + recreate raw_v + append revision); params={}",
                 target, params
             ),
+            DangerousAction::AdjustCheckpoint => {
+                validate_adjust_checkpoint_params(table_cfg, &params)?;
+                let diff = format_adjust_checkpoint_summary(&params, checkpoint);
+                format!(
+                    "Adjust checkpoint on {} (epoch={}, last_batch={}): {}",
+                    target,
+                    checkpoint
+                        .filter(|c| c.has_checkpoint)
+                        .map(|c| c.epoch.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    checkpoint_last_batch
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    diff,
+                )
+            }
         };
 
         Ok(ApprovalPreview {
@@ -863,6 +948,27 @@ impl ApprovalService {
         if action == DangerousAction::UpdateTableIdentity {
             parse_identity_params(target, &params)?;
         }
+        let mut before_audit = None;
+        if action == DangerousAction::AdjustCheckpoint {
+            let table_cfg = if let Some(ref cfg) = self.config_store {
+                cfg.get(&format!("sync_table:{target}"))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|e| serde_json::from_value::<SyncTableConfig>(e.value).ok())
+            } else {
+                None
+            };
+            validate_adjust_checkpoint_params(table_cfg.as_ref(), &params)?;
+            if let Some(ref st) = self.state_store
+                && let Ok(Some(cp)) = st.load(target).await
+            {
+                before_audit = Some(json!({
+                    "checkpoint_token": cp.token,
+                    "checkpoint_state": cp.state,
+                }));
+            }
+        }
         let params = self.attach_purge_preview(action, target, params).await?;
         let req = ApprovalRequest {
             id: 0,
@@ -893,7 +999,7 @@ impl ApprovalService {
                 role,
                 action: format!("approval.request.{}", action.as_str()),
                 target: format!("{target}#{}", saved.id),
-                before: None,
+                before: before_audit,
                 after: Some(serde_json::to_value(&saved).unwrap_or(Value::Null)),
                 result: "ok".into(),
                 emergency: false,
@@ -983,7 +1089,19 @@ impl ApprovalService {
         }
 
         // Recompute the Doris purge preview; never approve more than was shown.
-        let before = serde_json::to_value(&existing).unwrap_or(Value::Null);
+        let mut before = serde_json::to_value(&existing).unwrap_or(Value::Null);
+        if existing.action == DangerousAction::AdjustCheckpoint
+            && let Some(ref st) = self.state_store
+            && let Ok(Some(cp)) = st.load(&existing.target_table).await
+        {
+            before = json!({
+                "request": existing,
+                "before_checkpoint": {
+                    "token": cp.token,
+                    "state": cp.state,
+                },
+            });
+        }
         let mut existing = existing;
         match self.refresh_purge_preview(&existing).await {
             Ok(params) => existing.params = params,
