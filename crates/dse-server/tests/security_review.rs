@@ -689,7 +689,7 @@ async fn webhook_urls_are_redacted_for_roles_below_operator() {
     for (user, role, full) in [
         ("viewer1", Role::Viewer, false),
         ("appr1", Role::Approver, false),
-        ("oper1", Role::Operator, true),
+        ("oper1", Role::Operator, false),
         ("admin1", Role::Admin, true),
     ] {
         let tok = delegated_token(&env, user, role).await;
@@ -712,6 +712,74 @@ async fn webhook_urls_are_redacted_for_roles_below_operator() {
             "{user}: host stays visible"
         );
     }
+
+    // Audit #6 H1: Operator cannot create, update, or test notification channels via API or web.
+    let oper_tok = delegated_token(&env, "oper1", Role::Operator).await;
+    let create_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/notifications")
+        .header(header::AUTHORIZATION, format!("Bearer {oper_tok}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&NotificationChannelConfig {
+                name: "oper_hook".into(),
+                kind: "webhook".into(),
+                enabled: true,
+                min_severity: "info".into(),
+                webhook_url: Some("http://127.0.0.1:9/hook".into()),
+                webhook_secret_ref: Some("env:DSE_SECRET".into()),
+                smtp_host: None,
+                smtp_port: None,
+                smtp_username: None,
+                smtp_password_secret_ref: None,
+                smtp_from: None,
+                smtp_to: vec![],
+                smtp_tls: "starttls".into(),
+                rate_limit_per_min: 30,
+                dedup_window_secs: 300,
+            })
+            .unwrap(),
+        ))
+        .unwrap();
+    let create_resp = env.app.clone().oneshot(create_req).await.unwrap();
+    assert_eq!(create_resp.status(), StatusCode::FORBIDDEN);
+
+    let test_req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/notifications/ops_hook/test")
+        .header(header::AUTHORIZATION, format!("Bearer {oper_tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let test_resp = env.app.clone().oneshot(test_req).await.unwrap();
+    assert_eq!(test_resp.status(), StatusCode::FORBIDDEN);
+
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+    assert_eq!(
+        env.post_form(
+            "/notifications",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("name", "oper_web_hook"),
+                ("kind", "webhook"),
+                ("min_severity", "info"),
+                ("webhook_url", "http://127.0.0.1:9/hook"),
+            ]),
+            Some(&oper_c),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        env.post_form(
+            "/notifications/ops_hook/test",
+            &form_encode(&[("_csrf", &oper_csrf)]),
+            Some(&oper_c),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
 }
 
 #[test]
@@ -864,4 +932,297 @@ async fn restore_backup_files_a_pending_two_person_approval() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn source_identity_edit_rejected_when_tables_attached_but_allowed_otherwise() {
+    let env = TestEnv::new().await;
+    let attached_src = dse_server::SourceConfig {
+        name: "ora_attached".into(),
+        kind: "oracle".into(),
+        source_group: Some("mfg".into()),
+        dsn: "10.0.0.1:1521/ORCL1".into(),
+        username: "DSE_READER".into(),
+        secret_ref: "env:ORA_PASS_1".into(),
+        timezone: "Asia/Taipei".into(),
+        change_probe: true,
+        enabled: true,
+        default_owner: Some("MFGA".into()),
+        hole_suspect_after_secs: None,
+    };
+    let unattached_src = dse_server::SourceConfig {
+        name: "ora_unattached".into(),
+        kind: "oracle".into(),
+        source_group: None,
+        dsn: "10.0.0.2:1521/ORCL2".into(),
+        username: "DSE_READER".into(),
+        secret_ref: "env:ORA_PASS_2".into(),
+        timezone: "Asia/Taipei".into(),
+        change_probe: false,
+        enabled: true,
+        default_owner: None,
+        hole_suspect_after_secs: None,
+    };
+    let saved_attached = env
+        .state
+        .config_repo
+        .put_source(attached_src.clone(), None)
+        .await
+        .unwrap();
+    let saved_unattached = env
+        .state
+        .config_repo
+        .put_source(unattached_src.clone(), None)
+        .await
+        .unwrap();
+    env.state
+        .config_repo
+        .put_table(
+            dse_server::SyncTableConfig {
+                name: "lot_hist".into(),
+                source: "ora_attached".into(),
+                mode: "cdc".into(),
+                src_table: "MFGA.LOT_HIST".into(),
+                cdc_table: Some("MFGA.LOT_HIST_CDC".into()),
+                uk_cols: vec!["LOT_ID".into()],
+                seq_column: None,
+                group_commit: "off".into(),
+                two_phase_commit: false,
+                paused: false,
+                source_columns: vec![],
+                meta_columns: dse_core::meta_columns::MetaColumnNames::defaults(),
+                meta_columns_version: 1,
+                max_wait_ms: None,
+                cdc_capture: Default::default(),
+                accept_dst_fallback_risk: false,
+                accept_tied_order_risk: false,
+                accept_late_commit_risk: false,
+                tuning: Default::default(),
+                number_overrides: Default::default(),
+                layout: Default::default(),
+                key_reconcile: Default::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let oper_tok = delegated_token(&env, "oper1", Role::Operator).await;
+    let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+
+    // 1. Changing dsn of attached source via API import -> 409 CONFLICT
+    let mut bad_attached = attached_src.clone();
+    bad_attached.dsn = "10.0.0.99:1521/OTHERDB".into();
+    let (status, body) = api_post(
+        &env,
+        "/api/v1/config/import",
+        Some(&oper_tok),
+        json!({ "sources": [bad_attached], "tables": [], "schedules": [] }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "source_identity_change_requires_approval");
+
+    // 2. Changing dsn of attached source via web edit -> 409 CONFLICT
+    let resp = env
+        .post_form(
+            "/sources/ora_attached/edit",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("expected_version", &saved_attached.version.to_string()),
+                ("kind", "oracle"),
+                ("source_group", "mfg"),
+                ("dsn", "10.0.0.99:1521/OTHERDB"),
+                ("username", "DSE_READER"),
+                ("secret_ref", "env:ORA_PASS_1"),
+                ("timezone", "Asia/Taipei"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        env.state
+            .config_repo
+            .get_source("ora_attached")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .dsn,
+        "10.0.0.1:1521/ORCL1"
+    );
+
+    // 3. Updating non-identity credential/tuning fields on attached source succeeds (API + web)
+    let mut rotated = attached_src.clone();
+    rotated.secret_ref = "env:ORA_PASS_ROTATED".into();
+    rotated.hole_suspect_after_secs = Some(1800);
+    let (status, body) = api_post(
+        &env,
+        "/api/v1/config/import",
+        Some(&oper_tok),
+        json!({ "sources": [rotated], "tables": [], "schedules": [] }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v_after = env
+        .state
+        .config_repo
+        .get_source("ora_attached")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v_after.item.secret_ref, "env:ORA_PASS_ROTATED");
+    assert_eq!(v_after.item.hole_suspect_after_secs, Some(1800));
+
+    let resp = env
+        .post_form(
+            "/sources/ora_attached/edit",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("expected_version", &v_after.version.to_string()),
+                ("kind", "oracle"),
+                ("source_group", "mfg"),
+                ("dsn", "10.0.0.1:1521/ORCL1"),
+                ("username", "DSE_READER_2"),
+                ("secret_ref", "env:ORA_PASS_ROTATED_2"),
+                ("timezone", "Asia/Taipei"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    // 4. Changing dsn of an UNATTACHED source succeeds (both API import and web edit)
+    let mut moved_unattached = unattached_src.clone();
+    moved_unattached.dsn = "10.0.0.20:1521/ORCL2_NEW".into();
+    let (status, body) = api_post(
+        &env,
+        "/api/v1/config/import",
+        Some(&oper_tok),
+        json!({ "sources": [moved_unattached], "tables": [], "schedules": [] }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v_un = env
+        .state
+        .config_repo
+        .get_source("ora_unattached")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v_un.item.dsn, "10.0.0.20:1521/ORCL2_NEW");
+
+    let resp = env
+        .post_form(
+            "/sources/ora_unattached/edit",
+            &form_encode(&[
+                ("_csrf", &oper_csrf),
+                ("expected_version", &v_un.version.to_string()),
+                ("kind", "oracle"),
+                ("dsn", "10.0.0.21:1521/ORCL2_FINAL"),
+                ("username", "DSE_READER"),
+                ("secret_ref", "env:ORA_PASS_2"),
+                ("timezone", "Asia/Taipei"),
+            ]),
+            Some(&oper_c),
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(saved_unattached.version, 1);
+    assert_eq!(
+        env.state
+            .config_repo
+            .get_source("ora_unattached")
+            .await
+            .unwrap()
+            .unwrap()
+            .item
+            .dsn,
+        "10.0.0.21:1521/ORCL2_FINAL"
+    );
+}
+
+#[tokio::test]
+async fn invalid_dq_schedule_params_rejected_on_save_and_import() {
+    let env = TestEnv::new().await;
+    let oper_tok = delegated_token(&env, "oper1", Role::Operator).await;
+
+    let bad_dq = dse_server::ScheduleConfig {
+        name: "bad_dq_sched".into(),
+        sync_table: Some("lot_hist".into()),
+        job_kind: "dq".into(),
+        cron: "*/5 * * * *".into(),
+        timezone: "UTC".into(),
+        misfire_policy: "run_once".into(),
+        overlap_policy: "skip".into(),
+        paused: false,
+        params: Some(json!({ "checks": ["not_a_real_check"] })),
+    };
+    // Direct repository save rejects invalid DQ check kind.
+    assert!(
+        env.state
+            .config_repo
+            .put_schedule(bad_dq.clone(), None)
+            .await
+            .is_err()
+    );
+
+    // Config import rejects invalid DQ check kind with 400.
+    let (status, body) = api_post(
+        &env,
+        "/api/v1/config/import",
+        Some(&oper_tok),
+        json!({ "sources": [], "tables": [], "schedules": [bad_dq] }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Non-positive or overflowing segments are also rejected.
+    let bad_seg = dse_server::ScheduleConfig {
+        name: "bad_dq_seg".into(),
+        sync_table: Some("lot_hist".into()),
+        job_kind: "dq".into(),
+        cron: "*/5 * * * *".into(),
+        timezone: "UTC".into(),
+        misfire_policy: "run_once".into(),
+        overlap_policy: "skip".into(),
+        paused: false,
+        params: Some(json!({ "checks": ["source_vs_raw_count"], "segments": 0 })),
+    };
+    assert!(
+        env.state
+            .config_repo
+            .put_schedule(bad_seg, None)
+            .await
+            .is_err()
+    );
+
+    // Valid DQ schedule passes both import and save.
+    let good_dq = dse_server::ScheduleConfig {
+        name: "good_dq_sched".into(),
+        sync_table: Some("lot_hist".into()),
+        job_kind: "dq".into(),
+        cron: "*/5 * * * *".into(),
+        timezone: "UTC".into(),
+        misfire_policy: "run_once".into(),
+        overlap_policy: "skip".into(),
+        paused: false,
+        params: Some(
+            json!({ "checks": ["source_vs_raw_count"], "segments": 4, "sample_limit": 20 }),
+        ),
+    };
+    let (status, body) = api_post(
+        &env,
+        "/api/v1/config/import",
+        Some(&oper_tok),
+        json!({ "sources": [], "tables": [], "schedules": [good_dq] }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }

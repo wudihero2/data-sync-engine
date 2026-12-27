@@ -93,6 +93,8 @@ pub struct SchedulerTickReport {
     pub skipped_misfires: usize,
     /// Fires this worker did not start because the previous run was still active, by outcome.
     pub overlaps: Vec<(String, DateTime<Utc>, OverlapOutcome)>,
+    /// Schedules whose evaluation failed during this tick (isolated so other schedules still run).
+    pub failed_schedules: Vec<(String, String)>,
 }
 
 type ScheduleSnapshot = (
@@ -525,162 +527,198 @@ impl LeaderlessScheduler {
             .unwrap_or_else(|_| ChronoDuration::seconds(5));
 
         for entry in schedules.iter() {
-            let sch = &entry.item;
-
-            let progress = self
-                .cursor(&sch.name, entry.version, now, init_step)
-                .await?;
-            if progress.schedule_version != entry.version {
-                continue;
-            }
-            let prev_cursor = progress.through;
-
-            if sch.paused {
-                report.skipped_paused += 1;
-                self.cursors.lock().await.insert(sch.name.clone(), progress);
-                continue;
-            }
-
-            // Backward clock jump protection: never rewind cursor or re-evaluate already-passed window
-            if now <= prev_cursor {
-                continue;
-            }
-
-            let min_cursor = now - lookback;
-            let mut probe = prev_cursor.max(min_cursor);
-            let mut due_fires = Vec::new();
-            for _ in 0..MAX_FIRES_PER_EVAL {
-                match next_fire(&sch.cron, &sch.timezone, probe) {
-                    Ok(fire_at) if fire_at <= now => {
-                        due_fires.push(fire_at);
-                        probe = fire_at;
-                    }
-                    Ok(_) => break,
-                    Err(e) => {
-                        warn!(
-                            schedule = %sch.name,
-                            cron = %sch.cron,
-                            tz = %sch.timezone,
-                            error = %e,
-                            "invalid schedule cron/timezone; skipping"
-                        );
-                        break;
-                    }
-                }
-            }
-
-            let advanced = ScheduleProgress {
-                through: now,
-                ..progress
-            };
-
-            if due_fires.is_empty() {
-                let recheck = progress.queued.is_some() && {
-                    let mut checks = self.queue_checks.lock().await;
-                    let due = checks.get(&sch.name).is_none_or(|at| now >= *at);
-                    if due {
-                        checks.insert(sch.name.clone(), now + recheck_step);
-                    }
-                    due
-                };
-                if !recheck {
-                    self.cursors.lock().await.insert(sch.name.clone(), advanced);
-                    continue;
-                }
-                let target_table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
-                let Some((state, _)) = self
-                    .apply_overlap(sch, &target_table, progress, &[], &mut report)
-                    .await?
-                else {
-                    continue;
-                };
-                let (saved, _) = self.save_progress(&sch.name, state).await?;
-                self.cursors.lock().await.insert(
-                    sch.name.clone(),
-                    ScheduleProgress {
-                        through: saved.through.max(now),
-                        ..saved
-                    },
+            if let Err(e) = self
+                .evaluate_schedule(
+                    entry,
+                    now,
+                    grace,
+                    lookback,
+                    init_step,
+                    recheck_step,
+                    &mut report,
+                )
+                .await
+            {
+                warn!(
+                    schedule = %entry.item.name,
+                    job_kind = %entry.item.job_kind,
+                    error = %e,
+                    "schedule evaluation failed; skipping schedule for this tick"
                 );
-                continue;
+                report
+                    .failed_schedules
+                    .push((entry.item.name.clone(), e.to_string()));
             }
-
-            let last_due = due_fires[due_fires.len() - 1];
-            let misfire_cutoff = now - grace;
-            let mut misfired = Vec::new();
-            let mut on_time = Vec::new();
-            for fire_at in due_fires {
-                if fire_at < misfire_cutoff {
-                    misfired.push(fire_at);
-                } else {
-                    on_time.push(fire_at);
-                }
-            }
-
-            let policy = parse_misfire_policy(&sch.misfire_policy, self.cfg.default_misfire_policy);
-            let mut selected = Vec::new();
-            match policy {
-                MisfirePolicy::Skip => {
-                    if let Some(last) = misfired.last() {
-                        // Otherwise invisible: a tick slower than `misfire_grace` (e.g. config
-                        // reads from a recovering Doris) silently drops a one-shot schedule.
-                        warn!(
-                            schedule = %sch.name,
-                            skipped = misfired.len(),
-                            last_fire_at = %last,
-                            evaluated_at = %now,
-                            "schedule fire missed the misfire grace; skipped (misfire_policy=skip)"
-                        );
-                    }
-                    report.skipped_misfires += misfired.len();
-                    selected.extend(on_time);
-                }
-                MisfirePolicy::RunOnce => {
-                    if !on_time.is_empty() {
-                        // Coalesce missed fires into the on-time tick
-                        report.skipped_misfires += misfired.len();
-                        selected.extend(on_time);
-                    } else if let Some(latest_missed) = misfired.pop() {
-                        report.skipped_misfires += misfired.len();
-                        selected.push(latest_missed);
-                    }
-                }
-            }
-
-            let target_table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
-            let Some((state, outcomes)) = self
-                .apply_overlap(sch, &target_table, progress, &selected, &mut report)
-                .await?
-            else {
-                continue;
-            };
-            // Persist only through the last due fire, not `now`: every worker that handled the
-            // same fires writes the same value, so after the first write the others see an
-            // equal cursor and skip theirs (one write per fire cluster-wide, not per worker).
-            let durable = ScheduleProgress {
-                through: last_due,
-                ..state
-            };
-            let (saved, wrote) = self.save_progress(&sch.name, durable).await?;
-            // Count each decision once per cluster: only the worker whose write recorded it.
-            for (fire_at, outcome) in outcomes {
-                if wrote {
-                    record_schedule_overlap(outcome);
-                }
-                report.overlaps.push((sch.name.clone(), fire_at, outcome));
-            }
-            let cursor = if saved.schedule_version == advanced.schedule_version {
-                ScheduleProgress {
-                    through: saved.through.max(advanced.through),
-                    ..saved
-                }
-            } else {
-                saved
-            };
-            self.cursors.lock().await.insert(sch.name.clone(), cursor);
         }
 
         Ok(report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_schedule(
+        &self,
+        entry: &dse_server::Versioned<dse_server::ScheduleConfig>,
+        now: DateTime<Utc>,
+        grace: ChronoDuration,
+        lookback: ChronoDuration,
+        init_step: ChronoDuration,
+        recheck_step: ChronoDuration,
+        report: &mut SchedulerTickReport,
+    ) -> Result<()> {
+        let sch = &entry.item;
+
+        let progress = self
+            .cursor(&sch.name, entry.version, now, init_step)
+            .await?;
+        if progress.schedule_version != entry.version {
+            return Ok(());
+        }
+        let prev_cursor = progress.through;
+
+        if sch.paused {
+            report.skipped_paused += 1;
+            self.cursors.lock().await.insert(sch.name.clone(), progress);
+            return Ok(());
+        }
+
+        // Backward clock jump protection: never rewind cursor or re-evaluate already-passed window
+        if now <= prev_cursor {
+            return Ok(());
+        }
+
+        let min_cursor = now - lookback;
+        let mut probe = prev_cursor.max(min_cursor);
+        let mut due_fires = Vec::new();
+        for _ in 0..MAX_FIRES_PER_EVAL {
+            match next_fire(&sch.cron, &sch.timezone, probe) {
+                Ok(fire_at) if fire_at <= now => {
+                    due_fires.push(fire_at);
+                    probe = fire_at;
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    warn!(
+                        schedule = %sch.name,
+                        cron = %sch.cron,
+                        tz = %sch.timezone,
+                        error = %e,
+                        "invalid schedule cron/timezone; skipping"
+                    );
+                    break;
+                }
+            }
+        }
+
+        let advanced = ScheduleProgress {
+            through: now,
+            ..progress
+        };
+
+        if due_fires.is_empty() {
+            let recheck = progress.queued.is_some() && {
+                let mut checks = self.queue_checks.lock().await;
+                let due = checks.get(&sch.name).is_none_or(|at| now >= *at);
+                if due {
+                    checks.insert(sch.name.clone(), now + recheck_step);
+                }
+                due
+            };
+            if !recheck {
+                self.cursors.lock().await.insert(sch.name.clone(), advanced);
+                return Ok(());
+            }
+            let target_table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
+            let Some((state, _)) = self
+                .apply_overlap(sch, &target_table, progress, &[], report)
+                .await?
+            else {
+                return Ok(());
+            };
+            let (saved, _) = self.save_progress(&sch.name, state).await?;
+            self.cursors.lock().await.insert(
+                sch.name.clone(),
+                ScheduleProgress {
+                    through: saved.through.max(now),
+                    ..saved
+                },
+            );
+            return Ok(());
+        }
+
+        let last_due = due_fires[due_fires.len() - 1];
+        let misfire_cutoff = now - grace;
+        let mut misfired = Vec::new();
+        let mut on_time = Vec::new();
+        for fire_at in due_fires {
+            if fire_at < misfire_cutoff {
+                misfired.push(fire_at);
+            } else {
+                on_time.push(fire_at);
+            }
+        }
+
+        let policy = parse_misfire_policy(&sch.misfire_policy, self.cfg.default_misfire_policy);
+        let mut selected = Vec::new();
+        match policy {
+            MisfirePolicy::Skip => {
+                if let Some(last) = misfired.last() {
+                    // Otherwise invisible: a tick slower than `misfire_grace` (e.g. config
+                    // reads from a recovering Doris) silently drops a one-shot schedule.
+                    warn!(
+                        schedule = %sch.name,
+                        skipped = misfired.len(),
+                        last_fire_at = %last,
+                        evaluated_at = %now,
+                        "schedule fire missed the misfire grace; skipped (misfire_policy=skip)"
+                    );
+                }
+                report.skipped_misfires += misfired.len();
+                selected.extend(on_time);
+            }
+            MisfirePolicy::RunOnce => {
+                if !on_time.is_empty() {
+                    // Coalesce missed fires into the on-time tick
+                    report.skipped_misfires += misfired.len();
+                    selected.extend(on_time);
+                } else if let Some(latest_missed) = misfired.pop() {
+                    report.skipped_misfires += misfired.len();
+                    selected.push(latest_missed);
+                }
+            }
+        }
+
+        let target_table = sch.sync_table.clone().unwrap_or_else(|| sch.name.clone());
+        let Some((state, outcomes)) = self
+            .apply_overlap(sch, &target_table, progress, &selected, report)
+            .await?
+        else {
+            return Ok(());
+        };
+        // Persist only through the last due fire, not `now`: every worker that handled the
+        // same fires writes the same value, so after the first write the others see an
+        // equal cursor and skip theirs (one write per fire cluster-wide, not per worker).
+        let durable = ScheduleProgress {
+            through: last_due,
+            ..state
+        };
+        let (saved, wrote) = self.save_progress(&sch.name, durable).await?;
+        // Count each decision once per cluster: only the worker whose write recorded it.
+        for (fire_at, outcome) in outcomes {
+            if wrote {
+                record_schedule_overlap(outcome);
+            }
+            report.overlaps.push((sch.name.clone(), fire_at, outcome));
+        }
+        let cursor = if saved.schedule_version == advanced.schedule_version {
+            ScheduleProgress {
+                through: saved.through.max(advanced.through),
+                ..saved
+            }
+        } else {
+            saved
+        };
+        self.cursors.lock().await.insert(sch.name.clone(), cursor);
+        Ok(())
     }
 }
 

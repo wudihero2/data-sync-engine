@@ -9,7 +9,7 @@ pub mod cancel;
 
 pub use approval::{
     APPROVAL_RECORD_KEY_PREFIX, ApprovalRecord, ApprovalRecordStatus, approval_record_key,
-    job_params_digest, record_approval, verify_approved_job,
+    job_params_digest, load_approval_record, record_approval, verify_approved_job,
 };
 
 pub use cancel::{

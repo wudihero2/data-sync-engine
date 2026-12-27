@@ -1151,19 +1151,19 @@ async fn pg_notification_channels_and_test_alert_audit_persisted() {
             LoginRateLimiter::new(5, Duration::from_secs(600), Duration::from_secs(600)),
         )
         .await;
-        let (oper_c, oper_csrf) = env.login_as("oper1", "Pass1234!").await;
+        let (admin_c, admin_csrf) = env.login_as("admin1", "Pass1234!").await;
 
         assert_eq!(
             env.post_form(
                 "/notifications",
                 &form_encode(&[
-                    ("_csrf", &oper_csrf),
+                    ("_csrf", &admin_csrf),
                     ("name", "pg_hook"),
                     ("kind", "webhook"),
                     ("min_severity", "warning"),
                     ("webhook_url", &hook_url),
                 ]),
-                Some(&oper_c),
+                Some(&admin_c),
             )
             .await
             .status(),
@@ -1173,8 +1173,8 @@ async fn pg_notification_channels_and_test_alert_audit_persisted() {
         assert_eq!(
             env.post_form(
                 "/notifications/pg_hook/test",
-                &form_encode(&[("_csrf", &oper_csrf)]),
-                Some(&oper_c),
+                &form_encode(&[("_csrf", &admin_csrf)]),
+                Some(&admin_c),
             )
             .await
             .status(),

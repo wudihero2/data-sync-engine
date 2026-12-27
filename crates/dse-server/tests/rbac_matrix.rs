@@ -461,6 +461,19 @@ async fn rbac_matrix_post_config_routes() {
             StatusCode::FORBIDDEN,
             "approver POST {path}"
         );
+
+        // Notification channel write/test routes are Admin-only (Audit #6 H1): Operator -> 403
+        if path.starts_with("/notifications") {
+            let mut opf = vec![("_csrf", oper_csrf.as_str())];
+            opf.extend(fields.iter().copied());
+            assert_eq!(
+                env.post_form(path, &form_encode(&opf), Some(&oper_c))
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN,
+                "operator POST {path}"
+            );
+        }
     }
 
     // Verify operator and admin are permitted on create routes (non-403)

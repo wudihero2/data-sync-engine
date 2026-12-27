@@ -2102,6 +2102,30 @@ async fn api_config_import(
         if let Err(e) = s.validate() {
             return map_core_error(e);
         }
+        if let Some(ex) = match state.config_repo.get_source(&s.name).await {
+            Ok(v) => v,
+            Err(e) => return map_core_error(e),
+        } {
+            let changed = crate::models::source_identity_changes(&ex.item, s);
+            if !changed.is_empty() {
+                let attached = match state.config_repo.tables_referencing_source(&s.name).await {
+                    Ok(v) => v,
+                    Err(e) => return map_core_error(e),
+                };
+                if !attached.is_empty() {
+                    return api_error(
+                        StatusCode::CONFLICT,
+                        "source_identity_change_requires_approval",
+                        format!(
+                            "cannot change source identity fields [{}] of source '{}' referenced by tables [{}] via config import; create a new source and use the SwitchSource approval workflow",
+                            changed.join(","),
+                            s.name,
+                            attached.join(",")
+                        ),
+                    );
+                }
+            }
+        }
     }
     let mut seen_tbl = BTreeSet::new();
     let mut prepared_tables = Vec::with_capacity(body.tables.len());
@@ -3079,8 +3103,8 @@ async fn api_notifications_list(State(state): State<AppState>, headers: HeaderMa
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    // Webhook URLs usually embed a secret token: only roles that can edit channels see them.
-    let full = auth.role.can_operate();
+    // Webhook URLs usually embed a secret token: only admins who can edit channels see them.
+    let full = auth.role.can_admin();
     match state.config_repo.list_notification_channels().await {
         Ok(rows) => {
             let out: Vec<ApiNotificationChannel> = rows
@@ -3105,7 +3129,7 @@ async fn api_notifications_upsert(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+    if let Err(resp) = require_api_perm(auth.role.can_admin()) {
         return resp;
     }
     let existing = match state.config_repo.get_notification_channel(&body.name).await {
@@ -3166,7 +3190,7 @@ async fn api_notifications_test(
         Ok(u) => u,
         Err(resp) => return resp,
     };
-    if let Err(resp) = require_api_perm(auth.role.can_operate()) {
+    if let Err(resp) = require_api_perm(auth.role.can_admin()) {
         return resp;
     }
     match state

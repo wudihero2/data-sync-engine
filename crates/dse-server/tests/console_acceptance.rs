@@ -368,7 +368,7 @@ const ROUTES: &[RouteCase] = &[
     form(
         "/notifications",
         "/notifications",
-        Perm::Operate,
+        Perm::Admin,
         &[
             ("name", "acc_hook"),
             ("kind", "webhook"),
@@ -381,7 +381,7 @@ const ROUTES: &[RouteCase] = &[
     form(
         "/notifications/{name}/edit",
         "/notifications/ops_hook/edit",
-        Perm::Operate,
+        Perm::Admin,
         &[
             ("expected_version", "$V_NOTIF"),
             ("name", "ops_hook"),
@@ -395,13 +395,13 @@ const ROUTES: &[RouteCase] = &[
     form(
         "/notifications/{name}/toggle",
         "/notifications/ops_hook/toggle",
-        Perm::Operate,
+        Perm::Admin,
         &[("expected_version", "$V_NOTIF")],
     ),
     form(
         "/notifications/{name}/test",
         "/notifications/ops_hook/test",
-        Perm::Operate,
+        Perm::Admin,
         &[],
     ),
     // Self-service table sync requests (own withdraw + mocked preflight tested in table_requests.rs)
@@ -952,7 +952,7 @@ fn check_page_content(s: &Session, role: Role, path: &str, html: &str) {
     }
     assert_eq!(
         html.contains("SECRETPATH"),
-        role.can_operate() && path == "/notifications",
+        role.can_admin() && path == "/notifications",
         "{path} as {role:?}: webhook URL visibility"
     );
     if path == "/tokens" && !role.can_admin() {

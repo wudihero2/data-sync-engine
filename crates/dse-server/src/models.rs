@@ -303,6 +303,23 @@ fn cdc_capture_identity_changes(old: &CdcCaptureSpec, new: &CdcCaptureSpec) -> V
         .collect()
 }
 
+/// Names of physical source-identity fields that differ between `old` and `new`, sorted.
+/// Changing these on a source referenced by one or more configured tables would silently
+/// repoint live tables to a different physical source outside the approval workflow.
+pub fn source_identity_changes(old: &SourceConfig, new: &SourceConfig) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    if old.default_owner != new.default_owner {
+        changed.push("default_owner");
+    }
+    if old.dsn != new.dsn {
+        changed.push("dsn");
+    }
+    if old.kind != new.kind {
+        changed.push("kind");
+    }
+    changed
+}
+
 /// Names of the identity-level fields (see [`requires_approval`]) that differ between `old`
 /// and `new`, sorted. Empty means a single operator may apply the edit. `cdc_capture` is
 /// checked per sub-field ([`CDC_CAPTURE_TUNING_FIELDS`]).
@@ -586,7 +603,8 @@ impl ScheduleConfig {
         }
         // Validate cron expression + IANA timezone via dse_core::schedule::next_fire
         let _ = next_fire(&self.cron, &self.timezone, Utc::now())?;
-        if self.job_kind == "purge" && self.params.is_some() {
+        // Validate schedule parameters with the exact typed parser used at execution time.
+        if self.params.is_some() {
             let table = self.sync_table.as_deref().unwrap_or(&self.name);
             self.build_job_spec(table, None)?;
         }
@@ -622,7 +640,12 @@ impl ScheduleConfig {
         if let Some(ref params) = self.params {
             match &mut spec.action {
                 dse_jobs::JobAction::Dq(dq) => {
-                    if let Some(arr) = params.get("checks").and_then(Value::as_array) {
+                    if let Some(checks_val) = params.get("checks").filter(|v| !v.is_null()) {
+                        let arr = checks_val.as_array().ok_or_else(|| {
+                            Error::InvalidInput(format!(
+                                "invalid DQ checks parameter {checks_val}: expected array"
+                            ))
+                        })?;
                         let mut parsed = Vec::with_capacity(arr.len());
                         for item in arr {
                             let kind: dse_jobs::DqCheckKind = serde_json::from_value(item.clone())
@@ -637,11 +660,24 @@ impl ScheduleConfig {
                             dq.checks = parsed;
                         }
                     }
-                    if let Some(seg) = params.get("segments").and_then(Value::as_u64) {
-                        dq.segments = Some(seg as u32);
+                    if let Some(seg_val) = params.get("segments").filter(|v| !v.is_null()) {
+                        let seg = seg_val
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|v| *v > 0)
+                            .ok_or_else(|| {
+                                Error::InvalidInput(format!("invalid DQ segments {seg_val}"))
+                            })?;
+                        dq.segments = Some(seg);
                     }
-                    if let Some(lim) = params.get("sample_limit").and_then(Value::as_u64) {
-                        dq.sample_limit = Some(lim as usize);
+                    if let Some(lim_val) = params.get("sample_limit").filter(|v| !v.is_null()) {
+                        let lim = lim_val
+                            .as_u64()
+                            .and_then(|v| usize::try_from(v).ok())
+                            .ok_or_else(|| {
+                                Error::InvalidInput(format!("invalid DQ sample_limit {lim_val}"))
+                            })?;
+                        dq.sample_limit = Some(lim);
                     }
                 }
                 dse_jobs::JobAction::KeyReconcile(kr) => {
@@ -845,6 +881,19 @@ impl ConfigRepo {
             item,
             version: entry.version,
         })
+    }
+
+    /// Names of configured tables that reference `source_name`, sorted.
+    pub async fn tables_referencing_source(&self, source_name: &str) -> Result<Vec<String>> {
+        let mut refs: Vec<String> = self
+            .list_tables()
+            .await?
+            .into_iter()
+            .filter(|t| t.item.source == source_name)
+            .map(|t| t.item.name)
+            .collect();
+        refs.sort();
+        Ok(refs)
     }
 
     // --- Sync Tables ---

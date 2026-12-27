@@ -553,8 +553,22 @@ impl ApprovalService {
     }
 
     async fn enqueue_approved_job(&self, req: &ApprovalRequest) -> Result<u64> {
-        let spec =
-            JobSpec::from_approval(req.id, req.action.as_str(), &req.target_table, &req.params)?;
+        let existing_record = match &self.config_store {
+            Some(store) => dse_jobs::load_approval_record(store.as_ref(), req.id).await?,
+            None => None,
+        };
+        let approved_at = existing_record
+            .as_ref()
+            .map(|r| r.decided_at)
+            .or(req.decided_at)
+            .unwrap_or_else(Utc::now);
+        let spec = JobSpec::from_approval_at(
+            req.id,
+            req.action.as_str(),
+            &req.target_table,
+            &req.params,
+            approved_at,
+        )?;
         let job_id = approval_job_id(req.id);
         let split = spec.into_split(job_id, job_id)?;
         // Record exactly this job before enqueueing it: the worker refuses an approved job
@@ -576,7 +590,7 @@ impl ApprovalService {
                     &spec,
                     status,
                     req.decided_by.clone().unwrap_or_default(),
-                    req.decided_at.unwrap_or_else(Utc::now),
+                    approved_at,
                 )?;
                 record_approval(store.as_ref(), &record).await?;
             }
@@ -1011,67 +1025,53 @@ impl ApprovalService {
             )
         });
 
-        let pending = self.store.get(id).await?.ok_or(Error::NotFound)?;
-        let updated = self
-            .store
-            .transition(id, ApprovalStatus::Pending, next)
-            .await?;
-
-        // Audit first (fail closed): if the approval cannot be recorded, the request goes back
-        // to Pending and nothing runs.
-        let is_identity = updated.action == DangerousAction::UpdateTableIdentity;
+        // Audit first (fail closed): if the approval cannot be recorded, the request stays
+        // Pending and nothing runs. Do NOT mark ApprovedExecuted until execution/enqueue is
+        // confirmed so a transient queue outage or crash never leaves a misleading executed
+        // state without enqueued work.
+        let is_identity = next.action == DangerousAction::UpdateTableIdentity;
         let audit_job_id = if is_identity {
             Value::Null
         } else {
             json!(job_id)
         };
-        if let Err(e) = self
-            .audit
+        self.audit
             .append(AuditEntry {
                 id: 0,
                 timestamp: now,
                 actor: actor.to_string(),
                 role,
-                action: format!("approval.approve.{}", updated.action.as_str()),
-                target: format!("{}#{id}", updated.target_table),
+                action: format!("approval.approve.{}", next.action.as_str()),
+                target: format!("{}#{id}", next.target_table),
                 before: Some(before),
                 after: Some(json!({
                     "job_id": audit_job_id,
-                    "request": updated,
+                    "request": next,
                 })),
                 result: "ok".into(),
                 emergency: false,
-                reason: updated.decision_note.clone(),
+                reason: next.decision_note.clone(),
             })
-            .await
-        {
-            let _ = self
-                .store
-                .transition(id, ApprovalStatus::ApprovedExecuted, pending)
-                .await;
+            .await?;
+
+        // Idempotent on approval_id: deterministic job_id ensures WorkQueue enqueues at most once
+        // and ApprovalRecord::same_authorization allows retrying after a transient queue outage
+        // without conflicting on a newer decision timestamp.
+        let executed = if is_identity {
+            self.apply_identity_change(&next).await
+        } else {
+            self.enqueue_approved_job(&next).await.map(|_| ())
+        };
+        if let Err(e) = executed {
+            self.deny(actor, role, &next, "failed:execute", note)
+                .await?;
             return Err(e);
         }
 
-        // Idempotent on approval_id: deterministic job_id ensures WorkQueue enqueues at most once.
-        // If the job cannot be enqueued, put the request back to Pending so it can be approved
-        // again instead of staying approved without a job.
-        let executed = if is_identity {
-            self.apply_identity_change(&updated).await
-        } else {
-            self.enqueue_approved_job(&updated).await.map(|_| ())
-        };
-        if let Err(e) = executed {
-            let rollback = self
-                .store
-                .transition(id, ApprovalStatus::ApprovedExecuted, pending)
-                .await;
-            let result = match rollback {
-                Ok(_) => "failed:execute:rolled_back_to_pending",
-                Err(_) => "failed:execute:rollback_failed",
-            };
-            self.deny(actor, role, &updated, result, note).await?;
-            return Err(e);
-        }
+        let updated = self
+            .store
+            .transition(id, ApprovalStatus::Pending, next)
+            .await?;
         Ok(updated)
     }
 
@@ -1571,6 +1571,115 @@ mod tests {
             .approve_and_execute("appr1", Role::Approver, req.id, None)
             .await
             .unwrap();
+        let spec = leased_spec(&local).await;
+        dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
+    }
+
+    /// Audit #6 H3: A transient queue failure AFTER persisting the authorization record must
+    /// neither mark the request `ApprovedExecuted` prematurely nor permanently wedge retries
+    /// on a differing decision timestamp.
+    #[tokio::test]
+    async fn transient_queue_failure_after_record_write_is_idempotently_retryable() {
+        use dse_core::Split;
+        use dse_core::traits::{Lease, LeasedSplit, WorkItemState, WorkQueue};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlakyQueue {
+            inner: Arc<Local>,
+            fail_enqueue: AtomicBool,
+            store: Arc<InMemoryApprovalStore>,
+            request_id: u64,
+            saw_pending_during_enqueue: AtomicBool,
+        }
+
+        #[async_trait]
+        impl WorkQueue for FlakyQueue {
+            async fn enqueue(&self, split: Split) -> Result<()> {
+                // Verify ApprovalRequest has NOT been marked ApprovedExecuted before enqueue.
+                let st = self.store.get(self.request_id).await?.unwrap().status;
+                if st == ApprovalStatus::Pending {
+                    self.saw_pending_during_enqueue
+                        .store(true, Ordering::SeqCst);
+                }
+                if self.fail_enqueue.load(Ordering::SeqCst) {
+                    return Err(Error::Backend("transient queue outage".into()));
+                }
+                self.inner.enqueue(split).await
+            }
+            async fn lease(
+                &self,
+                worker_id: &str,
+                max_items: usize,
+                ttl: Duration,
+            ) -> Result<Vec<LeasedSplit>> {
+                self.inner.lease(worker_id, max_items, ttl).await
+            }
+            async fn renew(&self, lease: &Lease, ttl: Duration) -> Result<()> {
+                WorkQueue::renew(self.inner.as_ref(), lease, ttl).await
+            }
+            async fn complete(&self, lease: &Lease) -> Result<()> {
+                self.inner.complete(lease).await
+            }
+            async fn fail(&self, lease: &Lease, retryable: bool) -> Result<()> {
+                self.inner.fail(lease, retryable).await
+            }
+            async fn item_state(&self, id: u64) -> Result<Option<WorkItemState>> {
+                self.inner.item_state(id).await
+            }
+        }
+
+        let local = Arc::new(Local::default());
+        let store = Arc::new(InMemoryApprovalStore::new());
+        let req = bare_service(Arc::clone(&store))
+            .request(
+                "oper1",
+                Role::Operator,
+                DangerousAction::Purge,
+                "t",
+                json!({"target": "log", "retention_days": 7}),
+                "cleanup",
+            )
+            .await
+            .unwrap();
+
+        let flaky = Arc::new(FlakyQueue {
+            inner: Arc::clone(&local),
+            fail_enqueue: AtomicBool::new(true),
+            store: Arc::clone(&store),
+            request_id: req.id,
+            saw_pending_during_enqueue: AtomicBool::new(false),
+        });
+        let svc = bare_service(Arc::clone(&store))
+            .with_work_queue(Arc::clone(&flaky) as _)
+            .with_config_store(Arc::clone(&local) as _);
+
+        // First attempt: authorization record is written to ConfigStore, then queue fails.
+        let err = svc
+            .approve_and_execute("appr1", Role::Approver, req.id, Some("attempt 1"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("transient queue outage"), "{err}");
+        assert!(
+            flaky.saw_pending_during_enqueue.load(Ordering::SeqCst),
+            "request must remain Pending until enqueue is confirmed"
+        );
+        assert_eq!(
+            store.get(req.id).await.unwrap().unwrap().status,
+            ApprovalStatus::Pending
+        );
+
+        // Queue recovers; retry with a fresh decision timestamp (and even another approver).
+        flaky.fail_enqueue.store(false, Ordering::SeqCst);
+        let done = svc
+            .approve_and_execute("appr2", Role::Approver, req.id, Some("attempt 2"))
+            .await
+            .expect("retry after transient queue outage must succeed cleanly");
+        assert_eq!(done.status, ApprovalStatus::ApprovedExecuted);
+        assert_eq!(
+            store.get(req.id).await.unwrap().unwrap().status,
+            ApprovalStatus::ApprovedExecuted
+        );
+
         let spec = leased_spec(&local).await;
         dse_jobs::verify_approved_job(&*local, &spec).await.unwrap();
     }
