@@ -205,6 +205,8 @@ struct Running {
     flush: (Option<u64>, Option<u64>),
     /// Suspect-hole threshold the job was started with.
     hole_suspect_after: Option<Duration>,
+    /// Effective Doris log group-commit sync mode the job was started with.
+    log_group_commit_sync: bool,
 }
 
 /// One table's CDC stream (see the module docs).
@@ -427,6 +429,7 @@ impl CdcHandle {
             cdc_capture: entry.cdc_capture.clone(),
             flush: (entry.tuning.max_rows, entry.tuning.max_bytes),
             hole_suspect_after: entry.hole_suspect_after,
+            log_group_commit_sync: ctx.log_group_commit_sync(&self.table),
         })
     }
 
@@ -511,7 +514,12 @@ impl CdcHandle {
             }
         }
         let running = match self.job.lock().await.as_ref() {
-            Some(r) => (r.cdc_capture.clone(), r.flush, r.hole_suspect_after),
+            Some(r) => (
+                r.cdc_capture.clone(),
+                r.flush,
+                r.hole_suspect_after,
+                r.log_group_commit_sync,
+            ),
             None => return Ok(()),
         };
         let configured = match watch.config(&self.table).await {
@@ -532,7 +540,8 @@ impl CdcHandle {
         let capture_changed = configured.cdc_capture != running.0;
         let flush_changed = (configured.tuning.max_rows, configured.tuning.max_bytes) != running.1;
         let suspect_changed = configured.hole_suspect_after != running.2;
-        if !(capture_changed || flush_changed || suspect_changed) {
+        let group_commit_changed = configured.log_group_commit_sync != running.3;
+        if !(capture_changed || flush_changed || suspect_changed || group_commit_changed) {
             return Ok(());
         }
         if let Err(e) = watch.reload(&self.ctx, &self.table).await {
@@ -557,6 +566,7 @@ impl CdcHandle {
             table = %self.table,
             from = ?running.0.mode,
             to = ?configured.cdc_capture.mode,
+            group_commit_sync = configured.log_group_commit_sync,
             "capture configuration changed: restarting the stream from its checkpoint"
         );
         self.config_restarts.fetch_add(1, Ordering::Relaxed);

@@ -1340,10 +1340,10 @@ impl DynamicPipelineLoader {
         // (no label, no 2PC); `off` keeps the labelled two-phase load. The config refuses
         // sync + 2PC, and a stored pair like that still loads with 2PC here. Re-applied on
         // every (re)load, so a config change takes effect at the next log write.
-        self.doris.set_log_group_commit_sync(
-            &tbl.name,
-            tbl.group_commit == "sync" && !tbl.two_phase_commit,
-        );
+        let group_commit_sync = tbl.group_commit == "sync" && !tbl.two_phase_commit;
+        self.doris
+            .set_log_group_commit_sync(&tbl.name, group_commit_sync);
+        ctx.set_log_group_commit_sync(&tbl.name, group_commit_sync);
         let primary_src = self
             .config_repo
             .get_source(&tbl.source)
@@ -1818,6 +1818,7 @@ impl CaptureConfigCache {
                 hole_suspect_after: suspect.get(&t.source).copied().flatten(),
                 cdc_capture: t.cdc_capture,
                 tuning: t.tuning,
+                log_group_commit_sync: t.group_commit == "sync" && !t.two_phase_commit,
             });
             st.captures.insert(name, watched);
         }

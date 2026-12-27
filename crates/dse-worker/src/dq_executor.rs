@@ -353,10 +353,16 @@ fn oracle_type_to_dq(ty: &OracleColumnType) -> DqColumnType {
         OracleColumnType::NChar { .. } => DqColumnType::NationalString { fixed_char: true },
         OracleColumnType::NVarchar2 { .. } => DqColumnType::NationalString { fixed_char: false },
         OracleColumnType::Date => DqColumnType::DateTimeUtc { frac: 0 },
-        OracleColumnType::Timestamp { scale }
-        | OracleColumnType::TimestampTz { scale }
-        | OracleColumnType::TimestampLtz { scale } => DqColumnType::DateTimeUtc {
+        OracleColumnType::Timestamp { scale } => DqColumnType::DateTimeUtc {
             frac: (*scale).min(6),
+        },
+        OracleColumnType::TimestampTz { scale } => DqColumnType::ZonedDateTimeUtc {
+            frac: (*scale).min(6),
+            local_tz: false,
+        },
+        OracleColumnType::TimestampLtz { scale } => DqColumnType::ZonedDateTimeUtc {
+            frac: (*scale).min(6),
+            local_tz: true,
         },
         OracleColumnType::Varchar2 { .. }
         | OracleColumnType::Raw { .. }
@@ -1471,5 +1477,31 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::Backend(_)), "{err:?}");
+    }
+
+    #[test]
+    fn oracle_type_to_dq_preserves_zoned_timestamp_subtypes() {
+        assert_eq!(
+            oracle_type_to_dq(&OracleColumnType::Date),
+            DqColumnType::DateTimeUtc { frac: 0 }
+        );
+        assert_eq!(
+            oracle_type_to_dq(&OracleColumnType::Timestamp { scale: 6 }),
+            DqColumnType::DateTimeUtc { frac: 6 }
+        );
+        assert_eq!(
+            oracle_type_to_dq(&OracleColumnType::TimestampTz { scale: 6 }),
+            DqColumnType::ZonedDateTimeUtc {
+                frac: 6,
+                local_tz: false,
+            }
+        );
+        assert_eq!(
+            oracle_type_to_dq(&OracleColumnType::TimestampLtz { scale: 9 }),
+            DqColumnType::ZonedDateTimeUtc {
+                frac: 6,
+                local_tz: true,
+            }
+        );
     }
 }

@@ -109,6 +109,8 @@ pub struct WatchedConfig {
     pub tuning: dse_core::TableTuning,
     /// Suspect-hole threshold of the table's source (`None`: worker default).
     pub hole_suspect_after: Option<std::time::Duration>,
+    /// Effective Doris log load mode: `true` when `group_commit == "sync"` and `!two_phase_commit`.
+    pub log_group_commit_sync: bool,
 }
 
 /// How a running CDC stream learns that its table's capture configuration changed

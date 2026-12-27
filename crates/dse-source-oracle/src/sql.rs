@@ -282,6 +282,12 @@ pub fn build_snapshot_query(
                 binds.push(BindValue::index_bound(hi, ty, &what, column)?);
                 preds.push(format!("{col} < :{}", binds.len()));
             }
+            if lower.is_none() && upper.is_none() {
+                // Unbounded index splits are paired with a separate `SplitPayload::Null`
+                // chunk when the axis is nullable (Audit #1 M2); exclude NULLs here so
+                // NULL rows are never read twice.
+                preds.push(format!("{col} IS NOT NULL"));
+            }
         }
         SplitPayload::Null { column } => {
             let col = quote_ident(column)?;

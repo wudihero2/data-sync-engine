@@ -608,6 +608,8 @@ pub struct PipelineContext {
     pub(crate) probes: crate::probe::ProbeCoordinator,
     /// Per table: when this context last ran the automatic backup expiry (engine ms).
     expiry_checked: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+    /// Per table: effective Doris log group-commit sync mode currently loaded into the sink.
+    log_group_commit_sync: Arc<RwLock<HashMap<String, bool>>>,
 }
 
 /// Coordination backends of a [`PipelineContext`].
@@ -671,6 +673,7 @@ impl PipelineContext {
             streams: Arc::default(),
             probes: crate::probe::ProbeCoordinator::default(),
             expiry_checked: Arc::default(),
+            log_group_commit_sync: Arc::default(),
         }
     }
 
@@ -779,7 +782,26 @@ impl PipelineContext {
             .map_err(|_| poisoned())?
             .remove(table)
             .is_some();
+        if let Ok(mut g) = self.log_group_commit_sync.write() {
+            g.remove(table);
+        }
         Ok(removed)
+    }
+
+    /// Record the effective Doris log group-commit sync mode loaded for `table`.
+    pub fn set_log_group_commit_sync(&self, table: &str, sync: bool) {
+        if let Ok(mut g) = self.log_group_commit_sync.write() {
+            g.insert(table.to_string(), sync);
+        }
+    }
+
+    /// Effective Doris log group-commit sync mode last loaded for `table` (`false` if unset).
+    pub fn log_group_commit_sync(&self, table: &str) -> bool {
+        self.log_group_commit_sync
+            .read()
+            .ok()
+            .and_then(|g| g.get(table).copied())
+            .unwrap_or(false)
     }
 
     pub(crate) fn update_table(&self, table: &str, f: impl FnOnce(&mut TableEntry)) -> Result<()> {
