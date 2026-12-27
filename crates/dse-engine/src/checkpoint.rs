@@ -31,6 +31,9 @@ pub struct TableCheckpointState {
     /// checkpoints and when caught up.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apply_backlog: Vec<(u64, u64)>,
+    /// Stream-owned time-mode writes registered before dispatch, scoped to this epoch.
+    #[serde(default, skip_serializing_if = "TimeLogJournal::is_empty")]
+    pub time_log_journal: TimeLogJournal,
     /// Source poll time backed by this epoch's durable CDC state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_ms: Option<i64>,
@@ -61,6 +64,25 @@ pub struct TableCheckpointState {
     /// TZ-naive column); the Oracle purge reads this UTC value first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hw_ts_micros_min: Option<i64>,
+}
+
+/// Allocation frontier and unresolved writes for the time capture stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimeLogJournal {
+    pub(crate) allocated_through: u64,
+    pub(crate) pending: BTreeMap<u64, TimeLogIntent>,
+}
+
+impl TimeLogJournal {
+    fn is_empty(&self) -> bool {
+        self.allocated_through == 0 && self.pending.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TimeLogIntent {
+    pub(crate) expected_rows: u64,
+    pub(crate) applied_rows: u64,
 }
 
 /// How many [`SwitchHoleAudit`] records a checkpoint keeps.

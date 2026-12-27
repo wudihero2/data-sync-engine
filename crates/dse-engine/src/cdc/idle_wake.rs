@@ -13,6 +13,7 @@ impl CdcStreamJob {
         if !self.pending_buffer.is_empty()
             || self.applied_batch_id != self.last_batch_id
             || self.switch_hole.is_some()
+            || !self.time_log_journal.pending.is_empty()
         {
             return None;
         }
